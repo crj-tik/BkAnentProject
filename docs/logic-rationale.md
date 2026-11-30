@@ -2156,3 +2156,5 @@
 **代码位置**：[共同登记](../common-a2a/src/main/java/com/bkanent/common/a2a/workflow/WorkflowContractRegistry.java)、[契约回归](../common-a2a/src/test/java/com/bkanent/common/a2a/workflow/A2aWorkflowContractTest.java)。
 
 **关联**：LR-197；持久等待及续接仍属 `align-listing-marketing-workflows` 任务 1.2/1.3。
+
+**MCP 恢复兼容（KI-286）**：[Supervisor 目录](../agent-service/src/main/java/com/bkanent/agent/orchestration/SupervisorCapabilityCatalog.java)绑定发现时输入和输出 Schema 的有序对，使用独立前缀和确定性 SHA-256；空白和对象字段顺序不影响版本，无输出不等于 `{}`。旧检查点仅有原始输入，不能证明批准过哪个输出；在工具执行前停止，不自行更新旧批准。

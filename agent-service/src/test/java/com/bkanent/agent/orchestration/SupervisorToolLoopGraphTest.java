@@ -3,6 +3,12 @@ package com.bkanent.agent.orchestration;
 import com.alibaba.cloud.ai.graph.CompiledGraph;
 import com.alibaba.cloud.ai.graph.checkpoint.savers.MemorySaver;
 import com.bkanent.agent.graph.official.*;
+import com.bkanent.agent.mcp.AgentMcpClient;
+import com.bkanent.agent.mcp.model.AgentMcpCallResult;
+import com.bkanent.agent.mcp.model.AgentMcpToolDescriptor;
+import com.bkanent.agent.registry.AgentRegistry;
+import com.bkanent.agent.service.A2aExecutionService;
+import com.bkanent.agent.service.AgentPermissionService;
 import com.bkanent.agent.model.distributed.SupervisorTaskRequest;
 import com.bkanent.agent.authorization.AgentAuthorizationConsumer;
 import com.bkanent.agent.authorization.AgentAuthorizationScope;
@@ -17,9 +23,13 @@ import com.bkanent.common.skill.SkillDefinition;
 import com.bkanent.common.skill.core.SkillRegistry;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.ai.chat.messages.*;
 import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.ai.tool.definition.ToolDefinition;
 import java.security.KeyPairGenerator;
 import java.time.Clock;
@@ -77,7 +87,11 @@ class SupervisorToolLoopGraphTest {
     }
 
     private SupervisorToolLoopGraph newFactory(SessionStreamService stream) {
-        var result = new SupervisorToolLoopGraph(catalog, model, skills, store, mapper, properties,
+        return newFactory(stream, catalog);
+    }
+
+    private SupervisorToolLoopGraph newFactory(SessionStreamService stream, SupervisorCapabilityCatalog bindings) {
+        var result = new SupervisorToolLoopGraph(bindings, model, skills, store, mapper, properties,
                 stream, new OfficialSupervisorGraphSchema(), mock(DatabaseCheckpointSaverFactory.class));
         result.setMemory(memory);
         return result;
@@ -587,6 +601,84 @@ class SupervisorToolLoopGraphTest {
             assertThat(state(id).pendingApproval).isNull();
         }
         assertThat(effects).hasValue(0);
+    }
+
+    private static final String MCP_ID = "mcp:one:search";
+    private static final String MCP_INPUT = "{\"type\":\"object\"}";
+    private static final String MCP_OUTPUT = "{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"}}}";
+
+    private AgentMcpToolDescriptor searchTool(String output) {
+        return new AgentMcpToolDescriptor("one", "search", "search", MCP_INPUT, output);
+    }
+
+    private AgentMcpClient waitForMcpApproval(String runId, String output) throws Exception {
+        var mcp = mock(AgentMcpClient.class);
+        when(mcp.listTools()).thenReturn(List.of(searchTool(output)));
+        var permissions = mock(AgentPermissionService.class);
+        when(permissions.canUseMcpTools("1")).thenReturn(true);
+        when(permissions.canReadMcpServer("1", "one")).thenReturn(true);
+        var bindings = new SupervisorCapabilityCatalog(mock(AgentRegistry.class), mcp, permissions,
+                mock(A2aExecutionService.class), ToolCallbackProvider.from(), mapper);
+        runner.close();
+        factory.close();
+        factory = newFactory(events, bindings);
+        graph = factory.create(new MemorySaver());
+        runner = new SupervisorToolLoopRunner(factory, graph, store, properties, claims);
+        when(model.call(anyList(), anyList())).thenReturn(calls(call("target", SupervisorCapabilityCatalog.alias(MCP_ID), "{}")),
+                new AssistantMessage("done"));
+        var waiting = runner.execute(new SupervisorTaskRequest("session", "1", runId, "trace", "find",
+                Map.of("requireApproval", true), "api", false));
+        assertThat(waiting.status()).isEqualTo("WAITING_USER_APPROVAL");
+        verify(mcp, never()).callTool(anyString(), anyString(), anyMap());
+        return mcp;
+    }
+
+    private com.bkanent.agent.model.distributed.SupervisorTaskResponse approveMcp(String runId) {
+        var approval = state(runId).pendingApproval;
+        return runner.resume(new com.bkanent.common.agent.ApprovalCallbackRequest(approval.approvalId(), runId, "session",
+                com.bkanent.common.agent.ApprovalStatus.APPROVED, "1", null, "trace", approval.subjectVersion()));
+    }
+
+    @Test
+    void mcpOutputOnlyChangeRejectsApprovedCallBeforeSend() throws Exception {
+        String runId = "changed-output";
+        var mcp = waitForMcpApproval(runId, MCP_OUTPUT);
+        when(mcp.listTools()).thenReturn(List.of(searchTool(MCP_OUTPUT.replace("integer", "string"))));
+        assertMcpVersionRejected(runId, mcp);
+    }
+
+    @Test
+    void formattingOnlyMcpOutputChangeSendsApprovedCallOnce() throws Exception {
+        String runId = "same-output";
+        var mcp = waitForMcpApproval(runId, MCP_OUTPUT);
+        when(mcp.listTools()).thenReturn(List.of(searchTool("""
+                {"properties": {"count": {"type": "integer"}}, "type": "object"}
+                """)));
+        when(mcp.callTool("one", "search", Map.of())).thenReturn(new AgentMcpCallResult("one", "search", "ok", Map.of("count", 1)));
+        assertThat(approveMcp(runId).status()).isEqualTo("COMPLETED");
+        verify(mcp).callTool("one", "search", Map.of());
+        assertThat(store.find(runId, "target").status()).isEqualTo("COMPLETED");
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = MCP_OUTPUT)
+    void legacyRawInputCheckpointNeverAuthorizesMcpResume(String output) throws Exception {
+        String runId = "legacy-input-only";
+        var mcp = waitForMcpApproval(runId, output);
+        var checkpoint = graph.lastStateOf(com.alibaba.cloud.ai.graph.RunnableConfig.builder().threadId(runId).build()).orElseThrow();
+        var legacy = factory.stateOf(checkpoint.state());
+        legacy.visibleCapabilityVersions.put(MCP_ID, MCP_INPUT);
+        graph.updateState(checkpoint.config(), factory.updates(legacy, "PauseApproval"));
+        assertMcpVersionRejected(runId, mcp);
+    }
+
+    private void assertMcpVersionRejected(String runId, AgentMcpClient mcp) {
+        var response = approveMcp(runId);
+        assertThat(response.status()).isEqualTo("FAILED");
+        assertThat(response.governanceMetadata()).containsEntry("errorCode", "CAPABILITY_VERSION_CHANGED");
+        assertThat(store.find(runId, "target").status()).isEqualTo("REJECTED");
+        verify(mcp, never()).callTool(anyString(), anyString(), anyMap());
     }
 
     @Test

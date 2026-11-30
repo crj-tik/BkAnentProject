@@ -178,6 +178,52 @@ class SupervisorCapabilityCatalogTest {
         verify(permissions, never()).canUseLocalTools("1");
     }
 
+    @Test
+    void mcpVersionIgnoresFormattingAndNestedKeyOrderButBindsBothOrderedSchemas() {
+        String input = """
+                { "properties": {"query": {"type":"string", "enum":["a","b"]}}, "type":"object" }
+                """;
+        String output = """
+                {"type":"object","properties":{"count":{"minimum":0.12345678901234567891,"type":"number"}}}
+                """;
+        var binding = mcpBinding(input, output);
+        String version = binding.version();
+        assertThat(binding.callback().getToolDefinition().inputSchema()).isEqualTo(input);
+        assertThat(mcpBinding("""
+                {"type":"object","properties":{"query":{"enum":["a","b"],"type":"string"}}}
+                """, """
+                {"properties":{"count":{"type":"number", "minimum":0.12345678901234567891}},"type":"object"}
+                """).version()).isEqualTo(version);
+        assertThat(mcpBinding(input.replace("\"a\",\"b\"", "\"b\",\"a\""), output).version()).isNotEqualTo(version);
+        assertThat(mcpBinding(input, output.replace("7891", "7892")).version()).isNotEqualTo(version);
+        assertThat(mcpBinding(output, input).version()).isNotEqualTo(version);
+    }
+
+    @Test
+    void absentMcpOutputIsStableButNotAnEmptySchemaOrALegacyRawInputVersion() {
+        String input = "{\"type\":\"object\"}";
+        String noOutput = mcpBinding(input, null).version();
+        assertThat(noOutput).isNotEqualTo(input).isEqualTo(mcpBinding(input, null).version());
+        assertThat(mcpBinding(input, "{}").version()).isNotIn(input, noOutput);
+    }
+
+    @Test
+    void malformedMcpSchemasCannotSilentlyProduceAVersion() {
+        for (String invalid : List.of("", "null", "not JSON", "{} {}", "{\"x\":1,\"x\":2}")) {
+            assertThatThrownBy(() -> mcpBinding("{}", invalid)).hasMessage("MCP_SCHEMA_INVALID");
+            assertThatThrownBy(() -> mcpBinding(invalid, null)).hasMessage("MCP_SCHEMA_INVALID");
+        }
+        assertThatThrownBy(() -> mcpBinding(null, null)).hasMessage("MCP_SCHEMA_INVALID");
+        verify(mcp, never()).callTool(anyString(), anyString(), anyMap());
+    }
+
+    private SupervisorCapability mcpBinding(String input, String output) {
+        when(permissions.canUseMcpTools("1")).thenReturn(true);
+        when(permissions.canReadMcpServer("1", "one")).thenReturn(true);
+        when(mcp.listTools()).thenReturn(List.of(new AgentMcpToolDescriptor("one", "search", "search", input, output)));
+        return catalog.snapshot("1", true).get("mcp:one:search");
+    }
+
     private AgentMcpToolDescriptor tool(String server) {
         return new AgentMcpToolDescriptor(server, "search", server + " real description", "{\"type\":\"object\"}", null);
     }

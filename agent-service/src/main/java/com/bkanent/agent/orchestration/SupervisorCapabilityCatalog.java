@@ -1,6 +1,7 @@
 package com.bkanent.agent.orchestration;
 
 import com.bkanent.agent.mcp.AgentMcpClient;
+import com.bkanent.agent.mcp.model.AgentMcpToolDescriptor;
 import com.bkanent.agent.registry.AgentRegistry;
 import com.bkanent.agent.registry.RegisteredAgentDescriptor;
 import com.bkanent.agent.service.A2aExecutionService;
@@ -12,8 +13,14 @@ import com.bkanent.common.agent.AgentTaskInvokeRequest;
 import com.bkanent.common.agent.CapabilityId;
 import com.bkanent.common.agent.SkillPublication;
 import com.bkanent.common.agent.SkillSelection;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
@@ -31,6 +38,13 @@ import java.util.function.BiFunction;
 
 @Component
 public class SupervisorCapabilityCatalog {
+    // A persisted version must not depend on application-wide JSON formatting or inclusion settings.
+    private static final ObjectMapper CONTRACT_JSON = JsonMapper.builder()
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY,
+                    DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+            .enable(JsonNodeFeature.WRITE_PROPERTIES_SORTED)
+            .enable(JsonWriteFeature.ESCAPE_NON_ASCII)
+            .build();
     private static final String A2A_SCHEMA = """
             {"type":"object","properties":{"instruction":{"type":"string","minLength":1},
              "context":{"type":"object"},"skill":{"type":"object","description":"可选的下游本地技能，只使用此 Agent Card 发布映射中的 name/version；不是能力 ID 或父技能。未明确需要时省略。","properties":{
@@ -78,7 +92,7 @@ public class SupervisorCapabilityCatalog {
                     : permissions.canUseMcpTools(userId)
                     && permissions.canReadMcpServer(userId, tool.serverName());
             if (!permitted) continue;
-            add(result, new SupervisorCapability(id, "mcp", tool.serverName(), tool.inputSchema(),
+            add(result, new SupervisorCapability(id, "mcp", tool.serverName(), mcpVersion(tool),
                     callback(id, tool.description() == null ? tool.toolName() : tool.description(), tool.inputSchema(),
                             (arguments, context) -> {
                                 String actor = executionActor(context);
@@ -134,6 +148,25 @@ public class SupervisorCapabilityCatalog {
             add(result, new SupervisorCapability(id, "local", tool.getToolDefinition().name(), "1", aliased));
         }
         return Map.copyOf(result);
+    }
+
+    private static String mcpVersion(AgentMcpToolDescriptor tool) {
+        try {
+            // Fixed tuple [input, output]; only an absent SDK output becomes JSON null, never {}.
+            var contract = CONTRACT_JSON.createArrayNode().add(schemaObject(tool.inputSchema()));
+            if (tool.outputSchema() == null) contract.addNull();
+            else contract.add(schemaObject(tool.outputSchema()));
+            // KI-286: no legacy raw input can attest to the output that was approved.
+            return "mcp-contract-v1:" + digest(CONTRACT_JSON.writeValueAsString(contract));
+        } catch (JsonProcessingException exception) {
+            throw new IllegalArgumentException("MCP_SCHEMA_INVALID", exception);
+        }
+    }
+
+    private static JsonNode schemaObject(String schema) throws JsonProcessingException {
+        JsonNode node = schema == null ? null : CONTRACT_JSON.readTree(schema);
+        if (node == null || !node.isObject()) throw new IllegalArgumentException("MCP_SCHEMA_INVALID");
+        return node;
     }
 
     private String invokeAgent(String agentId, Map<String, Object> arguments, Map<String, Object> context) {
