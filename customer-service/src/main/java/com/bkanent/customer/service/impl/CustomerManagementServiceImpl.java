@@ -1,6 +1,9 @@
 package com.bkanent.customer.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.model.CustomerProfileDTO;
 import com.bkanent.common.model.ListingDTO;
 import com.bkanent.common.rpc.ListingMasterRpcService;
@@ -111,19 +114,22 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
 
     @Override
     public CustomerDetailResponse getCustomerDetail(Long customerId) {
-        CustomerEntity entity = requireCustomer(customerId, "customer.read", "customer.read.all");
+        CustomerEntity entity = requireReadableCustomer(customerId, ReadAction.PROFILE);
         return new CustomerDetailResponse(
                 customerConverter.toProfile(entity),
-                listFollowRecords(customerId),
-                listEntrusts(customerId),
-                listFavorites(customerId)
+                ReadAction.FOLLOW.permits(entity) ? readFollowRecords(customerId) : List.of(),
+                ReadAction.ENTRUST.permits(entity) ? readEntrusts(customerId) : List.of(),
+                ReadAction.FAVORITE.permits(entity) ? readFavorites(customerId) : List.of()
         );
     }
 
     @Override
     public List<CustomerProfileDTO> searchProfiles(CustomerQueryRequest request) {
-        request = authorizedQuery(request);
-        return customerDomainService.searchProfiles(request).stream()
+        String operation = ReadAction.PROFILE.requireOperation();
+        boolean acrossOwners = ReadAction.PROFILE.acrossOwners(operation);
+        if (request == null) request = new CustomerQueryRequest(null, null, null, null, null, null);
+        return customerDomainService.searchProfiles(request, acrossOwners ? null : AuthzRequestScope.actorId(),
+                acrossOwners ? null : AuthzRequestScope.businessIdentity("BROKER")).stream()
                 .map(customerConverter::toProfile)
                 .toList();
     }
@@ -154,7 +160,11 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
 
     @Override
     public List<CustomerFollowRecordResponse> listFollowRecords(Long customerId) {
-        requireCustomer(customerId, "customer.follow.read.own", "customer.follow.read.all");
+        requireReadableCustomer(customerId, ReadAction.FOLLOW);
+        return readFollowRecords(customerId);
+    }
+
+    private List<CustomerFollowRecordResponse> readFollowRecords(Long customerId) {
         return followRecordDomainService.listByCustomerId(customerId).stream()
                 .map(customerConverter::toFollowResponse)
                 .toList();
@@ -163,7 +173,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     @Override
     public List<CustomerMatchResponse> matchListings(Long customerId) {
         // Resource ownership and the exact match operation are checked before external listing lookup.
-        CustomerEntity customer = requireCustomer(customerId, "customer.match.own", "customer.match.all");
+        CustomerEntity customer = requireReadableCustomer(customerId, ReadAction.MATCH);
         var user = listingReadClient.authenticate();
         if (!StringUtils.hasText(customer.getPreferredArea()) && !StringUtils.hasText(customer.getPreferredLayout())) {
             return List.of();
@@ -231,7 +241,11 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
 
     @Override
     public List<OwnerEntrustResponse> listEntrusts(Long customerId) {
-        requireCustomer(customerId, "customer.entrust.read.own", "customer.entrust.read.all");
+        requireReadableCustomer(customerId, ReadAction.ENTRUST);
+        return readEntrusts(customerId);
+    }
+
+    private List<OwnerEntrustResponse> readEntrusts(Long customerId) {
         return ownerEntrustRecordDomainService.listByCustomerId(customerId).stream()
                 .map(customerConverter::toEntrustResponse)
                 .toList();
@@ -285,7 +299,11 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
 
     @Override
     public List<CustomerFavoriteResponse> listFavorites(Long customerId) {
-        requireCustomer(customerId, "customer.favorite.read.own", "customer.favorite.read.all");
+        requireReadableCustomer(customerId, ReadAction.FAVORITE);
+        return readFavorites(customerId);
+    }
+
+    private List<CustomerFavoriteResponse> readFavorites(Long customerId) {
         return favoriteListingDomainService.listByCustomerId(customerId).stream()
                 .map(customerConverter::toFavoriteResponse)
                 .toList();
@@ -346,27 +364,67 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         } else {
             com.bkanent.common.authz.AuthzRequestScope.requireOperation(ownOperation);
         }
-        CustomerEntity customer = customerDomainService.getById(customerId);
-        if (customer == null) {
-            throw new IllegalArgumentException("客户档案不存在: " + customerId);
-        }
+        CustomerEntity customer = loadCustomer(customerId);
         com.bkanent.common.authz.AuthzRequestScope.requireUserOrLegacyBrokerOwnership(
                 customer.getOwnerUserId(), customer.getBrokerId(), ownOperation, businessWideOperation);
         return customer;
     }
 
-    private CustomerQueryRequest authorizedQuery(CustomerQueryRequest request) {
-        if (request == null) request = new CustomerQueryRequest(null, null, null, null, null, null);
-        if (com.bkanent.common.authz.AuthzRequestScope.hasOperation("customer.read.all")) {
-            com.bkanent.common.authz.AuthzRequestScope.requireOperation("customer.read.all");
-            return request;
+    private CustomerEntity loadCustomer(Long customerId) {
+        CustomerEntity customer = customerDomainService.getById(customerId);
+        if (customer == null) {
+            throw new IllegalArgumentException("客户档案不存在: " + customerId);
         }
-        com.bkanent.common.authz.AuthzRequestScope.requireOperation("customer.read");
-        Long brokerId = com.bkanent.common.authz.AuthzRequestScope.businessIdentity("BROKER");
-        long ownerUserId = com.bkanent.common.authz.AuthzRequestScope.actorId();
-        if (request.brokerId() != null && (brokerId == null || !request.brokerId().equals(brokerId))) deny();
-        return new CustomerQueryRequest(request.profileType(), request.keyword(), brokerId,
-                request.intention(), request.budgetMin(), request.budgetMax(), ownerUserId);
+        return customer;
+    }
+
+    private CustomerEntity requireReadableCustomer(Long customerId, ReadAction action) {
+        String operation = action.requireOperation();
+        CustomerEntity customer = loadCustomer(customerId);
+        action.requireAccess(customer, operation);
+        return customer;
+    }
+
+    /** KI-296: an exact wide read grants cross-owner access only to a verified platform admin. */
+    private enum ReadAction {
+        PROFILE("customer.read", "customer.read.all"),
+        MATCH("customer.match.own", "customer.match.all"),
+        FOLLOW("customer.follow.read.own", "customer.follow.read.all"),
+        ENTRUST("customer.entrust.read.own", "customer.entrust.read.all"),
+        FAVORITE("customer.favorite.read.own", "customer.favorite.read.all");
+
+        private final String own;
+        private final String all;
+
+        ReadAction(String own, String all) {
+            this.own = own;
+            this.all = all;
+        }
+
+        String requireOperation() {
+            if (AuthzRequestScope.hasOperation(all)) return all;
+            AuthzRequestScope.requireOperation(own);
+            return own;
+        }
+
+        boolean acrossOwners(String operation) {
+            return all.equals(operation) && AuthzRequestScope.businessAdmin();
+        }
+
+        void requireAccess(CustomerEntity customer, String operation) {
+            AuthzRequestScope.requireUserOrLegacyBrokerOwnership(customer.getOwnerUserId(), customer.getBrokerId(),
+                    operation, acrossOwners(operation) ? all : null);
+        }
+
+        boolean permits(CustomerEntity customer) {
+            try {
+                requireAccess(customer, requireOperation());
+                return true;
+            } catch (AuthzException failure) {
+                if (failure.code() != AuthzErrorCode.PERMISSION_DENIED) throw failure;
+                return false;
+            }
+        }
     }
 
     private void requireOperation(String ownOperation, String businessWideOperation) {

@@ -12,7 +12,7 @@ import java.util.List;
 public interface CustomerDomainService extends IService<CustomerEntity> {
 
     /**
-     * 业务方法：searchProfiles。
+     * 请求条件与服务端授权范围取交集。仅跨负责人读取可省略 ownerUserId。
      */
-    List<CustomerEntity> searchProfiles(CustomerQueryRequest request);
+    List<CustomerEntity> searchProfiles(CustomerQueryRequest request, Long ownerUserId, Long legacyBrokerId);
 }

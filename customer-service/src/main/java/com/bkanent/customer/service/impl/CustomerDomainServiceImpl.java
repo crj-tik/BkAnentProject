@@ -18,19 +18,14 @@ import java.util.List;
 public class CustomerDomainServiceImpl extends ServiceImpl<CustomerMapper, CustomerEntity> implements CustomerDomainService {
 
     @Override
-    public List<CustomerEntity> searchProfiles(CustomerQueryRequest request) {
+    public List<CustomerEntity> searchProfiles(CustomerQueryRequest request, Long ownerUserId, Long legacyBrokerId) {
         LambdaQueryWrapper<CustomerEntity> queryWrapper = new LambdaQueryWrapper<>();
         queryWrapper.eq(StringUtils.hasText(request.profileType()), CustomerEntity::getProfileType, request.profileType());
-        if (request.ownerUserId() != null) {
-            if (request.brokerId() == null) {
-                queryWrapper.eq(CustomerEntity::getOwnerUserId, request.ownerUserId());
-            } else {
-                queryWrapper.and(scope -> scope.eq(CustomerEntity::getOwnerUserId, request.ownerUserId())
-                        .or(legacy -> legacy.isNull(CustomerEntity::getOwnerUserId)
-                                .eq(CustomerEntity::getBrokerId, request.brokerId())));
-            }
-        } else {
-            queryWrapper.eq(request.brokerId() != null, CustomerEntity::getBrokerId, request.brokerId());
+        queryWrapper.eq(request.brokerId() != null, CustomerEntity::getBrokerId, request.brokerId());
+        if (ownerUserId != null) {
+            queryWrapper.and(scope -> scope.eq(CustomerEntity::getOwnerUserId, ownerUserId)
+                    .or(legacyBrokerId != null, legacy -> legacy.isNull(CustomerEntity::getOwnerUserId)
+                            .eq(CustomerEntity::getBrokerId, legacyBrokerId)));
         }
         queryWrapper.eq(StringUtils.hasText(request.intention()), CustomerEntity::getIntention, request.intention());
         queryWrapper.ge(request.budgetMin() != null, CustomerEntity::getBudgetMax, request.budgetMin());
