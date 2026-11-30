@@ -1,0 +1,42 @@
+# 业务闭环改造执行清单
+
+这是实施索引，不是新的业务决策来源。规则以 [LR](logic-rationale.md)、缺陷状态以 [KI](known-issues.md)、单项任务与验收以对应 OpenSpec 为准。各批验收区分：契约/单元测试通过、领域行为跑通、跨域联调、已部署；前一项不能替代后一项。2026-11-30 起从第一批执行，暂不启动容器、迁移开发库或调用真实发布渠道。
+
+## 保留的四个业务问题（暂停，均未决）
+
+1. **公司制度、办理流程和材料清单，要不要也能查？** 建议支持，但与访谈提炼的经验分开标识。例如“过户办结须由管理员审核”属于办理规则，“提前整理材料能减少补件”属于经验建议，回答时不能混称为硬性要求。
+2. **同一个问题因地区不同而答案不同时，怎么答？** 建议优先用当前业务所在地有效的正式资料；如果员工只问“过户要带什么”，系统也不知道城市，就先问城市，不拿广州的清单当全国通用答案。
+3. **新制度尚未生效，或员工在查旧业务时，引用哪一版？** 建议办理今天的新业务用当前有效版；复盘过去的交易用当时有效版，并标清日期。已公告但下月才生效的版本可以提示，不能提前作为今天的要求。
+4. **查不到可靠依据，Agent 能否凭经验回答？** 建议分两种：销售沟通类可以给明确标注的参考建议；涉及资格、收费、审批或必交材料时，如果没有有效正式依据，就明确说“目前无法核实”，不把经验包装成规定。
+
+上述建议未获决定，不作为本轮实现或默认配置。它们只影响后续正式知识查询的产品口径，不阻塞下面的基础改造。
+
+## 分批执行
+
+| 批次 | 业务结果与依赖 | 验收与暂不覆盖 | 状态 |
+| --- | --- | --- | --- |
+| 1. 共同契约与版本保护 | [房源营销任务 1.1](../openspec/changes/align-listing-marketing-workflows/tasks.md)、KI-286。共享包提供受监督 A2A 消息和动作/待办登记；Supervisor 不能在 MCP 工具只改了返回契约时按旧版本继续调用。 | 离线校验请求、结果、等待与续接，验证 JAR 资源和真实调用前拦截。这里只交付组件与版本保护，不计持久编排、前端或真实跨域业务完成。 | 已推送 `5ffeacb9`、`47265138`，聚焦验收通过，未部署 |
+| 2. 房源供给、客源读取 | 基于第 1 批，[房源任务 2.x](../openspec/changes/align-listing-marketing-workflows/tasks.md)、[客源任务 1.x](../openspec/changes/align-customer-matching-boundaries/tasks.md)；KI-291、294–296。先完成可独立验收的下架快照/负责人读取，再做每次上架申请及范围内审批。KI-290 已修，只回归。 | 下架前后同一房源、旧批准重放被拒；签名本人/管理员与资源范围分别校验。普通 HTTP 到 Customer 的业主验证缺少执行关联时不能编造 run/session。用领域模块测试加受控链路验收；需迁移时仅按受管清单，不默认写开发库。 | 待执行 |
+| 3. 匹配、推荐、历史对比 | 依赖前两批和可信来源。[客源匹配](../openspec/changes/align-customer-matching-boundaries/tasks.md)、[推荐对比](../openspec/changes/align-recommendation-comparison-flow/tasks.md)；KI-297/298、303–306。 | 硬条件不能被评分抵消；区分待补输入/零候选/来源失败；选两套，旧报告不改写、失权拒绝。客户、Listing、Studio 及官方 A2A 联调分开报告。 | 待执行 |
+| 4. 营销、媒体、渠道回执 | 依赖第 1 批等待/续接在 Supervisor 及 Studio 实际接通（1.2/1.3，不在首批），以及第 2 批房源资格；[营销任务 3–4](../openspec/changes/align-listing-marketing-workflows/tasks.md)，KI-276/279、292/293、315/316。 | 候选不自动定稿、逐图重试与使用权、草稿确认不等于发布确认、未知不得冒充成功，撤权逐项处置。真实渠道测试另验。 | 待执行 |
+| 5. 带看、签约、交易、佣金与经营 | 依赖正式/临时身份、可信在售事实与状态通知。[销售与复盘设计](../openspec/changes/align-sales-followup-and-business-review/design.md)，KI-277/278、281/282、307/308、310/313/314。先按承载域补最小实施任务，再做登记、持久锁、三位候补、办结和逐笔实收。 | 同房源并发只留一主位；签约月统计按有效状态及原门店回算；原件权限与明细分离。不能用 `SOLD`、通用跟进或月汇总代替事实。 | 待拆分、未实施 |
+| 6. 访谈、知识运营与 Memory/RAG | 依赖受访身份、交易及来源版本、授权交接；[经验及反馈规格](../openspec/changes/align-sales-followup-and-business-review/specs/interview-informed-improvement/spec.md)，KI-273、304、309、311/312、317。 | 全量获准来源才送分析、跨店只共享脱密结果、撤回复核、反馈封窗与凌晨取最新意见；正式知识四问仍暂停。不得绕开历史来源保护。 | 待拆分、未实施 |
+
+## 第一批交付记录
+
+- 业务契约以 `align-listing-marketing-workflows/contracts` 的共同信封、Listing 与 Marketing 已登记动作及人工待办为范围；未登记的字段草案不代表可调用能力。
+- 复用现有 Draft 2020-12 校验和 `CAPABILITY_VERSION_CHANGED` 保护，不新建协议、不开放新的写入口。A2A 登记校验与 MCP 目录版本是两个独立边界。
+- [共享登记](../common-a2a/src/main/java/com/bkanent/common/a2a/workflow/WorkflowContractRegistry.java)（1 个 Listing 动作、4 个 Marketing 动作），按可信动作绑定执行 `validateRequest`、`validateResponse`、`validateResume`，通过 `fingerprint` 取登记指纹。示例为[共享的八条消息](../common-a2a/src/main/resources/contracts/a2a-workflow/examples/draft-workflow.json)。投入编排时，传入的原请求和等待记录必须来自可信任务状态；本 API 不加载用户提供的 Schema，不把客户端自报动作、批准或结果当授权。
+- 2026-11-30 使用仓库 Maven 配置、Java 17：改前 Supervisor 两组基线 **40/40**；改后四组聚焦回归 **69/69**（`A2aWorkflowContractTest` 21、`SupervisorCapabilityCatalogTest` 8、`SupervisorToolLoopGraphTest` 39、`SupervisorMcpActorBindingTest` 1），0 失败、0 错误、0 跳过。`-pl common-a2a -am package` 产出的 JAR 中三份 Schema 与 OpenSpec 源逐字节一致；独立 Java 进程在非源码工作目录仅凭 JAR 和依赖完成房源请求校验。严格 OpenSpec 验证通过。
+- 限制：未运行全仓 Maven 测试、生产服务、数据库、Studio 界面或真实跨域联调；并非已开通五种业务动作。持久任务绑定和原子续接归 1.2，Studio/授权待办归 1.3。MCP 旧 raw-input 版本的在途调用会被拒绝，不能自行替换旧批准。本批已分别正常提交并推送到 `origin/dev-fix`，未部署。原项目提交检查涉及的本机验收脚本已独立修复（`a3c10fbe`，5 项离线测试）；Mimosa 仍报告 Python AST 部分覆盖不完整，放行不是完整安全审计结论。四组设计基线为 `5ad79c04`。
+
+复验（仓库根目录）：
+
+```bash
+mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am "-Dtest=A2aWorkflowContractTest,SupervisorCapabilityCatalogTest,SupervisorToolLoopGraphTest,SupervisorMcpActorBindingTest" -Dsurefire.failIfNoSpecifiedTests=false test
+mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl common-a2a -am "-Dtest=A2aWorkflowContractTest" -Dsurefire.failIfNoSpecifiedTests=false package
+jar tf common-a2a/target/common-a2a-1.0.0-SNAPSHOT.jar
+openspec validate align-listing-marketing-workflows --strict
+```
+
+第二批先从 2.5/2.10 的下架事务与 KI-296 的受权读取切入：各自在领域测试中证明“不改归属、重试不重复、越权不返回”。本表不替代后续逐项实施回执。

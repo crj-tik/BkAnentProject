@@ -2345,7 +2345,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **本地复核**：使用合成 MCP 目录，把同一工具返回字段的类型从整数改成字符串，输入 Schema 保持一致，Supervisor 得到的能力版本仍相同。发现端的输出变更无法触发 `CAPABILITY_VERSION_CHANGED`，原工作流可能接续到形状已经改变的返回契约。此问题针对 Supervisor 绑定的版本，底层 MCP SDK 自身对当前响应的 Schema 校验是独立环节。
 
-**修复与验证（2026-11-30）**：`SupervisorCapabilityCatalog` 对严格解析的 `[inputSchema, outputSchema]` 生成 `mcp-contract-v1:` 指纹（见 LR-231）。输出字段类型变化或旧版仅输入的检查点恢复时，`SupervisorToolLoopGraph.validateCall` 在发往工具前返回 `CAPABILITY_VERSION_CHANGED`；不更新旧审批或自动重发。等价 JSON 对象排版/顺序仍可继续，缺席输出不等于 `{}`。真实 catalog + Graph 审批恢复测试验证被拒调用为零、仅格式变化时一次执行；首批聚焦 69 项通过。未调用线上 MCP，修复提交为本条首次标记 FIXED 的提交。
+**修复与验证（2026-11-30）**：`SupervisorCapabilityCatalog` 对严格解析的 `[inputSchema, outputSchema]` 生成 `mcp-contract-v1:` 指纹（见 LR-231）。输出字段类型变化或旧版仅输入的检查点恢复时，`SupervisorToolLoopGraph.validateCall` 在发往工具前返回 `CAPABILITY_VERSION_CHANGED`；不更新旧审批或自动重发。等价 JSON 对象排版/顺序仍可继续，缺席输出不等于 `{}`。真实 catalog + Graph 审批恢复测试验证被拒调用为零、仅格式变化时一次执行；首批聚焦 69 项通过。未调用线上 MCP，修复提交 `47265138`。
 
 ## KI-287 [OPEN·P1] 复盘观察查询会新增记录且未声明来源冲突响应
 
