@@ -2146,3 +2146,13 @@
 **设计位置**：[反馈与后台观察](../openspec/changes/align-sales-followup-and-business-review/design.md)、[验收场景](../openspec/changes/align-sales-followup-and-business-review/specs/interview-informed-improvement/spec.md)。反馈和观察均绑定实际交付、原主题版本及业务范围；不以个人 Memory 评分快照冒充经营真源。
 
 **关联**：LR-65、LR-83、LR-94、LR-216、LR-217、KI-304、KI-309、KI-317。
+
+## LR-231 受监督动作绑定输入和输出
+
+**结论**：共享 A2A 登记按受信的目标、动作及版本选择信封方向、输入、结果和允许的人工/领域分支。语义版本仍是 `1.0`，运行时对信封、登记及其可达 Schema 取独立指纹，未登记的设计 `$defs` 不成为运行能力。
+
+**根因**：对方可声明合法形状，不表示消息属于当前任务，也不能自己决定该用哪项授权。共享结构验证不代替签名、审批消费、业务范围或幂等；离线解析仅限随包登记的资源。
+
+**代码位置**：[共同登记](../common-a2a/src/main/java/com/bkanent/common/a2a/workflow/WorkflowContractRegistry.java)、[契约回归](../common-a2a/src/test/java/com/bkanent/common/a2a/workflow/A2aWorkflowContractTest.java)。
+
+**关联**：LR-197；持久等待及续接仍属 `align-listing-marketing-workflows` 任务 1.2/1.3。

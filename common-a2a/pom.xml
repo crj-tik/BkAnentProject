@@ -46,6 +46,11 @@
             <artifactId>jackson-databind</artifactId>
         </dependency>
         <dependency>
+            <groupId>com.networknt</groupId>
+            <artifactId>json-schema-validator</artifactId>
+            <version>1.5.7</version>
+        </dependency>
+        <dependency>
             <groupId>org.springframework</groupId>
             <artifactId>spring-jdbc</artifactId>
         </dependency>
@@ -60,4 +65,39 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions>
+                    <execution>
+                        <id>package-workflow-contracts</id>
+                        <phase>generate-resources</phase>
+                        <goals><goal>run</goal></goals>
+                        <configuration>
+                            <target>
+                                <!-- Edit schemas only in the owning OpenSpec change. Its standard dated
+                                     archive remains the same source; never overlay two copies. -->
+                                <dirset id="workflow.sources" dir="${project.basedir}/../openspec/changes">
+                                    <include name="align-listing-marketing-workflows/contracts"/>
+                                    <include name="archive/????-??-??-align-listing-marketing-workflows/contracts"/>
+                                </dirset>
+                                <fail message="Expected exactly one active or archived listing/marketing workflow contract directory">
+                                    <condition><not><resourcecount refid="workflow.sources" count="1"/></not></condition>
+                                </fail>
+                                <pathconvert property="workflow.source" refid="workflow.sources"/>
+                                <property name="workflow.output" location="${project.build.outputDirectory}/contracts/a2a-workflow"/>
+                                <copy file="${workflow.source}/a2a-workflow.schema.json" todir="${workflow.output}" overwrite="true"/>
+                                <copy file="${workflow.source}/listing-actions.schema.json" todir="${workflow.output}" overwrite="true"/>
+                                <copy file="${workflow.source}/marketing-actions.schema.json" todir="${workflow.output}" overwrite="true"/>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

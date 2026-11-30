@@ -1,0 +1,87 @@
+{
+  "draftRequest": {
+    "schemaVersion": "1.0", "kind": "REQUEST", "messageId": "request-draft", "workflowId": "workflow-21",
+    "sourceAgent": "supervisor", "targetAgent": "marketing-agent", "action": "marketing.draft.create", "contractVersion": "1.0",
+    "sentAt": "2026-11-25T10:00:00+08:00", "idempotencyKey": "create-21",
+    "payload": {"listingRef": {"sourceSystem": "legacy-local", "sourceId": "21"}}
+  },
+  "listingWait": {
+    "schemaVersion": "1.0", "kind": "RESULT", "status": "WAITING_DOMAIN", "messageId": "need-listing", "workflowId": "workflow-21",
+    "sourceAgent": "marketing-agent", "targetAgent": "supervisor", "action": "marketing.draft.create", "contractVersion": "1.0",
+    "sentAt": "2026-11-25T10:01:00+08:00", "inReplyTo": "request-draft",
+    "payload": {
+      "dependencyId": "dependency-21", "targetAgent": "listing-agent", "action": "listing.snapshot.read", "contractVersion": "1.0",
+      "request": {"listingRef": {"sourceSystem": "legacy-local", "sourceId": "21"}, "purpose": "MARKETING_DRAFT_CREATE"}
+    }
+  },
+  "listingRequest": {
+    "schemaVersion": "1.0", "kind": "REQUEST", "messageId": "request-listing", "workflowId": "workflow-21",
+    "sourceAgent": "supervisor", "targetAgent": "listing-agent", "action": "listing.snapshot.read", "contractVersion": "1.0",
+    "sentAt": "2026-11-25T10:02:00+08:00", "idempotencyKey": "read-21", "causationId": "need-listing",
+    "payload": {"listingRef": {"sourceSystem": "legacy-local", "sourceId": "21"}, "purpose": "MARKETING_DRAFT_CREATE"}
+  },
+  "listingResult": {
+    "schemaVersion": "1.0", "kind": "RESULT", "status": "SUCCEEDED", "messageId": "found-listing", "workflowId": "workflow-21",
+    "sourceAgent": "listing-agent", "targetAgent": "supervisor", "action": "listing.snapshot.read", "contractVersion": "1.0",
+    "sentAt": "2026-11-25T10:03:00+08:00", "inReplyTo": "request-listing",
+    "payload": {
+      "status": "AVAILABLE", "snapshot": {
+        "listingId": "21", "listingVersion": "v3", "contentHash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "observedAt": "2026-11-25T10:03:00+08:00", "askingPriceYuan": "3100000.25", "listingStatus": "ON_SALE",
+        "facts": {"title": "Garden flat", "layout": "2B1B", "areaSquareMetres": "74.50"}
+      }
+    }
+  },
+  "domainResume": {
+    "schemaVersion": "1.0", "kind": "RESUME_DOMAIN", "messageId": "resume-with-listing", "workflowId": "workflow-21",
+    "sourceAgent": "supervisor", "targetAgent": "marketing-agent", "action": "marketing.draft.create", "contractVersion": "1.0",
+    "sentAt": "2026-11-25T10:04:00+08:00", "inReplyTo": "need-listing",
+    "payload": {
+      "agentTaskId": "marketing-task-21", "dependencyId": "dependency-21",
+      "outcome": {
+        "messageId": "found-listing", "status": "SUCCEEDED",
+        "payload": {"status": "AVAILABLE", "snapshot": {
+          "listingId": "21", "listingVersion": "v3", "contentHash": "1111111111111111111111111111111111111111111111111111111111111111",
+          "observedAt": "2026-11-25T10:03:00+08:00", "askingPriceYuan": "3100000.25", "listingStatus": "ON_SALE",
+          "facts": {"title": "Garden flat", "layout": "2B1B", "areaSquareMetres": "74.50"}
+        }}
+      }
+    }
+  },
+  "draftWait": {
+    "schemaVersion": "1.0", "kind": "RESULT", "status": "WAITING_HUMAN", "messageId": "need-review", "workflowId": "workflow-21",
+    "sourceAgent": "marketing-agent", "targetAgent": "supervisor", "action": "marketing.draft.create", "contractVersion": "1.0",
+    "sentAt": "2026-11-25T10:05:00+08:00", "inReplyTo": "resume-with-listing",
+    "payload": {
+      "challengeId": "challenge-21", "humanAction": "marketing.review-draft",
+      "subject": {"resourceType": "draft", "resourceId": "draft-21", "revision": "4"},
+      "allowedDecisions": ["APPROVE", "RETURN_FOR_CHANGES"],
+      "view": {"draft": {
+        "ref": {"contentId": "draft-21", "revision": 4, "contentHash": "2222222222222222222222222222222222222222222222222222222222222222"},
+        "listingSnapshot": {
+          "listingRef": {"sourceSystem": "legacy-local", "sourceId": "21"}, "sourceRevision": "v3",
+          "contentHash": "1111111111111111111111111111111111111111111111111111111111111111", "status": "ON_SALE",
+          "askingPrice": {"amount": "3100000.25", "currency": "CNY"}, "observedAt": "2026-11-25T10:03:00+08:00"
+        },
+        "title": "Garden flat", "body": "Two bedrooms with garden views.", "assetRefs": [],
+        "assetHash": "3333333333333333333333333333333333333333333333333333333333333333"
+      }}
+    }
+  },
+  "humanResume": {
+    "schemaVersion": "1.0", "kind": "RESUME_HUMAN", "messageId": "resume-review", "workflowId": "workflow-21",
+    "sourceAgent": "supervisor", "targetAgent": "marketing-agent", "action": "marketing.draft.create", "contractVersion": "1.0",
+    "sentAt": "2026-11-25T10:06:00+08:00", "inReplyTo": "need-review",
+    "payload": {
+      "agentTaskId": "marketing-task-21", "challengeId": "challenge-21", "approvalId": "approval-21", "decisionId": "decision-21",
+      "humanAction": "marketing.review-draft", "subject": {"resourceType": "draft", "resourceId": "draft-21", "revision": "4"},
+      "decision": "RETURN_FOR_CHANGES", "answers": {"reason": "Please shorten the title."}
+    }
+  },
+  "listingFailure": {
+    "schemaVersion": "1.0", "kind": "RESULT", "status": "FAILED", "messageId": "listing-read-failed", "workflowId": "workflow-21",
+    "sourceAgent": "listing-agent", "targetAgent": "supervisor", "action": "listing.snapshot.read", "contractVersion": "1.0",
+    "sentAt": "2026-11-25T10:03:00+08:00", "inReplyTo": "request-listing",
+    "payload": {"code": "SOURCE_UNAVAILABLE", "message": "Listing source unavailable", "recovery": "SAFE_RETRY"}
+  }
+}

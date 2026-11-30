@@ -1,0 +1,368 @@
+package com.bkanent.common.a2a.workflow;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+/** Structural contracts only. No identity, approval store, channel, or domain workflow is simulated. */
+class A2aWorkflowContractTest {
+    private static final String ROOT = "/contracts/a2a-workflow/";
+    private static final String LISTING = "listing-agent";
+    private static final String MARKETING = "marketing-agent";
+    private static final String READ = "listing.snapshot.read";
+    private static final String DRAFT = "marketing.draft.create";
+    private static final String PREPARE = "marketing.publish.prepare";
+    private static final String CORRECT = "marketing.publish.mark-not-published";
+    private static final String REPUBLISH = "marketing.publish.republish";
+    private static final String VERSION = "1.0";
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final JsonNode EXAMPLES = resource("examples/draft-workflow.json");
+    private static final WorkflowContractRegistry CONTRACTS = new WorkflowContractRegistry();
+
+    @Test
+    void publishedExamplesValidateAsMessagesAndAsCorrelatedReplies() {
+        ObjectNode draft = example("draftRequest"), needListing = example("listingWait");
+        ObjectNode listing = example("listingRequest"), foundListing = example("listingResult");
+        ObjectNode resume = example("domainResume"), review = example("draftWait");
+        CONTRACTS.validateRequest(MARKETING, DRAFT, VERSION, draft);
+        CONTRACTS.validateResponse(MARKETING, DRAFT, VERSION, draft, needListing);
+        CONTRACTS.validateRequest(LISTING, READ, VERSION, listing);
+        CONTRACTS.validateResponse(LISTING, READ, VERSION, listing, foundListing);
+        CONTRACTS.validateResume(MARKETING, DRAFT, VERSION, needListing, resume);
+        CONTRACTS.validateResponse(MARKETING, DRAFT, VERSION, resume, review);
+        CONTRACTS.validateResume(MARKETING, DRAFT, VERSION, review, example("humanResume"));
+        CONTRACTS.validateResponse(LISTING, READ, VERSION, listing, example("listingFailure"));
+        // These assertions keep the published examples coherent, not a substitute for a trusted task store.
+        assertEquals(needListing.get("messageId"), listing.get("causationId"));
+        assertEquals(needListing.at("/payload/request"), payload(listing));
+        assertEquals(foundListing.get("messageId"), resume.at("/payload/outcome/messageId"));
+        assertEquals(payload(foundListing), resume.at("/payload/outcome/payload"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {READ, DRAFT, PREPARE, CORRECT, REPUBLISH})
+    void everyRegisteredActionChecksItsOwnRequestAndResultNotTheDocumentRoot(String action) {
+        String agent = action.equals(READ) ? LISTING : MARKETING;
+        ObjectNode request = example(action.equals(READ) ? "listingRequest" : "draftRequest").put("action", action);
+        ObjectNode response = example("listingResult").put("action", action).put("sourceAgent", agent)
+                .put("inReplyTo", request.get("messageId").asText());
+        ObjectNode requestBody, resultBody;
+        switch (action) {
+            case READ -> { requestBody = payload(request); resultBody = payload(response); }
+            case DRAFT -> { requestBody = payload(request); resultBody = approvedDraft(); }
+            case PREPARE -> {
+                requestBody = object().put("platform", "XIAOHONGSHU");
+                requestBody.set("approvedDraft", example("draftWait").at("/payload/view/draft/ref"));
+                resultBody = receipt();
+            }
+            case CORRECT -> {
+                requestBody = object().put("attemptId", "attempt-1").put("expectedAttemptVersion", 1).put("reason", "Not published");
+                resultBody = correction();
+            }
+            case REPUBLISH -> {
+                requestBody = object().put("correctionId", "correction-1");
+                resultBody = receipt().put("previousAttemptId", "attempt-1").put("attemptId", "attempt-2");
+            }
+            default -> throw new AssertionError(action);
+        }
+        request.set("payload", requestBody);
+        response.set("payload", resultBody);
+        CONTRACTS.validateRequest(agent, action, VERSION, request);
+        CONTRACTS.validateResponse(agent, action, VERSION, request, response);
+        request.set("payload", resultBody);
+        response.set("payload", requestBody);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(agent, action, VERSION, request));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(agent, action, VERSION, response));
+    }
+
+    @Test
+    void successfulReceiptIsNotProofOfPublicationAndRepublishRequiresItsOwnOutput() {
+        ObjectNode response = example("listingResult").put("sourceAgent", MARKETING).put("action", PREPARE);
+        ObjectNode body = receipt().put("status", "OUTCOME_UNKNOWN");
+        response.set("payload", body);
+        CONTRACTS.validateResponse(MARKETING, PREPARE, VERSION, response);
+        body.put("externalPublishId", "post-1");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, PREPARE, VERSION, response));
+        body.remove("externalPublishId");
+        response.put("action", REPUBLISH);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, REPUBLISH, VERSION, response));
+    }
+
+    @Test
+    void rejectsWrongKindAndEnvelopeFieldsEvenWithOtherwiseValidPayload() {
+        ObjectNode request = example("listingRequest"), result = example("listingResult");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(LISTING, READ, VERSION, result));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION, request));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, DRAFT, VERSION, example("humanResume")));
+        for (String field : new String[]{"idempotencyKey", "messageId", "payload"}) {
+            ObjectNode missing = request.deepCopy();
+            missing.remove(field);
+            assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(LISTING, READ, VERSION, missing), field);
+        }
+        request.put("status", "SUCCEEDED");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(LISTING, READ, VERSION, request));
+        result.put("schemaVersion", "2.0");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION, result));
+    }
+
+    @Test
+    void bothTrustedBindingAndEnvelopeMustIdentifySameRegisteredActionVersionAndAgent() {
+        ObjectNode request = example("listingRequest"), result = example("listingResult");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, READ, VERSION, request));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(LISTING, READ, VERSION,
+                request.deepCopy().put("targetAgent", "another-agent")));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION,
+                result.deepCopy().put("sourceAgent", "another-agent")));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(LISTING, READ, VERSION,
+                request.deepCopy().put("contractVersion", "1.1")));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, "1.1",
+                result.deepCopy().put("contractVersion", "1.1")));
+        String draftOnly = "listing.candidate.search";
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(LISTING, draftOnly, VERSION,
+                request.deepCopy().put("action", draftOnly)));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION,
+                result.deepCopy().put("action", draftOnly)));
+    }
+
+    @Test
+    void repliesAreBoundToOriginalMessageAndWorkflow() {
+        ObjectNode sent = example("listingRequest"), reply = example("listingResult");
+        CONTRACTS.validateResponse(LISTING, READ, VERSION, sent, reply);
+        for (String field : new String[]{"inReplyTo", "workflowId"}) {
+            ObjectNode other = reply.deepCopy().put(field, "other");
+            assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION, sent, other), field);
+        }
+    }
+
+    @Test
+    void waitsValidateRegisteredViewAndDecisionSubsetForOriginalBusinessAction() {
+        ObjectNode wait = example("draftWait");
+        payload(wait).putArray("allowedDecisions").add("RETURN_FOR_CHANGES");
+        CONTRACTS.validateResponse(MARKETING, DRAFT, VERSION, wait);
+        payload(wait).withArray("allowedDecisions").add("PUBLISH");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, DRAFT, VERSION, wait));
+
+        ObjectNode invalidView = example("draftWait");
+        ((ObjectNode) invalidView.at("/payload/view/draft")).remove("assetHash");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, DRAFT, VERSION, invalidView));
+        ObjectNode wrongParent = example("draftWait").put("action", PREPARE);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, PREPARE, VERSION, wrongParent));
+    }
+
+    @Test
+    void humanResumeMustMatchOfferedDecisionAndItsAnswerSchema() {
+        ObjectNode wait = example("draftWait"), resume = example("humanResume");
+        checkResume(wait, resume);
+        ObjectNode approve = resume.deepCopy();
+        payload(approve).put("decision", "APPROVE");
+        rejectResume(wait, approve); // reason belongs to RETURN_FOR_CHANGES, not APPROVE
+        payload(approve).set("answers", object());
+        checkResume(wait, approve);
+        payload(wait).putArray("allowedDecisions").add("RETURN_FOR_CHANGES");
+        rejectResume(wait, approve); // valid registered option, not offered by this wait
+        ((ObjectNode) resume.at("/payload/answers")).put("reason", "  ");
+        rejectResume(wait, resume);
+    }
+
+    @Test
+    void humanResumeChecksBoundWaitAndCannotSwitchHumanActionEvenWithinSameDraftAction() {
+        ObjectNode wait = example("draftWait"), resume = example("humanResume");
+        rejectResume(wait, resume.deepCopy().put("inReplyTo", "other-message"));
+        rejectResume(wait, resume.deepCopy().put("workflowId", "other-workflow"));
+        ObjectNode stale = resume.deepCopy();
+        ((ObjectNode) stale.at("/payload/subject")).put("revision", "3");
+        rejectResume(wait, stale);
+        ObjectNode anotherChallenge = resume.deepCopy();
+        payload(anotherChallenge).put("challengeId", "another-challenge");
+        rejectResume(wait, anotherChallenge);
+        payload(resume).put("humanAction", "marketing.decide-price-change").put("decision", "KEEP_DRAFT_PRICE").set("answers", object());
+        rejectResume(wait, resume);
+    }
+
+    @Test
+    void domainWaitBindsRegisteredDependencyAndUsesItsRequestSchema() {
+        ObjectNode wait = example("listingWait");
+        CONTRACTS.validateResponse(MARKETING, DRAFT, VERSION, wait);
+        for (String field : new String[]{"action", "targetAgent", "contractVersion"}) {
+            ObjectNode wrong = wait.deepCopy();
+            payload(wrong).put(field, switch (field) {
+                case "action" -> "listing.unknown";
+                case "targetAgent" -> "unknown-agent";
+                default -> "1.1";
+            });
+            assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, DRAFT, VERSION, wrong), field);
+        }
+        // The child is registered and its request is valid, but not as a dependency of publish.prepare.
+        ObjectNode otherParent = wait.deepCopy().put("action", PREPARE);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, PREPARE, VERSION, otherParent));
+        payload(wait).set("request", payload(example("listingResult")));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, DRAFT, VERSION, wait));
+    }
+
+    @Test
+    void domainResumeValidatesDependencyResultOrFailureNotParentActionOrRequestPayload() {
+        ObjectNode wait = example("listingWait"), resume = example("domainResume");
+        checkResume(wait, resume);
+        ObjectNode wrongId = resume.deepCopy();
+        payload(wrongId).put("dependencyId", "other-dependency");
+        rejectResume(wait, wrongId);
+        ObjectNode outcome = (ObjectNode) resume.at("/payload/outcome");
+        outcome.set("payload", payload(example("listingRequest")));
+        rejectResume(wait, resume);
+        outcome.set("payload", approvedDraft());
+        rejectResume(wait, resume);
+        outcome.set("payload", payload(example("listingFailure")));
+        rejectResume(wait, resume);
+        outcome.put("status", "FAILED").put("messageId", "listing-read-failed");
+        checkResume(wait, resume);
+        ((ObjectNode) outcome.get("payload")).remove("recovery");
+        rejectResume(wait, resume);
+    }
+
+    @Test
+    void technicalFailureIsNeitherAnUnavailableListingNorAChannelReceipt() {
+        ObjectNode reply = example("listingFailure");
+        reply.set("payload", object().put("status", "UNAVAILABLE"));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION, reply));
+        reply.put("status", "SUCCEEDED");
+        CONTRACTS.validateResponse(LISTING, READ, VERSION, reply);
+        payload(reply).put("reason", "Not found");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION, reply));
+        reply.put("status", "FAILED");
+        reply.set("payload", payload(example("listingFailure")).put("recovery", "RESUME"));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION, reply));
+    }
+
+    @Test
+    void formatAssertionsApplyToBothEnvelopeAndReferencedPayload() {
+        ObjectNode reply = example("listingResult");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION,
+                reply.deepCopy().put("sentAt", "2026-11-25")));
+        ((ObjectNode) reply.at("/payload/snapshot")).put("observedAt", "not-a-date");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION, reply));
+    }
+
+    @Test
+    void requestEvolutionChangesValidationAndActionFingerprint() {
+        ObjectNode listing = resource("listing-actions.schema.json");
+        ((ObjectNode) listing.at("/$defs/SnapshotReadRequest/properties/purpose")).withArray("enum").add("READ_AUDIT");
+        WorkflowContractRegistry changed = registry(listing, resource("marketing-actions.schema.json"));
+        ObjectNode request = example("listingRequest");
+        payload(request).put("purpose", "READ_AUDIT");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(LISTING, READ, VERSION, request));
+        changed.validateRequest(LISTING, READ, VERSION, request);
+        assertNotEquals(CONTRACTS.fingerprint(LISTING, READ, VERSION), changed.fingerprint(LISTING, READ, VERSION));
+    }
+
+    @Test
+    void outputEvolutionFollowsTransitiveAndCrossDocumentRefsWithoutAnyInputChange() {
+        ObjectNode listing = resource("listing-actions.schema.json"), marketing = resource("marketing-actions.schema.json");
+        // Valid managed-document reference reached only through result -> snapshot -> facts -> title.
+        ((ObjectNode) listing.at("/$defs/PublicMarketingFacts/properties")).set("title",
+                object().put("$ref", marketing.get("$id").asText() + "#/$defs/Id"));
+        WorkflowContractRegistry before = registry(listing, marketing);
+        ObjectNode evolvedMarketing = marketing.deepCopy();
+        ((ObjectNode) evolvedMarketing.at("/$defs/Id")).put("maxLength", 4);
+        WorkflowContractRegistry after = registry(listing, evolvedMarketing);
+        for (WorkflowContractRegistry version : new WorkflowContractRegistry[]{before, after}) {
+            version.validateRequest(LISTING, READ, VERSION, example("listingRequest"));
+        }
+        ObjectNode result = example("listingResult");
+        before.validateResponse(LISTING, READ, VERSION, result);
+        assertThrows(IllegalArgumentException.class, () -> after.validateResponse(LISTING, READ, VERSION, result));
+        assertNotEquals(before.fingerprint(LISTING, READ, VERSION), after.fingerprint(LISTING, READ, VERSION));
+    }
+
+    @Test
+    void unreachableDraftDefinitionNeitherChangesFingerprintNorRegistersANewAction() {
+        ObjectNode listing = resource("listing-actions.schema.json");
+        ((ObjectNode) listing.at("/$defs/DraftCandidateSearchInput/properties/pageSize")).put("maximum", 2);
+        WorkflowContractRegistry changed = registry(listing, resource("marketing-actions.schema.json"));
+        assertEquals(CONTRACTS.fingerprint(LISTING, READ, VERSION), changed.fingerprint(LISTING, READ, VERSION));
+        ObjectNode candidateQuery = example("listingRequest");
+        candidateQuery.set("payload", object().put("pageSize", 2));
+        assertThrows(IllegalArgumentException.class, () -> changed.validateRequest(LISTING, READ, VERSION, candidateQuery));
+        String draftAction = "listing.candidate.search";
+        candidateQuery.put("action", draftAction);
+        assertThrows(IllegalArgumentException.class, () -> changed.validateRequest(LISTING, draftAction, VERSION, candidateQuery));
+        assertThrows(IllegalArgumentException.class, () -> changed.fingerprint(LISTING, draftAction, VERSION));
+    }
+
+    @Test
+    void rejectsUnknownReferencesIncludingAnOtherwiseReadableLocalSchema(@TempDir Path directory) throws IOException {
+        Path foreign = Files.writeString(directory.resolve("foreign.json"), "{\"$defs\":{\"Title\":{\"type\":\"string\"}}}");
+        for (String ref : new String[]{foreign.toUri() + "#/$defs/Title", "urn:test:absent:1.0#/$defs/Title", "#/$defs/Absent"}) {
+            ObjectNode listing = resource("listing-actions.schema.json");
+            ((ObjectNode) listing.at("/$defs/PublicMarketingFacts/properties")).set("title", object().put("$ref", ref));
+            assertThrows(IllegalArgumentException.class, () -> registry(listing, resource("marketing-actions.schema.json")), ref);
+        }
+    }
+
+    private static WorkflowContractRegistry registry(ObjectNode listing, ObjectNode marketing) {
+        return new WorkflowContractRegistry(resource("a2a-workflow.schema.json"), listing, marketing);
+    }
+
+    private static ObjectNode example(String name) {
+        JsonNode node = EXAMPLES.required(name);
+        return ((ObjectNode) node).deepCopy();
+    }
+
+    private static ObjectNode resource(String name) {
+        try (InputStream in = A2aWorkflowContractTest.class.getResourceAsStream(ROOT + name)) {
+            if (in == null) throw new AssertionError("Missing classpath resource: " + ROOT + name);
+            return (ObjectNode) JSON.readTree(in);
+        } catch (IOException ex) {
+            throw new AssertionError("Invalid classpath resource: " + name, ex);
+        }
+    }
+
+    private static ObjectNode payload(ObjectNode message) {
+        return (ObjectNode) message.required("payload");
+    }
+
+    private static ObjectNode object() {
+        return JSON.createObjectNode();
+    }
+
+    private static ObjectNode approvedDraft() {
+        ObjectNode body = object().put("approvalId", "approval-21").put("approvedAt", "2026-11-25T11:00:00Z");
+        body.set("draft", example("draftWait").at("/payload/view/draft"));
+        return body;
+    }
+
+    private static ObjectNode receipt() {
+        ObjectNode body = object().put("receiptId", "receipt-1").put("attemptId", "attempt-1").put("attemptVersion", 1)
+                .put("status", "SUCCEEDED").put("recordedAt", "2026-11-25T12:00:00Z");
+        body.set("plan", object().put("planId", "plan-21").put("planVersion", 1).put("snapshotHash", "4".repeat(64)));
+        return body;
+    }
+
+    private static ObjectNode correction() {
+        ObjectNode body = object().put("correctionId", "correction-1").put("attemptId", "attempt-1").put("attemptVersion", 2)
+                .put("previousStatus", "OUTCOME_UNKNOWN").put("decision", "NOT_PUBLISHED").put("reason", "Not published")
+                .put("operatorUserId", "handler-1").put("recordedAt", "2026-11-25T12:10:00Z");
+        body.set("plan", receipt().get("plan"));
+        return body;
+    }
+
+    private static void checkResume(ObjectNode wait, ObjectNode resume) {
+        CONTRACTS.validateResume(MARKETING, DRAFT, VERSION, wait, resume);
+    }
+
+    private static void rejectResume(ObjectNode wait, ObjectNode resume) {
+        assertThrows(IllegalArgumentException.class, () -> checkResume(wait, resume));
+    }
+}

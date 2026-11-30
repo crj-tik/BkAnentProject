@@ -1,0 +1,262 @@
+package com.bkanent.common.a2a.workflow;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.networknt.schema.JsonSchema;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Validates the business envelope in an official A2A DataPart against its <em>trusted</em> dispatch
+ * binding. Pass the agent, action and version from routing/checkpoint state, never from the peer.
+ * No method authenticates a sender, authorizes an action, checks a lease, prevents replay or proves
+ * that business facts are current. A well-formed RESULT is not necessarily a business success.
+ * Instances may be reused. Invalid messages/bindings throw IllegalArgumentException without quoting payloads.
+ */
+public final class WorkflowContractRegistry {
+
+    private static final String SUPERVISOR = "supervisor";
+    private static final String VERSION = "1.0";
+    // This route is specified by the supervised workflow, not by arbitrary peer-supplied agent IDs.
+    private static final Key DRAFT = new Key("marketing-agent", "marketing.draft.create", VERSION);
+    private static final Key SNAPSHOT = new Key("listing-agent", "listing.snapshot.read", VERSION);
+    private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT);
+
+    private final JsonSchema envelope;
+    private final Map<Key, Action> actions;
+    private final Map<Key, String> fingerprints;
+
+    public WorkflowContractRegistry() {
+        this(WorkflowSchemas.readResource("a2a-workflow.schema.json"), WorkflowSchemas.readResource("listing-actions.schema.json"),
+                WorkflowSchemas.readResource("marketing-actions.schema.json"));
+    }
+
+    WorkflowContractRegistry(JsonNode envelopeSchema, JsonNode listingSchema, JsonNode marketingSchema) {
+        WorkflowSchemas schemas = new WorkflowSchemas(envelopeSchema, listingSchema, marketingSchema);
+        envelope = schemas.compile(WorkflowSchemas.ENVELOPE);
+        Map<Key, Action> registered = new HashMap<>();
+        register(schemas, WorkflowSchemas.LISTING, "listing", registered);
+        register(schemas, WorkflowSchemas.MARKETING, "marketing", registered);
+        actions = Map.copyOf(registered);
+        Map<Key, String> digests = new HashMap<>();
+        for (var entry : actions.entrySet()) {
+            Key key = entry.getKey();
+            List<String> roots = new ArrayList<>(entry.getValue().schemaRoots());
+            roots.add(WorkflowSchemas.ENVELOPE);
+            Key dependency = DEPENDENCIES.get(key);
+            String binding = key.identifier();
+            if (dependency != null) {
+                roots.addAll(lookup(dependency).schemaRoots());
+                binding += " -> " + dependency.identifier();
+            }
+            digests.put(key, schemas.fingerprint(binding, roots));
+        }
+        fingerprints = Map.copyOf(digests);
+    }
+
+    /** Lowercase SHA-256 of the bound action's canonical schema graph, including waits and dependency I/O. */
+    public String fingerprint(String agentId, String action, String contractVersion) {
+        Key key = new Key(agentId, action, contractVersion);
+        lookup(key);
+        return fingerprints.get(key);
+    }
+
+    /** A new Supervisor-to-domain REQUEST only; resumes must use validateResume with the original wait. */
+    public void validateRequest(String agentId, String action, String contractVersion, JsonNode request) {
+        Key key = new Key(agentId, action, contractVersion);
+        Action registered = lookup(key);
+        checkEnvelope(key, request, false);
+        expect(request, "kind", "REQUEST");
+        validate(registered.request(), request.get("payload"), "request payload");
+    }
+
+    /** A domain-to-Supervisor RESULT. Does not prove inReplyTo belongs to an outstanding request. */
+    public void validateResponse(String agentId, String action, String contractVersion, JsonNode result) {
+        Key key = new Key(agentId, action, contractVersion);
+        Action registered = lookup(key);
+        checkEnvelope(key, result, true);
+        expect(result, "kind", "RESULT");
+        JsonNode payload = result.get("payload");
+        switch (result.path("status").asText()) {
+            case "SUCCEEDED" -> validate(registered.result(), payload, "success payload");
+            case "FAILED" -> { /* Failure shape and recovery are closed by the common envelope. */ }
+            case "WAITING_HUMAN" -> {
+                Human human = registered.human(payload);
+                validate(human.view(), payload.get("view"), "human view");
+                payload.get("allowedDecisions").forEach(decision -> human.answer(decision.textValue()));
+            }
+            case "WAITING_DOMAIN" -> validate(dependency(key, payload).request(), payload.get("request"), "dependency request");
+            default -> throw new IllegalArgumentException("Unknown workflow result status");
+        }
+    }
+
+    /** Also matches workflowId and inReplyTo against the trusted, already-validated dispatch or resume. */
+    public void validateResponse(String agentId, String action, String contractVersion, JsonNode sentRequestOrResume, JsonNode result) {
+        validateResponse(agentId, action, contractVersion, result);
+        checkEnvelope(new Key(agentId, action, contractVersion), sentRequestOrResume, false);
+        switch (sentRequestOrResume.path("kind").asText()) {
+            case "REQUEST", "RESUME_HUMAN", "RESUME_DOMAIN" -> checkReply(sentRequestOrResume, result);
+            default -> throw new IllegalArgumentException("Result must answer a dispatch or resume");
+        }
+    }
+
+    /**
+     * Checks a Supervisor-to-domain resume against a trusted waiting RESULT read from the checkpoint.
+     * For human decisions it matches the challenge, human action, complete subject (including revision),
+     * offered option and that option's answers schema. For domain decisions it matches the dependency ID
+     * and selects the nested outcome schema from the wait, not the incoming resume. The caller must
+     * independently match the official Task, approvalId, decisionId, child outcome message and contents
+     * to durable records, reauthorize, and atomically consume the still-open checkpoint.
+     */
+    public void validateResume(String agentId, String action, String contractVersion, JsonNode waitingResult, JsonNode resume) {
+        Key key = new Key(agentId, action, contractVersion);
+        validateResponse(agentId, action, contractVersion, waitingResult);
+        checkEnvelope(key, resume, false);
+        checkReply(waitingResult, resume);
+        JsonNode waiting = waitingResult.get("payload");
+        JsonNode decision = resume.get("payload");
+        switch (waitingResult.path("status").asText()) {
+            case "WAITING_HUMAN" -> {
+                expect(resume, "kind", "RESUME_HUMAN");
+                match(waiting, "challengeId", decision, "challengeId");
+                match(waiting, "humanAction", decision, "humanAction");
+                match(waiting, "subject", decision, "subject");
+                JsonNode choice = decision.get("decision");
+                boolean offered = false;
+                for (JsonNode option : waiting.get("allowedDecisions")) {
+                    offered |= option.equals(choice);
+                }
+                if (!offered) {
+                    throw new IllegalArgumentException("Decision was not offered by this wait");
+                }
+                validate(lookup(key).human(waiting).answer(choice.textValue()), decision.get("answers"), "human answers");
+            }
+            case "WAITING_DOMAIN" -> {
+                expect(resume, "kind", "RESUME_DOMAIN");
+                match(waiting, "dependencyId", decision, "dependencyId");
+                JsonNode outcome = decision.get("outcome");
+                if ("SUCCEEDED".equals(outcome.get("status").textValue())) {
+                    validate(dependency(key, waiting).result(), outcome.get("payload"), "dependency result");
+                } // The other branch is FAILED, whose payload was already checked by the envelope.
+            }
+            default -> throw new IllegalArgumentException("A terminal result cannot be resumed");
+        }
+    }
+
+    private void checkEnvelope(Key key, JsonNode message, boolean response) {
+        validate(envelope, message, "workflow envelope");
+        expect(message, "action", key.action());
+        expect(message, "contractVersion", key.version());
+        expect(message, "sourceAgent", response ? key.agent() : SUPERVISOR);
+        expect(message, "targetAgent", response ? SUPERVISOR : key.agent());
+    }
+
+    private static void checkReply(JsonNode sent, JsonNode reply) {
+        match(sent, "workflowId", reply, "workflowId");
+        match(sent, "messageId", reply, "inReplyTo");
+    }
+
+    private static void match(JsonNode original, String field, JsonNode reply, String replyField) {
+        if (!original.path(field).equals(reply.path(replyField))) {
+            throw new IllegalArgumentException("Mismatched workflow correlation: " + replyField);
+        }
+    }
+
+    private static void expect(JsonNode object, String field, String expected) {
+        if (!expected.equals(object.path(field).textValue())) {
+            throw new IllegalArgumentException("Unexpected workflow field: " + field);
+        }
+    }
+
+    private static void validate(JsonSchema schema, JsonNode value, String boundary) {
+        if (value == null || !schema.validate(value).isEmpty()) {
+            // Full validator messages can include instance data; never echo them across this boundary.
+            throw new IllegalArgumentException("Invalid " + boundary);
+        }
+    }
+
+    private Action lookup(Key key) {
+        Action action = actions.get(key);
+        if (action == null) {
+            throw new IllegalArgumentException("Unregistered workflow action binding");
+        }
+        return action;
+    }
+
+    private Action dependency(Key parent, JsonNode waiting) {
+        Key child = new Key(waiting.path("targetAgent").textValue(), waiting.path("action").textValue(),
+                waiting.path("contractVersion").textValue());
+        if (!child.equals(DEPENDENCIES.get(parent))) {
+            throw new IllegalArgumentException("Dependency is not registered for this action");
+        }
+        return lookup(child);
+    }
+
+    private static void register(WorkflowSchemas schemas, String document, String domain, Map<Key, Action> registered) {
+        JsonNode entries = schemas.at(document + "#/x-actions");
+        if (!entries.isObject() || entries.isEmpty()) {
+            throw new IllegalArgumentException("Missing workflow action catalog");
+        }
+        entries.fields().forEachRemaining(entry -> {
+            String name = entry.getKey();
+            JsonNode spec = entry.getValue();
+            if (!name.startsWith(domain + ".") || !name.matches("[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+")
+                    || !VERSION.equals(spec.path("contractVersion").textValue())) {
+                throw new IllegalArgumentException("Invalid workflow action registration");
+            }
+            String root = document + "#/x-actions/" + name;
+            List<String> roots = new ArrayList<>(List.of(root));
+            Map<String, Human> humans = new HashMap<>();
+            if (spec.has("waitingHumanActionIds")) {
+                if (!spec.get("waitingHumanActionIds").isArray()) {
+                    throw new IllegalArgumentException("Expected a list of human action IDs");
+                }
+                for (JsonNode id : spec.get("waitingHumanActionIds")) {
+                    String humanRoot = document + "#/x-humanActions/" + id.asText();
+                    roots.add(humanRoot);
+                    humans.put(id.asText(), humanRegistration(schemas, humanRoot));
+                }
+            }
+            registered.put(new Key(domain + "-agent", name, VERSION), new Action(schemas.compile(root + "/request"),
+                    schemas.compile(root + "/result"), Map.copyOf(humans), List.copyOf(roots)));
+        });
+    }
+
+    private static Human humanRegistration(WorkflowSchemas schemas, String root) {
+        Map<String, JsonSchema> answers = new HashMap<>();
+        String prefix = root + "/answersByDecision";
+        schemas.at(prefix).fieldNames().forEachRemaining(name -> answers.put(name, schemas.compile(prefix + "/" + name)));
+        if (answers.isEmpty()) {
+            throw new IllegalArgumentException("Expected registered human decision answers");
+        }
+        return new Human(schemas.compile(root + "/view"), Map.copyOf(answers));
+    }
+
+    private record Key(String agent, String action, String version) {
+        private String identifier() {
+            return agent + "/" + action + "/" + version;
+        }
+    }
+
+    private record Action(JsonSchema request, JsonSchema result, Map<String, Human> humans, List<String> schemaRoots) {
+        private Human human(JsonNode payload) {
+            Human human = humans.get(payload.path("humanAction").asText());
+            if (human == null) {
+                throw new IllegalArgumentException("Human work is not registered for this action");
+            }
+            return human;
+        }
+    }
+
+    private record Human(JsonSchema view, Map<String, JsonSchema> answers) {
+        private JsonSchema answer(String decision) {
+            JsonSchema schema = answers.get(decision);
+            if (schema == null) {
+                throw new IllegalArgumentException("Decision is not registered for this human action");
+            }
+            return schema;
+        }
+    }
+}
