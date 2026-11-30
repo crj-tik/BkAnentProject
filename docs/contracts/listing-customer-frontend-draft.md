@@ -18,6 +18,8 @@
 | POST `/listings/{id}/delist` | `{requestId,expectedVersion,reason?}` | 下架窄回执；操作人、原流水和业务行版本绑定到本次真实下架 |
 | GET `/listings/{id}/delist/latest-snapshot` | 路径 id，无 body | 最近真实下架快照，或历史不足/无下架记录 |
 | GET `/listings/{id}/relist/precheck` | 路径 id（int64），无 body、无查询参数 | [再次上架预检响应 Schema](listing-relist-precheck.schema.json)；只读，不受理申请或批准上架 |
+| POST `/listings/{id}/listing-applications` | `requestId,expectedVersion,expectedDelistRecordId?` | 申请受理回执，含冻结资料和 `PENDING`，不执行上架 |
+| GET `/listings/{id}/listing-applications/{applicationId}` | 路径房源 ID 与申请 UUID | 本申请的状态及冻结资料；按当前资源归属复核读取 |
 | PUT `/listings/{id}/assets` | `{imageUrls,floorPlanUrls,videoUrls}`，各为字符串数组 | `ListingDetail` |
 | POST `/listings/{id}/assets/legacy-register` | 路径 id；无 body | integer |
 | DELETE `/listings/assets/{assetId}` | 路径 assetId | null |
@@ -58,7 +60,16 @@
 {"success":true,"code":"0","message":"OK","data":{"listingId":"11","listingStatus":"OFFLINE","listingVersion":"7","delistRecordId":"42","snapshotVersion":"5","result":"BASIC_FACTS_CHANGED","differences":[{"field":"askingPriceYuan","before":"3200000","after":"3100000"}],"issues":[]}}
 ```
 
-`listingVersion` 是读取时的业务行版本，`snapshotVersion` 是当次下架前版本；ID 和版本在本接口用十进制字符串。差异仅含业主档案 ID、标题、地址、户型、面积（平方米）和挂牌价（元）；未知为 `null`，不得把差异用于自动改资料。刷新只重新比对，不创建申请、不写状态或索引。旧 `PUT /listings/{id}/status` 不能替代逐次审核；正式申请和批准接口尚待接入，不应将预检响应转为“已提交”。
+`listingVersion` 是读取时的业务行版本，`snapshotVersion` 是当次下架前版本；ID 和版本在本接口用十进制字符串。差异仅含业主档案 ID、标题、地址、户型、面积（平方米）和挂牌价（元）；未知为 `null`，不得把差异用于自动改资料。刷新只重新比对，不创建申请、不写状态或索引。旧 `PUT /listings/{id}/status` 不能替代逐次审核；不应将预检响应转为“已提交”。正式提交和查询见下节；管理员决定和实际执行上架尚未接入。
+
+### 正式提交、查询上架申请
+
+`POST /listings/{id}/listing-applications` 仅接受受权负责人的管理请求，要求 `listing.status.update.own` 和 Customer 对本次业主引用的核验；有 `.all` 或客户端自报角色不能代替两域授权。`GET /listings/{id}/listing-applications/{applicationId}` 返回该房源申请的送审事实，按当前房源管理读和负责人归属重新授权。两个入口均不开放给普通买方。库表需先经受管清单应用 820 迁移。
+
+- 首次：`{"requestId":"submit-01","expectedVersion":5}`。重申：`{"requestId":"submit-02","expectedVersion":7,"expectedDelistRecordId":42}`。预检输出 ID、版本是十进制字符串；输入为 int64 整数，不要用有精度损失的数值转换。类型由服务端判定，不能带自报的提交人、审批状态、业主或资料快照。首次基线为空；重申必须绑定最近一次真实下架流水。
+- 成功：HTTP 200，`data.applicationId` 是本次申请 UUID，`type` 为 `FIRST` 或 `RELIST`，`status=PENDING`。`submittedVersion` 为申请时草稿版本；`facts` 是当时核过的业主档案引用、标题、地址、户型、面积（平方米）、挂牌价（元），不含产权证、联系方式或私有附件。受理不改房源状态、版本或索引。提交成功不表示已经上架或存在管理员通过决定。
+- 重试须保持房源、请求键及预期版本、周期不变；同一操作者的精确重试可在权限仍有效时取原受理回执。不同操作遇同房源已有待审，返回 `409 LISTING_APPLICATION_PENDING`；同键异参为 `409 REQUEST_ID_CONFLICT`；草稿版本或下架周期过期分别为 `LISTING_VERSION_CONFLICT`、`DELIST_CYCLE_CONFLICT`。预检不适用、资料不全、历史不足、未证换绑或核验凭证在锁内过期，均不生成新申请。Customer 不可用或拒绝引用时不能降级为本地档案有效。
+- [提交输入与成功响应 Schema](listing-application.schema.json)：校验写入只用 `#/$defs/SubmitInput`，不能用根 `oneOf` 放行服务端输出。ID、金额及版本的输出用十进制字符串，`submittedAt` 使用带时区的 ISO-8601 时间；字段结构不是身份、所有权或幂等凭据。
 
 ## 客户
 

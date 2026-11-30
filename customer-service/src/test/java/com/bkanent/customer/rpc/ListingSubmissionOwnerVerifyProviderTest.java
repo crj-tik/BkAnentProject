@@ -1,0 +1,243 @@
+package com.bkanent.customer.rpc;
+
+import com.bkanent.common.authz.*;
+import com.bkanent.common.rag.*;
+import com.bkanent.common.rpc.ListingSubmissionOwnerVerifyReceipt;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.common.serialize.Fastjson2ConstructorSerialization;
+import com.bkanent.customer.config.CustomerAuthorizationProperties;
+import com.bkanent.customer.config.CustomerProfileVerifyProperties;
+import com.bkanent.customer.entity.CustomerEntity;
+import com.bkanent.customer.service.CustomerDomainService;
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+
+import static com.bkanent.common.rpc.ListingSubmissionOwnerVerifyReceipt.Result.UNAVAILABLE;
+import static com.bkanent.common.rpc.ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+/** Real ingress and forwarded Auth signatures, caller HMAC and production Dubbo codec; only Customer storage is stubbed. */
+class ListingSubmissionOwnerVerifyProviderTest {
+    private static final String LISTING = "listing-master-service", CUSTOMER = "customer-service";
+    private static final String SUBMIT = "listing.status.update.own", READ = "customer.read", ALL = "customer.read.all";
+    private static final String SECRET = "listing-submission-test-0123456789abcdef";
+    private static final String KEY = "test-service", AUTH = "test-auth";
+    private static final String PATH = "/listings/5/listing-applications", TOKEN = "unit-test-token";
+    private static final byte[] BODY = "{\"requestId\":\"submit-1\",\"expectedVersion\":0}".getBytes(StandardCharsets.UTF_8);
+    private static final String HASH = AuthzCanonicalHash.bodyHash(BODY);
+    private static final String NONCE = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+    private static final Map<String, Long> BROKER = Map.of("BROKER", 41L);
+    private final KeyPair keys = generateKeys();
+    private final CustomerDomainService db = mock(CustomerDomainService.class);
+    private final long now = Instant.now().getEpochSecond();
+
+    private static KeyPair generateKeys() {
+        try { return KeyPairGenerator.getInstance("Ed25519").generateKeyPair(); }
+        catch (Exception failure) { throw new AssertionError(failure); }
+    }
+
+    private CustomerProfileVerifyRpcServiceImpl provider(String trustedService) {
+        var caller = new CustomerProfileVerifyProperties.TrustedCaller();
+        caller.setCallerService(trustedService);
+        caller.setSecret(SECRET);
+        var hmacKeys = new CustomerProfileVerifyProperties();
+        hmacKeys.setTrustedCallers(Map.of(KEY, caller));
+        var authKeys = new CustomerAuthorizationProperties();
+        authKeys.setAuthorityPublicKeys(Map.of(AUTH, ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        return new CustomerProfileVerifyRpcServiceImpl(new CustomerRpcIdentity(hmacKeys, authKeys), db);
+    }
+
+    private record HttpEntry(RequestBinding binding, AuthzResponse auth) { }
+
+    private HttpEntry entry(String audience, boolean admin, List<String> operations, Map<String, Long> identities,
+                            long start) {
+        var binding = new RequestBinding("gateway", audience, "POST", PATH, PATH, List.of(), "http-1", null, null,
+                HASH, HASH, NONCE, start, start + 30);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("123", 3, 1, admin,
+                AuthzOperationPolicy.requiredPermissions(operations), start + 50, identities,
+                AuthzContract.ALGORITHM, AUTH, null), keys.getPrivate());
+        String permissionHash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext("123", 3, 1, permissionHash, operations, audience,
+                binding.requestId(), null, null, HASH, AuthzCanonicalHash.resolveRequestHash(TOKEN, binding), NONCE,
+                start, start + 40, start + 60, identities, AuthzContract.ALGORITHM, AUTH, null), keys.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness("123", 3, 1, AuthorizationStatus.ACTIVE,
+                permissionHash, start, start + 30, NONCE, AuthzContract.ALGORITHM, AUTH, null), keys.getPrivate());
+        return new HttpEntry(binding, new AuthzResponse(snapshot, context, freshness));
+    }
+
+    private AuthzResponse evidence(boolean admin, List<String> operations) {
+        return entry(LISTING, admin, operations, BROKER, now).auth();
+    }
+
+    private ListingSubmissionOwnerVerifyRequest request(AuthzResponse auth) {
+        return new ListingSubmissionOwnerVerifyRequest(2, ListingSubmissionOwnerVerifyRequest.PURPOSE,
+                "rpc-1", "submit-1", 5, 0L, 9, AuthzCanonicalHash.signedResponseHash(auth));
+    }
+
+    private RagAuthEnvelope envelope(ListingSubmissionOwnerVerifyRequest request, String issuer, String aud,
+                                     String actor, long issued, long expires) {
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, aud, issuer, RagOperation.READ, request.requestId(),
+                RagCanonicalHash.requestHash(request), RagActorMode.USER, actor, issued, expires, null, null),
+                SECRET.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private RagAuthEnvelope envelope(ListingSubmissionOwnerVerifyRequest request) {
+        return envelope(request, LISTING, CUSTOMER, "123", now, now + 20);
+    }
+
+    private ListingSubmissionOwnerVerifyReceipt check(AuthzResponse auth) {
+        var request = request(auth);
+        return provider(LISTING).verifyForListingSubmission(request, envelope(request), auth);
+    }
+
+    private CustomerEntity profile(Long owner, Long broker) {
+        var row = new CustomerEntity();
+        row.setId(9L);
+        row.setDeleted(0);
+        row.setProfileType("OWNER");
+        row.setOwnerUserId(owner);
+        row.setBrokerId(broker);
+        when(db.getById(9L)).thenReturn(row);
+        return row;
+    }
+
+    private static <T> T throughWire(T value, Class<T> type) throws Exception {
+        var codec = new Fastjson2ConstructorSerialization();
+        var buf = new ByteArrayOutputStream();
+        var out = codec.serialize(null, buf);
+        out.writeObject(value);
+        out.flushBuffer();
+        return codec.deserialize(null, new ByteArrayInputStream(buf.toByteArray())).readObject(type);
+    }
+
+    @Test
+    void signedOrdinaryHttpEntrySurvivesFastjson2ctorAndActualProviderWithoutAnExecutionBinding() throws Exception {
+        profile(123L, 999L);
+        var entry = entry(LISTING, false, List.of(READ, SUBMIT), Map.of(), now);
+        try (var ignored = AuthzRequestScope.verifyAndOpen(entry.auth(), entry.binding(), TOKEN, LISTING, "POST",
+                PATH, null, BODY, Map.of(AUTH, keys.getPublic()), Instant.now())) {
+            var original = AuthzRequestScope.requireCurrent();
+            var request = request(original);
+            var envelope = envelope(request);
+            var transported = throughWire(original, AuthzResponse.class);
+            assertNull(transported.context().runId());
+            assertNull(transported.context().sessionId());
+            var receipt = provider(LISTING).verifyForListingSubmission(throughWire(request, ListingSubmissionOwnerVerifyRequest.class),
+                    throughWire(envelope, RagAuthEnvelope.class), transported);
+            assertEquals(new ListingSubmissionOwnerVerifyReceipt(2, request.requestId(), RagCanonicalHash.requestHash(request),
+                    VERIFIED, envelope.expiresAtEpochSecond()), throughWire(receipt, ListingSubmissionOwnerVerifyReceipt.class));
+            assertSame(original, AuthzRequestScope.requireCurrent());
+        }
+        assertFalse(AuthzRequestScope.present());
+    }
+
+    @Test
+    void deletedMissingWrongTypeAndLostOwnershipHaveExactlyTheSameReceipt() {
+        var auth = evidence(false, List.of(READ, SUBMIT));
+        var unavailable = check(auth);
+        assertEquals(UNAVAILABLE, unavailable.result());
+        assertEquals(0, unavailable.expiresAtEpochSecond());
+        var row = profile(null, 41L);
+        assertEquals(VERIFIED, check(auth).result());
+        row.setOwnerUserId(999L); // Matching legacy BROKER cannot override a current user owner.
+        assertEquals(unavailable, check(auth));
+        row.setOwnerUserId(123L);
+        row.setDeleted(1);
+        assertEquals(unavailable, check(auth));
+        row.setDeleted(0);
+        row.setProfileType("BUYER");
+        assertEquals(unavailable, check(auth));
+        row.setProfileType("OWNER");
+        row.setOwnerUserId(null);
+        assertEquals(UNAVAILABLE, check(entry(LISTING, false, List.of(READ, SUBMIT), Map.of(), now).auth()).result());
+    }
+
+    @Test
+    void exactWideReadNeedsSignedAdminToCrossOwnersAndDoesNotReplaceSubmissionPermission() {
+        profile(777L, 41L);
+        assertEquals(UNAVAILABLE, check(evidence(false, List.of(ALL, SUBMIT))).result());
+        assertEquals(UNAVAILABLE, check(evidence(true, List.of(READ, SUBMIT))).result());
+        assertEquals(VERIFIED, check(evidence(true, List.of(ALL, SUBMIT))).result());
+        for (var operations : List.of(List.of(ALL), List.of(SUBMIT), List.of(READ, "listing.status.update.all"))) {
+            assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                    () -> check(evidence(true, operations))).code());
+        }
+    }
+
+    @Test
+    void wrongAudienceCallerActorEvidenceOrSignatureFailsBeforeStorage() {
+        var auth = evidence(false, List.of(READ, SUBMIT));
+        var req = request(auth);
+        var provider = provider(LISTING);
+        for (var proof : List.of(envelope(req, LISTING, "agent-service", "123", now, now + 20),
+                envelope(req, LISTING, CUSTOMER, "456", now, now + 20),
+                RagRequestSigner.sign(envelope(req), (SECRET + "-other").getBytes(StandardCharsets.UTF_8)))) {
+            assertThrows(RagException.class, () -> provider.verifyForListingSubmission(req, proof, auth));
+        }
+        assertThrows(RagException.class, () -> provider("marketing-content-service").verifyForListingSubmission(req,
+                envelope(req, "marketing-content-service", CUSTOMER, "123", now, now + 20), auth));
+        assertThrows(RagException.class, () -> check(entry("agent-service", false, List.of(READ, SUBMIT), BROKER, now).auth()));
+        assertThrows(RagException.class, () -> provider.verifyForListingSubmission(req, envelope(req),
+                evidence(true, List.of(READ, SUBMIT))));
+        var rogue = new AuthzResponse(AuthzSignature.sign(auth.snapshot(), generateKeys().getPrivate()),
+                auth.context(), auth.freshness());
+        assertThrows(RagException.class, () -> check(rogue)); // Even a correct HMAC cannot vouch for the Auth signature.
+        verifyNoInteractions(db);
+    }
+
+    @Test
+    void changedSubmissionOrTargetCannotReuseACorrectlySignedEnvelope() {
+        var auth = evidence(false, List.of(READ, SUBMIT));
+        var original = request(auth);
+        var signed = envelope(original);
+        for (var altered : List.of(
+                new ListingSubmissionOwnerVerifyRequest(2, original.purpose(), "rpc-2", "submit-1", 5, 0L, 9, original.authorizationEvidenceHash()),
+                new ListingSubmissionOwnerVerifyRequest(2, original.purpose(), "rpc-1", "submit-2", 5, 0L, 9, original.authorizationEvidenceHash()),
+                new ListingSubmissionOwnerVerifyRequest(2, original.purpose(), "rpc-1", "submit-1", 6, 0L, 9, original.authorizationEvidenceHash()),
+                new ListingSubmissionOwnerVerifyRequest(2, original.purpose(), "rpc-1", "submit-1", 5, 1L, 9, original.authorizationEvidenceHash()),
+                new ListingSubmissionOwnerVerifyRequest(2, original.purpose(), "rpc-1", "submit-1", 5, 0L, 10, original.authorizationEvidenceHash()))) {
+            assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                    () -> provider(LISTING).verifyForListingSubmission(altered, signed, auth)).code());
+        }
+        verifyNoInteractions(db);
+    }
+
+    @Test
+    void expiredDuringCustomerLookupCannotProduceVerifiedReceipt() {
+        var auth = evidence(false, List.of(READ, SUBMIT));
+        var row = profile(123L, 41L);
+        var wallClock = new java.util.concurrent.atomic.AtomicReference<>(Instant.ofEpochSecond(now));
+        Instant cutoff = Instant.ofEpochSecond(now + 20);
+        when(db.getById(9L)).thenAnswer(call -> { wallClock.set(cutoff); return row; });
+        try (var time = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            time.when(Instant::now).thenAnswer(call -> wallClock.get());
+            assertEquals(RagErrorCode.AUTHENTICATION_EXPIRED, assertThrows(RagException.class, () -> check(auth)).code());
+        }
+    }
+
+    @Test
+    void expiryOfEnvelopeOrForwardedEvidenceAndOverlongProofFailBeforeStorage() {
+        var auth = evidence(false, List.of(READ, SUBMIT));
+        var req = request(auth);
+        assertEquals(RagErrorCode.AUTHENTICATION_EXPIRED, assertThrows(RagException.class,
+                () -> provider(LISTING).verifyForListingSubmission(req,
+                        envelope(req, LISTING, CUSTOMER, "123", now - 20, now), auth)).code());
+        assertEquals(RagErrorCode.AUTHENTICATION_EXPIRED, assertThrows(RagException.class,
+                () -> check(entry(LISTING, false, List.of(READ, SUBMIT), BROKER, now - 31).auth())).code());
+        for (long expiry : List.of(now + 30, now + 31)) {
+            assertThrows(RagException.class, () -> provider(LISTING).verifyForListingSubmission(req,
+                    envelope(req, LISTING, CUSTOMER, "123", now, expiry), auth));
+        }
+        verifyNoInteractions(db);
+    }
+}

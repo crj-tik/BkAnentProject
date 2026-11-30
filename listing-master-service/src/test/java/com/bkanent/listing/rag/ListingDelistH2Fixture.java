@@ -41,6 +41,8 @@ abstract class ListingDelistH2Fixture {
     ListingDelistService service;
     ListingDomainServiceImpl domain;
     TransactionTemplate tx;
+    ListingRagOutbox outbox;
+    ListingCommandReceiptService receipts;
     ObjectMapper json;
 
     @BeforeEach
@@ -59,13 +61,11 @@ abstract class ListingDelistH2Fixture {
         var tm = new DataSourceTransactionManager(ds);
         tx = new TransactionTemplate(tm);
         json = new ObjectMapper().registerModule(new JavaTimeModule());
-        var outbox = new ListingRagOutbox(jdbc, listings, json, new ListingConverter(),
-                new ListingKnowledgeDocumentAssembler(), new ListingRagProperties());
-        var target = new ListingDelistService(jdbc, listings, session.getMapper(ListingStatusRecordMapper.class),
-                new ListingCommandReceiptService(jdbc, json), outbox);
-        var factory = new ProxyFactory(target);
-        factory.addAdvice(new TransactionInterceptor(tm, new AnnotationTransactionAttributeSource()));
-        service = (ListingDelistService) factory.getProxy();
+        outbox = transactional(new ListingRagOutbox(jdbc, listings, json, new ListingConverter(),
+                new ListingKnowledgeDocumentAssembler(), new ListingRagProperties()));
+        receipts = transactional(new ListingCommandReceiptService(jdbc, json));
+        service = transactional(new ListingDelistService(jdbc, listings, session.getMapper(ListingStatusRecordMapper.class),
+                receipts, outbox));
         jdbc.execute("""
                 CREATE TABLE listing_status_record (id BIGINT AUTO_INCREMENT PRIMARY KEY, listing_id BIGINT NOT NULL,
                   from_status VARCHAR(32),to_status VARCHAR(32) NOT NULL,action VARCHAR(32) NOT NULL,reason VARCHAR(255),
@@ -92,6 +92,14 @@ abstract class ListingDelistH2Fixture {
                   created_at TIMESTAMP, UNIQUE(listing_id,revision))
                 """);
         insert(11);
+    }
+
+    @SuppressWarnings("unchecked")
+    <T> T transactional(T target) {
+        var factory = new ProxyFactory(target);
+        factory.setProxyTargetClass(true);
+        factory.addAdvice(new TransactionInterceptor(tx.getTransactionManager(), new AnnotationTransactionAttributeSource()));
+        return (T) factory.getProxy();
     }
 
     void insert(long id) {

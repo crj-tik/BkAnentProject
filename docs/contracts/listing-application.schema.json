@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bkanent:http:listing-application:1.0",
+  "title": "房源正式上架申请（受理及查询）",
+  "description": "POST body 使用 #/$defs/SubmitInput；POST/GET 成功回包使用 #/$defs/Success。响应不能用作写入输入。申请类型、送审快照、操作者、时间及状态均由服务端确认。",
+  "oneOf": [{ "$ref": "#/$defs/SubmitInput" }, { "$ref": "#/$defs/Success" }],
+  "$defs": {
+    "RequestKey": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
+    "PositiveId": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+    "Version": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+    "PositiveDecimal": { "type": "string", "pattern": "^(?:[1-9][0-9]*(?:\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)$" },
+    "SubmitInput": {
+      "type": "object", "additionalProperties": false, "required": ["requestId", "expectedVersion"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/RequestKey" },
+        "expectedVersion": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+        "expectedDelistRecordId": { "type": ["integer", "null"], "minimum": 1, "maximum": 9223372036854775807 }
+      }
+    },
+    "Facts": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ownerCustomerId", "title", "address", "layout", "areaSquareMetres", "askingPriceYuan"],
+      "properties": {
+        "ownerCustomerId": { "$ref": "#/$defs/PositiveId" },
+        "title": { "type": "string", "pattern": "\\S" }, "address": { "type": "string", "pattern": "\\S" },
+        "layout": { "type": "string", "pattern": "\\S" },
+        "areaSquareMetres": { "$ref": "#/$defs/PositiveDecimal" }, "askingPriceYuan": { "$ref": "#/$defs/PositiveDecimal" }
+      }
+    },
+    "Application": {
+      "type": "object", "additionalProperties": false,
+      "required": ["applicationId", "listingId", "type", "submittedVersion", "delistRecordId", "snapshotVersion", "actorUserId", "requestId", "submittedAt", "status", "facts"],
+      "properties": {
+        "applicationId": { "type": "string", "format": "uuid" }, "listingId": { "$ref": "#/$defs/PositiveId" },
+        "type": { "enum": ["FIRST", "RELIST"] }, "submittedVersion": { "$ref": "#/$defs/Version" },
+        "delistRecordId": { "anyOf": [{ "$ref": "#/$defs/PositiveId" }, { "type": "null" }] },
+        "snapshotVersion": { "anyOf": [{ "$ref": "#/$defs/Version" }, { "type": "null" }] },
+        "actorUserId": { "$ref": "#/$defs/PositiveId" }, "requestId": { "$ref": "#/$defs/RequestKey" },
+        "submittedAt": { "type": "string", "format": "date-time" }, "status": { "const": "PENDING" },
+        "facts": { "$ref": "#/$defs/Facts" }
+      },
+      "if": { "properties": { "type": { "const": "FIRST" } } },
+      "then": { "properties": { "delistRecordId": { "type": "null" }, "snapshotVersion": { "type": "null" } } },
+      "else": { "properties": { "delistRecordId": { "$ref": "#/$defs/PositiveId" }, "snapshotVersion": { "$ref": "#/$defs/Version" } } }
+    },
+    "Success": {
+      "type": "object", "additionalProperties": false, "required": ["success", "code", "message", "data"],
+      "properties": { "success": { "const": true }, "code": { "const": "0" }, "message": { "const": "OK" }, "data": { "$ref": "#/$defs/Application" } }
+    }
+  }
+}

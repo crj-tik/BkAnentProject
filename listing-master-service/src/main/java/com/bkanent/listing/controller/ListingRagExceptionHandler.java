@@ -2,6 +2,8 @@ package com.bkanent.listing.controller;
 
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.common.rag.RagException;
+import com.bkanent.listing.model.ListingRelistPrecheckResponse.Issue;
+import com.bkanent.listing.service.ListingApplicationConflict;
 import com.bkanent.listing.service.ListingApprovalRequiredException;
 import com.bkanent.listing.service.ListingDelistConflict;
 import org.springframework.http.HttpStatus;
@@ -9,6 +11,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
+import java.util.List;
 import java.util.Map;
 
 /** Only public RAG codes and sanitized schema fields may cross the domain HTTP boundary. */
@@ -17,6 +20,13 @@ public class ListingRagExceptionHandler {
     @ExceptionHandler({ListingDelistConflict.Failure.class, ListingApprovalRequiredException.class})
     public ResponseEntity<ApiResponse<Void>> listingConflict(RuntimeException failure) {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(ApiResponse.fail(failure.getMessage(), failure.getMessage()));
+    }
+
+    @ExceptionHandler(ListingApplicationConflict.class)
+    public ResponseEntity<ApiResponse<Map<String, List<Issue>>>> applicationConflict(ListingApplicationConflict failure) {
+        String code = failure.getMessage();
+        Map<String, List<Issue>> details = failure.issues().isEmpty() ? null : Map.of("issues", failure.issues());
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(new ApiResponse<>(false, code, code, details));
     }
 
     @ExceptionHandler(RagException.class)

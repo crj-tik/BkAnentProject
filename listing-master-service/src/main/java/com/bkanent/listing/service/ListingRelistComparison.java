@@ -10,7 +10,7 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Comparison only: evidence for a future application, never authority to submit or list. */
+/** Shared local evidence for preview and submission, never proof of Customer access or authority to list. */
 final class ListingRelistComparison {
     private final List<Difference> differences = new ArrayList<>();
     private final List<Issue> issues = new ArrayList<>();
@@ -41,7 +41,12 @@ final class ListingRelistComparison {
         if (lastSaleRecordId == null && "NO_DELIST_RECORDED".equals(snapshot.status())) {
             return "FIRST_APPLICATION_REQUIRED";
         }
-        if (!currentCycle || !"AVAILABLE".equals(snapshot.status())) return "HISTORY_INSUFFICIENT";
+        // A delist captures the ON_SALE version *before* the transition increments it. A future or
+        // negative snapshot version cannot be evidence for this draft, even if its six facts look valid.
+        if (!currentCycle || !"AVAILABLE".equals(snapshot.status()) || snapshot.listingVersion() == null
+                || snapshot.listingVersion() < 0 || version != null && snapshot.listingVersion() >= version) {
+            return "HISTORY_INSUFFICIENT";
+        }
         // There is no cycle-bound rebind receipt yet. A positive new ID alone proves no such operation.
         if (!before.ownerCustomerId().equals(draft.ownerCustomerId())) return "OWNER_ADJUSTMENT_REQUIRED";
         if (!issues.isEmpty() || version == null || version < 0) return "CURRENT_FACTS_INVALID";

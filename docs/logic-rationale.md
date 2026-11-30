@@ -1795,6 +1795,8 @@
 
 **设计位置**：[房源与营销工作流设计](../openspec/changes/align-listing-marketing-workflows/design.md)。已确认规则，代码变更待实施。
 
+**上架申请受理（2026-11-30）**：[ListingApplicationService](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingApplicationService.java)在负责人鉴权后读取准备事实，锁外以专用 v2 请求向 Customer 验证实际草稿业主，普通 HTTP 不伪造 run/session，也不放开 v1。精确重放只在当前仍有房源提交权限时返回原受理回执；新操作取得房源锁后重读版本、周期、归属和事实，确认核验凭证未到期，才写不可变待审申请。数据库唯一约束同步保护提交人/请求与每房待审占用。受理不等于批准，不写上架状态流水或索引；Customer 核验是该时点的事实，不是跨库锁或永久授权。
+
 **关联**：LR-196、KI-276、KI-283、KI-289、KI-290 至 KI-293。
 
 ## LR-198 下架时保留原房源，按当次下架资料核对再次上架申请

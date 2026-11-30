@@ -1,10 +1,16 @@
 package com.bkanent.customer.rpc;
 
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzDeadlines;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzFreshness;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
+import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagContextAuthorizedCustomerProfileVerifyRequest;
@@ -115,6 +121,45 @@ public class CustomerRpcIdentity {
             // 与决策 7 的"映射缺失拒绝登记"端到端语义一致（登记侧收到不可访问即拒绝）。
             Long brokerId = context.businessIdentities().get("BROKER");
             return new VerifiedProfileCaller(Long.parseLong(context.actorId()), businessWide, brokerId);
+        } catch (AuthzException failure) {
+            throw toRagException(failure);
+        }
+    }
+
+    /** Submission v2 only: caller HMAC covers the selector and all three original Auth signatures. */
+    VerifiedProfileCaller verifySubmissionCaller(ListingSubmissionOwnerVerifyRequest request, RagAuthEnvelope envelope,
+                                                 AuthzResponse authorization) {
+        final String listing = "listing-master-service";
+        try {
+            if (request == null || envelope == null || authorization == null || envelope.keyId() == null) {
+                throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            }
+            var caller = trustedCaller(envelope);
+            if (!listing.equals(caller.getCallerService()) || envelope.actorMode() != RagActorMode.USER) {
+                throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+            }
+            Instant now = Instant.now();
+            RagRequestSigner.verify(envelope, RagCanonicalHash.requestHash(request), SERVICE, RagOperation.READ,
+                    request.requestId(), null, new RagSigningKey(envelope.keyId(), listing, null,
+                            Set.of(RagOperation.READ), caller.getSecret().getBytes(StandardCharsets.UTF_8)), now);
+            var context = authorization.context();
+            if (!request.authorizationEvidenceHash().equals(AuthzCanonicalHash.signedResponseHash(authorization))
+                    || !context.actorId().equals(envelope.actorId()) || context.runId() != null || context.sessionId() != null) {
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            }
+            try (var ignored = AuthzRequestScope.verifyAndOpenForwarded(authorization, listing,
+                    decodedAuthorityPublicKeys(), now)) {
+                long deadline = AuthzDeadlines.effectiveDeadline(context, authorization.snapshot(), authorization.freshness());
+                if (envelope.expiresAtEpochSecond() >= deadline
+                        || envelope.issuedAtEpochSecond() < context.issuedAtEpochSecond()) {
+                    throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                }
+                AuthzRequestScope.requireOperation(ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION);
+                boolean hasWideRead = AuthzRequestScope.hasOperation(BUSINESS_WIDE_OPERATION);
+                if (!hasWideRead) AuthzRequestScope.requireOperation(OWN_OPERATION);
+                return new VerifiedProfileCaller(AuthzRequestScope.actorId(), hasWideRead && AuthzRequestScope.businessAdmin(),
+                        AuthzRequestScope.businessIdentity("BROKER"));
+            }
         } catch (AuthzException failure) {
             throw toRagException(failure);
         }

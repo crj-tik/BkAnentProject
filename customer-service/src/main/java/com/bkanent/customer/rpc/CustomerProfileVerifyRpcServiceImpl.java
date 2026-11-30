@@ -1,5 +1,10 @@
 package com.bkanent.customer.rpc;
 
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
+import com.bkanent.common.rag.RagErrorCode;
+import com.bkanent.common.rag.RagException;
+import com.bkanent.common.rpc.ListingSubmissionOwnerVerifyReceipt;
 import com.bkanent.common.rpc.CustomerProfileVerifyResponse;
 import com.bkanent.common.rpc.CustomerProfileVerifyRpcService;
 import com.bkanent.common.rag.RagAuthEnvelope;
@@ -51,6 +56,32 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
         return new CustomerProfileVerifyResponse(request.request().requestId(),
                 CustomerProfileVerifyResponse.VERIFIED, profile.getId(), profile.getProfileType(),
                 profile.getBrokerId(), epochSecond(profile.getUpdatedAt()));
+    }
+
+    @Override
+    public ListingSubmissionOwnerVerifyReceipt verifyForListingSubmission(ListingSubmissionOwnerVerifyRequest request,
+                                                                         RagAuthEnvelope authentication,
+                                                                         AuthzResponse authorization) {
+        var caller = identity.verifySubmissionCaller(request, authentication, authorization);
+        CustomerEntity profile;
+        try {
+            profile = customerDomainService.getById(request.ownerCustomerId());
+        } catch (RuntimeException unavailable) {
+            // Do not serialize SQL or profile diagnostics to the caller.
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        boolean verified = profile != null && Long.valueOf(request.ownerCustomerId()).equals(profile.getId())
+                && Integer.valueOf(0).equals(profile.getDeleted()) && "OWNER".equals(profile.getProfileType())
+                && (caller.businessWide() || (profile.getOwnerUserId() != null
+                    ? profile.getOwnerUserId().equals(caller.actorUserId())
+                    : caller.brokerId() != null && caller.brokerId().equals(profile.getBrokerId())));
+        if (java.time.Instant.now().getEpochSecond() >= authentication.expiresAtEpochSecond()) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        }
+        return new ListingSubmissionOwnerVerifyReceipt(request.contractVersion(), request.requestId(),
+                authentication.requestHash(), verified ? ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED
+                        : ListingSubmissionOwnerVerifyReceipt.Result.UNAVAILABLE,
+                verified ? authentication.expiresAtEpochSecond() : 0);
     }
 
     private static CustomerProfileVerifyResponse notVerified(

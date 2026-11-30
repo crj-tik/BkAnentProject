@@ -130,22 +130,32 @@ public class ListingDelistService {
 
     @Transactional(readOnly = true)
     public ListingRelistPrecheckResponse relistPrecheck(long listingId) {
-        var row = readOwnedDraft(listingId);
-        return ListingRelistComparison.evaluate(listingId, row.status(), row.version(), row.draft(),
-                row.snapshot(), row.lastSaleRecordId());
+        return readOwnedDraft(listingId).precheck(listingId);
+    }
+
+    static String managementReadOperation() {
+        return AuthzRequestScope.hasOperation("listing.read") ? "listing.read" : "listing.read.all";
     }
 
     /** Check ownership before touching history; recheck it in the same read view as the returned facts. */
     private ManagedDraft readOwnedDraft(long listingId) {
-        String operation = AuthzRequestScope.hasOperation("listing.read") ? "listing.read" : "listing.read.all";
+        String operation = managementReadOperation();
+        requireOwnedListing(listingId, operation, false);
+        return readDraftFacts(listingId, operation);
+    }
+
+    /** For commands, lock the actual listing row after the outbox identity and before any ordinary SELECT. */
+    void requireOwnedListing(long listingId, String operation, boolean forUpdate) {
         AuthzRequestScope.requireOperation(operation);
-        jdbc.query("""
-                SELECT l.owner_user_id,l.broker_id FROM listing_info l WHERE l.id=? AND l.deleted=0
-                """, rs -> {
+        String sql = "SELECT owner_user_id,broker_id FROM listing_info WHERE id=? AND deleted=0";
+        jdbc.query(forUpdate ? sql + " FOR UPDATE" : sql, rs -> {
             if (!rs.next()) throw new RagException(RagErrorCode.NOT_FOUND);
             requireOwner(rs.getObject("owner_user_id", Long.class), rs.getObject("broker_id", Long.class), operation);
             return null;
         }, listingId);
+    }
+
+    ManagedDraft readDraftFacts(long listingId, String operation) {
         var rows = jdbc.query("""
                 SELECT l.owner_user_id,l.broker_id,l.status,l.version,l.owner_customer_id,l.title,l.address,l.layout,
                        l.area,l.asking_price_yuan,l.total_price,r.id AS delist_id,s.listing_version AS snapshot_version,
@@ -191,7 +201,11 @@ public class ListingDelistService {
         return yuan != null || legacyWan == null ? yuan : legacyWan.movePointRight(4);
     }
 
-    private record ManagedDraft(String status, Long version, Facts draft, SnapshotResult snapshot, Long lastSaleRecordId) { }
+    record ManagedDraft(String status, Long version, Facts draft, SnapshotResult snapshot, Long lastSaleRecordId) {
+        ListingRelistPrecheckResponse precheck(long listingId) {
+            return ListingRelistComparison.evaluate(listingId, status, version, draft, snapshot, lastSaleRecordId);
+        }
+    }
 
     public record Receipt(long listingId, String requestId, long delistRecordId, String status, long resultingVersion) { }
     public record SnapshotResult(String status, Long delistRecordId, Long listingVersion, Facts facts) { }

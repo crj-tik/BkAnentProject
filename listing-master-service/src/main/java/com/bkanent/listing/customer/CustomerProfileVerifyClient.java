@@ -1,7 +1,12 @@
 package com.bkanent.listing.customer;
 
 import com.bkanent.common.a2a.VerifiedDomainAuthorization;
-import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzDeadlines;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
+import com.bkanent.common.rag.RagCanonicalHash;
+import com.bkanent.common.rpc.ListingSubmissionOwnerVerifyReceipt;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
@@ -123,6 +128,60 @@ public class CustomerProfileVerifyClient {
             });
         } catch (Exception failure) {
             log.warn("业主档案验证依赖失败：{}", failure.toString(), failure);
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+    }
+
+    /** Verify the current submission target; the caller must check the exclusive expiry again before writing. */
+    public long verifyForListingSubmission(long listingId, long listingVersion, long ownerCustomerId,
+                                           String submissionRequestId) {
+        if (customerProfileVerify == null || !StringUtils.hasText(keyId) || !StringUtils.hasText(secret)
+                || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        try {
+            var authorization = AuthzRequestScope.requireCurrent();
+            var context = authorization.context();
+            if (!CALLER.equals(context.audience()) || context.runId() != null || context.sessionId() != null) {
+                throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+            }
+            AuthzRequestScope.requireOperation(ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION);
+            if (!AuthzRequestScope.hasOperation("customer.read.all")) AuthzRequestScope.requireOperation("customer.read");
+            long now = Instant.now().getEpochSecond();
+            long deadline = AuthzDeadlines.effectiveDeadline(authorization.context(), authorization.snapshot(),
+                    authorization.freshness());
+            long expires = Math.min(now + RagAuthEnvelope.MAX_TTL_SECONDS, deadline - 1);
+            if (expires <= now) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+            var request = new ListingSubmissionOwnerVerifyRequest(ListingSubmissionOwnerVerifyRequest.VERSION,
+                    ListingSubmissionOwnerVerifyRequest.PURPOSE, UUID.randomUUID().toString(), submissionRequestId,
+                    listingId, listingVersion, ownerCustomerId, AuthzCanonicalHash.signedResponseHash(authorization));
+            String hash = RagCanonicalHash.requestHash(request);
+            var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, AUDIENCE, CALLER, RagOperation.READ,
+                    request.requestId(), hash, RagActorMode.USER, authorization.context().actorId(), now, expires,
+                    null, null), secret.getBytes(StandardCharsets.UTF_8));
+            var receipt = customerProfileVerify.verifyForListingSubmission(request, envelope, authorization);
+            if (receipt == null || receipt.contractVersion() != request.contractVersion()
+                    || !request.requestId().equals(receipt.requestId()) || !hash.equals(receipt.requestHash())) {
+                throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            }
+            if (receipt.result() == ListingSubmissionOwnerVerifyReceipt.Result.UNAVAILABLE) {
+                throw new RagException(RagErrorCode.FORBIDDEN, "ownerProfile");
+            }
+            if (receipt.result() != ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED
+                    || receipt.expiresAtEpochSecond() != expires) {
+                throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            }
+            if (Instant.now().getEpochSecond() >= expires) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+            return expires;
+        } catch (RagException failure) {
+            throw failure;
+        } catch (AuthzException failure) {
+            throw new RagException(switch (failure.code()) {
+                case EXPIRED -> RagErrorCode.AUTHENTICATION_EXPIRED;
+                case PERMISSION_DENIED -> RagErrorCode.FORBIDDEN;
+                default -> RagErrorCode.AUTHENTICATION_FAILED;
+            });
+        } catch (RuntimeException failure) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
     }
