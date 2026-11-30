@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """显式初始化本地验收组织和账号；不输出凭据，不覆盖已有对象。"""
 import argparse
+import importlib.util
 import json
 import os
 import secrets
 import sys
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+
+_spec = importlib.util.spec_from_file_location('local_gateway_http', Path(__file__).with_name('local_gateway_http.py'))
+gateway = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(gateway)
 
 ROOT = Path(__file__).resolve().parents[2]
 ENV_PATH = ROOT / '.env'
@@ -32,20 +35,10 @@ def read_env():
 
 
 def request(base, path, token=None, payload=None, method='GET'):
-    headers = {'Accept': 'application/json'}
-    data = None
-    if token:
-        headers['Authorization'] = 'Bearer ' + token
-    if payload is not None:
-        headers['Content-Type'] = 'application/json'
-        data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-    try:
-        with urlopen(Request(base + path, data=data, headers=headers, method=method), timeout=20) as response:
-            return json.load(response)
-    except HTTPError as error:
-        raise RuntimeError(f'{method} {path.split("?")[0]} returned HTTP {error.code}') from None
-    except (URLError, TimeoutError, ValueError) as error:
-        raise RuntimeError(f'{method} {path.split("?")[0]} failed: {type(error).__name__}') from None
+    with gateway.response(base, method, path, token, payload, timeout=20) as reply:
+        if not 200 <= reply.status < 300:
+            raise RuntimeError(f'{method} {path.split("?")[0]} returned HTTP {reply.status}')
+        return json.load(reply)
 
 
 def login(base, username, password):
@@ -57,17 +50,11 @@ def login(base, username, password):
 
 
 def expect_rejected(base, path, token, status, payload=None, method='GET'):
-    headers = {'Authorization': 'Bearer ' + token}
-    data = None
-    if payload is not None:
-        headers['Content-Type'] = 'application/json'
-        data = json.dumps(payload).encode('utf-8')
-    try:
-        with urlopen(Request(base + path, data=data, headers=headers, method=method), timeout=20):
+    with gateway.response(base, method, path, token, payload, timeout=20) as reply:
+        if 200 <= reply.status < 300:
             raise RuntimeError(f'{method} {path} unexpectedly succeeded')
-    except HTTPError as error:
-        if error.code != status:
-            raise RuntimeError(f'{method} {path} returned HTTP {error.code}, expected {status}') from None
+        if reply.status != status:
+            raise RuntimeError(f'{method} {path} returned HTTP {reply.status}, expected {status}')
 
 
 def users_named(base, token, username):
@@ -112,9 +99,7 @@ def main():
         raise RuntimeError('Explicit --apply-development is required')
     original, config = read_env()
     host = config.get('HOST_BIND_ADDRESS', '127.0.0.1') or '127.0.0.1'
-    base = f'http://{host}:{config.get("GATEWAY_EXPOSED_PORT", "5010") or "5010"}'
-    if urlsplit(base).hostname not in ('127.0.0.1', 'localhost', '::1'):
-        raise RuntimeError('Only a local development Gateway is allowed')
+    base = gateway.local_base(host, config.get('GATEWAY_EXPOSED_PORT') or '5010')
     if not config.get('AUTH_ADMIN_USERNAME') or not config.get('AUTH_ADMIN_PASSWORD'):
         raise RuntimeError('Local AUTH_ADMIN_USERNAME and AUTH_ADMIN_PASSWORD are required')
     admin = login(base, config['AUTH_ADMIN_USERNAME'], config['AUTH_ADMIN_PASSWORD'])

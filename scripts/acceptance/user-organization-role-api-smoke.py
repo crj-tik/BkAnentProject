@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """真实 Gateway/Auth/Agent API 验收；仅打印断言结果，不输出凭据或令牌。"""
 import argparse
-import json
+import importlib.util
 import sys
 import uuid
 from pathlib import Path
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+
+_spec = importlib.util.spec_from_file_location('local_gateway_http', Path(__file__).with_name('local_gateway_http.py'))
+gateway = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(gateway)
 
 ROOT = Path(__file__).resolve().parents[2]
 ENV_PATH = ROOT / ".env"
@@ -27,28 +29,8 @@ def read_env():
 
 
 def call(base, method, path, token=None, payload=None, extra_headers=None, timeout=60):
-    headers = {"Accept": "application/json"}
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    if extra_headers:
-        headers.update(extra_headers)
-    data = None
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    try:
-        with urlopen(Request(base + path, data=data, headers=headers, method=method), timeout=timeout) as response:
-            raw = response.read()
-            return response.status, json.loads(raw) if raw else {}
-    except HTTPError as error:
-        raw = error.read()
-        try:
-            body = json.loads(raw) if raw else {}
-        except ValueError:
-            body = {}
-        return error.code, body
-    except (URLError, TimeoutError, ValueError) as error:
-        raise RuntimeError(f"{method} {path.split('?')[0]} 网络调用失败：{type(error).__name__}") from None
+    with gateway.response(base, method, path, token, payload, extra_headers, timeout=timeout) as reply:
+        return gateway.status_json(reply, empty_ok=True)
 
 
 def code_of(body):
@@ -225,9 +207,9 @@ def main():
     host = env.get("HOST_BIND_ADDRESS", "127.0.0.1") or "127.0.0.1"
     if host in ("0.0.0.0", "::", ""):
         host = "127.0.0.1"
-    base = f"http://{host}:{env.get('GATEWAY_EXPOSED_PORT', '5010') or '5010'}"
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise RuntimeError("验收只允许访问本机 Gateway")
+    base = gateway.local_base('[::1]' if host == '::1' else host, env.get('GATEWAY_EXPOSED_PORT') or '5010')
 
     admin = login(base, env.get("AUTH_ADMIN_USERNAME"), env.get("AUTH_ADMIN_PASSWORD"))
     status, roles_body = call(base, "GET", "/auth/authorization/roles", token=admin["accessToken"])

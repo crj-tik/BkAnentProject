@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 """本机 API 验收：管理员角色切换、权限撤销刷新和组织成员迁移。"""
 import importlib.util
-import json
 import sys
 sys.dont_write_bytecode = True
 import time
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location(
@@ -18,24 +15,8 @@ spec.loader.exec_module(bootstrap)
 
 
 def call(base, path, token=None, payload=None, method="GET"):
-    headers = {"Accept": "application/json"}
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    data = None
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    try:
-        with urlopen(Request(base + path, data=data, headers=headers, method=method), timeout=30) as response:
-            return response.status, json.load(response)
-    except HTTPError as error:
-        try:
-            body = json.load(error)
-        except (ValueError, OSError):
-            body = {}
-        return error.code, body
-    except (URLError, TimeoutError, ValueError) as error:
-        raise RuntimeError(f"{method} {path.split('?')[0]} failed: {type(error).__name__}") from None
+    with bootstrap.gateway.response(base, method, path, token, payload, timeout=30) as reply:
+        return bootstrap.gateway.status_json(reply)
 
 
 def data(status, body, label):
@@ -236,9 +217,7 @@ def main():
     host = config.get("HOST_BIND_ADDRESS", "127.0.0.1") or "127.0.0.1"
     if host in ("0.0.0.0", "::", ""):
         host = "127.0.0.1"
-    base = f"http://{host}:{config.get('GATEWAY_EXPOSED_PORT', '5010') or '5010'}"
-    if urlsplit(base).hostname not in ("127.0.0.1", "localhost", "::1"):
-        raise RuntimeError("acceptance is restricted to the local development Gateway")
+    base = bootstrap.gateway.local_base(host, config.get('GATEWAY_EXPOSED_PORT') or '5010')
     username = config.get("AUTH_ADMIN_USERNAME")
     password = config.get("AUTH_ADMIN_PASSWORD")
     if not username or not password:
