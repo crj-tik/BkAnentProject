@@ -71,7 +71,8 @@ public class ListingConverter {
                 entity.getVerificationSource(),
                 entity.getVerificationRemark(),
                 entity.getCreatedAt(),
-                entity.getUpdatedAt()
+                entity.getUpdatedAt(),
+                entity.getVersion()
         );
     }
 

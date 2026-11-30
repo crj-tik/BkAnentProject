@@ -432,6 +432,12 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         ListingEntity entity = requireListing(listingId);
         requireOwner(entity, "listing.status.update.own", "listing.status.update.all");
         String current = entity.getStatus();
+        if (ListingStatusEnum.OFFLINE.name().equals(target)) {
+            // The unversioned PUT must never delist a later sale cycle or replay private details.
+            if (ListingStatusEnum.ON_SALE.name().equals(current) || ListingStatusEnum.OFFLINE.name().equals(current)) {
+                throw com.bkanent.listing.service.ListingDelistConflict.DELIST_COMMAND_REQUIRED.failure();
+            }
+        }
         if (target.equals(current)) {
             // 同状态 no-op：直接返回当前，不写历史、不递增版本。
             return toDetail(entity);

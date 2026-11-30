@@ -269,7 +269,15 @@ class ListingInternalBusinessTest {
                 var service = service(domain, outbox, identity(), mock(CustomerProfileVerifyClient.class),
                         mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class), statusMapper);
                 try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-                    if (legal || from.equals(to)) {
+                    if (to.equals("OFFLINE") && (from.equals("ON_SALE") || from.equals("OFFLINE"))) {
+                        var failure = assertThrows(com.bkanent.listing.service.ListingDelistConflict.Failure.class,
+                                () -> service.updateStatus(11L, new ListingStatusUpdateRequest(to)));
+                        assertEquals("DELIST_COMMAND_REQUIRED", failure.getMessage());
+                        assertEquals(from, entity.getStatus());
+                        assertEquals(0L, entity.getVersion());
+                        verify(statusMapper, never()).insert(any(ListingStatusRecordEntity.class));
+                        verify(outbox, never()).publishCurrent(any());
+                    } else if (legal || from.equals(to)) {
                         assertEquals(to, service.updateStatus(11L, new ListingStatusUpdateRequest(to)).status());
                     } else {
                         assertThrows(IllegalArgumentException.class,

@@ -16,7 +16,7 @@
 | 批次 | 业务结果与依赖 | 验收与暂不覆盖 | 状态 |
 | --- | --- | --- | --- |
 | 1. 共同契约与版本保护 | [房源营销任务 1.1](../openspec/changes/align-listing-marketing-workflows/tasks.md)、KI-286。共享包提供受监督 A2A 消息和动作/待办登记；Supervisor 不能在 MCP 工具只改了返回契约时按旧版本继续调用。 | 离线校验请求、结果、等待与续接，验证 JAR 资源和真实调用前拦截。这里只交付组件与版本保护，不计持久编排、前端或真实跨域业务完成。 | 已推送 `5ffeacb9`、`47265138`，聚焦验收通过，未部署 |
-| 2. 房源供给、客源读取 | 基于第 1 批，[房源任务 2.x](../openspec/changes/align-listing-marketing-workflows/tasks.md)、[客源任务 1.x](../openspec/changes/align-customer-matching-boundaries/tasks.md)；KI-291、294–296。先完成可独立验收的下架快照/负责人读取，再做每次上架申请及范围内审批。KI-290 已修，只回归。 | 下架前后同一房源、旧批准重放被拒；签名本人/管理员与资源范围分别校验。普通 HTTP 到 Customer 的业主验证缺少执行关联时不能编造 run/session。用领域模块测试加受控链路验收；需迁移时仅按受管清单，不默认写开发库。 | 待执行 |
+| 2. 房源供给、客源读取 | 基于第 1 批，[房源任务 2.x](../openspec/changes/align-listing-marketing-workflows/tasks.md)、[客源任务 1.x](../openspec/changes/align-customer-matching-boundaries/tasks.md)；KI-291、294–296。先完成可独立验收的下架快照/负责人读取，再做每次上架申请及范围内审批。KI-290 已修，只回归。 | 下架前后同一房源、旧批准重放被拒；签名本人/管理员与资源范围分别校验。普通 HTTP 到 Customer 的业主验证缺少执行关联时不能编造 run/session。用领域模块测试加受控链路验收；需迁移时仅按受管清单，不默认写开发库。 | 已交付负责人下架快照与客源正式读范围；其余待实施，见下节 |
 | 3. 匹配、推荐、历史对比 | 依赖前两批和可信来源。[客源匹配](../openspec/changes/align-customer-matching-boundaries/tasks.md)、[推荐对比](../openspec/changes/align-recommendation-comparison-flow/tasks.md)；KI-297/298、303–306。 | 硬条件不能被评分抵消；区分待补输入/零候选/来源失败；选两套，旧报告不改写、失权拒绝。客户、Listing、Studio 及官方 A2A 联调分开报告。 | 待执行 |
 | 4. 营销、媒体、渠道回执 | 依赖第 1 批等待/续接在 Supervisor 及 Studio 实际接通（1.2/1.3，不在首批），以及第 2 批房源资格；[营销任务 3–4](../openspec/changes/align-listing-marketing-workflows/tasks.md)，KI-276/279、292/293、315/316。 | 候选不自动定稿、逐图重试与使用权、草稿确认不等于发布确认、未知不得冒充成功，撤权逐项处置。真实渠道测试另验。 | 待执行 |
 | 5. 带看、签约、交易、佣金与经营 | 依赖正式/临时身份、可信在售事实与状态通知。[销售与复盘设计](../openspec/changes/align-sales-followup-and-business-review/design.md)，KI-277/278、281/282、307/308、310/313/314。先按承载域补最小实施任务，再做登记、持久锁、三位候补、办结和逐笔实收。 | 同房源并发只留一主位；签约月统计按有效状态及原门店回算；原件权限与明细分离。不能用 `SOLD`、通用跟进或月汇总代替事实。 | 待拆分、未实施 |
@@ -39,4 +39,9 @@ jar tf common-a2a/target/common-a2a-1.0.0-SNAPSHOT.jar
 openspec validate align-listing-marketing-workflows --strict
 ```
 
-第二批先从 2.5/2.10 的下架事务与 KI-296 的受权读取切入：各自在领域测试中证明“不改归属、重试不重复、越权不返回”。本表不替代后续逐项实施回执。
+## 第二批：已交付的两个切片
+
+- 客源正式 HTTP 列表、详情、匹配、跟进/委托/收藏只读入口：`163a4909`，客源模块全套 75 项通过；上游另有 1 项真实 Docker/Nacos 测试因环境不满足而跳过。平台级管理员须具备本次精确 `.all`；其他经纪人按 owner（旧空值才按签名 BROKER）读取，越权匹配不发送下游调用。独立买方角色、门店型资源范围和历史产物未验收，KI-296 保留开放。
+- 房源下架：受权管理详情的 `version` 是业务行版本。负责人用 `POST /listings/{id}/delist` 提交 `{"requestId":"delist-01","expectedVersion":5,"reason":"业主要求暂停出售"}`。回执仅含房源、请求、当次状态流水、`OFFLINE` 及结果版本，不含证件或合同。传输重试保持原键和版本；旧 `PUT .../status` 不能代替此命令，真实下架或其重放会返回 `409 DELIST_COMMAND_REQUIRED`。
+- 负责人用 `GET /listings/{id}/delist/latest-snapshot` 查询最近一次真实下架的快照，区分 `AVAILABLE`、`NO_DELIST_RECORDED`、`HISTORY_INSUFFICIENT`。原草稿仍归原负责人，已下架资源不进入普通在售候选。非负责管理员下架因资源范围证据不足暂不放行，2.10、再上架比对/逐次审批仍未完成。
+- 验证：房源 8 组聚焦测试 62 项通过，含真实 Spring/H2 回滚、并发、旧周期回放等 7 项下架事务测试。首次测试发现流水未取回数据库主键，已修复生产 Mapper 并重跑全套。受管清单有 82 项，新增 `810` 的 SQL/check 摘要及 fresh/upgrade dry-run 验证通过；**部署使用前须经受管 runner 应用迁移**。本次没有写开发库、做 MySQL 联机迁移或部署。

@@ -57,6 +57,8 @@ public record ListingDetailResponse(
         /** 业务属性：createdAt。 */
         LocalDateTime createdAt,
         /** 业务属性：updatedAt。 */
-        LocalDateTime updatedAt
+        LocalDateTime updatedAt,
+        /** Business row version for conditional management commands, not the index revision. */
+        Long version
 ) {
 }

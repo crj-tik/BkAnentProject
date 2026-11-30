@@ -12,6 +12,11 @@ import java.util.Map;
 /** Only public RAG codes and sanitized schema fields may cross the domain HTTP boundary. */
 @RestControllerAdvice
 public class ListingRagExceptionHandler {
+    @ExceptionHandler(com.bkanent.listing.service.ListingDelistConflict.Failure.class)
+    public ResponseEntity<ApiResponse<Void>> delistConflict(com.bkanent.listing.service.ListingDelistConflict.Failure failure) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(ApiResponse.fail(failure.getMessage(), failure.getMessage()));
+    }
+
     @ExceptionHandler(RagException.class)
     public ResponseEntity<ApiResponse<Map<String, String>>> handle(RagException exception) {
         HttpStatus status = switch (exception.code()) {

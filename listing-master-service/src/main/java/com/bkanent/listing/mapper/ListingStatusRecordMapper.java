@@ -2,6 +2,7 @@ package com.bkanent.listing.mapper;
 
 import com.bkanent.listing.entity.ListingStatusRecordEntity;
 import org.apache.ibatis.annotations.Insert;
+import org.apache.ibatis.annotations.Options;
 
 /**
  * ListingStatusRecordMapper 状态历史数据访问接口。
@@ -15,5 +16,6 @@ public interface ListingStatusRecordMapper {
     @Insert("INSERT INTO listing_status_record (listing_id, from_status, to_status, action, reason, "
             + "operator_user_id, request_id) VALUES (#{listingId}, #{fromStatus}, #{toStatus}, #{action}, "
             + "#{reason}, #{operatorUserId}, #{requestId})")
+    @Options(useGeneratedKeys = true, keyProperty = "id", keyColumn = "id")
     int insert(ListingStatusRecordEntity entity);
 }
