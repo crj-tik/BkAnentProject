@@ -35,7 +35,8 @@
       "properties": {
         "listingRef": { "$ref": "#/$defs/ListingRef" },
         "purpose": {
-          "enum": ["MARKETING_DRAFT_CREATE", "MARKETING_DRAFT_CONFIRM"]
+          "enum": ["MARKETING_DRAFT_CREATE", "MARKETING_DRAFT_CONFIRM"],
+          "description": "区分草稿创建与确认两个读取时点，不表示房源可出售，也未编码样板宣传用途。"
         }
       },
       "additionalProperties": false
@@ -72,10 +73,92 @@
           "pattern": "^(?:[1-9][0-9]{0,13}(?:\\.[0-9]{1,2})?|0\\.(?:0[1-9]|[1-9][0-9]?))$",
           "description": "CNY 元，使用正十进制字符串，至多两位小数。"
         },
-        "listingStatus": { "const": "ON_SALE" },
+        "listingStatus": { "const": "ON_SALE", "description": "1.0 仅能传递真实的在售挂牌状态，不表示可新推荐或新带看。购房签约审核通过后的样板用途不能由此字段推断，也不得为返回样板快照填入不实状态。" },
         "facts": { "$ref": "#/$defs/PublicMarketingFacts" }
       },
       "additionalProperties": false
+    },
+    "DraftStatusSet": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": { "enum": ["PENDING_REVIEW", "ON_SALE", "OFFLINE", "SOLD"] }
+    },
+    "DraftOpaqueRef": {
+      "description": "内部受控引用，不是可下载 URL、凭据或对外展示值；解引用须复核对象、版本和当前授权。",
+      "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"
+    },
+    "DraftCandidateSearchInput": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "marketingUse": { "$ref": "#/$defs/DraftCandidate/properties/marketingUse" },
+        "includeStatuses": { "$ref": "#/$defs/DraftStatusSet" },
+        "excludeStatuses": { "$ref": "#/$defs/DraftStatusSet" },
+        "pageSize": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
+        "cursor": { "$ref": "#/$defs/DraftOpaqueRef" }
+      }
+    },
+    "DraftCandidate": {
+      "type": "object", "additionalProperties": false,
+      "required": ["listingRef", "listingStatus", "marketingUse", "listingVersion", "observedAt", "basisRef"],
+      "properties": {
+        "listingRef": { "$ref": "#/$defs/ListingRef" },
+        "listingStatus": { "$ref": "#/$defs/DraftStatusSet/items" },
+        "marketingUse": { "enum": ["FOR_SALE", "SHOWCASE", "COMPLETED_CASE"] },
+        "listingVersion": { "$ref": "#/$defs/AvailableSnapshot/properties/listingVersion" },
+        "observedAt": { "type": "string", "format": "date-time" },
+        "basisRef": { "$ref": "#/$defs/DraftOpaqueRef", "description": "当次用途所依据的权威资格记录引用；不传签约或过户材料。" }
+      },
+      "if": { "properties": { "marketingUse": { "const": "FOR_SALE" } } },
+      "then": { "properties": { "listingStatus": { "const": "ON_SALE" } } }
+    },
+    "DraftCandidateSearchResult": {
+      "type": "object", "required": ["items"], "additionalProperties": false,
+      "properties": {
+        "items": { "type": "array", "maxItems": 50, "uniqueItems": true, "items": { "$ref": "#/$defs/DraftCandidate" } },
+        "nextCursor": { "$ref": "#/$defs/DraftOpaqueRef" }
+      }
+    },
+    "DraftShowcaseUse": { "enum": ["SHOWCASE", "COMPLETED_CASE"] },
+    "DraftShowcaseSource": {
+      "allOf": [
+        { "$ref": "#/$defs/DraftCandidate" },
+        { "properties": { "marketingUse": { "$ref": "#/$defs/DraftShowcaseUse" } } }
+      ]
+    },
+    "DraftShowcaseReadInput": {
+      "type": "object", "additionalProperties": false, "required": ["listingRef", "purpose", "marketingUse"],
+      "properties": {
+        "listingRef": { "$ref": "#/$defs/ListingRef" },
+        "purpose": { "$ref": "#/$defs/SnapshotReadRequest/properties/purpose" },
+        "marketingUse": { "$ref": "#/$defs/DraftShowcaseUse" }
+      }
+    },
+    "DraftMaterialRef": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "projectionRef", "version", "contentHash"],
+      "properties": {
+        "kind": { "enum": ["TEXT", "PHOTO"] },
+        "projectionRef": { "$ref": "#/$defs/DraftOpaqueRef", "description": "仅引用该用途下可用的脱敏版本，不指向原件。" },
+        "version": { "type": "integer", "minimum": 1 },
+        "contentHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "DraftMaterials": {
+      "type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true,
+      "items": { "$ref": "#/$defs/DraftMaterialRef" }
+    },
+    "DraftShowcaseReadResult": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["status", "source", "materials"],
+          "properties": {
+            "status": { "const": "AVAILABLE" }, "source": { "$ref": "#/$defs/DraftShowcaseSource" },
+            "materials": { "$ref": "#/$defs/DraftMaterials" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["status"],
+          "properties": { "status": { "const": "UNAVAILABLE" } }
+        }
+      ]
     },
     "SnapshotReadResult": {
       "oneOf": [

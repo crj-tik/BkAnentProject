@@ -46,6 +46,53 @@
         "sourceId"
       ]
     },
+    "DemandVersionRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["demandRecordId", "version"],
+      "properties": {
+        "demandRecordId": { "$ref": "urn:bkanent:agent:supervised-workflow:1.0#/$defs/Id" },
+        "version": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "AuthorizedDemandUpdate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["demandRef", "registeredAt"],
+      "properties": {
+        "demandRef": { "$ref": "#/$defs/DemandVersionRef" },
+        "registeredAt": { "type": "string", "format": "date-time" },
+        "visibleDifference": { "type": "string", "maxLength": 2000, "pattern": "\\S" }
+      }
+    },
+    "DemandSelectionView": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "newerVisibleDemands"],
+      "properties": {
+        "reason": { "const": "NEWER_AUTHORIZED_DEMAND" },
+        "baselineDemandRef": { "$ref": "#/$defs/DemandVersionRef" },
+        "newerVisibleDemands": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/AuthorizedDemandUpdate" }
+        }
+      },
+      "description": "服务端提示草案，可作为共用 HumanWait.view 的 typed payload 数据；仅可包含当前有权读取的较新版本。不作为匹配成功结果或写入输入。"
+    },
+    "DemandSelectionAnswers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "selectedDemandRef": { "$ref": "#/$defs/DemandVersionRef" },
+        "criteria": { "$ref": "#/$defs/EffectiveCriteria" }
+      },
+      "oneOf": [
+        { "required": ["selectedDemandRef"] },
+        { "required": ["criteria"] }
+      ],
+      "description": "复用共用 HumanDecision.answers 的草案：选择本轮获准的精确需求版本或本轮明确条件，不能同时提交两者。授权、所选范围及实际确认需与服务端待办或可信会话证据核验。"
+    },
     "MatchRequest": {
       "type": "object",
       "additionalProperties": false,

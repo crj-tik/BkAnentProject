@@ -123,6 +123,215 @@
     }
   },
   "$defs": {
+    "DraftCandidateSearchInput": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "marketingUse": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftCandidate/properties/marketingUse" },
+        "includeStatuses": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftStatusSet" },
+        "excludeStatuses": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftStatusSet" },
+        "pageSize": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftCandidateSearchInput/properties/pageSize" },
+        "cursor": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftOpaqueRef" }
+      }
+    },
+    "DraftCandidateSearchResult": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftCandidateSearchResult" },
+    "DraftShowcasePlanInput": {
+      "type": "object", "additionalProperties": false, "required": ["listingRef", "marketingUse", "materials"],
+      "properties": {
+        "listingRef": { "$ref": "#/$defs/ListingRef" },
+        "marketingUse": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftShowcaseUse" },
+        "materials": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftMaterials" },
+        "previousRevision": { "$ref": "#/$defs/DraftRevisionRef", "description": "省略为新建；继续须提交原任务当前修订，服务端核对归属及版本。" }
+      }
+    },
+    "DraftShowcasePlanResult": {
+      "description": "已审非在售用途的内部摘要；不是渠道发布载荷。审核未通过不得返回此结果。",
+      "type": "object", "additionalProperties": false,
+      "required": ["revision", "source", "materials", "rightsReviewRef", "privacyReviewRef", "approvedAt", "allowListingBooking"],
+      "properties": {
+        "revision": { "$ref": "#/$defs/DraftRevisionRef" },
+        "source": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftShowcaseSource" },
+        "materials": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftMaterials" },
+        "rightsReviewRef": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftOpaqueRef" },
+        "privacyReviewRef": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftOpaqueRef" },
+        "approvedAt": { "$ref": "#/$defs/Timestamp" },
+        "allowListingBooking": { "const": false }
+      }
+    },
+    "DraftPlanVersion": {
+      "description": "营销方案版本，不是渠道发布确认。",
+      "type": "object", "additionalProperties": false, "required": ["planId", "planVersion"],
+      "properties": { "planId": { "$ref": "#/$defs/Id" }, "planVersion": { "$ref": "#/$defs/Version" } }
+    },
+    "DraftImageTarget": {
+      "type": "object", "additionalProperties": false, "required": ["plan", "draft"],
+      "properties": { "plan": { "$ref": "#/$defs/DraftPlanVersion" }, "draft": { "$ref": "#/$defs/DraftRevisionRef" } }
+    },
+    "DraftImageGenerationOrigin": {
+      "description": "批次发起时固定。只有 FROM_DRAFT 的成功项回到 sourceDraft 作候选；两个独立生成分支都没有目标草稿。",
+      "type": "object", "required": ["kind"], "unevaluatedProperties": false,
+      "oneOf": [
+        { "required": ["listingRef", "sourceDraft"], "properties": { "kind": { "const": "FROM_DRAFT" }, "listingRef": { "$ref": "#/$defs/ListingRef" }, "sourceDraft": { "$ref": "#/$defs/DraftImageTarget" } } },
+        { "required": ["listingRef"], "properties": { "kind": { "const": "INDEPENDENT_WITH_LISTING" }, "listingRef": { "$ref": "#/$defs/ListingRef" } } },
+        { "properties": { "kind": { "const": "INDEPENDENT" } } }
+      ]
+    },
+    "DraftImageVersion": {
+      "description": "imageUuid 标识作品，version 是该次实际生成、选用、审核或交付的确切版本；不是指向最新版的快照。",
+      "type": "object", "additionalProperties": false, "required": ["imageUuid", "version"],
+      "properties": {
+        "imageUuid": { "type": "string", "format": "uuid", "minLength": 36, "maxLength": 36, "pattern": "^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$" },
+        "version": { "$ref": "#/$defs/Version" }
+      }
+    },
+    "DraftDerivativeGrantApplicationInput": {
+      "description": "向直接源作品当前管理人申请。兼容仅给 UUID 的首次请求：用途从本次可信业务记录解析，不能确定时须补充，不按无限用途批准。被拒后调整用途重请须引用原拒绝决定。申请人取可信上下文；意向不是实际获准范围。",
+      "type": "object", "additionalProperties": false, "required": ["sourceImageUuid"],
+      "properties": {
+        "sourceImageUuid": { "$ref": "#/$defs/DraftImageVersion/properties/imageUuid" },
+        "requestedUse": { "type": "string", "maxLength": 500, "pattern": "\\S" },
+        "previousDecisionId": { "$ref": "#/$defs/Id" }
+      },
+      "dependentRequired": { "previousDecisionId": ["requestedUse"] }
+    },
+    "DraftDerivativeGrantDecisionInput": {
+      "description": "仅为已绑定申请的人工决定；实际办理人、申请和决定时间由服务端核实。",
+      "type": "object", "required": ["decision"], "unevaluatedProperties": false,
+      "oneOf": [
+        { "properties": { "decision": { "const": "APPROVE" } } },
+        { "required": ["reason"], "properties": { "decision": { "const": "REJECT" }, "reason": { "type": "string", "pattern": "\\S" } } }
+      ]
+    },
+    "DraftDerivativeGrantDecisionRecord": {
+      "description": "仅追加的服务端决定；applicationId 指向保存了申请人、直接源、当次用途及前次决定（如有）的不可变申请。拒绝不签发许可。",
+      "type": "object", "additionalProperties": false, "required": ["applicationId", "decisionId", "decidedByUserId", "decidedAt", "answer"],
+      "properties": {
+        "applicationId": { "$ref": "#/$defs/Id" }, "decisionId": { "$ref": "#/$defs/Id" },
+        "decidedByUserId": { "$ref": "#/$defs/Id" }, "decidedAt": { "$ref": "#/$defs/Timestamp" },
+        "answer": { "$ref": "#/$defs/DraftDerivativeGrantDecisionInput" }
+      }
+    },
+    "DraftDerivativeGrantRef": {
+      "type": "object", "additionalProperties": false, "required": ["grantId", "grantVersion"],
+      "properties": { "grantId": { "$ref": "#/$defs/Id" }, "grantVersion": { "$ref": "#/$defs/Version" } }
+    },
+    "DraftApprovedDerivativeUserGrant": {
+      "description": "管理人批准后的服务端回执。许可不设到期日，可显式撤回；同一用户可在同一源的获准范围内多次创作，不授予发布权。approvedScopeRef 指向本次不可变的用途范围；upstreamGrants 从根到直接源列出其实际依赖的上游许可版本，不含本次许可，原作无上游时为 []。回执不是持续有效的证明。",
+      "type": "object", "additionalProperties": false,
+      "required": ["grantId", "grantVersion", "decisionId", "sourceImageUuid", "granteeUserId", "approvedByUserId", "approvedAt", "approvedScopeRef", "upstreamGrants"],
+      "properties": {
+        "grantId": { "$ref": "#/$defs/Id" }, "grantVersion": { "$ref": "#/$defs/Version" }, "decisionId": { "$ref": "#/$defs/Id" },
+        "sourceImageUuid": { "$ref": "#/$defs/DraftImageVersion/properties/imageUuid" },
+        "granteeUserId": { "$ref": "#/$defs/Id" }, "approvedByUserId": { "$ref": "#/$defs/Id" }, "approvedAt": { "$ref": "#/$defs/Timestamp" },
+        "approvedScopeRef": { "$ref": "#/$defs/Id" },
+        "upstreamGrants": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/DraftDerivativeGrantRef" } }
+      }
+    },
+    "DraftPublishedDerivativeSummary": {
+      "description": "源作者只读视图的一行。必须先按关联及已发布状态过滤；预览引用仅可解析为该版成品，不能进入创作者工作区。",
+      "type": "object", "additionalProperties": false,
+      "required": ["image", "sourceImage", "creatorUserId", "title", "status", "publishedPreviewRef"],
+      "properties": {
+        "image": { "$ref": "#/$defs/DraftImageVersion" }, "sourceImage": { "$ref": "#/$defs/DraftImageVersion" },
+        "creatorUserId": { "$ref": "#/$defs/Id" }, "title": { "type": "string", "pattern": "\\S" },
+        "status": { "const": "PUBLISHED" }, "publishedPreviewRef": { "$ref": "#/$defs/Id" }
+      }
+    },
+    "DraftImageDerivativeRecord": {
+      "description": "受限的单条父子关系：成品新 UUID、直接源的实际版、实际创作者及本级许可版本。通过该许可的 upstreamGrants 可追到根；不能改挂源新版或由源作者读取草稿关系。",
+      "type": "object", "additionalProperties": false, "required": ["image", "sourceImage", "creatorUserId", "directGrant"],
+      "properties": {
+        "image": { "$ref": "#/$defs/DraftImageVersion" }, "sourceImage": { "$ref": "#/$defs/DraftImageVersion" },
+        "creatorUserId": { "$ref": "#/$defs/Id" }, "directGrant": { "$ref": "#/$defs/DraftDerivativeGrantRef" }
+      }
+    },
+    "DraftDerivativeGrantRevocation": {
+      "description": "服务端显式撤回事件。只接受当前直接源管理人对指定许可的撤回，保留原批准；effectiveAt 不是三天处置的起算依据。",
+      "type": "object", "additionalProperties": false, "required": ["revocationRef", "grant", "revokedByUserId", "effectiveAt"],
+      "properties": {
+        "revocationRef": { "$ref": "#/$defs/Id" }, "grant": { "$ref": "#/$defs/DraftDerivativeGrantRef" },
+        "revokedByUserId": { "$ref": "#/$defs/Id" }, "effectiveAt": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "DraftDerivativeRevocationImpact": {
+      "description": "服务端逐一记录依赖被撤许可的后代版本，不是源作者视图。未发布版本一律暂停保留；已发布版本通知有权办理人，notificationRef 不是实际失权处置凭据。",
+      "type": "object", "required": ["revocationRef", "image", "disposition"], "unevaluatedProperties": false,
+      "properties": { "revocationRef": { "$ref": "#/$defs/Id" }, "image": { "$ref": "#/$defs/DraftImageVersion" } },
+      "oneOf": [
+        { "properties": { "disposition": { "const": "UNPUBLISHED_PAUSED" } } },
+        { "required": ["notificationRef"], "properties": { "disposition": { "const": "PUBLISHED_NOTIFIED" }, "notificationRef": { "$ref": "#/$defs/Id" } } }
+      ]
+    },
+    "DraftImageVersions": {
+      "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/DraftImageVersion" }
+    },
+    "DraftImageGenerationItem": {
+      "description": "首次生成及自动重试的逐项结果。failures 按时间顺序逐次追加（可同码）；首个失败不是一次重试。失败项的预留图片标识不可解作可用成品。",
+      "type": "object", "additionalProperties": false, "required": ["image", "grantRefs", "status", "failures"],
+      "properties": {
+        "image": { "$ref": "#/$defs/DraftImageVersion" },
+        "grantRefs": { "type": "array", "uniqueItems": true, "items": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftOpaqueRef" }, "description": "该图版本实际依赖的授权记录引用；无此类依赖用空数组，不表示已获销售或发布许可。" },
+        "status": { "enum": ["SUCCEEDED", "FAILED_RETRYABLE", "FAILED_AWAITING_BROKER"] },
+        "failures": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["code", "failedAt"], "properties": { "code": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftOpaqueRef" }, "failedAt": { "$ref": "#/$defs/Timestamp" } } } },
+        "displayLabel": { "const": "AI示意图" }
+      },
+      "oneOf": [
+        { "properties": { "status": { "const": "SUCCEEDED" }, "failures": { "maxItems": 3 } }, "required": ["displayLabel"] },
+        { "properties": { "status": { "const": "FAILED_RETRYABLE" }, "failures": { "minItems": 1, "maxItems": 3 } }, "not": { "required": ["displayLabel"] } },
+        { "properties": { "status": { "const": "FAILED_AWAITING_BROKER" }, "failures": { "minItems": 4, "maxItems": 4 } }, "not": { "required": ["displayLabel"] } }
+      ]
+    },
+    "DraftImageBatchResult": {
+      "type": "object", "additionalProperties": false, "required": ["batchId", "origin", "items"],
+      "properties": {
+        "batchId": { "$ref": "#/$defs/Id" }, "origin": { "$ref": "#/$defs/DraftImageGenerationOrigin" },
+        "items": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/DraftImageGenerationItem" } }
+      }
+    },
+    "DraftImageSelection": {
+      "description": "经纪人明确选图绑定的输入，不是生成回调、送审或批准。服务端另记实际选用人和时间。",
+      "type": "object", "additionalProperties": false, "required": ["target", "selectedImages"],
+      "properties": { "target": { "$ref": "#/$defs/DraftImageTarget" }, "selectedImages": { "$ref": "#/$defs/DraftImageVersions" } }
+    },
+    "DraftImageBatchDecision": {
+      "description": "单独的经纪人决定。两种选择互斥；领域核对所选的每项确属该批次及相应状态。",
+      "type": "object", "required": ["batchId", "decision"], "properties": { "batchId": { "$ref": "#/$defs/Id" } }, "unevaluatedProperties": false,
+      "oneOf": [
+        { "required": ["failedImages"], "properties": { "decision": { "const": "MANUAL_RETRY_FAILED" }, "failedImages": { "$ref": "#/$defs/DraftImageVersions" } } },
+        { "required": ["selection"], "properties": { "decision": { "const": "SUBMIT_SELECTED_SUCCESSES" }, "selection": { "$ref": "#/$defs/DraftImageSelection" } } }
+      ]
+    },
+    "DraftImageUseDependency": {
+      "description": "一项具体的图片使用关系。channelTargetRef 解析到精确展示位置或外部账号；同图其他用途、目标或版本不是同一使用。",
+      "type": "object", "additionalProperties": false, "required": ["grantRef", "plan", "image", "marketingUse", "channel", "channelTargetRef"],
+      "properties": {
+        "grantRef": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftOpaqueRef" }, "plan": { "$ref": "#/$defs/DraftPlanVersion" },
+        "image": { "$ref": "#/$defs/DraftImageVersion" }, "marketingUse": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftCandidate/properties/marketingUse" },
+        "channel": { "enum": ["PLATFORM", "EXTERNAL"] }, "channelTargetRef": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftOpaqueRef" }
+      }
+    },
+    "DraftImageRevocationNotice": {
+      "description": "针对实际发布权失效事件、一次已发尝试的站内通知。affectedUses 只列经核实失权的具体使用；effectiveAt 是该项实际发布权失效时间。仅撤衍生权、退库或素材发布新版均不产生这份三天处置通知。",
+      "type": "object", "additionalProperties": false,
+      "required": ["revocationRef", "effectiveAt", "originalDueAt", "attemptId", "actualPublisherUserId", "affectedUses"],
+      "properties": {
+        "revocationRef": { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/DraftOpaqueRef" }, "effectiveAt": { "$ref": "#/$defs/Timestamp" }, "originalDueAt": { "$ref": "#/$defs/Timestamp" },
+        "attemptId": { "$ref": "#/$defs/Id" }, "actualPublisherUserId": { "$ref": "#/$defs/Id" }, "currentAssigneeUserId": { "$ref": "#/$defs/Id" },
+        "affectedUses": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/DraftImageUseDependency" } }
+      }
+    },
+    "DraftContinuationAudit": {
+      "description": "原任务的一次实际办理记录（服务端追加，不是接手人提交的身份声明）。撤权处置必须带原截止时间。",
+      "type": "object", "additionalProperties": false,
+      "required": ["taskId", "workKind", "originalInitiatorUserId", "currentAssigneeUserId", "actualHandlerUserId", "handledAt"],
+      "properties": {
+        "taskId": { "$ref": "#/$defs/Id" }, "workKind": { "enum": ["DRAFT", "PUBLISH_CONFIRM", "VERIFY_PUBLICATION", "REPUBLISH", "REVOCATION"] },
+        "originalInitiatorUserId": { "$ref": "#/$defs/Id" }, "currentAssigneeUserId": { "$ref": "#/$defs/Id" }, "actualHandlerUserId": { "$ref": "#/$defs/Id" },
+        "handledAt": { "$ref": "#/$defs/Timestamp" }, "originalDueAt": { "$ref": "#/$defs/Timestamp" },
+        "attemptId": { "$ref": "#/$defs/Id" }, "actualPublisherUserId": { "$ref": "#/$defs/Id" }
+      },
+      "dependentRequired": { "attemptId": ["actualPublisherUserId"], "actualPublisherUserId": ["attemptId"] },
+      "if": { "properties": { "workKind": { "const": "REVOCATION" } } }, "then": { "required": ["originalDueAt", "attemptId"] }
+    },
     "Id": {
       "type": "string",
       "minLength": 1,
@@ -198,7 +407,8 @@
           "$ref": "#/$defs/Sha256"
         },
         "status": {
-          "const": "ON_SALE"
+          "const": "ON_SALE",
+          "description": "记录来源快照的真实挂牌状态，不是可出售的承诺。1.0 不表达签约审核通过后的样板用途，不得把样板重标为在售以通过校验。"
         },
         "askingPrice": {
           "$ref": "#/$defs/MoneyCny"
@@ -375,6 +585,7 @@
           "$ref": "#/$defs/ListingRef"
         },
         "listingStatus": {
+          "description": "换房待办中已核实的挂牌状态。购房签约审核通过本身既不等于 SOLD，也不应单独触发样板草稿换房。",
           "enum": [
             "PENDING_REVIEW",
             "OFFLINE",

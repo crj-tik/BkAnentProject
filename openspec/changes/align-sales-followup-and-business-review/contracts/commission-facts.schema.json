@@ -5,6 +5,9 @@
   "description": "共用 A2A 信封内可复用的领域数据定义，不定义新的信封或动作。费用快照按用户提供图片配置广州买方和卖方各 1.5% 的默认值，不声明当前市场统一或法定费率。default 仅为注释，不自动填充请求。身份授权、人工决定、金额公式、侧别归属、原记录关联及去重均由服务端核验。",
   "oneOf": [
     { "$ref": "#/$defs/CommissionTerms" },
+    { "$ref": "#/$defs/PendingRateAdjustment" },
+    { "$ref": "#/$defs/ConfirmedRateAdjustment" },
+    { "$ref": "#/$defs/SubmittedVoidRefundRequest" },
     { "$ref": "#/$defs/PendingEntry" },
     { "$ref": "#/$defs/AdminConfirmedEntry" }
   ],
@@ -60,6 +63,82 @@
         "sellerStoreId": { "$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/Id" }
       }
     },
+    "Reason": { "type": "string", "minLength": 1, "pattern": "\\S" },
+    "RateAdjustmentFields": {
+      "type": "object",
+      "required": ["dealId", "expectedTermsVersion", "feeSide", "proposedRateBps", "reason"],
+      "properties": {
+        "dealId": { "$ref": "#/$defs/Id" },
+        "expectedTermsVersion": { "$ref": "#/$defs/Version" },
+        "feeSide": { "$ref": "#/$defs/FeeSide" },
+        "proposedRateBps": { "$ref": "#/$defs/RateBps" },
+        "reason": { "$ref": "#/$defs/Reason" }
+      }
+    },
+    "RateAdjustmentInput": {
+      "allOf": [{ "$ref": "#/$defs/RateAdjustmentFields" }],
+      "type": "object", "unevaluatedProperties": false,
+      "description": "经纪人提报单宗单侧费率；提报人来自可信上下文，不能用此输入修改全局默认。"
+    },
+    "RateAdjustmentData": {
+      "allOf": [{ "$ref": "#/$defs/RateAdjustmentFields" }],
+      "type": "object",
+      "required": ["adjustmentId", "version", "proposedByUserId", "proposedAt"],
+      "properties": {
+        "adjustmentId": { "$ref": "#/$defs/Id" },
+        "version": { "$ref": "#/$defs/Version" },
+        "proposedByUserId": { "$ref": "#/$defs/UserId" },
+        "proposedAt": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "PendingRateAdjustment": {
+      "allOf": [{ "$ref": "#/$defs/RateAdjustmentData" }],
+      "type": "object", "unevaluatedProperties": false,
+      "required": ["kind"],
+      "properties": { "kind": { "const": "RATE_ADJUSTMENT_PENDING" } }
+    },
+    "ConfirmedRateAdjustment": {
+      "allOf": [{ "$ref": "#/$defs/RateAdjustmentData" }],
+      "type": "object", "unevaluatedProperties": false,
+      "required": ["kind", "confirmationId", "reviewedVersion", "confirmedByUserId", "confirmedAt", "appliedTermsVersion"],
+      "properties": {
+        "kind": { "const": "RATE_ADJUSTMENT_CONFIRMED" },
+        "confirmationId": { "$ref": "#/$defs/Id" },
+        "reviewedVersion": { "$ref": "#/$defs/Version" },
+        "confirmedByUserId": { "$ref": "#/$defs/UserId" },
+        "confirmedAt": { "$ref": "#/$defs/Timestamp" },
+        "appliedTermsVersion": { "$ref": "#/$defs/Version" }
+      },
+      "description": "服务端确认回执，appliedTermsVersion 引用同宗成交的新费用快照；不是到账或退款事实。"
+    },
+    "VoidRefundRequestFields": {
+      "type": "object",
+      "required": ["dealId", "feeSide", "originalEntryId", "reason"],
+      "properties": {
+        "dealId": { "$ref": "#/$defs/Id" },
+        "feeSide": { "$ref": "#/$defs/FeeSide" },
+        "originalEntryId": { "$ref": "#/$defs/Id" },
+        "reason": { "$ref": "#/$defs/Reason" }
+      }
+    },
+    "VoidRefundRequestInput": {
+      "allOf": [{ "$ref": "#/$defs/VoidRefundRequestFields" }],
+      "type": "object", "unevaluatedProperties": false,
+      "description": "作废后例外退款申请；不接收实际退款发生字段或确认结果。申请角色及审批路径尚待确定。"
+    },
+    "SubmittedVoidRefundRequest": {
+      "allOf": [{ "$ref": "#/$defs/VoidRefundRequestFields" }],
+      "type": "object", "unevaluatedProperties": false,
+      "required": ["kind", "refundRequestId", "version", "requestedByUserId", "requestedAt"],
+      "properties": {
+        "kind": { "const": "VOID_REFUND_REQUEST_SUBMITTED" },
+        "refundRequestId": { "$ref": "#/$defs/Id" },
+        "version": { "$ref": "#/$defs/Version" },
+        "requestedByUserId": { "$ref": "#/$defs/UserId" },
+        "requestedAt": { "$ref": "#/$defs/Timestamp" }
+      },
+      "description": "服务端受理回执，不表示退款批准、完成或冲减业绩。"
+    },
     "EntryFields": {
       "type": "object",
       "required": ["dealId", "termsVersion", "feeSide", "entryType", "amountYuan", "currency", "unit", "occurredAt"],
@@ -73,9 +152,14 @@
         "unit": { "const": "YUAN" },
         "occurredAt": { "$ref": "#/$defs/Timestamp" },
         "originalEntryId": { "$ref": "#/$defs/Id" },
+        "voidRefundRequestId": { "$ref": "#/$defs/Id" },
         "evidenceRef": { "$ref": "#/$defs/Id" }
       },
       "allOf": [
+        {
+          "if": { "required": ["voidRefundRequestId"] },
+          "then": { "properties": { "entryType": { "const": "REFUND" } } }
+        },
         {
           "if": { "properties": { "entryType": { "enum": ["REFUND", "CORRECTION"] } }, "required": ["entryType"] },
           "then": { "required": ["originalEntryId"] }
