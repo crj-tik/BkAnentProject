@@ -56,7 +56,7 @@ class ListingManagementOutboxTest {
             try (var credentials = ListingRagCredentialContext.open(
                     new com.bkanent.common.rag.RagCredentialContext("test-access"))) {
         service.createListing(request); service.updateListing(11L,request);
-        service.updateStatus(11L,new ListingStatusUpdateRequest("ON_SALE"));
+        service.updateStatus(11L,new ListingStatusUpdateRequest("OFFLINE"));
         service.bindAssets(11L,new ListingAssetBindRequest(List.of("image"),List.of("floorplan"),List.of("video")));
         service.recognizeOcr(11L,new ListingOcrRecognizeRequest("certificateUrl","contractUrl"));
         service.verifyAuthenticity(11L,new ListingVerifyRequest("certificate","owner","provider"));

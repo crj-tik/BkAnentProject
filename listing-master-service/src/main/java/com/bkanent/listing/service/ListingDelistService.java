@@ -9,6 +9,7 @@ import com.bkanent.listing.entity.ListingStatusRecordEntity;
 import com.bkanent.listing.mapper.ListingMapper;
 import com.bkanent.listing.mapper.ListingStatusRecordMapper;
 import com.bkanent.listing.model.ListingDelistRequest;
+import com.bkanent.listing.model.ListingRelistPrecheckResponse;
 import com.bkanent.listing.rag.ListingRagOutbox;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -99,8 +100,7 @@ public class ListingDelistService {
         record.setRequestId(request.requestId());
         record.setReason(request.reason());
         history.insert(record);
-        BigDecimal price = listing.getAskingPriceYuan();
-        if (price == null && listing.getTotalPrice() != null) price = listing.getTotalPrice().movePointRight(4);
+        BigDecimal price = askingPriceYuan(listing.getAskingPriceYuan(), listing.getTotalPrice());
         jdbc.update("""
                 INSERT INTO listing_delist_snapshot(delist_record_id,listing_id,listing_version,owner_customer_id,
                    title,address,layout,area,asking_price_yuan) VALUES (?,?,?,?,?,?,?,?,?)
@@ -114,43 +114,84 @@ public class ListingDelistService {
 
     private static void requireOwner(ListingEntity listing, String operation) {
         if (listing == null || !Integer.valueOf(0).equals(listing.getDeleted())) throw new RagException(RagErrorCode.NOT_FOUND);
-        // Auth currently signs BROKER/STORE identities, not a Listing platform-wide resource scope.
-        // Neither the compatibility businessAdmin bit nor a generic .all grant proves that scope.
-        AuthzRequestScope.requireUserOrLegacyBrokerOwnership(listing.getOwnerUserId(), listing.getBrokerId(), operation, null);
+        requireOwner(listing.getOwnerUserId(), listing.getBrokerId(), operation);
+    }
+
+    private static void requireOwner(Long ownerUserId, Long brokerId, String operation) {
+        // Neither the compatibility businessAdmin bit nor a generic .all grant proves a resource scope.
+        AuthzRequestScope.requireUserOrLegacyBrokerOwnership(ownerUserId, brokerId, operation, null);
     }
 
     /** Owner-only management read, independently authorized from the command. Never fabricate missing old facts. */
     @Transactional(readOnly = true)
     public SnapshotResult latestSnapshot(long listingId) {
+        return readOwnedDraft(listingId).snapshot();
+    }
+
+    @Transactional(readOnly = true)
+    public ListingRelistPrecheckResponse relistPrecheck(long listingId) {
+        var row = readOwnedDraft(listingId);
+        return ListingRelistComparison.evaluate(listingId, row.status(), row.version(), row.draft(),
+                row.snapshot(), row.lastSaleRecordId());
+    }
+
+    /** Check ownership before touching history; recheck it in the same read view as the returned facts. */
+    private ManagedDraft readOwnedDraft(long listingId) {
         String operation = AuthzRequestScope.hasOperation("listing.read") ? "listing.read" : "listing.read.all";
         AuthzRequestScope.requireOperation(operation);
-        var listing = listings.selectById(listingId);
-        requireOwner(listing, operation);
-        // Start with the latest real transition, not the latest available snapshot (which may be older).
-        var rows = jdbc.query("""
-                SELECT r.id,s.listing_version,s.owner_customer_id,s.title,s.address,s.layout,s.area,s.asking_price_yuan
-                FROM listing_status_record r LEFT JOIN listing_delist_snapshot s
-                  ON s.delist_record_id=r.id AND s.listing_id=r.listing_id
-                WHERE r.listing_id=? AND r.from_status='ON_SALE' AND r.to_status='OFFLINE'
-                ORDER BY r.id DESC LIMIT 1
-                """, (rs, n) -> {
-            Long version = rs.getObject("listing_version", Long.class);
-            var facts = version == null ? null : new Facts(rs.getObject("owner_customer_id", Long.class),
-                    rs.getString("title"), rs.getString("address"), rs.getString("layout"),
-                    rs.getBigDecimal("area"), rs.getBigDecimal("asking_price_yuan"));
-            return new SnapshotResult(facts != null && facts.complete() ? "AVAILABLE" : "HISTORY_INSUFFICIENT",
-                    rs.getLong("id"), version, facts);
+        jdbc.query("""
+                SELECT l.owner_user_id,l.broker_id FROM listing_info l WHERE l.id=? AND l.deleted=0
+                """, rs -> {
+            if (!rs.next()) throw new RagException(RagErrorCode.NOT_FOUND);
+            requireOwner(rs.getObject("owner_user_id", Long.class), rs.getObject("broker_id", Long.class), operation);
+            return null;
         }, listingId);
-        if (!rows.isEmpty()) return rows.get(0);
-        // An imported OFFLINE row with no transition evidence is not proof it was never on sale.
-        boolean missing = "OFFLINE".equals(listing.getStatus()) && !Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM listing_status_record WHERE listing_id=?
-                       AND from_status='PENDING_REVIEW' AND to_status='OFFLINE')
-                   AND NOT EXISTS(SELECT 1 FROM listing_status_record WHERE listing_id=?
-                       AND (to_status='ON_SALE' OR from_status='ON_SALE'))
-                """, Boolean.class, listingId, listingId));
-        return new SnapshotResult(missing ? "HISTORY_INSUFFICIENT" : "NO_DELIST_RECORDED", null, null, null);
+        var rows = jdbc.query("""
+                SELECT l.owner_user_id,l.broker_id,l.status,l.version,l.owner_customer_id,l.title,l.address,l.layout,
+                       l.area,l.asking_price_yuan,l.total_price,r.id AS delist_id,s.listing_version AS snapshot_version,
+                       s.owner_customer_id AS old_owner,s.title AS old_title,s.address AS old_address,
+                       s.layout AS old_layout,s.area AS old_area,s.asking_price_yuan AS old_price,
+                       (SELECT MAX(h.id) FROM listing_status_record h WHERE h.listing_id=l.id
+                          AND (h.from_status='ON_SALE' OR h.to_status='ON_SALE')) AS last_sale_id,
+                       EXISTS(SELECT 1 FROM listing_status_record h WHERE h.listing_id=l.id
+                          AND h.from_status='PENDING_REVIEW' AND h.to_status='OFFLINE') AS pending_to_offline
+                FROM listing_info l
+                LEFT JOIN listing_status_record r ON r.id=(SELECT MAX(h.id) FROM listing_status_record h
+                          WHERE h.listing_id=l.id AND h.from_status='ON_SALE' AND h.to_status='OFFLINE')
+                LEFT JOIN listing_delist_snapshot s ON s.delist_record_id=r.id AND s.listing_id=l.id
+                WHERE l.id=? AND l.deleted=0
+                """, (rs, n) -> {
+            requireOwner(rs.getObject("owner_user_id", Long.class), rs.getObject("broker_id", Long.class), operation);
+            String status = rs.getString("status");
+            Long lastSaleId = rs.getObject("last_sale_id", Long.class);
+            Long delistId = rs.getObject("delist_id", Long.class);
+            Long snapshotVersion = rs.getObject("snapshot_version", Long.class);
+            var before = snapshotVersion == null ? null : new Facts(rs.getObject("old_owner", Long.class),
+                    rs.getString("old_title"), rs.getString("old_address"), rs.getString("old_layout"),
+                    rs.getBigDecimal("old_area"), rs.getBigDecimal("old_price"));
+            // Anchor on the transition, even if its snapshot is missing; never select an older complete snapshot.
+            String historyStatus;
+            if (delistId != null) {
+                historyStatus = before != null && before.complete() ? "AVAILABLE" : "HISTORY_INSUFFICIENT";
+            } else {
+                boolean firstOffline = rs.getBoolean("pending_to_offline") && lastSaleId == null;
+                historyStatus = "OFFLINE".equals(status) && !firstOffline ? "HISTORY_INSUFFICIENT" : "NO_DELIST_RECORDED";
+            }
+            var snapshot = new SnapshotResult(historyStatus, delistId, snapshotVersion, before);
+            var draft = new Facts(rs.getObject("owner_customer_id", Long.class), rs.getString("title"),
+                    rs.getString("address"), rs.getString("layout"), rs.getBigDecimal("area"),
+                    askingPriceYuan(rs.getBigDecimal("asking_price_yuan"), rs.getBigDecimal("total_price")));
+            return new ManagedDraft(status, rs.getObject("version", Long.class), draft, snapshot, lastSaleId);
+        }, listingId);
+        if (rows.isEmpty()) throw new RagException(RagErrorCode.NOT_FOUND);
+        return rows.get(0);
     }
+
+    private static BigDecimal askingPriceYuan(BigDecimal yuan, BigDecimal legacyWan) {
+        return yuan != null || legacyWan == null ? yuan : legacyWan.movePointRight(4);
+    }
+
+    private record ManagedDraft(String status, Long version, Facts draft, SnapshotResult snapshot, Long lastSaleRecordId) { }
 
     public record Receipt(long listingId, String requestId, long delistRecordId, String status, long resultingVersion) { }
     public record SnapshotResult(String status, Long delistRecordId, Long listingVersion, Facts facts) { }

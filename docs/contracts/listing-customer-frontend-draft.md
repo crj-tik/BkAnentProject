@@ -14,7 +14,10 @@
 | GET `/listings/{id}` | 路径 id | `ListingDetail` |
 | GET `/listings/search` | 可选 query：`keyword,status,brokerId,minArea,maxArea,minTotalPrice,maxTotalPrice,verifiedOnly` | `ListingDetail[]` |
 | GET `/listings` | 可选 query `keyword`，默认空串 | `ListingSummary[]` |
-| PUT `/listings/{id}/status` | `{status}` | `ListingDetail` |
+| PUT `/listings/{id}/status` | `{status}` | 允许的变更仍返回 `ListingDetail`；实际从待上架或已下架转入在售返回 `409 LISTING_APPROVAL_REQUIRED`，不能直接发布 |
+| POST `/listings/{id}/delist` | `{requestId,expectedVersion,reason?}` | 下架窄回执；操作人、原流水和业务行版本绑定到本次真实下架 |
+| GET `/listings/{id}/delist/latest-snapshot` | 路径 id，无 body | 最近真实下架快照，或历史不足/无下架记录 |
+| GET `/listings/{id}/relist/precheck` | 路径 id（int64），无 body、无查询参数 | [再次上架预检响应 Schema](listing-relist-precheck.schema.json)；只读，不受理申请或批准上架 |
 | PUT `/listings/{id}/assets` | `{imageUrls,floorPlanUrls,videoUrls}`，各为字符串数组 | `ListingDetail` |
 | POST `/listings/{id}/assets/legacy-register` | 路径 id；无 body | integer |
 | DELETE `/listings/assets/{assetId}` | 路径 assetId | null |
@@ -35,6 +38,27 @@
 `ListingComparisonCreateRequest={contractVersion:string,refs:ListingSourceVersionRef[],includeConclusion:boolean}`；`contractVersion` 为 `domain-parallel-v1`，`refs` 为 2–6 项且来源身份不能重复。每项为 `{listingRef:{sourceSystem:string,sourceId:string},expectedRevision:string}`，比较创建时 `expectedRevision` 必填且非空；`includeConclusion` 省略时 Java 原始类型默认为 `false`。
 
 授权服务使用 `listing.create`、`listing.read`/`listing.read.all`、`listing.update.own`/`listing.update.all` 等具体操作和资源归属校验；比较创建与读取分别使用 `compare.report.create` 和 `compare.report.read.own`。比较请求和响应的字段仍须按 [请求模型](../../common/src/main/java/com/bkanent/common/listing/ListingComparisonCreateRequest.java) 与 [响应模型](../../listing-master-service/src/main/java/com/bkanent/listing/comparison/model/ListingComparisonReportResponse.java) 核对。
+
+### 再次上架预检（管理读）
+
+`GET /listings/11/relist/precheck` 不接收客户端快照、业主或负责人。服务端校验当前负责人后，将草稿与最近一次真实 `ON_SALE → OFFLINE` 时的快照比较。读权限与下架快照管理读相同：只有当前负责人（仅当历史行未填 `owner_user_id` 时才用可信 `BROKER` 回退）可见这些差异。非负责人没有经验证的房源管理范围时不返回任何差异。不存在、未认证、无权属于 HTTP 错误，不冒充“历史不足”。
+
+| `data.result` | 页面含义 |
+| --- | --- |
+| `FIRST_APPLICATION_REQUIRED` | 应走首次申请，不是再次上架许可。仅有从待上架撤回到 `OFFLINE` 且无在售记录的历史也可能属此类。 |
+| `NOT_APPLICABLE` | 当前状态不适用此次预检，例如已在售或已成交。 |
+| `HISTORY_INSUFFICIENT` | 缺少或无法核实本周期的历史基线；不使用当前草稿或更早周期的快照补造。 |
+| `OWNER_ADJUSTMENT_REQUIRED` | 当前业主关联缺失或与快照不一致，且无法验证本周期换绑；其他基础差异仍列出。 |
+| `CURRENT_FACTS_INVALID` | 当前资料未满足比对要求，查看 `issues`。 |
+| `BASIC_FACTS_CHANGED` / `UNCHANGED` | 仅基础资料变化或本地可比较资料一致。都不代表管理员已批准、业主档案已通过 Customer 核实或房源已在售。 |
+
+例如，若其他资料未变、挂牌价从 320 万元降至 310 万元，可得到：
+
+```json
+{"success":true,"code":"0","message":"OK","data":{"listingId":"11","listingStatus":"OFFLINE","listingVersion":"7","delistRecordId":"42","snapshotVersion":"5","result":"BASIC_FACTS_CHANGED","differences":[{"field":"askingPriceYuan","before":"3200000","after":"3100000"}],"issues":[]}}
+```
+
+`listingVersion` 是读取时的业务行版本，`snapshotVersion` 是当次下架前版本；ID 和版本在本接口用十进制字符串。差异仅含业主档案 ID、标题、地址、户型、面积（平方米）和挂牌价（元）；未知为 `null`，不得把差异用于自动改资料。刷新只重新比对，不创建申请、不写状态或索引。旧 `PUT /listings/{id}/status` 不能替代逐次审核；正式申请和批准接口尚待接入，不应将预检响应转为“已提交”。
 
 ## 客户
 

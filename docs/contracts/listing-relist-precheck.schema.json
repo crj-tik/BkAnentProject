@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bkanent:http:listing-relist-precheck:1.0",
+  "title": "房源再上架只读预检 HTTP 成功响应",
+  "description": "GET /listings/{id}/relist/precheck，无请求体。data.result 是资料比对结论，不是审批决定、可执行许可或上架回执。权限、资源归属与数据一致性由服务端校验；非 200 响应见接口说明。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["success", "code", "message", "data"],
+  "properties": {
+    "success": { "const": true },
+    "code": { "const": "0" },
+    "message": { "const": "OK" },
+    "data": { "$ref": "#/$defs/Precheck" }
+  },
+  "$defs": {
+    "Id": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+    "Version": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+    "Field": { "enum": ["ownerCustomerId", "title", "address", "layout", "areaSquareMetres", "askingPriceYuan"] },
+    "DecimalOrNull": { "type": ["string", "null"], "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$" },
+    "Difference": {
+      "type": "object", "additionalProperties": false,
+      "required": ["field", "before", "after"],
+      "properties": { "field": { "$ref": "#/$defs/Field" }, "before": { "type": ["string", "null"] }, "after": { "type": ["string", "null"] } },
+      "allOf": [
+        {
+          "if": { "properties": { "field": { "enum": ["areaSquareMetres", "askingPriceYuan"] } } },
+          "then": { "properties": { "before": { "$ref": "#/$defs/DecimalOrNull" }, "after": { "$ref": "#/$defs/DecimalOrNull" } } }
+        },
+        {
+          "if": { "properties": { "field": { "const": "ownerCustomerId" } } },
+          "then": { "properties": { "before": { "type": ["string", "null"], "pattern": "^-?[0-9]+$" }, "after": { "type": ["string", "null"], "pattern": "^-?[0-9]+$" } } }
+        }
+      ]
+    },
+    "Issue": {
+      "type": "object", "additionalProperties": false, "required": ["field", "code"],
+      "properties": { "field": { "$ref": "#/$defs/Field" }, "code": { "enum": ["MISSING", "INVALID", "REBIND_NOT_VERIFIED"] } },
+      "if": { "properties": { "code": { "const": "REBIND_NOT_VERIFIED" } } },
+      "then": { "properties": { "field": { "const": "ownerCustomerId" } } }
+    },
+    "Precheck": {
+      "type": "object", "additionalProperties": false,
+      "required": ["listingId", "listingStatus", "listingVersion", "delistRecordId", "snapshotVersion", "result", "differences", "issues"],
+      "properties": {
+        "listingId": { "$ref": "#/$defs/Id" }, "listingStatus": { "type": ["string", "null"] },
+        "listingVersion": { "anyOf": [{ "$ref": "#/$defs/Version" }, { "type": "null" }] },
+        "delistRecordId": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
+        "snapshotVersion": { "anyOf": [{ "$ref": "#/$defs/Version" }, { "type": "null" }] },
+        "result": { "enum": ["FIRST_APPLICATION_REQUIRED", "NOT_APPLICABLE", "HISTORY_INSUFFICIENT", "OWNER_ADJUSTMENT_REQUIRED", "CURRENT_FACTS_INVALID", "BASIC_FACTS_CHANGED", "UNCHANGED"] },
+        "differences": { "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/Difference" } },
+        "issues": { "type": "array", "items": { "$ref": "#/$defs/Issue" } }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "result": { "enum": ["UNCHANGED", "BASIC_FACTS_CHANGED"] } } },
+          "then": { "properties": { "listingStatus": { "const": "OFFLINE" }, "listingVersion": { "$ref": "#/$defs/Version" }, "delistRecordId": { "$ref": "#/$defs/Id" }, "snapshotVersion": { "$ref": "#/$defs/Version" }, "issues": { "maxItems": 0 } } }
+        },
+        { "if": { "properties": { "result": { "const": "UNCHANGED" } } }, "then": { "properties": { "differences": { "maxItems": 0 } } } },
+        { "if": { "properties": { "result": { "const": "BASIC_FACTS_CHANGED" } } }, "then": { "properties": { "differences": { "minItems": 1, "items": { "properties": { "field": { "not": { "const": "ownerCustomerId" } } } } } } } }
+      ]
+    }
+  }
+}

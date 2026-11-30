@@ -32,6 +32,7 @@ import com.bkanent.listing.model.ListingStatusUpdateRequest;
 import com.bkanent.listing.model.ListingUpsertRequest;
 import com.bkanent.listing.model.ListingVerifyRequest;
 import com.bkanent.listing.search.ListingKnowledgeDocumentAssembler;
+import com.bkanent.listing.service.ListingApprovalRequiredException;
 import com.bkanent.listing.service.ListingAssetService;
 import com.bkanent.listing.service.ListingCommandReceiptService;
 import com.bkanent.listing.service.ListingDomainService;
@@ -417,8 +418,8 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     }
 
     /**
-     * 更新房源状态：状态机校验（非法跳转拒绝且数据不变；同状态 no-op 不写历史）、
-     * 上架资料校验、版本条件写与追加状态历史同事务。
+     * 旧状态入口不授予上架审批，也不能替代在售房源的下架命令。
+     * 其余合法变更在同一事务内按版本更新并追加状态历史。
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -446,7 +447,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
             throw new IllegalArgumentException("非法房源状态跳转: " + current + " -> " + target);
         }
         if (ListingStatusEnum.ON_SALE.name().equals(target)) {
-            requireListable(entity);
+            throw new ListingApprovalRequiredException();
         }
         entity.setStatus(target);
         updateWithVersion(entity);
@@ -786,42 +787,10 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     }
 
     /**
-     * 上架资料校验：标题/地址/户型非空、面积大于零、挂牌价大于零
-     * （asking 为空但 total_price 大于零时用 total_price×10000 补齐）；
-     * 不校验合同、委托、审批或核验状态。
-     */
-    private void requireListable(ListingEntity entity) {
-        List<String> missing = new ArrayList<>();
-        if (!StringUtils.hasText(entity.getTitle())) {
-            missing.add("标题");
-        }
-        if (!StringUtils.hasText(entity.getAddress())) {
-            missing.add("地址");
-        }
-        if (!StringUtils.hasText(entity.getLayout())) {
-            missing.add("户型");
-        }
-        if (entity.getArea() == null || entity.getArea().signum() <= 0) {
-            missing.add("面积");
-        }
-        if (entity.getAskingPriceYuan() == null && entity.getTotalPrice() != null
-                && entity.getTotalPrice().signum() > 0) {
-            entity.setAskingPriceYuan(entity.getTotalPrice().multiply(YUAN_PER_WAN));
-        }
-        if (entity.getAskingPriceYuan() == null || entity.getAskingPriceYuan().signum() <= 0) {
-            missing.add("挂牌价");
-        }
-        if (!missing.isEmpty()) {
-            throw new IllegalArgumentException("房源缺少有效上架资料: " + String.join("、", missing));
-        }
-    }
-
-    /**
      * 目标状态对应的动作编码。
      */
     private static String actionFor(String target) {
         return switch (target) {
-            case "ON_SALE" -> "LIST";
             case "OFFLINE" -> "DELIST";
             case "SOLD" -> "SOLD_CONFIRM";
             default -> "STATUS_CHANGE";

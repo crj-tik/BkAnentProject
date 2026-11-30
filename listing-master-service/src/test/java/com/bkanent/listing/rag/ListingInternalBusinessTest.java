@@ -2,6 +2,8 @@ package com.bkanent.listing.rag;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.AuthRagPrincipal;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
@@ -13,6 +15,7 @@ import com.bkanent.listing.mapper.ListingPriceRecordMapper;
 import com.bkanent.listing.mapper.ListingStatusRecordMapper;
 import com.bkanent.listing.model.ListingStatusUpdateRequest;
 import com.bkanent.listing.model.ListingUpsertRequest;
+import com.bkanent.listing.service.ListingApprovalRequiredException;
 import com.bkanent.listing.service.ListingAssetService;
 import com.bkanent.listing.service.ListingCommandReceiptService;
 import com.bkanent.listing.service.ListingDomainService;
@@ -228,38 +231,34 @@ class ListingInternalBusinessTest {
     }
 
     @Test
-    void legalStatusTransitionWritesHistoryAndBumpsVersion() {
+    void saleToSoldWritesHistoryAndBumpsVersion() {
         var domain = mock(ListingDomainService.class);
         var outbox = mock(ListingRagOutbox.class);
         var statusMapper = mock(ListingStatusRecordMapper.class);
-        var entity = listing("PENDING_REVIEW", BigDecimal.valueOf(100000L), BigDecimal.TEN);
+        var entity = listing("ON_SALE", BigDecimal.valueOf(100000L), BigDecimal.TEN);
         when(domain.getById(11L)).thenReturn(entity);
         when(domain.update(any(ListingEntity.class), any())).thenReturn(true);
         var service = service(domain, outbox, identity(), mock(CustomerProfileVerifyClient.class),
                 mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class), statusMapper);
         try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-            var response = service.updateStatus(11L, new ListingStatusUpdateRequest("ON_SALE"));
-            assertEquals("ON_SALE", response.status());
+            var response = service.updateStatus(11L, new ListingStatusUpdateRequest("SOLD"));
+            assertEquals("SOLD", response.status());
         }
         assertEquals(1L, entity.getVersion());
         var status = ArgumentCaptor.forClass(ListingStatusRecordEntity.class);
         verify(statusMapper).insert(status.capture());
-        assertEquals("PENDING_REVIEW", status.getValue().getFromStatus());
-        assertEquals("ON_SALE", status.getValue().getToStatus());
-        assertEquals("LIST", status.getValue().getAction());
+        assertEquals("ON_SALE", status.getValue().getFromStatus());
+        assertEquals("SOLD", status.getValue().getToStatus());
+        assertEquals("SOLD_CONFIRM", status.getValue().getAction());
         verify(outbox).publishCurrent(11L);
     }
 
     @Test
-    void illegalStatusJumpsAreRejectedWithoutChangingData() {
+    void legacyStatusMatrixRequiresApprovalForDirectSaleAndOnlyWritesAllowedTransitions() {
         for (String from : List.of("PENDING_REVIEW", "ON_SALE", "OFFLINE", "SOLD")) {
             for (String to : List.of("PENDING_REVIEW", "ON_SALE", "OFFLINE", "SOLD")) {
-                boolean legal = switch (from) {
-                    case "PENDING_REVIEW" -> to.equals("ON_SALE") || to.equals("OFFLINE");
-                    case "ON_SALE" -> to.equals("OFFLINE") || to.equals("SOLD");
-                    case "OFFLINE" -> to.equals("ON_SALE");
-                    default -> false;
-                };
+                boolean writesStatus = (from.equals("PENDING_REVIEW") && to.equals("OFFLINE"))
+                        || (from.equals("ON_SALE") && to.equals("SOLD"));
                 var domain = mock(ListingDomainService.class);
                 var outbox = mock(ListingRagOutbox.class);
                 var statusMapper = mock(ListingStatusRecordMapper.class);
@@ -273,22 +272,24 @@ class ListingInternalBusinessTest {
                         var failure = assertThrows(com.bkanent.listing.service.ListingDelistConflict.Failure.class,
                                 () -> service.updateStatus(11L, new ListingStatusUpdateRequest(to)));
                         assertEquals("DELIST_COMMAND_REQUIRED", failure.getMessage());
-                        assertEquals(from, entity.getStatus());
-                        assertEquals(0L, entity.getVersion());
-                        verify(statusMapper, never()).insert(any(ListingStatusRecordEntity.class));
-                        verify(outbox, never()).publishCurrent(any());
-                    } else if (legal || from.equals(to)) {
+                    } else if (to.equals("ON_SALE") && (from.equals("PENDING_REVIEW") || from.equals("OFFLINE"))) {
+                        var failure = assertThrows(ListingApprovalRequiredException.class,
+                                () -> service.updateStatus(11L, new ListingStatusUpdateRequest(to)));
+                        assertEquals("LISTING_APPROVAL_REQUIRED", failure.getMessage());
+                    } else if (writesStatus || from.equals(to)) {
                         assertEquals(to, service.updateStatus(11L, new ListingStatusUpdateRequest(to)).status());
                     } else {
                         assertThrows(IllegalArgumentException.class,
                                 () -> service.updateStatus(11L, new ListingStatusUpdateRequest(to)));
                     }
                 }
-                if (!legal && !from.equals(to)) {
+                if (!writesStatus) {
                     assertEquals(0L, entity.getVersion());
                     assertEquals(from, entity.getStatus());
-                    verify(statusMapper, never()).insert(any(ListingStatusRecordEntity.class));
-                    verify(outbox, never()).publishCurrent(any());
+                    verify(domain, never()).update(any(), any());
+                    verifyNoInteractions(statusMapper);
+                    verify(outbox).lock(11L);
+                    verifyNoMoreInteractions(outbox);
                 }
             }
         }
@@ -314,36 +315,34 @@ class ListingInternalBusinessTest {
     }
 
     @Test
-    void listingWithoutCompletePresentationDataIsRejected() {
-        var domain = mock(ListingDomainService.class);
-        var statusMapper = mock(ListingStatusRecordMapper.class);
-        var entity = listing("PENDING_REVIEW", null, null);
-        entity.setTitle(null);
-        when(domain.getById(11L)).thenReturn(entity);
-        var service = service(domain, mock(ListingRagOutbox.class), identity(), mock(CustomerProfileVerifyClient.class),
-                mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class), statusMapper);
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-            var failure = assertThrows(IllegalArgumentException.class,
-                    () -> service.updateStatus(11L, new ListingStatusUpdateRequest("ON_SALE")));
-            assertTrue(failure.getMessage().contains("标题"));
-        }
-        assertEquals("PENDING_REVIEW", entity.getStatus());
-        verify(statusMapper, never()).insert(any(ListingStatusRecordEntity.class));
-    }
-
-    @Test
-    void listingBackfillsAskingPriceFromWanProjectionWhenListing() {
+    void directSaleRequiresApprovalWithoutValidatingPresentationOrBackfillingPrice() {
         var domain = mock(ListingDomainService.class);
         var entity = listing("PENDING_REVIEW", null, BigDecimal.TEN);
+        entity.setTitle(null);
         when(domain.getById(11L)).thenReturn(entity);
-        when(domain.update(any(ListingEntity.class), any())).thenReturn(true);
         var service = service(domain, mock(ListingRagOutbox.class), identity(), mock(CustomerProfileVerifyClient.class),
                 mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class),
                 mock(ListingStatusRecordMapper.class));
         try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-            assertEquals("ON_SALE", service.updateStatus(11L, new ListingStatusUpdateRequest("ON_SALE")).status());
+            var failure = assertThrows(ListingApprovalRequiredException.class,
+                    () -> service.updateStatus(11L, new ListingStatusUpdateRequest("ON_SALE")));
+            assertEquals("LISTING_APPROVAL_REQUIRED", failure.getMessage());
         }
-        assertEquals(new BigDecimal("100000"), entity.getAskingPriceYuan());
+        assertNull(entity.getAskingPriceYuan());
+    }
+
+    @Test
+    void directSaleByAnotherBrokerIsDeniedBeforeApprovalCheck() {
+        var domain = mock(ListingDomainService.class);
+        when(domain.getById(11L)).thenReturn(listing("OFFLINE", BigDecimal.valueOf(100000L), BigDecimal.TEN));
+        var service = service(domain, mock(ListingRagOutbox.class), identity(), mock(CustomerProfileVerifyClient.class),
+                mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class),
+                mock(ListingStatusRecordMapper.class));
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 99L))) {
+            var failure = assertThrows(AuthzException.class,
+                    () -> service.updateStatus(11L, new ListingStatusUpdateRequest("ON_SALE")));
+            assertEquals(AuthzErrorCode.PERMISSION_DENIED, failure.code());
+        }
     }
 
     @Test

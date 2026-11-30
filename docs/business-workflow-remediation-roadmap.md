@@ -39,9 +39,10 @@ jar tf common-a2a/target/common-a2a-1.0.0-SNAPSHOT.jar
 openspec validate align-listing-marketing-workflows --strict
 ```
 
-## 第二批：已交付的两个切片
+## 第二批：已交付的领域切片
 
 - 客源正式 HTTP 列表、详情、匹配、跟进/委托/收藏只读入口：`163a4909`，客源模块全套 75 项通过；上游另有 1 项真实 Docker/Nacos 测试因环境不满足而跳过。平台级管理员须具备本次精确 `.all`；其他经纪人按 owner（旧空值才按签名 BROKER）读取，越权匹配不发送下游调用。独立买方角色、门店型资源范围和历史产物未验收，KI-296 保留开放。
 - 房源下架：受权管理详情的 `version` 是业务行版本。负责人用 `POST /listings/{id}/delist` 提交 `{"requestId":"delist-01","expectedVersion":5,"reason":"业主要求暂停出售"}`。回执仅含房源、请求、当次状态流水、`OFFLINE` 及结果版本，不含证件或合同。传输重试保持原键和版本；旧 `PUT .../status` 不能代替此命令，真实下架或其重放会返回 `409 DELIST_COMMAND_REQUIRED`。
 - 负责人用 `GET /listings/{id}/delist/latest-snapshot` 查询最近一次真实下架的快照，区分 `AVAILABLE`、`NO_DELIST_RECORDED`、`HISTORY_INSUFFICIENT`。原草稿仍归原负责人，已下架资源不进入普通在售候选。非负责管理员下架因资源范围证据不足暂不放行，2.10、再上架比对/逐次审批仍未完成。
 - 验证：房源 8 组聚焦测试 62 项通过，含真实 Spring/H2 回滚、并发、旧周期回放等 7 项下架事务测试。首次测试发现流水未取回数据库主键，已修复生产 Mapper 并重跑全套。受管清单有 82 项，新增 `810` 的 SQL/check 摘要及 fresh/upgrade dry-run 验证通过；**部署使用前须经受管 runner 应用迁移**。本次没有写开发库、做 MySQL 联机迁移或部署。
+- 再次上架预检（2.6 部分）：`GET /listings/{id}/relist/precheck` 返回最近真实下架与当前草稿的受权字段差异，参见[管理读说明与示例](contracts/listing-customer-frontend-draft.md#再次上架预检管理读)。70 项房源聚焦回归通过，含新预检 H2/MockMvc 和旧状态端点 HTTP 409 用例；七种实际成功响应逐一通过 Draft 2020-12 Schema，另验证十个反例。旧 PUT 的 `PENDING_REVIEW/OFFLINE → ON_SALE` 已关闭。正式受理申请、提交时复比、换绑证据及审核执行尚未接通；暂不能用预检或原 PUT 上架。此次未新增或执行迁移。

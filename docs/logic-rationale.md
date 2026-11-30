@@ -1815,7 +1815,9 @@
 
 **关联**：LR-196、LR-197、KI-294、KI-295。
 
-**已实现的负责人下架切片（2026-11-30）**：[ListingDelistService](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingDelistService.java) 将真实在售下架和仍可编辑的主档分开。精确重试先按当前归属重新授权，再返回同一流水 ID 及提交后的版本，不返回新周期的详情；旧的无版本状态请求不能旁路。没有可验证房源管理范围的非负责人拒绝下架。后续换绑、上架比对与管理员正向范围另验。
+**已实现的负责人下架切片（2026-11-30）**：[ListingDelistService](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingDelistService.java) 将真实在售下架和仍可编辑的主档分开。精确重试先按当前归属重新授权，再返回同一流水 ID 及提交后的版本，不返回新周期的详情；旧的无版本状态请求不能旁路。没有可验证房源管理范围的非负责人拒绝下架。后续换绑及管理员正向范围另验。
+
+**再次上架的只读预检（2026-11-30）**：`/listings/{id}/relist/precheck` 先验证签名操作及当前归属，再在一条查询中读取并重验归属、本版草稿和最近下架周期。历史缺失或矛盾不放行；只有基础资料变化仍展示前后值，业主变化/解绑不隐去其余差异。`UNCHANGED` 仅代表本地事实一致，不证明业主现时获准或审核完成；旧状态入口不能用这一结果或直接请求恢复在售。参见[HTTP 字段契约](contracts/listing-relist-precheck.schema.json)。
 
 ## LR-199 客源私有归属与匹配交付的业务边界
 

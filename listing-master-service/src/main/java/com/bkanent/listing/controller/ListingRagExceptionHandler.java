@@ -2,6 +2,8 @@ package com.bkanent.listing.controller;
 
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.common.rag.RagException;
+import com.bkanent.listing.service.ListingApprovalRequiredException;
+import com.bkanent.listing.service.ListingDelistConflict;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -12,8 +14,8 @@ import java.util.Map;
 /** Only public RAG codes and sanitized schema fields may cross the domain HTTP boundary. */
 @RestControllerAdvice
 public class ListingRagExceptionHandler {
-    @ExceptionHandler(com.bkanent.listing.service.ListingDelistConflict.Failure.class)
-    public ResponseEntity<ApiResponse<Void>> delistConflict(com.bkanent.listing.service.ListingDelistConflict.Failure failure) {
+    @ExceptionHandler({ListingDelistConflict.Failure.class, ListingApprovalRequiredException.class})
+    public ResponseEntity<ApiResponse<Void>> listingConflict(RuntimeException failure) {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(ApiResponse.fail(failure.getMessage(), failure.getMessage()));
     }
 
