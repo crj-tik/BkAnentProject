@@ -3,6 +3,8 @@ package com.bkanent.listing.controller;
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.listing.model.ListingApplicationRequest;
 import com.bkanent.listing.model.ListingApplicationResponse;
+import com.bkanent.listing.model.ListingApplicationReviewRequest;
+import com.bkanent.listing.model.ListingApplicationReviewResponse;
 import com.bkanent.listing.service.ListingApplicationService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -36,5 +38,18 @@ public class ListingApplicationController {
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<ApiResponse<Void>> invalidBody() {
         return ResponseEntity.badRequest().body(ApiResponse.fail("INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+    }
+
+    @PostMapping("/{applicationId}/review")
+    public ApiResponse<ListingApplicationReviewResponse> review(@PathVariable(name = "id") long id,
+            @PathVariable(name = "applicationId") String applicationId,
+            @RequestBody ListingApplicationReviewRequest request) {
+        return ApiResponse.ok(service.review(id, applicationId, request));
+    }
+
+    @GetMapping("/{applicationId}/review")
+    public ApiResponse<ListingApplicationReviewResponse> getReview(@PathVariable(name = "id") long id,
+            @PathVariable(name = "applicationId") String applicationId) {
+        return ApiResponse.ok(service.getReview(id, applicationId));
     }
 }

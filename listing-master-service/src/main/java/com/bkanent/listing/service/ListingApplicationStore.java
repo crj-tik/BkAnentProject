@@ -45,10 +45,11 @@ final class ListingApplicationStore {
         int count = jdbc.update("""
                 INSERT INTO listing_application(application_id,listing_id,type,submitted_version,delist_record_id,
                     snapshot_version,actor_user_id,request_id,request_hash,owner_customer_id,title,address,layout,
-                    area,asking_price_yuan,submitted_at,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING')
+                    area,asking_price_yuan,submitted_at,status,submitted_owner_user_id,submitted_broker_id,binding_recorded)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING',?,?,1)
                 """, uuid, id, type, row.version(), row.snapshot().delistRecordId(), row.snapshot().listingVersion(),
                 actor, request.requestId(), hash, facts.ownerCustomerId(), facts.title(), facts.address(), facts.layout(),
-                facts.area(), facts.askingPriceYuan(), Timestamp.from(submittedAt));
+                facts.area(), facts.askingPriceYuan(), Timestamp.from(submittedAt), row.ownerUserId(), row.brokerId());
         if (count != 1) throw new IllegalStateException("Listing application was not inserted");
         return get(id, uuid, true); // Use the database's precision on both first delivery and replay.
     }

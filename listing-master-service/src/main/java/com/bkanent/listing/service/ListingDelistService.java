@@ -20,6 +20,7 @@ import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Pattern;
+import java.util.function.BiConsumer;
 
 import static com.bkanent.listing.service.ListingDelistConflict.*;
 
@@ -156,6 +157,10 @@ public class ListingDelistService {
     }
 
     ManagedDraft readDraftFacts(long listingId, String operation) {
+        return readDraftFacts(listingId, (owner, broker) -> requireOwner(owner, broker, operation));
+    }
+
+    ManagedDraft readDraftFacts(long listingId, BiConsumer<Long, Long> authorize) {
         var rows = jdbc.query("""
                 SELECT l.owner_user_id,l.broker_id,l.status,l.version,l.owner_customer_id,l.title,l.address,l.layout,
                        l.area,l.asking_price_yuan,l.total_price,r.id AS delist_id,s.listing_version AS snapshot_version,
@@ -171,7 +176,9 @@ public class ListingDelistService {
                 LEFT JOIN listing_delist_snapshot s ON s.delist_record_id=r.id AND s.listing_id=l.id
                 WHERE l.id=? AND l.deleted=0
                 """, (rs, n) -> {
-            requireOwner(rs.getObject("owner_user_id", Long.class), rs.getObject("broker_id", Long.class), operation);
+            Long owner = rs.getObject("owner_user_id", Long.class);
+            Long broker = rs.getObject("broker_id", Long.class);
+            authorize.accept(owner, broker);
             String status = rs.getString("status");
             Long lastSaleId = rs.getObject("last_sale_id", Long.class);
             Long delistId = rs.getObject("delist_id", Long.class);
@@ -191,7 +198,7 @@ public class ListingDelistService {
             var draft = new Facts(rs.getObject("owner_customer_id", Long.class), rs.getString("title"),
                     rs.getString("address"), rs.getString("layout"), rs.getBigDecimal("area"),
                     askingPriceYuan(rs.getBigDecimal("asking_price_yuan"), rs.getBigDecimal("total_price")));
-            return new ManagedDraft(status, rs.getObject("version", Long.class), draft, snapshot, lastSaleId);
+            return new ManagedDraft(owner, broker, status, rs.getObject("version", Long.class), draft, snapshot, lastSaleId);
         }, listingId);
         if (rows.isEmpty()) throw new RagException(RagErrorCode.NOT_FOUND);
         return rows.get(0);
@@ -201,7 +208,8 @@ public class ListingDelistService {
         return yuan != null || legacyWan == null ? yuan : legacyWan.movePointRight(4);
     }
 
-    record ManagedDraft(String status, Long version, Facts draft, SnapshotResult snapshot, Long lastSaleRecordId) {
+    record ManagedDraft(Long ownerUserId, Long brokerId, String status, Long version, Facts draft,
+                        SnapshotResult snapshot, Long lastSaleRecordId) {
         ListingRelistPrecheckResponse precheck(long listingId) {
             return ListingRelistComparison.evaluate(listingId, status, version, draft, snapshot, lastSaleRecordId);
         }

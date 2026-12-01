@@ -1,11 +1,17 @@
 package com.bkanent.listing.service;
 
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
 import com.bkanent.listing.customer.CustomerProfileVerifyClient;
+import com.bkanent.listing.entity.ListingStatusRecordEntity;
+import com.bkanent.listing.mapper.ListingStatusRecordMapper;
 import com.bkanent.listing.model.ListingApplicationRequest;
 import com.bkanent.listing.model.ListingApplicationResponse;
+import com.bkanent.listing.model.ListingApplicationReviewRequest;
+import com.bkanent.listing.model.ListingApplicationReviewResponse;
 import com.bkanent.listing.rag.ListingRagOutbox;
 import com.bkanent.listing.service.ListingDelistService.ManagedDraft;
 import org.springframework.dao.DuplicateKeyException;
@@ -20,6 +26,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.regex.Pattern;
+import java.util.UUID;
 
 /** Accepts an owner's submission for review. Only the application/atomic receipt is created. */
 @Service
@@ -35,10 +42,19 @@ public class ListingApplicationService {
     private final ListingRagOutbox outbox;
     private final ListingCommandReceiptService receipts;
     private final CustomerProfileVerifyClient customers;
+    private final JdbcTemplate jdbc;
+    private final ListingApplicationReviewAuthorization reviewAuthorization;
+    private final ListingApplicationReviewStore reviews;
+    private final ListingStatusRecordMapper history;
 
     public ListingApplicationService(JdbcTemplate jdbc, PlatformTransactionManager transactions,
                                      ListingDelistService delists, ListingRagOutbox outbox,
-                                     ListingCommandReceiptService receipts, CustomerProfileVerifyClient customers) {
+                                     ListingCommandReceiptService receipts, CustomerProfileVerifyClient customers,
+                                     ListingApplicationReviewAuthorization reviewAuthorization, ListingStatusRecordMapper history) {
+        this.jdbc = jdbc;
+        this.reviewAuthorization = reviewAuthorization;
+        this.reviews = new ListingApplicationReviewStore(jdbc);
+        this.history = history;
         this.store = new ListingApplicationStore(jdbc);
         this.delists = delists;
         this.outbox = outbox;
@@ -107,16 +123,144 @@ public class ListingApplicationService {
     }
 
     public ListingApplicationResponse get(long id, String applicationId) {
-        String operation = ListingDelistService.managementReadOperation();
-        AuthzRequestScope.requireOperation(operation);
+        validateTarget(id, applicationId);
+        return read.execute(tx -> {
+            authorizeApplicationRead(id);
+            return store.get(id, applicationId, false);
+        });
+    }
+
+    public ListingApplicationReviewResponse getReview(long id, String applicationId) {
+        validateTarget(id, applicationId);
+        return read.execute(tx -> {
+            authorizeApplicationRead(id);
+            return reviews.get(id, applicationId);
+        });
+    }
+
+    private static void validateTarget(long id, String applicationId) {
         if (id <= 0) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "listingId");
         if (applicationId == null || !APPLICATION_ID.matcher(applicationId).matches()) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT, "applicationId");
         }
-        return read.execute(tx -> {
-            delists.requireOwnedListing(id, operation, false);
-            return store.get(id, applicationId, false);
-        });
+    }
+
+    private void authorizeApplicationRead(long id) {
+        if (AuthzRequestScope.businessAdmin() && AuthzRequestScope.hasOperation(ListingApplicationReviewAuthorization.OPERATION)) {
+            try {
+                authorizeReview(id, false);
+                return;
+            } catch (AuthzException denied) {
+                if (denied.code() != AuthzErrorCode.PERMISSION_DENIED) throw denied;
+                // 一个管理员也可能是房源负责人。负责人读取和审核使用各自的权限。
+            }
+        }
+        delists.requireOwnedListing(id, ListingDelistService.managementReadOperation(), false);
+    }
+
+    /** 决定、上架、流水、索引事件和不可变回执在同一数据库事务中完成。 */
+    public ListingApplicationReviewResponse review(long id, String applicationId, ListingApplicationReviewRequest request) {
+        AuthzRequestScope.requireOperation(ListingApplicationReviewAuthorization.OPERATION);
+        if (!AuthzRequestScope.businessAdmin()) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        validateTarget(id, applicationId);
+        if (request == null || request.requestId() == null || !REQUEST_ID.matcher(request.requestId()).matches()
+                || request.expectedSubmittedVersion() == null || request.expectedSubmittedVersion() < 0
+                || !("APPROVE".equals(request.decision()) || "RETURN".equals(request.decision()))
+                || request.reason() != null && (request.reason().isBlank() || request.reason().length() > 255)
+                || "RETURN".equals(request.decision()) && request.reason() == null) {
+            throw new RagException(RagErrorCode.INVALID_ARGUMENT, "review");
+        }
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Listing review requires a non-transactional caller");
+        }
+        long actor = AuthzRequestScope.actorId();
+        var requestIdentity = List.of(id, applicationId, request);
+        try {
+            return write.execute(tx -> {
+                outbox.lock(id);
+                authorizeReview(id, true);
+                byte[] hash = receipts.requestHash(requestIdentity);
+                var previous = reviews.replay(id, applicationId, actor, request.requestId(), hash);
+                if (previous != null) return previous;
+                var application = store.get(id, applicationId, false);
+                if (!"PENDING".equals(application.status())) throw new ListingApplicationConflict("APPLICATION_ALREADY_REVIEWED");
+                if (!request.expectedSubmittedVersion().toString().equals(application.submittedVersion())) {
+                    throw new ListingApplicationConflict("APPLICATION_VERSION_CONFLICT");
+                }
+                var row = delists.readDraftFacts(id, (owner, broker) -> reviewAuthorization.require(id, owner, broker));
+                String reviewId = UUID.randomUUID().toString();
+                Long statusRecordId = null;
+                String eventId = null;
+                String status = row.status();
+                long version = row.version();
+                if ("APPROVE".equals(request.decision())) {
+                    requireCurrentSubmission(id, application, row);
+                    int changed = jdbc.update("""
+                            UPDATE listing_info SET status='ON_SALE',version=version+1,updated_at=CURRENT_TIMESTAMP
+                            WHERE id=? AND version=? AND status=? AND deleted=0
+                            """, id, version, status);
+                    if (changed != 1) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
+                    var record = new ListingStatusRecordEntity();
+                    record.setListingId(id);
+                    record.setFromStatus(status);
+                    record.setToStatus("ON_SALE");
+                    record.setAction("LISTING_APPROVED");
+                    record.setReason(request.reason());
+                    record.setOperatorUserId(actor);
+                    record.setRequestId(reviewId);
+                    if (history.insert(record) != 1 || record.getId() == null) {
+                        throw new IllegalStateException("Missing listing status record ID");
+                    }
+                    statusRecordId = record.getId();
+                    eventId = outbox.publishCurrent(id).eventId();
+                    status = "ON_SALE";
+                    version++;
+                }
+                var result = reviews.save(id, applicationId, reviewId, actor, request, hash, status, version,
+                        statusRecordId, eventId);
+                reviewAuthorization.require(id, row.ownerUserId(), row.brokerId());
+                return result;
+            });
+        } catch (DuplicateKeyException conflict) {
+            return read.execute(tx -> {
+                authorizeReview(id, false);
+                var prior = reviews.replay(id, applicationId, actor, request.requestId(), receipts.requestHash(requestIdentity));
+                if (prior != null) return prior;
+                throw conflict;
+            });
+        }
+    }
+
+    private void authorizeReview(long id, boolean lock) {
+        jdbc.query("SELECT owner_user_id,broker_id FROM listing_info WHERE id=? AND deleted=0" + (lock ? " FOR UPDATE" : ""), rs -> {
+            if (!rs.next()) throw new RagException(RagErrorCode.NOT_FOUND);
+            reviewAuthorization.require(id, rs.getObject(1, Long.class), rs.getObject(2, Long.class));
+            return null;
+        }, id);
+    }
+
+    private void requireCurrentSubmission(long id, ListingApplicationResponse application, ManagedDraft row) {
+        var binding = reviews.binding(application.applicationId());
+        if (!binding.recorded()) throw new ListingApplicationConflict("APPLICATION_BINDING_UNAVAILABLE");
+        if (!Objects.equals(binding.ownerUserId(), row.ownerUserId()) || !Objects.equals(binding.brokerId(), row.brokerId())
+                || !row.version().toString().equals(application.submittedVersion())) {
+            throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
+        }
+        var facts = application.facts();
+        var current = row.draft();
+        if (!Objects.equals(facts.ownerCustomerId(), String.valueOf(current.ownerCustomerId()))
+                || !Objects.equals(facts.title(), current.title()) || !Objects.equals(facts.address(), current.address())
+                || !Objects.equals(facts.layout(), current.layout()) || current.area() == null || current.askingPriceYuan() == null
+                || new java.math.BigDecimal(facts.areaSquareMetres()).compareTo(current.area()) != 0
+                || new java.math.BigDecimal(facts.askingPriceYuan()).compareTo(current.askingPriceYuan()) != 0) {
+            throw new ListingApplicationConflict("SUBMITTED_FACTS_CHANGED");
+        }
+        String type = submissionType(id, new ListingApplicationRequest("review", row.version(),
+                application.delistRecordId() == null ? null : Long.valueOf(application.delistRecordId())), row);
+        if (!application.type().equals(type) || !Objects.equals(application.snapshotVersion(),
+                row.snapshot().listingVersion() == null ? null : row.snapshot().listingVersion().toString())) {
+            throw new ListingApplicationConflict("DELIST_CYCLE_CONFLICT");
+        }
     }
 
     private static void validate(long id, ListingApplicationRequest request) {

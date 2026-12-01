@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:bkanent:http:listing-application:1.0",
-  "title": "房源正式上架申请（受理及查询）",
-  "description": "POST body 使用 #/$defs/SubmitInput；POST/GET 成功回包使用 #/$defs/Success。响应不能用作写入输入。申请类型、送审快照、操作者、时间及状态均由服务端确认。",
-  "oneOf": [{ "$ref": "#/$defs/SubmitInput" }, { "$ref": "#/$defs/Success" }],
+  "title": "房源正式上架申请（受理、查询及管理员审核）",
+  "description": "提交 body 使用 #/$defs/SubmitInput，提交成功用 #/$defs/SubmitSuccess；查询成功用 #/$defs/Success。审核 body 使用 #/$defs/ReviewInput，审核成功用 #/$defs/ReviewSuccess。根 oneOf 仅供样例分类，不能作为任一写入口的输入约束。申请、冻结快照、身份、范围、版本、决定和幂等关系须由服务端核验。",
+  "oneOf": [{ "$ref": "#/$defs/SubmitInput" }, { "$ref": "#/$defs/Success" }, { "$ref": "#/$defs/ReviewInput" }, { "$ref": "#/$defs/ReviewSuccess" }],
   "$defs": {
     "RequestKey": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
     "PositiveId": { "type": "string", "pattern": "^[1-9][0-9]*$" },
@@ -36,7 +36,7 @@
         "delistRecordId": { "anyOf": [{ "$ref": "#/$defs/PositiveId" }, { "type": "null" }] },
         "snapshotVersion": { "anyOf": [{ "$ref": "#/$defs/Version" }, { "type": "null" }] },
         "actorUserId": { "$ref": "#/$defs/PositiveId" }, "requestId": { "$ref": "#/$defs/RequestKey" },
-        "submittedAt": { "type": "string", "format": "date-time" }, "status": { "const": "PENDING" },
+        "submittedAt": { "type": "string", "format": "date-time" }, "status": { "enum": ["PENDING", "APPROVED", "RETURNED"] },
         "facts": { "$ref": "#/$defs/Facts" }
       },
       "if": { "properties": { "type": { "const": "FIRST" } } },
@@ -46,6 +46,64 @@
     "Success": {
       "type": "object", "additionalProperties": false, "required": ["success", "code", "message", "data"],
       "properties": { "success": { "const": true }, "code": { "const": "0" }, "message": { "const": "OK" }, "data": { "$ref": "#/$defs/Application" } }
+    },
+    "SubmitSuccess": {
+      "allOf": [
+        { "$ref": "#/$defs/Success" },
+        { "properties": { "data": { "properties": { "status": { "const": "PENDING" } } } } }
+      ],
+      "description": "首次送达及提交请求精确重放的原受理回执。后续审批不把此回执改成其他状态，当前状态由 GET 查询。"
+    },
+    "ReviewInput": {
+      "type": "object", "additionalProperties": false,
+      "required": ["requestId", "expectedSubmittedVersion", "decision"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/RequestKey" },
+        "expectedSubmittedVersion": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+        "decision": { "enum": ["APPROVE", "RETURN"] },
+        "reason": { "type": ["string", "null"], "pattern": "\\S", "maxLength": 255 }
+      },
+      "if": { "properties": { "decision": { "const": "RETURN" } } },
+      "then": { "required": ["reason"], "properties": { "reason": { "type": "string" } } },
+      "description": "针对路径中的当次申请及其冻结送审版本作决定。RETURN 理由必填非空白；APPROVE 可省略或为 null，提供字符串时仍须非空白。身份、范围或审核快照不能由客户端自报。"
+    },
+    "ReviewResult": {
+      "type": "object", "additionalProperties": false,
+      "required": ["reviewId", "applicationId", "listingId", "decision", "reason", "reviewerUserId", "requestId", "reviewedSubmittedVersion", "decidedAt", "applicationStatus", "listingStatus", "resultingVersion", "statusRecordId", "indexEventId"],
+      "properties": {
+        "reviewId": { "type": "string", "format": "uuid" },
+        "applicationId": { "type": "string", "format": "uuid" },
+        "listingId": { "$ref": "#/$defs/PositiveId" },
+        "decision": { "enum": ["APPROVE", "RETURN"] },
+        "reason": { "type": ["string", "null"], "pattern": "\\S", "maxLength": 255 },
+        "reviewerUserId": { "$ref": "#/$defs/PositiveId" },
+        "requestId": { "$ref": "#/$defs/RequestKey" },
+        "reviewedSubmittedVersion": { "$ref": "#/$defs/Version" },
+        "decidedAt": { "type": "string", "format": "date-time" },
+        "applicationStatus": { "enum": ["APPROVED", "RETURNED"] },
+        "listingStatus": { "enum": ["PENDING_REVIEW", "OFFLINE", "ON_SALE", "SOLD"] },
+        "resultingVersion": { "$ref": "#/$defs/Version" },
+        "statusRecordId": { "anyOf": [{ "$ref": "#/$defs/PositiveId" }, { "type": "null" }] },
+        "indexEventId": { "type": ["string", "null"], "format": "uuid" }
+      },
+      "if": { "properties": { "decision": { "const": "APPROVE" } } },
+      "then": {
+        "properties": {
+          "applicationStatus": { "const": "APPROVED" }, "listingStatus": { "const": "ON_SALE" },
+          "statusRecordId": { "$ref": "#/$defs/PositiveId" }, "indexEventId": { "type": "string", "format": "uuid" }
+        }
+      },
+      "else": {
+        "properties": {
+          "applicationStatus": { "const": "RETURNED" }, "reason": { "type": "string" },
+          "statusRecordId": { "type": "null" }, "indexEventId": { "type": "null" }
+        }
+      },
+      "description": "不可变审核回执。APPROVE 已在同一事务完成上架、状态流水和索引 outbox；RETURN 保留原房源状态和业务版本，不生成上架流水或索引事件。同请求重试返回原回执，不拼接新周期状态。"
+    },
+    "ReviewSuccess": {
+      "type": "object", "additionalProperties": false, "required": ["success", "code", "message", "data"],
+      "properties": { "success": { "const": true }, "code": { "const": "0" }, "message": { "const": "OK" }, "data": { "$ref": "#/$defs/ReviewResult" } }
     }
   }
 }

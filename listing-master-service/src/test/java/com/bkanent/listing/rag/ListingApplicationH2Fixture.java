@@ -6,6 +6,8 @@ import com.bkanent.common.authz.AuthzRestExceptionHandler;
 import com.bkanent.listing.controller.ListingApplicationController;
 import com.bkanent.listing.controller.ListingRagExceptionHandler;
 import com.bkanent.listing.service.ListingApplicationService;
+import com.bkanent.listing.service.ListingApplicationReviewAuthorization;
+import com.bkanent.listing.config.ListingApplicationReviewScopeProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -33,6 +35,8 @@ abstract class ListingApplicationH2Fixture extends ListingDelistH2Fixture {
     static final String APPLICATIONS = "/listings/{id}/listing-applications";
     final CustomerProfileVerifyClient customer = mock(CustomerProfileVerifyClient.class);
     MockMvc mvc;
+    ListingApplicationService applications;
+    final ListingApplicationReviewScopeProperties reviewScopes = new ListingApplicationReviewScopeProperties();
 
     /** H2 equivalent of the managed listing_application migration, including both independent uniqueness guards. */
     @BeforeEach void createApplications() {
@@ -44,6 +48,7 @@ abstract class ListingApplicationH2Fixture extends ListingDelistH2Fixture {
                   owner_customer_id BIGINT NOT NULL, title VARCHAR(128) NOT NULL, address VARCHAR(255) NOT NULL,
                   layout VARCHAR(32) NOT NULL, area DECIMAL(10,2) NOT NULL, asking_price_yuan DECIMAL(16,2) NOT NULL,
                   submitted_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP, status VARCHAR(24) NOT NULL,
+                  submitted_owner_user_id BIGINT,submitted_broker_id BIGINT,binding_recorded BOOLEAN NOT NULL DEFAULT FALSE,
                   active_listing_id BIGINT GENERATED ALWAYS AS (CASE WHEN status='PENDING' THEN listing_id ELSE NULL END),
                   UNIQUE(actor_user_id, request_id), UNIQUE(active_listing_id),
                   FOREIGN KEY (listing_id) REFERENCES listing_info(id),
@@ -52,8 +57,18 @@ abstract class ListingApplicationH2Fixture extends ListingDelistH2Fixture {
                          (type='RELIST' AND delist_record_id IS NOT NULL AND snapshot_version IS NOT NULL)),
                   CHECK (submitted_version>=0 AND owner_customer_id>0 AND area>0 AND asking_price_yuan>0))
                 """);
-        var applications = transactional(new ListingApplicationService(jdbc, tx.getTransactionManager(),
-                service, outbox, receipts, customer));
+        jdbc.execute("""
+                CREATE TABLE listing_application_review (
+                  review_id CHAR(36) PRIMARY KEY,application_id CHAR(36) NOT NULL UNIQUE REFERENCES listing_application(application_id),
+                  listing_id BIGINT NOT NULL REFERENCES listing_info(id),reviewer_user_id BIGINT NOT NULL,request_id VARCHAR(128) NOT NULL,
+                  request_hash BINARY(32) NOT NULL,reviewed_submitted_version BIGINT NOT NULL,decision VARCHAR(16) NOT NULL,
+                  reason VARCHAR(255),decided_at TIMESTAMP(6) NOT NULL,application_status VARCHAR(24) NOT NULL,
+                  listing_status VARCHAR(32) NOT NULL,resulting_version BIGINT NOT NULL,
+                  status_record_id BIGINT REFERENCES listing_status_record(id),index_event_id VARCHAR(64),
+                  UNIQUE(reviewer_user_id,request_id))
+                """);
+        applications = transactional(new ListingApplicationService(jdbc, tx.getTransactionManager(),
+                service, outbox, receipts, customer, new ListingApplicationReviewAuthorization(reviewScopes), history));
         mvc = MockMvcBuilders.standaloneSetup(new ListingApplicationController(applications))
                 .setControllerAdvice(new ListingRagExceptionHandler(), new AuthzRestExceptionHandler()).build();
         when(customer.verifyForListingSubmission(anyLong(), anyLong(), anyLong(), anyString()))

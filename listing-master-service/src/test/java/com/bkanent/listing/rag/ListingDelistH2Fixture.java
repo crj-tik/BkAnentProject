@@ -42,6 +42,7 @@ abstract class ListingDelistH2Fixture {
     ListingDomainServiceImpl domain;
     TransactionTemplate tx;
     ListingRagOutbox outbox;
+    ListingStatusRecordMapper history;
     ListingCommandReceiptService receipts;
     ObjectMapper json;
 
@@ -56,6 +57,7 @@ abstract class ListingDelistH2Fixture {
         cfg.addMapper(ListingStatusRecordMapper.class);
         var session = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(cfg));
         var listings = session.getMapper(ListingMapper.class);
+        history = session.getMapper(ListingStatusRecordMapper.class);
         domain = new ListingDomainServiceImpl();
         ReflectionTestUtils.setField(domain, "baseMapper", listings);
         var tm = new DataSourceTransactionManager(ds);
@@ -64,8 +66,7 @@ abstract class ListingDelistH2Fixture {
         outbox = transactional(new ListingRagOutbox(jdbc, listings, json, new ListingConverter(),
                 new ListingKnowledgeDocumentAssembler(), new ListingRagProperties()));
         receipts = transactional(new ListingCommandReceiptService(jdbc, json));
-        service = transactional(new ListingDelistService(jdbc, listings, session.getMapper(ListingStatusRecordMapper.class),
-                receipts, outbox));
+        service = transactional(new ListingDelistService(jdbc, listings, history, receipts, outbox));
         jdbc.execute("""
                 CREATE TABLE listing_status_record (id BIGINT AUTO_INCREMENT PRIMARY KEY, listing_id BIGINT NOT NULL,
                   from_status VARCHAR(32),to_status VARCHAR(32) NOT NULL,action VARCHAR(32) NOT NULL,reason VARCHAR(255),

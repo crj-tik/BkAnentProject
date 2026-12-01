@@ -35,13 +35,15 @@ flowchart TD
     Owner --> Save[保存房源和登记流水]
     Save -->|首次申请| Submit[记录本次申请编号与送审版本，进入待审]
     Submit --> Review[管理员审核本次申请资料的真实性]
+    ReviewScope[签名管理员、精确审核操作和服务端审核范围] --> Review
     Review -->|退回并填写理由| Return[保存退回决定与资料版本]
     Return --> Edit[经纪人按理由修改]
     Edit -->|首次申请重提| Submit
     Edit -->|重新上架申请重提| Compare
     Review -->|通过| Approve[记录申请编号、审核人、审核决定及资料版本]
     Approve --> MarkLive[按本次批准执行上架并写状态流水]
-    MarkLive --> Active[ON_SALE 在售]
+    MarkLive --> IndexEvent[事务内写索引 outbox]
+    IndexEvent -->|同事务提交后| Active[ON_SALE 在售]
     Active --> Select[按访问范围选用并返回来源版本]
     Active --> Correct[负责经纪人校正业主关联以外的业务资料]
     Correct --> Commit[保存资料与变更记录，更新版本和索引]
@@ -65,6 +67,7 @@ flowchart TD
 ```
 
 - 管理员逐次审核送审版本中的业主关联与基础展示信息。首次与重新申请都在审核通过并执行上架后才进入在售候选。待审或退回时，仅负责人和有管理权限的管理员按管理规则查看。审核决定和上架各留业务记录，可在同一事务提交。版本不符时需重新核对送审资料。
+- 当前管理 API 支持冻结申请读取、审核及决定查询。`listing_application` 新申请冻结 `submitted_owner_user_id, submitted_broker_id, binding_recorded`，连同六项送审事实和下架周期在锁内复核。`listing_application_review` 保存审核人、送审版本、决定、理由和不可变回执，批准时以 `status_record_id, index_event_id` 关联同事务的流水和索引事件。详见[审核契约](../../../docs/contracts/listing-customer-frontend-draft.md#管理员审核与执行上架)。
 - 负责经纪人可直接校正地址、户型、面积、挂牌价、素材等有权维护的资料，保存后继续在售，记录字段前后值、操作者、时间和资料版本。涉及价格时同事务保存价格流水。普通校正不生成上架申请或审核待办。匹配、对比和在售宣传的候选及引用复查要求 `ON_SALE`。购房签约审核通过后不再允许新推荐、新带看；起草和确认样板时按宣传用途复核，不把该房当作可出售的标的。房源全量读取权限决定访问范围。 [现有资料维护实现](../../../listing-master-service/src/main/java/com/bkanent/listing/service/impl/ListingManagementServiceImpl.java#L245) · [管理与选用规则 LR-196](../../../docs/logic-rationale.md#L1778)
 - 业主比对使用档案 ID。同名的两个档案也会产生差异。经纪人在原房源完成换绑后，再次申请时可看到原业主、现业主及其他资料差异；管理员在同一次上架审核中核实当前关联。
 - 在售房源更换业主依次经过下架、原房源换绑、重新申请、管理员审核及执行上架。下架时保存旧业主，换绑时保存新旧关联，审核目标为新业主及本次送审资料。

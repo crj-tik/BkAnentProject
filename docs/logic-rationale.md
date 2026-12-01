@@ -1797,6 +1797,8 @@
 
 **上架申请受理（2026-11-30）**：[ListingApplicationService](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingApplicationService.java)在负责人鉴权后读取准备事实，锁外以专用 v2 请求向 Customer 验证实际草稿业主，普通 HTTP 不伪造 run/session，也不放开 v1。精确重放只在当前仍有房源提交权限时返回原受理回执；新操作取得房源锁后重读版本、周期、归属和事实，确认核验凭证未到期，才写不可变待审申请。数据库唯一约束同步保护提交人/请求与每房待审占用。受理不等于批准，不写上架状态流水或索引；Customer 核验是该时点的事实，不是跨库锁或永久授权。
 
+**管理员审核（2026-12-01）**：审核要求可信签名管理员、`listing.application.review` 和服务端逐房配置的当前负责人绑定。Auth 签名的 STORE 是人员身份，房源没有可核实的对应门店，故本切片默认空范围，不能由同店或 `.all` 推导权限。锁内复比提交版本、归属、六项事实与下架周期。批准决定、上架流水及索引 outbox 同事务，退回保留理由并释放待审申请占用。历史待审记录缺冻结归属时，须退回后重提。审核 GET 返回不可变决定，原受理重放仍为 `PENDING`。实现见 [ListingApplicationService](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingApplicationService.java) 与 [审核契约](contracts/listing-customer-frontend-draft.md#管理员审核与执行上架)。
+
 **关联**：LR-196、KI-276、KI-283、KI-289、KI-290 至 KI-293。
 
 ## LR-198 下架时保留原房源，按当次下架资料核对再次上架申请
