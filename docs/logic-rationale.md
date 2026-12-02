@@ -2176,3 +2176,13 @@
 **代码位置**：[关联命令](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingOwnerBindingService.java)、[周期读与预检](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingDelistService.java)、[Customer 核验](../customer-service/src/main/java/com/bkanent/customer/rpc/CustomerProfileVerifyRpcServiceImpl.java)、[受管迁移 850](../sql/migrations/20261202_listing_owner_binding_change.sql)。
 
 **关联**：LR-196、LR-197、LR-198、KI-291、KI-294、KI-295。
+
+## LR-233 首次登记以命令和事实摘要核实业主，再生成房源编号
+
+**结论**：首次登记的普通 HTTP 使用 `listing.create` 专用签名用途，绑定登记命令键、资料摘要、目标档案和真实 Auth 凭证。核验在本地写事务外完成，保存前检查当前身份和回执期限。带幂等键的已完成请求以原房源的当前负责人归属复核后返回既有登记结果。
+
+**根因**：调用 Customer 前还未创建房源，房源 ID、版本和 Agent 会话不能成为首次登记的核验依据。使用不同的签名域区分登记、换绑和送审。保持现有业务回执和唯一键，可在并发重试时回滚输家事务并读回已提交结果。首次登记的证号经既有私有表加密，同事务保存。
+
+**代码位置**：[登记事务](../listing-master-service/src/main/java/com/bkanent/listing/service/impl/ListingManagementServiceImpl.java)、[专用核验合同](../common/src/main/java/com/bkanent/common/rag/ListingRegistrationOwnerVerifyRequest.java)、[Customer 提供方](../customer-service/src/main/java/com/bkanent/customer/rpc/CustomerProfileVerifyRpcServiceImpl.java)。
+
+**关联**：LR-197、LR-232、KI-288、KI-318。

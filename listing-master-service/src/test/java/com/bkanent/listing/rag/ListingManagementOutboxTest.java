@@ -11,6 +11,7 @@ import com.bkanent.listing.service.ListingCommandReceiptService;
 import com.bkanent.listing.service.ListingDomainService;
 import com.bkanent.listing.service.ListingSearchService;
 import com.bkanent.listing.service.impl.ListingManagementServiceImpl;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.junit.jupiter.api.Test;
 import static org.mockito.Mockito.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -27,7 +28,8 @@ class ListingManagementOutboxTest {
                 new ListingKnowledgeDocumentAssembler(), outbox, identity,
                 mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class),
                 receipts, ownerVerify, mock(com.bkanent.listing.service.ListingAssetService.class),
-                mock(com.bkanent.listing.service.ListingPrivateInfoService.class));
+                mock(com.bkanent.listing.service.ListingPrivateInfoService.class),
+                mock(PlatformTransactionManager.class));
     }
 
     @Test void everyActiveMutationLocksThenPublishesAndNeverExecutesSearchOrAgentRPC() {
@@ -36,9 +38,12 @@ class ListingManagementOutboxTest {
         var ownerVerify = mock(CustomerProfileVerifyClient.class);
         var receipts = mock(ListingCommandReceiptService.class);
         when(receipts.find(anyLong(), anyString(), anyString())).thenReturn(Optional.empty());
+        when(receipts.requestHash(any())).thenReturn(new byte[32]);
+        when(ownerVerify.verifyForListingRegistration(eq(55L), anyString(), anyString())).thenReturn(Long.MAX_VALUE);
         when(identity.requireReader(any())).thenReturn(new com.bkanent.common.rag.AuthRagPrincipal(7L,"ADMIN",true,true,Long.MAX_VALUE));
         var service = managementService(domain, search, outbox, identity, ownerVerify, receipts);
         var entity = new ListingEntity(); entity.setDeleted(0); entity.setId(11L); entity.setBrokerId(9L);
+        entity.setOwnerCustomerId(55L);
         entity.setStatus("PENDING_REVIEW"); entity.setTitle("title"); entity.setAddress("address");
         entity.setLayout("layout"); entity.setArea(BigDecimal.ONE); entity.setTotalPrice(BigDecimal.TEN);
         when(domain.getById(11L)).thenReturn(entity);

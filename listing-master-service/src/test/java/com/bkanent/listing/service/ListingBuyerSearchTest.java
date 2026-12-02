@@ -22,6 +22,7 @@ import com.bkanent.listing.service.impl.ListingAssetServiceImpl;
 import com.bkanent.listing.service.impl.ListingManagementServiceImpl;
 import com.bkanent.listing.service.impl.ListingPrivateInfoServiceImpl;
 import com.bkanent.listing.config.ListingPrivateInfoProperties;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -55,7 +56,8 @@ class ListingBuyerSearchTest {
                 mock(ListingSearchService.class), new ListingKnowledgeDocumentAssembler(), outbox, identity,
                 mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class),
                 mock(ListingCommandReceiptService.class), mock(CustomerProfileVerifyClient.class),
-                assets, new ListingPrivateInfoServiceImpl(fixture.privateInfoMapper, fixture.newDomainService(), properties));
+                assets, new ListingPrivateInfoServiceImpl(fixture.privateInfoMapper, fixture.newDomainService(), properties),
+                mock(PlatformTransactionManager.class));
     }
 
     @AfterEach

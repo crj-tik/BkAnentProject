@@ -23,6 +23,7 @@ import com.bkanent.listing.service.impl.ListingManagementServiceImpl;
 import com.bkanent.listing.service.impl.ListingPrivateInfoServiceImpl;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -78,7 +79,8 @@ class ListingPrivateInfoServiceTest {
                 mock(ListingSearchService.class), new ListingKnowledgeDocumentAssembler(), outbox, identity,
                 mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class),
                 mock(ListingCommandReceiptService.class), mock(CustomerProfileVerifyClient.class),
-                assets, privateInfo);
+                assets, privateInfo,
+                mock(PlatformTransactionManager.class));
     }
 
     private static ListingRagIdentity identity() {

@@ -8,6 +8,7 @@ import com.bkanent.listing.search.ListingKnowledgeDocumentAssembler;
 import com.bkanent.listing.service.ListingDomainService;
 import com.bkanent.listing.service.ListingSearchService;
 import com.bkanent.listing.service.impl.ListingManagementServiceImpl;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.junit.jupiter.api.Test;
 import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
@@ -54,7 +55,8 @@ class ListingBusinessAuthorizationTest {
                 mock(com.bkanent.listing.service.ListingCommandReceiptService.class),
                 mock(com.bkanent.listing.customer.CustomerProfileVerifyClient.class),
                 mock(com.bkanent.listing.service.ListingAssetService.class),
-                mock(com.bkanent.listing.service.ListingPrivateInfoService.class));
+                mock(com.bkanent.listing.service.ListingPrivateInfoService.class),
+                mock(PlatformTransactionManager.class));
     }
     @Test void singleSummaryRejectsTokenRevokedDuringSql() {
         var domain = mock(ListingDomainService.class); var identity = mock(ListingRagIdentity.class);

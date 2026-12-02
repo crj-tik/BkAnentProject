@@ -2,6 +2,7 @@ package com.bkanent.customer.rpc;
 
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
+import com.bkanent.common.rag.ListingRegistrationOwnerVerifyRequest;
 import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
 import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagErrorCode;
@@ -78,6 +79,16 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
         return verifyListingCommand(request.contractVersion(), request.requestId(), request.ownerCustomerId(),
                 request.authorizationEvidenceHash(), RagCanonicalHash.requestHash(request),
                 ListingOwnerBindingVerifyRequest.OPERATION, authentication, authorization);
+    }
+
+    @Override
+    public ListingSubmissionOwnerVerifyReceipt verifyForListingRegistration(ListingRegistrationOwnerVerifyRequest request,
+                                                                           RagAuthEnvelope authentication,
+                                                                           AuthzResponse authorization) {
+        if (request == null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        return verifyListingCommand(request.contractVersion(), request.requestId(), request.ownerCustomerId(),
+                request.authorizationEvidenceHash(), RagCanonicalHash.requestHash(request),
+                ListingRegistrationOwnerVerifyRequest.OPERATION, authentication, authorization);
     }
 
     private ListingSubmissionOwnerVerifyReceipt verifyListingCommand(int version, String requestId, long ownerId,

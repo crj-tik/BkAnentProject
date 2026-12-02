@@ -61,14 +61,20 @@ class ListingSubmissionOwnerVerifyProviderTest {
 
     private HttpEntry entry(String audience, boolean admin, List<String> operations, Map<String, Long> identities,
                             long start) {
-        var binding = new RequestBinding("gateway", audience, "POST", PATH, PATH, List.of(), "http-1", null, null,
-                HASH, HASH, NONCE, start, start + 30);
+        return entry(audience, admin, operations, identities, start, PATH, BODY);
+    }
+
+    private HttpEntry entry(String audience, boolean admin, List<String> operations, Map<String, Long> identities,
+                            long start, String path, byte[] body) {
+        String hash = AuthzCanonicalHash.bodyHash(body);
+        var binding = new RequestBinding("gateway", audience, "POST", path, path, List.of(), "http-1", null, null,
+                hash, hash, NONCE, start, start + 30);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("123", 3, 1, admin,
                 AuthzOperationPolicy.requiredPermissions(operations), start + 50, identities,
                 AuthzContract.ALGORITHM, AUTH, null), keys.getPrivate());
         String permissionHash = AuthzCanonicalHash.snapshotHash(snapshot);
         var context = AuthzSignature.sign(new AuthorizationContext("123", 3, 1, permissionHash, operations, audience,
-                binding.requestId(), null, null, HASH, AuthzCanonicalHash.resolveRequestHash(TOKEN, binding), NONCE,
+                binding.requestId(), null, null, hash, AuthzCanonicalHash.resolveRequestHash(TOKEN, binding), NONCE,
                 start, start + 40, start + 60, identities, AuthzContract.ALGORITHM, AUTH, null), keys.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness("123", 3, 1, AuthorizationStatus.ACTIVE,
                 permissionHash, start, start + 30, NONCE, AuthzContract.ALGORITHM, AUTH, null), keys.getPrivate());
@@ -287,5 +293,132 @@ class ListingSubmissionOwnerVerifyProviderTest {
         return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, CUSTOMER, LISTING, RagOperation.READ,
                 request.requestId(), RagCanonicalHash.requestHash(request), RagActorMode.USER, "123",
                 now, now + 20, null, null), SECRET.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private ListingRegistrationOwnerVerifyRequest registration(AuthzResponse auth) {
+        return new ListingRegistrationOwnerVerifyRequest(2, "rpc-1", "registration-1", "a".repeat(64), 9,
+                AuthzCanonicalHash.signedResponseHash(auth));
+    }
+
+    private RagAuthEnvelope registrationEnvelope(ListingRegistrationOwnerVerifyRequest request) {
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, CUSTOMER, LISTING, RagOperation.READ,
+                request.requestId(), RagCanonicalHash.requestHash(request), RagActorMode.USER, "123",
+                now, now + 20, null, null), SECRET.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private ListingSubmissionOwnerVerifyReceipt registrationCheck(AuthzResponse auth) {
+        var request = registration(auth);
+        return provider(LISTING).verifyForListingRegistration(request, registrationEnvelope(request), auth);
+    }
+
+    @Test
+    void firstRegistrationUsesRealHttpEvidenceAndProductionCodecWithoutListingOrExecutionIdentity() throws Exception {
+        profile(123L, 999L);
+        byte[] body = "{\"ownerCustomerId\":9,\"communityName\":\"广州房源\"}".getBytes(StandardCharsets.UTF_8);
+        var entry = entry(LISTING, false, List.of(READ, "listing.create"), Map.of(), now, "/listings", body);
+        try (var ignored = AuthzRequestScope.verifyAndOpen(entry.auth(), entry.binding(), TOKEN, LISTING, "POST",
+                "/listings", null, body, Map.of(AUTH, keys.getPublic()), Instant.now())) {
+            var original = AuthzRequestScope.requireCurrent();
+            var request = registration(original);
+            var envelope = registrationEnvelope(request);
+            var receipt = provider(LISTING).verifyForListingRegistration(
+                    throughWire(request, ListingRegistrationOwnerVerifyRequest.class),
+                    throughWire(envelope, RagAuthEnvelope.class), throughWire(original, AuthzResponse.class));
+            assertEquals(new ListingSubmissionOwnerVerifyReceipt(2, request.requestId(), RagCanonicalHash.requestHash(request),
+                    VERIFIED, envelope.expiresAtEpochSecond()), throughWire(receipt, ListingSubmissionOwnerVerifyReceipt.class));
+            assertNull(original.context().runId());
+            assertNull(original.context().sessionId());
+            assertSame(original, AuthzRequestScope.requireCurrent());
+        }
+        assertFalse(AuthzRequestScope.present());
+    }
+
+    @Test
+    void registrationRequiresExactCreateAndCurrentCustomerScopeIncludingSignedWideAdmin() {
+        var row = profile(999L, 41L);
+        assertEquals(UNAVAILABLE, registrationCheck(evidence(false, List.of(READ, "listing.create"))).result());
+        assertEquals(UNAVAILABLE, registrationCheck(evidence(false, List.of(ALL, "listing.create"))).result());
+        assertEquals(UNAVAILABLE, registrationCheck(evidence(true, List.of(READ, "listing.create"))).result());
+        assertEquals(VERIFIED, registrationCheck(evidence(true, List.of(ALL, "listing.create"))).result());
+        row.setOwnerUserId(null);
+        assertEquals(VERIFIED, registrationCheck(evidence(false, List.of(READ, "listing.create"))).result());
+        for (var operations : List.of(List.of(READ, SUBMIT), List.of("listing.create"),
+                List.of(ALL), List.of(READ, "listing.update.all"))) {
+            clearInvocations(db);
+            assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                    () -> registrationCheck(evidence(true, operations))).code());
+            verifyNoInteractions(db);
+        }
+    }
+
+    @Test
+    void registrationHidesMissingDeletedWrongRoleAndForeignProfileBehindOneMinimalReceipt() {
+        var auth = evidence(false, List.of(READ, "listing.create"));
+        var unavailable = registrationCheck(auth);
+        var row = profile(123L, 41L);
+        assertEquals(VERIFIED, registrationCheck(auth).result());
+        row.setOwnerUserId(456L);
+        assertEquals(unavailable, registrationCheck(auth));
+        row.setOwnerUserId(123L);
+        row.setDeleted(1);
+        assertEquals(unavailable, registrationCheck(auth));
+        row.setDeleted(0);
+        row.setProfileType("BUYER");
+        assertEquals(unavailable, registrationCheck(auth));
+    }
+
+    @Test
+    void registrationCommandFactsOwnerAndAuthorizationCannotChangeUnderAnExistingProof() {
+        var auth = evidence(false, List.of(READ, "listing.create"));
+        var original = registration(auth);
+        var signed = registrationEnvelope(original);
+        for (var changed : List.of(
+                new ListingRegistrationOwnerVerifyRequest(2, "rpc-2", "registration-1", original.registrationFactsHash(), 9, original.authorizationEvidenceHash()),
+                new ListingRegistrationOwnerVerifyRequest(2, "rpc-1", "registration-2", original.registrationFactsHash(), 9, original.authorizationEvidenceHash()),
+                new ListingRegistrationOwnerVerifyRequest(2, "rpc-1", "registration-1", "b".repeat(64), 9, original.authorizationEvidenceHash()),
+                new ListingRegistrationOwnerVerifyRequest(2, "rpc-1", "registration-1", original.registrationFactsHash(), 10, original.authorizationEvidenceHash()),
+                new ListingRegistrationOwnerVerifyRequest(2, "rpc-1", "registration-1", original.registrationFactsHash(), 9, "c".repeat(64)))) {
+            assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                    () -> provider(LISTING).verifyForListingRegistration(changed, signed, auth)).code());
+        }
+        verifyNoInteractions(db);
+    }
+
+    @Test
+    void registrationSubmissionAndBindingProofsCannotBeSubstitutedEvenWhenAllOperationsAreGranted() {
+        var auth = evidence(false, List.of(READ, "listing.create", SUBMIT, ListingOwnerBindingVerifyRequest.OPERATION));
+        var registration = registration(auth);
+        var submission = request(auth);
+        var binding = new ListingOwnerBindingVerifyRequest(2, "rpc-1", "registration-1", 5, 0L, 9,
+                AuthzCanonicalHash.signedResponseHash(auth));
+        var endpoint = provider(LISTING);
+        for (var foreign : List.of(envelope(submission), bindingEnvelope(binding))) {
+            assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                    () -> endpoint.verifyForListingRegistration(registration, foreign, auth)).code());
+        }
+        var proof = registrationEnvelope(registration);
+        assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                () -> endpoint.verifyForListingSubmission(submission, proof, auth)).code());
+        assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                () -> endpoint.verifyForListingOwnerBinding(binding, proof, auth)).code());
+        verifyNoInteractions(db);
+    }
+
+    @Test
+    void registrationRechecksExpiryAfterCustomerLookupAndSanitizesStorageFailure() {
+        var auth = evidence(false, List.of(READ, "listing.create"));
+        var row = profile(123L, 41L);
+        var wallClock = new java.util.concurrent.atomic.AtomicReference<>(Instant.ofEpochSecond(now));
+        Instant cutoff = Instant.ofEpochSecond(now + 20);
+        when(db.getById(9L)).thenAnswer(call -> { wallClock.set(cutoff); return row; });
+        try (var time = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            time.when(Instant::now).thenAnswer(call -> wallClock.get());
+            assertEquals(RagErrorCode.AUTHENTICATION_EXPIRED, assertThrows(RagException.class,
+                    () -> registrationCheck(auth)).code());
+        }
+        when(db.getById(9L)).thenThrow(new IllegalStateException("private source diagnostics"));
+        var error = assertThrows(RagException.class, () -> registrationCheck(auth));
+        assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, error.code());
+        assertFalse(error.toString().contains("private source diagnostics"));
     }
 }

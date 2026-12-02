@@ -32,7 +32,8 @@ flowchart LR
 ```mermaid
 flowchart TD
     Create[经纪人代业主录入房源] --> Owner[房源域校验经纪人主体与业主档案]
-    Owner --> Save[保存房源和登记流水]
+    Owner -->|Customer 核验通过| Save[事务内保存房源、初始价格和状态流水及索引事件]
+    Owner -->|核验拒绝或依赖不可用| RegisterBlocked[保留输入，未创建房源]
     Save -->|首次申请| Submit[记录本次申请编号与送审版本，进入待审]
     Submit --> Review[管理员审核本次申请资料的真实性]
     ReviewScope[签名管理员、精确审核操作和服务端审核范围] --> Review
@@ -79,6 +80,9 @@ flowchart TD
 
 | 数据表 | 当前关联、历史证据与接续字段 |
 | --- | --- |
+| `listing_info`（首次登记） | `id` 由数据库分配，`owner_user_id, broker_id` 来自可信身份，`owner_customer_id` 来自已核验档案。保存资料和元价，`status=PENDING_REVIEW`、`version=0`。 |
+| `listing_command_receipt` / `listing_price_record` / `listing_status_record` | 有请求键时以 `actor_user_id, operation, request_id` 去重，匹配 `request_hash` 后返回已有 `listing_id`。同一命令键串接初始 `new_price_yuan` 和 `action=REGISTER` 流水。 |
+| `listing_private_info` | 首次登记的证号以 `listing_id, certificate_no_ciphertext, certificate_key_id` 保存。管理响应按权限读取。 |
 | `listing_info` | `id` 保持不变。只更新 `owner_customer_id, version, updated_at`。换绑时 `owner_user_id, broker_id, status` 及基础资料保持原值。 |
 | `listing_delist_snapshot` | 通过 `listing_id, delist_record_id` 找到下架基线，保留 `listing_version, owner_customer_id` 及五项基础资料。 |
 | `listing_owner_binding_change` | `id` 是变更 UUID，`actor_user_id, request_id` 唯一。按 `listing_id, delist_record_id, resulting_version` 找本周期最后一次变更。保留 `previous_owner_customer_id, owner_customer_id, listing_status, expected_version, resulting_version, decided_at`。其中新业主为空表示解除。 |

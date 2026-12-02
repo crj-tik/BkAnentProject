@@ -45,6 +45,14 @@
 
 授权服务使用 `listing.create`、`listing.read`/`listing.read.all`、`listing.update.own`/`listing.update.all` 等具体操作和资源归属校验；比较创建与读取分别使用 `compare.report.create` 和 `compare.report.read.own`。比较请求和响应的字段仍须按 [请求模型](../../common/src/main/java/com/bkanent/common/listing/ListingComparisonCreateRequest.java) 与 [响应模型](../../listing-master-service/src/main/java/com/bkanent/listing/comparison/model/ListingComparisonReportResponse.java) 核对。
 
+### 首次登记
+
+`POST /listings` 使用现有 `ListingUpsert` 和 `ListingDetail`。普通管理请求须有可信经纪人身份和 `listing.create`，并能在 Customer 的读权限和资源范围内引用指定的有效 `OWNER` 档案。房源编号由 Listing 保存时生成，`owner_user_id` 来自当前平台用户，`owner_customer_id` 来自核验通过的档案。登记成功返回 `PENDING_REVIEW` 和版本 `0`，首次上架需另行提交申请。
+
+- 建议传入最多 128 字符的 `requestId`，超时重试须保留原键及请求内容。当前负责人精确重试可取回原房源的当前管理详情；同键异参返回 `400 INVALID_ARGUMENT`。省略请求键时没有跨请求去重。
+- 档案超范围、失效或类型不符统一返回 `403 FORBIDDEN`。依赖不可用返回 `503 DEPENDENCY_UNAVAILABLE`，核验回执在登记事务中到期返回 `409 OWNER_VERIFICATION_EXPIRED`。这些请求均不创建房源。
+- 可选的 `certificateNo` 通过房源私有资料加密存储。提交证号时，需要服务端已配置加密密钥。初始价格和状态历史、素材和索引事件随登记事务提交。
+
 ### 再次上架预检（管理读）
 
 `GET /listings/11/relist/precheck` 不接收客户端快照、业主或负责人。服务端校验当前负责人后，将草稿与最近一次真实 `ON_SALE → OFFLINE` 时的快照比较。读权限与下架快照管理读相同：只有当前负责人（仅当历史行未填 `owner_user_id` 时才用可信 `BROKER` 回退）可见这些差异。非负责人没有经验证的房源管理范围时不返回任何差异。不存在、未认证、无权属于 HTTP 错误，不冒充“历史不足”。

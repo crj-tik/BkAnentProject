@@ -17,6 +17,7 @@ import com.bkanent.listing.rag.ListingRagOutbox;
 import com.bkanent.listing.search.ListingKnowledgeDocumentAssembler;
 import com.bkanent.listing.service.impl.ListingAssetServiceImpl;
 import com.bkanent.listing.service.impl.ListingManagementServiceImpl;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -179,7 +180,8 @@ class ListingAssetServiceTest {
                 new ListingKnowledgeDocumentAssembler(), outbox, identity,
                 mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class),
                 mock(ListingCommandReceiptService.class), mock(CustomerProfileVerifyClient.class),
-                assetService, mock(ListingPrivateInfoService.class));
+                assetService, mock(ListingPrivateInfoService.class),
+                mock(PlatformTransactionManager.class));
         try (var ignored = ListingAuthzScopeFixture.open(false,
                 List.of("listing.assets.bind.own"), List.of("listing.assets.bind.own"), java.util.Map.of("BROKER", 9L))) {
             ListingDetailResponse response = management.bindAssets(11L,

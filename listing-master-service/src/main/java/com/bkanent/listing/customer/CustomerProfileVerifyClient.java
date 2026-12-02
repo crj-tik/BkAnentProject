@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzDeadlines;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
+import com.bkanent.common.rag.ListingRegistrationOwnerVerifyRequest;
 import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
 import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rpc.ListingSubmissionOwnerVerifyReceipt;
@@ -28,6 +29,7 @@ import org.springframework.util.StringUtils;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.function.BiFunction;
 
 /**
  * CustomerProfileVerifyClient 业主档案验证调用方（listing-master-service→customer-service）。
@@ -136,16 +138,28 @@ public class CustomerProfileVerifyClient {
     /** Verify the current submission target; the caller must check the exclusive expiry again before writing. */
     public long verifyForListingSubmission(long listingId, long listingVersion, long ownerCustomerId,
                                            String submissionRequestId) {
-        return verifyForListingCommand(listingId, listingVersion, ownerCustomerId, submissionRequestId, false);
+        return verifyForListingCommand(ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION,
+                (rpcId, evidenceHash) -> new ListingSubmissionOwnerVerifyRequest(ListingSubmissionOwnerVerifyRequest.VERSION,
+                        ListingSubmissionOwnerVerifyRequest.PURPOSE, rpcId, submissionRequestId, listingId,
+                        listingVersion, ownerCustomerId, evidenceHash));
     }
 
     public long verifyForListingOwnerBinding(long listingId, long listingVersion, long ownerCustomerId,
                                              String changeRequestId) {
-        return verifyForListingCommand(listingId, listingVersion, ownerCustomerId, changeRequestId, true);
+        return verifyForListingCommand(ListingOwnerBindingVerifyRequest.OPERATION,
+                (rpcId, evidenceHash) -> new ListingOwnerBindingVerifyRequest(ListingOwnerBindingVerifyRequest.VERSION,
+                        rpcId, changeRequestId, listingId, listingVersion, ownerCustomerId, evidenceHash));
     }
 
-    private long verifyForListingCommand(long listingId, long listingVersion, long ownerCustomerId,
-                                         String commandRequestId, boolean binding) {
+    /** 登记前只核验命令绑定的业主；返回期限需要在登记写入前再次检查。 */
+    public long verifyForListingRegistration(long ownerCustomerId, String registrationCommandId,
+                                            String registrationFactsHash) {
+        return verifyForListingCommand(ListingRegistrationOwnerVerifyRequest.OPERATION,
+                (rpcId, evidenceHash) -> new ListingRegistrationOwnerVerifyRequest(ListingRegistrationOwnerVerifyRequest.VERSION,
+                        rpcId, registrationCommandId, registrationFactsHash, ownerCustomerId, evidenceHash));
+    }
+
+    private long verifyForListingCommand(String operation, BiFunction<String, String, Object> selector) {
         if (customerProfileVerify == null || !StringUtils.hasText(keyId) || !StringUtils.hasText(secret)
                 || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
@@ -156,8 +170,7 @@ public class CustomerProfileVerifyClient {
             if (!CALLER.equals(context.audience()) || context.runId() != null || context.sessionId() != null) {
                 throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
             }
-            AuthzRequestScope.requireOperation(binding ? ListingOwnerBindingVerifyRequest.OPERATION
-                    : ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION);
+            AuthzRequestScope.requireOperation(operation);
             if (!AuthzRequestScope.hasOperation("customer.read.all")) AuthzRequestScope.requireOperation("customer.read");
             long now = Instant.now().getEpochSecond();
             long deadline = AuthzDeadlines.effectiveDeadline(authorization.context(), authorization.snapshot(),
@@ -166,20 +179,17 @@ public class CustomerProfileVerifyClient {
             if (expires <= now) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
             String rpcId = UUID.randomUUID().toString();
             String evidenceHash = AuthzCanonicalHash.signedResponseHash(authorization);
-            Object request = binding
-                    ? new ListingOwnerBindingVerifyRequest(ListingOwnerBindingVerifyRequest.VERSION, rpcId,
-                        commandRequestId, listingId, listingVersion, ownerCustomerId, evidenceHash)
-                    : new ListingSubmissionOwnerVerifyRequest(ListingSubmissionOwnerVerifyRequest.VERSION,
-                        ListingSubmissionOwnerVerifyRequest.PURPOSE, rpcId, commandRequestId, listingId,
-                        listingVersion, ownerCustomerId, evidenceHash);
+            Object request = selector.apply(rpcId, evidenceHash);
             String hash = RagCanonicalHash.requestHash(request);
             var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, AUDIENCE, CALLER, RagOperation.READ,
                     rpcId, hash, RagActorMode.USER, authorization.context().actorId(), now, expires,
                     null, null), secret.getBytes(StandardCharsets.UTF_8));
             var receipt = request instanceof ListingOwnerBindingVerifyRequest ownerBinding
                     ? customerProfileVerify.verifyForListingOwnerBinding(ownerBinding, envelope, authorization)
-                    : customerProfileVerify.verifyForListingSubmission((ListingSubmissionOwnerVerifyRequest) request,
-                                                                         envelope, authorization);
+                    : request instanceof ListingRegistrationOwnerVerifyRequest registration
+                        ? customerProfileVerify.verifyForListingRegistration(registration, envelope, authorization)
+                        : customerProfileVerify.verifyForListingSubmission((ListingSubmissionOwnerVerifyRequest) request,
+                                                                             envelope, authorization);
             if (receipt == null || receipt.contractVersion() != ListingSubmissionOwnerVerifyRequest.VERSION
                     || !rpcId.equals(receipt.requestId()) || !hash.equals(receipt.requestHash())) {
                 throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);

@@ -2,6 +2,7 @@ package com.bkanent.listing.customer;
 
 import com.bkanent.common.authz.*;
 import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
+import com.bkanent.common.rag.ListingRegistrationOwnerVerifyRequest;
 import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
 import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagAuthEnvelope;
@@ -170,10 +171,17 @@ class CustomerProfileVerifyClientTest {
     }
 
     private static AuthzRequestScope.Scope submissionScope(List<String> operations) throws Exception {
+        return httpScope(operations, "/listings/5/listing-applications",
+                "{\"requestId\":\"submission-1\",\"expectedVersion\":0}".getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static AuthzRequestScope.Scope registrationScope(List<String> operations) throws Exception {
+        return httpScope(operations, "/listings", "{\"ownerCustomerId\":9}".getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static AuthzRequestScope.Scope httpScope(List<String> operations, String path, byte[] body) throws Exception {
         var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         long now = Instant.now().getEpochSecond();
-        String path = "/listings/5/listing-applications";
-        byte[] body = "{\"requestId\":\"submission-1\",\"expectedVersion\":0}".getBytes(StandardCharsets.UTF_8);
         String hash = AuthzCanonicalHash.bodyHash(body);
         String nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         var binding = new RequestBinding("gateway", "listing-master-service", "POST", path, path, List.of(),
@@ -252,6 +260,101 @@ class CustomerProfileVerifyClientTest {
         }
         verify(rpc, never()).verifyForListingSubmission(any(), any(), any());
         verify(rpc, never()).verifyOwnerProfileContext(any(), any());
+    }
+
+    @Test
+    void firstRegistrationDispatchesItsOwnSignedCommandAndFactsWithoutInventedExecutionOrListing() throws Exception {
+        var rpc = mock(CustomerProfileVerifyRpcService.class);
+        String facts = "a".repeat(64);
+        when(rpc.verifyForListingRegistration(any(), any(), any())).thenAnswer(call -> {
+            ListingRegistrationOwnerVerifyRequest req = call.getArgument(0);
+            RagAuthEnvelope proof = call.getArgument(1);
+            AuthzResponse auth = call.getArgument(2);
+            assertSame(AuthzRequestScope.requireCurrent(), auth);
+            assertNull(auth.context().runId());
+            assertNull(auth.context().sessionId());
+            assertEquals("register-1", req.registrationCommandId());
+            assertEquals(facts, req.registrationFactsHash());
+            assertEquals(9, req.ownerCustomerId());
+            assertEquals(AuthzCanonicalHash.signedResponseHash(auth), req.authorizationEvidenceHash());
+            String hash = RagCanonicalHash.requestHash(req);
+            RagRequestSigner.verify(proof, hash, "customer-service", RagOperation.READ, req.requestId(), null,
+                    new RagSigningKey(KEY_ID, "listing-master-service", null, Set.of(RagOperation.READ),
+                            SECRET.getBytes(StandardCharsets.UTF_8)), Instant.now());
+            assertTrue(proof.expiresAtEpochSecond() < AuthzDeadlines.effectiveDeadline(auth.context(), auth.snapshot(), auth.freshness()));
+            return new ListingSubmissionOwnerVerifyReceipt(2, req.requestId(), hash,
+                    ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED, proof.expiresAtEpochSecond());
+        });
+        try (var ignored = registrationScope(List.of("customer.read", "listing.create"))) {
+            long expiry = client(rpc, SECRET).verifyForListingRegistration(9, "register-1", facts);
+            assertEquals(AuthzRequestScope.requireCurrent().context().expiresAtEpochSecond() - 1, expiry);
+        }
+        verify(rpc, never()).verifyForListingOwnerBinding(any(), any(), any());
+        verify(rpc, never()).verifyForListingSubmission(any(), any(), any());
+        verify(rpc, never()).verifyOwnerProfileContext(any(), any());
+    }
+
+    @Test
+    void registrationRejectsUncorrelatedUnavailableAndFailedReceiptsWithoutFallback() throws Exception {
+        try (var ignored = registrationScope(List.of("customer.read", "listing.create"))) {
+            for (String fault : List.of("missing", "request", "hash", "expiry", "unavailable", "offline")) {
+                var rpc = mock(CustomerProfileVerifyRpcService.class);
+                when(rpc.verifyForListingRegistration(any(), any(), any())).thenAnswer(call -> {
+                    ListingRegistrationOwnerVerifyRequest req = call.getArgument(0);
+                    RagAuthEnvelope proof = call.getArgument(1);
+                    if (fault.equals("missing")) return null;
+                    if (fault.equals("offline")) throw new IllegalStateException();
+                    boolean denied = fault.equals("unavailable");
+                    return new ListingSubmissionOwnerVerifyReceipt(2, fault.equals("request") ? "other" : req.requestId(),
+                            fault.equals("hash") ? "0".repeat(64) : proof.requestHash(), denied
+                            ? ListingSubmissionOwnerVerifyReceipt.Result.UNAVAILABLE : ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED,
+                            denied ? 0 : proof.expiresAtEpochSecond() + (fault.equals("expiry") ? 1 : 0));
+                });
+                var failure = assertThrows(RagException.class,
+                        () -> client(rpc, SECRET).verifyForListingRegistration(9, "register-1", "a".repeat(64)));
+                assertEquals(fault.equals("unavailable") ? RagErrorCode.FORBIDDEN : RagErrorCode.DEPENDENCY_UNAVAILABLE,
+                        failure.code(), fault);
+                verify(rpc, never()).verifyForListingOwnerBinding(any(), any(), any());
+                verify(rpc, never()).verifyForListingSubmission(any(), any(), any());
+                verify(rpc, never()).verifyOwnerProfileContext(any(), any());
+            }
+        }
+    }
+
+    @Test
+    void registrationRequiresExactCreateAndCustomerReadAndRejectsAnExecutionContext() throws Exception {
+        var rpc = mock(CustomerProfileVerifyRpcService.class);
+        for (var operations : List.of(List.of("customer.read", "listing.status.update.own"),
+                List.of("customer.read", "listing.update.own"), List.of("listing.create"), List.of("customer.read.all"))) {
+            try (var ignored = registrationScope(operations)) {
+                assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                        () -> client(rpc, SECRET).verifyForListingRegistration(9, "register-1", "a".repeat(64))).code());
+            }
+        }
+        var grants = List.of("customer.read", "listing.create");
+        try (var ignored = ListingAuthzScopeFixture.openWithExecution(false, grants, grants, Map.of(), "run-1", "session-1")) {
+            assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                    () -> client(rpc, SECRET).verifyForListingRegistration(9, "register-1", "a".repeat(64))).code());
+        }
+        verifyNoInteractions(rpc);
+    }
+
+    @Test
+    void registrationReceiptExpiredDuringCallCannotBeUsedForPersistence() throws Exception {
+        var rpc = mock(CustomerProfileVerifyRpcService.class);
+        var wallClock = new java.util.concurrent.atomic.AtomicReference<>(Instant.now());
+        when(rpc.verifyForListingRegistration(any(), any(), any())).thenAnswer(call -> {
+            RagAuthEnvelope proof = call.getArgument(1);
+            wallClock.set(Instant.ofEpochSecond(proof.expiresAtEpochSecond()));
+            return new ListingSubmissionOwnerVerifyReceipt(2, proof.requestId(), proof.requestHash(),
+                    ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED, proof.expiresAtEpochSecond());
+        });
+        try (var ignored = registrationScope(List.of("customer.read", "listing.create"));
+             var time = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            time.when(Instant::now).thenAnswer(call -> wallClock.get());
+            assertEquals(RagErrorCode.AUTHENTICATION_EXPIRED, assertThrows(RagException.class,
+                    () -> client(rpc, SECRET).verifyForListingRegistration(9, "register-1", "a".repeat(64))).code());
+        }
     }
 
     @Test

@@ -17,6 +17,7 @@ import com.bkanent.listing.rag.ListingRagIdentity;
 import com.bkanent.listing.rag.ListingRagOutbox;
 import com.bkanent.listing.service.ListingDomainService;
 import com.bkanent.listing.service.ListingSearchService;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -87,7 +88,8 @@ class ListingMcpContextBridgeTest {
                 mock(com.bkanent.listing.service.ListingCommandReceiptService.class),
                 mock(com.bkanent.listing.customer.CustomerProfileVerifyClient.class),
                 mock(com.bkanent.listing.service.ListingAssetService.class),
-                mock(com.bkanent.listing.service.ListingPrivateInfoService.class));
+                mock(com.bkanent.listing.service.ListingPrivateInfoService.class),
+                mock(PlatformTransactionManager.class));
     }
 
     private static ListingEntity listing(long id, long brokerId, String status) {

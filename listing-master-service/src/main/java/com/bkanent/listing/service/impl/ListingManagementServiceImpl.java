@@ -42,13 +42,20 @@ import com.bkanent.listing.service.ListingPrivateInfoService;
 import com.bkanent.listing.service.ListingSearchService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -135,6 +142,8 @@ public class ListingManagementServiceImpl implements ListingManagementService {
      * 字段：privateInfo（产权证号受管加密，3.7）。
      */
     private final ListingPrivateInfoService privateInfo;
+    private final TransactionTemplate registrationRead;
+    private final TransactionTemplate registrationWrite;
 
     /**
      * 构造 ListingManagementServiceImpl 实例。
@@ -150,7 +159,8 @@ public class ListingManagementServiceImpl implements ListingManagementService {
                                         ListingCommandReceiptService receipts,
                                         CustomerProfileVerifyClient ownerVerify,
                                         ListingAssetService assetService,
-                                        ListingPrivateInfoService privateInfo) {
+                                        ListingPrivateInfoService privateInfo,
+                                        PlatformTransactionManager transactions) {
         this.identity = identity;
         this.listingDomainService = listingDomainService;
         this.listingConverter = listingConverter;
@@ -163,37 +173,95 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         this.ownerVerify = ownerVerify;
         this.assetService = assetService;
         this.privateInfo = privateInfo;
+        registrationRead = new TransactionTemplate(transactions);
+        registrationRead.setReadOnly(true);
+        registrationRead.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        registrationWrite = new TransactionTemplate(transactions);
     }
 
     /**
-     * 创建房源：可信 broker 归属 → 业主档案当前授权验证（失败关闭不创建）→ 幂等检查 →
-     * 同事务保存房源、初始价格/状态历史、登记回执与 RAG outbox。
+     * 首次登记在事务外核实业主，提交时一并保存房源、历史、回执、素材和索引事件。
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public ListingDetailResponse createListing(ListingUpsertRequest request) {
-        requireOperation(CREATE_OPERATION);
-        long brokerId = com.bkanent.common.authz.AuthzRequestScope.requireBrokerIdentity();
+        AuthzRequestScope.requireOperation(CREATE_OPERATION);
+        long brokerId = AuthzRequestScope.requireBrokerIdentity();
+        if (request == null) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "request");
         requireSubmittedBroker(request.brokerId(), brokerId);
         if (request.ownerCustomerId() == null || request.ownerCustomerId() <= 0) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT, "ownerCustomerId");
         }
-        long actorUserId = currentActorUserId();
-        // 业主档案验证：仅 VERIFIED 继续；不可用或拒绝时不创建可用房源。
-        ownerVerify.verifyOwnerProfile(request.ownerCustomerId());
-        // 幂等检查：同键同内容重试返回原房源，不同内容拒绝冲突。
-        String requestId = StringUtils.hasText(request.requestId()) ? request.requestId().trim() : null;
-        byte[] requestHash = null;
-        if (requestId != null) {
-            requestHash = receipts.requestHash(request);
-            var existing = receipts.find(actorUserId, CREATE_OPERATION, requestId);
-            if (existing.isPresent()) {
-                if (!Arrays.equals(existing.get().requestHash(), requestHash)) {
-                    throw new RagException(RagErrorCode.INVALID_ARGUMENT, "requestId");
-                }
-                return toDetail(loadCommitted(existing.get().listingId()));
-            }
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Listing registration requires a non-transactional caller");
         }
+        long actorUserId = AuthzRequestScope.actorId();
+        String requestId = StringUtils.hasText(request.requestId()) ? request.requestId().trim() : null;
+        if (requestId != null && requestId.length() > 128) {
+            throw new RagException(RagErrorCode.INVALID_ARGUMENT, "requestId");
+        }
+        String commandId = requestId == null ? UUID.randomUUID().toString() : requestId;
+        var prepared = registrationRead.execute(tx -> {
+            byte[] hash = receipts.requestHash(request);
+            return new RegistrationPreparation(hash, replayRegistration(actorUserId, requestId, hash));
+        });
+        if (prepared.replay() != null) return prepared.replay();
+
+        long proofExpiry = verifyRegistrationOwner(request.ownerCustomerId(), commandId, prepared.hash());
+        try {
+            return registrationWrite.execute(tx -> {
+                requireRegistrationProof(actorUserId, brokerId, proofExpiry);
+                var replay = replayRegistration(actorUserId, requestId, prepared.hash());
+                if (replay != null) return replay;
+                var detail = persistRegistration(request, actorUserId, brokerId, commandId, requestId, prepared.hash());
+                requireRegistrationProof(actorUserId, brokerId, proofExpiry);
+                return detail;
+            });
+        } catch (DuplicateKeyException duplicate) {
+            // 并发的同键请求已提交时，在失败事务回滚后按原回执重读。
+            return registrationRead.execute(tx -> {
+                var replay = replayRegistration(actorUserId, requestId, prepared.hash());
+                if (replay != null) return replay;
+                throw duplicate;
+            });
+        }
+    }
+
+    private long verifyRegistrationOwner(long ownerCustomerId, String commandId, byte[] hash) {
+        var context = AuthzRequestScope.requireCurrent().context();
+        if (context.runId() != null || context.sessionId() != null) {
+            ownerVerify.verifyOwnerProfile(ownerCustomerId);
+            return Long.MAX_VALUE;
+        }
+        return ownerVerify.verifyForListingRegistration(ownerCustomerId, commandId, HexFormat.of().formatHex(hash));
+    }
+
+    private static void requireRegistrationProof(long actor, long broker, long expiry) {
+        AuthzRequestScope.requireOperation(CREATE_OPERATION);
+        if (AuthzRequestScope.actorId() != actor || AuthzRequestScope.requireBrokerIdentity() != broker) {
+            throw new RagException(RagErrorCode.FORBIDDEN);
+        }
+        if (expiry <= Instant.now().getEpochSecond()) throw ListingDelistConflict.OWNER_VERIFICATION_EXPIRED.failure();
+    }
+
+    private ListingDetailResponse replayRegistration(long actor, String requestId, byte[] hash) {
+        if (requestId == null) return null;
+        var existing = receipts.find(actor, CREATE_OPERATION, requestId);
+        if (existing.isEmpty()) return null;
+        var receipt = existing.get();
+        if (!Arrays.equals(receipt.requestHash(), hash)) {
+            throw new RagException(RagErrorCode.INVALID_ARGUMENT, "requestId");
+        }
+        if (!"COMPLETED".equals(receipt.status())) {
+            throw new IllegalStateException("Incomplete listing registration receipt");
+        }
+        var entity = loadCommitted(receipt.listingId());
+        AuthzRequestScope.requireUserOrLegacyBrokerOwnership(
+                entity.getOwnerUserId(), entity.getBrokerId(), CREATE_OPERATION, null);
+        return toDetail(entity);
+    }
+
+    private ListingDetailResponse persistRegistration(ListingUpsertRequest request, long actorUserId, long brokerId,
+                                                       String commandId, String requestId, byte[] requestHash) {
         ListingEntity entity = new ListingEntity();
         entity.setBrokerId(brokerId);
         entity.setOwnerUserId(actorUserId);
@@ -205,15 +273,19 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         entity.setOcrStatus("PENDING");
         entity.setVerificationStatus(ListingVerificationStatusEnum.PENDING.name());
         entity.setVersion(0L);
-        listingDomainService.save(entity);
-        String recordRequestId = requestId != null ? requestId : UUID.randomUUID().toString();
+        if (!listingDomainService.save(entity) || entity.getId() == null) {
+            throw new IllegalStateException("Missing registered listing");
+        }
+        if (StringUtils.hasText(request.certificateNo())) {
+            privateInfo.saveCertificate(entity.getId(), request.certificateNo());
+        }
         if (entity.getAskingPriceYuan() != null) {
             ListingPriceRecordEntity priceRecord = new ListingPriceRecordEntity();
             priceRecord.setListingId(entity.getId());
             priceRecord.setOldPriceYuan(null);
             priceRecord.setNewPriceYuan(entity.getAskingPriceYuan());
             priceRecord.setOperatorUserId(actorUserId);
-            priceRecord.setRequestId(recordRequestId);
+            priceRecord.setRequestId(commandId);
             priceRecordMapper.insert(priceRecord);
         }
         ListingStatusRecordEntity statusRecord = new ListingStatusRecordEntity();
@@ -222,7 +294,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         statusRecord.setToStatus(ListingStatusEnum.PENDING_REVIEW.name());
         statusRecord.setAction("REGISTER");
         statusRecord.setOperatorUserId(actorUserId);
-        statusRecord.setRequestId(recordRequestId);
+        statusRecord.setRequestId(commandId);
         statusRecordMapper.insert(statusRecord);
         if (requestId != null) {
             // 主键冲突（并发重试）时整体回滚，重试按既有回执返回原房源。
@@ -234,10 +306,11 @@ public class ListingManagementServiceImpl implements ListingManagementService {
                 buyerAssetItems(request.imageUrls(), request.floorPlanUrls(), request.videoUrls()),
                 BUYER_ASSET_TYPES, actorUserId);
         outbox.publishCurrent(entity.getId());
-        log.info("新增房源成功，listingId={}，title={}，ownerCustomerId={}",
-                entity.getId(), entity.getTitle(), entity.getOwnerCustomerId());
+        log.info("新增房源成功，listingId={}", entity.getId());
         return toDetail(entity);
     }
+
+    private record RegistrationPreparation(byte[] hash, ListingDetailResponse replay) { }
 
     /**
      * 更新房源：版本条件写（冲突回滚）；价格变化写价格历史并同步万元投影（除不尽时兼容期拒绝）。
@@ -266,6 +339,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
             }
         }
         applyUpsert(entity, request);
+        entity.setCertificateNo(request.certificateNo());
         if (request.totalPrice() != null) {
             entity.setTotalPrice(request.totalPrice());
             if (priceChanged) {
@@ -723,7 +797,6 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         entity.setSchoolZone(request.schoolZone());
         entity.setTraffic(request.traffic());
         entity.setOwnerName(request.ownerName());
-        entity.setCertificateNo(request.certificateNo());
         entity.setPropertyCertificateUrl(request.propertyCertificateUrl());
         entity.setContractUrl(request.contractUrl());
         entity.setImageUrls(listingConverter.joinValues(request.imageUrls()));
@@ -780,7 +853,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         }
         ListingEntity entity = listingDomainService.getById(listingId);
         if (entity == null || !Integer.valueOf(0).equals(entity.getDeleted())) {
-            throw new IllegalArgumentException("房源不存在: " + listingId);
+            throw new RagException(RagErrorCode.NOT_FOUND);
         }
         return entity;
     }

@@ -17,6 +17,7 @@ import com.bkanent.listing.service.ListingMybatisH2Fixture;
 import com.bkanent.listing.service.ListingPrivateInfoService;
 import com.bkanent.listing.service.ListingSearchService;
 import com.bkanent.listing.service.impl.ListingManagementServiceImpl;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -42,7 +43,8 @@ class ListingManagementReadTest {
                 mock(ListingRagOutbox.class), new ListingRagIdentity(new ListingRagProperties(), mock(ObjectProvider.class)),
                 mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class),
                 mock(ListingCommandReceiptService.class), mock(CustomerProfileVerifyClient.class),
-                mock(ListingAssetService.class), mock(ListingPrivateInfoService.class));
+                mock(ListingAssetService.class), mock(ListingPrivateInfoService.class),
+                mock(PlatformTransactionManager.class));
         controller = new ListingController(service);
         insert(1L, 82L, 123L, "PENDING_REVIEW", 0);
         insert(2L, 41L, null, "OFFLINE", 0);

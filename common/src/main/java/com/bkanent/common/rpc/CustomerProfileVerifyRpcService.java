@@ -2,6 +2,7 @@ package com.bkanent.common.rpc;
 
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
+import com.bkanent.common.rag.ListingRegistrationOwnerVerifyRequest;
 import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagErrorCode;
@@ -22,6 +23,13 @@ public interface CustomerProfileVerifyRpcService {
 
     /** Same v2 receipt format, with a distinct request type, hash domain and exact binding operation. */
     default ListingSubmissionOwnerVerifyReceipt verifyForListingOwnerBinding(ListingOwnerBindingVerifyRequest request,
+                                                                             RagAuthEnvelope authentication,
+                                                                             AuthzResponse authorization) {
+        throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
+    /** 首次登记专用，不以虚构房源或会话编号调用既有协议。 */
+    default ListingSubmissionOwnerVerifyReceipt verifyForListingRegistration(ListingRegistrationOwnerVerifyRequest request,
                                                                              RagAuthEnvelope authentication,
                                                                              AuthzResponse authorization) {
         throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);

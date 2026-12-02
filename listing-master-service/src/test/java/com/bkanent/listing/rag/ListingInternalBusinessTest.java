@@ -25,6 +25,7 @@ import com.bkanent.listing.service.ListingSearchService;
 import com.bkanent.listing.service.impl.ListingManagementServiceImpl;
 import com.bkanent.listing.converter.ListingConverter;
 import com.bkanent.listing.search.ListingKnowledgeDocumentAssembler;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
@@ -80,13 +81,20 @@ class ListingInternalBusinessTest {
                                                  ListingStatusRecordMapper statusMapper) {
         return new ListingManagementServiceImpl(domain, new ListingConverter(), mock(ListingSearchService.class),
                 new ListingKnowledgeDocumentAssembler(), outbox, identity, priceMapper, statusMapper,
-                receipts, ownerVerify, mock(ListingAssetService.class), mock(ListingPrivateInfoService.class));
+                receipts, ownerVerify, mock(ListingAssetService.class), mock(ListingPrivateInfoService.class),
+                mock(PlatformTransactionManager.class));
     }
 
     private ListingRagIdentity identity() {
         var identity = mock(ListingRagIdentity.class);
         when(identity.requireReader(any())).thenReturn(new AuthRagPrincipal(7L, "ADMIN", true, true, Long.MAX_VALUE));
         return identity;
+    }
+
+    private static ListingCommandReceiptService registrationReceipts() {
+        var receipts = mock(ListingCommandReceiptService.class);
+        when(receipts.requestHash(any())).thenReturn(new byte[32]);
+        return receipts;
     }
 
     @Test
@@ -102,8 +110,10 @@ class ListingInternalBusinessTest {
         hash[0] = 1;
         when(receipts.requestHash(any())).thenReturn(hash);
         when(receipts.find(anyLong(), anyString(), anyString()))
-                .thenReturn(Optional.empty())
+                .thenReturn(Optional.empty(), Optional.empty())
                 .thenReturn(Optional.of(new ListingCommandReceiptService.Receipt(hash, 11L, "COMPLETED")));
+        when(ownerVerify.verifyForListingRegistration(eq(55L), eq("register-11"), anyString()))
+                .thenReturn(Long.MAX_VALUE);
         var created = listing("PENDING_REVIEW", BigDecimal.valueOf(100000L), BigDecimal.TEN);
         when(domain.save(any())).thenAnswer(call -> {
             ((ListingEntity) call.getArgument(0)).setId(11L);
@@ -124,6 +134,8 @@ class ListingInternalBusinessTest {
         verify(statusMapper, times(1)).insert(any(ListingStatusRecordEntity.class));
         verify(outbox, times(1)).publishCurrent(11L);
         verify(domain, times(1)).getById(11L);
+        verify(ownerVerify, times(1)).verifyForListingRegistration(eq(55L), eq("register-11"),
+                eq(java.util.HexFormat.of().formatHex(hash)));
     }
 
     @Test
@@ -143,16 +155,16 @@ class ListingInternalBusinessTest {
             assertEquals(RagErrorCode.INVALID_ARGUMENT,
                     assertThrows(RagException.class, () -> service.createListing(upsert("register-11", BigDecimal.ONE))).code());
         }
-        // 业主档案验证先于幂等检查（校验后重验当前授权），因此验证调用发生但不创建房源。
-        verify(ownerVerify, times(1)).verifyOwnerProfile(55L);
+        verifyNoInteractions(ownerVerify);
         verify(domain, never()).save(any());
     }
 
     @Test
     void createWithoutRequestIdCreatesNormallyWithoutReceipt() {
         var domain = mock(ListingDomainService.class);
-        var receipts = mock(ListingCommandReceiptService.class);
+        var receipts = registrationReceipts();
         var ownerVerify = mock(CustomerProfileVerifyClient.class);
+        when(ownerVerify.verifyForListingRegistration(eq(55L), anyString(), anyString())).thenReturn(Long.MAX_VALUE);
         when(domain.save(any())).thenAnswer(call -> {
             ((ListingEntity) call.getArgument(0)).setId(11L);
             return true;
@@ -164,7 +176,7 @@ class ListingInternalBusinessTest {
         }
         verify(receipts, never()).find(anyLong(), anyString(), anyString());
         verify(receipts, never()).insertSameTransaction(anyLong(), anyString(), anyString(), any(), any(), anyString());
-        verify(ownerVerify, times(1)).verifyOwnerProfile(55L);
+        verify(ownerVerify, times(1)).verifyForListingRegistration(eq(55L), anyString(), anyString());
     }
 
     @Test
@@ -174,10 +186,10 @@ class ListingInternalBusinessTest {
             var domain = mock(ListingDomainService.class);
             var outbox = mock(ListingRagOutbox.class);
             var ownerVerify = mock(CustomerProfileVerifyClient.class);
-            when(ownerVerify.verifyOwnerProfile(55L)).thenThrow(new RagException(code));
+            when(ownerVerify.verifyForListingRegistration(eq(55L), anyString(), anyString())).thenThrow(new RagException(code));
             var priceMapper = mock(ListingPriceRecordMapper.class);
             var statusMapper = mock(ListingStatusRecordMapper.class);
-            var service = service(domain, outbox, identity(), ownerVerify, mock(ListingCommandReceiptService.class),
+            var service = service(domain, outbox, identity(), ownerVerify, registrationReceipts(),
                     priceMapper, statusMapper);
             try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
                 assertEquals(code, assertThrows(RagException.class,
@@ -214,8 +226,10 @@ class ListingInternalBusinessTest {
             entity.setId(11L);
             return true;
         });
-        var service = service(domain, mock(ListingRagOutbox.class), identity(), mock(CustomerProfileVerifyClient.class),
-                mock(ListingCommandReceiptService.class), priceMapper, statusMapper);
+        var ownerVerify = mock(CustomerProfileVerifyClient.class);
+        when(ownerVerify.verifyForListingRegistration(eq(55L), anyString(), anyString())).thenReturn(Long.MAX_VALUE);
+        var service = service(domain, mock(ListingRagOutbox.class), identity(), ownerVerify,
+                registrationReceipts(), priceMapper, statusMapper);
         try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
             service.createListing(upsert(null, new BigDecimal("320.00")));
         }
