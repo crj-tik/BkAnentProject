@@ -9,8 +9,6 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzFreshness;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.AuthorizationContext;
-import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
-import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagContextAuthorizedCustomerProfileVerifyRequest;
@@ -126,12 +124,13 @@ public class CustomerRpcIdentity {
         }
     }
 
-    /** Submission v2 only: caller HMAC covers the selector and all three original Auth signatures. */
-    VerifiedProfileCaller verifySubmissionCaller(ListingSubmissionOwnerVerifyRequest request, RagAuthEnvelope envelope,
-                                                 AuthzResponse authorization) {
+    /** Listing 管理命令的 v2 核验。操作码由调用此方法的 RPC 提供方固定。 */
+    VerifiedProfileCaller verifyListingCommandCaller(String requestId, String requestHash, String evidenceHash,
+                                                     String operation, RagAuthEnvelope envelope,
+                                                     AuthzResponse authorization) {
         final String listing = "listing-master-service";
         try {
-            if (request == null || envelope == null || authorization == null || envelope.keyId() == null) {
+            if (envelope == null || authorization == null || envelope.keyId() == null) {
                 throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
             }
             var caller = trustedCaller(envelope);
@@ -139,11 +138,11 @@ public class CustomerRpcIdentity {
                 throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
             }
             Instant now = Instant.now();
-            RagRequestSigner.verify(envelope, RagCanonicalHash.requestHash(request), SERVICE, RagOperation.READ,
-                    request.requestId(), null, new RagSigningKey(envelope.keyId(), listing, null,
+            RagRequestSigner.verify(envelope, requestHash, SERVICE, RagOperation.READ,
+                    requestId, null, new RagSigningKey(envelope.keyId(), listing, null,
                             Set.of(RagOperation.READ), caller.getSecret().getBytes(StandardCharsets.UTF_8)), now);
             var context = authorization.context();
-            if (!request.authorizationEvidenceHash().equals(AuthzCanonicalHash.signedResponseHash(authorization))
+            if (!evidenceHash.equals(AuthzCanonicalHash.signedResponseHash(authorization))
                     || !context.actorId().equals(envelope.actorId()) || context.runId() != null || context.sessionId() != null) {
                 throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
             }
@@ -154,7 +153,7 @@ public class CustomerRpcIdentity {
                         || envelope.issuedAtEpochSecond() < context.issuedAtEpochSecond()) {
                     throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
                 }
-                AuthzRequestScope.requireOperation(ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION);
+                AuthzRequestScope.requireOperation(operation);
                 boolean hasWideRead = AuthzRequestScope.hasOperation(BUSINESS_WIDE_OPERATION);
                 if (!hasWideRead) AuthzRequestScope.requireOperation(OWN_OPERATION);
                 return new VerifiedProfileCaller(AuthzRequestScope.actorId(), hasWideRead && AuthzRequestScope.businessAdmin(),

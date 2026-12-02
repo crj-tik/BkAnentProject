@@ -80,6 +80,19 @@ abstract class ListingDelistH2Fixture {
                   UNIQUE(listing_id,listing_version))
                 """);
         jdbc.execute("""
+                CREATE TABLE listing_owner_binding_change (id VARCHAR(36) PRIMARY KEY,actor_user_id BIGINT NOT NULL,
+                  request_id VARCHAR(128) NOT NULL,listing_id BIGINT NOT NULL REFERENCES listing_info(id),
+                  delist_record_id BIGINT REFERENCES listing_delist_snapshot(delist_record_id),
+                  previous_owner_customer_id BIGINT,owner_customer_id BIGINT,listing_status VARCHAR(32) NOT NULL,
+                  expected_version BIGINT NOT NULL,resulting_version BIGINT NOT NULL,decided_at TIMESTAMP NOT NULL,
+                  UNIQUE(actor_user_id,request_id),UNIQUE(listing_id,resulting_version),
+                  CHECK(listing_status IN ('PENDING_REVIEW','OFFLINE')
+                    AND (delist_record_id IS NULL OR listing_status='OFFLINE')
+                    AND expected_version>=0 AND resulting_version-1=expected_version
+                    AND (owner_customer_id IS NULL OR owner_customer_id>0))
+                )
+                """);
+        jdbc.execute("""
                 CREATE TABLE listing_command_receipt (actor_user_id BIGINT NOT NULL,operation VARCHAR(64),request_id VARCHAR(128),
                   request_hash BINARY(32) NOT NULL,listing_id BIGINT,status VARCHAR(16),PRIMARY KEY(actor_user_id,operation,request_id))
                 """);

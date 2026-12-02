@@ -2166,3 +2166,13 @@
 **关联**：LR-197；持久等待及续接仍属 `align-listing-marketing-workflows` 任务 1.2/1.3。
 
 **MCP 恢复兼容（KI-286）**：[Supervisor 目录](../agent-service/src/main/java/com/bkanent/agent/orchestration/SupervisorCapabilityCatalog.java)绑定发现时输入和输出 Schema 的有序对，使用独立前缀和确定性 SHA-256；空白和对象字段顺序不影响版本，无输出不等于 `{}`。旧检查点仅有原始输入，不能证明批准过哪个输出；在工具执行前停止，不自行更新旧批准。
+
+## LR-232 业主换绑凭本次下架周期的最后一条关联记录
+
+**结论**：负责人按预期版本和周期在原草稿登记、换绑或解除业主。普通 HTTP 的绑定核验与上架申请核验复用签名和最小回执格式，使用不同的签名域、RPC 类型和精确操作。写入房源关联、追加变更记录和索引事件同事务。
+
+**根因**：原快照保存下架事实，当前主档可以多次换绑或解除。预检、送审及批准均取本周期最后一条记录，且目标必须等于现业主。已被解除、其他周期及其他房源的记录不能证明当前差异。普通资料校正可提高行版本，业主证据只要求其产生在本次下架后且不晚于当前版本。首次草稿不生成下架历史。核验只证明该调用时点的 Customer 档案访问与角色，不跨库加锁。
+
+**代码位置**：[关联命令](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingOwnerBindingService.java)、[周期读与预检](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingDelistService.java)、[Customer 核验](../customer-service/src/main/java/com/bkanent/customer/rpc/CustomerProfileVerifyRpcServiceImpl.java)、[受管迁移 850](../sql/migrations/20261202_listing_owner_binding_change.sql)。
+
+**关联**：LR-196、LR-197、LR-198、KI-291、KI-294、KI-295。

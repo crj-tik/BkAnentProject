@@ -1,7 +1,9 @@
 package com.bkanent.customer.rpc;
 
 import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
 import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
+import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
 import com.bkanent.common.rpc.ListingSubmissionOwnerVerifyReceipt;
@@ -62,15 +64,35 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
     public ListingSubmissionOwnerVerifyReceipt verifyForListingSubmission(ListingSubmissionOwnerVerifyRequest request,
                                                                          RagAuthEnvelope authentication,
                                                                          AuthzResponse authorization) {
-        var caller = identity.verifySubmissionCaller(request, authentication, authorization);
+        if (request == null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        return verifyListingCommand(request.contractVersion(), request.requestId(), request.ownerCustomerId(),
+                request.authorizationEvidenceHash(), RagCanonicalHash.requestHash(request),
+                ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION, authentication, authorization);
+    }
+
+    @Override
+    public ListingSubmissionOwnerVerifyReceipt verifyForListingOwnerBinding(ListingOwnerBindingVerifyRequest request,
+                                                                           RagAuthEnvelope authentication,
+                                                                           AuthzResponse authorization) {
+        if (request == null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        return verifyListingCommand(request.contractVersion(), request.requestId(), request.ownerCustomerId(),
+                request.authorizationEvidenceHash(), RagCanonicalHash.requestHash(request),
+                ListingOwnerBindingVerifyRequest.OPERATION, authentication, authorization);
+    }
+
+    private ListingSubmissionOwnerVerifyReceipt verifyListingCommand(int version, String requestId, long ownerId,
+            String evidenceHash, String requestHash, String operation, RagAuthEnvelope authentication,
+            AuthzResponse authorization) {
+        var caller = identity.verifyListingCommandCaller(requestId, requestHash, evidenceHash,
+                operation, authentication, authorization);
         CustomerEntity profile;
         try {
-            profile = customerDomainService.getById(request.ownerCustomerId());
+            profile = customerDomainService.getById(ownerId);
         } catch (RuntimeException unavailable) {
             // Do not serialize SQL or profile diagnostics to the caller.
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
-        boolean verified = profile != null && Long.valueOf(request.ownerCustomerId()).equals(profile.getId())
+        boolean verified = profile != null && Long.valueOf(ownerId).equals(profile.getId())
                 && Integer.valueOf(0).equals(profile.getDeleted()) && "OWNER".equals(profile.getProfileType())
                 && (caller.businessWide() || (profile.getOwnerUserId() != null
                     ? profile.getOwnerUserId().equals(caller.actorUserId())
@@ -78,7 +100,7 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
         if (java.time.Instant.now().getEpochSecond() >= authentication.expiresAtEpochSecond()) {
             throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
         }
-        return new ListingSubmissionOwnerVerifyReceipt(request.contractVersion(), request.requestId(),
+        return new ListingSubmissionOwnerVerifyReceipt(version, requestId,
                 authentication.requestHash(), verified ? ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED
                         : ListingSubmissionOwnerVerifyReceipt.Result.UNAVAILABLE,
                 verified ? authentication.expiresAtEpochSecond() : 0);

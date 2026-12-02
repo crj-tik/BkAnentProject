@@ -93,16 +93,6 @@ public interface ListingManagementService {
     ListingDetailResponse verifyAuthenticity(Long listingId, ListingVerifyRequest request);
 
     /**
-     * 确认存量房源的业主档案关联（先验证业主档案当前授权与类型）。
-     */
-    ListingDetailResponse confirmOwner(Long listingId, Long ownerCustomerId);
-
-    /**
-     * 解除存量房源的业主档案关联（保留全部历史，不删除任何记录）。
-     */
-    ListingDetailResponse unbindOwner(Long listingId);
-
-    /**
      * 历史素材迁移登记（受权操作 listing.assets.bind.own/.all）：旧逗号拼接 URL 与证件/合同 URL
      * 逐条登记为 PENDING_REVIEW 行（图片/户型图/视频=BUYER，产权证/合同=SENSITIVE），
      * 幂等（同 storageKey 跳过），不抓取任何 URL；返回新登记行数。

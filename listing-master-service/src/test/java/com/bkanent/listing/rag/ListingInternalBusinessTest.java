@@ -18,6 +18,7 @@ import com.bkanent.listing.model.ListingUpsertRequest;
 import com.bkanent.listing.service.ListingApprovalRequiredException;
 import com.bkanent.listing.service.ListingAssetService;
 import com.bkanent.listing.service.ListingCommandReceiptService;
+import com.bkanent.listing.service.ListingDelistConflict;
 import com.bkanent.listing.service.ListingDomainService;
 import com.bkanent.listing.service.ListingPrivateInfoService;
 import com.bkanent.listing.service.ListingSearchService;
@@ -404,79 +405,24 @@ class ListingInternalBusinessTest {
     }
 
     @Test
-    void confirmOwnerVerifiesProfileThenBindsAndPublishes() {
+    void ordinaryEditRejectsAChangedOwnerBeforeChangingPriceOrOtherFacts() {
         var domain = mock(ListingDomainService.class);
         var outbox = mock(ListingRagOutbox.class);
         var ownerVerify = mock(CustomerProfileVerifyClient.class);
-        var entity = listing("PENDING_REVIEW", BigDecimal.valueOf(100000L), BigDecimal.TEN);
-        entity.setOwnerCustomerId(null);
+        var entity = listing("ON_SALE", BigDecimal.valueOf(100000L), BigDecimal.TEN);
+        entity.setOwnerCustomerId(902L);
         when(domain.getById(11L)).thenReturn(entity);
-        when(domain.update(any(ListingEntity.class), any())).thenReturn(true);
-        var service = service(domain, outbox, identity(), ownerVerify, mock(ListingCommandReceiptService.class),
-                mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class));
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-            service.confirmOwner(11L, 66L);
-        }
-        verify(ownerVerify).verifyOwnerProfile(66L);
-        assertEquals(66L, entity.getOwnerCustomerId());
-        assertEquals(1L, entity.getVersion());
-        verify(outbox).publishCurrent(11L);
-    }
-
-    @Test
-    void confirmOwnerFailsClosedWhenProfileVerificationFails() {
-        var domain = mock(ListingDomainService.class);
-        var ownerVerify = mock(CustomerProfileVerifyClient.class);
-        when(ownerVerify.verifyOwnerProfile(66L)).thenThrow(new RagException(RagErrorCode.NOT_FOUND));
-        var entity = listing("PENDING_REVIEW", BigDecimal.valueOf(100000L), BigDecimal.TEN);
-        when(domain.getById(11L)).thenReturn(entity);
-        var service = service(domain, mock(ListingRagOutbox.class), identity(), ownerVerify,
-                mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class),
-                mock(ListingStatusRecordMapper.class));
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-            assertThrows(RagException.class, () -> service.confirmOwner(11L, 66L));
-        }
-        assertEquals(55L, entity.getOwnerCustomerId());
-        assertEquals(0L, entity.getVersion());
-        verify(domain, never()).update(any(ListingEntity.class), any());
-    }
-
-    @Test
-    void unbindOwnerClearsAssociationWithoutTouchingHistory() {
-        var domain = mock(ListingDomainService.class);
-        var outbox = mock(ListingRagOutbox.class);
-        var entity = listing("PENDING_REVIEW", BigDecimal.valueOf(100000L), BigDecimal.TEN);
-        when(domain.getById(11L)).thenReturn(entity);
-        when(domain.update(isNull(), any())).thenReturn(true);
         var priceMapper = mock(ListingPriceRecordMapper.class);
-        var statusMapper = mock(ListingStatusRecordMapper.class);
-        var service = service(domain, outbox, identity(), mock(CustomerProfileVerifyClient.class),
-                mock(ListingCommandReceiptService.class), priceMapper, statusMapper);
+        var service = service(domain, outbox, identity(), ownerVerify, mock(ListingCommandReceiptService.class),
+                priceMapper, mock(ListingStatusRecordMapper.class));
         try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-            service.unbindOwner(11L);
+            assertEquals("OWNER_ASSOCIATION_COMMAND_REQUIRED", assertThrows(ListingDelistConflict.Failure.class,
+                    () -> service.updateListing(11L, upsert(null, BigDecimal.ONE))).getMessage());
         }
-        assertNull(entity.getOwnerCustomerId());
-        assertEquals(1L, entity.getVersion());
-        verify(domain).update(isNull(), any());
-        verify(outbox).publishCurrent(11L);
-        verify(priceMapper, never()).insert(any(ListingPriceRecordEntity.class));
-        verify(statusMapper, never()).insert(any(ListingStatusRecordEntity.class));
-    }
-
-    @Test
-    void unbindOwnerWithoutAssociationIsNoOp() {
-        var domain = mock(ListingDomainService.class);
-        var entity = listing("PENDING_REVIEW", BigDecimal.valueOf(100000L), BigDecimal.TEN);
-        entity.setOwnerCustomerId(null);
-        when(domain.getById(11L)).thenReturn(entity);
-        var service = service(domain, mock(ListingRagOutbox.class), identity(), mock(CustomerProfileVerifyClient.class),
-                mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class),
-                mock(ListingStatusRecordMapper.class));
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-            assertEquals(11L, service.unbindOwner(11L).id());
-        }
-        assertNull(entity.getOwnerCustomerId());
-        assertEquals(0L, entity.getVersion());
-        verify(domain, never()).update(isNull(), any());
+        assertEquals(902L, entity.getOwnerCustomerId());
+        assertEquals(BigDecimal.TEN, entity.getTotalPrice());
+        verify(domain, never()).update(any(ListingEntity.class), any());
+        verify(outbox, never()).publishCurrent(any());
+        verifyNoInteractions(priceMapper, ownerVerify);
     }
 }

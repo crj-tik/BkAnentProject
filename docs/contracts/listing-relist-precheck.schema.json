@@ -46,17 +46,21 @@
         "listingVersion": { "anyOf": [{ "$ref": "#/$defs/Version" }, { "type": "null" }] },
         "delistRecordId": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
         "snapshotVersion": { "anyOf": [{ "$ref": "#/$defs/Version" }, { "type": "null" }] },
-        "result": { "enum": ["FIRST_APPLICATION_REQUIRED", "NOT_APPLICABLE", "HISTORY_INSUFFICIENT", "OWNER_ADJUSTMENT_REQUIRED", "CURRENT_FACTS_INVALID", "BASIC_FACTS_CHANGED", "UNCHANGED"] },
+        "result": { "enum": ["FIRST_APPLICATION_REQUIRED", "NOT_APPLICABLE", "HISTORY_INSUFFICIENT", "OWNER_ADJUSTMENT_REQUIRED", "OWNER_REBIND_VERIFIED", "CURRENT_FACTS_INVALID", "BASIC_FACTS_CHANGED", "UNCHANGED"] },
         "differences": { "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/Difference" } },
         "issues": { "type": "array", "items": { "$ref": "#/$defs/Issue" } }
       },
       "allOf": [
         {
-          "if": { "properties": { "result": { "enum": ["UNCHANGED", "BASIC_FACTS_CHANGED"] } } },
+          "if": { "properties": { "result": { "enum": ["UNCHANGED", "BASIC_FACTS_CHANGED", "OWNER_REBIND_VERIFIED"] } } },
           "then": { "properties": { "listingStatus": { "const": "OFFLINE" }, "listingVersion": { "$ref": "#/$defs/Version" }, "delistRecordId": { "$ref": "#/$defs/Id" }, "snapshotVersion": { "$ref": "#/$defs/Version" }, "issues": { "maxItems": 0 } } }
         },
         { "if": { "properties": { "result": { "const": "UNCHANGED" } } }, "then": { "properties": { "differences": { "maxItems": 0 } } } },
-        { "if": { "properties": { "result": { "const": "BASIC_FACTS_CHANGED" } } }, "then": { "properties": { "differences": { "minItems": 1, "items": { "properties": { "field": { "not": { "const": "ownerCustomerId" } } } } } } } }
+        { "if": { "properties": { "result": { "const": "BASIC_FACTS_CHANGED" } } }, "then": { "properties": { "differences": { "minItems": 1, "items": { "properties": { "field": { "not": { "const": "ownerCustomerId" } } } } } } } },
+        {
+          "if": { "properties": { "result": { "const": "OWNER_REBIND_VERIFIED" } } },
+          "then": { "properties": { "differences": { "minItems": 1, "contains": { "type": "object", "properties": { "field": { "const": "ownerCustomerId" } }, "required": ["field"] } } } }
+        }
       ]
     }
   }

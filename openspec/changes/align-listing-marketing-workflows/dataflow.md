@@ -55,8 +55,12 @@ flowchart TD
     Registered -->|更换业主| Rebind
     Registered -->|再次点击上架| Compare{与最近一次下架快照比对}
     Compare -->|业主差异未处理或关联缺失| FixOwner[提示先调整业主关联，拦截本次申请]
-    FixOwner -->|实际更换业主| Rebind[原房源换绑有效业主档案，留存变更记录]
-    Rebind --> Registered
+    FixOwner -->|实际更换业主| Rebind[原房源关联命令：核对请求键、版本与周期]
+    Rebind -->|绑定| RebindCheck[Customer 核实可用 OWNER 档案]
+    Rebind -->|解除草稿关联| RebindSave
+    RebindCheck -->|通过| RebindSave[事务内更新关联和版本，保存变更与索引事件]
+    RebindCheck -->|拒绝或不可用| RebindBlocked[保持原草稿]
+    RebindSave --> Registered
     Compare -->|本次换绑已完成| OwnerChanged[展示已办理的业主变更及其他资料差异]
     OwnerChanged -->|继续申请| Apply
     Compare -->|同一业主，基础资料变化| Changes[展示字段原值与现值]
@@ -72,6 +76,14 @@ flowchart TD
 - 业主比对使用档案 ID。同名的两个档案也会产生差异。经纪人在原房源完成换绑后，再次申请时可看到原业主、现业主及其他资料差异；管理员在同一次上架审核中核实当前关联。
 - 在售房源更换业主依次经过下架、原房源换绑、重新申请、管理员审核及执行上架。下架时保存旧业主，换绑时保存新旧关联，审核目标为新业主及本次送审资料。
 - 负责经纪人和授权管理员都可直接下架，保存实际操作者，并回到原负责经纪人的「已登记」。管理员操作按其当前权限和房源范围校验。
+
+| 数据表 | 当前关联、历史证据与接续字段 |
+| --- | --- |
+| `listing_info` | `id` 保持不变。只更新 `owner_customer_id, version, updated_at`。换绑时 `owner_user_id, broker_id, status` 及基础资料保持原值。 |
+| `listing_delist_snapshot` | 通过 `listing_id, delist_record_id` 找到下架基线，保留 `listing_version, owner_customer_id` 及五项基础资料。 |
+| `listing_owner_binding_change` | `id` 是变更 UUID，`actor_user_id, request_id` 唯一。按 `listing_id, delist_record_id, resulting_version` 找本周期最后一次变更。保留 `previous_owner_customer_id, owner_customer_id, listing_status, expected_version, resulting_version, decided_at`。其中新业主为空表示解除。 |
+| `listing_application` | 新申请写入 `application_id, listing_id, delist_record_id, submitted_version, owner_customer_id` 及其余冻结事实。仅基线有效且同周期最新关联与当前业主一致时，预检可显示 `OWNER_REBIND_VERIFIED`；再提交时 Customer 重新验证目标。 |
+| `listing_application_review` / `listing_rag_outbox` | 审核保存 `application_id, reviewed_submitted_version, decision, status_record_id, index_event_id`。换绑与下架各自的 outbox 只投影当前草稿，房源进入在售候选由当次审批后 `ON_SALE` 状态驱动。 |
 
 ## 生图来源、候选与草稿选用
 

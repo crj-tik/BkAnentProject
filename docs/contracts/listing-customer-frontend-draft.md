@@ -23,6 +23,7 @@
 | POST `/listings/{id}/listing-applications/{applicationId}/review` | `requestId,expectedSubmittedVersion,decision,reason?` | 审核决定和上架结果的不可变回执；仅指定房源的获准管理员可办 |
 | GET `/listings/{id}/listing-applications/{applicationId}/review` | 路径房源 ID 与申请 UUID | 已作出的决定和退回理由；有权负责人或审核管理员可读，尚无决定返回 `404` |
 | POST `/listings/{id}/listing-applications/{applicationId}/review` | `requestId,expectedSubmittedVersion,decision,reason?` | 获准管理员的不可变审核回执；批准与实际上架同事务，退回不使房源在售 |
+| GET `/listings/{id}/listing-applications/{applicationId}/review` | 路径房源 ID 与申请 UUID | 当前获准负责人或审核管理员读取已保存决定，尚无决定返回 404 |
 | PUT `/listings/{id}/assets` | `{imageUrls,floorPlanUrls,videoUrls}`，各为字符串数组 | `ListingDetail` |
 | POST `/listings/{id}/assets/legacy-register` | 路径 id；无 body | integer |
 | DELETE `/listings/assets/{assetId}` | 路径 assetId | null |
@@ -30,13 +31,13 @@
 | GET `/listings/buyer/{id}` | 路径 id | `ListingBuyerViewResponse` |
 | POST `/listings/{id}/ocr` | `{propertyCertificateUrl,contractUrl}` | `ListingDetail` |
 | POST `/listings/{id}/verify` | `{externalSource,certificateNo,ownerName}` | `ListingDetail` |
-| PUT `/listings/{id}/owner` | `{ownerCustomerId}` | `ListingDetail` |
-| DELETE `/listings/{id}/owner` | 路径 id；无 body | `ListingDetail` |
+| PUT `/listings/{id}/owner` | JSON：`requestId,expectedVersion,expectedDelistRecordId?,ownerCustomerId` | [业主变更窄回执](listing-owner-change.schema.json)，不是当前详情或上架申请 |
+| DELETE `/listings/{id}/owner` | query：`requestId,expectedVersion,expectedDelistRecordId?`；无 body | 业主变更窄回执，结果 `ownerCustomerId=null` |
 | POST `/listings/comparisons` | `ListingComparisonCreateRequest` | `ListingComparisonReportResponse` |
 | GET `/listings/comparisons/{reportId}` | 路径 reportId | `ListingComparisonReportResponse` |
 | GET `/listings/comparisons/{reportId}/pdf` | 路径 reportId | PDF 二进制 |
 
-`ListingUpsert` 实际请求字段：`brokerId`、`ownerCustomerId` 为 int64；`requestId`、`title`、`address`、`communityName`、`districtCode`、`layout`、`floorLevel`、`decoration`、`schoolZone`、`traffic`、`ownerName`、`certificateNo`、`propertyCertificateUrl`、`contractUrl` 为字符串；`area`、`totalPrice` 为十进制数；`imageUrls`、`floorPlanUrls`、`videoUrls` 为字符串数组。创建时 `ownerCustomerId` 必须为正整数并通过业主档案校验；`brokerId` 可省略，提供时须与可信经纪人身份一致；`requestId` 可省略，提供非空值时用于登记幂等。更新时提供的 `brokerId` 须与房源现有归属一致，`ownerCustomerId` 和 `requestId` 不用于更新；业主绑定使用独立 owner 接口。`totalPrice` 使用万元；买方搜索的 `minAskingPriceYuan` / `maxAskingPriceYuan` 使用元。更新规则和其余字段约束应参照 [ListingUpsertRequest](../../listing-master-service/src/main/java/com/bkanent/listing/model/ListingUpsertRequest.java) 与服务实现。
+`ListingUpsert` 实际请求字段：`brokerId`、`ownerCustomerId` 为 int64；`requestId`、`title`、`address`、`communityName`、`districtCode`、`layout`、`floorLevel`、`decoration`、`schoolZone`、`traffic`、`ownerName`、`certificateNo`、`propertyCertificateUrl`、`contractUrl` 为字符串；`area`、`totalPrice` 为十进制数；`imageUrls`、`floorPlanUrls`、`videoUrls` 为字符串数组。创建时 `ownerCustomerId` 必须为正整数并通过业主档案校验；`brokerId` 可省略，提供时须与可信经纪人身份一致；`requestId` 可省略，提供非空值时用于登记幂等。更新时提供的 `brokerId` 须与房源现有归属一致。更新时可省略 `ownerCustomerId` 或回传当前 ID，更改须走独立 owner 接口。`requestId` 仅用于登记。`totalPrice` 使用万元；买方搜索的 `minAskingPriceYuan` / `maxAskingPriceYuan` 使用元。更新规则和其余字段约束应参照 [ListingUpsertRequest](../../listing-master-service/src/main/java/com/bkanent/listing/model/ListingUpsertRequest.java) 与服务实现。
 
 买方搜索 query 的 `districtCode`、`communityName`、`layout`、`cursor` 为字符串，`minArea`、`maxArea`、`minAskingPriceYuan`、`maxAskingPriceYuan` 为十进制数，`limit` 为整数；均可省略。`limit` 为空或小于 1 时使用 20，大于 100 时取 100。路径中的 `id` 和 `assetId` 为 int64。`ListingSummary` 包含 `id,title,address,layout,area,totalPrice,status,floorLevel,decoration,schoolZone,traffic,verificationStatus`。
 
@@ -54,6 +55,7 @@
 | `NOT_APPLICABLE` | 当前状态不适用此次预检，例如已在售或已成交。 |
 | `HISTORY_INSUFFICIENT` | 缺少或无法核实本周期的历史基线；不使用当前草稿或更早周期的快照补造。 |
 | `OWNER_ADJUSTMENT_REQUIRED` | 当前业主关联缺失或与快照不一致，且无法验证本周期换绑；其他基础差异仍列出。 |
+| `OWNER_REBIND_VERIFIED` | 当前业主与下架快照不同，但有本周期可核实的变更记录且本次资料有效。仍展示业主前后差异，`issues` 为空；不是已申请或已批准。 |
 | `CURRENT_FACTS_INVALID` | 当前资料未满足比对要求，查看 `issues`。 |
 | `BASIC_FACTS_CHANGED` / `UNCHANGED` | 仅基础资料变化或本地可比较资料一致。都不代表管理员已批准、业主档案已通过 Customer 核实或房源已在售。 |
 
@@ -75,9 +77,43 @@
 - 重试须保持房源、请求键及预期版本、周期不变；同一操作者的精确重试可在权限仍有效时取原受理回执。不同操作遇同房源已有待审，返回 `409 LISTING_APPLICATION_PENDING`；同键异参为 `409 REQUEST_ID_CONFLICT`；草稿版本或下架周期过期分别为 `LISTING_VERSION_CONFLICT`、`DELIST_CYCLE_CONFLICT`。预检不适用、资料不全、历史不足、未证换绑或核验凭证在锁内过期，均不生成新申请。Customer 不可用或拒绝引用时不能降级为本地档案有效。
 - [申请及审核 Schema](listing-application.schema.json)：提交输入只用 `#/$defs/SubmitInput`，受理回执用 `#/$defs/SubmitSuccess`，查询成功用 `#/$defs/Success`。不能用根 `oneOf` 放行服务端输出。ID、金额及版本的输出用十进制字符串，时间使用带时区的 ISO-8601；字段结构不是身份、所有权或幂等凭据。
 
+### 草稿业主绑定、换绑与解除关联
+
+沿用 `PUT /listings/{id}/owner` 和 `DELETE /listings/{id}/owner`，但它们现在是有请求键、预期业务版本和下架周期的命令，不能再只传一个 `ownerCustomerId`。目标是 Customer 的业主人员档案，`owner_user_id` 所表示的负责经纪人不随换绑改变。
+
+```json
+{"requestId":"owner-change-01","expectedVersion":7,"expectedDelistRecordId":42,"ownerCustomerId":902}
+```
+
+PUT 使用 [Schema 的 `BindInput`](listing-owner-change.schema.json)。解除关联使用 `DELETE /listings/11/owner?requestId=owner-clear-01&expectedVersion=8&expectedDelistRecordId=42`。DELETE 的 `UnbindQuery` 描述 MVC 解析后的查询值。版本和数值 ID 输入为 int64，输出为十进制字符串。首次草稿无真实下架周期时省略周期参数。
+
+命令要求 Auth 签名的精确 `listing.update.own` 及当前负责人归属，`.all` 或审核管理员范围不能代替负责人的写授权。PUT 还核实当前目标人员档案是可用于本次操作的有效 `OWNER`，普通 HTTP 不伪造 run/session。第一次对相同目标业主的显式绑定也重新核实并记录，不因 ID 未变而免核验。DELETE 不调用 Customer；当前仍获准的精确重放也不重新调用 Customer，而是返回原不可变回执。
+
+仅允许 `PENDING_REVIEW` 或有可支持历史的 `OFFLINE` 草稿。真正下架后的草稿必须绑定当前可核实下架周期；从未在售、只从待上架撤回的草稿按首次规则处理。状态/周期/归属/版本和新业主事实在写入前复核，变更记录、原草稿更新和所需投影事件可靠提交。成功不自动创建上架申请，不改变房源编号、基础资料或挂牌状态；原下架快照继续保存旧业主。
+
+成功 data 固定为 `listingId,requestId,changeId,delistRecordId,previousOwnerCustomerId,ownerCustomerId,listingStatus,resultingVersion`。`changeId` 是变更记录的 UUID，`delistRecordId` 首次草稿时可为 `null`。`previousOwnerCustomerId` 保留历史值，允许空值、零或负数。绑定成功的 `ownerCustomerId` 为正 ID，解除成功为 `null`。`listingStatus` 仍为 `PENDING_REVIEW` 或 `OFFLINE`。写入分别使用 `BindInput / UnbindQuery`，成功分别使用 `BindSuccess / UnbindSuccess`。
+
+| HTTP/错误码 | 含义 |
+| --- | --- |
+| `400 INVALID_ARGUMENT` | 缺请求键、负版本、无效目标 ID、周期或其他输入不符合契约。 |
+| `401/403` | 当前认证、精确操作、房源负责人或 Customer 用途范围不满足，不因同数字或 `.all` 放行。 |
+| `409 OWNER_CHANGE_REQUIRES_DELIST` | 房源仍在售，必须先下架；本次不换绑、不解除。 |
+| `409 OWNER_ASSOCIATION_COMMAND_REQUIRED` | 普通房源资料更新包含不同的业主档案 ID，整次更新被拒绝，请使用独立业主入口。 |
+| `409 OWNER_CHANGE_NOT_ALLOWED` | 当前其他业务状态不允许此草稿变更。 |
+| `409 HISTORY_INSUFFICIENT` | 已下架资源缺少可核实的当前周期历史，不补造当前事实或沿用更早完整快照。 |
+| `409 LISTING_VERSION_CONFLICT / DELIST_CYCLE_CONFLICT` | 页面读取后资料或周期已变化，刷新后重新确认；旧请求不能修改新周期。 |
+| `409 REQUEST_ID_CONFLICT` | 同请求键对应不同参数或目标，不能覆盖原操作。 |
+| `409 OWNER_VERIFICATION_EXPIRED` | PUT 的目标核验证据在写入前过期，本次不生效。 |
+
+同键同参重试须保持原版本和周期，仍重新检查当前负责人的写权限；返回原 `changeId`、前后业主和结果版本，不拼接当前详情。完成本周期换绑后，预检可返回 `OWNER_REBIND_VERIFIED`：业主差异仍列出，不再带 `REBIND_NOT_VERIFIED`；提交及审批仍独立核验当前资料和该周期，旧变更记录不能放行新周期。资料有效时，经纪人还需另行提交新的上架申请，并由管理员审核后才可上架。
+
+如果再次修改业主时已有待审申请，原申请保留冻结资料，管理员须退回该申请后方可重新送审。换绑拒绝或依赖出错时保留现有草稿。
+
 ### 管理员审核与执行上架
 
 `POST /listings/{id}/listing-applications/{applicationId}/review` 对路径中的当次申请作真实性决定，首次与每次重新上架走同一入口。管理员应先用获准的申请 GET 查看该申请的冻结资料，再提交其中的 `submittedVersion`，不能用当前页面房源版本替代送审版本，也不能复用上一申请的批准。
+
+负责人刷新页面后可用 `GET /listings/{id}/listing-applications/{applicationId}/review` 读取保存的决定及退回理由，成功响应同 `ReviewSuccess`。当前负责人按管理读及当前归属校验，审核管理员按精确审核操作和该房源范围校验；无已保存决定时返回 `404 NOT_FOUND`，不能把它当作“已批准”或自动重提。
 
 负责人或该房源的获准审核管理员可以用 `GET /listings/{id}/listing-applications/{applicationId}/review` 回看不可变决定及退回理由，响应复用 `ReviewSuccess`。尚无决定时返回 `404 NOT_FOUND`，申请是否待审由申请详情 GET 判断。
 

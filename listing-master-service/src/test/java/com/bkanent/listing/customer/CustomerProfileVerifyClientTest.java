@@ -1,6 +1,7 @@
 package com.bkanent.listing.customer;
 
 import com.bkanent.common.authz.*;
+import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
 import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
 import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagAuthEnvelope;
@@ -222,6 +223,34 @@ class CustomerProfileVerifyClientTest {
             assertTrue(expires > Instant.now().getEpochSecond());
             assertEquals(AuthzRequestScope.requireCurrent().context().expiresAtEpochSecond() - 1, expires);
         }
+        verify(rpc, never()).verifyOwnerProfileContext(any(), any());
+    }
+
+    @Test
+    void ownerBindingDispatchesItsOwnSignedSelector() throws Exception {
+        var rpc = mock(CustomerProfileVerifyRpcService.class);
+        when(rpc.verifyForListingOwnerBinding(any(), any(), any())).thenAnswer(call -> {
+            ListingOwnerBindingVerifyRequest req = call.getArgument(0);
+            RagAuthEnvelope proof = call.getArgument(1);
+            AuthzResponse auth = call.getArgument(2);
+            assertSame(AuthzRequestScope.requireCurrent(), auth);
+            assertEquals("binding-1", req.changeRequestId());
+            assertEquals(11, req.listingId());
+            assertEquals(6L, req.listingVersion());
+            assertEquals(902, req.ownerCustomerId());
+            assertEquals(AuthzCanonicalHash.signedResponseHash(auth), req.authorizationEvidenceHash());
+            String hash = RagCanonicalHash.requestHash(req);
+            RagRequestSigner.verify(proof, hash, "customer-service", RagOperation.READ, req.requestId(), null,
+                    new RagSigningKey(KEY_ID, "listing-master-service", null, Set.of(RagOperation.READ),
+                            SECRET.getBytes(StandardCharsets.UTF_8)), Instant.now());
+            return new ListingSubmissionOwnerVerifyReceipt(2, req.requestId(), hash,
+                    ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED, proof.expiresAtEpochSecond());
+        });
+        try (var ignored = submissionScope(List.of("customer.read", "listing.update.own"))) {
+            assertTrue(client(rpc, SECRET).verifyForListingOwnerBinding(11, 6, 902, "binding-1")
+                    > Instant.now().getEpochSecond());
+        }
+        verify(rpc, never()).verifyForListingSubmission(any(), any(), any());
         verify(rpc, never()).verifyOwnerProfileContext(any(), any());
     }
 

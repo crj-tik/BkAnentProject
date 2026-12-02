@@ -240,4 +240,52 @@ class ListingSubmissionOwnerVerifyProviderTest {
         }
         verifyNoInteractions(db);
     }
+
+    @Test
+    void bindingProofUsesASeparateSignedTargetAndPreservesCustomerScope() throws Exception {
+        String binding = ListingOwnerBindingVerifyRequest.OPERATION;
+        var auth = evidence(false, List.of(READ, binding));
+        var req = new ListingOwnerBindingVerifyRequest(2, "rpc-1", "bind-1", 5, 6L, 9,
+                AuthzCanonicalHash.signedResponseHash(auth));
+        var envelope = bindingEnvelope(req);
+        var endpoint = provider(LISTING);
+        var row = profile(123L, 999L);
+        assertEquals(VERIFIED, endpoint.verifyForListingOwnerBinding(
+                throughWire(req, ListingOwnerBindingVerifyRequest.class), throughWire(envelope, RagAuthEnvelope.class),
+                throughWire(auth, AuthzResponse.class)).result());
+        row.setOwnerUserId(999L);
+        assertEquals(UNAVAILABLE, endpoint.verifyForListingOwnerBinding(req, envelope, auth).result());
+        row.setOwnerUserId(123L);
+        row.setProfileType("CUSTOMER");
+        assertEquals(UNAVAILABLE, endpoint.verifyForListingOwnerBinding(req, envelope, auth).result());
+    }
+
+    @Test
+    void aBindingSignatureCannotBecomeSubmissionProofAndEachOperationIsRequired() {
+        String binding = ListingOwnerBindingVerifyRequest.OPERATION;
+        var auth = evidence(false, List.of(READ, SUBMIT, binding));
+        var req = new ListingOwnerBindingVerifyRequest(2, "rpc-1", "submit-1", 5, 0L, 9,
+                AuthzCanonicalHash.signedResponseHash(auth));
+        var bindingProof = bindingEnvelope(req);
+        var submission = request(auth);
+        var endpoint = provider(LISTING);
+        assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                () -> endpoint.verifyForListingSubmission(submission, bindingProof, auth)).code());
+        assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                () -> endpoint.verifyForListingOwnerBinding(req, envelope(submission), auth)).code());
+        for (var operations : List.of(List.of(READ, SUBMIT), List.of(binding), List.of(READ, "listing.update.all"))) {
+            var partial = evidence(false, operations);
+            var target = new ListingOwnerBindingVerifyRequest(2, "rpc-1", "bind-1", 5, 6L, 9,
+                    AuthzCanonicalHash.signedResponseHash(partial));
+            assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                    () -> endpoint.verifyForListingOwnerBinding(target, bindingEnvelope(target), partial)).code());
+        }
+        verifyNoInteractions(db);
+    }
+
+    private RagAuthEnvelope bindingEnvelope(ListingOwnerBindingVerifyRequest request) {
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, CUSTOMER, LISTING, RagOperation.READ,
+                request.requestId(), RagCanonicalHash.requestHash(request), RagActorMode.USER, "123",
+                now, now + 20, null, null), SECRET.getBytes(StandardCharsets.UTF_8));
+    }
 }

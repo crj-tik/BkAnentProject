@@ -35,6 +35,7 @@ import com.bkanent.listing.search.ListingKnowledgeDocumentAssembler;
 import com.bkanent.listing.service.ListingApprovalRequiredException;
 import com.bkanent.listing.service.ListingAssetService;
 import com.bkanent.listing.service.ListingCommandReceiptService;
+import com.bkanent.listing.service.ListingDelistConflict;
 import com.bkanent.listing.service.ListingDomainService;
 import com.bkanent.listing.service.ListingManagementService;
 import com.bkanent.listing.service.ListingPrivateInfoService;
@@ -251,6 +252,9 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         if (request.brokerId() != null && !request.brokerId().equals(entity.getBrokerId())) {
             throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
         }
+        if (request.ownerCustomerId() != null && !request.ownerCustomerId().equals(entity.getOwnerCustomerId())) {
+            throw ListingDelistConflict.OWNER_ASSOCIATION_COMMAND_REQUIRED.failure();
+        }
         BigDecimal oldAsking = entity.getAskingPriceYuan();
         BigDecimal newAsking = yuanFromWan(request.totalPrice());
         boolean priceChanged = newAsking != null
@@ -461,58 +465,6 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         statusRecordMapper.insert(statusRecord);
         outbox.publishCurrent(listingId);
         log.info("更新房源状态成功，listingId={}，{} -> {}，version={}", listingId, current, target, entity.getVersion());
-        return toDetail(entity);
-    }
-
-    /**
-     * 确认存量房源的业主档案关联：先验证业主档案当前授权与类型（VERIFIED 才继续），
-     * 再更新 owner_customer_id 并递增版本；该关联不证明产权或登录身份。
-     */
-    @Override
-    @Transactional(rollbackFor = Exception.class)
-    public ListingDetailResponse confirmOwner(Long listingId, Long ownerCustomerId) {
-        requireOperation("listing.update.own");
-        if (ownerCustomerId == null || ownerCustomerId <= 0) {
-            throw new RagException(RagErrorCode.INVALID_ARGUMENT, "ownerCustomerId");
-        }
-        outbox.lock(listingId);
-        ListingEntity entity = requireListing(listingId);
-        requireOwner(entity, "listing.update.own", "listing.update.all");
-        ownerVerify.verifyOwnerProfile(ownerCustomerId);
-        entity.setOwnerCustomerId(ownerCustomerId);
-        updateWithVersion(entity);
-        outbox.publishCurrent(listingId);
-        log.info("确认房源业主关联成功，listingId={}，ownerCustomerId={}", listingId, ownerCustomerId);
-        return toDetail(entity);
-    }
-
-    /**
-     * 解除存量房源的业主档案关联：owner_customer_id 置 NULL 并递增版本；
-     * 不删除任何价格/状态历史或回执记录。
-     */
-    @Override
-    @Transactional(rollbackFor = Exception.class)
-    public ListingDetailResponse unbindOwner(Long listingId) {
-        requireOperation("listing.update.own");
-        outbox.lock(listingId);
-        ListingEntity entity = requireListing(listingId);
-        requireOwner(entity, "listing.update.own", "listing.update.all");
-        if (entity.getOwnerCustomerId() == null) {
-            return toDetail(entity);
-        }
-        long oldVersion = versionOf(entity);
-        boolean updated = listingDomainService.update(null, new LambdaUpdateWrapper<ListingEntity>()
-                .eq(ListingEntity::getId, listingId)
-                .eq(ListingEntity::getVersion, oldVersion)
-                .set(ListingEntity::getOwnerCustomerId, null)
-                .set(ListingEntity::getVersion, oldVersion + 1L));
-        if (!updated) {
-            throw new IllegalStateException("房源版本冲突，请刷新后重试: " + listingId);
-        }
-        entity.setOwnerCustomerId(null);
-        entity.setVersion(oldVersion + 1L);
-        outbox.publishCurrent(listingId);
-        log.info("解除房源业主关联成功，listingId={}，version={}", listingId, entity.getVersion());
         return toDetail(entity);
     }
 

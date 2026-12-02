@@ -4,7 +4,7 @@ import com.bkanent.listing.model.ListingRelistPrecheckResponse;
 import com.bkanent.listing.model.ListingRelistPrecheckResponse.Difference;
 import com.bkanent.listing.model.ListingRelistPrecheckResponse.Issue;
 import com.bkanent.listing.service.ListingDelistService.Facts;
-import com.bkanent.listing.service.ListingDelistService.SnapshotResult;
+import com.bkanent.listing.service.ListingDelistService.ManagedDraft;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -15,51 +15,49 @@ final class ListingRelistComparison {
     private final List<Difference> differences = new ArrayList<>();
     private final List<Issue> issues = new ArrayList<>();
 
-    static ListingRelistPrecheckResponse evaluate(long id, String status, Long version, Facts draft,
-                                                  SnapshotResult snapshot, Long lastSaleRecordId) {
+    static ListingRelistPrecheckResponse evaluate(long id, ManagedDraft row) {
         var comparison = new ListingRelistComparison();
-        String result = comparison.evaluate(status, version, draft, snapshot, lastSaleRecordId);
-        return new ListingRelistPrecheckResponse(Long.toString(id), status, decimalId(version),
-                decimalId(snapshot.delistRecordId()), decimalId(snapshot.listingVersion()), result,
+        String result = comparison.evaluate(row);
+        return new ListingRelistPrecheckResponse(Long.toString(id), row.status(), decimalId(row.version()),
+                decimalId(row.snapshot().delistRecordId()), decimalId(row.snapshot().listingVersion()), result,
                 comparison.differences, comparison.issues);
     }
 
-    private String evaluate(String status, Long version, Facts draft, SnapshotResult snapshot, Long lastSaleRecordId) {
-        boolean pending = "PENDING_REVIEW".equals(status);
-        if (!pending && !"OFFLINE".equals(status)) return "NOT_APPLICABLE";
+    private String evaluate(ManagedDraft row) {
+        boolean pending = "PENDING_REVIEW".equals(row.status());
+        if (!pending && !"OFFLINE".equals(row.status())) return "NOT_APPLICABLE";
 
-        // A later sale with no corresponding real delist leaves this cycle without a usable baseline.
-        boolean currentCycle = !pending && lastSaleRecordId != null && lastSaleRecordId.equals(snapshot.delistRecordId());
+        var snapshot = row.snapshot();
+        var draft = row.draft();
+        boolean currentCycle = !pending && row.lastSaleRecordId() != null
+                && row.lastSaleRecordId().equals(snapshot.delistRecordId());
         Facts before = currentCycle ? snapshot.facts() : null;
-        compareOwner(before == null ? null : before.ownerCustomerId(), draft.ownerCustomerId());
+        boolean verified = row.currentOwnerBindingVerified();
+        compareOwner(before == null ? null : before.ownerCustomerId(), draft.ownerCustomerId(), verified);
         compareText("title", before == null ? null : before.title(), draft.title());
         compareText("address", before == null ? null : before.address(), draft.address());
         compareText("layout", before == null ? null : before.layout(), draft.layout());
         compareQuantity("areaSquareMetres", before == null ? null : before.area(), draft.area());
         compareQuantity("askingPriceYuan", before == null ? null : before.askingPriceYuan(), draft.askingPriceYuan());
 
-        if (lastSaleRecordId == null && "NO_DELIST_RECORDED".equals(snapshot.status())) {
+        if (row.lastSaleRecordId() == null && "NO_DELIST_RECORDED".equals(snapshot.status())) {
             return "FIRST_APPLICATION_REQUIRED";
         }
-        // A delist captures the ON_SALE version *before* the transition increments it. A future or
-        // negative snapshot version cannot be evidence for this draft, even if its six facts look valid.
-        if (!currentCycle || !"AVAILABLE".equals(snapshot.status()) || snapshot.listingVersion() == null
-                || snapshot.listingVersion() < 0 || version != null && snapshot.listingVersion() >= version) {
-            return "HISTORY_INSUFFICIENT";
-        }
-        // There is no cycle-bound rebind receipt yet. A positive new ID alone proves no such operation.
-        if (!before.ownerCustomerId().equals(draft.ownerCustomerId())) return "OWNER_ADJUSTMENT_REQUIRED";
-        if (!issues.isEmpty() || version == null || version < 0) return "CURRENT_FACTS_INVALID";
+        if (!row.relistCycleAvailable()) return "HISTORY_INSUFFICIENT";
+        boolean ownerChanged = !before.ownerCustomerId().equals(draft.ownerCustomerId());
+        if (ownerChanged && !verified) return "OWNER_ADJUSTMENT_REQUIRED";
+        if (!issues.isEmpty()) return "CURRENT_FACTS_INVALID";
+        if (ownerChanged) return "OWNER_REBIND_VERIFIED";
         return differences.isEmpty() ? "UNCHANGED" : "BASIC_FACTS_CHANGED";
     }
 
-    private void compareOwner(Long before, Long after) {
+    private void compareOwner(Long before, Long after, boolean verified) {
         String field = "ownerCustomerId";
         if (after == null) issues.add(new Issue(field, "MISSING"));
         else if (after <= 0) issues.add(new Issue(field, "INVALID"));
         if (before != null && before > 0 && !before.equals(after)) {
             differences.add(new Difference(field, before.toString(), decimalId(after)));
-            if (after != null && after > 0) issues.add(new Issue(field, "REBIND_NOT_VERIFIED"));
+            if (after != null && after > 0 && !verified) issues.add(new Issue(field, "REBIND_NOT_VERIFIED"));
         }
     }
 

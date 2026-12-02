@@ -166,6 +166,7 @@ public class ListingDelistService {
                        l.area,l.asking_price_yuan,l.total_price,r.id AS delist_id,s.listing_version AS snapshot_version,
                        s.owner_customer_id AS old_owner,s.title AS old_title,s.address AS old_address,
                        s.layout AS old_layout,s.area AS old_area,s.asking_price_yuan AS old_price,
+                       b.owner_customer_id AS bound_owner,b.resulting_version AS binding_version,
                        (SELECT MAX(h.id) FROM listing_status_record h WHERE h.listing_id=l.id
                           AND (h.from_status='ON_SALE' OR h.to_status='ON_SALE')) AS last_sale_id,
                        EXISTS(SELECT 1 FROM listing_status_record h WHERE h.listing_id=l.id
@@ -174,6 +175,9 @@ public class ListingDelistService {
                 LEFT JOIN listing_status_record r ON r.id=(SELECT MAX(h.id) FROM listing_status_record h
                           WHERE h.listing_id=l.id AND h.from_status='ON_SALE' AND h.to_status='OFFLINE')
                 LEFT JOIN listing_delist_snapshot s ON s.delist_record_id=r.id AND s.listing_id=l.id
+                LEFT JOIN listing_owner_binding_change b ON b.id=(SELECT c.id FROM listing_owner_binding_change c
+                          WHERE c.listing_id=l.id AND c.delist_record_id=r.id
+                          ORDER BY c.resulting_version DESC LIMIT 1)
                 WHERE l.id=? AND l.deleted=0
                 """, (rs, n) -> {
             Long owner = rs.getObject("owner_user_id", Long.class);
@@ -198,7 +202,8 @@ public class ListingDelistService {
             var draft = new Facts(rs.getObject("owner_customer_id", Long.class), rs.getString("title"),
                     rs.getString("address"), rs.getString("layout"), rs.getBigDecimal("area"),
                     askingPriceYuan(rs.getBigDecimal("asking_price_yuan"), rs.getBigDecimal("total_price")));
-            return new ManagedDraft(owner, broker, status, rs.getObject("version", Long.class), draft, snapshot, lastSaleId);
+            return new ManagedDraft(owner, broker, status, rs.getObject("version", Long.class), draft, snapshot, lastSaleId,
+                    rs.getObject("bound_owner", Long.class), rs.getObject("binding_version", Long.class));
         }, listingId);
         if (rows.isEmpty()) throw new RagException(RagErrorCode.NOT_FOUND);
         return rows.get(0);
@@ -209,9 +214,22 @@ public class ListingDelistService {
     }
 
     record ManagedDraft(Long ownerUserId, Long brokerId, String status, Long version, Facts draft,
-                        SnapshotResult snapshot, Long lastSaleRecordId) {
+                        SnapshotResult snapshot, Long lastSaleRecordId, Long boundOwner, Long bindingVersion) {
+        boolean relistCycleAvailable() {
+            Long baseline = snapshot.listingVersion();
+            return "OFFLINE".equals(status) && lastSaleRecordId != null && lastSaleRecordId.equals(snapshot.delistRecordId())
+                    && "AVAILABLE".equals(snapshot.status()) && baseline != null && baseline >= 0
+                    && version != null && version > baseline;
+        }
+
+        boolean currentOwnerBindingVerified() {
+            return relistCycleAvailable() && boundOwner != null && boundOwner > 0
+                    && boundOwner.equals(draft.ownerCustomerId()) && bindingVersion != null
+                    && bindingVersion <= version && bindingVersion - snapshot.listingVersion() > 1;
+        }
+
         ListingRelistPrecheckResponse precheck(long listingId) {
-            return ListingRelistComparison.evaluate(listingId, status, version, draft, snapshot, lastSaleRecordId);
+            return ListingRelistComparison.evaluate(listingId, this);
         }
     }
 

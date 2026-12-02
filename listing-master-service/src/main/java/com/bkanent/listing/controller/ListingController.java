@@ -9,7 +9,6 @@ import com.bkanent.listing.model.ListingBuyerSearchResponse;
 import com.bkanent.listing.model.ListingBuyerViewResponse;
 import com.bkanent.listing.model.ListingDetailResponse;
 import com.bkanent.listing.model.ListingOcrRecognizeRequest;
-import com.bkanent.listing.model.ListingOwnerConfirmRequest;
 import com.bkanent.listing.model.ListingQueryRequest;
 import com.bkanent.listing.model.ListingStatusUpdateRequest;
 import com.bkanent.listing.model.ListingUpsertRequest;
@@ -142,17 +141,6 @@ public class ListingController {
     public ApiResponse<ListingDetailResponse> verify(@PathVariable(name = "id") Long id,
                                                      @RequestBody ListingVerifyRequest request) {
         return ApiResponse.ok(listingManagementService.verifyAuthenticity(id, request));
-    }
-
-    @PutMapping("/{id}/owner")
-    public ApiResponse<ListingDetailResponse> confirmOwner(@PathVariable(name = "id") Long id,
-                                                           @RequestBody ListingOwnerConfirmRequest request) {
-        return ApiResponse.ok(listingManagementService.confirmOwner(id, request.ownerCustomerId()));
-    }
-
-    @DeleteMapping("/{id}/owner")
-    public ApiResponse<ListingDetailResponse> unbindOwner(@PathVariable(name = "id") Long id) {
-        return ApiResponse.ok(listingManagementService.unbindOwner(id));
     }
 
     @GetMapping("/health")

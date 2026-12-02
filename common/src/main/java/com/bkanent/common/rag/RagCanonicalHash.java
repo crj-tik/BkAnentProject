@@ -34,7 +34,8 @@ public final class RagCanonicalHash {
             RagContextAuthorizedListingReadRequest.class, RagAuthorizedListingAssetWriteRequest.class,
             RagContextAuthorizedListingAssetWriteRequest.class,
             RagListingIndexRequest.class, MemoryRagSearchRequest.class,
-            RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class);
+            RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
+            ListingOwnerBindingVerifyRequest.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
             RagFusionOptions.class, RagFilter.class, RagValue.class, RagDocument.class, RagIndexEvent.class,
             RagStatusRequest.class, RagInspectRequest.class, RagProvisionRequest.class, RagReplayRequest.class,
@@ -60,6 +61,11 @@ public final class RagCanonicalHash {
             return hash(encode("rag.listing-submission-owner-verify.v2", List.of(submission.contractVersion(),
                     submission.purpose(), submission.requestId(), submission.submissionRequestId(), submission.listingId(),
                     submission.listingVersion(), submission.ownerCustomerId(), submission.authorizationEvidenceHash()), false));
+        }
+        if (request instanceof ListingOwnerBindingVerifyRequest binding) {
+            return hash(encode("rag.listing-owner-binding-verify.v2", List.of(binding.contractVersion(),
+                    binding.requestId(), binding.changeRequestId(), binding.listingId(), binding.listingVersion(),
+                    binding.ownerCustomerId(), binding.authorizationEvidenceHash()), false));
         }
         if (request instanceof RagAuthorizedListingReadRequest authorizedRead) {
             return hash(encode("rag.authorized-listing-read.v1", Arrays.asList(authorizedRead.contractVersion(),

@@ -284,7 +284,7 @@ public class ListingApplicationService {
         }
         String type = switch (check.result()) {
             case "FIRST_APPLICATION_REQUIRED" -> "FIRST";
-            case "UNCHANGED", "BASIC_FACTS_CHANGED" -> "RELIST";
+            case "UNCHANGED", "BASIC_FACTS_CHANGED", "OWNER_REBIND_VERIFIED" -> "RELIST";
             default -> throw new ListingApplicationConflict(check.result(), check.issues());
         };
         // FIRST_APPLICATION_REQUIRED classifies history, not eligibility: the same six fields must all be valid.
