@@ -87,7 +87,7 @@ public class SupervisedDraftController {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
         if (command.type() == SupervisedDraftHttp.Type.RECOVER) {
-            operation = drafts.recoveryOperation(actor, runId);
+            operation = drafts.recoveryOperation(actor, runId, command.sessionId(), command.requestId());
             if (operation == null) return failure(409, "DRAFT_NOT_IN_FLIGHT");
         }
         execution.bindSupervisedDraft(actor, runId, command.sessionId(), command.requestId(), command.input(), operation);

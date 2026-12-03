@@ -6,6 +6,8 @@ import com.bkanent.agent.orchestration.OrchestrationStore;
 import com.bkanent.agent.stream.SessionStreamService;
 import com.bkanent.common.authz.AuthorizationContext;
 import com.bkanent.common.authz.AuthorizationSession;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.ExecutionBinding;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -23,6 +25,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -96,10 +99,23 @@ class SupervisedDraftCoordinatorTest {
             });
             assertThat(view(restarted, ACTOR, WRITE, LISTING_READ).has("recoveryRequestId")).isFalse();
             store.release(RUN, "fixture-lease");
-            var recovered = command(restarted, hashes, "save-1", json.createObjectNode().put("type", "RECOVER"));
+            var recover = json.createObjectNode().put("type", "RECOVER");
+            try (var ignored = AgentAuthorizationScope.open(reader(WRITE, LISTING_READ))) {
+                assertThat(restarted.recoveryOperation(ACTOR, RUN, SESSION, "save-1")).isEqualTo(WRITE);
+                assertThat(restarted.recoveryOperation(ACTOR, RUN, SESSION, "wrong-1")).isNull();
+            }
+            var recovered = command(restarted, hashes, "save-1", recover);
             assertThat(view(restarted, ACTOR, WRITE, LISTING_READ).has("recoveryRequestId")).isFalse();
             assertThat(recovered.at("/failure/code").textValue()).isEqualTo("DRAFT_LISTING_UNAVAILABLE");
+            // Another retry can complete after preflight but before this caller reaches admission.
+            assertThat(command(first, hashes, "save-1", recover)).isEqualTo(recovered);
             assertThat(command(restarted, hashes, "save-1", save)).isEqualTo(recovered);
+            assertThatThrownBy(() -> command(restarted, hashes, "wrong-1", recover))
+                    .hasMessage("DRAFT_NOT_IN_FLIGHT");
+            var changedSave = (com.fasterxml.jackson.databind.node.ObjectNode) save.deepCopy();
+            changedSave.put("title", "Different title");
+            assertThatThrownBy(() -> command(restarted, hashes, "save-1", changedSave))
+                    .hasMessage("DRAFT_REQUEST_CONFLICT");
             verify(transport, times(4)).exchange(anyString(), anyString(), anyString(), eq(SESSION), any());
             verify(stream).publish(argThat(event -> "supervisor.draft.failed".equals(event.eventType())));
         } finally {
@@ -120,9 +136,14 @@ class SupervisedDraftCoordinatorTest {
             var submit = json.readTree("""
                     {"type":"SUBMIT","draft":{"contentId":"mwd-1","revision":1,"contentHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"selectedAssets":[]}
                     """);
-            var draft = json.createObjectNode().set("ref", submit.path("draft"));
+            var draft = json.createObjectNode().put("title", "Original revision");
+            draft.set("ref", submit.path("draft"));
+            var newerDraft = json.createObjectNode().put("title", "Newer revision");
+            newerDraft.putObject("ref").put("revision", 2);
             var receipt = json.createObjectNode().put("runId", RUN).put("sessionId", SESSION)
                     .put("status", "WAITING_HUMAN").put("approvalId", "old-approval");
+            receipt.set("draft", draft);
+            var recover = json.createObjectNode().put("type", "RECOVER");
             long now = clock.millis();
             store.atomic(() -> {
                 store.register(RUN, ACTOR, SESSION, now);
@@ -134,21 +155,42 @@ class SupervisedDraftCoordinatorTest {
                 store.finish(RUN, "submit-1", "lease-1", state, receipt, null, now);
                 return null;
             });
-            var expired = command(coordinator, hashes, "submit-1", submit);
+            var expired = command(coordinator, hashes, "submit-1", recover);
             assertThat(expired.path("status").textValue()).isEqualTo("APPROVAL_EXPIRED");
             assertThat(expired.has("approvalId")).isFalse();
+            assertThat(expired.path("draft")).isEqualTo(draft);
+            String review = "marketing.draft.review.own";
             store.atomic(() -> {
                 var row = store.find(ACTOR, RUN, true);
-                var state = new SupervisedDraftStore.State("WAITING_HUMAN", draft, null, null, null, null,
+                var state = new SupervisedDraftStore.State("WAITING_HUMAN", newerDraft, null, null, null, null,
                         null, "new-approval", now + 1000, null);
-                store.insertReceipt(RUN, "submit-2", hashes.hash(hashes.json(submit)), WRITE);
-                store.claim(row, "submit-2", state, "lease-2", now + 1000, now);
-                store.finish(RUN, "submit-2", "lease-2", state, receipt.deepCopy().put("approvalId", "new-approval"), null, now);
+                var newerReceipt = receipt.deepCopy().put("approvalId", "new-approval");
+                newerReceipt.set("draft", newerDraft);
+                store.insertReceipt(RUN, "decision-2", "a".repeat(64), review);
+                store.claim(row, "decision-2", state, "lease-2", now + 1000, now);
+                store.finish(RUN, "decision-2", "lease-2", state, newerReceipt, null, now);
                 return null;
             });
-            assertThat(command(coordinator, hashes, "submit-1", submit).has("approvalId")).isFalse();
-            assertThat(view(coordinator, ACTOR, WRITE).path("approvalId").textValue()).isEqualTo("new-approval");
+            try (var ignored = AgentAuthorizationScope.open(reader(WRITE, LISTING_READ))) {
+                assertThat(coordinator.recoveryOperation(ACTOR, RUN, SESSION, "submit-1")).isEqualTo(WRITE);
+                assertThat(coordinator.recoveryOperation("99", RUN, SESSION, "submit-1")).isNull();
+                assertThat(coordinator.recoveryOperation(ACTOR, RUN, "other-session", "submit-1")).isNull();
+                assertThatThrownBy(() -> coordinator.recoveryOperation(ACTOR, RUN, SESSION, "decision-2"))
+                        .isInstanceOfSatisfying(AuthzException.class, e -> assertThat(e.code()).isEqualTo(AuthzErrorCode.PERMISSION_DENIED));
+            }
+            assertThatThrownBy(() -> command(coordinator, hashes, "decision-2", recover))
+                    .isInstanceOfSatisfying(AuthzException.class, e -> assertThat(e.code()).isEqualTo(AuthzErrorCode.PERMISSION_DENIED));
+            var current = command(coordinator, hashes, "decision-2", recover, review);
+            assertThat(current.path("approvalId").textValue()).isEqualTo("new-approval");
+            var historical = command(coordinator, hashes, "submit-1", recover);
+            assertThat(historical.path("status").textValue()).isEqualTo("FAILED");
+            assertThat(historical.at("/failure/code").textValue()).isEqualTo("DRAFT_APPROVAL_NOT_CURRENT");
+            assertThat(historical.has("approvalId")).isFalse();
+            assertThat(historical.path("draft")).isEqualTo(draft);
+            assertThat(command(coordinator, hashes, "submit-1", submit)).isEqualTo(historical);
+            assertThat(view(coordinator, ACTOR, WRITE)).isEqualTo(current);
             verify(transport, never()).exchange(anyString(), anyString(), anyString(), anyString(), any());
+            verifyNoInteractions(stream);
         } finally {
             db.shutdown();
         }

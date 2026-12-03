@@ -148,7 +148,7 @@ public class MarketingDraftWorkflowService {
         if (!OffsetDateTime.parse(task.checkpoint().path("payload").path("expiresAt").textValue()).toInstant().isAfter(now)) {
             return fail(result, "DRAFT_REVIEW_EXPIRED", "The marketing review has expired", "NONE");
         }
-        var draft = activeDraft(task, now);
+        var draft = activeDraft(task);
         if (draft == null) return draftUnavailable(result);
         ObjectNode state = task.state().deepCopy();
         String decision = payload.path("decision").textValue();
@@ -164,7 +164,7 @@ public class MarketingDraftWorkflowService {
     }
 
     private Transition sourceForReview(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {
-        var draft = activeDraft(task, now);
+        var draft = activeDraft(task);
         if (draft == null) return draftUnavailable(result);
         JsonNode listingRef = draft.view().path("listingSnapshot").path("listingRef");
         JsonNode source = listingObservation(task, request, listingRef, CONFIRM_PURPOSE, now);
@@ -303,10 +303,11 @@ public class MarketingDraftWorkflowService {
                 && draft.hash().equals(ref.path("contentHash").textValue()) ? draft : null;
     }
 
-    private MarketingDraftJdbcStore.Draft activeDraft(MarketingDraftJdbcStore.Task task, Instant now) {
+    private MarketingDraftJdbcStore.Draft activeDraft(MarketingDraftJdbcStore.Task task) {
         var draft = exactDraft(task.state().path("draft"), task.owner());
-        return draft != null && task.id().equals(draft.activeReviewTask()) && draft.reviewExpiresAt().isAfter(now) && !store.approved(draft)
-                ? draft : null;
+        // A lock wait can outlast the review lease; check expiry after the locking reads.
+        return draft != null && task.id().equals(draft.activeReviewTask()) && !store.approved(draft)
+                && draft.reviewExpiresAt().isAfter(clock.instant()) ? draft : null;
     }
 
     private void releaseReview(MarketingDraftJdbcStore.Draft draft) {

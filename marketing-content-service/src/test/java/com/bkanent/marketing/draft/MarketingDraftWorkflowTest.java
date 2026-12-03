@@ -40,7 +40,9 @@ import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.SUBMIT;
 import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.WRITE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 class MarketingDraftWorkflowTest {
@@ -143,6 +145,44 @@ class MarketingDraftWorkflowTest {
         assertThat(count("revision")).isEqualTo(2);
         assertThat(send(submit(rereview.at("/payload/view/draft/ref")), WRITE).path("status").asText()).isEqualTo("WAITING_HUMAN");
         assertThat(send(submit(initial.path("ref")), WRITE).at("/payload/code").asText()).isEqualTo("DRAFT_NOT_AVAILABLE");
+    }
+
+    @Test
+    void priceUpdateCannotOpenNewReviewWhenLeaseExpiresWhileLockingDraft() {
+        var initial = save("100");
+        var logical = submit(initial.path("ref"));
+        var review = send(logical, WRITE);
+        var approvalSource = send(human(logical, review, "APPROVE", json.createObjectNode()), REVIEW);
+        var price = send(source(logical, approvalSource, available("21", "v2", "200", "2BR")), REVIEW);
+        var updated = json.createObjectNode().put("title", "Updated title").put("body", "Price now 200 CNY");
+        var recheck = send(human(logical, price, "UPDATE_DRAFT_PRICE", updated), REVIEW);
+        var verified = source(logical, recheck, available("21", "v2", "200", "2BR"));
+        var events = count("audit");
+
+        var store = spy(new MarketingDraftJdbcStore(jdbc, json));
+        doAnswer(call -> {
+            var locked = (MarketingDraftJdbcStore.Draft) call.callRealMethod();
+            // Model a lock wait that completes at the exact review deadline.
+            clock.now = locked.reviewExpiresAt();
+            return locked;
+        }).doCallRealMethod().when(store).lockDraft(initial.at("/ref/contentId").asText(), 17L);
+        handler = new MarketingDraftWorkflowHandler(new MarketingDraftWorkflowService(store, json, clock), json);
+
+        var expired = send(verified, REVIEW);
+        assertThat(expired.path("status").asText()).isEqualTo("FAILED");
+        assertThat(expired.at("/payload/code").asText()).isEqualTo("DRAFT_NOT_AVAILABLE");
+        assertThat(expired.at("/payload/recovery").asText()).isEqualTo("NONE");
+        assertThat(count("revision")).isOne();
+        assertThat(count("approval")).isZero();
+        assertThat(count("audit")).isEqualTo(events);
+
+        var successor = submit(initial.path("ref"));
+        var current = send(successor, WRITE);
+        assertThat(current.at("/payload/view/draft")).isEqualTo(initial);
+        assertThat(current.at("/payload/challengeId")).isNotEqualTo(price.at("/payload/challengeId"));
+        assertThat(send(verified, REVIEW)).isEqualTo(expired);
+        assertThat(jdbc.queryForObject("SELECT active_review_task_id FROM marketing_workflow_draft", String.class))
+                .isEqualTo(successor.path("messageId").asText());
     }
 
     @Test

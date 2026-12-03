@@ -80,6 +80,16 @@ final class SupervisedDraftStore {
                 decode(rs.getString("state_json"), State.class), rs.getLong("updated_ms")), actor, limit, offset);
     }
 
+    String recoveryOperation(String actor, String run, String session, String request) {
+        return first(jdbc.query("""
+                SELECT c.required_operation
+                FROM agent_supervised_draft_workflow w
+                JOIN agent_supervised_draft_command c ON c.run_id=w.run_id AND c.request_id=?
+                WHERE w.run_id=? AND w.actor_id=? AND w.session_id=?
+                    AND (c.result_json IS NOT NULL OR c.request_id=w.active_request_id)
+                """, (rs, n) -> rs.getString(1), request, run, actor, session));
+    }
+
     Receipt receipt(String run, String request) {
         return first(jdbc.query("SELECT input_hash,required_operation,result_json FROM agent_supervised_draft_command WHERE run_id=? AND request_id=?",
                 (rs, n) -> new Receipt(rs.getString(1), rs.getString(2), decode(rs.getString(3), JsonNode.class)), run, request));

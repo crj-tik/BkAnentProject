@@ -83,17 +83,10 @@ public final class SupervisedDraftCoordinator {
         String hash = canonical.hash(canonical.json(command));
         Admission admission = store.atomic(() -> admit(actor, runId, sessionId, requestId, command, type, hash));
         if (admission.replay() != null) {
+            JsonNode replay = receiptView(admission.replay(), admission.row().state());
+            if ("RECOVER".equals(type)) require(actor, READ_LISTING);
             require(actor, admission.operation());
-            if (admission.replay().hasNonNull("approvalId")) {
-                Row current = store.find(actor, runId, false);
-                if (current == null) throw conflict("DRAFT_WORKFLOW_NOT_FOUND");
-                require(actor, admission.operation());
-                // A historical receipt cannot recreate a consumed, replaced or expired approval.
-                var view = runView(current, current.state());
-                if (!admission.replay().path("approvalId").equals(view.path("approvalId"))) view.remove("approvalId");
-                return view;
-            }
-            return admission.replay();
+            return replay;
         }
         try {
             return advance(admission.row(), admission.request(), admission.operation(), admission.token());
@@ -109,15 +102,13 @@ public final class SupervisedDraftCoordinator {
         return row == null ? null : row.session();
     }
 
-    public String recoveryOperation(String actor, String runId) {
-        id(runId);
+    public String recoveryOperation(String actor, String runId, String sessionId, String requestId) {
+        id(runId); id(sessionId); id(requestId);
         requireAnyDraftPermission(actor);
-        Row row = store.find(actor, runId, false);
-        if (row == null || row.activeRequest() == null) return null;
-        var receipt = store.receipt(runId, row.activeRequest());
-        if (receipt == null) throw conflict("DRAFT_STATE_INVALID");
-        require(actor, receipt.operation());
-        return receipt.operation();
+        require(actor, READ_LISTING);
+        String operation = store.recoveryOperation(actor, runId, sessionId, requestId);
+        if (operation != null) requireRecoveryPermission(actor, operation);
+        return operation;
     }
 
     public JsonNode get(String actor, String runId) {
@@ -172,7 +163,8 @@ public final class SupervisedDraftCoordinator {
     }
 
     private Admission admit(String actor, String run, String session, String request, JsonNode input, String type, String hash) {
-        if (!"RECOVER".equals(type)) require(actor, "DECIDE".equals(type) ? REVIEW : WRITE);
+        boolean recover = "RECOVER".equals(type);
+        require(actor, recover ? READ_LISTING : "DECIDE".equals(type) ? REVIEW : WRITE);
         long now = clock.millis();
         boolean firstSave = "SAVE".equals(type) && !input.has("expectedDraft");
         if (firstSave) store.register(run, actor, session, now);
@@ -180,19 +172,22 @@ public final class SupervisedDraftCoordinator {
         if (row == null || !session.equals(row.session())) throw conflict("DRAFT_WORKFLOW_NOT_FOUND");
         State state = row.state();
         String active = row.activeRequest();
-        boolean recover = "RECOVER".equals(type);
-        if (recover && !request.equals(active)) throw conflict("DRAFT_NOT_IN_FLIGHT");
         var receipt = store.receipt(run, request);
+        if (recover && (receipt == null || (receipt.result() == null && !request.equals(active)))) {
+            throw conflict("DRAFT_NOT_IN_FLIGHT");
+        }
         String operation = "DECIDE".equals(type) ? REVIEW : WRITE;
         if (receipt != null) {
-            require(actor, receipt.operation());
-            if (!recover && !receipt.hash().equals(hash)) throw conflict("DRAFT_REQUEST_CONFLICT");
-            if (receipt.result() != null) return new Admission(null, null, receipt.operation(), null, receipt.result());
-            if (!request.equals(active) || state.call() == null) throw conflict("DRAFT_STATE_INVALID");
             operation = receipt.operation();
+            if (recover) requireRecoveryPermission(actor, operation);
+            else {
+                require(actor, operation);
+                if (!receipt.hash().equals(hash)) throw conflict("DRAFT_REQUEST_CONFLICT");
+            }
+            if (receipt.result() != null) return new Admission(row, request, operation, null, receipt.result());
+            if (!request.equals(active) || state.call() == null) throw conflict("DRAFT_STATE_INVALID");
         } else {
             if (active != null) throw conflict("DRAFT_COMMAND_BUSY");
-            if (recover) throw conflict("DRAFT_STATE_INVALID");
             state = begin(row, request, input, type, firstSave);
             store.insertReceipt(run, request, hash, operation);
         }
@@ -439,6 +434,20 @@ public final class SupervisedDraftCoordinator {
         }
     }
 
+    private JsonNode receiptView(JsonNode receipt, State current) {
+        if (!receipt.hasNonNull("approvalId")) return receipt;
+        String approval = receipt.path("approvalId").textValue();
+        boolean sameApproval = "WAITING_HUMAN".equals(current.status()) && approval != null
+                && approval.equals(current.approval()) && current.expiresMs() != null;
+        if (sameApproval && current.expiresMs() > clock.millis()) return receipt;
+        // Keep the original result and revision; current state is only an actionability check.
+        ObjectNode view = receipt.deepCopy();
+        view.remove("approvalId");
+        if (sameApproval) return view.put("status", "APPROVAL_EXPIRED");
+        view.putObject("failure").put("code", "DRAFT_APPROVAL_NOT_CURRENT");
+        return view.put("status", "FAILED");
+    }
+
     private ObjectNode runView(Row row, State state) {
         String status = displayStatus(state, clock.millis());
         ObjectNode result = json.createObjectNode().put("runId", row.run()).put("sessionId", row.session()).put("status", status);
@@ -514,6 +523,11 @@ public final class SupervisedDraftCoordinator {
     private static void require(String actor, String operation) {
         var context = identity(actor).session().context();
         if (!context.allowedOperations().contains(operation)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+    }
+
+    private static void requireRecoveryPermission(String actor, String operation) {
+        if (!WRITE.equals(operation) && !REVIEW.equals(operation)) throw conflict("DRAFT_STATE_INVALID");
+        require(actor, operation);
     }
 
     private static void requireAnyDraftPermission(String actor) {

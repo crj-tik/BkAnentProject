@@ -84,7 +84,7 @@ class SupervisedDraftHttpBoundaryTest {
     void commandsUseSignedActorAndBindNarrowRunSessionAndCommandBeforeUse() throws Exception {
         var f = new Fixture();
         when(f.drafts.existingSession("42", "run-1")).thenReturn(null, "session-1");
-        when(f.drafts.recoveryOperation("42", "run-1")).thenReturn(REVIEW);
+        when(f.drafts.recoveryOperation("42", "run-1", "session-1", "decide-1")).thenReturn(REVIEW);
         when(f.drafts.command(eq("42"), eq("run-1"), eq("session-1"), anyString(), any(JsonNode.class)))
                 .thenAnswer(invocation -> {
                     var entry = AgentAuthorizationScope.current();
@@ -150,8 +150,11 @@ class SupervisedDraftHttpBoundaryTest {
     void reviewerAloneCanRecoverAReviewButNotAWriteAndWrongBoundRunCannotExecute() throws Exception {
         var f = new Fixture();
         when(f.drafts.existingSession("42", "run-1")).thenReturn("session-1");
-        when(f.drafts.recoveryOperation("42", "run-1")).thenReturn(WRITE, REVIEW);
+        when(f.drafts.recoveryOperation("42", "run-1", "session-1", "submit-1")).thenReturn(WRITE);
+        when(f.drafts.recoveryOperation("42", "run-1", "session-1", "decide-1")).thenReturn(REVIEW);
         f.command(RECOVER.replace("decide-1", "submit-1"), "42", List.of(REVIEW)).andExpect(status().isForbidden());
+        f.command(RECOVER.replace("decide-1", "unknown-1"), "42", List.of(REVIEW))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("DRAFT_NOT_IN_FLIGHT"));
         verifyNoInteractions(f.auth, f.memory);
         f.wrongBoundRun = true;
         f.command(RECOVER, "42", List.of(REVIEW)).andExpect(status().isConflict());
