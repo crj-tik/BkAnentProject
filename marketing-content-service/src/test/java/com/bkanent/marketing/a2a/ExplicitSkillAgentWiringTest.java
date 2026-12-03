@@ -51,6 +51,8 @@ class ExplicitSkillAgentWiringTest {
                 ? MethodToolCallbackProvider.builder().toolObjects(mock(Class.forName("com.bkanent.listing.tool.ListingTools"))).build()
                 : mock(types[2]);
         args[4] = requiredMemoryHookFactory();
+        var workflow = mock(com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.class);
+        args[5] = workflow;
         Object component = constructor.newInstance(args);
         var card = (AgentCard) MarketingOfficialA2aAgent.class.getMethod("marketingPublishedAgentCard",
                 com.alibaba.cloud.ai.a2a.autoconfigure.A2aServerProperties.class, com.alibaba.cloud.ai.a2a.autoconfigure.A2aServerAgentCardProperties.class)
@@ -60,6 +62,7 @@ class ExplicitSkillAgentWiringTest {
         var executor = (AgentExecutor) MarketingOfficialA2aAgent.class.getMethod("marketingA2aAgentExecutor", ObjectMapper.class, com.bkanent.common.a2a.A2aExecutionProperties.class)
                 .invoke(component, new ObjectMapper(), new com.bkanent.common.a2a.A2aExecutionProperties());
         assertMemoryHookWiring(component, executor, "marketing-content-service", "marketing", "marketing-agent");
+        assertThat(org.springframework.test.util.ReflectionTestUtils.getField(executor, "terminalAction")).isSameAs(workflow);
         var selection = Map.of("name", selected.name(), "owner", "marketing", "version", selected.version(), "contentHash", selected.contentHash(), "mode", "explicit");
         assertThat(A2aCredentialContext.snapshot()).isNull();
         try (QueueScope unauthenticated = new QueueScope()) {

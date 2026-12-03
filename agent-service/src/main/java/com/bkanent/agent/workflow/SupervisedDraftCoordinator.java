@@ -1,0 +1,485 @@
+package com.bkanent.agent.workflow;
+
+import com.bkanent.agent.authorization.AgentAuthorizationScope;
+import com.bkanent.agent.client.SupervisedWorkflowTransport;
+import com.bkanent.agent.orchestration.OrchestrationStore;
+import com.bkanent.agent.stream.SessionStreamService;
+import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
+import com.bkanent.common.agent.SessionStreamEvent;
+import com.bkanent.common.agent.SessionStreamVisibility;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import static com.bkanent.agent.workflow.SupervisedDraftStore.Call;
+import static com.bkanent.agent.workflow.SupervisedDraftStore.Exchange;
+import static com.bkanent.agent.workflow.SupervisedDraftStore.Row;
+import static com.bkanent.agent.workflow.SupervisedDraftStore.State;
+
+/** Explicit Supervisor business path; no model output or UI parameter can select a remote capability. */
+@Service
+public final class SupervisedDraftCoordinator {
+    static final String MARKETING = "marketing-agent";
+    static final String LISTING = "listing-agent";
+    static final String SAVE = "marketing.draft.save";
+    static final String SUBMIT = "marketing.draft.submit";
+    static final String SNAPSHOT = "listing.snapshot.read";
+    static final String WRITE = "marketing.draft.write.own";
+    static final String REVIEW = "marketing.draft.review.own";
+    static final String READ_LISTING = "listing.read";
+    private static final String VERSION = "1.0";
+    private static final long LEASE_MS = 60_000;
+    private static final int MAX_EXCHANGES = 4;
+
+    private final SupervisedDraftStore store;
+    private final OrchestrationStore canonical;
+    private final ObjectMapper json;
+    private final SupervisedWorkflowTransport transport;
+    private final SessionStreamService stream;
+    private final Clock clock;
+    private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
+
+    @Autowired
+    SupervisedDraftCoordinator(SupervisedDraftStore store, OrchestrationStore canonical, ObjectMapper json,
+                               SupervisedWorkflowTransport transport, SessionStreamService stream) {
+        this(store, canonical, json, transport, stream, Clock.systemUTC());
+    }
+
+    SupervisedDraftCoordinator(SupervisedDraftStore store, OrchestrationStore canonical, ObjectMapper json,
+                               SupervisedWorkflowTransport transport, SessionStreamService stream, Clock clock) {
+        this.store = store;
+        this.canonical = canonical;
+        this.json = json;
+        this.transport = transport;
+        this.stream = stream;
+        this.clock = clock;
+    }
+
+    public JsonNode command(String actor, String runId, String sessionId, String requestId, JsonNode command) {
+        id(runId); id(sessionId); id(requestId);
+        var entry = identity(actor);
+        entry.requireRunAssociation();
+        if (!runId.equals(entry.session().context().runId()) || !sessionId.equals(entry.session().context().sessionId())) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        String type = checkCommand(command);
+        String executionHash = canonical.hash(canonical.json(Map.of("kind", "supervised-marketing-draft-command-v1",
+                "actor", actor, "runId", runId, "sessionId", sessionId, "requestId", requestId, "command", command)));
+        if (entry.executionBinding() == null || !executionHash.equals(entry.executionBinding().executionHash())) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        if (!transport.configured()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        String hash = canonical.hash(canonical.json(command));
+        Admission admission = store.atomic(() -> admit(actor, runId, sessionId, requestId, command, type, hash));
+        if (admission.replay() != null) return admission.replay();
+        try {
+            return advance(admission.row(), admission.request(), admission.operation(), admission.token());
+        } finally {
+            store.release(runId, admission.token());
+        }
+    }
+
+    public String existingSession(String actor, String runId) {
+        id(runId);
+        requireAnyDraftPermission(actor);
+        Row row = store.find(actor, runId, false);
+        return row == null ? null : row.session();
+    }
+
+    public String recoveryOperation(String actor, String runId) {
+        id(runId);
+        requireAnyDraftPermission(actor);
+        Row row = store.find(actor, runId, false);
+        if (row == null || row.activeRequest() == null) return null;
+        var receipt = store.receipt(runId, row.activeRequest());
+        if (receipt == null) throw conflict("DRAFT_STATE_INVALID");
+        require(actor, receipt.operation());
+        return receipt.operation();
+    }
+
+    public JsonNode get(String actor, String runId) {
+        id(runId);
+        requireAnyDraftPermission(actor);
+        Row row = store.find(actor, runId, false);
+        return row == null ? null : runView(row, row.state());
+    }
+
+    public JsonNode approval(String actor, String approvalId) {
+        id(approvalId);
+        require(actor, REVIEW);
+        Row row = store.byApproval(actor, approvalId, clock.millis());
+        return row == null ? null : approvalView(row, true);
+    }
+
+    public List<JsonNode> pending(String actor, int page, int pageSize) {
+        require(actor, REVIEW);
+        if (page < 1 || pageSize < 1 || pageSize > 50) throw new IllegalArgumentException("INVALID_DRAFT_PAGE");
+        return store.pending(actor, clock.millis(), pageSize, (long) (page - 1) * pageSize).stream()
+                .map(row -> approvalView(row, false)).toList();
+    }
+
+    private Admission admit(String actor, String run, String session, String request, JsonNode input, String type, String hash) {
+        if (!"RECOVER".equals(type)) require(actor, "DECIDE".equals(type) ? REVIEW : WRITE);
+        long now = clock.millis();
+        boolean firstSave = "SAVE".equals(type) && !input.has("expectedDraft");
+        if (firstSave) store.register(run, actor, session, now);
+        Row row = store.find(actor, run, true);
+        if (row == null || !session.equals(row.session())) throw conflict("DRAFT_WORKFLOW_NOT_FOUND");
+        State state = row.state();
+        String active = row.activeRequest();
+        boolean recover = "RECOVER".equals(type);
+        if (recover && !request.equals(active)) throw conflict("DRAFT_NOT_IN_FLIGHT");
+        var receipt = store.receipt(run, request);
+        String operation = "DECIDE".equals(type) ? REVIEW : WRITE;
+        if (receipt != null) {
+            require(actor, receipt.operation());
+            if (!recover && !receipt.hash().equals(hash)) throw conflict("DRAFT_REQUEST_CONFLICT");
+            if (receipt.result() != null) return new Admission(null, null, null, null, receipt.result());
+            if (!request.equals(active) || state.call() == null) throw conflict("DRAFT_STATE_INVALID");
+            operation = receipt.operation();
+        } else {
+            if (active != null) throw conflict("DRAFT_COMMAND_BUSY");
+            if (recover) throw conflict("DRAFT_STATE_INVALID");
+            state = begin(row, request, input, type, firstSave);
+            store.insertReceipt(run, request, hash, operation);
+        }
+        String token = UUID.randomUUID().toString();
+        store.claim(row, request, state, token, now + LEASE_MS, now);
+        return new Admission(new Row(run, actor, session, state, request), request, operation, token, null);
+    }
+
+    private State begin(Row row, String requestId, JsonNode input, String type, boolean firstSave) {
+        State old = row.state();
+        if ("DECIDE".equals(type)) {
+            JsonNode wait = old.waitResult();
+            if (!"WAITING_HUMAN".equals(old.status()) || wait == null || old.expiresMs() == null
+                    || old.expiresMs() <= clock.millis() || !input.path("approvalId").asText().equals(old.approval())) {
+                throw conflict("DRAFT_APPROVAL_NOT_CURRENT");
+            }
+            if (!input.get("subject").equals(wait.path("payload").path("subject"))) {
+                throw conflict("DRAFT_REVISION_CHANGED");
+            }
+            verifyFingerprint(old);
+            var resume = envelope(row.run(), MARKETING, SUBMIT, "RESUME_HUMAN");
+            resume.put("inReplyTo", wait.path("messageId").textValue());
+            var payload = resume.putObject("payload")
+                    .put("agentTaskId", old.root().path("messageId").textValue())
+                    .put("challengeId", wait.path("payload").path("challengeId").textValue())
+                    .put("approvalId", old.approval()).put("decisionId", resume.path("messageId").textValue())
+                    .put("humanAction", wait.path("payload").path("humanAction").textValue())
+                    .put("decision", input.path("decision").asText());
+            payload.set("subject", input.get("subject"));
+            payload.set("answers", input.get("answers"));
+            contracts.validateResume(MARKETING, SUBMIT, VERSION, wait, resume);
+            var decision = payload.deepCopy();
+            if ("marketing.resolve-draft-price".equals(payload.path("humanAction").asText())) {
+                decision.put("originalApprovalId", old.originalApproval());
+            } else {
+                decision.put("originalApprovalId", old.approval());
+            }
+            return running(old.draft(), old.root(), old.fingerprint(), new Call(resume, null, decision));
+        }
+        if ("APPROVED".equals(old.status()) || ("SUBMIT".equals(type) && "WAITING_HUMAN".equals(old.status())
+                && old.expiresMs() != null && old.expiresMs() > clock.millis())) {
+            throw conflict("DRAFT_NOT_EDITABLE");
+        }
+        if (firstSave != (old.draft() == null) || (!firstSave && !input.path("SUBMIT".equals(type) ? "draft" : "expectedDraft")
+                .equals(old.draft().path("ref")))) {
+            throw conflict("DRAFT_REVISION_CHANGED");
+        }
+        String action = "SAVE".equals(type) ? SAVE : SUBMIT;
+        var dispatch = envelope(row.run(), MARKETING, action, "REQUEST").put("idempotencyKey", requestId);
+        var payload = ((ObjectNode) input).deepCopy();
+        payload.remove("type");
+        dispatch.set("payload", payload);
+        contracts.validateRequest(MARKETING, action, VERSION, dispatch);
+        return running(old.draft(), dispatch, contracts.fingerprint(MARKETING, action, VERSION), new Call(dispatch, null, null));
+    }
+
+    private JsonNode advance(Row row, String request, String operation, String token) {
+        State state = row.state();
+        for (int exchange = 0; exchange < MAX_EXCHANGES; exchange++) {
+            verifyFingerprint(state);
+            Call call = state.call();
+            JsonNode outbound = call.request();
+            String target = outbound.path("targetAgent").asText();
+            String action = outbound.path("action").asText();
+            boolean child = LISTING.equals(target);
+            String exactOperation = child ? READ_LISTING : operation;
+            require(row.actor(), exactOperation);
+            JsonNode response;
+            String sdkTaskId = UUID.randomUUID().toString();
+            try {
+                response = transport.exchange(target, exactOperation, sdkTaskId, row.session(), outbound);
+                contracts.validateResponse(target, action, VERSION, outbound, response);
+            } catch (IllegalArgumentException | SupervisedWorkflowTransport.ProtocolException invalid) {
+                return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
+            } catch (SupervisedWorkflowTransport.TransportException unknown) {
+                // The exact business message remains persisted. Only receipt-backed Marketing
+                // actions and read-only Listing can be resumed with a fresh physical task and proof.
+                return uncertain(row, request, token, state, "DRAFT_TRANSPORT_UNKNOWN");
+            }
+            require(row.actor(), exactOperation);
+            Exchange accepted = new Exchange(sdkTaskId, outbound, response);
+            JsonNode payload = response.path("payload");
+            String status = response.path("status").asText();
+            if (child) {
+                JsonNode wait = call.pendingDomain();
+                if (!Set.of("SUCCEEDED", "FAILED").contains(status) || !matchingListing(outbound, payload, status)) {
+                    return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
+                }
+                var resume = envelope(row.run(), MARKETING, state.root().path("action").asText(), "RESUME_DOMAIN")
+                        .put("inReplyTo", wait.path("messageId").textValue());
+                var resumePayload = resume.putObject("payload").put("agentTaskId", state.root().path("messageId").textValue())
+                        .put("dependencyId", wait.path("payload").path("dependencyId").textValue());
+                resumePayload.putObject("outcome").put("status", status)
+                        .put("messageId", response.path("messageId").textValue()).set("payload", payload);
+                contracts.validateResume(MARKETING, resume.path("action").asText(), VERSION, wait, resume);
+                state = running(state.draft(), state.root(), state.fingerprint(), new Call(resume, null, call.humanDecision()));
+                saveStep(row, request, token, state, accepted);
+                continue;
+            }
+            if ("WAITING_DOMAIN".equals(status)) {
+                if ("RESUME_DOMAIN".equals(outbound.path("kind").asText()) || !validDependency(state, payload)) {
+                    return uncertain(row, request, token, state, "DRAFT_DEPENDENCY_INVALID");
+                }
+                var listing = envelope(row.run(), LISTING, SNAPSHOT, "REQUEST")
+                        .put("idempotencyKey", payload.path("dependencyId").asText())
+                        .put("causationId", response.path("messageId").textValue());
+                listing.set("payload", payload.path("request"));
+                contracts.validateRequest(LISTING, SNAPSHOT, VERSION, listing);
+                state = running(state.draft(), state.root(), state.fingerprint(), new Call(listing, response, call.humanDecision()));
+                saveStep(row, request, token, state, accepted);
+                continue;
+            }
+            State result = outcome(state, response);
+            if (result.failure() != null && "DRAFT_RESULT_INVALID".equals(result.failure().path("code").asText())
+                    && !"FAILED".equals(status)) return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
+            return finish(row, request, token, result, accepted);
+        }
+        return uncertain(row, request, token, state, "DRAFT_DEPENDENCY_LIMIT");
+    }
+
+    private boolean validDependency(State state, JsonNode payload) {
+        boolean save = SAVE.equals(state.root().path("action").asText());
+        JsonNode expected = save ? state.root().path("payload").path("listingRef")
+                : state.draft().path("listingSnapshot").path("listingRef");
+        var requested = payload.path("request");
+        return LISTING.equals(payload.path("targetAgent").asText()) && SNAPSHOT.equals(payload.path("action").asText())
+                && VERSION.equals(payload.path("contractVersion").asText())
+                && expected.equals(requested.path("listingRef")) && (save ? "MARKETING_DRAFT_CREATE" : "MARKETING_DRAFT_CONFIRM")
+                .equals(requested.path("purpose").asText());
+    }
+
+    private boolean matchingListing(JsonNode request, JsonNode payload, String status) {
+        return !"SUCCEEDED".equals(status) || !"AVAILABLE".equals(payload.path("status").asText())
+                || request.at("/payload/listingRef/sourceId").equals(payload.at("/snapshot/listingId"));
+    }
+
+    private State outcome(State state, JsonNode response) {
+        String status = response.path("status").asText();
+        JsonNode payload = response.path("payload");
+        return switch (status) {
+            case "SUCCEEDED" -> {
+                boolean save = SAVE.equals(state.root().path("action").asText());
+                JsonNode draft = save ? payload : payload.path("draft");
+                var decision = state.call().humanDecision();
+                if (!validDraftProjection(state, draft, false) || (!save && (decision == null
+                        || !decision.path("originalApprovalId").equals(payload.path("approvalId"))
+                        || !Set.of("APPROVE", "KEEP_DRAFT_PRICE").contains(decision.path("decision").asText())
+                        || !state.draft().equals(draft)))) {
+                    yield failed(state.draft(), "DRAFT_RESULT_INVALID");
+                }
+                yield new State(save ? "SAVED" : "APPROVED", draft, null, null, null, null, null, null, null, null);
+            }
+            case "FAILED" -> failed(state.draft(), payload.path("code").asText());
+            case "WAITING_HUMAN" -> waiting(state, response);
+            default -> failed(state.draft(), "DRAFT_RESULT_INVALID");
+        };
+    }
+
+    private State waiting(State state, JsonNode response) {
+        JsonNode payload = response.path("payload");
+        JsonNode view = payload.path("view");
+        String action = payload.path("humanAction").asText();
+        if (!SUBMIT.equals(state.root().path("action").asText()) || state.draft() == null || !payload.hasNonNull("expiresAt")) {
+            return failed(state.draft(), "DRAFT_RESULT_INVALID");
+        }
+        JsonNode draft = "marketing.review-draft".equals(action) ? view.path("draft") : state.draft();
+        JsonNode subject = payload.path("subject");
+        var ref = draft.path("ref");
+        var decision = state.call().humanDecision();
+        boolean priceUpdate = decision != null && "UPDATE_DRAFT_PRICE".equals(decision.path("decision").asText());
+        boolean acceptsRevision = priceUpdate && "marketing.review-draft".equals(action);
+        if (!validDraftProjection(state, draft, acceptsRevision)
+                || !"marketing-draft".equals(subject.path("resourceType").asText())
+                || !ref.path("contentId").equals(subject.path("resourceId"))
+                || !ref.path("revision").asText().equals(subject.path("revision").textValue())
+                || (!"marketing.review-draft".equals(action) && (!view.path("draft").equals(ref)
+                || !draft.at("/listingSnapshot/listingRef").equals(view.at("/currentListingSnapshot/listingRef"))))
+                || (acceptsRevision && (!decision.at("/answers/title").equals(draft.path("title"))
+                || !decision.at("/answers/body").equals(draft.path("body"))))) {
+            return failed(state.draft(), "DRAFT_RESULT_INVALID");
+        }
+        long expires = Instant.parse(payload.path("expiresAt").asText()).toEpochMilli();
+        if (expires <= clock.millis()) return failed(state.draft(), "DRAFT_APPROVAL_EXPIRED");
+        String originalApproval = "marketing.resolve-draft-price".equals(action) && decision != null
+                ? decision.path("originalApprovalId").textValue() : null;
+        return new State("WAITING_HUMAN", draft, null, null, state.root(), state.fingerprint(), response,
+                UUID.randomUUID().toString(), expires, originalApproval);
+    }
+
+    private boolean validDraftProjection(State state, JsonNode draft, boolean wait) {
+        if (!draft.path("assetRefs").isArray() || !draft.path("assetRefs").isEmpty()) return false;
+        var ref = draft.path("ref");
+        if (SAVE.equals(state.root().path("action").asText())) {
+            var request = state.root().path("payload");
+            return request.path("title").equals(draft.path("title")) && request.path("body").equals(draft.path("body"))
+                    && request.path("listingRef").equals(draft.at("/listingSnapshot/listingRef"))
+                    && (state.draft() == null || nextRevision(state.draft().path("ref"), ref));
+        }
+        var existing = state.draft();
+        if (existing == null || !existing.at("/listingSnapshot/listingRef").equals(draft.at("/listingSnapshot/listingRef"))) return false;
+        return existing.equals(draft) || wait && nextRevision(existing.path("ref"), ref);
+    }
+
+    private static boolean nextRevision(JsonNode previous, JsonNode next) {
+        return previous.path("contentId").equals(next.path("contentId"))
+                && next.path("revision").asLong() == previous.path("revision").asLong() + 1;
+    }
+
+    private void saveStep(Row row, String request, String token, State state, Exchange exchange) {
+        long now = clock.millis();
+        store.step(row.run(), request, token, state, exchange, now + LEASE_MS, now);
+    }
+
+    private JsonNode uncertain(Row row, String request, String token, State state, String code) {
+        State pending = new State("RECOVERY_REQUIRED", state.draft(), json.createObjectNode().put("code", code),
+                state.call(), state.root(), state.fingerprint(), null, null, null, null);
+        saveStep(row, request, token, pending, null);
+        return runView(row, pending);
+    }
+
+    private JsonNode finish(Row row, String request, String token, State state, Exchange exchange) {
+        requireAnyDraftPermission(row.actor());
+        JsonNode result = runView(row, state);
+        store.finish(row.run(), request, token, state, result, exchange, clock.millis());
+        boolean waiting = "WAITING_HUMAN".equals(state.status());
+        try {
+            stream.publish(new SessionStreamEvent(row.session(), row.run(), "supervisor", switch (state.status()) {
+                case "WAITING_HUMAN" -> "supervisor.draft.waiting_human";
+                case "APPROVED" -> "supervisor.draft.approved";
+                case "SAVED" -> "supervisor.draft.saved";
+                default -> "supervisor.draft.failed";
+            }, null, waiting ? Map.of("status", state.status(), "approvalId", state.approval()) : Map.of("status", state.status()),
+                    null, clock.millis(), null, null, null, null, null, state.status(), !waiting, SessionStreamVisibility.USER));
+        } catch (RuntimeException deliveryFailure) {
+            // Durable state remains the recovery path if the live notifier is unavailable.
+        }
+        return result;
+    }
+
+    private void verifyFingerprint(State state) {
+        if (state.root() == null || !contracts.fingerprint(MARKETING, state.root().path("action").asText(), VERSION).equals(state.fingerprint())) {
+            throw conflict("CAPABILITY_VERSION_CHANGED");
+        }
+    }
+
+    private ObjectNode runView(Row row, State state) {
+        ObjectNode result = json.createObjectNode().put("runId", row.run()).put("sessionId", row.session()).put("status", state.status());
+        if (state.draft() != null) result.set("draft", state.draft());
+        if (state.failure() != null) result.set("failure", state.failure());
+        if (state.approval() != null && state.expiresMs() != null) {
+            if (state.expiresMs() > clock.millis()) result.put("approvalId", state.approval());
+            else result.put("status", "APPROVAL_EXPIRED");
+        }
+        return result;
+    }
+
+    private JsonNode approvalView(Row row, boolean detail) {
+        State state = row.state();
+        JsonNode wait = state.waitResult().path("payload");
+        ObjectNode result = json.createObjectNode().put("runId", row.run()).put("sessionId", row.session())
+                .put("approvalId", state.approval()).put("humanAction", wait.path("humanAction").textValue())
+                .put("expiresAt", wait.path("expiresAt").textValue());
+        if (detail) {
+            result.set("subject", wait.path("subject"));
+            result.set("view", wait.path("view"));
+            result.set("allowedDecisions", wait.path("allowedDecisions"));
+        }
+        return result;
+    }
+
+    private ObjectNode envelope(String run, String target, String action, String kind) {
+        return json.createObjectNode().put("schemaVersion", VERSION).put("contractVersion", VERSION).put("kind", kind)
+                .put("messageId", UUID.randomUUID().toString()).put("workflowId", run).put("sourceAgent", "supervisor")
+                .put("targetAgent", target).put("action", action).put("sentAt", clock.instant().toString());
+    }
+
+    private State failed(JsonNode draft, String code) {
+        return new State("FAILED", draft, json.createObjectNode().put("code", code), null, null, null, null, null, null, null);
+    }
+
+    private static State running(JsonNode draft, JsonNode root, String fingerprint, Call call) {
+        return new State("PROCESSING", draft, null, call, root, fingerprint, null, null, null, null);
+    }
+
+    private static String checkCommand(JsonNode command) {
+        if (command == null || !command.isObject()) throw new IllegalArgumentException("INVALID_DRAFT_COMMAND");
+        String type = command.path("type").asText();
+        Set<String> fields = switch (type) {
+            case "SAVE" -> Set.of("type", "listingRef", "title", "body", "expectedDraft");
+            case "SUBMIT" -> Set.of("type", "draft", "selectedAssets");
+            case "DECIDE" -> Set.of("type", "approvalId", "subject", "decision", "answers");
+            case "RECOVER" -> Set.of("type");
+            default -> throw new IllegalArgumentException("INVALID_DRAFT_COMMAND");
+        };
+        var names = command.fieldNames();
+        while (names.hasNext()) if (!fields.contains(names.next())) throw new IllegalArgumentException("INVALID_DRAFT_COMMAND");
+        if ("DECIDE".equals(type)) {
+            id(command.path("approvalId").textValue());
+            if (!command.path("subject").isObject() || !command.path("answers").isObject() || !command.path("decision").isTextual()) {
+                throw new IllegalArgumentException("INVALID_DRAFT_COMMAND");
+            }
+        }
+        return type;
+    }
+
+    private static AgentAuthorizationScope.Entry identity(String actor) {
+        var entry = AgentAuthorizationScope.current();
+        if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireActor(actor);
+        return entry;
+    }
+
+    private static void require(String actor, String operation) {
+        var context = identity(actor).session().context();
+        if (!context.allowedOperations().contains(operation)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+    }
+
+    private static void requireAnyDraftPermission(String actor) {
+        var permissions = identity(actor).session().context().allowedOperations();
+        if (!permissions.contains(WRITE) && !permissions.contains(REVIEW)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+    }
+
+    private static void id(String value) {
+        if (value == null || !value.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) {
+            throw new IllegalArgumentException("INVALID_DRAFT_ID");
+        }
+    }
+
+    private static IllegalStateException conflict(String code) { return new IllegalStateException(code); }
+
+    private record Admission(Row row, String request, String operation, String token, JsonNode replay) { }
+}

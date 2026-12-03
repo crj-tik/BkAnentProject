@@ -12,6 +12,7 @@ import java.util.Arrays;
 import com.bkanent.common.a2a.A2aOutputPolicy;
 import com.bkanent.common.a2a.OfficialA2aAgentExecutor;
 import com.bkanent.marketing.config.MarketingAgentProperties;
+import com.bkanent.marketing.draft.MarketingDraftWorkflowHandler;
 import com.bkanent.marketing.tool.MarketingTools;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.a2a.server.agentexecution.AgentExecutor;
@@ -29,12 +30,15 @@ public class MarketingOfficialA2aAgent {
     private final SkillRegistry skillRegistry;
     private final List<ToolCallback> executionTools;
     private final com.bkanent.common.a2a.A2aMemoryAgentHook memoryHook;
+    private final MarketingDraftWorkflowHandler workflowHandler;
 
     public MarketingOfficialA2aAgent(ChatModel chatModel,
                                      MarketingAgentProperties properties,
-                                   MarketingTools marketingTools, SkillRegistry skillRegistry,
-                                   com.bkanent.common.a2a.A2aMemoryHookFactory memoryHookFactory) {
+                                     MarketingTools marketingTools, SkillRegistry skillRegistry,
+                                     com.bkanent.common.a2a.A2aMemoryHookFactory memoryHookFactory,
+                                     MarketingDraftWorkflowHandler workflowHandler) {
         this.skillRegistry = skillRegistry;
+        this.workflowHandler = workflowHandler;
         this.memoryHook = memoryHookFactory.create("marketing-content-service", "marketing", "marketing-agent", chatModel);
         List<ToolCallback> tools = new ArrayList<>(Arrays.asList(
                 MethodToolCallbackProvider.builder().toolObjects(marketingTools).build().getToolCallbacks()));
@@ -70,6 +74,6 @@ public class MarketingOfficialA2aAgent {
     @Bean
     public AgentExecutor marketingA2aAgentExecutor(ObjectMapper objectMapper, com.bkanent.common.a2a.A2aExecutionProperties execution) {
         return new OfficialA2aAgentExecutor(reactAgent, objectMapper, A2aOutputPolicy.structured("marketing"),
-                skillRegistry, "marketing", executionTools, execution.getStreamTimeoutMs(), memoryHook);
+                skillRegistry, "marketing", executionTools, execution.getStreamTimeoutMs(), memoryHook, workflowHandler);
     }
 }

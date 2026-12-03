@@ -1,0 +1,141 @@
+package com.bkanent.marketing.draft;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+
+import java.sql.Timestamp;
+import java.time.Instant;
+
+/** The supervised draft namespace is independent of legacy marketing content and campaign plans. */
+@Repository
+class MarketingDraftJdbcStore {
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper mapper;
+
+    MarketingDraftJdbcStore(JdbcTemplate jdbc, ObjectMapper mapper) {
+        this.jdbc = jdbc;
+        this.mapper = mapper;
+    }
+
+    void reserve(String taskId, String scope, long owner, String run, String session, JsonNode request) {
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_task
+                (task_id,idempotency_scope,owner_user_id,run_id,session_id,workflow_id,action_name,initial_request_json,stage)
+                VALUES (?,?,?,?,?,?,?,?,'INITIAL') ON DUPLICATE KEY UPDATE task_id=task_id
+                """, taskId, scope, owner, run, session, request.path("workflowId").textValue(),
+                request.path("action").textValue(), request.toString());
+    }
+
+    Task lockTask(String taskId) {
+        return jdbc.query("""
+                SELECT * FROM marketing_workflow_draft_task WHERE task_id=? FOR UPDATE
+                """, (rs, row) -> new Task(rs.getString("task_id"), rs.getString("idempotency_scope"),
+                rs.getLong("owner_user_id"), rs.getString("run_id"), rs.getString("session_id"),
+                rs.getString("workflow_id"), rs.getString("action_name"), read(rs.getString("initial_request_json")),
+                Stage.valueOf(rs.getString("stage")), read(rs.getString("state_json")),
+                read(rs.getString("checkpoint_json"))), taskId).stream().findFirst().orElse(null);
+    }
+
+    void checkpoint(Task task, Stage stage, JsonNode state, JsonNode result) {
+        jdbc.update("UPDATE marketing_workflow_draft_task SET stage=?,state_json=?,checkpoint_json=? WHERE task_id=?",
+                stage.name(), state.toString(), result.toString(), task.id());
+    }
+
+    Receipt receipt(Task task, String messageId) {
+        return jdbc.query("""
+                SELECT request_hash,result_json FROM marketing_workflow_draft_receipt WHERE task_id=? AND request_message_id=?
+                """, (rs, row) -> new Receipt(rs.getString(1), read(rs.getString(2))), task.id(), messageId)
+                .stream().findFirst().orElse(null);
+    }
+
+    void receipt(Task task, String messageId, String hash, JsonNode result) {
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_receipt (task_id,request_message_id,request_hash,result_json) VALUES (?,?,?,?)
+                """, task.id(), messageId, hash, result.toString());
+    }
+
+    Draft lockDraft(String id, long owner) {
+        Head head = jdbc.query("""
+                SELECT current_revision,active_review_task_id,review_expires_at FROM marketing_workflow_draft
+                WHERE content_id=? AND owner_user_id=? FOR UPDATE
+                """, (rs, row) -> new Head(rs.getLong(1), rs.getString(2), instant(rs.getTimestamp(3))),
+                id, owner).stream().findFirst().orElse(null);
+        if (head == null) return null;
+        Revision revision = jdbc.queryForObject("""
+                SELECT content_hash,draft_json,listing_snapshot_json FROM marketing_workflow_draft_revision
+                WHERE content_id=? AND revision_no=? FOR UPDATE
+                """, (rs, row) -> new Revision(rs.getString(1), read(rs.getString(2)), read(rs.getString(3))),
+                id, head.revision());
+        return new Draft(id, head.revision(), head.activeReviewTask(), head.reviewExpiresAt(), revision.hash(),
+                revision.draft(), revision.listingSnapshot());
+    }
+
+    void newDraft(String id, long owner) {
+        jdbc.update("INSERT INTO marketing_workflow_draft (content_id,owner_user_id,current_revision) VALUES (?,?,1)", id, owner);
+    }
+
+    void revision(String id, long version, String hash, JsonNode draft, JsonNode listingSnapshot, Instant now) {
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_revision
+                (content_id,revision_no,content_hash,draft_json,listing_snapshot_json,created_at) VALUES (?,?,?,?,?,?)
+                """, id, version, hash, draft.toString(), listingSnapshot.toString(), Timestamp.from(now));
+        jdbc.update("""
+                UPDATE marketing_workflow_draft SET current_revision=?,active_review_task_id=NULL,review_expires_at=NULL
+                WHERE content_id=?
+                """, version, id);
+    }
+
+    void activeReview(String contentId, String taskId, Instant expiresAt) {
+        jdbc.update("UPDATE marketing_workflow_draft SET active_review_task_id=?,review_expires_at=? WHERE content_id=?",
+                taskId, expiresAt == null ? null : Timestamp.from(expiresAt), contentId);
+    }
+
+    private static Instant instant(Timestamp value) {
+        return value == null ? null : value.toInstant();
+    }
+
+    boolean approved(Draft draft) {
+        return !jdbc.queryForList("""
+                SELECT approval_id FROM marketing_workflow_draft_approval WHERE content_id=? AND revision_no=? FOR UPDATE
+                """, String.class, draft.id(), draft.version()).isEmpty();
+    }
+
+    void approval(Task task, Draft draft, String approvalId, JsonNode confirmedSnapshot, Instant now) {
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_approval
+                (approval_id,content_id,revision_no,task_id,owner_user_id,confirmed_listing_snapshot_json,approved_at)
+                VALUES (?,?,?,?,?,?,?)
+                """, approvalId, draft.id(), draft.version(), task.id(), task.owner(), confirmedSnapshot.toString(), Timestamp.from(now));
+    }
+
+    void audit(Task task, String messageId, String kind, String approvalId, String decisionId, String dependencyResultId,
+               JsonNode details, Instant now) {
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_audit
+                (task_id,request_message_id,event_kind,owner_user_id,approval_id,decision_id,dependency_result_id,details_json,recorded_at)
+                VALUES (?,?,?,?,?,?,?,?,?)
+                """, task.id(), messageId, kind, task.owner(), approvalId, decisionId, dependencyResultId,
+                details.toString(), Timestamp.from(now));
+    }
+
+    private JsonNode read(String json) {
+        if (json == null) return null;
+        try {
+            return mapper.readTree(json);
+        } catch (JsonProcessingException failure) {
+            throw new IllegalStateException("Corrupt persisted marketing workflow JSON", failure);
+        }
+    }
+
+    enum Stage { INITIAL, SAVE_SOURCE, REVIEW, REVIEW_SOURCE, PRICE, PRICE_SOURCE, DONE }
+    record Task(String id, String scope, long owner, String run, String session, String workflow, String action,
+                JsonNode initial, Stage stage, JsonNode state, JsonNode checkpoint) { }
+    record Receipt(String hash, JsonNode result) { }
+    record Draft(String id, long version, String activeReviewTask, Instant reviewExpiresAt, String hash,
+                 JsonNode view, JsonNode listingSnapshot) { }
+    private record Head(long revision, String activeReviewTask, Instant reviewExpiresAt) { }
+    private record Revision(String hash, JsonNode draft, JsonNode listingSnapshot) { }
+}

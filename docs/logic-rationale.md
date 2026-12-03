@@ -2216,3 +2216,23 @@
 **代码位置** [官方处理](../listing-master-service/src/main/java/com/bkanent/listing/a2a/ListingSnapshotWorkflowHandler.java)、[来源权限复核](../listing-master-service/src/main/java/com/bkanent/listing/source/ListingBusinessSourceService.java)、[委托操作](../common-a2a/src/main/java/com/bkanent/common/a2a/A2aCredentialContext.java)。
 
 **关联** LR-196、LR-197、LR-221、LR-222、KI-290、KI-292、KI-307、KI-320。
+
+## LR-237 结构化委托的业务续接不复用物理 A2A Task
+
+**结论** 可执行动作由 Supervisor 固定分派。每次交换使用独立 SDK Task ID 和新签名；原已签名 REQUEST 的 messageId 是领域逻辑任务键，继续使用原工作流与当前鉴权。已验证的结果、下一条确切业务消息及审批关联在受围栏保护的事务中推进，不保存授权凭据。SDK `INPUT_REQUIRED` 映射业务等待，不产生工作流成功事件。
+
+**根因** SDK TaskStore/Queue 并不耐久，复用物理 Task 还可能带回旧产物。固定端点、HTTPS 对端身份、签名委托、信封验证、请求/结果关联分别约束各自边界，不可相互替代。对于写请求，未知结果只允许在当前权限下用原业务消息和耐久领域回执恢复，不能新建等价写或自动换来源。
+
+**代码位置** [共享登记](../common-a2a/src/main/java/com/bkanent/common/a2a/workflow/WorkflowContractRegistry.java)、[官方传输](../agent-service/src/main/java/com/bkanent/agent/client/SupervisedWorkflowTransport.java)、[Supervisor 编排](../agent-service/src/main/java/com/bkanent/agent/workflow/SupervisedDraftCoordinator.java)。
+
+**关联** LR-139、LR-140、LR-141、KI-283、KI-320。
+
+## LR-238 受监督草稿批准不授予发布资格
+
+**结论** 纯文案保存与送审是独立动作，只有明确送审确切版本才开启待办。草稿、版本、对话步骤、审计及批准留在营销域独立表，使用不映射到旧营销内容 ID 的 `mwd-` 引用；既不写旧内容审批状态，也不产生计划或渠道调用。确认前按当前登录人经 Supervisor 重查原房源；调价保留旧价须另有明确决定及复查，仍关联同一草稿审核；更新文案和价格产生新版本、新待办。
+
+**根因** 旧发布入口按旧内容行的可变 `APPROVED` 查计划，没有证明哪版受审。保持独立引用和受控资料投影可避免未审或已审新草稿被旧入口当发布依据。Listing `UNAVAILABLE` 不暴露缺失、越权和下架的差别，不能生成假挂牌状态；技术失败不能当作普通不可选。
+
+**代码位置** [营销状态机](../marketing-content-service/src/main/java/com/bkanent/marketing/draft/MarketingDraftWorkflowService.java)、[授权及待办接口](../agent-service/src/main/java/com/bkanent/agent/controller/SupervisedDraftController.java)。
+
+**关联** LR-197、LR-236、LR-237、KI-276、KI-292。

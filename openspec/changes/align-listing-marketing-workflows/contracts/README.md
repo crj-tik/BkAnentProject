@@ -28,7 +28,19 @@
 
 房源引用沿用内部来源 `legacy-local` 的 `sourceId`。营销域将 Listing 返回的 `listingVersion`、`observedAt`、`contentHash`、`askingPriceYuan` 映射到自己的审计快照，与自己的草稿版本分开。人民币金额在跨域数据中使用元和十进制字符串，实施时按十进制值比较价格。
 
-Listing 官方 `/a2a` 现接收单个 `DataPart` 内完整的 `listing.snapshot.read@1.0` 请求，使用由 `agent-service` 签名委托的精确 `listing.read` 或 `listing.read.all`，不从请求正文取得身份。返回的独立结果产物保留完整信封及 `inReplyTo`。元价优先读 `asking_price_yuan`；只在该字段为空时换算兼容万元。`listingVersion` 是本动作用的房源行版本，`contentHash` 对应白名单事实，不能与旧 `domain-parallel-v1` 的来源修订互换。Supervisor 的结构化发送和消费接线仍属任务 1.2。
+Listing 官方 `/a2a` 现接收单个 `DataPart` 内完整的 `listing.snapshot.read@1.0` 请求，使用由 `agent-service` 签名委托的精确 `listing.read` 或 `listing.read.all`，不从请求正文取得身份。返回的独立结果产物保留完整信封及 `inReplyTo`。元价优先读 `asking_price_yuan`；只在该字段为空时换算兼容万元。`listingVersion` 是本动作用的房源行版本，`contentHash` 对应白名单事实，不能与旧 `domain-parallel-v1` 的来源修订互换。Supervisor 的结构化发送和消费已接入下文的在售纯文案切片；全面联调仍属任务 1.2。
+
+### 在售纯文案后端
+
+- `marketing.draft.save@1.0` 接收 `listingRef`、`title`、`body` 和可选的 `expectedDraft`，核实在售后返回未审的独立修订。`marketing.draft.submit@1.0` 接收 `draft` 与明确提交的 `selectedAssets: []`；审核完成才返回 `ApprovedDraft`。旧 `marketing.draft.create@1.0` 不变。领域 `RESUME_*` 的 `agentTaskId` 绑定原业务请求的 `messageId`，传输每次新建官方 SDK Task，不恢复旧队列。
+- `POST /agent/supervisor/marketing-draft-runs/{runId}/commands` 使用 `sessionId`、`requestId`、`type` 加该命令的数据。`SAVE`、`SUBMIT` 形状同上；`DECIDE` 发送 `approvalId`、`subject`、`decision`、`answers`。退回须理由；调价更新须提交新文案并重审，沿用须再次确认当前价。`RECOVER` 必须使用原在途命令的 `requestId`，仅恢复同一消息。真正返回的业务失败与传输结果未知分开。下面是首次保存示例：
+
+  ```json
+  {"sessionId":"session-1","requestId":"save-1","type":"SAVE","listingRef":{"sourceSystem":"legacy-local","sourceId":"21"},"title":"在售两房","body":"文案由经纪人提交。"}
+  ```
+
+- `GET /agent/supervisor/marketing-draft-runs/{runId}` 读自己的修订与运行状态。`GET /agent/studio/v1/marketing-draft-approvals` 读本人待办概要，追加 `/{approvalId}` 读确切视图与允许决定；原 `/agent/supervisor/stream` 按会话和任务订阅，事件不含正文。`listing.read` 与专项 `marketing.draft.write.own` / `marketing.draft.review.own` 由当前授权校验，迁移只登记权限码，不默认授予。
+- 目标环境需以运维配置提供 `agent.supervised-workflow.listing-uri` 和 `agent.supervised-workflow.marketing-uri` 两个固定 HTTPS `/a2a` 端点并启用版本化授权。缺任一端点则不接收命令；不使用 Agent Card 声明的 URI 或客户端 URL。在售纯文案审批不授予发布许可，图片和前端本次未接。
 
 **1.0 兼容边界。** `SnapshotReadRequest.purpose` 是读取时点；Listing 的 `AvailableSnapshot.listingStatus` 和 Marketing 的 `ListingSnapshot.status` 仍固定为 `ON_SALE`。不把案例伪填为在售，不给 1.0 的注册动作、待办或根 Schema 添加案例分支。Marketing 1.0 没有根载荷判别，必须按注册的 `$ref` 校验，不能以整个文件接受某个对象为准。
 

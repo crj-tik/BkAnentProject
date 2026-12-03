@@ -117,6 +117,8 @@ auth:
           - marketing.content.read.own
           - marketing.content.variant.create.all
           - marketing.content.variant.create.own
+          - marketing.draft.review.own
+          - marketing.draft.write.own
           - marketing.promotion.effect.read.all
           - marketing.promotion.effect.sync.all
           - marketing.promotion.roi.read.all

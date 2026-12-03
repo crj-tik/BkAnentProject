@@ -1,0 +1,389 @@
+package com.bkanent.marketing.draft;
+
+import com.bkanent.common.a2a.A2aInputException;
+import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.regex.Pattern;
+
+import static com.bkanent.marketing.draft.MarketingDraftJdbcStore.Stage;
+import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.AGENT;
+import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.SAVE;
+import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.VERSION;
+
+@Service
+public class MarketingDraftWorkflowService {
+    private static final String REVIEW_DRAFT = "marketing.review-draft";
+    private static final String RESOLVE_PRICE = "marketing.resolve-draft-price";
+    private static final String CREATE_PURPOSE = "MARKETING_DRAFT_CREATE";
+    private static final String CONFIRM_PURPOSE = "MARKETING_DRAFT_CONFIRM";
+    private static final Pattern CONTENT_ID = Pattern.compile("mwd-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}");
+    private static final Duration REVIEW_TTL = Duration.ofMinutes(30);
+    private static final String EMPTY_ASSET_HASH = sha256("[]");
+
+    private final MarketingDraftJdbcStore store;
+    private final ObjectMapper mapper;
+    private final Clock clock;
+    private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
+
+    @Autowired
+    MarketingDraftWorkflowService(MarketingDraftJdbcStore store, ObjectMapper mapper) {
+        this(store, mapper, Clock.systemUTC());
+    }
+
+    MarketingDraftWorkflowService(MarketingDraftJdbcStore store, ObjectMapper mapper, Clock clock) {
+        this.store = store;
+        this.mapper = mapper;
+        this.clock = clock;
+    }
+
+    @Transactional
+    public JsonNode apply(JsonNode request, Actor actor, Runnable reauthorize) {
+        String action = request.path("action").textValue();
+        String messageId = request.path("messageId").textValue();
+        String workflowId = request.path("workflowId").textValue();
+        boolean initial = "REQUEST".equals(request.path("kind").textValue());
+        String taskId = initial ? messageId : request.path("payload").path("agentTaskId").textValue();
+        if (taskId == null || messageId == null || workflowId == null) throw invalidCheckpoint();
+        // The original, signed REQUEST envelope ID is stable across retries with fresh SDK task IDs.
+        String scope = initial ? sha256(mapper.valueToTree(List.of(actor.owner(), actor.run(), actor.session(), workflowId,
+                action, request.path("idempotencyKey").asText())).toString()) : null;
+        if (initial) {
+            contracts.validateRequest(AGENT, action, VERSION, request);
+            store.reserve(taskId, scope, actor.owner(), actor.run(), actor.session(), request);
+        }
+        var task = store.lockTask(taskId);
+        if (task == null || task.owner() != actor.owner() || !task.run().equals(actor.run()) || !task.session().equals(actor.session())
+                || !task.workflow().equals(workflowId) || !task.action().equals(action) || initial && !task.scope().equals(scope)) {
+            throw invalidCheckpoint();
+        }
+        reauthorize.run();
+        String hash = sha256(canonical(request).toString());
+        var receipt = store.receipt(task, messageId);
+        if (receipt != null) {
+            if (!receipt.hash().equals(hash)) throw invalidCheckpoint();
+            return receipt.result();
+        }
+        if (!initial) {
+            if (task.stage() == Stage.INITIAL || task.stage() == Stage.DONE) throw invalidCheckpoint();
+            contracts.validateResume(AGENT, action, VERSION, task.checkpoint(), request);
+        } else if (task.stage() != Stage.INITIAL) {
+            throw invalidCheckpoint();
+        }
+
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        ObjectNode result = result(request, now);
+        Transition next;
+        try {
+            next = switch (task.stage()) {
+                case INITIAL -> start(task, result, now);
+                case SAVE_SOURCE -> sourceForSave(task, request, result, now);
+                case REVIEW, PRICE -> decide(task, request, result, now);
+                case REVIEW_SOURCE, PRICE_SOURCE -> sourceForReview(task, request, result, now);
+                case DONE -> throw invalidCheckpoint();
+            };
+        } catch (DuplicateKeyException duplicate) {
+            // Do not let a different signed message reuse a decision/approval/dependency consumed elsewhere.
+            if (task.stage() == Stage.INITIAL) throw duplicate;
+            throw invalidCheckpoint();
+        }
+        contracts.validateResponse(AGENT, action, VERSION, request, result);
+        store.checkpoint(task, next.stage(), next.state(), result);
+        store.receipt(task, messageId, hash, result);
+        reauthorize.run(); // expired proofs cannot commit a transition that acquired locks slowly
+        return result;
+    }
+
+    private Transition start(MarketingDraftJdbcStore.Task task, ObjectNode result, Instant now) {
+        JsonNode input = task.initial().path("payload");
+        if (SAVE.equals(task.action())) {
+            if (input.has("expectedDraft") && exactDraft(input.path("expectedDraft"), task.owner()) == null) {
+                return draftUnavailable(result);
+            }
+            return waitForSource(result, Stage.SAVE_SOURCE, input.path("listingRef"), CREATE_PURPOSE, mapper.createObjectNode());
+        }
+        var draft = exactDraft(input.path("draft"), task.owner());
+        if (draft == null || store.approved(draft) || (draft.reviewExpiresAt() != null && draft.reviewExpiresAt().isAfter(now))) {
+            return draftUnavailable(result);
+        }
+        return reviewWait(task, result, draft.view(), now);
+    }
+
+    private Transition sourceForSave(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {
+        JsonNode input = task.initial().path("payload");
+        JsonNode listingRef = input.path("listingRef");
+        var previous = input.has("expectedDraft") ? exactDraft(input.path("expectedDraft"), task.owner()) : null;
+        if (input.has("expectedDraft") && previous == null) return draftUnavailable(result);
+        JsonNode source = listingObservation(task, request, listingRef, CREATE_PURPOSE, now);
+        if (source == null) return sourceFailure(request, result);
+        String id = previous == null ? "mwd-" + UUID.randomUUID() : previous.id();
+        long revision = previous == null ? 1 : Math.incrementExact(previous.version());
+        if (previous == null) store.newDraft(id, task.owner());
+        JsonNode draft = newRevision(id, revision, input, listingRef, source, now);
+        result.put("status", "SUCCEEDED").set("payload", draft);
+        return done();
+    }
+
+    private Transition decide(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {
+        JsonNode payload = request.path("payload");
+        if (!OffsetDateTime.parse(task.checkpoint().path("payload").path("expiresAt").textValue()).toInstant().isAfter(now)) {
+            return fail(result, "DRAFT_REVIEW_EXPIRED", "The marketing review has expired", "NONE");
+        }
+        var draft = activeDraft(task, now);
+        if (draft == null) return draftUnavailable(result);
+        ObjectNode state = task.state().deepCopy();
+        String decision = payload.path("decision").textValue();
+        audit(task, request, "HUMAN_DECISION", payload.path("approvalId").textValue(), payload.path("decisionId").textValue(),
+                null, mapper.createObjectNode().set("decision", payload), now);
+        if (task.stage() == Stage.REVIEW && "RETURN_FOR_CHANGES".equals(decision)) {
+            releaseReview(draft);
+            return fail(result, "DRAFT_RETURNED", "Draft returned for changes", "NONE");
+        }
+        state.set(task.stage() == Stage.REVIEW ? "reviewDecision" : "priceDecision", payload);
+        return waitForSource(result, task.stage() == Stage.REVIEW ? Stage.REVIEW_SOURCE : Stage.PRICE_SOURCE,
+                draft.view().path("listingSnapshot").path("listingRef"), CONFIRM_PURPOSE, state);
+    }
+
+    private Transition sourceForReview(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {
+        var draft = activeDraft(task, now);
+        if (draft == null) return draftUnavailable(result);
+        JsonNode listingRef = draft.view().path("listingSnapshot").path("listingRef");
+        JsonNode source = listingObservation(task, request, listingRef, CONFIRM_PURPOSE, now);
+        if (source == null) {
+            releaseReview(draft);
+            return sourceFailure(request, result);
+        }
+        JsonNode original = draft.listingSnapshot();
+        boolean priceChanged = !samePrice(original, source);
+        // Only public facts available in this 1.0 snapshot participate; a same-price fingerprint change is ambiguous.
+        if (!original.path("facts").equals(source.path("facts")) || (!priceChanged && !sameSource(original, source))) {
+            releaseReview(draft);
+            return fail(result, "DRAFT_FACTS_CHANGED", "Listing facts changed; save and submit the draft again", "NONE");
+        }
+        if (task.stage() == Stage.REVIEW_SOURCE) {
+            return priceChanged ? priceWait(task, result, draft, listingRef, source, request, now) : approve(task, result, draft, source, now);
+        }
+        JsonNode noticed = task.state().path("noticedSource");
+        if (!sameSource(noticed, source)) {
+            if (priceChanged) return priceWait(task, result, draft, listingRef, source, request, now);
+            return reviewWait(task, result, draft.view(), now);
+        }
+        JsonNode choice = task.state().path("priceDecision");
+        if ("UPDATE_DRAFT_PRICE".equals(choice.path("decision").textValue())) {
+            JsonNode revision = newRevision(draft.id(), Math.incrementExact(draft.version()), choice.path("answers"), listingRef, source, now);
+            return reviewWait(task, result, revision, now);
+        }
+        ObjectNode retained = mapper.createObjectNode();
+        retained.set("draftPrice", draft.view().path("listingSnapshot").path("askingPrice"));
+        retained.set("listingSnapshot", projectSource(listingRef, source));
+        retained.set("decision", choice);
+        audit(task, request, "PRICE_RETAINED", null, null, null, retained, now);
+        return approve(task, result, draft, source, now);
+    }
+
+    private Transition approve(MarketingDraftJdbcStore.Task task, ObjectNode result, MarketingDraftJdbcStore.Draft draft,
+                               JsonNode source, Instant now) {
+        String approvalId = task.state().path("reviewDecision").path("approvalId").textValue();
+        store.approval(task, draft, approvalId, source, now);
+        releaseReview(draft);
+        result.put("status", "SUCCEEDED").putObject("payload").put("approvalId", approvalId)
+                .put("approvedAt", now.toString()).set("draft", draft.view());
+        return done();
+    }
+
+    private Transition reviewWait(MarketingDraftJdbcStore.Task task, ObjectNode result, JsonNode draft, Instant now) {
+        JsonNode ref = draft.path("ref");
+        ObjectNode payload = humanWait(task, result, REVIEW_DRAFT, ref, now, "APPROVE", "RETURN_FOR_CHANGES");
+        payload.putObject("view").set("draft", draft);
+        return new Transition(Stage.REVIEW, mapper.createObjectNode().set("draft", ref));
+    }
+
+    private Transition priceWait(MarketingDraftJdbcStore.Task task, ObjectNode result, MarketingDraftJdbcStore.Draft draft,
+                                 JsonNode listingRef, JsonNode source, JsonNode request, Instant now) {
+        JsonNode ref = draft.view().path("ref");
+        ObjectNode payload = humanWait(task, result, RESOLVE_PRICE, ref, now, "KEEP_DRAFT_PRICE", "UPDATE_DRAFT_PRICE");
+        ObjectNode view = payload.putObject("view");
+        view.set("draft", ref);
+        view.set("draftPrice", draft.view().path("listingSnapshot").path("askingPrice"));
+        view.set("currentListingSnapshot", projectSource(listingRef, source));
+        audit(task, request, "PRICE_NOTICE", null, null, null, payload, now);
+        ObjectNode state = mapper.createObjectNode();
+        state.set("draft", ref);
+        state.set("reviewDecision", task.state().path("reviewDecision"));
+        state.set("noticedSource", source);
+        return new Transition(Stage.PRICE, state);
+    }
+
+    private ObjectNode humanWait(MarketingDraftJdbcStore.Task task, ObjectNode result, String action, JsonNode ref,
+                                 Instant now, String... decisions) {
+        Instant expires = now.plus(REVIEW_TTL);
+        store.activeReview(ref.path("contentId").textValue(), task.id(), expires);
+        ObjectNode payload = result.put("status", "WAITING_HUMAN").putObject("payload").put("challengeId", UUID.randomUUID().toString())
+                .put("humanAction", action).put("expiresAt", expires.toString());
+        payload.putObject("subject").put("resourceType", "marketing-draft").put("resourceId", ref.path("contentId").textValue())
+                .put("revision", ref.path("revision").asText());
+        var options = payload.putArray("allowedDecisions");
+        for (String decision : decisions) options.add(decision);
+        return payload;
+    }
+
+    private Transition waitForSource(ObjectNode result, Stage stage, JsonNode ref, String purpose, JsonNode state) {
+        result.put("status", "WAITING_DOMAIN").putObject("payload").put("dependencyId", UUID.randomUUID().toString())
+                .put("targetAgent", "listing-agent").put("action", "listing.snapshot.read").put("contractVersion", VERSION)
+                .putObject("request").put("purpose", purpose).set("listingRef", ref);
+        return new Transition(stage, state);
+    }
+
+    private JsonNode listingObservation(MarketingDraftJdbcStore.Task task, JsonNode request, JsonNode ref, String purpose, Instant now) {
+        JsonNode dependency = task.checkpoint().path("payload").path("request");
+        if (!purpose.equals(dependency.path("purpose").textValue()) || !ref.equals(dependency.path("listingRef"))) {
+            throw invalidCheckpoint();
+        }
+        JsonNode outcome = request.path("payload").path("outcome");
+        JsonNode snapshot = null;
+        if ("SUCCEEDED".equals(outcome.path("status").textValue()) && "AVAILABLE".equals(outcome.path("payload").path("status").textValue())) {
+            snapshot = outcome.path("payload").path("snapshot");
+            if (!ref.path("sourceId").equals(snapshot.path("listingId")) || !"ON_SALE".equals(snapshot.path("listingStatus").textValue())) {
+                throw invalidCheckpoint();
+            }
+        }
+        ObjectNode evidence = mapper.createObjectNode().put("purpose", purpose).put("dependencyId", request.path("payload").path("dependencyId").textValue());
+        evidence.set("outcome", outcome);
+        audit(task, request, "LISTING_OBSERVATION", null, null, outcome.path("messageId").textValue(), evidence, now);
+        return snapshot;
+    }
+
+    private JsonNode newRevision(String id, long version, JsonNode copy, JsonNode ref, JsonNode source, Instant now) {
+        ObjectNode draft = mapper.createObjectNode().put("title", copy.path("title").textValue()).put("body", copy.path("body").textValue())
+                .put("assetHash", EMPTY_ASSET_HASH);
+        draft.set("listingSnapshot", projectSource(ref, source));
+        draft.putArray("assetRefs");
+        String hash = sha256(canonical(draft).toString());
+        ObjectNode revisionRef = draft.putObject("ref").put("contentId", id).put("contentHash", hash);
+        // Match Jackson's normal wire parse so the fresh and replayed results have identical node types.
+        if (version <= Integer.MAX_VALUE) revisionRef.put("revision", (int) version);
+        else revisionRef.put("revision", version);
+        store.revision(id, version, hash, draft, source, now);
+        return draft;
+    }
+
+    private ObjectNode projectSource(JsonNode ref, JsonNode source) {
+        ObjectNode snapshot = mapper.createObjectNode().put("sourceRevision", source.path("listingVersion").textValue())
+                .put("contentHash", source.path("contentHash").textValue()).put("status", source.path("listingStatus").textValue())
+                .put("observedAt", source.path("observedAt").textValue());
+        snapshot.set("listingRef", ref);
+        snapshot.putObject("askingPrice").put("currency", "CNY").put("amount", source.path("askingPriceYuan").textValue());
+        return snapshot;
+    }
+
+    private MarketingDraftJdbcStore.Draft exactDraft(JsonNode ref, long owner) {
+        String id = ref.path("contentId").asText();
+        if (!CONTENT_ID.matcher(id).matches() || !ref.path("revision").canConvertToLong()) return null;
+        var draft = store.lockDraft(id, owner);
+        return draft != null && draft.version() == ref.path("revision").longValue()
+                && draft.hash().equals(ref.path("contentHash").textValue()) ? draft : null;
+    }
+
+    private MarketingDraftJdbcStore.Draft activeDraft(MarketingDraftJdbcStore.Task task, Instant now) {
+        var draft = exactDraft(task.state().path("draft"), task.owner());
+        return draft != null && task.id().equals(draft.activeReviewTask()) && draft.reviewExpiresAt().isAfter(now) && !store.approved(draft)
+                ? draft : null;
+    }
+
+    private void releaseReview(MarketingDraftJdbcStore.Draft draft) {
+        store.activeReview(draft.id(), null, null);
+    }
+
+    private void audit(MarketingDraftJdbcStore.Task task, JsonNode request, String kind, String approval, String decision,
+                       String dependency, JsonNode details, Instant now) {
+        store.audit(task, request.path("messageId").textValue(), kind, approval, decision, dependency, details, now);
+    }
+
+    private static boolean sameSource(JsonNode first, JsonNode second) {
+        return first.path("listingVersion").equals(second.path("listingVersion"))
+                && first.path("contentHash").equals(second.path("contentHash")) && samePrice(first, second);
+    }
+
+    private static boolean samePrice(JsonNode first, JsonNode second) {
+        return new BigDecimal(first.path("askingPriceYuan").textValue()).compareTo(new BigDecimal(second.path("askingPriceYuan").textValue())) == 0;
+    }
+
+    private ObjectNode result(JsonNode request, Instant now) {
+        return mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "RESULT").put("messageId", UUID.randomUUID().toString())
+                .put("workflowId", request.path("workflowId").textValue()).put("inReplyTo", request.path("messageId").textValue())
+                .put("sourceAgent", AGENT).put("targetAgent", "supervisor").put("action", request.path("action").textValue())
+                .put("contractVersion", VERSION).put("sentAt", now.toString());
+    }
+
+    private Transition sourceFailure(JsonNode request, ObjectNode result) {
+        JsonNode outcome = request.path("payload").path("outcome");
+        if ("FAILED".equals(outcome.path("status").textValue())) {
+            String recovery = "SAFE_RETRY".equals(outcome.path("payload").path("recovery").textValue()) ? "SAFE_RETRY" : "NONE";
+            return fail(result, "DRAFT_LISTING_SOURCE_FAILED", "Could not verify current listing facts", recovery);
+        }
+        return fail(result, "DRAFT_LISTING_UNAVAILABLE", "The listing is not available for this draft", "NONE");
+    }
+
+    private Transition draftUnavailable(ObjectNode result) {
+        return fail(result, "DRAFT_NOT_AVAILABLE", "The requested draft revision is not available", "NONE");
+    }
+
+    private Transition fail(ObjectNode result, String code, String message, String recovery) {
+        result.put("status", "FAILED").putObject("payload").put("code", code).put("message", message).put("recovery", recovery);
+        return done();
+    }
+
+    private Transition done() {
+        return new Transition(Stage.DONE, mapper.createObjectNode());
+    }
+
+    private static A2aInputException invalidCheckpoint() {
+        return new A2aInputException("INVALID_WORKFLOW_RESUME", "Marketing workflow correlation could not be verified");
+    }
+
+    private JsonNode canonical(JsonNode node) {
+        if (node.isObject()) {
+            TreeMap<String, JsonNode> fields = new TreeMap<>();
+            node.fields().forEachRemaining(entry -> fields.put(entry.getKey(), entry.getValue()));
+            ObjectNode sorted = mapper.createObjectNode();
+            fields.forEach((key, value) -> sorted.set(key, canonical(value)));
+            return sorted;
+        }
+        if (node.isArray()) {
+            var sorted = mapper.createArrayNode();
+            node.forEach(value -> sorted.add(canonical(value)));
+            return sorted;
+        }
+        return node;
+    }
+
+    private static String sha256(String value) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException failure) {
+            throw new IllegalStateException("SHA-256 unavailable", failure);
+        }
+    }
+
+    record Actor(long owner, String run, String session) { }
+    private record Transition(Stage stage, JsonNode state) { }
+}

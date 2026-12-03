@@ -4,6 +4,7 @@ import com.bkanent.agent.config.AgentAuthorizationProperties;
 import com.bkanent.agent.model.distributed.SupervisorTaskRequest;
 import com.bkanent.agent.orchestration.OrchestrationStore;
 import com.bkanent.common.authz.*;
+import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
@@ -79,7 +80,28 @@ public final class AgentExecutionBindingCoordinator {
                 "originalRequest", store.originalRequest(runId), "approvalDecision", validatedDecision))));
     }
 
+    /** Fixed typed workflow admission; no legacy fallback or registration in the generic run store. */
+    public void bindSupervisedDraft(String actor, String runId, String sessionId, String requestId,
+                                    JsonNode command, String operation) {
+        if (!properties.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        if (!"marketing.draft.write.own".equals(operation) && !"marketing.draft.review.own".equals(operation))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        bindTuple(actor, runId, sessionId, supervisedDraftExecutionHash(actor, runId, sessionId, requestId, command),
+                java.util.List.of("listing.read", operation));
+    }
+
+    public String supervisedDraftExecutionHash(String actor, String runId, String sessionId, String requestId,
+                                               JsonNode command) {
+        return store.hash(store.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", actor,
+                "runId", runId, "sessionId", sessionId, "requestId", requestId, "command", command)));
+    }
+
     private void bindTuple(String actor, String runId, String sessionId, String executionHash) {
+        bindTuple(actor, runId, sessionId, executionHash, null);
+    }
+
+    private void bindTuple(String actor, String runId, String sessionId, String executionHash,
+                           java.util.List<String> narrowedOperations) {
         var entry = AgentAuthorizationScope.current();
         if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         synchronized (entry) {
@@ -90,8 +112,10 @@ public final class AgentExecutionBindingCoordinator {
                     Math.min(original.expiresAtEpochSecond(), original.runHardDeadlineEpochSecond()));
             byte[] nonceBytes = new byte[32]; random.nextBytes(nonceBytes);
             String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
+            if (narrowedOperations != null) narrowedOperations.forEach(entry.session()::requirePermission);
+            var operations = narrowedOperations == null ? original.allowedOperations() : narrowedOperations;
             var binding = new ExecutionBinding(properties.getCallerService(), actor, runId, sessionId,
-                    original.allowedOperations(), original.requestHash(), executionHash, original.policyDigest(),
+                    operations, original.requestHash(), executionHash, original.policyDigest(),
                     UUID.randomUUID().toString(), nonce, now, deadline, AuthzContract.ALGORITHM);
             String tuple = AuthzCanonicalHash.executionBindingTupleHash(entry.response(), binding);
             if (entry.executionTupleHash() != null) {

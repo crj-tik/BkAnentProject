@@ -1,0 +1,149 @@
+package com.bkanent.agent.workflow;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.List;
+import java.util.function.Supplier;
+
+@Component
+final class SupervisedDraftStore {
+    private static final String TABLE = "agent_supervised_draft_workflow";
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper json;
+    private final TransactionTemplate transaction;
+
+    SupervisedDraftStore(JdbcTemplate jdbc, ObjectMapper json, PlatformTransactionManager transactionManager) {
+        this.jdbc = jdbc;
+        this.json = json;
+        this.transaction = new TransactionTemplate(transactionManager);
+    }
+
+    <T> T atomic(Supplier<T> work) {
+        return transaction.execute(ignored -> work.get());
+    }
+
+    void register(String run, String actor, String session, long now) {
+        try {
+            jdbc.update("INSERT INTO agent_supervised_draft_workflow(run_id,actor_id,session_id,state_json,updated_ms) VALUES (?,?,?,?,?)",
+                    run, actor, session, encode(State.empty()), now);
+        } catch (DuplicateKeyException alreadyRegistered) {
+            // The locked owner lookup, not a duplicate ID, determines access.
+        }
+    }
+
+    Row find(String actor, String run, boolean lock) {
+        String sql = "SELECT * FROM " + TABLE + " WHERE run_id=? AND actor_id=?";
+        return first(jdbc.query(lock ? sql + " FOR UPDATE" : sql, this::row, run, actor));
+    }
+
+    Row byApproval(String actor, String approval, long now) {
+        return first(jdbc.query("SELECT * FROM " + TABLE + " WHERE approval_id=? AND actor_id=? AND approval_expires_ms>?",
+                this::row, approval, actor, now));
+    }
+
+    List<Row> pending(String actor, long now, int limit, long offset) {
+        return jdbc.query("SELECT * FROM " + TABLE + " WHERE actor_id=? AND approval_id IS NOT NULL AND approval_expires_ms>?"
+                + " ORDER BY updated_ms DESC, run_id LIMIT ? OFFSET ?", this::row, actor, now, limit, offset);
+    }
+
+    Receipt receipt(String run, String request) {
+        return first(jdbc.query("SELECT input_hash,required_operation,result_json FROM agent_supervised_draft_command WHERE run_id=? AND request_id=?",
+                (rs, n) -> new Receipt(rs.getString(1), rs.getString(2), decode(rs.getString(3), JsonNode.class)), run, request));
+    }
+
+    void insertReceipt(String run, String request, String hash, String operation) {
+        jdbc.update("INSERT INTO agent_supervised_draft_command(run_id,request_id,input_hash,required_operation) VALUES (?,?,?,?)",
+                run, request, hash, operation);
+    }
+
+    void claim(Row row, String request, State state, String token, long until, long now) {
+        checkOne(jdbc.update("UPDATE " + TABLE + " SET state_json=?,active_request_id=?,approval_id=NULL,approval_expires_ms=NULL,"
+                        + " lease_token=?,lease_until_ms=?,updated_ms=? WHERE run_id=? AND actor_id=? AND (lease_token IS NULL OR lease_until_ms<=?)",
+                encode(state), request, token, until, now, row.run(), row.actor(), now));
+    }
+
+    void step(String run, String request, String token, State state, Exchange exchange, long until, long now) {
+        atomic(() -> {
+            checkOne(jdbc.update("UPDATE " + TABLE + " SET state_json=?,lease_until_ms=?,updated_ms=?"
+                    + " WHERE run_id=? AND lease_token=? AND lease_until_ms>? AND active_request_id=?",
+                    encode(state), until, now, run, token, now, request));
+            if (exchange != null) recordExchange(run, request, exchange, now);
+            return null;
+        });
+    }
+
+    private void recordExchange(String run, String request, Exchange exchange, long now) {
+        jdbc.update("INSERT INTO agent_supervised_draft_exchange(run_id,request_id,message_id,sdk_task_id,request_json,result_json,observed_ms) VALUES (?,?,?,?,?,?,?)",
+                run, request, exchange.request().path("messageId").textValue(), exchange.sdkTaskId(),
+                encode(exchange.request()), encode(exchange.result()), now);
+    }
+
+    void finish(String run, String request, String token, State state, JsonNode view, Exchange exchange, long now) {
+        atomic(() -> {
+            checkOne(jdbc.update("UPDATE " + TABLE + " SET state_json=?,active_request_id=NULL,approval_id=?,approval_expires_ms=?,"
+                            + " lease_token=NULL,lease_until_ms=0,updated_ms=? WHERE run_id=? AND lease_token=? AND lease_until_ms>? AND active_request_id=?",
+                    encode(state), state.approval(), state.expiresMs(), now, run, token, now, request));
+            checkOne(jdbc.update("UPDATE agent_supervised_draft_command SET result_json=? WHERE run_id=? AND request_id=? AND result_json IS NULL",
+                    encode(view), run, request));
+            if (exchange != null) recordExchange(run, request, exchange, now);
+            return null;
+        });
+    }
+
+    void release(String run, String token) {
+        jdbc.update("UPDATE " + TABLE + " SET lease_token=NULL,lease_until_ms=0 WHERE run_id=? AND lease_token=?", run, token);
+    }
+
+    private Row row(ResultSet rs, int n) throws SQLException {
+        return new Row(rs.getString("run_id"), rs.getString("actor_id"), rs.getString("session_id"),
+                decode(rs.getString("state_json"), State.class), rs.getString("active_request_id"));
+    }
+
+    private String encode(Object value) {
+        try { return json.writeValueAsString(value); }
+        catch (JsonProcessingException failure) { throw new IllegalStateException("DRAFT_STATE_INVALID", failure); }
+    }
+
+    private <T> T decode(String value, Class<T> type) {
+        if (value == null) return null;
+        try { return json.readValue(value, type); }
+        catch (JsonProcessingException failure) { throw new IllegalStateException("DRAFT_STATE_INVALID", failure); }
+    }
+
+    private static void checkOne(int count) {
+        if (count != 1) throw new IllegalStateException("DRAFT_COMMAND_BUSY");
+    }
+
+    private static <T> T first(List<T> values) {
+        return values.isEmpty() ? null : values.get(0);
+    }
+
+    record Row(String run, String actor, String session, State state, String activeRequest) { }
+    record Receipt(String hash, String operation, JsonNode result) { }
+    record Call(JsonNode request, JsonNode pendingDomain, JsonNode humanDecision) {
+        Call {
+            if (pendingDomain != null && pendingDomain.isNull()) pendingDomain = null;
+            if (humanDecision != null && humanDecision.isNull()) humanDecision = null;
+        }
+    }
+    record Exchange(String sdkTaskId, JsonNode request, JsonNode result) { }
+    record State(String status, JsonNode draft, JsonNode failure, Call call, JsonNode root, String fingerprint,
+                 JsonNode waitResult, String approval, Long expiresMs, String originalApproval) {
+        State {
+            if (draft != null && draft.isNull()) draft = null;
+            if (failure != null && failure.isNull()) failure = null;
+            if (root != null && root.isNull()) root = null;
+            if (waitResult != null && waitResult.isNull()) waitResult = null;
+        }
+        static State empty() { return new State("EMPTY", null, null, null, null, null, null, null, null, null); }
+    }
+}

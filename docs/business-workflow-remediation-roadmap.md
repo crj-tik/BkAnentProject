@@ -62,3 +62,9 @@ openspec validate align-listing-marketing-workflows --strict
 - 聚焦回归 **301 项通过**（Listing 268、Auth 33），失败、错误、跳过均为 0。含 19 项下架签名、HTTP、JSON Schema、配置绑定与真实事务测试。受管清单 88 项及新装、升级 dry-run 通过。未迁移、部署或对接真实索引消费。
 - 2026-12-03 房源权威快照（2.4 部分，LR-236）：Listing 官方 A2A `listing.snapshot.read@1.0` 先校验本次签名委托和当前房源范围，只读取未删除的在售投影及精确元价。真实签名 MockMvc/H2 覆盖创建和确认、暂不可选与来源失败；普通 Listing 问答保留原链路。
 - 本次 Maven 聚焦回归 **125 项通过**（common-a2a 57、Listing 68，失败、错误和跳过均为 0），OpenSpec strict 通过。两域候选筛选、样板和已成交案例仅通过契约片段及测试替身验收。生产正例仍依赖实际签约审核、办结、作废事实与当前获准的脱敏素材，订单状态和历史材料不能代替；Supervisor 结构化回转归 1.2。2.4 保持待完成。本次不新增数据库迁移，不部署。
+
+## 在售纯文案草稿（1.2 / 1.3 / 3.1 / 3.2 的后端切片）
+
+- 增加 `SAVE` / `SUBMIT` / `DECIDE` / `RECOVER` 显式命令、结构化 A2A 委托及本人 Studio 待办查询和 SSE。保存、退回改稿、重提、当前挂牌价复查、更新重审或知情保留旧价均保留确切版本；调价决定不代替草稿批准。参见 LR-237/238 与[调用契约](../openspec/changes/align-listing-marketing-workflows/contracts/README.md#在售纯文案后端)。
+- Maven 聚焦回归 137 项全部通过，失败、错误和跳过均为 0；OpenSpec strict 通过。本地分别验收签名 HTTP、官方 A2A 输入输出、H2 业务状态、恢复与 SSE；不等同于多进程服务一次贯通。样板/已成交案例、获准素材、前端、代办及发布仍未落地。旧营销内容不承载本链的草稿或批准。
+- 受管迁移 880–900 仅做离线校验；权限默认未授予、固定 HTTPS 端点默认未配置。未执行真实迁移、部署或渠道调用。
