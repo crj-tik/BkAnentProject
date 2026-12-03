@@ -154,16 +154,66 @@ class SupervisedDraftCoordinatorTest {
         }
     }
 
+    @Test
+    void recentFiltersOwnerBeforePagingAndProjectsOnlySafeCurrentSummaries() throws Exception {
+        var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        try {
+            var jdbc = new JdbcTemplate(db);
+            var store = new SupervisedDraftStore(jdbc, json, new DataSourceTransactionManager(db));
+            var coordinator = new SupervisedDraftCoordinator(store, new OrchestrationStore(jdbc, json), json, transport, stream, clock);
+            long now = clock.millis();
+            var draft = json.readTree("""
+                    {"title":"Saved title","body":"private text","ref":{"revision":2},"listingSnapshot":{"listingRef":{"sourceId":"21"}}}
+                    """);
+            store.atomic(() -> {
+                store.register("foreign", "99", SESSION, now + 1000);
+                store.register("run-z", ACTOR, SESSION, now);
+                store.register("run-a", ACTOR, SESSION, now);
+                store.register("older", ACTOR, SESSION, now - 1000);
+                var row = store.find(ACTOR, "run-a", true);
+                var state = new SupervisedDraftStore.State("WAITING_HUMAN", draft, null, null, null, null,
+                        null, "private-approval", now - 1, null);
+                store.insertReceipt("run-a", "private-request", "a".repeat(64), WRITE);
+                store.claim(row, "private-request", state, "fixture-lease", now + 1000, now);
+                store.finish("run-a", "private-request", "fixture-lease", state, json.createObjectNode(), null, now);
+                return null;
+            });
+            try (var ignored = AgentAuthorizationScope.open(reader(WRITE))) {
+                var first = coordinator.recent(ACTOR, 1, 2);
+                assertThat(first).extracting(item -> item.path("runId").asText()).containsExactly("run-a", "run-z", "older");
+                assertThat(first.get(0)).isEqualTo(json.createObjectNode().put("runId", "run-a")
+                        .put("status", "APPROVAL_EXPIRED").put("updatedAt", clock.instant().toString())
+                        .put("title", "Saved title").put("revision", 2));
+                assertThat(coordinator.recent(ACTOR, 2, 2)).extracting(item -> item.path("runId").asText()).containsExactly("older");
+            }
+            try (var ignored = AgentAuthorizationScope.open(reader("marketing.draft.review.own"))) {
+                assertThat(coordinator.recent("99", 1, 50)).extracting(item -> item.path("runId").asText()).containsExactly("foreign");
+            }
+            try (var ignored = AgentAuthorizationScope.open(reader(LISTING_READ))) {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> coordinator.recent(ACTOR, 1, 20))
+                        .isInstanceOf(com.bkanent.common.authz.AuthzException.class);
+            }
+            verifyNoInteractions(transport, stream);
+        } finally {
+            db.shutdown();
+        }
+    }
+
     private JsonNode view(SupervisedDraftCoordinator coordinator, String actor, String... operations) throws Exception {
+        try (var ignored = AgentAuthorizationScope.open(reader(operations))) {
+            return coordinator.get(actor, RUN);
+        }
+    }
+
+    private AgentAuthorizationScope.Entry reader(String... operations) {
         var entry = mock(AgentAuthorizationScope.Entry.class);
         var session = mock(AuthorizationSession.class);
         var context = mock(AuthorizationContext.class);
         when(entry.session()).thenReturn(session);
         when(session.context()).thenReturn(context);
         when(context.allowedOperations()).thenReturn(List.of(operations));
-        try (var ignored = AgentAuthorizationScope.open(entry)) {
-            return coordinator.get(actor, RUN);
-        }
+        return entry;
     }
 
     private JsonNode command(SupervisedDraftCoordinator coordinator, OrchestrationStore hashes, String id, JsonNode command) throws Exception {

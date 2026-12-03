@@ -69,6 +69,17 @@ final class SupervisedDraftStore {
                 + " ORDER BY updated_ms DESC, run_id LIMIT ? OFFSET ?", this::row, actor, now, limit, offset);
     }
 
+    List<RecentRun> recent(String actor, int limit, long offset) {
+        return jdbc.query("""
+                SELECT run_id, state_json, updated_ms
+                FROM agent_supervised_draft_workflow
+                WHERE actor_id=?
+                ORDER BY updated_ms DESC, run_id ASC
+                LIMIT ? OFFSET ?
+                """, (rs, n) -> new RecentRun(rs.getString("run_id"),
+                decode(rs.getString("state_json"), State.class), rs.getLong("updated_ms")), actor, limit, offset);
+    }
+
     Receipt receipt(String run, String request) {
         return first(jdbc.query("SELECT input_hash,required_operation,result_json FROM agent_supervised_draft_command WHERE run_id=? AND request_id=?",
                 (rs, n) -> new Receipt(rs.getString(1), rs.getString(2), decode(rs.getString(3), JsonNode.class)), run, request));
@@ -146,6 +157,7 @@ final class SupervisedDraftStore {
             this(run, actor, session, state, activeRequest, null);
         }
     }
+    record RecentRun(String run, State state, long updatedMs) { }
     record Receipt(String hash, String operation, JsonNode result) { }
     record Call(JsonNode request, JsonNode pendingDomain, JsonNode humanDecision) {
         Call {

@@ -138,6 +138,25 @@ public final class SupervisedDraftCoordinator {
         return view;
     }
 
+    public List<JsonNode> recent(String actor, int page, int pageSize) {
+        requireAnyDraftPermission(actor);
+        if (page < 1 || pageSize < 1 || pageSize > 50) throw new IllegalArgumentException("INVALID_DRAFT_PAGE");
+        long now = clock.millis();
+        var rows = store.recent(actor, pageSize + 1, (long) (page - 1) * pageSize);
+        requireAnyDraftPermission(actor);
+        return rows.stream().<JsonNode>map(row -> {
+            State state = row.state();
+            var summary = json.createObjectNode().put("runId", row.run())
+                    .put("status", displayStatus(state, now))
+                    .put("updatedAt", Instant.ofEpochMilli(row.updatedMs()).toString());
+            if (state.draft() != null) {
+                summary.put("title", state.draft().path("title").textValue());
+                summary.set("revision", state.draft().at("/ref/revision"));
+            }
+            return summary;
+        }).toList();
+    }
+
     public JsonNode approval(String actor, String approvalId) {
         id(approvalId);
         require(actor, REVIEW);
@@ -420,14 +439,19 @@ public final class SupervisedDraftCoordinator {
     }
 
     private ObjectNode runView(Row row, State state) {
-        ObjectNode result = json.createObjectNode().put("runId", row.run()).put("sessionId", row.session()).put("status", state.status());
+        String status = displayStatus(state, clock.millis());
+        ObjectNode result = json.createObjectNode().put("runId", row.run()).put("sessionId", row.session()).put("status", status);
         if (state.draft() != null) result.set("draft", state.draft());
         if (state.failure() != null) result.set("failure", state.failure());
-        if (state.approval() != null && state.expiresMs() != null) {
-            if (state.expiresMs() > clock.millis()) result.put("approvalId", state.approval());
-            else result.put("status", "APPROVAL_EXPIRED");
+        if (state.approval() != null && state.expiresMs() != null && !"APPROVAL_EXPIRED".equals(status)) {
+            result.put("approvalId", state.approval());
         }
         return result;
+    }
+
+    private static String displayStatus(State state, long now) {
+        return state.approval() != null && state.expiresMs() != null && state.expiresMs() <= now
+                ? "APPROVAL_EXPIRED" : state.status();
     }
 
     private JsonNode approvalView(Row row, boolean detail) {

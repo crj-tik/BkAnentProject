@@ -105,6 +105,19 @@ public class SupervisedDraftController {
         return ok(SupervisedDraftHttp.runView(result));
     }
 
+    @GetMapping(RUNS)
+    public ResponseEntity<ApiResponse<Map<String, Object>>> recent(HttpServletRequest request,
+            @RequestParam(name = "page", defaultValue = "1") int page,
+            @RequestParam(name = "pageSize", defaultValue = "20") int pageSize) {
+        var entry = AgentAuthorizationScope.fromRequest(request);
+        String operation = requireDraftPermission(entry);
+        if (page < 1 || pageSize < 1 || pageSize > 50) return failure(400, "INVALID_DRAFT_PAGE");
+        var rows = drafts.recent(entry.requireActor(null), page, pageSize);
+        require(entry, operation);
+        var items = rows.stream().limit(pageSize).map(SupervisedDraftHttp::recentRun).toList();
+        return ok(Map.of("items", items, "page", page, "pageSize", pageSize, "hasMore", rows.size() > pageSize));
+    }
+
     @GetMapping(RUNS + "/{runId}")
     public ResponseEntity<ApiResponse<JsonNode>> run(HttpServletRequest request, @PathVariable(name = "runId") String runId) {
         var entry = AgentAuthorizationScope.fromRequest(request);

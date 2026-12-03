@@ -200,6 +200,35 @@ class SupervisedDraftHttpBoundaryTest {
     }
 
     @Test
+    void recentRunsPageChecksExactPermissionAndNeverProjectsExecutionDetails() throws Exception {
+        var f = new Fixture();
+        String route = "/agent" + SupervisedDraftController.RUNS;
+        JsonNode first = f.json.readTree("""
+                {"runId":"run-1","status":"SAVED","title":"Saved draft","revision":2,"updatedAt":"2026-12-03T09:00:00Z",
+                 "body":"private","sessionId":"private-session","approvalId":"private-approval","recoveryRequestId":"private-recovery"}
+                """);
+        when(f.drafts.recent("42", 1, 1)).thenReturn(List.of(first, f.json.createObjectNode().put("runId", "run-2")));
+        when(f.drafts.recent("99", 1, 20)).thenReturn(List.of());
+        f.read(route + "?pageSize=1", "42", List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.hasMore").value(true))
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].title").value("Saved draft"))
+                .andExpect(jsonPath("$.data.items[0].body").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].sessionId").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].approvalId").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].recoveryRequestId").doesNotExist());
+        f.read(route, "99", List.of(REVIEW)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(0))
+                .andExpect(jsonPath("$.data.hasMore").value(false));
+        f.read(route, "42", List.of()).andExpect(status().isForbidden());
+        f.read(route + "?pageSize=51", "42", List.of(WRITE)).andExpect(status().isBadRequest());
+        verify(f.drafts, times(1)).recent("42", 1, 1);
+        verify(f.drafts, times(1)).recent("99", 1, 20);
+        verifyNoMoreInteractions(f.drafts);
+        verifyNoInteractions(f.auth, f.memory);
+    }
+
+    @Test
     void ownerOnlySseProtectsLiveAndReplayEvenWithKnownRunAndEventIds() throws Exception {
         var f = new Fixture();
         f.ownsSession();

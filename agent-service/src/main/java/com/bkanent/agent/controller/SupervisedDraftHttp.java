@@ -22,6 +22,10 @@ final class SupervisedDraftHttp {
         return project(run, "runId", "sessionId", "status", "draft", "failure", "approvalId", "recoveryRequestId");
     }
 
+    static JsonNode recentRun(JsonNode run) {
+        return project(run, "runId", "status", "updatedAt", "title", "revision");
+    }
+
     static JsonNode approvalSummary(JsonNode approval) {
         return project(approval, "approvalId", "runId", "sessionId", "humanAction", "expiresAt");
     }

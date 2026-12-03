@@ -2237,4 +2237,6 @@
 
 **代码位置** [营销状态机](../marketing-content-service/src/main/java/com/bkanent/marketing/draft/MarketingDraftWorkflowService.java)、[授权及待办接口](../agent-service/src/main/java/com/bkanent/agent/controller/SupervisedDraftController.java)。
 
-**关联** LR-197、LR-236、LR-237、KI-276、KI-292。
+**本人草稿发现与办理分离**：近期列表先用签名登录人过滤，再分页，只投影打开草稿所需的运行编号、状态、更新时间和已保存的标题／修订。不带正文、会话、待办或恢复 ID；待办失效按当前时间呈现。否则用审批待办充当工作列表会遗失尚未送审或待恢复的草稿，用执行快照充当列表又会透露多余信息。实现见 [Supervisor 草稿入口](../agent-service/src/main/java/com/bkanent/agent/controller/SupervisedDraftController.java) 和 [草稿查询存储](../agent-service/src/main/java/com/bkanent/agent/workflow/SupervisedDraftStore.java)。
+
+**关联** LR-197、LR-236、LR-237、KI-114、KI-276、KI-292。
