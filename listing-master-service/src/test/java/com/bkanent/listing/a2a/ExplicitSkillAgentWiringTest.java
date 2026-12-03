@@ -57,8 +57,10 @@ class ExplicitSkillAgentWiringTest {
                 .invoke(component, new com.alibaba.cloud.ai.a2a.autoconfigure.A2aServerProperties(), new com.alibaba.cloud.ai.a2a.autoconfigure.A2aServerAgentCardProperties());
         assertThat(card.capabilities().extensions()).anySatisfy(extension -> assertThat(extension.uri()).isEqualTo(SkillPublication.EXTENSION_URI));
         assertThat(card.skills()).anySatisfy(skill -> assertThat(skill.name()).isEqualTo(selected.name()));
-        var executor = (AgentExecutor) ListingOfficialA2aAgent.class.getMethod("listingA2aAgentExecutor", ObjectMapper.class, com.bkanent.common.a2a.A2aExecutionProperties.class)
-                .invoke(component, new ObjectMapper(), new com.bkanent.common.a2a.A2aExecutionProperties());
+        var executor = (AgentExecutor) ListingOfficialA2aAgent.class.getMethod("listingA2aAgentExecutor", ObjectMapper.class, com.bkanent.common.a2a.A2aExecutionProperties.class, ListingSnapshotWorkflowHandler.class)
+                .invoke(component, new ObjectMapper(), new com.bkanent.common.a2a.A2aExecutionProperties(),
+                        new ListingSnapshotWorkflowHandler(mock(com.bkanent.listing.source.ListingBusinessSourceService.class),
+                                new ObjectMapper()));
         assertMemoryHookWiring(component, executor, "listing-master-service", "listing", "listing-agent");
         var selection = Map.of("name", selected.name(), "owner", "listing", "version", selected.version(), "contentHash", selected.contentHash(), "mode", "explicit");
         assertThat(A2aCredentialContext.snapshot()).isNull();
@@ -114,8 +116,10 @@ class ExplicitSkillAgentWiringTest {
         args[4] = requiredMemoryHookFactory(rpc);
         Object component = constructor.newInstance(args);
         var executor = (AgentExecutor) ListingOfficialA2aAgent.class.getMethod("listingA2aAgentExecutor", ObjectMapper.class,
-                com.bkanent.common.a2a.A2aExecutionProperties.class)
-                .invoke(component, new ObjectMapper(), new com.bkanent.common.a2a.A2aExecutionProperties());
+                com.bkanent.common.a2a.A2aExecutionProperties.class, ListingSnapshotWorkflowHandler.class)
+                .invoke(component, new ObjectMapper(), new com.bkanent.common.a2a.A2aExecutionProperties(),
+                        new ListingSnapshotWorkflowHandler(mock(com.bkanent.listing.source.ListingBusinessSourceService.class),
+                                new ObjectMapper()));
 
         try (QueueScope queue = new QueueScope()) {
             executeAuthenticated(executor, context("memory-unavailable", Map.of()), queue.queue);

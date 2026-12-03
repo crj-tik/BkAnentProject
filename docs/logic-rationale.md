@@ -2206,3 +2206,13 @@
 **代码位置** [下架授权](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingDelistAuthorization.java)、[事务与操作预检](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingDelistService.java)、[Auth 目录迁移 870](../sql/migrations/20261203_listing_admin_delist_authorization.sql)。
 
 **关联** LR-196、LR-198、KI-291、KI-294。
+
+## LR-236 房源快照按本次委托读取，不从挂牌状态推断成交
+
+**结论** `listing.snapshot.read@1.0` 以独立的官方 A2A `DataPart` 接收请求，不经过模型。Listing 按当前签名身份和本次委托操作，只读取未删除的真实在售房源。`listing.read` 即使同一凭据包含 `.all` 也不扩大范围；仅显式委托 `.all` 才扩大在售范围。禁止用管理详情、对话、外部来源或检索缓存兜底。
+
+**根因** 签名主体拥有的全部权限不等同于本次委托的权限；审批上架、签约获批、交易完成与素材用权也是不同事实。1.0 的版本来自房源行，哈希只覆盖白名单投影，不覆盖历史来源引用；优先读取分精度元价。缺失、越权或非在售统一不可选，来源失败则给结构化错误。样板和案例只验草案，不从 `SOLD` 或历史材料推定成功、授权或可预约。
+
+**代码位置** [官方处理](../listing-master-service/src/main/java/com/bkanent/listing/a2a/ListingSnapshotWorkflowHandler.java)、[来源权限复核](../listing-master-service/src/main/java/com/bkanent/listing/source/ListingBusinessSourceService.java)、[委托操作](../common-a2a/src/main/java/com/bkanent/common/a2a/A2aCredentialContext.java)。
+
+**关联** LR-196、LR-197、LR-221、LR-222、KI-290、KI-292、KI-307、KI-320。

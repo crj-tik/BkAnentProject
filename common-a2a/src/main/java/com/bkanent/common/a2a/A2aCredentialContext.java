@@ -17,18 +17,21 @@ public final class A2aCredentialContext {
         final Runnable validator;
         final AuthorizationContext authorizationContext;
         final AuthzFreshness freshness;
+        private final String delegatedOperation;
         private final Runnable reservationRelease;
         private final java.util.concurrent.atomic.AtomicBoolean reservationReleased = new java.util.concurrent.atomic.AtomicBoolean();
         private volatile boolean dispatched;
         private boolean forwardFinished;
         private boolean commandFinished;
         public Lease(A2aBeaconBinding binding, RagCredentialContext credentials, long expiresAt, Runnable validator) {
-            this(binding, credentials, expiresAt, validator, null, null, null);
+            this(binding, credentials, expiresAt, validator, null, null, null, null);
         }
         private Lease(A2aBeaconBinding binding, RagCredentialContext credentials, long expiresAt, Runnable validator,
-                      AuthorizationContext authorizationContext, AuthzFreshness freshness, Runnable reservationRelease) {
+                      AuthorizationContext authorizationContext, AuthzFreshness freshness, String delegatedOperation,
+                      Runnable reservationRelease) {
             this.binding = binding; this.credentials = credentials; this.expiresAt = expiresAt; this.validator = validator;
             this.authorizationContext = authorizationContext; this.freshness = freshness;
+            this.delegatedOperation = delegatedOperation;
             this.reservationRelease = reservationRelease;
         }
         static Lease versioned(DelegatedAuthorizationRequest request, String method, Runnable reservationRelease) {
@@ -40,7 +43,8 @@ public final class A2aCredentialContext {
             A2aBeaconBinding compatibilityBinding = new A2aBeaconBinding(1, binding.requestId(),
                     binding.callerService(), binding.audience(), context.actorId(), method, binding.bodyHash(),
                     binding.taskId(), hardExpiry);
-            return new Lease(compatibilityBinding, null, expiresAt, null, context, freshness, reservationRelease);
+            return new Lease(compatibilityBinding, null, expiresAt, null, context, freshness,
+                    binding.operations().get(0), reservationRelease);
         }
         public void verify() {
             if (expiresAt <= java.time.Instant.now().getEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
@@ -49,6 +53,11 @@ public final class A2aCredentialContext {
         public boolean versioned() { return authorizationContext != null; }
         public AuthorizationContext authorizationContext() { return authorizationContext; }
         public AuthzFreshness freshness() { return freshness; }
+        /** Returns the exact operation bound to this signed dispatch, not another permission in the run. */
+        public String requireDelegatedOperation() {
+            requireOperation(delegatedOperation);
+            return delegatedOperation;
+        }
         public void requireOperation(String operation) {
             verify();
             if (!versioned() || operation == null || !authorizationContext.allowedOperations().contains(operation)) {

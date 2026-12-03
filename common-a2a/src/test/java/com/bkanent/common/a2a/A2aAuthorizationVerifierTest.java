@@ -110,7 +110,12 @@ class A2aAuthorizationVerifierTest {
         var verifier = verifier(properties, Clock.fixed(Instant.ofEpochSecond(now), ZoneOffset.UTC));
         var guard = new A2aAuthenticatedRequestGuard(mock(A2aBeaconAuthentication.class), verifier);
         String body = sendBody("task-owner-proof", "7");
-        guard.handle(body, headers(signedRequest(body, "7", now, authority, agent)), () -> "accepted");
+        var proof = signedRequest(body, "7", now, authority, agent, List.of(OPERATION, "listing.read.all"));
+        assertThat(guard.handle(body, headers(proof), () -> {
+            var lease = A2aCredentialContext.required();
+            assertThat(lease.authorizationContext().allowedOperations()).contains("listing.read.all");
+            return lease.requireDelegatedOperation();
+        })).isEqualTo(OPERATION);
 
         var foreign = signedRequest(body, "8", now, authority, agent);
         var called = new AtomicInteger();

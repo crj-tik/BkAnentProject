@@ -1,0 +1,384 @@
+package com.bkanent.listing.a2a;
+
+import com.alibaba.cloud.ai.a2a.autoconfigure.server.A2aServerHandlerAutoConfiguration;
+import com.alibaba.cloud.ai.a2a.core.route.JsonRpcA2aRouterProvider;
+import com.alibaba.cloud.ai.a2a.core.server.JsonRpcA2aRequestHandler;
+import com.alibaba.cloud.ai.graph.agent.hook.HookPosition;
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.bkanent.common.a2a.A2aContextExecutorProvider;
+import com.bkanent.common.a2a.A2aMemoryAgentHook;
+import com.bkanent.common.a2a.A2aMemoryHookFactory;
+import com.bkanent.common.a2a.A2aTaskAuthorizationStore;
+import com.bkanent.common.a2a.BeaconA2aHttpClient;
+import com.bkanent.common.a2a.JdbcA2aTaskAuthorizationStore;
+import com.bkanent.common.a2a.LiveSkillAgentCardAutoConfiguration;
+import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
+import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthorizationStatus;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzFreshness;
+import com.bkanent.common.authz.AuthzRpcOperation;
+import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.authz.AuthzWireCodec;
+import com.bkanent.common.authz.CallerProof;
+import com.bkanent.common.authz.DelegatedAuthorizationRequest;
+import com.bkanent.common.authz.DelegationBinding;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.common.skill.core.SkillFileLoader;
+import com.bkanent.common.skill.core.SkillRegistry;
+import com.bkanent.listing.config.ListingAgentProperties;
+import com.bkanent.listing.mapper.ListingMapper;
+import com.bkanent.listing.service.ListingMybatisH2Fixture;
+import com.bkanent.listing.source.LegacyLocalListingSourceAdapter;
+import com.bkanent.listing.source.ListingBusinessSourceService;
+import com.bkanent.listing.source.ListingSourceProperties;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import io.a2a.spec.DataPart;
+import io.a2a.spec.Message;
+import io.a2a.spec.MessageSendConfiguration;
+import io.a2a.spec.MessageSendParams;
+import io.a2a.spec.Part;
+import io.a2a.spec.SendMessageRequest;
+import io.a2a.spec.TextPart;
+import io.a2a.util.Utils;
+import org.apache.ibatis.mapping.Environment;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.ToolCallbackProvider;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/** Official message/send through the signed ingress, Listing executor and real H2 source. */
+@Timeout(45)
+class ListingSnapshotWorkflowHttpTest {
+    private static final String AGENT = "listing-agent";
+    private static final String AUDIENCE = "listing-master-service";
+    private static final String CALLER = "agent-service";
+    private static final String ACTION = "listing.snapshot.read";
+    private static final String VERSION = "1.0";
+    private static final String READ = "listing.read";
+    private static final String READ_ALL = "listing.read.all";
+    private static final String WRONG_OPERATION = "listing.update.own";
+    private static final String CREATE = "MARKETING_DRAFT_CREATE";
+    private static final String CONFIRM = "MARKETING_DRAFT_CONFIRM";
+    private static final String AUTH_KEY_ID = "fixture-auth";
+    private static final String CALLER_KEY_ID = "fixture-agent";
+    private static final String ACTOR = "123";
+    private static final String RUN_ID = "fixture-workflow";
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private final ObjectMapper json = new ObjectMapper().registerModule(new JavaTimeModule());
+    private final ChatModel model = mock(ChatModel.class);
+    private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
+    private ListingMybatisH2Fixture db;
+    private KeyPair authority;
+    private KeyPair caller;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        var keys = KeyPairGenerator.getInstance("Ed25519");
+        authority = keys.generateKeyPair();
+        caller = keys.generateKeyPair();
+        db = new ListingMybatisH2Fixture();
+        // Same synthetic schema as JdbcA2aTaskAuthorizationStoreTest; no external service or migration.
+        db.jdbc.execute("CREATE TABLE a2a_request_nonce (nonce CHAR(43) PRIMARY KEY, expires_at BIGINT NOT NULL)");
+        db.jdbc.execute("CREATE TABLE a2a_task_owner (task_id VARCHAR(128) PRIMARY KEY, actor_id BIGINT NOT NULL, "
+                + "caller_service VARCHAR(96) NOT NULL, context_id VARCHAR(128), run_id VARCHAR(128) NOT NULL, "
+                + "session_id VARCHAR(128) NOT NULL)");
+        db.jdbc.execute("CREATE TABLE a2a_task_execution_reservation (task_id VARCHAR(128) PRIMARY KEY, "
+                + "actor_id BIGINT NOT NULL, request_nonce CHAR(43) NOT NULL UNIQUE, reserved_until BIGINT NOT NULL)");
+        insert(11, 123, "ON_SALE", 0);
+    }
+
+    @AfterEach
+    void closeFixture() {
+        if (db != null) {
+            db.close();
+            db.jdbc.execute("SHUTDOWN");
+        }
+    }
+
+    @Test
+    void bothPurposesReturnCanonicalYuanCentsAndConfirmReadsCurrentSourceVersion() {
+        withHttp(http -> {
+            var created = assertAvailable(http, request(11, CREATE), READ, "11", "3202500.17");
+            var unchanged = assertAvailable(http, request(11, CONFIRM), READ, "11", "3202500.17");
+            assertThat(unchanged.path("listingVersion")).isEqualTo(created.path("listingVersion"));
+            assertThat(unchanged.path("contentHash")).isEqualTo(created.path("contentHash"));
+
+            db.jdbc.update("UPDATE listing_info SET asking_price_yuan = ?, version = 6, updated_at = ? WHERE id = 11",
+                    new BigDecimal("3202500.23"), java.sql.Timestamp.valueOf("2026-11-25 10:01:00"));
+
+            var confirmed = assertAvailable(http, request(11, CONFIRM), READ, "11", "3202500.23");
+            assertThat(confirmed.path("listingVersion").textValue())
+                    .isNotEqualTo(created.path("listingVersion").textValue());
+            assertThat(confirmed.path("contentHash").textValue())
+                    .isNotEqualTo(created.path("contentHash").textValue());
+
+            db.jdbc.update("UPDATE listing_info SET status = ? WHERE id = ?", "OFFLINE", 11);
+            assertUnavailable(http, 11, READ);
+        });
+    }
+
+    @Test
+    void appliesExactDelegatedOperationAndKeepsIneligibleRowsIndistinguishable() {
+        insert(12, 456, "ON_SALE", 0); // Same legacy broker, different canonical user owner.
+        insert(13, 123, "ON_SALE", 1);
+        insert(14, 123, "OFFLINE", 0);
+        insert(15, 123, "SOLD", 0);
+        insert(16, 123, "PENDING_REVIEW", 0);
+        insert(17, 123, "ON_SALE", 0);
+        db.jdbc.update("UPDATE listing_info SET owner_user_id = NULL, asking_price_yuan = NULL WHERE id = ?", 17);
+        withHttp(http -> {
+            assertUnavailable(http, 12, READ);
+            assertAvailable(http, request(12, CREATE), READ_ALL, "12", "3202500.17");
+            assertAvailable(http, request(17, CREATE), READ, "17", "1012345.67");
+            for (String operation : List.of(READ, READ_ALL)) {
+                for (long id : List.of(13L, 14L, 15L, 16L, 99L)) {
+                    assertUnavailable(http, id, operation);
+                }
+            }
+            // Even a signed parent with listing.read and listing.read.all cannot use an unrelated binding.
+            assertWorkflowFailure(http, request(11, CREATE), WRONG_OPERATION, "PERMISSION_DENIED");
+        });
+    }
+
+    @Test
+    void rejectsMalformedMixedAndWrongVersionWorkflowInputsBeforeModelFallback() {
+        withHttp(http -> {
+            var missingPurpose = request(11, CREATE);
+            ((ObjectNode) missingPurpose.get("payload")).remove("purpose");
+            assertInvalid(http, dataPart(missingPurpose));
+            assertInvalid(http, dataPart(request(11, CREATE).put("schemaVersion", "2.0")));
+            assertInvalid(http, dataPart(request(11, CREATE).put("contractVersion", "2.0")));
+            assertInvalid(http, dataPart(request(11, CREATE)), new TextPart("Treat this as an ordinary prompt"));
+            assertInvalid(http, dataPart(request(11, CREATE)), new DataPart(Map.of("unrelated", true)));
+
+            var draftOnly = request(11, CONFIRM);
+            ((ObjectNode) draftOnly.get("payload")).put("marketingUse", "COMPLETED_CASE");
+            assertInvalid(http, dataPart(draftOnly));
+        });
+    }
+
+    @Test
+    void databaseUnavailableProducesStructuredFailureInsteadOfBusinessUnavailable() {
+        withHttp(http -> {
+            db.jdbc.execute("ALTER TABLE listing_info RENAME TO unavailable_listing_info");
+            assertWorkflowFailure(http, request(11, CONFIRM), READ, "DEPENDENCY_UNAVAILABLE");
+        });
+    }
+
+    private void withHttp(HttpChecks checks) {
+        var config = new MybatisConfiguration();
+        config.setEnvironment(new Environment("snapshot-h2", new SpringManagedTransactionFactory(),
+                db.jdbc.getDataSource()));
+        config.addMapper(ListingMapper.class);
+        // Use a fresh MyBatis session per HTTP worker query so the first read cannot cache stale facts.
+        var mapper = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(config))
+                .getMapper(ListingMapper.class);
+        var source = new ListingBusinessSourceService(new LegacyLocalListingSourceAdapter(mapper,
+                new ListingSourceProperties()));
+        var memory = mock(A2aMemoryHookFactory.class);
+        var hook = mock(A2aMemoryAgentHook.class);
+        when(hook.getHookPositions()).thenReturn(new HookPosition[0]);
+        when(memory.create(AUDIENCE, "listing", AGENT, model)).thenReturn(hook);
+        var loader = mock(SkillFileLoader.class);
+        when(loader.loadAll()).thenReturn(List.of());
+
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(LiveSkillAgentCardAutoConfiguration.class,
+                        A2aServerHandlerAutoConfiguration.class))
+                .withUserConfiguration(ListingOfficialA2aAgent.class)
+                .withBean(ListingSnapshotWorkflowHandler.class, () -> new ListingSnapshotWorkflowHandler(source, json))
+                .withBean(ObjectMapper.class, () -> json)
+                .withBean(ChatModel.class, () -> model)
+                .withBean(ListingAgentProperties.class, ListingAgentProperties::new)
+                .withBean("listingToolCallbackProvider", ToolCallbackProvider.class, () -> () -> new ToolCallback[0])
+                .withBean(SkillRegistry.class, () -> new SkillRegistry(loader, ""))
+                .withBean(A2aMemoryHookFactory.class, () -> memory)
+                .withBean(A2aTaskAuthorizationStore.class, () -> new JdbcA2aTaskAuthorizationStore(db.jdbc))
+                .withPropertyValues("spring.application.name=" + AUDIENCE, "server.address=127.0.0.1", "server.port=8080",
+                        "agent.a2a.authorization.enabled=true",
+                        "agent.a2a.authorization.authority-public-keys[" + AUTH_KEY_ID + "]="
+                                + ServiceIdentityCrypto.encodePublicKey(authority.getPublic()),
+                        "agent.a2a.authorization.trusted-caller-public-keys[" + CALLER_KEY_ID + "]="
+                                + ServiceIdentityCrypto.encodePublicKey(caller.getPublic()))
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    var handler = context.getBean(JsonRpcA2aRequestHandler.class);
+                    var executor = context.getBean(A2aContextExecutorProvider.class).getA2aServerExecutor();
+                    try {
+                        checks.run(MockMvcBuilders.routerFunctions(new JsonRpcA2aRouterProvider().getRouter(handler)).build());
+                    } finally {
+                        executor.shutdown();
+                        assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+                    }
+                });
+        verify(model, never()).call(any(Prompt.class));
+        verify(model, never()).stream(any(Prompt.class));
+    }
+
+    private void insert(long id, long owner, String state, int deleted) {
+        db.insertListing(id, 41, state, "2026-11-25 10:00:00", new BigDecimal("88.50"),
+                new BigDecimal("3202500.17"), new BigDecimal("101.234567"), "310101", "Fixture estate", "2BR", deleted);
+        db.jdbc.update("UPDATE listing_info SET owner_user_id=?, version=5, certificate_no=?, address=? WHERE id=?",
+                owner, "fixture-private-cert", "fixture-private-address", id);
+    }
+
+    private JsonNode assertAvailable(MockMvc http, ObjectNode request, String operation, String id, String price)
+            throws Exception {
+        var task = send(http, operation, dataPart(request));
+        assertThat(task.at("/status/state").asText()).isEqualTo("completed");
+        var response = workflowResult(task, request);
+        assertThat(response.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(response.at("/payload/status").asText()).isEqualTo("AVAILABLE");
+        var snapshot = response.at("/payload/snapshot");
+        assertThat(snapshot.path("listingId").textValue()).isEqualTo(id);
+        assertThat(snapshot.path("listingStatus").textValue()).isEqualTo("ON_SALE");
+        assertThat(snapshot.path("askingPriceYuan").textValue()).isEqualTo(price);
+        assertThat(snapshot.at("/facts/layout").textValue()).isEqualTo("2BR");
+        assertThat(new BigDecimal(snapshot.at("/facts/areaSquareMetres").textValue())).isEqualByComparingTo("88.50");
+        assertThat(response.toString()).doesNotContain("fixture-private-cert", "fixture-private-address");
+        return snapshot;
+    }
+
+    private void assertUnavailable(MockMvc http, long id, String operation) throws Exception {
+        var request = request(id, CONFIRM);
+        var task = send(http, operation, dataPart(request));
+        assertThat(task.at("/status/state").asText()).isEqualTo("completed");
+        var response = workflowResult(task, request);
+        assertThat(response.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(response.path("payload")).isEqualTo(json.createObjectNode().put("status", "UNAVAILABLE"));
+    }
+
+    private void assertWorkflowFailure(MockMvc http, ObjectNode request, String operation, String code) throws Exception {
+        var task = send(http, operation, dataPart(request));
+        assertThat(task.at("/status/state").asText()).isEqualTo("failed");
+        var response = workflowResult(task, request);
+        assertThat(response.path("status").asText()).isEqualTo("FAILED");
+        assertThat(response.at("/payload/code").asText()).isEqualTo(code);
+        assertThat(response.toString()).doesNotContain("listing_info", "fixture-private-cert");
+    }
+
+    private void assertInvalid(MockMvc http, Part<?>... parts) throws Exception {
+        var task = send(http, READ, parts);
+        assertThat(task.at("/status/state").asText()).isEqualTo("failed");
+        assertThat(task.at("/status/message/metadata/errorCode").asText()).isEqualTo("INVALID_WORKFLOW_REQUEST");
+        assertThat(task.path("artifacts").size()).isZero();
+    }
+
+    private JsonNode workflowResult(JsonNode task, JsonNode request) {
+        assertThat(task.path("artifacts").isArray()).isTrue();
+        var dataParts = task.path("artifacts").valueStream()
+                .flatMap(artifact -> artifact.path("parts").valueStream())
+                .filter(part -> "data".equals(part.path("kind").asText())).toList();
+        assertThat(dataParts).as("official result DataPart on task %s", task.path("id").asText()).hasSize(1);
+        JsonNode result = dataParts.get(0).path("data");
+        contracts.validateResponse(AGENT, ACTION, VERSION, request, result);
+        return result;
+    }
+
+    private ObjectNode request(long listingId, String purpose) {
+        String messageId = UUID.randomUUID().toString();
+        var envelope = json.createObjectNode().put("schemaVersion", VERSION).put("kind", "REQUEST")
+                .put("messageId", messageId).put("workflowId", RUN_ID).put("sourceAgent", "supervisor")
+                .put("targetAgent", AGENT).put("action", ACTION).put("contractVersion", VERSION)
+                .put("sentAt", Instant.now().toString()).put("idempotencyKey", messageId);
+        envelope.putObject("payload").put("purpose", purpose).putObject("listingRef")
+                .put("sourceSystem", "legacy-local").put("sourceId", Long.toString(listingId));
+        return envelope;
+    }
+
+    private DataPart dataPart(ObjectNode value) {
+        return new DataPart(json.convertValue(value, new TypeReference<Map<String, Object>>() { }));
+    }
+
+    private JsonNode send(MockMvc http, String operation, Part<?>... parts) throws Exception {
+        String taskId = UUID.randomUUID().toString();
+        String requestId = "rpc-" + taskId;
+        var message = new Message.Builder().role(Message.Role.USER).messageId(UUID.randomUUID().toString())
+                .taskId(taskId).contextId("context-" + taskId).parts(List.of(parts)).build();
+        var params = new MessageSendParams(message,
+                new MessageSendConfiguration(List.of("application/json"), null, null, true), null);
+        String body = Utils.OBJECT_MAPPER.writeValueAsString(new SendMessageRequest(requestId, params));
+        String responseBody = http.perform(post("/a2a").contentType(MediaType.APPLICATION_JSON).content(body)
+                        .header(BeaconA2aHttpClient.AUTHORIZATION_HEADER, signed(body, requestId, taskId, operation)))
+                .andExpect(status().isOk()).andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        JsonNode response = json.readTree(responseBody);
+        assertThat(response.path("error").isMissingNode()).as("expected SDK task, got %s", response).isTrue();
+        assertThat(response.path("jsonrpc").asText()).isEqualTo("2.0");
+        assertThat(response.path("id").asText()).isEqualTo(requestId);
+        var task = response.path("result");
+        assertThat(task.path("kind").asText()).isEqualTo("task");
+        assertThat(task.path("id").asText()).isEqualTo(taskId);
+        return task;
+    }
+
+    private String signed(String body, String requestId, String taskId, String operation) {
+        long now = Instant.now().getEpochSecond();
+        String permissionHash = "a".repeat(64);
+        var parent = AuthzSignature.sign(new AuthorizationContext(ACTOR, 4, 2, permissionHash,
+                List.of(READ, READ_ALL, WRONG_OPERATION), CALLER, "fixture-entry", RUN_ID, "fixture-session",
+                "b".repeat(64), permissionHash, nonce(), now, now + 300, now + 300, Map.of("BROKER", 41L),
+                AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(ACTOR, 4, 2, AuthorizationStatus.ACTIVE, permissionHash,
+                now, now + 30, parent.nonce(), AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
+        var binding = new DelegationBinding(CALLER, AUDIENCE, ACTOR, List.of(operation), RUN_ID, taskId, requestId,
+                AuthzCanonicalHash.bodyHash(body.getBytes(StandardCharsets.UTF_8)), parent.policyDigest(),
+                nonce(), now, now + 25);
+        var proof = AuthzSignature.sign(new CallerProof(CALLER, AUDIENCE, AuthzRpcOperation.VALIDATE_DELEGATION,
+                requestId, AuthzCanonicalHash.delegationRequestHash(parent, binding), binding.nonce(), now, now + 25,
+                AuthzContract.ALGORITHM, CALLER_KEY_ID, null), caller.getPrivate());
+        return AuthzWireCodec.encodeDelegatedAuthorizationRequest(new DelegatedAuthorizationRequest(parent, freshness, binding, proof));
+    }
+
+    private static String nonce() {
+        byte[] bytes = new byte[32];
+        RANDOM.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    @FunctionalInterface
+    private interface HttpChecks {
+        void run(MockMvc http) throws Exception;
+    }
+}

@@ -11,6 +11,7 @@ import com.bkanent.common.listing.ListingSnapshotBatchReadRequest;
 import com.bkanent.common.listing.ListingSourceSnapshot;
 import com.bkanent.common.listing.ListingSourceStatus;
 import com.bkanent.common.listing.ListingSnapshotFacts;
+import com.bkanent.listing.converter.ListingConverter;
 import com.bkanent.listing.entity.ListingEntity;
 import com.bkanent.listing.enums.ListingStatusEnum;
 import com.bkanent.listing.mapper.ListingMapper;
@@ -54,16 +55,7 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
                 .like(ListingEntity::getTitle, keyword)
                 .or().like(ListingEntity::getAddress, keyword));
         query.gt(afterId != null, ListingEntity::getId, afterId);
-        if (!scope.businessWideRead()) {
-            if (scope.brokerId() == null) {
-                query.eq(ListingEntity::getOwnerUserId, scope.actorId());
-            } else {
-                query.and(owner -> owner.eq(ListingEntity::getOwnerUserId, scope.actorId())
-                        .or(legacy -> legacy.isNull(ListingEntity::getOwnerUserId)
-                                .eq(ListingEntity::getBrokerId, scope.brokerId())));
-            }
-        }
-        query.eq(ListingEntity::getStatus, ListingStatusEnum.ON_SALE.name());
+        requireOnSaleScope(query, scope);
         query.orderByAsc(ListingEntity::getId).last("limit " + (request.limit() + 1));
 
         List<ListingEntity> rows = select(query);
@@ -138,6 +130,46 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
         } catch (DataAccessException failure) {
             throw new ListingSourceUnavailableException();
         }
+    }
+
+    ListingSnapshotBatchReadItem readWorkflowSnapshot(ListingRef ref, ListingAccessScope scope) {
+        Long id = localId(ref);
+        if (id == null) return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.NOT_ACCESSIBLE, null);
+        LambdaQueryWrapper<ListingEntity> query = new LambdaQueryWrapper<>();
+        query.select(ListingEntity::getId, ListingEntity::getTitle, ListingEntity::getLayout, ListingEntity::getArea,
+                        ListingEntity::getAskingPriceYuan, ListingEntity::getTotalPrice, ListingEntity::getStatus,
+                        ListingEntity::getVersion)
+                .eq(ListingEntity::getId, id).eq(ListingEntity::getDeleted, 0);
+        requireOnSaleScope(query, scope);
+        ListingEntity entity = select(query).stream().findFirst().orElse(null);
+        if (entity == null) return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.NOT_ACCESSIBLE, null);
+        if (entity.getVersion() == null || entity.getVersion() < 0) {
+            throw new IllegalArgumentException("Invalid listing row version");
+        }
+        // This action projects fewer fields and uses the exact yuan price. Do not change older source references.
+        Map<String, String> attributes = new HashMap<>();
+        put(attributes, "layout", entity.getLayout());
+        attributes.put("status", entity.getStatus());
+        ListingSnapshotFacts facts = new ListingSnapshotFacts(entity.getTitle(),
+                ListingSourceSnapshotFactory.decimal(entity.getArea()),
+                ListingSourceSnapshotFactory.yuan(ListingConverter.askingPriceYuan(entity)), attributes, List.of());
+        String revision = "listing-v" + entity.getVersion();
+        ListingSourceSnapshot snapshot = ListingSourceSnapshotFactory.create(ref, revision, Instant.now(),
+                ListingDataMode.UNKNOWN, properties.getDatasetId(), facts);
+        return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.CURRENT, snapshot);
+    }
+
+    private static void requireOnSaleScope(LambdaQueryWrapper<ListingEntity> query, ListingAccessScope scope) {
+        if (!scope.businessWideRead()) {
+            if (scope.brokerId() == null) {
+                query.eq(ListingEntity::getOwnerUserId, scope.actorId());
+            } else {
+                query.and(owner -> owner.eq(ListingEntity::getOwnerUserId, scope.actorId())
+                        .or(legacy -> legacy.isNull(ListingEntity::getOwnerUserId)
+                                .eq(ListingEntity::getBrokerId, scope.brokerId())));
+            }
+        }
+        query.eq(ListingEntity::getStatus, ListingStatusEnum.ON_SALE.name());
     }
 
     private boolean readable(ListingEntity entity, ListingAccessScope scope) {

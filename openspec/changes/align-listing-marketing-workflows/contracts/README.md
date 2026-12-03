@@ -28,6 +28,8 @@
 
 房源引用沿用内部来源 `legacy-local` 的 `sourceId`。营销域将 Listing 返回的 `listingVersion`、`observedAt`、`contentHash`、`askingPriceYuan` 映射到自己的审计快照，与自己的草稿版本分开。人民币金额在跨域数据中使用元和十进制字符串，实施时按十进制值比较价格。
 
+Listing 官方 `/a2a` 现接收单个 `DataPart` 内完整的 `listing.snapshot.read@1.0` 请求，使用由 `agent-service` 签名委托的精确 `listing.read` 或 `listing.read.all`，不从请求正文取得身份。返回的独立结果产物保留完整信封及 `inReplyTo`。元价优先读 `asking_price_yuan`；只在该字段为空时换算兼容万元。`listingVersion` 是本动作用的房源行版本，`contentHash` 对应白名单事实，不能与旧 `domain-parallel-v1` 的来源修订互换。Supervisor 的结构化发送和消费接线仍属任务 1.2。
+
 **1.0 兼容边界。** `SnapshotReadRequest.purpose` 是读取时点；Listing 的 `AvailableSnapshot.listingStatus` 和 Marketing 的 `ListingSnapshot.status` 仍固定为 `ON_SALE`。不把案例伪填为在售，不给 1.0 的注册动作、待办或根 Schema 添加案例分支。Marketing 1.0 没有根载荷判别，必须按注册的 `$ref` 校验，不能以整个文件接受某个对象为准。
 
 ## 用途与字段草案
@@ -37,7 +39,7 @@
 | 边界 | 输入 | 输出及消费方式 |
 | --- | --- | --- |
 | Marketing 选房/选案例 → Supervisor → Listing 候选查询 | 两侧 `DraftCandidateSearchInput` 均接收 `includeStatuses`、`excludeStatuses`，可选 `marketingUse`、`pageSize`（默认 20，上限 50）和 `cursor`；不接收用户、门店、授权或扩大搜索范围的参数 | 两侧 `DraftCandidateSearchResult.items[]` 返回内部 `listingRef`、真实 `listingStatus`、`marketingUse`、`listingVersion`、`observedAt`、当次资格依据 `basisRef`。无命中返回空数组，不回未获权对象、其数量或原因。仅有后页才给 `nextCursor`，服务端绑定原主体、条件并逐页复核 |
-| 已选样板/案例 → Listing 取材与确认前复查 | `DraftShowcaseReadInput`：`listingRef` + `purpose`（创建/确认）+ `marketingUse`（`SHOWCASE` / `COMPLETED_CASE`）。不从调用方接收成交决定或用权声明 | `DraftShowcaseReadResult`：`AVAILABLE` 给当次 `source`，以及可选的脱敏素材清单 `materials[]`（`kind`、受控 `projectionRef`、`version`、`contentHash`）；无权、不存在、用途不符或无合格素材统一 `UNAVAILABLE`，无详情。权威来源不可达为技术失败，不补造结果 |
+| 已选样板/案例 → Listing 取材与确认前复查 | `DraftShowcaseReadInput`：`listingRef` + `purpose`（创建/确认）+ `marketingUse`（`SHOWCASE` / `COMPLETED_CASE`）。不从调用方接收成交决定或用权声明 | `DraftShowcaseReadResult`：`AVAILABLE` 给当次 `source`，以及至少一项当前获准的脱敏素材 `materials[]`（`kind`、受控 `projectionRef`、`version`、`contentHash`）；无权、不存在、用途不符或无合格素材统一 `UNAVAILABLE`，无详情。权威来源不可达为技术失败，不补造结果 |
 | Marketing 新建/继续样板或已成交案例 | `DraftShowcasePlanInput`：`listingRef`、`marketingUse` 和所选 `materials[]`；无 `previousRevision` 为新建，有则必须与原任务、房源、当前修订匹配。不得接收原文、原图 URL、权证、过户证明或调用方自证已审 | `DraftShowcasePlanResult` 仅为**已审内部结果**：`revision`、复查的 `source`、最终 `materials`、`rightsReviewRef`、`privacyReviewRef`、`approvedAt`、禁止该房预约的 `allowListingBooking:false`。两条审核记录须绑定确切成稿和图集、用途/渠道、复核人和时间；不通过则不产出已审结果。授权审核页按版本解析已脱敏预览，外部渠道只取通过审核的文案及派生图片，不序列化此结果或任何内部引用 |
 
 状态筛的是挂牌值（`PENDING_REVIEW`、`ON_SALE`、`OFFLINE`、`SOLD`），不是交易节点。**建议默认**：在有权且用途合格的候选中，包含集内任一状态可命中，再减去排除集；重叠时排除优先。省略包含表示不再限制，省略排除表示不减项；显式空数组、重复值或未知状态无效。筛选在分页前执行。`FOR_SALE` 仍须实际可售；`SHOWCASE` 用于签约审核通过但尚未完成的样板，`COMPLETED_CASE` 依据有效的交易成功确认，延续样板用途。挂牌状态或客户端用途都不是该依据。两类样板均不提供该房预约或销售入口。`allowListingBooking:false` 约束的是原房源。已成交案例可引导独立的同区类似在售房推荐：Supervisor 对新请求重新鉴权并向 Listing 实时核实其他目标房源；咨询、预约只关联新选中的合格房源。案例 `listingRef`、`basisRef` 和素材许可均不是新目标的销售凭据。

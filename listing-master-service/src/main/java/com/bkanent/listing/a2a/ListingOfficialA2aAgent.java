@@ -79,8 +79,10 @@ public class ListingOfficialA2aAgent {
     }
 
     @Bean
-    public AgentExecutor listingA2aAgentExecutor(ObjectMapper objectMapper, com.bkanent.common.a2a.A2aExecutionProperties execution) {
+    public AgentExecutor listingA2aAgentExecutor(ObjectMapper objectMapper,
+                                                  com.bkanent.common.a2a.A2aExecutionProperties execution,
+                                                  ListingSnapshotWorkflowHandler snapshotHandler) {
         return new OfficialA2aAgentExecutor(reactAgent, objectMapper, A2aOutputPolicy.structured("listing"),
-                skillRegistry, DOMAIN, executionTools, execution.getStreamTimeoutMs(), memoryHook);
+                skillRegistry, DOMAIN, executionTools, execution.getStreamTimeoutMs(), memoryHook, snapshotHandler);
     }
 }

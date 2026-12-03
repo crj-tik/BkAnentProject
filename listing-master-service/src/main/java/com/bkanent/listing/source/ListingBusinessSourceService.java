@@ -1,6 +1,9 @@
 package com.bkanent.listing.source;
 
+import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.a2a.VerifiedDomainAuthorization;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.listing.ListingBusinessResponse;
 import com.bkanent.common.listing.ListingBusinessSearchRequest;
 import com.bkanent.common.listing.ListingRef;
@@ -49,6 +52,33 @@ public class ListingBusinessSourceService {
 
     public ListingBusinessResponse<ListingSnapshotBatchReadItem> batchRead(ListingSnapshotBatchReadRequest request) {
         return batchRead(request, this::requireReadScope);
+    }
+
+    /** Official A2A snapshot reads use the exact delegated scope and the local Listing authority. */
+    public ListingSnapshotBatchReadItem readWorkflowSnapshot(ListingRef ref) {
+        ListingAccessScope scope = requireWorkflowReadScope();
+        if (!(source instanceof LegacyLocalListingSourceAdapter local)) {
+            throw ListingBusinessApiException.dependencyUnavailable();
+        }
+        var versionRef = new ListingSourceVersionRef(ref, null);
+        var item = call(() -> local.readWorkflowSnapshot(ref, scope));
+        validateBatchReadResult(List.of(versionRef), List.of(item));
+        if (!scope.equals(requireWorkflowReadScope())) throw ListingBusinessApiException.authenticationRequired();
+        return item;
+    }
+
+    private static ListingAccessScope requireWorkflowReadScope() {
+        var lease = A2aCredentialContext.required();
+        String operation = lease.requireDelegatedOperation();
+        boolean wide = "listing.read.all".equals(operation);
+        if (!wide && !"listing.read".equals(operation)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var authorization = lease.authorizationContext();
+        try {
+            return new ListingAccessScope(Long.parseLong(authorization.actorId()),
+                    wide ? null : authorization.businessIdentities().get("BROKER"), wide);
+        } catch (IllegalArgumentException failure) {
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+        }
     }
 
     /** Context-only internal RPC path; the supplied proof is reverified after source access. */

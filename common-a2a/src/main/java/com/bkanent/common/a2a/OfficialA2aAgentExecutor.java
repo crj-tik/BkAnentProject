@@ -7,6 +7,8 @@ import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
 import com.alibaba.cloud.ai.graph.streaming.StreamingOutput;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.a2a.server.agentexecution.AgentExecutor;
 import io.a2a.server.agentexecution.RequestContext;
@@ -52,12 +54,23 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
     private final String skillOwner;
     private final Map<String, String> capabilities;
     private final A2aMemoryAgentHook memoryHook;
+    private final A2aTerminalAction terminalAction;
+    private final ObjectMapper objectMapper;
 
     public OfficialA2aAgentExecutor(ReactAgent agent, ObjectMapper objectMapper, A2aOutputPolicy outputPolicy,
                                   com.bkanent.common.skill.core.SkillRegistry skillRegistry, String skillOwner,
                                   List<org.springframework.ai.tool.ToolCallback> tools, long streamTimeoutMs,
                                   A2aMemoryAgentHook memoryHook) {
+        this(agent, objectMapper, outputPolicy, skillRegistry, skillOwner, tools, streamTimeoutMs, memoryHook, null);
+    }
+
+    public OfficialA2aAgentExecutor(ReactAgent agent, ObjectMapper objectMapper, A2aOutputPolicy outputPolicy,
+                                  com.bkanent.common.skill.core.SkillRegistry skillRegistry, String skillOwner,
+                                  List<org.springframework.ai.tool.ToolCallback> tools, long streamTimeoutMs,
+                                  A2aMemoryAgentHook memoryHook, A2aTerminalAction terminalAction) {
         if (streamTimeoutMs < 1) throw new IllegalArgumentException("stream timeout must be positive");
+        this.objectMapper = objectMapper;
+        this.terminalAction = terminalAction;
         this.streamTimeoutMs = streamTimeoutMs;
         this.agent = agent;
         this.outputPolicy = outputPolicy;
@@ -83,6 +96,13 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
             previous.cancelled.set(true);
         }
         try {
+            if (terminalAction != null) {
+                JsonNode result = terminalAction.handle(context);
+                if (result != null) {
+                    completeTerminalAction(context, execution, result);
+                    return;
+                }
+            }
             A2aInput input = inputParser.parse(context, outputPolicy);
             execution.durableMemoryExport = input.durableMemoryExport();
             execution.memoryInvocation = memoryHook.invocation(context.getTaskId(), context.getContextId(), input.durableMemoryExport());
@@ -227,6 +247,24 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
         } finally {
             subscription.dispose();
             execution.streamFinished = null;
+        }
+    }
+
+    private void completeTerminalAction(RequestContext context, ExecutionState execution, JsonNode result) {
+        execution.authLease.verify();
+        Map<String, Object> data = objectMapper.convertValue(result, new TypeReference<>() { });
+        List<Part<?>> parts = List.of(new DataPart(data, null));
+        if (execution.cancelled.get()) {
+            cancelExecution(execution, "CANCELED");
+            return;
+        }
+        if (!execution.terminal.compareAndSet(false, true)) return;
+        execution.updater.addArtifact(parts, terminalArtifactId(context.getTaskId()), "result", Map.of("terminal", true));
+        if ("FAILED".equals(result.path("status").asText())) {
+            String code = result.path("payload").path("code").asText();
+            execution.updater.fail(execution.updater.newAgentMessage(List.of(new TextPart(code)), Map.of("errorCode", code)));
+        } else {
+            execution.updater.complete();
         }
     }
 
