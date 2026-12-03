@@ -4,7 +4,7 @@ import com.bkanent.common.model.KnowledgeDocument;
 import com.bkanent.common.model.ListingDTO;
 import com.bkanent.common.model.ListingKeywordSearchRequest;
 import com.bkanent.common.model.ListingKeywordSearchResultDTO;
-import com.bkanent.listing.model.ListingAssetBindRequest;
+import com.bkanent.listing.model.ListingCorrectionRequest;
 import com.bkanent.listing.model.ListingBuyerSearchQuery;
 import com.bkanent.listing.model.ListingBuyerSearchResponse;
 import com.bkanent.listing.model.ListingBuyerViewResponse;
@@ -30,7 +30,7 @@ public interface ListingManagementService {
     /**
      * 更新房源。
      */
-    ListingDetailResponse updateListing(Long listingId, ListingUpsertRequest request);
+    ListingDetailResponse updateListing(Long listingId, ListingCorrectionRequest request);
 
     /**
      * 删除房源。
@@ -80,7 +80,7 @@ public interface ListingManagementService {
     /**
      * 绑定房源资源。
      */
-    ListingDetailResponse bindAssets(Long listingId, ListingAssetBindRequest request);
+    ListingDetailResponse bindAssets(Long listingId, ListingCorrectionRequest request);
 
     /**
      * 执行房源 OCR。
@@ -102,7 +102,7 @@ public interface ListingManagementService {
     /**
      * 退役单条素材（受权操作 listing.assets.bind.own/.all + requireOwner，逻辑删除）。
      */
-    void retireAsset(Long assetId);
+    void retireAsset(Long assetId, long expectedVersion);
 
     /**
      * 买方可见在售房源分页搜索（requireReadPermission + ON_SALE 公开范围）；

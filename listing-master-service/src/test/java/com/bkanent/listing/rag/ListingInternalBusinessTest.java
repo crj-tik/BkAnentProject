@@ -1,5 +1,6 @@
 package com.bkanent.listing.rag;
 
+import com.bkanent.listing.mapper.ListingCorrectionRecordMapper;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.bkanent.common.authz.AuthzErrorCode;
@@ -14,6 +15,9 @@ import com.bkanent.listing.entity.ListingStatusRecordEntity;
 import com.bkanent.listing.mapper.ListingPriceRecordMapper;
 import com.bkanent.listing.mapper.ListingStatusRecordMapper;
 import com.bkanent.listing.model.ListingStatusUpdateRequest;
+import com.bkanent.listing.model.ListingCorrectionRequest;
+import com.fasterxml.jackson.databind.node.DecimalNode;
+import com.fasterxml.jackson.databind.node.LongNode;
 import com.bkanent.listing.model.ListingUpsertRequest;
 import com.bkanent.listing.service.ListingApprovalRequiredException;
 import com.bkanent.listing.service.ListingAssetService;
@@ -82,7 +86,7 @@ class ListingInternalBusinessTest {
         return new ListingManagementServiceImpl(domain, new ListingConverter(), mock(ListingSearchService.class),
                 new ListingKnowledgeDocumentAssembler(), outbox, identity, priceMapper, statusMapper,
                 receipts, ownerVerify, mock(ListingAssetService.class), mock(ListingPrivateInfoService.class),
-                mock(PlatformTransactionManager.class));
+                mock(PlatformTransactionManager.class), mock(ListingCorrectionRecordMapper.class));
     }
 
     private ListingRagIdentity identity() {
@@ -361,46 +365,6 @@ class ListingInternalBusinessTest {
     }
 
     @Test
-    void priceChangeWritesHistoryAndSyncsWanProjection() {
-        var domain = mock(ListingDomainService.class);
-        var priceMapper = mock(ListingPriceRecordMapper.class);
-        var entity = listing("PENDING_REVIEW", new BigDecimal("3200000.00"), new BigDecimal("320.00"));
-        when(domain.getById(11L)).thenReturn(entity);
-        when(domain.update(any(ListingEntity.class), any())).thenReturn(true);
-        var service = service(domain, mock(ListingRagOutbox.class), identity(), mock(CustomerProfileVerifyClient.class),
-                mock(ListingCommandReceiptService.class), priceMapper, mock(ListingStatusRecordMapper.class));
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-            service.updateListing(11L, upsert(null, new BigDecimal("310.00")));
-        }
-        assertEquals(new BigDecimal("3100000.00"), entity.getAskingPriceYuan());
-        assertEquals(new BigDecimal("310.00"), entity.getTotalPrice());
-        assertEquals(1L, entity.getVersion());
-        var price = ArgumentCaptor.forClass(ListingPriceRecordEntity.class);
-        verify(priceMapper).insert(price.capture());
-        assertEquals(new BigDecimal("3200000.00"), price.getValue().getOldPriceYuan());
-        assertEquals(new BigDecimal("3100000.00"), price.getValue().getNewPriceYuan());
-    }
-
-    @Test
-    void priceThatCannotLosslesslyProjectToWanIsRejected() {
-        var domain = mock(ListingDomainService.class);
-        var priceMapper = mock(ListingPriceRecordMapper.class);
-        var entity = listing("PENDING_REVIEW", new BigDecimal("3200000.00"), new BigDecimal("320.00"));
-        when(domain.getById(11L)).thenReturn(entity);
-        var service = service(domain, mock(ListingRagOutbox.class), identity(), mock(CustomerProfileVerifyClient.class),
-                mock(ListingCommandReceiptService.class), priceMapper, mock(ListingStatusRecordMapper.class));
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-            assertThrows(IllegalArgumentException.class,
-                    () -> service.updateListing(11L, upsert(null, new BigDecimal("320.005"))));
-        }
-        assertEquals(new BigDecimal("3200000.00"), entity.getAskingPriceYuan());
-        assertEquals(new BigDecimal("320.00"), entity.getTotalPrice());
-        assertEquals(0L, entity.getVersion());
-        verify(priceMapper, never()).insert(any(ListingPriceRecordEntity.class));
-        verify(domain, never()).update(any(ListingEntity.class), any());
-    }
-
-    @Test
     void versionConflictKeepsListingAndHistoryUnchanged() {
         var domain = mock(ListingDomainService.class);
         var priceMapper = mock(ListingPriceRecordMapper.class);
@@ -411,8 +375,8 @@ class ListingInternalBusinessTest {
         var service = service(domain, outbox, identity(), mock(CustomerProfileVerifyClient.class),
                 mock(ListingCommandReceiptService.class), priceMapper, mock(ListingStatusRecordMapper.class));
         try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
-            assertThrows(IllegalStateException.class,
-                    () -> service.updateListing(11L, upsert(null, new BigDecimal("310.00"))));
+            assertThrows(ListingDelistConflict.Failure.class, () -> service.updateListing(11L,
+                    new ListingCorrectionRequest(0, java.util.Map.of("totalPrice", DecimalNode.valueOf(new BigDecimal("310.00"))))));
         }
         verify(priceMapper, never()).insert(any(ListingPriceRecordEntity.class));
         verify(outbox, never()).publishCurrent(any());
@@ -431,7 +395,8 @@ class ListingInternalBusinessTest {
                 priceMapper, mock(ListingStatusRecordMapper.class));
         try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
             assertEquals("OWNER_ASSOCIATION_COMMAND_REQUIRED", assertThrows(ListingDelistConflict.Failure.class,
-                    () -> service.updateListing(11L, upsert(null, BigDecimal.ONE))).getMessage());
+                    () -> service.updateListing(11L, new ListingCorrectionRequest(0, java.util.Map.of(
+                            "ownerCustomerId", LongNode.valueOf(55L), "totalPrice", DecimalNode.valueOf(BigDecimal.ONE))))).getMessage());
         }
         assertEquals(902L, entity.getOwnerCustomerId());
         assertEquals(BigDecimal.TEN, entity.getTotalPrice());

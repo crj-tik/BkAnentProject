@@ -1,5 +1,6 @@
 package com.bkanent.listing.service;
 
+import com.bkanent.listing.mapper.ListingCorrectionRecordMapper;
 import com.bkanent.common.rag.AuthRagPrincipal;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
@@ -8,7 +9,9 @@ import com.bkanent.listing.customer.CustomerProfileVerifyClient;
 import com.bkanent.listing.entity.ListingAssetEntity;
 import com.bkanent.listing.mapper.ListingPriceRecordMapper;
 import com.bkanent.listing.mapper.ListingStatusRecordMapper;
-import com.bkanent.listing.model.ListingAssetBindRequest;
+import com.bkanent.listing.model.ListingCorrectionRequest;
+import com.bkanent.common.rag.RagIndexEvent;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.bkanent.listing.model.ListingAssetUpsertItem;
 import com.bkanent.listing.model.ListingDetailResponse;
 import com.bkanent.listing.rag.ListingAuthzScopeFixture;
@@ -173,6 +176,11 @@ class ListingAssetServiceTest {
     @Test
     void compatBindAssetsEndpointDelegatesToAssetRowsAndKeepsLegacyFields() {
         ListingRagOutbox outbox = mock(ListingRagOutbox.class);
+        var event = mock(RagIndexEvent.class);
+        when(event.eventId()).thenReturn("index-event");
+        when(outbox.publishCurrent(11L)).thenReturn(event);
+        var audit = mock(ListingCorrectionRecordMapper.class);
+        when(audit.append(anyString(), anyLong(), anyLong(), anyLong(), anyLong(), anyString(), anyString())).thenReturn(1);
         ListingRagIdentity identity = mock(ListingRagIdentity.class);
         when(identity.requireReader(any())).thenReturn(new AuthRagPrincipal(7L, "ADMIN", true, true, Long.MAX_VALUE));
         ListingManagementServiceImpl management = new ListingManagementServiceImpl(
@@ -181,11 +189,13 @@ class ListingAssetServiceTest {
                 mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class),
                 mock(ListingCommandReceiptService.class), mock(CustomerProfileVerifyClient.class),
                 assetService, mock(ListingPrivateInfoService.class),
-                mock(PlatformTransactionManager.class));
+                mock(PlatformTransactionManager.class), audit);
         try (var ignored = ListingAuthzScopeFixture.open(false,
                 List.of("listing.assets.bind.own"), List.of("listing.assets.bind.own"), java.util.Map.of("BROKER", 9L))) {
+            var json = new ObjectMapper();
             ListingDetailResponse response = management.bindAssets(11L,
-                    new ListingAssetBindRequest(List.of("img-1", "img-2"), List.of("plan-1"), List.of()));
+                    new ListingCorrectionRequest(0, java.util.Map.of("imageUrls", json.valueToTree(List.of("img-1", "img-2")),
+                            "floorPlanUrls", json.valueToTree(List.of("plan-1")), "videoUrls", json.createArrayNode())));
             assertEquals(List.of("img-1", "img-2"), response.imageUrls());
             assertEquals(List.of("plan-1"), response.floorPlanUrls());
             assertEquals(List.of(), response.videoUrls());

@@ -9,6 +9,7 @@ import com.bkanent.listing.config.ListingRagProperties;
 import com.bkanent.listing.converter.ListingConverter;
 import com.bkanent.listing.customer.CustomerProfileVerifyClient;
 import com.bkanent.listing.mapper.ListingPriceRecordMapper;
+import com.bkanent.listing.mapper.ListingCorrectionRecordMapper;
 import com.bkanent.listing.mapper.ListingStatusRecordMapper;
 import com.bkanent.listing.model.ListingBuyerViewResponse;
 import com.bkanent.listing.model.ListingDetailResponse;
@@ -80,7 +81,7 @@ class ListingPrivateInfoServiceTest {
                 mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class),
                 mock(ListingCommandReceiptService.class), mock(CustomerProfileVerifyClient.class),
                 assets, privateInfo,
-                mock(PlatformTransactionManager.class));
+                mock(PlatformTransactionManager.class), mock(ListingCorrectionRecordMapper.class));
     }
 
     private static ListingRagIdentity identity() {
@@ -187,6 +188,106 @@ class ListingPrivateInfoServiceTest {
             assertEquals("VERIFIED", again.verificationStatus());
             assertEquals(CERTIFICATE, again.certificateNo());
         }
+    }
+
+    @Test
+    void failedVerificationStillEncryptsSubmittedCertificateWithoutWritingItToTheMainRow() {
+        var privateInfo = service();
+        var management = management(privateInfo,
+                new ListingAssetServiceImpl(fixture.assetMapper, fixture.newDomainService()),
+                mock(ListingRagOutbox.class), identity());
+        try (var ignored = ListingAuthzScopeFixture.open(false,
+                List.of("listing.verify.own"), List.of("listing.verify.own"), Map.of("BROKER", 9L))) {
+            var response = management.verifyAuthenticity(11L, new ListingVerifyRequest(null, CERTIFICATE, null));
+            assertEquals("FAILED", response.verificationStatus());
+            assertNull(response.ownerName());
+            assertEquals(CERTIFICATE, response.certificateNo());
+        }
+        assertEquals(CERTIFICATE, privateInfo.readCertificate(11L));
+        assertNull(fixture.jdbc.queryForObject("SELECT certificate_no FROM listing_info WHERE id=11", String.class));
+        assertEquals("FAILED", fixture.jdbc.queryForObject("SELECT verification_status FROM listing_info WHERE id=11", String.class));
+    }
+
+    @Test
+    void legacyCertificateIsResolvedBeforeClearingAndEncryptedEvenWhenOwnerInformationIsMissing() {
+        fixture.jdbc.update("UPDATE listing_info SET certificate_no=? WHERE id=11", CERTIFICATE);
+        var privateInfo = service();
+        var management = management(privateInfo,
+                new ListingAssetServiceImpl(fixture.assetMapper, fixture.newDomainService()),
+                mock(ListingRagOutbox.class), identity());
+        try (var ignored = ListingAuthzScopeFixture.open(false,
+                List.of("listing.verify.own"), List.of("listing.verify.own"), Map.of("BROKER", 9L))) {
+            var response = management.verifyAuthenticity(11L, new ListingVerifyRequest(null, null, null));
+            assertEquals("FAILED", response.verificationStatus());
+            assertEquals(CERTIFICATE, response.certificateNo());
+        }
+        assertEquals(CERTIFICATE, privateInfo.readCertificate(11L));
+        assertNull(fixture.jdbc.queryForObject("SELECT certificate_no FROM listing_info WHERE id=11", String.class));
+    }
+
+    @Test
+    void unusableEncryptionKeyRejectsBothSuccessfulAndFailedVerificationBeforeMetadataIsPersisted() {
+        fixture.jdbc.update("UPDATE listing_info SET verification_status='PENDING', verification_source='before', "
+                + "verification_remark='before' WHERE id=11");
+        var outbox = mock(ListingRagOutbox.class);
+        var management = management(service(),
+                new ListingAssetServiceImpl(fixture.assetMapper, fixture.newDomainService()), outbox, identity());
+        for (String encoded : List.of("", "invalid-base64!!", Base64.getEncoder().encodeToString(new byte[16]))) {
+            properties.setEncryptionKey(encoded);
+            for (var request : List.of(new ListingVerifyRequest(null, CERTIFICATE, null),
+                    new ListingVerifyRequest("new-source", CERTIFICATE, "业主甲"))) {
+                try (var ignored = ListingAuthzScopeFixture.open(false,
+                        List.of("listing.verify.own"), List.of("listing.verify.own"), Map.of("BROKER", 9L))) {
+                    assertEquals(RagErrorCode.INVALID_ARGUMENT,
+                            assertThrows(RagException.class, () -> management.verifyAuthenticity(11L, request)).code());
+                }
+                assertNull(fixture.jdbc.queryForObject("SELECT certificate_no FROM listing_info WHERE id=11", String.class));
+                assertNull(fixture.jdbc.queryForObject("SELECT owner_name FROM listing_info WHERE id=11", String.class));
+                assertEquals("PENDING", fixture.jdbc.queryForObject("SELECT verification_status FROM listing_info WHERE id=11", String.class));
+                assertEquals("before", fixture.jdbc.queryForObject("SELECT verification_source FROM listing_info WHERE id=11", String.class));
+                assertEquals("before", fixture.jdbc.queryForObject("SELECT verification_remark FROM listing_info WHERE id=11", String.class));
+                assertEquals(0L, fixture.jdbc.queryForObject("SELECT COUNT(*) FROM listing_private_info WHERE listing_id=11", Long.class));
+            }
+        }
+        verify(outbox, never()).publishCurrent(anyLong());
+    }
+
+    @Test
+    void verificationWithoutAnyCertificateDoesNotRequireAnEncryptionKeyOrCreatePrivateRows() {
+        properties.setEncryptionKey(null);
+        var management = management(service(),
+                new ListingAssetServiceImpl(fixture.assetMapper, fixture.newDomainService()),
+                mock(ListingRagOutbox.class), identity());
+        try (var ignored = ListingAuthzScopeFixture.open(false,
+                List.of("listing.verify.own"), List.of("listing.verify.own"), Map.of("BROKER", 9L))) {
+            var response = management.verifyAuthenticity(11L, new ListingVerifyRequest(null, null, "业主甲"));
+            assertEquals("FAILED", response.verificationStatus());
+            assertNull(response.certificateNo());
+        }
+        assertNull(fixture.jdbc.queryForObject("SELECT certificate_no FROM listing_info WHERE id=11", String.class));
+        assertEquals(0L, fixture.jdbc.queryForObject("SELECT COUNT(*) FROM listing_private_info WHERE listing_id=11", Long.class));
+    }
+
+    @Test
+    void historicalPlaintextRemainsReadableAndIsNotClearedWhenEncryptionCannotProceed() {
+        fixture.jdbc.update("UPDATE listing_info SET certificate_no=?, verification_status='PENDING' WHERE id=11", CERTIFICATE);
+        properties.setEncryptionKey(null);
+        var management = management(service(),
+                new ListingAssetServiceImpl(fixture.assetMapper, fixture.newDomainService()),
+                mock(ListingRagOutbox.class), identity());
+        try (var ignored = ListingAuthzScopeFixture.open(false,
+                List.of("listing.read"), List.of("listing.read"), Map.of("BROKER", 9L))) {
+            assertEquals(CERTIFICATE, management.getManagedListingDetail(11L).certificateNo());
+        }
+        try (var ignored = ListingAuthzScopeFixture.open(false,
+                List.of("listing.verify.own"), List.of("listing.verify.own"), Map.of("BROKER", 9L))) {
+            assertEquals(RagErrorCode.INVALID_ARGUMENT, assertThrows(RagException.class,
+                    () -> management.verifyAuthenticity(11L, new ListingVerifyRequest(null, null, "业主甲"))).code());
+        }
+        assertEquals(CERTIFICATE, fixture.jdbc.queryForObject("SELECT certificate_no FROM listing_info WHERE id=11", String.class));
+        assertEquals("PENDING", fixture.jdbc.queryForObject("SELECT verification_status FROM listing_info WHERE id=11", String.class));
+        assertNull(fixture.jdbc.queryForObject("SELECT owner_name FROM listing_info WHERE id=11", String.class));
+        assertEquals(0L, fixture.jdbc.queryForObject("SELECT COUNT(*) FROM listing_private_info WHERE listing_id=11", Long.class));
     }
 
     @Test

@@ -79,7 +79,11 @@ public class ListingRagOutbox {
         put(attributes, "imageUrls", entity.getImageUrls()); put(attributes, "floorPlanUrls", entity.getFloorPlanUrls());
         put(attributes, "videoUrls", entity.getVideoUrls()); put(attributes, "ocrStatus", entity.getOcrStatus());
         put(attributes, "verificationStatus", entity.getVerificationStatus());
-        return new RagDocument("LISTING", String.valueOf(entity.getId()), assembler.assemble(dto).content(), attributes);
+        String content = assembler.assemble(dto).content();
+        if (entity.getDescription() != null && !entity.getDescription().isBlank()) {
+            content += "\n房源描述：" + entity.getDescription();
+        }
+        return new RagDocument("LISTING", String.valueOf(entity.getId()), content, attributes);
     }
     private static void put(Map<String, RagValue> values, String key, String value) {
         if (value != null && !value.isBlank()) { values.put(key, RagValue.string(value)); }

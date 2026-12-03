@@ -46,8 +46,9 @@ flowchart TD
     MarkLive --> IndexEvent[事务内写索引 outbox]
     IndexEvent -->|同事务提交后| Active[ON_SALE 在售]
     Active --> Select[按访问范围选用并返回来源版本]
-    Active --> Correct[负责经纪人校正业主关联以外的业务资料]
-    Correct --> Commit[保存资料与变更记录，更新版本和索引]
+    Active --> Correct[负责经纪人提交当前版本和变更字段]
+    Correct -->|匹配版本且所有字段有效| Commit[同事务保存主表、素材、加密证号、字段流水和索引]
+    Correct -->|版本过期或任一字段失效| CorrectionRejected[整笔不生效]
     Commit -->|涉及挂牌价| PriceHistory[同事务保存价格流水]
     PriceHistory --> Active
     Commit --> Active
@@ -83,6 +84,8 @@ flowchart TD
 | `listing_info`（首次登记） | `id` 由数据库分配，`owner_user_id, broker_id` 来自可信身份，`owner_customer_id` 来自已核验档案。保存资料和元价，`status=PENDING_REVIEW`、`version=0`。 |
 | `listing_command_receipt` / `listing_price_record` / `listing_status_record` | 有请求键时以 `actor_user_id, operation, request_id` 去重，匹配 `request_hash` 后返回已有 `listing_id`。同一命令键串接初始 `new_price_yuan` 和 `action=REGISTER` 流水。 |
 | `listing_private_info` | 首次登记的证号以 `listing_id, certificate_no_ciphertext, certificate_key_id` 保存。管理响应按权限读取。 |
+| `listing_info`（校正及调价） | 以 `id, version` 更新提交字段，递增 `version`，保持 `status, owner_user_id, owner_customer_id`。面积为平方米，`asking_price_yuan` 为分精度元价，`total_price` 为精确万元投影。 |
+| `listing_correction_record` | `id, listing_id, operator_user_id, previous_version, resulting_version, changed_fields, occurred_at, index_event_id` 串接一次校正及索引。字段 JSON 记录普通资料前后值及素材行 ID，受保护字段仅记录发生变更。调价把变更 UUID 写入 `listing_price_record.request_id`，保存 `old_price_yuan, new_price_yuan`。 |
 | `listing_info` | `id` 保持不变。只更新 `owner_customer_id, version, updated_at`。换绑时 `owner_user_id, broker_id, status` 及基础资料保持原值。 |
 | `listing_delist_snapshot` | 通过 `listing_id, delist_record_id` 找到下架基线，保留 `listing_version, owner_customer_id` 及五项基础资料。 |
 | `listing_owner_binding_change` | `id` 是变更 UUID，`actor_user_id, request_id` 唯一。按 `listing_id, delist_record_id, resulting_version` 找本周期最后一次变更。保留 `previous_owner_customer_id, owner_customer_id, listing_status, expected_version, resulting_version, decided_at`。其中新业主为空表示解除。 |

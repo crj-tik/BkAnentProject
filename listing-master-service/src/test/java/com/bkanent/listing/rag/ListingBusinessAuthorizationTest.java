@@ -1,5 +1,6 @@
 package com.bkanent.listing.rag;
 
+import com.bkanent.listing.mapper.ListingCorrectionRecordMapper;
 import com.bkanent.common.rag.*;
 import com.bkanent.listing.converter.ListingConverter;
 import com.bkanent.listing.entity.ListingEntity;
@@ -56,7 +57,7 @@ class ListingBusinessAuthorizationTest {
                 mock(com.bkanent.listing.customer.CustomerProfileVerifyClient.class),
                 mock(com.bkanent.listing.service.ListingAssetService.class),
                 mock(com.bkanent.listing.service.ListingPrivateInfoService.class),
-                mock(PlatformTransactionManager.class));
+                mock(PlatformTransactionManager.class), mock(ListingCorrectionRecordMapper.class));
     }
     @Test void singleSummaryRejectsTokenRevokedDuringSql() {
         var domain = mock(ListingDomainService.class); var identity = mock(ListingRagIdentity.class);

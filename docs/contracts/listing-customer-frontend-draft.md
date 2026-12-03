@@ -9,7 +9,7 @@
 | 方法和路径 | 请求 | 成功 data |
 | --- | --- | --- |
 | POST `/listings` | `ListingUpsert` | `ListingDetail` |
-| PUT `/listings/{id}` | `ListingUpsert` | `ListingDetail` |
+| PUT `/listings/{id}` | [CorrectionInput](listing-correction.schema.json)，含 `expectedVersion` | `ListingDetail`，含当前版本及元价 |
 | DELETE `/listings/{id}` | 路径 id | null |
 | GET `/listings/{id}` | 路径 id | `ListingDetail` |
 | GET `/listings/search` | 可选 query：`keyword,status,brokerId,minArea,maxArea,minTotalPrice,maxTotalPrice,verifiedOnly` | `ListingDetail[]` |
@@ -24,9 +24,9 @@
 | GET `/listings/{id}/listing-applications/{applicationId}/review` | 路径房源 ID 与申请 UUID | 已作出的决定和退回理由；有权负责人或审核管理员可读，尚无决定返回 `404` |
 | POST `/listings/{id}/listing-applications/{applicationId}/review` | `requestId,expectedSubmittedVersion,decision,reason?` | 获准管理员的不可变审核回执；批准与实际上架同事务，退回不使房源在售 |
 | GET `/listings/{id}/listing-applications/{applicationId}/review` | 路径房源 ID 与申请 UUID | 当前获准负责人或审核管理员读取已保存决定，尚无决定返回 404 |
-| PUT `/listings/{id}/assets` | `{imageUrls,floorPlanUrls,videoUrls}`，各为字符串数组 | `ListingDetail` |
+| PUT `/listings/{id}/assets` | [AssetsInput](listing-correction.schema.json#/$defs/AssetsInput)，含 `expectedVersion` 与要替换的素材数组 | `ListingDetail` |
 | POST `/listings/{id}/assets/legacy-register` | 路径 id；无 body | integer |
-| DELETE `/listings/assets/{assetId}` | 路径 assetId | null |
+| DELETE `/listings/assets/{assetId}` | 路径 assetId，查询参数 `expectedVersion` 为当前房源版本 | null |
 | GET `/listings/buyer/search` | 可选 query `districtCode,communityName,layout,minArea,maxArea,minAskingPriceYuan,maxAskingPriceYuan,cursor,limit` | `ListingBuyerSearchResponse` |
 | GET `/listings/buyer/{id}` | 路径 id | `ListingBuyerViewResponse` |
 | POST `/listings/{id}/ocr` | `{propertyCertificateUrl,contractUrl}` | `ListingDetail` |
@@ -37,7 +37,7 @@
 | GET `/listings/comparisons/{reportId}` | 路径 reportId | `ListingComparisonReportResponse` |
 | GET `/listings/comparisons/{reportId}/pdf` | 路径 reportId | PDF 二进制 |
 
-`ListingUpsert` 实际请求字段：`brokerId`、`ownerCustomerId` 为 int64；`requestId`、`title`、`address`、`communityName`、`districtCode`、`layout`、`floorLevel`、`decoration`、`schoolZone`、`traffic`、`ownerName`、`certificateNo`、`propertyCertificateUrl`、`contractUrl` 为字符串；`area`、`totalPrice` 为十进制数；`imageUrls`、`floorPlanUrls`、`videoUrls` 为字符串数组。创建时 `ownerCustomerId` 必须为正整数并通过业主档案校验；`brokerId` 可省略，提供时须与可信经纪人身份一致；`requestId` 可省略，提供非空值时用于登记幂等。更新时提供的 `brokerId` 须与房源现有归属一致。更新时可省略 `ownerCustomerId` 或回传当前 ID，更改须走独立 owner 接口。`requestId` 仅用于登记。`totalPrice` 使用万元；买方搜索的 `minAskingPriceYuan` / `maxAskingPriceYuan` 使用元。更新规则和其余字段约束应参照 [ListingUpsertRequest](../../listing-master-service/src/main/java/com/bkanent/listing/model/ListingUpsertRequest.java) 与服务实现。
+`ListingUpsert` 用于首次登记。字段见 [ListingUpsertRequest](../../listing-master-service/src/main/java/com/bkanent/listing/model/ListingUpsertRequest.java)。`ownerCustomerId` 必须为正整数并通过业主档案核验。可省略 `brokerId`，提供时须与可信经纪人身份一致。`requestId` 可省略，提供非空值时用于登记幂等。`totalPrice` 使用万元，买方搜索的 `minAskingPriceYuan` 和 `maxAskingPriceYuan` 使用元。
 
 买方搜索 query 的 `districtCode`、`communityName`、`layout`、`cursor` 为字符串，`minArea`、`maxArea`、`minAskingPriceYuan`、`maxAskingPriceYuan` 为十进制数，`limit` 为整数；均可省略。`limit` 为空或小于 1 时使用 20，大于 100 时取 100。路径中的 `id` 和 `assetId` 为 int64。`ListingSummary` 包含 `id,title,address,layout,area,totalPrice,status,floorLevel,decoration,schoolZone,traffic,verificationStatus`。
 
@@ -52,6 +52,21 @@
 - 建议传入最多 128 字符的 `requestId`，超时重试须保留原键及请求内容。当前负责人精确重试可取回原房源的当前管理详情；同键异参返回 `400 INVALID_ARGUMENT`。省略请求键时没有跨请求去重。
 - 档案超范围、失效或类型不符统一返回 `403 FORBIDDEN`。依赖不可用返回 `503 DEPENDENCY_UNAVAILABLE`，核验回执在登记事务中到期返回 `409 OWNER_VERIFICATION_EXPIRED`。这些请求均不创建房源。
 - 可选的 `certificateNo` 通过房源私有资料加密存储。提交证号时，需要服务端已配置加密密钥。初始价格和状态历史、素材和索引事件随登记事务提交。
+
+### 在售资料校正与调价
+
+`PUT /listings/{id}` 由负责经纪人使用。取管理详情的 `version`，以 JSON 整数 `expectedVersion` 提交要修改的字段。示例将挂牌价改为 3,100,000.01 元。
+
+```json
+{"expectedVersion":5,"askingPriceYuan":3100000.01}
+```
+
+- 省略的字段保留原值。可空文本传 `null` 可清空，证号的 `null` 表示保留。素材只替换明确传入的类型，空数组清空该类型。素材还需要 `listing.assets.bind.own`，专用绑定及退役入口同样需要当前版本。业主档案换绑使用独立入口，普通维护只能回传当前关联。
+- 价格提交优先使用 `askingPriceYuan`，最多两位小数。旧前端可继续单独提交万元 `totalPrice`，最多六位小数。两者互斥。返回 `askingPriceYuan` 及精确折算的 `totalPrice`，面积 `area` 使用平方米。
+- 修改成功返回当前管理详情及新版本，原在售房源继续在售。字段实际未变时返回当前详情，版本和变更历史保持原值。明确保存非空证号会重做加密并记录受保护变更。
+- 旧版本返回 `409 LISTING_VERSION_CONFLICT`，应刷新后核对资料。不同的业主档案 ID 返回 `409 OWNER_ASSOCIATION_COMMAND_REQUIRED`。无效字段、非法精度和不符合契约的素材返回 `400 INVALID_ARGUMENT`。混合校正的失败整笔回滚。
+
+字段流水、价格流水及索引事件与房源更新同事务。字段流水中普通字段保存前后值，素材保存前后行 ID，产权证号、业主姓名和私有链接仅保存受保护标记。
 
 ### 再次上架预检（管理读）
 

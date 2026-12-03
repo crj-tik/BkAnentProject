@@ -1,5 +1,7 @@
 package com.bkanent.listing.entity;
 
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.bkanent.common.model.BaseEntity;
 
@@ -25,6 +27,7 @@ public class ListingEntity extends BaseEntity {
      * 业务属性：title。
      */
     private String title;
+    private String description;
     /**
      * 业务属性：address。
      */
@@ -80,6 +83,8 @@ public class ListingEntity extends BaseEntity {
     /**
      * 业务属性：certificateNo。
      */
+    // 仅保留历史读取，运行期证号写入使用私有加密表。
+    @TableField(insertStrategy = FieldStrategy.NEVER, updateStrategy = FieldStrategy.NEVER)
     private String certificateNo;
     /**
      * 业务属性：propertyCertificateUrl。
@@ -124,6 +129,14 @@ public class ListingEntity extends BaseEntity {
 
     public Long getBrokerId() {
         return brokerId;
+    }
+
+    public String getDescription() {
+        return description;
+    }
+
+    public void setDescription(String description) {
+        this.description = description;
     }
 
     public void setBrokerId(Long brokerId) {

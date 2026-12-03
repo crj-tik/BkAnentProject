@@ -18,13 +18,14 @@ import com.bkanent.listing.entity.ListingStatusRecordEntity;
 import com.bkanent.listing.enums.ListingStatusEnum;
 import com.bkanent.listing.enums.ListingVerificationStatusEnum;
 import com.bkanent.listing.mapper.ListingPriceRecordMapper;
+import com.bkanent.listing.mapper.ListingCorrectionRecordMapper;
 import com.bkanent.listing.mapper.ListingStatusRecordMapper;
-import com.bkanent.listing.model.ListingAssetBindRequest;
 import com.bkanent.listing.model.ListingAssetUpsertItem;
 import com.bkanent.listing.model.ListingAssetView;
 import com.bkanent.listing.model.ListingBuyerSearchQuery;
 import com.bkanent.listing.model.ListingBuyerSearchResponse;
 import com.bkanent.listing.model.ListingBuyerViewResponse;
+import com.bkanent.listing.model.ListingCorrectionRequest;
 import com.bkanent.listing.model.ListingDetailResponse;
 import com.bkanent.listing.model.ListingOcrRecognizeRequest;
 import com.bkanent.listing.model.ListingQueryRequest;
@@ -47,17 +48,21 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -144,6 +149,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     private final ListingPrivateInfoService privateInfo;
     private final TransactionTemplate registrationRead;
     private final TransactionTemplate registrationWrite;
+    private final ListingCorrectionRecordMapper correctionHistory;
 
     /**
      * 构造 ListingManagementServiceImpl 实例。
@@ -160,7 +166,8 @@ public class ListingManagementServiceImpl implements ListingManagementService {
                                         CustomerProfileVerifyClient ownerVerify,
                                         ListingAssetService assetService,
                                         ListingPrivateInfoService privateInfo,
-                                        PlatformTransactionManager transactions) {
+                                        PlatformTransactionManager transactions,
+                                        ListingCorrectionRecordMapper correctionHistory) {
         this.identity = identity;
         this.listingDomainService = listingDomainService;
         this.listingConverter = listingConverter;
@@ -177,6 +184,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         registrationRead.setReadOnly(true);
         registrationRead.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         registrationWrite = new TransactionTemplate(transactions);
+        this.correctionHistory = correctionHistory;
     }
 
     /**
@@ -312,57 +320,97 @@ public class ListingManagementServiceImpl implements ListingManagementService {
 
     private record RegistrationPreparation(byte[] hash, ListingDetailResponse replay) { }
 
-    /**
-     * 更新房源：版本条件写（冲突回滚）；价格变化写价格历史并同步万元投影（除不尽时兼容期拒绝）。
-     */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public ListingDetailResponse updateListing(Long listingId, ListingUpsertRequest request) {
-        requireOperation("listing.update.own");
+    public ListingDetailResponse updateListing(Long listingId, ListingCorrectionRequest request) {
+        return correctListing(listingId, request, false);
+    }
+
+    private ListingDetailResponse correctListing(Long listingId, ListingCorrectionRequest request, boolean assetsOnly) {
+        String operation = assetsOnly ? "listing.assets.bind.own" : "listing.update.own";
+        requireOperation(operation);
+        if (request == null) throw ListingCorrection.invalid("request");
         outbox.lock(listingId);
         ListingEntity entity = requireListing(listingId);
-        requireOwner(entity, "listing.update.own", "listing.update.all");
-        if (request.brokerId() != null && !request.brokerId().equals(entity.getBrokerId())) {
+        requireOwner(entity, operation, null);
+        requireCorrectionVersion(entity, request.expectedVersion());
+        var broker = request.fields().get("brokerId");
+        if (broker != null && !broker.isNull() && (!broker.isIntegralNumber() || !broker.canConvertToLong()
+                || !Objects.equals(broker.longValue(), entity.getBrokerId()))) {
             throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
         }
-        if (request.ownerCustomerId() != null && !request.ownerCustomerId().equals(entity.getOwnerCustomerId())) {
+        var owner = request.fields().get("ownerCustomerId");
+        if (owner != null && !owner.isNull() && (!owner.isIntegralNumber() || !owner.canConvertToLong()
+                || !Objects.equals(owner.longValue(), entity.getOwnerCustomerId()))) {
             throw ListingDelistConflict.OWNER_ASSOCIATION_COMMAND_REQUIRED.failure();
         }
-        BigDecimal oldAsking = entity.getAskingPriceYuan();
-        BigDecimal newAsking = yuanFromWan(request.totalPrice());
-        boolean priceChanged = newAsking != null
-                && (oldAsking == null || newAsking.compareTo(oldAsking) != 0);
-        if (priceChanged) {
-            BigDecimal[] division = newAsking.divideAndRemainder(YUAN_PER_WAN);
-            if (division[1].signum() != 0) {
-                throw new IllegalArgumentException("挂牌价无法无损换算为万元兼容投影，兼容期拒绝该价格: " + newAsking);
-            }
+        var correction = new ListingCorrection(entity, request, assetsOnly);
+        long actor = currentActorUserId();
+        if (!correction.assets.isEmpty()) {
+            requireOperation("listing.assets.bind.own");
+            requireOwner(entity, "listing.assets.bind.own", null);
+            replaceCorrectionAssets(entity, correction, actor);
         }
-        applyUpsert(entity, request);
-        entity.setCertificateNo(request.certificateNo());
-        if (request.totalPrice() != null) {
-            entity.setTotalPrice(request.totalPrice());
-            if (priceChanged) {
-                entity.setAskingPriceYuan(newAsking);
-            }
+        if (correction.history.isEmpty()) return toDetail(entity);
+        commitCorrection(entity, correction, actor);
+        return toDetail(requireListing(listingId));
+    }
+
+    private void replaceCorrectionAssets(ListingEntity entity, ListingCorrection correction, long actor) {
+        long listingId = entity.getId();
+        var original = assetService.listAssets(listingId, null);
+        var types = new HashSet<String>();
+        var items = new ArrayList<ListingAssetUpsertItem>();
+        for (var entry : correction.assets.entrySet()) {
+            var group = entry.getKey();
+            var keys = entry.getValue();
+            var rows = group.select(original);
+            String projected = listingConverter.joinValues(keys);
+            boolean sameItems = rows.stream().allMatch(row -> "ACTIVE".equals(row.getStatus())
+                    && "BUYER".equals(row.getVisibility()))
+                    && rows.stream().map(ListingAssetEntity::getStorageKey).toList().equals(keys);
+            if (sameItems && Objects.equals(projected, group.column.apply(entity))) continue;
+            types.add(group.name());
+            appendBuyerAssetItems(items, group.name(), keys);
+            correction.update.set(group.column, projected);
         }
-        updateWithVersion(entity);
-        if (priceChanged) {
+        if (types.isEmpty()) return;
+        assetService.replaceAssets(listingId, items, types, actor);
+        var saved = assetService.listAssets(listingId, null);
+        for (var group : correction.assets.keySet()) {
+            if (types.contains(group.name())) correction.assetDifference(group.audit, group.select(original), group.select(saved));
+        }
+    }
+
+    private static void requireCorrectionVersion(ListingEntity entity, long expectedVersion) {
+        if (expectedVersion < 0 || expectedVersion == Long.MAX_VALUE) throw ListingCorrection.invalid("expectedVersion");
+        if (versionOf(entity) != expectedVersion) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
+    }
+
+    private void commitCorrection(ListingEntity entity, ListingCorrection correction, long actor) {
+        long id = entity.getId();
+        long previous = versionOf(entity);
+        long next = previous + 1;
+        var update = correction.update.eq(ListingEntity::getId, id)
+                .set(ListingEntity::getVersion, next).set(ListingEntity::getUpdatedAt, LocalDateTime.now());
+        if (entity.getVersion() == null) update.isNull(ListingEntity::getVersion);
+        else update.eq(ListingEntity::getVersion, previous);
+        if (!listingDomainService.update(null, update)) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
+        if (correction.certificate != null) privateInfo.saveCertificate(id, correction.certificate);
+        String changeId = UUID.randomUUID().toString();
+        if (correction.newYuan != null) {
             ListingPriceRecordEntity priceRecord = new ListingPriceRecordEntity();
-            priceRecord.setListingId(listingId);
-            priceRecord.setOldPriceYuan(oldAsking);
-            priceRecord.setNewPriceYuan(newAsking);
-            priceRecord.setOperatorUserId(currentActorUserId());
-            priceRecord.setRequestId(UUID.randomUUID().toString());
-            priceRecordMapper.insert(priceRecord);
+            priceRecord.setListingId(id);
+            priceRecord.setOldPriceYuan(correction.oldYuan);
+            priceRecord.setNewPriceYuan(correction.newYuan);
+            priceRecord.setOperatorUserId(actor);
+            priceRecord.setRequestId(changeId);
+            if (priceRecordMapper.insert(priceRecord) != 1) throw new IllegalStateException("Missing price history");
         }
-        // 素材逐项行与旧字段同事务双写（过渡期）：请求携带的三类列表全量替换。
-        assetService.replaceAssets(listingId,
-                buyerAssetItems(request.imageUrls(), request.floorPlanUrls(), request.videoUrls()),
-                BUYER_ASSET_TYPES, currentActorUserId());
-        outbox.publishCurrent(listingId);
-        log.info("更新房源成功，listingId={}，version={}", listingId, entity.getVersion());
-        return toDetail(entity);
+        String eventId = outbox.publishCurrent(id).eventId();
+        if (correctionHistory.append(changeId, id, actor, previous, next, correction.history.toString(), eventId) != 1) {
+            throw new IllegalStateException("Missing listing correction history");
+        }
     }
 
     /**
@@ -551,6 +599,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     @Transactional(rollbackFor = Exception.class)
     public Integer registerLegacyAssets(Long listingId) {
         requireOperation("listing.assets.bind.own");
+        outbox.lock(listingId);
         ListingEntity entity = requireListing(listingId);
         requireOwner(entity, "listing.assets.bind.own", "listing.assets.bind.all");
         int registered = assetService.registerLegacyAssets(listingId, currentActorUserId());
@@ -562,17 +611,34 @@ public class ListingManagementServiceImpl implements ListingManagementService {
      * 退役单条素材（受权操作 listing.assets.bind.own/.all + requireOwner，逻辑删除）。
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
-    public void retireAsset(Long assetId) {
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+    public void retireAsset(Long assetId, long expectedVersion) {
         requireOperation("listing.assets.bind.own");
         ListingAssetEntity asset = assetService.getAsset(assetId);
-        if (asset == null) {
-            throw new IllegalArgumentException("素材不存在: " + assetId);
-        }
-        ListingEntity entity = requireListing(asset.getListingId());
-        requireOwner(entity, "listing.assets.bind.own", "listing.assets.bind.all");
+        if (asset == null) throw new RagException(RagErrorCode.NOT_FOUND);
+        long listingId = asset.getListingId();
+        outbox.lock(listingId);
+        ListingEntity entity = requireListing(listingId);
+        requireOwner(entity, "listing.assets.bind.own", null);
+        requireCorrectionVersion(entity, expectedVersion);
+        var active = assetService.getAsset(assetId);
+        if (active == null || !Objects.equals(active.getListingId(), listingId)) throw new RagException(RagErrorCode.NOT_FOUND);
+        var correction = new ListingCorrection(entity, new ListingCorrectionRequest(expectedVersion, Map.of()), true);
+        var group = ListingCorrection.AssetGroup.forType(active.getAssetType());
+        var before = group == null ? List.of(active) : group.select(assetService.listAssets(listingId, null));
         assetService.retireAsset(assetId);
-        log.info("退役房源素材成功，assetId={}，listingId={}", assetId, asset.getListingId());
+        var after = before.stream().filter(row -> !row.getId().equals(assetId)).toList();
+        correction.assetDifference(group == null ? "protectedAssetIds" : group.audit, before, after);
+        if (group != null && "ACTIVE".equals(active.getStatus()) && "BUYER".equals(active.getVisibility())) {
+            String legacy = group.column.apply(entity);
+            if (legacy != null && after.stream().noneMatch(row -> active.getStorageKey().equals(row.getStorageKey())
+                    && "ACTIVE".equals(row.getStatus()) && "BUYER".equals(row.getVisibility()))) {
+                var kept = Arrays.stream(legacy.split(",")).map(String::trim)
+                        .filter(key -> !key.equals(active.getStorageKey())).toList();
+                correction.update.set(group.column, listingConverter.joinValues(kept));
+            }
+        }
+        commitCorrection(entity, correction, currentActorUserId());
     }
 
     /**
@@ -617,28 +683,10 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         return toBuyerView(entity);
     }
 
-    /**
-     * 绑定房源资源：委托 ListingAssetService 逐项写入/替换素材行（IMAGE/FLOOR_PLAN/VIDEO → BUYER），
-     * 旧 listing_info 的 image_urls 等字段保留兼容写入（同事务双写，过渡期）；
-     * 详情响应的素材数组从 listing_asset 读取。storageKey 保留原值，服务端不抓取任何 URL。
-     */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public ListingDetailResponse bindAssets(Long listingId, ListingAssetBindRequest request) {
-        requireOperation("listing.assets.bind.own");
-        outbox.lock(listingId);
-        ListingEntity entity = requireListing(listingId);
-        requireOwner(entity, "listing.assets.bind.own", "listing.assets.bind.all");
-        entity.setImageUrls(listingConverter.joinValues(request.imageUrls()));
-        entity.setFloorPlanUrls(listingConverter.joinValues(request.floorPlanUrls()));
-        entity.setVideoUrls(listingConverter.joinValues(request.videoUrls()));
-        listingDomainService.updateById(entity);
-        assetService.replaceAssets(listingId,
-                buyerAssetItems(request.imageUrls(), request.floorPlanUrls(), request.videoUrls()),
-                BUYER_ASSET_TYPES, currentActorUserId());
-        outbox.publishCurrent(listingId);
-        log.info("绑定房源媒资成功，listingId={}", listingId);
-        return toDetail(entity);
+    public ListingDetailResponse bindAssets(Long listingId, ListingCorrectionRequest request) {
+        return correctListing(listingId, request, true);
     }
 
     /**
@@ -662,7 +710,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
             }
             entity.setVerificationRemark(remark);
         }
-        listingDomainService.updateById(entity);
+        updateWithVersion(entity);
         outbox.publishCurrent(listingId);
         log.info("完成房源 OCR 识别（模拟 OCR 占位，非真实识别），listingId={}", listingId);
         return toDetail(entity);
@@ -670,7 +718,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
 
     /**
      * 核验房源真实性（内部人工登记核验，非第三方权属核验）：
-     * 核验通过时同时调用 saveCertificate 加密保存证号（同事务置空明文）；
+     * 本次存在证号时始终加密保存（同事务置空明文），不因核验资料不全降级写明文；
      * 证号来源优先请求值，其次实体明文，最后已加密密文的解密值（支持加密后重复核验）。
      */
     @Override
@@ -683,9 +731,6 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         String certificateNo = StringUtils.hasText(request.certificateNo()) ? request.certificateNo()
                 : StringUtils.hasText(entity.getCertificateNo()) ? entity.getCertificateNo()
                 : privateInfo.readCertificate(listingId);
-        if (StringUtils.hasText(certificateNo)) {
-            entity.setCertificateNo(certificateNo);
-        }
         if (StringUtils.hasText(request.ownerName())) {
             entity.setOwnerName(request.ownerName());
         }
@@ -696,10 +741,12 @@ public class ListingManagementServiceImpl implements ListingManagementService {
                 ? ListingVerificationStatusEnum.VERIFIED.name()
                 : ListingVerificationStatusEnum.FAILED.name());
         entity.setVerificationRemark(verified ? "内部人工登记核验通过（非第三方权属核验）" : "证号或业主信息缺失，校验失败");
-        listingDomainService.updateById(entity);
-        if (verified) {
+        if (StringUtils.hasText(certificateNo)) {
             privateInfo.saveCertificate(listingId, certificateNo);
         }
+        // 存量明文先用于上述核验及加密；实体随后也不携带证号参与主表更新。
+        entity.setCertificateNo(null);
+        updateWithVersion(entity);
         outbox.publishCurrent(listingId);
         log.info("完成房源真实性核验，listingId={}，status={}", listingId, entity.getVerificationStatus());
         return toDetail(entity);
@@ -724,8 +771,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
      * 素材仅 BUYER 可见且 ACTIVE 状态；askingPriceYuan 为 CNY 元（asking 为空的存量行回退 total_price×10000）。
      */
     private ListingBuyerViewResponse toBuyerView(ListingEntity entity) {
-        BigDecimal askingPriceYuan = entity.getAskingPriceYuan() != null ? entity.getAskingPriceYuan()
-                : entity.getTotalPrice() != null ? entity.getTotalPrice().multiply(YUAN_PER_WAN) : null;
+        BigDecimal askingPriceYuan = ListingConverter.askingPriceYuan(entity);
         List<ListingAssetView> assets = new ArrayList<>();
         for (ListingAssetEntity asset : assetService.listAssets(entity.getId(), "BUYER")) {
             if (!"ACTIVE".equals(asset.getStatus())) {
@@ -828,13 +874,12 @@ public class ListingManagementServiceImpl implements ListingManagementService {
      */
     private void updateWithVersion(ListingEntity entity) {
         long oldVersion = versionOf(entity);
+        if (oldVersion == Long.MAX_VALUE) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
+        var update = new LambdaUpdateWrapper<ListingEntity>().eq(ListingEntity::getId, entity.getId());
+        if (entity.getVersion() == null) update.isNull(ListingEntity::getVersion);
+        else update.eq(ListingEntity::getVersion, oldVersion);
         entity.setVersion(oldVersion + 1L);
-        boolean updated = listingDomainService.update(entity, new LambdaUpdateWrapper<ListingEntity>()
-                .eq(ListingEntity::getId, entity.getId())
-                .eq(ListingEntity::getVersion, oldVersion));
-        if (!updated) {
-            throw new IllegalStateException("房源版本冲突，请刷新后重试: " + entity.getId());
-        }
+        if (!listingDomainService.update(entity, update)) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
     }
 
     /**
@@ -980,7 +1025,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     private void requireMcpOwner(ListingEntity entity, String ownOperation, String allOperation) {
         var verified = com.bkanent.common.mcp.authz.McpAuthorizationScope.requireCurrent();
         var context = verified.context();
-        if (context.allowedOperations().contains(allOperation)) {
+        if (allOperation != null && context.allowedOperations().contains(allOperation)) {
             return;
         }
         if (!context.allowedOperations().contains(ownOperation)) {

@@ -3,7 +3,8 @@ package com.bkanent.listing.controller;
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.common.model.HealthStatusDTO;
 import com.bkanent.common.model.ListingDTO;
-import com.bkanent.listing.model.ListingAssetBindRequest;
+import com.bkanent.common.rag.RagErrorCode;
+import com.bkanent.listing.model.ListingCorrectionRequest;
 import com.bkanent.listing.model.ListingBuyerSearchQuery;
 import com.bkanent.listing.model.ListingBuyerSearchResponse;
 import com.bkanent.listing.model.ListingBuyerViewResponse;
@@ -14,7 +15,10 @@ import com.bkanent.listing.model.ListingStatusUpdateRequest;
 import com.bkanent.listing.model.ListingUpsertRequest;
 import com.bkanent.listing.model.ListingVerifyRequest;
 import com.bkanent.listing.service.ListingManagementService;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -22,6 +26,7 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
@@ -46,7 +51,8 @@ public class ListingController {
     }
 
     @PutMapping("/{id}")
-    public ApiResponse<ListingDetailResponse> update(@PathVariable(name = "id") Long id, @RequestBody ListingUpsertRequest request) {
+    public ApiResponse<ListingDetailResponse> update(@PathVariable(name = "id") Long id,
+                                                       @RequestBody ListingCorrectionRequest request) {
         return ApiResponse.ok(listingManagementService.updateListing(id, request));
     }
 
@@ -95,7 +101,7 @@ public class ListingController {
 
     @PutMapping("/{id}/assets")
     public ApiResponse<ListingDetailResponse> bindAssets(@PathVariable(name = "id") Long id,
-                                                         @RequestBody ListingAssetBindRequest request) {
+                                                         @RequestBody ListingCorrectionRequest request) {
         return ApiResponse.ok(listingManagementService.bindAssets(id, request));
     }
 
@@ -105,8 +111,9 @@ public class ListingController {
     }
 
     @DeleteMapping("/assets/{assetId}")
-    public ApiResponse<Void> retireAsset(@PathVariable(name = "assetId") Long assetId) {
-        listingManagementService.retireAsset(assetId);
+    public ApiResponse<Void> retireAsset(@PathVariable(name = "assetId") Long assetId,
+                                         @RequestParam(name = "expectedVersion") long expectedVersion) {
+        listingManagementService.retireAsset(assetId, expectedVersion);
         return ApiResponse.ok(null);
     }
 
@@ -146,5 +153,11 @@ public class ListingController {
     @GetMapping("/health")
     public ApiResponse<HealthStatusDTO> health() {
         return ApiResponse.ok(new HealthStatusDTO("listing-master-service", "UP", "1.0.0-SNAPSHOT"));
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    public ApiResponse<Void> malformedBody() {
+        return ApiResponse.fail(RagErrorCode.INVALID_ARGUMENT.name(), RagErrorCode.INVALID_ARGUMENT.name());
     }
 }

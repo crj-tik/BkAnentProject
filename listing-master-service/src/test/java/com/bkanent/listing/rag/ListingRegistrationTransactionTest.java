@@ -1,5 +1,6 @@
 package com.bkanent.listing.rag;
 
+import com.bkanent.listing.mapper.ListingCorrectionRecordMapper;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.bkanent.common.authz.*;
@@ -89,7 +90,7 @@ class ListingRegistrationTransactionTest extends ListingApplicationH2Fixture {
         var management = new ListingManagementServiceImpl(domain, new ListingConverter(), null,
                 new ListingKnowledgeDocumentAssembler(), outbox, identity,
                 session.getMapper(ListingPriceRecordMapper.class), history, receipts, customer, assets,
-                privateInfo, tx.getTransactionManager());
+                privateInfo, tx.getTransactionManager(), mock(ListingCorrectionRecordMapper.class));
         authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var ingress = new ListingAuthorizationProperties();
         ingress.setEnabled(true);

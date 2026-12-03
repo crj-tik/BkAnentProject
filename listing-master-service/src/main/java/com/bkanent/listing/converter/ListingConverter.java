@@ -6,6 +6,7 @@ import com.bkanent.listing.entity.ListingEntity;
 import com.bkanent.listing.model.ListingDetailResponse;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -72,8 +73,16 @@ public class ListingConverter {
                 entity.getVerificationRemark(),
                 entity.getCreatedAt(),
                 entity.getUpdatedAt(),
-                entity.getVersion()
+                entity.getVersion(),
+                entity.getDescription(),
+                askingPriceYuan(entity)
         );
+    }
+
+    public static BigDecimal askingPriceYuan(ListingEntity entity) {
+        if (entity.getAskingPriceYuan() != null) return entity.getAskingPriceYuan();
+        BigDecimal wan = entity.getTotalPrice();
+        return wan == null ? null : wan.movePointRight(4).setScale(2);
     }
 
     /**

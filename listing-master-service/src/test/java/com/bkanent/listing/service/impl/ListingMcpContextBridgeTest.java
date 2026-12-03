@@ -1,5 +1,6 @@
 package com.bkanent.listing.service.impl;
 
+import com.bkanent.listing.mapper.ListingCorrectionRecordMapper;
 import com.bkanent.common.authz.AuthorizationContext;
 import com.bkanent.common.authz.AuthorizationStatus;
 import com.bkanent.common.authz.AuthzException;
@@ -89,7 +90,7 @@ class ListingMcpContextBridgeTest {
                 mock(com.bkanent.listing.customer.CustomerProfileVerifyClient.class),
                 mock(com.bkanent.listing.service.ListingAssetService.class),
                 mock(com.bkanent.listing.service.ListingPrivateInfoService.class),
-                mock(PlatformTransactionManager.class));
+                mock(PlatformTransactionManager.class), mock(ListingCorrectionRecordMapper.class));
     }
 
     private static ListingEntity listing(long id, long brokerId, String status) {

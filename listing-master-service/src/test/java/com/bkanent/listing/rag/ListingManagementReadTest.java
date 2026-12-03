@@ -1,5 +1,6 @@
 package com.bkanent.listing.rag;
 
+import com.bkanent.listing.mapper.ListingCorrectionRecordMapper;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
@@ -44,7 +45,7 @@ class ListingManagementReadTest {
                 mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class),
                 mock(ListingCommandReceiptService.class), mock(CustomerProfileVerifyClient.class),
                 mock(ListingAssetService.class), mock(ListingPrivateInfoService.class),
-                mock(PlatformTransactionManager.class));
+                mock(PlatformTransactionManager.class), mock(ListingCorrectionRecordMapper.class));
         controller = new ListingController(service);
         insert(1L, 82L, 123L, "PENDING_REVIEW", 0);
         insert(2L, 41L, null, "OFFLINE", 0);

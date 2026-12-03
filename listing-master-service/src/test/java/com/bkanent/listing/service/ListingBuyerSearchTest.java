@@ -1,5 +1,6 @@
 package com.bkanent.listing.service;
 
+import com.bkanent.listing.mapper.ListingCorrectionRecordMapper;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.AuthRagPrincipal;
 import com.bkanent.common.rag.RagErrorCode;
@@ -57,7 +58,7 @@ class ListingBuyerSearchTest {
                 mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class),
                 mock(ListingCommandReceiptService.class), mock(CustomerProfileVerifyClient.class),
                 assets, new ListingPrivateInfoServiceImpl(fixture.privateInfoMapper, fixture.newDomainService(), properties),
-                mock(PlatformTransactionManager.class));
+                mock(PlatformTransactionManager.class), mock(ListingCorrectionRecordMapper.class));
     }
 
     @AfterEach

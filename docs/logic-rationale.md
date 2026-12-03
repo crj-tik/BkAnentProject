@@ -2186,3 +2186,13 @@
 **代码位置**：[登记事务](../listing-master-service/src/main/java/com/bkanent/listing/service/impl/ListingManagementServiceImpl.java)、[专用核验合同](../common/src/main/java/com/bkanent/common/rag/ListingRegistrationOwnerVerifyRequest.java)、[Customer 提供方](../customer-service/src/main/java/com/bkanent/customer/rpc/CustomerProfileVerifyRpcServiceImpl.java)。
 
 **关联**：LR-197、LR-232、KI-288、KI-318。
+
+## LR-234 在售资料按当前版本校正，元价和万元投影精确同步
+
+**结论** 当前负责人提交所见版本及需要修改的字段。省略字段保留，素材数组按类型替换。房源更新与价格流水、字段变更流水和索引事件同事务生效。
+
+**根因** 以加载时数据库的版本比较更新，无法识别页面数据是否过期。元价主列保留两位小数，万元兼容列用六位以保留分精度，避免整万元限制或双写舍入。素材流水引用历史行 ID，证号等受保护值只标记变更。产权证号在独立私有表加密，主表列仅兼容读取历史。
+
+**代码位置** [校正事务](../listing-master-service/src/main/java/com/bkanent/listing/service/impl/ListingManagementServiceImpl.java)、[字段与计量校验](../listing-master-service/src/main/java/com/bkanent/listing/service/impl/ListingCorrection.java)、[受管迁移 860](../sql/migrations/20261202_listing_correction.sql)。
+
+**关联** LR-176、LR-197、LR-233、KI-288、KI-319。

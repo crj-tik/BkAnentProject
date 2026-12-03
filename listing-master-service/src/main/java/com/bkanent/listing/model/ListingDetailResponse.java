@@ -59,6 +59,8 @@ public record ListingDetailResponse(
         /** 业务属性：updatedAt。 */
         LocalDateTime updatedAt,
         /** Business row version for conditional management commands, not the index revision. */
-        Long version
+        Long version,
+        String description,
+        BigDecimal askingPriceYuan
 ) {
 }
