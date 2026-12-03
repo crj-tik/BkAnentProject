@@ -7,6 +7,20 @@ public final class AsyncRunStatus {
         return "COMPLETED".equalsIgnoreCase(status) || "FAILED".equalsIgnoreCase(status)
                 || "CANCELED".equalsIgnoreCase(status) || "CANCELLED".equalsIgnoreCase(status);
     }
+    /** Legacy runner outcomes use the same terminal semantics in the ledger and SSE. */
+    public static String resultEventSuffix(String status) {
+        if ("COMPLETED".equalsIgnoreCase(status)) {
+            return ".completed";
+        }
+        if ("FAILED".equalsIgnoreCase(status)) {
+            return ".failed";
+        }
+        if (terminal(status)) {
+            return ".cancelled";
+        }
+        return ".status";
+    }
+
     public static boolean suspended(String status) {
         return "WAITING_USER_INPUT".equalsIgnoreCase(status) || "WAITING_USER_APPROVAL".equalsIgnoreCase(status);
     }

@@ -10,6 +10,7 @@ import com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowStatusResponse
 import com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowView;
 import com.bkanent.agent.model.distributed.SupervisorTaskRequest;
 import com.bkanent.agent.model.distributed.SupervisorTaskResponse;
+import com.bkanent.agent.orchestration.AsyncRunStatus;
 import com.bkanent.agent.stream.SessionStreamService;
 import com.bkanent.common.agent.SessionStreamEvent;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -346,21 +347,25 @@ public class SupervisorAsyncWorkflowService {
             }
             entity.setResultJson(writeJson(result));
             entity.setStatus(result.status());
-            entity.setFinishedAtMs(System.currentTimeMillis());
+            boolean terminal = AsyncRunStatus.terminal(result.status());
+            entity.setFinishedAtMs(terminal ? System.currentTimeMillis() : null);
             entity.setErrorMessage(null);
             entity.setLeaseOwner(null);
             entity.setLeaseUntilMs(null);
             if (!completeWorkflow(entity, leaseOwner)) {
                 return;
             }
-            publish(entity.getSessionId(), entity.getTaskId(), "supervisor-agent", "supervisor.workflow_async.completed", Map.of(
+            publish(entity.getSessionId(), entity.getTaskId(), "supervisor-agent", "supervisor.workflow_async"
+                    + AsyncRunStatus.resultEventSuffix(entity.getStatus()), Map.of(
                     "asyncWorkflowId", entity.getAsyncWorkflowId(),
                     "status", entity.getStatus(),
                     "userId", entity.getUserId() == null ? "" : entity.getUserId(),
                     "stage", "async_workflow",
                     "durationMs", elapsed(entity)
             ), entity.getTraceId());
-            agentMetricsService.recordAsyncWorkflow(entity.getStatus(), elapsed(entity));
+            if (terminal) {
+                agentMetricsService.recordAsyncWorkflow(entity.getStatus(), elapsed(entity));
+            }
         } catch (Exception exception) {
             entity = findEntity(asyncWorkflowId);
             if (entity == null || Integer.valueOf(1).equals(entity.getCancelRequested())
@@ -589,6 +594,6 @@ public class SupervisorAsyncWorkflowService {
     }
 
     private boolean isTerminal(String status) {
-        return com.bkanent.agent.orchestration.AsyncRunStatus.terminal(status);
+        return AsyncRunStatus.terminal(status);
     }
 }

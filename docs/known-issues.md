@@ -2325,6 +2325,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **2026-12-03 在售纯文案切片**：结构化 A2A 的等待状态有独立非终态产物；草稿待办在既有会话 SSE 发布不带草稿正文的等待事件，不发工作流成功。此切片不经过旧异步任务/工作流包装器，原问题仍开放。见 LR-237。
 
+**旧异步包装器修复切片**：任务与工作流在租约围栏内保存执行结果后，等待输入或审批发布非终态 `.status` 且清空 `finished_at_ms`；只有成功发布 `.completed`，失败和取消分别发布各自终态。目标环境仍须联验审批恢复后外层账本、SSE 和 Studio 投影；不与 KI-277 通知兼容问题合并。
+
 ## KI-284 [OPEN·P2] Studio 命令 Schema 未按动作约束必填输入
 
 **发现日期与依据**：2026-11-23。`docs/contracts/studio-v2.schema.json` 的 `$defs.command` 只要求 `requestId`、`actionId`、`expectedContextRevision`，没有用动作变体约束 `input` 和 `artifactRefs`。`StudioCommandService.execute` 分别处理候选展开、房源比较和发布计划，按动作读取不同的必要字段。

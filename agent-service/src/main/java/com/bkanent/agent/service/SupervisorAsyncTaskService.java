@@ -10,6 +10,7 @@ import com.bkanent.agent.model.distributed.SupervisorAsyncTaskStatusResponse;
 import com.bkanent.agent.model.distributed.SupervisorAsyncTaskView;
 import com.bkanent.agent.model.distributed.SupervisorTaskRequest;
 import com.bkanent.agent.model.distributed.SupervisorTaskResponse;
+import com.bkanent.agent.orchestration.AsyncRunStatus;
 import com.bkanent.agent.registry.AgentRegistry;
 import com.bkanent.agent.registry.RegisteredAgentDescriptor;
 import com.bkanent.agent.stream.SessionStreamService;
@@ -296,14 +297,16 @@ public class SupervisorAsyncTaskService {
             }
             entity.setResultJson(writeJson(result));
             entity.setStatus(result.status());
-            entity.setFinishedAtMs(System.currentTimeMillis());
+            boolean terminal = AsyncRunStatus.terminal(result.status());
+            entity.setFinishedAtMs(terminal ? System.currentTimeMillis() : null);
             entity.setErrorMessage(null);
             entity.setLeaseOwner(null);
             entity.setLeaseUntilMs(null);
             if (!completeTask(entity, leaseOwner)) {
                 return;
             }
-            publish(entity.getSessionId(), entity.getTaskId(), entity.getSelectedAgentId(), "supervisor.async.completed", Map.of(
+            publish(entity.getSessionId(), entity.getTaskId(), entity.getSelectedAgentId(), "supervisor.async"
+                    + AsyncRunStatus.resultEventSuffix(entity.getStatus()), Map.of(
                     "asyncTaskId", entity.getAsyncTaskId(),
                     "mode", entity.getMode(),
                     "status", entity.getStatus(),
@@ -311,7 +314,9 @@ public class SupervisorAsyncTaskService {
                     "stage", "async_task",
                     "durationMs", elapsed(entity)
             ), entity.getTraceId());
-            agentMetricsService.recordAsyncTask(entity.getMode(), entity.getStatus(), elapsed(entity));
+            if (terminal) {
+                agentMetricsService.recordAsyncTask(entity.getMode(), entity.getStatus(), elapsed(entity));
+            }
         } catch (Exception exception) {
             if (!retryOrFail(entity, exception, leaseOwner)) {
                 return;
@@ -576,6 +581,6 @@ public class SupervisorAsyncTaskService {
     }
 
     private boolean isTerminal(String status) {
-        return com.bkanent.agent.orchestration.AsyncRunStatus.terminal(status);
+        return AsyncRunStatus.terminal(status);
     }
 }
