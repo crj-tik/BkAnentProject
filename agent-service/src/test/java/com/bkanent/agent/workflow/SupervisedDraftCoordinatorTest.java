@@ -200,6 +200,86 @@ class SupervisedDraftCoordinatorTest {
         }
     }
 
+    @Test
+    void recoveryKeepsCommittedPriceRevisionEvenIfItsReviewHasExpired() throws Exception {
+        var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        try {
+            var jdbc = new JdbcTemplate(db);
+            var store = new SupervisedDraftStore(jdbc, json, new DataSourceTransactionManager(db));
+            var hashes = new OrchestrationStore(jdbc, json);
+            var coordinator = new SupervisedDraftCoordinator(store, hashes, json, transport, stream, clock);
+            when(transport.configured()).thenReturn(true);
+            var oldDraft = json.readTree("""
+                    {"ref":{"contentId":"mwd-1","revision":1,"contentHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                     "listingSnapshot":{"listingRef":{"sourceSystem":"legacy-local","sourceId":"21"},"sourceRevision":"listing-v1",
+                     "contentHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","status":"ON_SALE",
+                     "askingPrice":{"amount":"3000000.00","currency":"CNY"},"observedAt":"2026-12-03T08:00:00Z"},
+                     "title":"Before","body":"Previous price","assetRefs":[],"assetHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+                    """);
+            var newDraft = (com.fasterxml.jackson.databind.node.ObjectNode) oldDraft.deepCopy();
+            newDraft.put("title", "Updated").put("body", "Updated price");
+            ((com.fasterxml.jackson.databind.node.ObjectNode) newDraft.path("ref")).put("revision", 2).put("contentHash", "b".repeat(64));
+            var decision = json.readTree("""
+                    {"decision":"UPDATE_DRAFT_PRICE","answers":{"title":"Updated","body":"Updated price"}}
+                    """);
+            var root = json.createObjectNode().put("action", "marketing.draft.submit").put("messageId", "submit-old");
+            var resume = json.readTree("""
+                    {"schemaVersion":"1.0","contractVersion":"1.0","kind":"RESUME_DOMAIN","targetAgent":"marketing-agent",
+                     "sourceAgent":"supervisor","action":"marketing.draft.submit","workflowId":"draft-run","messageId":"resume-old",
+                     "inReplyTo":"wait-old","sentAt":"2026-12-03T08:00:00Z","payload":{"agentTaskId":"submit-old","dependencyId":"old-listing",
+                     "outcome":{"messageId":"listing-result","status":"SUCCEEDED","payload":{"status":"AVAILABLE","snapshot":{
+                     "listingId":"21","listingVersion":"listing-v2","contentHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                     "listingStatus":"ON_SALE","askingPriceYuan":"3200000.00","observedAt":"2026-12-03T08:00:00Z",
+                     "facts":{"title":"House","layout":"Two bedrooms","areaSquareMetres":"80"}}}}}}
+                    """);
+            String fingerprint = new com.bkanent.common.a2a.workflow.WorkflowContractRegistry()
+                    .fingerprint("marketing-agent", "marketing.draft.submit", "1.0");
+            long now = clock.millis();
+            store.atomic(() -> {
+                store.register(RUN, ACTOR, SESSION, now);
+                var row = store.find(ACTOR, RUN, true);
+                var state = new SupervisedDraftStore.State("RECOVERY_REQUIRED", oldDraft, null,
+                        new SupervisedDraftStore.Call(resume, null, decision), root, fingerprint, null, null, null, null);
+                store.insertReceipt(RUN, "lost-decision", "a".repeat(64), "marketing.draft.review.own");
+                store.claim(row, "lost-decision", state, "fixture-lease", now + 1000, now);
+                store.release(RUN, "fixture-lease");
+                return null;
+            });
+            when(transport.exchange(eq("marketing-agent"), anyString(), anyString(), eq(SESSION), any())).thenAnswer(call -> {
+                JsonNode outgoing = call.getArgument(4);
+                boolean replay = "RESUME_DOMAIN".equals(outgoing.path("kind").asText());
+                if (replay) assertThat(outgoing).isEqualTo(resume);
+                else assertThat(outgoing.at("/payload/draft")).isEqualTo(newDraft.path("ref"));
+                var response = json.createObjectNode().put("schemaVersion", "1.0").put("contractVersion", "1.0")
+                        .put("kind", "RESULT").put("messageId", replay ? "expired-review" : "fresh-review")
+                        .put("workflowId", RUN).put("inReplyTo", outgoing.path("messageId").asText())
+                        .put("sentAt", clock.instant().toString()).put("sourceAgent", "marketing-agent").put("targetAgent", "supervisor")
+                        .put("action", "marketing.draft.submit").put("status", "WAITING_HUMAN");
+                var payload = response.putObject("payload").put("challengeId", replay ? "old-challenge" : "new-challenge")
+                        .put("humanAction", "marketing.review-draft").put("expiresAt", Instant.ofEpochMilli(now + (replay ? -1 : 1000)).toString());
+                payload.putObject("subject").put("resourceType", "marketing-draft").put("resourceId", "mwd-1").put("revision", "2");
+                payload.putArray("allowedDecisions").add("APPROVE");
+                payload.putObject("view").set("draft", newDraft);
+                return response;
+            });
+            var result = command(coordinator, hashes, "lost-decision", json.createObjectNode().put("type", "RECOVER"), "marketing.draft.review.own");
+            assertThat(result.at("/failure/code").textValue()).isEqualTo("DRAFT_APPROVAL_EXPIRED");
+            assertThat(result.at("/draft/ref/revision").intValue()).isEqualTo(2);
+            assertThat(result.has("approvalId")).isFalse();
+            assertThat(view(coordinator, ACTOR, WRITE).at("/draft/ref/revision").intValue()).isEqualTo(2);
+            try (var ignored = AgentAuthorizationScope.open(reader(WRITE))) {
+                assertThat(coordinator.recent(ACTOR, 1, 20).get(0).path("revision").intValue()).isEqualTo(2);
+            }
+            var submit = json.createObjectNode().put("type", "SUBMIT");
+            submit.set("draft", newDraft.path("ref"));
+            submit.putArray("selectedAssets");
+            assertThat(command(coordinator, hashes, "submit-new", submit).path("status").textValue()).isEqualTo("WAITING_HUMAN");
+        } finally {
+            db.shutdown();
+        }
+    }
+
     private JsonNode view(SupervisedDraftCoordinator coordinator, String actor, String... operations) throws Exception {
         try (var ignored = AgentAuthorizationScope.open(reader(operations))) {
             return coordinator.get(actor, RUN);
@@ -217,13 +297,18 @@ class SupervisedDraftCoordinatorTest {
     }
 
     private JsonNode command(SupervisedDraftCoordinator coordinator, OrchestrationStore hashes, String id, JsonNode command) throws Exception {
+        return command(coordinator, hashes, id, command, WRITE);
+    }
+
+    private JsonNode command(SupervisedDraftCoordinator coordinator, OrchestrationStore hashes, String id, JsonNode command,
+                             String operation) throws Exception {
         var entry = mock(AgentAuthorizationScope.Entry.class);
         var session = mock(AuthorizationSession.class);
         var context = mock(AuthorizationContext.class);
         var binding = mock(ExecutionBinding.class);
         when(entry.session()).thenReturn(session);
         when(session.context()).thenReturn(context);
-        when(context.allowedOperations()).thenReturn(List.of(WRITE, LISTING_READ));
+        when(context.allowedOperations()).thenReturn(List.of(operation, LISTING_READ));
         when(context.runId()).thenReturn(RUN);
         when(context.sessionId()).thenReturn(SESSION);
         String digest = hashes.hash(hashes.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", ACTOR,

@@ -223,7 +223,9 @@
 
 **代码位置**：`SupervisorToolLoopRunner`、`ApprovalResumeClaimStore.completeRecovered`、`AgentOrchestratorService`、`SupervisorToolLoopGraph.await/executeCall`。执行前检查原 run 租约与取消事实，队列/期限有界；工具完成事实先落库，SSE 故障不会改判 OUTCOME_UNKNOWN。
 
-**关联**：LR-15、LR-18、LR-22；KI-2。
+**异步外层补记**：已授权的状态查询可将仍待审批的任务或工作流行补到原运行的耐久终态。回调重放可能返回下一次审批之前的状态，实例缓存也可能过时，因此不能用二者更新外层账本。读取最新检查点并通过既有输出来源复核后，写入时再次限定原归属、版本和执行租约；只有写成功的一方尝试发送终态事件。事件和账本非原子，未送达不撤销账本结果，也不触发重新审批。实现见 `SupervisorDurableRunProjection` 与两个异步服务。
+
+**关联**：LR-15、LR-18、LR-22；KI-2、KI-283。
 
 ## LR-24 技能目录更新与执行快照分离
 
@@ -2239,4 +2241,6 @@
 
 **本人草稿发现与办理分离**：近期列表先用签名登录人过滤，再分页，只投影打开草稿所需的运行编号、状态、更新时间和已保存的标题／修订。不带正文、会话、待办或恢复 ID；待办失效按当前时间呈现。否则用审批待办充当工作列表会遗失尚未送审或待恢复的草稿，用执行快照充当列表又会透露多余信息。实现见 [Supervisor 草稿入口](../agent-service/src/main/java/com/bkanent/agent/controller/SupervisedDraftController.java) 和 [草稿查询存储](../agent-service/src/main/java/com/bkanent/agent/workflow/SupervisedDraftStore.java)。
 
-**关联** LR-197、LR-236、LR-237、KI-114、KI-276、KI-292。
+**调价恢复保留已提交修订**：待办过期只使决定失效，不撤销营销域已保存的调价新修订。用原请求恢复时，只有通过来源、动作、原决定和新修订复核的回执才能推进 Supervisor 当前草稿；过期时不给审批 ID，允许按该修订重新送审。
+
+**关联** LR-197、LR-236、LR-237、KI-114、KI-276、KI-292、KI-322。

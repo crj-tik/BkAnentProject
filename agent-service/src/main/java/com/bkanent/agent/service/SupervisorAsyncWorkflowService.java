@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.bkanent.agent.config.DistributedAgentProperties;
 import com.bkanent.agent.entity.AgentAsyncWorkflowEntity;
+import com.bkanent.agent.graph.official.SupervisorDurableRunProjection;
+import com.bkanent.agent.graph.official.SupervisorDurableRunProjection.DurableCurrent;
 import com.bkanent.agent.mapper.AgentAsyncWorkflowMapper;
 import com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowCreateResponse;
 import com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowStatusResponse;
@@ -15,18 +17,25 @@ import com.bkanent.agent.stream.SessionStreamService;
 import com.bkanent.common.agent.SessionStreamEvent;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
-import org.springframework.stereotype.Service;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 
 @Service
 public class SupervisorAsyncWorkflowService {
+    private static final Logger LOGGER = LoggerFactory.getLogger(SupervisorAsyncWorkflowService.class);
+    private static final String WAITING_USER_APPROVAL = "WAITING_USER_APPROVAL";
+    private SupervisorDurableRunProjection durableRunProjection;
     private com.bkanent.agent.orchestration.SupervisorToolLoopRunner toolLoopRunner;
     @org.springframework.beans.factory.annotation.Autowired
     public void setToolLoopRunner(com.bkanent.agent.orchestration.SupervisorToolLoopRunner runner) { this.toolLoopRunner = runner; }
@@ -61,6 +70,11 @@ public class SupervisorAsyncWorkflowService {
         this.objectMapper = objectMapper;
         this.distributedAgentProperties = distributedAgentProperties;
         this.executor = supervisorAsyncExecutor;
+    }
+
+    @Autowired
+    public void setDurableRunProjection(SupervisorDurableRunProjection projection) {
+        this.durableRunProjection = projection;
     }
 
     @PostConstruct
@@ -130,15 +144,7 @@ public class SupervisorAsyncWorkflowService {
         if (entity == null) {
             return null;
         }
-        agentPermissionService.assertCanManageAsyncResource(
-                userId,
-                entity.getUserId(),
-                entity.getSessionId(),
-                entity.getTaskId(),
-                entity.getTraceId(),
-                "async workflow query"
-        );
-        return toStatusResponse(entity);
+        return queryAuthorizedStatus(entity, userId, "async workflow query");
     }
 
     public SupervisorAsyncWorkflowView queryView(String asyncWorkflowId, String userId) {
@@ -146,23 +152,88 @@ public class SupervisorAsyncWorkflowService {
         if (entity == null) {
             return null;
         }
-        agentPermissionService.assertCanManageAsyncResource(
-                userId,
-                entity.getUserId(),
-                entity.getSessionId(),
-                entity.getTaskId(),
-                entity.getTraceId(),
-                "async workflow view"
-        );
-        toStatusResponse(entity);
+        assertCanQuery(entity, userId, "async workflow view");
+        var status = toStatusResponse(entity);
         return new SupervisorAsyncWorkflowView(
-                entity.getSessionId(),
-                entity.getTaskId(),
-                entity.getAsyncWorkflowId(),
-                entity.getStatus(),
-                entity.getErrorMessage(),
-                entity.getTraceId()
+                status.sessionId(),
+                status.taskId(),
+                status.asyncWorkflowId(),
+                status.status(),
+                status.errorMessage(),
+                status.traceId()
         );
+    }
+
+    private SupervisorAsyncWorkflowStatusResponse queryAuthorizedStatus(AgentAsyncWorkflowEntity entity,
+                                                                       String userId, String action) {
+        assertCanQuery(entity, userId, action);
+        DurableCurrent current = readCurrent(entity);
+        if (current != null && current.terminal() && isApprovalSuspended(entity)) {
+            if (persistResumedWorkflow(entity, current)) {
+                return toStatusResponse(entity, current, true);
+            }
+            // A cancellation, worker, or concurrent poll won. Never return the lost projection.
+            entity = findEntity(entity.getAsyncWorkflowId());
+            if (entity == null) {
+                return null;
+            }
+            assertCanQuery(entity, userId, action);
+            return toStatusResponse(entity, readCurrent(entity), true);
+        }
+        return toStatusResponse(entity, current, WAITING_USER_APPROVAL.equals(entity.getStatus()));
+    }
+
+    private void assertCanQuery(AgentAsyncWorkflowEntity entity, String userId, String action) {
+        agentPermissionService.assertCanManageAsyncResource(userId, entity.getUserId(), entity.getSessionId(),
+                entity.getTaskId(), entity.getTraceId(), action);
+    }
+
+    private boolean isApprovalSuspended(AgentAsyncWorkflowEntity entity) {
+        return WAITING_USER_APPROVAL.equals(entity.getStatus()) && !wasCancelled(entity)
+                && entity.getLeaseOwner() == null && entity.getLeaseUntilMs() == null;
+    }
+
+    private boolean persistResumedWorkflow(AgentAsyncWorkflowEntity entity, DurableCurrent current) {
+        String status = current.response().status();
+        String resultJson = writeJson(current.response());
+        long finishedAtMs = System.currentTimeMillis();
+        String previousResult = entity.getResultJson();
+        var update = new LambdaUpdateWrapper<AgentAsyncWorkflowEntity>()
+                .eq(AgentAsyncWorkflowEntity::getId, entity.getId())
+                .eq(AgentAsyncWorkflowEntity::getAsyncWorkflowId, entity.getAsyncWorkflowId())
+                .eq(AgentAsyncWorkflowEntity::getTaskId, entity.getTaskId())
+                .eq(AgentAsyncWorkflowEntity::getUserId, entity.getUserId())
+                .eq(AgentAsyncWorkflowEntity::getSessionId, entity.getSessionId())
+                .eq(AgentAsyncWorkflowEntity::getStatus, WAITING_USER_APPROVAL)
+                .isNull(AgentAsyncWorkflowEntity::getLeaseOwner)
+                .isNull(AgentAsyncWorkflowEntity::getLeaseUntilMs)
+                .and(wrapper -> wrapper.isNull(AgentAsyncWorkflowEntity::getCancelRequested)
+                        .or().eq(AgentAsyncWorkflowEntity::getCancelRequested, 0))
+                .isNull(previousResult == null, AgentAsyncWorkflowEntity::getResultJson)
+                .eq(previousResult != null, AgentAsyncWorkflowEntity::getResultJson, previousResult)
+                .eq(entity.getAttemptCount() != null, AgentAsyncWorkflowEntity::getAttemptCount, entity.getAttemptCount())
+                .eq(entity.getUpdatedAt() != null, AgentAsyncWorkflowEntity::getUpdatedAt, entity.getUpdatedAt())
+                .set(AgentAsyncWorkflowEntity::getStatus, status)
+                .set(AgentAsyncWorkflowEntity::getResultJson, resultJson)
+                .set(AgentAsyncWorkflowEntity::getErrorMessage, null)
+                .set(AgentAsyncWorkflowEntity::getFinishedAtMs, finishedAtMs)
+                .set(AgentAsyncWorkflowEntity::getNextAttemptAtMs, null);
+        if (agentAsyncWorkflowMapper.update(null, durableRunProjection.fenceTerminal(update,
+                entity.getTaskId(), entity.getUserId(), entity.getSessionId(), current)) != 1) {
+            return false;
+        }
+        entity.setStatus(status);
+        entity.setResultJson(resultJson);
+        entity.setErrorMessage(null);
+        entity.setFinishedAtMs(finishedAtMs);
+        // Subscribing alone does not reconcile. Owner polling records the terminal status and uses
+        // the existing session audit/replay path; event delivery cannot undo the persisted outcome.
+        try {
+            publishWorkflowOutcome(entity);
+        } catch (RuntimeException eventFailure) {
+            LOGGER.warn("Could not publish reconciled async workflow outcome for {}", entity.getAsyncWorkflowId(), eventFailure);
+        }
+        return true;
     }
 
     public SupervisorAsyncWorkflowStatusResponse cancelWorkflow(String asyncWorkflowId, String userId) {
@@ -355,17 +426,7 @@ public class SupervisorAsyncWorkflowService {
             if (!completeWorkflow(entity, leaseOwner)) {
                 return;
             }
-            publish(entity.getSessionId(), entity.getTaskId(), "supervisor-agent", "supervisor.workflow_async"
-                    + AsyncRunStatus.resultEventSuffix(entity.getStatus()), Map.of(
-                    "asyncWorkflowId", entity.getAsyncWorkflowId(),
-                    "status", entity.getStatus(),
-                    "userId", entity.getUserId() == null ? "" : entity.getUserId(),
-                    "stage", "async_workflow",
-                    "durationMs", elapsed(entity)
-            ), entity.getTraceId());
-            if (terminal) {
-                agentMetricsService.recordAsyncWorkflow(entity.getStatus(), elapsed(entity));
-            }
+            publishWorkflowOutcome(entity);
         } catch (Exception exception) {
             entity = findEntity(asyncWorkflowId);
             if (entity == null || Integer.valueOf(1).equals(entity.getCancelRequested())
@@ -430,6 +491,21 @@ public class SupervisorAsyncWorkflowService {
                 .set(AgentAsyncWorkflowEntity::getLeaseUntilMs, null)
                 .set(AgentAsyncWorkflowEntity::getNextAttemptAtMs, entity.getNextAttemptAtMs());
         return agentAsyncWorkflowMapper.update(null, update) > 0;
+    }
+
+    private void publishWorkflowOutcome(AgentAsyncWorkflowEntity entity) {
+        long durationMs = elapsed(entity);
+        publish(entity.getSessionId(), entity.getTaskId(), "supervisor-agent", "supervisor.workflow_async"
+                + AsyncRunStatus.resultEventSuffix(entity.getStatus()), Map.of(
+                "asyncWorkflowId", entity.getAsyncWorkflowId(),
+                "status", entity.getStatus(),
+                "userId", entity.getUserId() == null ? "" : entity.getUserId(),
+                "stage", "async_workflow",
+                "durationMs", durationMs
+        ), entity.getTraceId());
+        if (AsyncRunStatus.terminal(entity.getStatus())) {
+            agentMetricsService.recordAsyncWorkflow(entity.getStatus(), durationMs);
+        }
     }
 
     private long elapsed(AgentAsyncWorkflowEntity entity) {
@@ -550,20 +626,48 @@ public class SupervisorAsyncWorkflowService {
         );
     }
 
+    private DurableCurrent readCurrent(AgentAsyncWorkflowEntity entity) {
+        return durableRunProjection == null || wasCancelled(entity) ? null
+                : durableRunProjection.current(entity.getTaskId(), entity.getUserId(), entity.getSessionId());
+    }
+
+    private boolean wasCancelled(AgentAsyncWorkflowEntity entity) {
+        return entity.getCancelRequested() != null && entity.getCancelRequested() != 0;
+    }
+
     private SupervisorAsyncWorkflowStatusResponse toStatusResponse(AgentAsyncWorkflowEntity entity) {
-        if (toolLoopRunner != null && toolLoopRunner.hasRun(entity.getTaskId())) {
-            var current = toolLoopRunner.current(entity.getTaskId(), entity.getUserId());
-            entity.setStatus(current.status()); entity.setResultJson(writeJson(current));
+        return toStatusResponse(entity, readCurrent(entity), false);
+    }
+
+    private SupervisorAsyncWorkflowStatusResponse toStatusResponse(AgentAsyncWorkflowEntity entity, DurableCurrent current,
+                                                                   boolean requireFencedOutcome) {
+        String status = entity.getStatus();
+        String error = entity.getErrorMessage();
+        SupervisorTaskResponse result = null;
+        if (!wasCancelled(entity)) {
+            if (current == null) {
+                result = readResponse(entity.getResultJson());
+                if (result != null && (!Objects.equals(entity.getTaskId(), result.taskId())
+                        || !Objects.equals(entity.getSessionId(), result.sessionId()) || !Objects.equals(status, result.status())
+                        || (result.governanceMetadata() != null && result.governanceMetadata().containsKey("runnerVersion")))) {
+                    // Graph-backed output needs a current source authorization; do not expose its cached JSON.
+                    result = null;
+                }
+            } else if (current.response() != null) {
+                var projected = current.response();
+                if (!requireFencedOutcome || Objects.equals(status, projected.status())
+                        || (WAITING_USER_APPROVAL.equals(status) && entity.getLeaseOwner() == null && !current.terminal())) {
+                    status = projected.status();
+                    result = projected;
+                }
+            }
+            if (result == null && (StringUtils.hasText(entity.getResultJson())
+                    || current != null && current.response() == null) && !StringUtils.hasText(error)) {
+                error = "ASYNC_RESULT_UNAVAILABLE";
+            }
         }
-        return new SupervisorAsyncWorkflowStatusResponse(
-                entity.getSessionId(),
-                entity.getTaskId(),
-                entity.getAsyncWorkflowId(),
-                entity.getStatus(),
-                readResponse(entity.getResultJson()),
-                entity.getErrorMessage(),
-                entity.getTraceId()
-        );
+        return new SupervisorAsyncWorkflowStatusResponse(entity.getSessionId(), entity.getTaskId(),
+                entity.getAsyncWorkflowId(), status, result, error, entity.getTraceId());
     }
 
     private String writeJson(Object value) {

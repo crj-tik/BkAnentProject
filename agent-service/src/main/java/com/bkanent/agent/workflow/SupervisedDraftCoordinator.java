@@ -375,7 +375,8 @@ public final class SupervisedDraftCoordinator {
             return failed(state.draft(), "DRAFT_RESULT_INVALID");
         }
         long expires = Instant.parse(payload.path("expiresAt").asText()).toEpochMilli();
-        if (expires <= clock.millis()) return failed(state.draft(), "DRAFT_APPROVAL_EXPIRED");
+        // The returned revision may already be durable in Marketing even though its review expired.
+        if (expires <= clock.millis()) return failed(draft, "DRAFT_APPROVAL_EXPIRED");
         String originalApproval = "marketing.resolve-draft-price".equals(action) && decision != null
                 ? decision.path("originalApprovalId").textValue() : null;
         return new State("WAITING_HUMAN", draft, null, null, state.root(), state.fingerprint(), response,

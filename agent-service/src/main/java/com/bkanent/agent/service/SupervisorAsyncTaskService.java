@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.bkanent.agent.config.DistributedAgentProperties;
 import com.bkanent.agent.entity.AgentAsyncTaskEntity;
+import com.bkanent.agent.graph.official.SupervisorDurableRunProjection;
+import com.bkanent.agent.graph.official.SupervisorDurableRunProjection.DurableCurrent;
 import com.bkanent.agent.mapper.AgentAsyncTaskMapper;
 import com.bkanent.agent.model.distributed.SupervisorAsyncTaskCreateResponse;
 import com.bkanent.agent.model.distributed.SupervisorAsyncTaskStatusResponse;
@@ -18,6 +20,8 @@ import com.bkanent.common.agent.A2aAsyncTaskStatusResponse;
 import com.bkanent.common.agent.SessionStreamEvent;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.util.StringUtils;
@@ -31,6 +35,13 @@ import java.util.concurrent.RejectedExecutionException;
 
 @Service
 public class SupervisorAsyncTaskService {
+    private static final Logger LOGGER = LoggerFactory.getLogger(SupervisorAsyncTaskService.class);
+    private static final String LOCAL_WORKFLOW = "LOCAL_WORKFLOW";
+    private static final String WAITING_USER_APPROVAL = "WAITING_USER_APPROVAL";
+
+    private SupervisorDurableRunProjection durableRunProjection;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setDurableRunProjection(SupervisorDurableRunProjection projection) { durableRunProjection = projection; }
     private com.bkanent.agent.orchestration.SupervisorToolLoopRunner toolLoopRunner;
     @org.springframework.beans.factory.annotation.Autowired
     public void setToolLoopRunner(com.bkanent.agent.orchestration.SupervisorToolLoopRunner runner) { this.toolLoopRunner = runner; }
@@ -117,7 +128,7 @@ public class SupervisorAsyncTaskService {
         // child-agent fast path here would plan twice and could bypass the
         // graph approval interrupt.
         return submitLocal(normalizedRequest, sessionId, taskId, traceId,
-                "supervisor-agent", "LOCAL_WORKFLOW");
+                "supervisor-agent", LOCAL_WORKFLOW);
     }
 
     public SupervisorAsyncTaskStatusResponse queryStatus(String asyncTaskId, String userId) {
@@ -125,14 +136,7 @@ public class SupervisorAsyncTaskService {
         if (entity == null) {
             return null;
         }
-        agentPermissionService.assertCanManageAsyncResource(
-                userId,
-                entity.getUserId(),
-                entity.getSessionId(),
-                entity.getTaskId(),
-                entity.getTraceId(),
-                "async task query"
-        );
+        assertCanRead(entity, userId, "async task query");
         if ("CHILD_AGENT".equals(entity.getMode())) {
             RegisteredAgentDescriptor descriptor = agentRegistry.getByAgentId(entity.getSelectedAgentId()).orElse(null);
             if (descriptor == null) {
@@ -178,6 +182,9 @@ public class SupervisorAsyncTaskService {
                 }
             }
         }
+        if (usesDurableProjection(entity)) {
+            return queryLocalWorkflowStatus(entity, userId);
+        }
         return toStatusResponse(entity);
     }
 
@@ -186,20 +193,13 @@ public class SupervisorAsyncTaskService {
         if (entity == null) {
             return null;
         }
-        agentPermissionService.assertCanManageAsyncResource(
-                userId,
-                entity.getUserId(),
-                entity.getSessionId(),
-                entity.getTaskId(),
-                entity.getTraceId(),
-                "async task view"
-        );
-        toStatusResponse(entity);
+        assertCanRead(entity, userId, "async task view");
+        var response = toStatusResponse(entity);
         return new SupervisorAsyncTaskView(
                 entity.getSessionId(),
                 entity.getTaskId(),
                 entity.getAsyncTaskId(),
-                entity.getStatus(),
+                response.status(),
                 entity.getErrorMessage(),
                 entity.getTraceId(),
                 entity.getSelectedAgentId(),
@@ -509,7 +509,114 @@ public class SupervisorAsyncTaskService {
         );
     }
 
+    private void assertCanRead(AgentAsyncTaskEntity entity, String userId, String action) {
+        agentPermissionService.assertCanManageAsyncResource(userId, entity.getUserId(), entity.getSessionId(),
+                entity.getTaskId(), entity.getTraceId(), action);
+    }
+
+    private boolean usesDurableProjection(AgentAsyncTaskEntity entity) {
+        return durableRunProjection != null && LOCAL_WORKFLOW.equals(entity.getMode());
+    }
+
+    private DurableCurrent currentProjection(AgentAsyncTaskEntity entity) {
+        return durableRunProjection.current(entity.getTaskId(), entity.getUserId(), entity.getSessionId());
+    }
+
+    private SupervisorAsyncTaskStatusResponse queryLocalWorkflowStatus(AgentAsyncTaskEntity entity, String userId) {
+        DurableCurrent projection = currentProjection(entity);
+        if (!WAITING_USER_APPROVAL.equals(entity.getStatus()) || entity.getLeaseUntilMs() != null
+                || projection == null || !projection.terminal()) {
+            return toProjectedStatus(entity, projection);
+        }
+
+        SupervisorTaskResponse result = projection.response();
+        long finishedAtMs = System.currentTimeMillis();
+        // A worker may leave its former lease owner on a suspended row. Null expiry
+        // and the expected suspended status fence the outer claim; the graph fence
+        // rejects an advanced checkpoint or a run still being processed.
+        var update = new LambdaUpdateWrapper<AgentAsyncTaskEntity>()
+                .eq(AgentAsyncTaskEntity::getId, entity.getId())
+                .eq(AgentAsyncTaskEntity::getAsyncTaskId, entity.getAsyncTaskId())
+                .eq(AgentAsyncTaskEntity::getMode, LOCAL_WORKFLOW)
+                .eq(AgentAsyncTaskEntity::getTaskId, entity.getTaskId())
+                .eq(AgentAsyncTaskEntity::getSessionId, entity.getSessionId())
+                .eq(AgentAsyncTaskEntity::getUserId, entity.getUserId())
+                .eq(AgentAsyncTaskEntity::getStatus, WAITING_USER_APPROVAL)
+                .isNull(AgentAsyncTaskEntity::getLeaseUntilMs)
+                .set(AgentAsyncTaskEntity::getStatus, result.status())
+                .set(AgentAsyncTaskEntity::getResultJson, writeJson(result))
+                .set(AgentAsyncTaskEntity::getErrorMessage, null)
+                .set(AgentAsyncTaskEntity::getFinishedAtMs, finishedAtMs)
+                .set(AgentAsyncTaskEntity::getLeaseOwner, null)
+                .set(AgentAsyncTaskEntity::getNextAttemptAtMs, null);
+        if (agentAsyncTaskMapper.update(null, durableRunProjection.fenceTerminal(update, entity.getTaskId(),
+                entity.getUserId(), entity.getSessionId(), projection)) != 1) {
+            AgentAsyncTaskEntity persisted = findEntity(entity.getAsyncTaskId());
+            if (persisted == null) {
+                return null;
+            }
+            assertCanRead(persisted, userId, "async task query");
+            return toStatusResponse(persisted);
+        }
+
+        long durationMs = elapsed(entity);
+        try {
+            publish(entity.getSessionId(), entity.getTaskId(), entity.getSelectedAgentId(),
+                    "supervisor.async" + AsyncRunStatus.resultEventSuffix(result.status()), Map.of(
+                            "asyncTaskId", entity.getAsyncTaskId(),
+                            "mode", entity.getMode(),
+                            "status", result.status(),
+                            "userId", entity.getUserId(),
+                            "stage", "async_task",
+                            "durationMs", durationMs
+                    ), entity.getTraceId());
+        } catch (RuntimeException eventFailure) {
+            LOGGER.warn("Could not publish reconciled async task outcome for {}", entity.getAsyncTaskId(), eventFailure);
+        }
+        try {
+            agentMetricsService.recordAsyncTask(entity.getMode(), result.status(), durationMs);
+        } catch (RuntimeException metricsFailure) {
+            LOGGER.warn("Could not record reconciled async task metrics for {}", entity.getAsyncTaskId(), metricsFailure);
+        }
+        return statusResponse(entity, result.status(), result, null);
+    }
+
+    private SupervisorAsyncTaskStatusResponse toProjectedStatus(AgentAsyncTaskEntity entity, DurableCurrent projection) {
+        String status = entity.getStatus();
+        SupervisorTaskResponse result;
+        if (projection == null) {
+            result = readResponse(entity.getResultJson(), entity.getTaskId());
+            if (result != null && (!Objects.equals(entity.getSessionId(), result.sessionId())
+                    || !Objects.equals(status, result.status())
+                    || (result.governanceMetadata() != null && result.governanceMetadata().containsKey("runnerVersion")))) {
+                // A graph-backed payload needs the current checkpoint's source authorization.
+                result = null;
+            }
+        } else {
+            result = projection.response();
+            if (result != null && !Objects.equals(status, result.status())) {
+                if (!AsyncRunStatus.terminal(status)
+                        && (!WAITING_USER_APPROVAL.equals(status) || AsyncRunStatus.suspended(result.status()))) {
+                    status = result.status();
+                } else {
+                    // Approval completion requires the fenced write; an existing
+                    // terminal outer state must not regress on a status read.
+                    result = null;
+                }
+            }
+        }
+        String errorMessage = entity.getErrorMessage();
+        if (result == null && (projection != null || StringUtils.hasText(entity.getResultJson()))
+                && !StringUtils.hasText(errorMessage)) {
+            errorMessage = "ASYNC_RESULT_UNAVAILABLE";
+        }
+        return statusResponse(entity, status, result, errorMessage);
+    }
+
     private SupervisorAsyncTaskStatusResponse toStatusResponse(AgentAsyncTaskEntity entity) {
+        if (usesDurableProjection(entity)) {
+            return toProjectedStatus(entity, currentProjection(entity));
+        }
         SupervisorTaskResponse result = null;
         String errorMessage = entity.getErrorMessage();
         if (toolLoopRunner != null && toolLoopRunner.hasRun(entity.getTaskId())) {
@@ -531,11 +638,16 @@ public class SupervisorAsyncTaskService {
         if (result == null && StringUtils.hasText(entity.getResultJson()) && !StringUtils.hasText(errorMessage)) {
             errorMessage = "ASYNC_RESULT_UNAVAILABLE";
         }
+        return statusResponse(entity, entity.getStatus(), result, errorMessage);
+    }
+
+    private SupervisorAsyncTaskStatusResponse statusResponse(AgentAsyncTaskEntity entity, String status,
+                                                             SupervisorTaskResponse result, String errorMessage) {
         return new SupervisorAsyncTaskStatusResponse(
                 entity.getSessionId(),
                 entity.getTaskId(),
                 entity.getAsyncTaskId(),
-                entity.getStatus(),
+                status,
                 result,
                 errorMessage,
                 entity.getTraceId(),
