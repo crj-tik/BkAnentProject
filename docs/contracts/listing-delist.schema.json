@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bkanent:http:listing-delist:1.0",
+  "description": "Use DelistInput for POST /listings/{id}/delist, ReceiptSuccess for its result and PreflightSuccess for GET on the same path. The root union classifies examples.",
+  "oneOf": [
+    { "$ref": "#/$defs/DelistInput" },
+    { "$ref": "#/$defs/ReceiptSuccess" },
+    { "$ref": "#/$defs/PreflightSuccess" }
+  ],
+  "$defs": {
+    "RequestId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
+    "LongId": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
+    "DelistInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requestId", "expectedVersion"],
+      "properties": {
+        "requestId": { "$ref": "#/$defs/RequestId" },
+        "expectedVersion": { "type": "integer", "minimum": 0, "maximum": 9223372036854775806, "description": "Send an integer JSON token." },
+        "reason": { "type": ["string", "null"], "maxLength": 255, "pattern": "\\S" }
+      }
+    },
+    "Success": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["success", "code", "message", "data"],
+      "properties": { "success": { "const": true }, "code": { "const": "0" }, "message": { "const": "OK" }, "data": { "type": "object" } }
+    },
+    "DelistReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["listingId", "requestId", "delistRecordId", "status", "resultingVersion"],
+      "properties": {
+        "listingId": { "$ref": "#/$defs/LongId" },
+        "requestId": { "$ref": "#/$defs/RequestId" },
+        "delistRecordId": { "$ref": "#/$defs/LongId" },
+        "status": { "const": "OFFLINE" },
+        "resultingVersion": { "$ref": "#/$defs/LongId" }
+      }
+    },
+    "Preflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["listingId", "listingStatus", "listingVersion", "canDelist"],
+      "properties": {
+        "listingId": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+        "listingStatus": { "type": "string" },
+        "listingVersion": { "type": ["string", "null"], "pattern": "^-?(0|[1-9][0-9]*)$" },
+        "canDelist": { "type": "boolean" }
+      },
+      "if": { "properties": { "canDelist": { "const": true } } },
+      "then": { "properties": { "listingStatus": { "const": "ON_SALE" }, "listingVersion": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" } } }
+    },
+    "ReceiptSuccess": { "allOf": [{ "$ref": "#/$defs/Success" }, { "properties": { "data": { "$ref": "#/$defs/DelistReceipt" } } }] },
+    "PreflightSuccess": { "allOf": [{ "$ref": "#/$defs/Success" }, { "properties": { "data": { "$ref": "#/$defs/Preflight" } } }] }
+  }
+}

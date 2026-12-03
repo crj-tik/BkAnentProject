@@ -53,6 +53,7 @@ flowchart TD
     PriceHistory --> Active
     Commit --> Active
     Active -->|日常下架或准备更换业主| Delist[保存本次下架流水和当时的资料快照]
+    DelistScope[负责人授权或签名管理员及独立逐房下架范围] --> Delist
     Delist --> Registered[已登记：同一套房源的可编辑草稿]
     Registered -->|更换业主| Rebind
     Registered -->|再次点击上架| Compare{与最近一次下架快照比对}
@@ -88,6 +89,7 @@ flowchart TD
 | `listing_correction_record` | `id, listing_id, operator_user_id, previous_version, resulting_version, changed_fields, occurred_at, index_event_id` 串接一次校正及索引。字段 JSON 记录普通资料前后值及素材行 ID，受保护字段仅记录发生变更。调价把变更 UUID 写入 `listing_price_record.request_id`，保存 `old_price_yuan, new_price_yuan`。 |
 | `listing_info` | `id` 保持不变。只更新 `owner_customer_id, version, updated_at`。换绑时 `owner_user_id, broker_id, status` 及基础资料保持原值。 |
 | `listing_delist_snapshot` | 通过 `listing_id, delist_record_id` 找到下架基线，保留 `listing_version, owner_customer_id` 及五项基础资料。 |
+| `listing_info`、`listing_status_record`、`listing_command_receipt`（下架） | 保持 `listing_info.owner_user_id, broker_id, owner_customer_id`，变更 `status, version`。流水记录 `from_status, to_status, operator_user_id, request_id, reason`。命令回执以实际操作人、操作、请求编号去重，并通过房源、操作者和请求编号关联原下架流水。 |
 | `listing_owner_binding_change` | `id` 是变更 UUID，`actor_user_id, request_id` 唯一。按 `listing_id, delist_record_id, resulting_version` 找本周期最后一次变更。保留 `previous_owner_customer_id, owner_customer_id, listing_status, expected_version, resulting_version, decided_at`。其中新业主为空表示解除。 |
 | `listing_application` | 新申请写入 `application_id, listing_id, delist_record_id, submitted_version, owner_customer_id` 及其余冻结事实。仅基线有效且同周期最新关联与当前业主一致时，预检可显示 `OWNER_REBIND_VERIFIED`；再提交时 Customer 重新验证目标。 |
 | `listing_application_review` / `listing_rag_outbox` | 审核保存 `application_id, reviewed_submitted_version, decision, status_record_id, index_event_id`。换绑与下架各自的 outbox 只投影当前草稿，房源进入在售候选由当次审批后 `ON_SALE` 状态驱动。 |

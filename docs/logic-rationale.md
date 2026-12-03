@@ -2196,3 +2196,13 @@
 **代码位置** [校正事务](../listing-master-service/src/main/java/com/bkanent/listing/service/impl/ListingManagementServiceImpl.java)、[字段与计量校验](../listing-master-service/src/main/java/com/bkanent/listing/service/impl/ListingCorrection.java)、[受管迁移 860](../sql/migrations/20261202_listing_correction.sql)。
 
 **关联** LR-176、LR-197、LR-233、KI-288、KI-319。
+
+## LR-235 管理员下架单独授权，保留房源原负责人
+
+**结论** 负责人沿用签名 `listing.status.update.own`。管理员代办要求签名平台管理员身份、`listing.delist.admin` 和 Listing 服务配置的当前逐房范围。预检随下架资格只读状态和版本，审核、快照及管理详情各自校验。
+
+**根因** 人员的门店身份无法证明某套房源属于该门店的管理范围。显式范围将管理员和房源绑定到现时 `owner_user_id`，只有该字段为空时才使用配置中明确登记的 legacy broker。事务锁内和提交前重新读取当前有效授权，重放原回执亦须当前有权。下架沿用原房源、业主档案、跟踪负责人、快照及索引协议，流水单独保存实际操作者。
+
+**代码位置** [下架授权](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingDelistAuthorization.java)、[事务与操作预检](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingDelistService.java)、[Auth 目录迁移 870](../sql/migrations/20261203_listing_admin_delist_authorization.sql)。
+
+**关联** LR-196、LR-198、KI-291、KI-294。

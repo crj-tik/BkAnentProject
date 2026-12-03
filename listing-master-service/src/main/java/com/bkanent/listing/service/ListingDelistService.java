@@ -28,7 +28,6 @@ import static com.bkanent.listing.service.ListingDelistConflict.*;
 @Service
 public class ListingDelistService {
     private static final String OPERATION = "listing.delist";
-    private static final String OWN = "listing.status.update.own";
     private static final Pattern REQUEST_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}");
 
     private final JdbcTemplate jdbc;
@@ -36,23 +35,27 @@ public class ListingDelistService {
     private final ListingStatusRecordMapper history;
     private final ListingCommandReceiptService receipts;
     private final ListingRagOutbox outbox;
+    private final ListingDelistAuthorization authorization;
 
     public ListingDelistService(JdbcTemplate jdbc, ListingMapper listings, ListingStatusRecordMapper history,
-                                ListingCommandReceiptService receipts, ListingRagOutbox outbox) {
+                                ListingCommandReceiptService receipts, ListingRagOutbox outbox,
+                                ListingDelistAuthorization authorization) {
         this.jdbc = jdbc;
         this.listings = listings;
         this.history = history;
         this.receipts = receipts;
         this.outbox = outbox;
+        this.authorization = authorization;
     }
 
     @Transactional(rollbackFor = Exception.class)
     public Receipt delist(long listingId, ListingDelistRequest request) {
-        AuthzRequestScope.requireOperation(OWN);
+        if (listingId <= 0) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "listingId");
+        authorization.requireCandidate(listingId);
         if (request == null || request.requestId() == null || !REQUEST_ID.matcher(request.requestId()).matches()) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT, "requestId");
         }
-        if (request.expectedVersion() == null || request.expectedVersion() < 0) {
+        if (request.expectedVersion() == null || request.expectedVersion() < 0 || request.expectedVersion() == Long.MAX_VALUE) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT, "expectedVersion");
         }
         if (request.reason() != null && (request.reason().isBlank() || request.reason().length() > 255)) {
@@ -62,7 +65,7 @@ public class ListingDelistService {
         outbox.lock(listingId);
         var listing = listings.selectOne(new LambdaQueryWrapper<ListingEntity>()
                 .eq(ListingEntity::getId, listingId).last("FOR UPDATE"));
-        requireOwner(listing, OWN);
+        requireDelistAccess(listingId, listing);
         long actor = AuthzRequestScope.actorId();
         byte[] hash = receipts.requestHash(List.of(listingId, request));
         var prior = receipts.find(actor, OPERATION, request.requestId());
@@ -71,13 +74,15 @@ public class ListingDelistService {
                 throw REQUEST_ID_CONFLICT.failure();
             }
             // Never return the current draft or the most recent cycle for a historical retry.
-            return jdbc.queryForObject("""
+            Receipt original = jdbc.queryForObject("""
                     SELECT r.id,s.listing_version FROM listing_status_record r JOIN listing_delist_snapshot s
                       ON s.delist_record_id=r.id AND s.listing_id=r.listing_id
                     WHERE r.listing_id=? AND r.operator_user_id=? AND r.request_id=?
                       AND r.from_status='ON_SALE' AND r.to_status='OFFLINE'
                     """, (rs, n) -> new Receipt(listingId, request.requestId(), rs.getLong(1),
                     "OFFLINE", rs.getLong(2) + 1), listingId, actor, request.requestId());
+            requireDelistAccess(listingId, listing);
+            return original;
         }
         if (!request.expectedVersion().equals(listing.getVersion())) throw LISTING_VERSION_CONFLICT.failure();
         if (!"ON_SALE".equals(listing.getStatus())) throw LISTING_NOT_ON_SALE.failure();
@@ -100,7 +105,9 @@ public class ListingDelistService {
         record.setOperatorUserId(actor);
         record.setRequestId(request.requestId());
         record.setReason(request.reason());
-        history.insert(record);
+        if (history.insert(record) != 1 || record.getId() == null) {
+            throw new IllegalStateException("Missing listing delist status record");
+        }
         BigDecimal price = askingPriceYuan(listing.getAskingPriceYuan(), listing.getTotalPrice());
         jdbc.update("""
                 INSERT INTO listing_delist_snapshot(delist_record_id,listing_id,listing_version,owner_customer_id,
@@ -110,12 +117,29 @@ public class ListingDelistService {
         listing.setStatus("OFFLINE");
         listing.setVersion(request.expectedVersion() + 1);
         outbox.publishLocked(listingId, listing);
+        requireDelistAccess(listingId, listing);
         return new Receipt(listingId, request.requestId(), record.getId(), "OFFLINE", listing.getVersion());
     }
 
-    private static void requireOwner(ListingEntity listing, String operation) {
+    @Transactional(readOnly = true)
+    public DelistPreflight preflight(long listingId) {
+        if (listingId <= 0) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "listingId");
+        authorization.requireCandidate(listingId);
+        return jdbc.query("""
+                SELECT owner_user_id,broker_id,status,version FROM listing_info WHERE id=? AND deleted=0
+                """, rs -> {
+            if (!rs.next()) throw new RagException(RagErrorCode.NOT_FOUND);
+            authorization.require(listingId, rs.getObject("owner_user_id", Long.class), rs.getObject("broker_id", Long.class));
+            String status = rs.getString("status");
+            Long version = rs.getObject("version", Long.class);
+            return new DelistPreflight(Long.toString(listingId), status, version == null ? null : version.toString(),
+                    "ON_SALE".equals(status) && version != null && version >= 0 && version < Long.MAX_VALUE);
+        }, listingId);
+    }
+
+    private void requireDelistAccess(long listingId, ListingEntity listing) {
         if (listing == null || !Integer.valueOf(0).equals(listing.getDeleted())) throw new RagException(RagErrorCode.NOT_FOUND);
-        requireOwner(listing.getOwnerUserId(), listing.getBrokerId(), operation);
+        authorization.require(listingId, listing.getOwnerUserId(), listing.getBrokerId());
     }
 
     private static void requireOwner(Long ownerUserId, Long brokerId, String operation) {
@@ -234,6 +258,7 @@ public class ListingDelistService {
     }
 
     public record Receipt(long listingId, String requestId, long delistRecordId, String status, long resultingVersion) { }
+    public record DelistPreflight(String listingId, String listingStatus, String listingVersion, boolean canDelist) { }
     public record SnapshotResult(String status, Long delistRecordId, Long listingVersion, Facts facts) { }
     public record Facts(Long ownerCustomerId, String title, String address, String layout, BigDecimal area,
                         BigDecimal askingPriceYuan) {

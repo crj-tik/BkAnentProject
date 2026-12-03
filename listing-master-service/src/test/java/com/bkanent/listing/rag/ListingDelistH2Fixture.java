@@ -3,6 +3,7 @@ package com.bkanent.listing.rag;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.listing.config.ListingDelistScopeProperties;
 import com.bkanent.listing.config.ListingRagProperties;
 import com.bkanent.listing.converter.ListingConverter;
 import com.bkanent.listing.mapper.ListingMapper;
@@ -10,6 +11,7 @@ import com.bkanent.listing.mapper.ListingStatusRecordMapper;
 import com.bkanent.listing.model.ListingDelistRequest;
 import com.bkanent.listing.search.ListingKnowledgeDocumentAssembler;
 import com.bkanent.listing.service.ListingCommandReceiptService;
+import com.bkanent.listing.service.ListingDelistAuthorization;
 import com.bkanent.listing.service.ListingDelistService;
 import com.bkanent.listing.service.ListingMybatisH2Fixture;
 import com.bkanent.listing.service.impl.ListingDomainServiceImpl;
@@ -37,6 +39,7 @@ abstract class ListingDelistH2Fixture {
     static final String ALL = "listing.status.update.all";
     static final ListingDelistRequest FIRST = new ListingDelistRequest("delist-01", 5L, "owner request");
     private ListingMybatisH2Fixture db;
+    protected final ListingDelistScopeProperties delistScopes = new ListingDelistScopeProperties();
     JdbcTemplate jdbc;
     ListingDelistService service;
     ListingDomainServiceImpl domain;
@@ -66,7 +69,8 @@ abstract class ListingDelistH2Fixture {
         outbox = transactional(new ListingRagOutbox(jdbc, listings, json, new ListingConverter(),
                 new ListingKnowledgeDocumentAssembler(), new ListingRagProperties()));
         receipts = transactional(new ListingCommandReceiptService(jdbc, json));
-        service = transactional(new ListingDelistService(jdbc, listings, history, receipts, outbox));
+        service = transactional(new ListingDelistService(jdbc, listings, history, receipts, outbox,
+                new ListingDelistAuthorization(delistScopes)));
         jdbc.execute("""
                 CREATE TABLE listing_status_record (id BIGINT AUTO_INCREMENT PRIMARY KEY, listing_id BIGINT NOT NULL,
                   from_status VARCHAR(32),to_status VARCHAR(32) NOT NULL,action VARCHAR(32) NOT NULL,reason VARCHAR(255),

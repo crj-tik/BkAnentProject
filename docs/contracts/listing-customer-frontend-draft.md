@@ -15,7 +15,8 @@
 | GET `/listings/search` | 可选 query：`keyword,status,brokerId,minArea,maxArea,minTotalPrice,maxTotalPrice,verifiedOnly` | `ListingDetail[]` |
 | GET `/listings` | 可选 query `keyword`，默认空串 | `ListingSummary[]` |
 | PUT `/listings/{id}/status` | `{status}` | 允许的变更仍返回 `ListingDetail`；实际从待上架或已下架转入在售返回 `409 LISTING_APPROVAL_REQUIRED`，不能直接发布 |
-| POST `/listings/{id}/delist` | `{requestId,expectedVersion,reason?}` | 下架窄回执；操作人、原流水和业务行版本绑定到本次真实下架 |
+| GET `/listings/{id}/delist` | 路径房源 ID | [下架操作预检](listing-delist.schema.json#/$defs/PreflightSuccess)，含状态、原始版本和可下架标记 |
+| POST `/listings/{id}/delist` | [下架命令](listing-delist.schema.json#/$defs/DelistInput)，含 `requestId,expectedVersion,reason?` | 当次下架窄回执，跨周期重试仍引用原流水 |
 | GET `/listings/{id}/delist/latest-snapshot` | 路径 id，无 body | 最近真实下架快照，或历史不足/无下架记录 |
 | GET `/listings/{id}/relist/precheck` | 路径 id（int64），无 body、无查询参数 | [再次上架预检响应 Schema](listing-relist-precheck.schema.json)；只读，不受理申请或批准上架 |
 | POST `/listings/{id}/listing-applications` | `requestId,expectedVersion,expectedDelistRecordId?` | 申请受理回执，含冻结资料和 `PENDING`，不执行上架 |
@@ -67,6 +68,32 @@
 - 旧版本返回 `409 LISTING_VERSION_CONFLICT`，应刷新后核对资料。不同的业主档案 ID 返回 `409 OWNER_ASSOCIATION_COMMAND_REQUIRED`。无效字段、非法精度和不符合契约的素材返回 `400 INVALID_ARGUMENT`。混合校正的失败整笔回滚。
 
 字段流水、价格流水及索引事件与房源更新同事务。字段流水中普通字段保存前后值，素材保存前后行 ID，产权证号、业主姓名和私有链接仅保存受保护标记。
+
+### 负责人或授权管理员下架
+
+`GET /listings/{id}/delist` 返回 `listingId,listingStatus,listingVersion,canDelist`，用来获取该次操作所需的状态和版本。GET 将版本表示为十进制字符串，POST 的 `expectedVersion` 使用对应的 JSON 整数，提交时应保留精度。
+
+```json
+{"requestId":"delist-01","expectedVersion":5,"reason":"暂停出售"}
+```
+
+- 当前负责人使用签名 `listing.status.update.own`。非负责人管理员使用签名平台管理员身份、`listing.delist.admin` 和本房源的有效下架范围。
+- 成功后房源回到原负责经纪人的「已登记」，业务状态为 `OFFLINE`，退出在售候选。窄回执包含 `listingId,requestId,delistRecordId,status,resultingVersion`。下架的实际操作者与原有归属分别保存。
+- 请求超时后重试时保留原编号、版本和原因。当前仍获授权的精确重试返回原回执。同键改参、版本过期或新请求命中非在售房源分别返回 `409 REQUEST_ID_CONFLICT`、`409 LISTING_VERSION_CONFLICT`、`409 LISTING_NOT_ON_SALE`。
+- 独立管理读仍使用各自权限，包括完整详情、下架快照、再次上架预检和申请审核。原状态 PUT 若尝试执行在售下架仍返回 `409 DELIST_COMMAND_REQUIRED`。
+
+管理员房源范围在 Listing 服务端独立配置，默认空。新迁移 870 登记精确 Auth 操作，不写角色授权或房源范围。在角色制下由有权人员授予操作，在旧管理员兼容模式下 Auth 仍可能展开现有目录，两个模式都要求下列逐房范围生效。
+
+```yaml
+listing:
+  delist:
+    grants:
+      - administrator-user-id: 456
+        listing-id: 11
+        expected-owner-user-id: 123
+```
+
+存量房源尚无 `owner_user_id` 时，可改填 `expected-legacy-broker-id`，两个条件只能填一个。房源已有明确负责人后，旧经纪人编号不再匹配。审核授权与下架授权分别配置。范围配置变更生效后，后续请求和重放都会按当前归属重新校验。
 
 ### 再次上架预检（管理读）
 
