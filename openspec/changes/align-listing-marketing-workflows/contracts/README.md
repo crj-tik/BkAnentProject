@@ -39,8 +39,8 @@ Listing 官方 `/a2a` 现接收单个 `DataPart` 内完整的 `listing.snapshot.
   {"sessionId":"session-1","requestId":"save-1","type":"SAVE","listingRef":{"sourceSystem":"legacy-local","sourceId":"21"},"title":"在售两房","body":"文案由经纪人提交。"}
   ```
 
-- `GET /agent/supervisor/marketing-draft-runs/{runId}` 读自己的修订与运行状态。`GET /agent/studio/v1/marketing-draft-approvals` 读本人待办概要，追加 `/{approvalId}` 读确切视图与允许决定；原 `/agent/supervisor/stream` 按会话和任务订阅，事件不含正文。`listing.read` 与专项 `marketing.draft.write.own` / `marketing.draft.review.own` 由当前授权校验，迁移只登记权限码，不默认授予。
-- 目标环境需以运维配置提供 `agent.supervised-workflow.listing-uri` 和 `agent.supervised-workflow.marketing-uri` 两个固定 HTTPS `/a2a` 端点并启用版本化授权。缺任一端点则不接收命令；不使用 Agent Card 声明的 URI 或客户端 URL。在售纯文案审批不授予发布许可，图片和前端本次未接。
+- `GET /agent/supervisor/marketing-draft-runs/{runId}` 读自己的修订与运行状态。若原命令仍在途、租约已释放或过期，且本人仍同时具备原命令的精确权限和 `listing.read`，返回可选的 `recoveryRequestId`；不返回原始命令、签名或临时 SDK Task。没有该字段时不能由页面推断恢复权限。`GET /agent/studio/v1/marketing-draft-approvals` 读本人待办概要，追加 `/{approvalId}` 读确切视图与允许决定；原 `/agent/supervisor/stream` 按会话和任务订阅，事件不含正文。`listing.read` 与专项 `marketing.draft.write.own` / `marketing.draft.review.own` 由当前授权校验，迁移只登记权限码，不默认授予。
+- 目标环境需以运维配置提供 `agent.supervised-workflow.listing-uri` 和 `agent.supervised-workflow.marketing-uri` 两个固定 HTTPS `/a2a` 端点并启用版本化授权。缺任一端点则不接收命令；不使用 Agent Card 声明的 URI 或客户端 URL。阻塞式交换默认连接上限 3 秒、完整响应上限 10 秒，并受剩余签名授权期限约束；超时不代表远端未提交。在售纯文案审批不授予发布许可，图片入口仍未开放。Studio 纯文案页面不改变发布或素材资格。
 
 **1.0 兼容边界。** `SnapshotReadRequest.purpose` 是读取时点；Listing 的 `AvailableSnapshot.listingStatus` 和 Marketing 的 `ListingSnapshot.status` 仍固定为 `ON_SALE`。不把案例伪填为在售，不给 1.0 的注册动作、待办或根 Schema 添加案例分支。Marketing 1.0 没有根载荷判别，必须按注册的 `$ref` 校验，不能以整个文件接受某个对象为准。
 

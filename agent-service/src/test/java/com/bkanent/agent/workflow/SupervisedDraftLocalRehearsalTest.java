@@ -1,0 +1,304 @@
+package com.bkanent.agent.workflow;
+
+import com.bkanent.agent.authorization.LocalDraftBoundAuthorization;
+import com.bkanent.agent.client.SupervisedWorkflowTransport;
+import com.bkanent.agent.config.AgentAuthorizationProperties;
+import com.bkanent.agent.orchestration.OrchestrationStore;
+import com.bkanent.agent.stream.SessionStreamService;
+import com.bkanent.common.a2a.A2aBeaconAuthentication;
+import com.bkanent.common.agent.SessionStreamEvent;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.springframework.core.env.StandardEnvironment;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import static com.bkanent.agent.authorization.LocalDraftBoundAuthorization.ACTOR;
+import static com.bkanent.agent.authorization.LocalDraftBoundAuthorization.AUTH_KEY_ID;
+import static com.bkanent.agent.authorization.LocalDraftBoundAuthorization.CALLER;
+import static com.bkanent.agent.authorization.LocalDraftBoundAuthorization.CALLER_KEY_ID;
+import static com.bkanent.agent.authorization.LocalDraftBoundAuthorization.SESSION;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Opt-in rehearsal. Run from the repository root with a new rehearsal ID for each attempt:
+ * <pre>
+ * mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl listing-master-service,marketing-content-service -am test -Dtest=LocalDraftProviderClasspathTest -Dsurefire.failIfNoSpecifiedTests=false -DlocalDraftRehearsalId=section3
+ * mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test -Dtest=SupervisedDraftLocalRehearsalTest -Dsurefire.failIfNoSpecifiedTests=false -DlocalDraftRehearsalId=section3
+ * </pre>
+ * Starts at an already-bound Supervisor command (not Supervisor HTTP/Auth). Both providers use the real
+ * signed SDK ingress and official executors behind a tiny HTTPS-to-MockMvc adapter, not their full Boot stack.
+ * No service discovery, application credentials, external database, browser or publish channel are used.
+ */
+@EnabledIfSystemProperty(named = "localDraftRehearsalId", matches = "[A-Za-z0-9_-]{1,50}")
+public class SupervisedDraftLocalRehearsalTest {
+    @Test
+    @Timeout(value = 180, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void realSignedListingAndMarketingRoundTrip() throws Exception {
+        String id = System.getProperty("localDraftRehearsalId");
+        try (var processes = new LocalDraftProcesses()) {
+            processes.createTls();
+            var keygen = KeyPairGenerator.getInstance("Ed25519");
+            processes.keys(keygen.generateKeyPair(), keygen.generateKeyPair());
+            processes.provider("listing", "listing-master-service", id);
+            processes.provider("marketing", "marketing-content-service", id);
+            var agent = processes.runAgent(Rehearsal.class.getName());
+            boolean completed = agent.waitFor(80, TimeUnit.SECONDS);
+            assertThat(completed && agent.exitValue() == 0).withFailMessage(
+                    "Fixture failed (%s). Agent:%n%s%nListing:%n%s%nMarketing:%n%s",
+                    completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"),
+                    processes.log("listing"), processes.log("marketing")).isTrue();
+            for (String provider : List.of("listing", "marketing")) {
+                assertThat(processes.directory.resolve(provider).resolve("error")).doesNotExist();
+            }
+        }
+    }
+
+    /** New JVM so TLS trust and direct endpoint selection never affect the suite's shared JVM. */
+    public static final class Rehearsal {
+        private final ObjectMapper json = new ObjectMapper();
+        private final List<SessionStreamEvent> events = new ArrayList<>();
+        private final Path listing;
+        private final Path marketing;
+        private final LocalDraftBoundAuthorization authorization;
+        private final SupervisedWorkflowTransport transport;
+        private JdbcTemplate jdbc;
+        private SupervisedDraftStore store;
+        private OrchestrationStore canonical;
+
+        private Rehearsal(Path work) throws Exception {
+            listing = work.resolve("listing");
+            marketing = work.resolve("marketing");
+            String listingEndpoint = LocalDraftProcesses.endpoint(listing);
+            String marketingEndpoint = LocalDraftProcesses.endpoint(marketing);
+            System.setProperty("javax.net.ssl.trustStore", work.resolve("trust.p12").toString());
+            System.setProperty("javax.net.ssl.trustStorePassword",
+                    java.util.Objects.requireNonNull(System.getenv("LOCAL_DRAFT_TLS_SECRET")));
+            System.setProperty("javax.net.ssl.trustStoreType", "PKCS12");
+            var authPublic = Files.readString(work.resolve("authority.pub"));
+            authorization = new LocalDraftBoundAuthorization(new KeyPair(ServiceIdentityCrypto.decodePublicKey(authPublic),
+                    ServiceIdentityCrypto.loadPrivateKey(work.resolve("authority.pem"))));
+            var properties = new AgentAuthorizationProperties();
+            properties.setEnabled(true);
+            properties.setKeyId(CALLER_KEY_ID);
+            properties.setPrivateKeyPath(work.resolve("caller.pem").toString());
+            properties.setPublicKey(Files.readString(work.resolve("caller.pub")));
+            properties.setAuthorityPublicKeys(Map.of(AUTH_KEY_ID, authPublic));
+            properties.validate();
+            var environment = new StandardEnvironment();
+            environment.getPropertySources().remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
+            transport = new SupervisedWorkflowTransport(json, properties, new A2aBeaconAuthentication(environment),
+                    listingEndpoint, marketingEndpoint);
+            assertThat(transport.configured()).isTrue();
+        }
+
+        public static void main(String[] arguments) throws Exception {
+            if (arguments.length != 1) throw new IllegalArgumentException("Expected rehearsal work directory");
+            var rehearsal = new Rehearsal(Path.of(arguments[0]));
+            var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                    .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+            try {
+                rehearsal.jdbc = new JdbcTemplate(db);
+                rehearsal.store = new SupervisedDraftStore(rehearsal.jdbc, rehearsal.json, new DataSourceTransactionManager(db));
+                rehearsal.canonical = new OrchestrationStore(rehearsal.jdbc, rehearsal.json);
+                rehearsal.committedResponseLossIsRecoverable();
+                rehearsal.saveSubmitRepriceTwiceAndApprove();
+            } finally {
+                db.shutdown();
+            }
+        }
+
+        private void committedResponseLossIsRecoverable() throws Exception {
+            String run = "draft-recovery";
+            Files.createFile(marketing.resolve("drop-save-response"));
+            JsonNode save = save();
+            JsonNode uncertain = command(coordinator(), run, "save-unknown", save);
+            assertThat(uncertain.path("status").asText()).isEqualTo("RECOVERY_REQUIRED");
+            assertThat(uncertain.at("/failure/code").asText()).isEqualTo("DRAFT_TRANSPORT_UNKNOWN");
+            assertThat(events).isEmpty();
+            assertThat(value(marketing, "revision")).isEqualTo(1);
+            assertThat(value(marketing, "receipt")).isEqualTo(2);
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(2);
+            assertThat(value(listing, "verifiedTasks")).isEqualTo(1);
+            String activeState = jdbc.queryForObject("SELECT state_json FROM agent_supervised_draft_workflow WHERE run_id=?",
+                    String.class, run);
+            JsonNode pending = json.readTree(activeState).at("/call/request");
+            assertThat(pending.path("kind").asText()).isEqualTo("RESUME_DOMAIN");
+
+            var restarted = coordinator(); // Same durable H2 state; new coordinator instance, no SDK task reuse.
+            String revealedRequest;
+            try (var ignored = authorization.open(run, "read-run", canonical.hash(canonical.json("fixture run read")))) {
+                revealedRequest = restarted.get(ACTOR, run).path("recoveryRequestId").textValue();
+            }
+            assertThat(revealedRequest).isEqualTo("save-unknown");
+            JsonNode saved = command(restarted, run, revealedRequest, json.createObjectNode().put("type", "RECOVER"));
+            assertThat(saved.path("status").asText()).isEqualTo("SAVED");
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(3);
+            assertThat(value(marketing, "revision")).isEqualTo(1);
+            assertThat(value(marketing, "receipt")).isEqualTo(2);
+            assertThat(value(listing, "verifiedTasks")).isEqualTo(1);
+            String recorded = jdbc.queryForObject("SELECT request_json FROM agent_supervised_draft_exchange WHERE run_id=? AND message_id=?",
+                    String.class, run, pending.path("messageId").asText());
+            assertThat(json.readTree(recorded)).isEqualTo(pending);
+            assertThat(command(restarted, run, "save-unknown", save)).isEqualTo(saved);
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(3);
+            assertThat(events).extracting(SessionStreamEvent::eventType).containsExactly("supervisor.draft.saved");
+            assertExchangeEvidence(run, 3);
+
+            var draft = saved.path("draft");
+            var waiting = command(restarted, run, "submit", submit(draft));
+            assertThat(value(listing, "verifiedTasks")).isEqualTo(1);
+            var review = approval(restarted, run, waiting);
+            var approved = command(restarted, run, "approve", decision(review, "APPROVE"));
+            assertThat(approved.path("status").asText()).isEqualTo("APPROVED");
+            assertThat(approved.path("draft")).isEqualTo(draft);
+            assertThat(value(listing, "verifiedTasks")).isEqualTo(2);
+            assertThat(value(marketing, "approval")).isEqualTo(1);
+            assertThat(approvalEvidence(waiting.path("approvalId").asText()).at("/listingSnapshot/askingPriceYuan").asText())
+                    .isEqualTo("3202500.17");
+            assertExchangeEvidence(run, 7);
+        }
+
+        private void saveSubmitRepriceTwiceAndApprove() throws Exception {
+            String run = "draft-review";
+            var coordinator = coordinator();
+            var saved = command(coordinator, run, "save", save());
+            assertThat(saved.path("status").asText()).isEqualTo("SAVED");
+            var draft = saved.path("draft");
+            assertThat(draft.at("/listingSnapshot/askingPrice/amount").asText()).isEqualTo("3202500.17");
+            assertThat(draft.path("assetRefs").isEmpty()).isTrue();
+            assertThat(value(listing, "verifiedTasks")).isEqualTo(3);
+            assertThat(value(marketing, "approval")).isEqualTo(1);
+            var waiting = command(coordinator, run, "submit", submit(draft));
+            assertThat(waiting.path("status").asText()).isEqualTo("WAITING_HUMAN");
+            assertThat(value(listing, "verifiedTasks")).isEqualTo(3);
+            String originalApproval = waiting.path("approvalId").asText();
+            var review = approval(coordinator, run, waiting);
+            assertThat(review.at("/view/draft")).isEqualTo(draft);
+            Files.createFile(listing.resolve("first-reprice"));
+            var first = command(coordinator, run, "approve", decision(review, "APPROVE"));
+            var priceReview = approval(coordinator, run, first);
+            assertPriceWait(priceReview, "3302500.23");
+            Files.createFile(listing.resolve("second-reprice"));
+            var second = command(coordinator, run, "keep-first", decision(priceReview, "KEEP_DRAFT_PRICE"));
+            var newReview = approval(coordinator, run, second);
+            assertPriceWait(newReview, "3402500.42");
+            assertThat(newReview.path("approvalId")).isNotEqualTo(priceReview.path("approvalId"));
+            assertThatThrownBy(() -> command(coordinator, run, "stale", decision(priceReview, "KEEP_DRAFT_PRICE")))
+                    .hasMessage("DRAFT_APPROVAL_NOT_CURRENT");
+            assertThat(value(marketing, "approval")).isEqualTo(1);
+            var keep = decision(newReview, "KEEP_DRAFT_PRICE");
+            var approved = command(coordinator, run, "keep-second", keep);
+            assertThat(approved.path("status").asText()).isEqualTo("APPROVED");
+            assertThat(approved.path("draft")).isEqualTo(draft);
+            int marketingCalls = value(marketing, "verifiedTasks");
+            assertThat(command(coordinator(), run, "keep-second", keep)).isEqualTo(approved);
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(marketingCalls);
+            assertThat(value(listing, "verifiedTasks")).isEqualTo(6);
+            assertThat(value(marketing, "approval")).isEqualTo(2);
+            assertThat(value(marketing, "revision")).isEqualTo(2);
+            assertThat(value(marketing, "priceNotices")).isEqualTo(2);
+            var proof = approvalEvidence(originalApproval);
+            assertThat(proof.path("contentId")).isEqualTo(draft.at("/ref/contentId"));
+            assertThat(proof.path("revision").asLong()).isEqualTo(draft.at("/ref/revision").asLong());
+            assertThat(proof.at("/listingSnapshot/askingPriceYuan").asText()).isEqualTo("3402500.42");
+            assertThat(events.stream().filter(event -> run.equals(event.taskId())).map(SessionStreamEvent::eventType).toList())
+                    .containsExactly("supervisor.draft.saved", "supervisor.draft.waiting_human", "supervisor.draft.waiting_human",
+                            "supervisor.draft.waiting_human", "supervisor.draft.approved");
+            assertExchangeEvidence(run, 13);
+        }
+
+        private JsonNode save() throws Exception {
+            return json.readTree("""
+                    {"type":"SAVE","title":"Fixture draft","body":"Fixture marketing copy",
+                     "listingRef":{"sourceSystem":"legacy-local","sourceId":"21"}}
+                    """);
+        }
+
+        private JsonNode submit(JsonNode draft) {
+            var command = json.createObjectNode().put("type", "SUBMIT");
+            command.set("draft", draft.path("ref"));
+            command.putArray("selectedAssets");
+            return command;
+        }
+
+        private JsonNode approvalEvidence(String approvalId) throws Exception {
+            return evidence(marketing).path("approvedRevisions").valueStream()
+                    .filter(record -> approvalId.equals(record.path("approvalId").asText()))
+                    .findFirst().orElseThrow(() -> new AssertionError("No Marketing approval row for " + approvalId));
+        }
+
+        private JsonNode approval(SupervisedDraftCoordinator coordinator, String run, JsonNode waiting) throws Exception {
+            assertThat(waiting.path("status").asText()).isEqualTo("WAITING_HUMAN");
+            try (var ignored = authorization.open(run, "read-approval", canonical.hash(canonical.json("fixture approval read")))) {
+                var detail = coordinator.approval(ACTOR, waiting.path("approvalId").asText());
+                assertThat(detail).isNotNull();
+                return detail;
+            }
+        }
+
+        private void assertPriceWait(JsonNode review, String amount) {
+            assertThat(review.path("humanAction").asText()).isEqualTo("marketing.resolve-draft-price");
+            assertThat(review.at("/view/draftPrice/amount").asText()).isEqualTo("3202500.17");
+            assertThat(review.at("/view/currentListingSnapshot/askingPrice/amount").asText()).isEqualTo(amount);
+        }
+
+        private JsonNode decision(JsonNode review, String decision) {
+            var command = json.createObjectNode().put("type", "DECIDE")
+                    .put("approvalId", review.path("approvalId").asText()).put("decision", decision);
+            command.set("subject", review.path("subject"));
+            command.putObject("answers");
+            return command;
+        }
+
+        private JsonNode command(SupervisedDraftCoordinator coordinator, String run, String requestId, JsonNode command) throws Exception {
+            String digest = canonical.hash(canonical.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", ACTOR,
+                    "runId", run, "sessionId", SESSION, "requestId", requestId, "command", command)));
+            try (var ignored = authorization.open(run, requestId, digest)) {
+                return coordinator.command(ACTOR, run, SESSION, requestId, command);
+            }
+        }
+
+        private SupervisedDraftCoordinator coordinator() {
+            return new SupervisedDraftCoordinator(store, canonical, json, transport, new SessionStreamService() {
+                @Override public SseEmitter subscribe(String sessionId) { throw new UnsupportedOperationException(); }
+                @Override public void publish(SessionStreamEvent event) { events.add(event); }
+            });
+        }
+
+        private JsonNode evidence(Path provider) throws Exception {
+            return json.readTree(Files.readString(provider.resolve("evidence.json")));
+        }
+
+        private int value(Path provider, String field) throws Exception {
+            var value = evidence(provider).path(field);
+            assertThat(value.isIntegralNumber()).isTrue();
+            return value.intValue();
+        }
+
+        private void assertExchangeEvidence(String run, int count) {
+            assertThat(jdbc.queryForObject("SELECT COUNT(DISTINCT sdk_task_id) FROM agent_supervised_draft_exchange WHERE run_id=?",
+                    Integer.class, run)).isEqualTo(count);
+            assertThat(jdbc.queryForList("SELECT result_json FROM agent_supervised_draft_exchange WHERE run_id=?", String.class, run))
+                    .hasSize(count).allSatisfy(result -> assertThat(result).doesNotContain("fixture-private-address",
+                            "fixture-private-certificate", AUTH_KEY_ID, CALLER_KEY_ID, "freshness", "callerProof"));
+        }
+    }
+}

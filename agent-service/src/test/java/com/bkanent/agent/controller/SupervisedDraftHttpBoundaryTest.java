@@ -181,7 +181,8 @@ class SupervisedDraftHttpBoundaryTest {
                 """);
         when(f.drafts.pending("42", 1, 20)).thenReturn(List.of(approval));
         when(f.drafts.approval("42", "approval-1")).thenReturn(approval);
-        when(f.drafts.get("42", "run-1")).thenReturn(f.json.createObjectNode().put("runId", "run-1"));
+        when(f.drafts.get("42", "run-1")).thenReturn(f.json.createObjectNode().put("runId", "run-1")
+                .put("recoveryRequestId", "resume-1").put("internalMessageId", "private-message"));
         f.read(APPROVALS, "42", List.of(REVIEW)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.items[0].approvalId").value("approval-1"))
                 .andExpect(jsonPath("$.data.items[0].view").doesNotExist());
@@ -191,7 +192,9 @@ class SupervisedDraftHttpBoundaryTest {
         f.read(APPROVALS + "/approval-1", "42", List.of(WRITE)).andExpect(status().isForbidden());
         f.read(APPROVALS + "/approval-1", "99", List.of(REVIEW)).andExpect(status().isNotFound());
         f.read(APPROVALS + "?pageSize=51", "42", List.of(REVIEW)).andExpect(status().isBadRequest());
-        f.read(RUN, "42", List.of(REVIEW)).andExpect(status().isOk());
+        f.read(RUN, "42", List.of(REVIEW)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.recoveryRequestId").value("resume-1"))
+                .andExpect(jsonPath("$.data.internalMessageId").doesNotExist());
         f.read(RUN, "99", List.of(WRITE)).andExpect(status().isNotFound());
         verifyNoInteractions(f.auth, f.memory);
     }

@@ -24,19 +24,29 @@ import io.a2a.http.A2AHttpResponse;
 import io.a2a.spec.A2AServerException;
 import io.a2a.spec.MessageSendParams;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Answers;
 
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
+import java.net.http.HttpHeaders;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -126,7 +136,7 @@ class SupervisedWorkflowTransportTest {
             return reply.toString();
         });
         var beacon = mock(A2aBeaconAuthentication.class);
-        var transport = fixture.transport((uri, identity) -> {
+        var transport = fixture.transport((uri, identity, timeout) -> {
             assertThat(uri).isEqualTo(URI.create(LISTING_URI));
             return new A2AClient(new BeaconA2aHttpClient(wire, beacon, identity), uri.toString());
         });
@@ -166,7 +176,7 @@ class SupervisedWorkflowTransportTest {
         when(client.sendMessage(anyString(), any(MessageSendParams.class))).thenAnswer(call ->
                 JSON.treeToValue(JSON.createObjectNode().put("id", call.<String>getArgument(0))
                         .set("result", remote.get()), io.a2a.spec.SendMessageResponse.class));
-        var transport = fixture.transport((uri, identity) -> {
+        var transport = fixture.transport((uri, identity, timeout) -> {
             assertThat(uri).isEqualTo(URI.create(MARKETING_URI));
             assertThat(identity.get().operation()).isEqualTo(WRITE);
             return client;
@@ -196,7 +206,7 @@ class SupervisedWorkflowTransportTest {
         var client = mock(A2AClient.class);
         when(client.sendMessage(anyString(), any(MessageSendParams.class))).thenThrow(new A2AServerException("private remote body"));
         var usedOperation = new AtomicReference<String>();
-        var transport = fixture.transport((uri, identity) -> { usedOperation.set(identity.get().operation()); return client; });
+        var transport = fixture.transport((uri, identity, timeout) -> { usedOperation.set(identity.get().operation()); return client; });
         try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
             assertThatThrownBy(() -> transport.exchange(MARKETING, REVIEW, TASK, CONTEXT, humanResume()))
                     .isInstanceOf(SupervisedWorkflowTransport.TransportException.class).hasNoCause()
@@ -209,6 +219,104 @@ class SupervisedWorkflowTransportTest {
                     .isInstanceOf(AuthzException.class);
         }
         org.mockito.Mockito.verify(client).sendMessage(anyString(), any(MessageSendParams.class));
+    }
+
+    @Test
+    @Timeout(5)
+    void cancelsStalledBodyAndRejectsLateCompletionWithoutRetry() throws Exception {
+        var fixture = fixture();
+        var wire = mock(HttpClient.class);
+        var stalled = new CompletableFuture<HttpResponse<String>>();
+        var finishBody = new AtomicReference<Runnable>();
+        when(wire.sendAsync(any(HttpRequest.class), org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any()))
+                .thenAnswer(call -> {
+                    HttpRequest request = call.getArgument(0);
+                    assertThat(request.uri()).isEqualTo(URI.create(LISTING_URI));
+                    assertThat(request.method()).isEqualTo("POST");
+                    assertThat(request.timeout()).contains(Duration.ofMillis(50));
+                    assertThat(request.headers().firstValue(BeaconA2aHttpClient.AUTHORIZATION_HEADER)).isPresent();
+                    var response = mock(HttpResponse.ResponseInfo.class);
+                    when(response.statusCode()).thenReturn(200);
+                    when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Content-Type", List.of("application/json")),
+                            (name, value) -> true));
+                    when(response.version()).thenReturn(HttpClient.Version.HTTP_2);
+                    HttpResponse.BodyHandler<String> handler = call.getArgument(1);
+                    var subscriber = handler.apply(response); // 200 headers arrive; the body has not finished.
+                    subscriber.onSubscribe(mock(Flow.Subscription.class));
+                    subscriber.onNext(List.of(ByteBuffer.wrap("{".getBytes(StandardCharsets.UTF_8))));
+                    var body = subscriber.getBody().toCompletableFuture();
+                    assertThat(body.isDone()).isFalse();
+                    finishBody.set(() -> {
+                        subscriber.onNext(List.of(ByteBuffer.wrap("}".getBytes(StandardCharsets.UTF_8))));
+                        subscriber.onComplete();
+                        assertThat(body.join()).isEqualTo("{}");
+                        assertThat(stalled.complete(null)).isFalse();
+                    });
+                    return stalled;
+                });
+        var official = SupervisedWorkflowTransport.officialClients(mock(A2aBeaconAuthentication.class), wire);
+        var transport = fixture.transport((uri, identity, timeout) -> {
+            assertThat(timeout.get()).isEqualTo(Duration.ofSeconds(10));
+            return official.create(uri, identity, () -> Duration.ofMillis(50));
+        });
+        try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
+            assertThatThrownBy(() -> transport.exchange(LISTING, READ, TASK, CONTEXT, listingRequest()))
+                    .isInstanceOf(SupervisedWorkflowTransport.TransportException.class).hasNoCause();
+        }
+        assertThat(stalled.isCancelled()).isTrue();
+        finishBody.get().run();
+        org.mockito.Mockito.verify(wire).sendAsync(any(HttpRequest.class), any());
+        org.mockito.Mockito.verifyNoMoreInteractions(wire);
+    }
+
+    @Test
+    void clipsWireDeadlineToCurrentAuthLeaseAndFailsClosedWhenExpired() throws Exception {
+        var fixture = fixture();
+        var wire = mock(HttpClient.class);
+        when(wire.sendAsync(any(HttpRequest.class), org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any()))
+                .thenAnswer(call -> {
+                    HttpRequest request = call.getArgument(0);
+                    var timeout = request.timeout().orElseThrow();
+                    assertThat(timeout).isPositive().isLessThanOrEqualTo(Duration.ofSeconds(8));
+                    return CompletableFuture.failedFuture(new HttpConnectTimeoutException("private peer details"));
+                });
+        var transport = fixture.transport(SupervisedWorkflowTransport.officialClients(mock(A2aBeaconAuthentication.class), wire));
+        var session = fixture.entry().session();
+        try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
+            when(session.effectiveDeadlineEpochSecond()).thenReturn(Instant.now().plusSeconds(8).getEpochSecond());
+            assertThatThrownBy(() -> transport.exchange(LISTING, READ, TASK, CONTEXT, listingRequest()))
+                    .isInstanceOf(SupervisedWorkflowTransport.TransportException.class).hasNoCause()
+                    .hasMessageNotContaining("private peer details");
+            when(session.effectiveDeadlineEpochSecond()).thenReturn(Instant.now().getEpochSecond());
+            assertThatThrownBy(() -> transport.exchange(LISTING, READ, TASK, CONTEXT, listingRequest()))
+                    .isInstanceOf(AuthzException.class);
+        }
+        org.mockito.Mockito.verify(wire).sendAsync(any(HttpRequest.class), any());
+        org.mockito.Mockito.verifyNoMoreInteractions(wire);
+    }
+
+    @Test
+    @Timeout(5)
+    void cancelsInterruptedPostAndPreservesTheCallerInterrupt() throws Exception {
+        var fixture = fixture();
+        var wire = mock(HttpClient.class);
+        var pending = new CompletableFuture<HttpResponse<String>>();
+        when(wire.sendAsync(any(HttpRequest.class), org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any()))
+                .thenAnswer(call -> {
+                    Thread.currentThread().interrupt();
+                    return pending;
+                });
+        var transport = fixture.transport(SupervisedWorkflowTransport.officialClients(mock(A2aBeaconAuthentication.class), wire));
+        try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
+            assertThatThrownBy(() -> transport.exchange(LISTING, READ, TASK, CONTEXT, listingRequest()))
+                    .isInstanceOf(SupervisedWorkflowTransport.TransportException.class).hasNoCause();
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+        assertThat(pending.isCancelled()).isTrue();
+        org.mockito.Mockito.verify(wire).sendAsync(any(HttpRequest.class), any());
+        org.mockito.Mockito.verifyNoMoreInteractions(wire);
     }
 
     private static Fixture fixture() throws Exception {
@@ -225,6 +333,7 @@ class SupervisedWorkflowTransportTest {
         var session = mock(AuthorizationSession.class);
         when(session.context()).thenReturn(context);
         when(session.freshness()).thenReturn(freshness);
+        when(session.effectiveDeadlineEpochSecond()).thenReturn(freshness.notAfterEpochSecond());
         var entry = mock(AgentAuthorizationScope.Entry.class);
         when(entry.session()).thenReturn(session);
         var config = spy(new AgentAuthorizationProperties());

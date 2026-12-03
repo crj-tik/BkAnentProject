@@ -84,13 +84,85 @@ class SupervisedDraftCoordinatorTest {
             assertThat(command(first, hashes, "save-1", save).path("status").asText()).isEqualTo("RECOVERY_REQUIRED");
             verifyNoInteractions(stream);
             var restarted = new SupervisedDraftCoordinator(store, hashes, json, transport, stream, clock);
+            assertThat(view(restarted, ACTOR, WRITE, LISTING_READ).path("recoveryRequestId").textValue()).isEqualTo("save-1");
+            assertThat(view(restarted, ACTOR, WRITE).has("recoveryRequestId")).isFalse();
+            assertThat(view(restarted, ACTOR, "marketing.draft.review.own", LISTING_READ).has("recoveryRequestId")).isFalse();
+            assertThat(view(restarted, "99", WRITE, LISTING_READ)).isNull();
+            store.atomic(() -> {
+                var row = store.find(ACTOR, RUN, true);
+                long now = clock.millis();
+                store.claim(row, "save-1", row.state(), "fixture-lease", now + 1000, now);
+                return null;
+            });
+            assertThat(view(restarted, ACTOR, WRITE, LISTING_READ).has("recoveryRequestId")).isFalse();
+            store.release(RUN, "fixture-lease");
             var recovered = command(restarted, hashes, "save-1", json.createObjectNode().put("type", "RECOVER"));
+            assertThat(view(restarted, ACTOR, WRITE, LISTING_READ).has("recoveryRequestId")).isFalse();
             assertThat(recovered.at("/failure/code").textValue()).isEqualTo("DRAFT_LISTING_UNAVAILABLE");
             assertThat(command(restarted, hashes, "save-1", save)).isEqualTo(recovered);
             verify(transport, times(4)).exchange(anyString(), anyString(), anyString(), eq(SESSION), any());
             verify(stream).publish(argThat(event -> "supervisor.draft.failed".equals(event.eventType())));
         } finally {
             db.shutdown();
+        }
+    }
+
+    @Test
+    void replayCannotRestoreAnExpiredOrReplacedApproval() throws Exception {
+        var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        try {
+            var jdbc = new JdbcTemplate(db);
+            var store = new SupervisedDraftStore(jdbc, json, new DataSourceTransactionManager(db));
+            var hashes = new OrchestrationStore(jdbc, json);
+            var coordinator = new SupervisedDraftCoordinator(store, hashes, json, transport, stream, clock);
+            when(transport.configured()).thenReturn(true);
+            var submit = json.readTree("""
+                    {"type":"SUBMIT","draft":{"contentId":"mwd-1","revision":1,"contentHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"selectedAssets":[]}
+                    """);
+            var draft = json.createObjectNode().set("ref", submit.path("draft"));
+            var receipt = json.createObjectNode().put("runId", RUN).put("sessionId", SESSION)
+                    .put("status", "WAITING_HUMAN").put("approvalId", "old-approval");
+            long now = clock.millis();
+            store.atomic(() -> {
+                store.register(RUN, ACTOR, SESSION, now);
+                var row = store.find(ACTOR, RUN, true);
+                var state = new SupervisedDraftStore.State("WAITING_HUMAN", draft, null, null, null, null,
+                        null, "old-approval", now - 1, null);
+                store.insertReceipt(RUN, "submit-1", hashes.hash(hashes.json(submit)), WRITE);
+                store.claim(row, "submit-1", state, "lease-1", now + 1000, now);
+                store.finish(RUN, "submit-1", "lease-1", state, receipt, null, now);
+                return null;
+            });
+            var expired = command(coordinator, hashes, "submit-1", submit);
+            assertThat(expired.path("status").textValue()).isEqualTo("APPROVAL_EXPIRED");
+            assertThat(expired.has("approvalId")).isFalse();
+            store.atomic(() -> {
+                var row = store.find(ACTOR, RUN, true);
+                var state = new SupervisedDraftStore.State("WAITING_HUMAN", draft, null, null, null, null,
+                        null, "new-approval", now + 1000, null);
+                store.insertReceipt(RUN, "submit-2", hashes.hash(hashes.json(submit)), WRITE);
+                store.claim(row, "submit-2", state, "lease-2", now + 1000, now);
+                store.finish(RUN, "submit-2", "lease-2", state, receipt.deepCopy().put("approvalId", "new-approval"), null, now);
+                return null;
+            });
+            assertThat(command(coordinator, hashes, "submit-1", submit).has("approvalId")).isFalse();
+            assertThat(view(coordinator, ACTOR, WRITE).path("approvalId").textValue()).isEqualTo("new-approval");
+            verify(transport, never()).exchange(anyString(), anyString(), anyString(), anyString(), any());
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    private JsonNode view(SupervisedDraftCoordinator coordinator, String actor, String... operations) throws Exception {
+        var entry = mock(AgentAuthorizationScope.Entry.class);
+        var session = mock(AuthorizationSession.class);
+        var context = mock(AuthorizationContext.class);
+        when(entry.session()).thenReturn(session);
+        when(session.context()).thenReturn(context);
+        when(context.allowedOperations()).thenReturn(List.of(operations));
+        try (var ignored = AgentAuthorizationScope.open(entry)) {
+            return coordinator.get(actor, RUN);
         }
     }
 

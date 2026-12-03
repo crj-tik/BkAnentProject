@@ -68,3 +68,6 @@ openspec validate align-listing-marketing-workflows --strict
 - 增加 `SAVE` / `SUBMIT` / `DECIDE` / `RECOVER` 显式命令、结构化 A2A 委托及本人 Studio 待办查询和 SSE。保存、退回改稿、重提、当前挂牌价复查、更新重审或知情保留旧价均保留确切版本；调价决定不代替草稿批准。参见 LR-237/238 与[调用契约](../openspec/changes/align-listing-marketing-workflows/contracts/README.md#在售纯文案后端)。
 - Maven 聚焦回归 137 项全部通过，失败、错误和跳过均为 0；OpenSpec strict 通过。本地分别验收签名 HTTP、官方 A2A 输入输出、H2 业务状态、恢复与 SSE；不等同于多进程服务一次贯通。样板/已成交案例、获准素材、前端、代办及发布仍未落地。旧营销内容不承载本链的草稿或批准。
 - 受管迁移 880–900 仅做离线校验；权限默认未授予、固定 HTTPS 端点默认未配置。未执行真实迁移、部署或渠道调用。
+- Studio 前端工作区新增 `/tools/marketing/drafts`，支持本人待办、版本绑定送审、退回改稿、换房、调价和显式恢复；类型检查、隔离构建及 6 项 Node 回归通过。用模拟数据在浏览器验收保存、送审和确认，页面显示已确认、未发布。前端依赖尚未提交的 Studio 底座且没有远端，不混入本轮后端提交。
+- Supervisor 本人查询可返回当前有权恢复的原请求 ID；历史回执不恢复已替换或过期的待办。结构化 A2A 完整收包时限见 KI-321。未开放图片选用、样板或已成交案例。
+- 两阶段 Maven 共 102 项通过，含[三 JVM 隔离演练](../agent-service/src/test/java/com/bkanent/agent/workflow/SupervisedDraftLocalRehearsalTest.java)。从已绑定的 Supervisor 命令启动，经过 Listing 和 Marketing 官方签名 HTTPS 入口及独立 H2，核对送审批准、两次调价、过期决定拒绝和提交后丢回包恢复。真实 Auth/Gateway、部署配置和目标数据库未参与；不等同上线验收。

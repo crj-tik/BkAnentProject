@@ -1,12 +1,72 @@
 --- a/io/a2a/http/JdkA2AHttpClient.java (Apache-2.0, upstream 0.2.5.Beta2)
 +++ b/io/a2a/http/JdkA2AHttpClient.java
 @@
+ import java.net.http.HttpResponse.BodyHandlers;
++import java.net.http.HttpTimeoutException;
+ import java.nio.charset.StandardCharsets;
++import java.time.Duration;
+ import java.util.HashMap;
+ import java.util.Map;
++import java.util.Objects;
+ import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ExecutionException;
+ import java.util.concurrent.Flow;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.TimeoutException;
+ import java.util.function.Consumer;
++import java.util.function.Supplier;
+@@
+     private final HttpClient httpClient;
++    private final Supplier<Duration> blockingPostTimeout;
+@@
 -    public JdkA2AHttpClient() {
 +    public JdkA2AHttpClient() { this(HttpClient.Redirect.NORMAL); }
 +    public JdkA2AHttpClient(HttpClient.Redirect redirect) {
-@@
++        this.blockingPostTimeout = null;
+         httpClient = HttpClient.newBuilder()
+                 .version(HttpClient.Version.HTTP_2)
 -                .followRedirects(HttpClient.Redirect.NORMAL)
 +                .followRedirects(redirect)
+                 .build();
+     }
++
++    /** Opt-in request-scoped deadline for blocking POST; GET and SSE are unchanged. */
++    public JdkA2AHttpClient(HttpClient httpClient, Supplier<Duration> blockingPostTimeout) {
++        this.httpClient = Objects.requireNonNull(httpClient);
++        this.blockingPostTimeout = Objects.requireNonNull(blockingPostTimeout);
++    }
++
++    private HttpResponse<String> sendBoundedPost(HttpRequest.Builder builder) throws IOException, InterruptedException {
++        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
++        long start = System.nanoTime();
++        Duration timeout = blockingPostTimeout.get();
++        long budget = timeout.toNanos();
++        HttpRequest request = builder.timeout(timeout).build();
++        // On Java 17 the request timer stops at headers. ofString completes only after the full body.
++        var exchange = httpClient.sendAsync(request, BodyHandlers.ofString(StandardCharsets.UTF_8));
++        try {
++            long remaining = budget - (System.nanoTime() - start);
++            if (remaining <= 0) throw new TimeoutException();
++            var response = exchange.get(remaining, TimeUnit.NANOSECONDS);
++            if (System.nanoTime() - start >= budget) throw new TimeoutException();
++            return response;
++        } catch (TimeoutException e) {
++            exchange.cancel(true); // Cancel the original JDK future, not a derived timeout stage.
++            throw new HttpTimeoutException("Blocking A2A POST deadline elapsed");
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt(); // A2AClient wraps InterruptedException.
++            exchange.cancel(true);
++            throw e;
++        } catch (ExecutionException e) {
++            if (e.getCause() instanceof IOException failure) throw failure;
++            throw new IOException("Blocking A2A POST failed", e.getCause());
++        }
++    }
+@@
+         public A2AHttpResponse post() throws IOException, InterruptedException {
++            if (blockingPostTimeout != null) {
++                return new JdkHttpResponse(sendBoundedPost(createRequestBuilder(false)));
++            }
 --- a/io/a2a/client/A2AClient.java (Apache-2.0, upstream 0.2.5.Beta2)
 +++ b/io/a2a/client/A2AClient.java
 @@

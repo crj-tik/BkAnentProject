@@ -18,7 +18,59 @@
         </executions></plugin>
         <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-antrun-plugin</artifactId><version>3.1.0</version><executions><execution><id>transport-only-patch</id><phase>generate-sources</phase><goals><goal>run</goal></goals><configuration><target>
             <replace file="${project.build.directory}/generated-sources/upstream/io/a2a/client/A2AClient.java" failOnNoReplacements="true"><replacefilter token="public A2AClient(AgentCard agentCard) {" value="public A2AClient(AgentCard agentCard) { this(new JdkA2AHttpClient(), agentCard); }&#10;    public A2AClient(A2AHttpClient transport, AgentCard agentCard) {"/><replacefilter token="public A2AClient(String agentUrl) {" value="public A2AClient(String agentUrl) { this(new JdkA2AHttpClient(), agentUrl); }&#10;    public A2AClient(A2AHttpClient transport, String agentUrl) {"/><replacefilter token="this.httpClient = new JdkA2AHttpClient();" value="checkNotNullParam(&quot;transport&quot;, transport); this.httpClient = transport;"/></replace>
-            <replace file="${project.build.directory}/generated-sources/upstream/io/a2a/http/JdkA2AHttpClient.java" failOnNoReplacements="true"><replacefilter token="public JdkA2AHttpClient() {" value="public JdkA2AHttpClient() { this(HttpClient.Redirect.NORMAL); }&#10;    public JdkA2AHttpClient(HttpClient.Redirect redirect) {"/><replacefilter token=".followRedirects(HttpClient.Redirect.NORMAL)" value=".followRedirects(redirect)"/></replace>
+            <replace file="${project.build.directory}/generated-sources/upstream/io/a2a/http/JdkA2AHttpClient.java" failOnNoReplacements="true">
+                <replacefilter token="import java.net.http.HttpResponse.BodyHandlers;" value="import java.net.http.HttpResponse.BodyHandlers;&#10;import java.net.http.HttpTimeoutException;"/>
+                <replacefilter token="import java.nio.charset.StandardCharsets;" value="import java.nio.charset.StandardCharsets;&#10;import java.time.Duration;"/>
+                <replacefilter token="import java.util.Map;" value="import java.util.Map;&#10;import java.util.Objects;"/>
+                <replacefilter token="import java.util.concurrent.Flow;" value="import java.util.concurrent.ExecutionException;&#10;import java.util.concurrent.Flow;&#10;import java.util.concurrent.TimeUnit;&#10;import java.util.concurrent.TimeoutException;"/>
+                <replacefilter token="import java.util.function.Consumer;" value="import java.util.function.Consumer;&#10;import java.util.function.Supplier;"/>
+                <replacefilter token="private final HttpClient httpClient;" value="private final HttpClient httpClient;&#10;    private final Supplier&lt;Duration&gt; blockingPostTimeout;"/>
+                <replacefilter token="public JdkA2AHttpClient() {" value="public JdkA2AHttpClient() { this(HttpClient.Redirect.NORMAL); }&#10;    public JdkA2AHttpClient(HttpClient.Redirect redirect) {&#10;        this.blockingPostTimeout = null;"/>
+                <replacefilter token=".followRedirects(HttpClient.Redirect.NORMAL)" value=".followRedirects(redirect)"/>
+                <replacefilter token="@Override&#10;    public GetBuilder createGet() {">
+                    <replacevalue><![CDATA[/** Opt-in request-scoped deadline for blocking POST; GET and SSE are unchanged. */
+    public JdkA2AHttpClient(HttpClient httpClient, Supplier<Duration> blockingPostTimeout) {
+        this.httpClient = Objects.requireNonNull(httpClient);
+        this.blockingPostTimeout = Objects.requireNonNull(blockingPostTimeout);
+    }
+
+    private HttpResponse<String> sendBoundedPost(HttpRequest.Builder builder) throws IOException, InterruptedException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        long start = System.nanoTime();
+        Duration timeout = blockingPostTimeout.get();
+        long budget = timeout.toNanos();
+        HttpRequest request = builder.timeout(timeout).build();
+        // On Java 17 the request timer stops at headers. ofString completes only after the full body.
+        var exchange = httpClient.sendAsync(request, BodyHandlers.ofString(StandardCharsets.UTF_8));
+        try {
+            long remaining = budget - (System.nanoTime() - start);
+            if (remaining <= 0) throw new TimeoutException();
+            var response = exchange.get(remaining, TimeUnit.NANOSECONDS);
+            if (System.nanoTime() - start >= budget) throw new TimeoutException();
+            return response;
+        } catch (TimeoutException e) {
+            exchange.cancel(true); // Cancel the original JDK future, not a derived timeout stage.
+            throw new HttpTimeoutException("Blocking A2A POST deadline elapsed");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // A2AClient wraps InterruptedException.
+            exchange.cancel(true);
+            throw e;
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof IOException failure) throw failure;
+            throw new IOException("Blocking A2A POST failed", e.getCause());
+        }
+    }
+
+    @Override
+    public GetBuilder createGet() {]]></replacevalue>
+                </replacefilter>
+                <replacefilter token="public A2AHttpResponse post() throws IOException, InterruptedException {">
+                    <replacevalue><![CDATA[public A2AHttpResponse post() throws IOException, InterruptedException {
+            if (blockingPostTimeout != null) {
+                return new JdkHttpResponse(sendBoundedPost(createRequestBuilder(false)));
+            }]]></replacevalue>
+                </replacefilter>
+            </replace>
             <mkdir dir="${project.build.outputDirectory}/META-INF/bkanent"/>
             <copy file="${project.basedir}/transport-constructors.patch" todir="${project.build.outputDirectory}/META-INF/bkanent"/>
         </target></configuration></execution></executions></plugin>

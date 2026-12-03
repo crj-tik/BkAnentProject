@@ -19,7 +19,7 @@ final class SupervisedDraftHttp {
     enum Type { SAVE, SUBMIT, DECIDE, RECOVER }
 
     static JsonNode runView(JsonNode run) {
-        return project(run, "runId", "sessionId", "status", "draft", "failure", "approvalId");
+        return project(run, "runId", "sessionId", "status", "draft", "failure", "approvalId", "recoveryRequestId");
     }
 
     static JsonNode approvalSummary(JsonNode approval) {

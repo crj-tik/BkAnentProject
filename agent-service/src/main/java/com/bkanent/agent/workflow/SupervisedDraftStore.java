@@ -45,6 +45,20 @@ final class SupervisedDraftStore {
         return first(jdbc.query(lock ? sql + " FOR UPDATE" : sql, this::row, run, actor));
     }
 
+    Row withRecovery(String actor, String run, long now) {
+        return first(jdbc.query("""
+                SELECT w.*, CASE WHEN w.lease_token IS NULL OR w.lease_until_ms<=? THEN c.required_operation END AS recovery_operation
+                FROM agent_supervised_draft_workflow w
+                LEFT JOIN agent_supervised_draft_command c ON c.run_id=w.run_id AND c.request_id=w.active_request_id
+                    AND c.result_json IS NULL
+                WHERE w.run_id=? AND w.actor_id=?
+                """, (rs, n) -> {
+                    Row row = row(rs, n);
+                    return new Row(row.run(), row.actor(), row.session(), row.state(), row.activeRequest(),
+                            rs.getString("recovery_operation"));
+                }, now, run, actor));
+    }
+
     Row byApproval(String actor, String approval, long now) {
         return first(jdbc.query("SELECT * FROM " + TABLE + " WHERE approval_id=? AND actor_id=? AND approval_expires_ms>?",
                 this::row, approval, actor, now));
@@ -127,7 +141,11 @@ final class SupervisedDraftStore {
         return values.isEmpty() ? null : values.get(0);
     }
 
-    record Row(String run, String actor, String session, State state, String activeRequest) { }
+    record Row(String run, String actor, String session, State state, String activeRequest, String recoveryOperation) {
+        Row(String run, String actor, String session, State state, String activeRequest) {
+            this(run, actor, session, state, activeRequest, null);
+        }
+    }
     record Receipt(String hash, String operation, JsonNode result) { }
     record Call(JsonNode request, JsonNode pendingDomain, JsonNode humanDecision) {
         Call {

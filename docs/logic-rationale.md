@@ -2225,7 +2225,9 @@
 
 **代码位置** [共享登记](../common-a2a/src/main/java/com/bkanent/common/a2a/workflow/WorkflowContractRegistry.java)、[官方传输](../agent-service/src/main/java/com/bkanent/agent/client/SupervisedWorkflowTransport.java)、[Supervisor 编排](../agent-service/src/main/java/com/bkanent/agent/workflow/SupervisedDraftCoordinator.java)。
 
-**关联** LR-139、LR-140、LR-141、KI-283、KI-320。
+**关联** LR-139、LR-140、LR-141、KI-283、KI-320、KI-321。
+
+**续接投影（2026-12-03）**：当前本人查询运行时，仅在原命令未办结、执行租约已释或过期，且当前签名仍有原操作和 `listing.read` 时返回原请求 ID。视图不是续接授权，写入口仍在锁内校验同一命令；旧送审回执不能恢复已失效的待办。短传输期限包括收完响应体，客户端取消不等于远端回滚。
 
 ## LR-238 受监督草稿批准不授予发布资格
 

@@ -28,6 +28,8 @@ import org.springframework.stereotype.Component;
 
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -42,6 +44,9 @@ public class SupervisedWorkflowTransport {
     private static final String MARKETING = "marketing-agent";
     private static final String WRITE = "marketing.draft.write.own";
     private static final String REVIEW = "marketing.draft.review.own";
+    // KI-321: keep each exchange below the 30-second Auth freshness window and the 60-second claim fence.
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(3);
+    private static final Duration RESPONSE_TIMEOUT = Duration.ofSeconds(10);
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}");
 
     private final ObjectMapper mapper;
@@ -89,6 +94,8 @@ public class SupervisedWorkflowTransport {
         if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         requireScope(entry, operation, sdkContextId, outbound);
         var session = entry.session();
+        long leaseDeadline = session.effectiveDeadlineEpochSecond();
+        responseTimeout(leaseDeadline);
         String rpcId = UUID.randomUUID().toString();
         Map<String, Object> data = mapper.convertValue(outbound, new TypeReference<>() { });
         Message message = new Message(Message.Role.USER, List.of(new DataPart(data)),
@@ -101,7 +108,8 @@ public class SupervisedWorkflowTransport {
                 requireScope(entry, operation, sdkContextId, outbound);
                 return BeaconA2aHttpClient.Identity.versioned(route.audience(), session.context(), session.freshness(),
                         operation, authorization.getCallerService(), authorization.getKeyId(), authorization.signingKey());
-            }).sendMessage(rpcId, params);
+            }, () -> responseTimeout(Math.min(leaseDeadline, session.effectiveDeadlineEpochSecond())))
+                    .sendMessage(rpcId, params);
         } catch (A2AServerException unavailable) {
             // SDK exceptions may contain arbitrary response bodies. Do not propagate the cause.
             throw new TransportException();
@@ -111,9 +119,25 @@ public class SupervisedWorkflowTransport {
     }
 
     private static ClientFactory officialClients(A2aBeaconAuthentication beacon) {
-        // Keep normal JDK trust and hostname checks. The SDK's default redirect policy is not safe here.
-        var http = new JdkA2AHttpClient(HttpClient.Redirect.NEVER);
-        return (uri, identity) -> new A2AClient(new BeaconA2aHttpClient(http, beacon, identity), uri.toASCIIString());
+        // Keep normal JDK trust and hostname checks; never follow redirects or discover these fixed peers.
+        var http = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_2)
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .connectTimeout(CONNECT_TIMEOUT)
+                .proxy(HttpClient.Builder.NO_PROXY)
+                .build();
+        return officialClients(beacon, http);
+    }
+
+    static ClientFactory officialClients(A2aBeaconAuthentication beacon, HttpClient http) {
+        return (uri, identity, timeout) -> new A2AClient(
+                new BeaconA2aHttpClient(new JdkA2AHttpClient(http, timeout), beacon, identity), uri.toASCIIString());
+    }
+
+    private static Duration responseTimeout(long leaseDeadlineEpochSecond) {
+        Duration remaining = Duration.between(Instant.now(), Instant.ofEpochSecond(leaseDeadlineEpochSecond));
+        if (remaining.isNegative() || remaining.isZero()) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        return remaining.compareTo(RESPONSE_TIMEOUT) < 0 ? remaining : RESPONSE_TIMEOUT;
     }
 
     private static void requireScope(AgentAuthorizationScope.Entry entry, String operation, String contextId, JsonNode outbound) {
@@ -198,7 +222,7 @@ public class SupervisedWorkflowTransport {
 
     @FunctionalInterface
     interface ClientFactory {
-        A2AClient create(URI endpoint, Supplier<BeaconA2aHttpClient.Identity> identity);
+        A2AClient create(URI endpoint, Supplier<BeaconA2aHttpClient.Identity> identity, Supplier<Duration> timeout);
     }
 
     private record Route(URI endpoint, String audience) { }
