@@ -1,0 +1,298 @@
+package com.bkanent.agent.client;
+
+import com.bkanent.agent.authorization.AgentAuthorizationScope;
+import com.bkanent.agent.config.AgentAuthorizationProperties;
+import com.bkanent.common.a2a.A2aBeaconAuthentication;
+import com.bkanent.common.a2a.BeaconA2aHttpClient;
+import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthorizationSession;
+import com.bkanent.common.authz.AuthorizationStatus;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzFreshness;
+import com.bkanent.common.authz.AuthzRpcOperation;
+import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.authz.AuthzWireCodec;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.a2a.client.A2AClient;
+import io.a2a.http.A2AHttpClient;
+import io.a2a.http.A2AHttpResponse;
+import io.a2a.spec.A2AServerException;
+import io.a2a.spec.MessageSendParams;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Answers;
+
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+class SupervisedWorkflowTransportTest {
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String LISTING = "listing-agent";
+    private static final String MARKETING = "marketing-agent";
+    private static final String READ = "listing.read";
+    private static final String WRITE = "marketing.draft.write.own";
+    private static final String REVIEW = "marketing.draft.review.own";
+    private static final String SNAPSHOT = "listing.snapshot.read";
+    private static final String SUBMIT = "marketing.draft.submit";
+    private static final String LISTING_URI = "https://listing.internal.invalid:8443/a2a";
+    private static final String MARKETING_URI = "https://marketing.internal.invalid/a2a";
+    private static final String TASK = "physical-1";
+    private static final String CONTEXT = "bound-session";
+    private static final String RUN = "bound-run";
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://private.invalid/a2a", "https://user@private.invalid/a2a", "/a2a",
+            "https://private.invalid/a2a/", "https://private.invalid/./a2a", "https://private.invalid/%612a",
+            "https://private.invalid/a2a?", "https://private.invalid/a2a#", "https:///a2a",
+            "https://private.invalid:0/a2a", "https://private.invalid:/a2a", "https://private.invalid:65536/a2a"})
+    void rejectsAnythingOtherThanConfiguredHttpsA2aEndpoint(String value) {
+        assertThatThrownBy(() -> SupervisedWorkflowTransport.pinnedUri(value)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(SupervisedWorkflowTransport.pinnedUri(LISTING_URI)).isEqualTo(URI.create(LISTING_URI));
+    }
+
+    @Test
+    void rejectsMissingPinsScopeAndIncorrectScopeOrDispatchBeforeMakingAnyCall() throws Exception {
+        var factory = mock(SupervisedWorkflowTransport.ClientFactory.class);
+        var disabled = new SupervisedWorkflowTransport(JSON, new AgentAuthorizationProperties(), "", "", factory);
+        assertThat(disabled.configured()).isFalse();
+        assertThatThrownBy(() -> disabled.exchange(LISTING, READ, TASK, CONTEXT, listingRequest()))
+                .isInstanceOf(SupervisedWorkflowTransport.TransportException.class);
+        var fixture = fixture();
+        var transport = fixture.transport(factory);
+        assertThatThrownBy(() -> transport.exchange(LISTING, READ, TASK, CONTEXT, listingRequest()))
+                .isInstanceOf(AuthzException.class);
+        try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
+            assertThatThrownBy(() -> transport.exchange(LISTING, READ, TASK, "other-context", listingRequest()))
+                    .isInstanceOf(AuthzException.class);
+            assertThatThrownBy(() -> transport.exchange(LISTING, READ, TASK, CONTEXT, listingRequest().put("workflowId", "other-run")))
+                    .isInstanceOf(AuthzException.class);
+            assertThatThrownBy(() -> transport.exchange(LISTING, "listing.read.all", TASK, CONTEXT, listingRequest()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> transport.exchange(MARKETING, REVIEW, TASK, CONTEXT, submitRequest()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> transport.exchange(MARKETING, WRITE, TASK, CONTEXT, humanResume()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> transport.exchange(LISTING, READ, TASK, CONTEXT, listingRequest().put("contractVersion", "1.1")))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        verifyNoInteractions(factory);
+    }
+
+    @Test
+    void usesOfficialSdkAndSignsOnlyTheExactWirePostWithoutCardOrBodyCredentials() throws Exception {
+        var fixture = fixture();
+        var wire = mock(A2AHttpClient.class);
+        var post = mock(A2AHttpClient.PostBuilder.class, Answers.RETURNS_SELF);
+        var response = mock(A2AHttpResponse.class);
+        var headers = new java.util.HashMap<String, String>();
+        var rpcBody = new AtomicReference<String>();
+        when(wire.createPost()).thenReturn(post);
+        when(post.addHeader(anyString(), anyString())).thenAnswer(call -> {
+            headers.put(call.getArgument(0), call.getArgument(1));
+            return post;
+        });
+        when(post.body(anyString())).thenAnswer(call -> { rpcBody.set(call.getArgument(0)); return post; });
+        when(post.post()).thenReturn(response);
+        when(response.success()).thenReturn(true);
+        when(response.body()).thenAnswer(call -> {
+            JsonNode rpc = JSON.readTree(rpcBody.get());
+            var reply = JSON.createObjectNode().put("jsonrpc", "2.0").put("id", rpc.path("id").textValue());
+            reply.set("result", task(LISTING, "completed", "result", TASK, CONTEXT, listingResult()));
+            return reply.toString();
+        });
+        var beacon = mock(A2aBeaconAuthentication.class);
+        var transport = fixture.transport((uri, identity) -> {
+            assertThat(uri).isEqualTo(URI.create(LISTING_URI));
+            return new A2AClient(new BeaconA2aHttpClient(wire, beacon, identity), uri.toString());
+        });
+        try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
+            assertThat(transport.exchange(LISTING, READ, TASK, CONTEXT, listingRequest())).isEqualTo(listingResult());
+        }
+        org.mockito.Mockito.verify(post).url(LISTING_URI);
+        org.mockito.Mockito.verify(wire, org.mockito.Mockito.never()).createGet();
+        verifyNoInteractions(beacon);
+        var rpc = JSON.readTree(rpcBody.get());
+        assertThat(rpc.path("method").asText()).isEqualTo("message/send");
+        assertThat(rpc.at("/params/configuration/blocking").asBoolean()).isTrue();
+        assertThat(rpc.at("/params/message/parts/0/data")).isEqualTo(listingRequest());
+        assertThat(rpc.at("/params/message/parts").size()).isEqualTo(1);
+        assertThat(rpcBody.get()).doesNotContain("permissionRevision", "callerProof", "keyId", "snapshotHash");
+        assertThat(headers).containsKey(BeaconA2aHttpClient.AUTHORIZATION_HEADER)
+                .doesNotContainKeys(BeaconA2aHttpClient.BEACON_HEADER, BeaconA2aHttpClient.BINDING_HEADER);
+        var signed = AuthzWireCodec.decodeDelegatedAuthorizationRequest(headers.get(BeaconA2aHttpClient.AUTHORIZATION_HEADER));
+        var binding = signed.binding();
+        assertThat(binding.taskId()).isEqualTo(TASK);
+        assertThat(binding.runId()).isEqualTo(RUN);
+        assertThat(binding.requestId()).isEqualTo(rpc.path("id").textValue());
+        assertThat(binding.operations()).containsExactly(READ);
+        assertThat(binding.bodyHash()).isEqualTo(AuthzCanonicalHash.bodyHash(rpcBody.get().getBytes(StandardCharsets.UTF_8)));
+        AuthzSignature.verifyCallerProof(signed.callerProof(), "agent-service", "listing-master-service",
+                AuthzRpcOperation.VALIDATE_DELEGATION, binding.requestId(),
+                AuthzCanonicalHash.delegationRequestHash(signed.context(), binding), binding.nonce(),
+                Set.of(AuthzRpcOperation.VALIDATE_DELEGATION), Map.of("agent-test", fixture.key().getPublic()), Instant.now());
+    }
+
+    @Test
+    void acceptsBusinessWaitOnlyWithMatchingInputRequiredTaskAndSingleWaitArtifact() throws Exception {
+        var fixture = fixture();
+        var client = mock(A2AClient.class);
+        var good = task(MARKETING, "input-required", "business-wait", TASK, CONTEXT, domainWait());
+        var remote = new AtomicReference<>(good);
+        when(client.sendMessage(anyString(), any(MessageSendParams.class))).thenAnswer(call ->
+                JSON.treeToValue(JSON.createObjectNode().put("id", call.<String>getArgument(0))
+                        .set("result", remote.get()), io.a2a.spec.SendMessageResponse.class));
+        var transport = fixture.transport((uri, identity) -> {
+            assertThat(uri).isEqualTo(URI.create(MARKETING_URI));
+            assertThat(identity.get().operation()).isEqualTo(WRITE);
+            return client;
+        });
+        try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
+            assertThat(transport.exchange(MARKETING, WRITE, TASK, CONTEXT, submitRequest())).isEqualTo(domainWait());
+            var mixed = good.deepCopy();
+            mixed.withArray("artifacts").add(mixed.at("/artifacts/0").deepCopy());
+            var wrapper = good.deepCopy();
+            ((ObjectNode) wrapper.at("/artifacts/0/parts/0")).set("data", JSON.createObjectNode().set("result", domainWait()));
+            for (ObjectNode invalid : List.of(mixed, wrapper,
+                    task(MARKETING, "completed", "business-wait", TASK, CONTEXT, domainWait()),
+                    task(MARKETING, "input-required", "result", TASK, CONTEXT, domainWait()),
+                    task(MARKETING, "input-required", "business-wait", "other-task", CONTEXT, domainWait()),
+                    task(MARKETING, "input-required", "business-wait", TASK, "other-context", domainWait()),
+                    task(MARKETING, "input-required", "business-wait", TASK, CONTEXT, domainWait().put("inReplyTo", "other")))) {
+                remote.set(invalid);
+                assertThatThrownBy(() -> transport.exchange(MARKETING, WRITE, TASK, CONTEXT, submitRequest()))
+                        .isInstanceOf(SupervisedWorkflowTransport.ProtocolException.class);
+            }
+        }
+    }
+
+    @Test
+    void mapsSdkFailuresWithoutRemoteDetailsAndRequiresExactPermissionForResume() throws Exception {
+        var fixture = fixture();
+        var client = mock(A2AClient.class);
+        when(client.sendMessage(anyString(), any(MessageSendParams.class))).thenThrow(new A2AServerException("private remote body"));
+        var usedOperation = new AtomicReference<String>();
+        var transport = fixture.transport((uri, identity) -> { usedOperation.set(identity.get().operation()); return client; });
+        try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
+            assertThatThrownBy(() -> transport.exchange(MARKETING, REVIEW, TASK, CONTEXT, humanResume()))
+                    .isInstanceOf(SupervisedWorkflowTransport.TransportException.class).hasNoCause()
+                    .hasMessageNotContaining("private remote body");
+            assertThat(usedOperation.get()).isEqualTo(REVIEW);
+            var session = fixture.entry().session();
+            doAnswer(call -> { throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED); })
+                    .when(session).requirePermission(eq(REVIEW));
+            assertThatThrownBy(() -> transport.exchange(MARKETING, REVIEW, TASK, CONTEXT, humanResume()))
+                    .isInstanceOf(AuthzException.class);
+        }
+        org.mockito.Mockito.verify(client).sendMessage(anyString(), any(MessageSendParams.class));
+    }
+
+    private static Fixture fixture() throws Exception {
+        var authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        long now = Instant.now().getEpochSecond();
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        String hash = "d".repeat(64);
+        var context = AuthzSignature.sign(new AuthorizationContext("7", 1, 1, hash,
+                List.of(READ, REVIEW, WRITE), "agent-service", "ingress-id", RUN, CONTEXT,
+                hash, hash, nonce, now - 1, now + 30, now + 120, AuthzContract.ALGORITHM, "auth-test", null), authority.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness("7", 1, 1, AuthorizationStatus.ACTIVE, hash,
+                now - 1, now + 25, nonce, AuthzContract.ALGORITHM, "auth-test", null), authority.getPrivate());
+        var session = mock(AuthorizationSession.class);
+        when(session.context()).thenReturn(context);
+        when(session.freshness()).thenReturn(freshness);
+        var entry = mock(AgentAuthorizationScope.Entry.class);
+        when(entry.session()).thenReturn(session);
+        var config = spy(new AgentAuthorizationProperties());
+        config.setEnabled(true);
+        config.setKeyId("agent-test");
+        org.mockito.Mockito.doReturn(key.getPrivate()).when(config).signingKey();
+        return new Fixture(entry, config, key);
+    }
+
+    private record Fixture(AgentAuthorizationScope.Entry entry, AgentAuthorizationProperties config, KeyPair key) {
+        SupervisedWorkflowTransport transport(SupervisedWorkflowTransport.ClientFactory factory) {
+            return new SupervisedWorkflowTransport(JSON, config, LISTING_URI, MARKETING_URI, factory);
+        }
+    }
+
+    private static ObjectNode envelope(String kind, String action, String source, String target, String messageId) {
+        return JSON.createObjectNode().put("schemaVersion", "1.0").put("contractVersion", "1.0")
+                .put("kind", kind).put("workflowId", RUN).put("sourceAgent", source).put("targetAgent", target)
+                .put("action", action).put("messageId", messageId).put("sentAt", "2026-12-03T00:00:00Z");
+    }
+
+    private static ObjectNode listingRequest() {
+        var request = envelope("REQUEST", SNAPSHOT, "supervisor", LISTING, "listing-request").put("idempotencyKey", "listing-idem");
+        request.putObject("payload").put("purpose", "MARKETING_DRAFT_CONFIRM").putObject("listingRef")
+                .put("sourceSystem", "legacy-local").put("sourceId", "21");
+        return request;
+    }
+
+    private static ObjectNode listingResult() {
+        var result = envelope("RESULT", SNAPSHOT, LISTING, "supervisor", "listing-result")
+                .put("status", "SUCCEEDED").put("inReplyTo", "listing-request");
+        result.putObject("payload").put("status", "UNAVAILABLE");
+        return result;
+    }
+
+    private static ObjectNode submitRequest() {
+        var request = envelope("REQUEST", SUBMIT, "supervisor", MARKETING, "submit-request").put("idempotencyKey", "submit-idem");
+        var payload = request.putObject("payload");
+        payload.putObject("draft").put("contentId", "draft-1").put("revision", 1).put("contentHash", "a".repeat(64));
+        payload.putArray("selectedAssets");
+        return request;
+    }
+
+    private static ObjectNode humanResume() {
+        var resume = envelope("RESUME_HUMAN", SUBMIT, "supervisor", MARKETING, "approval-resume").put("inReplyTo", "review-wait");
+        var payload = resume.putObject("payload").put("agentTaskId", "submit-request").put("challengeId", "challenge-1")
+                .put("approvalId", "approval-1").put("decisionId", "decision-1").put("decision", "APPROVE")
+                .put("humanAction", "marketing.review-draft");
+        payload.putObject("subject").put("resourceType", "draft").put("resourceId", "draft-1").put("revision", "1");
+        payload.putObject("answers");
+        return resume;
+    }
+
+    private static ObjectNode domainWait() {
+        var wait = envelope("RESULT", SUBMIT, MARKETING, "supervisor", "listing-wait")
+                .put("status", "WAITING_DOMAIN").put("inReplyTo", "submit-request");
+        wait.putObject("payload").put("dependencyId", "dependency-1").put("targetAgent", LISTING)
+                .put("action", SNAPSHOT).put("contractVersion", "1.0").set("request", listingRequest().get("payload"));
+        return wait;
+    }
+
+    private static ObjectNode task(String agent, String state, String artifact, String taskId, String contextId, JsonNode envelope) {
+        var task = JSON.createObjectNode().put("kind", "task").put("id", taskId).put("contextId", contextId);
+        task.putObject("status").put("state", state);
+        var body = task.putArray("artifacts").addObject().put("artifactId", agent + ":" + taskId + ":" + artifact)
+                .put("name", artifact);
+        body.putObject("metadata").put("terminal", "result".equals(artifact));
+        body.putArray("parts").addObject().put("kind", "data").set("data", envelope);
+        return task;
+    }
+}

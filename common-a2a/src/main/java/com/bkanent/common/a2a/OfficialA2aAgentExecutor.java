@@ -17,6 +17,9 @@ import io.a2a.server.tasks.TaskUpdater;
 import io.a2a.spec.DataPart;
 import io.a2a.spec.JSONRPCError;
 import io.a2a.spec.Part;
+import io.a2a.spec.TaskState;
+import io.a2a.spec.TaskStatus;
+import io.a2a.spec.TaskStatusUpdateEvent;
 import io.a2a.spec.TextPart;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -89,7 +92,7 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
     public void execute(RequestContext context, EventQueue eventQueue) throws JSONRPCError {
         A2aCredentialContext.registerTask(context.getTaskId());
         TaskUpdater updater = new TaskUpdater(context, eventQueue);
-        ExecutionState execution = new ExecutionState(updater);
+        ExecutionState execution = new ExecutionState(updater, eventQueue);
         execution.authLease = A2aCredentialContext.required();
         ExecutionState previous = executions.put(context.getTaskId(), execution);
         if (previous != null) {
@@ -97,6 +100,7 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
         }
         try {
             if (terminalAction != null) {
+                rejectReusedWorkflowTask(context);
                 JsonNode result = terminalAction.handle(context);
                 if (result != null) {
                     completeTerminalAction(context, execution, result);
@@ -250,8 +254,26 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
         }
     }
 
+    private void rejectReusedWorkflowTask(RequestContext context) {
+        if (context.getTask() == null || context.getMessage() == null) return;
+        for (Part<?> part : context.getMessage().getParts()) {
+            if (part instanceof DataPart dataPart && dataPart.getData() != null
+                    && dataPart.getData().containsKey("workflowId")) {
+                // SDK re-sends on an existing task carry its old artifacts forward. The durable
+                // business continuation lives in the domain handler, not in this physical task.
+                throw new A2aInputException("INVALID_WORKFLOW_REQUEST", "A fresh workflow transport task is required");
+            }
+        }
+    }
+
     private void completeTerminalAction(RequestContext context, ExecutionState execution, JsonNode result) {
         execution.authLease.verify();
+        TaskState status = switch (result.path("status").asText()) {
+            case "SUCCEEDED" -> TaskState.COMPLETED;
+            case "FAILED" -> TaskState.FAILED;
+            case "WAITING_HUMAN", "WAITING_DOMAIN" -> TaskState.INPUT_REQUIRED;
+            default -> throw new IllegalArgumentException("Invalid structured workflow result status");
+        };
         Map<String, Object> data = objectMapper.convertValue(result, new TypeReference<>() { });
         List<Part<?>> parts = List.of(new DataPart(data, null));
         if (execution.cancelled.get()) {
@@ -259,12 +281,22 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
             return;
         }
         if (!execution.terminal.compareAndSet(false, true)) return;
-        execution.updater.addArtifact(parts, terminalArtifactId(context.getTaskId()), "result", Map.of("terminal", true));
-        if ("FAILED".equals(result.path("status").asText())) {
-            String code = result.path("payload").path("code").asText();
-            execution.updater.fail(execution.updater.newAgentMessage(List.of(new TextPart(code)), Map.of("errorCode", code)));
+        if (status == TaskState.INPUT_REQUIRED) {
+            String name = A2aTerminalAction.BUSINESS_WAIT_ARTIFACT;
+            execution.updater.addArtifact(parts, artifactPrefix(context.getTaskId()) + ":" + name, name,
+                    Map.of("terminal", false));
+            execution.queue.enqueueEvent(new TaskStatusUpdateEvent.Builder()
+                    .taskId(context.getTaskId()).contextId(context.getContextId())
+                    .status(new TaskStatus(status)).isFinal(false).build());
         } else {
-            execution.updater.complete();
+            execution.updater.addArtifact(parts, terminalArtifactId(context.getTaskId()),
+                    A2aTerminalAction.RESULT_ARTIFACT, Map.of("terminal", true));
+            if (status == TaskState.FAILED) {
+                String code = result.path("payload").path("code").asText();
+                execution.updater.fail(execution.updater.newAgentMessage(List.of(new TextPart(code)), Map.of("errorCode", code)));
+            } else {
+                execution.updater.complete();
+            }
         }
     }
 
@@ -442,6 +474,7 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
 
     private static final class ExecutionState {
         private final TaskUpdater updater;
+        private final EventQueue queue;
         private A2aCredentialContext.Lease authLease;
         private final AtomicBoolean cancelled = new AtomicBoolean();
         private final AtomicBoolean terminal = new AtomicBoolean();
@@ -451,8 +484,9 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
         private A2aMemoryInvocation memoryInvocation;
         private DurableMemoryExportDirective durableMemoryExport;
 
-        private ExecutionState(TaskUpdater updater) {
+        private ExecutionState(TaskUpdater updater, EventQueue queue) {
             this.updater = updater;
+            this.queue = queue;
         }
     }
 }

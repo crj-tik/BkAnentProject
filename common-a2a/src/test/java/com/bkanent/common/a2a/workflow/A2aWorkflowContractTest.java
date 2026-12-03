@@ -89,6 +89,84 @@ class A2aWorkflowContractTest {
     }
 
     @Test
+    void textOnlyDraftSaveAndSubmitUseClosedVersionedPayloads() {
+        String save = "marketing.draft.save", submit = "marketing.draft.submit";
+        ObjectNode request = example("draftRequest").put("action", save);
+        payload(request).put("title", "Safe draft").put("body", "The listing summary.");
+        ObjectNode draft = (ObjectNode) example("draftWait").at("/payload/view/draft");
+        payload(request).set("expectedDraft", draft.get("ref"));
+        CONTRACTS.validateOutbound(MARKETING, save, VERSION, request);
+        var tooLong = request.deepCopy();
+        payload(tooLong).put("title", "x".repeat(201));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, save, VERSION, tooLong));
+        payload(tooLong).put("title", " ");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, save, VERSION, tooLong));
+        ObjectNode result = example("listingResult").put("action", save).put("sourceAgent", MARKETING)
+                .put("inReplyTo", request.path("messageId").asText());
+        result.set("payload", draft);
+        CONTRACTS.validateResponse(MARKETING, save, VERSION, request, result);
+        draft.withArray("assetRefs").add(object().put("assetId", "asset-1").put("version", 1)
+                .put("contentHash", "a".repeat(64)));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, save, VERSION, result));
+
+        var submitRequest = request.deepCopy().put("action", submit);
+        var submission = submitRequest.putObject("payload");
+        submission.set("draft", draft.get("ref"));
+        submission.putArray("selectedAssets");
+        CONTRACTS.validateRequest(MARKETING, submit, VERSION, submitRequest);
+        result.put("action", submit).set("payload", approvedDraft());
+        CONTRACTS.validateResponse(MARKETING, submit, VERSION, submitRequest, result);
+        submission.withArray("selectedAssets").add("outside-the-text-only-slice");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, submit, VERSION, submitRequest));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"marketing.draft.save", "marketing.draft.submit"})
+    void bothNewDraftActionsBindListingDependencyAndItsVersion(String action) {
+        var wait = example("listingWait").put("action", action);
+        var resume = example("domainResume").put("action", action);
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, wait);
+        CONTRACTS.validateOutbound(MARKETING, action, VERSION, resume);
+        CONTRACTS.validateResume(MARKETING, action, VERSION, wait, resume);
+        payload(wait).put("contractVersion", "1.1");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResume(MARKETING, action, VERSION, wait, resume));
+    }
+
+    @Test
+    void submitPriceReplacementRequiresNewTextWhileKeepAndLegacyPriceDecisionDoNot() {
+        String submit = "marketing.draft.submit", price = "marketing.resolve-draft-price";
+        var wait = example("draftWait").put("action", submit);
+        var resume = example("humanResume").put("action", submit);
+        CONTRACTS.validateResume(MARKETING, submit, VERSION, wait, resume); // Existing review.
+        JsonNode draft = wait.at("/payload/view/draft");
+        var waitPayload = payload(wait).put("humanAction", price);
+        waitPayload.putArray("allowedDecisions").add("UPDATE_DRAFT_PRICE").add("KEEP_DRAFT_PRICE");
+        var view = waitPayload.putObject("view");
+        view.set("draft", draft.get("ref"));
+        view.set("draftPrice", draft.at("/listingSnapshot/askingPrice"));
+        view.set("currentListingSnapshot", draft.get("listingSnapshot"));
+        var answer = payload(resume).put("humanAction", price).put("decision", "UPDATE_DRAFT_PRICE");
+        answer.putObject("answers");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResume(MARKETING, submit, VERSION, wait, resume));
+        var text = answer.putObject("answers").put("title", "x".repeat(200)).put("body", "x".repeat(10000));
+        CONTRACTS.validateOutbound(MARKETING, submit, VERSION, resume);
+        CONTRACTS.validateResume(MARKETING, submit, VERSION, wait, resume);
+        text.put("body", "x".repeat(10001));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResume(MARKETING, submit, VERSION, wait, resume));
+        answer.put("decision", "KEEP_DRAFT_PRICE");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResume(MARKETING, submit, VERSION, wait, resume));
+        answer.putObject("answers");
+        CONTRACTS.validateResume(MARKETING, submit, VERSION, wait, resume);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, DRAFT, VERSION,
+                wait.deepCopy().put("action", DRAFT)));
+        wait.put("action", DRAFT);
+        resume.put("action", DRAFT);
+        waitPayload.put("humanAction", "marketing.decide-price-change");
+        answer.put("humanAction", "marketing.decide-price-change").put("decision", "UPDATE_DRAFT_PRICE");
+        CONTRACTS.validateResume(MARKETING, DRAFT, VERSION, wait, resume);
+    }
+
+    @Test
     void successfulReceiptIsNotProofOfPublicationAndRepublishRequiresItsOwnOutput() {
         ObjectNode response = example("listingResult").put("sourceAgent", MARKETING).put("action", PREPARE);
         ObjectNode body = receipt().put("status", "OUTCOME_UNKNOWN");

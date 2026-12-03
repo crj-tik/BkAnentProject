@@ -18,6 +18,17 @@
         "marketing.select-replacement-listing"
       ]
     },
+    "marketing.draft.save": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/DraftSaveInput" },
+      "result": { "$ref": "#/$defs/TextDraftRevision" }
+    },
+    "marketing.draft.submit": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/DraftSubmitInput" },
+      "result": { "$ref": "#/$defs/ApprovedDraft" },
+      "waitingHumanActionIds": ["marketing.review-draft", "marketing.resolve-draft-price"]
+    },
     "marketing.publish.prepare": {
       "contractVersion": "1.0",
       "request": {
@@ -79,6 +90,13 @@
         "KEEP_DRAFT_PRICE": {
           "$ref": "#/$defs/NoAnswers"
         }
+      }
+    },
+    "marketing.resolve-draft-price": {
+      "view": { "$ref": "#/$defs/PriceChangeView" },
+      "answersByDecision": {
+        "UPDATE_DRAFT_PRICE": { "$ref": "#/$defs/UpdateDraftPriceAnswers" },
+        "KEEP_DRAFT_PRICE": { "$ref": "#/$defs/NoAnswers" }
       }
     },
     "marketing.select-replacement-listing": {
@@ -534,6 +552,46 @@
           "pattern": "\\S",
           "description": "本次生成文案的业务提示。"
         }
+      },
+      "additionalProperties": false
+    },
+    "DraftTitle": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "\\S" },
+    "DraftBody": { "type": "string", "minLength": 1, "maxLength": 10000, "pattern": "\\S" },
+    "NoAssets": { "type": "array", "maxItems": 0 },
+    "TextDraftRevision": {
+      "$ref": "#/$defs/DraftRevision",
+      "properties": {
+        "title": { "$ref": "#/$defs/DraftTitle" },
+        "body": { "$ref": "#/$defs/DraftBody" },
+        "assetRefs": { "$ref": "#/$defs/NoAssets" }
+      }
+    },
+    "DraftSaveInput": {
+      "type": "object",
+      "required": ["listingRef", "title", "body"],
+      "properties": {
+        "listingRef": { "$ref": "#/$defs/ListingRef" },
+        "title": { "$ref": "#/$defs/DraftTitle" },
+        "body": { "$ref": "#/$defs/DraftBody" },
+        "expectedDraft": { "$ref": "#/$defs/DraftRevisionRef" }
+      },
+      "additionalProperties": false
+    },
+    "DraftSubmitInput": {
+      "type": "object",
+      "required": ["draft", "selectedAssets"],
+      "properties": {
+        "draft": { "$ref": "#/$defs/DraftRevisionRef" },
+        "selectedAssets": { "$ref": "#/$defs/NoAssets" }
+      },
+      "additionalProperties": false
+    },
+    "UpdateDraftPriceAnswers": {
+      "type": "object",
+      "required": ["title", "body"],
+      "properties": {
+        "title": { "$ref": "#/$defs/DraftTitle" },
+        "body": { "$ref": "#/$defs/DraftBody" }
       },
       "additionalProperties": false
     },

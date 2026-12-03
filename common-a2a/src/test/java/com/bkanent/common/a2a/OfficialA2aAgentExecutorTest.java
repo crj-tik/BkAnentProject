@@ -113,6 +113,69 @@ class OfficialA2aAgentExecutorTest {
         queue.close();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"WAITING_HUMAN", "WAITING_DOMAIN", "SUCCEEDED", "FAILED"})
+    void deterministicBusinessResultMapsToDistinctOfficialTaskAndArtifactWithoutCallingModel(String businessStatus) throws Exception {
+        var agent = mockAgent("{}");
+        var handler = mock(A2aTerminalAction.class);
+        var result = objectMapper.createObjectNode().put("kind", "RESULT").put("status", businessStatus);
+        result.putObject("payload").put("code", "SAFE_FAILURE");
+        when(handler.handle(any())).thenReturn(result);
+        var executor = new OfficialA2aAgentExecutor(agent, objectMapper, policy, null, null, List.of(), 1_000, memoryHook(), handler);
+        EventQueue queue = EventQueue.create();
+        try {
+            executeAuthenticated(executor, context("atomic-task", Map.of(), List.of("application/json")), queue);
+            List<Event> events = drain(queue);
+            boolean waiting = businessStatus.startsWith("WAITING_");
+            String artifactName = waiting ? "business-wait" : "result";
+            TaskState expected = waiting ? TaskState.INPUT_REQUIRED : "SUCCEEDED".equals(businessStatus)
+                    ? TaskState.COMPLETED : TaskState.FAILED;
+            assertThat(events).hasSize(2);
+            assertThat(events.get(0)).isInstanceOfSatisfying(TaskArtifactUpdateEvent.class, event -> {
+                Artifact artifact = event.getArtifact();
+                assertThat(artifact.name()).isEqualTo(artifactName);
+                assertThat(artifact.artifactId()).isEqualTo("listing-agent:atomic-task:" + artifactName);
+                assertThat(artifact.metadata()).containsExactlyEntriesOf(Map.of("terminal", !waiting));
+                assertThat(artifact.parts()).singleElement().isInstanceOfSatisfying(DataPart.class,
+                        part -> assertThat(part.getData()).containsEntry("status", businessStatus));
+            });
+            assertThat(events.get(1)).isInstanceOfSatisfying(TaskStatusUpdateEvent.class, status -> {
+                assertThat(status.getStatus().state()).isEqualTo(expected);
+                assertThat(status.isFinal()).isEqualTo(!waiting);
+            });
+            org.mockito.Mockito.verify(agent, org.mockito.Mockito.never()).invoke(anyString(), any());
+        } finally {
+            queue.close();
+        }
+    }
+
+    @Test
+    void rejectsReusedStructuredSdkTaskBeforeExecutingTheDeterministicHandler() throws Exception {
+        var agent = mockAgent("{}");
+        var handler = mock(A2aTerminalAction.class);
+        var executor = new OfficialA2aAgentExecutor(agent, objectMapper, policy, null, null, List.of(), 1_000, memoryHook(), handler);
+        String taskId = "old-atomic-task", contextId = "context-old";
+        var message = new Message.Builder().role(Message.Role.USER).taskId(taskId).contextId(contextId)
+                .parts(List.of(new DataPart(Map.of("workflowId", "run-1")))).build();
+        var params = new MessageSendParams(message,
+                new MessageSendConfiguration(List.of("application/json"), 0, null, true), Map.of());
+        var task = new io.a2a.spec.Task.Builder().id(taskId).contextId(contextId)
+                .status(new io.a2a.spec.TaskStatus(TaskState.INPUT_REQUIRED)).build();
+        var request = new RequestContext.Builder().setTaskId(taskId).setContextId(contextId).setParams(params)
+                .setTask(task).build();
+        EventQueue queue = EventQueue.create();
+        try {
+            executeAuthenticated(executor, request, queue);
+            assertThat(drain(queue)).singleElement().isInstanceOfSatisfying(TaskStatusUpdateEvent.class, status -> {
+                assertThat(status.getStatus().state()).isEqualTo(TaskState.FAILED);
+                assertThat(status.getStatus().message().getMetadata()).containsEntry("errorCode", "INVALID_WORKFLOW_REQUEST");
+            });
+            org.mockito.Mockito.verifyNoInteractions(handler);
+        } finally {
+            queue.close();
+        }
+    }
+
     @Test
     void terminalArtifactCarriesTrustedReceiptMetadataWithoutChangingResultContent() throws Exception {
         ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();

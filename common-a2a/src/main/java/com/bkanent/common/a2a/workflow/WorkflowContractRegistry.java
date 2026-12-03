@@ -21,8 +21,10 @@ public final class WorkflowContractRegistry {
     private static final String VERSION = "1.0";
     // This route is specified by the supervised workflow, not by arbitrary peer-supplied agent IDs.
     private static final Key DRAFT = new Key("marketing-agent", "marketing.draft.create", VERSION);
+    private static final Key SAVE_DRAFT = new Key("marketing-agent", "marketing.draft.save", VERSION);
+    private static final Key SUBMIT_DRAFT = new Key("marketing-agent", "marketing.draft.submit", VERSION);
     private static final Key SNAPSHOT = new Key("listing-agent", "listing.snapshot.read", VERSION);
-    private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT);
+    private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT, SUBMIT_DRAFT, SNAPSHOT);
 
     private final JsonSchema envelope;
     private final Map<Key, Action> actions;
@@ -70,6 +72,33 @@ public final class WorkflowContractRegistry {
         checkEnvelope(key, request, false);
         expect(request, "kind", "REQUEST");
         validate(registered.request(), request.get("payload"), "request payload");
+    }
+
+    /**
+     * Checks outbound wire shape. A resume's checkpoint, choices and action-specific payload still
+     * require {@link #validateResume(String, String, String, JsonNode, JsonNode)} before dispatch.
+     */
+    public void validateOutbound(String agentId, String action, String contractVersion, JsonNode message) {
+        Key key = new Key(agentId, action, contractVersion);
+        Action registered = lookup(key);
+        checkEnvelope(key, message, false);
+        switch (message.path("kind").asText()) {
+            case "REQUEST" -> validate(registered.request(), message.get("payload"), "request payload");
+            case "RESUME_HUMAN" -> {
+                JsonNode payload = message.get("payload");
+                validate(registered.human(payload).answer(payload.path("decision").textValue()),
+                        payload.get("answers"), "human answers");
+            }
+            case "RESUME_DOMAIN" -> {
+                Key child = DEPENDENCIES.get(key);
+                if (child == null) throw new IllegalArgumentException("No dependency registered for this action");
+                JsonNode outcome = message.get("payload").get("outcome");
+                if ("SUCCEEDED".equals(outcome.path("status").textValue())) {
+                    validate(lookup(child).result(), outcome.get("payload"), "dependency result");
+                }
+            }
+            default -> throw new IllegalArgumentException("Unexpected outbound workflow kind");
+        }
     }
 
     /** A domain-to-Supervisor RESULT. Does not prove inReplyTo belongs to an outstanding request. */
