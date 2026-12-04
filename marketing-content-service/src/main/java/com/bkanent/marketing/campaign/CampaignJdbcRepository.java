@@ -186,12 +186,6 @@ public class CampaignJdbcRepository {
         return hashes.isEmpty() ? null : hashes.get(0);
     }
 
-    public String currentLeaseToken(String attemptId) {
-        List<String> tokens = jdbc.query("SELECT lease_token FROM marketing_campaign_outbox WHERE attempt_id=?",
-                (rs, row) -> rs.getString(1), attemptId);
-        return tokens.isEmpty() ? null : tokens.get(0);
-    }
-
     @Transactional
     public CampaignEffectResponse saveEffect(CampaignAttemptData attempt, long contentId, Long listingId,
                                                CampaignEffectObservation observation) {
@@ -314,73 +308,101 @@ public class CampaignJdbcRepository {
     public CampaignAttemptData claimPending(String leaseToken, long leaseSeconds) {
         recoverExpiredDispatches();
         List<String> candidates = jdbc.query("SELECT a.attempt_id FROM marketing_campaign_publish_attempt a JOIN marketing_campaign_outbox o ON o.attempt_id=a.attempt_id " +
-                        "WHERE o.state='PENDING' AND o.next_attempt_at<=CURRENT_TIMESTAMP ORDER BY o.created_at,a.target_index LIMIT 1",
+                        "WHERE o.state='PENDING' AND a.status='ACCEPTED' AND o.next_attempt_at<=CURRENT_TIMESTAMP(6) ORDER BY o.created_at,a.target_index LIMIT 1",
                 (rs, row) -> rs.getString(1));
         if (candidates.isEmpty()) return null;
         String attemptId = candidates.get(0);
-        int claimed = jdbc.update("UPDATE marketing_campaign_outbox SET state='LEASED',lease_token=?,lease_until=TIMESTAMPADD(SECOND,?,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP WHERE attempt_id=? AND state='PENDING'",
+        int claimed = jdbc.update("UPDATE marketing_campaign_outbox SET state='LEASED',lease_token=?,lease_until=TIMESTAMPADD(SECOND,?,CURRENT_TIMESTAMP(6)),updated_at=CURRENT_TIMESTAMP(6) " +
+                        "WHERE attempt_id=? AND state='PENDING' AND next_attempt_at<=CURRENT_TIMESTAMP(6)",
                 leaseToken, leaseSeconds, attemptId);
         if (claimed != 1) return null;
-        jdbc.update("UPDATE marketing_campaign_publish_attempt SET status='DISPATCHING',attempt_version=attempt_version+1,updated_at=CURRENT_TIMESTAMP WHERE attempt_id=? AND status='ACCEPTED'", attemptId);
+        int dispatched = jdbc.update("UPDATE marketing_campaign_publish_attempt SET status='DISPATCHING',attempt_version=attempt_version+1,updated_at=CURRENT_TIMESTAMP " +
+                        "WHERE attempt_id=? AND status='ACCEPTED'", attemptId);
+        if (dispatched != 1) throw new IllegalStateException("campaign dispatch claim lost its accepted attempt");
         return findAttempt(attemptId);
     }
 
     @Transactional
     public CampaignAttemptData claimReconciliation(String leaseToken, long leaseSeconds) {
-        List<String> candidates = jdbc.query("SELECT attempt_id FROM marketing_campaign_outbox WHERE state='RECONCILE' AND next_attempt_at<=CURRENT_TIMESTAMP ORDER BY created_at LIMIT 1",
+        List<String> candidates = jdbc.query("SELECT a.attempt_id FROM marketing_campaign_publish_attempt a JOIN marketing_campaign_outbox o ON o.attempt_id=a.attempt_id " +
+                        "WHERE o.state='RECONCILE' AND a.status='OUTCOME_UNKNOWN' AND o.next_attempt_at<=CURRENT_TIMESTAMP(6) ORDER BY o.created_at LIMIT 1",
                 (rs, row) -> rs.getString(1));
-        if (candidates.isEmpty()) return null;
-        String attemptId = candidates.get(0);
-        int claimed = jdbc.update("UPDATE marketing_campaign_outbox SET state='LEASED',lease_token=?,lease_until=TIMESTAMPADD(SECOND,?,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP WHERE attempt_id=? AND state='RECONCILE'",
-                leaseToken, leaseSeconds, attemptId);
-        return claimed == 1 ? findAttempt(attemptId) : null;
+        return candidates.isEmpty() ? null : claimReconciliation(candidates.get(0), leaseToken, leaseSeconds);
     }
 
     @Transactional
     public CampaignAttemptData claimReconciliation(String attemptId, String leaseToken, long leaseSeconds) {
-        int claimed = jdbc.update("UPDATE marketing_campaign_outbox SET state='LEASED',lease_token=?,lease_until=TIMESTAMPADD(SECOND,?,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP " +
-                        "WHERE attempt_id=? AND state='RECONCILE'",
+        int claimed = jdbc.update("UPDATE marketing_campaign_outbox SET state='LEASED',lease_token=?,lease_until=TIMESTAMPADD(SECOND,?,CURRENT_TIMESTAMP(6)),updated_at=CURRENT_TIMESTAMP(6) " +
+                        "WHERE attempt_id=? AND state='RECONCILE' AND next_attempt_at<=CURRENT_TIMESTAMP(6)",
                 leaseToken, leaseSeconds, attemptId);
-        return claimed == 1 ? findAttempt(attemptId) : null;
+        if (claimed != 1) return null;
+        // A prior reconciler may have returned this attempt to RECONCILE since the candidate read.
+        CampaignAttemptData attempt = findAttempt(attemptId, true);
+        if (attempt == null || !"OUTCOME_UNKNOWN".equals(attempt.status())) {
+            throw new IllegalStateException("campaign reconciliation claim lost its unresolved attempt");
+        }
+        return attempt;
     }
 
     public CampaignAttemptData findAttempt(String attemptId) {
+        return findAttempt(attemptId, false);
+    }
+
+    private CampaignAttemptData findAttempt(String attemptId, boolean lock) {
         List<CampaignAttemptData> rows = jdbc.query("SELECT attempt_id,receipt_id,plan_id,target_index,platform,account_id,status,data_mode,external_publish_id,message,attempt_version,updated_at " +
-                        "FROM marketing_campaign_publish_attempt WHERE attempt_id=?", (rs, row) -> attempt(rs), attemptId);
+                        "FROM marketing_campaign_publish_attempt WHERE attempt_id=?" + (lock ? " FOR UPDATE" : ""),
+                (rs, row) -> attempt(rs), attemptId);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
     @Transactional
     public boolean finishAttempt(CampaignAttemptData attempt, String leaseToken, String status, String externalId,
                                  String message, CampaignDataMode dataMode) {
+        if (leaseToken == null || leaseToken.isBlank()
+                || !("DISPATCHING".equals(attempt.status()) || "OUTCOME_UNKNOWN".equals(attempt.status()))) {
+            return false;
+        }
+        // Claim, finish, and expiry recovery all lock outbox before attempt. Read database time
+        // in the fenced write, not before waiting to acquire these locks.
+        List<String> tokens = jdbc.query("SELECT lease_token FROM marketing_campaign_outbox WHERE attempt_id=? FOR UPDATE",
+                (rs, row) -> rs.getString(1), attempt.attemptId());
+        if (tokens.isEmpty() || !leaseToken.equals(tokens.get(0))) return false;
+        CampaignAttemptData current = findAttempt(attempt.attemptId(), true);
+        if (current == null) return false;
         int updated = jdbc.update("UPDATE marketing_campaign_publish_attempt SET status=?,external_publish_id=?,message=?,data_mode=?,attempt_version=attempt_version+1,updated_at=CURRENT_TIMESTAMP " +
-                        "WHERE attempt_id=? AND attempt_version=? AND status IN ('DISPATCHING','OUTCOME_UNKNOWN')",
-                status, externalId, trim(message), dataMode.name(), attempt.attemptId(), attempt.attemptVersion());
+                        "WHERE attempt_id=? AND attempt_version=? AND status=? AND EXISTS (" +
+                        "SELECT 1 FROM marketing_campaign_outbox WHERE attempt_id=? AND state='LEASED' AND lease_token=? AND lease_until>CURRENT_TIMESTAMP(6))",
+                status, externalId, trim(message), dataMode.name(), attempt.attemptId(), attempt.attemptVersion(),
+                attempt.status(), attempt.attemptId(), leaseToken);
         if (updated != 1) return false;
+        String nextState = "OUTCOME_UNKNOWN".equals(status) ? "RECONCILE" : "COMPLETED";
+        int released = jdbc.update("UPDATE marketing_campaign_outbox SET state=?,lease_token=NULL,lease_until=NULL," +
+                        "completed_at=CASE WHEN ?='COMPLETED' THEN CURRENT_TIMESTAMP(6) ELSE NULL END," +
+                        "updated_at=CURRENT_TIMESTAMP(6),next_attempt_at=CURRENT_TIMESTAMP(6) " +
+                        "WHERE attempt_id=? AND state='LEASED' AND lease_token=?",
+                nextState, nextState, attempt.attemptId(), leaseToken);
+        if (released != 1) throw new IllegalStateException("campaign completion lost its locked outbox lease");
         jdbc.update("INSERT INTO marketing_campaign_event(event_id,attempt_id,event_type,data_mode,payload_json) VALUES(?,?,?,?,?)",
                 UUID.randomUUID().toString(), attempt.attemptId(), status, dataMode.name(), json(Map.of("externalPublishId", externalId == null ? "" : externalId,
                         "message", message == null ? "" : message)));
         if ("SUCCESS".equals(status)) {
             jdbc.update("UPDATE marketing_content SET status='SUCCESS',publish_message=?,external_publish_id=?,publish_time=CURRENT_TIMESTAMP WHERE id=(SELECT content_id FROM marketing_campaign_plan WHERE plan_id=?)",
-                    trim(message), externalId, attempt.planId());
+                    trim(message), externalId, current.planId());
         }
-        if ("LEASED".equals(outboxState(attempt.attemptId()))) {
-            jdbc.update("UPDATE marketing_campaign_outbox SET state=?,lease_token=NULL,lease_until=NULL,completed_at=?,updated_at=CURRENT_TIMESTAMP,next_attempt_at=CURRENT_TIMESTAMP " +
-                            "WHERE attempt_id=? AND lease_token=?",
-                    "OUTCOME_UNKNOWN".equals(status) ? "RECONCILE" : "COMPLETED",
-                    "OUTCOME_UNKNOWN".equals(status) ? null : Timestamp.valueOf(LocalDateTime.now()), attempt.attemptId(), leaseToken);
-        }
-        updateReceiptStatus(attempt.receiptId());
+        updateReceiptStatus(current.receiptId());
         return true;
     }
 
     @Transactional
     public void recoverExpiredDispatches() {
-        List<String> expired = jdbc.query("SELECT attempt_id FROM marketing_campaign_outbox WHERE state='LEASED' AND lease_until<CURRENT_TIMESTAMP",
+        List<String> expired = jdbc.query("SELECT attempt_id FROM marketing_campaign_outbox WHERE state='LEASED' AND lease_until<=CURRENT_TIMESTAMP(6) ORDER BY attempt_id",
                 (rs, row) -> rs.getString(1));
         for (String attemptId : expired) {
-            jdbc.update("UPDATE marketing_campaign_publish_attempt SET status='OUTCOME_UNKNOWN',message='Dispatcher lease expired; outcome requires reconciliation',attempt_version=attempt_version+1,updated_at=CURRENT_TIMESTAMP WHERE attempt_id=? AND status='DISPATCHING'", attemptId);
-            jdbc.update("UPDATE marketing_campaign_outbox SET state='RECONCILE',lease_token=NULL,lease_until=NULL,next_attempt_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE attempt_id=? AND state='LEASED' AND lease_until<CURRENT_TIMESTAMP", attemptId);
+            int recovered = jdbc.update("UPDATE marketing_campaign_outbox SET state='RECONCILE',lease_token=NULL,lease_until=NULL,next_attempt_at=CURRENT_TIMESTAMP(6),updated_at=CURRENT_TIMESTAMP(6) " +
+                    "WHERE attempt_id=? AND state='LEASED' AND lease_until<=CURRENT_TIMESTAMP(6)", attemptId);
+            if (recovered == 1) {
+                jdbc.update("UPDATE marketing_campaign_publish_attempt SET status='OUTCOME_UNKNOWN',message='Dispatcher lease expired; outcome requires reconciliation',attempt_version=attempt_version+1,updated_at=CURRENT_TIMESTAMP WHERE attempt_id=? AND status='DISPATCHING'", attemptId);
+            }
         }
     }
 

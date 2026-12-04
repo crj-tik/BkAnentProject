@@ -26,12 +26,16 @@ import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
@@ -84,7 +88,12 @@ class CampaignLifecycleIntegrationTest {
         properties = new CampaignRuntimeProperties();
         properties.setMode(CampaignRuntimeProperties.Mode.SIMULATED);
         ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
-        repository = new CampaignJdbcRepository(jdbc, mapper);
+        // Use the production transaction annotations so outbox locks span the entire result write.
+        var repositoryProxy = new ProxyFactory(new CampaignJdbcRepository(jdbc, mapper));
+        repositoryProxy.setProxyTargetClass(true);
+        repositoryProxy.addAdvice(new TransactionInterceptor(
+                new DataSourceTransactionManager(dataSource), new AnnotationTransactionAttributeSource()));
+        repository = (CampaignJdbcRepository) repositoryProxy.getProxy();
         campaignAssets = new CampaignAssetAdminService(repository, actorResolver, authorization);
         CampaignListingSnapshotClient listings = new CampaignListingSnapshotClient(properties, mapper);
         campaigns = new CampaignLifecycleService(repository, actorResolver, authorization, properties, listings,
@@ -406,7 +415,12 @@ class CampaignLifecycleIntegrationTest {
         String attemptId = accepted.attempts().get(0).attemptId();
         CampaignAttemptData claimed = repository.claimPending("crashed-lease", 30);
         assertEquals("DISPATCHING", claimed.status());
-        jdbc.update("UPDATE marketing_campaign_outbox SET lease_until=TIMESTAMP '2000-01-01 00:00:00' WHERE attempt_id=?", attemptId);
+        expireLease(attemptId);
+        assertFalse(repository.finishAttempt(claimed, "crashed-lease", "SUCCESS", "late-real-id", "late callback", CampaignDataMode.SIMULATED));
+        assertEquals(claimed, repository.findAttempt(attemptId));
+        assertEquals("LEASED", repository.outboxState(attemptId));
+        assertEquals("DRAFT", jdbc.queryForObject("SELECT status FROM marketing_content WHERE id=5", String.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_event WHERE attempt_id=?", Integer.class, attemptId));
         repository.recoverExpiredDispatches();
         assertEquals("OUTCOME_UNKNOWN", repository.findAttempt(attemptId).status());
         assertFalse(repository.finishAttempt(claimed, "crashed-lease", "SUCCESS", "late-real-id", "late callback", CampaignDataMode.SIMULATED));
@@ -415,6 +429,75 @@ class CampaignLifecycleIntegrationTest {
         assertEquals("SUCCESS", reconciled.status());
         assertEquals(attemptId, reconciled.attempts().get(0).attemptId());
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_publish_attempt", Integer.class));
+    }
+
+    @Test
+    void lateScheduledReconcilerCannotBorrowReplacementLeaseOrOverwriteNewerResult() {
+        var prepared = campaigns.prepare(new CampaignPlanPrepareRequest(5L, List.of(),
+                List.of(new CampaignTargetRequest("douyin", 1L, Map.of("fixtureOutcome", "UNKNOWN"))), null));
+        var accepted = campaigns.confirm(prepared.planId(), new CampaignConfirmRequest("late-reconciler", 1, prepared.snapshotHash()));
+        assertTrue(campaigns.dispatchOne());
+        String attemptId = accepted.attempts().get(0).attemptId();
+        CampaignAttemptData pending = repository.findAttempt(attemptId);
+        String replacementToken = "replacement-lease";
+
+        CampaignPlatformProvider delayedProvider = mock(CampaignPlatformProvider.class);
+        when(delayedProvider.simulated()).thenReturn(true);
+        when(delayedProvider.supports("DOUYIN")).thenReturn(true);
+        when(delayedProvider.reconcile(pending)).thenAnswer(call -> {
+            expireLease(attemptId);
+            repository.recoverExpiredDispatches();
+            assertEquals("RECONCILE", repository.outboxState(attemptId));
+            assertEquals(pending, repository.claimReconciliation(attemptId, replacementToken, 30));
+            return new CampaignProviderResult("SUCCESS", "sim-stale", "late result", CampaignDataMode.SIMULATED);
+        });
+        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        CampaignLifecycleService delayedWorker = new CampaignLifecycleService(repository, actorResolver, authorization,
+                properties, new CampaignListingSnapshotClient(properties, mapper), marketingAssets, mapper, List.of(delayedProvider));
+
+        assertTrue(delayedWorker.reconcileOne());
+        verify(delayedProvider).reconcile(pending);
+        assertEquals(pending, repository.findAttempt(attemptId));
+        assertEquals("LEASED", repository.outboxState(attemptId));
+        assertEquals("OUTCOME_UNKNOWN", repository.findReceiptById(accepted.receiptId()).status());
+        assertEquals("DRAFT", jdbc.queryForObject("SELECT status FROM marketing_content WHERE id=5", String.class));
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_event WHERE attempt_id=?", Integer.class, attemptId));
+
+        CampaignAttemptData staleVersion = new CampaignAttemptData(pending.attemptId(), pending.receiptId(), pending.planId(),
+                pending.targetIndex(), pending.platform(), pending.accountId(), pending.status(), pending.dataMode(),
+                pending.externalPublishId(), pending.message(), pending.attemptVersion() - 1, pending.updatedAt());
+        assertFalse(repository.finishAttempt(staleVersion, replacementToken, "SUCCESS", "sim-stale-version", "stale version", CampaignDataMode.SIMULATED));
+        assertTrue(repository.finishAttempt(pending, replacementToken, "SUCCESS", "sim-current", "current result", CampaignDataMode.SIMULATED));
+        assertFalse(repository.finishAttempt(pending, replacementToken, "FAILED", null, "duplicate old result", CampaignDataMode.SIMULATED));
+        assertEquals("sim-current", repository.findAttempt(attemptId).externalPublishId());
+        assertEquals("COMPLETED", repository.outboxState(attemptId));
+        var completed = repository.findReceiptById(accepted.receiptId());
+        assertEquals("SUCCESS", completed.status());
+        assertEquals("sim-current", completed.attempts().get(0).externalPublishId());
+        assertEquals("sim-current", jdbc.queryForObject("SELECT external_publish_id FROM marketing_content WHERE id=5", String.class));
+        assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_event WHERE attempt_id=?", Integer.class, attemptId));
+    }
+
+    @Test
+    void completedOutboxPreventsReconciliationEvenWhenOriginalAttemptRemainsUnknown() {
+        var prepared = campaigns.prepare(new CampaignPlanPrepareRequest(5L, List.of(),
+                List.of(new CampaignTargetRequest("douyin", 1L, Map.of("fixtureOutcome", "UNKNOWN"))), null));
+        var accepted = campaigns.confirm(prepared.planId(), new CampaignConfirmRequest("manual-correction", 1, prepared.snapshotHash()));
+        assertTrue(campaigns.dispatchOne());
+        String attemptId = accepted.attempts().get(0).attemptId();
+        CampaignAttemptData original = repository.findAttempt(attemptId);
+        assertEquals("OUTCOME_UNKNOWN", original.status());
+        assertEquals(1, jdbc.update("UPDATE marketing_campaign_outbox SET state='COMPLETED' WHERE attempt_id=? AND state='RECONCILE'", attemptId));
+
+        repository.recoverExpiredDispatches();
+        assertFalse(campaigns.reconcileOne());
+        assertNull(repository.claimReconciliation(attemptId, "after-manual-correction", 30));
+        assertEquals(original, repository.findAttempt(attemptId));
+        assertEquals("COMPLETED", repository.outboxState(attemptId));
+    }
+
+    private void expireLease(String attemptId) {
+        jdbc.update("UPDATE marketing_campaign_outbox SET lease_until=TIMESTAMP '2000-01-01 00:00:00' WHERE attempt_id=?", attemptId);
     }
 
     @Test

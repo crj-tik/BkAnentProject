@@ -189,13 +189,14 @@ public class CampaignLifecycleService {
     }
 
     public boolean dispatchOne() {
-        CampaignAttemptData attempt = repository.claimPending(UUID.randomUUID().toString(), properties.getOutboxLeaseSeconds());
+        String leaseToken = UUID.randomUUID().toString();
+        CampaignAttemptData attempt = repository.claimPending(leaseToken, properties.getOutboxLeaseSeconds());
         if (attempt == null) return false;
         CampaignTargetData target = repository.findTargets(attempt.planId()).stream()
                 .filter(item -> item.targetIndex() == attempt.targetIndex()).findFirst().orElse(null);
         CampaignPlatformProvider provider = provider(attempt.dataMode(), attempt.platform());
         if (provider == null || target == null) {
-            repository.finishAttempt(attempt, outboxLeaseToken(attempt.attemptId()), "FAILED", null,
+            repository.finishAttempt(attempt, leaseToken, "FAILED", null,
                     "PROVIDER_NOT_CONFIGURED: provider or prepared target is unavailable", attempt.dataMode());
             return true;
         }
@@ -207,16 +208,17 @@ public class CampaignLifecycleService {
                     "provider call outcome is unknown; original attempt retained", attempt.dataMode());
         }
         result = validateProviderResult(attempt, result);
-        repository.finishAttempt(attempt, outboxLeaseToken(attempt.attemptId()), result.status(), result.externalPublishId(), result.message(), result.dataMode());
+        repository.finishAttempt(attempt, leaseToken, result.status(), result.externalPublishId(), result.message(), result.dataMode());
         return true;
     }
 
     public boolean reconcileOne() {
-        CampaignAttemptData attempt = repository.claimReconciliation(UUID.randomUUID().toString(), properties.getOutboxLeaseSeconds());
+        String leaseToken = UUID.randomUUID().toString();
+        CampaignAttemptData attempt = repository.claimReconciliation(leaseToken, properties.getOutboxLeaseSeconds());
         if (attempt == null) return false;
         CampaignPlatformProvider provider = provider(attempt.dataMode(), attempt.platform());
         if (provider == null) {
-            repository.finishAttempt(attempt, outboxLeaseToken(attempt.attemptId()), "OUTCOME_UNKNOWN", null,
+            repository.finishAttempt(attempt, leaseToken, "OUTCOME_UNKNOWN", null,
                     "PROVIDER_NOT_CONFIGURED: original attempt retained for manual reconciliation", attempt.dataMode());
             return true;
         }
@@ -228,7 +230,7 @@ public class CampaignLifecycleService {
                     "reconciliation is still unresolved; original attempt retained", attempt.dataMode());
         }
         result = validateProviderResult(attempt, result);
-        repository.finishAttempt(attempt, outboxLeaseToken(attempt.attemptId()), result.status(),
+        repository.finishAttempt(attempt, leaseToken, result.status(),
                 result.externalPublishId(), result.message(), result.dataMode());
         return true;
     }
@@ -391,8 +393,6 @@ public class CampaignLifecycleService {
         }
         return result;
     }
-
-    private String outboxLeaseToken(String attemptId) { return repository.currentLeaseToken(attemptId); }
 
     private void validateCurrentSnapshot(CampaignPlanData plan) {
         MarketingContentEntity current = marketingAssets.getById(plan.contentId());
