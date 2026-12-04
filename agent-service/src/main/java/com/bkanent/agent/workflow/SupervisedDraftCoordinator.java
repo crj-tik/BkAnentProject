@@ -15,6 +15,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -222,6 +223,8 @@ public final class SupervisedDraftCoordinator {
             var decision = payload.deepCopy();
             if ("marketing.resolve-draft-price".equals(payload.path("humanAction").asText())) {
                 decision.put("originalApprovalId", old.originalApproval());
+                // Local checkpoint metadata, not a field of the signed RESUME_HUMAN payload.
+                decision.set("noticedSnapshot", wait.at("/payload/view/currentListingSnapshot"));
             } else {
                 decision.put("originalApprovalId", old.approval());
             }
@@ -324,6 +327,40 @@ public final class SupervisedDraftCoordinator {
                 || request.at("/payload/listingRef/sourceId").equals(payload.at("/snapshot/listingId"));
     }
 
+    private static JsonNode availableListing(State state) {
+        // This exact RESUME_DOMAIN message (including the accepted Listing outcome) is stored before dispatch.
+        JsonNode resume = state.call().request();
+        JsonNode outcome = resume.at("/payload/outcome");
+        return "RESUME_DOMAIN".equals(resume.path("kind").textValue())
+                && "SUCCEEDED".equals(outcome.path("status").textValue())
+                && "AVAILABLE".equals(outcome.at("/payload/status").textValue())
+                ? outcome.at("/payload/snapshot") : null;
+    }
+
+    private static boolean matchesListingSnapshot(JsonNode listing, JsonNode ref, JsonNode projection) {
+        return matchesListingFacts(listing, ref, projection)
+                && listing.path("observedAt").equals(projection.path("observedAt"));
+    }
+
+    private static boolean matchesListingFacts(JsonNode listing, JsonNode ref, JsonNode projection) {
+        return listing != null && ref.isObject() && ref.equals(projection.path("listingRef"))
+                && ref.path("sourceId").equals(listing.path("listingId"))
+                && listing.path("listingVersion").equals(projection.path("sourceRevision"))
+                && listing.path("contentHash").equals(projection.path("contentHash"))
+                && listing.path("listingStatus").equals(projection.path("status"))
+                && "CNY".equals(projection.at("/askingPrice/currency").textValue())
+                && sameAmount(listing.path("askingPriceYuan"), projection.at("/askingPrice/amount"));
+    }
+
+    private static boolean sameAmount(JsonNode first, JsonNode second) {
+        if (!first.isTextual() || !second.isTextual()) return false;
+        try {
+            return new BigDecimal(first.textValue()).compareTo(new BigDecimal(second.textValue())) == 0;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
     private State outcome(State state, JsonNode response) {
         String status = response.path("status").asText();
         JsonNode payload = response.path("payload");
@@ -332,10 +369,10 @@ public final class SupervisedDraftCoordinator {
                 boolean save = SAVE.equals(state.root().path("action").asText());
                 JsonNode draft = save ? payload : payload.path("draft");
                 var decision = state.call().humanDecision();
-                if (!validDraftProjection(state, draft, false) || (!save && (decision == null
-                        || !decision.path("originalApprovalId").equals(payload.path("approvalId"))
-                        || !Set.of("APPROVE", "KEEP_DRAFT_PRICE").contains(decision.path("decision").asText())
-                        || !state.draft().equals(draft)))) {
+                JsonNode listing = availableListing(state);
+                boolean valid = save ? validSavedDraft(state, draft, listing)
+                        : draft.equals(state.draft()) && validApproval(listing, decision, payload, draft);
+                if (!valid) {
                     yield failed(state.draft(), "DRAFT_RESULT_INVALID");
                 }
                 yield new State(save ? "SAVED" : "APPROVED", draft, null, null, null, null, null, null, null, null);
@@ -346,6 +383,27 @@ public final class SupervisedDraftCoordinator {
         };
     }
 
+    private static boolean validSavedDraft(State state, JsonNode draft, JsonNode listing) {
+        JsonNode input = state.root().path("payload");
+        return matchesCopy(input, draft) && draft.path("assetRefs").isEmpty()
+                && (state.draft() == null || nextRevision(state.draft().path("ref"), draft.path("ref")))
+                && matchesListingSnapshot(listing, input.path("listingRef"), draft.path("listingSnapshot"));
+    }
+
+    private static boolean validApproval(JsonNode listing, JsonNode decision, JsonNode payload, JsonNode draft) {
+        if (listing == null || decision == null || !decision.path("originalApprovalId").equals(payload.path("approvalId"))) {
+            return false;
+        }
+        // ApprovedDraft exposes the frozen draft, not the observation made during approval.
+        JsonNode original = draft.path("listingSnapshot");
+        JsonNode ref = original.path("listingRef");
+        return switch (decision.path("decision").asText()) {
+            case "APPROVE" -> matchesListingFacts(listing, ref, original);
+            case "KEEP_DRAFT_PRICE" -> matchesListingFacts(listing, ref, decision.path("noticedSnapshot"));
+            default -> false;
+        };
+    }
+
     private State waiting(State state, JsonNode response) {
         JsonNode payload = response.path("payload");
         JsonNode view = payload.path("view");
@@ -353,20 +411,20 @@ public final class SupervisedDraftCoordinator {
         if (!SUBMIT.equals(state.root().path("action").asText()) || state.draft() == null || !payload.hasNonNull("expiresAt")) {
             return failed(state.draft(), "DRAFT_RESULT_INVALID");
         }
-        JsonNode draft = "marketing.review-draft".equals(action) ? view.path("draft") : state.draft();
+        boolean reviewDraft = "marketing.review-draft".equals(action);
+        JsonNode draft = reviewDraft ? view.path("draft") : state.draft();
         JsonNode subject = payload.path("subject");
         var ref = draft.path("ref");
         var decision = state.call().humanDecision();
-        boolean priceUpdate = decision != null && "UPDATE_DRAFT_PRICE".equals(decision.path("decision").asText());
-        boolean acceptsRevision = priceUpdate && "marketing.review-draft".equals(action);
-        if (!validDraftProjection(state, draft, acceptsRevision)
-                || !"marketing-draft".equals(subject.path("resourceType").asText())
+        JsonNode listing = availableListing(state);
+        JsonNode oldSnapshot = state.draft().path("listingSnapshot");
+        if (!"marketing-draft".equals(subject.path("resourceType").asText())
                 || !ref.path("contentId").equals(subject.path("resourceId"))
-                || !ref.path("revision").asText().equals(subject.path("revision").textValue())
-                || (!"marketing.review-draft".equals(action) && (!view.path("draft").equals(ref)
-                || !draft.at("/listingSnapshot/listingRef").equals(view.at("/currentListingSnapshot/listingRef"))))
-                || (acceptsRevision && (!decision.at("/answers/title").equals(draft.path("title"))
-                || !decision.at("/answers/body").equals(draft.path("body"))))) {
+                || !ref.path("revision").asText().equals(subject.path("revision").textValue())) {
+            return failed(state.draft(), "DRAFT_RESULT_INVALID");
+        }
+        if (reviewDraft ? !validReviewDraft(state, draft, decision, listing)
+                : !validPriceReview(view, ref, oldSnapshot, listing)) {
             return failed(state.draft(), "DRAFT_RESULT_INVALID");
         }
         long expires = Instant.parse(payload.path("expiresAt").asText()).toEpochMilli();
@@ -378,18 +436,32 @@ public final class SupervisedDraftCoordinator {
                 UUID.randomUUID().toString(), expires, originalApproval);
     }
 
-    private boolean validDraftProjection(State state, JsonNode draft, boolean wait) {
-        if (!draft.path("assetRefs").isArray() || !draft.path("assetRefs").isEmpty()) return false;
-        var ref = draft.path("ref");
-        if (SAVE.equals(state.root().path("action").asText())) {
-            var request = state.root().path("payload");
-            return request.path("title").equals(draft.path("title")) && request.path("body").equals(draft.path("body"))
-                    && request.path("listingRef").equals(draft.at("/listingSnapshot/listingRef"))
-                    && (state.draft() == null || nextRevision(state.draft().path("ref"), ref));
+    private static boolean validPriceReview(JsonNode view, JsonNode ref, JsonNode oldSnapshot, JsonNode listing) {
+        JsonNode current = view.path("currentListingSnapshot");
+        JsonNode draftAmount = view.at("/draftPrice/amount");
+        return ref.equals(view.path("draft"))
+                && matchesListingSnapshot(listing, oldSnapshot.path("listingRef"), current)
+                && sameAmount(oldSnapshot.at("/askingPrice/amount"), draftAmount)
+                && !sameAmount(draftAmount, current.at("/askingPrice/amount"));
+    }
+
+    private static boolean validReviewDraft(State state, JsonNode draft, JsonNode decision, JsonNode listing) {
+        JsonNode existing = state.draft();
+        JsonNode listingRef = existing.at("/listingSnapshot/listingRef");
+        if (existing.equals(draft)) {
+            // Initial submit, or the recheck found that the price returned to the saved price.
+            return decision == null || matchesListingFacts(listing, listingRef, existing.path("listingSnapshot"));
         }
-        var existing = state.draft();
-        if (existing == null || !existing.at("/listingSnapshot/listingRef").equals(draft.at("/listingSnapshot/listingRef"))) return false;
-        return existing.equals(draft) || wait && nextRevision(existing.path("ref"), ref);
+        return decision != null && "UPDATE_DRAFT_PRICE".equals(decision.path("decision").asText())
+                && draft.path("assetRefs").isEmpty() && nextRevision(existing.path("ref"), draft.path("ref"))
+                && matchesCopy(decision.path("answers"), draft)
+                && matchesListingFacts(listing, listingRef, decision.path("noticedSnapshot"))
+                && matchesListingSnapshot(listing, listingRef, draft.path("listingSnapshot"));
+    }
+
+    private static boolean matchesCopy(JsonNode input, JsonNode draft) {
+        // Listing facts.title is not part of Marketing's snapshot or the user's draft copy.
+        return input.path("title").equals(draft.path("title")) && input.path("body").equals(draft.path("body"));
     }
 
     private static boolean nextRevision(JsonNode previous, JsonNode next) {

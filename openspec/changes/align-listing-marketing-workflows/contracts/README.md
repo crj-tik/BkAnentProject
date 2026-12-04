@@ -39,6 +39,7 @@ Listing 官方 `/a2a` 现接收单个 `DataPart` 内完整的 `listing.snapshot.
   {"sessionId":"session-1","requestId":"save-1","type":"SAVE","listingRef":{"sourceSystem":"legacy-local","sourceId":"21"},"title":"在售两房","body":"文案由经纪人提交。"}
   ```
 
+- 保存、调价提示、新修订和批准必须与本次持久化的 Listing 复核结果一致；确认沿用或更新价还须匹配申请人已看到的调价版本和金额。同版本的重新观察时间不影响决定；金额或版本改变需重新确认。不一致时为 `RECOVERY_REQUIRED`（`DRAFT_RESULT_INVALID`），不公开未核实草稿或批准，不重建命令。
 - `GET /agent/supervisor/marketing-draft-runs/{runId}` 读自己的修订与运行状态。若原命令仍在途、租约已释放或过期，且本人仍同时具备原命令的精确权限和 `listing.read`，返回可选的 `recoveryRequestId`；不返回原始命令、签名或临时 SDK Task。没有该字段时不能由页面推断恢复权限。`GET /agent/studio/v1/marketing-draft-approvals` 读本人待办概要，追加 `/{approvalId}` 读确切视图与允许决定；原 `/agent/supervisor/stream` 按会话和任务订阅，事件不含正文。`listing.read` 与专项 `marketing.draft.write.own` / `marketing.draft.review.own` 由当前授权校验，迁移只登记权限码，不默认授予。
 - `GET /agent/supervisor/marketing-draft-runs?page=1&pageSize=20` 分页列出本人近期草稿，不接收用户或会话过滤条件。要求 `marketing.draft.write.own` 或 `marketing.draft.review.own`。响应 `items`、`page`、`pageSize`、`hasMore`；每项只有 `runId`、当前 `status`、UTC `updatedAt`，已存修订另有 `title` 和 `revision`。先按本人过滤，再按更新时间倒序、同毫秒按运行 ID 升序分页；上限 50。列表不带正文、会话、待办或恢复请求 ID，也不代表可办。进入草稿后重新查询详情及权限。
 - 目标环境需以运维配置提供 `agent.supervised-workflow.listing-uri` 和 `agent.supervised-workflow.marketing-uri` 两个固定 HTTPS `/a2a` 端点并启用版本化授权。缺任一端点则不接收命令；不使用 Agent Card 声明的 URI 或客户端 URL。阻塞式交换默认连接上限 3 秒、完整响应上限 10 秒，并受剩余签名授权期限约束；超时不代表远端未提交。在售纯文案审批不授予发布许可，图片入口仍未开放。Studio 纯文案页面不改变发布或素材资格。

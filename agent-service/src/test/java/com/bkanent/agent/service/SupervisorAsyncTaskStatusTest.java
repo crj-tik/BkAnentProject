@@ -7,24 +7,37 @@ import com.bkanent.agent.config.DistributedAgentProperties;
 import com.bkanent.agent.entity.AgentAsyncTaskEntity;
 import com.bkanent.agent.mapper.AgentAsyncTaskMapper;
 import com.bkanent.agent.model.distributed.SupervisorTaskResponse;
+import com.bkanent.agent.orchestration.SupervisorToolLoopRunner;
 import com.bkanent.agent.registry.AgentRegistry;
 import com.bkanent.agent.stream.SessionStreamService;
+import com.bkanent.common.memory.MemoryErrorCode;
+import com.bkanent.common.memory.MemoryException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 class SupervisorAsyncTaskStatusTest {
     private static final String TASK_ID = "task-1";
+    private final AgentAsyncTaskMapper mapper = mock(AgentAsyncTaskMapper.class);
+    private final AgentPermissionService permissions = mock(AgentPermissionService.class);
 
     @BeforeAll
     static void initializeMybatisMetadata() {
@@ -38,60 +51,81 @@ class SupervisorAsyncTaskStatusTest {
         var result = new SupervisorTaskResponse("session-1", TASK_ID, "COMPLETED", "done", List.of(),
                 "trace-1", "supervisor-agent", Map.of());
         entity.setResultJson(new ObjectMapper().writeValueAsString(result));
-        var response = service(entity).queryStatus("async-1", "42");
+        var service = service(entity);
+        var response = service.queryStatus("async-1", "42");
+        var view = service.queryView("async-1", "42");
 
         assertThat(response.status()).isEqualTo("COMPLETED");
         assertThat(response.result()).isEqualTo(result);
         assertThat(response.errorMessage()).isNull();
+        assertThat(view.status()).isEqualTo(response.status());
+        assertThat(view.errorMessage()).isNull();
     }
 
-    @Test
-    void malformedOrMismatchedPersistedResultDoesNotTurnStatusQueryIntoServerError() {
-        var malformed = completedEntity();
-        malformed.setResultJson("{broken");
-        var malformedResponse = service(malformed).queryStatus("async-1", "42");
-        assertThat(malformedResponse.status()).isEqualTo("COMPLETED");
-        assertThat(malformedResponse.result()).isNull();
-        assertThat(malformedResponse.errorMessage()).isEqualTo("ASYNC_RESULT_UNAVAILABLE");
+    @ParameterizedTest
+    @ValueSource(strings = {"{broken", "{\"taskId\":\"other-run\",\"status\":\"COMPLETED\"}"})
+    void invalidPersistedResultSignalsUnavailabilityInStatusAndView(String resultJson) {
+        var entity = completedEntity();
+        entity.setResultJson(resultJson);
+        var service = service(entity);
 
-        var mismatched = completedEntity();
-        mismatched.setResultJson("{\"taskId\":\"other-run\",\"status\":\"COMPLETED\"}");
-        var mismatchedResponse = service(mismatched).queryStatus("async-1", "42");
-        assertThat(mismatchedResponse.result()).isNull();
-        assertThat(mismatchedResponse.errorMessage()).isEqualTo("ASYNC_RESULT_UNAVAILABLE");
+        var response = service.queryStatus("async-1", "42");
+        var view = service.queryView("async-1", "42");
+
+        assertThat(response.status()).isEqualTo("COMPLETED");
+        assertThat(response.result()).isNull();
+        assertThat(response.errorMessage()).isEqualTo("ASYNC_RESULT_UNAVAILABLE");
+        assertThat(view.status()).isEqualTo(response.status());
+        assertThat(view.errorMessage()).isEqualTo(response.errorMessage());
+        verify(mapper, times(2)).selectOne(any(LambdaQueryWrapper.class));
+        verifyNoMoreInteractions(mapper);
     }
 
     @Test
     void currentMemorySourceDenialKeepsStatusVisibleAndSuppressesStoredResult() throws Exception {
         var entity = completedEntity();
+        entity.setErrorMessage("stale row error");
         entity.setResultJson(new ObjectMapper().writeValueAsString(new SupervisorTaskResponse(
                 "session-1", TASK_ID, "COMPLETED", "private result", List.of(), "trace-1", "supervisor-agent", Map.of())));
-        var runner = mock(com.bkanent.agent.orchestration.SupervisorToolLoopRunner.class);
+        var runner = mock(SupervisorToolLoopRunner.class);
         when(runner.hasRun(TASK_ID)).thenReturn(true);
-        when(runner.current(TASK_ID, "42")).thenThrow(new com.bkanent.common.memory.MemoryException(
-                com.bkanent.common.memory.MemoryErrorCode.WITHDRAWN));
+        when(runner.current(TASK_ID, "42")).thenThrow(new MemoryException(MemoryErrorCode.WITHDRAWN));
+        var service = service(entity);
+        service.setToolLoopRunner(runner);
 
-        var response = service(entity, runner).queryStatus("async-1", "42");
+        var response = service.queryStatus("async-1", "42");
+        var view = service.queryView("async-1", "42");
 
         assertThat(response.status()).isEqualTo("COMPLETED");
         assertThat(response.result()).isNull();
         assertThat(response.errorMessage()).isEqualTo("ASYNC_RESULT_UNAVAILABLE");
+        assertThat(view.status()).isEqualTo(response.status());
+        assertThat(view.errorMessage()).isEqualTo(response.errorMessage());
+        assertThat(entity.getErrorMessage()).isEqualTo("stale row error");
+    }
+
+    @Test
+    void nonOwnerCannotReadResultForDiagnostics() {
+        var service = service(completedEntity());
+        var runner = mock(SupervisorToolLoopRunner.class);
+        service.setToolLoopRunner(runner);
+        doThrow(new IllegalStateException("permission denied for async task view"))
+                .when(permissions).assertCanManageAsyncResource("43", "42", "session-1", TASK_ID, "trace-1",
+                        "async task view");
+
+        assertThatThrownBy(() -> service.queryView("async-1", "43"))
+                .isInstanceOf(IllegalStateException.class).hasMessage("permission denied for async task view");
+        verifyNoInteractions(runner);
+        verify(mapper).selectOne(any(LambdaQueryWrapper.class));
+        verifyNoMoreInteractions(mapper);
     }
 
     private SupervisorAsyncTaskService service(AgentAsyncTaskEntity entity) {
-        return service(entity, null);
-    }
-
-    private SupervisorAsyncTaskService service(AgentAsyncTaskEntity entity,
-            com.bkanent.agent.orchestration.SupervisorToolLoopRunner runner) {
-        AgentAsyncTaskMapper mapper = mock(AgentAsyncTaskMapper.class);
         when(mapper.selectOne(any(LambdaQueryWrapper.class))).thenReturn(entity);
-        var service = new SupervisorAsyncTaskService(mock(AgentRegistry.class), mock(A2aExecutionService.class),
+        return new SupervisorAsyncTaskService(mock(AgentRegistry.class), mock(A2aExecutionService.class),
                 mock(SupervisorTaskService.class), mock(SessionStreamService.class), mock(AgentMetricsService.class),
-                mock(SupervisorGovernanceService.class), mock(AgentPermissionService.class), mapper,
+                mock(SupervisorGovernanceService.class), permissions, mapper,
                 new ObjectMapper(), new DistributedAgentProperties(), mock(ThreadPoolTaskExecutor.class));
-        if (runner != null) service.setToolLoopRunner(runner);
-        return service;
     }
 
     private AgentAsyncTaskEntity completedEntity() {

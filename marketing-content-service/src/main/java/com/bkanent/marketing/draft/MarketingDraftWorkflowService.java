@@ -95,7 +95,7 @@ public class MarketingDraftWorkflowService {
         Transition next;
         try {
             next = switch (task.stage()) {
-                case INITIAL -> start(task, result, now);
+                case INITIAL -> start(task, result);
                 case SAVE_SOURCE -> sourceForSave(task, request, result, now);
                 case REVIEW, PRICE -> decide(task, request, result, now);
                 case REVIEW_SOURCE, PRICE_SOURCE -> sourceForReview(task, request, result, now);
@@ -113,7 +113,7 @@ public class MarketingDraftWorkflowService {
         return result;
     }
 
-    private Transition start(MarketingDraftJdbcStore.Task task, ObjectNode result, Instant now) {
+    private Transition start(MarketingDraftJdbcStore.Task task, ObjectNode result) {
         JsonNode input = task.initial().path("payload");
         if (SAVE.equals(task.action())) {
             if (input.has("expectedDraft") && exactDraft(input.path("expectedDraft"), task.owner()) == null) {
@@ -122,10 +122,11 @@ public class MarketingDraftWorkflowService {
             return waitForSource(result, Stage.SAVE_SOURCE, input.path("listingRef"), CREATE_PURPOSE, mapper.createObjectNode());
         }
         var draft = exactDraft(input.path("draft"), task.owner());
-        if (draft == null || store.approved(draft) || (draft.reviewExpiresAt() != null && draft.reviewExpiresAt().isAfter(now))) {
-            return draftUnavailable(result);
-        }
-        return reviewWait(task, result, draft.view(), now);
+        if (draft == null || store.approved(draft)) return draftUnavailable(result);
+        // Waiting on the draft lock must not shorten a new review or preserve an expired one.
+        Instant openedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        if (draft.reviewExpiresAt() != null && draft.reviewExpiresAt().isAfter(openedAt)) return draftUnavailable(result);
+        return reviewWait(task, result, draft.view(), openedAt);
     }
 
     private Transition sourceForSave(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {

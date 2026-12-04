@@ -200,7 +200,7 @@ public class SupervisorAsyncTaskService {
                 entity.getTaskId(),
                 entity.getAsyncTaskId(),
                 response.status(),
-                entity.getErrorMessage(),
+                response.errorMessage(),
                 entity.getTraceId(),
                 entity.getSelectedAgentId(),
                 entity.getMode()

@@ -148,6 +148,33 @@ class MarketingDraftWorkflowTest {
     }
 
     @Test
+    void newSubmissionUsesTimeAfterWaitingForThePreviousReviewLock() {
+        var saved = save("100");
+        var original = submit(saved.path("ref"));
+        var oldReview = send(original, WRITE);
+        var oldDeadline = Instant.parse(oldReview.at("/payload/expiresAt").asText());
+        clock.now = oldDeadline.minusSeconds(1);
+        var replacementTime = oldDeadline.plusSeconds(4);
+        var store = spy(new MarketingDraftJdbcStore(jdbc, json));
+        doAnswer(call -> {
+            var row = call.callRealMethod();
+            clock.now = replacementTime;
+            return row;
+        }).when(store).lockDraft(saved.at("/ref/contentId").asText(), 17L);
+        handler = new MarketingDraftWorkflowHandler(new MarketingDraftWorkflowService(store, json, clock), json);
+
+        var replacement = submit(saved.path("ref"));
+        var result = send(replacement, WRITE);
+        assertThat(result.path("status").asText()).isEqualTo("WAITING_HUMAN");
+        assertThat(result.at("/payload/view/draft")).isEqualTo(saved);
+        assertThat(Instant.parse(result.at("/payload/expiresAt").asText())).isEqualTo(replacementTime.plusSeconds(1800));
+        assertThat(send(replacement, WRITE)).isEqualTo(result);
+        assertThat(jdbc.queryForObject("SELECT active_review_task_id FROM marketing_workflow_draft", String.class))
+                .isEqualTo(replacement.path("messageId").asText());
+        assertThat(count("revision")).isOne();
+    }
+
+    @Test
     void priceUpdateCannotOpenNewReviewWhenLeaseExpiresWhileLockingDraft() {
         var initial = save("100");
         var logical = submit(initial.path("ref"));

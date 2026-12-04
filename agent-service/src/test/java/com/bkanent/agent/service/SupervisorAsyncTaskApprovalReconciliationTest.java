@@ -143,7 +143,12 @@ class SupervisorAsyncTaskApprovalReconciliationTest {
         var fixture = new Fixture();
         fixture.project("COMPLETED", true);
 
-        assertThat(fixture.service.queryView(ASYNC, OWNER).status()).isEqualTo(WAITING);
+        var view = fixture.service.queryView(ASYNC, OWNER);
+
+        assertThat(view.status()).isEqualTo(WAITING);
+        assertThat(view.errorMessage()).isEqualTo("ASYNC_RESULT_UNAVAILABLE");
+        assertThat(fixture.persisted.getStatus()).isEqualTo(WAITING);
+        assertThat(fixture.persisted.getFinishedAtMs()).isNull();
         fixture.persisted.setLeaseUntilMs(System.currentTimeMillis() + 60_000L);
         assertThat(fixture.service.queryStatus(ASYNC, OWNER).status()).isEqualTo(WAITING);
         fixture.verifyNoWriteOrEvent();
