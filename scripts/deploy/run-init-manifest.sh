@@ -24,7 +24,7 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   check_checksum="${check_checksum%$'\r'}"
   extra="${extra%$'\r'}"
   case "$order" in ''|\#*) continue ;; esac
-  [[ "$order" =~ ^[0-9]{3}$ && "$version" =~ ^[a-z0-9-]+$ ]] || exit 65
+  [[ "$order" =~ ^([0-9]{3}|[1-9][0-9]{3})$ && "$version" =~ ^[a-z0-9-]+$ ]] || exit 65
   [ "$((10#$order))" -gt "$last" ] || { printf '%s\n' 'Manifest order must be unique and increasing' >&2; exit 65; }
   last="$((10#$order))"
   case "$phase:$db" in

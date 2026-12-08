@@ -127,7 +127,7 @@ def main() -> None:
         if len(columns) != 8:
             fail(f"manifest line {line_number} must contain 8 tab-separated columns")
         order, phase, version, database, sql_path, sql_hash, check_path, check_hash = columns
-        if not re.fullmatch(r"\d{3}", order) or not re.fullmatch(r"[a-z0-9-]+", version):
+        if not re.fullmatch(r"(?:[0-9]{3}|[1-9][0-9]{3})", order) or not re.fullmatch(r"[a-z0-9-]+", version):
             fail(f"manifest line {line_number} has an invalid order or version")
         if f"{phase}:{database}" not in allowed:
             fail(f"manifest line {line_number} target {phase}:{database} is rejected by the runner")
