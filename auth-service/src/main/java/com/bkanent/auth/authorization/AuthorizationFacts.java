@@ -7,11 +7,17 @@ import java.util.Set;
 
 /** Database facts only; these records are not authentication or resource-scope proofs. */
 public record AuthorizationFacts(User user, List<Permission> catalog, List<RoleGrant> grants,
-                                 Map<String, Long> businessIdentities, boolean roleOnlyMode) {
+                                 Map<String, Long> businessIdentities, boolean roleOnlyMode,
+                                 Instant organizationIdentityDeadline) {
     public AuthorizationFacts {
         catalog = List.copyOf(catalog);
         grants = List.copyOf(grants);
         businessIdentities = com.bkanent.common.authz.AuthzContract.businessIdentities(businessIdentities);
+    }
+
+    public AuthorizationFacts(User user, List<Permission> catalog, List<RoleGrant> grants,
+                              Map<String, Long> businessIdentities, boolean roleOnlyMode) {
+        this(user, catalog, grants, businessIdentities, roleOnlyMode, null);
     }
 
     public AuthorizationFacts(User user, List<Permission> catalog, List<RoleGrant> grants) {

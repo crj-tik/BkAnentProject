@@ -106,6 +106,16 @@ a2a:
     private-key-file: ${SERVICE_IDENTITY_PRIVATE_KEY_FILE:/run/secrets/service-identity.pem}
 
 marketing:
+  publication-image-update:
+    notices-enabled: ${MARKETING_PUBLICATION_IMAGE_UPDATE_NOTICES_ENABLED:false}
+    share-withdrawal-notices-enabled: ${MARKETING_PUBLICATION_LIBRARY_SHARE_WITHDRAWAL_NOTICES_ENABLED:false}
+    notice-key-id: ${MARKETING_PUBLICATION_IMAGE_UPDATE_NOTICE_KEY_ID:marketing-content-service-current}
+    notice-private-key-file: ${MARKETING_PUBLICATION_IMAGE_UPDATE_NOTICE_PRIVATE_KEY_FILE:}
+  publication-loss:
+    worker-enabled: ${MARKETING_PUBLICATION_LOSS_WORKER_ENABLED:false}
+    notices-enabled: ${MARKETING_PUBLICATION_LOSS_NOTICES_ENABLED:false}
+    notice-key-id: ${MARKETING_PUBLICATION_LOSS_NOTICE_KEY_ID:marketing-content-service-current}
+    notice-private-key-file: ${MARKETING_PUBLICATION_LOSS_NOTICE_PRIVATE_KEY_FILE:}
   authorization:
     enabled: ${MARKETING_AUTHORIZATION_ENABLED:false}
     audience: marketing-content-service

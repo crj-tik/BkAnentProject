@@ -1,0 +1,509 @@
+package com.bkanent.marketing.draft;
+
+import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthorizationSnapshot;
+import com.bkanent.common.authz.AuthorizationStatus;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzFreshness;
+import com.bkanent.common.authz.AuthzIngressFilter;
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.authz.AuthzTransportHeaders;
+import com.bkanent.common.authz.AuthzWireCodec;
+import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
+
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef;
+import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.WRITE;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+class DraftImageLibraryTest {
+    private static final String BASE = "/marketing/draft-images/library";
+    private static final String SERVICE = "marketing-content-service";
+    private static final String KEY = "library-test-key";
+    private static final String TOKEN = "library-test-token";
+    private static final long OWNER = 7;
+    private static final long MEMBER = 8;
+    private static final Map<String, Long> STORE = Map.of("COMPANY", 11L, "ORG_STORE", 111L, "STORE", 311L);
+    private static final Map<String, Long> OTHER_STORE = Map.of("COMPANY", 11L, "ORG_STORE", 222L);
+    private static final Map<String, Long> LEGACY_ONLY = Map.of("BROKER", 7L, "STORE", 111L);
+    private static final Map<String, Long> OTHER_COMPANY = Map.of("COMPANY", 22L, "ORG_STORE", 333L);
+    private static final byte[] EMPTY = new byte[0];
+    private final ObjectMapper json = new ObjectMapper();
+    private EmbeddedDatabase source;
+    private JdbcTemplate jdbc;
+    private DraftImageLibraryService library;
+    private ReviewedImageArtifacts generatedSource;
+    private KeyPair authority;
+    private MockMvc mvc;
+    private ImageRef first;
+    private byte[] generatedPng;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        source = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScripts("classpath:draft/image-selection-fixture.sql", "classpath:draft/image-library-fixture.sql").build();
+        jdbc = new JdbcTemplate(source);
+        jdbc.execute("SET MODE MySQL");
+        Path migration = Path.of("sql/migrations/20261207_marketing_publication_library_share_withdrawal.sql");
+        if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+        new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(source);
+        generatedSource = mock(ReviewedImageArtifacts.class);
+        var beans = new StaticListableBeanFactory(Map.of("generatedSource", generatedSource));
+        var proxy = new ProxyFactory(new DraftImageLibraryService(jdbc, beans.getBeanProvider(ReviewedImageArtifacts.class)));
+        proxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
+        library = (DraftImageLibraryService) proxy.getProxy();
+        authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var ingress = new AuthzIngressFilter("/marketing", SERVICE, AuthzContract.MAX_BODY_BYTES,
+                Map.of(KEY, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        var drafts = new MarketingDraftJdbcStore(jdbc, json);
+        var selections = new DraftImageSelectionService(jdbc, drafts, library);
+        var selectionProxy = new ProxyFactory(selections);
+        selectionProxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
+        var candidateLedger = new DraftImageCandidateLedger(jdbc, drafts, java.time.Clock.systemUTC());
+        var workflowProxy = new ProxyFactory(new MarketingDraftWorkflowService(drafts, selections, json, java.time.Clock.systemUTC()));
+        workflowProxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
+        mvc = MockMvcBuilders.standaloneSetup(new DraftImageLibraryController(library),
+                new DraftImageController(candidateLedger, (DraftImageSelectionService) selectionProxy.getProxy(),
+                        (MarketingDraftWorkflowService) workflowProxy.getProxy()))
+                .setControllerAdvice(new com.bkanent.common.authz.AuthzRestExceptionHandler()).addFilters(ingress).build();
+        generatedPng = png(0xd4c391);
+        first = seed(new ImageRef(UUID.randomUUID(), 1, hash(generatedPng)), OWNER);
+        when(generatedSource.readSource(first)).thenReturn(generatedPng);
+    }
+
+    @AfterEach
+    void close() {
+        if (source != null) source.shutdown();
+    }
+
+    @Test
+    void anEditedHeadDoesNotBecomeSelectableAndExplicitPublicationRetainsHistory() throws Exception {
+        String path = BASE + "/" + first.imageUuid();
+        byte[] edited = png(0x7a56bc);
+        var second = new ImageRef(first.imageUuid(), 2, hash(edited));
+        get(path, OWNER, STORE).andExpect(status().isNotFound());
+        get(exact(path, first), OWNER, STORE).andExpect(status().isNotFound());
+        get(path + "/draft", OWNER, STORE).andExpect(jsonPath("$.data.version").value(1));
+        get(exact(path + "/draft", first), OWNER, STORE).andExpect(content().bytes(generatedPng));
+        get(path + "/draft", MEMBER, STORE).andExpect(status().isForbidden());
+        publish(path, first, OWNER).andExpect(status().isOk());
+        get(path, MEMBER, STORE).andExpect(status().isNotFound());
+        scope(path, "STORE", OWNER, STORE).andExpect(status().isOk());
+        get(exact(path, first), MEMBER, STORE).andExpect(status().isOk()).andExpect(content().bytes(generatedPng));
+        get(path, MEMBER, OTHER_STORE).andExpect(status().isNotFound());
+        get(path, MEMBER, LEGACY_ONLY).andExpect(status().isNotFound());
+        save(path, first, edited, MEMBER).andExpect(status().isForbidden());
+        save(path, first, edited, OWNER).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.imageUuid").value(first.imageUuid().toString()))
+                .andExpect(jsonPath("$.data.version").value(2)).andExpect(jsonPath("$.data.contentHash").value(second.contentHash()));
+        publish(path, first, OWNER).andExpect(status().isConflict());
+        save(path, first, png(0x112233), OWNER).andExpect(status().isConflict());
+        save(path, new ImageRef(first.imageUuid(), 2, "a".repeat(64)), png(0x112233), OWNER).andExpect(status().isConflict());
+        get(path, OWNER, STORE).andExpect(jsonPath("$.data.version").value(1));
+        get(BASE, MEMBER, STORE).andExpect(jsonPath("$.data[0].version").value(1));
+        get(exact(path, second), OWNER, STORE).andExpect(status().isNotFound());
+        get(exact(path, second), MEMBER, STORE).andExpect(status().isNotFound());
+        get(exact(path + "/draft", second), MEMBER, STORE).andExpect(status().isForbidden());
+        get(exact(path + "/draft", second), OWNER, STORE).andExpect(content().bytes(edited));
+        publish(path, second, MEMBER).andExpect(status().isForbidden());
+        assertThat(count("marketing_publication_image_upgrade")).isZero();
+        publish(path, second, OWNER).andExpect(status().isOk());
+        publish(path, second, OWNER).andExpect(status().isOk());
+        assertThat(jdbc.query("""
+                SELECT image_uuid,image_revision,image_hash FROM marketing_publication_image_upgrade
+                """, (rs, row) -> new ImageRef(UUID.fromString(rs.getString(1)), rs.getLong(2), rs.getString(3))))
+                .containsExactly(second);
+        get(path, OWNER, STORE).andExpect(jsonPath("$.data.version").value(2));
+        get(BASE, MEMBER, STORE).andExpect(jsonPath("$.data[0].version").value(2));
+        get(exact(path, second), MEMBER, STORE).andExpect(status().isOk()).andExpect(content().bytes(edited))
+                .andExpect(content().contentType(MediaType.IMAGE_PNG)).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"));
+        get(exact(path, first), OWNER, STORE).andExpect(status().isNotFound());
+        get(exact(path, new ImageRef(first.imageUuid(), 2, "b".repeat(64))), OWNER, STORE).andExpect(status().isNotFound());
+        assertThat(jdbc.queryForList("SELECT image_revision FROM marketing_draft_image_success", Long.class)).containsExactly(1L);
+        assertThat(jdbc.queryForList("SELECT image_hash FROM marketing_draft_image_success", String.class)).containsExactly(first.contentHash());
+        assertThat(jdbc.queryForList("SELECT image_revision FROM marketing_draft_image_publication_history", Long.class)).containsExactly(1L);
+        assertThat(jdbc.queryForList("SELECT image_hash FROM marketing_draft_image_publication_history", String.class)).containsExactly(first.contentHash());
+        assertThat(jdbc.queryForList("SELECT image_revision FROM marketing_draft_image_edit", Long.class)).containsExactly(2L);
+        assertThat(count("marketing_draft_image_selection")).isZero();
+        assertThat(count("marketing_workflow_draft_approval")).isZero();
+    }
+
+    @Test
+    void sharedMemberCanSelectOnlyTheCurrentPublishedVersion() throws Exception {
+        var drafts = new MarketingDraftJdbcStore(jdbc, json);
+        String id = "mwd-" + UUID.randomUUID();
+        String draftHash = "a".repeat(64);
+        drafts.newDraft(id, MEMBER);
+        drafts.revision(id, 1, draftHash, json.createObjectNode(), json.createObjectNode(), Instant.now());
+        String path = BASE + "/" + first.imageUuid();
+        byte[] edited = png(0x2aaabb);
+        var second = new ImageRef(first.imageUuid(), 2, hash(edited));
+        select(MEMBER, STORE, id, draftHash, first).andExpect(status().isForbidden());
+        publish(path, first, OWNER).andExpect(status().isOk());
+        scope(path, "STORE", OWNER, STORE).andExpect(status().isOk());
+        save(path, first, edited, OWNER).andExpect(status().isOk());
+        select(MEMBER, STORE, id, draftHash, first).andExpect(status().isOk());
+        select(MEMBER, STORE, id, draftHash, second).andExpect(status().isForbidden());
+        publish(path, second, OWNER).andExpect(status().isOk());
+        select(MEMBER, STORE, id, draftHash, first).andExpect(status().isForbidden());
+        select(MEMBER, OTHER_STORE, id, draftHash, second).andExpect(status().isForbidden());
+        select(MEMBER, STORE, id, draftHash, second).andExpect(status().isOk());
+        assertThat(jdbc.queryForList("SELECT selected_image_revision FROM marketing_draft_image_selection", Long.class))
+                .containsExactly(2L);
+        scope(path, "OWNER", OWNER, STORE).andExpect(status().isOk());
+        select(MEMBER, STORE, id, draftHash, second).andExpect(status().isForbidden());
+        var newDraft = "mwd-" + UUID.randomUUID();
+        drafts.newDraft(newDraft, MEMBER);
+        drafts.revision(newDraft, 1, draftHash, json.createObjectNode(), json.createObjectNode(), Instant.now());
+        select(MEMBER, STORE, newDraft, draftHash, second).andExpect(status().isForbidden());
+        assertThat(jdbc.queryForList("SELECT draft_content_id FROM marketing_draft_image_selection", String.class))
+                .containsExactly(id);
+        assertThat(jdbc.queryForList("SELECT selected_image_revision FROM marketing_draft_image_selection", Long.class))
+                .containsExactly(2L);
+        assertThat(count("marketing_workflow_draft_approval")).isZero();
+    }
+
+    @Test
+    void onlyAnOwnerReturningAnExistingShareToPrivateRecordsAWithdrawal() throws Exception {
+        String path = BASE + "/" + first.imageUuid();
+        publish(path, first, OWNER).andExpect(status().isOk());
+        scope(path, "OWNER", OWNER, Map.of()).andExpect(status().isOk());
+        assertThat(withdrawals()).isEmpty();
+        scope(path, "STORE", OWNER, STORE).andExpect(status().isOk());
+        scope(path, "COMPANY", OWNER, STORE).andExpect(status().isOk());
+        scope(path, "OWNER", MEMBER, STORE).andExpect(status().isForbidden());
+        assertThat(withdrawals()).isEmpty();
+
+        scope(path, "OWNER", OWNER, Map.of()).andExpect(status().isOk());
+        scope(path, "OWNER", OWNER, Map.of()).andExpect(status().isOk());
+        var firstEvent = withdrawals();
+        assertThat(firstEvent).singleElement().satisfies(event -> {
+            assertThat(event.image()).isEqualTo(first.imageUuid());
+            assertThat(event.actor()).isEqualTo(OWNER);
+            assertThat(event.previousScope()).isEqualTo("COMPANY");
+            assertThat(event.previousScopeId()).isEqualTo(11L);
+            assertThat(event.withdrawnAt()).isNotNull();
+        });
+
+        scope(path, "STORE", OWNER, STORE).andExpect(status().isOk());
+        scope(path, "OWNER", OWNER, Map.of()).andExpect(status().isOk());
+        assertThat(withdrawals()).containsAll(firstEvent).hasSize(2).anySatisfy(event -> {
+            assertThat(event.id()).isNotEqualTo(firstEvent.get(0).id());
+            assertThat(event.previousScope()).isEqualTo("STORE");
+            assertThat(event.previousScopeId()).isEqualTo(111L);
+        });
+    }
+
+    @Test
+    void withdrawalJournalAndShareRemovalCommitInTheSameTransaction() throws Exception {
+        String path = BASE + "/" + first.imageUuid();
+        publish(path, first, OWNER).andExpect(status().isOk());
+        scope(path, "STORE", OWNER, STORE).andExpect(status().isOk());
+        jdbc.execute("ALTER TABLE marketing_publication_library_share_withdrawal ADD CONSTRAINT fixture_no_withdrawal "
+                + "CHECK (withdrawn_by <> " + OWNER + ")");
+        assertThatThrownBy(() -> scope(path, "OWNER", OWNER, STORE)).hasRootCauseInstanceOf(SQLException.class);
+        get(path, MEMBER, STORE).andExpect(status().isOk());
+        assertThat(withdrawals()).isEmpty();
+
+        jdbc.execute("ALTER TABLE marketing_publication_library_share_withdrawal DROP CONSTRAINT fixture_no_withdrawal");
+        jdbc.execute("CREATE TABLE fixture_no_removal(image_uuid CHAR(36) PRIMARY KEY "
+                + "REFERENCES marketing_draft_image_share(image_uuid))");
+        jdbc.update("INSERT INTO fixture_no_removal VALUES (?)", first.imageUuid().toString());
+        assertThatThrownBy(() -> scope(path, "OWNER", OWNER, STORE)).hasRootCauseInstanceOf(SQLException.class);
+        get(path, MEMBER, STORE).andExpect(status().isOk());
+        assertThat(withdrawals()).isEmpty();
+
+        jdbc.execute("DROP TABLE fixture_no_removal");
+        scope(path, "OWNER", OWNER, STORE).andExpect(status().isOk());
+        get(path, MEMBER, STORE).andExpect(status().isNotFound());
+        assertThat(withdrawals()).hasSize(1);
+    }
+
+    private List<Withdrawal> withdrawals() {
+        return jdbc.query("""
+                SELECT withdrawal_id,image_uuid,withdrawn_by,previous_scope,previous_scope_id,withdrawn_at
+                FROM marketing_publication_library_share_withdrawal
+                """, (rs, row) -> new Withdrawal(UUID.fromString(rs.getString(1)), UUID.fromString(rs.getString(2)),
+                rs.getLong(3), rs.getString(4), rs.getLong(5), rs.getTimestamp(6).toInstant()));
+    }
+
+    private record Withdrawal(UUID id, UUID image, long actor, String previousScope, long previousScopeId,
+                              Instant withdrawnAt) { }
+
+    @Test
+    void signedRefreshFollowsOnePublicationForOwnerAndSharedDraftWithoutLeakingRevokedSelections() throws Exception {
+        var draftStore = new MarketingDraftJdbcStore(jdbc, json);
+        String hash = "a".repeat(64);
+        var ownerDraft = new DraftImageCandidateLedger.DraftRef("mwd-" + UUID.randomUUID(), 1, hash);
+        var memberDraft = new DraftImageCandidateLedger.DraftRef("mwd-" + UUID.randomUUID(), 1, hash);
+        draftStore.newDraft(ownerDraft.contentId(), OWNER);
+        draftStore.newDraft(memberDraft.contentId(), MEMBER);
+        for (var draft : List.of(ownerDraft, memberDraft)) {
+            draftStore.revision(draft.contentId(), 1, hash, json.createObjectNode().set("assetRefs", json.createArrayNode()),
+                    json.createObjectNode(), Instant.now());
+        }
+        String path = BASE + "/" + first.imageUuid();
+        publish(path, first, OWNER).andExpect(status().isOk());
+        scope(path, "STORE", OWNER, STORE).andExpect(status().isOk());
+        select(OWNER, STORE, ownerDraft.contentId(), hash, first).andExpect(status().isOk());
+        select(MEMBER, STORE, memberDraft.contentId(), hash, first).andExpect(status().isOk());
+        byte[] edited = png(0x2aaabb);
+        var second = new ImageRef(first.imageUuid(), 2, hash(edited));
+        save(path, first, edited, OWNER).andExpect(status().isOk());
+        refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.draft.revision").value(1))
+                .andExpect(jsonPath("$.data.selectedAssets[0].version").value(1));
+        assertThat(count("marketing_workflow_draft_revision")).isEqualTo(2);
+
+        publish(path, second, OWNER).andExpect(status().isOk());
+        refresh(MEMBER, STORE, ownerDraft, List.of(WRITE)).andExpect(status().isForbidden());
+        refresh(MEMBER, LEGACY_ONLY, memberDraft, List.of(WRITE)).andExpect(status().isForbidden());
+        refresh(MEMBER, STORE, memberDraft, List.of()).andExpect(status().isForbidden());
+        refresh(OWNER, Map.of(), ownerDraft, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.draft.revision").value(2))
+                .andExpect(jsonPath("$.data.selectedAssets[0].version").value(2));
+        String response = refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.draft.revision").value(2))
+                .andExpect(jsonPath("$.data.selectedAssets[0].imageUuid").value(first.imageUuid().toString()))
+                .andExpect(jsonPath("$.data.selectedAssets[0].contentHash").value(second.contentHash()))
+                .andReturn().getResponse().getContentAsString();
+        refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk()).andExpect(content().json(response));
+        assertThat(count("marketing_workflow_draft_revision")).isEqualTo(4);
+        assertThat(count("marketing_workflow_draft_approval")).isZero();
+
+        byte[] next = png(0x2aaaba);
+        save(path, second, next, OWNER).andExpect(status().isOk());
+        publish(path, new ImageRef(first.imageUuid(), 3, hash(next)), OWNER).andExpect(status().isOk());
+        refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isConflict());
+        scope(path, "OWNER", OWNER, STORE).andExpect(status().isOk());
+        refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isForbidden());
+        assertThat(count("marketing_workflow_draft_revision")).isEqualTo(4);
+        assertThat(count("marketing_draft_image_selection")).isEqualTo(4);
+    }
+
+    private ResultActions refresh(long actor, Map<String, Long> scope, DraftImageCandidateLedger.DraftRef draft,
+                                  List<String> operations) throws Exception {
+        return call("POST", "/marketing/draft-images/selections/refresh", actor, scope, operations, MediaType.APPLICATION_JSON,
+                json.writeValueAsBytes(new DraftImageController.Refresh(draft)));
+    }
+
+    private ResultActions select(long actor, Map<String, Long> scope, String id, String hash, ImageRef image) throws Exception {
+        var draft = new DraftImageCandidateLedger.DraftRef(id, 1, hash);
+        var input = new DraftImageController.Selection(draft, image);
+        return call("POST", "/marketing/draft-images/selections", actor, scope, List.of(WRITE), MediaType.APPLICATION_JSON,
+                json.writeValueAsBytes(input));
+    }
+
+    @Test
+    void permissionAndExactScopeAreCheckedForEveryUseWithoutLegacyFallback() throws Exception {
+        var path = BASE + "/" + first.imageUuid();
+        publish(path, first, OWNER).andExpect(status().isOk());
+        scope(path, "STORE", OWNER, LEGACY_ONLY).andExpect(status().isForbidden());
+        scope(path, "COMPANY", OWNER, LEGACY_ONLY).andExpect(status().isForbidden());
+        scope(path, "COMPANY", OWNER, STORE).andExpect(status().isOk());
+        scope(path, "STORE", MEMBER, STORE).andExpect(status().isForbidden());
+        get(path, MEMBER, OTHER_STORE).andExpect(status().isOk());
+        get(path, MEMBER, OTHER_COMPANY).andExpect(status().isNotFound());
+        get(path, MEMBER, LEGACY_ONLY).andExpect(status().isNotFound());
+        get(BASE + "?limit=1", MEMBER, OTHER_STORE).andExpect(jsonPath("$.data.length()").value(1));
+        get(BASE + "?after=" + first.imageUuid(), MEMBER, OTHER_STORE).andExpect(jsonPath("$.data.length()").value(0));
+        call("GET", exact(path, first), MEMBER, STORE, List.of(), MediaType.APPLICATION_JSON, EMPTY)
+                .andExpect(status().isForbidden());
+        mvc.perform(request(HttpMethod.GET, URI.create(exact(path, first))).header("X-User-Id", OWNER))
+                .andExpect(status().isUnauthorized());
+        scope(path, "STORE", OWNER, STORE).andExpect(status().isOk());
+        get(path, MEMBER, OTHER_STORE).andExpect(status().isNotFound());
+        get(path, MEMBER, STORE).andExpect(status().isOk());
+        scope(path, "OWNER", OWNER, Map.of()).andExpect(status().isOk());
+        get(path, MEMBER, STORE).andExpect(status().isNotFound());
+        get(exact(path, first), MEMBER, STORE).andExpect(status().isNotFound());
+        get(BASE, MEMBER, STORE).andExpect(jsonPath("$.data.length()").value(0));
+        get(path, OWNER, Map.of()).andExpect(status().isOk());
+        verifyNoInteractions(generatedSource);
+    }
+
+    @Test
+    void firstPublicationCanBeEditedButInvalidOrOversizedPngCannotAdvanceTheHead() throws Exception {
+        var path = BASE + "/" + first.imageUuid();
+        byte[] valid = png(0x220000);
+        byte[] outOfBounds = valid.clone();
+        ByteBuffer.wrap(outOfBounds).putInt(16, 4097);
+        byte[][] invalid = {"not png".getBytes(StandardCharsets.UTF_8), Arrays.copyOf(valid, valid.length - 1),
+                Arrays.copyOf(valid, valid.length + 1), outOfBounds, new byte[AuthzContract.MAX_BODY_BYTES + 1]};
+        for (byte[] bytes : invalid) save(path, first, bytes, OWNER).andExpect(status().isBadRequest());
+        assertThat(count("marketing_draft_image_edit")).isZero();
+        scope(path, "STORE", OWNER, STORE).andExpect(status().isForbidden());
+        save(path, first, valid, OWNER).andExpect(status().isOk());
+        var second = new ImageRef(first.imageUuid(), 2, hash(valid));
+        get(BASE, OWNER, STORE).andExpect(jsonPath("$.data.length()").value(0));
+        get(exact(path, second), OWNER, STORE).andExpect(status().isNotFound());
+        publish(path, second, OWNER).andExpect(status().isOk());
+        get(exact(path, second), OWNER, STORE).andExpect(content().bytes(valid));
+        assertThat(count("marketing_draft_image_publication_history")).isZero();
+        assertThat(count("marketing_draft_image_edit_content")).isOne();
+    }
+
+    @Test
+    void concurrentExactHeadEditsHaveOnlyOneWinnerAndRetainExactBytes() throws Exception {
+        var path = BASE + "/" + first.imageUuid();
+        var ready = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        var red = png(0xff0000);
+        var yellow = png(0xffff00);
+        try {
+            var a = pool.submit(() -> {
+                ready.await();
+                return save(path, first, red, OWNER).andReturn().getResponse().getStatus();
+            });
+            var b = pool.submit(() -> {
+                ready.await();
+                return save(path, first, yellow, OWNER).andReturn().getResponse().getStatus();
+            });
+            ready.countDown();
+            int aStatus = a.get(10, TimeUnit.SECONDS);
+            assertThat(List.of(aStatus, b.get(10, TimeUnit.SECONDS))).containsExactlyInAnyOrder(200, 409);
+            byte[] winner = aStatus == 200 ? red : yellow;
+            var exact = new ImageRef(first.imageUuid(), 2, hash(winner));
+            assertThat(count("marketing_draft_image_edit")).isOne();
+            assertThat(count("marketing_draft_image_edit_content")).isOne();
+            get(exact(path + "/draft", exact), OWNER, STORE).andExpect(content().bytes(winner));
+            var third = new ImageRef(first.imageUuid(), 3, hash(red));
+            save(path, exact, red, OWNER).andExpect(status().isOk());
+            publish(path, exact, OWNER).andExpect(status().isConflict());
+            publish(path, third, OWNER).andExpect(status().isOk());
+            assertThat(jdbc.queryForObject("SELECT png_bytes FROM marketing_draft_image_edit_content WHERE image_revision=2", byte[].class))
+                    .containsExactly(winner);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private ImageRef seed(ImageRef ref, long owner) {
+        var batch = UUID.randomUUID().toString();
+        jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (?,?,?)", batch, owner, 21);
+        jdbc.update("INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash) VALUES (?,?,?,?,?)",
+                batch, UUID.randomUUID().toString(), ref.imageUuid().toString(), ref.version(), ref.contentHash());
+        return ref;
+    }
+
+    private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }
+
+    private ResultActions get(String path, long actor, Map<String, Long> identities) throws Exception {
+        return call("GET", path, actor, identities, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY);
+    }
+
+    private ResultActions scope(String base, String scope, long actor, Map<String, Long> identities) throws Exception {
+        return call("PUT", base + "/scope", actor, identities, List.of(WRITE), MediaType.APPLICATION_JSON,
+                json.writeValueAsBytes(Map.of("scope", scope)));
+    }
+
+    private ResultActions save(String base, ImageRef head, byte[] png, long actor) throws Exception {
+        return call("PUT", base + "/draft?expectedVersion=" + head.version() + "&expectedHash=" + head.contentHash(),
+                actor, STORE, List.of(WRITE), MediaType.IMAGE_PNG, png);
+    }
+
+    private ResultActions publish(String base, ImageRef ref, long actor) throws Exception {
+        return call("POST", base + "/publish", actor, STORE, List.of(WRITE), MediaType.APPLICATION_JSON,
+                json.writeValueAsBytes(Map.of("version", ref.version(), "contentHash", ref.contentHash())));
+    }
+
+    private ResultActions call(String method, String uri, long actor, Map<String, Long> identities, List<String> permissions,
+                               MediaType type, byte[] body) throws Exception {
+        var target = URI.create(uri);
+        var builder = request(HttpMethod.valueOf(method), target).contentType(type).content(body);
+        if (body.length > AuthzContract.MAX_BODY_BYTES) return mvc.perform(builder);
+        long now = Instant.now().getEpochSecond();
+        var actorId = Long.toString(actor);
+        var digest = AuthzCanonicalHash.bodyHash(body);
+        var nonceBytes = new byte[32];
+        new SecureRandom().nextBytes(nonceBytes);
+        var nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
+        var path = target.getPath();
+        var binding = new RequestBinding("gateway", SERVICE, method, path, path, AuthzWireCodec.parseQuery(target.getRawQuery()),
+                UUID.randomUUID().toString(), null, null, digest, digest, nonce, now, now + 60);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actorId, 1, 1, false, permissions, null, identities,
+                AuthzContract.ALGORITHM, KEY, null), authority.getPrivate());
+        var hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext(actorId, 1, 0, hash, permissions, SERVICE,
+                binding.requestId(), null, null, digest, AuthzCanonicalHash.resolveRequestHash(TOKEN, binding), nonce,
+                now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, KEY, null), authority.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actorId, 1, 0, AuthorizationStatus.ACTIVE, hash, now, now + 30,
+                nonce, AuthzContract.ALGORITHM, KEY, null), authority.getPrivate());
+        return mvc.perform(builder.header("Authorization", "Bearer " + TOKEN)
+                .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
+                .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot, context, freshness))));
+    }
+
+    private static String exact(String base, ImageRef ref) {
+        return base + "/versions/" + ref.version() + "/" + ref.contentHash();
+    }
+
+    private static byte[] png(int rgb) throws Exception {
+        var image = new BufferedImage(16, 16, BufferedImage.TYPE_INT_RGB);
+        image.setRGB(0, 0, rgb);
+        var out = new ByteArrayOutputStream();
+        assertThat(ImageIO.write(image, "PNG", out)).isTrue();
+        return out.toByteArray();
+    }
+
+    private static String hash(byte[] bytes) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    }
+}

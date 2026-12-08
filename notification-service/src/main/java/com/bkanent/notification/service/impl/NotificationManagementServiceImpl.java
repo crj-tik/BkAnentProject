@@ -20,6 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
@@ -93,11 +94,11 @@ public class NotificationManagementServiceImpl implements NotificationManagement
         return entity.getId();
     }
 
+    // The loser of a concurrent insert must see the committed winner when it re-reads the key.
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public Long sendAuthorizedReminder(AuthorizedNotificationPermit permit) {
-        if (permit == null || permit.recipientUserId() <= 0
-                || !AuthorizedNotificationPermit.CUSTOMER_ENTRUST_EXPIRING_SCENE.equals(permit.sceneCode())) {
+        if (permit == null || permit.recipientUserId() <= 0 || !permit.hasAllowedScope()) {
             throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         }
         var existing = notificationRecordDomainService.getOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<NotificationRecordEntity>()

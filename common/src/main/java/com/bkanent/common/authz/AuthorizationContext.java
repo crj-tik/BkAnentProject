@@ -47,5 +47,14 @@ public record AuthorizationContext(String actorId, long permissionRevision, long
                 expiresAtEpochSecond, runHardDeadlineEpochSecond, Map.of(), algorithm, keyId, signature);
     }
 
+    /** The signed actor's current primary functional department, or null; use only after verification. */
+    public Long departmentId() { return businessIdentities.get(AuthzContract.DEPARTMENT_IDENTITY); }
+
+    /** The actor's company organization ID, or null; use only after verification. */
+    public Long companyId() { return businessIdentities.get(AuthzContract.COMPANY_IDENTITY); }
+
+    /** The actor's primary store organization ID, never the legacy STORE business ID. */
+    public Long orgStoreId() { return businessIdentities.get(AuthzContract.ORG_STORE_IDENTITY); }
+
     @Override public String toString() { return "AuthorizationContext[REDACTED]"; }
 }

@@ -23,6 +23,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+import static com.bkanent.agent.client.SupervisedWorkflowTransport.DRAFT_REFRESH_IMAGES;
+import static com.bkanent.agent.client.SupervisedWorkflowTransport.DRAFT_REPLACE_IMAGES;
+import static com.bkanent.agent.client.SupervisedWorkflowTransport.DRAFT_SUBMIT_LICENSED_IMAGES;
+import static com.bkanent.agent.client.SupervisedWorkflowTransport.isDraftImageAdjustment;
 import static com.bkanent.agent.workflow.SupervisedDraftStore.Call;
 import static com.bkanent.agent.workflow.SupervisedDraftStore.Exchange;
 import static com.bkanent.agent.workflow.SupervisedDraftStore.Row;
@@ -35,6 +39,7 @@ public final class SupervisedDraftCoordinator {
     static final String LISTING = "listing-agent";
     static final String SAVE = "marketing.draft.save";
     static final String SUBMIT = "marketing.draft.submit";
+    static final String SUBMIT_IMAGES = "marketing.draft.submit-with-images";
     static final String SNAPSHOT = "listing.snapshot.read";
     static final String WRITE = "marketing.draft.write.own";
     static final String REVIEW = "marketing.draft.review.own";
@@ -80,14 +85,12 @@ public final class SupervisedDraftCoordinator {
         if (entry.executionBinding() == null || !executionHash.equals(entry.executionBinding().executionHash())) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
-        if (!transport.configured()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         String hash = canonical.hash(canonical.json(command));
         Admission admission = store.atomic(() -> admit(actor, runId, sessionId, requestId, command, type, hash));
         if (admission.replay() != null) {
-            JsonNode replay = receiptView(admission.replay(), admission.row().state());
             if ("RECOVER".equals(type)) require(actor, READ_LISTING);
             require(actor, admission.operation());
-            return replay;
+            return receiptView(admission.replay(), admission.row().state());
         }
         try {
             return advance(admission.row(), admission.request(), admission.operation(), admission.token());
@@ -192,6 +195,10 @@ public final class SupervisedDraftCoordinator {
             state = begin(row, request, input, type, firstSave);
             store.insertReceipt(run, request, hash, operation);
         }
+        boolean refresh = isDraftImageAdjustment(state.root().path("action").textValue());
+        if (!(refresh ? transport.marketingConfigured() : transport.configured())) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
         String token = UUID.randomUUID().toString();
         store.claim(row, request, state, token, now + LEASE_MS, now);
         return new Admission(new Row(run, actor, session, state, request), request, operation, token, null);
@@ -209,7 +216,8 @@ public final class SupervisedDraftCoordinator {
                 throw conflict("DRAFT_REVISION_CHANGED");
             }
             verifyFingerprint(old);
-            var resume = envelope(row.run(), MARKETING, SUBMIT, "RESUME_HUMAN");
+            String action = old.root().path("action").textValue();
+            var resume = envelope(row.run(), MARKETING, action, "RESUME_HUMAN");
             resume.put("inReplyTo", wait.path("messageId").textValue());
             var payload = resume.putObject("payload")
                     .put("agentTaskId", old.root().path("messageId").textValue())
@@ -219,7 +227,7 @@ public final class SupervisedDraftCoordinator {
                     .put("decision", input.path("decision").asText());
             payload.set("subject", input.get("subject"));
             payload.set("answers", input.get("answers"));
-            contracts.validateResume(MARKETING, SUBMIT, VERSION, wait, resume);
+            contracts.validateResume(MARKETING, action, VERSION, wait, resume);
             var decision = payload.deepCopy();
             if ("marketing.resolve-draft-price".equals(payload.path("humanAction").asText())) {
                 decision.put("originalApprovalId", old.originalApproval());
@@ -230,21 +238,31 @@ public final class SupervisedDraftCoordinator {
             }
             return running(old.draft(), old.root(), old.fingerprint(), new Call(resume, null, decision));
         }
-        if ("APPROVED".equals(old.status()) || ("SUBMIT".equals(type) && "WAITING_HUMAN".equals(old.status())
+        boolean submit = "SUBMIT".equals(type) || "SUBMIT_WITH_IMAGES".equals(type) || "SUBMIT_WITH_LICENSED_IMAGES".equals(type);
+        boolean refresh = "REFRESH_IMAGES".equals(type) || "REPLACE_IMAGES".equals(type);
+        if ((!refresh && "APPROVED".equals(old.status())) || (submit && "WAITING_HUMAN".equals(old.status())
                 && old.expiresMs() != null && old.expiresMs() > clock.millis())) {
             throw conflict("DRAFT_NOT_EDITABLE");
         }
-        if (firstSave != (old.draft() == null) || (!firstSave && !input.path("SUBMIT".equals(type) ? "draft" : "expectedDraft")
+        if (firstSave != (old.draft() == null) || (!firstSave && !input.path("SAVE".equals(type) ? "expectedDraft" : "draft")
                 .equals(old.draft().path("ref")))) {
             throw conflict("DRAFT_REVISION_CHANGED");
         }
-        String action = "SAVE".equals(type) ? SAVE : SUBMIT;
+        String action = switch (type) {
+            case "SAVE" -> SAVE;
+            case "SUBMIT_WITH_IMAGES" -> SUBMIT_IMAGES;
+            case "SUBMIT_WITH_LICENSED_IMAGES" -> DRAFT_SUBMIT_LICENSED_IMAGES;
+            case "REFRESH_IMAGES" -> DRAFT_REFRESH_IMAGES;
+            case "REPLACE_IMAGES" -> DRAFT_REPLACE_IMAGES;
+            default -> SUBMIT;
+        };
         var dispatch = envelope(row.run(), MARKETING, action, "REQUEST").put("idempotencyKey", requestId);
         var payload = ((ObjectNode) input).deepCopy();
         payload.remove("type");
         dispatch.set("payload", payload);
         contracts.validateRequest(MARKETING, action, VERSION, dispatch);
-        return running(old.draft(), dispatch, contracts.fingerprint(MARKETING, action, VERSION), new Call(dispatch, null, null));
+        return running(old.draft(), dispatch, contracts.fingerprint(MARKETING, action, VERSION),
+                new Call(dispatch, null, null, refresh ? old : null));
     }
 
     private JsonNode advance(Row row, String request, String operation, String token) {
@@ -274,6 +292,9 @@ public final class SupervisedDraftCoordinator {
             Exchange accepted = new Exchange(sdkTaskId, outbound, response);
             JsonNode payload = response.path("payload");
             String status = response.path("status").asText();
+            if (isDraftImageAdjustment(action)) {
+                return refreshOutcome(row, request, token, state, accepted, payload, status);
+            }
             if (child) {
                 JsonNode wait = call.pendingDomain();
                 if (!Set.of("SUCCEEDED", "FAILED").contains(status) || !matchingListing(outbound, payload, status)) {
@@ -361,6 +382,64 @@ public final class SupervisedDraftCoordinator {
         }
     }
 
+    private JsonNode refreshOutcome(Row row, String request, String token, State state, Exchange exchange,
+                                    JsonNode payload, String status) {
+        State original = state.call().refreshBase();
+        if (original == null) return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
+        JsonNode replacement = state.root().at("/payload/replacementAssets");
+        require(row.actor(), WRITE);
+        if ("FAILED".equals(status) || ("SUCCEEDED".equals(status) && original.draft().equals(payload)
+                && (replacement.isMissingNode() || replacement.equals(payload.path("assetRefs"))))) {
+            // An unchanged revision still has exactly its original review state; neither a no-op nor
+            // a domain refusal may emit a new approval or consume the original pending review.
+            JsonNode result = runView(row, "FAILED".equals(status)
+                    ? failed(original.draft(), payload.path("code").asText()) : original);
+            store.finish(row.run(), request, token, original, result, exchange, clock.millis());
+            return result;
+        }
+        if (!"SUCCEEDED".equals(status) || !validRefreshedDraft(original.draft(), payload, replacement)) {
+            return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
+        }
+        return finish(row, request, token, new State("SAVED", payload, null, null, null, null, null, null, null, null), exchange);
+    }
+
+    private static boolean validRefreshedDraft(JsonNode original, JsonNode refreshed, JsonNode replacement) {
+        JsonNode oldRef = original.path("ref");
+        JsonNode newRef = refreshed.path("ref");
+        JsonNode oldRevision = oldRef.path("revision");
+        JsonNode newRevision = newRef.path("revision");
+        return oldRevision.isIntegralNumber() && oldRevision.canConvertToLong()
+                && newRevision.isIntegralNumber() && newRevision.canConvertToLong()
+                && oldRevision.longValue() < Long.MAX_VALUE && nextRevision(oldRef, newRef)
+                && !oldRef.path("contentHash").equals(newRef.path("contentHash"))
+                && matchesCopy(original, refreshed) && original.path("listingSnapshot").equals(refreshed.path("listingSnapshot"))
+                && (replacement.isMissingNode() ? imageVersionsAdvanced(original.path("assetRefs"), refreshed.path("assetRefs"))
+                        : replacement.equals(refreshed.path("assetRefs")));
+    }
+
+    private static boolean imageVersionsAdvanced(JsonNode previous, JsonNode current) {
+        if (current.isEmpty() || current.size() > 9 || (!previous.isEmpty() && previous.size() != current.size())) return false;
+        // Before first review the selections may exist only in Marketing; when present in our draft,
+        // a refresh can only advance those same UUIDs in place, not add/remove/reorder images.
+        boolean advanced = previous.isEmpty();
+        Set<String> seen = new java.util.HashSet<>();
+        for (int i = 0; i < current.size(); i++) {
+            JsonNode image = current.get(i);
+            String id = image.path("assetId").textValue();
+            JsonNode version = image.path("version");
+            if (id == null || !id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}") || !seen.add(id)
+                    || !version.isIntegralNumber() || !version.canConvertToLong()) return false;
+            if (!previous.isEmpty()) {
+                JsonNode old = previous.get(i);
+                long oldVersion = old.path("version").asLong();
+                if (!id.equals(old.path("assetId").textValue()) || version.longValue() < oldVersion
+                        || (version.longValue() == oldVersion && !image.equals(old))) return false;
+                advanced |= version.longValue() > oldVersion;
+            }
+        }
+        return advanced;
+    }
+
     private State outcome(State state, JsonNode response) {
         String status = response.path("status").asText();
         JsonNode payload = response.path("payload");
@@ -408,7 +487,13 @@ public final class SupervisedDraftCoordinator {
         JsonNode payload = response.path("payload");
         JsonNode view = payload.path("view");
         String action = payload.path("humanAction").asText();
-        if (!SUBMIT.equals(state.root().path("action").asText()) || state.draft() == null || !payload.hasNonNull("expiresAt")) {
+        String rootAction = state.root().path("action").asText();
+        if (!Set.of(SUBMIT, SUBMIT_IMAGES, DRAFT_SUBMIT_LICENSED_IMAGES).contains(rootAction)
+                || state.draft() == null || !payload.hasNonNull("expiresAt")) {
+            return failed(state.draft(), "DRAFT_RESULT_INVALID");
+        }
+        if (DRAFT_SUBMIT_LICENSED_IMAGES.equals(rootAction)
+                && !state.root().at("/payload/publicationTarget").equals(view.path("publicationTarget"))) {
             return failed(state.draft(), "DRAFT_RESULT_INVALID");
         }
         boolean reviewDraft = "marketing.review-draft".equals(action);
@@ -448,6 +533,12 @@ public final class SupervisedDraftCoordinator {
     private static boolean validReviewDraft(State state, JsonNode draft, JsonNode decision, JsonNode listing) {
         JsonNode existing = state.draft();
         JsonNode listingRef = existing.at("/listingSnapshot/listingRef");
+        String action = state.root().path("action").asText();
+        if (SUBMIT_IMAGES.equals(action) || DRAFT_SUBMIT_LICENSED_IMAGES.equals(action)) {
+            return decision == null && nextRevision(existing.path("ref"), draft.path("ref"))
+                    && matchesCopy(existing, draft) && existing.path("listingSnapshot").equals(draft.path("listingSnapshot"))
+                    && state.root().at("/payload/selectedAssets").equals(draft.path("assetRefs"));
+        }
         if (existing.equals(draft)) {
             // Initial submit, or the recheck found that the price returned to the saved price.
             return decision == null || matchesListingFacts(listing, listingRef, existing.path("listingSnapshot"));
@@ -569,7 +660,10 @@ public final class SupervisedDraftCoordinator {
         String type = command.path("type").asText();
         Set<String> fields = switch (type) {
             case "SAVE" -> Set.of("type", "listingRef", "title", "body", "expectedDraft");
-            case "SUBMIT" -> Set.of("type", "draft", "selectedAssets");
+            case "SUBMIT", "SUBMIT_WITH_IMAGES" -> Set.of("type", "draft", "selectedAssets");
+            case "SUBMIT_WITH_LICENSED_IMAGES" -> Set.of("type", "draft", "selectedAssets", "publicationTarget");
+            case "REFRESH_IMAGES" -> Set.of("type", "draft");
+            case "REPLACE_IMAGES" -> Set.of("type", "draft", "replacementAssets");
             case "DECIDE" -> Set.of("type", "approvalId", "subject", "decision", "answers");
             case "RECOVER" -> Set.of("type");
             default -> throw new IllegalArgumentException("INVALID_DRAFT_COMMAND");
@@ -593,8 +687,9 @@ public final class SupervisedDraftCoordinator {
     }
 
     private static void require(String actor, String operation) {
-        var context = identity(actor).session().context();
-        if (!context.allowedOperations().contains(operation)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var session = identity(actor).session();
+        if (!session.context().allowedOperations().contains(operation)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        session.requirePermission(operation);
     }
 
     private static void requireRecoveryPermission(String actor, String operation) {

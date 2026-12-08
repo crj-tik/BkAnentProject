@@ -27,6 +27,65 @@ class AuthzContractTest {
         assertThrows(AuthzException.class, () -> AuthzContract.businessIdentities(Map.of("EMPLOYEE", 1L)));
     }
     @Test
+    void departmentIsAnOptionalSignedIdentityAndCannotBeSubstitutedForStore() throws Exception {
+        KeyPair key = keyPair();
+        var old = context(snapshot());
+        var department = Map.of("DEPARTMENT", 35L, "STORE", 23L);
+        assertNull(withIdentities(old, Map.of("STORE", 23L), null).departmentId());
+        assertThrows(AuthzException.class, () -> withIdentities(old, Map.of("DEPARTMENT", -1L), null));
+        var signed = AuthzSignature.sign(withIdentities(old, department, null), key.getPrivate());
+        var mapper = new ObjectMapper();
+        String json = mapper.writeValueAsString(signed);
+        assertFalse(mapper.readTree(json).has("departmentId"));
+        var rebuilt = mapper.readValue(json, AuthorizationContext.class);
+        assertEquals(35L, rebuilt.departmentId());
+        var keys = Map.of(KID, key.getPublic());
+        var now = java.time.Instant.ofEpochSecond(NOW);
+        AuthzSignature.verifyContext(rebuilt, old.audience(), keys, now);
+        var substituted = withIdentities(old, Map.of("DEPARTMENT", 23L, "STORE", 23L), signed.signature());
+        assertThrows(AuthzException.class, () -> AuthzSignature.verifyContext(substituted, old.audience(), keys, now));
+    }
+
+    @Test
+    void libraryOrgIdentitiesAreOptionalSignedFactsAndDoNotFallBackToStore() throws Exception {
+        KeyPair key = keyPair();
+        var old = withIdentities(context(snapshot()), Map.of("STORE", 23L), null);
+        assertNull(old.companyId());
+        assertNull(old.orgStoreId());
+        for (String identity : List.of("COMPANY", "ORG_STORE")) {
+            assertThrows(AuthzException.class, () -> withIdentities(old, Map.of(identity, 0L), null));
+        }
+        var identities = Map.of("COMPANY", 100L, "ORG_STORE", 101L, "STORE", 23L);
+        var scopedSnapshot = new AuthorizationSnapshot("123", 7, 3, false, PERMISSIONS, null,
+                identities, AuthzContract.ALGORITHM, KID, null);
+        assertNotEquals(AuthzCanonicalHash.snapshotHash(snapshot()), AuthzCanonicalHash.snapshotHash(scopedSnapshot));
+        var signed = AuthzSignature.sign(context(scopedSnapshot), key.getPrivate());
+        var mapper = new ObjectMapper();
+        String json = mapper.writeValueAsString(signed);
+        assertFalse(mapper.readTree(json).has("companyId"));
+        assertFalse(mapper.readTree(json).has("orgStoreId"));
+        var restored = mapper.readValue(json, AuthorizationContext.class);
+        var keys = Map.of(KID, key.getPublic());
+        var now = java.time.Instant.ofEpochSecond(NOW);
+        AuthzSignature.verifyContext(restored, old.audience(), keys, now);
+        assertEquals(100L, restored.companyId());
+        assertEquals(101L, restored.orgStoreId());
+        for (var changed : List.of(Map.of("COMPANY", 200L, "ORG_STORE", 101L, "STORE", 23L),
+                Map.of("COMPANY", 100L, "ORG_STORE", 23L, "STORE", 23L), Map.of("STORE", 23L))) {
+            var forged = withIdentities(signed, changed, signed.signature());
+            assertThrows(AuthzException.class, () -> AuthzSignature.verifyContext(forged, old.audience(), keys, now));
+        }
+    }
+
+    private AuthorizationContext withIdentities(AuthorizationContext source, Map<String, Long> identities, String signature) {
+        return new AuthorizationContext(source.actorId(), source.permissionRevision(), source.credentialEpoch(),
+                source.permissionHash(), source.allowedOperations(), source.audience(), source.requestId(), source.runId(),
+                source.sessionId(), source.policyDigest(), source.requestHash(), source.nonce(), source.issuedAtEpochSecond(),
+                source.expiresAtEpochSecond(), source.runHardDeadlineEpochSecond(), identities,
+                source.algorithm(), source.keyId(), signature);
+    }
+
+    @Test
     void snapshotHashIsStableAcrossOrderingDuplicatesSigningRotationAndCacheRebuild() throws Exception {
         List<String> mutable = new ArrayList<>(List.of("memory.read", "agent.chat.use", "memory.read", "interview.read"));
         AuthorizationSnapshot rebuilt = new AuthorizationSnapshot("123", 7, 3, false, mutable, null,

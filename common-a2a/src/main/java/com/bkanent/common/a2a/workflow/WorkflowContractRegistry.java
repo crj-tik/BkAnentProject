@@ -23,8 +23,12 @@ public final class WorkflowContractRegistry {
     private static final Key DRAFT = new Key("marketing-agent", "marketing.draft.create", VERSION);
     private static final Key SAVE_DRAFT = new Key("marketing-agent", "marketing.draft.save", VERSION);
     private static final Key SUBMIT_DRAFT = new Key("marketing-agent", "marketing.draft.submit", VERSION);
+    private static final Key SUBMIT_IMAGE_DRAFT = new Key("marketing-agent", "marketing.draft.submit-with-images", VERSION);
+    private static final Key SUBMIT_LICENSED_IMAGE_DRAFT =
+            new Key("marketing-agent", "marketing.draft.submit-with-licensed-images", VERSION);
     private static final Key SNAPSHOT = new Key("listing-agent", "listing.snapshot.read", VERSION);
-    private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT, SUBMIT_DRAFT, SNAPSHOT);
+    private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
+            SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
 
     private final JsonSchema envelope;
     private final Map<Key, Action> actions;
@@ -238,6 +242,10 @@ public final class WorkflowContractRegistry {
             String root = document + "#/x-actions/" + name;
             List<String> roots = new ArrayList<>(List.of(root));
             Map<String, Human> humans = new HashMap<>();
+            JsonNode viewOverrides = spec.path("waitingHumanViewOverrides");
+            if (!viewOverrides.isMissingNode() && !viewOverrides.isObject()) {
+                throw new IllegalArgumentException("Expected an object of human view overrides");
+            }
             if (spec.has("waitingHumanActionIds")) {
                 if (!spec.get("waitingHumanActionIds").isArray()) {
                     throw new IllegalArgumentException("Expected a list of human action IDs");
@@ -245,22 +253,27 @@ public final class WorkflowContractRegistry {
                 for (JsonNode id : spec.get("waitingHumanActionIds")) {
                     String humanRoot = document + "#/x-humanActions/" + id.asText();
                     roots.add(humanRoot);
-                    humans.put(id.asText(), humanRegistration(schemas, humanRoot));
+                    String view = viewOverrides.has(id.asText())
+                            ? root + "/waitingHumanViewOverrides/" + id.asText() : humanRoot + "/view";
+                    humans.put(id.asText(), humanRegistration(schemas, humanRoot, view));
                 }
             }
+            viewOverrides.fieldNames().forEachRemaining(id -> {
+                if (!humans.containsKey(id)) throw new IllegalArgumentException("View override requires a registered human action");
+            });
             registered.put(new Key(domain + "-agent", name, VERSION), new Action(schemas.compile(root + "/request"),
                     schemas.compile(root + "/result"), Map.copyOf(humans), List.copyOf(roots)));
         });
     }
 
-    private static Human humanRegistration(WorkflowSchemas schemas, String root) {
+    private static Human humanRegistration(WorkflowSchemas schemas, String root, String view) {
         Map<String, JsonSchema> answers = new HashMap<>();
         String prefix = root + "/answersByDecision";
         schemas.at(prefix).fieldNames().forEachRemaining(name -> answers.put(name, schemas.compile(prefix + "/" + name)));
         if (answers.isEmpty()) {
             throw new IllegalArgumentException("Expected registered human decision answers");
         }
-        return new Human(schemas.compile(root + "/view"), Map.copyOf(answers));
+        return new Human(schemas.compile(view), Map.copyOf(answers));
     }
 
     private record Key(String agent, String action, String version) {

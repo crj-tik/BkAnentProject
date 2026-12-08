@@ -16,6 +16,9 @@ public final class AuthzContract {
     public static final int MAX_BODY_BYTES = 1024 * 1024;
     public static final int MAX_QUERY_PARAMETERS = 128;
     public static final int MAX_BUSINESS_IDENTITIES = 8;
+    public static final String DEPARTMENT_IDENTITY = "DEPARTMENT";
+    public static final String COMPANY_IDENTITY = "COMPANY";
+    public static final String ORG_STORE_IDENTITY = "ORG_STORE";
     public static final String ALGORITHM = ServiceIdentityCrypto.ED25519;
 
     private AuthzContract() { }
@@ -93,8 +96,9 @@ public final class AuthzContract {
         require(values != null && values.size() <= MAX_BUSINESS_IDENTITIES);
         TreeMap<String, Long> sorted = new TreeMap<>();
         for (var entry : values.entrySet()) {
-            require(("BROKER".equals(entry.getKey()) || "STORE".equals(entry.getKey()))
-                    && entry.getValue() != null && entry.getValue() > 0);
+            require(("BROKER".equals(entry.getKey()) || "STORE".equals(entry.getKey())
+                    || DEPARTMENT_IDENTITY.equals(entry.getKey()) || COMPANY_IDENTITY.equals(entry.getKey())
+                    || ORG_STORE_IDENTITY.equals(entry.getKey())) && entry.getValue() != null && entry.getValue() > 0);
             sorted.put(entry.getKey(), entry.getValue());
         }
         return Collections.unmodifiableMap(sorted);

@@ -50,6 +50,68 @@ class AuthAuthorizationRpcServiceImplTest {
     }
 
     @Test
+    void departmentIsSignedForActualActorAndCannotFollowAnOldRunAcrossTransfers() throws Exception {
+        Fixture f = new Fixture();
+        var identities = Map.of("STORE", 23L, "DEPARTMENT", 301L);
+        when(f.repository.snapshot(eq(7L), any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
+                7, 1, 1, "ACTIVE", false, 1, PERMISSIONS, Instant.ofEpochSecond(f.now + 25), identities)));
+        var entry = f.entry();
+        AuthzSignature.verifyResponse(entry, "agent-service", f.request.requestId(),
+                AuthzCanonicalHash.resolveRequestHash(TOKEN, f.request), f.request.nonce(), f.authorityKeys(), f.clock.instant());
+        assertThat(entry.context().actorId()).isEqualTo("7");
+        assertThat(entry.context().departmentId()).isEqualTo(301L);
+        assertThat(entry.snapshot().businessIdentities()).isEqualTo(identities);
+        assertThat(entry.context().expiresAtEpochSecond()).isEqualTo(f.now + 25);
+        assertThat(entry.context().allowedOperations()).doesNotContain("marketing.campaign.publish.manage");
+
+        var child = f.delegate(entry.context(), List.of("interview.read"), 20);
+        assertThat(child.context().departmentId()).isEqualTo(301L);
+        assertThat(child.context().expiresAtEpochSecond()).isEqualTo(f.now + 25);
+        f.clock.advance(10);
+        when(f.repository.snapshot(eq(7L), any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
+                7, 2, 1, "ACTIVE", false, 1, PERMISSIONS, null, Map.of("STORE", 23L, "DEPARTMENT", 302L))));
+        when(f.repository.currentVersion(7)).thenReturn(Optional.of(new AuthorizationRepository.UserVersion(7, 2, 1, "ACTIVE")));
+        assertThatThrownBy(() -> f.refresh(entry.context(), 21)).isInstanceOf(AuthzException.class).hasMessage("CONTEXT_CONFLICT");
+        assertThatThrownBy(() -> f.delegate(entry.context(), List.of("interview.read"), 22))
+                .isInstanceOf(AuthzException.class).hasMessage("CONTEXT_CONFLICT");
+        f.clock.advance(15);
+        assertThatThrownBy(() -> AuthzSignature.verifyContext(child.context(), "interview-service", f.authorityKeys(), f.clock.instant()))
+                .isInstanceOf(AuthzException.class).hasMessage("EXPIRED");
+    }
+
+    @Test
+    void libraryOrgClaimsAreSignedAndEndAtTheMembershipDeadlineWithoutGrantingOperations() throws Exception {
+        Fixture f = new Fixture();
+        var identities = Map.of("COMPANY", 100L, "ORG_STORE", 101L, "STORE", 23L);
+        when(f.repository.snapshot(eq(7L), any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
+                7, 1, 1, "ACTIVE", false, 1, PERMISSIONS, Instant.ofEpochSecond(f.now + 15), identities)));
+        var entry = f.entry();
+        AuthzSignature.verifyResponse(entry, "agent-service", f.request.requestId(),
+                AuthzCanonicalHash.resolveRequestHash(TOKEN, f.request), f.request.nonce(), f.authorityKeys(), f.clock.instant());
+        assertThat(entry.snapshot().businessIdentities()).isEqualTo(identities);
+        assertThat(entry.context().companyId()).isEqualTo(100L);
+        assertThat(entry.context().orgStoreId()).isEqualTo(101L);
+        assertThat(entry.snapshot().grantDeadlineEpochSecond()).isEqualTo(f.now + 15);
+        assertThat(entry.context().expiresAtEpochSecond()).isEqualTo(f.now + 15);
+        assertThat(entry.context().runHardDeadlineEpochSecond()).isEqualTo(f.now + 15);
+        assertThat(entry.context().allowedOperations()).containsExactlyElementsOf(AuthzOperationPolicy.contextOperations(PERMISSIONS));
+
+        var child = f.delegate(entry.context(), List.of("interview.read"), 20);
+        assertThat(child.context().businessIdentities()).isEqualTo(identities);
+        assertThat(child.context().expiresAtEpochSecond()).isEqualTo(f.now + 15);
+        f.clock.advance(5);
+        when(f.repository.snapshot(eq(7L), any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
+                7, 2, 1, "ACTIVE", false, 1, PERMISSIONS, null, Map.of("COMPANY", 100L, "ORG_STORE", 102L))));
+        when(f.repository.currentVersion(7)).thenReturn(Optional.of(new AuthorizationRepository.UserVersion(7, 2, 1, "ACTIVE")));
+        assertThatThrownBy(() -> f.refresh(entry.context(), 21)).isInstanceOf(AuthzException.class).hasMessage("CONTEXT_CONFLICT");
+        assertThatThrownBy(() -> f.delegate(entry.context(), List.of("interview.read"), 22))
+                .isInstanceOf(AuthzException.class).hasMessage("CONTEXT_CONFLICT");
+        f.clock.advance(10);
+        assertThatThrownBy(() -> AuthzSignature.verifyContext(child.context(), "interview-service", f.authorityKeys(), f.clock.instant()))
+                .isInstanceOf(AuthzException.class).hasMessage("EXPIRED");
+    }
+
+    @Test
     void agentRefreshRequiresTheExactConfiguredOperationAndAudience() throws Exception {
         Fixture f = new Fixture();
         var agentCaller = f.properties.getTrustedCallers().get("agent-key");

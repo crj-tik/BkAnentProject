@@ -11,10 +11,7 @@ capabilities:
   refs:
     - a2a:marketing-agent
     - mcp:marketing-mcp-server:createMarketingContentDraft
-    - mcp:marketing-mcp-server:prepareMarketingCampaign
-    - mcp:marketing-mcp-server:confirmMarketingCampaign
     - mcp:marketing-mcp-server:getMarketingCampaignReceipt
-    - mcp:marketing-mcp-server:reconcileMarketingCampaignAttempt
 ---
 # 营销活动发布
 
@@ -24,8 +21,6 @@ capabilities:
 
 发布前必须由有权限的内容审核人通过现有内容审核入口将对应内容审核为 APPROVED。草稿保存或模型生成不代表审核通过；本技能没有审核权限，不得伪造审核结果。无法确认审核状态时停止并请求审核人完成审核。
 
-仅对已审核内容调用 `prepareMarketingCampaign`。向用户展示返回的内容、目标渠道和账号、参数、数据模式、计划版本、快照摘要及过期时间。准备计划没有外部发布副作用。等待用户明确确认这一份具体计划后，才可调用 `confirmMarketingCampaign`，并把确认请求 ID、计划版本和快照摘要原样传入。
+本技能只处理草稿和既有回执，不准备或确认渠道发布。请经办人打开 Supervisor 的独立发布流程，在界面核对冻结的标题、正文、素材、部门账号和有效期后本人点击；扫码检查只恢复核对页，不授权发布。本技能不能代理点击、执行或重发。
 
-`confirmMarketingCampaign` 受 Supervisor `approval-capabilities` 治理；工具调用必须等待 Supervisor 批准。拒绝、等待批准、计划版本变化、快照不匹配或过期都意味着不得发布。不能通过重建工具调用、换参数或改用其它入口绕过审批。
-
-确认成功后，使用返回的 receipt ID 调用 `getMarketingCampaignReceipt` 查询各目标状态。若某目标状态为 `OUTCOME_UNKNOWN`，只对该原 attempt 调用 `reconcileMarketingCampaignAttempt`；禁止创建新确认请求或重发该目标。发布状态与成功只能以 provider receipt 为证据。除非存在真实渠道回执，本技能不得声称已发布，也不得声称已发送通知。
+已有旧回执时，可以通过 `getMarketingCampaignReceipt` 读取结果。`OUTCOME_UNKNOWN` 不等于已刊登或明确未刊登，应交由经办人核对。不凭模型文本、计划状态或扫码成功声称已发布。

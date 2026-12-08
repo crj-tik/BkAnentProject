@@ -1,0 +1,81 @@
+package com.bkanent.marketing.campaign;
+
+import com.bkanent.common.marketing.campaign.CampaignErrorCode;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+
+import java.util.List;
+
+/** Exact target history; reading this projection never authorizes delivery. */
+@Repository
+class PublicationTargetHistory {
+    private final JdbcTemplate jdbc;
+
+    PublicationTargetHistory(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    Outcome inspect(Target target) {
+        if (target == null || target.contentId() == null || target.contentId().isBlank() || target.revision() < 1
+                || target.contentHash() == null || !target.contentHash().matches("[a-f0-9]{64}")
+                || target.platform() == null || target.platform().isBlank() || target.accountId() < 1
+                || target.bindingVersion() < 1) throw new IllegalArgumentException("invalid publication target");
+        var attempts = jdbc.query("""
+                SELECT a.attempt_id,a.actor_user_id,a.status,c.correction_id,v.verification_id
+                FROM marketing_publication_delivery_attempt a
+                LEFT JOIN marketing_publication_delivery_correction c ON c.attempt_id=a.attempt_id
+                    AND c.attempt_version=a.attempt_version AND c.previous_status=a.status AND c.decision='NOT_PUBLISHED'
+                LEFT JOIN marketing_publication_delivery_verification v ON v.attempt_id=a.attempt_id
+                    AND v.attempt_version=a.attempt_version AND v.previous_status=a.status AND a.status='OUTCOME_UNKNOWN'
+                WHERE a.content_id=? AND a.content_revision=? AND a.content_hash=? AND a.platform=?
+                    AND a.account_id=? AND a.binding_version=?
+                ORDER BY a.created_at,a.attempt_id
+                """, (rs, row) -> new Attempt(rs.getString(1), rs.getLong(2), rs.getString(3), rs.getString(4) != null, rs.getString(5) != null),
+                target.contentId(), target.revision(), target.contentHash(), target.platform(), target.accountId(), target.bindingVersion());
+        return summarize(attempts);
+    }
+
+    private static Outcome summarize(List<Attempt> attempts) {
+        // Conflicting evidence must never authorize a resend, even if malformed rows were imported.
+        var published = attempts.stream().filter(attempt -> attempt.verifiedPublished()
+                || !attempt.notPublished() && "SUCCEEDED".equals(attempt.status())).toList();
+        var unresolved = attempts.stream().filter(attempt -> !attempt.notPublished() && !attempt.verifiedPublished()
+                && !"FAILED".equals(attempt.status()) && !"SUCCEEDED".equals(attempt.status())).toList();
+        return new Outcome(published, unresolved, !attempts.isEmpty());
+    }
+
+    /** A new revision on the same target must not bypass a previous attempt on the scheme. */
+    void requireSchemeUndelivered(String contentId, String platform, long accountId, boolean linkedResend) {
+        var attempts = jdbc.query("""
+                SELECT a.attempt_id,a.actor_user_id,a.status,c.correction_id,v.verification_id
+                FROM marketing_publication_delivery_attempt a
+                LEFT JOIN marketing_publication_delivery_correction c ON c.attempt_id=a.attempt_id
+                    AND c.attempt_version=a.attempt_version AND c.previous_status=a.status AND c.decision='NOT_PUBLISHED'
+                LEFT JOIN marketing_publication_delivery_verification v ON v.attempt_id=a.attempt_id
+                    AND v.attempt_version=a.attempt_version AND v.previous_status=a.status AND a.status='OUTCOME_UNKNOWN'
+                WHERE a.content_id=? AND a.platform=? AND a.account_id=?
+                """, (rs, row) -> new Attempt(rs.getString(1), rs.getLong(2), rs.getString(3), rs.getString(4) != null, rs.getString(5) != null),
+                contentId, platform, accountId);
+        Outcome outcome = summarize(attempts);
+        if (!outcome.unresolved().isEmpty()) {
+            throw CampaignDomainException.conflict(CampaignErrorCode.PUBLICATION_TARGET_NEEDS_REVIEW,
+                    "an earlier attempt on this target still needs review");
+        }
+        if (!outcome.published().isEmpty()) {
+            throw CampaignDomainException.conflict(CampaignErrorCode.PUBLICATION_TARGET_ALREADY_SENT,
+                    "this scheme was already published to this target");
+        }
+        if (outcome.hasAttempts() && (!linkedResend || attempts.stream().anyMatch(attempt -> !attempt.notPublished()))) {
+            throw CampaignDomainException.conflict(CampaignErrorCode.PUBLICATION_TARGET_NEEDS_REVIEW,
+                    "each prior attempt must be resolved before a linked resend on this target");
+        }
+    }
+
+    record Target(String contentId, long revision, String contentHash, String platform, long accountId, long bindingVersion) { }
+    record Attempt(String id, long actorId, String status, boolean notPublished, boolean verifiedPublished) { }
+    record Outcome(List<Attempt> published, List<Attempt> unresolved, boolean hasAttempts) {
+        boolean mayReviewAsUndelivered() {
+            return published.isEmpty() && unresolved.isEmpty();
+        }
+    }
+}

@@ -1,7 +1,11 @@
 package com.bkanent.marketing.a2a;
 
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority;
 import com.bkanent.marketing.config.MarketingAgentProperties;
+import com.bkanent.marketing.draft.DraftImageLibraryService;
+import com.bkanent.marketing.draft.DraftImageSelectionService;
 import com.bkanent.marketing.draft.MarketingDraftWorkflowHandler;
+import com.bkanent.marketing.draft.ReviewedImageArtifacts;
 import com.bkanent.marketing.draft.MarketingDraftWorkflowService;
 import com.bkanent.marketing.tool.MarketingTools;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -28,7 +32,9 @@ import static org.mockito.Mockito.mock;
 /** Real Marketing official executor and transactional draft workflow, without legacy services or channels. */
 @Configuration(proxyBeanMethods = false)
 @EnableTransactionManagement(proxyTargetClass = true)
-@Import({MarketingOfficialA2aAgent.class, MarketingDraftWorkflowService.class, MarketingDraftWorkflowHandler.class})
+@Import({MarketingOfficialA2aAgent.class, MarketingDraftWorkflowService.class, MarketingDraftWorkflowHandler.class,
+        DraftImageSelectionService.class, DraftImageLibraryService.class, ReviewedImageArtifacts.class,
+        DepartmentPublicationAuthority.class})
 @ComponentScan(basePackageClasses = MarketingDraftWorkflowService.class, useDefaultFilters = false,
         includeFilters = @ComponentScan.Filter(type = FilterType.REGEX, pattern = "com\\.bkanent\\.marketing\\.draft\\.MarketingDraftJdbcStore"))
 class LocalDraftMarketingFixture {

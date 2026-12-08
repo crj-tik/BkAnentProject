@@ -35,6 +35,10 @@ public class StudioCommandService {
 
     public Map<String, Object> execute(String owner, String workId, Map<String, Object> body) {
         String requestId = json.required(body.get("requestId"), "请求编号", 128);
+        String action = json.required(body.get("actionId"), "操作编号", 160);
+        if (action.startsWith("publish-plan:")) {
+            throw StudioException.unavailable("旧计划入口不可用，请在 Supervisor 核对并确认冻结的发布计划");
+        }
         String hash = json.hash(body);
         return repository.transaction(() -> {
             var work = repository.work(owner, workId, true);
@@ -42,7 +46,6 @@ public class StudioCommandService {
             if (duplicate != null) return receipt(owner, workId, requestId);
             if (json.number(body.get("expectedContextRevision")) != json.number(work.get("context_revision")))
                 throw StudioException.conflict("CONTEXT_CONFLICT", "工作条件已变化，请核对后重试");
-            String action = json.required(body.get("actionId"), "操作编号", 160);
             if ("load-context-listings".equals(action)) {
                 var selectedRefs = json.objects(json.read(json.text(work.get("context_json"))).get("refs")).stream()
                         .filter(ref -> "listing".equals(ref.get("type"))).toList();
@@ -50,28 +53,6 @@ public class StudioCommandService {
                 var current = listings.readCurrent(owner, selectedRefs.stream().map(StudioListingReader::reference).toList());
                 var ref = artifacts.create(owner, workId, null, null, "listing.candidates", "已选房源", Map.of("items", current.stream().map(listings::publicListing).toList()), current.stream().map(listings::source).toList(), json.number(work.get("context_revision")), "COMMAND");
                 works.recordReceipt(owner, workId, requestId, hash, "LOAD_CONTEXT_LISTINGS", "COMPLETED", Map.of("artifactRefs", List.of(ref)));
-                return receipt(owner, workId, requestId);
-            }
-            if (action.startsWith("publish-plan:")) {
-                String seriesId = action.substring("publish-plan:".length());
-                var series = artifacts.series(owner, seriesId, false);
-                if (!workId.equals(series.get("work_id")) || !"marketing.draft".equals(series.get("artifact_type"))) throw StudioException.missing();
-                var input = json.object(body.get("input"));
-                long version = json.number(input.get("version"));
-                var draft = artifacts.get(owner, seriesId, version);
-                if (!seriesId.equals(input.get("seriesId")) || !draft.get("revisionId").equals(input.get("revisionId")) || version != json.number(series.get("current_version")))
-                    throw StudioException.conflict("VERSION_CONFLICT", "正文已有新版本，请保存并核对后准备计划");
-                var content = json.object(draft.get("content"));
-                Map<String, Object> plan = new LinkedHashMap<>();
-                plan.put("planId", json.id()); plan.put("planVersion", 1); plan.put("status", "INCOMPLETE");
-                plan.put("baseArtifactRef", Map.of("seriesId", seriesId, "revisionId", draft.get("revisionId"), "version", version));
-                plan.put("body", content.get("body")); plan.put("contentHash", json.hash(content)); plan.put("platform", content.getOrDefault("platform", ""));
-                plan.put("targets", List.of()); plan.put("materialRefs", List.of()); plan.put("providerMode", "NOT_CONFIGURED");
-                plan.put("blockedReasons", List.of("当前仅保存正文快照，尚未绑定真实账号及素材版本", "尚未配置真实发布渠道，不能执行外部发布"));
-                plan.put("createdAt", json.instant(System.currentTimeMillis()));
-                var ref = artifacts.create(owner, workId, null, null, "publish.plan", "待完善的发布计划", plan,
-                        json.objects(draft.get("sourceRefs")), json.number(work.get("context_revision")), "COMMAND");
-                works.recordReceipt(owner, workId, requestId, hash, "PREPARE_PUBLISH_PLAN", "COMPLETED", Map.of("artifactRefs", List.of(ref), "message", "已保存正文快照，发布条件尚不齐全"));
                 return receipt(owner, workId, requestId);
             }
             if (!action.startsWith("compare:")) throw StudioException.unavailable("当前操作尚未完成领域对接，请通过能力目录核对可用入口");

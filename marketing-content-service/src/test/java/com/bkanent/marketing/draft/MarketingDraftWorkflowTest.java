@@ -2,9 +2,13 @@ package com.bkanent.marketing.draft;
 
 import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.a2a.A2aInputException;
+import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.rag.A2aBeaconBinding;
 import com.bkanent.common.rag.RagCredentialContext;
+import com.bkanent.marketing.campaign.ApprovedPublicationContent;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -17,6 +21,7 @@ import io.a2a.spec.TextPart;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -33,39 +38,55 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
+import static com.bkanent.marketing.draft.DraftImageCandidateLedger.DraftRef;
+import static com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef;
+import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.REFRESH_IMAGES;
 import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.REVIEW;
 import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.SAVE;
 import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.SUBMIT;
+import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.SUBMIT_WITH_IMAGES;
+import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.SUBMIT_WITH_LICENSED_IMAGES;
 import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.WRITE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 class MarketingDraftWorkflowTest {
     private static final String FACT_HASH = "0".repeat(64);
+    private static final byte[] SOURCE_PNG = png();
+    private static final String SOURCE_HASH = sha256Bytes(SOURCE_PNG);
     private final ObjectMapper json = new ObjectMapper();
     private final MutableClock clock = new MutableClock();
     private JdbcTemplate jdbc;
     private TransactionTemplate tx;
+    private DraftImageSelectionService selection;
+    private ReviewedImageArtifacts artifacts;
     private MarketingDraftWorkflowService service;
     private MarketingDraftWorkflowHandler handler;
 
     @BeforeEach
-    void database() {
+    void database() throws Exception {
         var ds = new JdbcDataSource();
         ds.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
-        Path path = Path.of("sql/migrations/20261203_marketing_workflow_drafts.sql");
-        if (!Files.exists(path)) path = Path.of("..").resolve(path);
-        var populator = new ResourceDatabasePopulator(new FileSystemResource(path));
+        var populator = new ResourceDatabasePopulator(migration("20261203_marketing_workflow_drafts.sql"),
+                migration("20261204_marketing_draft_image_candidates.sql"), migration("20261204_marketing_draft_image_selection.sql"),
+                migration("20261204_marketing_reviewed_image_artifacts.sql"), migration("20261204_marketing_publication_delivery.sql"));
         populator.execute(ds);
         populator.execute(ds);
         jdbc = new JdbcTemplate(ds);
         tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
-        service = new MarketingDraftWorkflowService(new MarketingDraftJdbcStore(jdbc, json), json, clock);
+        var store = new MarketingDraftJdbcStore(jdbc, json);
+        selection = new DraftImageSelectionService(jdbc, store);
+        var font = java.nio.file.Path.of(getClass().getResource("/imagelabel/MarketingLabelFixture.ttf").toURI());
+        artifacts = new ReviewedImageArtifacts(jdbc, key -> SOURCE_PNG.clone(),
+                new com.bkanent.marketing.imagelabel.AiImageLabelService(font));
+        service = new MarketingDraftWorkflowService(store, selection, json, clock, artifacts);
         handler = new MarketingDraftWorkflowHandler(service, json);
     }
 
@@ -96,6 +117,402 @@ class MarketingDraftWorkflowTest {
         assertThat(count("revision")).isOne();
         assertThat(count("receipt")).isEqualTo(5);
         assertThat(send(submit(saved.path("ref")), WRITE).at("/payload/code").asText()).isEqualTo("DRAFT_NOT_AVAILABLE");
+    }
+
+    @Test
+    void imageSubmitFreezesExactPrivateSelectionsInNewRevisionBeforeHumanApproval() {
+        var saved = save("100");
+        var first = privatePublication(17);
+        var second = privatePublication(17);
+        select(saved.path("ref"), first);
+        select(saved.path("ref"), second);
+        var logical = imageSubmit(saved.path("ref"), second, first);
+        assertInvalid(() -> send(logical, REVIEW), "PERMISSION_DENIED");
+        var waiting = send(logical, WRITE);
+        var reviewed = waiting.at("/payload/view/draft");
+        assertThat(waiting.path("status").textValue()).isEqualTo("WAITING_HUMAN");
+        assertThat(waiting.at("/payload/humanAction").textValue()).isEqualTo("marketing.review-draft");
+        assertThat(waiting.at("/payload/subject/revision").textValue()).isEqualTo("2");
+        assertThat(reviewed.path("listingSnapshot")).isEqualTo(saved.path("listingSnapshot"));
+        assertThat(reviewed.path("body")).isEqualTo(saved.path("body"));
+        assertThat(reviewed.path("assetRefs")).isEqualTo(logical.at("/payload/selectedAssets"));
+        assertThat(reviewed.path("assetHash")).isNotEqualTo(saved.path("assetHash"));
+        assertThat(reviewed.path("ref").path("contentHash")).isNotEqualTo(saved.path("ref").path("contentHash"));
+        assertThat(jdbc.queryForObject("SELECT draft_json FROM marketing_workflow_draft_revision WHERE revision_no=1", String.class))
+                .isEqualTo(saved.toString());
+        assertThat(send(logical, WRITE)).isEqualTo(waiting);
+        assertThat(count("revision")).isEqualTo(2);
+        assertThat(count("approval")).isZero();
+
+        var approve = human(logical, waiting, "APPROVE", json.createObjectNode());
+        assertInvalid(() -> send(approve, WRITE), "PERMISSION_DENIED");
+        var recheck = send(approve, REVIEW);
+        assertThat(recheck.at("/payload/request/purpose").textValue()).isEqualTo("MARKETING_DRAFT_CONFIRM");
+        assertThat(count("approval")).isZero();
+        var current = source(logical, recheck, available("21", "v1", "100", "2BR"));
+        var approved = send(current, REVIEW);
+        assertThat(approved.at("/payload/draft")).isEqualTo(reviewed);
+        assertThat(countWhere("approval", "revision_no=2")).isOne();
+        assertThat(send(current, REVIEW)).isEqualTo(approved);
+    }
+
+    @Test
+    void knowinglyMisrepresentingAiImageryNeverOpensReview() {
+        var initial = saveRequest(null);
+        ((ObjectNode) initial.path("payload")).put("title", "装修实拍");
+        var prepared = send(initial, WRITE);
+        var saved = send(source(initial, prepared, available("21", "v1", "100", "2BR")), WRITE).path("payload");
+        var image = privatePublication(17);
+        select(saved.path("ref"), image);
+        var refused = send(imageSubmit(saved.path("ref"), image), WRITE);
+        assertThat(refused.at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_COPY_MISREPRESENTED");
+        assertThat(count("revision")).isOne();
+        assertThat(count("approval")).isZero();
+    }
+
+    @Test
+    void frozenRenditionIsServedOnlyForCurrentReviewAndCorruptionPreventsApproval() {
+        var saved = save("100");
+        var image = privatePublication(17);
+        select(saved.path("ref"), image);
+        var logical = imageSubmit(saved.path("ref"), image);
+        var waiting = send(logical, WRITE);
+        var ref = waiting.at("/payload/view/draft/ref");
+        String id = ref.path("contentId").asText();
+        String hash = ref.path("contentHash").asText();
+        long version = ref.path("revision").longValue();
+        try (var scope = mockStatic(AuthzRequestScope.class)) {
+            scope.when(AuthzRequestScope::actorId).thenReturn(17L);
+            byte[] preview = tx.execute(status -> service.reviewImage(id, version, hash, image.imageUuid()));
+            assertThat(preview).isNotNull().isNotEqualTo(SOURCE_PNG);
+            assertThat(preview).isEqualTo(artifacts.read(id, version, image));
+            scope.when(AuthzRequestScope::actorId).thenReturn(18L);
+            byte[] blocked = tx.execute(status -> service.reviewImage(id, version, hash, image.imageUuid()));
+            assertThat(blocked).isNull();
+        }
+        jdbc.update("UPDATE marketing_reviewed_image_artifact SET png_bytes=? WHERE content_id=? AND draft_revision=?",
+                SOURCE_PNG, id, version);
+        var recheck = send(human(logical, waiting, "APPROVE", json.createObjectNode()), REVIEW);
+        var denied = send(source(logical, recheck, available("21", "v1", "100", "2BR")), REVIEW);
+        assertThat(denied.at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_PREVIEW_UNAVAILABLE");
+        assertThat(count("approval")).isZero();
+    }
+
+    @Test
+    void imageSubmitRejectsForgedCrossDraftUnpublishedAndStaleSelections() {
+        var a = save("100");
+        var b = save("100");
+        var image = privatePublication(17);
+        var foreign = privatePublication(18);
+        var notPublished = success(17);
+        select(a.path("ref"), image);
+        var first = a.path("ref");
+        var second = b.path("ref");
+        var wrongHash = new ImageRef(image.imageUuid(), 1, "d".repeat(64));
+        for (var invalid : List.of(imageSubmit(first, wrongHash), imageSubmit(first, image, wrongHash),
+                imageSubmit(first, image, foreign), imageSubmit(first, image, notPublished), imageSubmit(second, image))) {
+            assertThat(send(invalid, WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        }
+        var another = privatePublication(17);
+        select(first, another);
+        assertThat(send(imageSubmit(first, image), WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        setNewPublicationVersion(image);
+        // A stale selection must not be silently dropped even when the remaining image is current.
+        assertThat(send(imageSubmit(first, another), WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        assertThat(send(imageSubmit(first, image, another), WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        assertThat(count("revision")).isEqualTo(2);
+        assertThat(count("approval")).isZero();
+    }
+
+    @Test
+    void approvalAfterPrivatePublicationChangesFailsWithoutChangingImmutableRevision() {
+        var saved = save("100");
+        var image = privatePublication(17);
+        select(saved.path("ref"), image);
+        var logical = imageSubmit(saved.path("ref"), image);
+        var waiting = send(logical, WRITE);
+        var approvalSource = send(human(logical, waiting, "APPROVE", json.createObjectNode()), REVIEW);
+        setNewPublicationVersion(image);
+        var failed = send(source(logical, approvalSource, available("21", "v1", "100", "2BR")), REVIEW);
+        assertThat(failed.at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        assertThat(jdbc.queryForObject("SELECT draft_json FROM marketing_workflow_draft_revision WHERE revision_no=2", String.class))
+                .isEqualTo(waiting.at("/payload/view/draft").toString());
+        assertThat(count("revision")).isEqualTo(2);
+        assertThat(count("approval")).isZero();
+    }
+
+    @Test
+    void pendingReviewRefreshIsIdempotentAndOldDecisionCannotApproveTheSuccessor() throws Exception {
+        var saved = save("100");
+        var image = privatePublication(17);
+        var unaffected = privatePublication(17);
+        select(saved.path("ref"), image);
+        select(saved.path("ref"), unaffected);
+        var original = imageSubmit(saved.path("ref"), unaffected, image);
+        var waiting = send(original, WRITE);
+        var oldDraft = waiting.at("/payload/view/draft");
+        var oldRef = oldDraft.path("ref");
+        var lateApproval = human(original, waiting, "APPROVE", json.createObjectNode());
+        assertThat(refresh(oldRef).draft().revision()).isEqualTo(2);
+        assertThat(count("revision")).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_workflow_draft WHERE active_review_task_id IS NOT NULL",
+                Long.class)).isOne();
+
+        var newer = setNewPublicationVersion(image);
+        MarketingDraftWorkflowService.RefreshResult refreshed;
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var first = executor.submit(() -> refresh(oldRef));
+            var duplicate = executor.submit(() -> refresh(oldRef));
+            refreshed = first.get(10, TimeUnit.SECONDS);
+            assertThat(duplicate.get(10, TimeUnit.SECONDS)).isEqualTo(refreshed);
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(refreshed.draft().revision()).isEqualTo(3);
+        assertThat(refreshed.selectedAssets()).containsExactly(unaffected, newer);
+        assertThat(refresh(oldRef)).isEqualTo(refreshed);
+        assertThat(refresh(json.valueToTree(refreshed.draft()))).isEqualTo(refreshed);
+        assertThat(count("revision")).isEqualTo(3);
+        assertThat(count("approval")).isZero();
+        assertThat(countWhere("audit", "event_kind='LISTING_OBSERVATION'")).isOne();
+        assertThat(send(lateApproval, REVIEW).at("/payload/code").asText()).isEqualTo("DRAFT_NOT_AVAILABLE");
+        assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isZero();
+        assertThat(jdbc.queryForObject("SELECT draft_json FROM marketing_workflow_draft_revision WHERE revision_no=2", String.class))
+                .isEqualTo(oldDraft.toString());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_reviewed_image_artifact WHERE draft_revision=3", Long.class))
+                .isZero();
+
+        // Use a local, exact v2 byte fixture; no network/object-store lookup. Submit must still render a fresh manifest.
+        var draftStore = new MarketingDraftJdbcStore(jdbc, json);
+        var testArtifacts = spy(artifacts);
+        doAnswer(call -> editedPng()).when(testArtifacts).readSource(newer);
+        handler = new MarketingDraftWorkflowHandler(new MarketingDraftWorkflowService(draftStore, selection, json, clock, testArtifacts), json);
+        var resubmit = imageSubmit(json.valueToTree(refreshed.draft()), refreshed.selectedAssets().toArray(ImageRef[]::new));
+        var freshReview = send(resubmit, WRITE);
+        assertThat(freshReview.path("status").asText()).isEqualTo("WAITING_HUMAN");
+        assertThat(freshReview.at("/payload/view/draft/assetRefs")).isEqualTo(resubmit.at("/payload/selectedAssets"));
+        assertThat(freshReview.at("/payload/view/draft/listingSnapshot")).isEqualTo(oldDraft.path("listingSnapshot"));
+        assertThat(freshReview.at("/payload/view/draft/body")).isEqualTo(oldDraft.path("body"));
+        assertThat(freshReview.at("/payload/view/draft").has("_imageRefreshSource")).isFalse();
+        assertThat(freshReview.at("/payload/challengeId")).isNotEqualTo(waiting.at("/payload/challengeId"));
+        var recheck = send(human(resubmit, freshReview, "APPROVE", json.createObjectNode()), REVIEW);
+        assertThat(recheck.at("/payload/request/purpose").asText()).isEqualTo("MARKETING_DRAFT_CONFIRM");
+        assertThat(count("approval")).isZero();
+        assertThat(send(source(resubmit, recheck, available("21", "v1", "100", "2BR")), REVIEW).path("status").asText())
+                .isEqualTo("SUCCEEDED");
+        assertThat(countWhere("approval", "revision_no=4")).isOne();
+    }
+
+    @Test
+    void signedRefreshReusesOriginalRunAndRefusesAnotherRunOrOperation() {
+        var saved = save("100");
+        var noop = request("marketing.draft.refresh-images").put("workflowId", "run");
+        noop.putObject("payload").set("draft", saved.path("ref"));
+        assertThat(send(noop, WRITE).path("payload")).isEqualTo(saved);
+        var original = privatePublication(17);
+        select(saved.path("ref"), original);
+        var newer = setNewPublicationVersion(original);
+        var refresh = request("marketing.draft.refresh-images").put("workflowId", "run");
+        refresh.putObject("payload").set("draft", saved.path("ref"));
+        assertInvalid(() -> send(refresh, REVIEW), "PERMISSION_DENIED");
+        var other = refresh.deepCopy().put("workflowId", "other-run");
+        assertThat(send(other, WRITE, "17", "other-run", "session").at("/payload/code").textValue())
+                .isEqualTo("DRAFT_IMAGE_REFRESH_ACCESS_DENIED");
+        assertThat(send(refresh, WRITE, "17", "run", "another-session").at("/payload/code").textValue())
+                .isEqualTo("DRAFT_IMAGE_REFRESH_ACCESS_DENIED");
+        var result = send(refresh, WRITE);
+        assertThat(result.path("status").textValue()).isEqualTo("SUCCEEDED");
+        assertThat(result.at("/payload/ref/revision").longValue()).isEqualTo(2);
+        assertThat(result.at("/payload/assetRefs/0/contentHash").textValue()).isEqualTo(newer.contentHash());
+        assertThat(result.at("/payload/listingSnapshot")).isEqualTo(saved.path("listingSnapshot"));
+        assertThat(send(refresh, WRITE).path("payload")).isEqualTo(result.path("payload"));
+        assertThat(count("revision")).isEqualTo(2);
+        assertThat(count("approval")).isZero();
+    }
+
+    @Test
+    void explicitReplacementDropsTheUnavailableImageAndPreservesTheSameDraftAndPriorApproval() {
+        var saved = save("100");
+        var oldImage = privatePublication(17);
+        select(saved.path("ref"), oldImage);
+        var submitOld = imageSubmit(saved.path("ref"), oldImage);
+        var waiting = send(submitOld, WRITE);
+        var recheck = send(human(submitOld, waiting, "APPROVE", json.createObjectNode()), REVIEW);
+        var approved = send(source(submitOld, recheck, available("21", "v1", "100", "2BR")), REVIEW);
+        var original = approved.at("/payload/draft");
+        var oldRef = original.path("ref");
+        var oldApproval = jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval");
+        var oldSnapshot = jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_revision WHERE revision_no=2");
+        jdbc.update("UPDATE marketing_draft_image_publication SET owner_user_id=18 WHERE image_uuid=?",
+                oldImage.imageUuid().toString());
+        var first = privatePublication(17);
+        var second = privatePublication(17);
+        var foreign = privatePublication(18);
+        var replacement = replaceImages(oldRef, second, first);
+        var denied = send(replaceImages(oldRef, first, foreign), WRITE);
+        assertThat(denied.at("/payload/code").asText()).isEqualTo("DRAFT_IMAGE_REFRESH_ACCESS_DENIED");
+        assertThat(send(replacement, WRITE, "17", "run", "another-session").at("/payload/code").asText())
+                .isEqualTo("DRAFT_IMAGE_REFRESH_ACCESS_DENIED");
+        assertThat(count("revision")).isEqualTo(2);
+
+        var revised = send(replacement, WRITE);
+        assertThat(revised.path("status").asText()).isEqualTo("SUCCEEDED");
+        var working = revised.path("payload");
+        assertThat(working.at("/ref/contentId")).isEqualTo(oldRef.path("contentId"));
+        assertThat(working.at("/ref/revision").asLong()).isEqualTo(3);
+        assertThat(working.path("assetRefs")).isEqualTo(replacement.at("/payload/replacementAssets"));
+        assertThat(working.path("listingSnapshot")).isEqualTo(original.path("listingSnapshot"));
+        assertThat(working.path("body")).isEqualTo(original.path("body"));
+        assertThat(send(replacement, WRITE).path("payload")).isEqualTo(working);
+        assertThat(send(replaceImages(oldRef, first, second), WRITE).at("/payload/code").asText())
+                .isEqualTo("DRAFT_IMAGE_REFRESH_CONFLICT");
+        assertThat(count("revision")).isEqualTo(3);
+        assertThat(jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval")).isEqualTo(oldApproval);
+        assertThat(jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_revision WHERE revision_no=2")).isEqualTo(oldSnapshot);
+        assertThat(jdbc.queryForList("SELECT image_uuid FROM marketing_draft_image_selection WHERE draft_revision_no=3", String.class))
+                .containsExactlyInAnyOrder(first.imageUuid().toString(), second.imageUuid().toString());
+        assertThat(send(imageSubmit(working.path("ref"), second, first), WRITE).path("status").asText())
+                .isEqualTo("WAITING_HUMAN");
+        assertThat(count("approval")).isOne();
+    }
+
+    @Test
+    void signedRefreshAfterDeliveryKeepsOriginalEvidenceAndRequiresIndependentApproval() throws java.io.IOException {
+        var saved = save("100");
+        var image = privatePublication(17);
+        select(saved.path("ref"), image);
+        var original = imageSubmit(saved.path("ref"), image);
+        var waiting = send(original, WRITE);
+        var decision = send(human(original, waiting, "APPROVE", json.createObjectNode()), REVIEW);
+        var verified = source(original, decision, available("21", "v1", "100", "2BR"));
+        var approved = send(verified, REVIEW);
+        var reviewed = approved.at("/payload/draft");
+        var ref = reviewed.path("ref");
+        String contentId = ref.path("contentId").textValue();
+        String originalRevision = "SELECT * FROM marketing_workflow_draft_revision WHERE revision_no=2";
+        String originalApproval = "SELECT * FROM marketing_workflow_draft_approval WHERE revision_no=2";
+        var oldRevision = jdbc.queryForMap(originalRevision);
+        var oldApproval = jdbc.queryForMap(originalApproval);
+        var asset = artifacts.read(contentId, 2, image);
+        assertThat(asset).isNotNull();
+        var attemptId = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_attempt
+                (attempt_id,receipt_id,task_id,message_id,actor_user_id,department_id,account_id,binding_version,
+                 platform,plan_id,plan_version,snapshot_hash,content_id,content_revision,content_hash,status,
+                 attempt_version,external_id,lease_expires_at,recorded_at)
+                VALUES (?,?, 'task','message',17,1,1,1,'XIAOHONGSHU','plan',1,?,?,2,?,'SUCCEEDED',3,'old-post',
+                    CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+                """, attemptId, UUID.randomUUID().toString(), FACT_HASH, contentId, ref.path("contentHash").textValue());
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_use (attempt_id,image_uuid,image_version,image_hash,purpose,right_id)
+                VALUES (?,?,?,?,?,?)
+                """, attemptId, image.imageUuid().toString(), image.version(), image.contentHash(), "SALES_PROMOTION",
+                UUID.randomUUID().toString());
+        String deliveryAttempts = "SELECT * FROM marketing_publication_delivery_attempt";
+        String deliveryUse = "SELECT * FROM marketing_publication_delivery_use";
+        var oldAttempt = jdbc.queryForMap(deliveryAttempts);
+        var oldUse = jdbc.queryForMap(deliveryUse);
+        var taskCount = count("task");
+        var auditCount = count("audit");
+
+        var newer = setNewPublicationVersion(image);
+        var refresh = request(REFRESH_IMAGES).put("workflowId", "run");
+        refresh.putObject("payload").set("draft", ref);
+        var refreshed = send(refresh, WRITE);
+        assertThat(refreshed.path("status").textValue()).isEqualTo("SUCCEEDED");
+        var working = refreshed.path("payload");
+        var workingRef = working.path("ref");
+        assertThat(workingRef.path("contentId").textValue()).isEqualTo(contentId);
+        assertThat(workingRef.path("revision").longValue()).isEqualTo(3);
+        assertThat(workingRef.path("contentHash")).isNotEqualTo(ref.path("contentHash"));
+        assertThat(working.path("assetRefs")).isEqualTo(imageSubmit(workingRef, newer).at("/payload/selectedAssets"));
+        assertThat(working.path("listingSnapshot")).isEqualTo(reviewed.path("listingSnapshot"));
+        assertThat(send(refresh, WRITE).path("payload")).isEqualTo(working);
+        assertThat(count("revision")).isEqualTo(3);
+        assertThat(count("task")).isEqualTo(taskCount);
+        assertThat(count("audit")).isEqualTo(auditCount);
+        assertThat(count("approval")).isOne();
+        assertThat(artifacts.matchesManifest(contentId, 3, working)).isFalse();
+        assertThat(jdbc.queryForMap(deliveryAttempts)).isEqualTo(oldAttempt);
+        assertThat(jdbc.queryForMap(deliveryUse)).isEqualTo(oldUse);
+
+        assertThat(send(submit(workingRef), WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_RESUBMIT_REQUIRED");
+        // The edited version is served by an exact local fixture, never an external source.
+        var testArtifacts = spy(artifacts);
+        doAnswer(call -> editedPng()).when(testArtifacts).readSource(newer);
+        var store = new MarketingDraftJdbcStore(jdbc, json);
+        handler = new MarketingDraftWorkflowHandler(new MarketingDraftWorkflowService(store, selection, json, clock, testArtifacts), json);
+        var resubmit = imageSubmit(workingRef, newer);
+        var freshReview = send(resubmit, WRITE);
+        assertThat(freshReview.path("status").textValue()).isEqualTo("WAITING_HUMAN");
+        assertThat(freshReview.at("/payload/challengeId")).isNotEqualTo(waiting.at("/payload/challengeId"));
+        var freshDraft = freshReview.at("/payload/view/draft");
+        assertThat(freshDraft.at("/ref/revision").longValue()).isEqualTo(4);
+        assertThat(artifacts.matchesManifest(contentId, 4, freshDraft)).isTrue();
+        assertThat(count("approval")).isOne();
+        var recheck = send(human(resubmit, freshReview, "APPROVE", json.createObjectNode()), REVIEW);
+        assertThat(recheck.at("/payload/request/purpose").textValue()).isEqualTo("MARKETING_DRAFT_CONFIRM");
+        assertThat(count("approval")).isOne();
+        var freshApproval = send(source(resubmit, recheck, available("21", "v1", "100", "2BR")), REVIEW);
+        assertThat(freshApproval.path("status").textValue()).isEqualTo("SUCCEEDED");
+        assertThat(freshApproval.at("/payload/approvalId")).isNotEqualTo(approved.at("/payload/approvalId"));
+        assertThat(freshApproval.at("/payload/draft")).isEqualTo(freshDraft);
+        assertThat(countWhere("approval", "revision_no=3")).isZero();
+        assertThat(countWhere("approval", "revision_no=4")).isOne();
+
+        assertThat(send(verified, REVIEW)).isEqualTo(approved);
+        assertThat(jdbc.queryForMap(originalRevision)).isEqualTo(oldRevision);
+        assertThat(jdbc.queryForMap(originalApproval)).isEqualTo(oldApproval);
+        assertThat(artifacts.read(contentId, 2, image)).isEqualTo(asset);
+        assertThat(jdbc.queryForMap(deliveryAttempts)).isEqualTo(oldAttempt);
+        assertThat(jdbc.queryForMap(deliveryUse)).isEqualTo(oldUse);
+    }
+
+    @Test
+    void returnedImageRevisionRequiresNewExplicitSelectionAndHumanReview() {
+        var saved = save("100");
+        var image = privatePublication(17);
+        select(saved.path("ref"), image);
+        var logical = imageSubmit(saved.path("ref"), image);
+        var waiting = send(logical, WRITE);
+        var ref = waiting.at("/payload/view/draft/ref");
+        var returned = send(human(logical, waiting, "RETURN_FOR_CHANGES", json.createObjectNode().put("reason", "Recheck the image")), REVIEW);
+        assertThat(returned.at("/payload/code").textValue()).isEqualTo("DRAFT_RETURNED");
+        assertThat(send(imageSubmit(ref, image), WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        select(ref, image);
+        var newReview = send(imageSubmit(ref, image), WRITE);
+        assertThat(newReview.path("status").textValue()).isEqualTo("WAITING_HUMAN");
+        assertThat(newReview.at("/payload/subject/revision").textValue()).isEqualTo("3");
+        assertThat(newReview.at("/payload/view/draft/assetRefs")).isEqualTo(waiting.at("/payload/view/draft/assetRefs"));
+        assertThat(newReview.at("/payload/challengeId")).isNotEqualTo(waiting.at("/payload/challengeId"));
+        assertThat(count("approval")).isZero();
+    }
+
+    @Test
+    void imagePriceChangeAndTextActionsDoNotEraseImagesOrCarryAnyApproval() {
+        var saved = save("100");
+        var image = privatePublication(17);
+        select(saved.path("ref"), image);
+        var logical = imageSubmit(saved.path("ref"), image);
+        var waiting = send(logical, WRITE);
+        var ref = waiting.at("/payload/view/draft/ref");
+        var approvalSource = send(human(logical, waiting, "APPROVE", json.createObjectNode()), REVIEW);
+        var changed = send(source(logical, approvalSource, available("21", "v2", "200", "2BR")), REVIEW);
+        assertThat(changed.path("status").textValue()).isEqualTo("FAILED");
+        assertThat(changed.at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_RESUBMIT_REQUIRED");
+        assertThat(send(saveRequest(ref), WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_RESUBMIT_REQUIRED");
+        assertThat(send(submit(ref), WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_RESUBMIT_REQUIRED");
+        assertThat(count("revision")).isEqualTo(2);
+        assertThat(count("approval")).isZero();
+
+        var fresh = save("200");
+        assertThat(send(imageSubmit(fresh.path("ref"), image), WRITE).at("/payload/code").textValue())
+                .isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        select(fresh.path("ref"), image);
+        assertThat(send(imageSubmit(fresh.path("ref"), image), WRITE).path("status").textValue()).isEqualTo("WAITING_HUMAN");
+        assertThat(count("approval")).isZero();
     }
 
     @Test
@@ -161,7 +578,7 @@ class MarketingDraftWorkflowTest {
             clock.now = replacementTime;
             return row;
         }).when(store).lockDraft(saved.at("/ref/contentId").asText(), 17L);
-        handler = new MarketingDraftWorkflowHandler(new MarketingDraftWorkflowService(store, json, clock), json);
+        handler = new MarketingDraftWorkflowHandler(new MarketingDraftWorkflowService(store, selection, json, clock), json);
 
         var replacement = submit(saved.path("ref"));
         var result = send(replacement, WRITE);
@@ -193,7 +610,7 @@ class MarketingDraftWorkflowTest {
             clock.now = locked.reviewExpiresAt();
             return locked;
         }).doCallRealMethod().when(store).lockDraft(initial.at("/ref/contentId").asText(), 17L);
-        handler = new MarketingDraftWorkflowHandler(new MarketingDraftWorkflowService(store, json, clock), json);
+        handler = new MarketingDraftWorkflowHandler(new MarketingDraftWorkflowService(store, selection, json, clock), json);
 
         var expired = send(verified, REVIEW);
         assertThat(expired.path("status").asText()).isEqualTo("FAILED");
@@ -330,6 +747,211 @@ class MarketingDraftWorkflowTest {
         assertThat(physical.getTaskId()).isNotEqualTo(request.path("messageId").textValue());
     }
 
+    @Test
+    void withdrawnSelectionCanBeReviewedAndApprovedOnlyForItsExactLicensedTarget() throws Exception {
+        var draft = save("100").path("ref");
+        var image = privatePublication(31);
+        seedLicensedSelection(draft, image);
+        String right = seedPreReviewRight(draft, image, 7, "SALES_PROMOTION");
+
+        assertThat(send(imageSubmit(draft, image), WRITE).at("/payload/code").asText()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        assertThat(send(licensedSubmit(draft, image, 8), WRITE).at("/payload/code").asText()).isEqualTo("DRAFT_IMAGE_USE_NOT_VERIFIED");
+        var request = licensedSubmit(draft, image, 7);
+        var waiting = send(request, WRITE);
+        assertThat(waiting.path("status").asText()).isEqualTo("WAITING_HUMAN");
+        assertThat(waiting.at("/payload/view/publicationTarget/accountId").asText()).isEqualTo("7");
+        assertThat(previewLicensed(waiting, image)).isNotEmpty();
+        assertThat(count("approval")).isZero();
+        var dependency = send(human(request, waiting, "APPROVE", json.createObjectNode()), REVIEW);
+        var approved = send(source(request, dependency, available("21", "v1", "100", "2BR")), REVIEW);
+        assertThat(approved.path("status").asText()).isEqualTo("SUCCEEDED");
+        var approvedRef = approved.at("/payload/draft/ref");
+        var publication = new ApprovedPublicationContent(jdbc, json);
+        assertThat(publication.find(approvedRef, new DepartmentPublicationAuthority.Channel(7, 8, "a7", "endpoint-7", 1, true)))
+                .isNotNull();
+        assertThat(publication.find(approvedRef, new DepartmentPublicationAuthority.Channel(8, 8, "a8", "endpoint-8", 1, true)))
+                .isNull();
+        assertThat(publication.find(approvedRef, new DepartmentPublicationAuthority.Channel(7, 8, "a7", "endpoint-7", 2, true)))
+                .isNull();
+        assertThat(jdbc.queryForList("SELECT right_id FROM marketing_publication_right WHERE account_id=7 AND content_revision=2",
+                String.class)).containsExactly(right);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+    }
+
+    @Test
+    void wrongfulScopeOldImageAndRevocationKeepTheSelectedImageFromReviewOrApproval() throws Exception {
+        var draft = save("100").path("ref");
+        var image = privatePublication(31);
+        seedLicensedSelection(draft, image);
+        seedPreReviewRight(draft, image, 7, "SHOWCASE");
+        assertThat(send(licensedSubmit(draft, image, 7), WRITE).at("/payload/code").asText())
+                .isEqualTo("DRAFT_IMAGE_USE_NOT_VERIFIED");
+        String right = seedPreReviewRight(draft, image, 7, "SALES_PROMOTION");
+        var request = licensedSubmit(draft, image, 7);
+        var waiting = send(request, WRITE);
+        assertThat(waiting.path("status").asText()).isEqualTo("WAITING_HUMAN");
+        var dependency = send(human(request, waiting, "APPROVE", json.createObjectNode()), REVIEW);
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?",
+                "f".repeat(64), image.imageUuid().toString());
+        assertThat(previewLicensed(waiting, image)).isNull();
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1,image_hash=? WHERE image_uuid=?",
+                image.contentHash(), image.imageUuid().toString());
+        jdbc.update("UPDATE marketing_publication_pre_review_right SET revoked_by=19,revoked_at=CURRENT_TIMESTAMP(6) WHERE right_id=?", right);
+        assertThat(previewLicensed(waiting, image)).isNull();
+        var rejected = send(source(request, dependency, available("21", "v1", "100", "2BR")), REVIEW);
+        assertThat(rejected.at("/payload/code").asText()).isEqualTo("DRAFT_IMAGE_USE_NOT_VERIFIED");
+        assertThat(count("approval")).isZero();
+        assertThat(jdbc.queryForList("SELECT right_id FROM marketing_publication_right", String.class)).isEmpty();
+    }
+
+    @Test
+    void approvedUnsentDraftCanFollowTheNewImageOnlyForTheCoveredTarget() throws Exception {
+        var draft = save("100").path("ref");
+        var original = privatePublication(31);
+        seedLicensedSelection(draft, original);
+        jdbc.update("DELETE FROM marketing_publication_library_share_withdrawal");
+        jdbc.update("INSERT INTO marketing_draft_image_share(image_uuid,share_scope,scope_id) VALUES (?,'STORE',8)",
+                original.imageUuid().toString());
+        var oldRequest = imageSubmit(draft, original);
+        var oldWaiting = send(oldRequest, WRITE);
+        assertThat(oldWaiting.path("status").asText()).isEqualTo("WAITING_HUMAN");
+        var oldDependency = send(human(oldRequest, oldWaiting, "APPROVE", json.createObjectNode()), REVIEW);
+        var old = send(source(oldRequest, oldDependency, available("21", "v1", "100", "2BR")), REVIEW);
+        assertThat(old.path("status").asText()).isEqualTo("SUCCEEDED");
+        var prior = jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval WHERE revision_no=2");
+        var approvedRef = old.at("/payload/draft/ref");
+        jdbc.update("DELETE FROM marketing_draft_image_share WHERE image_uuid=?", original.imageUuid().toString());
+        jdbc.update("""
+                INSERT INTO marketing_publication_library_share_withdrawal
+                    (withdrawal_id,image_uuid,withdrawn_by,previous_scope,previous_scope_id)
+                VALUES (?,?,31,'STORE',8)
+                """, UUID.randomUUID().toString(), original.imageUuid().toString());
+        var newer = setNewPublicationVersion(original);
+        jdbc.update("INSERT INTO marketing_draft_image_edit(image_uuid,image_revision,image_hash) VALUES (?,2,?)",
+                newer.imageUuid().toString(), newer.contentHash());
+        jdbc.update("INSERT INTO marketing_draft_image_edit_content VALUES (?,2,?)", newer.imageUuid().toString(), editedPng());
+        seedPreReviewRight(approvedRef, original, 8, "SALES_PROMOTION");
+        String newRight = seedPreReviewRight(approvedRef, newer, 7, "SALES_PROMOTION");
+        assertThat(send(licensedSubmit(approvedRef, newer, 8), WRITE).at("/payload/code").asText())
+                .isEqualTo("DRAFT_IMAGE_USE_NOT_VERIFIED");
+        assertThat(send(licensedSubmit(approvedRef, original, 8), WRITE).at("/payload/code").asText())
+                .isEqualTo("DRAFT_IMAGE_USE_NOT_VERIFIED");
+        var request = licensedSubmit(approvedRef, newer, 7);
+        var waiting = send(request, WRITE);
+        assertThat(waiting.path("status").asText()).isEqualTo("WAITING_HUMAN");
+        assertThat(waiting.at("/payload/view/draft/assetRefs/0/version").asLong()).isEqualTo(2);
+        assertThat(previewLicensed(waiting, newer)).isNotEmpty();
+        var dependency = send(human(request, waiting, "APPROVE", json.createObjectNode()), REVIEW);
+        var reviewed = send(source(request, dependency, available("21", "v1", "100", "2BR")), REVIEW);
+        assertThat(reviewed.at("/payload/draft/ref/revision").asLong()).isEqualTo(3);
+        assertThat(jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval WHERE revision_no=2")).isEqualTo(prior);
+        assertThat(jdbc.queryForList("SELECT right_id FROM marketing_publication_right WHERE content_revision=3", String.class))
+                .containsExactly(newRight);
+    }
+
+    @Test
+    void licensedSubmissionKeepsTheCoveredImageAndReplacesOnlyTheRevokedImage() throws Exception {
+        var draft = save("100").path("ref");
+        var retained = privatePublication(31);
+        var revoked = privatePublication(32);
+        var replacement = privatePublication(17);
+        var unselectedPrivate = privatePublication(33);
+        seedLicensedSelection(draft, retained);
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_selection
+                    (draft_content_id,draft_revision_no,image_uuid,selected_image_revision,selected_image_hash,selected_by)
+                VALUES (?,1,?,1,?,17)
+                """, draft.path("contentId").asText(), revoked.imageUuid().toString(), revoked.contentHash());
+        seedPreReviewRight(draft, retained, 7, "SALES_PROMOTION");
+        assertThat(send(licensedSubmit(draft, 7, retained, revoked), WRITE).at("/payload/code").asText())
+                .isEqualTo("DRAFT_IMAGE_USE_NOT_VERIFIED");
+        assertThat(send(licensedSubmit(draft, 7, retained, unselectedPrivate), WRITE).at("/payload/code").asText())
+                .isEqualTo("DRAFT_IMAGE_USE_NOT_VERIFIED");
+        var request = licensedSubmit(draft, 7, retained, replacement);
+        var wait = send(request, WRITE);
+        assertThat(wait.at("/payload/view/draft/assetRefs")).isEqualTo(request.at("/payload/selectedAssets"));
+        assertThat(jdbc.queryForList("SELECT image_uuid FROM marketing_draft_image_selection WHERE draft_revision_no=1", String.class))
+                .containsExactlyInAnyOrder(retained.imageUuid().toString(), revoked.imageUuid().toString());
+        assertThat(jdbc.queryForList("SELECT image_uuid FROM marketing_draft_image_selection WHERE draft_revision_no=2", String.class))
+                .containsExactlyInAnyOrder(retained.imageUuid().toString(), replacement.imageUuid().toString());
+        assertThat(count("approval")).isZero();
+    }
+
+    private void seedLicensedSelection(JsonNode draft, ImageRef image) throws Exception {
+        jdbc.execute("""
+                CREATE TABLE marketing_campaign_account (
+                    id BIGINT PRIMARY KEY, platform VARCHAR(32), external_account_ref VARCHAR(128),
+                    data_mode VARCHAR(16), active TINYINT)
+                """);
+        new ResourceDatabasePopulator(migration("20261204_campaign_department_authority.sql"),
+                migration("20261204_marketing_draft_image_library.sql"),
+                migration("20261207_marketing_publication_library_share_withdrawal.sql"),
+                migration("20261208_marketing_publication_pre_review_right.sql")).execute(jdbc.getDataSource());
+        for (long account : List.of(7L, 8L)) {
+            jdbc.update("INSERT INTO marketing_campaign_account VALUES (?,'XIAOHONGSHU',?,'REAL',1)", account, "a" + account);
+            jdbc.update("""
+                    INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                    VALUES (?,8,?,?,19)
+                    """, account, "a" + account, "endpoint-" + account);
+            jdbc.update("""
+                    INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,assigned_by)
+                    VALUES (?,17,'PUBLISH',1,19)
+                    """, account);
+        }
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_selection
+                (draft_content_id,draft_revision_no,image_uuid,selected_image_revision,selected_image_hash,selected_by)
+                VALUES (?,1,?,1,?,17)
+                """, draft.path("contentId").asText(), image.imageUuid().toString(), image.contentHash());
+        jdbc.update("""
+                INSERT INTO marketing_publication_library_share_withdrawal(withdrawal_id,image_uuid,withdrawn_by,previous_scope,previous_scope_id)
+                VALUES (?,?,31,'STORE',8)
+                """, UUID.randomUUID().toString(), image.imageUuid().toString());
+        var store = new MarketingDraftJdbcStore(jdbc, json);
+        var library = new DraftImageLibraryService(jdbc);
+        var beans = new StaticListableBeanFactory(Map.of("library", library));
+        var font = Path.of(java.net.URI.create(getClass().getResource("/imagelabel/MarketingLabelFixture.ttf").toExternalForm()));
+        artifacts = new ReviewedImageArtifacts(jdbc, key -> SOURCE_PNG.clone(),
+                new com.bkanent.marketing.imagelabel.AiImageLabelService(font), beans.getBeanProvider(DraftImageLibraryService.class));
+        selection = new DraftImageSelectionService(jdbc, store, library);
+        service = new MarketingDraftWorkflowService(store, selection, json, clock, artifacts,
+                new DepartmentPublicationAuthority(jdbc, json));
+        handler = new MarketingDraftWorkflowHandler(service, json);
+    }
+
+    private String seedPreReviewRight(JsonNode draft, ImageRef image, long account, String purpose) {
+        String right = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_pre_review_right
+                (right_id,account_id,binding_version,content_id,working_revision,working_hash,owner_user_id,
+                 image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref)
+                VALUES (?,?,1,?,?,?,17,?,?,?,?,19,'verified-scope')
+                """, right, account, draft.path("contentId").asText(), draft.path("revision").asLong(),
+                draft.path("contentHash").asText(), image.imageUuid().toString(), image.version(), image.contentHash(), purpose);
+        return right;
+    }
+
+    private ObjectNode licensedSubmit(JsonNode draft, ImageRef image, long account) {
+        return licensedSubmit(draft, account, image);
+    }
+
+    private ObjectNode licensedSubmit(JsonNode draft, long account, ImageRef... images) {
+        var body = imageSubmit(draft, images).put("action", SUBMIT_WITH_LICENSED_IMAGES);
+        ((ObjectNode) body.path("payload")).putObject("publicationTarget").put("accountId", Long.toString(account))
+                .put("bindingVersion", 1);
+        return body;
+    }
+
+    private byte[] previewLicensed(JsonNode waiting, ImageRef image) {
+        var draft = waiting.at("/payload/view/draft/ref");
+        try (var auth = mockStatic(AuthzRequestScope.class)) {
+            auth.when(AuthzRequestScope::actorId).thenReturn(17L);
+            return asWorkflowActor(REVIEW, "17", "run", "session", () ->
+                    service.reviewImage(draft.path("contentId").asText(), draft.path("revision").asLong(),
+                            draft.path("contentHash").asText(), image.imageUuid()));
+        }
+    }
+
     private JsonNode save(String price) {
         var initial = saveRequest(null);
         var wait = send(initial, WRITE);
@@ -354,6 +976,72 @@ class MarketingDraftWorkflowTest {
         payload.set("draft", ref);
         payload.putArray("selectedAssets");
         return envelope;
+    }
+
+    private ObjectNode imageSubmit(JsonNode ref, ImageRef... images) {
+        var envelope = request(SUBMIT_WITH_IMAGES);
+        var payload = envelope.putObject("payload");
+        payload.set("draft", ref);
+        var assets = payload.putArray("selectedAssets");
+        for (var image : images) {
+            assets.addObject().put("assetId", image.imageUuid().toString()).put("version", Math.toIntExact(image.version()))
+                    .put("contentHash", image.contentHash());
+        }
+        return envelope;
+    }
+
+    private ObjectNode replaceImages(JsonNode ref, ImageRef... images) {
+        var envelope = request(MarketingDraftWorkflowHandler.REPLACE_IMAGES).put("workflowId", "run");
+        var payload = envelope.putObject("payload");
+        payload.set("draft", ref);
+        payload.set("replacementAssets", imageSubmit(ref, images).at("/payload/selectedAssets"));
+        return envelope;
+    }
+
+    private ImageRef success(long owner) {
+        var image = new ImageRef(UUID.randomUUID(), 1, SOURCE_HASH);
+        String batch = UUID.randomUUID().toString();
+        jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (?,?,?)", batch, owner, 21);
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash) VALUES (?,?,?,?,?)
+                """, batch, UUID.randomUUID().toString(), image.imageUuid().toString(), image.version(), image.contentHash());
+        return image;
+    }
+
+    private ImageRef privatePublication(long owner) {
+        var image = success(owner);
+        try (var permission = mockStatic(AuthzRequestScope.class); var actor = mockStatic(VerifiedDomainAuthorization.class)) {
+            actor.when(VerifiedDomainAuthorization::requireActorId).thenReturn(owner);
+            return tx.execute(status -> selection.publishPrivate(image));
+        }
+    }
+
+    private void select(JsonNode draft, ImageRef image) {
+        var ref = new DraftRef(draft.path("contentId").textValue(), draft.path("revision").longValue(), draft.path("contentHash").textValue());
+        try (var permission = mockStatic(AuthzRequestScope.class); var actor = mockStatic(VerifiedDomainAuthorization.class)) {
+            actor.when(VerifiedDomainAuthorization::requireActorId).thenReturn(17L);
+            tx.executeWithoutResult(status -> selection.select(ref, image));
+        }
+    }
+
+    private MarketingDraftWorkflowService.RefreshResult refresh(JsonNode ref) {
+        var expected = new DraftRef(ref.path("contentId").asText(), ref.path("revision").asLong(), ref.path("contentHash").asText());
+        try (var permission = mockStatic(AuthzRequestScope.class); var actor = mockStatic(VerifiedDomainAuthorization.class)) {
+            actor.when(VerifiedDomainAuthorization::requireActorId).thenReturn(17L);
+            return tx.execute(status -> service.refreshImages(expected));
+        }
+    }
+
+    private ImageRef setNewPublicationVersion(ImageRef image) {
+        var newer = new ImageRef(image.imageUuid(), 2, sha256Bytes(editedPng()));
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=?,image_hash=? WHERE image_uuid=?",
+                newer.version(), newer.contentHash(), newer.imageUuid().toString());
+        return newer;
+    }
+
+    private static FileSystemResource migration(String name) {
+        Path path = Path.of("sql", "migrations", name);
+        return new FileSystemResource(Files.exists(path) ? path : Path.of("..").resolve(path));
     }
 
     private ObjectNode request(String action) {
@@ -402,17 +1090,33 @@ class MarketingDraftWorkflowTest {
     }
 
     private JsonNode send(JsonNode request, String operation, String actor, String run, String session) {
+        return asWorkflowActor(operation, actor, run, session, () -> handler.handle(context(request)));
+    }
+
+    private <T> T asWorkflowActor(String operation, String actor, String run, String session, Supplier<T> action) {
         var lease = mock(A2aCredentialContext.Lease.class);
         var auth = mock(AuthorizationContext.class);
         when(lease.requireDelegatedOperation()).thenReturn(operation);
+        when(lease.versioned()).thenReturn(true);
         when(lease.authorizationContext()).thenReturn(auth);
         when(auth.actorId()).thenReturn(actor);
         when(auth.runId()).thenReturn(run);
         when(auth.sessionId()).thenReturn(session);
         when(auth.audience()).thenReturn("agent-service");
         when(auth.allowedOperations()).thenReturn(List.of(WRITE, REVIEW));
+        when(auth.departmentId()).thenReturn(8L);
+        when(auth.businessIdentities()).thenReturn(Map.of("ORG_STORE", 8L));
+        var freshness = mock(com.bkanent.common.authz.AuthzFreshness.class);
+        when(lease.freshness()).thenReturn(freshness);
+        when(freshness.userId()).thenReturn(actor);
+        when(freshness.permissionHash()).thenReturn(FACT_HASH);
+        when(freshness.status()).thenReturn(com.bkanent.common.authz.AuthorizationStatus.ACTIVE);
+        when(freshness.notAfterEpochSecond()).thenReturn(Long.MAX_VALUE);
+        when(auth.permissionHash()).thenReturn(FACT_HASH);
+        when(auth.expiresAtEpochSecond()).thenReturn(Long.MAX_VALUE);
+        when(auth.runHardDeadlineEpochSecond()).thenReturn(Long.MAX_VALUE);
         try (var ignored = A2aCredentialContext.open(lease)) {
-            return tx.execute(status -> handler.handle(context(request)));
+            return tx.execute(status -> action.get());
         }
     }
 
@@ -425,6 +1129,31 @@ class MarketingDraftWorkflowTest {
         var message = new Message.Builder().role(Message.Role.USER).taskId(taskId).contextId(taskId)
                 .messageId(UUID.randomUUID().toString()).parts(List.of(parts)).build();
         return new RequestContext.Builder().setParams(new MessageSendParams(message, null, Map.of())).setTaskId(taskId).setContextId(taskId).build();
+    }
+
+    private static byte[] png() {
+        return png(0);
+    }
+
+    private static byte[] editedPng() {
+        return png(0x123456);
+    }
+
+    private static byte[] png(int pixel) {
+        try {
+            var bytes = new java.io.ByteArrayOutputStream();
+            var image = new java.awt.image.BufferedImage(640, 400, java.awt.image.BufferedImage.TYPE_INT_RGB);
+            image.setRGB(0, 0, pixel);
+            javax.imageio.ImageIO.write(image, "png", bytes);
+            return bytes.toByteArray();
+        } catch (java.io.IOException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static String sha256Bytes(byte[] bytes) {
+        try { return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)); }
+        catch (java.security.NoSuchAlgorithmException failure) { throw new AssertionError(failure); }
     }
 
     private long count(String table) {

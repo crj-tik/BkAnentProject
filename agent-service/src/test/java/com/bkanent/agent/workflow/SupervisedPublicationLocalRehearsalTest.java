@@ -1,0 +1,684 @@
+package com.bkanent.agent.workflow;
+
+import com.bkanent.agent.authorization.AgentExecutionBindingCoordinator;
+import com.bkanent.agent.authorization.LocalDraftBoundAuthorization;
+import com.bkanent.agent.client.SupervisedWorkflowTransport;
+import com.bkanent.agent.config.AgentAuthorizationProperties;
+import com.bkanent.agent.orchestration.OrchestrationStore;
+import com.bkanent.common.a2a.A2aBeaconAuthentication;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.springframework.core.env.StandardEnvironment;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+
+import static com.bkanent.agent.authorization.LocalDraftBoundAuthorization.ACTOR;
+import static com.bkanent.agent.authorization.LocalDraftBoundAuthorization.AUTH_KEY_ID;
+import static com.bkanent.agent.authorization.LocalDraftBoundAuthorization.CALLER_KEY_ID;
+import static com.bkanent.agent.client.SupervisedWorkflowTransport.PUBLICATION_PREPARE;
+import static com.bkanent.agent.client.SupervisedWorkflowTransport.PUBLICATION_PUBLISH;
+import static com.bkanent.agent.client.SupervisedWorkflowTransport.PUBLICATION_READ;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Opt-in; run from the repository root with a fresh ID shared by both commands:
+ * <pre>
+ * mvn -o -gs .mvn-settings.xml -s .mvn-settings.xml -pl marketing-content-service -am test -Dtest=LocalDraftProviderClasspathTest -Dsurefire.failIfNoSpecifiedTests=false -DlocalDraftRehearsalId=publication
+ * mvn -o -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test -Dtest=SupervisedPublicationLocalRehearsalTest -Dsurefire.failIfNoSpecifiedTests=false -DlocalPublicationRehearsalId=publication
+ * </pre>
+ * Starts at an already-bound Supervisor command and uses real signed HTTPS/A2A ingress and the official Marketing
+ * executor. Separate H2 databases and a purely local channel port replace deployment dependencies and live I/O.
+ */
+@EnabledIfSystemProperty(named = "localPublicationRehearsalId", matches = "[A-Za-z0-9_-]{1,50}")
+class SupervisedPublicationLocalRehearsalTest {
+    @Test
+    @Timeout(value = 150, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void officialSignedPublicationRequiresFreshClickAndRecoversOnlyTheExactAttempt() throws Exception {
+        try (var processes = new LocalDraftProcesses()) {
+            processes.createTls();
+            var keygen = KeyPairGenerator.getInstance("Ed25519");
+            processes.keys(keygen.generateKeyPair(), keygen.generateKeyPair());
+            processes.provider("publication", "marketing-content-service", System.getProperty("localPublicationRehearsalId"));
+            var agent = processes.runAgent(Rehearsal.class.getName(),
+                    processes.migration("20261204_supervised_publication_workflow.sql").toString());
+            boolean completed = agent.waitFor(80, TimeUnit.SECONDS);
+            assertThat(completed && agent.exitValue() == 0).withFailMessage(
+                    "Publication fixture failed (%s). Agent:%n%s%nMarketing:%n%s",
+                    completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"), processes.log("publication")).isTrue();
+            assertThat(processes.directory.resolve("publication/error")).doesNotExist();
+        }
+    }
+
+    /** TLS trust and direct endpoint configuration stay in the isolated Supervisor JVM. */
+    public static final class Rehearsal {
+        private static final long DEPARTMENT = 17;
+        private static final String SESSION = "offline-publication-session";
+        private static final String RUN = "offline-publication";
+        private static final String TIMEOUT_RUN = "offline-publication-timeout";
+        private static final String REVIEW_RUN = "offline-review";
+        private static final String RESEND_RUN = "offline-resend";
+        private static final String DUPLICATE_RUN = "offline-duplicate-target";
+        private static final String CONTENT_HASH = "a".repeat(64);
+        private static final List<String> PERMISSIONS = List.of(PUBLICATION_PREPARE, PUBLICATION_PUBLISH, PUBLICATION_READ);
+        private final ObjectMapper json = new ObjectMapper();
+        private final Path provider;
+        private final KeyPair authority;
+        private final LocalDraftBoundAuthorization authorization;
+        private final SupervisedWorkflowTransport transport;
+        private final JdbcTemplate jdbc;
+        private final OrchestrationStore hashes;
+        private final DataSourceTransactionManager manager;
+        private SupervisedPublicationCoordinator lane;
+
+        private Rehearsal(Path work, JdbcTemplate jdbc) throws Exception {
+            provider = work.resolve("publication");
+            String endpoint = LocalDraftProcesses.endpoint(provider);
+            System.setProperty("javax.net.ssl.trustStore", work.resolve("trust.p12").toString());
+            System.setProperty("javax.net.ssl.trustStorePassword", Objects.requireNonNull(System.getenv("LOCAL_DRAFT_TLS_SECRET")));
+            System.setProperty("javax.net.ssl.trustStoreType", "PKCS12");
+            String publicKey = Files.readString(work.resolve("authority.pub"));
+            authority = new KeyPair(ServiceIdentityCrypto.decodePublicKey(publicKey),
+                    ServiceIdentityCrypto.loadPrivateKey(work.resolve("authority.pem")));
+            authorization = signedDepartment(DEPARTMENT);
+            var properties = new AgentAuthorizationProperties();
+            properties.setEnabled(true);
+            properties.setKeyId(CALLER_KEY_ID);
+            properties.setPrivateKeyPath(work.resolve("caller.pem").toString());
+            properties.setPublicKey(Files.readString(work.resolve("caller.pub")));
+            properties.setAuthorityPublicKeys(Map.of(AUTH_KEY_ID, publicKey));
+            properties.validate();
+            var environment = new StandardEnvironment();
+            environment.getPropertySources().remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
+            transport = new SupervisedWorkflowTransport(json, properties, new A2aBeaconAuthentication(environment), "", endpoint);
+            assertThat(transport.publicationConfigured()).isTrue();
+            assertThat(transport.configured()).as("no Listing endpoint is configured for publishing").isFalse();
+            this.jdbc = jdbc;
+            hashes = new OrchestrationStore(jdbc, json);
+            manager = new DataSourceTransactionManager(jdbc.getDataSource());
+            lane = coordinator(Clock.systemUTC());
+        }
+
+        public static void main(String[] args) throws Exception {
+            if (args.length != 2) throw new IllegalArgumentException("Expected fixture directory and Supervisor migration");
+            var database = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
+            try {
+                var jdbc = new JdbcTemplate(database);
+                jdbc.execute("SET MODE MySQL");
+                new ResourceDatabasePopulator(new FileSystemResource(args[1])).execute(database);
+                var rehearsal = new Rehearsal(Path.of(args[0]), jdbc);
+                rehearsal.publishAfterScanAndRecoverLostResponse();
+                rehearsal.channelTimeoutRequiresManualReviewAndNewConfirmation();
+                rehearsal.aSeparateRunCannotRepublishAnAlreadySentTarget();
+                rehearsal.verifiedPublishedDoesNotRewriteOrResendAnUnknownAttempt();
+                var positive = rehearsal.openThreeTargets("mwd-triad", true);
+                var negative = rehearsal.openThreeTargets("mwd-triad-negative", false);
+                rehearsal.newImageRequiresANewApprovedPlanLinkedToTheOriginalAttempt();
+                rehearsal.checkThreeTargets(positive, true);
+                rehearsal.checkThreeTargets(negative, false);
+                rehearsal.licensedReviewCannotPrepareForADifferentAccount();
+            } finally {
+                database.shutdown();
+            }
+        }
+
+        private void licensedReviewCannotPrepareForADifferentAccount() throws Exception {
+            var before = evidence();
+            var rejected = commandAs(43, "offline-wrong-licensed-target", "prepare", prepare());
+            assertStatus(rejected, "FAILED");
+            var after = evidence();
+            assertThat(after.path("attempts")).isEqualTo(before.path("attempts"));
+        }
+
+        private void publishAfterScanAndRecoverLostResponse() throws Exception {
+            var prepared = command(RUN, "prepare", prepare());
+            assertStatus(prepared, "WAITING_CONFIRMATION");
+            assertThat(prepared.at("/plan/target/platform").asText()).isEqualTo("XIAOHONGSHU");
+            assertThat(prepared.at("/plan/target/accountId").asText()).isEqualTo("7");
+            assertThat(prepared.at("/plan/target/departmentId").asText()).isEqualTo("17");
+            assertThat(prepared.at("/plan/approvedDraft/approvalId").asText()).isEqualTo("fixture-draft-approval");
+            assertThat(prepared.at("/plan/approvedDraft/draft/body").asText()).isEqualTo("Frozen offline publication copy");
+            assertThat(prepared.has("receipt")).isFalse();
+            var initial = evidence();
+            assertCounts(initial, 1, 1, 0, 0, 0);
+            assertThat(initial.path("attempts")).isEmpty();
+
+            var firstClick = decision("PUBLISH", prepared);
+            var expiry = Instant.parse(prepared.at("/approval/expiresAt").asText());
+            lane = coordinator(Clock.fixed(expiry, ZoneOffset.UTC));
+            assertStatus(read(RUN), "APPROVAL_EXPIRED");
+            assertThatThrownBy(() -> command(RUN, "expired-click", firstClick)).hasMessage("PUBLICATION_APPROVAL_NOT_CURRENT");
+            lane = coordinator(Clock.systemUTC());
+            assertThat(read(RUN)).isEqualTo(prepared);
+            assertThatThrownBy(() -> command(signedDepartment(18), 18, RUN, "other-department", firstClick))
+                    .hasMessage("PUBLICATION_NOT_FOUND");
+            assertThat(evidence()).isEqualTo(initial);
+
+            var qr = command(RUN, "first-click", firstClick);
+            assertStatus(qr, "WAITING_LOGIN");
+            assertThat(qr.at("/login/qrRef").asText()).isEqualTo("offline-opaque-qr");
+            assertThat(qr.path("plan")).isEqualTo(prepared.path("plan"));
+            var waiting = evidence();
+            assertCounts(waiting, 2, 2, 1, 1, 0);
+            assertThat(waiting.path("attempts")).isEmpty();
+
+            Files.createFile(provider.resolve("channel-ready"));
+            var checked = command(RUN, "check-login", decision("CHECK_LOGIN", qr));
+            assertStatus(checked, "WAITING_CONFIRMATION");
+            assertThat(checked.path("plan")).isEqualTo(prepared.path("plan"));
+            assertThat(checked.at("/approval/approvalId")).isNotEqualTo(prepared.at("/approval/approvalId"));
+            assertThat(checked.has("login") || checked.has("receipt")).isFalse();
+            var afterLogin = evidence();
+            assertCounts(afterLogin, 3, 3, 2, 1, 0);
+            assertThat(afterLogin.path("attempts")).isEmpty();
+            assertThatThrownBy(() -> command(RUN, "stale-click", firstClick)).hasMessage("PUBLICATION_APPROVAL_NOT_CURRENT");
+            assertStatus(command(RUN, "first-click", firstClick), "COMMAND_RECORDED");
+            assertThat(evidence()).isEqualTo(afterLogin);
+
+            var freshClick = decision("PUBLISH", checked);
+            Files.createFile(provider.resolve("drop-delivery-response"));
+            assertThatThrownBy(() -> command(RUN, "fresh-click", freshClick))
+                    .isInstanceOf(SupervisedWorkflowTransport.TransportException.class);
+            assertThat(provider.resolve("drop-delivery-response")).doesNotExist();
+            var afterDrop = evidence();
+            assertCounts(afterDrop, 4, 4, 3, 1, 1);
+            assertThat(afterDrop.path("attempts")).hasSize(1);
+            var attempt = afterDrop.at("/attempts/0");
+            var pending = storedCommand(RUN, "fresh-click");
+            assertThat(pending.response()).isNull();
+            assertAttempt(attempt, checked, pending, RUN, "SUCCEEDED");
+            assertThat(attempt.path("externalId").asText()).isEqualTo("offline-post-1");
+
+            lane = coordinator(Clock.systemUTC()); // New coordinator and store, same Supervisor H2 data.
+            var recovery = read(RUN);
+            assertStatus(recovery, "RECOVERY_REQUIRED");
+            assertThat(recovery.path("recoveryRequestId").asText()).isEqualTo("fresh-click");
+            assertThatThrownBy(() -> command(RUN, "duplicate-new-key", freshClick)).hasMessage("PUBLICATION_COMMAND_BUSY");
+            assertThatThrownBy(() -> command(RUN, "fresh-click", freshClick.deepCopy().put("approvalId", "changed")))
+                    .hasMessage("PUBLICATION_REQUEST_CONFLICT");
+            assertThat(evidence()).isEqualTo(afterDrop);
+
+            var complete = command(RUN, recovery.path("recoveryRequestId").asText(), freshClick);
+            assertStatus(complete, "SUCCEEDED");
+            var persisted = storedCommand(RUN, "fresh-click");
+            assertThat(persisted.outbound()).isEqualTo(pending.outbound());
+            assertThat(persisted.response().path("inReplyTo")).isEqualTo(pending.outbound().path("messageId"));
+            assertReceipt(complete, attempt, checked);
+            var recovered = evidence();
+            assertCounts(recovered, 5, 4, 3, 1, 1); // Fresh signed SDK task; same Marketing command/attempt, no provider I/O.
+            assertThat(recovered.path("attempts")).isEqualTo(afterDrop.path("attempts"));
+            assertThat(command(RUN, "fresh-click", freshClick)).isEqualTo(complete);
+            assertThat(read(RUN)).isEqualTo(complete);
+            assertThatThrownBy(() -> command(RUN, "second-new-key", freshClick)).hasMessage("PUBLICATION_APPROVAL_NOT_CURRENT");
+            assertThat(evidence()).isEqualTo(recovered);
+        }
+
+        private void channelTimeoutRequiresManualReviewAndNewConfirmation() throws Exception {
+            var prepared = command(TIMEOUT_RUN, "prepare", prepare("mwd-timeout"));
+            assertStatus(prepared, "WAITING_CONFIRMATION");
+            Files.createFile(provider.resolve("channel-timeout"));
+            var click = decision("PUBLISH", prepared);
+            var unknown = command(TIMEOUT_RUN, "click", click);
+            assertStatus(unknown, "OUTCOME_UNKNOWN");
+            assertThat(unknown.at("/receipt/externalPublishId").isMissingNode()).isTrue();
+            var proof = evidence();
+            assertCounts(proof, 7, 6, 4, 1, 2);
+            assertThat(proof.path("attempts")).hasSize(2);
+            var attempt = proof.at("/attempts/1");
+            assertAttempt(attempt, prepared, storedCommand(TIMEOUT_RUN, "click"), TIMEOUT_RUN, "OUTCOME_UNKNOWN");
+            assertThat(attempt.path("externalId").isNull()).isTrue();
+            assertReceipt(unknown, attempt, prepared);
+            assertThat(command(TIMEOUT_RUN, "click", click)).isEqualTo(unknown);
+            assertThat(proof.path("corrections")).isEmpty();
+            assertThat(evidence()).isEqualTo(proof);
+
+            String reason = "Reviewed the offline account; no matching post was found";
+            var mark = json.createObjectNode().put("type", "MARK_NOT_PUBLISHED").put("reason", reason)
+                    .put("attemptId", attempt.path("attemptId").textValue())
+                    .put("expectedAttemptVersion", attempt.path("attemptVersion").longValue());
+            var marked = command(REVIEW_RUN, "mark", mark);
+            assertStatus(marked, "NOT_PUBLISHED");
+            var correction = marked.path("correction");
+            assertThat(correction.path("operatorUserId").asText()).isEqualTo(ACTOR);
+            assertThat(correction.path("reason").asText()).isEqualTo(reason);
+            assertThat(correction.path("previousStatus").asText()).isEqualTo("OUTCOME_UNKNOWN");
+            assertThat(correction.path("decision").asText()).isEqualTo("NOT_PUBLISHED");
+            assertThat(correction.path("plan")).isEqualTo(prepared.at("/plan/ref"));
+            var afterReview = evidence();
+            assertCounts(afterReview, 8, 6, 4, 1, 2);
+            assertThat(afterReview.path("attempts")).isEqualTo(proof.path("attempts"));
+            assertThat(afterReview.path("corrections")).hasSize(1);
+            var stored = afterReview.at("/corrections/0");
+            for (String field : List.of("correctionId", "attemptId", "attemptVersion", "previousStatus", "decision",
+                    "operatorUserId", "reason", "recordedAt")) {
+                assertThat(stored.path(field)).as("durable correction %s", field).isEqualTo(correction.path(field));
+            }
+            assertThat(stored.path("resendAttemptId").isNull()).isTrue();
+            assertThat(command(REVIEW_RUN, "mark", mark)).isEqualTo(marked);
+            assertThat(evidence()).isEqualTo(afterReview);
+
+            Files.delete(provider.resolve("channel-timeout"));
+            var resend = command(RESEND_RUN, "prepare", json.createObjectNode().put("type", "PREPARE_RESEND")
+                    .put("correctionId", correction.path("correctionId").textValue()));
+            assertStatus(resend, "WAITING_CONFIRMATION");
+            assertThat(resend.path("plan")).isEqualTo(prepared.path("plan"));
+            assertThat(resend.path("correction")).isEqualTo(correction);
+            assertThat(resend.at("/approval/allowedDecisions/0").asText()).isEqualTo("REPUBLISH");
+            var ready = evidence();
+            assertCounts(ready, 9, 7, 4, 1, 2);
+            assertThat(ready.path("corrections")).isEqualTo(afterReview.path("corrections"));
+            assertThat(ready.path("attempts")).isEqualTo(afterReview.path("attempts"));
+            assertThatThrownBy(() -> command(RESEND_RUN, "old-click", decision("REPUBLISH", prepared)))
+                    .hasMessage("PUBLICATION_APPROVAL_NOT_CURRENT");
+            assertThat(evidence()).isEqualTo(ready);
+
+            var republish = decision("REPUBLISH", resend);
+            var republished = command(RESEND_RUN, "republish", republish);
+            assertStatus(republished, "SUCCEEDED");
+            var delivered = evidence();
+            assertCounts(delivered, 10, 8, 5, 1, 3);
+            assertThat(delivered.path("attempts")).hasSize(3);
+            var newAttempt = delivered.at("/attempts/2");
+            assertAttempt(newAttempt, resend, storedCommand(RESEND_RUN, "republish"), RESEND_RUN, "SUCCEEDED");
+            assertReceipt(republished, newAttempt, resend);
+            assertThat(republished.at("/receipt/previousAttemptId")).isEqualTo(attempt.path("attemptId"));
+            assertThat(newAttempt.path("attemptId")).isNotEqualTo(attempt.path("attemptId"));
+            assertThat(delivered.at("/attempts/1")).isEqualTo(attempt);
+            assertThat(delivered.at("/corrections/0/resendAttemptId")).isEqualTo(newAttempt.path("attemptId"));
+            assertThat(read(TIMEOUT_RUN)).isEqualTo(unknown);
+            assertThat(command(RESEND_RUN, "republish", republish)).isEqualTo(republished);
+            assertThat(evidence()).isEqualTo(delivered);
+        }
+
+        private void aSeparateRunCannotRepublishAnAlreadySentTarget() throws Exception {
+            var before = evidence();
+            var prepared = command(DUPLICATE_RUN, "prepare", prepare());
+            assertStatus(prepared, "WAITING_CONFIRMATION");
+            var click = decision("PUBLISH", prepared);
+            var blocked = command(DUPLICATE_RUN, "click", click);
+            assertStatus(blocked, "FAILED");
+            assertThat(blocked.path("failureCode").asText()).isEqualTo("PUBLICATION_TARGET_ALREADY_SENT");
+            assertThat(blocked.has("receipt")).isFalse();
+            assertThat(read(DUPLICATE_RUN)).isEqualTo(blocked);
+            assertThat(command(DUPLICATE_RUN, "click", click)).isEqualTo(blocked);
+            var after = evidence();
+            assertThat(after.path("loginChecks")).isEqualTo(before.path("loginChecks"));
+            assertThat(after.path("sends")).isEqualTo(before.path("sends"));
+            assertThat(after.path("attempts")).isEqualTo(before.path("attempts"));
+            assertThat(after.path("corrections")).isEqualTo(before.path("corrections"));
+        }
+
+        private void verifiedPublishedDoesNotRewriteOrResendAnUnknownAttempt() throws Exception {
+            String originalRun = "offline-verify-origin";
+            String reviewRun = "offline-verify-review";
+            var input = prepare("mwd-verification");
+            var prepared = command(originalRun, "prepare", input);
+            Files.createFile(provider.resolve("channel-timeout"));
+            var click = decision("PUBLISH", prepared);
+            var unknown = command(originalRun, "click", click);
+            assertStatus(unknown, "OUTCOME_UNKNOWN");
+            Files.delete(provider.resolve("channel-timeout"));
+            var original = unknown.path("receipt");
+            String id = original.path("attemptId").asText();
+            var before = evidence();
+            var verify = json.createObjectNode().put("type", "MARK_PUBLISHED").put("attemptId", id)
+                    .put("expectedAttemptVersion", original.path("attemptVersion").longValue())
+                    .put("reason", "Manually matched the fixture post to the original account and content")
+                    .put("externalPublishId", "verified-fixture-post-1");
+            var verified = command(reviewRun, "verify", verify);
+            assertStatus(verified, "PUBLISHED_VERIFIED");
+            assertThat(verified.at("/verification/attemptId").asText()).isEqualTo(id);
+            assertThat(verified.at("/verification/previousStatus").asText()).isEqualTo("OUTCOME_UNKNOWN");
+            assertThat(verified.at("/verification/externalPublishId").asText()).isEqualTo("verified-fixture-post-1");
+            assertThat(verified.has("receipt")).isFalse();
+            assertThat(command(reviewRun, "verify", verify)).isEqualTo(verified);
+            assertThat(command(originalRun, "click", click)).isEqualTo(unknown);
+            var negative = verify.deepCopy().put("type", "MARK_NOT_PUBLISHED");
+            negative.remove("externalPublishId");
+            var denied = command("offline-verify-opposite", "mark", negative);
+            assertThat(denied.path("failureCode").asText()).isEqualTo("REQUEST_ID_CONFLICT");
+            var duplicate = command("offline-verify-duplicate", "prepare", input);
+            var blocked = command("offline-verify-duplicate", "click", decision("PUBLISH", duplicate));
+            assertThat(blocked.path("failureCode").asText()).isEqualTo("PUBLICATION_TARGET_ALREADY_SENT");
+            var after = evidence();
+            assertThat(after.path("sends")).isEqualTo(before.path("sends"));
+            assertThat(after.path("attempts")).isEqualTo(before.path("attempts"));
+            assertThat(after.path("corrections")).isEqualTo(before.path("corrections"));
+            assertThat(after.path("verifications")).hasSize(1);
+            var saved = after.at("/verifications/0");
+            for (String field : List.of("verificationId", "attemptId", "attemptVersion", "externalPublishId", "operatorUserId")) {
+                assertThat(saved.path(field)).isEqualTo(verified.path("verification").path(field));
+            }
+        }
+
+        private void newImageRequiresANewApprovedPlanLinkedToTheOriginalAttempt() throws Exception {
+            String originalRun = "offline-replace-origin";
+            String waitingRun = "offline-followup-origin";
+            var waitingInput = prepare("mwd-followup");
+            var undelivered = command(waitingRun, "prepare", waitingInput);
+            assertStatus(undelivered, "WAITING_CONFIRMATION");
+            String waitingTask = storedCommand(waitingRun, "prepare").outbound().path("messageId").asText();
+            var prep = prepare("mwd-replacement");
+            var original = command(originalRun, "prepare", prep);
+            Files.createFile(provider.resolve("channel-timeout"));
+            var originalClick = decision("PUBLISH", original);
+            var unknown = command(originalRun, "click", originalClick);
+            assertStatus(unknown, "OUTCOME_UNKNOWN");
+            Files.delete(provider.resolve("channel-timeout"));
+            var receipt = unknown.path("receipt");
+            String originalId = receipt.path("attemptId").asText();
+            var marked = command("offline-replace-review", "mark", json.createObjectNode().put("type", "MARK_NOT_PUBLISHED")
+                    .put("attemptId", originalId).put("expectedAttemptVersion", receipt.path("attemptVersion").longValue())
+                    .put("reason", "Checked the original fixture; no matching post"));
+            assertStatus(marked, "NOT_PUBLISHED");
+            var correction = marked.path("correction");
+            var resend = json.createObjectNode().put("type", "PREPARE_RESEND").put("correctionId", correction.path("correctionId").asText());
+            var wrong = resend.deepCopy();
+            wrong.set("approvedDraft", prepare().path("approvedDraft"));
+            assertStatus(command("offline-replace-wrong-scheme", "prepare", wrong), "FAILED");
+            var exact = resend.putObject("approvedDraft").put("contentId", "mwd-replacement").put("revision", 2).put("contentHash", "d".repeat(64));
+            var before = evidence();
+            assertStatus(command("offline-replace-unapproved", "prepare", resend), "FAILED");
+            // The fixture advances the image and its independent approval before the next request.
+            Files.createFile(provider.resolve("advance-approved-revision"));
+            var oldPlan = resend.deepCopy();
+            oldPlan.remove("approvedDraft");
+            var stale = command("offline-replace-stale", "prepare", oldPlan);
+            assertStatus(stale, "FAILED");
+            assertThat(stale.path("failureCode").asText()).isEqualTo("CONFIRMATION_EXPIRED");
+            var duplicate = prep.deepCopy();
+            duplicate.set("approvedDraft", exact);
+            var otherPlan = command("offline-replace-bypass", "prepare", duplicate);
+            var denied = command("offline-replace-bypass", "click", decision("PUBLISH", otherPlan));
+            assertThat(denied.path("failureCode").asText()).isEqualTo("PUBLICATION_TARGET_NEEDS_REVIEW");
+            String run = "offline-replace-successor";
+            var waiting = command(run, "prepare", resend);
+            assertStatus(waiting, "WAITING_CONFIRMATION");
+            assertThat(waiting.path("correction")).isEqualTo(correction);
+            assertThat(waiting.at("/plan/ref/planId")).isNotEqualTo(original.at("/plan/ref/planId"));
+            assertThat(waiting.at("/plan/target")).isEqualTo(original.at("/plan/target"));
+            assertThat(waiting.at("/plan/approvedDraft/draft/ref/revision").longValue()).isEqualTo(2);
+            assertThat(waiting.at("/plan/approvedDraft/draft/assetRefs/0/version").longValue()).isEqualTo(4);
+            assertThatThrownBy(() -> command(run, "stale-click", decision("REPUBLISH", original)))
+                    .hasMessage("PUBLICATION_APPROVAL_NOT_CURRENT");
+            assertThat(evidence().path("sends")).isEqualTo(before.path("sends"));
+            var click = decision("REPUBLISH", waiting);
+            var delivered = command(run, "click", click);
+            assertStatus(delivered, "SUCCEEDED");
+            assertThat(delivered.at("/receipt/previousAttemptId").asText()).isEqualTo(originalId);
+            assertThat(delivered.at("/receipt/plan")).isEqualTo(waiting.at("/plan/ref"));
+            assertThat(command(run, "click", click)).isEqualTo(delivered);
+            assertThat(command(originalRun, "click", originalClick)).isEqualTo(unknown);
+            var after = evidence();
+            assertThat(after.path("sends").intValue()).isEqualTo(before.path("sends").intValue() + 1);
+            assertThat(after.path("attempts").size()).isEqualTo(before.path("attempts").size() + 1);
+            assertThat(attempt(after, originalId)).isEqualTo(attempt(before, originalId));
+            var successor = attempt(after, delivered.at("/receipt/attemptId").asText());
+            assertThat(successor.path("rightId").asText()).isEqualTo("70fef8ca-db9f-453e-a478-9309da43b7ac");
+
+            var oldConfirmation = command(waitingRun, "click", decision("PUBLISH", undelivered));
+            assertThat(oldConfirmation.path("failureCode").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
+            var follow = waitingInput.deepCopy().put("followUpTaskId", waitingTask);
+            follow.putObject("approvedDraft").put("contentId", "mwd-followup").put("revision", 2).put("contentHash", "d".repeat(64));
+            String followRun = "offline-followup-successor";
+            var plan = command(followRun, "prepare", follow);
+            assertStatus(plan, "WAITING_CONFIRMATION");
+            assertThat(plan.at("/plan/target")).isEqualTo(undelivered.at("/plan/target"));
+            assertThat(plan.at("/plan/ref/planId")).isNotEqualTo(undelivered.at("/plan/ref/planId"));
+            assertThat(plan.at("/plan/approvedDraft/draft/assetRefs/0/version").longValue()).isEqualTo(4);
+            assertThat(evidence().path("sends")).isEqualTo(after.path("sends"));
+            var followClick = decision("PUBLISH", plan);
+            var firstDelivery = command(followRun, "click", followClick);
+            assertStatus(firstDelivery, "SUCCEEDED");
+            assertThat(firstDelivery.at("/receipt/previousAttemptId").isMissingNode()).isTrue();
+            assertThat(command(followRun, "click", followClick)).isEqualTo(firstDelivery);
+            var finalEvidence = evidence();
+            assertThat(finalEvidence.path("sends").intValue()).isEqualTo(after.path("sends").intValue() + 1);
+            assertThat(attempt(finalEvidence, firstDelivery.at("/receipt/attemptId").asText()).path("rightId").asText())
+                    .isEqualTo("70fef8ca-db9f-453e-a478-9309da43b7a9");
+        }
+
+        private ThreeTargets openThreeTargets(String scheme, boolean postedBeforeTimeout) throws Exception {
+            var initial = prepare(scheme);
+            var a = command(scheme + "-a", "prepare", initial);
+            var posted = command(scheme + "-a", "click", decision("PUBLISH", a));
+            assertStatus(posted, "SUCCEEDED");
+            var b = commandAs(43, scheme + "-b", "prepare", initial);
+            var c = commandAs(44, scheme + "-c", "prepare", initial);
+            assertThat(List.of(a, b, c)).extracting(view -> view.at("/plan/target/accountId").asText())
+                    .containsExactly("7", "8", "9");
+            assertStatus(b, "WAITING_CONFIRMATION");
+            Files.createFile(provider.resolve("channel-timeout"));
+            var postedFlag = provider.resolve("channel-posted-before-timeout");
+            if (postedBeforeTimeout) Files.createFile(postedFlag);
+            var unknown = commandAs(44, scheme + "-c", "click", decision("PUBLISH", c));
+            Files.deleteIfExists(postedFlag);
+            Files.delete(provider.resolve("channel-timeout"));
+            assertStatus(unknown, "OUTCOME_UNKNOWN");
+            var evidence = evidence();
+            String cPostId = "offline-post-" + evidence.path("sends").asInt();
+            assertThat(evidence.path("posts").has(cPostId)).isEqualTo(postedBeforeTimeout);
+            String source = storedCommand(scheme + "-b", "prepare").outbound().path("messageId").asText();
+            return new ThreeTargets(scheme, a, posted, b, source, c, unknown, cPostId);
+        }
+
+        private void checkThreeTargets(ThreeTargets triad, boolean published) throws Exception {
+            String scheme = triad.scheme();
+            var before = evidence();
+            var ref = prepare(scheme).path("approvedDraft").deepCopy();
+            ((ObjectNode) ref).put("revision", 2).put("contentHash", "d".repeat(64));
+            var next = prepare(scheme);
+            next.set("approvedDraft", ref);
+            var follow = next.deepCopy().put("followUpTaskId", triad.source());
+            var old = commandAs(43, scheme + "-b", "old-click", decision("PUBLISH", triad.b()));
+            assertThat(old.path("failureCode").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
+            assertStatus(command(scheme + "-other-owner", "prepare", follow), "FAILED");
+            var b = commandAs(43, scheme + "-new-b", "prepare", follow);
+            assertStatus(b, "WAITING_CONFIRMATION");
+            assertThat(b.at("/plan/target")).isEqualTo(triad.b().at("/plan/target"));
+            assertThat(b.at("/plan/approvedDraft/draft/assetRefs/0/version").longValue()).isEqualTo(4L);
+            var c = commandAs(44, scheme + "-blocked-c", "prepare", next);
+            var held = commandAs(44, scheme + "-blocked-c", "click", decision("PUBLISH", c));
+            assertThat(held.path("failureCode").asText()).isEqualTo("PUBLICATION_TARGET_NEEDS_REVIEW");
+            var a = command(scheme + "-blocked-a", "prepare", next);
+            assertThat(command(scheme + "-blocked-a", "click", decision("PUBLISH", a)).path("failureCode").asText())
+                    .isEqualTo("PUBLICATION_TARGET_ALREADY_SENT");
+            assertThat(evidence().path("sendsByTarget")).isEqualTo(before.path("sendsByTarget"));
+            var bClick = decision("PUBLISH", b);
+            var delivered = commandAs(43, scheme + "-new-b", "click", bClick);
+            assertStatus(delivered, "SUCCEEDED");
+            assertThat(commandAs(43, scheme + "-new-b", "click", bClick)).isEqualTo(delivered);
+
+            var originalC = triad.unknown().path("receipt");
+            String cAttempt = originalC.path("attemptId").asText();
+            var review = json.createObjectNode().put("attemptId", cAttempt)
+                    .put("expectedAttemptVersion", originalC.path("attemptVersion").longValue())
+                    .put("reason", "Checked the original channel fixture and its frozen image");
+            if (published) {
+                review.put("type", "MARK_PUBLISHED").put("externalPublishId", triad.cPostId());
+                assertStatus(commandAs(44, scheme + "-review", "mark", review), "PUBLISHED_VERIFIED");
+                var afterReview = commandAs(44, scheme + "-verified-c", "prepare", next);
+                assertThat(commandAs(44, scheme + "-verified-c", "click", decision("PUBLISH", afterReview))
+                        .path("failureCode").asText()).isEqualTo("PUBLICATION_TARGET_ALREADY_SENT");
+            } else {
+                review.put("type", "MARK_NOT_PUBLISHED");
+                var corrected = commandAs(44, scheme + "-review", "mark", review);
+                assertStatus(corrected, "NOT_PUBLISHED");
+                var resend = json.createObjectNode().put("type", "PREPARE_RESEND")
+                        .put("correctionId", corrected.at("/correction/correctionId").asText());
+                resend.set("approvedDraft", ref);
+                var fresh = commandAs(44, scheme + "-new-c", "prepare", resend);
+                assertStatus(fresh, "WAITING_CONFIRMATION");
+                assertThat(fresh.at("/plan/target")).isEqualTo(triad.c().at("/plan/target"));
+                var click = decision("REPUBLISH", fresh);
+                var result = commandAs(44, scheme + "-new-c", "click", click);
+                assertStatus(result, "SUCCEEDED");
+                assertThat(result.at("/receipt/previousAttemptId").asText()).isEqualTo(cAttempt);
+                assertThat(commandAs(44, scheme + "-new-c", "click", click)).isEqualTo(result);
+            }
+            var after = evidence();
+            assertThat(sendCount(after, 7)).isEqualTo(sendCount(before, 7));
+            assertThat(sendCount(after, 8)).isEqualTo(sendCount(before, 8) + 1);
+            assertThat(sendCount(after, 9)).isEqualTo(sendCount(before, 9) + (published ? 0 : 1));
+            String aAttempt = triad.posted().at("/receipt/attemptId").asText();
+            assertThat(noticeRecipients(before, scheme)).containsExactly(42L);
+            if (published) assertThat(noticeRecipients(after, scheme)).containsExactlyInAnyOrder(42L, 44L);
+            else assertThat(noticeRecipients(after, scheme)).containsExactly(42L);
+            assertThat(after.path("imageNotices").findValuesAsText("attemptId")).contains(aAttempt);
+            assertThat(after.path("imageNotices").findValuesAsText("attemptId").contains(cAttempt)).isEqualTo(published);
+            assertThat(attempt(after, aAttempt)).isEqualTo(attempt(before, aAttempt));
+            assertThat(attempt(after, cAttempt)).isEqualTo(attempt(before, cAttempt));
+            String originalPost = triad.posted().at("/receipt/externalPublishId").asText();
+            assertThat(after.path("posts").path(originalPost)).isEqualTo(triad.a().at("/plan/approvedDraft/draft"));
+            assertThat(after.path("posts").path(triad.cPostId())).isEqualTo(before.path("posts").path(triad.cPostId()));
+            if (published) assertThat(after.path("posts").path(triad.cPostId())).isEqualTo(triad.c().at("/plan/approvedDraft/draft"));
+            assertThat(command(scheme + "-a", "click", decision("PUBLISH", triad.a()))).isEqualTo(triad.posted());
+            assertThat(commandAs(44, scheme + "-c", "click", decision("PUBLISH", triad.c()))).isEqualTo(triad.unknown());
+        }
+
+        private JsonNode commandAs(long actor, String run, String request, ObjectNode input) throws Exception {
+            String id = Long.toString(actor);
+            var issuer = new LocalDraftBoundAuthorization(authority, id, SESSION, PERMISSIONS,
+                    Map.of(AuthzContract.DEPARTMENT_IDENTITY, DEPARTMENT));
+            var action = SupervisedPublicationCoordinator.Action.valueOf(input.path("type").asText());
+            String hash = AgentExecutionBindingCoordinator.publicationExecutionHash(hashes, id, DEPARTMENT, run, SESSION, request, input);
+            try (var ignored = issuer.open(run, request, hash, List.of(action.operation()))) {
+                return lane.command(id, DEPARTMENT, run, SESSION, request, input);
+            }
+        }
+
+        private static List<Long> noticeRecipients(JsonNode evidence, String scheme) {
+            var recipients = new java.util.ArrayList<Long>();
+            for (var row : evidence.path("imageNotices")) {
+                if (scheme.equals(row.path("contentId").asText())) recipients.add(row.path("recipient").asLong());
+            }
+            return recipients;
+        }
+
+        private static int sendCount(JsonNode evidence, long account) {
+            return evidence.path("sendsByTarget").path(Long.toString(account)).asInt();
+        }
+
+        private record ThreeTargets(String scheme, JsonNode a, JsonNode posted, JsonNode b, String source,
+                                    JsonNode c, JsonNode unknown, String cPostId) { }
+
+        private static JsonNode attempt(JsonNode evidence, String id) {
+            for (var row : evidence.path("attempts")) if (id.equals(row.path("attemptId").asText())) return row;
+            throw new AssertionError("Expected exact fixture attempt");
+        }
+
+        private void assertAttempt(JsonNode attempt, JsonNode view, SupervisedPublicationStore.Command command,
+                                   String run, String status) {
+            assertThat(attempt.path("runId").asText()).isEqualTo(run);
+            assertThat(attempt.path("messageId")).isEqualTo(command.outbound().path("messageId"));
+            assertThat(attempt.path("snapshotHash")).isEqualTo(view.at("/plan/ref/snapshotHash"));
+            assertThat(attempt.path("imageId")).isEqualTo(view.at("/plan/approvedDraft/draft/assetRefs/0/assetId"));
+            assertThat(attempt.path("imageVersion")).isEqualTo(view.at("/plan/approvedDraft/draft/assetRefs/0/version"));
+            String expectedRight = run.equals(RUN) ? "70fef8ca-db9f-453e-a478-9309da43b7af" : "70fef8ca-db9f-453e-a478-9309da43b7aa";
+            assertThat(attempt.path("rightId").asText()).isEqualTo(expectedRight);
+            assertThat(attempt.path("actorId").asLong()).isEqualTo(42);
+            assertThat(attempt.path("departmentId").asLong()).isEqualTo(DEPARTMENT);
+            assertThat(attempt.path("accountId").asLong()).isEqualTo(7);
+            assertThat(attempt.path("bindingVersion").asLong()).isEqualTo(2);
+            assertThat(attempt.path("draftRevision").asLong()).isEqualTo(1);
+            assertThat(attempt.path("attemptVersion").asLong()).isEqualTo(3);
+            assertStatus(attempt, status);
+        }
+
+        private void assertReceipt(JsonNode result, JsonNode attempt, JsonNode view) {
+            assertThat(result.at("/receipt/plan")).isEqualTo(view.at("/plan/ref"));
+            for (String field : List.of("attemptId", "receiptId", "attemptVersion", "status", "recordedAt")) {
+                assertThat(result.path("receipt").path(field)).as("durable %s", field).isEqualTo(attempt.path(field));
+            }
+            if (!attempt.path("externalId").isNull()) {
+                assertThat(result.at("/receipt/externalPublishId")).isEqualTo(attempt.path("externalId"));
+            }
+        }
+
+        private static void assertStatus(JsonNode result, String status) {
+            assertThat(result.path("status").asText()).as("status of %s", result).isEqualTo(status);
+        }
+
+        private static void assertCounts(JsonNode result, int tasks, int receipts, int logins, int qrs, int sends) {
+            assertThat(result.path("verifiedTasks").asInt(-1)).as("signed SDK tasks").isEqualTo(tasks);
+            assertThat(result.path("receipts").asInt(-1)).as("Marketing command receipts").isEqualTo(receipts);
+            assertThat(result.path("loginChecks").asInt(-1)).as("channel login checks").isEqualTo(logins);
+            assertThat(result.path("qrRequests").asInt(-1)).as("channel QR requests").isEqualTo(qrs);
+            assertThat(result.path("sends").asInt(-1)).as("channel sends").isEqualTo(sends);
+        }
+
+        private JsonNode evidence() throws Exception {
+            return json.readTree(Files.readString(provider.resolve("evidence.json")));
+        }
+
+        private SupervisedPublicationCoordinator coordinator(Clock clock) {
+            return new SupervisedPublicationCoordinator(new SupervisedPublicationStore(jdbc, json, manager), hashes, json, transport, clock);
+        }
+
+        private SupervisedPublicationStore.Command storedCommand(String run, String request) {
+            return new SupervisedPublicationStore(jdbc, json, manager).command(run, request);
+        }
+
+        private LocalDraftBoundAuthorization signedDepartment(long department) {
+            return new LocalDraftBoundAuthorization(authority, ACTOR, SESSION, PERMISSIONS,
+                    Map.of(AuthzContract.DEPARTMENT_IDENTITY, department));
+        }
+
+        private JsonNode read(String run) throws Exception {
+            try (var ignored = authorization.open(run, "read", CONTENT_HASH, List.of(PUBLICATION_READ))) {
+                return lane.get(ACTOR, DEPARTMENT, run);
+            }
+        }
+
+        private JsonNode command(String run, String request, ObjectNode input) throws Exception {
+            return command(authorization, DEPARTMENT, run, request, input);
+        }
+
+        private JsonNode command(LocalDraftBoundAuthorization issuer, long department, String run,
+                                 String request, ObjectNode input) throws Exception {
+            var action = SupervisedPublicationCoordinator.Action.valueOf(input.path("type").asText());
+            String hash = AgentExecutionBindingCoordinator.publicationExecutionHash(hashes, ACTOR, department, run, SESSION, request, input);
+            try (var ignored = issuer.open(run, request, hash, List.of(action.operation()))) {
+                return lane.command(ACTOR, department, run, SESSION, request, input);
+            }
+        }
+
+        private ObjectNode prepare() {
+            return prepare("mwd-publication");
+        }
+
+        private ObjectNode prepare(String contentId) {
+            var input = json.createObjectNode().put("type", "PREPARE").put("platform", "XIAOHONGSHU");
+            input.putObject("approvedDraft").put("contentId", contentId).put("revision", 1).put("contentHash", CONTENT_HASH);
+            return input;
+        }
+
+        private ObjectNode decision(String type, JsonNode view) {
+            var input = json.createObjectNode().put("type", type).put("approvalId", view.at("/approval/approvalId").textValue());
+            input.set("subject", view.at("/approval/subject"));
+            return input;
+        }
+    }
+}

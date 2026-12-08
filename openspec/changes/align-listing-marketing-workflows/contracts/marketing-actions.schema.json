@@ -29,6 +29,35 @@
       "result": { "$ref": "#/$defs/ApprovedDraft" },
       "waitingHumanActionIds": ["marketing.review-draft", "marketing.resolve-draft-price"]
     },
+    "marketing.draft.submit-with-images": {
+      "contractVersion": "1.0",
+      "description": "仅站内草稿送审。确认时发现价格变化须另存新版文案并重新选图送审（DRAFT_IMAGE_RESUBMIT_REQUIRED），不复用原审核或发布用权。",
+      "request": { "$ref": "#/$defs/ImageDraftSubmitInput" },
+      "result": { "$ref": "#/$defs/ApprovedImageDraft" },
+      "waitingHumanActionIds": ["marketing.review-draft"],
+      "waitingHumanViewOverrides": {
+        "marketing.review-draft": { "$ref": "#/$defs/ImageDraftReviewView" }
+      }
+    },
+    "marketing.draft.refresh-images": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/DraftRefreshImagesInput" },
+      "result": { "$ref": "#/$defs/DraftRevision" }
+    },
+    "marketing.draft.submit-with-licensed-images": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/LicensedImageDraftSubmitInput" },
+      "result": { "$ref": "#/$defs/ApprovedImageDraft" },
+      "waitingHumanActionIds": ["marketing.review-draft"],
+      "waitingHumanViewOverrides": {
+        "marketing.review-draft": { "$ref": "#/$defs/LicensedImageDraftReviewView" }
+      }
+    },
+    "marketing.draft.replace-images": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/DraftReplaceImagesInput" },
+      "result": { "$ref": "#/$defs/DraftRevision" }
+    },
     "marketing.publish.prepare": {
       "contractVersion": "1.0",
       "request": {
@@ -50,6 +79,11 @@
       "result": {
         "$ref": "#/$defs/PublicationCorrection"
       }
+    },
+    "marketing.publish.mark-published": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/MarkPublishedInput" },
+      "result": { "$ref": "#/$defs/PublicationVerification" }
     },
     "marketing.publish.republish": {
       "contractVersion": "1.0",
@@ -577,6 +611,22 @@
       },
       "additionalProperties": false
     },
+    "DraftRefreshImagesInput": {
+      "type": "object",
+      "required": ["draft"],
+      "properties": { "draft": { "$ref": "#/$defs/DraftRevisionRef" } },
+      "additionalProperties": false
+    },
+    "DraftReplaceImagesInput": {
+      "description": "在原草稿上显式提交完整的替换图版。追加工作修订，保留原审核与计划；本动作不送审，也不赋予营销发布权。",
+      "type": "object",
+      "required": ["draft", "replacementAssets"],
+      "properties": {
+        "draft": { "$ref": "#/$defs/DraftRevisionRef" },
+        "replacementAssets": { "$ref": "#/$defs/ExactPrivateAssetRefs", "maxItems": 9 }
+      },
+      "additionalProperties": false
+    },
     "DraftSubmitInput": {
       "type": "object",
       "required": ["draft", "selectedAssets"],
@@ -585,6 +635,61 @@
         "selectedAssets": { "$ref": "#/$defs/NoAssets" }
       },
       "additionalProperties": false
+    },
+    "ExactPrivateAssetRefs": {
+      "description": "不可为空；每个 assetId 只允许出现一次（由服务端核实）。排列顺序即审核时的素材顺序。",
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/AssetVersionRef",
+        "properties": {
+          "assetId": { "type": "string", "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+          "version": { "maximum": 9223372036854775807 }
+        }
+      }
+    },
+    "ImageDraftSubmitInput": {
+      "description": "selectedAssets 必须与当前草稿修订上已明确选用且仍为操作者私有当前发布版的完整集合一致；请求中的 ID、版本和摘要本身不证明选用或可用性。",
+      "type": "object", "additionalProperties": false, "required": ["draft", "selectedAssets"],
+      "properties": {
+        "draft": { "$ref": "#/$defs/DraftRevisionRef" },
+        "selectedAssets": { "$ref": "#/$defs/ExactPrivateAssetRefs" }
+      }
+    },
+    "LicensedPublicationTarget": {
+      "type": "object", "additionalProperties": false, "required": ["accountId", "bindingVersion"],
+      "properties": {
+        "accountId": { "type": "string", "pattern": "^[1-9][0-9]{0,18}$" },
+        "bindingVersion": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 }
+      }
+    },
+    "LicensedImageDraftSubmitInput": {
+      "description": "目标须对应当前有效账号绑定。服务端仅对已记录的选图按当前精确图版及目标验权；请求不授予用权。",
+      "type": "object", "additionalProperties": false, "required": ["draft", "selectedAssets", "publicationTarget"],
+      "properties": {
+        "draft": { "$ref": "#/$defs/DraftRevisionRef" },
+        "selectedAssets": { "$ref": "#/$defs/ExactPrivateAssetRefs", "maxItems": 9 },
+        "publicationTarget": { "$ref": "#/$defs/LicensedPublicationTarget" }
+      }
+    },
+    "LicensedImageDraftReviewView": {
+      "type": "object", "additionalProperties": false, "required": ["draft", "publicationTarget"],
+      "properties": {
+        "draft": { "$ref": "#/$defs/ImageDraftRevision" },
+        "publicationTarget": { "$ref": "#/$defs/LicensedPublicationTarget" }
+      }
+    },
+    "ImageDraftRevision": {
+      "$ref": "#/$defs/DraftRevision",
+      "properties": { "assetRefs": { "$ref": "#/$defs/ExactPrivateAssetRefs" } }
+    },
+    "ImageDraftReviewView": {
+      "$ref": "#/$defs/DraftReviewView",
+      "properties": { "draft": { "$ref": "#/$defs/ImageDraftRevision" } }
+    },
+    "ApprovedImageDraft": {
+      "description": "站内草稿审核回执，不表示获得对外发布用权，不建发布计划也不执行渠道发布。",
+      "$ref": "#/$defs/ApprovedDraft",
+      "properties": { "draft": { "$ref": "#/$defs/ImageDraftRevision" } }
     },
     "UpdateDraftPriceAnswers": {
       "type": "object",
@@ -698,6 +803,10 @@
         },
         "platform": {
           "const": "XIAOHONGSHU"
+        },
+        "followUpTaskId": {
+          "$ref": "urn:bkanent:agent:supervised-workflow:1.0#/$defs/Id",
+          "description": "仅用于定位原未交付目标的营销逻辑任务（非 SDK Task ID）。仍须提供确切且独立获审的新修订；引用不授予权限，也不复用原发布确认。"
         }
       },
       "additionalProperties": false
@@ -930,8 +1039,48 @@
       },
       "additionalProperties": false
     },
+    "ExternalPublicationEvidenceId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,128}(?![\\s\\S])"
+    },
+    "PublicationVerificationReason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "pattern": "\\S",
+      "not": { "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]" }
+    },
+    "MarkPublishedInput": {
+      "type": "object",
+      "required": ["attemptId", "expectedAttemptVersion", "reason", "externalPublishId"],
+      "properties": {
+        "attemptId": { "$ref": "#/$defs/Id" },
+        "expectedAttemptVersion": { "$ref": "#/$defs/Version" },
+        "reason": { "$ref": "#/$defs/PublicationVerificationReason" },
+        "externalPublishId": { "$ref": "#/$defs/ExternalPublicationEvidenceId" }
+      },
+      "additionalProperties": false
+    },
+    "PublicationVerification": {
+      "description": "对未知结果的独立人工核实记录，不是渠道回执或重发依据。",
+      "type": "object",
+      "required": ["verificationId", "attemptId", "attemptVersion", "previousStatus", "decision", "reason", "operatorUserId", "recordedAt", "plan", "externalPublishId"],
+      "properties": {
+        "verificationId": { "$ref": "#/$defs/Id" },
+        "attemptId": { "$ref": "#/$defs/Id" },
+        "attemptVersion": { "$ref": "#/$defs/Version" },
+        "previousStatus": { "const": "OUTCOME_UNKNOWN" },
+        "decision": { "const": "PUBLISHED" },
+        "reason": { "$ref": "#/$defs/PublicationVerificationReason" },
+        "operatorUserId": { "$ref": "#/$defs/Id" },
+        "recordedAt": { "$ref": "#/$defs/Timestamp" },
+        "plan": { "$ref": "#/$defs/PlanRef" },
+        "externalPublishId": { "$ref": "#/$defs/ExternalPublicationEvidenceId" }
+      },
+      "additionalProperties": false
+    },
     "RepublishInput": {
-      "description": "由原人工核对记录解析本次重发应引用的计划和尝试。",
+      "description": "由原人工核对记录关联原尝试和目标。省略已审草稿引用时使用原计划；指定精确引用时须为该引用准备新的待确认计划。",
       "type": "object",
       "required": [
         "correctionId"
@@ -939,6 +1088,9 @@
       "properties": {
         "correctionId": {
           "$ref": "#/$defs/Id"
+        },
+        "approvedDraft": {
+          "$ref": "#/$defs/DraftRevisionRef"
         }
       },
       "additionalProperties": false

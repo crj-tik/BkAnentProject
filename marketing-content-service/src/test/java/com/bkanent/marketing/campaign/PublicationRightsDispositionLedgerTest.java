@@ -1,0 +1,448 @@
+package com.bkanent.marketing.campaign;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+
+import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.ON_SITE;
+import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.DisplayState.COMPLIANT_REPLACEMENT;
+import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.DisplayState.EXACT_IMAGE;
+import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.DisplayState.EXACT_INDIVISIBLE_VERSION;
+import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.DisplayState.UNKNOWN;
+import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.Status.COVERAGE_RESTORED;
+import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.Status.IMAGE_REMOVED;
+import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.Status.MANUAL_REQUIRED;
+import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.Status.NOT_PUBLISHED;
+import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.Status.VERSION_RETAINED_HIDDEN;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class PublicationRightsDispositionLedgerTest {
+    private static final String EXTERNAL = "XIAOHONGSHU";
+    private static final String BUTTON = "display-revision-1";
+    private static final String POST = "provider-post-1";
+    private static final String IMAGE = "fcb71680-a336-4bd5-8292-a39a9e50cf1b";
+    private static final String OTHER_IMAGE = "37bca83f-e8f6-4fcc-934f-23d615f5d371";
+    private static final String CONTENT_HASH = "b".repeat(64);
+    private static final String IMAGE_HASH = "c".repeat(64);
+    private static final String PURPOSE = "SALES_PROMOTION";
+    private static final Instant PUBLISHED = Instant.parse("2026-10-30T09:01:02.123456Z");
+    private static final Instant APPROVED = PUBLISHED.minusSeconds(50);
+    private static final Instant LOST = PUBLISHED.plusSeconds(60);
+    private static final long INTERNAL_ACCOUNT = 41;
+    private static final long EXTERNAL_ACCOUNT = 42;
+    private EmbeddedDatabase database;
+    private JdbcTemplate jdbc;
+    private TransactionTemplate transactions;
+    private PublicationRightsDispositionLedger ledger;
+
+    @BeforeEach
+    void setUp() {
+        database = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:campaign/department-publication-authority-fixture.sql").build();
+        jdbc = new JdbcTemplate(database);
+        jdbc.execute("SET MODE MySQL");
+        migration("delivery");
+        migration("review");
+        migration("disposition");
+        migration("disposition");
+        transactions = new TransactionTemplate(new JdbcTransactionManager(database));
+        ledger = new PublicationRightsDispositionLedger(jdbc);
+        jdbc.update("INSERT INTO marketing_campaign_account VALUES (?,?,'site-one','REAL',1)", INTERNAL_ACCOUNT, ON_SITE);
+        jdbc.update("INSERT INTO marketing_campaign_account VALUES (?,?,'ext-one','REAL',1)", EXTERNAL_ACCOUNT, EXTERNAL);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (?,8,'site-one','ep-site',1),(?,8,'ext-one','ep-ext',1)
+                """, INTERNAL_ACCOUNT, EXTERNAL_ACCOUNT);
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (database != null) database.shutdown();
+    }
+
+    @Test
+    void actualGapStartsAtLastCoveringRightRevocationAndExactEvidenceIsRequired() {
+        String originalRight = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        Instant endOfOverlap = LOST.plus(Duration.ofDays(4));
+        String overlap = right(INTERNAL_ACCOUNT, IMAGE, PUBLISHED, endOfOverlap);
+        String attempt = success(31, INTERNAL_ACCOUNT, "plan-a", 5, IMAGE, originalRight);
+        var use = ledger.findExactUse(attempt, IMAGE).orElseThrow();
+        assertThat(tx(() -> ledger.trackFromHistory(attempt, IMAGE, LOST))).isEmpty();
+        assertThat(tx(() -> ledger.track(new PublicationRightsDispositionLedger.LossEvidence(use, LOST), endOfOverlap))).isEmpty();
+        var wrongPublisher = new PublicationRightsDispositionLedger.ExactUse(use.attemptId(), use.receiptId(), 3,
+                use.departmentId(), use.accountId(), use.bindingVersion(), use.platform(), use.planId(), use.planVersion(),
+                use.snapshotHash(), use.contentId(), use.contentRevision(), use.contentHash(), use.imageUuid(), use.imageVersion(),
+                use.imageHash(), use.purpose(), use.originalRightId(), use.externalId(), use.publishedAt());
+        assertThat(tx(() -> ledger.track(new PublicationRightsDispositionLedger.LossEvidence(wrongPublisher, endOfOverlap),
+                endOfOverlap))).isEmpty();
+        var loss = tx(() -> ledger.track(new PublicationRightsDispositionLedger.LossEvidence(use, endOfOverlap), endOfOverlap))
+                .orElseThrow();
+        assertThat(loss.lossRightId()).isEqualTo(overlap);
+        assertThat(loss.use().originalRightId()).isEqualTo(originalRight);
+        assertThat(loss.use().originalPublisherId()).isEqualTo(31);
+        assertThat(loss.use().receiptId()).isEqualTo(receipt(attempt));
+        assertThat(loss.use().externalId()).isEqualTo(POST);
+        assertThat(loss.use().planVersion()).isEqualTo(5);
+        assertThat(loss.lossInstant()).isEqualTo(endOfOverlap);
+        assertThat(loss.deadline()).isEqualTo(endOfOverlap.plusSeconds(259200));
+        var restarted = new PublicationRightsDispositionLedger(new JdbcTemplate(database));
+        assertThat(tx(() -> restarted.trackFromHistory(attempt, IMAGE, endOfOverlap.plusSeconds(40)))).contains(loss);
+        assertThat(restarted.listActiveAfter("", 1)).containsExactly(loss);
+        assertThat(restarted.listActiveAfter(loss.lossId(), 1)).isEmpty();
+        assertThat(restarted.listDueAfter("", 1, loss.deadline().minusNanos(1000))).isEmpty();
+        assertThat(restarted.listDueAfter("", 1, loss.deadline())).containsExactly(loss);
+    }
+
+    @Test
+    void interruptedLossCreatesNewEpisodeAndOldDeadlineCannotMutate() {
+        String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String attempt = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant);
+        var first = track(attempt, IMAGE, LOST);
+        Instant restored = LOST.plusSeconds(5);
+        Instant secondLoss = LOST.plus(Duration.ofDays(4));
+        String newRight = right(INTERNAL_ACCOUNT, IMAGE, restored, secondLoss);
+        OnSiteStub display = new OnSiteStub(EXACT_IMAGE);
+        assertThat(tx(() -> ledger.disposeDue(first.lossId(), secondLoss, display))).isEmpty();
+        assertThat(display.inspections).isZero();
+        assertThat(ledger.find(first.lossId()).orElseThrow().status()).isEqualTo(COVERAGE_RESTORED);
+        assertThat(ledger.find(first.lossId()).orElseThrow().dispositionEvidence()).isEqualTo(newRight);
+        var second = track(attempt, IMAGE, secondLoss);
+        assertThat(second.lossId()).isNotEqualTo(first.lossId());
+        assertThat(second.lossInstant()).isEqualTo(secondLoss);
+        assertThat(second.deadline()).isEqualTo(secondLoss.plus(Duration.ofDays(3)));
+        assertThat(tx(() -> ledger.disposeDue(second.lossId(), secondLoss, display))).contains(second);
+        assertThat(display.inspections).isZero();
+        assertThat(ledger.listActiveAfter("", 100)).containsExactly(second);
+    }
+
+    @Test
+    void delayedScanUsesIntervalHistoryAndDoesNotTreatRecordedCursorAsLoss() {
+        String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        Instant freshLoss = LOST.plus(Duration.ofDays(7));
+        right(INTERNAL_ACCOUNT, IMAGE, LOST.plusSeconds(1), freshLoss);
+        String attempt = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant);
+        var loss = track(attempt, IMAGE, freshLoss.plusSeconds(60));
+        assertThat(loss.lossInstant()).isEqualTo(freshLoss);
+        assertThat(loss.deadline()).isEqualTo(freshLoss.plus(Duration.ofDays(3)));
+        assertThat(ledger.listActiveAfter("", 100)).containsExactly(loss);
+    }
+
+    @Test
+    void restoredIndependentCoverageAndCorrectedSuccessAreSuppressedBeforeDispatch() {
+        String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String attempt = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant);
+        String correctedAttempt = success(56, INTERNAL_ACCOUNT, "plan-b", 2, IMAGE, grant);
+        var loss = track(attempt, IMAGE, LOST);
+        var correctionLoss = track(correctedAttempt, IMAGE, LOST);
+        String correction = correct(correctedAttempt);
+        assertThat(ledger.findExactUse(correctedAttempt, IMAGE)).isEmpty();
+        assertThat(tx(() -> ledger.trackFromHistory(correctedAttempt, IMAGE, LOST))).isEmpty();
+        String restored = right(INTERNAL_ACCOUNT, IMAGE, LOST.plusSeconds(1), null);
+        Instant due = loss.deadline();
+        var display = new OnSiteStub(EXACT_IMAGE);
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), due, display))).isEmpty();
+        assertThat(display.inspections).isZero();
+        assertThat(ledger.find(loss.lossId()).orElseThrow().dispositionEvidence()).isEqualTo(restored);
+        assertThat(tx(() -> ledger.revalidateActive(correctionLoss.lossId(), due))).isEmpty();
+        assertThat(ledger.find(correctionLoss.lossId()).orElseThrow().status()).isEqualTo(NOT_PUBLISHED);
+        assertThat(ledger.find(correctionLoss.lossId()).orElseThrow().dispositionEvidence()).isEqualTo(correction);
+        assertThat(ledger.listActiveAfter("", 100)).isEmpty();
+        assertThat(attemptStatus(correctedAttempt)).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    void onlyExactHashVersionRevisionPurposeBindingAndChannelCanCoverUse() {
+        String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        right(EXTERNAL_ACCOUNT, IMAGE, APPROVED, null);
+        scopedRight(INTERNAL_ACCOUNT, 2, "draft", 3, CONTENT_HASH, IMAGE, 7, IMAGE_HASH, PURPOSE, APPROVED, null);
+        scopedRight(INTERNAL_ACCOUNT, 1, "draft", 4, CONTENT_HASH, IMAGE, 7, IMAGE_HASH, PURPOSE, APPROVED, null);
+        scopedRight(INTERNAL_ACCOUNT, 1, "draft", 3, CONTENT_HASH, IMAGE, 8, IMAGE_HASH, PURPOSE, APPROVED, null);
+        scopedRight(INTERNAL_ACCOUNT, 1, "draft", 3, CONTENT_HASH, IMAGE, 7, IMAGE_HASH, "DEAL_CASE", APPROVED, null);
+        scopedRight(INTERNAL_ACCOUNT, 1, "Draft", 3, CONTENT_HASH, IMAGE, 7, IMAGE_HASH, PURPOSE, APPROVED, null);
+        scopedRight(INTERNAL_ACCOUNT, 1, "draft", 3, "B".repeat(64), IMAGE, 7, IMAGE_HASH, PURPOSE, APPROVED, null);
+        scopedRight(INTERNAL_ACCOUNT, 1, "draft", 3, CONTENT_HASH, IMAGE, 7, "C".repeat(64), PURPOSE, APPROVED, null);
+        String attempt = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant);
+        assertThat(track(attempt, IMAGE, LOST).lossRightId()).isEqualTo(grant);
+    }
+
+    @Test
+    void attemptAndImageScopeAreIndependentAndUnknownOrFailedCannotEnterLedger() {
+        String firstRight = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String secondRight = right(INTERNAL_ACCOUNT, OTHER_IMAGE, APPROVED, LOST.plusSeconds(10));
+        String original = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, firstRight);
+        addUse(original, OTHER_IMAGE, secondRight);
+        String otherPlanVersion = success(51, INTERNAL_ACCOUNT, "plan-a", 2, IMAGE, firstRight);
+        String unknown = attempt(33, INTERNAL_ACCOUNT, "plan-a", 3, "OUTCOME_UNKNOWN");
+        addUse(unknown, IMAGE, firstRight);
+        String failed = attempt(68, INTERNAL_ACCOUNT, "plan-a", 4, "FAILED");
+        addUse(failed, IMAGE, firstRight);
+        assertThat(tx(() -> ledger.trackFromHistory(unknown, IMAGE, LOST))).isEmpty();
+        assertThat(tx(() -> ledger.trackFromHistory(failed, IMAGE, LOST))).isEmpty();
+        assertThat(tx(() -> ledger.trackFromHistory(original, OTHER_IMAGE, LOST))).isEmpty();
+        var imageA = track(original, IMAGE, LOST.plusSeconds(10));
+        var imageB = track(original, OTHER_IMAGE, LOST.plusSeconds(10));
+        var other = track(otherPlanVersion, IMAGE, LOST.plusSeconds(10));
+        assertThat(List.of(imageA.lossId(), imageB.lossId(), other.lossId())).doesNotHaveDuplicates();
+        assertThat(imageA.use().originalPublisherId()).isEqualTo(21);
+        assertThat(other.use().originalPublisherId()).isEqualTo(51);
+        assertThat(ledger.listActiveAfter("", 100)).containsExactlyInAnyOrder(imageA, imageB, other);
+    }
+
+    @Test
+    void deadlineIsThreeElapsedDaysAndOnlyExactAffectedItemOrIndivisibleVersionMayBeHidden() {
+        String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String otherRight = right(INTERNAL_ACCOUNT, OTHER_IMAGE, APPROVED, null);
+        String original = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant);
+        addUse(original, OTHER_IMAGE, otherRight);
+        String indivisible = success(33, INTERNAL_ACCOUNT, "plan-b", 8, IMAGE, grant);
+        var loss = track(original, IMAGE, LOST);
+        var indivisibleLoss = track(indivisible, IMAGE, LOST);
+        var display = new OnSiteStub(EXACT_IMAGE);
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), loss.deadline().minusNanos(1000), display))).contains(loss);
+        assertThat(display.inspections).isZero();
+        var removed = tx(() -> ledger.disposeDue(loss.lossId(), loss.deadline(), display)).orElseThrow();
+        assertThat(removed.status()).isEqualTo(IMAGE_REMOVED);
+        assertThat(removed.dispositionEvidence()).isEqualTo("local-display-change");
+        assertThat(display.removedUse).isEqualTo(loss.use());
+        assertThat(display.removedUse.imageUuid()).isNotEqualTo(OTHER_IMAGE);
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), loss.deadline().plusSeconds(1), display))).isEmpty();
+        assertThat(display.removals).isEqualTo(1);
+        var whole = new OnSiteStub(EXACT_INDIVISIBLE_VERSION);
+        assertThat(tx(() -> ledger.disposeDue(indivisibleLoss.lossId(), indivisibleLoss.deadline(), whole)).orElseThrow().status())
+                .isEqualTo(VERSION_RETAINED_HIDDEN);
+        assertThat(whole.removedUse).isEqualTo(indivisibleLoss.use());
+        assertThat(attemptStatus(original)).isEqualTo("SUCCEEDED");
+        assertThat(ledger.findExactUse(original, IMAGE)).contains(loss.use());
+        assertThat(ledger.findExactUse(original, OTHER_IMAGE)).isPresent();
+    }
+
+    @Test
+    void compliantReplacementUnknownAndLostCasNeverRemoveTheNewDisplayOrClaimSuccess() {
+        String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        var first = track(success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant), IMAGE, LOST);
+        var second = track(success(21, INTERNAL_ACCOUNT, "plan-b", 1, IMAGE, grant), IMAGE, LOST);
+        var third = track(success(21, INTERNAL_ACCOUNT, "plan-c", 1, IMAGE, grant), IMAGE, LOST);
+        var replaced = new OnSiteStub(COMPLIANT_REPLACEMENT);
+        assertThat(tx(() -> ledger.disposeDue(first.lossId(), first.deadline(), replaced)).orElseThrow().status())
+                .isEqualTo(PublicationRightsDispositionLedger.Status.COMPLIANT_REPLACEMENT);
+        assertThat(replaced.removals).isZero();
+        var unknown = new OnSiteStub(UNKNOWN);
+        assertThat(tx(() -> ledger.disposeDue(second.lossId(), second.deadline(), unknown))).contains(second);
+        assertThat(unknown.removals).isZero();
+        var stale = new OnSiteStub(EXACT_IMAGE);
+        stale.evidence = Optional.empty();
+        assertThat(tx(() -> ledger.disposeDue(third.lossId(), third.deadline(), stale))).contains(third);
+        assertThat(stale.removals).isOne();
+        assertThat(ledger.find(third.lossId())).contains(third);
+    }
+
+    @Test
+    void displayWriteAndDispositionReceiptRollBackTogether() {
+        String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String attempt = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant);
+        var loss = track(attempt, IMAGE, LOST);
+        jdbc.execute("CREATE TABLE test_display(attempt_id CHAR(36) PRIMARY KEY, visible BOOLEAN NOT NULL)");
+        jdbc.update("INSERT INTO test_display VALUES (?,TRUE)", attempt);
+        var display = new PublicationRightsDispositionLedger.OnSiteDisplay() {
+            @Override
+            public PublicationRightsDispositionLedger.DisplayObservation inspect(PublicationRightsDispositionLedger.ExactUse use) {
+                return new PublicationRightsDispositionLedger.DisplayObservation(EXACT_IMAGE, BUTTON, null);
+            }
+
+            @Override
+            public Optional<String> removeExact(PublicationRightsDispositionLedger.ExactUse use,
+                                                PublicationRightsDispositionLedger.DisplayObservation observed) {
+                assertThat(jdbc.update("UPDATE test_display SET visible=FALSE WHERE attempt_id=? AND visible=TRUE",
+                        use.attemptId())).isEqualTo(1);
+                return Optional.of("local-display-change");
+            }
+        };
+        assertThrows(IllegalStateException.class, () -> tx(() -> {
+            assertThat(ledger.disposeDue(loss.lossId(), loss.deadline(), display).orElseThrow().status()).isEqualTo(IMAGE_REMOVED);
+            throw new IllegalStateException("caller rolled the transaction back");
+        }));
+        assertThat(jdbc.queryForObject("SELECT visible FROM test_display WHERE attempt_id=?", Boolean.class, attempt)).isTrue();
+        assertThat(ledger.find(loss.lossId())).contains(loss);
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), loss.deadline(), display)).orElseThrow().status()).isEqualTo(IMAGE_REMOVED);
+        assertThat(jdbc.queryForObject("SELECT visible FROM test_display WHERE attempt_id=?", Boolean.class, attempt)).isFalse();
+    }
+
+    @Test
+    void noTrackWhenOriginalIntervalCannotProveCoverageAtTheSuccessfulReceipt() {
+        String revokedBeforeReceipt = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, PUBLISHED.minusSeconds(1));
+        String attempt = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, revokedBeforeReceipt);
+        assertThat(tx(() -> ledger.trackFromHistory(attempt, IMAGE, LOST))).isEmpty();
+        String absent = success(21, INTERNAL_ACCOUNT, "plan-a", 2, IMAGE, UUID.randomUUID().toString());
+        assertThat(tx(() -> ledger.trackFromHistory(absent, IMAGE, LOST))).isEmpty();
+        assertThat(ledger.listActiveAfter("", 100)).isEmpty();
+    }
+
+    @Test
+    void externalRemainsManualAndNeverGetsAnInspectionOrRemovalCall() {
+        String grant = right(EXTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String posted = success(52, EXTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant);
+        var item = track(posted, IMAGE, LOST);
+        var display = new OnSiteStub(EXACT_IMAGE);
+        assertThat(item.status()).isEqualTo(MANUAL_REQUIRED);
+        assertThat(ledger.listDueAfter("", 100, item.deadline())).isEmpty();
+        assertThat(tx(() -> ledger.disposeDue(item.lossId(), item.deadline(), display))).contains(item);
+        assertThat(display.inspections).isZero();
+        assertThat(display.removals).isZero();
+        assertThat(ledger.find(item.lossId()).orElseThrow().dispositionEvidence()).isNull();
+    }
+
+    @Test
+    void requiresWriteTransactionAndRejectsInvalidPageBounds() {
+        assertThrows(org.springframework.transaction.IllegalTransactionStateException.class,
+                () -> ledger.trackFromHistory(UUID.randomUUID().toString(), IMAGE, LOST));
+        assertThrows(IllegalArgumentException.class, () -> ledger.listActiveAfter("", 101));
+        assertThrows(IllegalArgumentException.class, () -> ledger.listActiveAfter("not-a-uuid", 1));
+    }
+
+    @Test
+    void concurrentTrackersAgreeOnOneDurableIdentity() throws Exception {
+        String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String attempt = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant);
+        var executor = Executors.newFixedThreadPool(2);
+        var start = new CountDownLatch(1);
+        try {
+            var one = executor.submit(() -> {
+                start.await();
+                return track(attempt, IMAGE, LOST);
+            });
+            var two = executor.submit(() -> {
+                start.await();
+                return track(attempt, IMAGE, LOST);
+            });
+            start.countDown();
+            assertThat(one.get(5, TimeUnit.SECONDS)).isEqualTo(two.get(5, TimeUnit.SECONDS));
+            assertThat(ledger.listActiveAfter("", 100)).hasSize(1);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private void migration(String suffix) {
+        Path path = Path.of("sql/migrations/20261204_marketing_publication_" + suffix + ".sql");
+        if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
+        new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
+    }
+
+    private PublicationRightsDispositionLedger.Loss track(String attempt, String image, Instant now) {
+        return tx(() -> ledger.trackFromHistory(attempt, image, now)).orElseThrow();
+    }
+
+    private String right(long account, String image, Instant approvedAt, Instant revokedAt) {
+        return scopedRight(account, 1, "draft", 3, CONTENT_HASH, image, 7, IMAGE_HASH, PURPOSE, approvedAt, revokedAt);
+    }
+
+    private String scopedRight(long account, long binding, String content, long revision, String contentHash, String image,
+                               long imageVersion, String imageHash, String purpose, Instant approvedAt, Instant revokedAt) {
+        String id = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,
+                    content_hash,image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref,approved_at,revoked_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,1,'approved',?,?)
+                """, id, account, binding, content, revision, contentHash, image, imageVersion, imageHash, purpose,
+                Timestamp.from(approvedAt), revokedAt == null ? null : Timestamp.from(revokedAt));
+        return id;
+    }
+
+    private String success(long actor, long account, String plan, long planVersion, String image, String right) {
+        String id = attempt(actor, account, plan, planVersion, "SUCCEEDED");
+        addUse(id, image, right);
+        return id;
+    }
+
+    private String attempt(long actor, long account, String plan, long planVersion, String status) {
+        String id = UUID.randomUUID().toString();
+        String platform = account == INTERNAL_ACCOUNT ? ON_SITE : EXTERNAL;
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_attempt(attempt_id,receipt_id,task_id,message_id,actor_user_id,
+                    department_id,account_id,binding_version,platform,plan_id,plan_version,snapshot_hash,content_id,
+                    content_revision,content_hash,status,attempt_version,lease_expires_at,external_id,created_at,recorded_at)
+                VALUES (?,?,?,'click',?,8,?,1,?,?,?,?,'draft',3,?,?,3,?,?,?,?)
+                """, id, UUID.randomUUID().toString(), id, actor, account, platform, plan, planVersion, "a".repeat(64),
+                CONTENT_HASH, status, Timestamp.from(PUBLISHED.plusSeconds(5)), "SUCCEEDED".equals(status) ? POST : null,
+                Timestamp.from(PUBLISHED.minusSeconds(5)), Timestamp.from(PUBLISHED));
+        return id;
+    }
+
+    private void addUse(String attempt, String image, String right) {
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_use(attempt_id,image_uuid,image_version,image_hash,purpose,right_id)
+                VALUES (?,?,7,?,?,?)
+                """, attempt, image, IMAGE_HASH, PURPOSE, right);
+    }
+
+    private String correct(String attempt) {
+        String id = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_correction(correction_id,attempt_id,attempt_version,previous_status,
+                    decision,operator_user_id,task_id,message_id,reason)
+                VALUES (?,?,3,'SUCCEEDED','NOT_PUBLISHED',92,?,'verify','confirmed missing')
+                """, id, attempt, id);
+        return id;
+    }
+
+    private String attemptStatus(String id) {
+        return jdbc.queryForObject("SELECT status FROM marketing_publication_delivery_attempt WHERE attempt_id=?", String.class, id);
+    }
+
+    private String receipt(String id) {
+        return jdbc.queryForObject("SELECT receipt_id FROM marketing_publication_delivery_attempt WHERE attempt_id=?", String.class, id);
+    }
+
+    private <T> T tx(Supplier<T> work) {
+        return transactions.execute(status -> work.get());
+    }
+
+    private static final class OnSiteStub implements PublicationRightsDispositionLedger.OnSiteDisplay {
+        private final PublicationRightsDispositionLedger.DisplayState state;
+        private int inspections;
+        private int removals;
+        private PublicationRightsDispositionLedger.ExactUse removedUse;
+        private Optional<String> evidence = Optional.of("local-display-change");
+
+        private OnSiteStub(PublicationRightsDispositionLedger.DisplayState state) {
+            this.state = state;
+        }
+
+        @Override
+        public PublicationRightsDispositionLedger.DisplayObservation inspect(PublicationRightsDispositionLedger.ExactUse use) {
+            inspections++;
+            return new PublicationRightsDispositionLedger.DisplayObservation(state, BUTTON, "local-display-observation");
+        }
+
+        @Override
+        public Optional<String> removeExact(PublicationRightsDispositionLedger.ExactUse use,
+                                            PublicationRightsDispositionLedger.DisplayObservation observed) {
+            assertThat(observed.revisionFence()).isEqualTo(BUTTON);
+            removedUse = use;
+            removals++;
+            return evidence;
+        }
+    }
+}

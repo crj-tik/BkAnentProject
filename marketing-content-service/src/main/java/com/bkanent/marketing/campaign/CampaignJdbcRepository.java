@@ -323,9 +323,10 @@ public class CampaignJdbcRepository {
     }
 
     @Transactional
-    public CampaignAttemptData claimReconciliation(String leaseToken, long leaseSeconds) {
+    public CampaignAttemptData claimSimulatedReconciliation(String leaseToken, long leaseSeconds) {
         List<String> candidates = jdbc.query("SELECT a.attempt_id FROM marketing_campaign_publish_attempt a JOIN marketing_campaign_outbox o ON o.attempt_id=a.attempt_id " +
-                        "WHERE o.state='RECONCILE' AND a.status='OUTCOME_UNKNOWN' AND o.next_attempt_at<=CURRENT_TIMESTAMP(6) ORDER BY o.created_at LIMIT 1",
+                        "WHERE o.state='RECONCILE' AND a.status='OUTCOME_UNKNOWN' AND a.data_mode='SIMULATED' " +
+                        "AND o.next_attempt_at<=CURRENT_TIMESTAMP(6) ORDER BY o.created_at LIMIT 1",
                 (rs, row) -> rs.getString(1));
         return candidates.isEmpty() ? null : claimReconciliation(candidates.get(0), leaseToken, leaseSeconds);
     }

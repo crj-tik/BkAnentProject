@@ -36,11 +36,20 @@ a2a:
     private-key-file: ${SERVICE_IDENTITY_PRIVATE_KEY_FILE:/run/secrets/service-identity.pem}
 
 media:
+  task-store:
+    mode: ${MEDIA_TASK_STORE_MODE:legacy-memory}
+    jdbc-url: ${MEDIA_TASK_STORE_JDBC_URL:}
+    username: ${MEDIA_TASK_STORE_USERNAME:}
+    password: ${MEDIA_TASK_STORE_PASSWORD:}
   listing-authorization:
     key-id: media-listing-current
     signing-secret: ${MEDIA_LISTING_AUTH_SECRET:}
   authorization:
     enabled: false
+  image-evidence:
+    # Separate from the service identity and worker permit keys. Both values are required to enable bound batches.
+    key-id: ${MEDIA_IMAGE_EVIDENCE_KEY_ID:}
+    private-key-file: ${MEDIA_IMAGE_EVIDENCE_PRIVATE_KEY_FILE:}
 
 dubbo:
   application:

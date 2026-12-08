@@ -2,7 +2,6 @@ package com.bkanent.media.client;
 
 import com.bkanent.media.config.MediaIntegrationProperties;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -11,8 +10,10 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
 
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -37,7 +38,6 @@ public class KeSeedreamImageGenerationClient implements MediaImageGenerationClie
     private final String model;
     private final String apiKey;
     private final RestClient restClient;
-    private final ObjectMapper objectMapper = new ObjectMapper();
 
     public KeSeedreamImageGenerationClient(MediaIntegrationProperties integrationProperties,
                                            @Value("${media.integration.image-gateway-base-url:https://open-chatgpt.ke.com/v1}") String gatewayBaseUrl,
@@ -59,7 +59,12 @@ public class KeSeedreamImageGenerationClient implements MediaImageGenerationClie
         List<GeneratedMediaFile> files = new ArrayList<>();
         int index = 1;
         for (String angle : angles) {
-            files.add(new GeneratedMediaFile(buildFileName(index, angle), generateOne(prompt, angle)));
+            try {
+                files.add(new GeneratedMediaFile(buildFileName(index, angle), generateOne(prompt, angle)));
+            } catch (RestClientException failure) {
+                // A lost generation or download reply does not prove the provider did not generate the image.
+                throw new IllegalStateException("KE image generation outcome is unconfirmed", failure);
+            }
             index++;
         }
         return files;
@@ -81,22 +86,29 @@ public class KeSeedreamImageGenerationClient implements MediaImageGenerationClie
                 .retrieve()
                 .body(ImageResponse.class);
         if (response == null || response.data() == null || response.data().isEmpty()) {
-            throw new IllegalStateException("KE image generation returned no data for angle: " + angle);
+            throw new ProviderFailure("KE image generation returned no data");
+        }
+        if (response.data().size() != 1 || response.data().get(0) == null) {
+            throw new ProviderFailure("KE image generation must return exactly one image");
         }
         ImageItem item = response.data().get(0);
         byte[] image;
-        if (StringUtils.hasText(item.url())) {
-            image = restClient.get().uri(item.url()).retrieve().body(byte[].class);
-        } else if (StringUtils.hasText(item.b64Json())) {
-            image = java.util.Base64.getDecoder().decode(item.b64Json());
-        } else {
-            throw new IllegalStateException("KE image response has neither url nor b64_json for angle: " + angle);
+        try {
+            if (StringUtils.hasText(item.url())) {
+                image = restClient.get().uri(item.url()).retrieve().body(byte[].class);
+            } else if (StringUtils.hasText(item.b64Json())) {
+                image = Base64.getDecoder().decode(item.b64Json());
+            } else {
+                throw new ProviderFailure("KE image response has neither url nor b64_json");
+            }
+        } catch (IllegalArgumentException failure) {
+            throw new ProviderFailure("KE image response has an invalid URL or b64_json", failure);
         }
         if (image == null || image.length == 0) {
-            throw new IllegalStateException("KE image download returned empty content for angle: " + angle);
+            throw new ProviderFailure("KE image download returned empty content");
         }
         if (image.length > MAX_IMAGE_BYTES) {
-            throw new IllegalStateException("KE image too large: " + image.length + " bytes");
+            throw new ProviderFailure("KE image too large: " + image.length + " bytes");
         }
         log.info("KE image generated for angle {} ({} bytes, model={})", angle, image.length, model);
         return image;

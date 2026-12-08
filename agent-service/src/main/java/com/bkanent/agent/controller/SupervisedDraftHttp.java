@@ -16,7 +16,7 @@ final class SupervisedDraftHttp {
         boolean startsRun() { return type == Type.SAVE && !input.has("expectedDraft"); }
     }
 
-    enum Type { SAVE, SUBMIT, DECIDE, RECOVER }
+    enum Type { SAVE, SUBMIT, SUBMIT_WITH_IMAGES, SUBMIT_WITH_LICENSED_IMAGES, REFRESH_IMAGES, REPLACE_IMAGES, DECIDE, RECOVER }
 
     static JsonNode runView(JsonNode run) {
         return project(run, "runId", "sessionId", "status", "draft", "failure", "approvalId", "recoveryRequestId");
@@ -53,7 +53,10 @@ final class SupervisedDraftHttp {
         Type type = Type.valueOf(typeValue);
         Set<String> fields = switch (type) {
             case SAVE -> Set.of("listingRef", "title", "body", "expectedDraft");
-            case SUBMIT -> Set.of("draft", "selectedAssets");
+            case SUBMIT, SUBMIT_WITH_IMAGES -> Set.of("draft", "selectedAssets");
+            case SUBMIT_WITH_LICENSED_IMAGES -> Set.of("draft", "selectedAssets", "publicationTarget");
+            case REFRESH_IMAGES -> Set.of("draft");
+            case REPLACE_IMAGES -> Set.of("draft", "replacementAssets");
             case DECIDE -> Set.of("approvalId", "subject", "decision", "answers");
             case RECOVER -> Set.of();
         };
@@ -70,6 +73,17 @@ final class SupervisedDraftHttp {
                 JsonNode assets = body.path("selectedAssets");
                 if (!assets.isArray() || !assets.isEmpty()) throw invalid();
             }
+            case SUBMIT_WITH_IMAGES, SUBMIT_WITH_LICENSED_IMAGES -> {
+                ref(body.path("draft"));
+                imageRefs(body.path("selectedAssets"));
+                if (type == Type.SUBMIT_WITH_LICENSED_IMAGES) publicationTarget(body.path("publicationTarget"));
+            }
+            case REFRESH_IMAGES, REPLACE_IMAGES -> {
+                JsonNode draft = body.path("draft");
+                ref(draft);
+                if (!draft.path("revision").canConvertToLong()) throw invalid();
+                if (type == Type.REPLACE_IMAGES) imageRefs(body.path("replacementAssets"));
+            }
             case DECIDE -> decision(body);
             case RECOVER -> { }
         }
@@ -78,6 +92,28 @@ final class SupervisedDraftHttp {
             if (body.has(field)) input.set(field, body.get(field));
         });
         return new Command(sessionId, requestId, type, input);
+    }
+
+    private static void imageRefs(JsonNode images) {
+        if (!images.isArray() || images.isEmpty() || images.size() > 9) throw invalid();
+        Set<String> seen = new java.util.HashSet<>();
+        for (JsonNode image : images) {
+            fieldNames(image, Set.of("assetId", "version", "contentHash"), Set.of());
+            var assetId = image.path("assetId").textValue();
+            var version = image.path("version");
+            var hash = image.path("contentHash").textValue();
+            if (assetId == null || assetId.length() != 36 || !java.util.UUID.fromString(assetId).toString().equals(assetId)
+                    || !seen.add(assetId) || !version.isIntegralNumber() || !version.canConvertToLong() || version.longValue() < 1
+                    || hash == null || !hash.matches("[a-f0-9]{64}")) throw invalid();
+        }
+    }
+
+    private static void publicationTarget(JsonNode target) {
+        fieldNames(target, Set.of("accountId", "bindingVersion"), Set.of());
+        var accountId = target.path("accountId").textValue();
+        var version = target.path("bindingVersion");
+        if (accountId == null || !accountId.matches("[1-9][0-9]{0,18}") || Long.parseLong(accountId) < 1
+                || !version.isIntegralNumber() || !version.canConvertToLong() || version.longValue() < 1) throw invalid();
     }
 
     private static void decision(JsonNode body) {

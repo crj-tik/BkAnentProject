@@ -1,0 +1,592 @@
+package com.bkanent.marketing.campaign;
+
+import com.bkanent.common.a2a.A2aCredentialContext;
+import com.bkanent.common.a2a.VerifiedDomainAuthorization;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.mcp.authz.McpAuthorizationScope;
+import com.bkanent.common.marketing.campaign.CampaignErrorCode;
+import com.bkanent.marketing.draft.DraftSelectionLineage;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.IllegalTransactionStateException;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/** Account delegation and content rights are independent of ownership of the original draft. */
+@Service
+public class DepartmentPublicationAuthority {
+    private static final String BIND = "marketing.campaign.channel.bind";
+    private static final String REVIEW = "marketing.campaign.rights.review";
+    private static final String DRAFT_WRITE = "marketing.draft.write.own";
+    private static final String DRAFT_REVIEW = "marketing.draft.review.own";
+    static final String MANAGE = "marketing.campaign.publish.manage";
+    private static final String SALES = "SALES_PROMOTION";
+
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper json;
+
+    public DepartmentPublicationAuthority(JdbcTemplate jdbc, ObjectMapper json) {
+        this.jdbc = jdbc;
+        this.json = json;
+    }
+
+    private boolean containsApprovedImage(String draft, Use use) {
+        try {
+            JsonNode root = json.readTree(draft);
+            if (root == null) return false;
+            JsonNode assets = root.path("assetRefs");
+            return assets.isArray() && assets.valueStream().anyMatch(asset -> {
+                JsonNode version = asset.path("version");
+                return use.imageUuid().equals(asset.path("assetId").textValue())
+                        && version.isIntegralNumber() && version.canConvertToLong() && use.imageVersion() == version.longValue()
+                        && use.imageHash().equals(asset.path("contentHash").textValue());
+            });
+        } catch (JsonProcessingException failure) {
+            return false;
+        }
+    }
+
+    @Transactional
+    public Channel bind(long accountId, BindRequest request) {
+        long actor = requireChannelAdministrator();
+        positive(accountId);
+        if (request == null) throw invalid();
+        positive(request.departmentId());
+        id(request.externalUserId(), 128);
+        id(request.endpointKey(), 64);
+        if (!request.externalUserId().equals(lockRealAccount(accountId))) throw forbidden();
+        Channel previous = lockChannel(accountId);
+        if (previous != null && (previous.version() != request.expectedVersion() || !previous.active())) throw stale();
+        if (previous == null && request.expectedVersion() != 0) throw stale();
+        try {
+            if (previous == null) {
+                jdbc.update("""
+                        INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                        VALUES(?,?,?,?,?)
+                        """, accountId, request.departmentId(), request.externalUserId(), request.endpointKey(), actor);
+            } else {
+                one(jdbc.update("""
+                        UPDATE marketing_department_channel SET department_id=?,external_user_id=?,endpoint_key=?,bound_by=?,
+                            binding_version=binding_version+1,updated_at=CURRENT_TIMESTAMP(6)
+                        WHERE account_id=? AND binding_version=? AND active=1
+                        """, request.departmentId(), request.externalUserId(), request.endpointKey(), actor, accountId, previous.version()));
+            }
+        } catch (DuplicateKeyException conflict) {
+            throw stale();
+        }
+        requireChannelAdministrator();
+        return lockChannel(accountId);
+    }
+
+    @Transactional
+    public void assign(long accountId, long userId, GrantRequest request) {
+        long actor = requireChannelAdministrator();
+        positive(accountId);
+        positive(userId);
+        if (request == null || request.operation() == null || request.active() == null) throw invalid();
+        String externalUserId = lockRealAccount(accountId);
+        Channel channel = lockChannel(accountId);
+        if (channel == null || !channel.active() || channel.version() != request.expectedBindingVersion()) throw stale();
+        if (request.active() && !channel.externalUserId().equals(externalUserId)) throw forbidden();
+        if (lockGrant(accountId, userId, request.operation()) == null) {
+            jdbc.update("""
+                    INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                    VALUES(?,?,?,?,?,?)
+                    """, accountId, userId, request.operation().name(), channel.version(), request.active() ? 1 : 0, actor);
+        } else {
+            jdbc.update("""
+                    UPDATE marketing_department_channel_grant SET binding_version=?,active=?,assigned_by=?,updated_at=CURRENT_TIMESTAMP(6)
+                    WHERE account_id=? AND actor_user_id=? AND operation=?
+                    """, channel.version(), request.active() ? 1 : 0, actor, accountId, userId, request.operation().name());
+        }
+        requireChannelAdministrator();
+    }
+
+    @Transactional
+    public String approve(long accountId, RightRequest request) {
+        if (request == null || request.use() == null || !SALES.equals(request.use().purpose())) throw invalid();
+        Use use = request.use();
+        validate(use);
+        id(request.evidenceRef(), 128);
+        Channel channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
+        if (channel.version() != request.expectedBindingVersion()) throw stale();
+        requireApprovedImage(use);
+        if (!jdbc.queryForList("""
+                SELECT r.right_id FROM marketing_publication_right r
+                JOIN marketing_publication_pre_review_right p ON p.right_id=r.right_id
+                WHERE r.content_id=? AND r.content_revision=? AND r.content_hash=?
+                  AND (r.account_id<>? OR r.binding_version<>?)
+                LIMIT 1
+                """, String.class, use.contentId(), use.contentRevision(), use.contentHash(),
+                channel.accountId(), channel.version()).isEmpty()) throw forbidden();
+        String id = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,content_hash,
+                    image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """, id, accountId, channel.version(), use.contentId(), use.contentRevision(), use.contentHash(),
+                use.imageUuid(), use.imageVersion(), use.imageHash(), use.purpose(), actor(), request.evidenceRef());
+        requirePermission(Operation.RIGHTS_REVIEW);
+        return id;
+    }
+
+    @Transactional
+    public String approvePreReview(long accountId, PreReviewRightRequest request) {
+        if (request == null) throw invalid();
+        var use = request.use();
+        validatePreReviewUse(use);
+        id(request.evidenceRef(), 128);
+        Channel channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
+        if (channel.version() != request.expectedBindingVersion()) throw stale();
+        requireGrant(channel, use.ownerUserId(), Operation.PUBLISH);
+        long reviewer = actor();
+        var prior = jdbc.queryForList("""
+                SELECT right_id FROM marketing_publication_pre_review_right
+                WHERE account_id=? AND binding_version=? AND content_id=? AND working_revision=? AND working_hash=?
+                  AND owner_user_id=? AND image_uuid=? AND image_version=? AND image_hash=? AND purpose=?
+                  AND approved_by=? AND evidence_ref=?
+                ORDER BY approved_at,right_id LIMIT 1 FOR UPDATE
+                """, String.class, accountId, channel.version(), use.contentId(), use.workingRevision(), use.workingHash(),
+                use.ownerUserId(), use.imageUuid(), use.imageVersion(), use.imageHash(), SALES, reviewer, request.evidenceRef());
+        if (!prior.isEmpty()) {
+            requirePermission(Operation.RIGHTS_REVIEW);
+            return prior.get(0);
+        }
+        requireWorkingSelection(use);
+        String rightId = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_pre_review_right
+                    (right_id,account_id,binding_version,content_id,working_revision,working_hash,owner_user_id,
+                     image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, rightId, accountId, channel.version(), use.contentId(), use.workingRevision(),
+                use.workingHash(), use.ownerUserId(), use.imageUuid(), use.imageVersion(), use.imageHash(),
+                SALES, reviewer, request.evidenceRef());
+        requirePermission(Operation.RIGHTS_REVIEW);
+        return rightId;
+    }
+
+    private void requireWorkingSelection(PreReviewUse use) {
+        // Metadata only. The rights officer never reads draft text or image bytes at this boundary.
+        var workingHash = jdbc.query("""
+                SELECT r.content_hash FROM marketing_workflow_draft h
+                JOIN marketing_workflow_draft_revision r ON r.content_id=h.content_id AND r.revision_no=h.current_revision
+                WHERE h.content_id=? AND h.owner_user_id=? AND h.current_revision=? FOR UPDATE
+                """, (rs, n) -> rs.getString(1), use.contentId(), use.ownerUserId(), use.workingRevision());
+        if (!workingHash.equals(List.of(use.workingHash()))) throw forbidden();
+        boolean approved = !jdbc.queryForList("""
+                SELECT approval_id FROM marketing_workflow_draft_approval WHERE content_id=? AND revision_no=? FOR UPDATE
+                """, String.class, use.contentId(), use.workingRevision()).isEmpty();
+        Long reviewedSource = approved ? DraftSelectionLineage.approvedSourceRevision(jdbc, json,
+                use.contentId(), use.workingRevision(), use.workingHash(), use.ownerUserId()) : null;
+        if (approved && reviewedSource == null) throw forbidden();
+        var selections = storedSelection(use, use.workingRevision());
+        if (selections.isEmpty() && reviewedSource != null) selections = storedSelection(use, reviewedSource);
+        if (selections.size() != 1) throw forbidden();
+        var selection = selections.get(0);
+        if (selection.version() > use.imageVersion()
+                || selection.version() == use.imageVersion() && !use.imageHash().equals(selection.hash())) throw forbidden();
+        requireCurrentPreReviewImage(use);
+        if (jdbc.queryForList("""
+                SELECT withdrawal_id FROM marketing_publication_library_share_withdrawal
+                WHERE image_uuid=? AND withdrawn_at>? LIMIT 1 FOR UPDATE
+                """, String.class, use.imageUuid(), selection.selectedAt()).isEmpty()) throw forbidden();
+    }
+
+    private List<HistoricalSelection> storedSelection(PreReviewUse use, long sourceRevision) {
+        return jdbc.query("""
+                SELECT selected_image_revision,selected_image_hash,selected_at FROM marketing_draft_image_selection
+                WHERE draft_content_id=? AND draft_revision_no=? AND image_uuid=? AND selected_by=? FOR UPDATE
+                """, (rs, n) -> new HistoricalSelection(rs.getLong(1), rs.getString(2), rs.getTimestamp(3)),
+                use.contentId(), sourceRevision, use.imageUuid(), use.ownerUserId());
+    }
+
+    private void requireCurrentPreReviewImage(PreReviewUse use) {
+        var publication = jdbc.query("""
+                SELECT image_revision,image_hash FROM marketing_draft_image_publication WHERE image_uuid=? FOR UPDATE
+                """, (rs, n) -> new PublishedImage(rs.getLong(1), rs.getString(2)), use.imageUuid());
+        if (!publication.equals(List.of(new PublishedImage(use.imageVersion(), use.imageHash())))) throw forbidden();
+    }
+
+    /** Draft WRITE or REVIEW can use a scoped account grant without gaining any publish operation. */
+    public Channel lockPreReviewTarget(long accountId, long expectedBindingVersion, String draftOperation) {
+        requireDispatchTransaction();
+        if (!DRAFT_WRITE.equals(draftOperation) && !DRAFT_REVIEW.equals(draftOperation)) throw forbidden();
+        requirePublicationPermission(draftOperation);
+        Channel channel = lockDepartmentChannel(accountId);
+        if (channel.version() != expectedBindingVersion) throw stale();
+        requireGrant(channel, Operation.PUBLISH);
+        requirePublicationPermission(draftOperation);
+        return channel;
+    }
+
+    /** The caller has already locked the account, draft and current image rows in that order. */
+    public String lockPreReviewRight(Channel channel, PreReviewUse use, String expectedRightId) {
+        validatePreReviewUse(use);
+        if (expectedRightId != null) uuid(expectedRightId);
+        if (channel == null || actor() != use.ownerUserId()) throw forbidden();
+        String draftOperation = currentDraftOperation();
+        if (!channel.equals(lockPreReviewTarget(channel.accountId(), channel.version(), draftOperation))) throw stale();
+        requireCurrentPreReviewImage(use);
+        var arguments = new ArrayList<>(List.of(channel.accountId(), channel.version(), use.contentId(),
+                use.workingRevision(), use.workingHash(), use.ownerUserId(), use.imageUuid(), use.imageVersion(),
+                use.imageHash(), SALES));
+        if (expectedRightId != null) arguments.add(expectedRightId);
+        var proof = jdbc.queryForList("""
+                SELECT right_id FROM marketing_publication_pre_review_right
+                WHERE account_id=? AND binding_version=? AND content_id=? AND working_revision=? AND working_hash=?
+                  AND owner_user_id=? AND image_uuid=? AND image_version=? AND image_hash=? AND purpose=? AND revoked_at IS NULL
+                """ + (expectedRightId == null ? "" : " AND right_id=?")
+                + " ORDER BY approved_at,right_id LIMIT 1 FOR UPDATE", String.class, arguments.toArray());
+        requirePublicationPermission(draftOperation);
+        if (proof.isEmpty()) throw forbidden();
+        return proof.get(0);
+    }
+
+    /** Materialize publication rights only after the exact successor revision is approved in this transaction. */
+    public void activatePreReviewRight(Channel channel, PreReviewUse use, String rightId,
+                                      long approvedRevision, String approvedHash) {
+        requirePublicationPermission(DRAFT_REVIEW);
+        uuid(rightId);
+        lockPreReviewRight(channel, use, rightId);
+        if (approvedRevision <= use.workingRevision() || approvedRevision - use.workingRevision() != 1) throw invalid();
+        var approved = new Use(use.contentId(), approvedRevision, approvedHash, use.imageUuid(),
+                use.imageVersion(), use.imageHash(), SALES);
+        validate(approved);
+        requireApprovedImage(approved);
+        one(jdbc.update("""
+                INSERT INTO marketing_publication_right
+                    (right_id,account_id,binding_version,content_id,content_revision,content_hash,
+                     image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref)
+                SELECT right_id,account_id,binding_version,content_id,?,?,
+                       image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref
+                FROM marketing_publication_pre_review_right WHERE right_id=? AND revoked_at IS NULL
+                """, approvedRevision, approvedHash, rightId));
+        requirePublicationPermission(DRAFT_REVIEW);
+    }
+
+    private void requireApprovedImage(Use use) {
+        var approved = jdbc.query("""
+                SELECT r.draft_json FROM marketing_workflow_draft_revision r
+                JOIN marketing_workflow_draft_approval a ON a.content_id=r.content_id AND a.revision_no=r.revision_no
+                WHERE r.content_id=? AND r.revision_no=? AND r.content_hash=?
+                """, (rs, n) -> rs.getString(1), use.contentId(), use.contentRevision(), use.contentHash());
+        if (approved.size() != 1 || !containsApprovedImage(approved.get(0), use)) throw forbidden();
+    }
+
+    private static String currentDraftOperation() {
+        if (AuthzRequestScope.present()) {
+            return AuthzRequestScope.hasOperation(DRAFT_REVIEW) ? DRAFT_REVIEW : DRAFT_WRITE;
+        }
+        if (McpAuthorizationScope.current() != null) return McpAuthorizationScope.requireCurrent().operation();
+        return A2aCredentialContext.required().requireDelegatedOperation();
+    }
+
+    @Transactional
+    public void revoke(long accountId, String rightId) {
+        uuid(rightId);
+        Channel channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
+        long reviewer = actor();
+        var proof = jdbc.queryForList("""
+                SELECT right_id FROM marketing_publication_pre_review_right
+                WHERE right_id=? AND account_id=? AND binding_version=? FOR UPDATE
+                """, String.class, rightId, accountId, channel.version());
+        if (!proof.isEmpty()) {
+            one(jdbc.update("""
+                    UPDATE marketing_publication_pre_review_right SET revoked_by=?,revoked_at=CURRENT_TIMESTAMP(6)
+                    WHERE right_id=? AND account_id=? AND binding_version=? AND revoked_at IS NULL
+                    """, reviewer, rightId, accountId, channel.version()));
+            if (!jdbc.queryForList("SELECT right_id FROM marketing_publication_right WHERE right_id=? FOR UPDATE",
+                    String.class, rightId).isEmpty()) {
+                one(jdbc.update("""
+                        UPDATE marketing_publication_right SET revoked_by=?,revoked_at=(
+                            SELECT revoked_at FROM marketing_publication_pre_review_right WHERE right_id=?)
+                        WHERE right_id=? AND account_id=? AND binding_version=? AND revoked_at IS NULL
+                        """, reviewer, rightId, rightId, accountId, channel.version()));
+            }
+        } else {
+            one(jdbc.update("""
+                UPDATE marketing_publication_right SET revoked_by=?,revoked_at=CURRENT_TIMESTAMP(6)
+                WHERE right_id=? AND account_id=? AND binding_version=? AND revoked_at IS NULL
+                """, reviewer, rightId, accountId, channel.version()));
+        }
+        requirePermission(Operation.RIGHTS_REVIEW);
+    }
+
+    public Channel selectForPublication() {
+        return selectForPublication(null);
+    }
+
+    Channel selectForPublication(Long accountId) {
+        requirePublicationPermission(CampaignAuthorizationService.PLAN_PREPARE);
+        List<Channel> channels = eligibleChannels(accountId, department(), actor(), Operation.PUBLISH);
+        if (channels.size() != 1) throw forbidden();
+        return channels.get(0);
+    }
+
+    public Channel require(long accountId, Operation operation) {
+        requirePermission(operation);
+        List<Channel> channels = eligibleChannels(accountId, department(), actor(), operation);
+        if (channels.size() != 1) throw forbidden();
+        return channels.get(0);
+    }
+
+    private static void requirePermission(Operation operation) {
+        requirePublicationPermission(switch (operation) {
+            case PUBLISH -> CampaignAuthorizationService.PLAN_CONFIRM;
+            case MANAGE -> MANAGE;
+            case RIGHTS_REVIEW -> REVIEW;
+        });
+    }
+
+    private static void requirePublicationPermission(String operation) {
+        // A signed run permission is not authority for an unrelated A2A delegation.
+        if (!AuthzRequestScope.present() && McpAuthorizationScope.current() == null
+                && A2aCredentialContext.snapshot() != null
+                && !operation.equals(A2aCredentialContext.required().requireDelegatedOperation())) throw forbidden();
+        VerifiedDomainAuthorization.requireOperation(operation);
+    }
+
+    public void requireCurrent(Channel expected, Operation operation) {
+        if (!expected.equals(require(expected.accountId(), operation))) throw stale();
+    }
+
+    public String requireRight(Channel expected, Use use) {
+        if (expected == null) throw invalid();
+        String prepare = CampaignAuthorizationService.PLAN_PREPARE;
+        boolean canPrepare = AuthzRequestScope.present() ? AuthzRequestScope.hasOperation(prepare)
+                : McpAuthorizationScope.current() != null ? prepare.equals(McpAuthorizationScope.requireCurrent().operation())
+                : A2aCredentialContext.snapshot() != null
+                        && prepare.equals(A2aCredentialContext.required().requireDelegatedOperation());
+        requirePublicationPermission(canPrepare ? prepare : CampaignAuthorizationService.PLAN_CONFIRM);
+        if (!eligibleChannels(expected.accountId(), department(), actor(), Operation.PUBLISH).equals(List.of(expected))) {
+            throw forbidden();
+        }
+        return findRight(expected, use, null);
+    }
+
+    /** Recheck current PUBLISH scope and hold the authority rows in the caller's dispatch transaction. */
+    public Channel requireForDispatch(long accountId) {
+        requireDispatchTransaction();
+        return requireLockedGrant(accountId, Operation.PUBLISH);
+    }
+
+    /** Lock the plan's exact right in that transaction; a different approval cannot replace it. */
+    public void requireExactRightForDispatch(Channel expected, Use use, String rightId) {
+        uuid(rightId);
+        if (expected == null) throw invalid();
+        if (!expected.equals(requireForDispatch(expected.accountId()))) throw stale();
+        findRight(expected, use, rightId);
+        requirePermission(Operation.PUBLISH);
+    }
+
+    private String findRight(Channel expected, Use use, String rightId) {
+        validate(use);
+        if (!SALES.equals(use.purpose())) throw forbidden();
+        var parameters = new ArrayList<>(List.of(expected.accountId(), expected.version(), use.contentId(),
+                use.contentRevision(), use.contentHash(), use.imageUuid(), use.imageVersion(), use.imageHash(), use.purpose()));
+        if (rightId != null) parameters.add(rightId);
+        String found = jdbc.query("""
+                SELECT right_id,content_id,content_hash,image_uuid,image_hash FROM marketing_publication_right
+                WHERE account_id=? AND binding_version=? AND content_id=? AND content_revision=? AND content_hash=?
+                  AND image_uuid=? AND image_version=? AND image_hash=? AND purpose=? AND revoked_at IS NULL
+                """ + (rightId == null ? " ORDER BY approved_at, right_id" : " AND right_id=? FOR UPDATE"), rs -> {
+                    // The publication-right table can inherit a case/accent-insensitive database collation.
+                    while (rs.next()) {
+                        if (use.contentId().equals(rs.getString(2)) && use.contentHash().equals(rs.getString(3))
+                                && use.imageUuid().equals(rs.getString(4)) && use.imageHash().equals(rs.getString(5))
+                                && (rightId == null || rightId.equals(rs.getString(1)))) return rs.getString(1);
+                    }
+                    return null;
+                }, parameters.toArray());
+        if (found == null) throw forbidden();
+        return found;
+    }
+
+    private List<Channel> eligibleChannels(Long accountId, long department, long actor, Operation operation) {
+        Object[] parameters = accountId == null ? new Object[]{department, actor, operation.name()}
+                : new Object[]{department, actor, operation.name(), accountId};
+        return jdbc.query("""
+                SELECT c.account_id,c.department_id,c.external_user_id,c.endpoint_key,c.binding_version,c.active,
+                    a.external_account_ref,a.platform,a.data_mode
+                FROM marketing_department_channel c
+                JOIN marketing_department_channel_grant g ON g.account_id=c.account_id AND g.binding_version=c.binding_version
+                JOIN marketing_campaign_account a ON a.id=c.account_id
+                WHERE c.department_id=? AND c.active=1 AND g.actor_user_id=? AND g.operation=? AND g.active=1
+                  AND a.active=1 AND a.platform='XIAOHONGSHU' AND a.data_mode='REAL' AND a.external_account_ref=c.external_user_id
+                """ + (accountId == null ? "" : " AND c.account_id=?"), rs -> {
+                    var channels = new ArrayList<Channel>(2);
+                    while (channels.size() < 2 && rs.next()) {
+                        if (rs.getString(3).equals(rs.getString(7)) && "XIAOHONGSHU".equals(rs.getString(8))
+                                && "REAL".equals(rs.getString(9))) channels.add(readChannel(rs));
+                    }
+                    return channels;
+                }, parameters);
+    }
+
+    /** A MANAGE command can review only a currently managed department account. */
+    Channel requireForManualReview(long accountId) {
+        requireDispatchTransaction();
+        return requireLockedGrant(accountId, Operation.MANAGE);
+    }
+
+    /** Non-locking eligibility check before login; the admission still locks and verifies both grants. */
+    void requireResendPreview(Channel expected, boolean managed) {
+        requireCurrent(expected, Operation.PUBLISH);
+        if (managed && !eligibleChannels(expected.accountId(), department(), actor(), Operation.MANAGE).equals(List.of(expected))) {
+            throw forbidden();
+        }
+    }
+
+    /** With a PUBLISH command, MANAGE is an additional account grant, never another delegated operation. */
+    void requireReviewManagerForResend(long accountId) {
+        requireDispatchTransaction();
+        var channel = requireLockedGrant(accountId, Operation.PUBLISH);
+        requireGrant(channel, Operation.MANAGE);
+    }
+
+    public Channel requireForResend(DepartmentPublicationDeliveryLedger.Facts facts) {
+        if (facts.actorUserId() != actor() || facts.departmentId() != department()
+                || !"XIAOHONGSHU".equals(facts.platform())) throw forbidden();
+        var channel = requireForDispatch(facts.accountId());
+        if (channel.version() != facts.bindingVersion()) throw stale();
+        for (var right : facts.uses()) {
+            uuid(right.rightId());
+            findRight(channel, new Use(facts.contentId(), facts.contentRevision(), facts.contentHash(),
+                    right.imageUuid(), right.imageVersion(), right.imageHash(), right.purpose()), right.rightId());
+        }
+        requirePermission(Operation.PUBLISH);
+        return channel;
+    }
+
+    private Channel requireLockedGrant(long accountId, Operation operation) {
+        requirePermission(operation);
+        Channel channel = lockDepartmentChannel(accountId);
+        requireGrant(channel, operation);
+        requirePermission(operation);
+        return channel;
+    }
+
+    private Channel lockDepartmentChannel(long accountId) {
+        long department = department();
+        String externalUserId = lockRealAccount(accountId);
+        Channel channel = lockChannel(accountId);
+        if (channel == null || channel.departmentId() != department || !channel.active()
+                || !channel.externalUserId().equals(externalUserId)) throw forbidden();
+        return channel;
+    }
+
+    private void requireGrant(Channel channel, Operation operation) {
+        requireGrant(channel, actor(), operation);
+    }
+
+    private void requireGrant(Channel channel, long userId, Operation operation) {
+        Grant grant = lockGrant(channel.accountId(), userId, operation);
+        if (grant == null || !grant.active() || grant.version() != channel.version()) throw forbidden();
+    }
+
+    // All authority writers and dispatch readers lock in order: account -> channel -> grant -> right.
+    private String lockRealAccount(long accountId) {
+        return jdbc.query("""
+                SELECT external_account_ref,platform,data_mode,active FROM marketing_campaign_account WHERE id=? FOR UPDATE
+                """, rs -> rs.next() && rs.getInt(4) == 1 && "XIAOHONGSHU".equals(rs.getString(2))
+                && "REAL".equals(rs.getString(3)) ? rs.getString(1) : null, accountId);
+    }
+
+    private Channel lockChannel(long accountId) {
+        return jdbc.query("""
+                SELECT account_id,department_id,external_user_id,endpoint_key,binding_version,active
+                FROM marketing_department_channel WHERE account_id=? FOR UPDATE
+                """, (rs, n) -> readChannel(rs), accountId).stream().findFirst().orElse(null);
+    }
+
+    private Grant lockGrant(long accountId, long userId, Operation operation) {
+        return jdbc.query("""
+                SELECT binding_version,active FROM marketing_department_channel_grant
+                WHERE account_id=? AND actor_user_id=? AND operation=? FOR UPDATE
+                """, (rs, n) -> new Grant(rs.getLong(1), rs.getInt(2) == 1), accountId, userId, operation.name())
+                .stream().findFirst().orElse(null);
+    }
+
+    private static Channel readChannel(ResultSet rs) throws SQLException {
+        return new Channel(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4), rs.getLong(5), rs.getInt(6) == 1);
+    }
+
+    private void requireDispatchTransaction() {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()
+                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())) {
+            throw new IllegalTransactionStateException("publication dispatch requires an active authority database transaction");
+        }
+    }
+
+    private record Grant(long version, boolean active) { }
+    private record HistoricalSelection(long version, String hash, Timestamp selectedAt) { }
+    private record PublishedImage(long version, String hash) { }
+
+    private static long requireChannelAdministrator() {
+        if (!AuthzRequestScope.businessAdmin()) throw forbidden();
+        AuthzRequestScope.requireOperation(BIND);
+        return AuthzRequestScope.actorId();
+    }
+
+    private static long actor() { return VerifiedDomainAuthorization.requireActorId(); }
+
+    private static long department() {
+        Long department = VerifiedDomainAuthorization.requireVerifiedContext().context().departmentId();
+        if (department == null || department <= 0) throw forbidden();
+        return department;
+    }
+
+    private static void validate(Use use) {
+        if (use == null) throw invalid();
+        id(use.contentId(), 40);
+        positive(use.contentRevision());
+        positive(use.imageVersion());
+        uuid(use.imageUuid());
+        if (use.contentHash() == null || !use.contentHash().matches("[a-f0-9]{64}")
+                || use.imageHash() == null || !use.imageHash().matches("[a-f0-9]{64}")) throw invalid();
+    }
+
+    private static void validatePreReviewUse(PreReviewUse use) {
+        if (use == null) throw invalid();
+        positive(use.ownerUserId());
+        validate(new Use(use.contentId(), use.workingRevision(), use.workingHash(), use.imageUuid(),
+                use.imageVersion(), use.imageHash(), SALES));
+    }
+
+    private static void uuid(String value) {
+        if (value == null || !value.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) throw invalid();
+    }
+
+    private static void id(String value, int limit) {
+        if (value == null || value.length() > limit || !value.matches("[A-Za-z0-9_-]+")) throw invalid();
+    }
+
+    private static void positive(long value) { if (value <= 0) throw invalid(); }
+    private static void one(int count) { if (count != 1) throw stale(); }
+    private static CampaignDomainException invalid() { return CampaignDomainException.invalid("invalid department publication binding"); }
+    private static CampaignDomainException forbidden() { return CampaignDomainException.forbidden("department channel or publication rights unavailable"); }
+    private static CampaignDomainException stale() { return CampaignDomainException.conflict(CampaignErrorCode.PLAN_VERSION_CONFLICT, "department publication binding changed"); }
+
+    public enum Operation { PUBLISH, MANAGE, RIGHTS_REVIEW }
+    public record BindRequest(long departmentId, String externalUserId, String endpointKey, long expectedVersion) { }
+    public record GrantRequest(Operation operation, long expectedBindingVersion, Boolean active) { }
+    public record Use(String contentId, long contentRevision, String contentHash, String imageUuid,
+                      long imageVersion, String imageHash, String purpose) { }
+    public record RightRequest(long expectedBindingVersion, Use use, String evidenceRef) { }
+    public record PreReviewUse(String contentId, long workingRevision, String workingHash, long ownerUserId,
+                               String imageUuid, long imageVersion, String imageHash) { }
+    public record PreReviewRightRequest(long expectedBindingVersion, PreReviewUse use, String evidenceRef) { }
+    public record Channel(long accountId, long departmentId, String externalUserId, String endpointKey, long version, boolean active) { }
+}

@@ -212,10 +212,17 @@ public class AgentController {
         this.supervisorSessionOwnershipService = supervisorSessionOwnershipService;
     }
 
-    /** Creates persisted marketing drafts; actual publication is handled by the campaign Supervisor flow. */
-    @PostMapping({"/marketing/drafts", "/publish-preview"})
+    /** Creates persisted marketing drafts, not a channel publication plan. */
+    @PostMapping("/marketing/drafts")
     public ApiResponse<List<MarketingContentDraftResponse>> createMarketingDraft(@RequestBody PublishRequest request) {
         return ApiResponse.ok(agentCapabilityService.createMarketingDraft(request));
+    }
+
+    @PostMapping("/publish-preview")
+    public org.springframework.http.ResponseEntity<ApiResponse<Void>> unavailablePublishPreview() {
+        return org.springframework.http.ResponseEntity.status(409)
+                .cacheControl(org.springframework.http.CacheControl.noStore())
+                .body(ApiResponse.fail("PUBLICATION_COMMAND_REQUIRED", "请在 Supervisor 核对并确认冻结的发布计划"));
     }
 
     /**

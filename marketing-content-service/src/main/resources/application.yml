@@ -49,6 +49,22 @@ dubbo:
     protocol: dubbo
 
 marketing:
+  publication-image-update:
+    notices-enabled: ${MARKETING_PUBLICATION_IMAGE_UPDATE_NOTICES_ENABLED:false}
+    share-withdrawal-notices-enabled: ${MARKETING_PUBLICATION_LIBRARY_SHARE_WITHDRAWAL_NOTICES_ENABLED:false}
+    notice-key-id: ${MARKETING_PUBLICATION_IMAGE_UPDATE_NOTICE_KEY_ID:marketing-content-service-current}
+    notice-private-key-file: ${MARKETING_PUBLICATION_IMAGE_UPDATE_NOTICE_PRIVATE_KEY_FILE:}
+  publication-loss:
+    worker-enabled: ${MARKETING_PUBLICATION_LOSS_WORKER_ENABLED:false}
+    notices-enabled: ${MARKETING_PUBLICATION_LOSS_NOTICES_ENABLED:false}
+    notice-key-id: ${MARKETING_PUBLICATION_LOSS_NOTICE_KEY_ID:marketing-content-service-current}
+    notice-private-key-file: ${MARKETING_PUBLICATION_LOSS_NOTICE_PRIVATE_KEY_FILE:}
+  reviewed-images:
+    endpoint: ${MARKETING_REVIEWED_IMAGES_ENDPOINT:}
+    bucket: ${MARKETING_REVIEWED_IMAGES_BUCKET:}
+    access-key: ${MARKETING_REVIEWED_IMAGES_ACCESS_KEY:}
+    secret-key: ${MARKETING_REVIEWED_IMAGES_SECRET_KEY:}
+    font-file: ${MARKETING_REVIEWED_IMAGES_FONT_FILE:}
   authorization:
     enabled: ${MARKETING_AUTHORIZATION_ENABLED:false}
     audience: marketing-content-service

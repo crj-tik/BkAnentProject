@@ -183,6 +183,50 @@ class NotificationManagementServiceImplAuthorizationTest {
                 .isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT);
     }
 
+    @Test
+    void marketingRightsLossPersistsAnInAppMessageAndRejectsConflictingRetries() throws Exception {
+        var pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        AtomicReference<NotificationRecordEntity> saved = new AtomicReference<>();
+        when(records.getOne(any(com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper.class)))
+                .thenAnswer(invocation -> saved.get());
+        when(records.save(any(NotificationRecordEntity.class))).thenAnswer(invocation -> {
+            NotificationRecordEntity row = invocation.getArgument(0);
+            row.setId(92L);
+            saved.set(row);
+            return true;
+        });
+        String detail = "grant 9; plan 4 revision 2; image 1 version 3; channel 5; deadline 2026-12-07";
+        var permit = marketingPermit(pair, ACTOR, detail);
+
+        assertThat(service.sendAuthorizedReminder(permit)).isEqualTo(92L);
+        assertThat(service.sendAuthorizedReminder(marketingPermit(pair, ACTOR, detail))).isEqualTo(92L);
+        assertThat(saved.get().getChannel()).isEqualTo("STATION");
+        assertThat(saved.get().getRecipientUserId()).isEqualTo(ACTOR);
+        assertThat(saved.get().getSceneCode()).isEqualTo("MARKETING_RIGHTS_LOSS");
+        assertThat(saved.get().getContent()).isEqualTo(detail);
+        assertThat(saved.get().getIdempotencyKey()).isEqualTo(permit.idempotencyKey());
+        assertThat(saved.get().getReceiverAddress()).isNull();
+        assertThat(saved.get().getExternalWebhook()).isNull();
+        for (var conflict : List.of(marketingPermit(pair, ACTOR + 1, detail), marketingPermit(pair, ACTOR, "different"))) {
+            assertThatThrownBy(() -> service.sendAuthorizedReminder(conflict))
+                    .isInstanceOf(AuthzException.class)
+                    .extracting(error -> ((AuthzException) error).code())
+                    .isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        verify(records, times(1)).save(any(NotificationRecordEntity.class));
+    }
+
+    private static AuthorizedNotificationPermit marketingPermit(java.security.KeyPair pair, long recipient,
+                                                               String content) {
+        String scene = AuthorizedNotificationPermit.MARKETING_RIGHTS_LOSS_SCENE;
+        long issued = Instant.now().getEpochSecond();
+        var unsigned = new AuthorizedNotificationPermit("marketing-content-service", "marketing-content-service-current",
+                AuthorizedNotificationPermit.MARKETING_RIGHTS_LOSS_OPERATION, recipient,
+                scene, "title", content, "marketing-rights-loss:use-1:73", issued, issued + 30,
+                AuthorizedNotificationPermitSignature.payloadHash(scene, "title", content), null);
+        return AuthorizedNotificationPermitSignature.sign(unsigned, pair.getPrivate());
+    }
+
     private static AuthorizedNotificationPermit reminderPermit(java.security.KeyPair pair, String content) {
         String scene = AuthorizedNotificationPermit.CUSTOMER_ENTRUST_EXPIRING_SCENE;
         long issued = Instant.now().getEpochSecond();

@@ -32,6 +32,8 @@ management:
 auth:
   authorization:
     enabled: ${AUTH_AUTHORIZATION_ENABLED:false}
+    # Roll out compatible verifiers and coordinate a snapshot revision cutover before enabling.
+    library-org-identities-enabled: ${AUTH_AUTHORIZATION_LIBRARY_ORG_IDENTITIES_ENABLED:false}
     response-key-id: ${AUTH_SERVICE_IDENTITY_KEY_ID:auth-service-current}
     private-key-file: ${SERVICE_IDENTITY_PRIVATE_KEY_FILE:/run/secrets/service-identity.pem}
     response-public-key: ${AUTH_SERVICE_IDENTITY_PUBLIC_KEY:}

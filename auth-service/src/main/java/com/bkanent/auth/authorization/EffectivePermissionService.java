@@ -12,6 +12,13 @@ import java.util.TreeSet;
 
 /** Pure explicit-operation calculation. Business resource authorization remains in each domain. */
 public final class EffectivePermissionService {
+    private static final Set<String> EXPLICIT_GRANT_OPERATIONS = Set.of(
+            "marketing.campaign.publish.manage", "marketing.campaign.channel.bind", "marketing.campaign.rights.review");
+
+    public static boolean requiresExplicitGrant(String operation) {
+        return operation != null && EXPLICIT_GRANT_OPERATIONS.contains(operation);
+    }
+
     public Snapshot calculate(AuthorizationFacts facts, Instant now) {
         Objects.requireNonNull(now, "now");
         AuthorizationFacts.User user = Objects.requireNonNull(facts.user(), "user");
@@ -24,13 +31,15 @@ public final class EffectivePermissionService {
         TreeSet<String> permissions = new TreeSet<>();
         Instant deadline = null;
         boolean eligible = user.active() && !user.deleted() && "ACTIVE".equals(user.status());
-        RoleProjection projection = eligible ? roleProjection(facts, now) : new RoleProjection(List.of(), null, false);
         boolean legacyAdminExpansion = eligible && user.businessAdmin() && !facts.roleOnlyMode();
-        if (legacyAdminExpansion) {
-            permissions.addAll(registered);
-        } else if (eligible) {
+        RoleProjection projection = eligible ? roleProjection(facts, now, legacyAdminExpansion)
+                : new RoleProjection(List.of(), null, false);
+        if (eligible) {
+            if (legacyAdminExpansion) {
+                registered.stream().filter(code -> !requiresExplicitGrant(code)).forEach(permissions::add);
+            }
             permissions.addAll(projection.permissions());
-            deadline = projection.grantDeadline();
+            deadline = earlier(projection.grantDeadline(), facts.organizationIdentityDeadline());
         }
         return new Snapshot(user.userId(), user.permissionRevision(), user.credentialEpoch(),
                 eligible ? "ACTIVE" : user.deleted() ? "DELETED" : "DISABLED",
@@ -40,6 +49,10 @@ public final class EffectivePermissionService {
 
     /** Shadow calculation for migration; it never changes an issued authorization snapshot. */
     public RoleProjection roleProjection(AuthorizationFacts facts, Instant now) {
+        return roleProjection(facts, now, false);
+    }
+
+    private RoleProjection roleProjection(AuthorizationFacts facts, Instant now, boolean explicitOnly) {
         Objects.requireNonNull(now, "now");
         AuthorizationFacts.User user = Objects.requireNonNull(facts.user(), "user");
         if (!user.active() || user.deleted() || !"ACTIVE".equals(user.status())) {
@@ -54,6 +67,10 @@ public final class EffectivePermissionService {
         boolean platformAdministrator = false;
         for (AuthorizationFacts.RoleGrant grant : facts.grants()) {
             if (!grant.grantActive() || !grant.roleActive() || grant.roleDeleted()) continue;
+            var grantCodes = grant.permissionCodes().stream().filter(registered::contains)
+                    .filter(code -> !explicitOnly || requiresExplicitGrant(code)).toList();
+            // Do not change the legacy deadline for roles whose operations are already implied.
+            if (explicitOnly && grantCodes.isEmpty()) continue;
             if (grant.validFrom() != null && grant.validFrom().isAfter(now)) {
                 if (grant.validUntil() == null || grant.validFrom().isBefore(grant.validUntil())) {
                     deadline = earlier(deadline, grant.validFrom());
@@ -62,7 +79,7 @@ public final class EffectivePermissionService {
             }
             if (grant.validUntil() != null && !now.isBefore(grant.validUntil())) continue;
             deadline = earlier(deadline, grant.validUntil());
-            grant.permissionCodes().stream().filter(registered::contains).forEach(permissions::add);
+            permissions.addAll(grantCodes);
             // This reserved, non-assignable system role only projects the legacy compatibility
             // marker. Its permissions still come exclusively from its explicit role grants.
             if ("PLATFORM_ADMIN".equals(grant.roleCode())

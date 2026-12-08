@@ -52,6 +52,7 @@ public final class LocalDraftProviderFixture {
         Path root = Path.of(args[2]);
         String audience;
         String configuration;
+        String agent = provider;
         switch (provider) {
             case "listing" -> {
                 audience = "listing-master-service";
@@ -61,20 +62,26 @@ public final class LocalDraftProviderFixture {
                 audience = "marketing-content-service";
                 configuration = "com.bkanent.marketing.a2a.LocalDraftMarketingFixture";
             }
+            case "publication" -> {
+                audience = "marketing-content-service";
+                configuration = "com.bkanent.marketing.a2a.LocalPublicationMarketingFixture";
+                agent = "marketing";
+            }
             default -> throw new IllegalArgumentException("Unknown rehearsal provider");
         }
         var mapper = new ObjectMapper();
-        context(work.getParent(), audience, provider, mapper)
+        context(work.getParent(), audience, agent, mapper)
                 .withUserConfiguration(DurableAuthorization.class, Class.forName(configuration))
                 .withBean("rehearsalWork", Path.class, () -> work)
                 .withBean("rehearsalRoot", Path.class, () -> root)
                 .run(context -> {
                     if (context.getStartupFailure() != null) throw new IllegalStateException(context.getStartupFailure());
-                    var evidence = context.getBean("rehearsalEvidence", Supplier.class);
+                    boolean publication = "publication".equals(provider);
+                    var evidence = context.getBean(publication ? "publicationEvidence" : "rehearsalEvidence", Supplier.class);
                     var beforeRequest = context.containsBean("rehearsalBeforeRequest")
                             ? context.getBean("rehearsalBeforeRequest", Runnable.class) : (Runnable) () -> { };
                     serve(context.getBean(JsonRpcA2aRequestHandler.class), mapper, work.getParent().resolve("server.p12"),
-                            work, beforeRequest, () -> (JsonNode) evidence.get(), "marketing".equals(provider));
+                            work, beforeRequest, () -> (JsonNode) evidence.get(), provider);
                 });
     }
 
@@ -127,14 +134,13 @@ public final class LocalDraftProviderFixture {
 
     /** Binds only an OS-selected IPv4 loopback port, with no forwarding, other routes or configuration. */
     private static void serve(JsonRpcA2aRequestHandler handler, ObjectMapper mapper, Path tlsStore, Path work,
-                             Runnable beforeRequest, Supplier<JsonNode> evidence,
-                             boolean supportsDroppingSaveResponse) throws Exception {
+                             Runnable beforeRequest, Supplier<JsonNode> evidence, String provider) throws Exception {
         MockMvc router = MockMvcBuilders.routerFunctions(new JsonRpcA2aRouterProvider().getRouter(handler)).build();
         var server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         try {
             server.setHttpsConfigurator(new HttpsConfigurator(serverTls(tlsStore)));
             server.createContext("/a2a", raw -> handle((HttpsExchange) raw, router, mapper, work, beforeRequest,
-                    evidence, supportsDroppingSaveResponse));
+                    evidence, provider));
             server.start();
             publish(work.resolve("ready"), Integer.toString(server.getAddress().getPort()));
             new CountDownLatch(1).await(150, TimeUnit.SECONDS);
@@ -144,7 +150,7 @@ public final class LocalDraftProviderFixture {
     }
 
     private static void handle(HttpsExchange http, MockMvc router, ObjectMapper mapper, Path work,
-                               Runnable beforeRequest, Supplier<JsonNode> evidence, boolean mayDrop) throws IOException {
+                               Runnable beforeRequest, Supplier<JsonNode> evidence, String provider) throws IOException {
         try {
             if (!"POST".equals(http.getRequestMethod()) || !"/a2a".equals(http.getRequestURI().toASCIIString())) {
                 http.sendResponseHeaders(404, -1);
@@ -168,9 +174,7 @@ public final class LocalDraftProviderFixture {
                 byte[] result = response.getContentAsByteArray();
                 JsonNode wire = mapper.readTree(result);
                 publish(work.resolve("evidence.json"), evidence.get().toString());
-                if (mayDrop && "SUCCEEDED".equals(wire.at("/result/artifacts/0/parts/0/data/status").asText())
-                        && "marketing.draft.save".equals(wire.at("/result/artifacts/0/parts/0/data/action").asText())
-                        && Files.deleteIfExists(work.resolve("drop-save-response"))) {
+                if (dropResponse(provider, work, wire.at("/result/artifacts/0/parts/0/data"))) {
                     // Persisted effects remain; a valid HTTP status without a body cannot become a workflow result.
                     http.sendResponseHeaders(503, -1);
                     return;
@@ -186,6 +190,19 @@ public final class LocalDraftProviderFixture {
         } finally {
             http.close();
         }
+    }
+
+    private static boolean dropResponse(String provider, Path work, JsonNode result) throws IOException {
+        if (!"SUCCEEDED".equals(result.path("status").asText())) return false;
+        String action = result.path("action").asText();
+        return switch (provider) {
+            case "marketing" -> "marketing.draft.save".equals(action)
+                    && Files.deleteIfExists(work.resolve("drop-save-response"));
+            case "publication" -> "marketing.publish.prepare".equals(action)
+                    && result.path("payload").hasNonNull("attemptId")
+                    && Files.deleteIfExists(work.resolve("drop-delivery-response"));
+            default -> false;
+        };
     }
 
     private static SSLContext serverTls(Path path) throws Exception {

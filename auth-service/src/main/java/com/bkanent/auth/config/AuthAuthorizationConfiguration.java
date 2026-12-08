@@ -14,7 +14,8 @@ import org.springframework.transaction.PlatformTransactionManager;
 public class AuthAuthorizationConfiguration {
     @Bean
     public AuthorizationRepository authorizationRepository(JdbcTemplate jdbc,
-                                                            PlatformTransactionManager transactionManager) {
-        return new AuthorizationRepository(jdbc, transactionManager);
+                                                            PlatformTransactionManager transactionManager,
+                                                            AuthAuthorizationProperties properties) {
+        return new AuthorizationRepository(jdbc, transactionManager, properties.isLibraryOrgIdentitiesEnabled());
     }
 }

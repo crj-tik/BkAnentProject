@@ -75,7 +75,7 @@ public class MockStableDiffusionClient implements MediaImageGenerationClient {
             ImageIO.write(image, "png", outputStream);
             return outputStream.toByteArray();
         } catch (IOException exception) {
-            throw new IllegalStateException("生成模拟图片失败", exception);
+            throw new ProviderFailure("生成模拟图片失败", exception);
         }
     }
 

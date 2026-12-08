@@ -21,7 +21,7 @@ auth:
         service: gateway
         public-key: ${GATEWAY_IDENTITY_PUBLIC_KEY:}
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
-        audiences: [auth-service, agent-service, interview-service, platform-operations-service, listing-master-service, customer-service, marketing-content-service, notification-service]
+        audiences: [auth-service, agent-service, interview-service, platform-operations-service, listing-master-service, customer-service, marketing-content-service, media-worker-service, notification-service]
       agent-service-current:
         service: agent-service
         public-key: ${AGENT_SERVICE_IDENTITY_PUBLIC_KEY:}
@@ -112,6 +112,9 @@ auth:
           - marketing.assets.bind.own
           - marketing.brand-assets.read.all
           - marketing.brand-assets.write.all
+          - marketing.campaign.prepare
+          - marketing.campaign.publish
+          - marketing.campaign.publish.manage
           - marketing.content.create.own
           - marketing.content.read.all
           - marketing.content.read.own

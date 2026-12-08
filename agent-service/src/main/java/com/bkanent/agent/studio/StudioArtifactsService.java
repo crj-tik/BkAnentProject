@@ -119,7 +119,6 @@ public class StudioArtifactsService {
         result.put("freshness", Map.of("status", stale ? "STALE" : sources.isEmpty() ? "UNKNOWN" : "CURRENT", "reasons", stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
         List<Map<String, Object>> actions = new ArrayList<>();
         if ("listing.candidates".equals(series.get("artifact_type"))) actions.add(Map.of("actionId", "compare:" + seriesId, "kind", "COMPARE_LISTINGS", "label", "比较差异", "availability", "AVAILABLE"));
-        if ("marketing.draft".equals(series.get("artifact_type"))) actions.add(Map.of("actionId", "publish-plan:" + seriesId, "kind", "PREPARE_PUBLISH_PLAN", "label", "准备发布计划", "availability", "AVAILABLE", "reason", "仅保存当前正文快照；真实账号、素材版本与渠道需继续对接"));
         result.put("actions", actions); return result;
     }
     public Map<String, Object> save(String owner, String seriesId, Map<String, Object> body) {

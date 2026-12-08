@@ -63,6 +63,7 @@ public class CampaignLifecycleService {
             throw CampaignDomainException.conflict(CampaignErrorCode.CONTENT_NOT_APPROVED, "content must be approved before preparing a campaign");
         }
         CampaignDataMode requestedMode = configuredMode();
+        requireLegacySimulation(requestedMode);
         JsonNode listing = listingSnapshots.read(content.getListingId(), requestedMode);
         Map<String, Object> contentSnapshot = contentSnapshot(content, listing);
         String contentJson = CampaignHash.canonicalJson(contentSnapshot, objectMapper);
@@ -152,6 +153,7 @@ public class CampaignLifecycleService {
             if (prior.planId().equals(planId) && bodyHash.equals(requestBodyHash(actorId, request.requestId()))) return prior;
             throw CampaignDomainException.conflict(CampaignErrorCode.REQUEST_ID_CONFLICT, "requestId was already used with a different campaign confirmation");
         }
+        requireLegacySimulation(plan.dataMode());
         if (!"PREPARED".equals(plan.status())) {
             throw CampaignDomainException.conflict(CampaignErrorCode.PLAN_ALREADY_CONFIRMED, "campaign plan has already been confirmed");
         }
@@ -192,6 +194,11 @@ public class CampaignLifecycleService {
         String leaseToken = UUID.randomUUID().toString();
         CampaignAttemptData attempt = repository.claimPending(leaseToken, properties.getOutboxLeaseSeconds());
         if (attempt == null) return false;
+        if (attempt.dataMode() != CampaignDataMode.SIMULATED) {
+            repository.finishAttempt(attempt, leaseToken, "OUTCOME_UNKNOWN", null,
+                    "Legacy delivery disabled; verify the original channel attempt manually", attempt.dataMode());
+            return true;
+        }
         CampaignTargetData target = repository.findTargets(attempt.planId()).stream()
                 .filter(item -> item.targetIndex() == attempt.targetIndex()).findFirst().orElse(null);
         CampaignPlatformProvider provider = provider(attempt.dataMode(), attempt.platform());
@@ -214,7 +221,7 @@ public class CampaignLifecycleService {
 
     public boolean reconcileOne() {
         String leaseToken = UUID.randomUUID().toString();
-        CampaignAttemptData attempt = repository.claimReconciliation(leaseToken, properties.getOutboxLeaseSeconds());
+        CampaignAttemptData attempt = repository.claimSimulatedReconciliation(leaseToken, properties.getOutboxLeaseSeconds());
         if (attempt == null) return false;
         CampaignPlatformProvider provider = provider(attempt.dataMode(), attempt.platform());
         if (provider == null) {
@@ -271,6 +278,7 @@ public class CampaignLifecycleService {
         if (original == null) throw CampaignDomainException.missing(CampaignErrorCode.ATTEMPT_NOT_FOUND, "campaign attempt was not found");
         CampaignPlanData plan = requirePlan(original.planId());
         if (plan.ownerUserId() != actorId) throw CampaignDomainException.forbidden("campaign attempt belongs to another user");
+        requireLegacySimulation(original.dataMode());
         if (!"OUTCOME_UNKNOWN".equals(original.status())) {
             throw CampaignDomainException.conflict(CampaignErrorCode.PLAN_ALREADY_CONFIRMED, "only an outcome-unknown attempt can be reconciled");
         }
@@ -373,6 +381,13 @@ public class CampaignLifecycleService {
                 && observation.sourceVersion() >= 1 && observation.windowStart() != null
                 && observation.windowEnd() != null && observation.windowEnd().isAfter(observation.windowStart())
                 && observation.observedAt() != null;
+    }
+
+    private void requireLegacySimulation(CampaignDataMode mode) {
+        if (mode != CampaignDataMode.SIMULATED || configuredMode() != CampaignDataMode.SIMULATED) {
+            throw CampaignDomainException.unavailable(CampaignErrorCode.PROVIDER_NOT_CONFIGURED,
+                    "Use the supervised department publication workflow for real delivery");
+        }
     }
 
     CampaignPlatformProvider provider(CampaignDataMode mode, String platform) {

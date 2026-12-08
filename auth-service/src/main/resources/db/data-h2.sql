@@ -52,7 +52,10 @@ INSERT INTO auth_permission(permission_code,domain,operation) VALUES
 ('knowledge.case.withdraw.own','knowledge','case.withdraw.own'),
 ('knowledge.case.withdraw.store','knowledge','case.withdraw.store'),
 ('knowledge.case.read.own','knowledge','case.read.own'),
-('knowledge.case.read.store','knowledge','case.read.store');
+('knowledge.case.read.store','knowledge','case.read.store'),
+('marketing.campaign.publish.manage','marketing','campaign.publish.manage'),
+('marketing.campaign.channel.bind','marketing','campaign.channel.bind'),
+('marketing.campaign.rights.review','marketing','campaign.rights.review');
 INSERT INTO auth_role_permission(role_id,permission_code)
 SELECT r.id,p.permission_code FROM auth_role r CROSS JOIN auth_permission p
 WHERE r.role_code='BROKER' AND p.permission_code IN

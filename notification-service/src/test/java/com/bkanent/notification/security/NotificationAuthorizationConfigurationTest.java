@@ -43,6 +43,28 @@ class NotificationAuthorizationConfigurationTest {
         }
     }
 
+    @Test
+    void marketingCapabilitiesUseSeparateOptInsAndTheRegisteredMarketingIdentity() throws Exception {
+        Path root = Path.of(System.getProperty("maven.multiModuleProjectDirectory"));
+        var loader = new YamlPropertySourceLoader();
+        for (Path path : new Path[]{root.resolve("nacos/notification-service.yaml"),
+                root.resolve("notification-service/src/main/resources/application.yml")}) {
+            PropertySource<?> config = load(loader, path);
+            assertThat(config.getProperty("notification.authorization.marketing-rights-loss-enabled"))
+                    .isEqualTo("${NOTIFICATION_MARKETING_RIGHTS_LOSS_ENABLED:false}");
+            assertThat(config.getProperty("notification.authorization.marketing-image-update-enabled"))
+                    .isEqualTo("${NOTIFICATION_MARKETING_IMAGE_UPDATE_ENABLED:false}");
+            assertThat(config.getProperty("notification.authorization.marketing-library-share-withdrawal-enabled"))
+                    .isEqualTo("${NOTIFICATION_MARKETING_LIBRARY_SHARE_WITHDRAWAL_ENABLED:false}");
+            assertThat(config.getProperty("notification.authorization.trusted-system-callers.marketing-content-service-current.caller-service"))
+                    .isEqualTo("marketing-content-service");
+            assertThat(config.getProperty("notification.authorization.trusted-system-callers.marketing-content-service-current.public-key"))
+                    .isEqualTo("${MARKETING_CONTENT_SERVICE_IDENTITY_PUBLIC_KEY:}");
+            assertThat(config.getProperty("notification.authorization.trusted-system-callers.customer-service-current.public-key"))
+                    .isEqualTo("${CUSTOMER_SERVICE_IDENTITY_PUBLIC_KEY:}");
+        }
+    }
+
     private static PropertySource<?> load(YamlPropertySourceLoader loader, Path path) throws Exception {
         return loader.load(path.toString(), new FileSystemResource(path)).get(0);
     }

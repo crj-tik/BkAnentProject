@@ -169,7 +169,10 @@ final class SupervisedDraftStore {
     }
     record RecentRun(String run, State state, long updatedMs) { }
     record Receipt(String hash, String operation, JsonNode result) { }
-    record Call(JsonNode request, JsonNode pendingDomain, JsonNode humanDecision) {
+    record Call(JsonNode request, JsonNode pendingDomain, JsonNode humanDecision, State refreshBase) {
+        Call(JsonNode request, JsonNode pendingDomain, JsonNode humanDecision) {
+            this(request, pendingDomain, humanDecision, null);
+        }
         Call {
             if (pendingDomain != null && pendingDomain.isNull()) pendingDomain = null;
             if (humanDecision != null && humanDecision.isNull()) humanDecision = null;

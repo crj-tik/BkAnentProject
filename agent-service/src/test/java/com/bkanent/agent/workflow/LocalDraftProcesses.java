@@ -82,10 +82,16 @@ final class LocalDraftProcesses implements AutoCloseable {
         Files.writeString(directory.resolve(name + ".pem"), "-----BEGIN PRIVATE KEY-----\n" + encoded + "\n-----END PRIVATE KEY-----\n");
     }
 
-    Process runAgent(String main) throws IOException {
+    Process runAgent(String main, String... arguments) throws IOException {
         String classpath = System.getProperty("surefire.test.class.path");
         if (classpath == null || classpath.isBlank()) throw new IllegalStateException("Launch with Maven Surefire");
-        return launchJvm("agent", resolvedClasspath(classpath), main, directory.toString());
+        var childArgs = new ArrayList<>(List.of(directory.toString()));
+        childArgs.addAll(List.of(arguments));
+        return launchJvm("agent", resolvedClasspath(classpath), main, childArgs.toArray(String[]::new));
+    }
+
+    Path migration(String name) {
+        return root.resolve("sql/migrations").resolve(name);
     }
 
     static String resolvedClasspath(String classpath) {
@@ -105,6 +111,14 @@ final class LocalDraftProcesses implements AutoCloseable {
         // JDK argfile avoids exceeding the Windows CreateProcess command-line limit.
         var args = new ArrayList<String>();
         args.add("-Duser.timezone=UTC");
+        // Fixture Mockito is a resolved test dependency. Install it explicitly so child JVMs need no
+        // dynamic attach and still cannot inherit the user's Java options.
+        for (String entry : classpath.split(Pattern.quote(File.pathSeparator))) {
+            if (Path.of(entry).getFileName().toString().matches("mockito-core-[0-9][A-Za-z0-9.-]*\\.jar")) {
+                args.add("-javaagent:" + entry);
+                break;
+            }
+        }
         args.add("-cp");
         args.add(classpath);
         args.add(main);

@@ -44,6 +44,17 @@ public class SupervisedWorkflowTransport {
     private static final String MARKETING = "marketing-agent";
     private static final String WRITE = "marketing.draft.write.own";
     private static final String REVIEW = "marketing.draft.review.own";
+    public static final String DRAFT_REFRESH_IMAGES = "marketing.draft.refresh-images";
+    public static final String DRAFT_REPLACE_IMAGES = "marketing.draft.replace-images";
+    public static final String DRAFT_SUBMIT_LICENSED_IMAGES = "marketing.draft.submit-with-licensed-images";
+    public static final String PUBLICATION = "marketing.publish.prepare";
+    public static final String PUBLICATION_MARK = "marketing.publish.mark-not-published";
+    public static final String PUBLICATION_VERIFY = "marketing.publish.mark-published";
+    public static final String PUBLICATION_RESEND = "marketing.publish.republish";
+    public static final String PUBLICATION_MANAGE = "marketing.campaign.publish.manage";
+    public static final String PUBLICATION_PREPARE = "marketing.campaign.prepare";
+    public static final String PUBLICATION_PUBLISH = "marketing.campaign.publish";
+    public static final String PUBLICATION_READ = "marketing.campaign.read";
     // KI-321: keep each exchange below the 30-second Auth freshness window and the 60-second claim fence.
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration RESPONSE_TIMEOUT = Duration.ofSeconds(10);
@@ -78,21 +89,45 @@ public class SupervisedWorkflowTransport {
         return authorization.isEnabled() && listingUri != null && marketingUri != null && hostnameVerificationEnabled();
     }
 
+    public boolean publicationConfigured() {
+        return marketingConfigured();
+    }
+
+    public boolean marketingConfigured() {
+        return authorization.isEnabled() && marketingUri != null && hostnameVerificationEnabled();
+    }
+
     /** Each call uses a fresh physical SDK task supplied by the caller, even for continuations. */
     public JsonNode exchange(String targetAgent, String operation, String sdkTaskId, String sdkContextId, JsonNode envelope) {
+        return exchange(targetAgent, operation, sdkTaskId, sdkContextId, envelope, null);
+    }
+
+    /** Only the fixed human publication lane may send this action; it never needs Listing. */
+    public JsonNode exchangePublication(long department, String operation, String sdkTaskId, String sdkContextId,
+                                        JsonNode envelope) {
+        if (department <= 0) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        return exchange(MARKETING, operation, sdkTaskId, sdkContextId, envelope, department);
+    }
+
+    private JsonNode exchange(String targetAgent, String operation, String sdkTaskId, String sdkContextId,
+                              JsonNode envelope, Long department) {
         requireId(sdkTaskId);
         requireId(sdkContextId);
         if (envelope == null || !envelope.isObject()) throw new IllegalArgumentException("Workflow envelope is required");
         JsonNode outbound = envelope.deepCopy();
         String action = outbound.path("action").asText();
         String kind = outbound.path("kind").asText();
-        Route route = requireRoute(targetAgent, action, kind, operation);
+        boolean publication = department != null;
+        Route route = publication ? requirePublicationRoute(action, kind, operation, outbound)
+                : requireRoute(targetAgent, action, kind, operation);
         contracts.validateOutbound(targetAgent, action, VERSION, outbound);
-        if (!configured()) throw new TransportException();
+        if (!(publication || isDraftImageAdjustment(action) ? marketingConfigured() : configured())) {
+            throw new TransportException();
+        }
 
         var entry = AgentAuthorizationScope.current();
         if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
-        requireScope(entry, operation, sdkContextId, outbound);
+        requireScope(entry, operation, sdkContextId, outbound, department);
         var session = entry.session();
         long leaseDeadline = session.effectiveDeadlineEpochSecond();
         responseTimeout(leaseDeadline);
@@ -105,7 +140,7 @@ public class SupervisedWorkflowTransport {
         SendMessageResponse response;
         try {
             response = clients.create(route.endpoint(), () -> {
-                requireScope(entry, operation, sdkContextId, outbound);
+                requireScope(entry, operation, sdkContextId, outbound, department);
                 return BeaconA2aHttpClient.Identity.versioned(route.audience(), session.context(), session.freshness(),
                         operation, authorization.getCallerService(), authorization.getKeyId(), authorization.signingKey());
             }, () -> responseTimeout(Math.min(leaseDeadline, session.effectiveDeadlineEpochSecond())))
@@ -114,7 +149,7 @@ public class SupervisedWorkflowTransport {
             // SDK exceptions may contain arbitrary response bodies. Do not propagate the cause.
             throw new TransportException();
         }
-        requireScope(entry, operation, sdkContextId, outbound);
+        requireScope(entry, operation, sdkContextId, outbound, department);
         return result(targetAgent, action, rpcId, sdkTaskId, sdkContextId, outbound, response);
     }
 
@@ -140,7 +175,8 @@ public class SupervisedWorkflowTransport {
         return remaining.compareTo(RESPONSE_TIMEOUT) < 0 ? remaining : RESPONSE_TIMEOUT;
     }
 
-    private static void requireScope(AgentAuthorizationScope.Entry entry, String operation, String contextId, JsonNode outbound) {
+    private static void requireScope(AgentAuthorizationScope.Entry entry, String operation, String contextId,
+                                     JsonNode outbound, Long department) {
         if (AgentAuthorizationScope.current() != entry) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         entry.requireRunAssociation();
         var session = entry.session();
@@ -150,6 +186,40 @@ public class SupervisedWorkflowTransport {
         }
         session.requirePermission(operation);
         if (!context.allowedOperations().contains(operation)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        if (department != null && (!department.equals(context.departmentId())
+                || !List.of(operation).equals(context.allowedOperations()))) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+    }
+
+    private Route requirePublicationRoute(String action, String kind, String operation, JsonNode outbound) {
+        if (PUBLICATION.equals(action)) {
+            if ("REQUEST".equals(kind) && PUBLICATION_PREPARE.equals(operation)) {
+                return new Route(marketingUri, "marketing-content-service");
+            }
+            if ("RESUME_HUMAN".equals(kind) && PUBLICATION_PUBLISH.equals(operation)) {
+                String decision = outbound.at("/payload/decision").asText();
+                String humanAction = outbound.at("/payload/humanAction").asText();
+                if (("PUBLISH".equals(decision) && "marketing.confirm-publish".equals(humanAction))
+                        || ("CHECK_LOGIN".equals(decision) && "marketing.restore-channel-login".equals(humanAction))) {
+                    return new Route(marketingUri, "marketing-content-service");
+                }
+            }
+        }
+        if ((PUBLICATION_MARK.equals(action) || PUBLICATION_VERIFY.equals(action)) && "REQUEST".equals(kind)
+                && (PUBLICATION_PUBLISH.equals(operation) || PUBLICATION_MANAGE.equals(operation))) {
+            return new Route(marketingUri, "marketing-content-service");
+        }
+        if (PUBLICATION_RESEND.equals(action) && PUBLICATION_PUBLISH.equals(operation)) {
+            String decision = outbound.at("/payload/decision").asText();
+            String humanAction = outbound.at("/payload/humanAction").asText();
+            if ("REQUEST".equals(kind) || ("RESUME_HUMAN".equals(kind)
+                    && (("REPUBLISH".equals(decision) && "marketing.confirm-republish".equals(humanAction))
+                    || ("CHECK_LOGIN".equals(decision) && "marketing.restore-channel-login".equals(humanAction))))) {
+                return new Route(marketingUri, "marketing-content-service");
+            }
+        }
+        throw new IllegalArgumentException("Unsupported supervised publication operation");
     }
 
     private Route requireRoute(String target, String action, String kind, String operation) {
@@ -159,11 +229,17 @@ public class SupervisedWorkflowTransport {
         }
         if (MARKETING.equals(target) && ("REQUEST".equals(kind) || "RESUME_HUMAN".equals(kind) || "RESUME_DOMAIN".equals(kind))) {
             boolean save = "marketing.draft.save".equals(action) && !"RESUME_HUMAN".equals(kind) && WRITE.equals(operation);
-            boolean submit = "marketing.draft.submit".equals(action)
+            boolean submit = ("marketing.draft.submit".equals(action) || "marketing.draft.submit-with-images".equals(action)
+                    || DRAFT_SUBMIT_LICENSED_IMAGES.equals(action))
                     && ("REQUEST".equals(kind) ? WRITE : REVIEW).equals(operation);
-            if (save || submit) return new Route(marketingUri, "marketing-content-service");
+            boolean refresh = isDraftImageAdjustment(action) && "REQUEST".equals(kind) && WRITE.equals(operation);
+            if (save || submit || refresh) return new Route(marketingUri, "marketing-content-service");
         }
         throw new IllegalArgumentException("Unsupported supervised workflow operation");
+    }
+
+    public static boolean isDraftImageAdjustment(String action) {
+        return DRAFT_REFRESH_IMAGES.equals(action) || DRAFT_REPLACE_IMAGES.equals(action);
     }
 
     private JsonNode result(String target, String action, String rpcId, String taskId, String contextId,

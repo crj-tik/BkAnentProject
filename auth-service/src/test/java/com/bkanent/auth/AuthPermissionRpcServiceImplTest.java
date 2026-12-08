@@ -68,6 +68,15 @@ class AuthPermissionRpcServiceImplTest {
     }
 
     @Test
+    void legacyAdminRoleDoesNotGrantDepartmentPublishingOperations() {
+        activeAccount.setRoleCode("ADMIN");
+        for (String operation : List.of("marketing.campaign.publish.manage", "marketing.campaign.channel.bind",
+                "marketing.campaign.rights.review")) {
+            assertFalse(permissionService.hasPermission(7L, operation), operation);
+        }
+    }
+
+    @Test
     void revocationAndCurrentRoleInvalidationRejectPreviouslyValidToken() {
         String token = authTokenService.issueAccessToken(activeAccount);
         assertTrue(permissionService.validateToken(token));
@@ -106,6 +115,29 @@ class AuthPermissionRpcServiceImplTest {
         activeAccount.setAccountStatus("DISABLED");
         assertFalse(permissionService.hasPermission(7L, "listing.read"));
         assertFalse(permissionService.hasPermission(404L, "listing.read"));
+    }
+
+    @Test
+    void publicationLossNoticeRequiresCurrentDepartmentAndExplicitOperation() {
+        assertFalse(permissionService.mayReceiveMarketingRightsLoss(7L, 17L, "marketing.campaign.publish"));
+        when(userManagementService.isVersionedAuthorization()).thenReturn(true);
+        var department = java.util.Map.of("DEPARTMENT", 17L);
+        var operations = List.of("marketing.campaign.publish");
+        when(userManagementService.authorization(7L)).thenReturn(new EffectivePermissionService.Snapshot(
+                7, 4, 2, "ACTIVE", false, 1, operations, null, department));
+        assertTrue(permissionService.mayReceiveMarketingRightsLoss(7L, 17L, "marketing.campaign.publish"));
+        assertFalse(permissionService.mayReceiveMarketingRightsLoss(7L, 18L, "marketing.campaign.publish"));
+        assertFalse(permissionService.mayReceiveMarketingRightsLoss(7L, 17L, "marketing.campaign.publish.manage"));
+        assertFalse(permissionService.mayReceiveMarketingRightsLoss(7L, 17L, "notification.message.read.own"));
+        when(userManagementService.authorization(7L)).thenReturn(new EffectivePermissionService.Snapshot(
+                7, 5, 2, "ACTIVE", true, 1, List.of(), null, department));
+        assertFalse(permissionService.mayReceiveMarketingRightsLoss(7L, 17L, "marketing.campaign.publish"));
+        when(userManagementService.authorization(7L)).thenReturn(new EffectivePermissionService.Snapshot(
+                7, 6, 2, "DISABLED", false, 1, operations, null, department));
+        assertFalse(permissionService.mayReceiveMarketingRightsLoss(7L, 17L, "marketing.campaign.publish"));
+        when(userManagementService.authorization(7L)).thenReturn(new EffectivePermissionService.Snapshot(
+                7, 7, 2, "ACTIVE", false, 1, operations, java.time.Instant.EPOCH, department));
+        assertFalse(permissionService.mayReceiveMarketingRightsLoss(7L, 17L, "marketing.campaign.publish"));
     }
 
     @Test

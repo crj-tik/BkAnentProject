@@ -33,26 +33,45 @@ public final class LocalDraftBoundAuthorization {
     private static final Map<String, Long> IDENTITIES = Map.of("BROKER", 41L);
 
     private final KeyPair authority;
+    private final String actor;
+    private final String sessionId;
+    private final List<String> permissions;
+    private final Map<String, Long> identities;
     private final Clock clock = Clock.systemUTC();
     private final AuthorizationCache cache = new AuthorizationCache(4, 32 * 1024, Duration.ofMinutes(2), 1);
 
-    public LocalDraftBoundAuthorization(KeyPair authority) { this.authority = authority; }
+    public LocalDraftBoundAuthorization(KeyPair authority) {
+        this(authority, ACTOR, SESSION, OPERATIONS, IDENTITIES);
+    }
+
+    public LocalDraftBoundAuthorization(KeyPair authority, String actor, String sessionId,
+                                        List<String> permissions, Map<String, Long> identities) {
+        this.authority = authority;
+        this.actor = actor;
+        this.sessionId = sessionId;
+        this.permissions = List.copyOf(permissions);
+        this.identities = Map.copyOf(identities);
+    }
 
     public AutoCloseable open(String run, String requestId, String executionHash) {
+        return open(run, requestId, executionHash, permissions);
+    }
+
+    public AutoCloseable open(String run, String requestId, String executionHash, List<String> operations) {
         byte[] nonceBytes = new byte[32];
         RANDOM.nextBytes(nonceBytes);
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
         long now = clock.instant().getEpochSecond();
         String algo = AuthzContract.ALGORITHM;
-        var binding = new ExecutionBinding(CALLER, ACTOR, run, SESSION, OPERATIONS, POLICY,
+        var binding = new ExecutionBinding(CALLER, actor, run, sessionId, operations, POLICY,
                 executionHash, POLICY, requestId, nonce, now, now + 25, algo);
-        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(ACTOR, 1, 1, false, OPERATIONS,
-                null, IDENTITIES, algo, AUTH_KEY_ID, null), authority.getPrivate());
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, permissions,
+                null, identities, algo, AUTH_KEY_ID, null), authority.getPrivate());
         String permissionHash = AuthzCanonicalHash.snapshotHash(snapshot);
-        var context = AuthzSignature.sign(new AuthorizationContext(ACTOR, 1, 0, permissionHash, OPERATIONS,
-                CALLER, requestId, run, SESSION, POLICY, executionHash, nonce, now, now + 300, now + 300,
-                IDENTITIES, algo, AUTH_KEY_ID, null), authority.getPrivate());
-        var freshness = AuthzSignature.sign(new AuthzFreshness(ACTOR, 1, 0, AuthorizationStatus.ACTIVE,
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, permissionHash, operations,
+                CALLER, requestId, run, sessionId, POLICY, executionHash, nonce, now, now + 300, now + 300,
+                identities, algo, AUTH_KEY_ID, null), authority.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE,
                 permissionHash, now, now + 30, nonce, algo, AUTH_KEY_ID, null), authority.getPrivate());
         var signed = new AuthzResponse(snapshot, context, freshness);
         var session = AuthorizationSession.fromEntry(signed, CALLER,

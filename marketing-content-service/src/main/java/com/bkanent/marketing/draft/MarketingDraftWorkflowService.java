@@ -1,13 +1,23 @@
 package com.bkanent.marketing.draft;
 
 import com.bkanent.common.a2a.A2aInputException;
+import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.marketing.campaign.CampaignDomainException;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.Channel;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.PreReviewUse;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -20,14 +30,20 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
 import static com.bkanent.marketing.draft.MarketingDraftJdbcStore.Stage;
+import static com.bkanent.marketing.draft.DraftImageCandidateLedger.DraftRef;
+import static com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef;
 import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.AGENT;
 import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.SAVE;
+import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.SUBMIT_WITH_IMAGES;
+import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.SUBMIT_WITH_LICENSED_IMAGES;
 import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.VERSION;
 
 @Service
@@ -41,19 +57,36 @@ public class MarketingDraftWorkflowService {
     private static final String EMPTY_ASSET_HASH = sha256("[]");
 
     private final MarketingDraftJdbcStore store;
+    private final DraftImageSelectionService images;
+    private final ReviewedImageArtifacts artifacts;
+    private final DepartmentPublicationAuthority publicationRights;
     private final ObjectMapper mapper;
     private final Clock clock;
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
 
     @Autowired
-    MarketingDraftWorkflowService(MarketingDraftJdbcStore store, ObjectMapper mapper) {
-        this(store, mapper, Clock.systemUTC());
+    MarketingDraftWorkflowService(MarketingDraftJdbcStore store, DraftImageSelectionService images, ObjectMapper mapper,
+                                  ReviewedImageArtifacts artifacts, DepartmentPublicationAuthority publicationRights) {
+        this(store, images, mapper, Clock.systemUTC(), artifacts, publicationRights);
     }
 
-    MarketingDraftWorkflowService(MarketingDraftJdbcStore store, ObjectMapper mapper, Clock clock) {
+    MarketingDraftWorkflowService(MarketingDraftJdbcStore store, DraftImageSelectionService images, ObjectMapper mapper, Clock clock) {
+        this(store, images, mapper, clock, null);
+    }
+
+    MarketingDraftWorkflowService(MarketingDraftJdbcStore store, DraftImageSelectionService images, ObjectMapper mapper,
+                                  Clock clock, ReviewedImageArtifacts artifacts) {
+        this(store, images, mapper, clock, artifacts, null);
+    }
+
+    MarketingDraftWorkflowService(MarketingDraftJdbcStore store, DraftImageSelectionService images, ObjectMapper mapper,
+                                  Clock clock, ReviewedImageArtifacts artifacts, DepartmentPublicationAuthority publicationRights) {
         this.store = store;
+        this.images = images;
+        this.artifacts = artifacts;
         this.mapper = mapper;
         this.clock = clock;
+        this.publicationRights = publicationRights;
     }
 
     @Transactional
@@ -113,20 +146,183 @@ public class MarketingDraftWorkflowService {
         return result;
     }
 
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public JsonNode applyImageRefresh(JsonNode request, Actor actor, Runnable reauthorize) {
+        boolean replace = MarketingDraftWorkflowHandler.REPLACE_IMAGES.equals(request.path("action").asText());
+        String action = replace ? MarketingDraftWorkflowHandler.REPLACE_IMAGES : MarketingDraftWorkflowHandler.REFRESH_IMAGES;
+        contracts.validateRequest(AGENT, action, VERSION, request);
+        if (!actor.run().equals(request.path("workflowId").textValue())) throw invalidCheckpoint();
+        reauthorize.run();
+        var requested = request.at("/payload/draft");
+        if (!requested.path("revision").canConvertToLong()) throw invalidCheckpoint();
+        var expected = new DraftRef(requested.path("contentId").textValue(), requested.path("revision").longValue(),
+                requested.path("contentHash").textValue());
+        List<ImageRef> replacement = replace ? imageRefs(request.at("/payload/replacementAssets")) : null;
+        var result = result(request, clock.instant());
+        try {
+            if (!store.originatedInRun(expected.contentId(), actor.owner(), actor.run(), actor.session())) {
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }
+            var refreshed = refreshImages(expected, actor.owner(), reauthorize, replacement);
+            var draft = store.lockDraft(refreshed.draft().contentId(), actor.owner());
+            if (draft == null || draft.version() != refreshed.draft().revision() || !draft.hash().equals(refreshed.draft().contentHash())) {
+                throw new IllegalStateException("Image refresh checkpoint inconsistent");
+            }
+            result.put("status", "SUCCEEDED").set("payload", draft.view());
+        } catch (AuthzException unavailable) {
+            if (unavailable.code() != AuthzErrorCode.CONTEXT_CONFLICT && unavailable.code() != AuthzErrorCode.PERMISSION_DENIED) throw unavailable;
+            fail(result, unavailable.code() == AuthzErrorCode.CONTEXT_CONFLICT ? "DRAFT_IMAGE_REFRESH_CONFLICT" : "DRAFT_IMAGE_REFRESH_ACCESS_DENIED",
+                    replace ? "The requested replacement images cannot be used" : "The current image revision cannot be adopted", "NONE");
+        }
+        reauthorize.run();
+        contracts.validateResponse(AGENT, action, VERSION, request, result);
+        return result;
+    }
+
+    /** Append a working successor only when at least one selected UUID has a newly published version (LR-227). */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public RefreshResult refreshImages(DraftRef expected) {
+        Runnable reauthorize = () -> AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.WRITE);
+        reauthorize.run();
+        var result = refreshImages(expected, VerifiedDomainAuthorization.requireActorId(), reauthorize, null);
+        reauthorize.run();
+        return result;
+    }
+
+    private RefreshResult refreshImages(DraftRef expected, long owner, Runnable reauthorize, List<ImageRef> replacement) {
+        if (expected == null || expected.contentId() == null || !CONTENT_ID.matcher(expected.contentId()).matches()
+                || expected.revision() < 1 || expected.contentHash() == null || !expected.contentHash().matches("[a-f0-9]{64}")) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        var draft = store.lockDraft(expected.contentId(), owner);
+        if (draft == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        boolean replace = replacement != null;
+        boolean exact = draft.version() == expected.revision() && draft.hash().equals(expected.contentHash());
+        var source = draft.refreshSource();
+        if (!exact && (source == null || source.path("revision").longValue() != expected.revision()
+                || source.path("replacement").asBoolean() != replace
+                || !expected.contentHash().equals(source.path("contentHash").textValue()))) throw refreshConflict();
+
+        var selected = images.lockStoredSelections(draft.id(), draft.version(), owner);
+        var attached = imageRefs(draft.view().path("assetRefs"));
+        if ((!exact || !replace) && !attached.isEmpty() && !selected.isEmpty()
+                && (attached.size() != selected.size() || !selected.containsAll(attached))) throw refreshConflict();
+        var previous = attached.isEmpty() ? selected : attached;
+        List<ImageRef> current;
+        if (replace) {
+            if (previous.isEmpty() || (!exact && !replacement.equals(attached))
+                    || replacement.isEmpty() || replacement.size() > 9
+                    || replacement.stream().map(ImageRef::imageUuid).distinct().count() != replacement.size()) {
+                throw refreshConflict();
+            }
+            if (!images.lockCurrentPublications(replacement, owner)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            current = replacement;
+        } else {
+            current = previous.isEmpty() ? List.of() : images.lockLatestVisible(previous, owner);
+        }
+        reauthorize.run();
+        var head = new DraftRef(draft.id(), draft.version(), draft.hash());
+        if (!exact) {
+            // A replay is not a new refresh and must not disclose an obsolete or now inaccessible selection.
+            if (!previous.equals(current) || selected.isEmpty()) throw refreshConflict();
+            return new RefreshResult(head, current);
+        }
+        if ((replace ? attached : previous).equals(current)) return new RefreshResult(head, current);
+
+        // KI-333: append a working revision even after delivery. The original review and attempts stay frozen;
+        // a fresh review and the publication workflow's per-target checks are independent of this refresh.
+        ObjectNode working = draft.view().deepCopy();
+        working.remove("ref");
+        ArrayNode assets = working.putArray("assetRefs");
+        current.forEach(image -> addImageRef(assets, image));
+        // Working exact selections are not a rendered review manifest. Only submit-with-images creates that manifest.
+        working.put("assetHash", sha256(canonical(assets).toString()));
+        long next = Math.incrementExact(draft.version());
+        DraftRef successor = reference(draft.id(), next, working);
+        store.refreshedRevision(draft.id(), next, successor.contentHash(), working, draft, replace, clock.instant());
+        images.saveRefreshSelections(successor, owner, current);
+        reauthorize.run();
+        return new RefreshResult(successor, current);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public byte[] reviewImage(String contentId, long revision, String draftHash, UUID imageUuid) {
+        com.bkanent.common.authz.AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
+        if (contentId == null || !CONTENT_ID.matcher(contentId).matches() || revision < 1 || draftHash == null || imageUuid == null) return null;
+        long owner = com.bkanent.common.authz.AuthzRequestScope.actorId();
+        var licensed = store.activeLicensedReview(contentId, revision, owner);
+        var target = licensed == null ? null : lockLicensedTarget(licensed.initial().path("payload"), MarketingDraftWorkflowHandler.REVIEW);
+        if (licensed != null && target == null) return null;
+        var draft = store.lockDraft(contentId, owner);
+        if (draft == null || draft.version() != revision || !draft.hash().equals(draftHash) || draft.activeReviewTask() == null
+                || draft.reviewExpiresAt() == null || !draft.reviewExpiresAt().isAfter(clock.instant())
+                || artifacts == null || !artifacts.matchesManifest(contentId, revision, draft.view())) return null;
+        var refs = imageRefs(draft.view().path("assetRefs"));
+        var selected = refs.stream().filter(ref -> imageUuid.equals(ref.imageUuid())).findFirst().orElse(null);
+        if (selected == null) return null;
+        if (licensed == null) {
+            if (store.activeLicensedReview(contentId, revision, owner) != null || !images.lockCurrentPublications(refs, owner)) return null;
+        } else if (!licensed.taskId().equals(draft.activeReviewTask())
+                || licensedBindings(target, licensed.initial().path("payload"), owner, refs, licensed.state()) == null) {
+            return null;
+        }
+        byte[] png = artifacts.read(contentId, revision, selected);
+        com.bkanent.common.authz.AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
+        return draft.reviewExpiresAt().isAfter(clock.instant()) ? png : null;
+    }
+
     private Transition start(MarketingDraftJdbcStore.Task task, ObjectNode result) {
         JsonNode input = task.initial().path("payload");
         if (SAVE.equals(task.action())) {
-            if (input.has("expectedDraft") && exactDraft(input.path("expectedDraft"), task.owner()) == null) {
-                return draftUnavailable(result);
+            if (input.has("expectedDraft")) {
+                var previous = exactDraft(input.path("expectedDraft"), task.owner());
+                if (previous == null) return draftUnavailable(result);
+                if (hasImages(previous)) return imagesRequireResubmit(result);
             }
             return waitForSource(result, Stage.SAVE_SOURCE, input.path("listingRef"), CREATE_PURPOSE, mapper.createObjectNode());
         }
+        boolean licensed = SUBMIT_WITH_LICENSED_IMAGES.equals(task.action());
+        var target = licensed ? lockLicensedTarget(input, MarketingDraftWorkflowHandler.WRITE) : null;
+        if (licensed && target == null) return imageUseNotVerified(result);
         var draft = exactDraft(input.path("draft"), task.owner());
-        if (draft == null || store.approved(draft)) return draftUnavailable(result);
+        if (draft == null || (!licensed && store.approved(draft))) return draftUnavailable(result);
         // Waiting on the draft lock must not shorten a new review or preserve an expired one.
         Instant openedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
         if (draft.reviewExpiresAt() != null && draft.reviewExpiresAt().isAfter(openedAt)) return draftUnavailable(result);
-        return reviewWait(task, result, draft.view(), openedAt);
+        if (!SUBMIT_WITH_IMAGES.equals(task.action()) && !licensed) {
+            return hasImages(draft) ? imagesRequireResubmit(result) : reviewWait(task, result, draft.view(), openedAt);
+        }
+        var requested = imageRefs(input.path("selectedAssets"));
+        List<LicensedBinding> bindings = List.of();
+        if (licensed) {
+            bindings = licensedBindings(target, input, task.owner(), requested, null);
+            if (bindings == null || bindings.isEmpty()) return imageUseNotVerified(result);
+        } else if (images.lockExactSelection(draft.id(), draft.version(), task.owner(), requested).isEmpty()) {
+            return imageSelectionChanged(result);
+        }
+        if (AiImageClaims.misrepresents(draft.view().path("title").textValue(), draft.view().path("body").textValue())) {
+            return fail(result, "DRAFT_IMAGE_COPY_MISREPRESENTED", "AI imagery cannot describe itself as actual property evidence", "NONE");
+        }
+        List<ReviewedImageArtifacts.Artifact> rendered;
+        try {
+            if (artifacts == null) throw new java.io.IOException("Image preparation not configured");
+            rendered = artifacts.render(requested);
+        } catch (java.io.IOException unavailable) {
+            return fail(result, "DRAFT_IMAGE_PREVIEW_UNAVAILABLE", "A labeled review image could not be prepared", "NONE");
+        }
+        openedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        var revision = newImageRevision(draft, rendered, openedAt);
+        if (licensed) {
+            images.copyContinuationSelections(new DraftRef(draft.id(), draft.version(), draft.hash()),
+                    revision.at("/ref/revision").longValue(), task.owner(), requested);
+        }
+        var next = reviewWait(task, result, revision, openedAt);
+        if (licensed) {
+            ((ObjectNode) result.at("/payload/view")).set("publicationTarget", input.path("publicationTarget").deepCopy());
+            var rights = ((ObjectNode) next.state()).putObject("licensedRights");
+            bindings.forEach(binding -> rights.put(binding.use().imageUuid(), binding.rightId()));
+        }
+        return next;
     }
 
     private Transition sourceForSave(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {
@@ -134,6 +330,7 @@ public class MarketingDraftWorkflowService {
         JsonNode listingRef = input.path("listingRef");
         var previous = input.has("expectedDraft") ? exactDraft(input.path("expectedDraft"), task.owner()) : null;
         if (input.has("expectedDraft") && previous == null) return draftUnavailable(result);
+        if (previous != null && hasImages(previous)) return imagesRequireResubmit(result);
         JsonNode source = listingObservation(task, request, listingRef, CREATE_PURPOSE, now);
         if (source == null) return sourceFailure(request, result);
         String id = previous == null ? "mwd-" + UUID.randomUUID() : previous.id();
@@ -165,8 +362,15 @@ public class MarketingDraftWorkflowService {
     }
 
     private Transition sourceForReview(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {
+        boolean licensed = SUBMIT_WITH_LICENSED_IMAGES.equals(task.action());
+        var input = task.initial().path("payload");
+        var target = licensed ? lockLicensedTarget(input, MarketingDraftWorkflowHandler.REVIEW) : null;
         var draft = activeDraft(task);
         if (draft == null) return draftUnavailable(result);
+        if (licensed && target == null) {
+            releaseReview(draft);
+            return imageUseNotVerified(result);
+        }
         JsonNode listingRef = draft.view().path("listingSnapshot").path("listingRef");
         JsonNode source = listingObservation(task, request, listingRef, CONFIRM_PURPOSE, now);
         if (source == null) {
@@ -179,6 +383,35 @@ public class MarketingDraftWorkflowService {
         if (!original.path("facts").equals(source.path("facts")) || (!priceChanged && !sameSource(original, source))) {
             releaseReview(draft);
             return fail(result, "DRAFT_FACTS_CHANGED", "Listing facts changed; save and submit the draft again", "NONE");
+        }
+        if (SUBMIT_WITH_IMAGES.equals(task.action()) || licensed) {
+            // The onsite image path cannot carry approval, selection or rights into a price rewrite.
+            if (priceChanged) {
+                releaseReview(draft);
+                return imagesRequireResubmit(result);
+            }
+            var refs = imageRefs(draft.view().path("assetRefs"));
+            var bindings = licensed ? licensedBindings(target, input, task.owner(), refs, task.state()) : List.<LicensedBinding>of();
+            if (bindings == null) {
+                releaseReview(draft);
+                return imageUseNotVerified(result);
+            }
+            if (!licensed && !images.lockCurrentPublications(refs, task.owner())) {
+                releaseReview(draft);
+                return imageSelectionChanged(result);
+            }
+            if (artifacts == null || !artifacts.matchesManifest(draft.id(), draft.version(), draft.view())
+                    || refs.stream().anyMatch(ref -> artifacts.read(draft.id(), draft.version(), ref) == null)) {
+                releaseReview(draft);
+                return fail(result, "DRAFT_IMAGE_PREVIEW_UNAVAILABLE", "A frozen labeled review image is missing", "NONE");
+            }
+            Instant verifiedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+            if (!draft.reviewExpiresAt().isAfter(verifiedAt)) return draftUnavailable(result);
+            var approved = approve(task, result, draft, source, verifiedAt);
+            for (var binding : bindings) {
+                publicationRights.activatePreReviewRight(target, binding.use(), binding.rightId(), draft.version(), draft.hash());
+            }
+            return approved;
         }
         if (task.stage() == Stage.REVIEW_SOURCE) {
             return priceChanged ? priceWait(task, result, draft, listingRef, source, request, now) : approve(task, result, draft, source, now);
@@ -210,6 +443,54 @@ public class MarketingDraftWorkflowService {
                 .put("approvedAt", now.toString()).set("draft", draft.view());
         return done();
     }
+
+    private Channel lockLicensedTarget(JsonNode input, String operation) {
+        if (publicationRights == null) return null;
+        var target = input.path("publicationTarget");
+        try {
+            return publicationRights.lockPreReviewTarget(Long.parseLong(target.path("accountId").textValue()),
+                    target.path("bindingVersion").longValue(), operation);
+        } catch (CampaignDomainException | IllegalArgumentException denied) {
+            return null;
+        }
+    }
+
+    /** Resolves proof IDs only from server storage. A waiting review retains the same complete set of proofs. */
+    private List<LicensedBinding> licensedBindings(Channel channel, JsonNode input, long owner, List<ImageRef> requested,
+                                                    JsonNode state) {
+        if (!requested.equals(imageRefs(input.path("selectedAssets")))) return null;
+        var ref = input.path("draft");
+        var working = new DraftRef(ref.path("contentId").textValue(), ref.path("revision").longValue(),
+                ref.path("contentHash").textValue());
+        Map<UUID, String> pinned = new LinkedHashMap<>();
+        if (state != null) {
+            var fields = state.path("licensedRights").fields();
+            fields.forEachRemaining(field -> pinned.put(UUID.fromString(field.getKey()), field.getValue().textValue()));
+            if (pinned.isEmpty()) return null;
+        }
+        var required = images.lockContinuationSelection(working, owner, requested, pinned.keySet());
+        if (required.isEmpty() || state != null && required.get().size() != pinned.size()) return null;
+        try {
+            return required.get().stream().map(image -> {
+                if (state != null && !pinned.containsKey(image.imageUuid())) {
+                    throw CampaignDomainException.forbidden("draft image rights binding changed");
+                }
+                var use = new PreReviewUse(working.contentId(), working.revision(), working.contentHash(), owner,
+                        image.imageUuid().toString(), image.version(), image.contentHash());
+                return new LicensedBinding(use, publicationRights.lockPreReviewRight(channel, use, pinned.get(image.imageUuid())));
+            }).toList();
+        } catch (CampaignDomainException denied) {
+            return null;
+        }
+    }
+
+    private Transition imageUseNotVerified(ObjectNode result) {
+        return fail(result, "DRAFT_IMAGE_USE_NOT_VERIFIED",
+                "Image rights could not be verified for this target. Obtain exact use rights or replace the image and submit a new revision.",
+                "NONE");
+    }
+
+    private record LicensedBinding(PreReviewUse use, String rightId) { }
 
     private Transition reviewWait(MarketingDraftJdbcStore.Task task, ObjectNode result, JsonNode draft, Instant now) {
         JsonNode ref = draft.path("ref");
@@ -278,13 +559,57 @@ public class MarketingDraftWorkflowService {
                 .put("assetHash", EMPTY_ASSET_HASH);
         draft.set("listingSnapshot", projectSource(ref, source));
         draft.putArray("assetRefs");
+        return persistRevision(id, version, draft, source, now);
+    }
+
+    private JsonNode newImageRevision(MarketingDraftJdbcStore.Draft previous, List<ReviewedImageArtifacts.Artifact> rendered, Instant now) {
+        ObjectNode draft = previous.view().deepCopy();
+        draft.remove("ref");
+        var assets = draft.putArray("assetRefs");
+        rendered.forEach(artifact -> addImageRef(assets, artifact.source()));
+        draft.put("assetHash", ReviewedImageArtifacts.manifestHash(assets,
+                rendered.stream().map(ReviewedImageArtifacts.Artifact::renderedHash).toList()));
+        long next = Math.incrementExact(previous.version());
+        var persisted = persistRevision(previous.id(), next, draft, previous.listingSnapshot(), now);
+        artifacts.save(previous.id(), next, rendered);
+        return persisted;
+    }
+
+    private static void addImageRef(ArrayNode assets, ImageRef image) {
+        var asset = assets.addObject().put("assetId", image.imageUuid().toString()).put("contentHash", image.contentHash());
+        putWireLong(asset, "version", image.version());
+    }
+
+    private static List<ImageRef> imageRefs(JsonNode assets) {
+        return assets.valueStream().map(asset -> {
+            JsonNode version = asset.path("version");
+            if (!version.isIntegralNumber() || !version.canConvertToLong()) throw new IllegalArgumentException("Invalid image version");
+            return new ImageRef(UUID.fromString(asset.path("assetId").textValue()), version.longValue(),
+                    asset.path("contentHash").textValue());
+        }).toList();
+    }
+
+    private static boolean hasImages(MarketingDraftJdbcStore.Draft draft) {
+        return !draft.view().path("assetRefs").isEmpty();
+    }
+
+    private JsonNode persistRevision(String id, long version, ObjectNode draft, JsonNode source, Instant now) {
+        var ref = reference(id, version, draft);
+        store.revision(id, version, ref.contentHash(), draft, source, now);
+        return draft;
+    }
+
+    private DraftRef reference(String id, long version, ObjectNode draft) {
         String hash = sha256(canonical(draft).toString());
         ObjectNode revisionRef = draft.putObject("ref").put("contentId", id).put("contentHash", hash);
         // Match Jackson's normal wire parse so the fresh and replayed results have identical node types.
-        if (version <= Integer.MAX_VALUE) revisionRef.put("revision", (int) version);
-        else revisionRef.put("revision", version);
-        store.revision(id, version, hash, draft, source, now);
-        return draft;
+        putWireLong(revisionRef, "revision", version);
+        return new DraftRef(id, version, hash);
+    }
+
+    private static void putWireLong(ObjectNode node, String key, long value) {
+        if (value <= Integer.MAX_VALUE) node.put(key, (int) value);
+        else node.put(key, value);
     }
 
     private ObjectNode projectSource(JsonNode ref, JsonNode source) {
@@ -349,6 +674,14 @@ public class MarketingDraftWorkflowService {
         return fail(result, "DRAFT_NOT_AVAILABLE", "The requested draft revision is not available", "NONE");
     }
 
+    private Transition imageSelectionChanged(ObjectNode result) {
+        return fail(result, "DRAFT_IMAGE_SELECTION_CHANGED", "Select the exact current private image versions and submit again", "NONE");
+    }
+
+    private Transition imagesRequireResubmit(ObjectNode result) {
+        return fail(result, "DRAFT_IMAGE_RESUBMIT_REQUIRED", "Save a new draft, explicitly select images and submit it for review", "NONE");
+    }
+
     private Transition fail(ObjectNode result, String code, String message, String recovery) {
         result.put("status", "FAILED").putObject("payload").put("code", code).put("message", message).put("recovery", recovery);
         return done();
@@ -386,6 +719,9 @@ public class MarketingDraftWorkflowService {
         }
     }
 
+    private static AuthzException refreshConflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+
+    public record RefreshResult(DraftRef draft, List<ImageRef> selectedAssets) { }
     record Actor(long owner, String run, String session) { }
     private record Transition(Stage stage, JsonNode state) { }
 }

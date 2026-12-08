@@ -66,9 +66,11 @@ public class SupervisedDraftController {
         String actor = entry.requireActor(null);
         SupervisedDraftHttp.id(runId);
         var command = SupervisedDraftHttp.command(commands.readValue(body));
-        require(entry, "listing.read");
+        boolean needsListing = command.type() != SupervisedDraftHttp.Type.REFRESH_IMAGES
+                && command.type() != SupervisedDraftHttp.Type.REPLACE_IMAGES;
+        if (needsListing) require(entry, "listing.read");
         String operation = switch (command.type()) {
-            case SAVE, SUBMIT -> WRITE;
+            case SAVE, SUBMIT, SUBMIT_WITH_IMAGES, SUBMIT_WITH_LICENSED_IMAGES, REFRESH_IMAGES, REPLACE_IMAGES -> WRITE;
             case DECIDE -> REVIEW;
             case RECOVER -> requireDraftPermission(entry);
         };
@@ -99,7 +101,7 @@ public class SupervisedDraftController {
         if (existingSession == null) ownership.claim(command.sessionId(), actor);
         else ownership.assertOwned(command.sessionId(), actor);
         require(entry, operation);
-        require(entry, "listing.read");
+        if (needsListing) require(entry, "listing.read");
         JsonNode result = drafts.command(actor, runId, command.sessionId(), command.requestId(), command.input());
         require(entry, operation);
         return ok(SupervisedDraftHttp.runView(result));

@@ -12,6 +12,7 @@ import java.util.Set;
 @ConfigurationProperties(prefix = "auth.authorization")
 public class AuthAuthorizationProperties {
     private boolean enabled;
+    private boolean libraryOrgIdentitiesEnabled;
     private String responseKeyId = "auth-service-current";
     private String privateKeyFile = "";
     private String responsePublicKey = "";
@@ -19,6 +20,8 @@ public class AuthAuthorizationProperties {
 
     public boolean isEnabled() { return enabled; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
+    public boolean isLibraryOrgIdentitiesEnabled() { return libraryOrgIdentitiesEnabled; }
+    public void setLibraryOrgIdentitiesEnabled(boolean enabled) { this.libraryOrgIdentitiesEnabled = enabled; }
     public String getResponseKeyId() { return responseKeyId; }
     public void setResponseKeyId(String responseKeyId) { this.responseKeyId = responseKeyId; }
     public String getPrivateKeyFile() { return privateKeyFile; }

@@ -114,6 +114,38 @@ class SupervisedWorkflowTransportTest {
     }
 
     @Test
+    void refreshAcceptsOnlyAWriteRequestToPinnedMarketingWithoutListing() throws Exception {
+        var fixture = fixture(List.of(WRITE), Map.of());
+        var client = mock(A2AClient.class);
+        String action = "marketing.draft.refresh-images";
+        var request = envelope("REQUEST", action, "supervisor", MARKETING, "refresh-request").put("idempotencyKey", "refresh");
+        request.putObject("payload").set("draft", submitRequest().at("/payload/draft"));
+        var rejected = envelope("RESULT", action, MARKETING, "supervisor", "refresh-failed")
+                .put("status", "FAILED").put("inReplyTo", "refresh-request");
+        rejected.putObject("payload").put("code", "DRAFT_IMAGE_REFRESH_CONFLICT").put("message", "Cannot refresh").put("recovery", "NONE");
+        when(client.sendMessage(anyString(), any(MessageSendParams.class))).thenAnswer(call ->
+                JSON.treeToValue(JSON.createObjectNode().put("id", call.<String>getArgument(0))
+                        .set("result", task(MARKETING, "failed", "result", TASK, CONTEXT, rejected)),
+                        io.a2a.spec.SendMessageResponse.class));
+        var transport = new SupervisedWorkflowTransport(JSON, fixture.config(), "", MARKETING_URI, (uri, identity, timeout) -> {
+            assertThat(uri).isEqualTo(URI.create(MARKETING_URI));
+            assertThat(identity.get().operation()).isEqualTo(WRITE);
+            return client;
+        });
+        try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
+            assertThat(transport.configured()).isFalse();
+            assertThatThrownBy(() -> transport.exchange(MARKETING, REVIEW, TASK, CONTEXT, request))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> transport.exchange(MARKETING, WRITE, TASK, CONTEXT, request.deepCopy().put("kind", "RESUME_DOMAIN")))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> transport.exchange(LISTING, WRITE, TASK, CONTEXT, request))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(transport.exchange(MARKETING, WRITE, TASK, CONTEXT, request)).isEqualTo(rejected);
+        }
+        org.mockito.Mockito.verify(client).sendMessage(anyString(), any(MessageSendParams.class));
+    }
+
+    @Test
     void usesOfficialSdkAndSignsOnlyTheExactWirePostWithoutCardOrBodyCredentials() throws Exception {
         var fixture = fixture();
         var wire = mock(A2AHttpClient.class);
@@ -319,15 +351,105 @@ class SupervisedWorkflowTransportTest {
         org.mockito.Mockito.verifyNoMoreInteractions(wire);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void publicationUsesOnlyPinnedMarketingAndOneExactSignedDepartmentOperation(boolean followUp) throws Exception {
+        String prepare = SupervisedWorkflowTransport.PUBLICATION_PREPARE;
+        String publish = SupervisedWorkflowTransport.PUBLICATION_PUBLISH;
+        String action = SupervisedWorkflowTransport.PUBLICATION;
+        var request = envelope("REQUEST", action, "supervisor", MARKETING, "prepare").put("idempotencyKey", "prepare-key");
+        var payload = request.putObject("payload").put("platform", "XIAOHONGSHU");
+        if (followUp) payload.put("followUpTaskId", "marketing:original-task.1");
+        payload.putObject("approvedDraft").put("contentId", "draft-1").put("revision", followUp ? 2 : 1)
+                .put("contentHash", "a".repeat(64));
+        var resume = humanResume().put("action", action);
+        ((ObjectNode) resume.get("payload")).put("decision", "PUBLISH").put("humanAction", "marketing.restore-channel-login");
+        var fixture = fixture(List.of(prepare), Map.of("DEPARTMENT", 17L, "STORE", 22L));
+        var client = mock(A2AClient.class);
+        when(client.sendMessage(anyString(), any(MessageSendParams.class))).thenAnswer(call -> {
+            var message = call.getArgument(1, MessageSendParams.class).message();
+            assertThat(message.getTaskId()).isEqualTo(TASK);
+            var data = (io.a2a.spec.DataPart) message.getParts().get(0);
+            assertThat(JSON.<JsonNode>valueToTree(data.getData())).isEqualTo(request);
+            throw new A2AServerException("controlled");
+        });
+        var transport = new SupervisedWorkflowTransport(JSON, fixture.config(), "", MARKETING_URI, (uri, identity, timeout) -> {
+            assertThat(uri).isEqualTo(URI.create(MARKETING_URI));
+            assertThat(identity.get().operation()).isEqualTo(prepare);
+            return client;
+        });
+        assertThat(transport.publicationConfigured()).isTrue();
+        assertThat(transport.configured()).isFalse();
+        try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
+            assertThatThrownBy(() -> transport.exchangePublication(17, prepare, TASK, CONTEXT, request))
+                    .isInstanceOf(SupervisedWorkflowTransport.TransportException.class);
+            assertThatThrownBy(() -> transport.exchange(MARKETING, prepare, TASK, CONTEXT, request))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> transport.exchangePublication(22, prepare, TASK, CONTEXT, request))
+                    .isInstanceOf(AuthzException.class);
+            assertThatThrownBy(() -> transport.exchangePublication(17, publish, TASK, CONTEXT, request))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> transport.exchangePublication(17, publish, TASK, CONTEXT, resume))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        for (var bad : List.of(fixture(List.of(prepare, publish), Map.of("DEPARTMENT", 17L)),
+                fixture(List.of(prepare), Map.of("STORE", 17L)))) {
+            try (var ignored = AgentAuthorizationScope.open(bad.entry())) {
+                assertThatThrownBy(() -> transport.exchangePublication(17, prepare, TASK, CONTEXT, request))
+                        .isInstanceOf(AuthzException.class);
+            }
+        }
+        org.mockito.Mockito.verify(client).sendMessage(anyString(), any(MessageSendParams.class));
+        org.mockito.Mockito.verifyNoMoreInteractions(client);
+    }
+
+    @Test
+    void positiveVerificationIsRequestOnlyWithEitherExactPublicationReviewPermission() throws Exception {
+        String action = SupervisedWorkflowTransport.PUBLICATION_VERIFY;
+        String publish = SupervisedWorkflowTransport.PUBLICATION_PUBLISH;
+        String manage = SupervisedWorkflowTransport.PUBLICATION_MANAGE;
+        var request = envelope("REQUEST", action, "supervisor", MARKETING, "verify").put("idempotencyKey", "verify-key");
+        request.putObject("payload").put("attemptId", "attempt-1").put("expectedAttemptVersion", 1)
+                .put("reason", "Saw original post").put("externalPublishId", "post-1");
+        for (String operation : List.of(publish, manage)) {
+            var fixture = fixture(List.of(operation), Map.of("DEPARTMENT", 17L));
+            var client = mock(A2AClient.class);
+            when(client.sendMessage(anyString(), any(MessageSendParams.class))).thenThrow(new A2AServerException("controlled"));
+            var transport = new SupervisedWorkflowTransport(JSON, fixture.config(), "", MARKETING_URI, (uri, identity, timeout) -> {
+                assertThat(uri).isEqualTo(URI.create(MARKETING_URI));
+                assertThat(identity.get().operation()).isEqualTo(operation);
+                return client;
+            });
+            try (var ignored = AgentAuthorizationScope.open(fixture.entry())) {
+                assertThatThrownBy(() -> transport.exchangePublication(17, operation, TASK, CONTEXT, request))
+                        .isInstanceOf(SupervisedWorkflowTransport.TransportException.class);
+                assertThatThrownBy(() -> transport.exchangePublication(17, publish.equals(operation) ? manage : publish, TASK, CONTEXT, request))
+                        .isInstanceOf(AuthzException.class);
+                assertThatThrownBy(() -> transport.exchangePublication(17, SupervisedWorkflowTransport.PUBLICATION_PREPARE, TASK, CONTEXT, request))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThatThrownBy(() -> transport.exchangePublication(17, operation, TASK, CONTEXT, humanResume().put("action", action)))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThatThrownBy(() -> transport.exchange(MARKETING, operation, TASK, CONTEXT, request))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            org.mockito.Mockito.verify(client).sendMessage(anyString(), any(MessageSendParams.class));
+        }
+    }
+
     private static Fixture fixture() throws Exception {
+        return fixture(List.of(READ, REVIEW, WRITE), Map.of());
+    }
+
+    private static Fixture fixture(List<String> operations, Map<String, Long> identities) throws Exception {
         var authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         long now = Instant.now().getEpochSecond();
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         String hash = "d".repeat(64);
         var context = AuthzSignature.sign(new AuthorizationContext("7", 1, 1, hash,
-                List.of(READ, REVIEW, WRITE), "agent-service", "ingress-id", RUN, CONTEXT,
-                hash, hash, nonce, now - 1, now + 30, now + 120, AuthzContract.ALGORITHM, "auth-test", null), authority.getPrivate());
+                operations, "agent-service", "ingress-id", RUN, CONTEXT,
+                hash, hash, nonce, now - 1, now + 30, now + 120, identities,
+                AuthzContract.ALGORITHM, "auth-test", null), authority.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness("7", 1, 1, AuthorizationStatus.ACTIVE, hash,
                 now - 1, now + 25, nonce, AuthzContract.ALGORITHM, "auth-test", null), authority.getPrivate());
         var session = mock(AuthorizationSession.class);

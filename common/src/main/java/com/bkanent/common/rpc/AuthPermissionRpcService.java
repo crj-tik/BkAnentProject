@@ -23,5 +23,10 @@ public interface AuthPermissionRpcService {
      * 业务方法：hasPermission。
      */
     boolean hasPermission(Long userId, String permissionCode);
+
+    /** Exact yes/no predicate for Marketing loss-reminder routing; never returns organization data. */
+    default boolean mayReceiveMarketingRightsLoss(Long userId, Long departmentId, String operation) {
+        return false;
+    }
 }
 

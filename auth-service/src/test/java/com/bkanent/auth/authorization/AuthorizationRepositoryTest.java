@@ -1,7 +1,9 @@
 package com.bkanent.auth.authorization;
 
+import com.bkanent.auth.config.AuthAuthorizationConfiguration;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -12,6 +14,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.sql.Timestamp;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -133,6 +136,154 @@ class AuthorizationRepositoryTest {
         assertTrue(repository.snapshot(3, now).orElseThrow().businessIdentities().isEmpty());
         assertThrows(org.springframework.dao.DuplicateKeyException.class, () -> jdbc.update(
                 "INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES (2,'BROKER',901)"));
+    }
+
+    @Test
+    void primaryDepartmentIsTheActorsOwnDepartmentAndDoesNotReplaceStoreOrBrokerIdentity() {
+        organizationFixture();
+        jdbc.update("INSERT INTO auth_user_store_identity VALUES (1,901),(2,201)");
+        jdbc.update("INSERT INTO auth_user_business_identity VALUES (1,'BROKER',801),(2,'DEPARTMENT',201)");
+        jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (1,201,1),(2,201,0),(2,101,1),(3,201,1)");
+
+        assertEquals(java.util.Map.of("DEPARTMENT",201L,"STORE",901L,"BROKER",801L),
+                repository.snapshot(1, now).orElseThrow().businessIdentities());
+        // Numerical equality with a department, legacy identity data and secondary membership are not authority.
+        assertEquals(java.util.Map.of("STORE",201L), repository.snapshot(2, now).orElseThrow().businessIdentities());
+        assertEquals(java.util.Map.of("DEPARTMENT",201L), repository.snapshot(3, now).orElseThrow().businessIdentities());
+        jdbc.update("UPDATE user_account SET account_status='DISABLED' WHERE id=3");
+        assertTrue(repository.snapshot(3, now).orElseThrow().businessIdentities().isEmpty());
+    }
+
+    @Test
+    void disabledAndAmbiguousMembershipsDoNotProduceDepartmentAuthority() {
+        organizationFixture();
+        jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (1,201,1),(1,202,1),(2,202,1),(3,101,1),(3,201,1)");
+        for (long userId : List.of(1L, 2L, 3L)) {
+            assertFalse(repository.snapshot(userId, now).orElseThrow().businessIdentities().containsKey("DEPARTMENT"));
+        }
+        jdbc.update("UPDATE auth_org_membership SET status='ENDED' WHERE user_id=1 AND org_id=202");
+        assertEquals(java.util.Map.of("DEPARTMENT",201L), repository.snapshot(1, now).orElseThrow().businessIdentities());
+        jdbc.update("UPDATE auth_org_unit SET status='DISABLED' WHERE id=100");
+        assertTrue(repository.snapshot(1, now).orElseThrow().businessIdentities().isEmpty());
+    }
+
+    @Test
+    void departmentGrantsExpireAtMembershipBoundaryAndReassignmentReversionsSnapshot() {
+        organizationFixture();
+        Instant start = now.plusSeconds(10);
+        Instant transfer = start.plusSeconds(10);
+        grant(1, 10, 1, null, now.plusSeconds(60));
+        jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary,valid_from,valid_until) VALUES (1,201,1,?,?)",
+                Timestamp.from(start), Timestamp.from(transfer));
+        jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary,valid_from) VALUES (1,203,1,?)",
+                Timestamp.from(transfer));
+
+        var before = repository.snapshot(1, start.minusNanos(1_000)).orElseThrow();
+        assertFalse(before.businessIdentities().containsKey("DEPARTMENT"));
+        var first = repository.snapshot(1, start).orElseThrow();
+        assertEquals(201L, first.businessIdentities().get("DEPARTMENT"));
+        assertEquals(transfer, first.grantDeadline());
+        assertEquals(before.permissionRevision() + 1, first.permissionRevision());
+        assertEquals(first, repository.snapshot(1, transfer.minusNanos(1_000)).orElseThrow());
+        var after = repository.snapshot(1, transfer).orElseThrow();
+        assertEquals(203L, after.businessIdentities().get("DEPARTMENT"));
+        assertEquals(now.plusSeconds(60), after.grantDeadline());
+        assertEquals(first.permissionRevision() + 1, after.permissionRevision());
+        assertEquals(first.credentialEpoch(), after.credentialEpoch());
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_outbox WHERE reason='ORG_MEMBERSHIP_BOUNDARY'", Integer.class));
+    }
+
+    @Test
+    void libraryOrgClaimsAreDefaultOffAndUseOrganizationIdsWithoutChangingOperations() {
+        organizationFixture();
+        jdbc.update("UPDATE auth_org_unit SET store_business_id=901 WHERE id=101");
+        jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (1,101,1),(2,201,1)");
+        var runner = new ApplicationContextRunner().withUserConfiguration(AuthAuthorizationConfiguration.class)
+                .withBean(JdbcTemplate.class, () -> jdbc)
+                .withBean(org.springframework.transaction.PlatformTransactionManager.class,
+                        () -> new DataSourceTransactionManager(jdbc.getDataSource()))
+                .withPropertyValues("auth.authorization.enabled=true");
+        runner.run(context -> {
+            var auth = context.getBean(AuthorizationRepository.class);
+            assertEquals(Map.of("STORE", 901L), auth.snapshot(1, now).orElseThrow().businessIdentities());
+            assertEquals(Map.of("DEPARTMENT", 201L), auth.snapshot(2, now).orElseThrow().businessIdentities());
+        });
+        runner.withPropertyValues("auth.authorization.library-org-identities-enabled=true").run(context -> {
+            var auth = context.getBean(AuthorizationRepository.class);
+            var store = auth.snapshot(1, now).orElseThrow();
+            assertEquals(Map.of("COMPANY", 100L, "ORG_STORE", 101L, "STORE", 901L), store.businessIdentities());
+            assertTrue(store.permissions().isEmpty());
+            assertEquals(Map.of("COMPANY", 100L, "DEPARTMENT", 201L), auth.snapshot(2, now).orElseThrow().businessIdentities());
+        });
+    }
+
+    @Test
+    void libraryOrgClaimsRequireOneCurrentPrimaryAndAnActiveCompanyRoot() {
+        organizationFixture();
+        jdbc.update("INSERT INTO auth_user_store_identity VALUES (1,101)");
+        jdbc.update("INSERT INTO auth_user_business_identity VALUES (1,'COMPANY',100),(1,'ORG_STORE',101)");
+        jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (1,101,0),(2,101,1),(2,202,1),(3,101,1)");
+        var auth = libraryIdentityRepository();
+        assertEquals(Map.of("STORE", 101L), auth.snapshot(1, now).orElseThrow().businessIdentities());
+        assertTrue(auth.snapshot(2, now).orElseThrow().businessIdentities().isEmpty());
+        assertEquals(Map.of("COMPANY", 100L, "ORG_STORE", 101L), auth.snapshot(3, now).orElseThrow().businessIdentities());
+        assertEquals(repository.snapshot(3, now).orElseThrow().permissions(), auth.snapshot(3, now).orElseThrow().permissions());
+        jdbc.update("UPDATE user_account SET account_status='DISABLED' WHERE id=3");
+        assertTrue(auth.snapshot(3, now).orElseThrow().businessIdentities().isEmpty());
+        jdbc.update("UPDATE user_account SET account_status='ACTIVE' WHERE id=3");
+        jdbc.update("UPDATE auth_org_unit SET status='DISABLED' WHERE id=101");
+        assertTrue(auth.snapshot(3, now).orElseThrow().businessIdentities().isEmpty());
+        jdbc.update("UPDATE auth_org_unit SET status='ACTIVE' WHERE id=101");
+        jdbc.update("UPDATE auth_org_unit SET status='DISABLED' WHERE id=100");
+        assertTrue(auth.snapshot(3, now).orElseThrow().businessIdentities().isEmpty());
+        jdbc.update("UPDATE auth_org_unit SET status='ACTIVE',parent_id=999 WHERE id=100");
+        assertTrue(auth.snapshot(3, now).orElseThrow().businessIdentities().isEmpty());
+        jdbc.update("UPDATE auth_org_unit SET parent_id=999 WHERE id=101");
+        assertTrue(auth.snapshot(3, now).orElseThrow().businessIdentities().isEmpty());
+    }
+
+    @Test
+    void scheduledPrimaryBoundariesExpireLibraryClaimsAndFenceOutdatedPublicationAndRenewal() {
+        organizationFixture();
+        var start = now.plusSeconds(10);
+        var conflictEnd = now.plusSeconds(20);
+        var end = now.plusSeconds(50);
+        jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary,valid_until) VALUES (1,101,1,?)",
+                Timestamp.from(end));
+        jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary,valid_from,valid_until) VALUES (1,202,1,?,?)",
+                Timestamp.from(start), Timestamp.from(conflictEnd));
+        var auth = libraryIdentityRepository();
+        var original = auth.snapshot(1, now).orElseThrow();
+        assertEquals(Map.of("COMPANY", 100L, "ORG_STORE", 101L), original.businessIdentities());
+        assertEquals(start, original.grantDeadline());
+        assertFalse(auth.publicationCurrent(1, original.permissionRevision(), original.credentialEpoch(),
+                original.status(), "no-lease-needed-for-version-conflict", 1, start));
+        assertEquals(original.permissionRevision() + 1, auth.currentVersion(1).orElseThrow().permissionRevision());
+        var conflicted = auth.snapshot(1, start).orElseThrow();
+        assertEquals(original.permissionRevision() + 1, conflicted.permissionRevision());
+        assertTrue(conflicted.businessIdentities().isEmpty());
+        assertEquals(conflictEnd, conflicted.grantDeadline());
+        assertFalse(auth.renewalCurrent(1, conflicted.permissionRevision(), conflicted.credentialEpoch(), conflicted.status(), conflictEnd));
+        var restored = auth.snapshot(1, conflictEnd).orElseThrow();
+        assertEquals(conflicted.permissionRevision() + 1, restored.permissionRevision());
+        assertEquals(original.businessIdentities(), restored.businessIdentities());
+        assertEquals(end, restored.grantDeadline());
+        var expired = auth.snapshot(1, end).orElseThrow();
+        assertTrue(expired.businessIdentities().isEmpty());
+        assertEquals(restored.permissionRevision() + 1, expired.permissionRevision());
+        assertEquals(original.credentialEpoch(), expired.credentialEpoch());
+        assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_outbox WHERE reason='ORG_MEMBERSHIP_BOUNDARY'", Integer.class));
+    }
+
+    private AuthorizationRepository libraryIdentityRepository() {
+        return new AuthorizationRepository(jdbc, new DataSourceTransactionManager(jdbc.getDataSource()), true);
+    }
+
+    private void organizationFixture() {
+        jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type) VALUES (100,'CO','Company','COMPANY')");
+        jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,status) VALUES "
+                + "(101,'ST','Store','STORE',100,'ACTIVE'),(201,'MKT','Marketing','DEPARTMENT',100,'ACTIVE'),"
+                + "(202,'DIS','Disabled','DEPARTMENT',100,'DISABLED'),(203,'ADV','Advertising','DEPARTMENT',100,'ACTIVE')");
     }
 
     @Test

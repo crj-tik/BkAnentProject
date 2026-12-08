@@ -268,14 +268,37 @@ class CampaignLifecycleIntegrationTest {
     }
 
     @Test
-    void realModeWithoutListingSourceFailsBeforeCreatingReceiptOrOutbox() {
+    void legacyRealPreparationIsDisabledBeforeCreatingReceiptOrOutbox() {
         properties.setMode(CampaignRuntimeProperties.Mode.REAL);
         jdbc.update("UPDATE marketing_campaign_account SET data_mode='REAL'");
         var failure = assertThrows(CampaignDomainException.class, () -> campaigns.prepare(new CampaignPlanPrepareRequest(5L,
                 List.of(), List.of(new CampaignTargetRequest("BEIKE", accountId("BEIKE"), Map.of())), null)));
-        assertEquals(com.bkanent.common.marketing.campaign.CampaignErrorCode.DEPENDENCY_UNAVAILABLE, failure.code());
+        assertEquals(com.bkanent.common.marketing.campaign.CampaignErrorCode.PROVIDER_NOT_CONFIGURED, failure.code());
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_publish_attempt", Integer.class));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_outbox", Integer.class));
+    }
+
+    @Test
+    void legacyRealConfirmationAndHistoricalQueuedWorkCannotCallAProvider() {
+        var prepared = campaigns.prepare(new CampaignPlanPrepareRequest(5L, List.of(),
+                List.of(new CampaignTargetRequest("douyin", 1L, Map.of())), null));
+        jdbc.update("UPDATE marketing_campaign_plan SET data_mode='REAL' WHERE plan_id=?", prepared.planId());
+        var rejected = assertThrows(CampaignDomainException.class, () -> campaigns.confirm(prepared.planId(),
+                new CampaignConfirmRequest("closed", 1, prepared.snapshotHash())));
+        assertEquals(com.bkanent.common.marketing.campaign.CampaignErrorCode.PROVIDER_NOT_CONFIGURED, rejected.code());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_outbox", Integer.class));
+
+        jdbc.update("UPDATE marketing_campaign_plan SET data_mode='SIMULATED' WHERE plan_id=?", prepared.planId());
+        var accepted = campaigns.confirm(prepared.planId(), new CampaignConfirmRequest("historical", 1, prepared.snapshotHash()));
+        var id = accepted.attempts().get(0).attemptId();
+        jdbc.update("UPDATE marketing_campaign_publish_attempt SET data_mode='REAL' WHERE attempt_id=?", id);
+        var provider = mock(CampaignPlatformProvider.class);
+        ReflectionTestUtils.setField(campaigns, "providers", List.of(provider));
+        assertTrue(campaigns.dispatchOne());
+        assertEquals("OUTCOME_UNKNOWN", repository.findAttempt(id).status());
+        assertFalse(campaigns.reconcileOne());
+        assertThrows(CampaignDomainException.class, () -> campaigns.reconcile(id));
+        verifyNoInteractions(provider);
     }
 
     @Test

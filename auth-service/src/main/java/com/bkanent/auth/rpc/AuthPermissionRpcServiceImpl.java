@@ -1,5 +1,6 @@
 package com.bkanent.auth.rpc;
 
+import com.bkanent.auth.authorization.EffectivePermissionService;
 import com.bkanent.auth.entity.UserAccountEntity;
 import com.bkanent.auth.service.AuthTokenService;
 import com.bkanent.auth.service.UserManagementService;
@@ -59,6 +60,7 @@ public class AuthPermissionRpcServiceImpl implements AuthPermissionRpcService {
                         || authorization.hasPermission(permissionCode, java.time.Instant.now()));
             } catch (com.bkanent.auth.service.UserManagementException missing) { return false; }
         }
+        if (EffectivePermissionService.requiresExplicitGrant(permissionCode)) return false;
         UserAccountEntity account = userAccountService.getById(userId);
         if (!isActive(account)) return false;
         if (AuthzOperationPolicy.isBaseline(permissionCode)) return true;
@@ -75,6 +77,21 @@ public class AuthPermissionRpcServiceImpl implements AuthPermissionRpcService {
                 || java.util.Set.of("agent.rag.read", "agent.rag.search", "agent.vector-store.read",
                     "agent.mcp.vector-store.read", "agent.rag.memory.search", "agent.rag.listing.query",
                     "agent.mcp.tools.read", "agent.mcp.catalog.read", "agent.mcp.debug.read", "listing.read", "memory.constraint.read").contains(permissionCode);
+    }
+
+    @Override
+    public boolean mayReceiveMarketingRightsLoss(Long userId, Long departmentId, String operation) {
+        if (userId == null || userId <= 0 || departmentId == null || departmentId <= 0
+                || !("marketing.campaign.publish".equals(operation) || "marketing.campaign.publish.manage".equals(operation))
+                || !userManagementService.isVersionedAuthorization()) return false;
+        try {
+            var snapshot = userManagementService.authorization(userId);
+            var now = java.time.Instant.now();
+            return "ACTIVE".equals(snapshot.status()) && departmentId.equals(snapshot.businessIdentities().get("DEPARTMENT"))
+                    && snapshot.hasPermission(operation, now);
+        } catch (com.bkanent.auth.service.UserManagementException missing) {
+            return false;
+        }
     }
 
     private boolean isActive(UserAccountEntity account) {

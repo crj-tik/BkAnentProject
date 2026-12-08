@@ -27,7 +27,7 @@ final class AuthzTestFixtures {
         return new AuthorizationContext(snapshot.actorId(), snapshot.permissionRevision(), 0,
                 AuthzCanonicalHash.snapshotHash(snapshot), PERMISSIONS, "agent-service", "entry-request",
                 "run-1", "session-1", HASH, HASH, NONCE, NOW, NOW + 300, NOW + 300,
-                AuthzContract.ALGORITHM, KID, null);
+                snapshot.businessIdentities(), AuthzContract.ALGORITHM, KID, null);
     }
 
     static AuthzFreshness freshness(AuthorizationSnapshot snapshot) {

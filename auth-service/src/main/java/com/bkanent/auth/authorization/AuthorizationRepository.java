@@ -1,5 +1,6 @@
 package com.bkanent.auth.authorization;
 
+import com.bkanent.common.authz.AuthzContract;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -27,11 +28,18 @@ import java.util.function.Supplier;
 public final class AuthorizationRepository {
     private final JdbcTemplate jdbc;
     private final PlatformTransactionManager transactionManager;
+    private final boolean libraryOrgIdentitiesEnabled;
     private final EffectivePermissionService calculator = new EffectivePermissionService();
 
     public AuthorizationRepository(JdbcTemplate jdbc, PlatformTransactionManager transactionManager) {
+        this(jdbc, transactionManager, false);
+    }
+
+    public AuthorizationRepository(JdbcTemplate jdbc, PlatformTransactionManager transactionManager,
+                                   boolean libraryOrgIdentitiesEnabled) {
         this.jdbc = Objects.requireNonNull(jdbc);
         this.transactionManager = Objects.requireNonNull(transactionManager);
+        this.libraryOrgIdentitiesEnabled = libraryOrgIdentitiesEnabled;
     }
 
     public Optional<EffectivePermissionService.Snapshot> snapshot(long userId, Instant now) {
@@ -108,7 +116,8 @@ public final class AuthorizationRepository {
                                 """, String.class, roleId)));
             }, userId, timestamp(now));
             Map<String, Long> identities = new java.util.TreeMap<>();
-            jdbc.query("SELECT identity_type,identity_id FROM auth_user_business_identity WHERE user_id=? ORDER BY identity_type",
+            jdbc.query("SELECT identity_type,identity_id FROM auth_user_business_identity "
+                            + "WHERE user_id=? AND identity_type NOT IN ('DEPARTMENT','COMPANY','ORG_STORE') ORDER BY identity_type",
                     (org.springframework.jdbc.core.RowCallbackHandler) rs -> identities.put(rs.getString(1), rs.getLong(2)), userId);
             List<Long> legacyStores = jdbc.queryForList("SELECT store_id FROM auth_user_store_identity WHERE user_id=?",
                     Long.class, userId);
@@ -127,9 +136,59 @@ public final class AuthorizationRepository {
                 identities.put("STORE", legacyStores.get(0));
             }
             // Conflicting or ambiguous organization/legacy store mappings intentionally produce no STORE scope.
-            return Optional.of(new AuthorizationFacts(users.get(0), catalog, grants, identities, roleOnlyMode));
+            Instant identityDeadline = addOrganizationIdentities(identities, userId, now);
+            return Optional.of(new AuthorizationFacts(users.get(0), catalog, grants, identities, roleOnlyMode,
+                    identityDeadline));
         });
     }
+
+    private Instant addOrganizationIdentities(Map<String, Long> identities, long userId, Instant now) {
+        // Count all current primary rows first, even if their org node is disabled or unusable.
+        List<PrimaryMembership> memberships = jdbc.query("""
+                SELECT m.org_id, m.valid_until, CASE WHEN o.status='ACTIVE' THEN o.org_type END org_type,
+                       CASE WHEN p.org_type='COMPANY' AND p.status='ACTIVE' THEN p.id END company_id,
+                       CASE WHEN p.parent_id IS NULL THEN 1 ELSE 0 END company_is_root
+                FROM auth_org_membership m
+                LEFT JOIN auth_org_unit o ON o.id=m.org_id
+                LEFT JOIN auth_org_unit p ON p.id=o.parent_id
+                WHERE m.user_id=? AND m.status='ACTIVE' AND m.is_primary=1
+                  AND (m.valid_from IS NULL OR m.valid_from<=?)
+                  AND (m.valid_until IS NULL OR m.valid_until>?)
+                LIMIT 2
+                """, (rs, row) -> new PrimaryMembership(rs.getLong("org_id"), instant(rs.getTimestamp("valid_until")),
+                rs.getString("org_type"), rs.getObject("company_id", Long.class), rs.getInt("company_is_root") == 1),
+                userId, timestamp(now), timestamp(now));
+        Instant departmentDeadline = null;
+        if (memberships.size() == 1) {
+            PrimaryMembership primary = memberships.get(0);
+            if (primary.orgId() > 0 && primary.companyId() != null) {
+                boolean department = "DEPARTMENT".equals(primary.orgType());
+                boolean store = "STORE".equals(primary.orgType());
+                if (department) {
+                    identities.put(AuthzContract.DEPARTMENT_IDENTITY, primary.orgId());
+                    departmentDeadline = primary.validUntil();
+                }
+                if (libraryOrgIdentitiesEnabled && primary.companyId() > 0 && primary.companyIsRoot()
+                        && (department || store)) {
+                    identities.put(AuthzContract.COMPANY_IDENTITY, primary.companyId());
+                    if (store) identities.put(AuthzContract.ORG_STORE_IDENTITY, primary.orgId());
+                }
+            }
+        }
+        if (!libraryOrgIdentitiesEnabled) return departmentDeadline;
+
+        // The next primary start or end can change uniqueness. Also bound a snapshot with no claims:
+        // it might be assembled using a pre-boundary read time after a concurrent reader advanced the revision.
+        return instant(jdbc.queryForObject("""
+                SELECT MIN(CASE WHEN valid_from>? THEN valid_from ELSE valid_until END)
+                FROM auth_org_membership
+                WHERE user_id=? AND status='ACTIVE' AND is_primary=1
+                  AND (valid_until IS NULL OR valid_until>?)
+                  AND (valid_from IS NULL OR valid_until IS NULL OR valid_from<valid_until)
+                """, Timestamp.class, timestamp(now), userId, timestamp(now)));
+    }
+
+    private record PrimaryMembership(long orgId, Instant validUntil, String orgType, Long companyId, boolean companyIsRoot) { }
 
     /** Atomic versions/outbox for account, admin or user-role changes; no implicit API authorization. */
     public MutationResult mutateUsers(Collection<Long> userIds, String reason, boolean invalidateCredentials,
@@ -325,6 +384,7 @@ public final class AuthorizationRepository {
                                       String eventId, long leaseEpoch, Instant now) {
         return withWriterLock(() -> {
             processUserGrantBoundaries(userId, now);
+            processUserMembershipBoundaries(userId, now);
             return versionMatches(userId, revision, credentialEpoch, accountStatus)
                     && outboxLeaseValid(eventId, leaseEpoch, now);
         });
@@ -333,6 +393,7 @@ public final class AuthorizationRepository {
     public boolean renewalCurrent(long userId, long revision, long credentialEpoch, String accountStatus, Instant now) {
         return withWriterLock(() -> {
             processUserGrantBoundaries(userId, now);
+            processUserMembershipBoundaries(userId, now);
             return versionMatches(userId, revision, credentialEpoch, accountStatus) && !pendingUserEvents(userId);
         });
     }
@@ -446,6 +507,7 @@ public final class AuthorizationRepository {
                 return BindingResult.CONFLICT;
             }
             processUserGrantBoundaries(actorId, now);
+            processUserMembershipBoundaries(actorId, now);
             if (jdbc.queryForObject("""
                     SELECT COUNT(*) FROM user_account u
                     JOIN auth_user_authorization_state s ON s.user_id = u.id

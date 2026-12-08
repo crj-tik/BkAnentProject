@@ -27,10 +27,7 @@ class MarketingCampaignPublishSkillTest {
         assertThat(skill.capabilities().refs()).containsExactlyInAnyOrder(
                 "a2a:marketing-agent",
                 "mcp:marketing-mcp-server:createMarketingContentDraft",
-                "mcp:marketing-mcp-server:prepareMarketingCampaign",
-                "mcp:marketing-mcp-server:confirmMarketingCampaign",
-                "mcp:marketing-mcp-server:getMarketingCampaignReceipt",
-                "mcp:marketing-mcp-server:reconcileMarketingCampaignAttempt");
+                "mcp:marketing-mcp-server:getMarketingCampaignReceipt");
 
         var capabilities = skill.capabilities().refs().stream().collect(java.util.stream.Collectors.toMap(id -> id, id -> id));
         var resolver = new SkillExecutionResolver(registry);
@@ -41,6 +38,7 @@ class MarketingCampaignPublishSkillTest {
 
         var readOnlyMarketingSkill = registry.getByName("listing-compare-marketing-draft");
         assertThat(readOnlyMarketingSkill.systemPrompt()).contains("只提供读取既有内容的能力", "不创建发布任务", "不调用 publishContent");
-        assertThat(skill.systemPrompt()).contains("APPROVED", "OUTCOME_UNKNOWN", "approval-capabilities", "provider receipt");
+        assertThat(skill.systemPrompt()).contains("扫码检查只恢复核对页", "本技能不能代理点击", "OUTCOME_UNKNOWN")
+                .doesNotContain("confirmMarketingCampaign", "prepareMarketingCampaign", "reconcileMarketingCampaignAttempt");
     }
 }

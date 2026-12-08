@@ -26,6 +26,7 @@ class A2aWorkflowContractTest {
     private static final String DRAFT = "marketing.draft.create";
     private static final String PREPARE = "marketing.publish.prepare";
     private static final String CORRECT = "marketing.publish.mark-not-published";
+    private static final String VERIFY = "marketing.publish.mark-published";
     private static final String REPUBLISH = "marketing.publish.republish";
     private static final String VERSION = "1.0";
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -89,6 +90,122 @@ class A2aWorkflowContractTest {
     }
 
     @Test
+    void positiveVerificationIsAnIndependentTerminalContractAndPreservesExistingFingerprints() {
+        ObjectNode request = example("draftRequest").put("action", VERIFY);
+        ObjectNode input = request.putObject("payload").put("attemptId", "attempt-1")
+                .put("expectedAttemptVersion", 2).put("reason", "Saw the original post").put("externalPublishId", "post-._1");
+        ObjectNode result = example("listingResult").put("action", VERIFY).put("sourceAgent", MARKETING)
+                .put("inReplyTo", request.path("messageId").asText());
+        ObjectNode evidence = correction().put("verificationId", "verification-1").put("decision", "PUBLISHED")
+                .put("reason", input.path("reason").asText()).put("externalPublishId", "post-._1");
+        evidence.remove("correctionId");
+        result.set("payload", evidence);
+        CONTRACTS.validateRequest(MARKETING, VERIFY, VERSION, request);
+        CONTRACTS.validateResponse(MARKETING, VERIFY, VERSION, request, result);
+
+        for (String id : new String[]{"", "x".repeat(129), "https://example.test/post-1", "post 1", " post-1", "post-1\n"}) {
+            input.put("externalPublishId", id);
+            evidence.put("externalPublishId", id);
+            assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, VERIFY, VERSION, request));
+            assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, VERIFY, VERSION, result));
+        }
+        input.put("externalPublishId", "x".repeat(128));
+        evidence.put("externalPublishId", "x".repeat(128));
+        CONTRACTS.validateRequest(MARKETING, VERIFY, VERSION, request);
+        CONTRACTS.validateResponse(MARKETING, VERIFY, VERSION, request, result);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, VERIFY, VERSION,
+                request.deepCopy().set("payload", input.deepCopy().without("externalPublishId"))));
+        for (ObjectNode invalid : new ObjectNode[]{receipt(), correction(), evidence.deepCopy().put("previousStatus", "SUCCEEDED"),
+                evidence.deepCopy().put("decision", "NOT_PUBLISHED"), evidence.deepCopy().without("externalPublishId"),
+                evidence.deepCopy().put("receiptId", "receipt-1")}) {
+            assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, VERIFY, VERSION,
+                    result.deepCopy().set("payload", invalid)));
+        }
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, VERIFY, VERSION,
+                example("draftWait").put("action", VERIFY)));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateOutbound(MARKETING, VERIFY, VERSION,
+                example("humanResume").put("action", VERIFY)));
+
+        ObjectNode legacyMarketing = resource("marketing-actions.schema.json");
+        ((ObjectNode) legacyMarketing.path("x-actions")).remove(VERIFY);
+        var legacy = registry(resource("listing-actions.schema.json"), legacyMarketing);
+        for (String action : new String[]{PREPARE, CORRECT, REPUBLISH}) {
+            assertEquals(legacy.fingerprint(MARKETING, action, VERSION), CONTRACTS.fingerprint(MARKETING, action, VERSION), action);
+        }
+        assertThrows(IllegalArgumentException.class, () -> legacy.fingerprint(MARKETING, VERIFY, VERSION));
+    }
+
+    @Test
+    void prepareAcceptsOnlyTheOptionalLogicalTaskIdAndChangesOnlyItsOwnFingerprint() {
+        ObjectNode listing = resource("listing-actions.schema.json");
+        ObjectNode legacyMarketing = resource("marketing-actions.schema.json");
+        ((ObjectNode) legacyMarketing.at("/$defs/PublishPrepareInput/properties")).remove("followUpTaskId");
+        var legacy = registry(listing, legacyMarketing);
+        for (var actions = legacyMarketing.path("x-actions").fieldNames(); actions.hasNext();) {
+            String action = actions.next();
+            String before = legacy.fingerprint(MARKETING, action, VERSION);
+            String after = CONTRACTS.fingerprint(MARKETING, action, VERSION);
+            if (PREPARE.equals(action)) assertNotEquals(before, after, action);
+            else assertEquals(before, after, action);
+        }
+        for (var actions = listing.path("x-actions").fieldNames(); actions.hasNext();) {
+            String action = actions.next();
+            assertEquals(legacy.fingerprint(LISTING, action, VERSION), CONTRACTS.fingerprint(LISTING, action, VERSION), action);
+        }
+
+        var request = example("draftRequest").put("action", PREPARE);
+        var body = request.putObject("payload").put("platform", "XIAOHONGSHU");
+        body.set("approvedDraft", example("draftWait").at("/payload/view/draft/ref"));
+        legacy.validateRequest(MARKETING, PREPARE, VERSION, request);
+        CONTRACTS.validateRequest(MARKETING, PREPARE, VERSION, request);
+        body.put("followUpTaskId", "marketing:original-task.1");
+        CONTRACTS.validateRequest(MARKETING, PREPARE, VERSION, request);
+        assertThrows(IllegalArgumentException.class, () -> legacy.validateRequest(MARKETING, PREPARE, VERSION, request));
+        for (ObjectNode invalid : new ObjectNode[]{body.deepCopy().putNull("followUpTaskId"),
+                body.deepCopy().put("followUpTaskId", 1), body.deepCopy().put("followUpTaskId", "a/b"),
+                body.deepCopy().put("followUpTaskId", ""), body.deepCopy().put("followUpTaskId", "a".repeat(129)),
+                body.deepCopy().put("accountId", "forged"), body.deepCopy().without("approvedDraft")}) {
+            assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, PREPARE, VERSION,
+                    request.deepCopy().set("payload", invalid)));
+        }
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, REPUBLISH, VERSION,
+                example("draftRequest").put("action", REPUBLISH).set("payload",
+                        object().put("correctionId", "correction-1").put("followUpTaskId", "marketing:original-task.1"))));
+    }
+
+    @Test
+    void republishAcceptsAnOptionalExactDraftRefWithoutChangingOtherActionFingerprints() {
+        ObjectNode request = example("draftRequest").put("action", REPUBLISH);
+        ObjectNode body = request.putObject("payload").put("correctionId", "correction-1");
+        ObjectNode legacyMarketing = resource("marketing-actions.schema.json");
+        ((ObjectNode) legacyMarketing.at("/$defs/RepublishInput/properties")).remove("approvedDraft");
+        WorkflowContractRegistry legacy = registry(resource("listing-actions.schema.json"), legacyMarketing);
+
+        CONTRACTS.validateRequest(MARKETING, REPUBLISH, VERSION, request);
+        legacy.validateRequest(MARKETING, REPUBLISH, VERSION, request);
+        assertNotEquals(legacy.fingerprint(MARKETING, REPUBLISH, VERSION), CONTRACTS.fingerprint(MARKETING, REPUBLISH, VERSION));
+        for (String action : new String[]{DRAFT, PREPARE, CORRECT}) {
+            assertEquals(legacy.fingerprint(MARKETING, action, VERSION), CONTRACTS.fingerprint(MARKETING, action, VERSION), action);
+        }
+        assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
+
+        ObjectNode ref = (ObjectNode) example("draftWait").at("/payload/view/draft/ref");
+        body.set("approvedDraft", ref);
+        CONTRACTS.validateRequest(MARKETING, REPUBLISH, VERSION, request);
+        assertThrows(IllegalArgumentException.class, () -> legacy.validateRequest(MARKETING, REPUBLISH, VERSION, request));
+        for (String required : new String[]{"contentId", "revision", "contentHash"}) {
+            ObjectNode incomplete = ref.deepCopy();
+            incomplete.remove(required);
+            body.set("approvedDraft", incomplete);
+            assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, REPUBLISH, VERSION, request));
+        }
+        body.set("approvedDraft", ref.deepCopy().put("extra", "unexpected"));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, REPUBLISH, VERSION, request));
+        body.putNull("approvedDraft");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, REPUBLISH, VERSION, request));
+    }
+
+    @Test
     void textOnlyDraftSaveAndSubmitUseClosedVersionedPayloads() {
         String save = "marketing.draft.save", submit = "marketing.draft.submit";
         ObjectNode request = example("draftRequest").put("action", save);
@@ -120,9 +237,50 @@ class A2aWorkflowContractTest {
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, submit, VERSION, submitRequest));
     }
 
+    @Test
+    void imageSubmitBindsReviewedImagesAndUsesExistingReviewDecisionsWithoutChangingTextSchemas() {
+        String action = "marketing.draft.submit-with-images", text = "marketing.draft.submit";
+        var wait = example("draftWait").put("action", action);
+        var draft = (ObjectNode) wait.at("/payload/view/draft");
+        var resume = example("humanResume").put("action", action);
+        var request = example("draftRequest").put("action", action);
+        var submission = request.putObject("payload");
+        submission.set("draft", draft.path("ref"));
+        var assets = submission.putArray("selectedAssets");
+        var result = example("listingResult").put("sourceAgent", MARKETING).put("action", action);
+        result.set("payload", approvedDraft().set("draft", draft));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, action, VERSION, request));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, wait));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, result));
+
+        var image = object().put("assetId", "3dc86144-96a9-4428-83d1-688c356ff800").put("version", 2)
+                .put("contentHash", "a".repeat(64));
+        assets.add(image);
+        draft.withArray("assetRefs").add(image);
+        CONTRACTS.validateRequest(MARKETING, action, VERSION, request);
+        CONTRACTS.validateResume(MARKETING, action, VERSION, wait, resume);
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, result);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, text, VERSION,
+                request.deepCopy().put("action", text)));
+        var emptyOrNaked = request.deepCopy();
+        payload(emptyOrNaked).putArray("selectedAssets").add(image.path("assetId").asText());
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, action, VERSION, emptyOrNaked));
+        assets.add(image.deepCopy());
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, action, VERSION, request));
+        payload(resume).put("humanAction", "marketing.resolve-draft-price").put("decision", "KEEP_DRAFT_PRICE").putObject("answers");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateOutbound(MARKETING, action, VERSION, resume));
+
+        ObjectNode marketing = resource("marketing-actions.schema.json");
+        ((ObjectNode) marketing.path("x-actions")).remove(action);
+        var withoutImages = registry(resource("listing-actions.schema.json"), marketing);
+        for (String unchanged : new String[]{text, "marketing.draft.save", DRAFT}) {
+            assertEquals(withoutImages.fingerprint(MARKETING, unchanged, VERSION), CONTRACTS.fingerprint(MARKETING, unchanged, VERSION));
+        }
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {"marketing.draft.save", "marketing.draft.submit"})
-    void bothNewDraftActionsBindListingDependencyAndItsVersion(String action) {
+    @ValueSource(strings = {"marketing.draft.save", "marketing.draft.submit", "marketing.draft.submit-with-images"})
+    void draftActionsBindListingDependencyAndItsVersion(String action) {
         var wait = example("listingWait").put("action", action);
         var resume = example("domainResume").put("action", action);
         CONTRACTS.validateResponse(MARKETING, action, VERSION, wait);

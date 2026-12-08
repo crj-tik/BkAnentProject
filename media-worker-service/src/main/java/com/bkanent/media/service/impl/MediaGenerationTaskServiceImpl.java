@@ -1,20 +1,25 @@
 package com.bkanent.media.service.impl;
 
-import com.bkanent.common.model.MediaGenerateTaskRequest;
-import com.bkanent.common.model.MediaTaskResultDTO;
 import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.model.MediaGenerateTaskRequest;
+import com.bkanent.common.model.MediaImageEvidence;
+import com.bkanent.common.model.MediaImageFact;
+import com.bkanent.common.model.MediaTaskResultDTO;
 import com.bkanent.media.config.MediaRocketMqProperties;
 import com.bkanent.media.config.MediaTaskProperties;
 import com.bkanent.media.model.MediaGenerateTaskMessage;
 import com.bkanent.media.model.MediaBackgroundPermit;
-import com.bkanent.media.model.MediaTaskContext;
+import com.bkanent.media.model.MediaTaskContext.RegenerationSource;
 import com.bkanent.media.model.MediaTaskStatusEnum;
-import com.bkanent.media.service.MediaGenerationTaskService;
 import com.bkanent.media.service.MediaBackgroundPermitSigner;
+import com.bkanent.media.service.MediaGenerationTaskService;
+import com.bkanent.media.service.MediaImageEvidenceSigner;
 import com.bkanent.media.service.MediaListingAuthorizationClient;
 import com.bkanent.media.service.MediaTaskStoreService;
+import com.bkanent.media.service.MediaTaskStoreService.WorkerClaim;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.stereotype.Service;
 
@@ -33,19 +38,22 @@ public class MediaGenerationTaskServiceImpl implements MediaGenerationTaskServic
     private final MediaTaskStoreService mediaTaskStoreService;
     private final MediaBackgroundPermitSigner permitSigner;
     private final MediaListingAuthorizationClient listingAuthorizationClient;
+    private final MediaImageEvidenceSigner evidenceSigner;
 
     public MediaGenerationTaskServiceImpl(RocketMQTemplate rocketMQTemplate,
                                           MediaRocketMqProperties mediaRocketMqProperties,
                                           MediaTaskProperties mediaTaskProperties,
                                           MediaTaskStoreService mediaTaskStoreService,
                                           MediaBackgroundPermitSigner permitSigner,
-                                          MediaListingAuthorizationClient listingAuthorizationClient) {
+                                          MediaListingAuthorizationClient listingAuthorizationClient,
+                                          MediaImageEvidenceSigner evidenceSigner) {
         this.rocketMQTemplate = rocketMQTemplate;
         this.mediaRocketMqProperties = mediaRocketMqProperties;
         this.mediaTaskProperties = mediaTaskProperties;
         this.mediaTaskStoreService = mediaTaskStoreService;
         this.permitSigner = permitSigner;
         this.listingAuthorizationClient = listingAuthorizationClient;
+        this.evidenceSigner = evidenceSigner;
     }
 
     @Override
@@ -66,6 +74,9 @@ public class MediaGenerationTaskServiceImpl implements MediaGenerationTaskServic
             if (MediaTaskStatusEnum.SUCCESS.name().equals(result.status())) {
                 return result.assetUrls();
             }
+            if (MediaTaskStatusEnum.PARTIAL_SUCCESS.name().equals(result.status())) {
+                throw new IllegalStateException("同步生成房源素材部分成功，请按任务查询已生成素材，taskId=" + taskId);
+            }
             if (MediaTaskStatusEnum.FAILED.name().equals(result.status())) {
                 throw new IllegalStateException("同步生成房源素材失败: " + result.message());
             }
@@ -77,22 +88,119 @@ public class MediaGenerationTaskServiceImpl implements MediaGenerationTaskServic
     @Override
     public String submitTask(MediaGenerateTaskRequest request) {
         validateRequest(request);
-        VerifiedDomainAuthorization.requireActorScope("media.task.submit.own", "media.task.submit.all");
-        VerifiedDomainAuthorization.requirePermission(MediaBackgroundPermitSigner.BACKGROUND_OPERATION);
-        var verified = VerifiedDomainAuthorization.requireVerifiedContext();
-        listingAuthorizationClient.requireAssetWrite(request.listingId());
+        var verified = authorizeSubmission(request.listingId());
         String taskId = UUID.randomUUID().toString().replace("-", "");
         MediaGenerateTaskRequest normalizedRequest = normalizeRequest(request);
         MediaBackgroundPermit permit = permitSigner.create(taskId, normalizedRequest, verified);
         mediaTaskStoreService.createQueuedTask(taskId, normalizedRequest, permit);
+        dispatch(taskId, permit);
+        return taskId;
+    }
+
+    @Override
+    public String submitBatch(String batchId, MediaGenerateTaskRequest request) {
+        AuthzRequestScope.requireCurrent();
+        requireCanonicalUuid(batchId);
+        evidenceSigner.requireEnabled();
+        MediaGenerateTaskRequest normalizedRequest;
+        try {
+            validateRequest(request);
+            normalizedRequest = normalizeRequest(request);
+        } catch (IllegalArgumentException invalid) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        authorizeSubmission(normalizedRequest.listingId());
+        // The Listing call can take time; do not create a batch with an expired HTTP authorization.
+        var verified = VerifiedDomainAuthorization.requireVerifiedContext();
+        MediaBackgroundPermit permit = permitSigner.create(batchId, normalizedRequest, verified);
+        if (mediaTaskStoreService.admitBoundBatch(batchId, normalizedRequest, permit)) {
+            dispatch(batchId, permit);
+        }
+        return batchId;
+    }
+
+    @Override
+    public String regenerateBatchItem(String originalBatchId, String imageUuid, String newBatchId,
+                                      boolean userConfirmed) {
+        String actorId = AuthzRequestScope.requireCurrent().context().actorId();
+        requireSubmissionPermissions();
+        requireCanonicalUuid(originalBatchId);
+        UUID sourceImage = requireCanonicalUuid(imageUuid);
+        requireCanonicalUuid(newBatchId);
+        if (!userConfirmed || originalBatchId.equals(newBatchId)) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        evidenceSigner.requireEnabled();
+        var original = mediaTaskStoreService.findOwnedBoundBatch(originalBatchId, actorId);
+        var request = original.regenerationRequest(sourceImage);
+        listingAuthorizationClient.requireAssetWrite(request.listingId());
+        // Recheck request liveness after Listing; the original execution permit is not reused.
+        var verified = VerifiedDomainAuthorization.requireVerifiedContext();
+        var permit = permitSigner.create(newBatchId, request, verified);
+        if (mediaTaskStoreService.admitRegeneration(newBatchId, new RegenerationSource(originalBatchId, sourceImage),
+                request, permit)) {
+            dispatch(newBatchId, permit);
+        }
+        return newBatchId;
+    }
+
+    @Override
+    public List<BatchItem> getBatchItems(String batchId) {
+        AuthzRequestScope.requireOperation("media.task.read.own");
+        String actorId = AuthzRequestScope.requireCurrent().context().actorId();
+        requireCanonicalUuid(batchId);
+        evidenceSigner.requireEnabled();
+        var task = mediaTaskStoreService.findOwnedBoundBatch(batchId, actorId);
+        var items = task.getItems().stream().map(item -> new BatchItem(item.imageUuid().toString(), item.status().name(),
+                item.angle(), item.attempts().size())).toList();
+        AuthzRequestScope.requireCurrent();
+        return items;
+    }
+
+    @Override
+    public List<MediaImageEvidence> getBatchEvidence(String batchId) {
+        AuthzRequestScope.requireOperation("media.task.read.own");
+        String actorId = AuthzRequestScope.requireCurrent().context().actorId();
+        requireCanonicalUuid(batchId);
+        evidenceSigner.requireEnabled();
+        var task = mediaTaskStoreService.findOwnedBoundBatch(batchId, actorId);
+        var evidence = evidenceSigner.signSuccessfulImages(task);
+        AuthzRequestScope.requireCurrent();
+        return evidence;
+    }
+
+    private VerifiedDomainAuthorization.VerifiedContext authorizeSubmission(Long listingId) {
+        requireSubmissionPermissions();
+        var verified = VerifiedDomainAuthorization.requireVerifiedContext();
+        listingAuthorizationClient.requireAssetWrite(listingId);
+        return verified;
+    }
+
+    private static void requireSubmissionPermissions() {
+        VerifiedDomainAuthorization.requireActorScope("media.task.submit.own", "media.task.submit.all");
+        VerifiedDomainAuthorization.requirePermission(MediaBackgroundPermitSigner.BACKGROUND_OPERATION);
+    }
+
+    private static UUID requireCanonicalUuid(String id) {
+        try {
+            if (id != null && id.length() == 36) {
+                UUID uuid = UUID.fromString(id);
+                if (uuid.toString().equals(id)) return uuid;
+            }
+        } catch (IllegalArgumentException invalid) {
+            // Report malformed and noncanonical UUIDs identically.
+        }
+        throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+    }
+
+    private void dispatch(String taskId, MediaBackgroundPermit permit) {
         try {
             rocketMQTemplate.convertAndSend(mediaRocketMqProperties.getGenerateTopic(),
                     new MediaGenerateTaskMessage(taskId, permit));
         } catch (RuntimeException failure) {
-            mediaTaskStoreService.markFailed(taskId, "媒体任务入队失败");
+            mediaTaskStoreService.markDispatchFailed(taskId);
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
-        return taskId;
     }
 
     @Override
@@ -104,17 +212,26 @@ public class MediaGenerationTaskServiceImpl implements MediaGenerationTaskServic
     }
 
     @Override
-    public MediaTaskContext claimTaskForWorker(String taskId, MediaBackgroundPermit permit) {
-        MediaTaskContext stored = mediaTaskStoreService.findTaskContext(taskId);
+    public List<MediaImageFact> getTaskImages(String taskId) {
+        String ownerActorId = VerifiedDomainAuthorization.requireActorScope(
+                "media.task.read.own", "media.task.read.all");
+        return mediaTaskStoreService.getTaskImages(taskId, ownerActorId, ownerActorId == null);
+    }
+
+    @Override
+    public WorkerClaim claimTaskForWorker(String taskId, MediaBackgroundPermit permit) {
+        var stored = mediaTaskStoreService.findTaskContext(taskId);
         if (!stored.getPermit().equals(permit)) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
-        if (permitSigner.isExpired(permit)) return mediaTaskStoreService.claimQueuedTask(taskId, permit);
-        try {
-            permitSigner.verify(permit, taskId, stored.getRequest());
-        } catch (AuthzException failure) {
-            if (permitSigner.isExpired(permit)) return mediaTaskStoreService.claimQueuedTask(taskId, permit);
-            throw failure;
+        if (!permitSigner.isExpired(permit)) {
+            try {
+                permitSigner.verify(permit, taskId, stored.getRequest());
+                return mediaTaskStoreService.claimQueuedTask(taskId, permit);
+            } catch (AuthzException failure) {
+                if (!permitSigner.isExpired(permit)) throw failure;
+            }
         }
-        return mediaTaskStoreService.claimQueuedTask(taskId, permit);
+        mediaTaskStoreService.settleExpiredDelivery(taskId, permit);
+        return null;
     }
 
     @Override
@@ -139,7 +256,7 @@ public class MediaGenerationTaskServiceImpl implements MediaGenerationTaskServic
                 "media-worker-service",
                 "LISTING_IMAGE",
                 request.prompt(),
-                angles,
+                List.copyOf(angles),
                 expectedAssetCount
         );
     }

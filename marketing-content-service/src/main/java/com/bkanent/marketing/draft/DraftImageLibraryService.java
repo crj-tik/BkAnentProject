@@ -1,0 +1,362 @@
+package com.bkanent.marketing.draft;
+
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.marketing.imagelabel.AiImageLabelService;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import javax.imageio.ImageIO;
+import javax.imageio.stream.MemoryCacheImageInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.UUID;
+import java.util.zip.CRC32;
+
+import static com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef;
+import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.WRITE;
+
+/** Asset authoring and in-library publication only. No channel or marketing-use rights are granted here. */
+@Service
+public class DraftImageLibraryService {
+    private static final int MAX_EDITION_BYTES = AuthzContract.MAX_BODY_BYTES;
+    private static final byte[] PNG_SIGNATURE = {(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+    private static final int IHDR = 0x49484452;
+    private static final int IDAT = 0x49444154;
+    private static final int IEND = 0x49454e44;
+    private static final int ACTL = 0x6163544c;
+    private static final int FCTL = 0x6663544c;
+    private static final int FDAT = 0x66644154;
+
+    private final JdbcTemplate jdbc;
+    private final ObjectProvider<ReviewedImageArtifacts> generatedSource;
+
+    public DraftImageLibraryService(JdbcTemplate jdbc) {
+        this(jdbc, null);
+    }
+
+    @Autowired
+    public DraftImageLibraryService(JdbcTemplate jdbc, ObjectProvider<ReviewedImageArtifacts> generatedSource) {
+        this.jdbc = jdbc;
+        this.generatedSource = generatedSource;
+    }
+
+    @Transactional
+    public ImageRef saveEdited(ImageRef expectedHead, byte[] png) {
+        var reader = reader();
+        validate(expectedHead);
+        var origin = requireOrigin(expectedHead.imageUuid(), reader.actor());
+        requireHead(expectedHead, origin);
+        if (expectedHead.version() == Long.MAX_VALUE) throw conflict();
+        // Authenticate and acquire the per-work origin lock before performing the bounded decode.
+        if (png == null || png.length > MAX_EDITION_BYTES) throw invalid();
+        byte[] bytes = png.clone();
+        validatePng(bytes);
+        String hash = sha256(bytes);
+        long version = expectedHead.version() + 1;
+        reader();
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_edit (image_uuid,image_revision,image_hash)
+                VALUES (?,?,?)
+                """, origin.imageUuid().toString(), version, hash);
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_edit_content (image_uuid,image_revision,png_bytes)
+                VALUES (?,?,?)
+                """, origin.imageUuid().toString(), version, bytes);
+        return new ImageRef(origin.imageUuid(), version, hash);
+    }
+
+    @Transactional
+    public ImageRef publish(ImageRef expectedHead) {
+        var reader = reader();
+        validate(expectedHead);
+        var origin = requireOrigin(expectedHead.imageUuid(), reader.actor());
+        requireHead(expectedHead, origin);
+        var publication = publication(origin.imageUuid());
+        reader();
+        if (publication != null && publication.owner() != reader.actor()) throw denied();
+        if (publication != null && publication.ref().equals(expectedHead)) return expectedHead;
+        if (publication != null && publication.ref().version() >= expectedHead.version()) throw conflict();
+        if (expectedHead.version() > 1 && readEdited(expectedHead) == null) throw conflict();
+        reader();
+        if (publication == null) {
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_publication (image_uuid,image_revision,image_hash,owner_user_id)
+                    VALUES (?,?,?,?)
+                    """, origin.imageUuid().toString(), expectedHead.version(), expectedHead.contentHash(), reader.actor());
+        } else {
+            // Retain the replaced record even if it was created by the original v1 private publication route.
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_publication_history
+                        (image_uuid,image_revision,image_hash,owner_user_id,published_at)
+                    SELECT image_uuid,image_revision,image_hash,owner_user_id,published_at
+                    FROM marketing_draft_image_publication WHERE image_uuid=?
+                    """, origin.imageUuid().toString());
+            jdbc.update("""
+                    UPDATE marketing_draft_image_publication
+                    SET image_revision=?,image_hash=?,published_at=CURRENT_TIMESTAMP(6) WHERE image_uuid=?
+                    """, expectedHead.version(), expectedHead.contentHash(), origin.imageUuid().toString());
+            jdbc.update("""
+                    INSERT INTO marketing_publication_image_upgrade (image_uuid,image_revision,image_hash)
+                    VALUES (?,?,?)
+                    """, origin.imageUuid().toString(), expectedHead.version(), expectedHead.contentHash());
+        }
+        return expectedHead;
+    }
+
+    @Transactional
+    public ShareScope setScope(UUID imageUuid, ShareScope scope) {
+        var reader = reader();
+        if (imageUuid == null || scope == null) throw invalid();
+        var publication = publication(imageUuid);
+        if (publication == null || publication.owner() != reader.actor()) throw denied();
+        reader = reader();
+        Long scopeId = switch (scope) {
+            case OWNER -> null;
+            case STORE -> reader.orgStore();
+            case COMPANY -> reader.company();
+        };
+        if (scope != ShareScope.OWNER && scopeId == null) throw denied();
+        if (scope == ShareScope.OWNER) {
+            // The publication lock serializes selection and share changes for this work.
+            int recorded = jdbc.update("""
+                    INSERT INTO marketing_publication_library_share_withdrawal
+                        (withdrawal_id,image_uuid,withdrawn_by,previous_scope,previous_scope_id)
+                    SELECT ?,image_uuid,?,share_scope,scope_id
+                    FROM marketing_draft_image_share WHERE image_uuid=?
+                    """, UUID.randomUUID().toString(), reader.actor(), imageUuid.toString());
+            if (recorded != 0 && jdbc.update("DELETE FROM marketing_draft_image_share WHERE image_uuid=?",
+                    imageUuid.toString()) != recorded) throw conflict();
+        } else {
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_share (image_uuid,share_scope,scope_id) VALUES (?,?,?)
+                    ON DUPLICATE KEY UPDATE share_scope=?,scope_id=?
+                    """, imageUuid.toString(), scope.name(), scopeId, scope.name(), scopeId);
+        }
+        reader();
+        return scope;
+    }
+
+    @Transactional
+    public ImageRef current(UUID imageUuid) {
+        var reader = reader();
+        var ref = lockReadable(imageUuid, reader.actor(), reader.company(), reader.orgStore());
+        reader();
+        return ref;
+    }
+
+    @Transactional(readOnly = true)
+    public List<ImageRef> list(UUID after, int limit) {
+        var reader = reader();
+        if (limit < 1 || limit > 100) throw invalid();
+        var results = jdbc.query("""
+                SELECT p.image_uuid,p.image_revision,p.image_hash FROM marketing_draft_image_publication p
+                LEFT JOIN marketing_draft_image_share s ON s.image_uuid=p.image_uuid
+                WHERE (p.owner_user_id=? OR (s.share_scope='STORE' AND s.scope_id=?)
+                    OR (s.share_scope='COMPANY' AND s.scope_id=?)) AND p.image_uuid>?
+                ORDER BY p.image_uuid LIMIT ?
+                """, (rs, n) -> imageRef(rs), reader.actor(), reader.orgStore(), reader.company(),
+                after == null ? "" : after.toString(), limit);
+        reader();
+        return List.copyOf(results);
+    }
+
+    @Transactional
+    public byte[] currentPng(ImageRef exact) {
+        var reader = reader();
+        validate(exact);
+        var current = lockReadable(exact.imageUuid(), reader.actor(), reader.company(), reader.orgStore());
+        var png = exact.equals(current) ? readPng(exact) : null;
+        reader();
+        return png;
+    }
+
+    @Transactional
+    public ImageRef authoringHead(UUID imageUuid) {
+        var reader = reader();
+        var head = head(requireOrigin(imageUuid, reader.actor()));
+        reader();
+        return head;
+    }
+
+    @Transactional
+    public byte[] authoringPng(ImageRef exact) {
+        var reader = reader();
+        validate(exact);
+        var head = head(requireOrigin(exact.imageUuid(), reader.actor()));
+        var png = exact.equals(head) ? readPng(exact) : null;
+        reader();
+        return png;
+    }
+
+    private byte[] readPng(ImageRef exact) {
+        if (exact.version() > 1) return readEdited(exact);
+        var source = generatedSource == null ? null : generatedSource.getIfAvailable();
+        if (source == null) return null;
+        try {
+            byte[] bytes = source.readSource(exact);
+            if (bytes == null || bytes.length > AiImageLabelService.MAX_PNG_BYTES
+                    || !exact.contentHash().equals(sha256(bytes))) return null;
+            validatePng(bytes);
+            return bytes;
+        } catch (IOException | AuthzException unavailable) {
+            return null;
+        }
+    }
+
+    /** Caller must verify a live domain authorization and hold a transaction. For batches, call in UUID order. */
+    ImageRef lockReadable(UUID imageUuid, long reader, Long company, Long orgStore) {
+        var publication = publication(imageUuid);
+        if (publication == null) return null;
+        if (publication.owner() == reader) return publication.ref();
+        // Serialize with pointer moves and scope updates: always lock the publication before the share row.
+        boolean shared = Boolean.TRUE.equals(jdbc.query("""
+                SELECT share_scope,scope_id FROM marketing_draft_image_share WHERE image_uuid=? FOR UPDATE
+                """, rs -> {
+                    if (!rs.next()) return false;
+                    var id = rs.getObject(2, Long.class);
+                    return ("STORE".equals(rs.getString(1)) && id.equals(orgStore))
+                            || ("COMPANY".equals(rs.getString(1)) && id.equals(company));
+                }, imageUuid.toString()));
+        return shared ? publication.ref() : null;
+    }
+
+    /** Internal projection only, with the caller responsible for its exact continuation proof. */
+    ImageRef lockCurrentPublication(UUID imageUuid) {
+        var current = publication(imageUuid);
+        return current == null ? null : current.ref();
+    }
+
+    /** Exact immutable bytes for already authorized internal callers. Never fetches the generated source or falls back. */
+    byte[] readEdited(ImageRef ref) {
+        if (ref == null || ref.version() < 2) return null;
+        byte[] bytes = jdbc.query("""
+                SELECT b.png_bytes FROM marketing_draft_image_edit v
+                JOIN marketing_draft_image_edit_content b ON b.image_uuid=v.image_uuid AND b.image_revision=v.image_revision
+                WHERE v.image_uuid=? AND v.image_revision=? AND v.image_hash=?
+                """, rs -> rs.next() ? rs.getBytes(1) : null, ref.imageUuid().toString(), ref.version(), ref.contentHash());
+        return bytes != null && bytes.length <= MAX_EDITION_BYTES && ref.contentHash().equals(sha256(bytes)) ? bytes : null;
+    }
+
+    private Publication publication(UUID imageUuid) {
+        if (imageUuid == null) throw invalid();
+        return jdbc.query("""
+                SELECT image_uuid,image_revision,image_hash,owner_user_id FROM marketing_draft_image_publication
+                WHERE image_uuid=? FOR UPDATE
+                """, rs -> rs.next() ? new Publication(imageRef(rs), rs.getLong(4)) : null, imageUuid.toString());
+    }
+
+    private ImageRef requireOrigin(UUID imageUuid, long actor) {
+        if (imageUuid == null) throw invalid();
+        var origin = jdbc.query("""
+                SELECT s.image_uuid,s.image_revision,s.image_hash FROM marketing_draft_image_success s
+                JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
+                WHERE s.image_uuid=? AND s.image_revision=1 AND b.owner_user_id=? FOR UPDATE
+                """, rs -> rs.next() ? imageRef(rs) : null, imageUuid.toString(), actor);
+        if (origin == null) throw denied();
+        return origin;
+    }
+
+    private ImageRef head(ImageRef origin) {
+        // A locking read avoids using a snapshot older than the origin lock under MySQL REPEATABLE READ.
+        return jdbc.query("""
+                SELECT image_uuid,image_revision,image_hash FROM marketing_draft_image_edit
+                WHERE image_uuid=? ORDER BY image_revision DESC LIMIT 1 FOR UPDATE
+                """, rs -> rs.next() ? imageRef(rs) : origin, origin.imageUuid().toString());
+    }
+
+    private void requireHead(ImageRef expected, ImageRef origin) {
+        if (!expected.equals(head(origin))) throw conflict();
+    }
+
+    private static ImageRef imageRef(ResultSet rs) throws SQLException {
+        return new ImageRef(UUID.fromString(rs.getString(1)), rs.getLong(2), rs.getString(3));
+    }
+
+    private static Reader reader() {
+        AuthzRequestScope.requireOperation(WRITE);
+        var context = AuthzRequestScope.requireCurrent().context();
+        return new Reader(Long.parseLong(context.actorId()), context.companyId(), context.orgStoreId());
+    }
+
+    private static void validate(ImageRef ref) {
+        if (ref == null || ref.imageUuid() == null || ref.version() < 1 || ref.contentHash() == null
+                || !ref.contentHash().matches("[0-9a-f]{64}")) throw invalid();
+    }
+
+    private static void validatePng(byte[] bytes) {
+        if (bytes.length < 45 || Arrays.mismatch(PNG_SIGNATURE, 0, PNG_SIGNATURE.length, bytes, 0, PNG_SIGNATURE.length) >= 0) {
+            throw invalid();
+        }
+        var header = ByteBuffer.wrap(bytes);
+        int width = header.getInt(16);
+        int height = header.getInt(20);
+        if (header.getInt(8) != 13 || header.getInt(12) != IHDR || width < 1 || height < 1
+                || width > AiImageLabelService.MAX_DIMENSION || height > AiImageLabelService.MAX_DIMENSION
+                || (long) width * height > AiImageLabelService.MAX_PIXELS) throw invalid();
+        // The JDK reader may accept a corrupt/padded or animated PNG as a single image. Validate its container too.
+        var crc = new CRC32();
+        boolean data = false;
+        for (int offset = PNG_SIGNATURE.length; bytes.length - offset >= 12; ) {
+            int length = header.getInt(offset);
+            int type = header.getInt(offset + 4);
+            if (length < 0 || length > bytes.length - offset - 12 || type == ACTL || type == FCTL || type == FDAT
+                    || (type == IHDR && offset != PNG_SIGNATURE.length)) throw invalid();
+            int checksumOffset = offset + 8 + length;
+            crc.reset();
+            crc.update(bytes, offset + 4, 4 + length);
+            if ((int) crc.getValue() != header.getInt(checksumOffset)) throw invalid();
+            offset = checksumOffset + 4;
+            if (type == IDAT) data = true;
+            if (type == IEND) {
+                if (length != 0 || !data || offset != bytes.length) throw invalid();
+                decodePng(bytes);
+                return;
+            }
+        }
+        throw invalid();
+    }
+
+    private static void decodePng(byte[] bytes) {
+        var readers = ImageIO.getImageReadersByFormatName("PNG");
+        if (!readers.hasNext()) throw invalid();
+        var reader = readers.next();
+        try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
+            reader.setInput(input, true, true);
+            if (reader.read(0) == null) throw invalid();
+        } catch (IOException | RuntimeException malformed) {
+            throw invalid();
+        } finally {
+            reader.dispose();
+        }
+    }
+
+    private static String sha256(byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("JDK SHA-256 unavailable", impossible);
+        }
+    }
+
+    private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
+    private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+    private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
+
+    public enum ShareScope { OWNER, STORE, COMPANY }
+    private record Publication(ImageRef ref, long owner) { }
+    private record Reader(long actor, Long company, Long orgStore) { }
+}

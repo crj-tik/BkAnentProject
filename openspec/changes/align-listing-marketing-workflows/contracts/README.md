@@ -22,9 +22,10 @@
 | --- | --- | --- |
 | `listing.snapshot.read` | Listing Agent | 1.0 的 `AVAILABLE` 仅能承载真实在售快照；记录不存在、无权读取或非在售返回 `UNAVAILABLE`，来源不可达走信封 `FAILED`。该结果不是签约审核通过后禁止样板起草的业务决定，见下文字段边界 |
 | `marketing.draft.create` | 营销 Agent | 保存草稿后发起草稿待办。同任务可能经过改稿、调价选择和换房源。最终结果是已审核 revision |
-| `marketing.publish.prepare` | 营销 Agent | 根据已审内容准备计划并等待人工确认，必要时处理登录。完成实际调用后返回尝试回执 |
-| `marketing.publish.mark-not-published` | 营销 Agent | 原确认人或本部门发布管理员提交核对结论，返回人工纠正记录 |
-| `marketing.publish.republish` | 营销 Agent | 由人工纠正记录进入重发确认，产生关联原尝试的独立回执 |
+| `marketing.publish.prepare` | 营销 Agent | 根据已审内容准备计划并等待人工确认，必要时处理登录。可附 `followUpTaskId`：它只定位原办理人仍有权且尚无投递尝试的升版待办，由营销域锁定原渠道账号和绑定；仍须传同方案较高的确切审核修订，验证新版图和用权。完成实际调用后才返回尝试回执。 |
+| `marketing.publish.mark-not-published` | 营销 Agent | 原确认人或本部门发布管理员提交未刊登结论，返回人工纠正记录 |
+| `marketing.publish.mark-published` | 营销 Agent | 原确认人（`MARK_PUBLISHED`）或有账号范围的本部门发布管理员（`MANAGER_MARK_PUBLISHED`）在新运行提交确切未知尝试的版本、理由和外部发布 ID。Supervisor 返回 `PUBLISHED_VERIFIED` 与 `verification`；不改原运行及未知回执，不授权重发。 |
+| `marketing.publish.republish` | 营销 Agent | 由 `correctionId` 进入重发确认；可显式附同一方案更高、已独立审核的 `approvedDraft`（`contentId/revision/contentHash`），刷新计划不延长旧计划。缺省仍只走有效的原计划。成功产出新尝试回执，`previousAttemptId` 指向原尝试。 |
 
 房源引用沿用内部来源 `legacy-local` 的 `sourceId`。营销域将 Listing 返回的 `listingVersion`、`observedAt`、`contentHash`、`askingPriceYuan` 映射到自己的审计快照，与自己的草稿版本分开。人民币金额在跨域数据中使用元和十进制字符串，实施时按十进制值比较价格。
 
@@ -45,6 +46,14 @@ Listing 官方 `/a2a` 现接收单个 `DataPart` 内完整的 `listing.snapshot.
 - 目标环境需以运维配置提供 `agent.supervised-workflow.listing-uri` 和 `agent.supervised-workflow.marketing-uri` 两个固定 HTTPS `/a2a` 端点并启用版本化授权。缺任一端点则不接收命令；不使用 Agent Card 声明的 URI 或客户端 URL。阻塞式交换默认连接上限 3 秒、完整响应上限 10 秒，并受剩余签名授权期限约束；超时不代表远端未提交。在售纯文案审批不授予发布许可，图片入口仍未开放。Studio 纯文案页面不改变发布或素材资格。
 
 **1.0 兼容边界。** `SnapshotReadRequest.purpose` 是读取时点；Listing 的 `AvailableSnapshot.listingStatus` 和 Marketing 的 `ListingSnapshot.status` 仍固定为 `ON_SALE`。不把案例伪填为在售，不给 1.0 的注册动作、待办或根 Schema 添加案例分支。Marketing 1.0 没有根载荷判别，必须按注册的 `$ref` 校验，不能以整个文件接受某个对象为准。
+
+## 撤共享后的图文续办
+
+Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确切 `draft`、按预览顺序排列的完整 `selectedAssets`，以及 `publicationTarget`（十进制字符串 `accountId` 与正整数 `bindingVersion`）。营销域须先核对当前账号范围，再按原选用记录和当前发布图版验证已撤共享的图片。仍可从库中读取的确切版本可作为明确替换项。待审视图包含同一个目标。预览及最终批准重查原凭证；用权未核实返回 `DRAFT_IMAGE_USE_NOT_VERIFIED`，不进入发布。现有草稿和选图刷新动作保留原契约。
+
+具备目标账号用权审核操作的录入人可调用 `POST /marketing/publication/channels/{accountId}/rights/pre-review`，传入 `expectedBindingVersion`、`evidenceRef` 和 `use`（`contentId / workingRevision / workingHash / ownerUserId / imageUuid / imageVersion / imageHash`）。此入口仅处理在售宣传，成功返回 `rightId`，不提供草稿或私图预览。录入人根据已核实的依据登记，同一办理人重复提交同一证据返回原凭证。草稿批准时，同一凭证号被关联到本次已审稿和原目标。撤回沿用该账号的 `POST /rights/{rightId}/revoke`，两份记录在同一事务更新。计划仍需另外确认，扫码恢复及实际投递仍复核确切的发布用权。
+
+无需保留已撤共享图片时，Supervisor 接受 `REPLACE_IMAGES`，传入当前 `draft` 和完整 `replacementAssets`。营销域核对每个素材都是当前可用的发布图版，沿用草稿编号并新增工作修订。用户须显式送审，新稿独立审核及确认，旧审查、发布计划和历史回执保留。
 
 ## 用途与字段草案
 

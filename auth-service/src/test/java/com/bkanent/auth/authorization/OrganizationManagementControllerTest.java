@@ -113,6 +113,30 @@ class OrganizationManagementControllerTest {
     }
 
     @Test
+    void assigningMovingAndEndingDepartmentImmediatelyChangesTheActorsVersionedAuthority() throws Exception {
+        fixture.jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES "
+                + "(1,'C','Company','COMPANY',NULL),(2,'A','Marketing','DEPARTMENT',1),(3,'B','Advertising','DEPARTMENT',1)");
+        mvc.perform(post("/auth/authorization/organizations/2/members").header("Authorization", "Bearer " + admin)
+                .contentType("application/json").content("{\"userId\":1}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.permissionRevision").value(2));
+        assertEquals(java.util.Map.of("DEPARTMENT", 2L),
+                fixture.repository.snapshot(1, java.time.Instant.now()).orElseThrow().businessIdentities());
+        assertTrue(fixture.repository.snapshot(3, java.time.Instant.now()).orElseThrow().businessIdentities().isEmpty());
+
+        mvc.perform(put("/auth/authorization/organizations/2/members/1/organization")
+                .header("Authorization", "Bearer " + admin).contentType("application/json")
+                .content("{\"targetOrgId\":3}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.permissionRevision").value(3));
+        assertEquals(java.util.Map.of("DEPARTMENT", 3L),
+                fixture.repository.snapshot(1, java.time.Instant.now()).orElseThrow().businessIdentities());
+        assertEquals(1, fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_outbox WHERE reason='ORG_MEMBERSHIP_MOVED'", Integer.class));
+
+        mvc.perform(delete("/auth/authorization/organizations/3/members/1").header("Authorization", "Bearer " + admin))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.permissionRevision").value(4));
+        assertTrue(fixture.repository.snapshot(1, java.time.Instant.now()).orElseThrow().businessIdentities().isEmpty());
+    }
+
+    @Test
     void legacyStoreScopeRequiresEvidenceBeforeAddingMembership() throws Exception {
         fixture.jdbc.update("INSERT INTO auth_org_unit(org_code,org_name,org_type,parent_id) VALUES ('C','公司','COMPANY',NULL)");
         fixture.jdbc.update("INSERT INTO auth_org_unit(org_code,org_name,org_type,parent_id) VALUES ('D','运营','DEPARTMENT',1)");

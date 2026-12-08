@@ -53,6 +53,29 @@ class EffectivePermissionServiceTest {
     }
 
     @Test
+    void departmentOperationsRequireExplicitTimedRoleGrantsEvenForLegacyAdministrators() {
+        var departmentOperations = Set.of("marketing.campaign.publish.manage", "marketing.campaign.channel.bind",
+                "marketing.campaign.rights.review");
+        var registered = new java.util.ArrayList<>(catalog);
+        departmentOperations.forEach(code -> registered.add(new AuthorizationFacts.Permission(code, "marketing",
+                code.substring("marketing.".length()), true, 1)));
+        var noRoles = service.calculate(new AuthorizationFacts(user(true), registered, List.of()), now);
+        assertTrue(noRoles.permissions().contains("auth.users.manage"));
+        assertTrue(java.util.Collections.disjoint(noRoles.permissions(), departmentOperations));
+        assertNull(noRoles.grantDeadline());
+
+        Instant starts = now.plusSeconds(10);
+        Instant ends = now.plusSeconds(20);
+        var explicit = new AuthorizationFacts(user(true), registered,
+                List.of(grant(1, true, false, true, starts, ends, departmentOperations)));
+        assertEquals(starts, service.calculate(explicit, now).grantDeadline());
+        var granted = service.calculate(explicit, starts);
+        assertTrue(granted.permissions().containsAll(departmentOperations));
+        assertEquals(ends, granted.grantDeadline());
+        assertTrue(java.util.Collections.disjoint(service.calculate(explicit, ends).permissions(), departmentOperations));
+    }
+
+    @Test
     void shadowRoleProjectionShowsAdministratorMigrationGapWithoutChangingLiveSnapshot() {
         var facts = new AuthorizationFacts(user(true), catalog,
                 List.of(grant(1, true, false, true, null, now.plusSeconds(30), Set.of("listing.read.all"))));

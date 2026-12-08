@@ -1,0 +1,443 @@
+package com.bkanent.marketing.campaign;
+
+import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class DepartmentPublicationWorkflowTest {
+    private static final String HASH = "a".repeat(64);
+    private static final String IMAGE = "3b648e15-ceb1-4d00-a375-14454bcfcc1b";
+    private static final String ACTION = "marketing.publish.prepare";
+    private static final Instant START = Instant.parse("2026-12-04T01:00:00Z");
+    private final Clock clock = mock(Clock.class);
+    private final ObjectMapper json = new ObjectMapper();
+    private final VerifiedPublicationPort channelPort = mock(VerifiedPublicationPort.class);
+    private final DepartmentPublicationAuthority authority = mock(DepartmentPublicationAuthority.class);
+    private final DepartmentPublicationAuthority.Channel channel = new DepartmentPublicationAuthority.Channel(
+            7L, 8L, "test-account", "fixture-endpoint", 1L, true);
+    private EmbeddedDatabase database;
+    private DepartmentPublicationWorkflow workflow;
+    private DataSourceTransactionManager transactions;
+    private JdbcTemplate jdbc;
+
+    @BeforeEach
+    void setup() {
+        database = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:campaign/publication-workflow-fixture.sql").build();
+        var beans = new StaticListableBeanFactory(Map.of("channel", channelPort));
+        when(clock.instant()).thenReturn(START);
+        jdbc = new JdbcTemplate(database);
+        jdbc.execute("SET MODE MySQL");
+        jdbc.update("INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash) VALUES (?,?,?)",
+                IMAGE, 1, HASH);
+        DepartmentPublicationDeliveryLedgerTest.loadSchema(database);
+        transactions = new DataSourceTransactionManager(database);
+        workflow = workflow(beans.getBeanProvider(VerifiedPublicationPort.class));
+    }
+
+    @AfterEach
+    void cleanup() { if (database != null) database.shutdown(); }
+
+    @Test
+    void channelLoginCannotPublishAndReturnsSamePlanForFreshExplicitConfirmation() {
+        configureApprovedContent();
+        when(channelPort.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.SIGNED_OUT, VerifiedPublicationPort.LoginState.READY);
+        givenQr(30);
+        var request = initialRequest("run");
+        var confirm = send(request);
+        assertThat(confirm.at("/payload/humanAction").textValue()).isEqualTo("marketing.confirm-publish");
+        assertThat(send(request)).isEqualTo(confirm);
+        var ref = confirm.at("/payload/view/ref");
+        assertThat(jdbc.queryForMap("SELECT * FROM marketing_publication_plan_image_ref"))
+                .containsEntry("TASK_ID", "request-1").containsEntry("IMAGE_UUID", IMAGE)
+                .containsEntry("IMAGE_REVISION", 1L).containsEntry("IMAGE_HASH", HASH)
+                .containsEntry("CONTENT_ID", "mwd-1").containsEntry("CONTENT_REVISION", 1L).containsEntry("CONTENT_HASH", HASH)
+                .containsEntry("ACTOR_USER_ID", 42L).containsEntry("DEPARTMENT_ID", 8L)
+                .containsEntry("PLATFORM", "XIAOHONGSHU").containsEntry("ACCOUNT_ID", 7L).containsEntry("BINDING_VERSION", 1L)
+                .containsEntry("PLAN_ID", ref.path("planId").textValue()).containsEntry("PLAN_VERSION", ref.path("planVersion").longValue())
+                .containsEntry("SNAPSHOT_HASH", ref.path("snapshotHash").textValue());
+        verify(channelPort, never()).login(any());
+        var login = send(decision("click-1", confirm, "PUBLISH"));
+        assertThat(login.at("/payload/humanAction").textValue()).isEqualTo("marketing.restore-channel-login");
+        assertThat(login.at("/payload/view/qrRef").textValue()).isEqualTo("opaque-qr");
+        var check = decision("check-1", login, "CHECK_LOGIN");
+        var fresh = send(check);
+        assertThat(fresh.at("/payload/view")).isEqualTo(confirm.at("/payload/view"));
+        assertThat(fresh.at("/payload/challengeId")).isNotEqualTo(confirm.at("/payload/challengeId"));
+        assertThat(send(check)).isEqualTo(fresh);
+        assertThatThrownBy(() -> send(decision("late", confirm, "PUBLISH"))).isInstanceOf(IllegalArgumentException.class);
+        assertThat(send(decision("click-2", fresh, "PUBLISH")).at("/payload/code").textValue())
+                .isEqualTo("PUBLICATION_DELIVERY_NOT_CONFIGURED");
+    }
+
+    @Test
+    void aReceiptWriteFailureRollsBackTheFrozenReferencesAndTask() {
+        configureApprovedContent();
+        jdbc.execute("ALTER TABLE marketing_publication_workflow_receipt ADD CHECK (message_id <> 'request-1')");
+        assertThatThrownBy(this::prepare).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_plan_image_ref", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow", Integer.class)).isZero();
+    }
+
+    @Test
+    void frozenImagePreviewRequiresOwnedPlanAndExactSnapshot() {
+        configureApprovedContent();
+        when(channelPort.preview(eq(channel), any())).thenReturn(new byte[]{1, 2});
+        var confirm = prepare();
+        String snapshot = confirm.at("/payload/view/ref/snapshotHash").textValue();
+        var context = mock(com.bkanent.common.authz.AuthorizationContext.class);
+        when(context.actorId()).thenReturn("42");
+        when(context.departmentId()).thenReturn(8L);
+        var verified = mock(com.bkanent.common.a2a.VerifiedDomainAuthorization.VerifiedContext.class);
+        when(verified.context()).thenReturn(context);
+        try (var auth = mockStatic(com.bkanent.common.a2a.VerifiedDomainAuthorization.class)) {
+            auth.when(com.bkanent.common.a2a.VerifiedDomainAuthorization::requireVerifiedContext).thenReturn(verified);
+            assertThat(workflow.preview("run", snapshot, IMAGE)).containsExactly(1, 2);
+            assertThat(workflow.preview("run", HASH, IMAGE)).isNull();
+            when(context.departmentId()).thenReturn(99L);
+            assertThat(workflow.preview("run", snapshot, IMAGE)).isNull();
+            when(context.departmentId()).thenReturn(8L);
+            when(context.actorId()).thenReturn("43");
+            assertThat(workflow.preview("run", snapshot, IMAGE)).isNull();
+        }
+        verify(channelPort, times(1)).preview(eq(channel), any());
+    }
+
+    @Test
+    void expiredQrCannotResumeEvenWhenTheFrozenPlanStillHasTime() {
+        configureApprovedContent();
+        when(channelPort.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.SIGNED_OUT, VerifiedPublicationPort.LoginState.READY);
+        givenQr(30);
+        var confirm = prepare();
+        var login = send(decision("click-1", confirm, "PUBLISH"));
+        when(clock.instant()).thenReturn(START.plusSeconds(30));
+        var check = decision("late-check", login, "CHECK_LOGIN");
+        var failed = send(check);
+        assertThat(failed.at("/payload/code").textValue()).isEqualTo("CONFIRMATION_EXPIRED");
+        assertThat(send(check)).isEqualTo(failed);
+        verify(channelPort, times(1)).login(channel);
+    }
+
+    @Test
+    void loginCheckThatFinishesAfterItsDeadlineCannotCreateANewConfirmation() {
+        configureApprovedContent();
+        when(channelPort.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.SIGNED_OUT).thenAnswer(invocation -> {
+            when(clock.instant()).thenReturn(START.plusSeconds(30));
+            return VerifiedPublicationPort.LoginState.READY;
+        });
+        givenQr(30);
+        var confirm = prepare();
+        var login = send(decision("click-1", confirm, "PUBLISH"));
+        assertThat(send(decision("check-1", login, "CHECK_LOGIN")).at("/payload/code").textValue())
+                .isEqualTo("CONFIRMATION_EXPIRED");
+    }
+
+    @Test
+    void anotherDepartmentCannotResumeAndRevocationStopsBeforeLogin() {
+        configureApprovedContent();
+        var confirm = prepare();
+        var click = decision("click-1", confirm, "PUBLISH");
+        assertThatThrownBy(() -> workflow.apply(click, 42L, 9L,
+                "run", "session", () -> { })).isInstanceOf(IllegalArgumentException.class);
+        when(authority.requireRight(eq(channel), any())).thenThrow(CampaignDomainException.forbidden("right revoked"));
+        assertThat(send(click).path("status").textValue()).isEqualTo("FAILED");
+        verify(channelPort, never()).login(any());
+    }
+
+    @Test
+    void onlyFreshPublishUsesDurableAttemptAndExactReplayDoesNotSendAgain() {
+        var sender = configureSender();
+        when(sender.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.SIGNED_OUT, VerifiedPublicationPort.LoginState.READY);
+        when(sender.loginReference(eq(channel), eq(42L), anyLong())).thenReturn(
+                new VerifiedPublicationPort.LoginReference("opaque-qr", START.plusSeconds(30).toEpochMilli()));
+        when(sender.publish(eq(channel), any(), any())).thenAnswer(call -> {
+            var ledger = new DepartmentPublicationDeliveryLedger(new JdbcTemplate(database));
+            assertThat(ledger.find(new DepartmentPublicationDeliveryLedger.Key("request-1", "click-2")))
+                    .hasValueSatisfying(attempt -> assertThat(attempt.status())
+                            .isEqualTo(DepartmentPublicationDeliveryLedger.Status.CLAIMED));
+            return new VerifiedPublicationPort.DeliveryResult(VerifiedPublicationPort.DeliveryStatus.SUCCEEDED, null);
+        });
+        var first = prepare();
+        var login = send(decision("click-1", first, "PUBLISH"));
+        var fresh = send(decision("check-1", login, "CHECK_LOGIN"));
+        verify(sender, never()).publish(any(), any(), any());
+        var click = decision("click-2", fresh, "PUBLISH");
+        var completed = send(click);
+        assertThat(completed.at("/payload/status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(completed.at("/payload/attemptId").asText()).isNotEmpty();
+        assertThat(completed.path("payload").has("externalPublishId")).isFalse();
+        when(clock.instant()).thenReturn(START.plusSeconds(1800));
+        assertThat(send(click)).isEqualTo(completed);
+        assertThatThrownBy(() -> send(decision("extra-click", fresh, "PUBLISH"))).isInstanceOf(IllegalArgumentException.class);
+        verify(sender, times(1)).publish(eq(channel), any(), any());
+    }
+
+    @Test
+    void uncertainDeliveryPersistsUnknownAndDoesNotAutomaticallyRetry() {
+        var sender = configureSender();
+        when(sender.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.READY);
+        when(sender.publish(eq(channel), any(), any())).thenThrow(new IllegalStateException("test response lost"));
+        var click = decision("click-1", prepare(), "PUBLISH");
+        var result = send(click);
+        assertThat(result.at("/payload/status").asText()).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(send(click)).isEqualTo(result);
+        verify(sender, times(1)).publish(eq(channel), any(), any());
+    }
+
+    @Test
+    void interruptedWorkerLeavesCommittedClaimAndExpiredReplayReturnsUnknownWithoutSending() {
+        var sender = configureSender();
+        when(sender.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.READY);
+        when(sender.publish(eq(channel), any(), any())).thenThrow(new AssertionError("fixture interrupted after send"));
+        var click = decision("click-1", prepare(), "PUBLISH");
+        assertThatThrownBy(() -> send(click)).isInstanceOf(AssertionError.class).hasMessageContaining("fixture interrupted");
+        assertThatThrownBy(() -> send(click)).isInstanceOf(IllegalStateException.class).hasMessage("PUBLICATION_ATTEMPT_PENDING");
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET lease_expires_at=? WHERE task_id=? AND message_id=?",
+                java.sql.Timestamp.from(Instant.EPOCH), "request-1", "click-1");
+        when(clock.instant()).thenReturn(START.plusSeconds(1800));
+        var recovered = send(click);
+        assertThat(recovered.at("/payload/status").asText()).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(send(click)).isEqualTo(recovered);
+        verify(sender, times(1)).publish(eq(channel), any(), any());
+    }
+
+    @Test
+    void earlierSuccessAndUnknownBlockOnlyTheirExactTargetsAfterLaterFailures() {
+        var sender = configureSender();
+        var unknown = new DepartmentPublicationAuthority.Channel(9L, 8L, "fixture-unknown", "fixture-endpoint", 1L, true);
+        var untouched = new DepartmentPublicationAuthority.Channel(10L, 8L, "fixture-new", "fixture-endpoint", 1L, true);
+        configureApprovedContent(sender, unknown);
+        configureApprovedContent(sender, untouched);
+        when(sender.login(any())).thenReturn(VerifiedPublicationPort.LoginState.READY);
+        when(sender.publish(any(), any(), any())).thenReturn(
+                new VerifiedPublicationPort.DeliveryResult(VerifiedPublicationPort.DeliveryStatus.SUCCEEDED, null));
+        prior("earlier-success", 7L, "SUCCEEDED");
+        prior("earlier-unknown", 9L, "OUTCOME_UNKNOWN");
+        prior("later-failure-7", 7L, "FAILED");
+        prior("later-failure-9", 9L, "FAILED");
+
+        when(authority.selectForPublication()).thenReturn(channel);
+        var success = send(decision("click-success", prepare(), "PUBLISH"));
+        assertThat(success.at("/payload/code").asText()).isEqualTo("PUBLICATION_TARGET_ALREADY_SENT");
+        when(authority.selectForPublication()).thenReturn(unknown);
+        var unknownClick = decision("click-unknown", prepare("run-unknown"), "PUBLISH");
+        var blocked = send(unknownClick);
+        assertThat(blocked.at("/payload/code").asText()).isEqualTo("PUBLICATION_TARGET_NEEDS_REVIEW");
+        assertThat(send(unknownClick)).isEqualTo(blocked);
+        verify(sender, never()).publish(any(), any(), any());
+
+        when(authority.selectForPublication()).thenReturn(untouched);
+        var untouchedClick = decision("click-untouched", prepare("run-untouched"), "PUBLISH");
+        var completed = send(untouchedClick);
+        assertThat(completed.at("/payload/status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(send(untouchedClick)).isEqualTo(completed);
+        verify(sender, times(1)).publish(eq(untouched), any(), any());
+        assertThat(jdbc.queryForList("SELECT status FROM marketing_publication_delivery_attempt WHERE task_id=? ORDER BY message_id",
+                String.class, "old-task")).containsExactly("SUCCEEDED", "OUTCOME_UNKNOWN", "FAILED", "FAILED");
+    }
+
+    @Test
+    void concurrentRunsWithTheSameTargetCannotBothClaimDelivery() throws Exception {
+        var sender = configureSender();
+        var first = decision("first-click", prepare(), "PUBLISH");
+        var second = decision("second-click", prepare("parallel"), "PUBLISH");
+        var checkedLogin = new CountDownLatch(2);
+        when(sender.login(channel)).thenAnswer(call -> {
+            checkedLogin.countDown();
+            assertThat(checkedLogin.await(5, TimeUnit.SECONDS)).isTrue();
+            return VerifiedPublicationPort.LoginState.READY;
+        });
+        // Stand in for the real account row held through the claim transaction, not a JVM serialization primitive.
+        jdbc.execute("CREATE TABLE fixture_account_fence (account_id BIGINT PRIMARY KEY)");
+        jdbc.update("INSERT INTO fixture_account_fence VALUES (?)", channel.accountId());
+        when(authority.requireForDispatch(channel.accountId())).thenAnswer(call -> {
+            jdbc.queryForObject("SELECT account_id FROM fixture_account_fence WHERE account_id=? FOR UPDATE",
+                    Long.class, channel.accountId());
+            return channel;
+        });
+        when(sender.publish(eq(channel), any(), any())).thenReturn(
+                new VerifiedPublicationPort.DeliveryResult(VerifiedPublicationPort.DeliveryStatus.SUCCEEDED, null));
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var result1 = workers.submit(() -> send(first));
+            var result2 = workers.submit(() -> send(second));
+            var results = List.of(result1.get(10, TimeUnit.SECONDS), result2.get(10, TimeUnit.SECONDS));
+            assertThat(results).extracting(result -> result.path("status").asText())
+                    .containsExactlyInAnyOrder("SUCCEEDED", "FAILED");
+            assertThat(results.stream().filter(result -> "FAILED".equals(result.path("status").asText())).findFirst().orElseThrow()
+                    .at("/payload/code").asText()).isIn("PUBLICATION_TARGET_ALREADY_SENT", "PUBLICATION_TARGET_NEEDS_REVIEW");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isEqualTo(1);
+            verify(sender, times(1)).publish(eq(channel), any(), any());
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private void prior(String message, long account, String status) {
+        var ledger = new DepartmentPublicationDeliveryLedger(jdbc);
+        var key = new DepartmentPublicationDeliveryLedger.Key("old-task", message);
+        var use = new DepartmentPublicationDeliveryLedger.RightUse("use-1", IMAGE, 1, HASH, "SALES_PROMOTION");
+        var facts = new DepartmentPublicationDeliveryLedger.Facts(42, 8, account, 1, "XIAOHONGSHU",
+                "old-plan", 1, HASH, "mwd-1", 1, HASH, List.of(use));
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            ledger.createOrRead(key, facts);
+            var claim = ledger.claim(key, Duration.ofSeconds(30)).orElseThrow();
+            assertThat(ledger.finalizeClaim(claim, DepartmentPublicationDeliveryLedger.Outcome.valueOf(status), null)).isTrue();
+        });
+    }
+
+    @Test
+    void newerImageBlocksTheOldPlanBeforeAnyAttemptEvenIfAdapterReturnsTheOldApproval() {
+        var sender = configureSender();
+        when(sender.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.READY);
+        var confirmation = prepare();
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=?,image_hash=? WHERE image_uuid=?",
+                2, "b".repeat(64), IMAGE);
+        var result = send(decision("click-1", confirmation, "PUBLISH"));
+        assertThat(result.at("/payload/code").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+        verify(sender, never()).publish(any(), any(), any());
+    }
+
+    @Test
+    void newerImageInvalidatesTheOldLoginWaitWithoutIssuingAnotherConfirmation() {
+        configureApprovedContent();
+        when(channelPort.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.SIGNED_OUT);
+        givenQr(30);
+        var waitingLogin = send(decision("click-1", prepare(), "PUBLISH"));
+        assertThat(waitingLogin.at("/payload/humanAction").asText()).isEqualTo("marketing.restore-channel-login");
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=?,image_hash=? WHERE image_uuid=?",
+                2, "b".repeat(64), IMAGE);
+        var result = send(decision("check-1", waitingLogin, "CHECK_LOGIN"));
+        assertThat(result.at("/payload/code").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+        verify(channelPort, times(1)).login(channel);
+        verify(channelPort, times(1)).loginReference(eq(channel), eq(42L), anyLong());
+    }
+
+    @Test
+    void lossOfFrozenRightAtDispatchBlocksTheSenderAfterConfirmation() {
+        var sender = configureSender();
+        when(sender.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.READY);
+        doThrow(CampaignDomainException.forbidden("right revoked")).when(authority)
+                .requireExactRightForDispatch(eq(channel), any(), eq("use-1"));
+        var result = send(decision("click-1", prepare(), "PUBLISH"));
+        assertThat(result.at("/payload/status").asText()).isEqualTo("FAILED");
+        verify(sender, never()).publish(any(), any(), any());
+    }
+
+    private VerifiedPublicationPort.Delivery configureSender() {
+        var sender = mock(VerifiedPublicationPort.Delivery.class);
+        configureApprovedContent(sender);
+        var beans = new StaticListableBeanFactory(Map.of("sender", sender));
+        workflow = workflow(beans.getBeanProvider(VerifiedPublicationPort.class));
+        return sender;
+    }
+
+    private void configureApprovedContent() { configureApprovedContent(channelPort); }
+
+    private void configureApprovedContent(VerifiedPublicationPort port) {
+        when(authority.selectForPublication()).thenReturn(channel);
+        configureApprovedContent(port, channel);
+    }
+
+    private void configureApprovedContent(VerifiedPublicationPort port, DepartmentPublicationAuthority.Channel target) {
+        var use = new DepartmentPublicationAuthority.Use("mwd-1", 1, HASH, IMAGE, 1, HASH, "SALES_PROMOTION");
+        when(authority.require(target.accountId(), DepartmentPublicationAuthority.Operation.PUBLISH)).thenReturn(target);
+        when(authority.requireForDispatch(target.accountId())).thenReturn(target);
+        when(authority.requireRight(target, use)).thenReturn("use-1");
+        when(port.resolveApprovedContent(ref(), target)).thenReturn(new VerifiedPublicationPort.PreparedContent(approved(), List.of(use)));
+    }
+
+    private void givenQr(long seconds) {
+        when(channelPort.loginReference(eq(channel), eq(42L), anyLong())).thenReturn(
+                new VerifiedPublicationPort.LoginReference("opaque-qr", START.plusSeconds(seconds).toEpochMilli()));
+    }
+
+    private JsonNode prepare() {
+        return prepare("run");
+    }
+
+    private static String taskId(String run) {
+        return "run".equals(run) ? "request-1" : "request-" + run;
+    }
+
+    private JsonNode prepare(String run) {
+        return send(initialRequest(run));
+    }
+
+    private ObjectNode initialRequest(String run) {
+        String task = taskId(run);
+        var prepare = envelope(task, "REQUEST").put("workflowId", run).put("idempotencyKey", task);
+        prepare.putObject("payload").put("platform", "XIAOHONGSHU").set("approvedDraft", ref());
+        return prepare;
+    }
+
+    private DepartmentPublicationWorkflow workflow(ObjectProvider<VerifiedPublicationPort> ports) {
+        return new DepartmentPublicationWorkflow(jdbc, json, authority, ports,
+                new DepartmentPublicationDeliveryLedger(jdbc), transactions, clock);
+    }
+
+    private JsonNode send(JsonNode message) {
+        return workflow.apply(message, 42L, 8L, message.path("workflowId").textValue(), "session", () -> { });
+    }
+
+    private ObjectNode decision(String id, JsonNode wait, String choice) {
+        var message = envelope(id, "RESUME_HUMAN").put("workflowId", wait.path("workflowId").textValue())
+                .put("inReplyTo", wait.path("messageId").textValue());
+        var payload = message.putObject("payload").put("agentTaskId", taskId(wait.path("workflowId").textValue()))
+                .put("approvalId", "approval-" + id)
+                .put("decisionId", "decision-" + id).put("challengeId", wait.at("/payload/challengeId").textValue())
+                .put("humanAction", wait.at("/payload/humanAction").textValue()).put("decision", choice);
+        payload.set("subject", wait.at("/payload/subject"));
+        payload.putObject("answers");
+        new WorkflowContractRegistry().validateResume("marketing-agent", ACTION, "1.0", wait, message);
+        return message;
+    }
+
+    private ObjectNode envelope(String id, String kind) {
+        return json.createObjectNode().put("schemaVersion", "1.0").put("contractVersion", "1.0")
+                .put("sourceAgent", "supervisor").put("targetAgent", "marketing-agent").put("workflowId", "run")
+                .put("action", ACTION).put("kind", kind).put("messageId", id).put("sentAt", Instant.now().toString());
+    }
+
+    private ObjectNode ref() { return json.createObjectNode().put("contentId", "mwd-1").put("revision", 1).put("contentHash", HASH); }
+
+    private ObjectNode approved() {
+        var approved = json.createObjectNode().put("approvalId", "draft-approval").put("approvedAt", Instant.now().toString());
+        var draft = approved.putObject("draft").put("title", "Fixture").put("body", "Fixture copy").put("assetHash", HASH);
+        draft.set("ref", ref());
+        draft.putArray("assetRefs").addObject().put("assetId", IMAGE).put("version", 1).put("contentHash", HASH);
+        var source = draft.putObject("listingSnapshot").put("sourceRevision", "v1").put("status", "ON_SALE")
+                .put("contentHash", HASH).put("observedAt", Instant.now().toString());
+        source.putObject("listingRef").put("sourceSystem", "legacy-local").put("sourceId", "21");
+        source.putObject("askingPrice").put("amount", "3200000.00").put("currency", "CNY");
+        return approved;
+    }
+}

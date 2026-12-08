@@ -3,6 +3,7 @@ package com.bkanent.marketing.draft;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
@@ -12,6 +13,7 @@ import java.time.Instant;
 /** The supervised draft namespace is independent of legacy marketing content and campaign plans. */
 @Repository
 class MarketingDraftJdbcStore {
+    private static final String REFRESHED_FROM = "_imageRefreshSource";
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
 
@@ -69,8 +71,50 @@ class MarketingDraftJdbcStore {
                 WHERE content_id=? AND revision_no=? FOR UPDATE
                 """, (rs, row) -> new Revision(rs.getString(1), read(rs.getString(2)), read(rs.getString(3))),
                 id, head.revision());
+        var view = (ObjectNode) revision.draft();
+        JsonNode refreshSource = view.remove(REFRESHED_FROM);
         return new Draft(id, head.revision(), head.activeReviewTask(), head.reviewExpiresAt(), revision.hash(),
-                revision.draft(), revision.listingSnapshot());
+                view, revision.listingSnapshot(), refreshSource);
+    }
+
+    /** Nonlocking target discovery. The caller locks the account first, then rechecks the active task under the draft lock. */
+    LicensedReview activeLicensedReview(String contentId, long revision, long owner) {
+        return jdbc.query("""
+                SELECT t.task_id,t.initial_request_json,t.state_json
+                FROM marketing_workflow_draft d JOIN marketing_workflow_draft_task t ON t.task_id=d.active_review_task_id
+                WHERE d.content_id=? AND d.owner_user_id=? AND d.current_revision=? AND t.owner_user_id=?
+                  AND t.action_name='marketing.draft.submit-with-licensed-images'
+                """, (rs, row) -> new LicensedReview(rs.getString(1), read(rs.getString(2)), read(rs.getString(3))),
+                contentId, owner, revision, owner).stream().findFirst().orElse(null);
+    }
+
+    record LicensedReview(String taskId, JsonNode initial, JsonNode state) { }
+
+    Long approvedSelectionSource(DraftImageCandidateLedger.DraftRef ref, long owner) {
+        return DraftSelectionLineage.approvedSourceRevision(jdbc, mapper, ref.contentId(), ref.revision(), ref.contentHash(), owner);
+    }
+
+    void refreshedRevision(String id, long version, String hash, ObjectNode draft, Draft source, boolean replacement, Instant now) {
+        // Keep exact provenance in the immutable working revision, not in the public draft view or review manifest.
+        ObjectNode saved = draft.deepCopy();
+        var provenance = saved.putObject(REFRESHED_FROM).put("revision", source.version()).put("contentHash", source.hash());
+        if (replacement) provenance.put("replacement", true);
+        revision(id, version, hash, saved, source.listingSnapshot(), now);
+    }
+
+    boolean originatedInRun(String contentId, long owner, String run, String session) {
+        return Boolean.TRUE.equals(jdbc.query("""
+                SELECT r.result_json FROM marketing_workflow_draft_receipt r
+                JOIN marketing_workflow_draft_task t ON t.task_id=r.task_id
+                WHERE t.owner_user_id=? AND t.run_id=? AND t.session_id=? AND t.action_name='marketing.draft.save'
+                """, rs -> {
+            while (rs.next()) {
+                var receipt = read(rs.getString(1));
+                if (receipt != null && "SUCCEEDED".equals(receipt.path("status").textValue())
+                        && contentId.equals(receipt.at("/payload/ref/contentId").textValue())) return true;
+            }
+            return false;
+        }, owner, run, session));
     }
 
     void newDraft(String id, long owner) {
@@ -135,7 +179,7 @@ class MarketingDraftJdbcStore {
                 JsonNode initial, Stage stage, JsonNode state, JsonNode checkpoint) { }
     record Receipt(String hash, JsonNode result) { }
     record Draft(String id, long version, String activeReviewTask, Instant reviewExpiresAt, String hash,
-                 JsonNode view, JsonNode listingSnapshot) { }
+                 JsonNode view, JsonNode listingSnapshot, JsonNode refreshSource) { }
     private record Head(long revision, String activeReviewTask, Instant reviewExpiresAt) { }
     private record Revision(String hash, JsonNode draft, JsonNode listingSnapshot) { }
 }

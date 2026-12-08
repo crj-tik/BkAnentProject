@@ -71,6 +71,10 @@ class SupervisedDraftHttpBoundaryTest {
             {"type":"SUBMIT","sessionId":"session-1","requestId":"submit-1",
              "draft":{"contentId":"draft-21","revision":1,"contentHash":"%s"},"selectedAssets":[]}
             """.formatted("0".repeat(64));
+    private static final String REFRESH = """
+            {"type":"REFRESH_IMAGES","sessionId":"session-1","requestId":"refresh-1",
+             "draft":{"contentId":"draft-21","revision":1,"contentHash":"%s"}}
+            """.formatted("0".repeat(64));
     private static final String DECIDE = """
             {"type":"DECIDE","sessionId":"session-1","requestId":"decide-1","approvalId":"approval-1",
              "subject":{"resourceType":"draft","resourceId":"draft-21","revision":"1"},
@@ -114,6 +118,78 @@ class SupervisedDraftHttpBoundaryTest {
         verify(f.auth, times(4)).bindExecution(any(), any(), any());
         verify(f.memory).upsertSessionMemory(any());
         assertThat(AgentAuthorizationScope.current()).isNull();
+    }
+
+    @Test
+    void refreshRequiresOnlyWriteAndBindsTheExactDraftOnAnExistingOwnedRun() throws Exception {
+        var f = new Fixture();
+        f.ownsSession();
+        when(f.drafts.existingSession("42", "run-1")).thenReturn("session-1");
+        var expected = f.json.createObjectNode().put("type", "REFRESH_IMAGES");
+        expected.set("draft", f.json.readTree(REFRESH).path("draft"));
+        when(f.drafts.command("42", "run-1", "session-1", "refresh-1", expected)).thenAnswer(invocation -> {
+            var entry = AgentAuthorizationScope.current();
+            assertThat(entry.session().context().allowedOperations()).containsExactly(WRITE);
+            assertThat(entry.executionBinding().executionHash()).isEqualTo(f.execution.supervisedDraftExecutionHash(
+                    "42", "run-1", "session-1", "refresh-1", expected));
+            return f.json.createObjectNode().put("status", "SAVED").put("privateCheckpoint", "private");
+        });
+        f.command(REFRESH, "42", List.of(REVIEW)).andExpect(status().isForbidden());
+        f.command(REFRESH, "99", List.of(WRITE)).andExpect(status().isNotFound());
+        f.command(REFRESH.replace("\"draft\":", "\"scope\":{},\"draft\":"), "42", List.of(WRITE))
+                .andExpect(status().isBadRequest());
+        f.command(REFRESH.replace("\"revision\":1", "\"revision\":9223372036854775808"), "42", List.of(WRITE))
+                .andExpect(status().isBadRequest());
+        f.command(REFRESH, "42", List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.status").value("SAVED"))
+                .andExpect(jsonPath("$.data.privateCheckpoint").doesNotExist());
+        verify(f.auth).bindExecution(any(), any(), any());
+        verify(f.drafts).command("42", "run-1", "session-1", "refresh-1", expected);
+    }
+
+    @Test
+    void imageCommandsBindTheExactReplacementOrPublicationTarget() throws Exception {
+        var f = new Fixture();
+        f.ownsSession();
+        when(f.drafts.existingSession("42", "run-1")).thenReturn("session-1");
+        var replacement = f.json.createObjectNode().put("type", "REPLACE_IMAGES")
+                .put("sessionId", "session-1").put("requestId", "replace-1");
+        replacement.set("draft", f.json.readTree(REFRESH).path("draft"));
+        replacement.putArray("replacementAssets").addObject().put("assetId", "6b648e15-ceb1-4d00-a375-14454bcfcc1b")
+                .put("version", 1).put("contentHash", "e".repeat(64));
+        var licensed = f.json.createObjectNode().put("type", "SUBMIT_WITH_LICENSED_IMAGES")
+                .put("sessionId", "session-1").put("requestId", "submit-licensed-1");
+        licensed.set("draft", replacement.path("draft"));
+        licensed.set("selectedAssets", replacement.path("replacementAssets"));
+        licensed.putObject("publicationTarget").put("accountId", "21").put("bindingVersion", 3);
+
+        when(f.drafts.command(eq("42"), eq("run-1"), eq("session-1"), anyString(), any(JsonNode.class)))
+                .thenAnswer(invocation -> {
+                    var entry = AgentAuthorizationScope.current();
+                    JsonNode input = invocation.getArgument(4);
+                    boolean replacing = "REPLACE_IMAGES".equals(input.path("type").asText());
+                    var expected = (replacing ? replacement : licensed).deepCopy();
+                    expected.remove(List.of("sessionId", "requestId"));
+                    assertThat(input).isEqualTo(expected);
+                    assertThat(entry.session().context().allowedOperations())
+                            .containsExactlyElementsOf(replacing ? List.of(WRITE) : List.of("listing.read", WRITE));
+                    assertThat(entry.executionBinding().executionHash()).isEqualTo(f.execution.supervisedDraftExecutionHash(
+                            "42", "run-1", "session-1", invocation.getArgument(3), input));
+                    return f.json.createObjectNode().put("status", "SAVED");
+                });
+        var empty = replacement.deepCopy();
+        empty.putArray("replacementAssets");
+        f.command(empty.toString(), "42", List.of(WRITE)).andExpect(status().isBadRequest());
+        var overlong = licensed.deepCopy();
+        overlong.withObjectProperty("publicationTarget").put("accountId", "9223372036854775808");
+        f.command(overlong.toString(), "42", List.of(WRITE, "listing.read")).andExpect(status().isBadRequest());
+        var extra = licensed.deepCopy();
+        extra.withObjectProperty("publicationTarget").put("purpose", "client-supplied");
+        f.command(extra.toString(), "42", List.of(WRITE, "listing.read")).andExpect(status().isBadRequest());
+        f.command(replacement.toString(), "42", List.of(WRITE)).andExpect(status().isOk());
+        f.command(licensed.toString(), "42", List.of(WRITE, "listing.read")).andExpect(status().isOk());
+        verify(f.auth, times(2)).bindExecution(any(), any(), any());
     }
 
     @Test

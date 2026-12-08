@@ -35,7 +35,9 @@ class AuthzSerializationTest {
     @Test
     void signedResponseAndBindingsRoundTripExistingNativeRpcSerialization() throws Exception {
         var key = keyPair();
-        AuthorizationSnapshot snapshot = AuthzSignature.sign(snapshot(), key.getPrivate());
+        var unsigned = new AuthorizationSnapshot("123", 7, 3, false, PERMISSIONS, null,
+                Map.of("STORE", 23L, "ORG_STORE", 101L, "COMPANY", 100L), AuthzContract.ALGORITHM, KID, null);
+        AuthorizationSnapshot snapshot = AuthzSignature.sign(unsigned, key.getPrivate());
         AuthorizationContext context = AuthzSignature.sign(context(snapshot), key.getPrivate());
         AuthzResponse response = new AuthzResponse(snapshot, context, AuthzSignature.sign(freshness(snapshot), key.getPrivate()));
         var serialization = new Fastjson2ConstructorSerialization();
@@ -56,6 +58,8 @@ class AuthzSerializationTest {
         AuthzResponse restored = input.readObject(AuthzResponse.class);
         AuthzSignature.verifyResponse(restored, "agent-service", context.requestId(), HASH, NONCE,
                 Map.of(KID, key.getPublic()), java.time.Instant.ofEpochSecond(NOW));
+        assertEquals(100L, restored.context().companyId());
+        assertEquals(101L, restored.context().orgStoreId());
         assertThrows(UnsupportedOperationException.class, () -> restored.context().allowedOperations().clear());
     }
 }

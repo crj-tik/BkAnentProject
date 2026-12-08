@@ -12,6 +12,9 @@ import java.util.Map;
 @ConfigurationProperties(prefix = "notification.authorization")
 public class NotificationAuthorizationProperties extends AuthzIngressProperties {
     private Map<String, TrustedSystemCaller> trustedSystemCallers = new LinkedHashMap<>();
+    private boolean marketingRightsLossEnabled;
+    private boolean marketingImageUpdateEnabled;
+    private boolean marketingLibraryShareWithdrawalEnabled;
 
     public NotificationAuthorizationProperties() {
         setAudience("notification-service");
@@ -20,6 +23,17 @@ public class NotificationAuthorizationProperties extends AuthzIngressProperties 
     @PostConstruct
     public void validateProperties() {
         validate("notification-service");
+    }
+
+    public boolean isMarketingRightsLossEnabled() { return marketingRightsLossEnabled; }
+    public void setMarketingRightsLossEnabled(boolean enabled) { this.marketingRightsLossEnabled = enabled; }
+
+    public boolean isMarketingImageUpdateEnabled() { return marketingImageUpdateEnabled; }
+    public void setMarketingImageUpdateEnabled(boolean enabled) { this.marketingImageUpdateEnabled = enabled; }
+
+    public boolean isMarketingLibraryShareWithdrawalEnabled() { return marketingLibraryShareWithdrawalEnabled; }
+    public void setMarketingLibraryShareWithdrawalEnabled(boolean enabled) {
+        this.marketingLibraryShareWithdrawalEnabled = enabled;
     }
 
     public Map<String, TrustedSystemCaller> getTrustedSystemCallers() { return trustedSystemCallers; }

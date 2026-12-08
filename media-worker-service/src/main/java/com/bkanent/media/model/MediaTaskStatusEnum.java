@@ -7,5 +7,6 @@ public enum MediaTaskStatusEnum {
     QUEUED,
     RUNNING,
     SUCCESS,
+    PARTIAL_SUCCESS,
     FAILED
 }

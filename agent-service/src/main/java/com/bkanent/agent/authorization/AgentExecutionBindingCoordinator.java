@@ -86,14 +86,50 @@ public final class AgentExecutionBindingCoordinator {
         if (!properties.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         if (!"marketing.draft.write.own".equals(operation) && !"marketing.draft.review.own".equals(operation))
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        String commandType = command.path("type").asText();
+        boolean adjustsImages = "REFRESH_IMAGES".equals(commandType) || "REPLACE_IMAGES".equals(commandType);
+        if (adjustsImages && !"marketing.draft.write.own".equals(operation))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         bindTuple(actor, runId, sessionId, supervisedDraftExecutionHash(actor, runId, sessionId, requestId, command),
-                java.util.List.of("listing.read", operation));
+                adjustsImages ? java.util.List.of(operation) : java.util.List.of("listing.read", operation));
     }
 
     public String supervisedDraftExecutionHash(String actor, String runId, String sessionId, String requestId,
                                                JsonNode command) {
         return store.hash(store.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", actor,
                 "runId", runId, "sessionId", sessionId, "requestId", requestId, "command", command)));
+    }
+
+    /** An explicit publication command has exactly one signed operation and one department. */
+    public void bindSupervisedPublication(String actor, long department, String runId, String sessionId,
+                                          String requestId, JsonNode command, String operation) {
+        if (!properties.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        String type = command.path("type").asText();
+        String required = switch (type) {
+            case "PREPARE" -> com.bkanent.agent.client.SupervisedWorkflowTransport.PUBLICATION_PREPARE;
+            case "PUBLISH", "CHECK_LOGIN", "MARK_NOT_PUBLISHED", "MARK_PUBLISHED", "PREPARE_RESEND", "REPUBLISH" ->
+                    com.bkanent.agent.client.SupervisedWorkflowTransport.PUBLICATION_PUBLISH;
+            case "MANAGER_MARK_NOT_PUBLISHED", "MANAGER_MARK_PUBLISHED" ->
+                    com.bkanent.agent.client.SupervisedWorkflowTransport.PUBLICATION_MANAGE;
+            default -> throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        };
+        var entry = AgentAuthorizationScope.current();
+        if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireActor(actor);
+        if (!required.equals(operation) || department <= 0
+                || !Objects.equals(department, entry.session().context().departmentId())) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        bindTuple(actor, runId, sessionId,
+                publicationExecutionHash(store, actor, department, runId, sessionId, requestId, command),
+                java.util.List.of(operation));
+    }
+
+    public static String publicationExecutionHash(OrchestrationStore store, String actor, long department,
+            String runId, String sessionId, String requestId, JsonNode command) {
+        return store.hash(store.json(Map.of("kind", "supervised-marketing-publication-command-v1", "actor", actor,
+                "department", department, "runId", runId, "sessionId", sessionId, "requestId", requestId,
+                "command", command)));
     }
 
     private void bindTuple(String actor, String runId, String sessionId, String executionHash) {

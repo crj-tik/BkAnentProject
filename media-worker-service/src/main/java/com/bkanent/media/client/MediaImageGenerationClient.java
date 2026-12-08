@@ -7,8 +7,16 @@ import java.util.List;
  */
 public interface MediaImageGenerationClient {
 
-    /**
-     * 业务方法：generateListingImages。
-     */
+    /** Generate one file per supplied angle; throw ProviderFailure for retry-eligible provider errors. */
     List<GeneratedMediaFile> generateListingImages(Long listingId, String prompt, List<String> angles);
+
+    final class ProviderFailure extends IllegalStateException {
+        public ProviderFailure(String message) {
+            super(message);
+        }
+
+        public ProviderFailure(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
 }

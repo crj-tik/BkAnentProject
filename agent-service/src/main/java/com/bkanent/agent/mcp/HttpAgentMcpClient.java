@@ -69,6 +69,7 @@ public class HttpAgentMcpClient implements AgentMcpClient {
         try {
             McpSchema.ListToolsResult result = client.listTools();
             for (McpSchema.Tool tool : result.tools()) {
+                if (legacyPublicationTool(tool.name())) continue;
                 descriptors.add(new AgentMcpToolDescriptor(
                         serverName,
                         tool.name(),
@@ -84,6 +85,7 @@ public class HttpAgentMcpClient implements AgentMcpClient {
 
     @Override
     public AgentMcpCallResult callTool(String serverName, String toolName, Map<String, Object> arguments) {
+        if (legacyPublicationTool(toolName)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         if (authorizationProperties != null && authorizationProperties.isEnabled()) {
             AgentMcpAuthorizationInvocation invocation = AgentMcpAuthorizationScope.current();
             if (invocation == null || !serverName.equals(invocation.serverName())
@@ -112,6 +114,12 @@ public class HttpAgentMcpClient implements AgentMcpClient {
                 ? String.valueOf(payload.get("resultText"))
                 : extractText(result);
         return new AgentMcpCallResult(serverName, toolName, text, payload);
+    }
+
+    private static boolean legacyPublicationTool(String name) {
+        // These compatibility names have no typed human wait or post-login confirmation fence.
+        return "prepareMarketingCampaign".equals(name) || "confirmMarketingCampaign".equals(name)
+                || "reconcileMarketingCampaignAttempt".equals(name) || "publishContent".equals(name);
     }
 
     @Override

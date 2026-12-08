@@ -36,6 +36,10 @@ spring:
             uri: lb://marketing-content-service
             predicates:
               - Path=/marketing/**
+          - id: media-draft-image-batches
+            uri: lb://media-worker-service
+            predicates:
+              - Path=/media/tasks/batches/**
           - id: notification-service
             uri: lb://notification-service
             predicates:
@@ -87,6 +91,7 @@ gateway:
       customer-service: customer-service
       marketing-promotion-compat: marketing-content-service
       marketing-content-service: marketing-content-service
+      media-draft-image-batches: media-worker-service
       notification-service: notification-service
   access:
     whitelist-prefixes:
