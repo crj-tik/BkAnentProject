@@ -7,6 +7,9 @@ import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
 import com.bkanent.common.listing.ListingRef;
 import com.bkanent.marketing.service.MarketingCandidateReadClient;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -29,22 +32,39 @@ public class TradeMarketingDraftService {
     private static final String ID_PATTERN = "mtd-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}";
     private static final String REVISION_SELECT = """
             SELECT r.draft_id,r.revision,r.source_system,r.source_id,r.marketing_use,r.listing_version,r.basis_ref,
-                   r.title,r.body,r.content_digest,r.saved_ms,r.request_hash
+                   r.title,r.body,r.content_digest,r.saved_ms,r.request_hash, l.legacy_content_id,l.legacy_revision,l.legacy_hash
             FROM marketing_trade_draft_revision r
             JOIN marketing_trade_draft d ON d.draft_id=r.draft_id AND d.actor_user_id=r.actor_user_id
+            LEFT JOIN marketing_trade_draft_sale_origin l ON l.draft_id=d.draft_id AND l.actor_user_id=d.actor_user_id
             """;
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final MarketingCandidateReadClient candidates;
+    private final ObjectMapper mapper;
 
-    public TradeMarketingDraftService(JdbcTemplate jdbc, PlatformTransactionManager tx, MarketingCandidateReadClient candidates) {
+    public TradeMarketingDraftService(JdbcTemplate jdbc, PlatformTransactionManager tx,
+                                      MarketingCandidateReadClient candidates, ObjectMapper mapper) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(tx);
         this.candidates = candidates;
+        this.mapper = mapper;
     }
 
     public DraftView save(SaveRequest input) {
+        return save(input, null);
+    }
+
+    public DraftView fromSale(ConvertRequest input) {
+        if (input == null || input.origin() == null) throw invalid();
+        var origin = input.origin();
+        if (origin.contentId() == null || !origin.contentId().matches("mwd-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+                || origin.revision() == null || origin.revision() < 1 || origin.contentHash() == null
+                || !origin.contentHash().matches("[a-f0-9]{64}")) throw invalid();
+        return save(new SaveRequest(input.requestId(), null, 0L, input.candidate()), origin);
+    }
+
+    private DraftView save(SaveRequest input, SaleOrigin origin) {
         long actor = actor();
         if (input == null || input.candidate() == null || input.requestId() == null
                 || !input.requestId().matches("[A-Za-z0-9._:-]{1,96}") || input.expectedRevision() == null
@@ -59,6 +79,10 @@ public class TradeMarketingDraftService {
         String requestMaterial = String.join("\n", "trade-marketing-save:v2", input.draftId() == null ? "" : input.draftId(),
                 input.expectedRevision().toString(), exact.listingRef().sourceSystem(), exact.listingRef().sourceId(),
                 exact.marketingUse(), exact.expectedListingVersion(), exact.expectedBasisRef());
+        if (origin != null) {
+            requestMaterial = String.join("\n", requestMaterial, "from-sale", origin.contentId(),
+                    origin.revision().toString(), origin.contentHash());
+        }
         byte[] hash = bytes(digest(requestMaterial));
         var observed = input.draftId() == null ? null : readHead(input.draftId(), actor, false);
         var previous = byRequest(actor, input.requestId());
@@ -67,6 +91,8 @@ public class TradeMarketingDraftService {
             ensureEditable(observed, input);
             if (observed.revision() != input.expectedRevision()) throw conflict();
         }
+
+        if (origin != null) verifySaleOrigin(origin, exact.listingRef(), actor, false);
 
         // Network evidence must be obtained before taking a draft database lock. Only a private draft results.
         var checked = candidates.check(exact);
@@ -79,8 +105,10 @@ public class TradeMarketingDraftService {
             return Objects.requireNonNull(transaction.execute(tx -> {
                 ensureActor(actor);
                 var head = input.draftId() == null ? null : readHead(input.draftId(), actor, true);
+                Long saleHead = origin == null ? null : readSaleHead(origin, actor, true);
                 var repeated = byRequest(actor, input.requestId());
                 if (repeated != null) return replay(repeated, hash, actor);
+                if (origin != null) verifySaleRevision(origin, exact.listingRef(), saleHead, true);
                 if (head != null) {
                     ensureEditable(head, input);
                     if (head.revision() != input.expectedRevision()) throw conflict();
@@ -111,9 +139,15 @@ public class TradeMarketingDraftService {
                         """, id, revision, actor, input.requestId(), hash, checked.listingRef().sourceSystem(),
                         checked.listingRef().sourceId(), checked.marketingUse(), checked.listingVersion(), checked.basisRef(),
                         template.title(), template.body(), bytes(content), now);
+                if (origin != null) {
+                    jdbc.update("""
+                            INSERT INTO marketing_trade_draft_sale_origin
+                                (draft_id,actor_user_id,legacy_content_id,legacy_revision,legacy_hash)
+                            VALUES (?,?,?,?,?)
+                            """, id, actor, origin.contentId(), origin.revision(), origin.contentHash());
+                }
                 ensureActor(actor);
-                return new DraftView(id, revision, checked.listingRef(), checked.marketingUse(), checked.listingVersion(),
-                        checked.basisRef(), template.title(), template.body(), content, Instant.ofEpochMilli(now), "DRAFT", false);
+                return read(id, revision);
             }));
         } catch (DuplicateKeyException race) {
             // A first-save loser rolls back its temporary parent. Return only the committed matching original receipt.
@@ -134,6 +168,41 @@ public class TradeMarketingDraftService {
         ensureActor(actor);
         if (rows.size() != 1) throw denied();
         return rows.get(0).view();
+    }
+
+    private void verifySaleOrigin(SaleOrigin origin, ListingRef ref, long actor, boolean locked) {
+        verifySaleRevision(origin, ref, readSaleHead(origin, actor, locked), locked);
+    }
+
+    private long readSaleHead(SaleOrigin origin, long actor, boolean locked) {
+        var rows = jdbc.query("""
+                SELECT current_revision FROM marketing_workflow_draft WHERE content_id=? AND owner_user_id=?
+                """ + (locked ? " FOR UPDATE" : ""), (r, n) -> r.getLong(1), origin.contentId(), actor);
+        if (rows.size() != 1) throw denied();
+        return rows.get(0);
+    }
+
+    private void verifySaleRevision(SaleOrigin origin, ListingRef ref, long head, boolean locked) {
+        if (head != origin.revision()) throw conflict();
+        var rows = jdbc.query("""
+                SELECT content_hash,draft_json,listing_snapshot_json FROM marketing_workflow_draft_revision
+                WHERE content_id=? AND revision_no=?
+                """ + (locked ? " FOR UPDATE" : ""), (r, n) -> {
+            if (!origin.contentHash().equals(r.getString(1))) return false;
+            try {
+                var snapshot = mapper.readTree(r.getString(2)).path("listingSnapshot");
+                var storedRef = snapshot.path("listingRef");
+                var evidence = mapper.readTree(r.getString(3));
+                return "ON_SALE".equals(snapshot.path("status").textValue())
+                        && "ON_SALE".equals(evidence.path("listingStatus").textValue())
+                        && ref.sourceSystem().equals(storedRef.path("sourceSystem").textValue())
+                        && ref.sourceId().equals(storedRef.path("sourceId").textValue())
+                        && ref.sourceId().equals(evidence.path("listingId").textValue());
+            } catch (JsonProcessingException malformed) {
+                return false;
+            }
+        }, origin.contentId(), origin.revision());
+        if (!rows.equals(java.util.List.of(true))) throw conflict();
     }
 
     private Head readHead(String id, long actor, boolean locked) {
@@ -159,9 +228,11 @@ public class TradeMarketingDraftService {
     }
 
     private static Stored row(java.sql.ResultSet r, int n) throws java.sql.SQLException {
+        String oldId = r.getString(13);
+        var origin = oldId == null ? null : new SaleOrigin(oldId, r.getLong(14), r.getString(15));
         return new Stored(new DraftView(r.getString(1), r.getLong(2), new ListingRef(r.getString(3), r.getString(4)),
                 r.getString(5), r.getString(6), r.getString(7), r.getString(8), r.getString(9),
-                HexFormat.of().formatHex(r.getBytes(10)), Instant.ofEpochMilli(r.getLong(11)), "DRAFT", false), r.getBytes(12));
+                HexFormat.of().formatHex(r.getBytes(10)), Instant.ofEpochMilli(r.getLong(11)), "DRAFT", false, origin), r.getBytes(12));
     }
 
     private static DraftView replay(Stored stored, byte[] hash, long actor) {
@@ -190,9 +261,11 @@ public class TradeMarketingDraftService {
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
     public record SaveRequest(String requestId, String draftId, Long expectedRevision, ListingMarketingCandidateCheckInput candidate) { }
+    public record ConvertRequest(String requestId, SaleOrigin origin, ListingMarketingCandidateCheckInput candidate) { }
+    public record SaleOrigin(String contentId, Long revision, String contentHash) { }
     public record DraftView(String draftId, long revision, ListingRef listingRef, String marketingUse, String listingVersion,
                             String basisRef, String title, String body, String contentDigest, Instant savedAt, String status,
-                            boolean publishable) { }
+                            boolean publishable, @JsonInclude(JsonInclude.Include.NON_NULL) SaleOrigin saleOrigin) { }
     private record Template(String title, String body) { }
     private record Head(ListingRef ref, String use, long revision) { }
     private record Stored(DraftView view, byte[] requestHash) { }

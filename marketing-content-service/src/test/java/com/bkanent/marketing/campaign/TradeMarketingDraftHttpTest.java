@@ -63,12 +63,15 @@ class TradeMarketingDraftHttpTest {
         database.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
         database.setUser("sa");
         jdbc = new JdbcTemplate(database);
-        var migration = Path.of("sql/migrations/20261209_marketing_trade_draft.sql");
-        if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
-        new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
+        for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
+                "20261209_marketing_trade_draft_sale_origin.sql")) {
+            var migration = Path.of("sql/migrations", file);
+            if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+            new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
+        }
         var client = new MarketingCandidateReadClient("trade-key", SECRET);
         ReflectionTestUtils.setField(client, "listings", listings);
-        var service = new TradeMarketingDraftService(jdbc, new DataSourceTransactionManager(database), client);
+        var service = new TradeMarketingDraftService(jdbc, new DataSourceTransactionManager(database), client, json);
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, json))
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
                         Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
@@ -170,6 +173,111 @@ class TradeMarketingDraftHttpTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void conversionPreservesLegacyLeaseAndImmutableOriginWithPrivateTradeRevisions() throws Exception {
+        String id = oldDraft();
+        var request = fromSale("convert", id, 1, "SHOWCASE", "10");
+        var first = saved(convert(request, "42"));
+        String newId = first.path("draftId").asText();
+        assertEquals(id, first.at("/saleOrigin/contentId").asText());
+        assertEquals(1, first.at("/saleOrigin/revision").asInt());
+        assertEquals("a".repeat(64), first.at("/saleOrigin/contentHash").asText());
+        assertFalse(first.path("publishable").asBoolean(true));
+        assertFalse(first.toString().contains("old-private"));
+        assertFalse(first.has("reviewId"));
+        assertEquals("legacy-review", jdbc.queryForObject(
+                "SELECT active_review_task_id FROM marketing_workflow_draft WHERE content_id=?", String.class, id));
+        assertEquals(1, count("marketing_workflow_draft_revision"));
+        assertEquals(1, count("marketing_trade_draft_sale_origin"));
+
+        jdbc.update("UPDATE marketing_workflow_draft SET current_revision=2 WHERE content_id=?", id);
+        assertEquals(first, saved(convert(request, "42")));
+        mvc.perform(convert(fromSale("old-version", id, 1, "SHOWCASE", "10"), "42")).andExpect(status().isConflict());
+        var completed = saved(post(body("case-update", newId, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        assertEquals(first.path("saleOrigin"), completed.path("saleOrigin"));
+        assertEquals(1, count("marketing_trade_draft_sale_origin"));
+        assertEquals(first, saved(convert(request, "42")));
+        mvc.perform(post(body("convert", null, 0, "SHOWCASE", "listing-v5"), "42", OPS)).andExpect(status().isConflict());
+        mvc.perform(signed(HttpMethod.GET, PATH + "/" + newId, "", "43", OPS)).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void rejectsWrongOwnerWrongFrozenRefInvalidHashAndAdvanceDuringRemoteCheck() throws Exception {
+        String id = oldDraft();
+        var original = fromSale("original", id, 1, "COMPLETED_CASE", "10");
+        mvc.perform(convert(original, "43")).andExpect(status().isForbidden());
+        mvc.perform(convert(fromSale("wrong-listing", id, 1, "SHOWCASE", "11"), "42")).andExpect(status().isConflict());
+        mvc.perform(convert(original.replace("a".repeat(64), "b".repeat(64)), "42")).andExpect(status().isConflict());
+        mvc.perform(convert(original.replace("\"origin\"", "\"assetRefs\":[\"old-private-image\"],\"origin\""), "42"))
+                .andExpect(status().isBadRequest());
+        jdbc.update("UPDATE marketing_workflow_draft_revision SET listing_snapshot_json=? WHERE content_id=?",
+                "{\"listingId\":\"17\",\"listingStatus\":\"ON_SALE\"}", id);
+        mvc.perform(convert(original, "42")).andExpect(status().isConflict());
+        jdbc.update("UPDATE marketing_workflow_draft_revision SET listing_snapshot_json=? WHERE content_id=?",
+                "{\"listingId\":\"10\",\"listingStatus\":\"ON_SALE\"}", id);
+        verify(listings, never()).checkMarketingCandidate(any(), any());
+
+        doAnswer(call -> {
+            jdbc.update("UPDATE marketing_workflow_draft SET current_revision=2 WHERE content_id=?", id);
+            return new ListingMarketingCandidatePage.Item(new com.bkanent.common.listing.ListingRef("legacy-local", "10"),
+                    "SOLD", "COMPLETED_CASE", "listing-v5", Instant.EPOCH.toString(), "transfer-completion:" + "c".repeat(64));
+        }).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(convert(original, "42")).andExpect(status().isConflict());
+        assertEquals(0, count("marketing_trade_draft"));
+        assertEquals(0, count("marketing_trade_draft_revision"));
+        assertEquals(0, count("marketing_trade_draft_sale_origin"));
+    }
+
+    @Test
+    void simultaneousConversionsWithSameRequestReturnOneCommittedLineage() throws Exception {
+        String id = oldDraft();
+        var pool = Executors.newFixedThreadPool(2);
+        var ready = new CyclicBarrier(2);
+        try {
+            var input = fromSale("parallel-convert", id, 1, "COMPLETED_CASE", "10");
+            Callable<JsonNode> act = () -> {
+                ready.await(5, TimeUnit.SECONDS);
+                return saved(convert(input, "42"));
+            };
+            var a = pool.submit(act);
+            var b = pool.submit(act);
+            assertEquals(a.get(12, TimeUnit.SECONDS), b.get(12, TimeUnit.SECONDS));
+            assertEquals(1, count("marketing_trade_draft"));
+            assertEquals(1, count("marketing_trade_draft_revision"));
+            assertEquals(1, count("marketing_trade_draft_sale_origin"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private String oldDraft() {
+        String id = "mwd-" + UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft VALUES (?,42,1,'legacy-review',CURRENT_TIMESTAMP)
+                """, id);
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_revision VALUES (?,1,?,?,?,CURRENT_TIMESTAMP)
+                """, id, "a".repeat(64), """
+                {"body":"old-private-address-and-price","assetRefs":["old-private-image"],"listingSnapshot":{
+                  "listingRef":{"sourceSystem":"legacy-local","sourceId":"10"},"status":"ON_SALE"}}
+                """, """
+                {"listingId":"10","listingStatus":"ON_SALE","askingPriceYuan":"2100000.00"}
+                """);
+        return id;
+    }
+
+    private String fromSale(String key, String id, long revision, String use, String listing) throws Exception {
+        var node = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(body(key, null, 0, use, "listing-v5"));
+        node.remove("expectedRevision");
+        node.putObject("origin").put("contentId", id).put("revision", revision).put("contentHash", "a".repeat(64));
+        ((com.fasterxml.jackson.databind.node.ObjectNode) node.at("/candidate/listingRef")).put("sourceId", listing);
+        return node.toString();
+    }
+
+    private MockHttpServletRequestBuilder convert(String body, String actor) {
+        return signed(HttpMethod.POST, PATH + "/from-sale", body, actor, OPS);
     }
 
     private JsonNode saved(MockHttpServletRequestBuilder request) throws Exception {

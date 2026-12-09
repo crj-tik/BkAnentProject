@@ -461,6 +461,29 @@ SQL
     [ "$trade_draft" = "$(printf '2\n0\n0\n0')" ] || { echo 'Trade draft did not preserve owned revisions independently of v1' >&2; exit 1; }
     printf '%s\n' 'Verified trade draft v2 preserves private revisions independently of legacy draft roots.'
 fi
+if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-draft-sale-origin-20261209-v1' <<<"$expected"; then
+    sale_origin="$(mysql <<'SQL'
+START TRANSACTION;
+SET @origin='mwd-00000000-0000-4000-8000-000000000010';
+SET @converted='mtd-00000000-0000-4000-8000-000000000010';
+INSERT INTO bk_marketing.marketing_workflow_draft VALUES (@origin,42,1,'original-review',CURRENT_TIMESTAMP);
+INSERT INTO bk_marketing.marketing_workflow_draft_revision
+VALUES (@origin,1,REPEAT('a',64),'{"legacy":"private"}','{"listingId":"11"}',CURRENT_TIMESTAMP);
+SELECT current_revision INTO @origin_revision FROM bk_marketing.marketing_workflow_draft
+WHERE content_id=@origin AND owner_user_id=42 FOR UPDATE;
+INSERT INTO bk_marketing.marketing_trade_draft VALUES (@converted,42,'legacy-local','11','SHOWCASE',1);
+INSERT INTO bk_marketing.marketing_trade_draft_sale_origin VALUES (@converted,42,@origin,@origin_revision,REPEAT('a',64));
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_sale_origin
+WHERE draft_id=@converted AND actor_user_id=42 AND legacy_content_id=@origin AND legacy_revision=1;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_sale_origin WHERE draft_id=@converted AND actor_user_id=43;
+SELECT current_revision,active_review_task_id FROM bk_marketing.marketing_workflow_draft WHERE content_id=@origin;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_sale_origin WHERE draft_id=@converted;
+SQL
+)"
+    [ "$sale_origin" = "$(printf '1\n0\n1\toriginal-review\n0')" ] || { echo 'Conversion did not preserve exact private sale lineage' >&2; exit 1; }
+    printf '%s\n' 'Verified trade draft conversion preserves exact private sale lineage and original review.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

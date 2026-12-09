@@ -19,23 +19,34 @@ import org.springframework.web.bind.annotation.*;
 public class TradeMarketingDraftController {
     private final TradeMarketingDraftService drafts;
     private final ObjectReader inputReader;
+    private final ObjectReader convertReader;
 
     public TradeMarketingDraftController(TradeMarketingDraftService drafts, ObjectMapper mapper) {
         this.drafts = drafts;
         this.inputReader = mapper.readerFor(TradeMarketingDraftService.SaveRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        this.convertReader = mapper.readerFor(TradeMarketingDraftService.ConvertRequest.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
     }
 
     @PostMapping
     public ResponseEntity<ApiResponse<TradeMarketingDraftService.DraftView>> save(@RequestBody JsonNode input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.save(readInput(input, inputReader))));
+    }
+
+    @PostMapping("/from-sale")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.DraftView>> fromSale(@RequestBody JsonNode input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(drafts.fromSale(readInput(input, convertReader))));
+    }
+
+    private static <T> T readInput(JsonNode input, ObjectReader reader) {
         if (input == null || !input.isObject()) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
-        TradeMarketingDraftService.SaveRequest request;
         try {
-            request = inputReader.readValue(input);
+            return reader.readValue(input);
         } catch (IOException invalid) {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         }
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.save(request)));
     }
 
     @GetMapping("/{draftId}")
