@@ -105,7 +105,8 @@ class DraftImageLibraryTest {
         Path revoke = migration.resolveSibling("20261209_marketing_derivative_root_revocation.sql");
         new ResourceDatabasePopulator(new FileSystemResource(migration), new FileSystemResource(derivative),
                 new FileSystemResource(revoke),
-                new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_draft.sql"))).execute(source);
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_draft.sql")),
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_publication.sql"))).execute(source);
         generatedSource = mock(ReviewedImageArtifacts.class);
         var beans = new StaticListableBeanFactory(Map.of("generatedSource", generatedSource));
         var proxy = new ProxyFactory(new DraftImageLibraryService(jdbc, beans.getBeanProvider(ReviewedImageArtifacts.class)));
@@ -127,9 +128,13 @@ class DraftImageLibraryTest {
         var grantService = (RootDerivativeGrantService) grants.getProxy();
         var derivatives = new ProxyFactory(new RootDerivativeDraftService(jdbc, grantService));
         derivatives.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
+        var derivativeDrafts = (RootDerivativeDraftService) derivatives.getProxy();
+        var publications = new ProxyFactory(new RootDerivativePublicationService(jdbc, grantService, derivativeDrafts));
+        publications.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
         mvc = MockMvcBuilders.standaloneSetup(new DraftImageLibraryController(library),
                 new RootDerivativeGrantController(grantService),
-                new RootDerivativeDraftController((RootDerivativeDraftService) derivatives.getProxy()),
+                new RootDerivativeDraftController(derivativeDrafts),
+                new RootDerivativePublicationController((RootDerivativePublicationService) publications.getProxy()),
                 new DraftImageController(candidateLedger, (DraftImageSelectionService) selectionProxy.getProxy(),
                         (MarketingDraftWorkflowService) workflowProxy.getProxy()),
                 new DraftReviewImageController((MarketingDraftWorkflowService) workflowProxy.getProxy()))
@@ -454,11 +459,47 @@ class DraftImageLibraryTest {
         get(BASE + "/" + id2, MEMBER, STORE).andExpect(status().isNotFound());
         assertThat(count("marketing_draft_image_publication")).isEqualTo(2);
 
+        String publications = "/marketing/draft-images/derivative-publications";
+        String shelf = publications + "/sources/" + first.imageUuid();
+        get(shelf, OWNER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data").isEmpty());
+        get(shelf, 9L, STORE).andExpect(status().isForbidden());
+        var confirm = json.createObjectNode().put("version", 1).put("contentHash", hash(one)).put("title", "培训海报一");
+        derivativePut(publications + "/" + id1, OWNER, STORE, confirm).andExpect(status().isForbidden());
+        derivativePut(publications + "/" + id1, MEMBER, STORE, confirm.deepCopy().put("contentHash", hash(two)))
+                .andExpect(status().isConflict());
+        // The parent has already moved to v2; the immutable v1 source fact still supports this first publication.
+        String publication = derivativePut(publications + "/" + id1, MEMBER, STORE, confirm).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourceImage.version").value(1)).andExpect(jsonPath("$.data.status").value("PUBLISHED"))
+                .andReturn().getResponse().getContentAsString();
+        derivativePut(publications + "/" + id1, MEMBER, STORE, confirm).andExpect(status().isOk()).andExpect(content().json(publication));
+        derivativePut(publications + "/" + id1, MEMBER, STORE, confirm.deepCopy().put("title", "另一个名称"))
+                .andExpect(status().isConflict());
+        String preview = json.readTree(publication).at("/data/publishedPreviewRef").textValue();
+        get(shelf, OWNER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].image.imageUuid").value(id1))
+                .andExpect(jsonPath("$.data[0].creatorUserId").value(Long.toString(MEMBER)))
+                .andExpect(jsonPath("$.data[0].directGrant").doesNotExist()).andExpect(jsonPath("$.data[0].requestedUse").doesNotExist());
+        get(shelf + "?after=" + id1 + "&limit=1", OWNER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data").isEmpty());
+        call("GET", shelf + "/previews/" + preview, OWNER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY)
+                .andExpect(status().isOk()).andExpect(content().bytes(one));
+        call("GET", shelf + "/previews/" + preview, 9L, STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY)
+                .andExpect(status().isForbidden());
+        call("GET", publications + "/sources/" + anotherSource.imageUuid() + "/previews/" + preview, OWNER, STORE,
+                List.of(WRITE), MediaType.IMAGE_PNG, EMPTY).andExpect(status().isNotFound());
+        get(drafts + "/" + id1, OWNER, STORE).andExpect(status().isNotFound());
+        get(BASE + "/" + id1, MEMBER, STORE).andExpect(status().isNotFound());
+
         call("PUT", base + "/grants/" + grant + "/revocation", OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY)
                 .andExpect(status().isOk());
         derivativeCreate(drafts, "after-revoke", MEMBER, second, grant, use, two).andExpect(status().isForbidden());
+        derivativePut(publications + "/" + id2, MEMBER, STORE,
+                json.createObjectNode().put("version", 1).put("contentHash", hash(two)).put("title", "培训海报二"))
+                .andExpect(status().isForbidden());
         get(drafts + "/" + id2, MEMBER, STORE).andExpect(status().isOk());
+        get(shelf, OWNER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(1));
         assertThat(count("marketing_root_derivative_draft")).isEqualTo(2);
+        assertThat(count("marketing_root_derivative_publication")).isOne();
+        assertThat(count("marketing_draft_image_publication")).isEqualTo(2);
     }
 
     private ResultActions derivativeCreate(String base, String requestId, long actor, ImageRef source, String grant, String use, byte[] png)

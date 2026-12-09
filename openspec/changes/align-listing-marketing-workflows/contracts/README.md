@@ -111,7 +111,9 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 
 **根素材申请切片**：通过签名 HTTP 使用 `/marketing/draft-images/derivative-applications`。申请人 `PUT /requests/{requestId}`，携带源 UUID、明确用途，可选引用自己的原拒绝；此入口没有可信业务用途记录，省略时要求补充。当前管理人 `GET /sources/{source}/pending` 或 `PUT /{applicationId}/decision`，申请人和当前管理人可 `GET /{applicationId}` 读结果。不列或统计创作；拒绝不签发回执，批准没有到期字段。迁移 1160 保存此基础回执。当前根素材管理人可 `PUT /grants/{grantId}/revocation`；随后查询原申请同时返回不可变批准和撤回事实（迁移 1170），重放不新增记录。交接后来源、多级创作和后代通知另接，不能把回执当成营销或实时用权。未注册为 A2A 自动工具。
 
-**根素材的私有创作**：`PUT /marketing/draft-images/derivative-drafts/requests/{requestId}` 以 PNG 为正文，携带 `sourceUuid`、`sourceRevision`、`sourceHash`、`grantId` 和确切的 `requestedUse`。签名身份为创作者；服务端按根许可和实际发布指针确认源，返回新作品 UUID、实际根图版本和直接许可引用。不同请求可分别创作；同请求、同输入不重复创建。原图升版不会改写已创作作品。撤回后不能新建；创作者可从 `GET /{id}` 或 `GET /{id}/image` 读取自己的既有私稿，源作者及同店成员不能访问。迁移 1180 将私稿与可选图库分开，不自动发布、不授权营销，也未开放多级衍生或成品列表。
+**根素材的私有创作**：`PUT /marketing/draft-images/derivative-drafts/requests/{requestId}` 以 PNG 为正文，携带 `sourceUuid`、`sourceRevision`、`sourceHash`、`grantId` 和确切的 `requestedUse`。签名身份为创作者；服务端按根许可和实际发布指针确认源，返回新作品 UUID、实际根图版本和直接许可引用。不同请求可分别创作；同请求、同输入不重复创建。原图升版不会改写已创作作品。撤回后不能新建；创作者可从 `GET /{id}` 或 `GET /{id}/image` 读取自己的既有私稿，源作者及同店成员不能访问。迁移 1180 将私稿与可选图库分开，不自动发布、不授权营销，也未开放多级衍生。
+
+**根衍生成品首次发布**：创作者 `PUT /marketing/draft-images/derivative-publications/{id}` 提交确切草稿 `version`、`contentHash` 和名称 `title`。服务端复用根许可并检查原来实际采用的父图发布记录；父图已经升版但旧版确有发布记录时，不把父图改成新版本。迁移 1190 保存冻结成品与字节，以每件作品唯一，重复确认原样返回；变更同一次首次发布内容则拒绝。源管理人 `GET /sources/{source}` 查看成品（`after` 按 `image.imageUuid` 分页），或 `GET /sources/{source}/previews/{publishedPreviewRef}` 读确切冻结图片。没有私稿数量或工作区链接。此入口不授共享、营销或真实发布权；撤回阻止未发稿首次发布，既有成品保留，通知另接。
 
 | 操作 | 作品归属、来源和权限 |
 | --- | --- |

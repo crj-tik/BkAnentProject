@@ -199,9 +199,23 @@ public class RootDerivativeGrantService {
 
     /** Caller and revoke share the publication lock through the caller's enclosing transaction. */
     void requireRootUse(long creator, DraftImageSelectionService.ImageRef source, UUID grant, String requestedUse) {
-        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
-            throw new IllegalStateException("Derivative use requires a transaction");
-        }
+        requireRootUse(creator, source, grant, requestedUse, false);
+    }
+
+    /** Existing immutable authoring lineage may use an exact old publication, not an arbitrary earlier edit. */
+    void requireRootUseForPublication(long creator, DraftImageSelectionService.ImageRef source, UUID grant, String requestedUse) {
+        requireRootUse(creator, source, grant, requestedUse, true);
+    }
+
+    void requireRootManager(UUID source) {
+        requireTransaction();
+        long manager = actor();
+        if (lockRoot(source).manager() != manager) throw denied();
+    }
+
+    private void requireRootUse(long creator, DraftImageSelectionService.ImageRef source, UUID grant,
+                                String requestedUse, boolean historical) {
+        requireTransaction();
         if (actor() != creator) throw denied();
         var root = lockRoot(source.imageUuid());
         var use = jdbc.query("""
@@ -214,7 +228,18 @@ public class RootDerivativeGrantService {
                 .stream().findFirst().orElseThrow(RootDerivativeGrantService::denied);
         if (!requestedUse.equals(use)) throw denied();
         // The grant is for the work, not its first edition. Record only the exact published edition actually used.
-        if (source.version() != root.version() || !root.hash().equals(source.contentHash())) throw conflict();
+        if (source.version() == root.version() && root.hash().equals(source.contentHash())) return;
+        if (!historical || !Boolean.TRUE.equals(jdbc.query("""
+                SELECT 1 FROM marketing_draft_image_publication_history
+                WHERE image_uuid=? AND image_revision=? AND image_hash=? AND owner_user_id=?
+                """, (org.springframework.jdbc.core.ResultSetExtractor<Boolean>) rs -> rs.next(),
+                source.imageUuid().toString(), source.version(), source.contentHash(), root.manager()))) throw conflict();
+    }
+
+    private static void requireTransaction() {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Derivative use requires a transaction");
+        }
     }
 
     private Root lockRoot(UUID source) {
