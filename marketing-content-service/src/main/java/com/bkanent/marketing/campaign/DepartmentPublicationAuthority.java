@@ -342,6 +342,28 @@ public class DepartmentPublicationAuthority {
         return channels.get(0);
     }
 
+    /** Read authority for loss records only. ON_SITE is not an eligible publication channel here. */
+    LossChannel requireLossChannel(long accountId, Operation operation) {
+        if (operation != Operation.PUBLISH && operation != Operation.MANAGE) throw forbidden();
+        requirePermission(operation);
+        List<LossChannel> channels = jdbc.query("""
+                SELECT c.account_id,c.department_id,c.external_user_id,c.endpoint_key,c.binding_version,c.active,
+                       a.external_account_ref,a.platform,a.data_mode
+                FROM marketing_department_channel c
+                JOIN marketing_department_channel_grant g ON g.account_id=c.account_id AND g.binding_version=c.binding_version
+                JOIN marketing_campaign_account a ON a.id=c.account_id
+                WHERE c.account_id=? AND c.department_id=? AND c.active=1
+                  AND g.actor_user_id=? AND g.operation=? AND g.active=1 AND a.active=1
+                """, (rs, row) -> {
+            String platform = rs.getString(8);
+            if (!("ON_SITE".equals(platform) || "XIAOHONGSHU".equals(platform)) || !"REAL".equals(rs.getString(9))
+                    || !rs.getString(3).equals(rs.getString(7))) return null;
+            return new LossChannel(readChannel(rs), platform);
+        }, accountId, department(), actor(), operation.name());
+        if (channels.size() != 1 || channels.get(0) == null) throw forbidden();
+        return channels.get(0);
+    }
+
     private static void requirePermission(Operation operation) {
         requirePublicationPermission(switch (operation) {
             case PUBLISH -> CampaignAuthorizationService.PLAN_CONFIRM;
@@ -588,5 +610,7 @@ public class DepartmentPublicationAuthority {
     public record PreReviewUse(String contentId, long workingRevision, String workingHash, long ownerUserId,
                                String imageUuid, long imageVersion, String imageHash) { }
     public record PreReviewRightRequest(long expectedBindingVersion, PreReviewUse use, String evidenceRef) { }
+    record LossChannel(Channel channel, String platform) { }
+
     public record Channel(long accountId, long departmentId, String externalUserId, String endpointKey, long version, boolean active) { }
 }

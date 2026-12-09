@@ -109,6 +109,20 @@ class DepartmentPublicationAuthorityTest {
     }
 
     @Test
+    void onSiteLossReadGrantDoesNotOpenPublicationOrReadWhenMisbound() {
+        bind(ACCOUNT, DEPARTMENT, "external-one", "endpoint-one", 0);
+        assign(ACCOUNT, PUBLISHER, Operation.PUBLISH, 1, true);
+        jdbc.update("UPDATE marketing_campaign_account SET platform='ON_SITE' WHERE id=?", ACCOUNT);
+        try (var ignored = signed(PUBLISHER, DEPARTMENT, PLAN_PREPARE, PLAN_CONFIRM)) {
+            assertThat(authority.requireLossChannel(ACCOUNT, Operation.PUBLISH).platform()).isEqualTo("ON_SITE");
+            denied(authority::selectForPublication);
+            denied(() -> authority.require(ACCOUNT, Operation.PUBLISH));
+            jdbc.update("UPDATE marketing_campaign_account SET external_account_ref='EXTERNAL-ONE' WHERE id=?", ACCOUNT);
+            denied(() -> authority.requireLossChannel(ACCOUNT, Operation.PUBLISH));
+        }
+    }
+
+    @Test
     void selectionUsesOnlyOneEligibleChannelInTheSignedDirectDepartment() {
         var channel = bind(ACCOUNT, DEPARTMENT, "external-one", "endpoint-one", 0);
         assign(ACCOUNT, PUBLISHER, Operation.PUBLISH, 1, true);

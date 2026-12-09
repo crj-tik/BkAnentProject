@@ -105,13 +105,13 @@ public class PublicationRightsDispositionLedger {
     }
 
     /** The caller supplies a verified publisher and current account binding. Filter all scopes before paging. */
-    List<Loss> listPublisherHistory(long actor, long department, long account, long bindingVersion, String after, int limit) {
+    List<Loss> listPublisherHistory(long actor, long department, long account, long bindingVersion, String platform, String after, int limit) {
         requirePage(after, limit);
         return jdbc.query(LOSS_SELECT + """
                 WHERE a.actor_user_id=? AND a.department_id=? AND a.account_id=? AND a.binding_version=?
-                    AND a.status='SUCCEEDED' AND l.loss_id>? AND NOT EXISTS (SELECT 1
+                    AND a.platform=? AND a.status='SUCCEEDED' AND l.loss_id>? AND NOT EXISTS (SELECT 1
                 """ + NOT_PUBLISHED + ") ORDER BY l.loss_id LIMIT ?", (rs, row) -> readLoss(rs),
-                actor, department, account, bindingVersion, after, limit);
+                actor, department, account, bindingVersion, platform, after, limit);
     }
 
     /** Candidates only: revalidate each immediately before planning a durable notification. Restart each scan at "". */

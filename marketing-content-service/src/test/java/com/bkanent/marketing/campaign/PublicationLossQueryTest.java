@@ -38,8 +38,8 @@ class PublicationLossQueryTest {
                 "loss-right", now, now.plusSeconds(259200), PublicationRightsDispositionLedger.Status.MANUAL_REQUIRED, null, null);
         var two = new PublicationRightsDispositionLedger.Loss("00000000-0000-0000-0000-000000000002", use,
                 "loss-right", now, now.plusSeconds(259200), PublicationRightsDispositionLedger.Status.MANUAL_REQUIRED, null, null);
-        when(ledger.listPublisherHistory(12, 17, 7, 2, "", 2)).thenReturn(java.util.List.of(one, two));
-        when(authority.require(7, PUBLISH)).thenReturn(channel);
+        when(ledger.listPublisherHistory(12, 17, 7, 2, "XIAOHONGSHU", "", 2)).thenReturn(java.util.List.of(one, two));
+        when(authority.requireLossChannel(7, PUBLISH)).thenReturn(lossChannel(channel));
         try (var proof = mockStatic(VerifiedDomainAuthorization.class); var auth = mockStatic(AuthzRequestScope.class)) {
             proof.when(VerifiedDomainAuthorization::requireVerifiedContext).thenReturn(verified);
             auth.when(() -> AuthzRequestScope.hasOperation(CampaignAuthorizationService.PLAN_CONFIRM)).thenReturn(true);
@@ -50,13 +50,13 @@ class PublicationLossQueryTest {
                     () -> service.listMine(7, "invalid", 1));
             org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,
                     () -> service.listMine(7, "", 51));
-            when(authority.require(7, PUBLISH)).thenReturn(channel, rebound);
+            when(authority.requireLossChannel(7, PUBLISH)).thenReturn(lossChannel(channel), lossChannel(rebound));
             org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,
                     () -> service.listMine(7, "", 1));
             when(context.departmentId()).thenReturn(99L);
             org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,
                     () -> service.listMine(7, "", 1));
-            verify(ledger, times(2)).listPublisherHistory(12, 17, 7, 2, "", 2);
+            verify(ledger, times(2)).listPublisherHistory(12, 17, 7, 2, "XIAOHONGSHU", "", 2);
             verifyNoMoreInteractions(ledger);
         }
     }
@@ -81,8 +81,8 @@ class PublicationLossQueryTest {
         when(verified.context()).thenReturn(context);
         when(context.actorId()).thenReturn("12");
         when(context.departmentId()).thenReturn(17L);
-        when(authority.require(7, PUBLISH)).thenReturn(new DepartmentPublicationAuthority.Channel(7, 17,
-                "stable-id", "fixture", 2, true));
+        when(authority.requireLossChannel(7, PUBLISH)).thenReturn(lossChannel(new DepartmentPublicationAuthority.Channel(7, 17,
+                "stable-id", "fixture", 2, true)));
         try (var proof = mockStatic(VerifiedDomainAuthorization.class); var auth = mockStatic(AuthzRequestScope.class)) {
             proof.when(VerifiedDomainAuthorization::requireVerifiedContext).thenReturn(verified);
             auth.when(() -> AuthzRequestScope.hasOperation(CampaignAuthorizationService.PLAN_CONFIRM)).thenReturn(true);
@@ -102,9 +102,12 @@ class PublicationLossQueryTest {
             assertThat(service.find(lossId)).isEmpty();
             when(handoff.currentRecipient(use)).thenReturn(OptionalLong.of(13));
             assertThat(service.find(lossId)).isPresent();
-            when(authority.require(7, PUBLISH)).thenReturn(new DepartmentPublicationAuthority.Channel(7, 17,
-                    "stable-id", "fixture", 3, true));
+            when(authority.requireLossChannel(7, PUBLISH)).thenReturn(lossChannel(new DepartmentPublicationAuthority.Channel(7, 17,
+                    "stable-id", "fixture", 3, true)));
             assertThat(service.find(lossId)).isEmpty();
         }
+    }
+    private static DepartmentPublicationAuthority.LossChannel lossChannel(DepartmentPublicationAuthority.Channel channel) {
+        return new DepartmentPublicationAuthority.LossChannel(channel, "XIAOHONGSHU");
     }
 }

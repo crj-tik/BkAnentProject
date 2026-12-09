@@ -1,5 +1,9 @@
 package com.bkanent.marketing.campaign;
 
+import com.bkanent.common.authz.*;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.marketing.controller.PublicationLossController;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -211,6 +215,74 @@ class PublicationRightsDispositionLedgerTest {
     }
 
     @Test
+    void signedOnSiteLossReadHasExactAccountScopeWithoutOpeningPublication() throws Exception {
+        var grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        var attempt = success(21, INTERNAL_ACCOUNT, "signed", 1, IMAGE, grant);
+        var loss = track(attempt, IMAGE, LOST);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (?,21,'PUBLISH',1,1,1),(?,22,'PUBLISH',1,1,1)
+                """, INTERNAL_ACCOUNT, INTERNAL_ACCOUNT);
+        var authority = new DepartmentPublicationAuthority(jdbc, new ObjectMapper());
+        var beans = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        var query = new PublicationLossQuery(ledger, authority, beans.getBeanProvider(PublicationLossWorker.ConfirmedFollowUp.class));
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var filter = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                java.util.Map.of("fixture-auth", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new PublicationLossController(query))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
+        String path = "/marketing/publication/losses";
+        String list = path + "?accountId=" + INTERNAL_ACCOUNT;
+        var http = org.springframework.test.web.servlet.result.MockMvcResultMatchers.status();
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(list)).andExpect(http.isUnauthorized());
+        mvc.perform(signedRead(list, 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Cache-Control", "no-store"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].lossId").value(loss.lossId()))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].platform").value(ON_SITE));
+        mvc.perform(signedRead(path + "/" + loss.lossId(), 21, 8, keys)).andExpect(http.isOk());
+        mvc.perform(signedRead(list, 22, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items").isEmpty());
+        mvc.perform(signedRead(path + "/" + loss.lossId(), 22, 8, keys)).andExpect(http.isNotFound());
+        mvc.perform(signedRead(list, 21, 9, keys)).andExpect(http.isForbidden());
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=?", INTERNAL_ACCOUNT);
+        mvc.perform(signedRead(list, 21, 8, keys)).andExpect(http.isForbidden());
+        jdbc.update("UPDATE marketing_department_channel_grant SET binding_version=2 WHERE account_id=?", INTERNAL_ACCOUNT);
+        mvc.perform(signedRead(list, 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items").isEmpty());
+        assertThat(ledger.find(loss.lossId())).contains(loss);
+        assertThat(receipt(attempt)).isEqualTo(loss.use().receiptId());
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signedRead(String url, long actor,
+            long department, java.security.KeyPair keys) {
+        var uri = java.net.URI.create(url);
+        String path = uri.getPath(), service = "marketing-content-service", token = "fixture-read", key = "fixture-auth";
+        long now = Instant.now().getEpochSecond();
+        byte[] nonceBytes = new byte[32];
+        new java.security.SecureRandom().nextBytes(nonceBytes);
+        String nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
+        String body = AuthzCanonicalHash.bodyHash(new byte[0]);
+        var binding = new RequestBinding("gateway", service, "GET", path, path, AuthzWireCodec.parseQuery(uri.getRawQuery()),
+                UUID.randomUUID().toString(), null, null, body, body, nonce, now, now + 60);
+        var operations = List.of(CampaignAuthorizationService.PLAN_CONFIRM);
+        var identities = java.util.Map.of(AuthzContract.DEPARTMENT_IDENTITY, department);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(Long.toString(actor), 1, 1, false,
+                AuthzOperationPolicy.requiredPermissions(operations), null, identities, AuthzContract.ALGORITHM, key, null),
+                keys.getPrivate());
+        String digest = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext(Long.toString(actor), 1, 0, digest,
+                AuthzOperationPolicy.contextOperations(operations), service, binding.requestId(), null, null, body,
+                AuthzCanonicalHash.resolveRequestHash(token, binding), nonce, now, now + 60, now + 300, identities,
+                AuthzContract.ALGORITHM, key, null), keys.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(Long.toString(actor), 1, 0, AuthorizationStatus.ACTIVE, digest,
+                now, now + 30, nonce, AuthzContract.ALGORITHM, key, null), keys.getPrivate());
+        return org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(uri)
+                .header("Authorization", "Bearer " + token)
+                .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
+                .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot, context, freshness)));
+    }
+
+    @Test
     void publisherHistoryScopesBeforePaginationAndOmitsCorrectedNotPublishedAttempts() {
         String ownRight = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
         String otherRight = right(EXTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
@@ -225,11 +297,11 @@ class PublicationRightsDispositionLedgerTest {
 
         var expected = java.util.stream.Stream.of(first, second)
                 .sorted(java.util.Comparator.comparing(PublicationRightsDispositionLedger.Loss::lossId)).toList();
-        assertThat(ledger.listPublisherHistory(21, 8, INTERNAL_ACCOUNT, 1, "", 1)).containsExactly(expected.get(0));
-        assertThat(ledger.listPublisherHistory(21, 8, INTERNAL_ACCOUNT, 1, expected.get(0).lossId(), 1))
+        assertThat(ledger.listPublisherHistory(21, 8, INTERNAL_ACCOUNT, 1, ON_SITE, "", 1)).containsExactly(expected.get(0));
+        assertThat(ledger.listPublisherHistory(21, 8, INTERNAL_ACCOUNT, 1, ON_SITE, expected.get(0).lossId(), 1))
                 .containsExactly(expected.get(1));
-        assertThat(ledger.listPublisherHistory(21, 9, INTERNAL_ACCOUNT, 1, "", 5)).isEmpty();
-        assertThat(ledger.listPublisherHistory(21, 8, INTERNAL_ACCOUNT, 2, "", 5)).isEmpty();
+        assertThat(ledger.listPublisherHistory(21, 9, INTERNAL_ACCOUNT, 1, ON_SITE, "", 5)).isEmpty();
+        assertThat(ledger.listPublisherHistory(21, 8, INTERNAL_ACCOUNT, 2, ON_SITE, "", 5)).isEmpty();
         assertThat(ledger.find(correctedLoss.lossId())).contains(correctedLoss);
     }
 

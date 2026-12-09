@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.Operation;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.LossChannel;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
@@ -54,9 +55,9 @@ public class PublicationLossQuery {
         var bound = caller.canPublish() ? binding(accountId, caller.department(), Operation.PUBLISH) : null;
         if (bound == null && caller.canManage()) bound = binding(accountId, caller.department(), Operation.MANAGE);
         if (bound == null) throw denied();
-        var channel = bound.channel();
+        var channel = bound.scope().channel();
         var rows = ledger.listPublisherHistory(caller.actor(), caller.department(), channel.accountId(), channel.version(),
-                after, limit + 1);
+                bound.scope().platform(), after, limit + 1);
         if (!bound.equals(binding(accountId, caller.department(), bound.operation()))) throw denied();
         AuthzRequestScope.requireCurrent();
         var items = rows.stream().limit(limit).map(PublicationLossQuery::details).toList();
@@ -65,9 +66,10 @@ public class PublicationLossQuery {
 
     private BoundChannel binding(long accountId, long departmentId, Operation operation) {
         try {
-            var channel = authority.require(accountId, operation);
+            var scope = authority.requireLossChannel(accountId, operation);
+            var channel = scope.channel();
             return channel.active() && channel.accountId() == accountId && channel.departmentId() == departmentId
-                    ? new BoundChannel(channel, operation) : null;
+                    ? new BoundChannel(scope, operation) : null;
         } catch (CampaignDomainException unavailable) {
             return null;
         }
@@ -90,18 +92,16 @@ public class PublicationLossQuery {
                 use.externalId(), use.attemptId(), use.receiptId(), item.lossInstant(), item.deadline(), item.status().name(), item.dispositionEvidence(), item.disposedAt());
     }
 
-    private boolean scoped(PublicationRightsDispositionLedger.ExactUse use, DepartmentPublicationAuthority.Operation operation) {
-        try {
-            return authority.require(use.accountId(), operation).version() == use.bindingVersion();
-        } catch (CampaignDomainException denied) {
-            return false;
-        }
+    private boolean scoped(PublicationRightsDispositionLedger.ExactUse use, Operation operation) {
+        var bound = binding(use.accountId(), use.departmentId(), operation);
+        return bound != null && bound.scope().channel().version() == use.bindingVersion()
+                && bound.scope().platform().equals(use.platform());
     }
 
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
 
     private record Caller(long actor, long department, boolean canManage, boolean canPublish) { }
-    private record BoundChannel(DepartmentPublicationAuthority.Channel channel, Operation operation) { }
+    private record BoundChannel(LossChannel scope, Operation operation) { }
     public record Page(List<Details> items, String nextAfter) { }
 
     public record Details(String lossId, String rightId, String planId, long planVersion, String contentId, long contentRevision,
