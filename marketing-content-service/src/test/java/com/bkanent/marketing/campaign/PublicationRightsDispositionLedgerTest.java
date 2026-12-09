@@ -211,6 +211,29 @@ class PublicationRightsDispositionLedgerTest {
     }
 
     @Test
+    void publisherHistoryScopesBeforePaginationAndOmitsCorrectedNotPublishedAttempts() {
+        String ownRight = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String otherRight = right(EXTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String ownAttempt = success(21, INTERNAL_ACCOUNT, "own", 1, IMAGE, ownRight);
+        var first = track(ownAttempt, IMAGE, LOST);
+        var second = track(success(21, INTERNAL_ACCOUNT, "own-second", 2, IMAGE, ownRight), IMAGE, LOST);
+        track(success(51, INTERNAL_ACCOUNT, "other-publisher", 3, IMAGE, ownRight), IMAGE, LOST);
+        track(success(21, EXTERNAL_ACCOUNT, "other-channel", 4, IMAGE, otherRight), IMAGE, LOST);
+        String corrected = success(21, INTERNAL_ACCOUNT, "corrected", 5, IMAGE, ownRight);
+        var correctedLoss = track(corrected, IMAGE, LOST);
+        correct(corrected);
+
+        var expected = java.util.stream.Stream.of(first, second)
+                .sorted(java.util.Comparator.comparing(PublicationRightsDispositionLedger.Loss::lossId)).toList();
+        assertThat(ledger.listPublisherHistory(21, 8, INTERNAL_ACCOUNT, 1, "", 1)).containsExactly(expected.get(0));
+        assertThat(ledger.listPublisherHistory(21, 8, INTERNAL_ACCOUNT, 1, expected.get(0).lossId(), 1))
+                .containsExactly(expected.get(1));
+        assertThat(ledger.listPublisherHistory(21, 9, INTERNAL_ACCOUNT, 1, "", 5)).isEmpty();
+        assertThat(ledger.listPublisherHistory(21, 8, INTERNAL_ACCOUNT, 2, "", 5)).isEmpty();
+        assertThat(ledger.find(correctedLoss.lossId())).contains(correctedLoss);
+    }
+
+    @Test
     void deadlineIsThreeElapsedDaysAndOnlyExactAffectedItemOrIndivisibleVersionMayBeHidden() {
         String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
         String otherRight = right(INTERNAL_ACCOUNT, OTHER_IMAGE, APPROVED, null);

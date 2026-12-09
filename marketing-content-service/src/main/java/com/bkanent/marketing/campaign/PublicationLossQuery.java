@@ -4,10 +4,12 @@ import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.Operation;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 
 /** The loss ID is a locator, never authority to another person's marketing history. */
@@ -25,29 +27,67 @@ public class PublicationLossQuery {
     }
 
     public Optional<Details> find(String lossId) {
+        var caller = caller();
+        if (lossId == null || !lossId.matches("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")) return Optional.empty();
+        return ledger.find(lossId).filter(item -> {
+            var use = item.use();
+            if (use.departmentId() != caller.department()) return false;
+            if (caller.actor() != use.originalPublisherId()) {
+                var handoff = followUp.getIfUnique();
+                if (handoff == null || handoff.currentRecipient(use).orElse(0) != caller.actor()) return false;
+            }
+            return (caller.canPublish() && scoped(use, Operation.PUBLISH))
+                    || (caller.canManage() && scoped(use, Operation.MANAGE));
+        }).map(item -> {
+            AuthzRequestScope.requireCurrent();
+            return details(item);
+        });
+    }
+
+    /** Lists the caller's publications only; a specific confirmed handoff may still be read by ID. */
+    public Page listMine(long accountId, String after, int limit) {
+        var caller = caller();
+        if (accountId < 1 || limit < 1 || limit > 50 || after == null
+                || !after.isEmpty() && !after.matches("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        var bound = caller.canPublish() ? binding(accountId, caller.department(), Operation.PUBLISH) : null;
+        if (bound == null && caller.canManage()) bound = binding(accountId, caller.department(), Operation.MANAGE);
+        if (bound == null) throw denied();
+        var channel = bound.channel();
+        var rows = ledger.listPublisherHistory(caller.actor(), caller.department(), channel.accountId(), channel.version(),
+                after, limit + 1);
+        if (!bound.equals(binding(accountId, caller.department(), bound.operation()))) throw denied();
+        AuthzRequestScope.requireCurrent();
+        var items = rows.stream().limit(limit).map(PublicationLossQuery::details).toList();
+        return new Page(items, rows.size() > limit ? items.get(items.size() - 1).lossId() : null);
+    }
+
+    private BoundChannel binding(long accountId, long departmentId, Operation operation) {
+        try {
+            var channel = authority.require(accountId, operation);
+            return channel.active() && channel.accountId() == accountId && channel.departmentId() == departmentId
+                    ? new BoundChannel(channel, operation) : null;
+        } catch (CampaignDomainException unavailable) {
+            return null;
+        }
+    }
+
+    private static Caller caller() {
         var context = VerifiedDomainAuthorization.requireVerifiedContext().context();
         long actor = Long.parseLong(context.actorId());
         if (context.departmentId() == null) throw denied();
         boolean canManage = AuthzRequestScope.hasOperation(DepartmentPublicationAuthority.MANAGE);
         boolean canPublish = AuthzRequestScope.hasOperation(CampaignAuthorizationService.PLAN_CONFIRM);
         if (!canManage && !canPublish) throw denied();
-        if (lossId == null || !lossId.matches("[0-9a-f-]{36}")) return Optional.empty();
-        return ledger.find(lossId).filter(item -> {
-            var use = item.use();
-            if (use.departmentId() != context.departmentId()) return false;
-            if (actor != use.originalPublisherId()) {
-                var handoff = followUp.getIfUnique();
-                if (handoff == null || handoff.currentRecipient(use).orElse(0) != actor) return false;
-            }
-            return (canPublish && scoped(use, DepartmentPublicationAuthority.Operation.PUBLISH))
-                    || (canManage && scoped(use, DepartmentPublicationAuthority.Operation.MANAGE));
-        }).map(item -> {
-            AuthzRequestScope.requireCurrent();
-            var use = item.use();
-            return new Details(item.lossId(), item.lossRightId(), use.planId(), use.planVersion(), use.contentId(),
-                    use.contentRevision(), use.imageUuid(), use.imageVersion(), use.platform(), use.accountId(),
-                    item.lossInstant(), item.deadline(), item.status().name(), item.dispositionEvidence(), item.disposedAt());
-        });
+        return new Caller(actor, context.departmentId(), canManage, canPublish);
+    }
+
+    private static Details details(PublicationRightsDispositionLedger.Loss item) {
+        var use = item.use();
+        return new Details(item.lossId(), item.lossRightId(), use.planId(), use.planVersion(), use.contentId(),
+                use.contentRevision(), use.imageUuid(), use.imageVersion(), use.platform(), use.accountId(),
+                use.externalId(), use.attemptId(), use.receiptId(), item.lossInstant(), item.deadline(), item.status().name(), item.dispositionEvidence(), item.disposedAt());
     }
 
     private boolean scoped(PublicationRightsDispositionLedger.ExactUse use, DepartmentPublicationAuthority.Operation operation) {
@@ -60,7 +100,12 @@ public class PublicationLossQuery {
 
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
 
+    private record Caller(long actor, long department, boolean canManage, boolean canPublish) { }
+    private record BoundChannel(DepartmentPublicationAuthority.Channel channel, Operation operation) { }
+    public record Page(List<Details> items, String nextAfter) { }
+
     public record Details(String lossId, String rightId, String planId, long planVersion, String contentId, long contentRevision,
-                          String imageUuid, long imageVersion, String platform, long accountId, Instant lostAt, Instant deadline,
+                          String imageUuid, long imageVersion, String platform, long accountId, String targetId, String attemptId,
+                          String receiptId, Instant lostAt, Instant deadline,
                           String status, String evidence, Instant disposedAt) { }
 }
