@@ -79,9 +79,7 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
                 .and(price -> price.gt(ListingEntity::getAskingPriceYuan, 0)
                         .or(legacy -> legacy.isNull(ListingEntity::getAskingPriceYuan)
                                 .gt(ListingEntity::getTotalPrice, 0)));
-        requireOnSaleScope(query, scope);
-        query.notExists(ListingMapper.APPROVED_PRIMARY_SIGNING)
-                .notExists("SELECT 1 FROM listing_transfer_completion c WHERE c.listing_id=listing_info.id");
+        requireForSaleMarketingScope(query, scope);
         query.orderByAsc(ListingEntity::getId).last("limit " + (limit + 1));
         var rows = select(query);
         boolean more = rows.size() > limit;
@@ -93,24 +91,45 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
     }
 
     TradeCandidatePage searchTradeMarketingCandidates(boolean completed, String cursor, int limit, ListingAccessScope scope) {
-        List<ListingMapper.TradeCandidate> rows;
+        var rows = selectTradeMarketing(completed, decodeCursor(cursor), limit + 1, scope, null);
+        var items = rows.stream().limit(limit).map(row -> toTradeCandidate(completed, row)).toList();
+        return new TradeCandidatePage(items, rows.size() > limit ? encodeCursor(rows.get(limit - 1).listingId()) : null);
+    }
+
+    ListingMarketingCandidatePage.Item checkMarketingCandidate(ListingRef ref, String use, ListingAccessScope scope) {
+        Long id = localId(ref);
+        if (id == null) return null;
+        if ("FOR_SALE".equals(use)) {
+            var item = readWorkflowSnapshot(ref, scope, true);
+            if (item.status() != ListingSourceStatus.CURRENT) return null;
+            var snapshot = item.snapshot();
+            return new ListingMarketingCandidatePage.Item(ref, "ON_SALE", use, snapshot.revision(),
+                    snapshot.observedAt().toString(), "listing-snapshot:" + snapshot.contentHash());
+        }
+        boolean completed = "COMPLETED_CASE".equals(use);
+        var rows = selectTradeMarketing(completed, null, 1, scope, id);
+        return rows.isEmpty() ? null : toTradeCandidate(completed, rows.get(0));
+    }
+
+    private List<ListingMapper.TradeCandidate> selectTradeMarketing(boolean completed, Long after, int limit,
+                                                                  ListingAccessScope scope, Long exact) {
         try {
-            rows = mapper.selectTradeMarketingCandidates(completed, decodeCursor(cursor), limit + 1, scope.actorId(), scope.brokerId());
+            return mapper.selectTradeMarketingCandidates(completed, after, limit, scope.actorId(), scope.brokerId(), exact);
         } catch (DataAccessException failure) {
             throw new ListingSourceUnavailableException();
         }
+    }
+
+    private static ListingMarketingCandidatePage.Item toTradeCandidate(boolean completed, ListingMapper.TradeCandidate row) {
         String use = completed ? "COMPLETED_CASE" : "SHOWCASE";
         String status = completed ? "SOLD" : "ON_SALE";
         String prefix = completed ? "transfer-completion:" : "signing-approval:";
-        var items = rows.stream().limit(limit).map(row -> {
-            String version = "listing-v" + row.listingVersion();
-            String digest = AuthzCanonicalHash.bodyHash(String.join("\n", "listing-marketing-trade-candidate:v1",
-                    SOURCE, String.valueOf(row.listingId()), version, use, row.basisId(),
-                    String.valueOf(row.observedMs())).getBytes(StandardCharsets.UTF_8));
-            return new ListingMarketingCandidatePage.Item(new ListingRef(SOURCE, String.valueOf(row.listingId())),
-                    status, use, version, Instant.ofEpochMilli(row.observedMs()).toString(), prefix + digest);
-        }).toList();
-        return new TradeCandidatePage(items, rows.size() > limit ? encodeCursor(rows.get(limit - 1).listingId()) : null);
+        String version = "listing-v" + row.listingVersion();
+        String digest = AuthzCanonicalHash.bodyHash(String.join("\n", "listing-marketing-trade-candidate:v1",
+                SOURCE, String.valueOf(row.listingId()), version, use, row.basisId(),
+                String.valueOf(row.observedMs())).getBytes(StandardCharsets.UTF_8));
+        return new ListingMarketingCandidatePage.Item(new ListingRef(SOURCE, String.valueOf(row.listingId())),
+                status, use, version, Instant.ofEpochMilli(row.observedMs()).toString(), prefix + digest);
     }
 
     record TradeCandidatePage(List<ListingMarketingCandidatePage.Item> items, String nextCursor) { }
@@ -186,13 +205,29 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
     }
 
     ListingSnapshotBatchReadItem readWorkflowSnapshot(ListingRef ref, ListingAccessScope scope) {
+        return readWorkflowSnapshot(ref, scope, false);
+    }
+
+    private ListingSnapshotBatchReadItem readWorkflowSnapshot(ListingRef ref, ListingAccessScope scope, boolean candidateCheck) {
         Long id = localId(ref);
         if (id == null) return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.NOT_ACCESSIBLE, null);
         var query = workflowFactsQuery().eq(ListingEntity::getId, id).eq(ListingEntity::getDeleted, 0);
-        requireOnSaleScope(query, scope);
+        if (candidateCheck) {
+            query.ge(ListingEntity::getVersion, 0)
+                    .and(price -> price.gt(ListingEntity::getAskingPriceYuan, 0)
+                            .or(legacy -> legacy.isNull(ListingEntity::getAskingPriceYuan)
+                                    .gt(ListingEntity::getTotalPrice, 0)));
+        }
+        requireForSaleMarketingScope(query, scope);
         ListingEntity entity = select(query).stream().findFirst().orElse(null);
         if (entity == null) return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.NOT_ACCESSIBLE, null);
         return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.CURRENT, workflowFacts(ref, entity));
+    }
+
+    private static void requireForSaleMarketingScope(LambdaQueryWrapper<ListingEntity> query, ListingAccessScope scope) {
+        requireOnSaleScope(query, scope);
+        query.notExists(ListingMapper.APPROVED_PRIMARY_SIGNING)
+                .notExists("SELECT 1 FROM listing_transfer_completion c WHERE c.listing_id=listing_info.id");
     }
 
     private ListingSourceSnapshot workflowFacts(ListingRef ref, ListingEntity entity) {

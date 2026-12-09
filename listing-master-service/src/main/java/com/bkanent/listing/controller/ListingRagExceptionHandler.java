@@ -36,7 +36,7 @@ public class ListingRagExceptionHandler {
             case FORBIDDEN, ENDPOINT_POLICY_DENIED -> HttpStatus.FORBIDDEN;
             case INVALID_ARGUMENT, RESOURCE_SCOPE_TOO_LARGE -> HttpStatus.BAD_REQUEST;
             case NOT_FOUND -> HttpStatus.NOT_FOUND;
-            case INDEX_CONFLICT -> HttpStatus.CONFLICT;
+            case INDEX_CONFLICT, SOURCE_VERSION_CONFLICT -> HttpStatus.CONFLICT;
             case TIMEOUT -> HttpStatus.GATEWAY_TIMEOUT;
             case SPACE_NOT_READY, DEPENDENCY_UNAVAILABLE, RERANK_PROTOCOL_ERROR,
                     SCORING_PROFILE_MISMATCH -> HttpStatus.SERVICE_UNAVAILABLE;

@@ -187,6 +187,18 @@ public class ListingRagIdentity {
                 envelope, authorityKeys);
     }
 
+    public com.bkanent.listing.source.ListingAccessScope verifyMarketingCandidateCheckContext(
+            com.bkanent.common.rag.RagContextAuthorizedMarketingCandidateCheckRequest request, RagAuthEnvelope envelope,
+            java.util.Map<String, java.security.PublicKey> authorityKeys) {
+        var scope = verifyMarketingBusinessContext(request, request == null ? null : request.requestId(),
+                request == null ? null : request.authorizationContext(), request == null ? null : request.freshness(),
+                envelope, authorityKeys);
+        if (!request.authorizationContext().allowedOperations().contains("marketing.draft.write.own")) {
+            throw new RagException(RagErrorCode.FORBIDDEN);
+        }
+        return scope;
+    }
+
     private com.bkanent.listing.source.ListingAccessScope verifyMarketingBusinessContext(Object request, String requestId,
             com.bkanent.common.authz.AuthorizationContext context, com.bkanent.common.authz.AuthzFreshness freshness,
             RagAuthEnvelope envelope, java.util.Map<String, java.security.PublicKey> authorityKeys) {

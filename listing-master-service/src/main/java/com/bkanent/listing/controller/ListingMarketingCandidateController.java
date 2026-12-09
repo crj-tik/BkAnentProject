@@ -3,6 +3,8 @@ package com.bkanent.listing.controller;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.common.listing.ListingMarketingCandidatePage;
+import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
+import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.listing.source.ListingBusinessApiException;
 import com.bkanent.listing.source.ListingMarketingCandidateService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -20,6 +22,12 @@ public class ListingMarketingCandidateController {
     @PostMapping
     ResponseEntity<ApiResponse<ListingMarketingCandidatePage>> search(@RequestBody JsonNode request) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.search(request)));
+    }
+
+    @PostMapping("/check")
+    ResponseEntity<ApiResponse<ListingMarketingCandidatePage.Item>> check(@RequestBody ListingMarketingCandidateCheckInput request) {
+        VerifiedDomainAuthorization.requireOperation("marketing.draft.write.own");
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.check(request)));
     }
 
     @ExceptionHandler(ListingBusinessApiException.class)

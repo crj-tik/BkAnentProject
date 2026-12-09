@@ -201,6 +201,59 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
         org.mockito.Mockito.verifyNoInteractions(external);
     }
 
+    @Test void signedPointCheckRejectsChangedPurposeBasisOwnershipAndMissingDraftPermission() throws Exception {
+        var picked = query("{}", "123", List.of(READ)).path("items").get(0);
+        var input = checkInput(picked);
+        assertThat(rpcCheck(input, "123", List.of(READ, "marketing.draft.write.own")).basisRef()).isEqualTo(input.expectedBasisRef());
+        assertPointFailure(input, "123", List.of(READ), RagErrorCode.FORBIDDEN);
+        assertPointFailure(input, "999", List.of(READ, "marketing.draft.write.own"), RagErrorCode.FORBIDDEN);
+        jdbc.update("UPDATE listing_info SET asking_price_yuan=3302500.23, version=6 WHERE id=10");
+        assertPointFailure(input, "123", List.of(READ,"marketing.draft.write.own"), RagErrorCode.SOURCE_VERSION_CONFLICT);
+
+        seedApproved(10, 123);
+        assertPointFailure(input, "123", List.of(READ,"marketing.draft.write.own"), RagErrorCode.FORBIDDEN);
+        var sample = checkInput(query("{\"marketingUse\":\"SHOWCASE\"}", "123", List.of(READ)).path("items").get(0));
+        assertThat(rpcCheck(sample, "123", List.of(READ,"marketing.draft.write.own")).marketingUse()).isEqualTo("SHOWCASE");
+        var forged = new com.bkanent.common.listing.ListingMarketingCandidateCheckInput(sample.listingRef(), sample.marketingUse(),
+                sample.expectedListingVersion(), "signing-approval:" + "0".repeat(64));
+        var auth = wire("{}", "123", List.of(READ, "marketing.draft.write.own"));
+        var signed = new RagContextAuthorizedMarketingCandidateCheckRequest(1, auth.requestId(), sample,
+                auth.authorizationContext(), auth.freshness());
+        var substituted = new RagContextAuthorizedMarketingCandidateCheckRequest(1, auth.requestId(), forged,
+                auth.authorizationContext(), auth.freshness());
+        org.junit.jupiter.api.Assertions.assertThrows(RagException.class, () -> rpc.checkMarketingCandidate(substituted,
+                checkEnvelope(signed, "123")));
+        assertPointFailure(forged, "123", List.of(READ,"marketing.draft.write.own"), RagErrorCode.SOURCE_VERSION_CONFLICT);
+        jdbc.update("UPDATE listing_info SET status='OFFLINE' WHERE id=10");
+        assertPointFailure(sample, "123", List.of(READ,"marketing.draft.write.own"), RagErrorCode.FORBIDDEN);
+    }
+
+    private static com.bkanent.common.listing.ListingMarketingCandidateCheckInput checkInput(JsonNode candidate) {
+        return new com.bkanent.common.listing.ListingMarketingCandidateCheckInput(
+                new com.bkanent.common.listing.ListingRef(candidate.at("/listingRef/sourceSystem").asText(), candidate.at("/listingRef/sourceId").asText()),
+                candidate.path("marketingUse").asText(), candidate.path("listingVersion").asText(), candidate.path("basisRef").asText());
+    }
+
+    private com.bkanent.common.listing.ListingMarketingCandidatePage.Item rpcCheck(
+            com.bkanent.common.listing.ListingMarketingCandidateCheckInput input, String actor, List<String> operations) {
+        var auth = wire("{}", actor, operations);
+        var request = new RagContextAuthorizedMarketingCandidateCheckRequest(1,auth.requestId(),input,auth.authorizationContext(),auth.freshness());
+        return rpc.checkMarketingCandidate(request, checkEnvelope(request, actor));
+    }
+
+    private void assertPointFailure(com.bkanent.common.listing.ListingMarketingCandidateCheckInput input, String actor,
+               List<String> operations, RagErrorCode code) {
+        assertThat(org.junit.jupiter.api.Assertions.assertThrows(RagException.class, () -> rpcCheck(input, actor, operations)).code()).isEqualTo(code);
+    }
+
+    private RagAuthEnvelope checkEnvelope(RagContextAuthorizedMarketingCandidateCheckRequest request, String actor) {
+        long now = Instant.now().getEpochSecond();
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, "candidate-test-caller", ListingRagIdentity.SERVICE,
+                "marketing-content-service", RagOperation.READ, request.requestId(), RagCanonicalHash.requestHash(request),
+                RagActorMode.USER, actor, now, now + 15, null, null),
+                CALLER_SECRET.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     private void seedApproved(long listing, long actor) {
         String d = java.util.UUID.randomUUID().toString(), s = java.util.UUID.randomUUID().toString(),
                 h = java.util.UUID.randomUUID().toString(), a = java.util.UUID.randomUUID().toString();

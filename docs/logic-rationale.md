@@ -2538,3 +2538,11 @@
 **根因**：仅用 `ON_SALE` 会误把已签约房推荐给买方；仅用挂牌 `SOLD` 会把状态改动冒充交易办结。材料原文、成交身份证明、精确地址和图片不是已获公开授权内容。即使有候选资格也要独立校验素材、去识别和最新草稿版本，才能进入审核及发布。
 
 **代码位置与关联**：`ListingMarketingCandidateService`、`LegacyLocalListingSourceAdapter`、`ListingMapper.selectTradeMarketingCandidates`、LR-258/263、KI-290/307，主变更 2.4/3.2/3.3。此轮不修改草稿、任何发布权限或通知；历史比较读取不变。
+
+## LR-265 草稿用途资格须按确切候选逐条复核，旧在售协议不承载样板或案例
+
+**结论**：旧 `listing.snapshot.read` 1.0 的创建及审核用途只读真正可作在售宣传的房源，获批主位或过户完成即不返回在售快照。新的用途点复核在营销侧及房源侧核验签名和写草稿操作，参数绑定房源引用、用途、挂牌版本及依据摘要，使用单条 SQL 重新定位并校验，非分页扫描。一致才返回精简候选；过时版本或依据返回 409，不可访问返回 403，不支持来源或不可信回包返回依赖不可用。
+
+**根因**：候选页可被缓存，房源也可能在浏览和使用之间签约、完成过户、撤回或改价。旧 1.0 根语义是“当前可售”，不能强行复用为其他用途。点复核也不等同草稿批准、素材授权或允许发布。
+
+**代码位置与关联**：`LegacyLocalListingSourceAdapter.readWorkflowSnapshot/checkMarketingCandidate`、`ListingBusinessSourceRpcService.checkMarketingCandidate`、`MarketingCandidateReadClient.check`、LR-264、主变更 2.4/3.2/3.3。前端/原任务改稿、素材权及发布流仍未接入。

@@ -1,6 +1,7 @@
 package com.bkanent.listing.source;
 
 import com.bkanent.common.listing.ListingMarketingCandidatePage;
+import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -76,6 +77,22 @@ public class ListingMarketingCandidateService {
         }
         if (!scope.equals(verifiedScope.get())) throw ListingBusinessApiException.authenticationRequired();
         return result;
+    }
+
+    public ListingMarketingCandidatePage.Item check(ListingMarketingCandidateCheckInput input) {
+        return check(input, source::marketingReadScope);
+    }
+
+    public ListingMarketingCandidatePage.Item check(ListingMarketingCandidateCheckInput input, Supplier<ListingAccessScope> verifiedScope) {
+        var scope = verifiedScope.get();
+        if (input == null) throw invalid();
+        var current = source.checkMarketingCandidate(input.listingRef(), input.marketingUse(), scope);
+        if (!scope.equals(verifiedScope.get())) throw ListingBusinessApiException.authenticationRequired();
+        if (current == null) throw ListingBusinessApiException.notAccessible();
+        if (!input.expectedListingVersion().equals(current.listingVersion()) || !input.expectedBasisRef().equals(current.basisRef())) {
+            throw ListingBusinessApiException.sourceVersionConflict();
+        }
+        return current;
     }
 
     private static Set<String> statuses(JsonNode node) {

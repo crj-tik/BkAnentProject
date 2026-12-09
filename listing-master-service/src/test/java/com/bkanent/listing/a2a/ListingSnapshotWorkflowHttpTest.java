@@ -182,6 +182,30 @@ class ListingSnapshotWorkflowHttpTest {
     }
 
     @Test
+    void alreadyApprovedPrimarySigningClosesBothOldOnSaleDraftPurposesWithoutChangingListingStatus() {
+        withHttp(http -> {
+            assertAvailable(http, request(11, CREATE), READ, "11", "3202500.17");
+            String draft = java.util.UUID.randomUUID().toString();
+            String signing = java.util.UUID.randomUUID().toString();
+            String hold = java.util.UUID.randomUUID().toString();
+            db.jdbc.update("""
+                    INSERT INTO listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,
+                      actor_user_id,broker_id,request_id,created_ms) VALUES (?,11,5,9,901,123,41,'fixture-draft',1)
+                    """, draft);
+            db.jdbc.update("""
+                    INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,request_hash,
+                      signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
+                      seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision)
+                    VALUES (?,?,?,123,'fixture-registration',?,1,100,'fixture',?,1,?,1,1,'APPROVED',2)
+                    """, signing, draft, hold, new byte[32], draft, draft);
+            db.jdbc.update("INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES (11,?,?,1)", hold, signing);
+            assertUnavailable(http, 11, READ);
+            assertUnavailable(http, 11, READ_ALL);
+            assertThat(db.jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class)).isEqualTo("ON_SALE");
+        });
+    }
+
+    @Test
     void rejectsMalformedMixedAndWrongVersionWorkflowInputsBeforeModelFallback() {
         withHttp(http -> {
             var missingPurpose = request(11, CREATE);

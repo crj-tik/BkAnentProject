@@ -92,6 +92,26 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
     }
 
     @Override
+    public ListingMarketingCandidatePage.Item checkMarketingCandidate(
+            com.bkanent.common.rag.RagContextAuthorizedMarketingCandidateCheckRequest request,
+            RagAuthEnvelope authentication) {
+        if (request == null) throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        var authority = authorizationProperties.decodedAuthorityPublicKeys();
+        try {
+            return candidates.check(request.input(),
+                    () -> identity.verifyMarketingCandidateCheckContext(request, authentication, authority));
+        } catch (com.bkanent.listing.source.ListingBusinessApiException rejected) {
+            throw new RagException(switch (rejected.status().value()) {
+                case 400 -> RagErrorCode.INVALID_ARGUMENT;
+                case 401 -> RagErrorCode.AUTHENTICATION_FAILED;
+                case 403 -> RagErrorCode.FORBIDDEN;
+                case 409 -> RagErrorCode.SOURCE_VERSION_CONFLICT;
+                default -> RagErrorCode.DEPENDENCY_UNAVAILABLE;
+            });
+        }
+    }
+
+    @Override
     public ListingBusinessResponse<ListingSnapshotCheckItem> check(
             RagAuthorizedListingBusinessCheckRequest request, RagAuthEnvelope authentication,
             AuthzResponse authorization) {

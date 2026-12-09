@@ -7,6 +7,7 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.listing.ListingBusinessResponse;
 import com.bkanent.common.listing.ListingBusinessSearchRequest;
 import com.bkanent.common.listing.ListingRef;
+import com.bkanent.common.listing.ListingMarketingCandidatePage;
 import com.bkanent.common.listing.ListingSnapshotBatchReadItem;
 import com.bkanent.common.listing.ListingSnapshotBatchReadRequest;
 import com.bkanent.common.listing.ListingSnapshotCheckItem;
@@ -61,6 +62,11 @@ public class ListingBusinessSourceService {
             boolean completed, String cursor, int limit, ListingAccessScope scope) {
         if (!(source instanceof LegacyLocalListingSourceAdapter local)) throw ListingBusinessApiException.dependencyUnavailable();
         return call(() -> local.searchTradeMarketingCandidates(completed, cursor, limit, scope));
+    }
+
+    ListingMarketingCandidatePage.Item checkMarketingCandidate(ListingRef ref, String use, ListingAccessScope scope) {
+        if (!(source instanceof LegacyLocalListingSourceAdapter local)) throw ListingBusinessApiException.dependencyUnavailable();
+        return call(() -> local.checkMarketingCandidate(ref, use, scope));
     }
 
     public ListingBusinessResponse<ListingSnapshotBatchReadItem> batchRead(ListingSnapshotBatchReadRequest request) {

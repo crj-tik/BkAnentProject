@@ -67,11 +67,13 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
                 </otherwise>
             </choose>
             <if test="afterId != null"> AND l.id &gt; #{afterId} </if>
+            <if test="exactId != null"> AND l.id = #{exactId} </if>
             ORDER BY l.id ASC LIMIT #{limit}
             </script>
             """)
     List<TradeCandidate> selectTradeMarketingCandidates(@Param("completed") boolean completed, @Param("afterId") Long afterId,
-                                                        @Param("limit") int limit, @Param("actor") long actor, @Param("broker") Long broker);
+                                                        @Param("limit") int limit, @Param("actor") long actor, @Param("broker") Long broker,
+                                                        @Param("exactId") Long exactId);
 
     record TradeCandidate(long listingId, long listingVersion, String basisId, long observedMs) { }
 }

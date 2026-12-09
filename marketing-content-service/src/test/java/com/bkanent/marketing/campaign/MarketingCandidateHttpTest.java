@@ -102,6 +102,43 @@ class MarketingCandidateHttpTest {
                 .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.data").doesNotExist());
     }
 
+    @Test
+    void pointCheckForwardsExactSignedVersionAndKeepsConflictSeparateFromUnavailable() throws Exception {
+        var authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var provider = mock(ListingBusinessSourceRpcService.class);
+        var client = new MarketingCandidateReadClient("marketing-test", SECRET);
+        ReflectionTestUtils.setField(client, "listings", provider);
+        var mvc = MockMvcBuilders.standaloneSetup(new MarketingCandidateController(client))
+                .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                        Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
+        String path = PATH + "/check";
+        String basis = "transfer-completion:" + "d".repeat(64);
+        String body = "{\"listingRef\":{\"sourceSystem\":\"legacy-local\",\"sourceId\":\"10\"},"
+                + "\"marketingUse\":\"COMPLETED_CASE\",\"expectedListingVersion\":\"listing-v8\",\"expectedBasisRef\":\"" + basis + "\"}";
+        mvc.perform(signedTo(authority, path, body, List.of("listing.read"))).andExpect(status().isForbidden());
+        verifyNoInteractions(provider);
+        when(provider.checkMarketingCandidate(any(), any())).thenAnswer(call -> {
+            var type = com.bkanent.common.rag.RagContextAuthorizedMarketingCandidateCheckRequest.class;
+            var request = roundTrip(call.getArgument(0), type);
+            RagAuthEnvelope envelope = call.getArgument(1);
+            RagRequestSigner.verify(envelope, RagCanonicalHash.requestHash(request), "listing-master-service", RagOperation.READ,
+                    request.requestId(), null, new RagSigningKey("marketing-test", "marketing-content-service", null,
+                            Set.of(RagOperation.READ), SECRET.getBytes(StandardCharsets.UTF_8)), Instant.now());
+            assertThat(request.input().expectedBasisRef()).isEqualTo(basis);
+            assertThat(request.input().expectedListingVersion()).isEqualTo("listing-v8");
+            return roundTrip(new ListingMarketingCandidatePage.Item(request.input().listingRef(), "SOLD", "COMPLETED_CASE",
+                    "listing-v8", Instant.EPOCH.toString(), basis), ListingMarketingCandidatePage.Item.class);
+        });
+        mvc.perform(signedTo(authority, path, body, List.of(WRITE, "listing.read"))).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andExpect(jsonPath("$.data.basisRef").value(basis));
+        doThrow(new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT)).when(provider).checkMarketingCandidate(any(), any());
+        mvc.perform(signedTo(authority, path, body, List.of(WRITE, "listing.read"))).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.data").doesNotExist());
+        doReturn(new ListingMarketingCandidatePage.Item(new ListingRef("legacy-local", "11"), "SOLD", "COMPLETED_CASE",
+                "listing-v8", Instant.EPOCH.toString(), basis)).when(provider).checkMarketingCandidate(any(), any());
+        mvc.perform(signedTo(authority, path, body, List.of(WRITE, "listing.read"))).andExpect(status().isServiceUnavailable());
+    }
+
     private static <T> T roundTrip(Object original, Class<T> type) throws Exception {
         var serializer = new Fastjson2ConstructorSerialization();
         var bytes = new ByteArrayOutputStream();
@@ -112,13 +149,17 @@ class MarketingCandidateHttpTest {
     }
 
     private static MockHttpServletRequestBuilder signed(KeyPair key, String body, List<String> ops) {
+        return signedTo(key, PATH, body, ops);
+    }
+
+    private static MockHttpServletRequestBuilder signedTo(KeyPair key, String path, String body, List<String> ops) {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         long now = Instant.now().getEpochSecond();
         byte[] random = new byte[32];
         new java.security.SecureRandom().nextBytes(random);
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
         String digest = AuthzCanonicalHash.bodyHash(bytes);
-        var binding = new RequestBinding("gateway", "marketing-content-service", "POST", PATH, PATH, List.of(),
+        var binding = new RequestBinding("gateway", "marketing-content-service", "POST", path, path, List.of(),
                 UUID.randomUUID().toString(), null, null, digest, digest, nonce, now, now + 60);
         var ids = Map.of("BROKER", 41L);
         var snap = AuthzSignature.sign(new AuthorizationSnapshot("42", 1, 1, false, ops, null, ids,
@@ -129,7 +170,7 @@ class MarketingCandidateHttpTest {
                 now, now + 60, now + 300, ids, AuthzContract.ALGORITHM, "issuer", null), key.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness("42", 1, 0, AuthorizationStatus.ACTIVE, hash,
                 now, now + 30, nonce, AuthzContract.ALGORITHM, "issuer", null), key.getPrivate());
-        return post(PATH).contentType(MediaType.APPLICATION_JSON).content(bytes).header("Authorization", "Bearer " + TOKEN)
+        return post(path).contentType(MediaType.APPLICATION_JSON).content(bytes).header("Authorization", "Bearer " + TOKEN)
                 .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
                 .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snap, context, freshness)));
     }

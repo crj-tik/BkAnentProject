@@ -1088,6 +1088,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertTrue(cases.at("/items/0/basisRef").asText().matches("transfer-completion:[a-f0-9]{64}"));
         assertEquals("2026-12-02T09:00:00Z", cases.at("/items/0/observedAt").asText());
         assertEquals(cases, marketingCandidates(path, claims, "123", List.of("listing.read")));
+        var check = marketingPointRequest(path, cases.path("items").get(0), "123");
+        var checked = accepted(registrationMvc.perform(check).andExpect(status().isOk()).andReturn());
+        assertEquals(cases.path("items").get(0), checked);
+        registrationMvc.perform(marketingPointRequest(path, showcase.path("items").get(0), "123"))
+                .andExpect(status().isForbidden());
         assertFalse(cases.toString().contains("protected transfer material"));
         assertFalse(cases.toString().contains(original.path("signingId").asText()));
         assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"))).isEmpty());
@@ -1099,6 +1104,17 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         jdbc.update("UPDATE listing_transfer_completion SET content_digest=? WHERE listing_id=11", new byte[32]);
         assertTrue(candidateRefs(marketingCandidates(path, claims, "123", List.of("listing.read"))).isEmpty());
         assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"))).isEmpty());
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder marketingPointRequest(
+            String path, JsonNode candidate, String actor) throws Exception {
+        var body = json.createObjectNode();
+        body.set("listingRef", candidate.path("listingRef"));
+        body.put("marketingUse", candidate.path("marketingUse").asText())
+                .put("expectedListingVersion", candidate.path("listingVersion").asText())
+                .put("expectedBasisRef", candidate.path("basisRef").asText());
+        return signedAs(json.writeValueAsBytes(body), List.of("listing.read", "marketing.draft.write.own"),
+                Map.of("BROKER", 41L), path + "/check", false, actor, HttpMethod.POST);
     }
 
     private JsonNode marketingCandidates(String path, String body, String actor, List<String> ops) throws Exception {

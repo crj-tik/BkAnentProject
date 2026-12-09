@@ -12,6 +12,7 @@ import com.bkanent.common.rag.RagAuthorizedListingBusinessCheckRequest;
 import com.bkanent.common.rag.RagAuthorizedListingBusinessSearchRequest;
 import com.bkanent.common.rag.RagContextAuthorizedListingBusinessBatchReadRequest;
 import com.bkanent.common.rag.RagContextAuthorizedMarketingCandidatesRequest;
+import com.bkanent.common.rag.RagContextAuthorizedMarketingCandidateCheckRequest;
 
 /** User-authorized internal transport for the stable Listing source API. */
 public interface ListingBusinessSourceRpcService {
@@ -22,6 +23,8 @@ public interface ListingBusinessSourceRpcService {
     ListingBusinessResponse<ListingSnapshotBatchReadItem> batchReadContext(
             RagContextAuthorizedListingBusinessBatchReadRequest request, RagAuthEnvelope authentication);
     ListingMarketingCandidatePage marketingCandidates(RagContextAuthorizedMarketingCandidatesRequest request, RagAuthEnvelope authentication);
+    ListingMarketingCandidatePage.Item checkMarketingCandidate(RagContextAuthorizedMarketingCandidateCheckRequest request,
+                                                             RagAuthEnvelope authentication);
     ListingBusinessResponse<ListingSnapshotCheckItem> check(
             RagAuthorizedListingBusinessCheckRequest request, RagAuthEnvelope authentication, AuthzResponse authorization);
 }

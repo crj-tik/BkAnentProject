@@ -50,10 +50,12 @@ public final class ListingMybatisH2Fixture implements AutoCloseable {
         dataSource.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
         jdbc = new JdbcTemplate(dataSource);
         createTables();
-        var signingMigration = java.nio.file.Path.of("sql/migrations/20261209_listing_primary_signing.sql");
-        if (!java.nio.file.Files.isRegularFile(signingMigration)) signingMigration = java.nio.file.Path.of("..").resolve(signingMigration);
-        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
-                new org.springframework.core.io.FileSystemResource(signingMigration)).execute(dataSource);
+        for (String module : java.util.List.of("primary_signing", "signing_approval", "transfer_submission", "transfer_completion")) {
+            var migration = java.nio.file.Path.of("sql/migrations/20261209_listing_" + module + ".sql");
+            if (!java.nio.file.Files.isRegularFile(migration)) migration = java.nio.file.Path.of("..").resolve(migration);
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                    new org.springframework.core.io.FileSystemResource(migration)).execute(dataSource);
+        }
         MybatisConfiguration configuration = new MybatisConfiguration();
         configuration.setEnvironment(new Environment("listing-h2-test", new JdbcTransactionFactory(), dataSource));
         configuration.addMapper(ListingMapper.class);

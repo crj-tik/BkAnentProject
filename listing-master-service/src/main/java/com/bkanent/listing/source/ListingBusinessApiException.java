@@ -27,6 +27,10 @@ public class ListingBusinessApiException extends RuntimeException {
         return new ListingBusinessApiException("SOURCE_VERSION_CONFLICT", HttpStatus.CONFLICT);
     }
 
+    public static ListingBusinessApiException notAccessible() {
+        return new ListingBusinessApiException("CANDIDATE_NOT_ACCESSIBLE", HttpStatus.FORBIDDEN);
+    }
+
     public static ListingBusinessApiException dependencyUnavailable() {
         return new ListingBusinessApiException("DEPENDENCY_UNAVAILABLE", HttpStatus.SERVICE_UNAVAILABLE);
     }

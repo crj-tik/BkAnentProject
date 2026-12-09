@@ -153,7 +153,7 @@ class ListingRequestAuthenticationFilterTest {
             case FORBIDDEN, ENDPOINT_POLICY_DENIED -> 403;
             case INVALID_ARGUMENT, RESOURCE_SCOPE_TOO_LARGE -> 400;
             case NOT_FOUND -> 404;
-            case INDEX_CONFLICT -> 409;
+            case INDEX_CONFLICT, SOURCE_VERSION_CONFLICT -> 409;
             case TIMEOUT -> 504;
             case SPACE_NOT_READY, DEPENDENCY_UNAVAILABLE, RERANK_PROTOCOL_ERROR, SCORING_PROFILE_MISMATCH -> 503;
         };

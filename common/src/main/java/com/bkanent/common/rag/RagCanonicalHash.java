@@ -29,7 +29,7 @@ public final class RagCanonicalHash {
             RagStatusRequest.class, RagInspectRequest.class, RagProvisionRequest.class, RagReplayRequest.class,
             RagListingSearchRequest.class, RagListingReadRequest.class, RagAuthorizedListingReadRequest.class,
             RagAuthorizedListingBusinessSearchRequest.class, RagAuthorizedListingBusinessBatchReadRequest.class,
-            RagContextAuthorizedMarketingCandidatesRequest.class,
+            RagContextAuthorizedMarketingCandidatesRequest.class, RagContextAuthorizedMarketingCandidateCheckRequest.class,
             RagContextAuthorizedListingBusinessBatchReadRequest.class,
             RagAuthorizedListingBusinessCheckRequest.class,
             RagContextAuthorizedListingReadRequest.class, RagAuthorizedListingAssetWriteRequest.class,
@@ -103,6 +103,14 @@ public final class RagCanonicalHash {
                     candidates.contractVersion(), candidates.requestId(), candidates.queryJson(),
                     com.bkanent.common.authz.AuthzCanonicalHash.signedContextHash(candidates.authorizationContext()),
                     com.bkanent.common.authz.AuthzCanonicalHash.signedFreshnessHash(candidates.freshness())), false));
+        }
+        if (request instanceof RagContextAuthorizedMarketingCandidateCheckRequest check) {
+            var input = check.input();
+            return hash(encode("rag.context-authorized-marketing-candidate-check.v1", List.of(check.contractVersion(),
+                    check.requestId(), input.listingRef().sourceSystem(), input.listingRef().sourceId(), input.marketingUse(),
+                    input.expectedListingVersion(), input.expectedBasisRef(),
+                    com.bkanent.common.authz.AuthzCanonicalHash.signedContextHash(check.authorizationContext()),
+                    com.bkanent.common.authz.AuthzCanonicalHash.signedFreshnessHash(check.freshness())), false));
         }
         if (request instanceof RagContextAuthorizedListingBusinessBatchReadRequest authorizedRead) {
             return hash(encode("rag.context-authorized-listing-business-batch-read.v1", Arrays.asList(
