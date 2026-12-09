@@ -76,12 +76,15 @@ public class TradeMarketingDraftService {
     }
 
     public DraftView fromSale(ConvertRequest input) {
-        if (input == null || input.origin() == null) throw invalid();
-        var origin = input.origin();
-        if (origin.contentId() == null || !origin.contentId().matches("mwd-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
-                || origin.revision() == null || origin.revision() < 1 || origin.contentHash() == null
-                || !origin.contentHash().matches("[a-f0-9]{64}")) throw invalid();
-        return save(new SaveRequest(input.requestId(), null, 0L, input.candidate()), origin);
+        if (input == null || !validSaleOrigin(input.origin())) throw invalid();
+        return save(new SaveRequest(input.requestId(), null, 0L, input.candidate()), input.origin());
+    }
+
+    static boolean validSaleOrigin(SaleOrigin origin) {
+        return origin != null && origin.contentId() != null
+                && origin.contentId().matches("mwd-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+                && origin.revision() != null && origin.revision() > 0
+                && origin.contentHash() != null && origin.contentHash().matches("[a-f0-9]{64}");
     }
 
     private DraftView save(SaveRequest input, SaleOrigin origin) {
@@ -533,12 +536,12 @@ public class TradeMarketingDraftService {
                 "历史成交与过户流程示例，仅供内部草拟。本房源已完成过户，不在售、不接受购买咨询或带看预约。");
     }
 
-    private static long actor() {
+    static long actor() {
         AuthzRequestScope.requireOperation(WRITE);
         AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all") ? "listing.read.all" : "listing.read");
         return AuthzRequestScope.actorId();
     }
-    private static void ensureActor(long actor) { if (actor() != actor) throw denied(); }
+    static void ensureActor(long actor) { if (actor() != actor) throw denied(); }
     private static long reviewer() {
         AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
         return actor();

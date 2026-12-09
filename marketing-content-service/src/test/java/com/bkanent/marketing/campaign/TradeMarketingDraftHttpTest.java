@@ -7,6 +7,7 @@ import com.bkanent.common.rpc.ListingBusinessSourceRpcService;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.marketing.controller.TradeMarketingDraftController;
 import com.bkanent.marketing.draft.TradeMarketingDraftService;
+import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.service.MarketingCandidateReadClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -74,7 +75,7 @@ class TradeMarketingDraftHttpTest {
         var client = new MarketingCandidateReadClient("trade-key", SECRET);
         ReflectionTestUtils.setField(client, "listings", listings);
         var service = new TradeMarketingDraftService(jdbc, new DataSourceTransactionManager(database), client, json);
-        mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, json))
+        mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc), json))
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
                         Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
         when(listings.checkMarketingCandidate(any(), any())).thenAnswer(call -> {
@@ -596,6 +597,79 @@ class TradeMarketingDraftHttpTest {
     private MockHttpServletRequestBuilder pending(String actor, List<String> ops, int page, int pageSize) {
         return signed(HttpMethod.GET, PATH + "/reviews/pending", "", actor, ops,
                 "page=" + page + "&pageSize=" + pageSize);
+    }
+
+    @Test
+    void originalSaleRevisionRecoversActualConversionReviewAndDecisionAfterRefresh() throws Exception {
+        String origin = oldDraft();
+        var empty = saved(conversions(origin, 1, "a".repeat(64), "42", OPS, 1));
+        assertTrue(empty.path("sourceCurrent").asBoolean());
+        assertEquals(0, empty.path("items").size());
+        var converted = saved(convert(fromSale("recovery-convert", origin, 1, "SHOWCASE", "10"), "42"));
+        var first = saved(conversions(origin, 1, "a".repeat(64), "42", OPS, 1)).at("/items/0");
+        assertEquals("TRADE_DRAFT_FROM_SALE", first.path("kind").asText());
+        assertEquals("SUBMIT_REVIEW", first.path("nextAction").asText());
+        assertFalse(first.path("publishable").asBoolean(true));
+        assertFalse(first.has("body"));
+        assertFalse(first.has("askingPrice"));
+        assertEquals(converted, saved(signed(HttpMethod.GET, first.path("draftPath").asText(), "", "42", OPS)));
+
+        String id = converted.path("draftId").asText();
+        var target = saved(signed(HttpMethod.POST, first.path("actionPath").asText(),
+                submitBody("recovery-submit", converted), "42", OPS));
+        var pending = saved(conversions(origin, 1, "a".repeat(64), "42", REVIEW_OPS, 1)).at("/items/0");
+        assertEquals(target.path("reviewId"), pending.path("reviewId"));
+        assertEquals("DECIDE_REVIEW", pending.path("nextAction").asText());
+        assertEquals("VIEW_REVIEW", saved(conversions(origin, 1, "a".repeat(64), "42", OPS, 1))
+                .at("/items/0/nextAction").asText());
+        var outcome = saved(signed(HttpMethod.POST, pending.path("actionPath").asText(),
+                decisionBody("recovery-decide", target, "APPROVE_INTERNAL"), "42", REVIEW_OPS));
+        var decided = saved(conversions(origin, 1, "a".repeat(64), "42", REVIEW_OPS, 1)).at("/items/0");
+        assertEquals("APPROVE_INTERNAL", decided.path("status").asText());
+        assertEquals(outcome, saved(signed(HttpMethod.GET, decided.path("actionPath").asText(), "", "42", OPS)));
+
+        saved(post(body("recovery-case", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var newer = saved(conversions(origin, 1, "a".repeat(64), "42", REVIEW_OPS, 1)).at("/items/0");
+        assertEquals("SUBMIT_REVIEW", newer.path("nextAction").asText());
+        assertFalse(newer.has("reviewId"));
+        assertEquals(1, newer.at("/previousReview/revision").asInt());
+        assertEquals(outcome, saved(signed(HttpMethod.GET, newer.at("/previousReview/decisionReceiptPath").asText(), "", "42", OPS)));
+        verify(listings, times(4)).checkMarketingCandidate(any(), any());
+    }
+
+    @Test
+    void recoveryRequiresExactOwnedOriginalAndReturnsAllMatchingConversionsPageByPage() throws Exception {
+        String origin = oldDraft();
+        String otherOrigin = oldDraft();
+        var a = saved(convert(fromSale("recover-a", origin, 1, "SHOWCASE", "10"), "42"));
+        var b = saved(convert(fromSale("recover-b", origin, 1, "COMPLETED_CASE", "10"), "42"));
+        saved(convert(fromSale("recover-other", otherOrigin, 1, "SHOWCASE", "10"), "42"));
+        mvc.perform(conversions(origin, 1, "a".repeat(64), "43", REVIEW_OPS, 1)).andExpect(status().isForbidden());
+        mvc.perform(conversions(origin, 1, "a".repeat(64), "42", List.of("marketing.draft.write.own"), 1)).andExpect(status().isForbidden());
+        mvc.perform(conversions(origin, 1, "b".repeat(64), "42", OPS, 1)).andExpect(status().isConflict());
+        mvc.perform(conversions(origin, 2, "a".repeat(64), "42", OPS, 1)).andExpect(status().isConflict());
+
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_revision VALUES (?,2,?,'{}','{}',CURRENT_TIMESTAMP)
+                """, origin, "b".repeat(64));
+        jdbc.update("UPDATE marketing_workflow_draft SET current_revision=2 WHERE content_id=?", origin);
+        var page1 = saved(conversions(origin, 1, "a".repeat(64), "42", OPS, 1));
+        var page2 = saved(conversions(origin, 1, "a".repeat(64), "42", OPS, 2));
+        assertFalse(page1.path("sourceCurrent").asBoolean(true));
+        assertTrue(page1.path("hasMore").asBoolean());
+        assertFalse(page2.path("hasMore").asBoolean(true));
+        assertEquals(Set.of(a.path("draftId").asText(), b.path("draftId").asText()),
+                Set.of(page1.at("/items/0/draftId").asText(), page2.at("/items/0/draftId").asText()));
+        assertEquals(0, saved(conversions(origin, 2, "b".repeat(64), "42", OPS, 1)).path("items").size());
+        jdbc.execute("DROP TABLE marketing_trade_draft_sale_origin");
+        mvc.perform(conversions(origin, 1, "a".repeat(64), "42", OPS, 1)).andExpect(status().isServiceUnavailable());
+        verify(listings, times(3)).checkMarketingCandidate(any(), any());
+    }
+
+    private MockHttpServletRequestBuilder conversions(String contentId, long revision, String hash, String actor,
+                                                       List<String> ops, int page) {
+        return signed(HttpMethod.GET, PATH + "/from-sale/" + contentId + "/revisions/" + revision + "/conversions",
+                "", actor, ops, "contentHash=" + hash + "&page=" + page + "&pageSize=1");
     }
 
     private JsonNode saved(MockHttpServletRequestBuilder request) throws Exception {

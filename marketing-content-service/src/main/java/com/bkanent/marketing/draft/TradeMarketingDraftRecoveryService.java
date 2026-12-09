@@ -1,0 +1,119 @@
+package com.bkanent.marketing.draft;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.marketing.draft.TradeMarketingDraftService.SaleOrigin;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
+
+@Service
+public class TradeMarketingDraftRecoveryService {
+    private static final String BASE = "/marketing/drafts/v2/trade";
+    private final JdbcTemplate jdbc;
+
+    public TradeMarketingDraftRecoveryService(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    public ConversionPage read(SaleOrigin origin, int page, int pageSize) {
+        long actor = TradeMarketingDraftService.actor();
+        if (!TradeMarketingDraftService.validSaleOrigin(origin) || page < 1 || page > 500 || pageSize < 1 || pageSize > 50) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        boolean reviewer = AuthzRequestScope.hasOperation(MarketingDraftWorkflowHandler.REVIEW);
+        try {
+            var owned = jdbc.query("""
+                    SELECT d.current_revision, v.content_hash
+                    FROM marketing_workflow_draft d LEFT JOIN marketing_workflow_draft_revision v
+                      ON v.content_id=d.content_id AND v.revision_no=?
+                    WHERE d.content_id=? AND d.owner_user_id=?
+                    """, (row, n) -> new Source(row.getLong(1), row.getString(2)), origin.revision(), origin.contentId(), actor);
+            if (owned.size() != 1) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            var source = owned.get(0);
+            if (!origin.contentHash().equals(source.hash()) || origin.revision() > source.current()) {
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            }
+            var rows = jdbc.query("""
+                    SELECT d.draft_id,v.revision,v.marketing_use,v.content_digest,v.saved_ms,r.review_id,x.outcome,
+                           prev.revision AS previous_revision,previous_decision.outcome AS previous_outcome
+                    FROM marketing_trade_draft_sale_origin o
+                    JOIN marketing_workflow_draft legacy ON legacy.content_id=o.legacy_content_id AND legacy.owner_user_id=o.actor_user_id
+                    JOIN marketing_trade_draft d ON d.draft_id=o.draft_id AND d.actor_user_id=o.actor_user_id
+                    JOIN marketing_trade_draft_revision v ON v.draft_id=d.draft_id AND v.revision=d.current_revision AND v.actor_user_id=d.actor_user_id
+                    LEFT JOIN marketing_trade_draft_review r ON r.draft_id=d.draft_id AND r.revision=v.revision AND r.actor_user_id=d.actor_user_id
+                    LEFT JOIN marketing_trade_draft_decision x ON x.review_id=r.review_id AND x.actor_user_id=d.actor_user_id
+                    LEFT JOIN marketing_trade_draft_review prev ON prev.draft_id=d.draft_id
+                      AND prev.actor_user_id=d.actor_user_id AND prev.revision=(
+                        SELECT MAX(older.revision) FROM marketing_trade_draft_review older
+                        WHERE older.draft_id=d.draft_id AND older.actor_user_id=d.actor_user_id AND older.revision<v.revision
+                      )
+                    LEFT JOIN marketing_trade_draft_decision previous_decision
+                      ON previous_decision.review_id=prev.review_id AND previous_decision.actor_user_id=d.actor_user_id
+                    WHERE o.actor_user_id=? AND o.legacy_content_id=? AND o.legacy_revision=? AND o.legacy_hash=?
+                    ORDER BY d.draft_id
+                    LIMIT ? OFFSET ?
+                    """, (row, n) -> row(row, reviewer), actor, origin.contentId(), origin.revision(), origin.contentHash(),
+                    pageSize + 1, (long) (page - 1) * pageSize);
+            TradeMarketingDraftService.ensureActor(actor);
+            return new ConversionPage(origin.contentId(), origin.revision(), origin.revision() == source.current(),
+                    rows.stream().limit(pageSize).toList(), page, pageSize, page < 500 && rows.size() > pageSize);
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private static Conversion row(ResultSet row, boolean reviewer) throws SQLException {
+        String draftId = row.getString(1);
+        long revision = row.getLong(2);
+        String draftPath = BASE + "/" + draftId;
+        String revisionPath = draftPath + "/revisions/" + revision;
+        String reviewId = row.getString(6);
+        String decision = row.getString(7);
+        String currentStatus = decision != null ? decision : reviewId == null ? "DRAFT" : "PENDING_REVIEW";
+        String nextAction = switch (currentStatus) {
+            case "DRAFT" -> "SUBMIT_REVIEW";
+            case "PENDING_REVIEW" -> reviewer ? "DECIDE_REVIEW" : "VIEW_REVIEW";
+            case "REQUEST_CHANGES" -> "REVISE_DRAFT";
+            case "APPROVE_INTERNAL" -> "VIEW_DECISION";
+            default -> throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        };
+        String actionPath = switch (nextAction) {
+            case "SUBMIT_REVIEW" -> draftPath + "/reviews";
+            case "DECIDE_REVIEW" -> draftPath + "/reviews/decision";
+            case "VIEW_REVIEW" -> revisionPath + "/review";
+            case "REVISE_DRAFT" -> BASE;
+            default -> revisionPath + "/review/decision";
+        };
+        var previousRevision = row.getObject(8, Long.class);
+        String previousDecision = row.getString(9);
+        String previousPath = previousRevision == null ? null : draftPath + "/revisions/" + previousRevision + "/review";
+        var history = previousPath == null ? null : new PreviousReview(previousRevision,
+                previousDecision == null ? "SUBMITTED" : previousDecision, previousPath,
+                previousDecision == null ? null : previousPath + "/decision");
+        return new Conversion("TRADE_DRAFT_FROM_SALE", draftId, revision, row.getString(3),
+                HexFormat.of().formatHex(row.getBytes(4)), Instant.ofEpochMilli(row.getLong(5)), revisionPath, currentStatus,
+                nextAction, actionPath, reviewId, reviewId == null ? null : revisionPath + "/review", history, false);
+    }
+
+    public record ConversionPage(String contentId, long sourceRevision, boolean sourceCurrent, List<Conversion> items,
+                                 int page, int pageSize, boolean hasMore) { }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record Conversion(String kind, String draftId, long revision, String marketingUse, String contentDigest,
+                             Instant savedAt, String draftPath, String status, String nextAction, String actionPath,
+                             String reviewId, String reviewPath, PreviousReview previousReview, boolean publishable) { }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record PreviousReview(long revision, String status, String reviewPath, String decisionReceiptPath) { }
+
+    private record Source(long current, String hash) { }
+}

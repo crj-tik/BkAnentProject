@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.common.rag.RagException;
 import com.bkanent.marketing.draft.TradeMarketingDraftService;
+import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import java.io.IOException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -18,13 +19,16 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/marketing/drafts/v2/trade")
 public class TradeMarketingDraftController {
     private final TradeMarketingDraftService drafts;
+    private final TradeMarketingDraftRecoveryService recovery;
     private final ObjectReader inputReader;
     private final ObjectReader convertReader;
     private final ObjectReader submitReader;
     private final ObjectReader decisionReader;
 
-    public TradeMarketingDraftController(TradeMarketingDraftService drafts, ObjectMapper mapper) {
+    public TradeMarketingDraftController(TradeMarketingDraftService drafts, TradeMarketingDraftRecoveryService recovery,
+                                         ObjectMapper mapper) {
         this.drafts = drafts;
+        this.recovery = recovery;
         this.inputReader = mapper.readerFor(TradeMarketingDraftService.SaveRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.convertReader = mapper.readerFor(TradeMarketingDraftService.ConvertRequest.class)
@@ -39,6 +43,15 @@ public class TradeMarketingDraftController {
     @PostMapping
     public ResponseEntity<ApiResponse<TradeMarketingDraftService.DraftView>> save(@RequestBody JsonNode input) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.save(readInput(input, inputReader))));
+    }
+
+    @GetMapping("/from-sale/{contentId}/revisions/{revision}/conversions")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftRecoveryService.ConversionPage>> conversions(
+            @PathVariable(name = "contentId") String contentId, @PathVariable(name = "revision") long revision,
+            @RequestParam(name = "contentHash") String hash, @RequestParam(name = "page", defaultValue = "1") int page,
+            @RequestParam(name = "pageSize", defaultValue = "20") int pageSize) {
+        var origin = new TradeMarketingDraftService.SaleOrigin(contentId, revision, hash);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(recovery.read(origin, page, pageSize)));
     }
 
     @PostMapping("/from-sale")
