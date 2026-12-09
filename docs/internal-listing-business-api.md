@@ -9,7 +9,7 @@
 | --- | --- | --- | --- |
 | POST `/listings` | `ListingUpsert`（下表） | `ListingDetail` | 登记房源；需 `listing.create` 与可信 BROKER 身份 |
 | PUT `/listings/{id}` | `ListingUpsert` | `ListingDetail` | 维护房源；版本条件写，冲突返回明确错误 |
-| PUT `/listings/{id}/status` | `{status, requestId?}` | `ListingDetail` | 状态转换（见 §3 状态机） |
+| PUT `/listings/{id}/status` | `{status}` | `ListingDetail`（仅允许的变更） | 不能替代上架审核或在售下架命令（见 §3） |
 | PUT `/listings/{id}/owner` | `{ownerCustomerId}` | `ListingDetail` | 存量房源业主确认（先经 Customer 验证） |
 | DELETE `/listings/{id}/owner` | 路径 id | `ListingDetail` | 解除业主关联（保留历史，不删除记录） |
 | PUT `/listings/{id}/assets` | `{imageUrls,floorPlanUrls,videoUrls}` | `ListingDetail` | 素材绑定（逐项落 `listing_asset` 行，见 §4；旧字段同事务双写兼容） |
@@ -34,20 +34,11 @@
 - **兼容投影**：`totalPrice`/`ListingDTO.totalPrice` 保持万元；由统一领域命令在同一事务换算（元 = 万元 × 10000，恰好一次）。旧接口在兼容期继续返回万元，不重复换算。
 - 受管迁移 `20261105_listing_internal_backfill.sql` 为未删除、总价非空且元价格为空的存量行执行 ×10000 回填；对应检查核对未删除有价行及价格/状态基线。迁移文件和检查存在不代表目标环境已执行或对账通过。
 
-## 3. 房源状态机（无审批、无合同依赖）
+## 3. 上架、下架与状态兼容
 
-```
-PENDING_REVIEW(待上架) ──上架──> ON_SALE ──确认成交──> SOLD(终态)
-       │                        │
-       └──下架──────> OFFLINE <──┘
-                        │
-                        └──重新上架──> ON_SALE
-```
-
-- 允许转换：`PENDING_REVIEW→ON_SALE/OFFLINE`、`ON_SALE→OFFLINE/SOLD`、`OFFLINE→ON_SALE`；`SOLD` 终态；同状态为 no-op（不写历史）。
-- 上架校验：title/address/layout 非空、面积>0、价格>0（asking 为空时用 total_price×10000 补齐）。**不校验**合同、委托、审批或核验结果。
-- 每次转换追加 `listing_status_record`（from/to/action/reason/operator/requestId）；当前值与历史同事务更新，RAG outbox 同事务发布。
-- 并发保护：行级 `version` 乐观锁，过期编辑返回版本冲突，不静默覆盖。
+- 首次及再次上架必须提交独立申请，获准管理员审核批准后才进入 `ON_SALE`。旧状态 PUT 试图从待上架或已下架直接转入在售，返回 `409 LISTING_APPROVAL_REQUIRED`。
+- 在售下架走版本化 `POST /listings/{id}/delist`，同时保留状态流水和不可变下架快照；旧状态 PUT 不替代该命令。再次上架预检只读，不受理或批准申请。
+- 申请、审核、重新上架预检和下架的请求、权限、幂等及版本校验，以[现行房源契约](contracts/listing-customer-frontend-draft.md)为准。历史状态值 `SOLD` 不能单独证明已完成交易。
 
 ## 4. 素材分级
 
