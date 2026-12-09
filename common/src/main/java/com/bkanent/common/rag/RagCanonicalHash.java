@@ -36,7 +36,7 @@ public final class RagCanonicalHash {
             RagContextAuthorizedListingAssetWriteRequest.class,
             RagListingIndexRequest.class, MemoryRagSearchRequest.class,
             RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
-            ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class);
+            ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingViewingAppointmentRequest.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
             RagFusionOptions.class, RagFilter.class, RagValue.class, RagDocument.class, RagIndexEvent.class,
             RagStatusRequest.class, RagInspectRequest.class, RagProvisionRequest.class, RagReplayRequest.class,
@@ -78,6 +78,11 @@ public final class RagCanonicalHash {
             return hash(encode("rag.listing-signing-identity.v1", List.of(signing.contractVersion(), signing.requestId(),
                     signing.commandId(), signing.listingId(), signing.listingVersion(), signing.buyerProfileId(),
                     signing.sellerProfileId(), signing.authorizationEvidenceHash()), false));
+        }
+        if (request instanceof ListingViewingAppointmentRequest appointment) {
+            return hash(encode("rag.listing-viewing-appointment.v1", List.of(appointment.contractVersion(), appointment.requestId(),
+                    appointment.commandId(), appointment.listingId(), appointment.expectedListingVersion(), appointment.inquiryId(),
+                    appointment.plannedMs(), appointment.authorizationEvidenceHash()), false));
         }
         if (request instanceof RagAuthorizedListingReadRequest authorizedRead) {
             return hash(encode("rag.authorized-listing-read.v1", Arrays.asList(authorizedRead.contractVersion(),

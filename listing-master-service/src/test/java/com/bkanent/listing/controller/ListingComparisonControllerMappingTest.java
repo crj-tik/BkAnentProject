@@ -20,6 +20,7 @@ import com.bkanent.listing.service.ListingSigningCurrentVersionService;
 import com.bkanent.listing.service.ListingSigningPrecheckService;
 import com.bkanent.listing.service.ListingSigningRegistrationService;
 import com.bkanent.listing.service.ListingSigningReturnService;
+import com.bkanent.listing.service.ListingViewingAppointmentService;
 import com.bkanent.listing.source.ListingBusinessSourceService;
 import com.bkanent.listing.source.ListingMarketingCandidateService;
 import org.junit.jupiter.api.Test;
@@ -136,6 +137,7 @@ class ListingComparisonControllerMappingTest {
         @Bean ListingSigningCancellationService signingCancellation() { return mock(ListingSigningCancellationService.class); }
         @Bean ListingSigningReturnService signingReturn() { return mock(ListingSigningReturnService.class); }
         @Bean ListingSigningCurrentVersionService signingVersion() { return mock(ListingSigningCurrentVersionService.class); }
+        @Bean ListingViewingAppointmentService viewingAppointments() { return mock(ListingViewingAppointmentService.class); }
         @Bean ListingOwnerBindingService ownerBindingService() { return mock(ListingOwnerBindingService.class); }
         @Bean ListingRagFacade ragFacade() { return mock(ListingRagFacade.class); }
         @Bean ListingRagGrantService ragGrants() { return mock(ListingRagGrantService.class); }

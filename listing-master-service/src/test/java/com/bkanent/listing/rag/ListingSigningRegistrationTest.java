@@ -4,20 +4,25 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRestExceptionHandler;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
+import com.bkanent.common.rag.ListingViewingAppointmentRequest;
+import com.bkanent.common.rpc.ListingViewingAppointmentSource;
 import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.listing.config.ListingAuthorizationProperties;
 import com.bkanent.listing.controller.ListingSigningRegistrationController;
 import com.bkanent.listing.customer.ListingSigningIdentityClient;
+import com.bkanent.listing.customer.ListingViewingAppointmentClient;
 import com.bkanent.listing.service.ListingSigningPrecheckService;
 import com.bkanent.listing.service.ListingSigningRegistrationService;
 import com.bkanent.listing.config.ListingSigningCancellationScopeProperties;
 import com.bkanent.listing.config.ListingSigningReturnScopeProperties;
 import com.bkanent.listing.config.ListingSigningReviewScopeProperties;
 import com.bkanent.listing.controller.ListingSigningCancellationController;
+import com.bkanent.listing.controller.ListingViewingAppointmentController;
 import com.bkanent.listing.controller.ListingSigningCurrentVersionController;
 import com.bkanent.listing.controller.ListingSigningRevisionController;
 import com.bkanent.listing.service.ListingSigningCancellationService;
+import com.bkanent.listing.service.ListingViewingAppointmentService;
 import com.bkanent.listing.service.ListingSigningCurrentVersionService;
 import com.bkanent.listing.service.ListingSigningReturnService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -51,6 +56,10 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
             ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION);
     private final ListingSigningIdentityClient signingIdentities = mock(ListingSigningIdentityClient.class);
     private MockMvc signing;
+    private final ListingViewingAppointmentClient viewingSources = mock(ListingViewingAppointmentClient.class);
+    private static final List<String> APPOINTMENT = List.of(ListingViewingAppointmentRequest.OPERATION,
+            ListingViewingAppointmentRequest.CUSTOMER_OPERATION, "customer.read");
+    private final Instant plannedAt = Instant.now().plusSeconds(86400).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
     private final ListingSigningCancellationScopeProperties cancelScope = new ListingSigningCancellationScopeProperties();
     private final ListingSigningReturnScopeProperties returnScope = new ListingSigningReturnScopeProperties();
     private final ListingSigningReviewScopeProperties reviewScope = new ListingSigningReviewScopeProperties();
@@ -62,7 +71,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     @BeforeEach
     void setupSigning() {
         insert(11);
-        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision")) {
+        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment")) {
             var migration = Path.of("sql/migrations/20261209_listing_" + name + ".sql");
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
@@ -82,8 +91,15 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         reviewScope.setGrants(List.of(new ListingSigningReviewScopeProperties.ScopeGrant(775, 11, 123L, null)));
         var currentVersion = new ListingSigningCurrentVersionController(
                 new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope));
-        signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion).setControllerAdvice(new AuthzRestExceptionHandler())
+        var appointments = new ListingViewingAppointmentController(
+                new ListingViewingAppointmentService(jdbc, tx.getTransactionManager(), viewingSources));
+        signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion, appointments).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
+        when(viewingSources.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Customer proof must precede the listing lock");
+            return new ListingViewingAppointmentSource(1, "synthetic-source", "b".repeat(64),
+                    Instant.now().getEpochSecond() + 20, 9);
+        });
         when(signingIdentities.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Remote proof must precede the database lock");
             assertEquals(901L, (long) call.getArgument(4));
@@ -544,6 +560,140 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
             assertEquals(11, management.getListingDetail(11L).id());
             assertTrue(management.searchListingSummaries(null).stream().anyMatch(dto -> dto.id() == 11L));
         }
+    }
+
+    @Test
+    void appointmentIsDistinctAndOldReceiptStillReplaysAfterApprovalWithoutWritingAnother() throws Exception {
+        var original = submit("appointment-approval", 9);
+        // The buying broker can differ from the current listing owner.
+        var prior = accepted(signing.perform(appointment(11, 18, 5, "before-approval", plannedAt, APPOINTMENT))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals("SCHEDULED", prior.path("originalStatus").asText());
+        assertEquals(444, value("SELECT actor_user_id FROM listing_viewing_appointment"));
+        assertEquals(54, value("SELECT broker_id FROM listing_viewing_appointment"));
+        assertEquals(9, value("SELECT buyer_id FROM listing_viewing_appointment"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        jdbc.update("UPDATE listing_signing_registration SET status='APPROVED' WHERE signing_id=?",
+                original.path("signingId").asText());
+        assertEquals(prior, accepted(signing.perform(appointment(11, 18, 5, "before-approval", plannedAt, APPOINTMENT))
+                .andExpect(status().isOk()).andReturn()));
+        signing.perform(appointment(11, 18, 5, "new-after-approval", plannedAt, APPOINTMENT)).andExpect(status().isConflict());
+        signing.perform(appointment(11, 18, 5, "before-approval", plannedAt.plusSeconds(1800), APPOINTMENT))
+                .andExpect(status().isConflict());
+        insert(12);
+        signing.perform(appointment(12, 19, 5, "other-property", plannedAt, APPOINTMENT)).andExpect(status().isOk());
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_viewing_appointment WHERE status='SCHEDULED'"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_status_record"));
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+    }
+
+    @Test
+    void appointmentRequiresExactPermissionProofCurrentListingVersionAndFutureTime() throws Exception {
+        signing.perform(appointment(11, 18, 5, "permission", plannedAt, List.of(ListingViewingAppointmentRequest.OPERATION)))
+                .andExpect(status().isForbidden());
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(viewingSources)
+                .verify("other-inquiry", 11, 5, 99, plannedAt.toEpochMilli());
+        signing.perform(appointment(11, 99, 5, "other-inquiry", plannedAt, APPOINTMENT)).andExpect(status().isForbidden());
+        when(viewingSources.verify("expired", 11, 5, 18, plannedAt.toEpochMilli())).thenReturn(
+                new ListingViewingAppointmentSource(1, "bad", "b".repeat(64), Instant.now().getEpochSecond() - 1, 9));
+        signing.perform(appointment(11, 18, 5, "expired", plannedAt, APPOINTMENT)).andExpect(status().isUnauthorized());
+        signing.perform(appointment(11, 18, 4, "stale-version", plannedAt, APPOINTMENT)).andExpect(status().isConflict());
+        signing.perform(appointment(11, 18, 5, "past", plannedAt.minusSeconds(172800), APPOINTMENT))
+                .andExpect(status().isBadRequest());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+    }
+
+    @Test
+    void newlyApprovedWhileAppointmentWaitsForListingLockCannotWrite() throws Exception {
+        var original = submit("lock-appointment", 9);
+        var proofIssued = new java.util.concurrent.CountDownLatch(1);
+        when(viewingSources.verify("queue", 11, 5, 18, plannedAt.toEpochMilli())).thenAnswer(call -> {
+            proofIssued.countDown();
+            return new ListingViewingAppointmentSource(1, "synthetic", "b".repeat(64),
+                    Instant.now().getEpochSecond() + 20, 9);
+        });
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var future = tx.execute(ignored -> {
+                jdbc.queryForObject("SELECT id FROM listing_info WHERE id=11 FOR UPDATE", Long.class);
+                var pending = executor.submit(() -> signing.perform(appointment(11, 18, 5, "queue", plannedAt, APPOINTMENT))
+                        .andReturn().getResponse().getStatus());
+                try {
+                    assertTrue(proofIssued.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(ex);
+                }
+                jdbc.update("UPDATE listing_signing_registration SET status='APPROVED' WHERE signing_id=?",
+                        original.path("signingId").asText());
+                return pending;
+            });
+            assertEquals(409, future.get(10, TimeUnit.SECONDS));
+            assertEquals(0, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentIdenticalAppointmentsReturnOneScheduleReceipt() throws Exception {
+        var pool = Executors.newFixedThreadPool(2);
+        var barrier = new CyclicBarrier(2);
+        try {
+            java.util.concurrent.Callable<JsonNode> request = () -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return accepted(signing.perform(appointment(11, 18, 5, "duplicate", plannedAt, APPOINTMENT))
+                        .andExpect(status().isOk()).andReturn());
+            };
+            var a = pool.submit(request);
+            var b = pool.submit(request);
+            assertEquals(a.get(12, TimeUnit.SECONDS), b.get(12, TimeUnit.SECONDS));
+            assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void appointmentHttpUsesSignedCustomerRequestAndRejectsMismatchedReceipt() throws Exception {
+        String secret = "test-only-customer-viewing-appointment-proof";
+        var client = new ListingViewingAppointmentClient(KEY_ID, secret);
+        var rpc = mock(com.bkanent.common.rpc.ListingViewingAppointmentRpcService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(client, "customers", rpc);
+        when(rpc.confirmSource(any(), any(), any())).thenAnswer(call -> {
+            ListingViewingAppointmentRequest req = call.getArgument(0);
+            com.bkanent.common.rag.RagAuthEnvelope envelope = call.getArgument(1);
+            com.bkanent.common.authz.AuthzResponse evidence = call.getArgument(2);
+            var hash = com.bkanent.common.rag.RagCanonicalHash.requestHash(req);
+            com.bkanent.common.rag.RagRequestSigner.verify(envelope, hash, "customer-service", com.bkanent.common.rag.RagOperation.READ,
+                    req.requestId(), null, new com.bkanent.common.rag.RagSigningKey(KEY_ID, "listing-master-service", null,
+                            java.util.Set.of(com.bkanent.common.rag.RagOperation.READ), secret.getBytes(StandardCharsets.UTF_8)), Instant.now());
+            assertEquals("444", envelope.actorId());
+            assertEquals(11, req.listingId());
+            assertEquals(18, req.inquiryId());
+            assertEquals(5, req.expectedListingVersion());
+            assertEquals(plannedAt.toEpochMilli(), req.plannedMs());
+            assertEquals(com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(evidence), req.authorizationEvidenceHash());
+            return new ListingViewingAppointmentSource(1, req.requestId(),
+                    "wrong-receipt".equals(req.commandId()) ? "a".repeat(64) : hash, envelope.expiresAtEpochSecond(), 9);
+        });
+        var props = new ListingAuthorizationProperties();
+        props.setEnabled(true);
+        props.setAuthorityPublicKeys(Map.of(KEY_ID, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        var realHttp = MockMvcBuilders.standaloneSetup(new ListingViewingAppointmentController(
+                        new ListingViewingAppointmentService(jdbc, tx.getTransactionManager(), client)))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(props)).build();
+        realHttp.perform(appointment(11, 18, 5, "wrong-receipt", plannedAt, APPOINTMENT)).andExpect(status().isServiceUnavailable());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        realHttp.perform(appointment(11, 18, 5, "signed-request", plannedAt, APPOINTMENT)).andExpect(status().isOk());
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder appointment(long listing, long inquiry, long version,
+            String requestId, Instant when, List<String> ops) throws Exception {
+        byte[] body = json.writeValueAsBytes(Map.of("requestId", requestId, "inquiryId", inquiry,
+                "expectedListingVersion", version, "plannedAt", when.toString()));
+        return signedAs(body, ops, Map.of("BROKER", 54L), "/listings/" + listing + "/viewing-appointments", false, "444", HttpMethod.POST);
     }
 
     private List<Long> buyerIds() throws Exception {

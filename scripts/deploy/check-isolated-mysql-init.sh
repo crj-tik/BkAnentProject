@@ -160,6 +160,10 @@ if [ -n "$baseline" ] && grep -Fxq 'listing-primary-signing-20261209-v1' <<<"$ex
     if grep -Fxq 'listing-signing-review-read-authorization-20261209-v1' <<<"$expected"; then
         prospect_probe=true
     fi
+    appointment_probe=false
+    if grep -Fxq 'listing-viewing-appointment-20261209-v1' <<<"$expected"; then
+        appointment_probe=true
+    fi
     primary_slot="$(
     {
         cat <<'SQL'
@@ -250,6 +254,16 @@ WHERE id=@slot_listing AND status='ON_SALE' AND deleted=0 AND NOT EXISTS (
     JOIN bk_listing.listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=h.listing_id
     WHERE h.listing_id=listing_info.id AND r.status='APPROVED'
 );
+SQL
+            if $appointment_probe; then
+                cat <<'SQL'
+INSERT INTO bk_listing.listing_viewing_appointment(appointment_id,listing_id,listing_version,inquiry_id,buyer_id,
+    actor_user_id,broker_id,request_id,request_hash,planned_ms,created_ms,status)
+VALUES ('00000000-0000-4000-8600-000000000001',@slot_listing,1,18,501,444,54,'synthetic-appointment',
+    UNHEX(REPEAT('e',64)),6,5,'SCHEDULED');
+SQL
+            fi
+            cat <<'SQL'
 UPDATE bk_listing.listing_signing_registration SET status='APPROVED'
 WHERE signing_id=@revised_signing AND status='PENDING_REVIEW';
 SELECT COUNT(*) FROM bk_listing.listing_info
@@ -261,6 +275,22 @@ WHERE id=@slot_listing AND status='ON_SALE' AND deleted=0 AND NOT EXISTS (
 );
 SELECT COUNT(*) FROM bk_listing.listing_info WHERE id=@slot_listing AND status='ON_SALE' AND deleted=0;
 SQL
+            if $appointment_probe; then
+                cat <<'SQL'
+INSERT INTO bk_listing.listing_viewing_appointment(appointment_id,listing_id,listing_version,inquiry_id,buyer_id,
+    actor_user_id,broker_id,request_id,request_hash,planned_ms,created_ms,status)
+SELECT '00000000-0000-4000-8600-000000000002',id,version,18,501,444,54,'synthetic-late-appointment',
+    UNHEX(REPEAT('f',64)),8,7,'SCHEDULED'
+FROM bk_listing.listing_info WHERE id=@slot_listing AND status='ON_SALE' AND deleted=0 AND NOT EXISTS (
+    SELECT 1 FROM bk_listing.listing_signing_primary_hold h
+    JOIN bk_listing.listing_signing_registration r ON r.signing_id=h.signing_id AND r.initial_hold_id=h.hold_id
+    JOIN bk_listing.listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=h.listing_id
+    WHERE h.listing_id=listing_info.id AND r.status='APPROVED'
+);
+SELECT ROW_COUNT();
+SELECT COUNT(*) FROM bk_listing.listing_viewing_appointment WHERE listing_id=@slot_listing AND status='SCHEDULED';
+SQL
+            fi
         fi
         cat <<'SQL'
 ROLLBACK;
@@ -276,6 +306,11 @@ SQL
 SELECT COUNT(*) FROM bk_listing.listing_signing_revision WHERE listing_id=@slot_listing;
 SQL
         fi
+        if $appointment_probe; then
+            cat <<'SQL'
+SELECT COUNT(*) FROM bk_listing.listing_viewing_appointment WHERE listing_id=@slot_listing;
+SQL
+        fi
     } | mysql
 )"
     expected_primary_slot="$(printf '0\n1\n0')"
@@ -287,6 +322,9 @@ SQL
     fi
     if $prospect_probe; then
         expected_primary_slot="$(printf '0\n1\n1\n1\n0\n1\n2\n1\n1\n1\n2\n1\n1\n0\n1\n0\n0\n0')"
+    fi
+    if $appointment_probe; then
+        expected_primary_slot="$(printf '0\n1\n1\n1\n0\n1\n2\n1\n1\n1\n2\n1\n1\n0\n1\n0\n1\n0\n0\n0\n0')"
     fi
     if [ "$primary_slot" != "$expected_primary_slot" ]; then
         echo 'MySQL primary signing guard, exact cancellation, or rollback did not hold' >&2
@@ -301,6 +339,9 @@ SQL
     fi
     if $prospect_probe; then
         printf '%s\n' 'Verified buyer SQL excludes an approved primary signing without changing ON_SALE truth.'
+    fi
+    if $appointment_probe; then
+        printf '%s\n' 'Verified appointment SQL rejects a late plan while retaining the original scheduled row.'
     fi
 fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
