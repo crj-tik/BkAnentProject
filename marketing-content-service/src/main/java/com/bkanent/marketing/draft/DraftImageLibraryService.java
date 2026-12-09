@@ -174,6 +174,39 @@ public class DraftImageLibraryService {
         return List.copyOf(results);
     }
 
+    /** Owner inventory, deliberately separate from the published/share-aware library catalog. */
+    @Transactional(readOnly = true)
+    public OwnedOriginalPage ownedOriginals(UUID after, int limit) {
+        long owner = reader().actor();
+        if (limit < 1 || limit > 50) throw invalid();
+        var entries = jdbc.query("""
+                SELECT s.image_uuid,b.owner_user_id,
+                       CASE WHEN b.draft_content_id IS NULL THEN 'INDEPENDENT' ELSE 'DRAFT_BOUND' END AS source_kind,
+                       COALESCE(e.image_revision,s.image_revision) AS authoring_revision,
+                       COALESCE(e.image_hash,s.image_hash) AS authoring_hash,
+                       p.image_revision AS published_revision,p.image_hash AS published_hash
+                FROM marketing_draft_image_success s
+                JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
+                LEFT JOIN marketing_draft_image_edit e ON e.image_uuid=s.image_uuid AND e.image_revision=(
+                    SELECT MAX(x.image_revision) FROM marketing_draft_image_edit x WHERE x.image_uuid=s.image_uuid
+                )
+                LEFT JOIN marketing_draft_image_publication p ON p.image_uuid=s.image_uuid
+                WHERE b.owner_user_id=? AND s.image_revision=1 AND s.image_uuid>?
+                  AND (p.owner_user_id IS NULL OR p.owner_user_id=b.owner_user_id)
+                ORDER BY s.image_uuid LIMIT ?
+                """, (rs, row) -> {
+            var image = UUID.fromString(rs.getString("image_uuid"));
+            var head = new ImageRef(image, rs.getLong("authoring_revision"), rs.getString("authoring_hash"));
+            var publishedRevision = rs.getObject("published_revision", Long.class);
+            var published = publishedRevision == null ? null
+                    : new ImageRef(image, publishedRevision, rs.getString("published_hash"));
+            return new OwnedOriginal(Long.toString(rs.getLong("owner_user_id")), rs.getString("source_kind"), head, published);
+        }, owner, after == null ? "" : after.toString(), limit + 1);
+        reader();
+        var page = List.copyOf(entries.subList(0, Math.min(limit, entries.size())));
+        return new OwnedOriginalPage(page, entries.size() > limit ? page.get(page.size() - 1).authoringHead().imageUuid() : null);
+    }
+
     @Transactional
     public byte[] currentPng(ImageRef exact) {
         var reader = reader();
@@ -355,6 +388,9 @@ public class DraftImageLibraryService {
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
+
+    public record OwnedOriginal(String creatorUserId, String sourceKind, ImageRef authoringHead, ImageRef publication) { }
+    public record OwnedOriginalPage(List<OwnedOriginal> items, UUID nextAfter) { }
 
     public enum ShareScope { OWNER, STORE, COMPANY }
     private record Publication(ImageRef ref, long owner) { }

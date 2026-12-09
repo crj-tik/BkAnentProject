@@ -36,6 +36,13 @@ public class DraftImageLibraryController {
         return ok(library.list(after, limit));
     }
 
+    @GetMapping("/owned-originals")
+    public ResponseEntity<ApiResponse<DraftImageLibraryService.OwnedOriginalPage>> ownedOriginals(
+            @RequestParam(name = "after", required = false) UUID after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ok(library.ownedOriginals(after, limit));
+    }
+
     @GetMapping("/{imageUuid}")
     public ResponseEntity<ApiResponse<ImageRef>> current(@PathVariable(name = "imageUuid") UUID imageUuid) {
         var ref = library.current(imageUuid);

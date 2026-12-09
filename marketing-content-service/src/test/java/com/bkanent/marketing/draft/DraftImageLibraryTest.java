@@ -1202,6 +1202,67 @@ class DraftImageLibraryTest {
     }
 
     @Test
+    void originalInventoryIncludesUnusedUnpublishedAndUnsharedAssetsWithoutGrantingSharedUsersPrivateHead() throws Exception {
+        var unpublished = seed(new ImageRef(UUID.randomUUID(), 1, hash(png(0x11c49e))), OWNER);
+        var shared = seed(new ImageRef(UUID.randomUUID(), 1, hash(png(0x22c49e))), OWNER);
+        var foreign = seed(new ImageRef(UUID.randomUUID(), 1, hash(png(0x33c49e))), MEMBER);
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN draft_revision_no BIGINT");
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN draft_content_hash CHAR(64)");
+        var work = new MarketingDraftJdbcStore(jdbc, json);
+        String draft = "mwd-" + UUID.randomUUID(), draftHash = "a".repeat(64);
+        work.newDraft(draft, OWNER);
+        work.revision(draft, 1, draftHash, json.createObjectNode(), json.createObjectNode(), Instant.now());
+        jdbc.update("""
+                UPDATE marketing_draft_image_batch SET draft_content_id=?,draft_revision_no=1,draft_content_hash=?
+                WHERE batch_id=(SELECT batch_id FROM marketing_draft_image_success WHERE image_uuid=?)
+                """, draft, draftHash, unpublished.imageUuid().toString());
+        jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (?,?,?)",
+                UUID.randomUUID().toString(), OWNER, 21); // no success, so no original asset
+        publish(BASE + "/" + first.imageUuid(), first, OWNER).andExpect(status().isOk()); // owner-only, unused
+        var edited = png(0x55aaee);
+        save(BASE + "/" + first.imageUuid(), first, edited, OWNER).andExpect(status().isOk());
+        publish(BASE + "/" + shared.imageUuid(), shared, OWNER).andExpect(status().isOk());
+        scope(BASE + "/" + shared.imageUuid(), "STORE", OWNER, STORE).andExpect(status().isOk());
+        get(BASE + "/" + shared.imageUuid(), MEMBER, STORE).andExpect(status().isOk());
+
+        String path = BASE + "/owned-originals";
+        String counts = originalInventoryCounts();
+        var firstPage = get(path + "?limit=1", OWNER, Map.of()).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andExpect(jsonPath("$.data.items.length()").value(1))
+                .andReturn().getResponse().getContentAsString();
+        var data = json.readTree(firstPage).path("data");
+        var tail = get(path + "?after=" + data.path("nextAfter").textValue(), OWNER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(2)).andReturn().getResponse().getContentAsString();
+        var rows = java.util.stream.Stream.concat(data.path("items").valueStream(),
+                json.readTree(tail).at("/data/items").valueStream()).toList();
+        assertThat(rows).extracting(row -> row.at("/authoringHead/imageUuid").textValue())
+                .containsExactlyInAnyOrder(first.imageUuid().toString(), unpublished.imageUuid().toString(), shared.imageUuid().toString());
+        assertThat(rows).filteredOn(row -> unpublished.imageUuid().toString().equals(row.at("/authoringHead/imageUuid").textValue()))
+                .singleElement().satisfies(row -> {
+                    assertThat(row.path("sourceKind").asText()).isEqualTo("DRAFT_BOUND");
+                    assertThat(row.path("publication").isNull()).isTrue();
+                });
+        assertThat(rows).filteredOn(row -> first.imageUuid().toString().equals(row.at("/authoringHead/imageUuid").textValue()))
+                .singleElement().satisfies(row -> {
+                    assertThat(row.at("/publication/version").asLong()).isEqualTo(1);
+                    assertThat(row.at("/authoringHead/version").asLong()).isEqualTo(2);
+                    assertThat(row.at("/authoringHead/contentHash").asText()).isEqualTo(hash(edited));
+                    assertThat(row.path("creatorUserId").asText()).isEqualTo(Long.toString(OWNER));
+                });
+        get(path, MEMBER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].authoringHead.imageUuid").value(foreign.imageUuid().toString()));
+        call("GET", path, OWNER, STORE, List.of(), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isForbidden());
+        get(path + "?limit=51", OWNER, STORE).andExpect(status().isBadRequest());
+        get(path + "?limit=1", OWNER, Map.of()).andExpect(status().isOk()).andExpect(content().json(firstPage));
+        assertThat(originalInventoryCounts()).isEqualTo(counts);
+    }
+
+    private String originalInventoryCounts() {
+        return count("marketing_draft_image_success") + ":" + count("marketing_draft_image_edit") + ":"
+                + count("marketing_draft_image_publication") + ":" + count("marketing_draft_image_selection");
+    }
+
+    @Test
     void firstPublicationCanBeEditedButInvalidOrOversizedPngCannotAdvanceTheHead() throws Exception {
         var path = BASE + "/" + first.imageUuid();
         byte[] valid = png(0x220000);
