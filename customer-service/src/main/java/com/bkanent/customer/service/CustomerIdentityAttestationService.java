@@ -1,0 +1,184 @@
+package com.bkanent.customer.service;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.text.Normalizer;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.Base64;
+import java.util.Locale;
+import java.util.UUID;
+
+/** Records an explicit, scoped human document check; never reports official identity verification. */
+@Service
+public class CustomerIdentityAttestationService {
+    public static final String ATTEST = "customer.identity.attest.own";
+    public static final String READ = "customer.identity.read.own";
+    private static final int[] WEIGHTS = {7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2};
+    private static final String CHECK_DIGITS = "10X98765432";
+    private final JdbcTemplate jdbc;
+    private final byte[] key;
+
+    public CustomerIdentityAttestationService(JdbcTemplate jdbc,
+            @Value("${customer.identity.lookup-key-base64:}") String encodedKey) {
+        this.jdbc = jdbc;
+        this.key = decode(encodedKey);
+    }
+
+    @Transactional
+    public Evidence attest(long id, Check request) {
+        var profile = ownProfile(id, ATTEST, true);
+        if (request == null || !Boolean.TRUE.equals(request.originalChecked())) throw invalid();
+        String observedName = name(request.documentName());
+        if (observedName.isEmpty() || !observedName.equals(name(profile.name()))) throw invalid();
+        String number = document(request.documentNumber());
+        checkKey(true);
+        byte[] lookup = mac("CN_RESIDENT_ID:v1", number);
+        byte[] fingerprint = fingerprint(id, profile);
+        var existing = find(id);
+        if (existing != null) {
+            if (!MessageDigest.isEqual(existing.document(), lookup)
+                    || !MessageDigest.isEqual(existing.profile(), fingerprint)) throw conflict();
+            AuthzRequestScope.requireOperation(ATTEST);
+            return evidence(existing, profile);
+        }
+        // The key-guard row serializes enrollment; unique constraints also protect imports or concurrent nodes.
+        if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM customer_identity_attestation WHERE document_lookup_key=?)
+                """, Boolean.class, lookup))) throw conflict();
+        var row = new Row(UUID.randomUUID().toString(), lookup, fingerprint,
+                AuthzRequestScope.actorId(), System.currentTimeMillis());
+        jdbc.update("""
+                INSERT INTO customer_identity_attestation(profile_id,attestation_id,document_lookup_key,profile_fingerprint,
+                    verified_by_user_id,verified_at_ms) VALUES (?,?,?,?,?,?)
+                """, id, row.id(), row.document(), row.profile(), row.actor(), row.at());
+        AuthzRequestScope.requireOperation(ATTEST);
+        return evidence(row, profile);
+    }
+
+    @Transactional(readOnly = true)
+    public Evidence read(long id) {
+        var profile = ownProfile(id, READ, false);
+        var row = find(id);
+        if (row == null) return new Evidence("NOT_CHECKED", null, null, null, null);
+        checkKey(false);
+        if (!MessageDigest.isEqual(row.profile(), fingerprint(id, profile))) {
+            return new Evidence("PROFILE_CHANGED", null, null, null, null);
+        }
+        return evidence(row, profile);
+    }
+
+    private Profile ownProfile(long id, String operation, boolean lock) {
+        AuthzRequestScope.requireOperation(operation);
+        long actor = AuthzRequestScope.actorId();
+        long broker = AuthzRequestScope.requireBrokerIdentity();
+        if (id <= 0 || actor <= 0 || broker <= 0) throw denied();
+        var rows = jdbc.query("""
+                SELECT name,profile_type,updated_at FROM customer_profile WHERE id=? AND deleted=0
+                  AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?))
+                  AND profile_type IN ('CUSTOMER','OWNER')
+                """ + (lock ? " FOR UPDATE" : ""), (r, n) ->
+                new Profile(r.getString(1), r.getString(2), r.getObject(3, java.time.LocalDateTime.class)), id, actor, broker);
+        if (rows.isEmpty()) throw denied();
+        return rows.get(0);
+    }
+
+    private void checkKey(boolean lock) {
+        byte[] fingerprint = mac("KEY_GUARD:v1");
+        byte[] prior = jdbc.queryForObject("SELECT key_fingerprint FROM customer_identity_key_guard WHERE guard_id=1"
+                + (lock ? " FOR UPDATE" : ""), byte[].class);
+        if (prior == null && lock) {
+            jdbc.update("UPDATE customer_identity_key_guard SET key_fingerprint=? WHERE guard_id=1", fingerprint);
+        } else if (prior == null || !MessageDigest.isEqual(prior, fingerprint)) throw unavailable();
+    }
+
+    private Row find(long profile) {
+        var rows = jdbc.query("""
+                SELECT attestation_id,document_lookup_key,profile_fingerprint,verified_by_user_id,verified_at_ms
+                FROM customer_identity_attestation WHERE profile_id=?
+                """, (r, n) -> new Row(r.getString(1), r.getBytes(2), r.getBytes(3), r.getLong(4), r.getLong(5)), profile);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private byte[] fingerprint(long id, Profile profile) {
+        return mac("CUSTOMER_PROFILE:v1", Long.toString(id), name(profile.name()), profile.role(), profile.updatedAt().toString());
+    }
+
+    private byte[] mac(String... fields) {
+        if (key == null) throw unavailable();
+        try {
+            var hmac = Mac.getInstance("HmacSHA256");
+            hmac.init(new SecretKeySpec(key, "HmacSHA256"));
+            for (String field : fields) {
+                byte[] bytes = field.getBytes(StandardCharsets.UTF_8);
+                hmac.update(ByteBuffer.allocate(4).putInt(bytes.length).array());
+                hmac.update(bytes);
+            }
+            return hmac.doFinal();
+        } catch (GeneralSecurityException ex) {
+            throw unavailable();
+        }
+    }
+
+    private static byte[] decode(String base64) {
+        try {
+            byte[] decoded = Base64.getDecoder().decode(base64);
+            return decoded.length == 32 ? decoded : null;
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    private static String name(String value) {
+        if (value == null || value.length() > 128) return "";
+        return Normalizer.normalize(value.strip(), Normalizer.Form.NFC);
+    }
+
+    private static String document(String value) {
+        if (value == null || value.length() > 32) throw invalid();
+        String id = value.strip().toUpperCase(Locale.ROOT);
+        if (!id.matches("[0-9]{17}[0-9X]") || id.startsWith("000000")) throw invalid();
+        try {
+            LocalDate birth = LocalDate.parse(id.substring(6, 14), DateTimeFormatter.BASIC_ISO_DATE);
+            if (birth.getYear() < 1800 || birth.isAfter(LocalDate.now(java.time.ZoneOffset.UTC))) throw invalid();
+        } catch (DateTimeParseException invalidDate) {
+            throw invalid();
+        }
+        int sum = 0;
+        for (int i = 0; i < WEIGHTS.length; i++) sum += (id.charAt(i) - '0') * WEIGHTS[i];
+        if (CHECK_DIGITS.charAt(sum % 11) != id.charAt(17)) throw invalid();
+        return id;
+    }
+
+    private static Evidence evidence(Row row, Profile profile) {
+        return new Evidence("DOCUMENT_CHECK_RECORDED", row.id(), profile.role(), row.actor(), Instant.ofEpochMilli(row.at()));
+    }
+
+    private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
+    private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
+    private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+    private static AuthzException unavailable() { return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
+
+    public record Check(@JsonProperty(access = JsonProperty.Access.WRITE_ONLY) String documentName,
+                        @JsonProperty(access = JsonProperty.Access.WRITE_ONLY) String documentNumber, Boolean originalChecked) {
+        @Override public String toString() { return "IdentityCheck[redacted]"; }
+    }
+    public record Evidence(String status, String attestationId, String profileRole, Long checkedByUserId, Instant checkedAt) {}
+    private record Profile(String name, String role, java.time.LocalDateTime updatedAt) {}
+    private record Row(String id, byte[] document, byte[] profile, long actor, long at) {}
+}

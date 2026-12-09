@@ -9,7 +9,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.core.io.FileSystemResource;
-import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
@@ -22,16 +21,13 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.time.Instant;
-import java.util.Base64;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -39,7 +35,6 @@ import java.util.concurrent.TimeUnit;
 import static com.bkanent.customer.service.CustomerActualViewingService.READ;
 import static com.bkanent.customer.service.CustomerActualViewingService.WRITE;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class CustomerActualViewingTest {
@@ -228,30 +223,6 @@ class CustomerActualViewingTest {
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signed(
             String method, String url, String body, long actor, long broker, String grant) {
-        var uri = java.net.URI.create(url);
-        String path = uri.getPath();
-        String token = "fixture-viewing";
-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        byte[] noise = new byte[32];
-        new java.security.SecureRandom().nextBytes(noise);
-        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(noise);
-        long now = Instant.now().getEpochSecond();
-        String bodyHash = AuthzCanonicalHash.bodyHash(bytes);
-        var binding = new RequestBinding("gateway", SERVICE, method, path, path, AuthzWireCodec.parseQuery(uri.getRawQuery()), UUID.randomUUID().toString(),
-                null, null, bodyHash, bodyHash, nonce, now, now + 60);
-        Map<String, Long> identities = Map.of("BROKER", broker);
-        String u = Long.toString(actor);
-        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(u, 1, 1, false,
-                List.of(grant), null, identities, AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
-        String digest = AuthzCanonicalHash.snapshotHash(snapshot);
-        var auth = AuthzSignature.sign(new AuthorizationContext(u, 1, 0, digest, AuthzOperationPolicy.contextOperations(List.of(grant)),
-                SERVICE, binding.requestId(), null, null, bodyHash, AuthzCanonicalHash.resolveRequestHash(token, binding), nonce,
-                now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
-        var freshness = AuthzSignature.sign(new AuthzFreshness(u, 1, 0, AuthorizationStatus.ACTIVE, digest, now, now + 30, nonce,
-                AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
-        var builder = "POST".equals(method) ? post(uri).contentType(MediaType.APPLICATION_JSON).content(bytes) : get(uri);
-        return builder.header("Authorization", "Bearer " + token)
-                .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
-                .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot, auth, freshness)));
+        return CustomerSignedHttpFixture.signed(keys, method, url, body, actor, broker, grant);
     }
 }
