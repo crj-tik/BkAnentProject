@@ -1,0 +1,177 @@
+package com.bkanent.customer.service;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.customer.enums.CustomerProfileTypeEnum;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.util.HashSet;
+import java.util.List;
+import java.util.UUID;
+
+/** The initial write path accepts only previously verified Customer inquiry references, not arbitrary Listing IDs. */
+@Service
+public class CustomerActualViewingService {
+    public static final String READ = "customer.viewing.read.own";
+    public static final String WRITE = "customer.viewing.write.own";
+    private final JdbcTemplate jdbc;
+
+    public CustomerActualViewingService(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+
+    @Transactional
+    public Trip record(long buyerId, Registration request) {
+        AuthzRequestScope.requireOperation(WRITE);
+        long actor = AuthzRequestScope.actorId();
+        long broker = AuthzRequestScope.requireBrokerIdentity();
+        check(request);
+        // Lock the local source of buyer ownership and type until the write and all its items commit.
+        String profile = authorizeBuyer(buyerId, actor, broker, true);
+        byte[] hash = hash(buyerId, request.items());
+        var previous = findRequest(actor, request.requestId(), false);
+        if (previous != null) return replay(previous, hash);
+        if (!CustomerProfileTypeEnum.CUSTOMER.name().equalsIgnoreCase(profile)) throw denied();
+
+        var tripId = UUID.randomUUID().toString();
+        long recorded = System.currentTimeMillis();
+        jdbc.update("""
+                INSERT INTO customer_actual_viewing_trip(trip_id,buyer_id,owner_user_id,broker_id,request_id,request_hash,recorded_ms)
+                VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE trip_id=trip_id
+                """, tripId, buyerId, actor, broker, request.requestId(), hash, recorded);
+        var accepted = findRequest(actor, request.requestId(), true);
+        if (accepted == null) throw new IllegalStateException("Viewing receipt missing");
+        if (!tripId.equals(accepted.id())) return replay(accepted, hash);
+        var listings = new HashSet<Long>();
+        int ordinal = 0;
+        for (var item : request.items()) {
+            // The referenced inquiry anchors identity and the once-verified listing; it does not imply a viewing
+            // happened, that the listing is still on sale, or that any feedback was provided.
+            var sources = jdbc.query("""
+                    SELECT listing_id,checked_listing_version FROM customer_listing_inquiry
+                    WHERE id=? AND customer_id=? AND deleted=0 AND validation_state='CONFIRMED'
+                      AND checked_at IS NOT NULL AND checked_listing_version IS NOT NULL
+                      AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?)) FOR UPDATE
+                    """, (row, n) -> new Source(row.getLong(1), row.getString(2)), item.inquiryId(), buyerId, actor, broker);
+            if (sources.isEmpty() || sources.get(0).listingId() <= 0 || sources.get(0).version().isBlank()) throw denied();
+            var source = sources.get(0);
+            if (!listings.add(source.listingId())) throw invalid();
+            jdbc.update("""
+                    INSERT INTO customer_actual_viewing_item(trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,
+                      occurred_ms,intention,liked,concerns,next_step) VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """, tripId, ++ordinal, source.listingId(), item.inquiryId(), source.version(),
+                    item.occurredAt().toEpochMilli(), item.intention(), item.liked(), item.concerns(), item.nextStep());
+        }
+        AuthzRequestScope.requireOperation(WRITE);
+        return load(accepted);
+    }
+
+    @Transactional(readOnly = true)
+    public Trip read(long buyerId, UUID tripId) {
+        AuthzRequestScope.requireOperation(READ);
+        long actor = AuthzRequestScope.actorId();
+        authorizeBuyer(buyerId, actor, AuthzRequestScope.requireBrokerIdentity(), false);
+        var rows = jdbc.query("""
+                SELECT trip_id,buyer_id,owner_user_id,recorded_ms,request_hash FROM customer_actual_viewing_trip
+                WHERE trip_id=? AND buyer_id=? AND owner_user_id=?
+                """, CustomerActualViewingService::row, tripId.toString(), buyerId, actor);
+        if (rows.isEmpty()) throw denied();
+        return load(rows.get(0));
+    }
+
+    private String authorizeBuyer(long buyerId, long actor, long broker, boolean lock) {
+        if (buyerId <= 0 || actor <= 0 || broker <= 0) throw denied();
+        var rows = jdbc.query("""
+                SELECT profile_type FROM customer_profile WHERE id=? AND deleted=0
+                  AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?))
+                """ + (lock ? " FOR UPDATE" : ""), (row, n) -> row.getString(1), buyerId, actor, broker);
+        if (rows.isEmpty()) throw denied();
+        return rows.get(0);
+    }
+
+    private TripRow findRequest(long actor, String requestId, boolean lock) {
+        var rows = jdbc.query("""
+                SELECT trip_id,buyer_id,owner_user_id,recorded_ms,request_hash FROM customer_actual_viewing_trip
+                WHERE owner_user_id=? AND request_id=?
+                """ + (lock ? " FOR UPDATE" : ""), CustomerActualViewingService::row, actor, requestId);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private Trip replay(TripRow prior, byte[] hash) {
+        if (!MessageDigest.isEqual(prior.hash(), hash)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        AuthzRequestScope.requireOperation(WRITE);
+        return load(prior);
+    }
+
+    private static TripRow row(java.sql.ResultSet row, int index) throws java.sql.SQLException {
+        return new TripRow(row.getString(1), row.getLong(2), row.getLong(3), row.getLong(4), row.getBytes(5));
+    }
+
+    private Trip load(TripRow row) {
+        var items = jdbc.query("""
+                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step
+                FROM customer_actual_viewing_item WHERE trip_id=? ORDER BY ordinal_no
+                """, (item, n) -> new Viewed(item.getLong(1), item.getLong(2), item.getString(3),
+                Instant.ofEpochMilli(item.getLong(4)), item.getString(5), item.getString(6), item.getString(7), item.getString(8)),
+                row.id());
+        return new Trip(row.id(), row.buyerId(), row.actor(), Instant.ofEpochMilli(row.recorded()), items);
+    }
+
+    private static void check(Registration req) {
+        if (req == null || req.requestId() == null || !req.requestId().matches("[A-Za-z0-9._:-]{1,96}")
+                || req.items() == null || req.items().isEmpty() || req.items().size() > 20) throw invalid();
+        var now = Instant.now();
+        for (var item : req.items()) {
+            if (item == null || item.inquiryId() <= 0 || item.occurredAt() == null
+                    || item.occurredAt().isBefore(Instant.EPOCH) || item.occurredAt().isAfter(now)
+                    || item.occurredAt().getNano() % 1_000_000 != 0
+                    || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
+                    || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)) throw invalid();
+        }
+    }
+
+    private static boolean tooLong(String text, int max) { return text != null && text.length() > max; }
+
+    private static byte[] hash(long buyerId, List<Entry> entries) {
+        try {
+            var sha = MessageDigest.getInstance("SHA-256");
+            field(sha, "actual-viewing:v1");
+            field(sha, Long.toString(buyerId));
+            for (var item : entries) {
+                field(sha, Long.toString(item.inquiryId()));
+                field(sha, Long.toString(item.occurredAt().toEpochMilli()));
+                field(sha, item.intention());
+                field(sha, item.liked());
+                field(sha, item.concerns());
+                field(sha, item.nextStep());
+            }
+            return sha.digest();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static void field(MessageDigest sha, String text) {
+        if (text == null) { sha.update((byte) 0); return; }
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        sha.update((byte) 1);
+        sha.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.length).array());
+        sha.update(bytes);
+    }
+
+    private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
+    private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
+
+    public record Registration(String requestId, List<Entry> items) {}
+    public record Entry(long inquiryId, Instant occurredAt, String intention, String liked, String concerns, String nextStep) {}
+    public record Viewed(long listingId, long sourceInquiryId, String checkedListingVersion, Instant occurredAt,
+                         String intention, String liked, String concerns, String nextStep) {}
+    public record Trip(String tripId, long buyerId, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
+    private record TripRow(String id, long buyerId, long actor, long recorded, byte[] hash) {}
+    private record Source(long listingId, String version) {}
+}
