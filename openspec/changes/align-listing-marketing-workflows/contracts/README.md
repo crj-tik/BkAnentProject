@@ -115,6 +115,8 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 
 **根衍生成品首次发布**：创作者 `PUT /marketing/draft-images/derivative-publications/{id}` 提交确切草稿 `version`、`contentHash` 和名称 `title`。服务端复用根许可并检查原来实际采用的父图发布记录；父图已经升版但旧版确有发布记录时，不把父图改成新版本。迁移 1190 保存冻结成品与字节，以每件作品唯一，重复确认原样返回；变更同一次首次发布内容则拒绝。源管理人 `GET /sources/{source}` 查看成品（`after` 按 `image.imageUuid` 分页），或 `GET /sources/{source}/previews/{publishedPreviewRef}` 读确切冻结图片。没有私稿数量或工作区链接。此入口不授共享、营销或真实发布权；撤回阻止未发稿首次发布，既有成品保留，通知另接。
 
+**已发作品后续私稿**：创作者 `PUT /marketing/draft-images/derivative-drafts/{id}/edit-requests/{requestId}` 上传 PNG 并指定 `expectedVersion`、`expectedHash`，从已发作品当前编辑头追加同 UUID 的新私版。当前许可失效时禁止编辑；创作者读自己的 `/{id}/edit-head` 和 `/{id}/editions/{version}/{hash}`，撤回后历史可读。迁移 1200 不修改首次确认的图、版本或证据。源管理人仍只访问先前的成品预览，不能发现新版私稿；不允许从私稿直接二次发布。
+
 | 操作 | 作品归属、来源和权限 |
 | --- | --- |
 | 乙请求以甲的已发布作品 S 创作 | `DraftDerivativeGrantApplicationInput` 的 `sourceImageUuid` 是**直接源**。首次仍接受只给 UUID；可选 `requestedUse` 是申请意向，省略时从本次可信业务记录取明确用途，取不到先补充，不能默认全用途。服务端从可信上下文取申请人，保存本次用途快照。共同待办只交决定时 S 的当前管理人（作者或整库交接后的接任人）；不另加管理员，不因超时自动同意。 |

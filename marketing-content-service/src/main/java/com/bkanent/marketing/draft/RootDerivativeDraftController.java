@@ -24,6 +24,27 @@ class RootDerivativeDraftController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.create(requestId, ref, grant, use, png)));
     }
 
+    @PutMapping(value = "/{id}/edit-requests/{requestId}", consumes = MediaType.IMAGE_PNG_VALUE)
+    ResponseEntity<ApiResponse<DraftImageSelectionService.ImageRef>> edit(
+            @PathVariable(name = "id") UUID id, @PathVariable(name = "requestId") String requestId,
+            @RequestParam(name = "expectedVersion") long version, @RequestParam(name = "expectedHash") String hash,
+            @RequestBody byte[] png) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.saveEdit(id, requestId, version, hash, png)));
+    }
+
+    @GetMapping("/{id}/edit-head")
+    ResponseEntity<ApiResponse<DraftImageSelectionService.ImageRef>> editHead(@PathVariable(name = "id") UUID id) {
+        var head = drafts.editHead(id);
+        if (head == null) return ResponseEntity.notFound().cacheControl(CacheControl.noStore()).build();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(head));
+    }
+
+    @GetMapping(value = "/{id}/editions/{version}/{hash}", produces = MediaType.IMAGE_PNG_VALUE)
+    ResponseEntity<byte[]> edition(@PathVariable(name = "id") UUID id, @PathVariable(name = "version") long version,
+                                   @PathVariable(name = "hash") String hash) {
+        return privatePng(drafts.editPng(id, version, hash));
+    }
+
     @GetMapping("/{id}")
     ResponseEntity<ApiResponse<RootDerivativeDraftService.Draft>> get(@PathVariable(name = "id") UUID id) {
         var draft = drafts.get(id);
@@ -33,7 +54,10 @@ class RootDerivativeDraftController {
 
     @GetMapping(value = "/{id}/image", produces = MediaType.IMAGE_PNG_VALUE)
     ResponseEntity<byte[]> png(@PathVariable(name = "id") UUID id) {
-        var png = drafts.png(id);
+        return privatePng(drafts.png(id));
+    }
+
+    private static ResponseEntity<byte[]> privatePng(byte[] png) {
         if (png == null) return ResponseEntity.notFound().cacheControl(CacheControl.noStore()).build();
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.IMAGE_PNG)
                 .header("X-Content-Type-Options", "nosniff").body(png);

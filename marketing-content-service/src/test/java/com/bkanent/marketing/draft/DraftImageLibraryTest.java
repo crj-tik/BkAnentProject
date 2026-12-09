@@ -106,7 +106,8 @@ class DraftImageLibraryTest {
         new ResourceDatabasePopulator(new FileSystemResource(migration), new FileSystemResource(derivative),
                 new FileSystemResource(revoke),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_draft.sql")),
-                new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_publication.sql"))).execute(source);
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_publication.sql")),
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_edit.sql"))).execute(source);
         generatedSource = mock(ReviewedImageArtifacts.class);
         var beans = new StaticListableBeanFactory(Map.of("generatedSource", generatedSource));
         var proxy = new ProxyFactory(new DraftImageLibraryService(jdbc, beans.getBeanProvider(ReviewedImageArtifacts.class)));
@@ -489,6 +490,32 @@ class DraftImageLibraryTest {
         get(drafts + "/" + id1, OWNER, STORE).andExpect(status().isNotFound());
         get(BASE + "/" + id1, MEMBER, STORE).andExpect(status().isNotFound());
 
+        byte[] privateEdit = png(0x6e3853);
+        String editBase = drafts + "/" + id1 + "/edit-requests/";
+        String editQuery = "?expectedVersion=1&expectedHash=" + hash(one);
+        String editPath = editBase + "first-edit" + editQuery;
+        call("PUT", editPath, OWNER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, privateEdit).andExpect(status().isForbidden());
+        String editedReceipt = call("PUT", editPath, MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, privateEdit)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.imageUuid").value(id1))
+                .andExpect(jsonPath("$.data.version").value(2)).andReturn().getResponse().getContentAsString();
+        call("PUT", editPath, MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, privateEdit)
+                .andExpect(status().isOk()).andExpect(content().json(editedReceipt));
+        call("PUT", editPath, MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, png(0x1fafff)).andExpect(status().isConflict());
+        call("PUT", editBase + "stale" + editQuery, MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, privateEdit)
+                .andExpect(status().isConflict());
+        get(drafts + "/" + id1 + "/edit-head", MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(2));
+        get(drafts + "/" + id1 + "/edit-head", OWNER, STORE).andExpect(status().isNotFound());
+        String edition = drafts + "/" + id1 + "/editions/2/" + hash(privateEdit);
+        call("GET", edition, MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY)
+                .andExpect(status().isOk()).andExpect(content().bytes(privateEdit));
+        call("GET", edition, OWNER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY).andExpect(status().isNotFound());
+        get(shelf, OWNER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].image.version").value(1))
+                .andExpect(jsonPath("$.data[0].image.contentHash").value(hash(one)));
+        call("GET", shelf + "/previews/" + preview, OWNER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY)
+                .andExpect(status().isOk()).andExpect(content().bytes(one));
+
         call("PUT", base + "/grants/" + grant + "/revocation", OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY)
                 .andExpect(status().isOk());
         derivativeCreate(drafts, "after-revoke", MEMBER, second, grant, use, two).andExpect(status().isForbidden());
@@ -496,7 +523,12 @@ class DraftImageLibraryTest {
                 json.createObjectNode().put("version", 1).put("contentHash", hash(two)).put("title", "培训海报二"))
                 .andExpect(status().isForbidden());
         get(drafts + "/" + id2, MEMBER, STORE).andExpect(status().isOk());
+        call("PUT", editBase + "after-revoke?expectedVersion=2&expectedHash=" + hash(privateEdit),
+                MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, png(0xa04030)).andExpect(status().isForbidden());
+        call("GET", edition, MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY)
+                .andExpect(status().isOk()).andExpect(content().bytes(privateEdit));
         get(shelf, OWNER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(1));
+        assertThat(count("marketing_root_derivative_edit")).isEqualTo(1);
         assertThat(count("marketing_root_derivative_draft")).isEqualTo(2);
         assertThat(count("marketing_root_derivative_publication")).isOne();
         assertThat(count("marketing_draft_image_publication")).isEqualTo(2);
