@@ -471,6 +471,58 @@ class MarketingDraftWorkflowTest {
     }
 
     @Test
+    void sameImagesReopenApprovedDraftWithoutInheritingApproval() {
+        var saved = save("100");
+        var image = privatePublication(17);
+        select(saved.path("ref"), image);
+        var submit = imageSubmit(saved.path("ref"), image);
+        var waited = send(submit, WRITE);
+        var reviewed = waited.at("/payload/view/draft");
+        var ref = reviewed.path("ref");
+        var reopen = request(REFRESH_IMAGES).put("workflowId", "run");
+        reopen.putObject("payload").put("reopenForReview", true).set("draft", ref);
+        assertThat(send(reopen, WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_REFRESH_CONFLICT");
+        var recheck = send(human(submit, waited, "APPROVE", json.createObjectNode()), REVIEW);
+        var originalReceipt = source(submit, recheck, available("21", "v1", "100", "2BR"));
+        var approved = send(originalReceipt, REVIEW).path("payload");
+        assertThat(count("approval")).isOne();
+
+        var ordinary = request(REFRESH_IMAGES).put("workflowId", "run");
+        ordinary.putObject("payload").set("draft", ref);
+        assertThat(send(ordinary, WRITE).path("payload")).isEqualTo(reviewed);
+        var outcome = send(reopen, WRITE);
+        assertThat(outcome.path("status").textValue()).isEqualTo("SUCCEEDED");
+        var working = outcome.path("payload");
+        var nextRef = working.path("ref");
+        assertThat(nextRef.path("contentId")).isEqualTo(ref.path("contentId"));
+        assertThat(nextRef.path("revision").longValue()).isEqualTo(3);
+        assertThat(working.path("assetRefs")).isEqualTo(reviewed.path("assetRefs"));
+        assertThat(working.path("body")).isEqualTo(reviewed.path("body"));
+        assertThat(working.path("listingSnapshot")).isEqualTo(reviewed.path("listingSnapshot"));
+        assertThat(working.path("assetHash")).isNotEqualTo(reviewed.path("assetHash"));
+        assertThat(count("approval")).isOne();
+        assertThat(count("revision")).isEqualTo(3);
+        assertThat(send(reopen, WRITE).path("payload")).isEqualTo(working);
+        assertThat(send(ordinary, WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_REFRESH_CONFLICT");
+        assertThat(send(originalReceipt, REVIEW).path("payload")).isEqualTo(approved);
+
+        var submitAgain = imageSubmit(nextRef, image);
+        var waitingAgain = send(submitAgain, WRITE);
+        assertThat(waitingAgain.path("status").textValue()).isEqualTo("WAITING_HUMAN");
+        assertThat(waitingAgain.at("/payload/subject/revision").textValue()).isEqualTo("4");
+        var checkAgain = send(human(submitAgain, waitingAgain, "APPROVE", json.createObjectNode()), REVIEW);
+        var approvedAgain = send(source(submitAgain, checkAgain, available("21", "v1", "100", "2BR")), REVIEW);
+        assertThat(approvedAgain.path("status").textValue()).isEqualTo("SUCCEEDED");
+        assertThat(approvedAgain.at("/payload/approvalId")).isNotEqualTo(approved.path("approvalId"));
+        assertThat(count("approval")).isEqualTo(2);
+        var afterChange = request(REFRESH_IMAGES).put("workflowId", "run");
+        afterChange.putObject("payload").put("reopenForReview", true).set("draft", approvedAgain.at("/payload/draft/ref"));
+        setNewPublicationVersion(image);
+        assertThat(send(afterChange, WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_REFRESH_ACCESS_DENIED");
+        assertThat(count("revision")).isEqualTo(4);
+    }
+
+    @Test
     void returnedImageRevisionRequiresNewExplicitSelectionAndHumanReview() {
         var saved = save("100");
         var image = privatePublication(17);

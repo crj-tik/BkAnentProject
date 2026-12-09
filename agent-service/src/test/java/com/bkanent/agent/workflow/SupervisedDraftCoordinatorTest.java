@@ -620,6 +620,46 @@ class SupervisedDraftCoordinatorTest {
         }
     }
 
+    @Test
+    void reopenRequiresAnUnchangedSuccessorAndNeverReinstatesThePriorApproval() throws Exception {
+        var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        try {
+            var jdbc = new JdbcTemplate(db);
+            var store = new SupervisedDraftStore(jdbc, json, new DataSourceTransactionManager(db));
+            var hashes = new OrchestrationStore(jdbc, json);
+            var coordinator = new SupervisedDraftCoordinator(store, hashes, json, transport, stream, clock);
+            var draft = draftFixture();
+            seedImageDraft(store, "APPROVED", draft, null);
+            var successor = draft.deepCopy().put("assetHash", "c".repeat(64));
+            ((ObjectNode) successor.path("ref")).put("revision", 2).put("contentHash", "b".repeat(64));
+            var input = refreshCommand(draft).put("reopenForReview", true);
+            var first = new AtomicReference<JsonNode>();
+            when(transport.marketingConfigured()).thenReturn(true);
+            when(transport.exchange(eq("marketing-agent"), eq(WRITE), anyString(), eq(SESSION), any())).thenAnswer(call -> {
+                JsonNode sent = call.getArgument(4);
+                assertThat(sent.at("/payload/reopenForReview").booleanValue()).isTrue();
+                var response = resultFor(sent).put("status", "SUCCEEDED");
+                if (first.compareAndSet(null, sent)) return response.set("payload", draft);
+                assertThat(sent).isEqualTo(first.get());
+                return response.set("payload", successor);
+            });
+            assertRecovery(commandWithPermissions(coordinator, hashes, "reopen", input, WRITE));
+            var restarted = new SupervisedDraftCoordinator(store, hashes, json, transport, stream, clock);
+            var saved = commandWithPermissions(restarted, hashes, "reopen", input, WRITE);
+            assertThat(saved.path("status").textValue()).isEqualTo("SAVED");
+            assertThat(saved.path("draft")).isEqualTo(successor);
+            assertThat(saved.has("approvalId")).isFalse();
+            assertThat(commandWithPermissions(restarted, hashes, "reopen", input, WRITE)).isEqualTo(saved);
+            assertThatThrownBy(() -> commandWithPermissions(restarted, hashes, "not-approved",
+                    refreshCommand(successor).put("reopenForReview", true), WRITE)).hasMessage("DRAFT_NOT_EDITABLE");
+            verify(transport, times(2)).exchange(eq("marketing-agent"), eq(WRITE), anyString(), eq(SESSION), any());
+            verify(transport, never()).exchange(eq("listing-agent"), anyString(), anyString(), anyString(), any());
+        } finally {
+            db.shutdown();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"transport", "wait", "different-id", "skip-revision", "same-ref", "copy", "listing", "image-identity"})
     void refreshRetainsOriginalCheckpointUntilAValidRetry(String corruption) throws Exception {

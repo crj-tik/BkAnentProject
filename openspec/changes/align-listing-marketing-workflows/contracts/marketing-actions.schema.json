@@ -616,7 +616,7 @@
     "DraftRefreshImagesInput": {
       "type": "object",
       "required": ["draft"],
-      "properties": { "draft": { "$ref": "#/$defs/DraftRevisionRef" } },
+      "properties": { "draft": { "$ref": "#/$defs/DraftRevisionRef" }, "reopenForReview": { "const": true } },
       "additionalProperties": false
     },
     "DraftReplaceImagesInput": {

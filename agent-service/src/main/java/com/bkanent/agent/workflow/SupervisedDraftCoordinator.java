@@ -240,6 +240,9 @@ public final class SupervisedDraftCoordinator {
         }
         boolean submit = "SUBMIT".equals(type) || "SUBMIT_WITH_IMAGES".equals(type) || "SUBMIT_WITH_LICENSED_IMAGES".equals(type);
         boolean refresh = "REFRESH_IMAGES".equals(type) || "REPLACE_IMAGES".equals(type);
+        if (input.path("reopenForReview").asBoolean() && !"APPROVED".equals(old.status())) {
+            throw conflict("DRAFT_NOT_EDITABLE");
+        }
         if ((!refresh && "APPROVED".equals(old.status())) || (submit && "WAITING_HUMAN".equals(old.status())
                 && old.expiresMs() != null && old.expiresMs() > clock.millis())) {
             throw conflict("DRAFT_NOT_EDITABLE");
@@ -387,8 +390,9 @@ public final class SupervisedDraftCoordinator {
         State original = state.call().refreshBase();
         if (original == null) return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
         JsonNode replacement = state.root().at("/payload/replacementAssets");
+        boolean reopen = state.root().at("/payload/reopenForReview").asBoolean();
         require(row.actor(), WRITE);
-        if ("FAILED".equals(status) || ("SUCCEEDED".equals(status) && original.draft().equals(payload)
+        if ("FAILED".equals(status) || ("SUCCEEDED".equals(status) && !reopen && original.draft().equals(payload)
                 && (replacement.isMissingNode() || replacement.equals(payload.path("assetRefs"))))) {
             // An unchanged revision still has exactly its original review state; neither a no-op nor
             // a domain refusal may emit a new approval or consume the original pending review.
@@ -397,13 +401,13 @@ public final class SupervisedDraftCoordinator {
             store.finish(row.run(), request, token, original, result, exchange, clock.millis());
             return result;
         }
-        if (!"SUCCEEDED".equals(status) || !validRefreshedDraft(original.draft(), payload, replacement)) {
+        if (!"SUCCEEDED".equals(status) || !validRefreshedDraft(original.draft(), payload, replacement, reopen)) {
             return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
         }
         return finish(row, request, token, new State("SAVED", payload, null, null, null, null, null, null, null, null), exchange);
     }
 
-    private static boolean validRefreshedDraft(JsonNode original, JsonNode refreshed, JsonNode replacement) {
+    private static boolean validRefreshedDraft(JsonNode original, JsonNode refreshed, JsonNode replacement, boolean reopen) {
         JsonNode oldRef = original.path("ref");
         JsonNode newRef = refreshed.path("ref");
         JsonNode oldRevision = oldRef.path("revision");
@@ -413,7 +417,8 @@ public final class SupervisedDraftCoordinator {
                 && oldRevision.longValue() < Long.MAX_VALUE && nextRevision(oldRef, newRef)
                 && !oldRef.path("contentHash").equals(newRef.path("contentHash"))
                 && matchesCopy(original, refreshed) && original.path("listingSnapshot").equals(refreshed.path("listingSnapshot"))
-                && (replacement.isMissingNode() ? imageVersionsAdvanced(original.path("assetRefs"), refreshed.path("assetRefs"))
+                && (reopen ? !original.path("assetRefs").isEmpty() && original.path("assetRefs").equals(refreshed.path("assetRefs"))
+                        : replacement.isMissingNode() ? imageVersionsAdvanced(original.path("assetRefs"), refreshed.path("assetRefs"))
                         : replacement.equals(refreshed.path("assetRefs")));
     }
 
@@ -679,7 +684,7 @@ public final class SupervisedDraftCoordinator {
             case "SAVE" -> Set.of("type", "listingRef", "title", "body", "expectedDraft", "clearImages");
             case "SUBMIT", "SUBMIT_WITH_IMAGES" -> Set.of("type", "draft", "selectedAssets");
             case "SUBMIT_WITH_LICENSED_IMAGES" -> Set.of("type", "draft", "selectedAssets", "publicationTarget");
-            case "REFRESH_IMAGES" -> Set.of("type", "draft");
+            case "REFRESH_IMAGES" -> Set.of("type", "draft", "reopenForReview");
             case "REPLACE_IMAGES" -> Set.of("type", "draft", "replacementAssets");
             case "DECIDE" -> Set.of("type", "approvalId", "subject", "decision", "answers");
             case "RECOVER" -> Set.of("type");

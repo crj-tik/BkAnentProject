@@ -57,6 +57,8 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 
 无需保留已撤共享图片时，Supervisor 接受 `REPLACE_IMAGES`，传入当前 `draft` 和完整 `replacementAssets`。营销域核对每个素材都是当前可用的发布图版，沿用草稿编号并新增工作修订。用户须显式送审，新稿独立审核及确认，旧审查、发布计划和历史回执保留。
 
+旧计划失效且选图不变时，Supervisor 的 `REFRESH_IMAGES` 可随确切 `draft` 显式提交 `reopenForReview: true`。仅原运行已审且所有原图版仍是当前发布版、本人仍可选时另存同文案同选图的未审修订；省略时保持普通跟版，无图版变化仍为 no-op。另存不送审、不生成发布计划，旧修订和用于重发的未刊登核对原样保留。
+
 ## 用途与字段草案
 
 以下均为两份动作 Schema 中**未注册**的 `$defs`，需单独按 JSON Pointer 校验；双方 Schema 的 `$id` 应加入同一离线解析表。名称不是可调用动作。启用前应另定动作版本、待办视图及权限映射，不回退到 1.0。

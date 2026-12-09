@@ -163,7 +163,8 @@ public class MarketingDraftWorkflowService {
             if (!store.originatedInRun(expected.contentId(), actor.owner(), actor.run(), actor.session())) {
                 throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             }
-            var refreshed = refreshImages(expected, actor.owner(), reauthorize, replacement);
+            var refreshed = refreshImages(expected, actor.owner(), reauthorize, replacement,
+                    request.at("/payload/reopenForReview").asBoolean());
             var draft = store.lockDraft(refreshed.draft().contentId(), actor.owner());
             if (draft == null || draft.version() != refreshed.draft().revision() || !draft.hash().equals(refreshed.draft().contentHash())) {
                 throw new IllegalStateException("Image refresh checkpoint inconsistent");
@@ -184,12 +185,13 @@ public class MarketingDraftWorkflowService {
     public RefreshResult refreshImages(DraftRef expected) {
         Runnable reauthorize = () -> AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.WRITE);
         reauthorize.run();
-        var result = refreshImages(expected, VerifiedDomainAuthorization.requireActorId(), reauthorize, null);
+        var result = refreshImages(expected, VerifiedDomainAuthorization.requireActorId(), reauthorize, null, false);
         reauthorize.run();
         return result;
     }
 
-    private RefreshResult refreshImages(DraftRef expected, long owner, Runnable reauthorize, List<ImageRef> replacement) {
+    private RefreshResult refreshImages(DraftRef expected, long owner, Runnable reauthorize,
+                                        List<ImageRef> replacement, boolean reopen) {
         if (expected == null || expected.contentId() == null || !CONTENT_ID.matcher(expected.contentId()).matches()
                 || expected.revision() < 1 || expected.contentHash() == null || !expected.contentHash().matches("[a-f0-9]{64}")) {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
@@ -201,6 +203,7 @@ public class MarketingDraftWorkflowService {
         var source = draft.refreshSource();
         if (!exact && (source == null || source.path("revision").longValue() != expected.revision()
                 || source.path("replacement").asBoolean() != replace
+                || source.path("reopenForReview").asBoolean() != reopen
                 || !expected.contentHash().equals(source.path("contentHash").textValue()))) throw refreshConflict();
 
         var selected = images.lockStoredSelections(draft.id(), draft.version(), owner);
@@ -217,6 +220,12 @@ public class MarketingDraftWorkflowService {
             }
             if (!images.lockCurrentPublications(replacement, owner)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             current = replacement;
+        } else if (reopen) {
+            if (attached.isEmpty() || (exact && !store.approved(draft))) throw refreshConflict();
+            if (!images.lockCurrentPublications(attached, owner)) {
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }
+            current = attached;
         } else {
             current = previous.isEmpty() ? List.of() : images.lockLatestVisible(previous, owner);
         }
@@ -227,7 +236,7 @@ public class MarketingDraftWorkflowService {
             if (!previous.equals(current) || selected.isEmpty()) throw refreshConflict();
             return new RefreshResult(head, current);
         }
-        if ((replace ? attached : previous).equals(current)) return new RefreshResult(head, current);
+        if (!reopen && (replace ? attached : previous).equals(current)) return new RefreshResult(head, current);
 
         // KI-333: append a working revision even after delivery. The original review and attempts stay frozen;
         // a fresh review and the publication workflow's per-target checks are independent of this refresh.
@@ -239,7 +248,7 @@ public class MarketingDraftWorkflowService {
         working.put("assetHash", sha256(canonical(assets).toString()));
         long next = Math.incrementExact(draft.version());
         DraftRef successor = reference(draft.id(), next, working);
-        store.refreshedRevision(draft.id(), next, successor.contentHash(), working, draft, replace, clock.instant());
+        store.refreshedRevision(draft.id(), next, successor.contentHash(), working, draft, replace, reopen, clock.instant());
         images.saveRefreshSelections(successor, owner, current);
         reauthorize.run();
         return new RefreshResult(successor, current);

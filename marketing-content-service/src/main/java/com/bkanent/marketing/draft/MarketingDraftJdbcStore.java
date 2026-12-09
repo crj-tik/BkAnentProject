@@ -94,11 +94,13 @@ class MarketingDraftJdbcStore {
         return DraftSelectionLineage.approvedSourceRevision(jdbc, mapper, ref.contentId(), ref.revision(), ref.contentHash(), owner);
     }
 
-    void refreshedRevision(String id, long version, String hash, ObjectNode draft, Draft source, boolean replacement, Instant now) {
+    void refreshedRevision(String id, long version, String hash, ObjectNode draft, Draft source,
+                           boolean replacement, boolean reopen, Instant now) {
         // Keep exact provenance in the immutable working revision, not in the public draft view or review manifest.
         ObjectNode saved = draft.deepCopy();
         var provenance = saved.putObject(REFRESHED_FROM).put("revision", source.version()).put("contentHash", source.hash());
         if (replacement) provenance.put("replacement", true);
+        if (reopen) provenance.put("reopenForReview", true);
         revision(id, version, hash, saved, source.listingSnapshot(), now);
     }
 

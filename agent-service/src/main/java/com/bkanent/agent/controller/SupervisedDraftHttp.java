@@ -55,7 +55,7 @@ final class SupervisedDraftHttp {
             case SAVE -> Set.of("listingRef", "title", "body", "expectedDraft", "clearImages");
             case SUBMIT, SUBMIT_WITH_IMAGES -> Set.of("draft", "selectedAssets");
             case SUBMIT_WITH_LICENSED_IMAGES -> Set.of("draft", "selectedAssets", "publicationTarget");
-            case REFRESH_IMAGES -> Set.of("draft");
+            case REFRESH_IMAGES -> Set.of("draft", "reopenForReview");
             case REPLACE_IMAGES -> Set.of("draft", "replacementAssets");
             case DECIDE -> Set.of("approvalId", "subject", "decision", "answers");
             case RECOVER -> Set.of();
@@ -85,6 +85,8 @@ final class SupervisedDraftHttp {
                 ref(draft);
                 if (!draft.path("revision").canConvertToLong()) throw invalid();
                 if (type == Type.REPLACE_IMAGES) imageRefs(body.path("replacementAssets"));
+                if (body.has("reopenForReview") && (!body.path("reopenForReview").isBoolean()
+                        || !body.path("reopenForReview").booleanValue())) throw invalid();
             }
             case DECIDE -> decision(body);
             case RECOVER -> { }
