@@ -165,7 +165,7 @@ class MarketingDraftWorkflowTest {
     void mcpReceivesTheSameTwoDistinctLabeledImagesShownForReviewInOrder(@TempDir Path staging) throws Exception {
         org.junit.jupiter.api.Assumptions.assumeTrue(Files.getFileStore(staging).supportsFileAttributeView("posix"));
         var initial = saveRequest(null);
-        String copy = "图片为 AI 示意，非实拍，不得作为实际户型证明。请以现场实际房况为准。";
+        String copy = "第１张图是客厅构想，第２张图为 AI 示意，非实拍，不得作为实际户型证明。请以现场实际房况为准。";
         ((ObjectNode) initial.path("payload")).put("body", copy);
         var saved = send(source(initial, send(initial, WRITE), available("21", "v1", "100", "2BR")), WRITE).path("payload");
         var first = privatePublication(17);
@@ -214,7 +214,7 @@ class MarketingDraftWorkflowTest {
         // Simulate an already-approved revision from before the new wording check.
         var priorDraft = content.approvedDraft().path("draft");
         var oldUnsafeDraft = (ObjectNode) priorDraft.deepCopy();
-        oldUnsafeDraft.put("body", "图片仅供参考，但实际户型以图为准。");
+        oldUnsafeDraft.put("body", "图片仅供参考，但实际户型以图二为准。");
         jdbc.update("UPDATE marketing_workflow_draft_revision SET draft_json=? WHERE content_id=? AND revision_no=?",
                 oldUnsafeDraft.toString(), id, version);
         var historical = new ApprovedPublicationContent(jdbc, json).find(ref, account);
@@ -256,7 +256,11 @@ class MarketingDraftWorkflowTest {
             "图片为 AI 示意，实际户型以图为准。",
             "非实拍；本房实际装修请以图片为准。",
             "实际房况详见上图。",
-            "看图即可确认房屋真实现状。"
+            "看图即可确认房屋真实现状。",
+            "非实拍。实际户型请以第２张图为准。",
+            "非实拍，实际装修见图二。",
+            "通过第 2 张图片即可核实实际房况。",
+            "房屋现状详见最后一张效果图。"
     })
     void knowinglyMisrepresentingAiImageryNeverOpensReview(String body) {
         var initial = saveRequest(null);
@@ -280,7 +284,7 @@ class MarketingDraftWorkflowTest {
         var logical = imageSubmit(saved.path("ref"), image);
         var waiting = send(logical, WRITE);
         var older = (ObjectNode) waiting.at("/payload/view/draft").deepCopy();
-        older.put("body", "实际房况详见上图。");
+        older.put("body", "实际房况详见第１张图。");
         jdbc.update("UPDATE marketing_workflow_draft_revision SET draft_json=? WHERE content_id=? AND revision_no=?",
                 older.toString(), older.at("/ref/contentId").asText(), older.at("/ref/revision").longValue());
         var response = send(human(logical, waiting, "APPROVE", json.createObjectNode()), REVIEW);
