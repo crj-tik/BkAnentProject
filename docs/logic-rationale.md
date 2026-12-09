@@ -2169,6 +2169,8 @@
 
 **设计位置**：[衍生创作与营销规范](../openspec/changes/align-listing-marketing-workflows/specs/marketing-supervised-release/spec.md)、[输入输出与来源契约](../openspec/changes/align-listing-marketing-workflows/contracts/README.md)。依赖遍历供领域内部核验，不能借此向源作者披露下游草稿或其数量。
 
+**根素材撤回入口（2026-12-09）**：在同一个来源指针锁内校验当前管理人，再为指定许可追加唯一撤回记录；不改原决定，不把重放当新撤回，也不将确认撤回当渠道撤帖。当前只处理根素材账本，尚无下游创作/营销影响或通知。
+
 **关联**：LR-223、LR-224、LR-226、LR-227、LR-228、KI-276、KI-315。
 
 ## LR-230 员工反馈与建议后的提问观察分别受理

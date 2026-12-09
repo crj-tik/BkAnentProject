@@ -117,12 +117,41 @@ public class RootDerivativeGrantService {
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Revocation revoke(UUID grantId) {
+        long manager = actor();
+        String grant = grantId.toString();
+        UUID source = jdbc.query("""
+                SELECT a.source_uuid FROM marketing_derivative_root_grant g
+                JOIN marketing_derivative_decision d ON d.decision_id=g.decision_id
+                JOIN marketing_derivative_application a ON a.application_id=d.application_id
+                WHERE g.grant_id=?
+                """, (rs, row) -> UUID.fromString(rs.getString(1)), grant)
+                .stream().findFirst().orElseThrow(RootDerivativeGrantService::denied);
+        if (lockRoot(source).manager() != manager) throw denied();
+        AuthzRequestScope.requireOperation(WRITE);
+        var existing = revocation(grant);
+        if (existing != null) return existing;
+        jdbc.update("INSERT INTO marketing_derivative_root_revocation(revocation_id,grant_id,revoked_by,revoked_at) VALUES (?,?,?,?)",
+                UUID.randomUUID().toString(), grant, manager, Timestamp.from(clock.instant()));
+        return revocation(grant);
+    }
+
+    private Revocation revocation(String grant) {
+        return jdbc.query("""
+                SELECT revocation_id,revoked_by,revoked_at FROM marketing_derivative_root_revocation WHERE grant_id=?
+                """, (rs, row) -> new Revocation(rs.getString(1), new GrantRef(grant, 1), Long.toString(rs.getLong(2)),
+                rs.getTimestamp(3).toInstant()), grant).stream().findFirst().orElse(null);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public View get(UUID id) {
         long reader = actor();
         var application = application(id.toString());
         if (reader != application.requesterUserId() && lockRoot(application.sourceImageUuid()).manager() != reader) throw denied();
         AuthzRequestScope.requireOperation(WRITE);
-        return new View(application, decided(application));
+        var outcome = decided(application);
+        var grant = outcome == null ? null : outcome.grant();
+        return new View(application, outcome, grant == null ? null : revocation(grant.grantId()));
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -226,6 +255,8 @@ public class RootDerivativeGrantService {
                         String approvedByUserId, Instant approvedAt, String approvedScopeRef, List<String> upstreamGrants) { }
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Outcome(Decision decision, Grant grant) { }
+    public record GrantRef(String grantId, long grantVersion) { }
+    public record Revocation(String revocationRef, GrantRef grant, String revokedByUserId, Instant effectiveAt) { }
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    public record View(Application application, Outcome outcome) { }
+    public record View(Application application, Outcome outcome, Revocation revocation) { }
 }

@@ -109,7 +109,7 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 
 ### 系统内衍生与站外边界
 
-**根素材申请切片**：通过签名 HTTP 使用 `/marketing/draft-images/derivative-applications`。申请人 `PUT /requests/{requestId}`，携带源 UUID、明确用途，可选引用自己的原拒绝；此入口没有可信业务用途记录，省略时要求补充。当前管理人 `GET /sources/{source}/pending` 或 `PUT /{applicationId}/decision`，申请人和当前管理人可 `GET /{applicationId}` 读结果。不列或统计创作；拒绝不签发回执，批准没有到期字段。迁移 1160 只保存此基础回执；交接后来源、多级创作、撤回与通知另接，不能把回执当成营销或实时用权。未注册为 A2A 自动工具。
+**根素材申请切片**：通过签名 HTTP 使用 `/marketing/draft-images/derivative-applications`。申请人 `PUT /requests/{requestId}`，携带源 UUID、明确用途，可选引用自己的原拒绝；此入口没有可信业务用途记录，省略时要求补充。当前管理人 `GET /sources/{source}/pending` 或 `PUT /{applicationId}/decision`，申请人和当前管理人可 `GET /{applicationId}` 读结果。不列或统计创作；拒绝不签发回执，批准没有到期字段。迁移 1160 保存此基础回执。当前根素材管理人可 `PUT /grants/{grantId}/revocation`；随后查询原申请同时返回不可变批准和撤回事实（迁移 1170），重放不新增记录。交接后来源、多级创作和后代通知另接，不能把回执当成营销或实时用权。未注册为 A2A 自动工具。
 
 | 操作 | 作品归属、来源和权限 |
 | --- | --- |

@@ -102,7 +102,9 @@ class DraftImageLibraryTest {
         Path migration = Path.of("sql/migrations/20261207_marketing_publication_library_share_withdrawal.sql");
         if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
         Path derivative = migration.resolveSibling("20261209_marketing_derivative_root_grant.sql");
-        new ResourceDatabasePopulator(new FileSystemResource(migration), new FileSystemResource(derivative)).execute(source);
+        Path revoke = migration.resolveSibling("20261209_marketing_derivative_root_revocation.sql");
+        new ResourceDatabasePopulator(new FileSystemResource(migration), new FileSystemResource(derivative),
+                new FileSystemResource(revoke)).execute(source);
         generatedSource = mock(ReviewedImageArtifacts.class);
         var beans = new StaticListableBeanFactory(Map.of("generatedSource", generatedSource));
         var proxy = new ProxyFactory(new DraftImageLibraryService(jdbc, beans.getBeanProvider(ReviewedImageArtifacts.class)));
@@ -349,6 +351,22 @@ class DraftImageLibraryTest {
         assertThat(count("marketing_derivative_application")).isEqualTo(2);
         assertThat(count("marketing_derivative_decision")).isEqualTo(2);
         assertThat(count("marketing_derivative_root_grant")).isOne();
+        String grantId = json.readTree(granted).at("/data/grant/grantId").textValue();
+        String revoke = base + "/grants/" + grantId + "/revocation";
+        call("PUT", revoke, MEMBER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isForbidden());
+        call("PUT", revoke, OWNER, STORE, List.of(), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isForbidden());
+        call("PUT", revoke, 9L, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isForbidden());
+        String revocation = call("PUT", revoke, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.grant.grantId").value(grantId))
+                .andReturn().getResponse().getContentAsString();
+        call("PUT", revoke, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY)
+                .andExpect(status().isOk()).andExpect(content().json(revocation));
+        get(base + "/" + retryId, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.outcome.grant.grantId").value(grantId))
+                .andExpect(jsonPath("$.data.revocation.grant.grantId").value(grantId));
+        derivativePut(base + "/" + retryId + "/decision", OWNER, STORE, approve).andExpect(status().isOk()).andExpect(content().json(granted));
+        assertThat(count("marketing_derivative_root_grant")).isOne();
+        assertThat(count("marketing_derivative_root_revocation")).isOne();
         assertThat(count("marketing_workflow_draft")).isZero();
     }
 

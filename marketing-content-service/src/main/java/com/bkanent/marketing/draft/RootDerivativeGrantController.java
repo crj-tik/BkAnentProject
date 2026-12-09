@@ -28,6 +28,12 @@ class RootDerivativeGrantController {
         return ok(grants.decide(id, input));
     }
 
+    @PutMapping("/grants/{id}/revocation")
+    ResponseEntity<ApiResponse<RootDerivativeGrantService.Revocation>> revoke(
+            @PathVariable(name = "id") UUID id) {
+        return ok(grants.revoke(id));
+    }
+
     @GetMapping("/{id}")
     ResponseEntity<ApiResponse<RootDerivativeGrantService.View>> get(@PathVariable(name = "id") UUID id) {
         return ok(grants.get(id));
