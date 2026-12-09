@@ -2329,6 +2329,8 @@
 
 **本人首次发布待确认／待扫码清单（2026-12-09）**：`GET /marketing/publication/waiting-plans` 取 Marketing 自身的持久等待阶段与确切冻结引用，用本人、当前账户绑定、期限和同方案账号下无投递尝试过滤。当前图版或冻结许可发生变化只显示需重新核对；不读二维码、不联系渠道、不延长待办、也不授权执行。旧计划缺确切引用、关联重发等不冒充首次发布待办。
 
+**新重发计划的原核对关联（2026-12-09）**：迁移 1250 把通过原核对验权的重发任务和确切未发纠正记录连接起来，随新版计划、确切图版和待确认回执同一事务提交。不用旧 JSON 回填，记录不是关联的新投递尝试，也没有确认或发稿。旧待办继续按原路径恢复，不因本表尚无记录而绕过或改变原验证。
+
 **代码位置**：迁移 1120、`DepartmentPublicationReviewService.markPublished`、`PublicationTargetHistory`、`SupervisedPublicationCoordinator` 的 `PUBLISHED_VERIFIED` 投影。外部 ID 只作为业务证据，不解析网址、不调用渠道验证。
 
 **关联**：LR-223、LR-227、LR-239、KI-336，OpenSpec 4.8。

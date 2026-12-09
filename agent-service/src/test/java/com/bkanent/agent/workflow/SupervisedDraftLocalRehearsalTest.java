@@ -501,6 +501,11 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(resend.path("status").asText()).isEqualTo("WAITING_CONFIRMATION");
             assertThat(resend.path("plan")).isEqualTo(planned.path("plan"));
             assertThat(resend.path("correction")).isEqualTo(correction);
+            var origin = json.createObjectNode().put("runId", resendRun)
+                    .put("correctionId", correction.path("correctionId").textValue())
+                    .put("originalAttemptId", original.path("attemptId").textValue());
+            assertThat(evidence(marketing).path("resendOrigins").valueStream().toList()).containsExactly(origin);
+            assertThat(evidence(marketing).at("/corrections/0/resendAttemptId").isNull()).isTrue();
             assertThat(resend.at("/approval/allowedDecisions/0").asText()).isEqualTo("REPUBLISH");
             assertThat(resend.at("/approval/approvalId")).isNotEqualTo(planned.at("/approval/approvalId"));
             var reuse = click.deepCopy().put("type", "REPUBLISH");
@@ -509,6 +514,7 @@ public class SupervisedDraftLocalRehearsalTest {
             // Prepare is a verified A2A command; an invalid approval does not dispatch any additional one.
             var preparedEvidence = (ObjectNode) afterReview.deepCopy();
             preparedEvidence.put("verifiedTasks", afterReview.path("verifiedTasks").intValue() + 1);
+            preparedEvidence.putArray("resendOrigins").add(origin);
             assertThat(evidence(marketing)).isEqualTo(preparedEvidence);
 
             var republish = json.createObjectNode().put("type", "REPUBLISH")
@@ -545,6 +551,9 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(proof.at("/corrections/0/correctionId")).isEqualTo(correction.path("correctionId"));
             assertThat(proof.at("/corrections/0/attemptId")).isEqualTo(original.path("attemptId"));
             assertThat(proof.at("/corrections/0/resendAttemptId")).isEqualTo(recordedResend.path("attemptId"));
+            assertThat(proof.path("resendOrigins")).hasSize(1);
+            assertThat(proof.at("/resendOrigins/0/originalAttemptId")).isEqualTo(original.path("attemptId"));
+            assertThat(proof.at("/resendOrigins/0/correctionId")).isEqualTo(correction.path("correctionId"));
             assertThat(proof.at("/corrections/0/reason").textValue()).isEqualTo(reason);
             assertThat(proof.path("deliveredArtifacts").asInt()).isEqualTo(2);
             assertThat(proof.at("/payloads/0")).isEqualTo(proof.at("/payloads/1"));

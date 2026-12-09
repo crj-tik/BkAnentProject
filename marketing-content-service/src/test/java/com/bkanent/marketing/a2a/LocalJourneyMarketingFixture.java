@@ -58,7 +58,8 @@ class LocalJourneyMarketingFixture {
                 "20261204_marketing_reviewed_image_artifacts.sql",
                 "20261204_campaign_department_authority.sql", "20261204_marketing_publication_workflow.sql",
                 "20261204_marketing_publication_delivery.sql", "20261204_marketing_publication_review.sql",
-                "20261205_marketing_publication_verification.sql", "20261205_marketing_publication_image_update.sql"}) {
+                "20261205_marketing_publication_verification.sql", "20261205_marketing_publication_image_update.sql",
+                "20261209_marketing_publication_resend_origin.sql"}) {
             populator.addScript(new FileSystemResource(root.resolve("sql/migrations").resolve(migration)));
         }
         populator.execute(jdbc.getDataSource());
@@ -200,6 +201,17 @@ class LocalJourneyMarketingFixture {
                         .put("attemptId", row.getString("attempt_id")).put("previousStatus", row.getString("previous_status"))
                         .put("decision", row.getString("decision")).put("operatorUserId", row.getString("operator_user_id"))
                         .put("reason", row.getString("reason")).put("resendAttemptId", row.getString("resend_id"));
+            });
+            var origins = result.putArray("resendOrigins");
+            jdbc.query("""
+                    SELECT w.run_id,o.correction_id,c.attempt_id
+                    FROM marketing_publication_resend_origin o
+                    JOIN marketing_publication_workflow w ON w.task_id=o.task_id
+                    JOIN marketing_publication_delivery_correction c ON c.correction_id=o.correction_id
+                    ORDER BY w.run_id
+                    """, row -> {
+                origins.addObject().put("runId", row.getString(1)).put("correctionId", row.getString(2))
+                        .put("originalAttemptId", row.getString(3));
             });
             var payloads = result.putArray("payloads");
             for (var submission : channel.submissions()) {

@@ -55,7 +55,8 @@ class LocalPublicationMarketingFixture {
                 new FileSystemResource(migrations.resolve("20261204_marketing_publication_delivery.sql")),
                 new FileSystemResource(migrations.resolve("20261204_marketing_publication_review.sql")),
                 new FileSystemResource(migrations.resolve("20261205_marketing_publication_verification.sql")),
-                new FileSystemResource(migrations.resolve("20261205_marketing_publication_image_update.sql")))
+                new FileSystemResource(migrations.resolve("20261205_marketing_publication_image_update.sql")),
+                new FileSystemResource(migrations.resolve("20261209_marketing_publication_resend_origin.sql")))
                 .execute(jdbc.getDataSource());
         jdbc.execute("""
                 CREATE TABLE marketing_campaign_account (id BIGINT PRIMARY KEY, platform VARCHAR(32),

@@ -199,10 +199,25 @@ public class DepartmentPublicationWorkflow {
         contracts.validateResponse(AGENT, action, VERSION, request, result);
         if (initial && "WAITING_CONFIRM".equals(next.stage())) {
             imageUpdates.recordFrozenPlan(taskId, actor, next.plan());
+            if (resend) recordResendOrigin(taskId, next.plan().path("correction"));
         }
         saveStage(taskId, next, "DONE".equals(next.stage()) ? null : result);
         saveReceipt(key, hash, result);
         return new Admission(result, null);
+    }
+
+    private void recordResendOrigin(String taskId, JsonNode verified) {
+        // This view was built from requireCorrection(), not from a caller's payload. The source
+        // correction and exact attempt version must still match within the same waiting-plan transaction.
+        int inserted = jdbc.update("""
+                INSERT INTO marketing_publication_resend_origin(task_id,correction_id)
+                SELECT ?,c.correction_id FROM marketing_publication_delivery_correction c
+                JOIN marketing_publication_delivery_attempt a ON a.attempt_id=c.attempt_id
+                    AND a.attempt_version=c.attempt_version AND a.status=c.previous_status
+                WHERE c.correction_id=? AND c.attempt_id=? AND c.attempt_version=? AND c.decision='NOT_PUBLISHED'
+                """, taskId, verified.path("correctionId").textValue(), verified.path("attemptId").textValue(),
+                verified.path("attemptVersion").longValue());
+        if (inserted != 1) throw invalid();
     }
 
     private Task lockTask(String taskId, long actor, long department, String run, String session) {
