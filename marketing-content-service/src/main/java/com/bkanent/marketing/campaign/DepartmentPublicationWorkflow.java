@@ -423,7 +423,11 @@ public class DepartmentPublicationWorkflow {
         if (correctionId != null) review().checkCorrectionForLogin(correctionId, channel);
         JsonNode draftRef = plan.at("/approvedDraft/draft/ref");
         var content = port.resolveApprovedContent(draftRef, channel);
-        if (content == null || !plan.path("approvedDraft").equals(content.approvedDraft())) return fail(result, "CONTENT_NOT_APPROVED");
+        if (content == null) {
+            // The channel adapter also rejects stale artifacts. Diagnose an actual upgrade without relaxing that guard.
+            return fail(result, hasNewerFrozenImage(plan) ? "PLAN_VERSION_CONFLICT" : "CONTENT_NOT_APPROVED");
+        }
+        if (!plan.path("approvedDraft").equals(content.approvedDraft())) return fail(result, "CONTENT_NOT_APPROVED");
         if (!currentImages(content, false)) return fail(result, "PLAN_VERSION_CONFLICT");
         if (!task.plan().path("rightIds").equals(json.valueToTree(requireRights(channel, content, draftRef)))) {
             return fail(result, "PUBLICATION_RIGHTS_CHANGED");
@@ -502,6 +506,21 @@ public class DepartmentPublicationWorkflow {
         var claim = delivery.claim(key, Duration.ofSeconds(15)).orElseThrow(DepartmentPublicationWorkflow::invalid);
         var stored = ((ObjectNode) task.plan()).deepCopy().put("deliveryMessage", key.messageId()).put("deliveryCommandHash", hash);
         return new Next("DISPATCHING", stored, task.expiresMs(), new Dispatch(sender, channel, content, facts, claim, hash));
+    }
+
+    private boolean hasNewerFrozenImage(JsonNode plan) {
+        for (var image : plan.at("/approvedDraft/draft/assetRefs")) {
+            // Only report a version conflict when the stored, previously authorized plan has a provably newer pointer.
+            String id = image.path("assetId").textValue();
+            var version = image.path("version");
+            if (id == null || !version.isIntegralNumber() || !version.canConvertToLong() || version.longValue() < 1) continue;
+            if (Boolean.TRUE.equals(jdbc.query("""
+                    SELECT 1 FROM marketing_draft_image_publication WHERE image_uuid=? AND image_revision>?
+                    """, (org.springframework.jdbc.core.ResultSetExtractor<Boolean>) rs -> rs.next(), id, version.longValue()))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean lockCurrentImages(VerifiedPublicationPort.PreparedContent content) {

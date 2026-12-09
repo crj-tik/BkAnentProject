@@ -234,8 +234,7 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(evidence(marketing).path("imageUpgrades").intValue()).isZero();
             Files.createFile(marketing.resolve("publish-fixture-image-v2"));
             var rejected = publicationCommand(publisher, publication, staleRun, "old-click", oldClick);
-            // The actual MCP port filters out stale approved content before the workflow checks the version.
-            assertThat(rejected.path("failureCode").asText()).isEqualTo("CONTENT_NOT_APPROVED");
+            assertThat(rejected.path("failureCode").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
             var afterUpgrade = evidence(marketing);
             assertThat(afterUpgrade.path("imageUpgrades").intValue()).isOne();
             assertThat(afterUpgrade.path("payloads")).isEmpty();

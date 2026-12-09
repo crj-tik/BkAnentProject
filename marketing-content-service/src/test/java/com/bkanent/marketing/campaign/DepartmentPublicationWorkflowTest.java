@@ -97,6 +97,19 @@ class DepartmentPublicationWorkflowTest {
     }
 
     @Test
+    void unavailableApprovedContentWithoutAnImageUpgradeKeepsItsOriginalReason() {
+        configureApprovedContent();
+        var plan = prepare();
+        when(channelPort.resolveApprovedContent(ref(), channel)).thenReturn(null);
+        var click = decision("missing-content", plan, "PUBLISH");
+        var rejected = send(click);
+        assertThat(rejected.at("/payload/code").textValue()).isEqualTo("CONTENT_NOT_APPROVED");
+        assertThat(send(click)).isEqualTo(rejected);
+        verify(channelPort, never()).login(any());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+    }
+
+    @Test
     void aReceiptWriteFailureRollsBackTheFrozenReferencesAndTask() {
         configureApprovedContent();
         jdbc.execute("ALTER TABLE marketing_publication_workflow_receipt ADD CHECK (message_id <> 'request-1')");
