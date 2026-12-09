@@ -101,7 +101,8 @@ class DraftImageLibraryTest {
         jdbc.execute("SET MODE MySQL");
         Path migration = Path.of("sql/migrations/20261207_marketing_publication_library_share_withdrawal.sql");
         if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
-        new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(source);
+        Path derivative = migration.resolveSibling("20261209_marketing_derivative_root_grant.sql");
+        new ResourceDatabasePopulator(new FileSystemResource(migration), new FileSystemResource(derivative)).execute(source);
         generatedSource = mock(ReviewedImageArtifacts.class);
         var beans = new StaticListableBeanFactory(Map.of("generatedSource", generatedSource));
         var proxy = new ProxyFactory(new DraftImageLibraryService(jdbc, beans.getBeanProvider(ReviewedImageArtifacts.class)));
@@ -118,7 +119,10 @@ class DraftImageLibraryTest {
         var workflowProxy = new ProxyFactory(new MarketingDraftWorkflowService(drafts, selections, json,
                 java.time.Clock.systemUTC(), generatedSource));
         workflowProxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
+        var grants = new ProxyFactory(new RootDerivativeGrantService(jdbc, library));
+        grants.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
         mvc = MockMvcBuilders.standaloneSetup(new DraftImageLibraryController(library),
+                new RootDerivativeGrantController((RootDerivativeGrantService) grants.getProxy()),
                 new DraftImageController(candidateLedger, (DraftImageSelectionService) selectionProxy.getProxy(),
                         (MarketingDraftWorkflowService) workflowProxy.getProxy()),
                 new DraftReviewImageController((MarketingDraftWorkflowService) workflowProxy.getProxy()))
@@ -287,6 +291,96 @@ class DraftImageLibraryTest {
 
     private record Withdrawal(UUID id, UUID image, long actor, String previousScope, long previousScopeId,
                               Instant withdrawnAt) { }
+
+    @Test
+    void derivativeRequestAndDecisionArePrivateVersionedAndIdempotent() throws Exception {
+        String base = "/marketing/draft-images/derivative-applications";
+        String imagePath = BASE + "/" + first.imageUuid();
+        var application = json.createObjectNode().put("sourceImageUuid", first.imageUuid().toString())
+                .put("requestedUse", "仅门店内部培训海报");
+        var blank = application.deepCopy().put("requestedUse", "  ");
+        derivativePut(base + "/requests/initial", MEMBER, STORE, blank).andExpect(status().isBadRequest());
+        derivativePut(base + "/requests/initial", MEMBER, STORE, application).andExpect(status().isForbidden());
+        publish(imagePath, first, OWNER).andExpect(status().isOk());
+        scope(imagePath, "STORE", OWNER, STORE).andExpect(status().isOk());
+        derivativePut(base + "/requests/initial", MEMBER, OTHER_STORE, application).andExpect(status().isForbidden());
+        var created = derivativePut(base + "/requests/initial", MEMBER, STORE, application).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn().getResponse().getContentAsString();
+        String id = json.readTree(created).at("/data/applicationId").textValue();
+        derivativePut(base + "/requests/initial", MEMBER, STORE, application).andExpect(status().isOk())
+                .andExpect(content().json(created));
+        derivativePut(base + "/requests/initial", MEMBER, STORE, application.deepCopy().put("requestedUse", "公开广告"))
+                .andExpect(status().isConflict());
+        derivativePut(base + "/requests/expiry", MEMBER, STORE, application.deepCopy().put("expiresAt", "2000-01-01"))
+                .andExpect(status().isBadRequest());
+        get(base + "/sources/" + first.imageUuid() + "/pending", OWNER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].applicationId").value(id));
+        get(base + "/sources/" + first.imageUuid() + "/pending", MEMBER, STORE).andExpect(status().isForbidden());
+        get(base + "/" + id, 9L, STORE).andExpect(status().isForbidden());
+
+        var reject = json.createObjectNode().put("decision", "REJECT").put("reason", "需缩小使用范围");
+        derivativePut(base + "/" + id + "/decision", MEMBER, STORE, reject).andExpect(status().isForbidden());
+        derivativePut(base + "/" + id + "/decision", OWNER, STORE, reject.deepCopy().put("reason", "   "))
+                .andExpect(status().isBadRequest());
+        var refused = derivativePut(base + "/" + id + "/decision", OWNER, STORE, reject).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.grant").doesNotExist()).andReturn().getResponse().getContentAsString();
+        String decisionId = json.readTree(refused).at("/data/decision/decisionId").textValue();
+        derivativePut(base + "/" + id + "/decision", OWNER, STORE, reject).andExpect(status().isOk()).andExpect(content().json(refused));
+        get(base + "/" + id, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.outcome.decision.answer.reason").value("需缩小使用范围"));
+        derivativePut(base + "/requests/unlinked", MEMBER, STORE, application.deepCopy().put("requestedUse", "门店培训"))
+                .andExpect(status().isConflict());
+        var linked = application.deepCopy().put("previousDecisionId", decisionId);
+        derivativePut(base + "/requests/unchanged", MEMBER, STORE, linked).andExpect(status().isConflict());
+        linked.put("requestedUse", "本店新人培训");
+        String retry = derivativePut(base + "/requests/retry", MEMBER, STORE, linked).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String retryId = json.readTree(retry).at("/data/applicationId").textValue();
+        derivativePut(base + "/requests/retry", MEMBER, STORE, linked).andExpect(status().isOk()).andExpect(content().json(retry));
+        derivativePut(base + "/requests/other-retry", MEMBER, STORE, linked).andExpect(status().isConflict());
+        var approve = json.createObjectNode().put("decision", "APPROVE");
+        derivativePut(base + "/" + id + "/decision", OWNER, STORE, approve).andExpect(status().isConflict());
+        String granted = derivativePut(base + "/" + retryId + "/decision", OWNER, STORE, approve).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.grant.granteeUserId").value(Long.toString(MEMBER)))
+                .andExpect(jsonPath("$.data.grant.approvedScopeRef").value(retryId))
+                .andExpect(jsonPath("$.data.grant.upstreamGrants").isEmpty())
+                .andExpect(jsonPath("$.data.grant.expiresAt").doesNotExist()).andReturn().getResponse().getContentAsString();
+        derivativePut(base + "/" + retryId + "/decision", OWNER, STORE, approve).andExpect(status().isOk()).andExpect(content().json(granted));
+        assertThat(count("marketing_derivative_application")).isEqualTo(2);
+        assertThat(count("marketing_derivative_decision")).isEqualTo(2);
+        assertThat(count("marketing_derivative_root_grant")).isOne();
+        assertThat(count("marketing_workflow_draft")).isZero();
+    }
+
+    @Test
+    void derivativeDecisionCannotUseAReplacedSourceOrAChangedManager() throws Exception {
+        String base = "/marketing/draft-images/derivative-applications";
+        String imagePath = BASE + "/" + first.imageUuid();
+        publish(imagePath, first, OWNER).andExpect(status().isOk());
+        scope(imagePath, "STORE", OWNER, STORE).andExpect(status().isOk());
+        var application = json.createObjectNode().put("sourceImageUuid", first.imageUuid().toString()).put("requestedUse", "内部培训");
+        String before = derivativePut(base + "/requests/before", MEMBER, STORE, application).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String id = json.readTree(before).at("/data/applicationId").textValue();
+        byte[] edited = png(0x1a3232);
+        save(imagePath, first, edited, OWNER).andExpect(status().isOk());
+        publish(imagePath, new ImageRef(first.imageUuid(), 2, hash(edited)), OWNER).andExpect(status().isOk());
+        var approve = json.createObjectNode().put("decision", "APPROVE");
+        derivativePut(base + "/" + id + "/decision", OWNER, STORE, approve).andExpect(status().isConflict());
+
+        String next = derivativePut(base + "/requests/after", MEMBER, STORE, application).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String nextId = json.readTree(next).at("/data/applicationId").textValue();
+        jdbc.update("UPDATE marketing_draft_image_publication SET owner_user_id=9 WHERE image_uuid=?", first.imageUuid().toString());
+        derivativePut(base + "/" + nextId + "/decision", OWNER, STORE, approve).andExpect(status().isForbidden());
+        derivativePut(base + "/" + nextId + "/decision", 9L, STORE, approve).andExpect(status().isForbidden());
+        assertThat(count("marketing_derivative_decision")).isZero();
+    }
+
+    private ResultActions derivativePut(String path, long actor, Map<String, Long> scope, com.fasterxml.jackson.databind.JsonNode body)
+            throws Exception {
+        return call("PUT", path, actor, scope, List.of(WRITE), MediaType.APPLICATION_JSON, json.writeValueAsBytes(body));
+    }
 
     @Test
     void signedReviewStatusDistinguishesAnUpgradeFromRevokedVisibilityWithoutWriting() throws Exception {
