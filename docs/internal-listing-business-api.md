@@ -55,7 +55,7 @@ PENDING_REVIEW(待上架) ──上架──> ON_SALE ──确认成交──> 
 
 - 买方输出仅返回 `visibility=BUYER` 且 `status=ACTIVE` 的素材；`PENDING_REVIEW` 待核对行不外露。
 - 产权证/合同类素材为 SENSITIVE：仅具备私有详情权限的调用方可访问；知道存储地址不构成权限。
-- 旧逗号拼接 URL 可经受权入口登记为 `PENDING_REVIEW` 行（幂等），迁移设计见变更目录 [backfill.md](../openspec/changes/implement-internal-listing-business/backfill.md)。
+- 旧逗号拼接 URL 可经受权入口登记为 `PENDING_REVIEW` 行（幂等），迁移设计见变更目录 [backfill.md](../openspec/changes/archive/2026-11-09-implement-internal-listing-business/backfill.md)。
 
 ### 4a. 买方可见搜索与详情
 
@@ -103,4 +103,4 @@ PENDING_REVIEW(待上架) ──上架──> ON_SALE ──确认成交──> 
 
 ## 8. 数据模型与迁移
 
-表结构变更见受管迁移（manifest order 660/670/680/690）：`listing_info` 增量列（owner_customer_id/community_name/district_code/asking_price_yuan/version）+ `listing_asset`/`listing_private_info`/`listing_price_record`/`listing_status_record`/`listing_command_receipt` + `customer_listing_inquiry`/`customer_inquiry_command_receipt` + Auth 咨询操作码。回填与对账设计见变更目录 [backfill.md](../openspec/changes/implement-internal-listing-business/backfill.md)。
+表结构变更见受管迁移（manifest order 660/670/680/690）：`listing_info` 增量列（owner_customer_id/community_name/district_code/asking_price_yuan/version）+ `listing_asset`/`listing_private_info`/`listing_price_record`/`listing_status_record`/`listing_command_receipt` + `customer_listing_inquiry`/`customer_inquiry_command_receipt` + Auth 咨询操作码。回填与对账设计见变更目录 [backfill.md](../openspec/changes/archive/2026-11-09-implement-internal-listing-business/backfill.md)。
