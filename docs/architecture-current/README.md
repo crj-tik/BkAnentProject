@@ -1,6 +1,6 @@
 # 当前架构图集
 
-2026-10-30，根据当前工作区源码生成。描述实现结构，不表示已部署或端到端验收。
+2026-12-09，根据当前工作区源码生成。描述实现结构，不表示已部署或端到端验收。
 
 打开 [图集浏览页](index.html) 查看全部图片。PNG 适合分享，SVG 适合放大与编辑。
 
@@ -26,7 +26,8 @@
 
 - 平台经营分析、门店复盘和知识运营共用一个 A2A Agent，内部能力与 Memory 标识分开授权。
 - 合同与结算业务域已退役；房源比较仍是 Listing 域能力。
-- 营销 publishContent 仅更新本地发布状态。
+- 房源比较使用 `/listings/comparisons`，旧 `/compare/**` 已退役。
+- 旧 Campaign 写路径仅支持模拟，真实发布须经 Supervisor 展示冻结计划并由人工确认；`/promotions/**` 保留给尚未迁移的客户端。
 - 媒体消费者实际生成图片，不是完整视频生成链路。
 - 外部发布、邮件和媒体 Provider 受集成模式约束，不能因本地模拟成功认定真实集成可用。
 
@@ -55,11 +56,14 @@
 - [`listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonService.java`](../../listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonService.java)
 - [`listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonReportStore.java`](../../listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonReportStore.java)
 - [`listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonPdfService.java`](../../listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonPdfService.java)
-- [`listing-master-service/src/main/java/com/bkanent/listing/controller/ListingComparisonLegacyController.java`](../../listing-master-service/src/main/java/com/bkanent/listing/controller/ListingComparisonLegacyController.java)
+- [`listing-master-service/src/main/java/com/bkanent/listing/controller/ListingComparisonController.java`](../../listing-master-service/src/main/java/com/bkanent/listing/controller/ListingComparisonController.java)
 ### 营销内容 Agent｜执行流程
 - [`marketing-content-service/src/main/java/com/bkanent/marketing/a2a/MarketingOfficialA2aAgent.java`](../../marketing-content-service/src/main/java/com/bkanent/marketing/a2a/MarketingOfficialA2aAgent.java)
 - [`marketing-content-service/src/main/java/com/bkanent/marketing/a2a/A2aSupervisorContextInterceptor.java`](../../marketing-content-service/src/main/java/com/bkanent/marketing/a2a/A2aSupervisorContextInterceptor.java)
 - [`marketing-content-service/src/main/java/com/bkanent/marketing/tool/MarketingTools.java`](../../marketing-content-service/src/main/java/com/bkanent/marketing/tool/MarketingTools.java)
+- [`marketing-content-service/src/main/java/com/bkanent/marketing/campaign/CampaignLifecycleService.java`](../../marketing-content-service/src/main/java/com/bkanent/marketing/campaign/CampaignLifecycleService.java)
+- [`marketing-content-service/src/main/java/com/bkanent/marketing/campaign/DepartmentPublicationWorkflow.java`](../../marketing-content-service/src/main/java/com/bkanent/marketing/campaign/DepartmentPublicationWorkflow.java)
+- [`agent-service/src/main/java/com/bkanent/agent/workflow/SupervisedPublicationCoordinator.java`](../../agent-service/src/main/java/com/bkanent/agent/workflow/SupervisedPublicationCoordinator.java)
 ### 媒体素材 Agent｜执行流程
 - [`media-worker-service/src/main/java/com/bkanent/media/a2a/MediaOfficialA2aAgent.java`](../../media-worker-service/src/main/java/com/bkanent/media/a2a/MediaOfficialA2aAgent.java)
 - [`media-worker-service/src/main/java/com/bkanent/media/a2a/A2aSupervisorContextInterceptor.java`](../../media-worker-service/src/main/java/com/bkanent/media/a2a/A2aSupervisorContextInterceptor.java)

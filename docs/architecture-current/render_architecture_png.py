@@ -70,7 +70,7 @@ def render():
     text(d, (82, 38), '房地产中台多 Agent 系统｜当前代码架构', 46, NAVY, True)
     text(d, (84, 104), '分层视图：访问入口 → Supervisor 编排 → 领域 Agent → 业务服务 → 数据与基础设施', 25, MUTED)
     text(d, (W-90, 48), 'PNG 架构图', 22, BLUE, True, 'ra')
-    text(d, (W-90, 92), '2026-10-30', 18, MUTED, False, 'ra')
+    text(d, (W-90, 92), '2026-12-09', 18, MUTED, False, 'ra')
 
     section(d, 205, 205, '1 访问与接入层', BLUE)
     box(d, 130, 275, 560, 90, '业务前端 / API 调用方', 'HTTP 请求 · SSE 订阅', BLUE, 22)
@@ -143,7 +143,7 @@ def render():
 
     # Footer notes, kept inside image so it remains self-contained.
     d.rounded_rectangle((70, 1710, W-70, 1775), radius=12, fill='#FFFFFF', outline='#D7E1EC', width=2)
-    text(d, (100, 1727), '实现边界：房源比较属于 Listing；官方子 Agent 直接绑定领域本地 @Tool；营销 publishContent 当前更新本地状态；媒体 Worker 当前生成图片素材；外部 Provider 是否可用由集成模式与配置决定。', 17, MUTED)
+    text(d, (100, 1727), '实现边界：房源比较归 Listing；旧 Campaign 写路径仅模拟，真实发布须经 Supervisor 人工确认；媒体 Worker 生成图片；源码图不代表渠道验收。', 17, MUTED)
     path = OUT / 'architecture-overview.png'
     im.save(path, 'PNG', optimize=True)
     # JPEG copy is useful for systems that preview JPG more reliably than PNG.

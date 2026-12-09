@@ -64,11 +64,11 @@ AGENTS = [
   '房源工具未直接调用 Milvus；向量混合检索是 agent-service 的独立 RAG 能力。'),
  ('marketing','营销内容','marketing-content-service','marketing','Marketing',
   '房源 / 文案需求 / 平台\n可选图片与视频 URL',
-  'createMarketingContent\nsearchContents / publishContent\n创建、检索或更新发布状态',
-  'MarketingAssetService\n文案由模型生成后作为工具参数\n维护内容记录与发布状态',
-  'MySQL 内容与素材关联\n检索可用 Elasticsearch\nES 异常或关闭可回退 MySQL',
-  'contentId / 内容详情 / 状态\n回传任务结果供后续步骤使用',
-  'publishContent 仅更新本地状态，不调用真实发布平台；推广生命周期由 Marketing 域管理。'),
+  '创建或查询营销内容\nprepareMarketingCampaign 准备计划\n不能代替人工确认',
+  '旧 Campaign 写路径仅模拟\n受控发布由 Supervisor 显式确认\n经 A2A 委托同一营销域',
+  '冻结稿件、图版与渠道账号\n投递前核对授权和绑定版本\n先落尝试记录再投递',
+  '内容详情、计划或发布回执\n区分成功、失败与结果未知',
+  '真实渠道须走受控发布；扫码只恢复登录，原确认人仍须再次点击。模拟回执不证明真实发布。'),
  ('media','媒体素材','media-worker-service','media','Media',
   'listingId + prompt\n或已有媒体 taskId',
   'submitMediaTask / getTaskResult\n提交任务或查询结果\n提交后返回可跟踪的任务 ID',
@@ -106,6 +106,10 @@ for key,cn,module,pkg,cls,inp,tool,svc,data,result,note in AGENTS:
     base=f'{module}/src/main/java/com/bkanent/{pkg}'
     sources = [f'{base}/a2a/{cls}OfficialA2aAgent.java',
                f'{base}/a2a/A2aSupervisorContextInterceptor.java', f'{base}/tool/{cls}Tools.java']
+    if key == 'marketing':
+        sources += [f'{base}/campaign/CampaignLifecycleService.java',
+                    f'{base}/campaign/DepartmentPublicationWorkflow.java',
+                    'agent-service/src/main/java/com/bkanent/agent/workflow/SupervisedPublicationCoordinator.java']
     if key == 'platform-operations':
         sources = [
             'platform-operations-service/src/main/java/com/bkanent/platform/a2a/PlatformAgentConfiguration.java',
@@ -131,22 +135,22 @@ for key,cn,module,pkg,cls,inp,tool,svc,data,result,note in AGENTS:
 
 graph('04-listing-comparison','房源比较｜Listing 子能力','listing-master-service · Listing Agent 的版本化比较能力',[
  n('01  接收比较请求','稳定 listingRef、预期 revision\n及签名 actor / 操作上下文'),
- n('02  Listing Agent','A2A listing-agent\n按请求选择 listing-comparison','purple'),
+ n('02  当前比较入口','/listings/comparisons HTTP\n或 Listing 域工具','purple'),
  n('03  授权与来源解析','校验 compare.report.create\n解析每个引用的可信来源'),
  n('04  批量读取快照','按 sourceId 批量读取当前房源\n保留 source revision 与 dataMode','green'),
  n('05  版本与完整性复核','比较 revision、contentHash、单位\n拒绝过期或来源不完整的输入','orange'),
  n('06  确定性比较','ListingComparisonService\n计算指标、差异与摘要'),
  n('07  owner-scoped 报告','ListingComparisonReportStore\n按 actor 持久化 JSON / PDF','green'),
  n('08  历史与 PDF 读取','再次校验当前 owner、来源\n与 compare.report.read.own'),
- n('09  兼容响应','Listing API / PDF\n旧 /compare/** 由 Listing DTO 承接','purple')],
- ['房源比较是 Listing 域能力，不是独立 A2A Agent、MCP server 或 Dubbo provider。',
-  '旧 Long ID 兼容入口只映射为 legacy-local；匿名分享不恢复。'],
+ n('09  报告响应','Listing 比较报告 / PDF\n按 reportId 读取','purple')],
+ ['房源比较属于 Listing，域工具仍受各自授权和来源校验约束。',
+  '旧 /compare/** 入口已移除；保留内部 legacy-local 来源，不提供匿名分享。'],
  ['listing-master-service/src/main/java/com/bkanent/listing/a2a/ListingOfficialA2aAgent.java',
   'listing-master-service/src/main/java/com/bkanent/listing/tool/ListingTools.java',
   'listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonService.java',
   'listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonReportStore.java',
   'listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonPdfService.java',
-  'listing-master-service/src/main/java/com/bkanent/listing/controller/ListingComparisonLegacyController.java'])
+  'listing-master-service/src/main/java/com/bkanent/listing/controller/ListingComparisonController.java'])
 
 graph('11-approval-resume','审批与恢复｜暂停、决策、继续','审批是 Supervisor Graph 的控制节点；与外部业务 Provider 的执行状态分开',[
  n('ROUTE 判定需审批','规划结果 requireApproval\n进入 APPROVAL_GATE','purple'),
@@ -234,7 +238,7 @@ graph('16-system-overview','全系统总览｜房地产中台多 Agent 系统','
  n('配置与公共基础','Nacos：配置与服务发现\ncommon：公共 DTO / RPC 契约\ncommon-config-manager：配置支持')],
  ['实线为主要业务调用，虚线为支撑关系；下方与左侧是配套能力，不代表顺序执行。',
   '合同与结算业务域已退役；平台经营分析、复盘和知识运营由统一服务承载。',
-  '当前实现边界：发布状态更新不等于外部发布；媒体 Worker 生成图片；图基于源码而非运行环境验收。'],
+  '当前实现边界：旧 Campaign 写路径仅模拟；真实发布走 Supervisor 人工确认；图不代表部署验收。'],
  ['pom.xml','agent-service/src/main/java/com/bkanent/agent/orchestration/SupervisorToolLoopGraph.java','nacos/agent-service.yaml','memory-service/src/main/java/com/bkanent/memory/controller/MemoryController.java'],
  [(0,1,'HTTP'),(1,2,'官方 A2A'),(2,3,'本地工具'),(3,4,'读写 / 集成')])
 
@@ -312,7 +316,7 @@ def render(g):
     for note in g['notes']:
         for t in wrap('• '+note,font(20),1570):txt(112,y,t,20,MUTED);y+=27
     assert y<=1152,(g['slug'],'note overflow',y)
-    txt(90,1171,'BK AGENT  /  CURRENT CODE ARCHITECTURE  /  2026-10-30',17,MUTED)
+    txt(90,1171,'BK AGENT  /  CURRENT CODE ARCHITECTURE  /  2026-12-09',17,MUTED)
     txt(1475,1171,g['slug'].split('-')[0]+f' / {len(GRAPHS)}',17,MUTED)
     svg.append('</svg>')
     im.save(OUT/(g['slug']+'.png'))
@@ -331,10 +335,10 @@ def main():
               'source_sha256':{p:hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for g in GRAPHS for p in g['sources']}}
     (OUT/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
     cards='<article><h2>高清分层架构图｜PNG</h2><a href="architecture-overview.png"><img loading="lazy" src="architecture-overview.png" alt="房地产中台多 Agent 系统当前代码架构"></a><p><a href="architecture-overview.png">PNG</a> · <a href="architecture-overview.jpg">JPG</a></p></article>'+''.join(f'<article><h2>{escape(g["title"])}</h2><a href="{g["slug"]}.svg"><img loading="lazy" src="{g["slug"]}.png" alt="{escape(g["title"])}"></a><p><a href="{g["slug"]}.png">PNG</a> · <a href="{g["slug"]}.svg">SVG 可缩放</a></p></article>' for g in GRAPHS)
-    (OUT/'index.html').write_text('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>房地产中台架构图集</title><style>body{margin:40px auto;max-width:1440px;padding:0 24px;background:#f3f6fa;color:#142b45;font-family:Microsoft YaHei,sans-serif}article{margin:40px 0}img{width:100%;border-radius:14px}a{color:#336ddd}p{line-height:1.8}</style><h1>房地产中台 · 当前架构图集</h1><p>2026-10-30 · 高清 PNG 架构图 + '+str(len(GRAPHS))+' 张流程图 · 根据当前工作区源码梳理。架构图可直接打开或下载；流程图同时提供 PNG 与 SVG。此图集不代表部署验收结果。</p>'+cards+'</html>',encoding='utf-8')
+    (OUT/'index.html').write_text('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>房地产中台架构图集</title><style>body{margin:40px auto;max-width:1440px;padding:0 24px;background:#f3f6fa;color:#142b45;font-family:Microsoft YaHei,sans-serif}article{margin:40px 0}img{width:100%;border-radius:14px}a{color:#336ddd}p{line-height:1.8}</style><h1>房地产中台 · 当前架构图集</h1><p>2026-12-09 · 高清 PNG 架构图 + '+str(len(GRAPHS))+' 张流程图 · 根据当前工作区源码梳理。架构图可直接打开或下载；流程图同时提供 PNG 与 SVG。此图集不代表部署验收结果。</p>'+cards+'</html>',encoding='utf-8')
     rows='\n'.join(f'| {g["title"]} | [PNG]({g["slug"]}.png) | [SVG]({g["slug"]}.svg) |' for g in GRAPHS)
     sources='\n'.join(f'### {g["title"]}\n'+ '\n'.join(f'- [`{p}`](../../{p})' for p in g['sources']) for g in GRAPHS)
-    (OUT/'README.md').write_text('# 当前架构图集\n\n2026-10-30，根据当前工作区源码生成。描述实现结构，不表示已部署或端到端验收。\n\n打开 [图集浏览页](index.html) 查看全部图片。PNG 适合分享，SVG 适合放大与编辑。\n\n| 图 | 位图 | 矢量图 |\n|---|---|---|\n'+rows+'\n\n## 重要实现边界\n\n- 平台经营分析、门店复盘和知识运营共用一个 A2A Agent，内部能力与 Memory 标识分开授权。\n- 合同与结算业务域已退役；房源比较仍是 Listing 域能力。\n- 营销 publishContent 仅更新本地发布状态。\n- 媒体消费者实际生成图片，不是完整视频生成链路。\n- 外部发布、邮件和媒体 Provider 受集成模式约束，不能因本地模拟成功认定真实集成可用。\n\n## 复现\n\n使用安装 Pillow 的 Python 运行 `python docs/architecture-current/generate.py`。脚本使用 Windows 微软雅黑字体，并检查文本是否溢出。`manifest.json` 记录图内容、参考文件 SHA-256 及生成时 HEAD；HEAD 不代表工作区没有未提交修改。\n\n## 源码依据\n\n'+sources+'\n',encoding='utf-8')
+    (OUT/'README.md').write_text('# 当前架构图集\n\n2026-12-09，根据当前工作区源码生成。描述实现结构，不表示已部署或端到端验收。\n\n打开 [图集浏览页](index.html) 查看全部图片。PNG 适合分享，SVG 适合放大与编辑。\n\n| 图 | 位图 | 矢量图 |\n|---|---|---|\n'+rows+'\n\n## 重要实现边界\n\n- 平台经营分析、门店复盘和知识运营共用一个 A2A Agent，内部能力与 Memory 标识分开授权。\n- 合同与结算业务域已退役；房源比较仍是 Listing 域能力。\n- 房源比较使用 `/listings/comparisons`，旧 `/compare/**` 已退役。\n- 旧 Campaign 写路径仅支持模拟，真实发布须经 Supervisor 展示冻结计划并由人工确认；`/promotions/**` 保留给尚未迁移的客户端。\n- 媒体消费者实际生成图片，不是完整视频生成链路。\n- 外部发布、邮件和媒体 Provider 受集成模式约束，不能因本地模拟成功认定真实集成可用。\n\n## 复现\n\n使用安装 Pillow 的 Python 运行 `python docs/architecture-current/generate.py`。脚本使用 Windows 微软雅黑字体，并检查文本是否溢出。`manifest.json` 记录图内容、参考文件 SHA-256 及生成时 HEAD；HEAD 不代表工作区没有未提交修改。\n\n## 源码依据\n\n'+sources+'\n',encoding='utf-8')
     print(f'Generated {len(GRAPHS)} PNG + {len(GRAPHS)} SVG diagrams, index and source manifest.')
 
 if __name__=='__main__':main()
