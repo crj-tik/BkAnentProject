@@ -1,0 +1,71 @@
+package com.bkanent.marketing.controller;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.model.ApiResponse;
+import com.bkanent.common.rag.RagException;
+import com.bkanent.marketing.draft.TradeMarketingDraftService;
+import java.io.IOException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/marketing/drafts/v2/trade")
+public class TradeMarketingDraftController {
+    private final TradeMarketingDraftService drafts;
+    private final ObjectReader inputReader;
+
+    public TradeMarketingDraftController(TradeMarketingDraftService drafts, ObjectMapper mapper) {
+        this.drafts = drafts;
+        this.inputReader = mapper.readerFor(TradeMarketingDraftService.SaveRequest.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+    }
+
+    @PostMapping
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.DraftView>> save(@RequestBody JsonNode input) {
+        if (input == null || !input.isObject()) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        TradeMarketingDraftService.SaveRequest request;
+        try {
+            request = inputReader.readValue(input);
+        } catch (IOException invalid) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.save(request)));
+    }
+
+    @GetMapping("/{draftId}")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.DraftView>> read(
+            @PathVariable(name = "draftId") String id) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.read(id, null)));
+    }
+
+    @GetMapping("/{draftId}/revisions/{revision}")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.DraftView>> revision(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "revision") long revision) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.read(id, revision)));
+    }
+
+    @ExceptionHandler(AuthzException.class)
+    ResponseEntity<ApiResponse<Void>> auth(AuthzException error) {
+        return ResponseEntity.status(error.code().httpStatus()).cacheControl(CacheControl.noStore())
+                .body(ApiResponse.fail(error.code().name(), "无法保存或读取该草稿"));
+    }
+
+    @ExceptionHandler(RagException.class)
+    ResponseEntity<ApiResponse<Void>> source(RagException error) {
+        int status = switch (error.code()) {
+            case INVALID_ARGUMENT -> 400;
+            case AUTHENTICATION_FAILED, AUTHENTICATION_EXPIRED -> 401;
+            case FORBIDDEN -> 403;
+            case SOURCE_VERSION_CONFLICT -> 409;
+            default -> 503;
+        };
+        return ResponseEntity.status(status).cacheControl(CacheControl.noStore())
+                .body(ApiResponse.fail(error.code().name(), "当前房源用途未通过复核，没有保存草稿"));
+    }
+}

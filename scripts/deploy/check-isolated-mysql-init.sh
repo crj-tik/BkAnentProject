@@ -434,6 +434,33 @@ SQL
         printf '%s\n' 'Verified confirmed transfer binds the exact evidence, reports actual transfer time and retains the hold.'
     fi
 fi
+if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-draft-20261209-v1' <<<"$expected"; then
+    trade_draft="$(mysql <<'SQL'
+START TRANSACTION;
+SET @trade_draft='mtd-00000000-0000-4000-8000-000000000001';
+INSERT INTO bk_marketing.marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
+VALUES (@trade_draft,42,'legacy-local','11','SHOWCASE',1);
+INSERT INTO bk_marketing.marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,source_system,
+    source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
+VALUES (@trade_draft,1,42,'synthetic-sample',UNHEX(REPEAT('a',64)),'legacy-local','11','SHOWCASE','listing-v5',
+    CONCAT('signing-approval:',REPEAT('b',64)),'internal','synthetic',UNHEX(REPEAT('c',64)),1);
+SELECT actor_user_id INTO @draft_actor FROM bk_marketing.marketing_trade_draft WHERE draft_id=@trade_draft FOR UPDATE;
+UPDATE bk_marketing.marketing_trade_draft SET current_revision=2,marketing_use='COMPLETED_CASE'
+WHERE draft_id=@trade_draft AND actor_user_id=@draft_actor AND current_revision=1;
+INSERT INTO bk_marketing.marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,source_system,
+    source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
+VALUES (@trade_draft,2,42,'synthetic-case',UNHEX(REPEAT('d',64)),'legacy-local','11','COMPLETED_CASE','listing-v6',
+    CONCAT('transfer-completion:',REPEAT('e',64)),'internal','synthetic',UNHEX(REPEAT('f',64)),2);
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_revision WHERE draft_id=@trade_draft AND actor_user_id=42;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_revision WHERE draft_id=@trade_draft AND actor_user_id=43;
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft WHERE content_id=@trade_draft;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft WHERE draft_id=@trade_draft;
+SQL
+)"
+    [ "$trade_draft" = "$(printf '2\n0\n0\n0')" ] || { echo 'Trade draft did not preserve owned revisions independently of v1' >&2; exit 1; }
+    printf '%s\n' 'Verified trade draft v2 preserves private revisions independently of legacy draft roots.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

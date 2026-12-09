@@ -1,0 +1,221 @@
+package com.bkanent.marketing.campaign;
+
+import com.bkanent.common.authz.*;
+import com.bkanent.common.listing.ListingMarketingCandidatePage;
+import com.bkanent.common.rag.*;
+import com.bkanent.common.rpc.ListingBusinessSourceRpcService;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.marketing.controller.TradeMarketingDraftController;
+import com.bkanent.marketing.draft.TradeMarketingDraftService;
+import com.bkanent.marketing.service.MarketingCandidateReadClient;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.h2.jdbcx.JdbcDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.*;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+class TradeMarketingDraftHttpTest {
+    private static final String PATH = "/marketing/drafts/v2/trade";
+    private static final String TOKEN = "test-token";
+    private static final String SECRET = "test-only-marketing-trade-draft-signing-key";
+    private static final List<String> OPS = List.of("listing.read", "marketing.draft.write.own");
+    private final ObjectMapper json = new ObjectMapper();
+    private final ListingBusinessSourceRpcService listings = mock(ListingBusinessSourceRpcService.class);
+    private KeyPair authority;
+    private JdbcDataSource database;
+    private JdbcTemplate jdbc;
+    private MockMvc mvc;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        database = new JdbcDataSource();
+        database.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
+        database.setUser("sa");
+        jdbc = new JdbcTemplate(database);
+        var migration = Path.of("sql/migrations/20261209_marketing_trade_draft.sql");
+        if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+        new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
+        var client = new MarketingCandidateReadClient("trade-key", SECRET);
+        ReflectionTestUtils.setField(client, "listings", listings);
+        var service = new TradeMarketingDraftService(jdbc, new DataSourceTransactionManager(database), client);
+        mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, json))
+                .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                        Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
+        when(listings.checkMarketingCandidate(any(), any())).thenAnswer(call -> {
+            RagContextAuthorizedMarketingCandidateCheckRequest request = call.getArgument(0);
+            RagAuthEnvelope envelope = call.getArgument(1);
+            assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+            RagRequestSigner.verify(envelope, RagCanonicalHash.requestHash(request), "listing-master-service", RagOperation.READ,
+                    request.requestId(), null, new RagSigningKey("trade-key", "marketing-content-service", null,
+                            Set.of(RagOperation.READ), SECRET.getBytes(StandardCharsets.UTF_8)), Instant.now());
+            assertEquals(request.authorizationContext().actorId(), envelope.actorId());
+            var input = request.input();
+            return new ListingMarketingCandidatePage.Item(input.listingRef(),
+                    "SHOWCASE".equals(input.marketingUse()) ? "ON_SALE" : "SOLD", input.marketingUse(),
+                    input.expectedListingVersion(), Instant.EPOCH.toString(), input.expectedBasisRef());
+        });
+    }
+
+    @AfterEach
+    void close() { if (jdbc != null) jdbc.execute("SHUTDOWN"); }
+
+    @Test
+    void scopedShowcaseAndCompletedCaseArePrivateDraftVersionsWithoutLegacyApproval() throws Exception {
+        var original = body("sample", null, 0, "SHOWCASE", "listing-v5");
+        var first = saved(post(original, "42", OPS));
+        String id = first.path("draftId").asText();
+        assertTrue(id.startsWith("mtd-"));
+        assertEquals("DRAFT", first.path("status").asText());
+        assertFalse(first.path("publishable").asBoolean(true));
+        assertTrue(first.path("body").asText().contains("不接受购买咨询或带看预约"));
+        assertFalse(first.has("reviewId"));
+        assertFalse(first.has("publishPlan"));
+        assertEquals(1, first.path("revision").asInt());
+
+        var completed = body("case", id, 1, "COMPLETED_CASE", "listing-v6");
+        var second = saved(post(completed, "42", OPS));
+        assertEquals(id, second.path("draftId").asText());
+        assertEquals(2, second.path("revision").asInt());
+        assertEquals("COMPLETED_CASE", second.path("marketingUse").asText());
+        assertTrue(second.path("body").asText().contains("已完成过户，不在售"));
+        assertTrue(second.path("contentDigest").asText().matches("[a-f0-9]{64}"));
+        assertNotEquals(first.path("contentDigest"), second.path("contentDigest"));
+        assertEquals(first, saved(post(original, "42", OPS)));
+        assertEquals(second, saved(post(completed, "42", OPS)));
+        assertEquals(2, count("marketing_trade_draft_revision"));
+        assertEquals(1, count("marketing_trade_draft"));
+
+        var current = mvc.perform(signed(HttpMethod.GET, PATH + "/" + id, "", "42", OPS))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn();
+        assertEquals(second, json.readTree(current.getResponse().getContentAsString()).path("data"));
+        var history = mvc.perform(signed(HttpMethod.GET, PATH + "/" + id + "/revisions/1", "", "42", OPS))
+                .andExpect(status().isOk()).andReturn();
+        assertEquals(first, json.readTree(history.getResponse().getContentAsString()).path("data"));
+        verify(listings, times(2)).checkMarketingCandidate(any(), any());
+        mvc.perform(post(body("downgrade", id, 2, "SHOWCASE", "listing-v5"), "42", OPS)).andExpect(status().isConflict());
+        mvc.perform(signed(HttpMethod.POST, PATH + "/" + id + "/publish", "{}", "42", OPS)).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void rejectsWrongOwnerLegacyDraftArbitraryBodyAndStaleOrUnavailableSource() throws Exception {
+        var first = saved(post(body("own", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = first.path("draftId").asText();
+        mvc.perform(signed(HttpMethod.GET, PATH + "/" + id, "", "43", OPS)).andExpect(status().isForbidden());
+        mvc.perform(post(body("other-owner", id, 1, "COMPLETED_CASE", "listing-v6"), "43", OPS)).andExpect(status().isForbidden());
+        mvc.perform(post(body("legacy", "mwd-" + UUID.randomUUID(), 1, "SHOWCASE", "listing-v5"), "42", OPS))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post(body("ordinary", null, 0, "FOR_SALE", "listing-v5"), "42", OPS)).andExpect(status().isBadRequest());
+        mvc.perform(post(body("raw", null, 0, "SHOWCASE", "listing-v5").replace("\"requestId\"", "\"title\":\"for sale now\",\"requestId\""),
+                "42", OPS)).andExpect(status().isBadRequest());
+        mvc.perform(post(body("no-write", null, 0, "SHOWCASE", "listing-v5"), "42", List.of("listing.read")))
+                .andExpect(status().isForbidden());
+        verify(listings, times(1)).checkMarketingCandidate(any(), any());
+
+        doThrow(new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(post(body("stale", id, 1, "SHOWCASE", "listing-v5"), "42", OPS)).andExpect(status().isConflict());
+        doThrow(new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(post(body("offline", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS)).andExpect(status().isServiceUnavailable());
+        assertEquals(1, count("marketing_trade_draft"));
+        assertEquals(1, count("marketing_trade_draft_revision"));
+    }
+
+    @Test
+    void simultaneousExactCreationCreatesOneParentAndReturnsOneOriginalReceipt() throws Exception {
+        var pool = Executors.newFixedThreadPool(2);
+        var ready = new CyclicBarrier(2);
+        try {
+            var body = body("simultaneous", null, 0, "SHOWCASE", "listing-v5");
+            Callable<JsonNode> action = () -> {
+                ready.await(5, TimeUnit.SECONDS);
+                return saved(post(body, "42", OPS));
+            };
+            var a = pool.submit(action);
+            var b = pool.submit(action);
+            assertEquals(a.get(12, TimeUnit.SECONDS), b.get(12, TimeUnit.SECONDS));
+            assertEquals(1, count("marketing_trade_draft"));
+            assertEquals(1, count("marketing_trade_draft_revision"));
+            mvc.perform(post(body("simultaneous", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS))
+                    .andExpect(status().isConflict());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private JsonNode saved(MockHttpServletRequestBuilder request) throws Exception {
+        return json.readTree(mvc.perform(request).andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andReturn().getResponse().getContentAsString()).path("data");
+    }
+
+    private String body(String key, String draft, long revision, String use, String version) {
+        var node = json.createObjectNode().put("requestId", key).put("expectedRevision", revision);
+        if (draft != null) node.put("draftId", draft);
+        var candidate = node.putObject("candidate").put("marketingUse", use).put("expectedListingVersion", version)
+                .put("expectedBasisRef", (switch (use) {
+                    case "SHOWCASE" -> "signing-approval:";
+                    case "COMPLETED_CASE" -> "transfer-completion:";
+                    default -> "listing-snapshot:";
+                }) + "c".repeat(64));
+        candidate.putObject("listingRef").put("sourceSystem", "legacy-local").put("sourceId", "10");
+        return node.toString();
+    }
+
+    private long count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Long.class); }
+
+    private MockHttpServletRequestBuilder post(String body, String actor, List<String> ops) {
+        return signed(HttpMethod.POST, PATH, body, actor, ops);
+    }
+
+    private MockHttpServletRequestBuilder signed(HttpMethod method, String path, String body, String actor, List<String> ops) {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        long now = Instant.now().getEpochSecond();
+        byte[] random = new byte[32];
+        new java.security.SecureRandom().nextBytes(random);
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+        String digest = AuthzCanonicalHash.bodyHash(bytes);
+        var binding = new RequestBinding("gateway", "marketing-content-service", method.name(), path, path,
+                List.of(), UUID.randomUUID().toString(), null, null, digest, digest, nonce, now, now + 60);
+        var ids = Map.of("BROKER", 41L);
+        var snap = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, ops, null, ids,
+                AuthzContract.ALGORITHM, "issuer", null), authority.getPrivate());
+        String hash = AuthzCanonicalHash.snapshotHash(snap);
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, hash, ops, "marketing-content-service",
+                binding.requestId(), null, null, digest, AuthzCanonicalHash.resolveRequestHash(TOKEN, binding),
+                nonce, now, now + 60, now + 300, ids, AuthzContract.ALGORITHM, "issuer", null), authority.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE, hash,
+                now, now + 20, nonce, AuthzContract.ALGORITHM, "issuer", null), authority.getPrivate());
+        return request(method, path).contentType(MediaType.APPLICATION_JSON).content(bytes).header("Authorization", "Bearer " + TOKEN)
+                .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
+                .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snap, context, freshness)));
+    }
+}

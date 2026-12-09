@@ -2546,3 +2546,11 @@
 **根因**：候选页可被缓存，房源也可能在浏览和使用之间签约、完成过户、撤回或改价。旧 1.0 根语义是“当前可售”，不能强行复用为其他用途。点复核也不等同草稿批准、素材授权或允许发布。
 
 **代码位置与关联**：`LegacyLocalListingSourceAdapter.readWorkflowSnapshot/checkMarketingCandidate`、`ListingBusinessSourceRpcService.checkMarketingCandidate`、`MarketingCandidateReadClient.check`、LR-264、主变更 2.4/3.2/3.3。前端/原任务改稿、素材权及发布流仍未接入。
+
+## LR-266 样板和案例首段单独保存私人草稿，不与旧审核或发布互通
+
+**结论**：营销域独立 v2 草稿实际保存前调用签名候选点复核。只接受可复核的同一房源样板/案例，固定非可售、不可约的内部文字，不接受客户端标题、正文、原件或图。owner 回读原版及当前版本；从样板改为已成交案例建立新版本及材料指纹，不继承旧审核。表、ID 前缀和接口与旧在售草稿审批与外发完全隔离。
+
+**根因**：采用旧 1.0 草稿根或保留旧批准会把仍在售语义、图片许可或渠道权限错误转给样板/案例。先核验再存可恢复草稿，但跨服务核验和本地提交并非原子批准；将来送审或外发前必须独立再次核验来源和逐项素材权。重试只读本人原保存回执，未批准的草稿从不标可发布。
+
+**代码位置与关联**：`TradeMarketingDraftService`、`TradeMarketingDraftController`、迁移 1480、LR-264/265、KI-276/277、主变更 2.4/3.2/3.3。未接 Supervisor/Studio、旧在售原任务改稿、送审、图片或外部渠道。
