@@ -2325,6 +2325,8 @@
 
 **本人结果待核实清单（2026-12-09）**：`GET /marketing/publication/unverified-attempts` 从投递账本按本人、部门和当前确切小红书账号绑定分页。仅考虑结果未知的原始尝试；同次同版本已有正向核实或未发核对即从此清单排除，其他版本证据不覆盖。返回原尝试、回执、方案与内容版本、回执记录时间；不视作发布时间，不改写回执，查询与重发严格分开。
 
+**本人已核实未发且未关联后续尝试（2026-12-09）**：`GET /marketing/publication/unlinked-not-published` 仅从确切尝试的未发纠正和原回执投影；有任何新尝试关联该纠正即不再列出，不能因为新尝试失败而复用旧确认。证据冲突时不显示为未发工作；列表本身不证明有可执行计划，不代替权限、当前图版或新人工确认。
+
 **代码位置**：迁移 1120、`DepartmentPublicationReviewService.markPublished`、`PublicationTargetHistory`、`SupervisedPublicationCoordinator` 的 `PUBLISHED_VERIFIED` 投影。外部 ID 只作为业务证据，不解析网址、不调用渠道验证。
 
 **关联**：LR-223、LR-227、LR-239、KI-336，OpenSpec 4.8。

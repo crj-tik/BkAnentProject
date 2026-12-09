@@ -319,7 +319,33 @@ class PublicationRightsDispositionLedgerTest {
         assertThat(attemptStatus(first)).isEqualTo("OUTCOME_UNKNOWN");
         assertThat(attemptStatus(second)).isEqualTo("OUTCOME_UNKNOWN");
 
+        String correctedPath = "/marketing/publication/unlinked-not-published?accountId=" + EXTERNAL_ACCOUNT;
+        var match = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].correctionId");
+        var status = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].status");
+        mvc.perform(signedRead(correctedPath, 22, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
+        mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(match.value(negative)).andExpect(status.value("NOT_PUBLISHED"));
+        // Even inconsistent imported evidence must not turn an already verified send into a work item.
+        String conflicting = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_correction(correction_id,attempt_id,attempt_version,previous_status,
+                    decision,operator_user_id,task_id,message_id,reason)
+                VALUES (?,?,3,'OUTCOME_UNKNOWN','NOT_PUBLISHED',21,?,'conflict','synthetic conflicting evidence')
+                """, conflicting, first, conflicting);
+        var visible = json.readTree(mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(match.value(negative)).andReturn().getResponse().getContentAsString()).at("/data/items");
+        assertThat(visible.size()).isOne();
+
+        String linked = attempt(21, EXTERNAL_ACCOUNT, "linked-but-failed", 2, "FAILED");
+        jdbc.update("INSERT INTO marketing_publication_delivery_resend(correction_id,attempt_id,confirmation_hash) VALUES (?,?,?)",
+                negative, linked, "d".repeat(64));
+        mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
+        mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
+        assertThat(attemptStatus(second)).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(attemptStatus(linked)).isEqualTo("FAILED");
+
         jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isForbidden());
         mvc.perform(signedRead(list, 21, 8, keys)).andExpect(http.isForbidden());
         jdbc.update("UPDATE marketing_department_channel_grant SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
         mvc.perform(signedRead(list, 22, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());

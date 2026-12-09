@@ -24,4 +24,13 @@ public class PublicationVerificationController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .body(ApiResponse.ok(verification.unverified(accountId, after, limit)));
     }
+
+    @GetMapping("/marketing/publication/unlinked-not-published")
+    public ResponseEntity<ApiResponse<PublicationVerificationQuery.CorrectedPage>> unlinkedNotPublished(
+            @RequestParam(name = "accountId") long accountId,
+            @RequestParam(name = "after", defaultValue = "") String after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(verification.unlinkedNotPublished(accountId, after, limit)));
+    }
 }

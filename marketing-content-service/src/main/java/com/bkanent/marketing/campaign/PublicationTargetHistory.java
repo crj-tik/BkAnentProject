@@ -54,6 +54,26 @@ class PublicationTargetHistory {
                 actor, department, account, binding, after, limit);
     }
 
+    List<UnlinkedCorrection> unlinkedNotPublished(long actor, long department, long account, long binding,
+                                                 String after, int limit) {
+        return jdbc.query("""
+                SELECT c.correction_id,a.attempt_id,a.receipt_id,a.attempt_version,a.plan_id,a.plan_version,
+                       a.content_id,a.content_revision,c.recorded_at
+                FROM marketing_publication_delivery_correction c
+                JOIN marketing_publication_delivery_attempt a ON a.attempt_id=c.attempt_id
+                    AND a.attempt_version=c.attempt_version AND a.status=c.previous_status
+                WHERE a.actor_user_id=? AND a.department_id=? AND a.account_id=? AND a.binding_version=?
+                  AND a.platform='XIAOHONGSHU' AND a.recorded_at IS NOT NULL AND c.decision='NOT_PUBLISHED'
+                  AND c.correction_id>?
+                  AND NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_verification v
+                      WHERE v.attempt_id=a.attempt_id AND v.attempt_version=a.attempt_version AND v.previous_status=a.status)
+                  AND NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_resend r WHERE r.correction_id=c.correction_id)
+                ORDER BY c.correction_id LIMIT ?
+                """, (rs, row) -> new UnlinkedCorrection(rs.getString(1), rs.getString(2), rs.getString(3), rs.getLong(4),
+                rs.getString(5), rs.getLong(6), rs.getString(7), rs.getLong(8), rs.getTimestamp(9).toInstant()),
+                actor, department, account, binding, after, limit);
+    }
+
     private static Outcome summarize(List<Attempt> attempts) {
         // Conflicting evidence must never authorize a resend, even if malformed rows were imported.
         var published = attempts.stream().filter(attempt -> attempt.verifiedPublished()
@@ -92,6 +112,9 @@ class PublicationTargetHistory {
 
     record Unverified(String attemptId, String receiptId, long attemptVersion, String planId, long planVersion,
                       String contentId, long contentRevision, java.time.Instant recordedAt) { }
+
+    record UnlinkedCorrection(String correctionId, String attemptId, String receiptId, long attemptVersion, String planId,
+                              long planVersion, String contentId, long contentRevision, java.time.Instant correctedAt) { }
 
     record Target(String contentId, long revision, String contentHash, String platform, long accountId, long bindingVersion) { }
     record Attempt(String id, long actorId, String status, boolean notPublished, boolean verifiedPublished) { }

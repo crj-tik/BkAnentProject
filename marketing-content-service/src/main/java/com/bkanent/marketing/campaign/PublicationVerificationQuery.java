@@ -23,6 +23,28 @@ public class PublicationVerificationQuery {
     }
 
     public Page unverified(long accountId, String after, int limit) {
+        var scope = scope(accountId, after, limit);
+        var rows = history.unverified(scope.actor(), scope.department(), scope.channel().accountId(),
+                scope.channel().version(), after, limit + 1);
+        revalidate(scope.channel());
+        var page = rows.stream().limit(limit).map(row -> new Item(row.attemptId(), row.receiptId(), row.attemptVersion(),
+                row.planId(), row.planVersion(), row.contentId(), row.contentRevision(), row.recordedAt(),
+                "OUTCOME_UNKNOWN")).toList();
+        return new Page(page, rows.size() > limit ? page.get(page.size() - 1).attemptId() : null);
+    }
+
+    public CorrectedPage unlinkedNotPublished(long accountId, String after, int limit) {
+        var scope = scope(accountId, after, limit);
+        var rows = history.unlinkedNotPublished(scope.actor(), scope.department(), scope.channel().accountId(),
+                scope.channel().version(), after, limit + 1);
+        revalidate(scope.channel());
+        var page = rows.stream().limit(limit).map(row -> new CorrectedItem(row.correctionId(), row.attemptId(),
+                row.receiptId(), row.attemptVersion(), row.planId(), row.planVersion(), row.contentId(),
+                row.contentRevision(), row.correctedAt(), "NOT_PUBLISHED")).toList();
+        return new CorrectedPage(page, rows.size() > limit ? page.get(page.size() - 1).correctionId() : null);
+    }
+
+    private ReadScope scope(long accountId, String after, int limit) {
         AuthzRequestScope.requireOperation(PLAN_CONFIRM);
         var context = AuthzRequestScope.requireCurrent().context();
         if (context.departmentId() == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
@@ -30,15 +52,12 @@ public class PublicationVerificationQuery {
                 && !after.matches("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")) {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         }
-        var channel = channel(accountId);
-        var rows = history.unverified(Long.parseLong(context.actorId()), context.departmentId(), channel.accountId(),
-                channel.version(), after, limit + 1);
-        if (!channel.equals(channel(accountId))) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        return new ReadScope(Long.parseLong(context.actorId()), context.departmentId(), channel(accountId));
+    }
+
+    private void revalidate(DepartmentPublicationAuthority.Channel original) {
+        if (!original.equals(channel(original.accountId()))) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         AuthzRequestScope.requireOperation(PLAN_CONFIRM);
-        var page = rows.stream().limit(limit).map(row -> new Item(row.attemptId(), row.receiptId(), row.attemptVersion(),
-                row.planId(), row.planVersion(), row.contentId(), row.contentRevision(), row.recordedAt(),
-                "OUTCOME_UNKNOWN")).toList();
-        return new Page(page, rows.size() > limit ? page.get(page.size() - 1).attemptId() : null);
     }
 
     private DepartmentPublicationAuthority.Channel channel(long accountId) {
@@ -52,4 +71,9 @@ public class PublicationVerificationQuery {
     public record Item(String attemptId, String receiptId, long attemptVersion, String planId, long planVersion,
                        String contentId, long contentRevision, Instant recordedAt, String status) { }
     public record Page(List<Item> items, String nextAfter) { }
+    private record ReadScope(long actor, long department, DepartmentPublicationAuthority.Channel channel) { }
+    public record CorrectedItem(String correctionId, String attemptId, String receiptId, long attemptVersion,
+                                String planId, long planVersion, String contentId, long contentRevision,
+                                Instant correctedAt, String status) { }
+    public record CorrectedPage(List<CorrectedItem> items, String nextAfter) { }
 }
