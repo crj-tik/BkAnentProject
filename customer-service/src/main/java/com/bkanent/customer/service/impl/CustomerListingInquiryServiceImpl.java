@@ -8,6 +8,7 @@ import com.bkanent.common.rpc.ListingInquiryVerifyResponse;
 import com.bkanent.customer.entity.CustomerEntity;
 import com.bkanent.customer.entity.CustomerInquiryComparisonEntity;
 import com.bkanent.customer.entity.CustomerListingInquiryEntity;
+import com.bkanent.customer.enums.CustomerProfileTypeEnum;
 import com.bkanent.customer.enums.InquiryStatusEnum;
 import com.bkanent.customer.enums.InquiryValidationStateEnum;
 import com.bkanent.customer.model.CustomerInquiryComparisonView;
@@ -85,7 +86,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
     @Transactional(rollbackFor = Exception.class)
     public CustomerInquiryResponse createInquiry(Long customerId, CustomerInquiryCreateRequest request) {
         requireCreateRequest(request);
-        requireCustomer(customerId, "customer.inquiry.write.own", "customer.inquiry.write.all");
+        CustomerEntity customer = requireCustomer(customerId, "customer.inquiry.write.own", "customer.inquiry.write.all");
         long brokerId = AuthzRequestScope.requireBrokerIdentity();
         long actorId = AuthzRequestScope.actorId();
         byte[] requestHash = receiptStore.requestHash(customerId, request);
@@ -102,6 +103,10 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
                 }
                 return toResponse(original);
             }
+        }
+        // A receipt replays a historical write, while a new inquiry requires present buyer eligibility.
+        if (!CustomerProfileTypeEnum.CUSTOMER.name().equalsIgnoreCase(customer.getProfileType())) {
+            throw new IllegalArgumentException("房源咨询仅支持买方档案");
         }
         ListingInquiryVerifyResponse verified = listingInquiryVerifyClient.verify(request.listingId());
         if (verified == null || !ListingInquiryVerifyResponse.ACCESSIBLE.equals(verified.result())) {

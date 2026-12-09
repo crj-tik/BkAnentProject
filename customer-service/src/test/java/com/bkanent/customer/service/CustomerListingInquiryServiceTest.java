@@ -112,6 +112,23 @@ class CustomerListingInquiryServiceTest {
         verify(inquiries, never()).updateById(any());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.NullAndEmptySource
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"OWNER", "owner", "UNKNOWN"})
+    void nonBuyerCannotCreateInquiryEvenWithListingAccess(String profileType) {
+        customer().setProfileType(profileType);
+        when(receipts.requestHash(eq(CUSTOMER_ID), any())).thenReturn(REQUEST_HASH);
+        when(receipts.find(ACTOR_ID, CustomerInquiryCommandReceiptStore.CREATE_OPERATION, "req-1"))
+                .thenReturn(Optional.empty());
+        try (var ignored = CustomerAuthzScopeFixture.open(false,
+                List.of("customer.inquiry.write.own"), Map.of("BROKER", BROKER_ID))) {
+            var error = assertThrows(IllegalArgumentException.class, () -> service().createInquiry(CUSTOMER_ID, request()));
+            assertEquals("房源咨询仅支持买方档案", error.getMessage());
+        }
+        verifyNoInteractions(verifyClient, inquiries);
+        verify(receipts, never()).insert(anyLong(), any(), any(), any(), any(), any());
+    }
+
     @Test
     void notAccessibleListingRejectsCreationWithoutPersistingAnything() {
         customer();
@@ -146,8 +163,8 @@ class CustomerListingInquiryServiceTest {
     }
 
     @Test
-    void sameRequestIdRetryReturnsOriginalRecordWithoutReverification() {
-        customer();
+    void sameRequestIdRetryReturnsOriginalRecordEvenAfterProfileTypeChanges() {
+        customer().setProfileType("OWNER");
         CustomerListingInquiryEntity original = new CustomerListingInquiryEntity();
         original.setId(5L);
         original.setCustomerId(CUSTOMER_ID);
