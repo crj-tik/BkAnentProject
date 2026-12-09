@@ -585,6 +585,45 @@ SQL
     [ "$image_candidate" = "$(printf '1\n0\n0\n0')" ] || { echo 'Private image candidate was not limited to exact owned draft and edition' >&2; exit 1; }
     printf '%s\n' 'Verified trade image candidate binds the exact owned draft and generation without granting review or publication.'
 fi
+if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-image-review-packet-20261209-v1' <<<"$expected"; then
+    image_packet="$(mysql <<'SQL'
+START TRANSACTION;
+SET @draft='mtd-00000000-0000-4000-8000-000000000050';
+SET @candidate='mti-00000000-0000-4000-8000-000000000050';
+SET @packet='mtp-00000000-0000-4000-8000-000000000050';
+SET @batch='00000000-0000-4000-8000-000000000051';
+SET @image='00000000-0000-4000-8000-000000000052';
+SET @item='00000000-0000-4000-8000-000000000053';
+SET @basis=CONCAT('signing-approval:',REPEAT('a',64));
+SET @digest=UNHEX(REPEAT('b',64));
+SET @image_hash=REPEAT('e',64);
+SET @bytes=UNHEX(REPEAT('1a',64));
+INSERT INTO bk_marketing.marketing_trade_draft VALUES (@draft,42,'legacy-local','11','SHOWCASE',1);
+INSERT INTO bk_marketing.marketing_trade_draft_revision
+VALUES (@draft,1,42,'packet-draft',UNHEX(REPEAT('c',64)),'legacy-local','11','SHOWCASE','listing-v5',
+    @basis,'internal','synthetic',@digest,1);
+INSERT INTO bk_marketing.marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (@batch,42,11);
+INSERT INTO bk_marketing.marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
+VALUES (@batch,@item,@image,1,@image_hash);
+INSERT INTO bk_marketing.marketing_trade_image_candidate
+VALUES (@candidate,@draft,1,42,'pick-packet-image',UNHEX(REPEAT('d',64)),@digest,@image,1,@image_hash,'SHOWCASE','listing-v5',@basis,2);
+INSERT INTO bk_marketing.marketing_trade_image_review_packet
+VALUES (@packet,@candidate,@draft,1,42,'packet',UNHEX(REPEAT('f',64)),UNHEX(SHA2(@bytes,256)),@bytes,1,3);
+UPDATE bk_marketing.marketing_trade_draft SET current_revision=2 WHERE draft_id=@draft;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_review_packet p
+JOIN bk_marketing.marketing_trade_image_candidate c ON c.candidate_id=p.candidate_id AND c.draft_id=p.draft_id
+AND c.revision=p.revision AND c.actor_user_id=p.actor_user_id
+WHERE p.packet_id=@packet AND p.actor_user_id=42 AND p.revision=1 AND c.content_digest=@digest
+  AND p.preview_hash=UNHEX(SHA2(p.preview_png,256)) AND p.preview_png=@bytes;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_review WHERE draft_id=@draft;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_review_packet WHERE packet_id=@packet AND actor_user_id=43;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_review_packet WHERE packet_id=@packet;
+SQL
+)"
+    [ "$image_packet" = "$(printf '1\n0\n0\n0')" ] || { echo 'Private image review packet lost its original bytes or scope' >&2; exit 1; }
+    printf '%s\n' 'Verified trade review packet freezes exact private PNG bytes and original draft revision without approval.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

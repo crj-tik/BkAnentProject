@@ -84,7 +84,7 @@ class TradeMarketingDraftHttpTest {
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
                 "20261209_marketing_trade_draft_decision.sql", "20261204_marketing_draft_image_candidates.sql",
                 "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
-                "20261209_marketing_trade_image_candidate.sql")) {
+                "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -888,6 +888,113 @@ class TradeMarketingDraftHttpTest {
         saved(post(body("preview-new-case", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
         mvc.perform(signed(HttpMethod.GET, path, "", "42", OPS)).andExpect(status().isConflict());
         assertEquals(3, sourceReads.get());
+    }
+
+    @Test
+    void freezesTheExactLabelledPreviewWithTextAndReturnsPrivateHistoricalBytes() throws Exception {
+        var draft = saved(post(body("packet-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var image = candidateWithValidPng(draft, "packet-image");
+        var shown = mvc.perform(signed(HttpMethod.GET, previewPath(id, image), "", "42", OPS))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        String hash = shown.getHeader("X-Marketing-Preview-SHA256");
+        assertEquals(AuthzCanonicalHash.bodyHash(shown.getContentAsByteArray()), hash);
+        String input = packetBody("freeze", image, hash);
+        mvc.perform(packet(id, packetBody("wrong-preview", image, "b".repeat(64)), "42")).andExpect(status().isConflict());
+        assertEquals(0, count("marketing_trade_image_review_packet"));
+        mvc.perform(packet(id, input, "43")).andExpect(status().isForbidden());
+        var frozen = saved(packet(id, input, "42"));
+        assertEquals("PENDING_DEIDENTIFICATION_REVIEW", frozen.path("status").asText());
+        assertFalse(frozen.path("publishable").asBoolean(true));
+        assertEquals(draft.path("contentDigest"), frozen.path("contentDigest"));
+        assertEquals(image.path("imageHash"), frozen.path("imageHash"));
+        assertEquals(hash, frozen.path("previewSha256").asText());
+        assertFalse(frozen.has("approvalId"));
+        assertEquals(0, count("marketing_trade_draft_review"));
+        assertEquals(0, count("marketing_trade_draft_decision"));
+
+        String path = PATH + "/" + id + "/image-review-packets/" + frozen.path("packetId").asText();
+        mvc.perform(signed(HttpMethod.GET, path + "/preview", "", "43", OPS)).andExpect(status().isForbidden());
+        var changed = saved(post(body("packet-case", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        assertEquals("DRAFT", changed.path("status").asText());
+        objectSource = key -> { throw new IOException("there must be no fetch for receipts or archived bytes"); };
+        assertEquals(frozen, saved(packet(id, input, "42")));
+        assertEquals(frozen, saved(signed(HttpMethod.GET, path, "", "42", OPS)));
+        mvc.perform(packet(id, packetBody("different-key-stale", image, hash), "42")).andExpect(status().isConflict());
+        mvc.perform(signed(HttpMethod.GET, path + "/preview", "", "42", OPS)).andExpect(status().isOk())
+                .andExpect(header().string("X-Marketing-Preview-SHA256", hash)).andExpect(content().bytes(shown.getContentAsByteArray()));
+        assertEquals(1, count("marketing_trade_image_review_packet"));
+        jdbc.update("UPDATE marketing_trade_image_review_packet SET preview_png=? WHERE packet_id=?",
+                new byte[1_100_000], frozen.path("packetId").asText());
+        mvc.perform(signed(HttpMethod.GET, path + "/preview", "", "42", OPS)).andExpect(status().isServiceUnavailable());
+    }
+
+    @Test
+    void packetFailsClosedIfListingAccessOrImageEditionChangesAfterPreview() throws Exception {
+        var draft = saved(post(body("packet-race", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var image = candidateWithValidPng(draft, "packet-race-image");
+        var shown = mvc.perform(signed(HttpMethod.GET, previewPath(id, image), "", "42", OPS))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        String input = packetBody("freeze-race", image, shown.getHeader("X-Marketing-Preview-SHA256"));
+        doThrow(new RagException(RagErrorCode.FORBIDDEN)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(packet(id, input, "42")).andExpect(status().isForbidden());
+        doAnswer(call -> {
+            var exact = ((RagContextAuthorizedMarketingCandidateCheckRequest) call.getArgument(0)).input();
+            return new ListingMarketingCandidatePage.Item(exact.listingRef(), "ON_SALE", exact.marketingUse(),
+                    exact.expectedListingVersion(), Instant.EPOCH.toString(), exact.expectedBasisRef());
+        }).when(listings).checkMarketingCandidate(any(), any());
+        objectSource = key -> {
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?",
+                    "b".repeat(64), image.path("imageUuid").asText());
+            return previewFixture.original();
+        };
+        mvc.perform(packet(id, input, "42")).andExpect(status().isConflict());
+        assertEquals(0, count("marketing_trade_image_review_packet"));
+    }
+
+    @Test
+    void parallelPacketSubmissionsCommitOneReceiptAndNeverApproveIt() throws Exception {
+        var draft = saved(post(body("packet-dedup", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var image = candidateWithValidPng(draft, "packet-dedup-image");
+        var shown = mvc.perform(signed(HttpMethod.GET, previewPath(id, image), "", "42", OPS))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        String input = packetBody("freeze-dedup", image, shown.getHeader("X-Marketing-Preview-SHA256"));
+        var pool = Executors.newFixedThreadPool(2);
+        var barrier = new CyclicBarrier(2);
+        try {
+            Callable<JsonNode> action = () -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return saved(packet(id, input, "42"));
+            };
+            var a = pool.submit(action);
+            var b = pool.submit(action);
+            assertEquals(a.get(12, TimeUnit.SECONDS), b.get(12, TimeUnit.SECONDS));
+            mvc.perform(packet(id, packetBody("another-commit", image, shown.getHeader("X-Marketing-Preview-SHA256")), "42"))
+                    .andExpect(status().isConflict());
+            assertEquals(1, count("marketing_trade_image_review_packet"));
+            assertEquals(0, count("marketing_trade_draft_review"));
+            assertEquals(0, count("marketing_trade_draft_decision"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private JsonNode candidateWithValidPng(JsonNode draft, String request) throws Exception {
+        String image = admitWorkerImage(10, previewFixture.hash());
+        return saved(nominate(draft.path("draftId").asText(), nomination(request, draft, image, "SHOWCASE")
+                .replace("a".repeat(64), previewFixture.hash()), "42"));
+    }
+
+    private String packetBody(String request, JsonNode candidate, String hash) {
+        return json.createObjectNode().put("requestId", request).put("candidateId", candidate.path("candidateId").asText())
+                .put("revision", candidate.path("revision").asLong()).put("contentDigest", candidate.path("contentDigest").asText())
+                .put("previewSha256", hash).toString();
+    }
+
+    private MockHttpServletRequestBuilder packet(String id, String body, String actor) {
+        return signed(HttpMethod.POST, PATH + "/" + id + "/image-review-packets", body, actor, OPS);
     }
 
     private String previewPath(String id, JsonNode receipt) {

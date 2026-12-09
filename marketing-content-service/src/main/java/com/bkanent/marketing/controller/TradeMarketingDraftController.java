@@ -24,6 +24,7 @@ public class TradeMarketingDraftController {
     private final TradeMarketingDraftRecoveryService recovery;
     private final TradeMarketingImageCandidateService images;
     private final ObjectReader imageReader;
+    private final ObjectReader packetReader;
     private final ObjectReader inputReader;
     private final ObjectReader convertReader;
     private final ObjectReader submitReader;
@@ -34,6 +35,8 @@ public class TradeMarketingDraftController {
         this.drafts = drafts;
         this.recovery = recovery;
         this.images = images;
+        this.packetReader = mapper.readerFor(TradeMarketingImageCandidateService.PacketRequest.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.imageReader = mapper.readerFor(TradeMarketingImageCandidateService.Nomination.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.inputReader = mapper.readerFor(TradeMarketingDraftService.SaveRequest.class)
@@ -116,12 +119,35 @@ public class TradeMarketingDraftController {
     @GetMapping("/{draftId}/image-candidates/{candidateId}/preview")
     public ResponseEntity<byte[]> previewImage(@PathVariable(name = "draftId") String id,
                                                @PathVariable(name = "candidateId") String candidate) {
-        byte[] png = images.preview(id, candidate);
+        return png(images.preview(id, candidate));
+    }
+
+    @PostMapping("/{draftId}/image-review-packets")
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.PacketReceipt>> submitImagePacket(
+            @PathVariable(name = "draftId") String id, @RequestBody JsonNode input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(images.submitPacket(id, readInput(input, packetReader))));
+    }
+
+    @GetMapping("/{draftId}/image-review-packets/{packetId}")
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.PacketReceipt>> readImagePacket(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "packetId") String packet) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(images.readPacket(id, packet)));
+    }
+
+    @GetMapping("/{draftId}/image-review-packets/{packetId}/preview")
+    public ResponseEntity<byte[]> readImagePacketPng(@PathVariable(name = "draftId") String id,
+                                                     @PathVariable(name = "packetId") String packet) {
+        return png(images.readPacketPng(id, packet));
+    }
+
+    private static ResponseEntity<byte[]> png(TradeMarketingImageCandidateService.Preview preview) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate()).contentType(MediaType.IMAGE_PNG)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Content-Disposition", "inline; filename=ai-preview.png")
                 .header("Content-Security-Policy", "default-src 'none'; sandbox")
-                .body(png);
+                .header("X-Marketing-Preview-SHA256", preview.sha256())
+                .body(preview.png());
     }
 
     private static <T> T readInput(JsonNode input, ObjectReader reader) {

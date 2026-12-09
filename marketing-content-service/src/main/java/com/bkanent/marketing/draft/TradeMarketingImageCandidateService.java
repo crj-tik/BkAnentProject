@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.RagException;
 import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
+import com.bkanent.marketing.imagelabel.AiImageLabelService;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -14,7 +15,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -27,6 +30,15 @@ public class TradeMarketingImageCandidateService {
             SELECT candidate_id,draft_id,revision,content_digest,image_uuid,image_revision,image_hash,marketing_use,
                    listing_version,basis_ref,saved_ms,request_hash
             FROM marketing_trade_image_candidate WHERE actor_user_id=?
+            """;
+    private static final String PACKET_SELECT = """
+            SELECT p.packet_id,p.candidate_id,p.draft_id,p.revision,c.content_digest,c.image_uuid,c.image_revision,
+                   c.image_hash,c.marketing_use,c.listing_version,c.basis_ref,p.preview_hash,p.source_observed_ms,
+                   p.saved_ms,p.request_hash
+            FROM marketing_trade_image_review_packet p JOIN marketing_trade_image_candidate c
+              ON c.candidate_id=p.candidate_id AND c.actor_user_id=p.actor_user_id
+                 AND c.draft_id=p.draft_id AND c.revision=p.revision
+            WHERE p.actor_user_id=?
             """;
     private final JdbcTemplate jdbc;
     private final TradeMarketingDraftService drafts;
@@ -109,40 +121,157 @@ public class TradeMarketingImageCandidateService {
         return row.receipt();
     }
 
-    public byte[] preview(String id, String candidateId) {
+    public Preview preview(String id, String candidateId) {
         long actor = TradeMarketingDraftService.actor();
-        var observed = read(id, candidateId);
-        var exact = previewCandidate(observed);
+        var prepared = renderCurrent(id, candidateId, actor);
+        return Objects.requireNonNull(tx.execute(status -> {
+            validateLocked(prepared, actor);
+            return prepared.preview();
+        }));
+    }
+
+    public PacketReceipt submitPacket(String id, PacketRequest input) {
+        long actor = TradeMarketingDraftService.actor();
+        if (!matches(id, "mtd-" + UUID_PATTERN) || input == null
+                || !matches(input.requestId(), "[A-Za-z0-9._:-]{1,96}") || !matches(input.candidateId(), "mti-" + UUID_PATTERN)
+                || input.revision() == null || input.revision() < 1 || !matches(input.contentDigest(), "[a-f0-9]{64}")
+                || !matches(input.previewSha256(), "[a-f0-9]{64}")) throw invalid();
+        byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n",
+                "trade-private-image-review-packet:v1", id, input.revision().toString(), input.contentDigest(), input.candidateId(),
+                input.previewSha256()).getBytes(StandardCharsets.UTF_8)));
+        var prior = packetByRequest(actor, input.requestId());
+        if (prior != null) return packetReplay(prior, hash, actor);
+
+        try {
+            var candidate = read(id, input.candidateId());
+            if (candidate.revision() != input.revision() || !candidate.contentDigest().equals(input.contentDigest())) throw conflict();
+            var prepared = renderCurrent(id, input.candidateId(), actor);
+            if (!candidate.equals(prepared.candidate()) || !prepared.preview().sha256().equals(input.previewSha256())) throw conflict();
+
+            return Objects.requireNonNull(tx.execute(status -> {
+                lockOwnerHead(id, actor);
+                var repeated = packetByRequest(actor, input.requestId());
+                if (repeated != null) return packetReplay(repeated, hash, actor);
+                validateLockedAfterHead(prepared, actor);
+                String packetId = "mtp-" + UUID.randomUUID();
+                long now = System.currentTimeMillis();
+                int saved = jdbc.update("""
+                        INSERT INTO marketing_trade_image_review_packet(packet_id,candidate_id,draft_id,revision,actor_user_id,
+                            request_id,request_hash,preview_hash,preview_png,source_observed_ms,saved_ms)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                        """, packetId, candidate.candidateId(), id, candidate.revision(), actor, input.requestId(), hash,
+                        HexFormat.of().parseHex(prepared.preview().sha256()), prepared.preview().png(), prepared.observedMs(), now);
+                if (saved != 1) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                TradeMarketingDraftService.ensureActor(actor);
+                return packetReceipt(packetId, candidate, prepared.preview().sha256(), prepared.observedMs(), now);
+            }));
+        } catch (AuthzException | RagException | DuplicateKeyException failure) {
+            var committed = packetByRequest(actor, input.requestId());
+            if (committed != null) return packetReplay(committed, hash, actor);
+            if (failure instanceof DuplicateKeyException) throw conflict();
+            throw failure;
+        }
+    }
+
+    public PacketReceipt readPacket(String id, String packetId) {
+        long actor = TradeMarketingDraftService.actor();
+        var stored = ownedPacket(id, packetId, actor);
+        TradeMarketingDraftService.ensureActor(actor);
+        return stored.receipt();
+    }
+
+    public Preview readPacketPng(String id, String packetId) {
+        long actor = TradeMarketingDraftService.actor();
+        var stored = ownedPacket(id, packetId, actor);
+        var png = jdbc.query("""
+                SELECT preview_png FROM marketing_trade_image_review_packet
+                WHERE packet_id=? AND actor_user_id=? AND draft_id=?
+                """, (rs, n) -> rs.getBytes(1), packetId, actor, id).stream().findFirst().orElse(null);
+        if (png == null || png.length < 45 || png.length > AiImageLabelService.MAX_PNG_BYTES
+                || !stored.receipt().previewSha256().equals(previewHash(png))) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        TradeMarketingDraftService.ensureActor(actor);
+        return new Preview(png, stored.receipt().previewSha256());
+    }
+
+    private Prepared renderCurrent(String id, String candidateId, long actor) {
+        var candidate = read(id, candidateId);
+        var exact = previewCandidate(candidate);
         long listingId = exactListingId(exact.listingRef());
-        ensureOpen(id, observed.revision(), actor);
-        verifyImage(observed.imageUuid(), observed.imageVersion(), observed.imageHash(), actor, listingId, false);
+        ensureOpen(id, candidate.revision(), actor);
+        verifyImage(candidate.imageUuid(), candidate.imageVersion(), candidate.imageHash(), actor, listingId, false);
         drafts.checkCandidate(exact);
 
-        // The original is resolved by the renderer from the immutable generated reference, never a caller URL.
-        byte[] labelled;
-        var source = new DraftImageSelectionService.ImageRef(UUID.fromString(observed.imageUuid()),
-                observed.imageVersion(), observed.imageHash());
+        // Only the immutable generated reference determines the source object; no network reads inside the write transaction.
+        var source = new DraftImageSelectionService.ImageRef(UUID.fromString(candidate.imageUuid()),
+                candidate.imageVersion(), candidate.imageHash());
+        Preview preview;
         try {
-            var png = artifacts.render(List.of(source)).get(0);
-            labelled = png.bytes();
+            var rendered = artifacts.render(List.of(source)).get(0);
+            preview = new Preview(rendered.bytes(), rendered.renderedHash());
         } catch (IOException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
-        drafts.checkCandidate(exact);
+        var checked = drafts.checkCandidate(exact);
+        try {
+            return new Prepared(candidate, exact, listingId, preview, Instant.parse(checked.observedAt()).toEpochMilli());
+        } catch (DateTimeParseException | ArithmeticException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
 
-        return Objects.requireNonNull(tx.execute(status -> {
-            TradeMarketingDraftService.ensureActor(actor);
-            var head = jdbc.query("""
-                    SELECT current_revision FROM marketing_trade_draft WHERE draft_id=? AND actor_user_id=? FOR UPDATE
-                    """, (rs, n) -> rs.getLong(1), id, actor);
-            if (head.size() != 1) throw denied();
-            if (head.get(0) != observed.revision() || !observed.equals(read(id, candidateId))
-                    || !exact.equals(previewCandidate(observed))) throw conflict();
-            ensureOpen(id, observed.revision(), actor);
-            verifyImage(observed.imageUuid(), observed.imageVersion(), observed.imageHash(), actor, listingId, true);
-            TradeMarketingDraftService.ensureActor(actor);
-            return labelled;
-        }));
+    private void validateLocked(Prepared prepared, long actor) {
+        lockOwnerHead(prepared.candidate().draftId(), actor);
+        validateLockedAfterHead(prepared, actor);
+    }
+
+    private void lockOwnerHead(String id, long actor) {
+        TradeMarketingDraftService.ensureActor(actor);
+        var head = jdbc.query("""
+                SELECT current_revision FROM marketing_trade_draft WHERE draft_id=? AND actor_user_id=? FOR UPDATE
+                """, (rs, n) -> rs.getLong(1), id, actor);
+        if (head.size() != 1) throw denied();
+    }
+
+    private void validateLockedAfterHead(Prepared prepared, long actor) {
+        var candidate = prepared.candidate();
+        if (!candidate.equals(read(candidate.draftId(), candidate.candidateId()))
+                || !prepared.exact().equals(previewCandidate(candidate))) throw conflict();
+        ensureOpen(candidate.draftId(), candidate.revision(), actor);
+        verifyImage(candidate.imageUuid(), candidate.imageVersion(), candidate.imageHash(), actor, prepared.listingId(), true);
+        TradeMarketingDraftService.ensureActor(actor);
+    }
+
+    private StoredPacket ownedPacket(String id, String packet, long actor) {
+        if (!matches(id, "mtd-" + UUID_PATTERN) || !matches(packet, "mtp-" + UUID_PATTERN)) throw invalid();
+        return jdbc.query(PACKET_SELECT + " AND p.draft_id=? AND p.packet_id=?", TradeMarketingImageCandidateService::packetRow,
+                actor, id, packet).stream().findFirst().orElseThrow(TradeMarketingImageCandidateService::denied);
+    }
+
+    private StoredPacket packetByRequest(long actor, String requestId) {
+        return jdbc.query(PACKET_SELECT + " AND p.request_id=?", TradeMarketingImageCandidateService::packetRow, actor, requestId)
+                .stream().findFirst().orElse(null);
+    }
+
+    private static StoredPacket packetRow(java.sql.ResultSet rs, int n) throws java.sql.SQLException {
+        return new StoredPacket(new PacketReceipt(rs.getString(1), rs.getString(2), rs.getString(3), rs.getLong(4),
+                HexFormat.of().formatHex(rs.getBytes(5)), rs.getString(6), rs.getLong(7), rs.getString(8), rs.getString(9),
+                rs.getString(10), rs.getString(11), HexFormat.of().formatHex(rs.getBytes(12)), Instant.ofEpochMilli(rs.getLong(13)),
+                Instant.ofEpochMilli(rs.getLong(14)), "PENDING_DEIDENTIFICATION_REVIEW", false), rs.getBytes(15));
+    }
+
+    private static PacketReceipt packetReceipt(String id, Receipt source, String hash, long observedMs, long now) {
+        return new PacketReceipt(id, source.candidateId(), source.draftId(), source.revision(), source.contentDigest(),
+                source.imageUuid(), source.imageVersion(), source.imageHash(), source.marketingUse(), source.listingVersion(),
+                source.basisRef(), hash, Instant.ofEpochMilli(observedMs), Instant.ofEpochMilli(now),
+                "PENDING_DEIDENTIFICATION_REVIEW", false);
+    }
+
+    private static PacketReceipt packetReplay(StoredPacket prior, byte[] hash, long actor) {
+        TradeMarketingDraftService.ensureActor(actor);
+        if (!MessageDigest.isEqual(prior.requestHash(), hash)) throw conflict();
+        return prior.receipt();
     }
 
     private ListingMarketingCandidateCheckInput previewCandidate(Receipt receipt) {
@@ -216,6 +345,14 @@ public class TradeMarketingImageCandidateService {
         return previous.receipt();
     }
 
+    private static String previewHash(byte[] png) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(png));
+        } catch (NoSuchAlgorithmException missingAlgorithm) {
+            throw new IllegalStateException(missingAlgorithm);
+        }
+    }
+
     private static boolean matches(String input, String pattern) { return input != null && input.matches(pattern); }
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
@@ -228,6 +365,16 @@ public class TradeMarketingImageCandidateService {
                           long imageVersion, String imageHash, String marketingUse, String listingVersion, String basisRef,
                           Instant savedAt, String label, String status, boolean needsDeidentificationReview,
                           boolean publishable) { }
+
+    public record Preview(byte[] png, String sha256) { }
+    public record PacketRequest(String requestId, String candidateId, Long revision, String contentDigest, String previewSha256) { }
+    public record PacketReceipt(String packetId, String candidateId, String draftId, long revision, String contentDigest,
+                                String imageUuid, long imageVersion, String imageHash, String marketingUse, String listingVersion,
+                                String basisRef, String previewSha256, Instant sourceObservedAt, Instant submittedAt,
+                                String status, boolean publishable) { }
+    private record Prepared(Receipt candidate, ListingMarketingCandidateCheckInput exact, long listingId, Preview preview,
+                            long observedMs) { }
+    private record StoredPacket(PacketReceipt receipt, byte[] requestHash) { }
 
     private record Edition(long version, String hash) { }
     private record Stored(Receipt receipt, byte[] requestHash) { }
