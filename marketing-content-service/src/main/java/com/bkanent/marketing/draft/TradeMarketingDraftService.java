@@ -12,6 +12,7 @@ import com.bkanent.common.rag.RagException;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -23,6 +24,7 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -246,6 +248,45 @@ public class TradeMarketingDraftService {
         ensureActor(actor);
         if (review == null) throw denied();
         return review.receipt();
+    }
+
+    public PendingReviewPage pendingReviews(int page, int pageSize) {
+        long actor = reviewer();
+        if (page < 1 || page > 500 || pageSize < 1 || pageSize > 50) throw invalid();
+        List<PendingReview> rows;
+        try {
+            // Filter ownership, current version and completed reviews before applying pagination.
+            rows = jdbc.query("""
+                    SELECT r.review_id,r.draft_id,r.revision,r.content_digest,r.marketing_use,r.submitted_ms,v.title
+                    FROM marketing_trade_draft_review r
+                    JOIN marketing_trade_draft d ON d.draft_id=r.draft_id AND d.actor_user_id=r.actor_user_id
+                                                AND d.current_revision=r.revision
+                    JOIN marketing_trade_draft_revision v ON v.draft_id=r.draft_id AND v.revision=r.revision
+                                                         AND v.actor_user_id=r.actor_user_id AND v.content_digest=r.content_digest
+                    WHERE r.actor_user_id=? AND NOT EXISTS (
+                        SELECT 1 FROM marketing_trade_draft_decision x WHERE x.review_id=r.review_id
+                    )
+                    ORDER BY r.submitted_ms DESC, r.review_id DESC
+                    LIMIT ? OFFSET ?
+                    """, (row, n) -> pendingRow(row), actor, pageSize + 1, (long) (page - 1) * pageSize);
+        } catch (DataAccessException unavailable) {
+            // A failed read is not evidence that the broker has no work.
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        ensureReviewer(actor);
+        return new PendingReviewPage(rows.stream().limit(pageSize).toList(), page, pageSize,
+                page < 500 && rows.size() > pageSize);
+    }
+
+    private static PendingReview pendingRow(java.sql.ResultSet row) throws java.sql.SQLException {
+        String draftId = row.getString(2);
+        long revision = row.getLong(3);
+        String base = "/marketing/drafts/v2/trade/" + draftId;
+        String revisionPath = base + "/revisions/" + revision;
+        return new PendingReview("TRADE_DRAFT_TEXT_REVIEW", row.getString(1), draftId, revision,
+                HexFormat.of().formatHex(row.getBytes(4)), row.getString(5), row.getString(7),
+                Instant.ofEpochMilli(row.getLong(6)), "PENDING_REVIEW", revisionPath, revisionPath + "/review",
+                base + "/reviews/decision", revisionPath + "/review/decision", false);
     }
 
     public DecisionReceipt decideReview(String id, DecisionRequest input) {
@@ -520,6 +561,12 @@ public class TradeMarketingDraftService {
     public record ReviewReceipt(String reviewId, String draftId, long revision, String contentDigest, ListingRef listingRef,
                                 String marketingUse, String listingVersion, String basisRef, String listingStatus,
                                 Instant sourceObservedAt, Instant submittedAt, String status, boolean publishable) { }
+
+    public record PendingReviewPage(List<PendingReview> items, int page, int pageSize, boolean hasMore) { }
+    public record PendingReview(String kind, String reviewId, String draftId, long revision, String contentDigest,
+                                String marketingUse, String title, Instant submittedAt, String status,
+                                String draftPath, String reviewPath, String decisionPath, String decisionReceiptPath,
+                                boolean publishable) { }
 
     public enum DecisionOutcome { APPROVE_INTERNAL, REQUEST_CHANGES }
     public record DecisionRequest(String requestId, String reviewId, Long revision, String contentDigest, DecisionOutcome decision) { }

@@ -60,6 +60,13 @@ public class TradeMarketingDraftController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.readReview(id, revision)));
     }
 
+    @GetMapping("/reviews/pending")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.PendingReviewPage>> pendingReviews(
+            @RequestParam(name = "page", defaultValue = "1") int page,
+            @RequestParam(name = "pageSize", defaultValue = "20") int pageSize) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.pendingReviews(page, pageSize)));
+    }
+
     @PostMapping("/{draftId}/reviews/decision")
     public ResponseEntity<ApiResponse<TradeMarketingDraftService.DecisionReceipt>> decideReview(
             @PathVariable(name = "draftId") String id, @RequestBody JsonNode input) {

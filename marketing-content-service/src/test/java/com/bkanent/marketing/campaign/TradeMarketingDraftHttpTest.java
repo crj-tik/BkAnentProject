@@ -520,6 +520,84 @@ class TradeMarketingDraftHttpTest {
         return signed(HttpMethod.GET, PATH + "/" + id + "/revisions/" + revision + "/review/decision", "", actor, OPS);
     }
 
+    @Test
+    void workbenchFiltersOwnerCurrentRevisionAndUndecidedBeforePagingAndLinksToRealReview() throws Exception {
+        var active = saved(post(body("queue-active", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var target = queued(active, "queue-active-review", "42");
+        String id = active.path("draftId").asText();
+        var other = saved(post(body("queue-other", null, 0, "SHOWCASE", "listing-v5"), "43", OPS));
+        queued(other, "queue-other-review", "43");
+        var obsolete = saved(post(body("queue-old", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        queued(obsolete, "queue-old-review", "42");
+        saved(post(body("queue-new", obsolete.path("draftId").asText(), 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var completed = saved(post(body("queue-done", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var completedReview = queued(completed, "queue-done-review", "42");
+        saved(decide(completed.path("draftId").asText(), decisionBody("queue-done-decision", completedReview,
+                "REQUEST_CHANGES"), "42", REVIEW_OPS));
+
+        var first = saved(pending("42", REVIEW_OPS, 1, 1));
+        var row = first.at("/items/0");
+        assertEquals(1, first.path("items").size());
+        assertFalse(first.path("hasMore").asBoolean(true));
+        assertEquals("TRADE_DRAFT_TEXT_REVIEW", row.path("kind").asText());
+        assertEquals(target.path("reviewId"), row.path("reviewId"));
+        assertEquals(active.path("contentDigest"), row.path("contentDigest"));
+        assertFalse(row.path("publishable").asBoolean(true));
+        assertFalse(row.has("body"));
+        assertFalse(row.has("basisRef"));
+        assertFalse(row.has("saleOrigin"));
+        assertFalse(row.has("approvalId"));
+        assertEquals(active, saved(signed(HttpMethod.GET, row.path("draftPath").asText(), "", "42", OPS)));
+        assertEquals(target, saved(signed(HttpMethod.GET, row.path("reviewPath").asText(), "", "42", OPS)));
+        assertEquals(other.path("draftId"), saved(pending("43", REVIEW_OPS, 1, 1)).at("/items/0/draftId"));
+        mvc.perform(pending("42", OPS, 1, 1)).andExpect(status().isForbidden());
+        mvc.perform(pending("42", REVIEW_OPS, 1, 51)).andExpect(status().isBadRequest());
+        mvc.perform(pending("42", REVIEW_OPS, 501, 1)).andExpect(status().isBadRequest());
+
+        var otherPending = saved(post(body("queue-active-case", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var otherTarget = queued(otherPending, "queue-active-case-review", "42");
+        // Deterministic ordering verifies limit and offset without relying on the system clock resolution.
+        jdbc.update("UPDATE marketing_trade_draft_review SET submitted_ms=CASE WHEN review_id=? THEN 1000 ELSE 100 END",
+                otherTarget.path("reviewId").asText());
+        var page1 = saved(pending("42", REVIEW_OPS, 1, 1));
+        assertEquals(otherPending.path("draftId"), page1.at("/items/0/draftId"));
+        assertTrue(page1.path("hasMore").asBoolean());
+        assertEquals(active.path("draftId"), saved(pending("42", REVIEW_OPS, 2, 1)).at("/items/0/draftId"));
+
+        String decisionPath = row.path("decisionPath").asText();
+        String body = decisionBody("queue-link-decision", target, "APPROVE_INTERNAL");
+        doThrow(new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(signed(HttpMethod.POST, decisionPath, body, "42", REVIEW_OPS)).andExpect(status().isServiceUnavailable());
+        assertEquals(id, saved(pending("42", REVIEW_OPS, 2, 1)).at("/items/0/draftId").asText());
+        doAnswer(call -> {
+            var exact = ((RagContextAuthorizedMarketingCandidateCheckRequest) call.getArgument(0)).input();
+            return new ListingMarketingCandidatePage.Item(exact.listingRef(), "ON_SALE", exact.marketingUse(),
+                    exact.expectedListingVersion(), Instant.EPOCH.toString(), exact.expectedBasisRef());
+        }).when(listings).checkMarketingCandidate(any(), any());
+        var receipt = saved(signed(HttpMethod.POST, decisionPath, body, "42", REVIEW_OPS));
+        assertEquals("APPROVE_INTERNAL", receipt.path("decision").asText());
+        assertEquals(receipt, saved(signed(HttpMethod.GET, row.path("decisionReceiptPath").asText(), "", "42", OPS)));
+        assertEquals(0, saved(pending("42", REVIEW_OPS, 2, 1)).path("items").size());
+        assertEquals(otherPending.path("draftId"), saved(pending("42", REVIEW_OPS, 1, 1)).at("/items/0/draftId"));
+    }
+
+    @Test
+    void unavailablePendingStoreIsNotAnEmptyQueue() throws Exception {
+        jdbc.execute("DROP TABLE marketing_trade_draft_decision");
+        mvc.perform(pending("42", REVIEW_OPS, 1, 20)).andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Cache-Control", "no-store"));
+        verify(listings, never()).checkMarketingCandidate(any(), any());
+    }
+
+    private JsonNode queued(JsonNode draft, String key, String actor) throws Exception {
+        return saved(submit(draft.path("draftId").asText(), submitBody(key, draft), actor, OPS));
+    }
+
+    private MockHttpServletRequestBuilder pending(String actor, List<String> ops, int page, int pageSize) {
+        return signed(HttpMethod.GET, PATH + "/reviews/pending", "", actor, ops,
+                "page=" + page + "&pageSize=" + pageSize);
+    }
+
     private JsonNode saved(MockHttpServletRequestBuilder request) throws Exception {
         return json.readTree(mvc.perform(request).andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
                 .andReturn().getResponse().getContentAsString()).path("data");
@@ -545,6 +623,11 @@ class TradeMarketingDraftHttpTest {
     }
 
     private MockHttpServletRequestBuilder signed(HttpMethod method, String path, String body, String actor, List<String> ops) {
+        return signed(method, path, body, actor, ops, null);
+    }
+
+    private MockHttpServletRequestBuilder signed(HttpMethod method, String path, String body, String actor, List<String> ops,
+                                                 String query) {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         long now = Instant.now().getEpochSecond();
         byte[] random = new byte[32];
@@ -552,7 +635,7 @@ class TradeMarketingDraftHttpTest {
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
         String digest = AuthzCanonicalHash.bodyHash(bytes);
         var binding = new RequestBinding("gateway", "marketing-content-service", method.name(), path, path,
-                List.of(), UUID.randomUUID().toString(), null, null, digest, digest, nonce, now, now + 60);
+                AuthzWireCodec.parseQuery(query), UUID.randomUUID().toString(), null, null, digest, digest, nonce, now, now + 60);
         var ids = Map.of("BROKER", 41L);
         var snap = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, ops, null, ids,
                 AuthzContract.ALGORITHM, "issuer", null), authority.getPrivate());
@@ -562,7 +645,7 @@ class TradeMarketingDraftHttpTest {
                 nonce, now, now + 60, now + 300, ids, AuthzContract.ALGORITHM, "issuer", null), authority.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE, hash,
                 now, now + 20, nonce, AuthzContract.ALGORITHM, "issuer", null), authority.getPrivate());
-        return request(method, path).contentType(MediaType.APPLICATION_JSON).content(bytes).header("Authorization", "Bearer " + TOKEN)
+        return request(method, query == null ? path : path + "?" + query).contentType(MediaType.APPLICATION_JSON).content(bytes).header("Authorization", "Bearer " + TOKEN)
                 .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
                 .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snap, context, freshness)));
     }

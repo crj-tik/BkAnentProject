@@ -146,3 +146,11 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 本次执行前端类型检查/生产构建、OpenSpec严格校验、相关 Java 模块 compile（跳过测试）；未跑测试套件或真实环境请求，未执行外部发送、发布、付款或业务回放。源码通过不等于迁移、事务、权限矩阵或真实 provider 已验收。
 
 回退代码时保留新增 Studio 表及已有用户草稿，恢复原前端/agent/gateway制品；不删除个人工作，不回放命令。新功能关闭后可使用原临时任务入口。KI-110/111已修的事实保持，当前环境状态另行核实。
+
+## 签约样板与成交案例：本人待审（Marketing V2）
+
+后端已实现，尚未在前端仓库接入。浏览器通过 Gateway 对 `GET /marketing/drafts/v2/trade/reviews/pending?page=1&pageSize=20` 发起认证请求，不转发 Agent 服务签发的上下文。只列原作者自己的当前、已送审且尚无决定的纯文案；需要 `marketing.draft.write.own`、`marketing.draft.review.own` 与房源读取。使用独立的 `TRADE_DRAFT_TEXT_REVIEW` 类型，不把它并进旧 `/agent/studio/v1/marketing-draft-approvals` 的通用待审批 ID。
+
+- `data` 含 `items,page,pageSize,hasMore`，页码 1–500、每页 1–50，按送审时间及唯一 ID 倒序。队列不是可发布清单；`publishable=false`。失败返回错误而非空数组，刷新从第 1 页重新读取。
+- 点开一行，通过 `draftPath` 和 `reviewPath` 读取**该修订**和送审回执。用户明确选「内部批准」或「要求修改」时，POST 该行的 `decisionPath`，请求 `{requestId,reviewId,revision,contentDigest,decision}`，其中决定值只能是 `APPROVE_INTERNAL` / `REQUEST_CHANGES`。重试同一动作沿用 requestId。
+- 由决定回执确认是否写入。丢失响应后，GET `decisionReceiptPath` 可回查该修订的决定。决定成功或保存新修订后，原行不再待审；房源复核失败不会被当成已处理，失败期间仍留在列表。403/409 后刷新，不自动重送或改判。此路不触发渠道、通知或公开授权。
