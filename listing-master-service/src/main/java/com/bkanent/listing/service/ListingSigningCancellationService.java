@@ -63,7 +63,7 @@ public class ListingSigningCancellationService {
             }
             int updated = jdbc.update("""
                     UPDATE listing_signing_registration SET status='CANCELLED', registration_revision=?
-                    WHERE signing_id=? AND initial_hold_id=? AND registration_revision=? AND status='PENDING_REVIEW'
+                    WHERE signing_id=? AND initial_hold_id=? AND registration_revision=? AND status IN ('PENDING_REVIEW','CORRECTION_REQUIRED')
                       AND draft_id IN (SELECT draft_id FROM listing_signing_draft WHERE listing_id=?)
                     """, expected + 1, signing, hold, expected, listingId);
             if (updated != 1) throw conflict();

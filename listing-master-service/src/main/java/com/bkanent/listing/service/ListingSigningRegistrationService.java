@@ -28,11 +28,13 @@ public class ListingSigningRegistrationService {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final ListingSigningPrecheckService identities;
+    private final ListingSigningRevisionJournal journal;
 
     public ListingSigningRegistrationService(JdbcTemplate jdbc, PlatformTransactionManager tx, ListingSigningPrecheckService identities) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(tx);
         this.identities = identities;
+        this.journal = new ListingSigningRevisionJournal(jdbc);
     }
 
     public DraftReceipt draft(long listing, ListingSigningPrecheckService.Input in) {
@@ -106,6 +108,53 @@ public class ListingSigningRegistrationService {
             }
             return signingReceipt(row, draft);
         }));
+    }
+
+    /** A correction is an append-only version for the same parties and slot, not a new declaration. */
+    public RevisionReceipt resubmit(long listing, UUID signing, Correction input) {
+        var actor = actor();
+        if (input == null || input.declaration() == null) throw invalid();
+        var declared = input.declaration();
+        String reason = ListingSigningRevisionJournal.reason(listing, signing, input.holdId(),
+                input.expectedRegistrationRevision(), declared.requestId(), input.reason());
+        long expected = input.expectedRegistrationRevision();
+        var facts = declaration(declared, signing);
+        String action = ListingSigningRevisionJournal.RESUBMIT;
+        byte[] hash = ListingSigningRevisionJournal.hash(action, listing, signing, input.holdId(), expected, facts.hash(), reason);
+        var binding = identities.current(listing, actor.user(), actor.broker());
+        var draft = correctionDraft(listing, signing, actor);
+        if (binding.seller() != draft.seller()) throw conflict();
+        // Lost-response replay does not require fresh remote proof, but must pass current listing/party authorization.
+        var previous = journal.replay(actor.user(), action, declared.requestId(), hash);
+        var proof = previous == null ? identities.check(listing,
+                new ListingSigningPrecheckService.Input(draft.buyer(), binding.version(), declared.requestId())) : null;
+        return Objects.requireNonNull(transaction.execute(tx -> {
+            var current = lockListing(listing, actor);
+            actor();
+            if (current.seller() != draft.seller()) throw conflict();
+            var repeated = journal.replay(actor.user(), action, declared.requestId(), hash);
+            if (repeated != null) return repeated;
+            if (proof == null) throw conflict();
+            ensureProof(current, proof, draft.buyer());
+            String hold = input.holdId().toString();
+            journal.advance(listing, signing.toString(), hold, expected, ListingSigningRevisionJournal.CORRECTION, PENDING);
+            var parties = proof.receipt();
+            return journal.append(listing, signing.toString(), hold, actor.user(), action, declared.requestId(), hash,
+                    reason, expected, new ListingSigningRevisionJournal.Facts(facts.signedMs(), facts.price(), facts.evidence(),
+                    current.version(), parties.buyer().attestationId(), parties.buyer().identityRevision(),
+                    parties.seller().attestationId(), parties.seller().identityRevision()));
+        }));
+    }
+
+    private CorrectionDraft correctionDraft(long listing, UUID signing, Actor actor) {
+        var rows = jdbc.query("""
+                SELECT d.buyer_profile_id,d.seller_profile_id
+                FROM listing_signing_registration r JOIN listing_signing_draft d ON d.draft_id=r.draft_id
+                WHERE r.signing_id=? AND r.actor_user_id=? AND d.listing_id=? AND d.actor_user_id=? AND d.broker_id=?
+                """, (r, n) -> new CorrectionDraft(r.getLong(1), r.getLong(2)),
+                signing.toString(), actor.user(), listing, actor.user(), actor.broker());
+        if (rows.isEmpty()) throw denied();
+        return rows.get(0);
     }
 
     private static Facts declaration(Submission input, UUID draftId) {
@@ -206,6 +255,10 @@ public class ListingSigningRegistrationService {
 
     public record Submission(String requestId, Boolean signedConfirmed, Instant signedAt, BigDecimal declaredPriceYuan,
                              String evidenceNote) {}
+    public record RevisionReceipt(String eventId, long listingId, String signingId, String holdId,
+                                  long registrationRevision, Instant recordedAt, String status) { }
+    public record Correction(UUID holdId, Long expectedRegistrationRevision, String reason, Submission declaration) { }
+    private record CorrectionDraft(long buyer, long seller) { }
     public record DraftReceipt(String draftId, long listingId, long listingVersion, Instant createdAt, String status) {}
     public record SigningReceipt(String signingId, String draftId, long listingId, String holdId, long registrationRevision,
                                  Instant registeredAt, String originalStatus) {}

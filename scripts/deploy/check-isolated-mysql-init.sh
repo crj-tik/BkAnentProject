@@ -152,6 +152,10 @@ if [ -n "$baseline" ] && grep -Fxq 'listing-primary-signing-20261209-v1' <<<"$ex
     if grep -Fxq 'listing-signing-cancellation-20261209-v1' <<<"$expected"; then
         cancel_probe=true
     fi
+    revision_probe=false
+    if grep -Fxq 'listing-signing-revision-20261209-v1' <<<"$expected"; then
+        revision_probe=true
+    fi
     primary_slot="$(
     {
         cat <<'SQL'
@@ -201,6 +205,38 @@ SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@s
 SELECT revision_after FROM bk_listing.listing_signing_cancellation WHERE listing_id=@slot_listing AND signing_id=@old_signing;
 SQL
         fi
+        if $revision_probe; then
+            cat <<'SQL'
+SET @revised_signing='00000000-0000-4000-8100-000000000002';
+SET @revised_hold='00000000-0000-4000-8200-000000000002';
+UPDATE bk_listing.listing_signing_registration SET status='CORRECTION_REQUIRED', registration_revision=2
+WHERE signing_id=@revised_signing AND initial_hold_id=@revised_hold AND registration_revision=1 AND status='PENDING_REVIEW'
+AND draft_id IN (SELECT draft_id FROM bk_listing.listing_signing_draft WHERE listing_id=@slot_listing)
+AND EXISTS (SELECT 1 FROM bk_listing.listing_signing_primary_hold
+            WHERE listing_id=@slot_listing AND signing_id=@revised_signing AND hold_id=@revised_hold);
+SELECT ROW_COUNT();
+INSERT INTO bk_listing.listing_signing_revision(signing_id,revision_after,event_id,listing_id,hold_id,
+    actor_user_id,action,request_id,request_hash,reason,recorded_ms)
+VALUES (@revised_signing,2,'00000000-0000-4000-8500-000000000002',@slot_listing,@revised_hold,776,
+    'RETURN','synthetic-return',UNHEX(REPEAT('c',64)),'synthetic return',4);
+UPDATE bk_listing.listing_signing_registration SET status='PENDING_REVIEW', registration_revision=3
+WHERE signing_id=@revised_signing AND initial_hold_id=@revised_hold AND registration_revision=2 AND status='CORRECTION_REQUIRED'
+AND draft_id IN (SELECT draft_id FROM bk_listing.listing_signing_draft WHERE listing_id=@slot_listing)
+AND EXISTS (SELECT 1 FROM bk_listing.listing_signing_primary_hold
+            WHERE listing_id=@slot_listing AND signing_id=@revised_signing AND hold_id=@revised_hold);
+SELECT ROW_COUNT();
+INSERT INTO bk_listing.listing_signing_revision(signing_id,revision_after,event_id,listing_id,hold_id,
+    actor_user_id,action,request_id,request_hash,reason,recorded_ms,signed_at_ms,declared_price_yuan,
+    declared_evidence,listing_version,buyer_attestation_id,buyer_identity_revision,seller_attestation_id,seller_identity_revision)
+VALUES (@revised_signing,3,'00000000-0000-4000-8500-000000000003',@slot_listing,@revised_hold,123,
+    'RESUBMIT','synthetic-resubmit',UNHEX(REPEAT('d',64)),'synthetic resubmit',5,1,101,'revised',1,
+    '00000000-0000-4000-8300-000000000001',0,'00000000-0000-4000-8300-000000000002',0);
+SELECT COUNT(*) FROM bk_listing.listing_signing_registration
+WHERE signing_id=@revised_signing AND registration_revision=3 AND declared_price_yuan=100 AND status='PENDING_REVIEW';
+SELECT COUNT(*) FROM bk_listing.listing_signing_revision WHERE signing_id=@revised_signing;
+SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE signing_id=@revised_signing AND hold_id=@revised_hold;
+SQL
+        fi
         cat <<'SQL'
 ROLLBACK;
 SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing;
@@ -210,11 +246,19 @@ SQL
 SELECT COUNT(*) FROM bk_listing.listing_signing_cancellation WHERE listing_id=@slot_listing;
 SQL
         fi
+        if $revision_probe; then
+            cat <<'SQL'
+SELECT COUNT(*) FROM bk_listing.listing_signing_revision WHERE listing_id=@slot_listing;
+SQL
+        fi
     } | mysql
 )"
     expected_primary_slot="$(printf '0\n1\n0')"
     if $cancel_probe; then
         expected_primary_slot="$(printf '0\n1\n1\n1\n0\n1\n2\n0\n0')"
+    fi
+    if $revision_probe; then
+        expected_primary_slot="$(printf '0\n1\n1\n1\n0\n1\n2\n1\n1\n1\n2\n1\n0\n0\n0')"
     fi
     if [ "$primary_slot" != "$expected_primary_slot" ]; then
         echo 'MySQL primary signing guard, exact cancellation, or rollback did not hold' >&2
@@ -223,6 +267,9 @@ SQL
     printf '%s\n' 'Verified MySQL one primary signing slot across buyers and synthetic rollback.'
     if $cancel_probe; then
         printf '%s\n' 'Verified exact primary signing cancellation protects the later slot and rolls back synthetic writes.'
+    fi
+    if $revision_probe; then
+        printf '%s\n' 'Verified signing return and correction preserve the original declaration and primary slot.'
     fi
 fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then

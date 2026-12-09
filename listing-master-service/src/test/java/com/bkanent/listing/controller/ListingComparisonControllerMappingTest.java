@@ -18,6 +18,7 @@ import com.bkanent.listing.service.ListingOwnerBindingService;
 import com.bkanent.listing.service.ListingSigningCancellationService;
 import com.bkanent.listing.service.ListingSigningPrecheckService;
 import com.bkanent.listing.service.ListingSigningRegistrationService;
+import com.bkanent.listing.service.ListingSigningReturnService;
 import com.bkanent.listing.source.ListingBusinessSourceService;
 import com.bkanent.listing.source.ListingMarketingCandidateService;
 import org.junit.jupiter.api.Test;
@@ -68,6 +69,11 @@ class ListingComparisonControllerMappingTest {
             assertTrue(mappings.entrySet().stream().anyMatch(entry -> entry.getKey().getPatternValues()
                     .contains("/listings/{id}/signing/registrations/{signingId}/cancel")
                     && entry.getValue().getBeanType() == ListingSigningCancellationController.class));
+            for (String action : List.of("return", "resubmit")) {
+                assertTrue(mappings.entrySet().stream().anyMatch(entry -> entry.getKey().getPatternValues()
+                        .contains("/listings/{id}/signing/registrations/{signingId}/" + action)
+                        && entry.getValue().getBeanType() == ListingSigningRevisionController.class));
+            }
 
             var service = context.getBean(ListingComparisonService.class);
             var report = new ListingComparisonReportResponse("report-1", "domain-parallel-v1",
@@ -124,6 +130,7 @@ class ListingComparisonControllerMappingTest {
         @Bean ListingSigningPrecheckService signingPrecheck() { return mock(ListingSigningPrecheckService.class); }
         @Bean ListingSigningRegistrationService signingRegistration() { return mock(ListingSigningRegistrationService.class); }
         @Bean ListingSigningCancellationService signingCancellation() { return mock(ListingSigningCancellationService.class); }
+        @Bean ListingSigningReturnService signingReturn() { return mock(ListingSigningReturnService.class); }
         @Bean ListingOwnerBindingService ownerBindingService() { return mock(ListingOwnerBindingService.class); }
         @Bean ListingRagFacade ragFacade() { return mock(ListingRagFacade.class); }
         @Bean ListingRagGrantService ragGrants() { return mock(ListingRagGrantService.class); }

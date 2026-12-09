@@ -12,8 +12,11 @@ import com.bkanent.listing.customer.ListingSigningIdentityClient;
 import com.bkanent.listing.service.ListingSigningPrecheckService;
 import com.bkanent.listing.service.ListingSigningRegistrationService;
 import com.bkanent.listing.config.ListingSigningCancellationScopeProperties;
+import com.bkanent.listing.config.ListingSigningReturnScopeProperties;
 import com.bkanent.listing.controller.ListingSigningCancellationController;
+import com.bkanent.listing.controller.ListingSigningRevisionController;
 import com.bkanent.listing.service.ListingSigningCancellationService;
+import com.bkanent.listing.service.ListingSigningReturnService;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -46,13 +49,15 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private final ListingSigningIdentityClient signingIdentities = mock(ListingSigningIdentityClient.class);
     private MockMvc signing;
     private final ListingSigningCancellationScopeProperties cancelScope = new ListingSigningCancellationScopeProperties();
+    private final ListingSigningReturnScopeProperties returnScope = new ListingSigningReturnScopeProperties();
+    private static final List<String> RETURN = List.of(ListingSigningReturnService.OPERATION);
     private static final List<String> CANCEL = List.of(ListingSigningCancellationService.OPERATION);
     private static final String WRONG = "00000000-0000-4000-8000-000000000001";
 
     @BeforeEach
     void setupSigning() {
         insert(11);
-        for (String name : List.of("primary_signing", "signing_cancellation")) {
+        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision")) {
             var migration = Path.of("sql/migrations/20261209_listing_" + name + ".sql");
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
@@ -62,10 +67,14 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         props.setEnabled(true);
         props.setAuthorityPublicKeys(Map.of(KEY_ID, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
         var precheck = new ListingSigningPrecheckService(domain, signingIdentities);
-        var controller = new ListingSigningRegistrationController(new ListingSigningRegistrationService(jdbc, tx.getTransactionManager(), precheck));
+        var registration = new ListingSigningRegistrationService(jdbc, tx.getTransactionManager(), precheck);
+        var controller = new ListingSigningRegistrationController(registration);
+        returnScope.setGrants(List.of(new ListingSigningReturnScopeProperties.ScopeGrant(776, 11, 123L, null)));
         var cancellation = new ListingSigningCancellationController(
                 new ListingSigningCancellationService(jdbc, tx.getTransactionManager(), cancelScope));
-        signing = MockMvcBuilders.standaloneSetup(controller, cancellation).setControllerAdvice(new AuthzRestExceptionHandler())
+        var revisions = new ListingSigningRevisionController(
+                new ListingSigningReturnService(jdbc, tx.getTransactionManager(), returnScope), registration);
+        signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
         when(signingIdentities.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Remote proof must precede the database lock");
@@ -268,6 +277,113 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(0, count("primary_hold"));
         assertEquals(1, count("cancellation"));
         assertEquals(2, value("SELECT registration_revision FROM listing_signing_registration"));
+    }
+
+    @Test
+    void returnedSigningKeepsSlotThenCorrectedVersionRetainsOriginalAndCanBeReplayed() throws Exception {
+        var original = submit("correction", 9);
+        var returned = accepted(signing.perform(returnRequest(original, "send-back", 1, "please correct", "776", RETURN))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("CORRECTION_REQUIRED", returned.path("status").asText());
+        assertEquals(2, returned.path("registrationRevision").asInt());
+        assertEquals(1, count("primary_hold"));
+        var other = draft("competing-buyer", 10);
+        signing.perform(signedSubmission(other, declaration("competing-while-returned", "300")))
+                .andExpect(status().isConflict());
+        signing.perform(resubmitRequest(original, "old-revision", 1, "320.50", "123"))
+                .andExpect(status().isConflict());
+        var corrected = accepted(signing.perform(resubmitRequest(original, "corrected", 2, "320.50", "123"))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("PENDING_REVIEW", corrected.path("status").asText());
+        assertEquals(3, corrected.path("registrationRevision").asInt());
+        assertEquals(original.path("signingId"), corrected.path("signingId"));
+        assertEquals(original.path("holdId"), corrected.path("holdId"));
+        assertEquals(returned, accepted(signing.perform(returnRequest(original, "send-back", 1, "please correct", "776", RETURN))
+                .andExpect(status().isOk()).andReturn()));
+        assertEquals(corrected, accepted(signing.perform(resubmitRequest(original, "corrected", 2, "320.50", "123"))
+                .andExpect(status().isOk()).andReturn()));
+        signing.perform(resubmitRequest(original, "corrected", 2, "321", "123")).andExpect(status().isConflict());
+        assertEquals(2, count("revision"));
+        assertEquals(1, count("primary_hold"));
+        assertEquals(1, count("registration"));
+        assertEquals(3, value("SELECT registration_revision FROM listing_signing_registration"));
+        assertEquals("320.25", jdbc.queryForObject("SELECT declared_price_yuan FROM listing_signing_registration", java.math.BigDecimal.class).toPlainString());
+        assertEquals("320.50", jdbc.queryForObject("SELECT declared_price_yuan FROM listing_signing_revision WHERE action='RESUBMIT'", java.math.BigDecimal.class).toPlainString());
+        assertEquals(2, value("SELECT seller_identity_revision FROM listing_signing_revision WHERE action='RESUBMIT'"));
+        verify(signingIdentities, times(1)).verify("corrected", 11L, 5L, 9L, 901L);
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+    }
+
+    @Test
+    void onlyIndependentlyScopedAdminCanReturnAndOnlyOriginalOwnerCanCorrect() throws Exception {
+        var original = submit("correction-auth", 9);
+        signing.perform(returnRequest(original, "wrong-role", 1, "reason", "777", CANCEL))
+                .andExpect(status().isForbidden());
+        signing.perform(returnRequest(original, "wrong-scope", 1, "reason", "777", RETURN))
+                .andExpect(status().isForbidden());
+        signing.perform(returnRequest(original, "no-reason", 1, "  ", "776", RETURN))
+                .andExpect(status().isBadRequest());
+        var wrong = original.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) wrong).put("holdId", WRONG);
+        signing.perform(returnRequest(wrong, "wrong-slot", 1, "reason", "776", RETURN))
+                .andExpect(status().isConflict());
+        signing.perform(returnRequest(original, "send-back-auth", 1, "reason", "776", RETURN))
+                .andExpect(status().isOk());
+        signing.perform(resubmitRequest(original, "wrong-actor", 2, "320.50", "999"))
+                .andExpect(status().isForbidden());
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(signingIdentities)
+                .verify("stale-proof", 11, 5, 9, 901);
+        signing.perform(resubmitRequest(original, "stale-proof", 2, "320.50", "123"))
+                .andExpect(status().isForbidden());
+        assertEquals("CORRECTION_REQUIRED", jdbc.queryForObject("SELECT status FROM listing_signing_registration", String.class));
+        assertEquals(1, count("revision"));
+        assertEquals(1, count("primary_hold"));
+    }
+
+    @Test
+    void concurrentCancellationAndCorrectionCannotBothTakeTheSameRevision() throws Exception {
+        var original = submit("cancel-correction", 9);
+        signing.perform(returnRequest(original, "send-back-race", 1, "reason", "776", RETURN))
+                .andExpect(status().isOk());
+        var pool = Executors.newFixedThreadPool(2);
+        var barrier = new CyclicBarrier(2);
+        try {
+            var correction = pool.submit(() -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return signing.perform(resubmitRequest(original, "correct-race", 2, "321", "123")).andReturn().getResponse().getStatus();
+            });
+            var cancellation = pool.submit(() -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return signing.perform(cancellationRequest(11, original, "cancel-race-correction",
+                        2, "terminal reason", true, "777", CANCEL)).andReturn().getResponse().getStatus();
+            });
+            int result = correction.get(12, TimeUnit.SECONDS);
+            assertEquals(java.util.Set.of(200, 409), java.util.Set.of(result, cancellation.get(12, TimeUnit.SECONDS)));
+            assertEquals(result == 200 ? 1 : 0, count("primary_hold"));
+            assertEquals(result == 200 ? 2 : 1, count("revision"));
+            assertEquals(result == 200 ? 0 : 1, count("cancellation"));
+            assertEquals(3, value("SELECT registration_revision FROM listing_signing_registration"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder returnRequest(JsonNode registration,
+            String requestId, long revision, String reason, String actor, List<String> operations) throws Exception {
+        var body = json.writeValueAsBytes(Map.of("requestId", requestId, "holdId", registration.path("holdId").asText(),
+                "expectedRegistrationRevision", revision, "reason", reason));
+        return signedAs(body, operations, Map.of("BROKER", 41L), decisionPath(registration, "return"), true, actor, HttpMethod.POST);
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder resubmitRequest(JsonNode registration,
+            String requestId, long revision, String price, String actor) throws Exception {
+        var body = json.writeValueAsBytes(Map.of("holdId", registration.path("holdId").asText(), "reason", "updated declaration",
+                "expectedRegistrationRevision", revision, "declaration", json.readTree(declaration(requestId, price))));
+        return signedAs(body, OPS, Map.of("BROKER", 41L), decisionPath(registration, "resubmit"), false, actor, HttpMethod.POST);
+    }
+
+    private static String decisionPath(JsonNode registration, String action) {
+        return "/listings/11/signing/registrations/" + registration.path("signingId").asText() + "/" + action;
     }
 
     private JsonNode submit(String key, long buyer) throws Exception {

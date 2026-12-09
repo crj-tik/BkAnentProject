@@ -1,0 +1,25 @@
+-- The original signed declaration remains immutable; later reasons and evidence append to its revision history.
+CREATE TABLE IF NOT EXISTS listing_signing_revision (
+    signing_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    revision_after BIGINT NOT NULL,
+    event_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    listing_id BIGINT NOT NULL,
+    hold_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    actor_user_id BIGINT NOT NULL,
+    action VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    request_id VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    request_hash BINARY(32) NOT NULL,
+    reason VARCHAR(600) NOT NULL,
+    recorded_ms BIGINT NOT NULL,
+    signed_at_ms BIGINT NULL,
+    declared_price_yuan DECIMAL(16,2) NULL,
+    declared_evidence VARCHAR(600) NULL,
+    listing_version BIGINT NULL,
+    buyer_attestation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    buyer_identity_revision BIGINT NULL,
+    seller_attestation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    seller_identity_revision BIGINT NULL,
+    PRIMARY KEY (signing_id,revision_after),
+    CONSTRAINT uq_listing_sign_revision_request UNIQUE (actor_user_id,action,request_id),
+    CONSTRAINT fk_listing_sign_revision_registration FOREIGN KEY (signing_id) REFERENCES listing_signing_registration(signing_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
