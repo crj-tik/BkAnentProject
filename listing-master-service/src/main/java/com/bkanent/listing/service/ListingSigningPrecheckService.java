@@ -1,0 +1,61 @@
+package com.bkanent.listing.service;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.rag.ListingSigningIdentityRequest;
+import com.bkanent.listing.customer.ListingSigningIdentityClient;
+import org.springframework.stereotype.Service;
+
+import java.time.Instant;
+import java.util.Objects;
+
+@Service
+public class ListingSigningPrecheckService {
+    private final ListingDomainService listings;
+    private final ListingSigningIdentityClient identities;
+
+    public ListingSigningPrecheckService(ListingDomainService listings, ListingSigningIdentityClient identities) {
+        this.listings = listings;
+        this.identities = identities;
+    }
+
+    // Deliberately not cached or wrapped in a repeatable-read transaction: re-read after the network call.
+    public Result preview(long listingId, Input in) {
+        AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
+        AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
+        if (listingId <= 0 || in == null || in.buyerProfileId() == null || in.buyerProfileId() <= 0
+                || in.expectedVersion() == null || in.expectedVersion() < 0 || in.requestId() == null
+                || !in.requestId().matches("[A-Za-z0-9._:-]{1,96}")) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        long actor = AuthzRequestScope.actorId();
+        long broker = AuthzRequestScope.requireBrokerIdentity();
+        var first = current(listingId, actor, broker);
+        if (first.version() != in.expectedVersion()) throw conflict();
+        if (in.buyerProfileId() == first.seller()) throw denied();
+        var receipt = identities.verify(in.requestId(), listingId, first.version(), in.buyerProfileId(), first.seller());
+        if (!first.equals(current(listingId, actor, broker))) throw conflict();
+        AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
+        AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
+        if (Instant.now().getEpochSecond() >= receipt.expiresAtEpochSecond()) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        return new Result(listingId, first.version(), "IDENTITIES_PRECHECKED");
+    }
+
+    private Binding current(long id, long actor, long broker) {
+        var listing = listings.getById(id);
+        if (listing == null || !Integer.valueOf(0).equals(listing.getDeleted())
+                || !Objects.equals(listing.getId(), id) || !"ON_SALE".equals(listing.getStatus())
+                || listing.getVersion() == null || listing.getOwnerCustomerId() == null || listing.getOwnerCustomerId() < 1
+                || actor < 1 || broker < 1) throw denied();
+        if (listing.getOwnerUserId() == null ? !Objects.equals(listing.getBrokerId(), broker)
+                : !Objects.equals(listing.getOwnerUserId(), actor)) throw denied();
+        return new Binding(listing.getVersion(), listing.getOwnerCustomerId());
+    }
+
+    private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
+    private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+    public record Input(Long buyerProfileId, Long expectedVersion, String requestId) {}
+    public record Result(long listingId, long listingVersion, String status) {}
+    private record Binding(long version, long seller) {}
+}

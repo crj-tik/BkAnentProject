@@ -4,6 +4,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -29,7 +30,7 @@ import java.util.UUID;
 public class CustomerIdentityAttestationService {
     public static final String ATTEST = "customer.identity.attest.own";
     public static final String READ = "customer.identity.read.own";
-    public static final String SIGNING_CHECK = "customer.signing.identity.own";
+    public static final String SIGNING_CHECK = ListingSigningIdentityRequest.CUSTOMER_OPERATION;
     private static final int[] WEIGHTS = {7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2};
     private static final String CHECK_DIGITS = "10X98765432";
     private final JdbcTemplate jdbc;
@@ -104,9 +105,23 @@ public class CustomerIdentityAttestationService {
     @Transactional(readOnly = true)
     public SigningPair requireSigningPair(long buyerId, long authoritativeSellerId) {
         AuthzRequestScope.requireOperation(SIGNING_CHECK);
+        var result = checkPair(buyerId, authoritativeSellerId, AuthzRequestScope.actorId(),
+                AuthzRequestScope.requireBrokerIdentity());
+        AuthzRequestScope.requireOperation(SIGNING_CHECK);
+        return result;
+    }
+
+    /** Caller must already have validated a service HMAC and both operations in signed user evidence. */
+    @Transactional(readOnly = true)
+    public SigningPair requirePairForVerifiedListing(long buyerId, long authoritativeSellerId, long actor, Long broker) {
+        if (broker == null) throw denied();
+        return checkPair(buyerId, authoritativeSellerId, actor, broker);
+    }
+
+    private SigningPair checkPair(long buyerId, long authoritativeSellerId, long actor, long broker) {
         if (buyerId == authoritativeSellerId) throw denied();
-        var buyer = ownProfile(buyerId, SIGNING_CHECK, false);
-        var seller = ownProfile(authoritativeSellerId, SIGNING_CHECK, false);
+        var buyer = ownProfile(buyerId, actor, broker, false);
+        var seller = ownProfile(authoritativeSellerId, actor, broker, false);
         if (!"CUSTOMER".equals(buyer.role()) || !"OWNER".equals(seller.role())) throw denied();
         var buyProof = find(buyerId);
         var sellProof = find(authoritativeSellerId);
@@ -115,15 +130,16 @@ public class CustomerIdentityAttestationService {
         if (!MessageDigest.isEqual(buyProof.profile(), fingerprint(buyerId, buyer))
                 || !MessageDigest.isEqual(sellProof.profile(), fingerprint(authoritativeSellerId, seller))
                 || MessageDigest.isEqual(buyProof.document(), sellProof.document())) throw denied();
-        AuthzRequestScope.requireOperation(SIGNING_CHECK);
         return new SigningPair(new SigningParty(buyerId, buyProof.id(), buyer.revision()),
                 new SigningParty(authoritativeSellerId, sellProof.id(), seller.revision()));
     }
 
     private Profile ownProfile(long id, String operation, boolean lock) {
         AuthzRequestScope.requireOperation(operation);
-        long actor = AuthzRequestScope.actorId();
-        long broker = AuthzRequestScope.requireBrokerIdentity();
+        return ownProfile(id, AuthzRequestScope.actorId(), AuthzRequestScope.requireBrokerIdentity(), lock);
+    }
+
+    private Profile ownProfile(long id, long actor, long broker, boolean lock) {
         if (id <= 0 || actor <= 0 || broker <= 0) throw denied();
         var rows = jdbc.query("""
                 SELECT name,profile_type,identity_revision FROM customer_profile WHERE id=? AND deleted=0

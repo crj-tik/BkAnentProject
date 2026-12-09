@@ -1,0 +1,82 @@
+package com.bkanent.listing.customer;
+
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzDeadlines;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.rag.ListingSigningIdentityRequest;
+import com.bkanent.common.rag.RagActorMode;
+import com.bkanent.common.rag.RagAuthEnvelope;
+import com.bkanent.common.rag.RagCanonicalHash;
+import com.bkanent.common.rag.RagException;
+import com.bkanent.common.rag.RagOperation;
+import com.bkanent.common.rag.RagRequestSigner;
+import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
+import com.bkanent.common.rpc.ListingSigningIdentityRpcService;
+import org.apache.dubbo.config.annotation.DubboReference;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.UUID;
+
+@Component
+public class ListingSigningIdentityClient {
+    private static final String CALLER = "listing-master-service";
+    @DubboReference(check = false, parameters = {"serialization=fastjson2ctor"})
+    private ListingSigningIdentityRpcService customers;
+    private final String keyId;
+    private final byte[] key;
+
+    public ListingSigningIdentityClient(@Value("${listing.customer-verify.key-id:customer-verify-current}") String keyId,
+            @Value("${listing.customer-verify.signing-secret:}") String secret) {
+        this.keyId = keyId;
+        this.key = secret.getBytes(StandardCharsets.UTF_8);
+    }
+
+    public ListingSigningIdentityReceipt verify(String commandId, long listingId, long listingVersion, long buyer, long seller) {
+        AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
+        AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
+        var auth = AuthzRequestScope.requireCurrent();
+        var context = auth.context();
+        if (!CALLER.equals(context.audience()) || context.runId() != null || context.sessionId() != null) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        if (customers == null || keyId.isBlank() || key.length < 32) throw unavailable();
+        long now = Instant.now().getEpochSecond();
+        long expiry = Math.min(now + 20, AuthzDeadlines.effectiveDeadline(context, auth.snapshot(), auth.freshness()) - 1);
+        if (expiry <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        String id = UUID.randomUUID().toString();
+        var request = new ListingSigningIdentityRequest(ListingSigningIdentityRequest.VERSION, id, commandId,
+                listingId, listingVersion, buyer, seller, AuthzCanonicalHash.signedResponseHash(auth));
+        String digest = RagCanonicalHash.requestHash(request);
+        var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, "customer-service", CALLER, RagOperation.READ,
+                id, digest, RagActorMode.USER, context.actorId(), now, expiry, null, null), key);
+        final ListingSigningIdentityReceipt result;
+        try {
+            result = customers.precheck(request, envelope, auth);
+        } catch (RagException ex) {
+            throw new AuthzException(switch (ex.code()) {
+                case FORBIDDEN, NOT_FOUND -> AuthzErrorCode.PERMISSION_DENIED;
+                case AUTHENTICATION_EXPIRED -> AuthzErrorCode.EXPIRED;
+                default -> AuthzErrorCode.AUTHORIZATION_UNAVAILABLE;
+            });
+        } catch (RuntimeException ex) {
+            throw unavailable();
+        }
+        if (result == null || result.contractVersion() != ListingSigningIdentityRequest.VERSION || !id.equals(result.requestId())
+                || !digest.equals(result.requestHash()) || result.expiresAtEpochSecond() != expiry
+                || !valid(result.buyer(), buyer) || !valid(result.seller(), seller)
+                || result.buyer().attestationId().equals(result.seller().attestationId())) throw unavailable();
+        if (Instant.now().getEpochSecond() >= expiry) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        return result;
+    }
+
+    private static boolean valid(ListingSigningIdentityReceipt.Party party, long profileId) {
+        return party != null && party.profileId() == profileId && party.identityRevision() >= 0 && party.attestationId() != null
+                && party.attestationId().matches("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}");
+    }
+    private static AuthzException unavailable() { return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
+}

@@ -1,0 +1,125 @@
+package com.bkanent.customer.rpc;
+
+import com.bkanent.common.authz.*;
+import com.bkanent.common.rag.*;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.customer.config.CustomerAuthorizationProperties;
+import com.bkanent.customer.config.CustomerProfileVerifyProperties;
+import com.bkanent.customer.service.CustomerIdentityAttestationService;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class ListingSigningIdentityRpcTest {
+    private static final String LISTING = "listing-master-service";
+    private static final String KEY = "listing-fixture";
+    private static final String AUTH = "authority-fixture";
+    private static final byte[] SECRET = "fixture-listing-signing-proof-not-a-live-key".getBytes(StandardCharsets.UTF_8);
+    private static final String DIGEST = "a".repeat(64);
+    private final CustomerIdentityAttestationService identities = mock(CustomerIdentityAttestationService.class);
+    private ListingSigningIdentityRpcServiceImpl rpc;
+    private KeyPair keys;
+
+    @BeforeEach
+    void setup() throws Exception {
+        keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var caller = new CustomerProfileVerifyProperties.TrustedCaller();
+        caller.setCallerService(LISTING);
+        caller.setSecret(new String(SECRET, StandardCharsets.UTF_8));
+        var trusted = new CustomerProfileVerifyProperties();
+        trusted.setTrustedCallers(Map.of(KEY, caller));
+        var authorization = new CustomerAuthorizationProperties();
+        authorization.setAuthorityPublicKeys(Map.of(AUTH, ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        rpc = new ListingSigningIdentityRpcServiceImpl(new CustomerRpcIdentity(trusted, authorization), identities);
+    }
+
+    @Test
+    void signedListingCommandReturnsOnlyTheBoundCurrentPair() {
+        var proof = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION), LISTING);
+        var request = query(proof, 10, 4);
+        var envelope = envelope(request, SECRET);
+        when(identities.requirePairForVerifiedListing(9, 10, 21, 41L)).thenReturn(
+                new CustomerIdentityAttestationService.SigningPair(
+                        new CustomerIdentityAttestationService.SigningParty(9, "buyer-test", 1),
+                        new CustomerIdentityAttestationService.SigningParty(10, "seller-test", 2)));
+        var receipt = rpc.precheck(request, envelope, proof);
+        assertEquals(RagCanonicalHash.requestHash(request), receipt.requestHash());
+        assertEquals(envelope.expiresAtEpochSecond(), receipt.expiresAtEpochSecond());
+        assertEquals(9, receipt.buyer().profileId());
+        assertEquals(2, receipt.seller().identityRevision());
+        verify(identities).requirePairForVerifiedListing(9, 10, 21, 41L);
+    }
+
+    @Test
+    void proofCannotBeReusedForAnotherPartyVersionOrPermissions() {
+        var signed = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION), LISTING);
+        var request = query(signed, 10, 4);
+        var good = envelope(request, SECRET);
+        assertThrows(RagException.class, () -> rpc.precheck(query(signed, 11, 4), good, signed));
+        assertThrows(RagException.class, () -> rpc.precheck(query(signed, 10, 5), good, signed));
+        assertThrows(RagException.class, () -> rpc.precheck(request, envelope(request, new byte[32]), signed));
+        for (var grants : List.of(List.of(ListingSigningIdentityRequest.OPERATION, "customer.read.all"),
+                List.of(ListingSigningIdentityRequest.CUSTOMER_OPERATION))) {
+            var missing = evidence(grants, LISTING);
+            var denied = query(missing, 10, 4);
+            assertEquals(RagErrorCode.FORBIDDEN,
+                    assertThrows(RagException.class, () -> rpc.precheck(denied, envelope(denied, SECRET), missing)).code());
+        }
+        var wrongAudience = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION),
+                "agent-service");
+        var wrong = query(wrongAudience, 10, 4);
+        assertThrows(RagException.class, () -> rpc.precheck(wrong, envelope(wrong, SECRET), wrongAudience));
+        verifyNoInteractions(identities);
+    }
+
+    @Test
+    void unverifiablePairAndDependencyErrorNeverProduceAReceipt() {
+        var signed = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION), LISTING);
+        var request = query(signed, 10, 4);
+        var envelope = envelope(request, SECRET);
+        when(identities.requirePairForVerifiedListing(9, 10, 21, 41L))
+                .thenThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED))
+                .thenThrow(new IllegalStateException("synthetic private diagnostics"));
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                () -> rpc.precheck(request, envelope, signed)).code());
+        var blocked = assertThrows(RagException.class, () -> rpc.precheck(request, envelope, signed));
+        assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, blocked.code());
+        assertFalse(blocked.getMessage().contains("private diagnostics"));
+    }
+
+    private AuthzResponse evidence(List<String> grants, String audience) {
+        long now = Instant.now().getEpochSecond();
+        var identities = Map.of("BROKER", 41L);
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("21", 1, 1, true, grants, now + 30, identities,
+                AuthzContract.ALGORITHM, AUTH, null), keys.getPrivate());
+        String digest = AuthzCanonicalHash.snapshotHash(snapshot);
+        var auth = AuthzSignature.sign(new AuthorizationContext("21", 1, 0, digest, AuthzOperationPolicy.contextOperations(grants),
+                audience, "http-signing-test", null, null, DIGEST, DIGEST, nonce, now, now + 30, now + 80, identities,
+                AuthzContract.ALGORITHM, AUTH, null), keys.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness("21", 1, 0, AuthorizationStatus.ACTIVE, digest, now, now + 30,
+                nonce, AuthzContract.ALGORITHM, AUTH, null), keys.getPrivate());
+        return new AuthzResponse(snapshot, auth, freshness);
+    }
+
+    private static ListingSigningIdentityRequest query(AuthzResponse auth, long seller, long version) {
+        return new ListingSigningIdentityRequest(1, "rpc-signing-test", "command-1", 77, version, 9, seller,
+                AuthzCanonicalHash.signedResponseHash(auth));
+    }
+
+    private static RagAuthEnvelope envelope(ListingSigningIdentityRequest req, byte[] key) {
+        long now = Instant.now().getEpochSecond();
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, "customer-service", LISTING, RagOperation.READ, req.requestId(),
+                RagCanonicalHash.requestHash(req), RagActorMode.USER, "21", now, now + 15, null, null), key);
+    }
+}

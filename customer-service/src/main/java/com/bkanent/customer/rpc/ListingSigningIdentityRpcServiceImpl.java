@@ -1,0 +1,55 @@
+package com.bkanent.customer.rpc;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.rag.ListingSigningIdentityRequest;
+import com.bkanent.common.rag.RagAuthEnvelope;
+import com.bkanent.common.rag.RagCanonicalHash;
+import com.bkanent.common.rag.RagErrorCode;
+import com.bkanent.common.rag.RagException;
+import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
+import com.bkanent.common.rpc.ListingSigningIdentityRpcService;
+import com.bkanent.customer.service.CustomerIdentityAttestationService;
+import org.apache.dubbo.config.annotation.DubboService;
+
+import java.time.Instant;
+
+@DubboService(serialization = "fastjson2ctor", preferSerialization = "fastjson2ctor")
+public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdentityRpcService {
+    private final CustomerRpcIdentity identity;
+    private final CustomerIdentityAttestationService attestations;
+
+    public ListingSigningIdentityRpcServiceImpl(CustomerRpcIdentity identity, CustomerIdentityAttestationService attestations) {
+        this.identity = identity;
+        this.attestations = attestations;
+    }
+
+    @Override
+    public ListingSigningIdentityReceipt precheck(ListingSigningIdentityRequest request, RagAuthEnvelope envelope, AuthzResponse authorization) {
+        if (request == null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        String hash = RagCanonicalHash.requestHash(request);
+        var caller = identity.verifyListingCommandCaller(request.requestId(), hash, request.authorizationEvidenceHash(),
+                ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION, envelope, authorization);
+        final CustomerIdentityAttestationService.SigningPair pair;
+        try {
+            // Deliberately ignores businessWide. Both profiles must belong to the same verified handler.
+            pair = attestations.requirePairForVerifiedListing(request.buyerProfileId(), request.sellerProfileId(),
+                    caller.actorUserId(), caller.brokerId());
+        } catch (AuthzException ex) {
+            throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
+                    ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);
+        } catch (RuntimeException ex) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        }
+        return new ListingSigningIdentityReceipt(ListingSigningIdentityRequest.VERSION, request.requestId(), hash,
+                envelope.expiresAtEpochSecond(), party(pair.buyer()), party(pair.seller()));
+    }
+
+    private static ListingSigningIdentityReceipt.Party party(CustomerIdentityAttestationService.SigningParty proof) {
+        return new ListingSigningIdentityReceipt.Party(proof.profileId(), proof.attestationId(), proof.identityRevision());
+    }
+}

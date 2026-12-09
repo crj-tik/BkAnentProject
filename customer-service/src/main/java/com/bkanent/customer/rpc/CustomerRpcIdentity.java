@@ -128,6 +128,12 @@ public class CustomerRpcIdentity {
     VerifiedProfileCaller verifyListingCommandCaller(String requestId, String requestHash, String evidenceHash,
                                                      String operation, RagAuthEnvelope envelope,
                                                      AuthzResponse authorization) {
+        return verifyListingCommandCaller(requestId, requestHash, evidenceHash, operation, null, envelope, authorization);
+    }
+
+    VerifiedProfileCaller verifyListingCommandCaller(String requestId, String requestHash, String evidenceHash,
+                                                     String operation, String additionallyRequiredOperation,
+                                                     RagAuthEnvelope envelope, AuthzResponse authorization) {
         final String listing = "listing-master-service";
         try {
             if (envelope == null || authorization == null || envelope.keyId() == null) {
@@ -154,6 +160,7 @@ public class CustomerRpcIdentity {
                     throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
                 }
                 AuthzRequestScope.requireOperation(operation);
+                if (additionallyRequiredOperation != null) AuthzRequestScope.requireOperation(additionallyRequiredOperation);
                 boolean hasWideRead = AuthzRequestScope.hasOperation(BUSINESS_WIDE_OPERATION);
                 if (!hasWideRead) AuthzRequestScope.requireOperation(OWN_OPERATION);
                 return new VerifiedProfileCaller(AuthzRequestScope.actorId(), hasWideRead && AuthzRequestScope.businessAdmin(),
