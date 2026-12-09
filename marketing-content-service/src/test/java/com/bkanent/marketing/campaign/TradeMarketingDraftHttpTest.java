@@ -11,6 +11,7 @@ import com.bkanent.marketing.controller.TradeMarketingDraftController;
 import com.bkanent.marketing.draft.TradeMarketingDraftService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingImageCandidateService;
+import com.bkanent.marketing.draft.TradeMarketingImageFindingService;
 import com.bkanent.marketing.draft.DraftImageCandidateLedger;
 import com.bkanent.marketing.draft.DraftImageController;
 import com.bkanent.marketing.draft.DraftImageLibraryController;
@@ -84,7 +85,7 @@ class TradeMarketingDraftHttpTest {
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
                 "20261209_marketing_trade_draft_decision.sql", "20261204_marketing_draft_image_candidates.sql",
                 "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
-                "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql")) {
+                "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql", "20261209_marketing_trade_image_finding.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -106,8 +107,9 @@ class TradeMarketingDraftHttpTest {
             sourceReads.incrementAndGet();
             return objectSource.read(key);
         });
+        var imageService = new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database), renderer);
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
-                new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database), renderer), json),
+                imageService, new TradeMarketingImageFindingService(jdbc, imageService, new DataSourceTransactionManager(database)), json),
                 new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)))
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
                         Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
@@ -979,6 +981,105 @@ class TradeMarketingDraftHttpTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void exactImageUseIsBlockedAndActualFindingOnlyRequestsChanges() throws Exception {
+        var draft = saved(post(body("finding-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var frozen = freezeForFinding(draft, "finding");
+        String id = draft.path("draftId").asText();
+        String path = findingPath(frozen);
+        var initial = saved(signed(HttpMethod.GET, path + "/use-status", "", "42", OPS));
+        assertEquals("NO_APPLICABLE_PUBLICATION_RIGHT", initial.path("publicationStatus").asText());
+        assertEquals("PENDING_DEIDENTIFICATION_REVIEW", initial.path("reviewStatus").asText());
+        assertEquals(frozen.path("imageHash"), initial.path("imageHash"));
+        assertEquals(frozen.path("previewSha256"), initial.path("previewSha256"));
+        assertFalse(initial.path("publishable").asBoolean(true));
+        var input = findingInput("record", frozen, "ADDRESS_OR_LOCATION");
+        mvc.perform(signed(HttpMethod.GET, path + "/use-status", "", "43", REVIEW_OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, path + "/findings", input, "42", OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, path + "/findings", input, "43", REVIEW_OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, path + "/findings", findingInput("fake", frozen, "APPROVE"), "42", REVIEW_OPS))
+                .andExpect(status().isBadRequest());
+        mvc.perform(signed(HttpMethod.POST, path + "/findings",
+                input.replace(frozen.path("previewSha256").asText(), "a".repeat(64)), "42", REVIEW_OPS))
+                .andExpect(status().isConflict());
+        var receipt = saved(signed(HttpMethod.POST, path + "/findings", input, "42", REVIEW_OPS));
+        assertEquals("ADDRESS_OR_LOCATION", receipt.path("reason").asText());
+        assertTrue(receipt.path("remediation").asText().contains("门牌"));
+        assertEquals("CHANGES_REQUESTED", receipt.path("reviewStatus").asText());
+        assertFalse(receipt.path("publishable").asBoolean(true));
+        var later = saved(signed(HttpMethod.GET, path + "/use-status", "", "42", OPS));
+        assertEquals(receipt, later.path("finding"));
+        assertEquals("NO_APPLICABLE_PUBLICATION_RIGHT", later.path("publicationStatus").asText());
+        assertEquals("CHANGES_REQUESTED", later.path("reviewStatus").asText());
+        saved(post(body("fix-finding", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        assertEquals(receipt, saved(signed(HttpMethod.POST, path + "/findings", input, "42", REVIEW_OPS)));
+        mvc.perform(signed(HttpMethod.POST, path + "/findings", findingInput("other", frozen, "FACE_OR_CONTACT"),
+                "42", REVIEW_OPS)).andExpect(status().isConflict());
+        assertEquals(1, count("marketing_trade_image_finding"));
+        assertEquals(0, count("marketing_trade_draft_decision"));
+    }
+
+    @Test
+    void revokedListingAndEditionChangeBetweenChecksPreventAReportFromBecomingCurrent() throws Exception {
+        var draft = saved(post(body("finding-race-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var frozen = freezeForFinding(draft, "finding-race");
+        String path = findingPath(frozen);
+        String input = findingInput("inspect", frozen, "COMBINED_IDENTIFICATION_RISK");
+        doThrow(new RagException(RagErrorCode.FORBIDDEN)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(signed(HttpMethod.POST, path + "/findings", input, "42", REVIEW_OPS)).andExpect(status().isForbidden());
+        doAnswer(call -> {
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?",
+                    "b".repeat(64), frozen.path("imageUuid").asText());
+            var exact = ((RagContextAuthorizedMarketingCandidateCheckRequest) call.getArgument(0)).input();
+            return new ListingMarketingCandidatePage.Item(exact.listingRef(), "ON_SALE", exact.marketingUse(),
+                    exact.expectedListingVersion(), Instant.EPOCH.toString(), exact.expectedBasisRef());
+        }).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(signed(HttpMethod.POST, path + "/findings", input, "42", REVIEW_OPS)).andExpect(status().isConflict());
+        assertEquals(0, count("marketing_trade_image_finding"));
+        assertFalse(saved(signed(HttpMethod.GET, path + "/use-status", "", "42", OPS))
+                .path("publishable").asBoolean(true));
+    }
+
+    @Test
+    void concurrentExactFindingReturnsOneOriginalReceiptWithoutApproval() throws Exception {
+        var draft = saved(post(body("finding-concurrent-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var frozen = freezeForFinding(draft, "finding-concurrent");
+        String path = findingPath(frozen);
+        String input = findingInput("inspect-concurrent", frozen, "USAGE_EVIDENCE_MISSING");
+        var pool = Executors.newFixedThreadPool(2);
+        var barrier = new CyclicBarrier(2);
+        try {
+            Callable<JsonNode> action = () -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return saved(signed(HttpMethod.POST, path + "/findings", input, "42", REVIEW_OPS));
+            };
+            var left = pool.submit(action);
+            var right = pool.submit(action);
+            assertEquals(left.get(12, TimeUnit.SECONDS), right.get(12, TimeUnit.SECONDS));
+            assertEquals(1, count("marketing_trade_image_finding"));
+            assertEquals(0, count("marketing_trade_draft_review"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private JsonNode freezeForFinding(JsonNode draft, String key) throws Exception {
+        String id = draft.path("draftId").asText();
+        var candidate = candidateWithValidPng(draft, key + "-candidate");
+        var shown = mvc.perform(signed(HttpMethod.GET, previewPath(id, candidate), "", "42", OPS))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        return saved(packet(id, packetBody(key + "-packet", candidate, shown.getHeader("X-Marketing-Preview-SHA256")), "42"));
+    }
+
+    private String findingInput(String id, JsonNode receipt, String reason) {
+        return json.createObjectNode().put("requestId", id).put("previewSha256", receipt.path("previewSha256").asText())
+                .put("reason", reason).toString();
+    }
+
+    private String findingPath(JsonNode receipt) {
+        return PATH + "/" + receipt.path("draftId").asText() + "/image-review-packets/" + receipt.path("packetId").asText();
     }
 
     private JsonNode candidateWithValidPng(JsonNode draft, String request) throws Exception {

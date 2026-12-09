@@ -173,3 +173,5 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 若要显示私有候选的带标预览，以已认证会话 `GET /marketing/drafts/v2/trade/{draftId}/image-candidates/{candidateId}/preview` 并从 `image/png` 响应显示，不把凭证写入图片 URL，也不在失败时回退到原图。此接口只允许本人当前未送审稿；房源资格、稿件或图版变化时刷新，不沿用旧响应。响应为不可缓存的服务端标识图，仍须完成授权和人工去识别，本接口不构成图文审核或可发布证明。
 
 若要提交一张图与当前文案供内部去识别复核，从预览响应取 `X-Marketing-Preview-SHA256`。在用户确认后 `POST /marketing/drafts/v2/trade/{draftId}/image-review-packets`，参数 `{requestId,candidateId,revision,contentDigest,previewSha256}`。摘要不同、稿件或图版变化时提示刷新，不自动提交。每个修订只冻结一份包，重复原请求返回原收据。本人可通过 `GET .../image-review-packets/{packetId}` 查看绑定材料，通过其 `/preview` 读取冻结的带标图。该读取不重新渲染或提供原图链接；状态 `PENDING_DEIDENTIFICATION_REVIEW` 不进入纯文案批准且不准发布。
+
+`GET .../image-review-packets/{packetId}/use-status` 返回原包的准确图版和审核状态，并明确 `NO_APPLICABLE_PUBLICATION_RIGHT`：图库、衍生许可、旧在售授权均不能用于该包。发起人有独立审核权限、检查实际图文后，可以 `POST .../image-review-packets/{packetId}/findings` 提交 `{requestId,previewSha256,reason}`：地址定位、人脸或联系方式、原件、组合定位、缺少用权、可售或预约误导，见 API 的 `FindingReason` 固定枚举。不填具体身份或地址，服务端按类别给整改建议。成功回执为 `CHANGES_REQUESTED`，不会生成通过或发布权；改稿后从新包重新开始，不改写历史。

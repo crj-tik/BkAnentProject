@@ -195,6 +195,29 @@ public class TradeMarketingImageCandidateService {
         return new Preview(png, stored.receipt().previewSha256());
     }
 
+    PacketCheck checkPacketForFinding(String id, String packetId, String expectedHash, long actor) {
+        TradeMarketingDraftService.ensureActor(actor);
+        var packet = readPacket(id, packetId);
+        if (!packet.previewSha256().equals(expectedHash)) throw conflict();
+        var candidate = read(id, packet.candidateId());
+        var exact = previewCandidate(candidate);
+        long listingId = exactListingId(exact.listingRef());
+        verifyImage(candidate.imageUuid(), candidate.imageVersion(), candidate.imageHash(), actor, listingId, false);
+        readPacketPng(id, packetId); // Refuse a finding attributed to unavailable or corrupted pixels.
+        drafts.checkCandidate(exact);
+        return new PacketCheck(packet, candidate, exact, listingId);
+    }
+
+    void lockCheckedPacket(PacketCheck check, long actor) {
+        var packet = check.packet();
+        lockOwnerHead(packet.draftId(), actor);
+        var candidate = read(packet.draftId(), packet.candidateId());
+        if (!packet.equals(readPacket(packet.draftId(), packet.packetId())) || !check.candidate().equals(candidate)
+                || !check.exact().equals(previewCandidate(candidate))) throw conflict();
+        verifyImage(candidate.imageUuid(), candidate.imageVersion(), candidate.imageHash(), actor, check.listingId(), true);
+        TradeMarketingDraftService.ensureActor(actor);
+    }
+
     private Prepared renderCurrent(String id, String candidateId, long actor) {
         var candidate = read(id, candidateId);
         var exact = previewCandidate(candidate);
@@ -372,6 +395,7 @@ public class TradeMarketingImageCandidateService {
                                 String imageUuid, long imageVersion, String imageHash, String marketingUse, String listingVersion,
                                 String basisRef, String previewSha256, Instant sourceObservedAt, Instant submittedAt,
                                 String status, boolean publishable) { }
+    record PacketCheck(PacketReceipt packet, Receipt candidate, ListingMarketingCandidateCheckInput exact, long listingId) { }
     private record Prepared(Receipt candidate, ListingMarketingCandidateCheckInput exact, long listingId, Preview preview,
                             long observedMs) { }
     private record StoredPacket(PacketReceipt receipt, byte[] requestHash) { }

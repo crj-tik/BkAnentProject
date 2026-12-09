@@ -7,6 +7,7 @@ import com.bkanent.common.rag.RagException;
 import com.bkanent.marketing.draft.TradeMarketingDraftService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingImageCandidateService;
+import com.bkanent.marketing.draft.TradeMarketingImageFindingService;
 import java.io.IOException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -23,6 +24,8 @@ public class TradeMarketingDraftController {
     private final TradeMarketingDraftService drafts;
     private final TradeMarketingDraftRecoveryService recovery;
     private final TradeMarketingImageCandidateService images;
+    private final TradeMarketingImageFindingService findings;
+    private final ObjectReader findingReader;
     private final ObjectReader imageReader;
     private final ObjectReader packetReader;
     private final ObjectReader inputReader;
@@ -31,10 +34,15 @@ public class TradeMarketingDraftController {
     private final ObjectReader decisionReader;
 
     public TradeMarketingDraftController(TradeMarketingDraftService drafts, TradeMarketingDraftRecoveryService recovery,
-                                         TradeMarketingImageCandidateService images, ObjectMapper mapper) {
+                                         TradeMarketingImageCandidateService images, TradeMarketingImageFindingService findings,
+                                         ObjectMapper mapper) {
         this.drafts = drafts;
         this.recovery = recovery;
         this.images = images;
+        this.findings = findings;
+        this.findingReader = mapper.readerFor(TradeMarketingImageFindingService.FindingRequest.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .with(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
         this.packetReader = mapper.readerFor(TradeMarketingImageCandidateService.PacketRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.imageReader = mapper.readerFor(TradeMarketingImageCandidateService.Nomination.class)
@@ -139,6 +147,20 @@ public class TradeMarketingDraftController {
     public ResponseEntity<byte[]> readImagePacketPng(@PathVariable(name = "draftId") String id,
                                                      @PathVariable(name = "packetId") String packet) {
         return png(images.readPacketPng(id, packet));
+    }
+
+    @GetMapping("/{draftId}/image-review-packets/{packetId}/use-status")
+    public ResponseEntity<ApiResponse<TradeMarketingImageFindingService.UseStatus>> packetUseStatus(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "packetId") String packet) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(findings.useStatus(id, packet)));
+    }
+
+    @PostMapping("/{draftId}/image-review-packets/{packetId}/findings")
+    public ResponseEntity<ApiResponse<TradeMarketingImageFindingService.Receipt>> recordImageFinding(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "packetId") String packet,
+            @RequestBody JsonNode input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(findings.requestChanges(id, packet, readInput(input, findingReader))));
     }
 
     private static ResponseEntity<byte[]> png(TradeMarketingImageCandidateService.Preview preview) {
