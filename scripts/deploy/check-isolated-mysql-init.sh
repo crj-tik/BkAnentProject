@@ -139,15 +139,30 @@ SQL
     # UPDATE is needed by MySQL for SELECT ... FOR UPDATE; the probe calls only the repository read path.
     old_store="$legacy/MarketingDraftJdbcStore.java"
     git show "$baseline:marketing-content-service/src/main/java/com/bkanent/marketing/draft/MarketingDraftJdbcStore.java" >"$old_store"
-    env -u MYSQL_ROOT_PASSWORD -u PLATFORM_OPERATIONS_DB_PASSWORD -u PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD \
-        BK_ROLLBACK_MYSQL_HOST="$host" BK_ROLLBACK_MYSQL_SECRET="$probe_secret" \
+    probe_tests=LegacyDraftStoreCompatibilityTest
+    artifact_args=()
+    build_env=(env -u MYSQL_ROOT_PASSWORD -u PLATFORM_OPERATIONS_DB_PASSWORD -u PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD)
+    if [ "${BK_INITCHECK_PACKAGED_PROBE:-}" = 1 ]; then
+        old_src="$legacy/artifact-source"
+        mkdir -p "$old_src"
+        git archive "$baseline" | tar -x -C "$old_src"
+        (cd "$old_src"; "${build_env[@]}" mvn -B -s .mvn-settings.xml -pl marketing-content-service -am -Dmaven.test.skip=true package)
+        "${build_env[@]}" mvn -B -s .mvn-settings.xml -pl marketing-content-service -am -Dmaven.test.skip=true package
+        jar_name=marketing-content-service/target/marketing-content-service-1.0.0-SNAPSHOT.jar
+        probe_tests+=,PackagedMarketingRollbackTest
+        artifact_args=("-DrollbackLegacyMarketingJar=$old_src/$jar_name" "-DrollbackCurrentMarketingJar=$root/$jar_name")
+    fi
+    "${build_env[@]}" BK_ROLLBACK_MYSQL_HOST="$host" BK_ROLLBACK_MYSQL_SECRET="$probe_secret" \
         mvn -B -s .mvn-settings.xml -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
-        -Dtest=LegacyDraftStoreCompatibilityTest "-DlegacyMarketingStoreSource=$old_store" test
+        "-Dtest=$probe_tests" "-DlegacyMarketingStoreSource=$old_store" "${artifact_args[@]}" test
     unset probe_secret
     if [ "$(read_history)" != "$before" ]; then
         echo 'Legacy store compatibility probe changed historical records' >&2
         exit 1
     fi
     printf 'Verified incumbent → legacy → incumbent draft-store read path without changing the upgraded MySQL volume.\n'
+    if [ "${BK_INITCHECK_PACKAGED_PROBE:-}" = 1 ]; then
+        printf 'Verified packaged Marketing boot, health and read scope across candidate → baseline → candidate.\n'
+    fi
 fi
 printf 'Verified %s MySQL migrations and retained ledger after restart.\n' "$(wc -l <<<"$expected" | tr -d ' ')"

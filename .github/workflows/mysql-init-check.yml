@@ -10,6 +10,7 @@ on:
       - 'scripts/deploy/run-init-manifest.sh'
       - 'scripts/deploy/check-isolated-mysql-init.sh'
       - 'marketing-content-service/src/test/java/com/bkanent/marketing/draft/LegacyDraftStoreCompatibilityTest.java'
+      - 'marketing-content-service/src/test/java/com/bkanent/marketing/draft/PackagedMarketingRollback*.java'
 
 permissions:
   contents: read
@@ -25,7 +26,7 @@ jobs:
 
   mysql-upgrade:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,4 +39,5 @@ jobs:
       - name: Verify historical MySQL upgrade, readback and draft-store compatibility
         env:
           BK_INITCHECK_STORE_PROBE: '1'
+          BK_INITCHECK_PACKAGED_PROBE: '1'
         run: bash scripts/deploy/check-isolated-mysql-init.sh 21c57086e1ad7dca02f6a3786604b886fbbc5274
