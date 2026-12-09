@@ -6,6 +6,17 @@ import com.bkanent.agent.config.AgentAuthorizationProperties;
 import com.bkanent.agent.orchestration.OrchestrationStore;
 import com.bkanent.agent.stream.SessionStreamService;
 import com.bkanent.common.a2a.A2aBeaconAuthentication;
+import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthorizationSnapshot;
+import com.bkanent.common.authz.AuthorizationStatus;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzFreshness;
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.authz.AuthzTransportHeaders;
+import com.bkanent.common.authz.AuthzWireCodec;
+import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.common.agent.SessionStreamEvent;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -368,6 +379,7 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(oldDraft.at("/listingSnapshot/askingPrice/amount").asText()).isEqualTo("3302500.23");
             assertThat(oldDraft.path("assetRefs")).isEqualTo(submit.path("selectedAssets"));
             assertThat(evidence(marketing).path("payloads")).isEmpty();
+            assertThat(selectionUpdate(oldDraft.path("ref"), ACTOR, 200).path("state").textValue()).isEqualTo("CURRENT");
 
             jdbc.execute("SET MODE MySQL");
             new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
@@ -396,6 +408,15 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(afterUpgrade.path("attempts")).isEmpty();
             assertThat(publicationCommand(publisher, publication, staleRun, "old-click", oldClick)).isEqualTo(rejected);
 
+            var beforeRead = evidence(marketing);
+            var priorRef = oldDraft.path("ref");
+            var observed = selectionUpdate(priorRef, ACTOR, 200);
+            assertThat(observed.path("state").textValue()).isEqualTo("UPDATE_AVAILABLE");
+            assertThat(observed.at("/currentAssets/0/version").intValue()).isEqualTo(2);
+            assertThat(selectionUpdate(priorRef, ACTOR, 200)).isEqualTo(observed);
+            selectionUpdate(priorRef, "43", 403);
+            assertThat(evidence(marketing)).isEqualTo(beforeRead);
+
             var refresh = json.createObjectNode().put("type", "REFRESH_IMAGES");
             refresh.set("draft", oldDraft.path("ref"));
             var refreshed = command(coordinator, run, "follow-v2", refresh);
@@ -403,6 +424,9 @@ public class SupervisedDraftLocalRehearsalTest {
             var working = refreshed.path("draft");
             assertThat(working.at("/assetRefs/0/assetId")).isEqualTo(oldDraft.at("/assetRefs/0/assetId"));
             assertThat(working.at("/assetRefs/0/version").intValue()).isEqualTo(2);
+            assertThat(working.at("/assetRefs/0/contentHash")).isEqualTo(observed.at("/currentAssets/0/contentHash"));
+            selectionUpdate(priorRef, ACTOR, 409);
+            assertThat(selectionUpdate(working.path("ref"), ACTOR, 200).path("state").textValue()).isEqualTo("CURRENT");
             assertThat(working.path("listingSnapshot")).isEqualTo(oldDraft.path("listingSnapshot"));
             assertThat(command(coordinator, run, "follow-v2", refresh)).isEqualTo(refreshed);
             assertThat(evidence(marketing).path("draftApprovals")).isEqualTo(afterUpgrade.path("draftApprovals"));
@@ -833,6 +857,40 @@ public class SupervisedDraftLocalRehearsalTest {
                 @Override public SseEmitter subscribe(String sessionId) { throw new UnsupportedOperationException(); }
                 @Override public void publish(SessionStreamEvent event) { events.add(event); }
             });
+        }
+
+        private JsonNode selectionUpdate(JsonNode ref, String actor, int status) throws Exception {
+            String path = "/marketing/draft-images/drafts/" + ref.path("contentId").textValue() + "/selection-update";
+            String query = "revision=" + ref.path("revision").longValue() + "&contentHash=" + ref.path("contentHash").textValue();
+            var target = java.net.URI.create(LocalDraftProcesses.endpoint(marketing)).resolve(path + "?" + query);
+            var permissions = List.of("marketing.draft.write.own");
+            var audience = "marketing-content-service";
+            var token = "fixture-marketing-draft-read";
+            var body = AuthzCanonicalHash.bodyHash(new byte[0]);
+            var now = java.time.Instant.now().getEpochSecond();
+            var nonceBytes = new byte[32];
+            new java.security.SecureRandom().nextBytes(nonceBytes);
+            var nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
+            var binding = new RequestBinding("gateway", audience, "GET", path, path, AuthzWireCodec.parseQuery(query),
+                    java.util.UUID.randomUUID().toString(), null, null, body, body, nonce, now, now + 60);
+            Map<String, Long> identities = Map.of();
+            var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, permissions, null, identities,
+                    AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
+            var hash = AuthzCanonicalHash.snapshotHash(snapshot);
+            var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, hash, permissions, audience,
+                    binding.requestId(), null, null, body, AuthzCanonicalHash.resolveRequestHash(token, binding), nonce,
+                    now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
+            var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE, hash, now, now + 30,
+                    nonce, AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
+            var request = java.net.http.HttpRequest.newBuilder(target).timeout(java.time.Duration.ofSeconds(10))
+                    .header("Authorization", "Bearer " + token)
+                    .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
+                    .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot, context, freshness)))
+                    .GET().build();
+            var response = java.net.http.HttpClient.newHttpClient().send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).as("Marketing GET status: %s", response.body()).isEqualTo(status);
+            if (status == 200) assertThat(response.headers().firstValue("Cache-Control")).contains("no-store");
+            return json.readTree(response.body()).path("data");
         }
 
         private JsonNode evidence(Path provider) throws Exception {

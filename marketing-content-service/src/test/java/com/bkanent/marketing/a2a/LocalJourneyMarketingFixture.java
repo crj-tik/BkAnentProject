@@ -84,6 +84,18 @@ class LocalJourneyMarketingFixture {
     VerifiedPublicationPort verifiedPublicationPort(LocalPublicationChannel channel) { return channel.port(); }
 
     @Bean
+    org.springframework.test.web.servlet.MockMvc rehearsalDraftReads(
+            com.bkanent.marketing.draft.MarketingDraftWorkflowService workflow, @Qualifier("rehearsalWork") Path work)
+            throws IOException {
+        var ingress = new com.bkanent.common.authz.AuthzIngressFilter("/marketing", "marketing-content-service",
+                com.bkanent.common.authz.AuthzContract.MAX_BODY_BYTES,
+                java.util.Map.of("fixture-auth", Files.readString(work.getParent().resolve("authority.pub"))));
+        return org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                        new com.bkanent.marketing.draft.DraftImageController(null, null, workflow))
+                .setControllerAdvice(new com.bkanent.common.authz.AuthzRestExceptionHandler()).addFilters(ingress).build();
+    }
+
+    @Bean
     Runnable rehearsalBeforeRequest(JdbcTemplate jdbc, ObjectMapper json, LocalJourneyReviewedImages source,
                                      DraftImageLibraryService library,
                                      @Qualifier("rehearsalWork") Path work) {

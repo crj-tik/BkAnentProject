@@ -95,7 +95,8 @@ public final class LocalDraftProviderFixture {
                     var beforeRequest = context.containsBean("rehearsalBeforeRequest")
                             ? context.getBean("rehearsalBeforeRequest", Runnable.class) : (Runnable) () -> { };
                     serve(context.getBean(JsonRpcA2aRequestHandler.class), mapper, work.getParent().resolve("server.p12"),
-                            work, beforeRequest, () -> (JsonNode) evidence.get(), provider);
+                            work, beforeRequest, () -> (JsonNode) evidence.get(), provider,
+                            context.containsBean("rehearsalDraftReads") ? context.getBean("rehearsalDraftReads", MockMvc.class) : null);
                 });
     }
 
@@ -146,15 +147,19 @@ public final class LocalDraftProviderFixture {
                                 + Files.readString(credentials.resolve("caller.pub")));
     }
 
-    /** Binds only an OS-selected IPv4 loopback port, with no forwarding, other routes or configuration. */
+    /** Binds only an OS-selected IPv4 loopback port with fixed rehearsal-only routes and no forwarding. */
     private static void serve(JsonRpcA2aRequestHandler handler, ObjectMapper mapper, Path tlsStore, Path work,
-                             Runnable beforeRequest, Supplier<JsonNode> evidence, String provider) throws Exception {
+                             Runnable beforeRequest, Supplier<JsonNode> evidence, String provider, MockMvc draftReads) throws Exception {
         MockMvc router = MockMvcBuilders.routerFunctions(new JsonRpcA2aRouterProvider().getRouter(handler)).build();
         var server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         try {
             server.setHttpsConfigurator(new HttpsConfigurator(serverTls(tlsStore)));
             server.createContext("/a2a", raw -> handle((HttpsExchange) raw, router, mapper, work, beforeRequest,
                     evidence, provider));
+            if (draftReads != null) {
+                server.createContext("/marketing/draft-images/drafts/", raw ->
+                        selectionUpdate((HttpsExchange) raw, draftReads, beforeRequest, work, evidence));
+            }
             server.start();
             publish(work.resolve("ready"), Integer.toString(server.getAddress().getPort()));
             new CountDownLatch(1).await(150, TimeUnit.SECONDS);
@@ -201,6 +206,39 @@ public final class LocalDraftProviderFixture {
                 publish(work.resolve("error"), failure.getClass().getName());
                 http.sendResponseHeaders(500, -1);
             }
+        } finally {
+            http.close();
+        }
+    }
+
+    private static void selectionUpdate(HttpsExchange http, MockMvc reads, Runnable beforeRequest, Path work,
+                                        Supplier<JsonNode> evidence) throws IOException {
+        try {
+            var target = http.getRequestURI();
+            if (!"GET".equals(http.getRequestMethod()) || !target.getPath().matches(
+                    "/marketing/draft-images/drafts/mwd-[a-f0-9-]{36}/selection-update")) {
+                http.sendResponseHeaders(404, -1);
+                return;
+            }
+            beforeRequest.run();
+            var request = org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(target);
+            for (var name : List.of("Authorization", com.bkanent.common.authz.AuthzTransportHeaders.REQUEST_BINDING_HEADER,
+                    com.bkanent.common.authz.AuthzTransportHeaders.RESPONSE_HEADER)) {
+                var values = http.getRequestHeaders().get(name);
+                if (values != null) request.header(name, values.toArray());
+            }
+            var result = reads.perform(request).andReturn().getResponse();
+            publish(work.resolve("evidence.json"), evidence.get().toString());
+            var bytes = result.getContentAsByteArray();
+            if (result.getContentType() != null) http.getResponseHeaders().set("Content-Type", result.getContentType());
+            if (result.getHeader("Cache-Control") != null) {
+                http.getResponseHeaders().set("Cache-Control", result.getHeader("Cache-Control"));
+            }
+            http.sendResponseHeaders(result.getStatus(), bytes.length == 0 ? -1 : bytes.length);
+            if (bytes.length != 0) http.getResponseBody().write(bytes);
+        } catch (Exception failure) {
+            http.sendResponseHeaders(500, -1);
+            throw new IOException("Local Marketing GET fixture failed", failure);
         } finally {
             http.close();
         }
