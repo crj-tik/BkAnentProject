@@ -536,7 +536,7 @@ class DraftImageLibraryTest {
     }
 
     @Test
-    void directPublishedParentCanAuthorizeSecondLevelAndOnlyItsActualBranchLosesUse() throws Exception {
+    void publishedLineageTraversesEachParentAndOnlyItsActualDescendantsLoseUse() throws Exception {
         String base = "/marketing/draft-images/derivative-applications";
         String drafts = "/marketing/draft-images/derivative-drafts";
         String publications = "/marketing/draft-images/derivative-publications";
@@ -604,14 +604,58 @@ class DraftImageLibraryTest {
         get(drafts + "/" + c, MEMBER, STORE).andExpect(status().isNotFound());
         get(publications + "/sources/" + b, MEMBER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data").isEmpty());
         var publishC = json.createObjectNode().put("version", 1).put("contentHash", hash(cBytes)).put("title", "培训资料 C");
-        derivativePut(publications + "/" + c, next, STORE, publishC).andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.sourceImage.imageUuid").value(b));
+        String cPublication = responseText(derivativePut(publications + "/" + c, next, STORE, publishC)
+                .andExpect(jsonPath("$.data.sourceImage.imageUuid").value(b)), "/data/publishedPreviewRef");
+        var cImage = new ImageRef(UUID.fromString(c), 1, hash(cBytes));
+        long fourth = 15L;
+        var dInput = json.createObjectNode().put("sourceImageUuid", c).put("sourcePublicationRef", cPublication)
+                .put("requestedUse", use);
+        String dApplication = responseText(derivativePut(base + "/requests/level-three", fourth, STORE, dInput), "/data/applicationId");
+        derivativePut(base + "/" + dApplication + "/decision", MEMBER, STORE, approve).andExpect(status().isForbidden());
+        String dGrant = responseText(derivativePut(base + "/" + dApplication + "/decision", next, STORE, approve)
+                .andExpect(jsonPath("$.data.grant.upstreamGrants.length()").value(2))
+                .andExpect(jsonPath("$.data.grant.upstreamGrants[0].grantId").value(g1))
+                .andExpect(jsonPath("$.data.grant.upstreamGrants[1].grantId").value(childGrant)), "/data/grant/grantId");
+        byte[] dBytes = png(0x987376);
+        // A malformed persisted chain must fail closed, even when every identifier is well-formed.
+        jdbc.update("UPDATE marketing_root_derivative_draft SET source_uuid=?,source_hash=? WHERE image_uuid=?",
+                c, hash(cBytes), b);
+        derivativeCreate(drafts, "cycle-corrupt", fourth, cImage, dGrant, use, dBytes).andExpect(status().isForbidden());
+        jdbc.update("UPDATE marketing_root_derivative_draft SET source_uuid=?,source_hash=? WHERE image_uuid=?",
+                nativeId, first.contentHash(), b);
+        jdbc.update("DELETE FROM marketing_derivative_parent_binding WHERE application_id=?", childApplication);
+        derivativeCreate(drafts, "missing-edge", fourth, cImage, dGrant, use, dBytes).andExpect(status().isForbidden());
+        jdbc.update("INSERT INTO marketing_derivative_parent_binding VALUES (?,?,?)", childApplication, bPublished, g1);
+        String d = responseText(derivativeCreate(drafts, "d", fourth, cImage, dGrant, use, dBytes)
+                .andExpect(jsonPath("$.data.sourceImage.imageUuid").value(c)), "/data/image/imageUuid");
+        get(drafts + "/" + d, next, STORE).andExpect(status().isNotFound());
+        String dPrivate = responseText(derivativeCreate(drafts, "d-private", fourth, cImage, dGrant, use, dBytes), "/data/image/imageUuid");
+        var publishD = json.createObjectNode().put("version", 1).put("contentHash", hash(dBytes)).put("title", "培训资料 D");
+        derivativePut(publications + "/" + d, fourth, STORE, publishD).andExpect(status().isOk());
+        get(publications + "/sources/" + c, next, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(1)).andExpect(jsonPath("$.data[0].image.imageUuid").value(d));
         String unpublished = responseText(derivativeCreate(drafts, "child-unpublished", next, bImage, childGrant, use, cBytes),
                 "/data/image/imageUuid");
         get(publications + "/sources/" + b, MEMBER, STORE).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.length()").value(1)).andExpect(jsonPath("$.data[0].image.imageUuid").value(c));
         get(base + "/" + childApplication, OWNER, STORE).andExpect(status().isForbidden());
         get(base + "/" + childApplication, next, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.effective").value(true));
+
+        String middleRevoke = base + "/grants/" + childGrant + "/revocation";
+        call("PUT", middleRevoke, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isForbidden());
+        String middleReceipt = responseText(call("PUT", middleRevoke, MEMBER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY),
+                "/data/revocationRef");
+        assertThat(responseText(call("PUT", middleRevoke, MEMBER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY),
+                "/data/revocationRef")).isEqualTo(middleReceipt);
+        get(base + "/" + dApplication, fourth, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.effective").value(false))
+                .andExpect(jsonPath("$.data.outcome.grant.upstreamGrants[1].grantId").value(childGrant));
+        derivativeCreate(drafts, "blocked-after-middle-revoke", fourth, cImage, dGrant, use, dBytes).andExpect(status().isForbidden());
+        derivativePut(publications + "/" + dPrivate, fourth, STORE, publishD).andExpect(status().isForbidden());
+        get(drafts + "/" + dPrivate, fourth, STORE).andExpect(status().isOk());
+        get(publications + "/sources/" + c, next, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].image.imageUuid").value(d));
+        derivativeCreate(drafts, "ancestor-still-active", MEMBER, second, g1, use, cBytes).andExpect(status().isOk());
 
         String g1Revoke = base + "/grants/" + g1 + "/revocation";
         call("PUT", g1Revoke, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isOk());
@@ -629,9 +673,46 @@ class DraftImageLibraryTest {
                 .andExpect(status().isOk());
         get(base + "/" + siblingChild, MEMBER, STORE).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.effective").value(true));
-        assertThat(count("marketing_derivative_root_revocation")).isOne();
-        assertThat(count("marketing_derivative_parent_binding")).isEqualTo(3);
-        assertThat(count("marketing_root_derivative_publication")).isEqualTo(3);
+        assertThat(count("marketing_derivative_root_revocation")).isEqualTo(2);
+        assertThat(count("marketing_derivative_parent_binding")).isEqualTo(4);
+        assertThat(count("marketing_root_derivative_publication")).isEqualTo(4);
+    }
+
+    @Test
+    void depthLimitRejectsNewApplicationWithoutChangingBoundaryWorks() throws Exception {
+        String base = "/marketing/draft-images/derivative-applications";
+        String drafts = "/marketing/draft-images/derivative-drafts";
+        String publications = "/marketing/draft-images/derivative-publications";
+        String use = "店内培训";
+        var approve = json.createObjectNode().put("decision", "APPROVE");
+        publish(BASE + "/" + first.imageUuid(), first, OWNER).andExpect(status().isOk());
+        scope(BASE + "/" + first.imageUuid(), "STORE", OWNER, STORE).andExpect(status().isOk());
+        var source = first;
+        String publication = null;
+        long manager = OWNER;
+        String last = null;
+        for (int depth = 1; depth <= 16; depth++) {
+            long actor = depth % 2 == 1 ? MEMBER : 9L;
+            var request = json.createObjectNode().put("sourceImageUuid", source.imageUuid().toString()).put("requestedUse", use);
+            if (publication != null) request.put("sourcePublicationRef", publication);
+            String application = responseText(derivativePut(base + "/requests/depth-" + depth, actor, STORE, request), "/data/applicationId");
+            String grant = responseText(derivativePut(base + "/" + application + "/decision", manager, STORE, approve)
+                    .andExpect(jsonPath("$.data.grant.upstreamGrants.length()").value(depth - 1)), "/data/grant/grantId");
+            byte[] bytes = png(0xaacc00 + depth);
+            String image = responseText(derivativeCreate(drafts, "depth-" + depth, actor, source, grant, use, bytes),
+                    "/data/image/imageUuid");
+            source = new ImageRef(UUID.fromString(image), 1, hash(bytes));
+            publication = responseText(derivativePut(publications + "/" + image, actor, STORE, json.createObjectNode()
+                    .put("version", 1).put("contentHash", source.contentHash()).put("title", "培训资料")), "/data/publishedPreviewRef");
+            manager = actor;
+            last = application;
+        }
+        derivativePut(base + "/requests/depth-17", MEMBER, STORE, json.createObjectNode()
+                .put("sourceImageUuid", source.imageUuid().toString()).put("sourcePublicationRef", publication).put("requestedUse", use))
+                .andExpect(status().isForbidden());
+        get(base + "/" + last, manager, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.effective").value(true));
+        assertThat(count("marketing_derivative_application")).isEqualTo(16);
+        assertThat(count("marketing_root_derivative_publication")).isEqualTo(16);
     }
 
     private String responseText(ResultActions call, String pointer) throws Exception {

@@ -191,4 +191,4 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 
 - `PUT /marketing/draft-images/derivative-applications/requests/{requestId}` 除 `sourceImageUuid`、`requestedUse` 及可选 `previousDecisionId`，对站内衍生父图必带其确切 `sourcePublicationRef`（父作品站内发布回执的 `publishedPreviewRef`）。仅持此引用不能读取预览或创建草稿；只有直接父的当前创作者可通过原 `/{applicationId}/decision` 决定。初始根图申请不传该字段，仍校验可读范围。
 - 批准回执的 `upstreamGrants` 列出实际依赖的许可 ID 和版本；`GET /{applicationId}` 的 `effective` 表示读取时的许可链状态，不是写权限或可长期缓存的许可。精确回放可读取历史决定，不视为重新授权。
-- 首段支持根图 A、已发布 B/v1、下一级 C；没有经验证的用途包含关系时，只准相等的规范化用途。尚不开放 C 作为下一级/整库交接、未发布图片、站内素材营销选用或任何渠道发布能力。
+- 从根到当前成品最多 16 条衍生边，各级只能使用本次冻结的实际发布父版。没有经验证的用途包含关系时，只准相等的规范化用途。尚不开放整库交接、未发布图片、站内素材营销选用或任何渠道发布能力。

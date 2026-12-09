@@ -15,6 +15,8 @@ import org.springframework.transaction.annotation.Transactional;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -23,6 +25,7 @@ import java.util.UUID;
 /** Direct-source authoring decisions. These grants never confer channel publication rights. */
 @Service
 public class RootDerivativeGrantService {
+    private static final int MAX_DERIVATION_DEPTH = 16;
     private static final String WRITE = MarketingDraftWorkflowHandler.WRITE;
     private static final String COLUMNS = "application_id,requester_id,source_uuid,source_revision,source_hash,requested_use,prior_decision_id,requested_at";
     private static final RowMapper<Application> APPLICATION = (rs, row) -> new Application(rs.getString(1), rs.getLong(2),
@@ -52,7 +55,7 @@ public class RootDerivativeGrantService {
         var auth = AuthzRequestScope.requireCurrent().context();
         if (requester == root.manager() || (parent == null &&
                 library.lockReadable(source, requester, auth.companyId(), auth.orgStoreId()) == null)) throw denied();
-        if (parent != null) requireParentActive(parent);
+        if (parent != null) requireParentForNewChild(parent);
         var replay = byRequest(requester, requestId);
         if (replay != null) return exactReplay(replay, source, purpose, former, publication);
         if (former != null) {
@@ -116,7 +119,7 @@ public class RootDerivativeGrantService {
         if (root.version() != application.sourceRevision() || !root.hash().equals(application.sourceHash())) throw conflict();
         if (parent != null && "APPROVE".equals(action)) {
             // Free-text uses have no trusted containment rules; only the exact normalized upstream scope is safe.
-            requireParentActive(parent);
+            requireParentForNewChild(parent);
             if (!parent.use().equals(application.requestedUse())) throw denied();
         }
         String id = UUID.randomUUID().toString();
@@ -196,7 +199,8 @@ public class RootDerivativeGrantService {
     }
 
     private Outcome decided(Application application) {
-        var binding = binding(application);
+        var parent = boundParent(application);
+        var upstream = parent == null ? List.<GrantRef>of() : lineage(parent).reversedGrants();
         return jdbc.query("""
                 SELECT d.decision_id,d.decided_by,d.decided_at,d.outcome,d.rejection_reason,g.grant_id
                 FROM marketing_derivative_decision d LEFT JOIN marketing_derivative_root_grant g ON d.decision_id=g.decision_id
@@ -207,7 +211,7 @@ public class RootDerivativeGrantService {
             String grantId = rs.getString(6);
             var grant = grantId == null ? null : new Grant(grantId, 1, decision.decisionId(), application.sourceImageUuid(),
                     Long.toString(application.requesterUserId()), decision.decidedByUserId(), decision.decidedAt(), application.applicationId(),
-                    binding == null ? List.of() : List.of(new GrantRef(binding.grant().toString(), 1)));
+                    upstream);
             return new Outcome(decision, grant);
         }, application.applicationId()).stream().findFirst().orElse(null);
     }
@@ -342,15 +346,50 @@ public class RootDerivativeGrantService {
     }
 
     private Root lockPublishedSource(Parent parent) {
-        // This slice permits A(native) → B → C. No third handoff until traversal is generalized.
-        // Take the same A publication lock for B decisions, ancestor revoke and descendant writes.
-        if (parent.image().equals(parent.nativeImage().imageUuid())) throw denied();
-        lockRoot(parent.nativeImage().imageUuid());
+        // The immutable path determines the only mutable lock, shared by grants, revoke and derivative writes.
+        lockRoot(lineage(parent).rootEdge().parentImage().imageUuid());
         return new Root(parent.manager(), 1, parent.hash());
     }
 
+    private Lineage lineage(Parent parent) {
+        var images = new HashSet<UUID>();
+        var grants = new HashSet<UUID>();
+        var edges = new ArrayList<Parent>();
+        var edge = parent;
+        for (;;) {
+            if (edges.size() >= MAX_DERIVATION_DEPTH || !images.add(edge.image()) || !grants.add(edge.grant())
+                    || images.contains(edge.parentImage().imageUuid())) throw denied();
+            edges.add(edge);
+            var earlier = publishedParent(edge.parentImage().imageUuid(), null);
+            if (earlier == null) return new Lineage(List.copyOf(edges));
+            if (edge.parentImage().version() != 1 || !edge.parentImage().contentHash().equals(earlier.hash())) throw denied();
+            edge = earlier;
+        }
+    }
+
+    private void requireParentForNewChild(Parent parent) {
+        var path = lineage(parent);
+        if (path.edges().size() >= MAX_DERIVATION_DEPTH) throw denied();
+        requireActiveLineage(path);
+    }
+
     private void requireParentActive(Parent parent) {
-        requireNativeUse(parent.manager(), parent.nativeImage(), parent.grant(), parent.use(), true);
+        requireActiveLineage(lineage(parent));
+    }
+
+    private void requireActiveLineage(Lineage path) {
+        var root = path.rootEdge();
+        requireNativeUse(root.manager(), root.parentImage(), root.grant(), root.use(), true);
+        for (int i = path.edges().size() - 2; i >= 0; i--) {
+            var edge = path.edges().get(i);
+            var earlier = path.edges().get(i + 1);
+            var application = grantApplication(edge.grant(), earlier.image(), edge.manager());
+            var binding = binding(application);
+            if (binding == null || !binding.publication().equals(earlier.publication())
+                    || !binding.grant().equals(earlier.grant()) || application.sourceRevision() != edge.parentImage().version()
+                    || !application.sourceHash().equals(earlier.hash()) || !edge.use().equals(earlier.use())) throw denied();
+            requireLiveGrant(edge.grant(), application, earlier.manager(), edge.use());
+        }
     }
 
     private boolean parentActive(Parent parent) {
@@ -418,7 +457,15 @@ public class RootDerivativeGrantService {
     private record Root(long manager, long version, String hash) { }
     private record Binding(UUID publication, UUID grant) { }
     private record Parent(UUID publication, UUID image, String hash, long manager,
-                          DraftImageSelectionService.ImageRef nativeImage, UUID grant, String use) { }
+                          DraftImageSelectionService.ImageRef parentImage, UUID grant, String use) { }
+    private record Lineage(List<Parent> edges) {
+        Parent rootEdge() { return edges.get(edges.size() - 1); }
+        List<GrantRef> reversedGrants() {
+            var result = new ArrayList<GrantRef>(edges.size());
+            for (int i = edges.size() - 1; i >= 0; i--) result.add(new GrantRef(edges.get(i).grant().toString(), 1));
+            return List.copyOf(result);
+        }
+    }
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Application(String applicationId, long requesterUserId, UUID sourceImageUuid, long sourceRevision,
                               String sourceHash, String requestedUse, String previousDecisionId, Instant requestedAt) { }
