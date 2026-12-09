@@ -21,6 +21,7 @@ public class TradeMarketingDraftController {
     private final ObjectReader inputReader;
     private final ObjectReader convertReader;
     private final ObjectReader submitReader;
+    private final ObjectReader decisionReader;
 
     public TradeMarketingDraftController(TradeMarketingDraftService drafts, ObjectMapper mapper) {
         this.drafts = drafts;
@@ -30,6 +31,9 @@ public class TradeMarketingDraftController {
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.submitReader = mapper.readerFor(TradeMarketingDraftService.SubmitRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        this.decisionReader = mapper.readerFor(TradeMarketingDraftService.DecisionRequest.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .with(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
     }
 
     @PostMapping
@@ -54,6 +58,19 @@ public class TradeMarketingDraftController {
     public ResponseEntity<ApiResponse<TradeMarketingDraftService.ReviewReceipt>> readReview(
             @PathVariable(name = "draftId") String id, @PathVariable(name = "revision") long revision) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.readReview(id, revision)));
+    }
+
+    @PostMapping("/{draftId}/reviews/decision")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.DecisionReceipt>> decideReview(
+            @PathVariable(name = "draftId") String id, @RequestBody JsonNode input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(drafts.decideReview(id, readInput(input, decisionReader))));
+    }
+
+    @GetMapping("/{draftId}/revisions/{revision}/review/decision")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.DecisionReceipt>> readDecision(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "revision") long revision) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.readDecision(id, revision)));
     }
 
     private static <T> T readInput(JsonNode input, ObjectReader reader) {

@@ -49,6 +49,7 @@ class TradeMarketingDraftHttpTest {
     private static final String TOKEN = "test-token";
     private static final String SECRET = "test-only-marketing-trade-draft-signing-key";
     private static final List<String> OPS = List.of("listing.read", "marketing.draft.write.own");
+    private static final List<String> REVIEW_OPS = List.of("listing.read", "marketing.draft.write.own", "marketing.draft.review.own");
     private final ObjectMapper json = new ObjectMapper();
     private final ListingBusinessSourceRpcService listings = mock(ListingBusinessSourceRpcService.class);
     private KeyPair authority;
@@ -64,7 +65,8 @@ class TradeMarketingDraftHttpTest {
         database.setUser("sa");
         jdbc = new JdbcTemplate(database);
         for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
-                "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql")) {
+                "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
+                "20261209_marketing_trade_draft_decision.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -401,6 +403,121 @@ class TradeMarketingDraftHttpTest {
 
     private MockHttpServletRequestBuilder review(String id, long revision, String actor) {
         return signed(HttpMethod.GET, PATH + "/" + id + "/revisions/" + revision + "/review", "", actor, OPS);
+    }
+
+    @Test
+    void explicitInternalDecisionBindsExactReviewAndNeverTransfersToReplacement() throws Exception {
+        var draft = saved(post(body("decision-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var target = saved(submit(id, submitBody("decision-submit", draft), "42", OPS));
+        String input = decisionBody("decide", target, "REQUEST_CHANGES");
+        mvc.perform(decide(id, input, "42", OPS)).andExpect(status().isForbidden());
+        mvc.perform(decide(id, input, "43", REVIEW_OPS)).andExpect(status().isForbidden());
+        mvc.perform(decide(id, input.replace("\"REQUEST_CHANGES\"", "0"), "42", REVIEW_OPS)).andExpect(status().isBadRequest());
+        mvc.perform(decide(id, input.replace("\"requestId\"", "\"approvedAssets\":[\"foreign\"],\"requestId\""), "42", REVIEW_OPS))
+                .andExpect(status().isBadRequest());
+        mvc.perform(decide(id, input.replace(target.path("reviewId").asText(), "mtr-" + UUID.randomUUID()), "42", REVIEW_OPS))
+                .andExpect(status().isConflict());
+        verify(listings, times(2)).checkMarketingCandidate(any(), any());
+
+        var returned = saved(decide(id, input, "42", REVIEW_OPS));
+        assertEquals("REQUEST_CHANGES", returned.path("decision").asText());
+        assertFalse(returned.path("publishable").asBoolean(true));
+        assertEquals(target.path("contentDigest"), returned.path("contentDigest"));
+        assertEquals(target.path("reviewId"), returned.path("reviewId"));
+        assertEquals(returned, saved(decision(id, 1, "42")));
+        mvc.perform(decision(id, 1, "43")).andExpect(status().isForbidden());
+        mvc.perform(decide(id, decisionBody("override", target, "APPROVE_INTERNAL"), "42", REVIEW_OPS)).andExpect(status().isConflict());
+
+        var newer = saved(post(body("decision-case", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var current = saved(submit(id, submitBody("decision-case-submit", newer), "42", OPS));
+        mvc.perform(decision(id, 2, "42")).andExpect(status().isForbidden());
+        assertEquals(returned, saved(decide(id, input, "42", REVIEW_OPS)));
+        mvc.perform(decide(id, decisionBody("decide", current, "APPROVE_INTERNAL"), "42", REVIEW_OPS)).andExpect(status().isConflict());
+        var approval = saved(decide(id, decisionBody("approve-case", current, "APPROVE_INTERNAL"), "42", REVIEW_OPS));
+        assertEquals("APPROVE_INTERNAL", approval.path("decision").asText());
+        assertEquals("COMPLETED_CASE", approval.path("marketingUse").asText());
+        assertFalse(approval.path("publishable").asBoolean(true));
+        assertEquals(returned, saved(decision(id, 1, "42")));
+        assertEquals(2, count("marketing_trade_draft_decision"));
+        assertEquals(0, count("marketing_workflow_draft_approval"));
+        mvc.perform(signed(HttpMethod.POST, PATH + "/" + id + "/publish", "{}", "42", REVIEW_OPS)).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void lostCurrentFactsAndChangedHeadNeverApproveTheOriginalTarget() throws Exception {
+        var draft = saved(post(body("decision-source", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var target = saved(submit(id, submitBody("decision-source-submit", draft), "42", OPS));
+        String input = decisionBody("source-decision", target, "APPROVE_INTERNAL");
+        doThrow(new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(decide(id, input, "42", REVIEW_OPS)).andExpect(status().isConflict());
+        doThrow(new RagException(RagErrorCode.FORBIDDEN)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(decide(id, input, "42", REVIEW_OPS)).andExpect(status().isForbidden());
+        doThrow(new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(decide(id, input, "42", REVIEW_OPS)).andExpect(status().isServiceUnavailable());
+        var seen = new CountDownLatch(1);
+        var released = new CountDownLatch(1);
+        doAnswer(call -> {
+            var exact = ((RagContextAuthorizedMarketingCandidateCheckRequest) call.getArgument(0)).input();
+            boolean showcase = "SHOWCASE".equals(exact.marketingUse());
+            if (showcase) {
+                seen.countDown();
+                assertTrue(released.await(5, TimeUnit.SECONDS));
+            }
+            return new ListingMarketingCandidatePage.Item(exact.listingRef(), showcase ? "ON_SALE" : "SOLD",
+                    exact.marketingUse(), exact.expectedListingVersion(), Instant.EPOCH.toString(), exact.expectedBasisRef());
+        }).when(listings).checkMarketingCandidate(any(), any());
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var decided = pool.submit(() -> mvc.perform(decide(id, input, "42", REVIEW_OPS))
+                    .andExpect(status().isConflict()).andReturn());
+            assertTrue(seen.await(5, TimeUnit.SECONDS));
+            saved(post(body("decision-new-head", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+            released.countDown();
+            decided.get(8, TimeUnit.SECONDS);
+            mvc.perform(decide(id, input, "42", REVIEW_OPS)).andExpect(status().isConflict());
+            assertEquals(0, count("marketing_trade_draft_decision"));
+        } finally {
+            released.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void simultaneousExactDecisionsReturnTheSameReceiptOnlyOnce() throws Exception {
+        var draft = saved(post(body("parallel-decision-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var target = saved(submit(id, submitBody("parallel-decision-submit", draft), "42", OPS));
+        var pool = Executors.newFixedThreadPool(2);
+        var barrier = new CyclicBarrier(2);
+        try {
+            String input = decisionBody("parallel-decision", target, "APPROVE_INTERNAL");
+            Callable<JsonNode> act = () -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return saved(decide(id, input, "42", REVIEW_OPS));
+            };
+            var a = pool.submit(act);
+            var b = pool.submit(act);
+            assertEquals(a.get(12, TimeUnit.SECONDS), b.get(12, TimeUnit.SECONDS));
+            assertEquals(1, count("marketing_trade_draft_decision"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private String decisionBody(String key, JsonNode review, String decision) {
+        return json.createObjectNode().put("requestId", key).put("reviewId", review.path("reviewId").asText())
+                .put("revision", review.path("revision").asLong()).put("contentDigest", review.path("contentDigest").asText())
+                .put("decision", decision).toString();
+    }
+
+    private MockHttpServletRequestBuilder decide(String id, String body, String actor, List<String> ops) {
+        return signed(HttpMethod.POST, PATH + "/" + id + "/reviews/decision", body, actor, ops);
+    }
+
+    private MockHttpServletRequestBuilder decision(String id, long revision, String actor) {
+        return signed(HttpMethod.GET, PATH + "/" + id + "/revisions/" + revision + "/review/decision", "", actor, OPS);
     }
 
     private JsonNode saved(MockHttpServletRequestBuilder request) throws Exception {

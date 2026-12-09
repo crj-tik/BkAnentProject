@@ -48,6 +48,14 @@ public class TradeMarketingDraftService {
             WHERE actor_user_id=?
             """;
 
+    private static final String DECISION_SELECT = """
+            SELECT d.decision_id,d.review_id,r.draft_id,r.revision,r.content_digest,r.marketing_use,r.listing_version,
+                   r.basis_ref,d.outcome,d.observed_ms,d.decided_ms,d.request_hash
+            FROM marketing_trade_draft_decision d JOIN marketing_trade_draft_review r
+            ON d.review_id=r.review_id AND d.actor_user_id=r.actor_user_id
+            WHERE d.actor_user_id=?
+            """;
+
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final MarketingCandidateReadClient candidates;
@@ -191,11 +199,7 @@ public class TradeMarketingDraftService {
             exact = reviewCandidate(read(id, null), input);
             if (reviewByRevision(actor, id, input.revision()) != null) throw conflict();
             checked = checkCandidate(exact);
-            try {
-                observedMs = Instant.parse(checked.observedAt()).toEpochMilli();
-            } catch (DateTimeParseException | ArithmeticException invalidEvidence) {
-                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-            }
+            observedMs = observationMillis(checked);
         } catch (AuthzException | RagException unavailable) {
             // An identical concurrent submit may have committed while we validated or rechecked facts.
             var committed = reviewByRequest(actor, input.requestId());
@@ -242,6 +246,118 @@ public class TradeMarketingDraftService {
         ensureActor(actor);
         if (review == null) throw denied();
         return review.receipt();
+    }
+
+    public DecisionReceipt decideReview(String id, DecisionRequest input) {
+        long actor = reviewer();
+        if (id == null || !id.matches(ID_PATTERN) || input == null || !validRequestId(input.requestId())
+                || input.reviewId() == null || !input.reviewId().matches("mtr-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+                || input.revision() == null || input.revision() < 1 || input.contentDigest() == null
+                || !input.contentDigest().matches("[a-f0-9]{64}") || input.decision() == null) throw invalid();
+
+        byte[] hash = bytes(digest(String.join("\n", "trade-marketing-decision:v2", id, input.reviewId(),
+                input.revision().toString(), input.contentDigest(), input.decision().name())));
+        var prior = decisionByRequest(actor, input.requestId());
+        if (prior != null) return decisionReplay(prior, hash, actor);
+
+        ReviewReceipt target;
+        ListingMarketingCandidateCheckInput exact;
+        long observedMs;
+        try {
+            target = readReview(id, input.revision());
+            exact = decisionCandidate(target, read(id, null), input);
+            if (decisionByReview(actor, id, input.revision()) != null) throw conflict();
+            var checked = checkCandidate(exact);
+            observedMs = observationMillis(checked);
+            if (!checked.listingStatus().equals(target.listingStatus())
+                    || observedMs != target.sourceObservedAt().toEpochMilli()) {
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
+        } catch (AuthzException | RagException failure) {
+            var committed = decisionByRequest(actor, input.requestId());
+            if (committed != null) return decisionReplay(committed, hash, actor);
+            throw failure;
+        }
+        try {
+            return Objects.requireNonNull(transaction.execute(tx -> {
+                ensureReviewer(actor);
+                var head = readHead(id, actor, true);
+                var repeated = decisionByRequest(actor, input.requestId());
+                if (repeated != null) return decisionReplay(repeated, hash, actor);
+                if (head.revision() != input.revision() || !head.ref().equals(exact.listingRef())
+                        || !head.use().equals(exact.marketingUse())) throw conflict();
+                var lockedTarget = readReview(id, input.revision());
+                if (!target.equals(lockedTarget)
+                        || !exact.equals(decisionCandidate(lockedTarget, read(id, null), input))) throw conflict();
+
+                String decisionId = "mrc-" + UUID.randomUUID();
+                long now = System.currentTimeMillis();
+                jdbc.update("""
+                        INSERT INTO marketing_trade_draft_decision
+                            (decision_id,review_id,actor_user_id,request_id,request_hash,outcome,observed_ms,decided_ms)
+                        VALUES (?,?,?,?,?,?,?,?)
+                        """, decisionId, target.reviewId(), actor, input.requestId(), hash, input.decision().name(),
+                        observedMs, now);
+                ensureReviewer(actor);
+                return new DecisionReceipt(decisionId, target.reviewId(), id, target.revision(), target.contentDigest(),
+                        target.marketingUse(), target.listingVersion(), target.basisRef(), input.decision(),
+                        Instant.ofEpochMilli(observedMs), Instant.ofEpochMilli(now), false);
+            }));
+        } catch (DuplicateKeyException race) {
+            var committed = decisionByRequest(actor, input.requestId());
+            if (committed != null) return decisionReplay(committed, hash, actor);
+            throw conflict();
+        }
+    }
+
+    public DecisionReceipt readDecision(String id, long revision) {
+        long actor = actor();
+        if (id == null || !id.matches(ID_PATTERN) || revision < 1) throw invalid();
+        var decision = decisionByReview(actor, id, revision);
+        ensureActor(actor);
+        if (decision == null) throw denied();
+        return decision.receipt();
+    }
+
+    private static ListingMarketingCandidateCheckInput decisionCandidate(ReviewReceipt target, DraftView current,
+                                                                         DecisionRequest input) {
+        var exact = reviewCandidate(current, new SubmitRequest(input.requestId(), input.revision(), input.contentDigest()));
+        if (!target.reviewId().equals(input.reviewId()) || !target.contentDigest().equals(input.contentDigest())
+                || !target.listingRef().equals(exact.listingRef()) || !target.marketingUse().equals(exact.marketingUse())
+                || !target.listingVersion().equals(exact.expectedListingVersion())
+                || !target.basisRef().equals(exact.expectedBasisRef())) throw conflict();
+        return exact;
+    }
+
+    private StoredDecision decisionByRequest(long actor, String requestId) {
+        return jdbc.query(DECISION_SELECT + " AND d.request_id=?", TradeMarketingDraftService::decisionRow, actor, requestId)
+                .stream().findFirst().orElse(null);
+    }
+
+    private StoredDecision decisionByReview(long actor, String id, long revision) {
+        return jdbc.query(DECISION_SELECT + " AND r.draft_id=? AND r.revision=?", TradeMarketingDraftService::decisionRow,
+                actor, id, revision).stream().findFirst().orElse(null);
+    }
+
+    private static StoredDecision decisionRow(java.sql.ResultSet row, int n) throws java.sql.SQLException {
+        return new StoredDecision(new DecisionReceipt(row.getString(1), row.getString(2), row.getString(3),
+                row.getLong(4), HexFormat.of().formatHex(row.getBytes(5)), row.getString(6), row.getString(7),
+                row.getString(8), DecisionOutcome.valueOf(row.getString(9)), Instant.ofEpochMilli(row.getLong(10)),
+                Instant.ofEpochMilli(row.getLong(11)), false), row.getBytes(12));
+    }
+
+    private static DecisionReceipt decisionReplay(StoredDecision stored, byte[] hash, long actor) {
+        ensureReviewer(actor);
+        if (!MessageDigest.isEqual(stored.requestHash(), hash)) throw conflict();
+        return stored.receipt();
+    }
+
+    private static long observationMillis(ListingMarketingCandidatePage.Item item) {
+        try {
+            return Instant.parse(item.observedAt()).toEpochMilli();
+        } catch (DateTimeParseException | ArithmeticException invalidEvidence) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
     }
 
     private static ListingMarketingCandidateCheckInput reviewCandidate(DraftView draft, SubmitRequest input) {
@@ -382,6 +498,11 @@ public class TradeMarketingDraftService {
         return AuthzRequestScope.actorId();
     }
     private static void ensureActor(long actor) { if (actor() != actor) throw denied(); }
+    private static long reviewer() {
+        AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
+        return actor();
+    }
+    private static void ensureReviewer(long actor) { if (reviewer() != actor) throw denied(); }
     private static boolean validRequestId(String id) { return id != null && id.matches("[A-Za-z0-9._:-]{1,96}"); }
     private static String digest(String content) { return AuthzCanonicalHash.bodyHash(content.getBytes(StandardCharsets.UTF_8)); }
     private static byte[] bytes(String hash) { return HexFormat.of().parseHex(hash); }
@@ -400,6 +521,13 @@ public class TradeMarketingDraftService {
                                 String marketingUse, String listingVersion, String basisRef, String listingStatus,
                                 Instant sourceObservedAt, Instant submittedAt, String status, boolean publishable) { }
 
+    public enum DecisionOutcome { APPROVE_INTERNAL, REQUEST_CHANGES }
+    public record DecisionRequest(String requestId, String reviewId, Long revision, String contentDigest, DecisionOutcome decision) { }
+    public record DecisionReceipt(String decisionId, String reviewId, String draftId, long revision, String contentDigest,
+                                  String marketingUse, String listingVersion, String basisRef, DecisionOutcome decision,
+                                  Instant sourceObservedAt, Instant decidedAt, boolean publishable) { }
+
+    private record StoredDecision(DecisionReceipt receipt, byte[] requestHash) { }
     private record StoredReview(ReviewReceipt receipt, byte[] requestHash) { }
     private record Template(String title, String body) { }
     private record Head(ListingRef ref, String use, long revision) { }

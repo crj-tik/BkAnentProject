@@ -514,6 +514,38 @@ SQL
     [ "$review_target" = "$(printf '1\n0\n0\n0')" ] || { echo 'Draft review target crossed revisions or owners' >&2; exit 1; }
     printf '%s\n' 'Verified trade draft review freezes the exact owned revision without including its replacement.'
 fi
+if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-draft-decision-20261209-v1' <<<"$expected"; then
+    review_decision="$(mysql <<'SQL'
+START TRANSACTION;
+SET @draft='mtd-00000000-0000-4000-8000-000000000030';
+SET @review='mtr-00000000-0000-4000-8000-000000000030';
+SET @decision='mrc-00000000-0000-4000-8000-000000000030';
+SET @basis=CONCAT('transfer-completion:',REPEAT('a',64));
+SET @digest=UNHEX(REPEAT('b',64));
+INSERT INTO bk_marketing.marketing_trade_draft VALUES (@draft,42,'legacy-local','11','COMPLETED_CASE',1);
+INSERT INTO bk_marketing.marketing_trade_draft_revision
+VALUES (@draft,1,42,'draft',UNHEX(REPEAT('c',64)),'legacy-local','11','COMPLETED_CASE','listing-v5',
+    @basis,'internal','synthetic',@digest,1);
+INSERT INTO bk_marketing.marketing_trade_draft_review
+VALUES (@review,@draft,1,42,'submit',UNHEX(REPEAT('d',64)),@digest,'legacy-local','11','COMPLETED_CASE','listing-v5',
+    @basis,'SOLD',1,2);
+SELECT current_revision INTO @head FROM bk_marketing.marketing_trade_draft
+WHERE draft_id=@draft AND actor_user_id=42 FOR UPDATE;
+INSERT INTO bk_marketing.marketing_trade_draft_decision
+SELECT @decision,review_id,actor_user_id,'decide',UNHEX(REPEAT('e',64)),'APPROVE_INTERNAL',source_observed_ms,3
+FROM bk_marketing.marketing_trade_draft_review WHERE review_id=@review AND draft_id=@draft AND revision=@head AND actor_user_id=42;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_decision d
+JOIN bk_marketing.marketing_trade_draft_review r ON d.review_id=r.review_id AND d.actor_user_id=r.actor_user_id
+WHERE d.decision_id=@decision AND d.outcome='APPROVE_INTERNAL' AND r.revision=1 AND r.basis_ref=@basis;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_decision WHERE review_id=@review AND actor_user_id=43;
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval WHERE content_id=@draft;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_decision WHERE decision_id=@decision;
+SQL
+)"
+    [ "$review_decision" = "$(printf '1\n0\n0\n0')" ] || { echo 'Internal decision did not bind exact review or leaked to legacy approval' >&2; exit 1; }
+    printf '%s\n' 'Verified trade draft internal decision binds the exact immutable review independently of legacy approval.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"
