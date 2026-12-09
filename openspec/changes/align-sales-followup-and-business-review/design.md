@@ -330,3 +330,5 @@ Supervisor 按现有 A2A 等待/交接边界提供最小、可复核的建议与
 客户域的 `POST /customers/{buyerId}/actual-viewings` 接收 `requestId` 及逐套 `items`，每项使用 `inquiryId`、实际时间 `occurredAt` 和可选的 `intention/liked/concerns/nextStep`；不给任意房源 ID 或调用人指定归属。以同买方、同经办人且已由 Listing 核验的咨询版本作为本阶段房源关联依据，不用咨询内容、预约或当前是否在售推断发生事实。所引用的咨询不等于当前的房源授权；首段不读取额外房源资料、不开放新预约，也不在统计中计数。普通 HTTP 没有 Agent 的执行会话，不复用要求执行绑定的 Listing 咨询验权 RPC 来伪造运行身份。
 
 `GET /customers/{buyerId}/actual-viewings/{tripId}` 在当前客户归属及该行程原登记人的双重限制下回读。独立的签名读写权限，不随咨询读写或店长身份隐含。一次请求原子保存行程和所有真实逐套项，按办理人和请求标识稳定重放，异内容冲突，不重验或篡改原记录。同一买方可另起后续行程。不加管理员审核，不自动从旧跟进回填，不提供额外营销、签约或统计权限。临时买方、无咨询的历史安全入口及逐套反馈修订另见任务 1.2/1.3。
+
+**多轮回查**：`GET /customers/{buyerId}/actual-viewings?limit=10&after=...` 以客户归属和行程原登记人先限域，再按 `recorded_ms, trip_id` 倒序游标分页。买方、行程及逐套房源以 `buyerId, tripId, listingId` 稳定引用；同一套房的多轮实看分别保留原行程及反馈。列表不因房源或原咨询后来变化而改写，不返回幂等散列。该引用只定位已登记带看，不是签约资格、身份证明、当前房源权限或成交依据；后续业务必须独立核验。

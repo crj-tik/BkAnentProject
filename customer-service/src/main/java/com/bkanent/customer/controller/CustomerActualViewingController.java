@@ -9,6 +9,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.UUID;
@@ -24,6 +25,14 @@ public class CustomerActualViewingController {
     public ResponseEntity<ApiResponse<CustomerActualViewingService.Trip>> record(
             @PathVariable(name = "buyerId") long buyerId, @RequestBody CustomerActualViewingService.Registration request) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(viewings.record(buyerId, request)));
+    }
+
+    @GetMapping
+    public ResponseEntity<ApiResponse<CustomerActualViewingService.History>> history(
+            @PathVariable(name = "buyerId") long buyerId,
+            @RequestParam(name = "after", defaultValue = "") String after,
+            @RequestParam(name = "limit", defaultValue = "10") int limit) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(viewings.history(buyerId, after, limit)));
     }
 
     @GetMapping("/{tripId}")

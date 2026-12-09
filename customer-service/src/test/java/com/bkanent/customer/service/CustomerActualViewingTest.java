@@ -158,6 +158,53 @@ class CustomerActualViewingTest {
         assertThat(count("item")).isEqualTo(2);
     }
 
+    @Test
+    void ownerHistoryPagesStableTiesAndKeepsBothRoundsForTheSameListing() throws Exception {
+        String a = id(mvc.perform(signed("POST", PATH, payload("history-a", "111,112"), 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn());
+        String b = id(mvc.perform(signed("POST", PATH, payload("history-b", "111"), 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn());
+        String other = id(mvc.perform(signed("POST", PATH, payload("previous-owner", "111"), 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn());
+        long tie = Instant.parse("2026-12-02T10:00:00Z").toEpochMilli();
+        jdbc.update("UPDATE customer_actual_viewing_trip SET recorded_ms=? WHERE trip_id IN (?,?)", tie, a, b);
+        jdbc.update("UPDATE customer_actual_viewing_trip SET owner_user_id=22,recorded_ms=? WHERE trip_id=?", tie + 100, other);
+        jdbc.update("UPDATE customer_listing_inquiry SET validation_state='NEEDS_RECHECK' WHERE id IN (111,112)");
+
+        var first = data(mvc.perform(signed("GET", PATH + "?limit=1", "", 21, 41, READ))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items.length()").value(1)).andReturn());
+        String firstId = a.compareTo(b) > 0 ? a : b;
+        assertThat(first.at("/items/0/tripId").asText()).isEqualTo(firstId);
+        assertThat(first.at("/items/0/items/0/listingId").asLong()).isEqualTo(77);
+        String cursor = first.path("nextAfter").asText();
+        assertThat(cursor).isEqualTo(tie + "~" + firstId);
+        var second = data(mvc.perform(signed("GET", PATH + "?limit=1&after=" + cursor, "", 21, 41, READ))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(1)).andReturn());
+        assertThat(second.at("/items/0/tripId").asText()).isEqualTo(firstId.equals(a) ? b : a);
+        assertThat(second.at("/items/0/items/0/listingId").asLong()).isEqualTo(77);
+        assertThat(second.at("/items/0/items/0/checkedListingVersion").asText()).isEqualTo("3");
+        assertThat(second.path("nextAfter").isNull() || second.path("nextAfter").isMissingNode()).isTrue();
+        var list = data(mvc.perform(signed("GET", PATH, "", 21, 41, READ)).andExpect(status().isOk()).andReturn());
+        for (var trip : list.path("items")) {
+            var single = data(mvc.perform(signed("GET", PATH + "/" + trip.path("tripId").asText(), "", 21, 41, READ))
+                    .andExpect(status().isOk()).andReturn());
+            assertThat(trip).isEqualTo(single);
+        }
+
+        String target = "/customers/10/actual-viewings?after=" + cursor;
+        mvc.perform(signed("GET", target, "", 21, 41, READ))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+        mvc.perform(signed("GET", PATH + "?after=invalid", "", 21, 41, READ)).andExpect(status().isBadRequest());
+        mvc.perform(signed("GET", PATH + "?limit=26", "", 21, 41, READ)).andExpect(status().isBadRequest());
+        mvc.perform(signed("GET", PATH + "?after=" + cursor, "", 22, 41, READ)).andExpect(status().isForbidden());
+        mvc.perform(signed("GET", PATH, "", 21, 41, WRITE)).andExpect(status().isForbidden());
+        jdbc.update("UPDATE customer_profile SET owner_user_id=22 WHERE id=9");
+        mvc.perform(signed("GET", PATH, "", 21, 41, READ)).andExpect(status().isForbidden());
+        assertThat(count("trip")).isEqualTo(3);
+        assertThat(count("item")).isEqualTo(4);
+    }
+
     private int count(String table) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM customer_actual_viewing_" + table, Integer.class);
     }
@@ -180,7 +227,9 @@ class CustomerActualViewingTest {
     }
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signed(
-            String method, String path, String body, long actor, long broker, String grant) {
+            String method, String url, String body, long actor, long broker, String grant) {
+        var uri = java.net.URI.create(url);
+        String path = uri.getPath();
         String token = "fixture-viewing";
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         byte[] noise = new byte[32];
@@ -188,7 +237,7 @@ class CustomerActualViewingTest {
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(noise);
         long now = Instant.now().getEpochSecond();
         String bodyHash = AuthzCanonicalHash.bodyHash(bytes);
-        var binding = new RequestBinding("gateway", SERVICE, method, path, path, List.of(), UUID.randomUUID().toString(),
+        var binding = new RequestBinding("gateway", SERVICE, method, path, path, AuthzWireCodec.parseQuery(uri.getRawQuery()), UUID.randomUUID().toString(),
                 null, null, bodyHash, bodyHash, nonce, now, now + 60);
         Map<String, Long> identities = Map.of("BROKER", broker);
         String u = Long.toString(actor);
@@ -200,7 +249,7 @@ class CustomerActualViewingTest {
                 now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness(u, 1, 0, AuthorizationStatus.ACTIVE, digest, now, now + 30, nonce,
                 AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
-        var builder = "POST".equals(method) ? post(path).contentType(MediaType.APPLICATION_JSON).content(bytes) : get(path);
+        var builder = "POST".equals(method) ? post(uri).contentType(MediaType.APPLICATION_JSON).content(bytes) : get(uri);
         return builder.header("Authorization", "Bearer " + token)
                 .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
                 .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot, auth, freshness)));

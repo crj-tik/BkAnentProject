@@ -12,6 +12,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
@@ -84,6 +86,50 @@ public class CustomerActualViewingService {
         return load(rows.get(0));
     }
 
+    @Transactional(readOnly = true)
+    public History history(long buyerId, String after, int limit) {
+        AuthzRequestScope.requireOperation(READ);
+        if (limit < 1 || limit > 25) throw invalid();
+        var cursor = cursor(after);
+        long actor = AuthzRequestScope.actorId();
+        authorizeBuyer(buyerId, actor, AuthzRequestScope.requireBrokerIdentity(), false);
+        var sql = """
+                SELECT trip_id,buyer_id,owner_user_id,recorded_ms,NULL AS request_hash FROM customer_actual_viewing_trip
+                WHERE buyer_id=? AND owner_user_id=?
+                """;
+        // Use both keys, since two independently recorded trips can share the same millisecond.
+        var rows = cursor == null
+                ? jdbc.query(sql + " ORDER BY recorded_ms DESC, trip_id DESC LIMIT ?", CustomerActualViewingService::row,
+                        buyerId, actor, limit + 1)
+                : jdbc.query(sql + """
+                         AND (recorded_ms<? OR (recorded_ms=? AND trip_id<?))
+                         ORDER BY recorded_ms DESC, trip_id DESC LIMIT ?
+                        """, CustomerActualViewingService::row, buyerId, actor, cursor.recorded(), cursor.recorded(),
+                        cursor.id(), limit + 1);
+        if (rows.isEmpty()) return new History(List.of(), null);
+        var page = rows.subList(0, Math.min(rows.size(), limit));
+        var trips = page.stream().map(TripRow::id).toArray(String[]::new);
+        var byTrip = new HashMap<String, List<Viewed>>();
+        var placeholders = String.join(",", java.util.Collections.nCopies(trips.length, "?"));
+        jdbc.query("""
+                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id
+                FROM customer_actual_viewing_item WHERE trip_id IN (%s) ORDER BY trip_id,ordinal_no
+                """.formatted(placeholders), item -> {
+            byTrip.computeIfAbsent(item.getString(9), ignore -> new ArrayList<>()).add(viewed(item));
+        }, (Object[]) trips);
+        AuthzRequestScope.requireOperation(READ);
+        var last = page.get(page.size() - 1);
+        return new History(page.stream().map(r -> trip(r, byTrip.getOrDefault(r.id(), List.of()))).toList(),
+                rows.size() > limit ? last.recorded() + "~" + last.id() : null);
+    }
+
+    private static Cursor cursor(String after) {
+        if (after != null && after.isEmpty()) return null;
+        if (after == null || !after.matches("[1-9][0-9]{0,17}~[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")) throw invalid();
+        int split = after.indexOf('~');
+        return new Cursor(Long.parseLong(after.substring(0, split)), after.substring(split + 1));
+    }
+
     private String authorizeBuyer(long buyerId, long actor, long broker, boolean lock) {
         if (buyerId <= 0 || actor <= 0 || broker <= 0) throw denied();
         var rows = jdbc.query("""
@@ -116,10 +162,17 @@ public class CustomerActualViewingService {
         var items = jdbc.query("""
                 SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step
                 FROM customer_actual_viewing_item WHERE trip_id=? ORDER BY ordinal_no
-                """, (item, n) -> new Viewed(item.getLong(1), item.getLong(2), item.getString(3),
-                Instant.ofEpochMilli(item.getLong(4)), item.getString(5), item.getString(6), item.getString(7), item.getString(8)),
-                row.id());
-        return new Trip(row.id(), row.buyerId(), row.actor(), Instant.ofEpochMilli(row.recorded()), items);
+                """, (item, n) -> viewed(item), row.id());
+        return trip(row, items);
+    }
+
+    private static Viewed viewed(java.sql.ResultSet item) throws java.sql.SQLException {
+        return new Viewed(item.getLong(1), item.getLong(2), item.getString(3), Instant.ofEpochMilli(item.getLong(4)),
+                item.getString(5), item.getString(6), item.getString(7), item.getString(8));
+    }
+
+    private static Trip trip(TripRow row, List<Viewed> items) {
+        return new Trip(row.id(), row.buyerId(), row.actor(), Instant.ofEpochMilli(row.recorded()), List.copyOf(items));
     }
 
     private static void check(Registration req) {
@@ -172,6 +225,8 @@ public class CustomerActualViewingService {
     public record Viewed(long listingId, long sourceInquiryId, String checkedListingVersion, Instant occurredAt,
                          String intention, String liked, String concerns, String nextStep) {}
     public record Trip(String tripId, long buyerId, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
+    public record History(List<Trip> items, String nextAfter) {}
+    private record Cursor(long recorded, String id) {}
     private record TripRow(String id, long buyerId, long actor, long recorded, byte[] hash) {}
     private record Source(long listingId, String version) {}
 }
