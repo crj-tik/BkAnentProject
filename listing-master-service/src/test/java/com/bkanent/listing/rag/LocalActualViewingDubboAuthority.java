@@ -1,10 +1,12 @@
 package com.bkanent.listing.rag;
 
 import com.bkanent.common.rpc.ListingActualViewingRpcService;
+import com.bkanent.common.rpc.ListingDirectActualViewingRpcService;
 import com.bkanent.common.rpc.RagPrincipalRpcService;
 import com.bkanent.listing.config.ListingAuthorizationProperties;
 import com.bkanent.listing.config.ListingRagProperties;
 import com.bkanent.listing.rpc.ListingActualViewingRpcServiceImpl;
+import com.bkanent.listing.rpc.ListingDirectActualViewingRpcServiceImpl;
 import com.bkanent.listing.service.ListingActualViewingEligibility;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.apache.dubbo.config.ApplicationConfig;
@@ -25,9 +27,9 @@ public final class LocalActualViewingDubboAuthority {
     private LocalActualViewingDubboAuthority() { }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 3) throw new IllegalArgumentException("fixture arguments");
+        if (args.length != 4 || !java.util.Set.of("inquiry", "direct").contains(args[3])) throw new IllegalArgumentException("fixture arguments");
         var fixture = new ListingSigningRegistrationTest();
-        var service = new ServiceConfig<ListingActualViewingRpcService>();
+        ServiceConfig<?> service = null;
         try {
             fixture.setUp();
             fixture.createApplications();
@@ -54,13 +56,13 @@ public final class LocalActualViewingDubboAuthority {
             var protocol = new ProtocolConfig("dubbo", port);
             protocol.setSerialization("fastjson2ctor");
             protocol.setPreferSerialization("fastjson2ctor");
-            service.setApplication(app);
-            service.setRegistry(new RegistryConfig("N/A"));
-            service.setProtocol(protocol);
-            service.setScope("remote");
-            service.setInterface(ListingActualViewingRpcService.class);
-            service.setRef(new ListingActualViewingRpcServiceImpl(identity, authorization,
-                    new ListingActualViewingEligibility(fixture.jdbc), fixture.jdbc, fixture.tx.getTransactionManager()));
+            var eligibility = new ListingActualViewingEligibility(fixture.jdbc);
+            var manager = fixture.tx.getTransactionManager();
+            service = "direct".equals(args[3])
+                    ? service(app, protocol, ListingDirectActualViewingRpcService.class,
+                        new ListingDirectActualViewingRpcServiceImpl(identity, authorization, eligibility, fixture.jdbc, manager))
+                    : service(app, protocol, ListingActualViewingRpcService.class,
+                        new ListingActualViewingRpcServiceImpl(identity, authorization, eligibility, fixture.jdbc, manager));
             service.export();
             var url = service.getExportedUrls().stream().filter(item -> "dubbo".equals(item.getProtocol()))
                     .findFirst().orElseThrow();
@@ -90,12 +92,25 @@ public final class LocalActualViewingDubboAuthority {
             }
         } finally {
             try {
-                service.unexport();
-                service.getScopeModel().getApplicationModel().destroy();
+                if (service != null) {
+                    service.unexport();
+                    service.getScopeModel().getApplicationModel().destroy();
+                }
             } finally {
                 fixture.close();
             }
         }
+    }
+
+    private static <T> ServiceConfig<T> service(ApplicationConfig app, ProtocolConfig protocol, Class<T> type, T target) {
+        var service = new ServiceConfig<T>();
+        service.setApplication(app);
+        service.setRegistry(new RegistryConfig("N/A"));
+        service.setProtocol(protocol);
+        service.setScope("remote");
+        service.setInterface(type);
+        service.setRef(target);
+        return service;
     }
 
     private static boolean isLoopback(String address) throws java.net.UnknownHostException {

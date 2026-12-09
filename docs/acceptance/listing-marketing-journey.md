@@ -93,3 +93,5 @@ bash scripts/verification/run-actual-viewing-dubbo-rehearsal.sh -s .mvn-settings
 ```
 
 脚本从同一次 Maven reactor 获取独立 classpath，要求 `ACTUAL_VIEWING_DUBBO_REHEARSAL_OK`；只用 IPv6 回环临时端口、测试签名和合成数据。这条验收独立于上面的 Marketing 联验，尚不是同一客户、经纪人和营销稿三方的目标环境验收，也没有验证真实 Gateway、Nacos、MySQL 或 Studio。
+
+同一脚本还须输出 `TEMPORARY_ACTUAL_VIEWING_DUBBO_REHEARSAL_OK`，即客户域临时买方的**无咨询实看**经过原生 Dubbo 调用独立 Listing 权威，使用第二套隔离夹具。已覆盖错误房源读取范围、旧版本、待审登记、批准时点整单拒绝、过户后早前补录、房源停止后原回执与详情。没有创建正式档案、咨询、预约或营销稿；目标环境与补证关联不在这条联验内。

@@ -19,6 +19,11 @@ final class CustomerSignedHttpFixture {
 
     static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signed(
             KeyPair keys, String method, String url, String body, long actor, long broker, String grant) {
+        return signed(keys, method, url, body, actor, broker, List.of(grant));
+    }
+
+    static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signed(
+            KeyPair keys, String method, String url, String body, long actor, long broker, List<String> grants) {
         var uri = java.net.URI.create(url);
         String path = uri.getPath();
         String token = "customer-signed-fixture";
@@ -33,9 +38,9 @@ final class CustomerSignedHttpFixture {
         Map<String, Long> identities = Map.of("BROKER", broker);
         String u = Long.toString(actor);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(u, 1, 1, false,
-                List.of(grant), null, identities, AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
+                grants, null, identities, AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
         String digest = AuthzCanonicalHash.snapshotHash(snapshot);
-        var auth = AuthzSignature.sign(new AuthorizationContext(u, 1, 0, digest, AuthzOperationPolicy.contextOperations(List.of(grant)),
+        var auth = AuthzSignature.sign(new AuthorizationContext(u, 1, 0, digest, AuthzOperationPolicy.contextOperations(grants),
                 SERVICE, binding.requestId(), null, null, bodyHash, AuthzCanonicalHash.resolveRequestHash(token, binding), nonce,
                 now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness(u, 1, 0, AuthorizationStatus.ACTIVE, digest, now, now + 30, nonce,

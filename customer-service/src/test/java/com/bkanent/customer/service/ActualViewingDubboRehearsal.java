@@ -1,6 +1,7 @@
 package com.bkanent.customer.service;
 
 import com.bkanent.common.rpc.ListingActualViewingRpcService;
+import com.bkanent.common.rpc.ListingDirectActualViewingRpcService;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.ReferenceConfig;
@@ -19,14 +20,24 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /** Starts the owning Listing module in a child JVM and performs real Dubbo calls over loopback. */
-final class ActualViewingDubboRehearsal implements AutoCloseable {
+final class ActualViewingDubboRehearsal<T> implements AutoCloseable {
     private final Process process;
     private final Path log;
     private final String fence;
     private final PrintWriter console;
-    private final ReferenceConfig<ListingActualViewingRpcService> reference = new ReferenceConfig<>();
+    private final ReferenceConfig<T> reference = new ReferenceConfig<>();
 
-    static ActualViewingDubboRehearsal start(Path work, KeyPair keys, String secret) throws Exception {
+    static ActualViewingDubboRehearsal<ListingActualViewingRpcService> start(Path work, KeyPair keys, String secret) throws Exception {
+        return start(work, keys, secret, ListingActualViewingRpcService.class, "inquiry");
+    }
+
+    static ActualViewingDubboRehearsal<ListingDirectActualViewingRpcService> startDirect(
+            Path work, KeyPair keys, String secret) throws Exception {
+        return start(work, keys, secret, ListingDirectActualViewingRpcService.class, "direct");
+    }
+
+    private static <T> ActualViewingDubboRehearsal<T> start(Path work, KeyPair keys, String secret,
+                                                           Class<T> type, String mode) throws Exception {
         Path module = Path.of("../listing-master-service").toRealPath();
         String id = System.getProperty("localDraftRehearsalId", "");
         if (!id.matches("[A-Za-z0-9_-]{1,50}")) throw new IllegalArgumentException("Missing rehearsal classpath ID");
@@ -39,13 +50,13 @@ final class ActualViewingDubboRehearsal implements AutoCloseable {
         var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-javaagent:" + agent, "-Ddubbo.service.shutdown.wait=500", "-cp", classpath,
                 "com.bkanent.listing.rag.LocalActualViewingDubboAuthority",
-                ServiceIdentityCrypto.encodePublicKey(keys.getPublic()), secret, fence)
+                ServiceIdentityCrypto.encodePublicKey(keys.getPublic()), secret, fence, mode)
                 .directory(module.toFile()).redirectErrorStream(true).redirectOutput(log.toFile());
         // This Dubbo version rewrites 127.* consumer targets to a non-loopback host.
         // IPv6 loopback keeps both provider binding and client addressing confined to this machine.
         builder.environment().put("DUBBO_IP_TO_BIND", "::1");
         builder.environment().put("DUBBO_IP_TO_REGISTRY", "::1");
-        var rehearsal = new ActualViewingDubboRehearsal(builder.start(), log, fence);
+        var rehearsal = new ActualViewingDubboRehearsal<T>(builder.start(), log, fence);
         try {
             long port = rehearsal.await("ready", 35);
             var app = new ApplicationConfig("actual-viewing-customer-fixture");
@@ -53,8 +64,8 @@ final class ActualViewingDubboRehearsal implements AutoCloseable {
             app.setEnableFileCache(false);
             rehearsal.reference.setApplication(app);
             rehearsal.reference.setRegistry(new RegistryConfig("N/A"));
-            rehearsal.reference.setInterface(ListingActualViewingRpcService.class);
-            rehearsal.reference.setUrl("dubbo://[::1]:" + port + "/" + ListingActualViewingRpcService.class.getName());
+            rehearsal.reference.setInterface(type);
+            rehearsal.reference.setUrl("dubbo://[::1]:" + port + "/" + type.getName());
             rehearsal.reference.setInjvm(false);
             rehearsal.reference.setRetries(0);
             rehearsal.reference.setTimeout(1500);
@@ -73,7 +84,7 @@ final class ActualViewingDubboRehearsal implements AutoCloseable {
         this.console = new PrintWriter(process.getOutputStream(), true, StandardCharsets.UTF_8);
     }
 
-    ListingActualViewingRpcService rpc() { return reference.get(); }
+    T rpc() { return reference.get(); }
 
     long step(String command, String expected) throws Exception {
         console.println(command);

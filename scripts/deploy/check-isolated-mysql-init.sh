@@ -743,6 +743,35 @@ SQL
     [ "$temporary_buyers" = "$(printf '1\n2\n0\n1\n0\n0')" ] || { echo 'Temporary buyer ownership/receipt probe failed' >&2; exit 1; }
     printf '%s\n' 'Verified one temporary contact, independent owner references and rollback without default permission grants.'
 fi
+if grep -Fxq 'customer-temporary-actual-viewing-20261209-v1' <<<"$expected"; then
+    temporary_viewings="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+SET @contact = UNHEX(SHA2(UUID(),256));
+SET @buyer = UUID();
+SET @trip = UUID();
+SET @request_id = UUID();
+SET @formal = (SELECT COUNT(*) FROM bk_customer.customer_actual_viewing_trip);
+INSERT INTO bk_customer.customer_temporary_buyer_person VALUES (@contact);
+INSERT INTO bk_customer.customer_temporary_buyer_owner VALUES (@buyer,@contact,21,41,100);
+INSERT INTO bk_customer.customer_temporary_actual_viewing_trip VALUES
+    (@trip,@buyer,21,41,@request_id,UNHEX(SHA2(@request_id,256)),300);
+INSERT INTO bk_customer.customer_temporary_actual_viewing_trip VALUES
+    (UUID(),@buyer,21,41,@request_id,UNHEX(SHA2(@request_id,256)),500)
+ON DUPLICATE KEY UPDATE trip_id=trip_id;
+INSERT INTO bk_customer.customer_temporary_actual_viewing_item
+    (trip_id,ordinal_no,listing_id,verified_listing_version,occurred_ms,time_basis) VALUES
+    (@trip,1,11,5,150,'BEFORE_SIGNING_APPROVAL'),(@trip,2,12,9,160,'ON_SALE_AT_CHECK');
+SELECT COUNT(*) FROM bk_customer.customer_temporary_actual_viewing_trip
+    WHERE temporary_buyer_ref=@buyer AND owner_user_id=21 AND trip_id=@trip AND recorded_ms=300;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_actual_viewing_item WHERE trip_id=@trip;
+SELECT COUNT(*)=@formal FROM bk_customer.customer_actual_viewing_trip;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_actual_viewing_trip WHERE temporary_buyer_ref=@buyer;
+SQL
+)"
+    [ "$temporary_viewings" = "$(printf '1\n2\n1\n0')" ] || { echo 'Temporary actual viewing isolation probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified temporary actual viewing receipt and both properties without changing formal history.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

@@ -1,0 +1,209 @@
+package com.bkanent.customer.service;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.UUID;
+
+@Service
+public class CustomerTemporaryActualViewingService {
+    private final JdbcTemplate jdbc;
+    private final ListingDirectActualViewingClient listing;
+    private final TransactionTemplate transaction;
+
+    public CustomerTemporaryActualViewingService(JdbcTemplate jdbc, ListingDirectActualViewingClient listing,
+                                                 PlatformTransactionManager manager) {
+        this.jdbc = jdbc;
+        this.listing = listing;
+        this.transaction = new TransactionTemplate(manager);
+    }
+
+    public Trip record(UUID buyerRef, Command input) {
+        Owner owner = owner(CustomerActualViewingService.WRITE);
+        validate(input);
+        var command = new Command(input.requestId(), List.copyOf(input.items()));
+        String buyer = buyerRef.toString();
+        byte[] fingerprint = hash(buyer, command.items());
+        requireOwned(buyer, owner, false);
+        if (findRequest(owner, command.requestId(), false) != null) {
+            return recover(buyer, owner, command.requestId(), fingerprint,
+                    new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT));
+        }
+        var evidence = new ArrayList<Disposition>(command.items().size());
+        try {
+            for (var entry : command.items()) {
+                evidence.add(listing.requireEligible(entry.listingId(), entry.expectedListingVersion(),
+                        entry.occurredAt().toEpochMilli()));
+            }
+        } catch (AuthzException rejected) {
+            // The other copy of a concurrent request may already have committed.
+            return recover(buyer, owner, command.requestId(), fingerprint, rejected);
+        }
+        return transaction.execute(status -> persist(buyer, owner, command, fingerprint, evidence));
+    }
+
+    private Trip recover(String buyer, Owner owner, String requestId, byte[] hash, AuthzException original) {
+        return transaction.execute(status -> {
+            requireOwned(buyer, owner, true);
+            var row = findRequest(owner, requestId, false);
+            if (row == null) throw original;
+            return replay(row, buyer, owner, hash);
+        });
+    }
+
+    private Trip persist(String buyer, Owner owner, Command command, byte[] hash, List<Disposition> evidence) {
+        requireOwned(buyer, owner, true);
+        var previous = findRequest(owner, command.requestId(), false);
+        if (previous != null) return replay(previous, buyer, owner, hash);
+        String trip = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO customer_temporary_actual_viewing_trip(trip_id,temporary_buyer_ref,owner_user_id,broker_id,
+                    request_id,request_hash,recorded_ms) VALUES (?,?,?,?,?,?,?)
+                ON DUPLICATE KEY UPDATE trip_id=trip_id
+                """, trip, buyer, owner.actor(), owner.broker(), command.requestId(), hash, System.currentTimeMillis());
+        var accepted = findRequest(owner, command.requestId(), true);
+        if (accepted == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        if (!trip.equals(accepted.tripId())) return replay(accepted, buyer, owner, hash);
+        for (int i = 0; i < command.items().size(); i++) {
+            var item = command.items().get(i);
+            jdbc.update("""
+                    INSERT INTO customer_temporary_actual_viewing_item(trip_id,ordinal_no,listing_id,verified_listing_version,
+                        occurred_ms,time_basis,intention,liked,concerns,next_step) VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """, trip, i + 1, item.listingId(), item.expectedListingVersion(), item.occurredAt().toEpochMilli(),
+                    evidence.get(i).name(), item.intention(), item.liked(), item.concerns(), item.nextStep());
+        }
+        owner(CustomerActualViewingService.WRITE);
+        return load(accepted);
+    }
+
+    @Transactional(readOnly = true)
+    public Trip read(UUID buyerRef, UUID tripId) {
+        var owner = owner(CustomerActualViewingService.READ);
+        requireOwned(buyerRef.toString(), owner, false);
+        var rows = jdbc.query("""
+                SELECT trip_id,temporary_buyer_ref,owner_user_id,broker_id,recorded_ms,request_hash
+                FROM customer_temporary_actual_viewing_trip WHERE trip_id=? AND temporary_buyer_ref=?
+                AND owner_user_id=? AND broker_id=?
+                """, CustomerTemporaryActualViewingService::row, tripId.toString(), buyerRef.toString(),
+                owner.actor(), owner.broker());
+        if (rows.size() != 1) throw denied();
+        var result = load(rows.get(0));
+        owner(CustomerActualViewingService.READ);
+        return result;
+    }
+
+    private void requireOwned(String buyer, Owner owner, boolean lock) {
+        if (jdbc.queryForList("""
+                SELECT buyer_ref FROM customer_temporary_buyer_owner WHERE buyer_ref=? AND owner_user_id=? AND broker_id=?
+                """ + (lock ? " FOR UPDATE" : ""), String.class, buyer, owner.actor(), owner.broker()).size() != 1) {
+            throw denied();
+        }
+    }
+
+    private static Owner owner(String operation) {
+        AuthzRequestScope.requireOperation(operation);
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
+        return new Owner(AuthzRequestScope.actorId(), AuthzRequestScope.requireBrokerIdentity());
+    }
+
+    private TripRow findRequest(Owner owner, String id, boolean lock) {
+        var matches = jdbc.query("""
+                SELECT trip_id,temporary_buyer_ref,owner_user_id,broker_id,recorded_ms,request_hash
+                FROM customer_temporary_actual_viewing_trip WHERE owner_user_id=? AND request_id=?
+                """ + (lock ? " FOR UPDATE" : ""), CustomerTemporaryActualViewingService::row, owner.actor(), id);
+        return matches.isEmpty() ? null : matches.get(0);
+    }
+
+    private Trip replay(TripRow row, String buyer, Owner owner, byte[] hash) {
+        if (!buyer.equals(row.buyerRef()) || owner.broker() != row.broker()
+                || !MessageDigest.isEqual(row.hash(), hash)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        owner(CustomerActualViewingService.WRITE);
+        return load(row);
+    }
+
+    private Trip load(TripRow row) {
+        var items = jdbc.query("""
+                SELECT listing_id,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step
+                FROM customer_temporary_actual_viewing_item WHERE trip_id=? ORDER BY ordinal_no
+                """, (r, n) -> new Viewed(r.getLong(1), r.getLong(2), Instant.ofEpochMilli(r.getLong(3)),
+                r.getString(4), r.getString(5), r.getString(6), r.getString(7), r.getString(8)), row.tripId());
+        if (items.isEmpty()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        return new Trip(row.tripId(), row.buyerRef(), row.actor(), Instant.ofEpochMilli(row.ms()), List.copyOf(items));
+    }
+
+    private static TripRow row(java.sql.ResultSet row, int ignored) throws java.sql.SQLException {
+        return new TripRow(row.getString(1), row.getString(2), row.getLong(3), row.getLong(4), row.getLong(5), row.getBytes(6));
+    }
+
+    private static void validate(Command input) {
+        if (input == null || input.requestId() == null || !input.requestId().matches("[A-Za-z0-9._:-]{1,96}")
+                || input.items() == null || input.items().isEmpty() || input.items().size() > 20) throw invalid();
+        var seen = new HashSet<Long>();
+        Instant now = Instant.now();
+        for (Entry item : input.items()) {
+            if (item == null || item.listingId() <= 0 || item.expectedListingVersion() == null
+                    || item.expectedListingVersion() < 0 || !seen.add(item.listingId())
+                    || item.occurredAt() == null || !item.occurredAt().isAfter(Instant.EPOCH) || item.occurredAt().isAfter(now)
+                    || item.occurredAt().getNano() % 1_000_000 != 0
+                    || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
+                    || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)) throw invalid();
+        }
+    }
+
+    private static boolean tooLong(String value, int max) { return value != null && value.length() > max; }
+
+    private static byte[] hash(String buyer, List<Entry> items) {
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            field(digest, "temporary-actual-viewing:v1");
+            field(digest, buyer);
+            for (var item : items) {
+                field(digest, Long.toString(item.listingId()));
+                field(digest, Long.toString(item.expectedListingVersion()));
+                field(digest, Long.toString(item.occurredAt().toEpochMilli()));
+                field(digest, item.intention());
+                field(digest, item.liked());
+                field(digest, item.concerns());
+                field(digest, item.nextStep());
+            }
+            return digest.digest();
+        } catch (NoSuchAlgorithmException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    private static void field(MessageDigest digest, String text) {
+        if (text == null) { digest.update((byte) 0); return; }
+        var bytes = text.getBytes(StandardCharsets.UTF_8);
+        digest.update((byte) 1);
+        digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array());
+        digest.update(bytes);
+    }
+
+    private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
+    private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
+
+    public record Command(String requestId, List<Entry> items) {}
+    public record Entry(long listingId, Long expectedListingVersion, Instant occurredAt, String intention,
+                        String liked, String concerns, String nextStep) {}
+    public record Trip(String tripId, String temporaryBuyerRef, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
+    public record Viewed(long listingId, long verifiedListingVersion, Instant occurredAt, String timeBasis,
+                         String intention, String liked, String concerns, String nextStep) {}
+    private record Owner(long actor, long broker) {}
+    private record TripRow(String tripId, String buyerRef, long actor, long broker, long ms, byte[] hash) {}
+}
