@@ -46,7 +46,7 @@ public class RootDerivativeDraftService {
         DraftImageLibraryService.validatePng(bytes);
         String hash = DraftImageLibraryService.sha256(bytes);
         // Replays on this write still require live permission and exact source. The private GET is available after revocation.
-        grants.requireRootUse(actor, source, grant, use);
+        grants.requireSourceUse(actor, source, grant, use);
         var stored = byRequest(actor, requestId);
         if (stored != null) return exact(stored, source, grant, use, hash);
         UUID own = UUID.randomUUID();
@@ -97,7 +97,7 @@ public class RootDerivativeDraftService {
         DraftImageLibraryService.validatePng(content);
         String hash = DraftImageLibraryService.sha256(content);
         // Check the original verified material/permit under the same lock as publication and revocation.
-        grants.requireRootUseForPublication(actor, original.sourceImage(),
+        grants.requireSourceUseForPublication(actor, original.sourceImage(),
                 UUID.fromString(original.directGrant().grantId()), original.requestedUse());
         if (!Boolean.TRUE.equals(jdbc.query("SELECT 1 FROM marketing_root_derivative_publication WHERE image_uuid=?",
                 (org.springframework.jdbc.core.ResultSetExtractor<Boolean>) rs -> rs.next(), id.toString()))) {

@@ -53,7 +53,7 @@ public class RootDerivativePublicationService {
         if (recorded != null) return same(recorded, hash, title);
 
         // Same lock as revocation. The stored draft identifies the actual parent edition and grant.
-        grants.requireRootUseForPublication(actor, draft.sourceImage(), UUID.fromString(draft.directGrant().grantId()), draft.requestedUse());
+        grants.requireSourceUseForPublication(actor, draft.sourceImage(), UUID.fromString(draft.directGrant().grantId()), draft.requestedUse());
         recorded = fromDraft(id, actor);
         if (recorded != null) return same(recorded, hash, title);
         var bytes = drafts.png(id);
@@ -69,7 +69,7 @@ public class RootDerivativePublicationService {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public List<Published> list(UUID source, UUID after, int limit) {
         if (limit < 1 || limit > 50) throw invalid();
-        grants.requireRootManager(source);
+        grants.requireSourceManager(source);
         var found = after == null ? jdbc.query(SUMMARY + " WHERE d.source_uuid=? ORDER BY p.image_uuid LIMIT ?",
                 PUBLISHED, source.toString(), limit)
                 : jdbc.query(SUMMARY + " WHERE d.source_uuid=? AND p.image_uuid>? ORDER BY p.image_uuid LIMIT ?",
@@ -80,7 +80,7 @@ public class RootDerivativePublicationService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public byte[] preview(UUID source, UUID previewRef) {
-        grants.requireRootManager(source);
+        grants.requireSourceManager(source);
         byte[] bytes = jdbc.query("""
                 SELECT p.png_bytes,p.content_hash FROM marketing_root_derivative_publication p
                 JOIN marketing_root_derivative_draft d ON d.image_uuid=p.image_uuid
