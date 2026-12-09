@@ -16,6 +16,7 @@ import com.bkanent.listing.service.ListingDelistService;
 import com.bkanent.listing.service.ListingManagementService;
 import com.bkanent.listing.service.ListingOwnerBindingService;
 import com.bkanent.listing.source.ListingBusinessSourceService;
+import com.bkanent.listing.source.ListingMarketingCandidateService;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ComponentScan;
@@ -110,6 +111,7 @@ class ListingComparisonControllerMappingTest {
     static class ControllerConfiguration {
         @Bean ListingComparisonService comparisonService() { return mock(ListingComparisonService.class); }
         @Bean ListingBusinessSourceService businessSourceService() { return mock(ListingBusinessSourceService.class); }
+        @Bean ListingMarketingCandidateService marketingCandidateService() { return mock(ListingMarketingCandidateService.class); }
         @Bean ListingManagementService managementService() { return mock(ListingManagementService.class); }
         @Bean ListingApplicationService applicationService() { return mock(ListingApplicationService.class); }
         @Bean ListingDelistService delistService() { return mock(ListingDelistService.class); }
