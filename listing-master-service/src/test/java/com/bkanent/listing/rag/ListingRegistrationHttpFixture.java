@@ -12,8 +12,15 @@ import com.bkanent.listing.config.ListingRagProperties;
 import com.bkanent.listing.controller.ListingController;
 import com.bkanent.listing.controller.ListingApplicationController;
 import com.bkanent.listing.controller.ListingRagExceptionHandler;
+import com.bkanent.listing.controller.ListingDelistController;
+import com.bkanent.listing.controller.ListingMarketingCandidateController;
 import com.bkanent.listing.converter.ListingConverter;
 import com.bkanent.listing.mapper.ListingAssetMapper;
+import com.bkanent.listing.mapper.ListingMapper;
+import com.bkanent.listing.source.LegacyLocalListingSourceAdapter;
+import com.bkanent.listing.source.ListingBusinessSourceService;
+import com.bkanent.listing.source.ListingMarketingCandidateService;
+import com.bkanent.listing.source.ListingSourceProperties;
 import com.bkanent.listing.mapper.ListingPriceRecordMapper;
 import com.bkanent.listing.mapper.ListingPrivateInfoMapper;
 import com.bkanent.listing.model.ListingUpsertRequest;
@@ -76,6 +83,7 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
                 """);
         var cfg = new MybatisConfiguration();
         cfg.setEnvironment(new Environment("registration-h2", new SpringManagedTransactionFactory(), jdbc.getDataSource()));
+        cfg.addMapper(ListingMapper.class);
         cfg.addMapper(ListingPriceRecordMapper.class);
         cfg.addMapper(ListingCorrectionRecordMapper.class);
         cfg.addMapper(ListingAssetMapper.class);
@@ -94,7 +102,11 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
         var ingress = new ListingAuthorizationProperties();
         ingress.setEnabled(true);
         ingress.setAuthorityPublicKeys(Map.of(KEY_ID, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
-        registrationMvc = MockMvcBuilders.standaloneSetup(new ListingController(management), new ListingApplicationController(applications))
+        var listingSource = new LegacyLocalListingSourceAdapter(session.getMapper(ListingMapper.class), new ListingSourceProperties());
+        var candidates = new ListingMarketingCandidateService(new ListingBusinessSourceService(listingSource), "");
+        registrationMvc = MockMvcBuilders.standaloneSetup(new ListingController(management),
+                        new ListingApplicationController(applications), new ListingDelistController(service),
+                        new ListingMarketingCandidateController(candidates))
                 .setControllerAdvice(new ListingRagExceptionHandler(), new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(ingress)).build();
         when(customer.verifyForListingRegistration(anyLong(), anyString(), anyString())).thenAnswer(invocation -> {

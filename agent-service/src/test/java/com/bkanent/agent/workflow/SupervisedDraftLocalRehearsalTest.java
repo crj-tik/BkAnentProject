@@ -130,6 +130,7 @@ public class SupervisedDraftLocalRehearsalTest {
                 if ("listing-journey".equals(arguments[1])) {
                     rehearsal.registeredListingPriceCorrectionFlowsToMarketingApproval();
                     rehearsal.publishApprovedImageDraft(Path.of(arguments[3]));
+                    rehearsal.candidateNoLongerUsableAfterDelist();
                 } else {
                     rehearsal.committedResponseLossIsRecoverable();
                     rehearsal.saveSubmitRepriceTwiceAndApprove();
@@ -144,7 +145,10 @@ public class SupervisedDraftLocalRehearsalTest {
             String run = "registered-listing-draft";
             String listingId = Files.readString(listing.resolve("listing-id"));
             var coordinator = coordinator();
-            var create = save(listingId);
+            var candidate = candidatePage("candidate-before-save.json").at("/items/0");
+            assertThat(candidate.path("listingStatus").asText()).isEqualTo("ON_SALE");
+            var create = saveCandidate(candidate);
+            assertThat(create.at("/listingRef/sourceId").asText()).isEqualTo(listingId);
             var saved = command(coordinator, run, "save-registered", create);
             assertThat(saved.path("status").asText()).isEqualTo("SAVED");
             var draft = saved.path("draft");
@@ -194,6 +198,50 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(events).extracting(SessionStreamEvent::eventType)
                     .containsExactly("supervisor.draft.saved", "supervisor.draft.waiting_human", "supervisor.draft.waiting_human",
                             "supervisor.draft.approved");
+        }
+
+        private void candidateNoLongerUsableAfterDelist() throws Exception {
+            String run = "registered-listing-delisted-candidate";
+            String listingId = Files.readString(listing.resolve("listing-id"));
+            // Select the signed candidate loaded earlier. Do not pass its status or revision as authority.
+            var create = saveCandidate(candidatePage("candidate-before-save.json").at("/items/0"));
+            int revisions = value(marketing, "revision");
+            int approvals = value(marketing, "approval");
+            var coordinator = coordinator();
+            Files.createFile(listing.resolve("delist-through-http"));
+
+            var failed = command(coordinator, run, "save-stale-candidate", create);
+            assertThat(failed.path("status").asText()).isEqualTo("FAILED");
+            assertThat(failed.at("/failure/code").asText()).isEqualTo("DRAFT_LISTING_UNAVAILABLE");
+            assertThat(failed.path("draft").isMissingNode()).isTrue();
+            assertThat(candidatePage("candidate-before-delist.json").at("/items/0/listingRef/sourceId").asText())
+                    .isEqualTo(listingId);
+            assertThat(candidatePage("candidate-after-delist.json").path("items")).isEmpty();
+            assertThat(evidence(listing).path("statuses").valueStream().map(JsonNode::asText).toList())
+                    .containsExactly("PENDING_REVIEW", "ON_SALE", "OFFLINE");
+
+            var reopened = coordinator();
+            try (var ignored = authorization.open(run, "refresh-delisted", canonical.hash(canonical.json("delisted run read")))) {
+                var read = new LocalStudioWorkflowHttp(json, reopened, null)
+                        .read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true);
+                assertThat(read.at("/failure/code")).isEqualTo(failed.at("/failure/code"));
+                assertThat(read.path("draft").isMissingNode()).isTrue();
+            }
+            assertThat(command(reopened, run, "save-stale-candidate", create)).isEqualTo(failed);
+            assertThat(value(marketing, "revision")).isEqualTo(revisions);
+            assertThat(value(marketing, "approval")).isEqualTo(approvals);
+        }
+
+        private JsonNode candidatePage(String filename) throws Exception {
+            return json.readTree(Files.readString(listing.resolve(filename)));
+        }
+
+        private JsonNode saveCandidate(JsonNode row) {
+            var ref = row.path("listingRef");
+            assertThat(ref.path("sourceId").textValue()).isNotBlank();
+            var command = (ObjectNode) save(ref.path("sourceId").textValue());
+            command.set("listingRef", ref);
+            return command;
         }
 
         private void assertStudioReview(SupervisedDraftCoordinator coordinator, String run, JsonNode review) throws Exception {

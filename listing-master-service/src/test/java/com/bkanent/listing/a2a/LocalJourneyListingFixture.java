@@ -24,6 +24,7 @@ class LocalJourneyListingFixture {
     LocalListingMarketingJourney localJourney(@Qualifier("rehearsalWork") Path work) throws Exception {
         var journey = new LocalListingMarketingJourney();
         Files.writeString(work.resolve("listing-id"), Long.toString(journey.id()));
+        Files.writeString(work.resolve("candidate-before-save.json"), journey.candidates().toString());
         return journey;
     }
 
@@ -46,10 +47,15 @@ class LocalJourneyListingFixture {
         return () -> {
             try {
                 if (Files.deleteIfExists(work.resolve("reprice-through-http"))) journey.reprice();
+                if (Files.deleteIfExists(work.resolve("delist-through-http"))) {
+                    Files.writeString(work.resolve("candidate-before-delist.json"), journey.candidates().toString());
+                    journey.delistThroughHttp();
+                    Files.writeString(work.resolve("candidate-after-delist.json"), journey.candidates().toString());
+                }
             } catch (Exception | AssertionError failed) {
                 org.slf4j.LoggerFactory.getLogger(LocalJourneyListingFixture.class)
-                        .warn("Signed correction failed for the synthetic Listing fixture", failed);
-                throw new IllegalStateException("Signed local Listing correction failed", failed);
+                        .warn("Signed management action failed for the synthetic Listing fixture", failed);
+                throw new IllegalStateException("Signed local Listing management action failed", failed);
             }
         };
     }

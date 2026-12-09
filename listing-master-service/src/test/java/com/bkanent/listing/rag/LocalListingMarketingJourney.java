@@ -52,6 +52,19 @@ public final class LocalListingMarketingJourney extends ListingRegistrationHttpF
         assertEquals("ON_SALE", corrected.path("status").asText());
     }
 
+    public JsonNode candidates() throws Exception {
+        return ownerRequest(HttpMethod.POST, "/listings/business/v1/marketing-candidates", List.of(READ),
+                json.writeValueAsBytes(Map.of("marketingUse", "FOR_SALE", "includeStatuses", List.of("ON_SALE"))));
+    }
+
+    public void delistThroughHttp() throws Exception {
+        var result = ownerRequest(HttpMethod.POST, "/listings/" + id + "/delist", List.of(OWN),
+                json.writeValueAsBytes(Map.of("requestId", "journey-delist", "expectedVersion", 2, "reason", "owner request")));
+        assertEquals(id, result.path("listingId").asLong());
+        assertEquals("OFFLINE", result.path("status").asText());
+        assertEquals(3L, result.path("resultingVersion").asLong());
+    }
+
     private JsonNode ownerRequest(HttpMethod method, String path, List<String> operations, byte[] body) throws Exception {
         return accepted(registrationMvc.perform(signedAs(body, operations, IDENTITIES, path, false, OWNER, method)).andReturn());
     }
