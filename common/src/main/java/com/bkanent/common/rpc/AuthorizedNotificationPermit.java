@@ -31,12 +31,24 @@ public record AuthorizedNotificationPermit(
     public static final String MARKETING_LIBRARY_SHARE_WITHDRAWAL_SCENE = "MARKETING_LIBRARY_SHARE_WITHDRAWAL";
     public static final String MARKETING_LIBRARY_SHARE_WITHDRAWAL_IDEMPOTENCY_PREFIX =
             "marketing-library-share-withdrawal:";
+    public static final String DERIVATIVE_WITHDRAWAL_OPERATION = "marketing.derivative-withdrawal.remind";
+    public static final String DERIVATIVE_WITHDRAWAL_SCENE = "MARKETING_DERIVATIVE_WITHDRAWAL";
+    public static final String DERIVATIVE_WITHDRAWAL_IDEMPOTENCY_PREFIX = "marketing-derivative-withdrawal:";
+    public static final String DERIVATIVE_WITHDRAWAL_TITLE = "衍生成品的上游授权变更";
+    public static final String DERIVATIVE_WITHDRAWAL_RECIPIENT_PERMISSION = "marketing.draft.write.own";
+
+    public static String derivativeWithdrawalContent(String publication) {
+        return "已发布衍生成品 " + publication + " 的上游创作授权已撤回，请查看本人撤权影响清单。此提醒不表示营销渠道已下架。";
+    }
     // Canonical UUID and recipient spellings keep one key per notice and recipient.
     private static final String NOTICE_RECIPIENT_SUFFIX = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:([1-9][0-9]{0,18})";
     private static final Pattern IMAGE_UPDATE_KEY = Pattern.compile(MARKETING_IMAGE_UPDATE_IDEMPOTENCY_PREFIX
             + NOTICE_RECIPIENT_SUFFIX);
     private static final Pattern LIBRARY_SHARE_WITHDRAWAL_KEY = Pattern.compile(
             MARKETING_LIBRARY_SHARE_WITHDRAWAL_IDEMPOTENCY_PREFIX + NOTICE_RECIPIENT_SUFFIX);
+
+    private static final Pattern DERIVATIVE_WITHDRAWAL_KEY = Pattern.compile(
+            DERIVATIVE_WITHDRAWAL_IDEMPOTENCY_PREFIX + NOTICE_RECIPIENT_SUFFIX);
 
     public AuthorizedNotificationPermit {
         if (callerService == null || !callerService.matches("[a-z][a-z0-9-]{0,63}")
@@ -49,7 +61,9 @@ public record AuthorizedNotificationPermit(
                         || marketingScope(callerService, operationCode, sceneCode, idempotencyKey)
                         || marketingImageUpdateScope(callerService, operationCode, sceneCode, idempotencyKey, recipientUserId)
                         || marketingLibraryShareWithdrawalScope(callerService, operationCode, sceneCode,
-                                idempotencyKey, recipientUserId))
+                                idempotencyKey, recipientUserId)
+                        || derivativeWithdrawalScope(callerService, operationCode, sceneCode, idempotencyKey,
+                                recipientUserId, title, content))
                 || issuedAtEpochSecond <= 0 || expiresAtEpochSecond <= issuedAtEpochSecond
                 || payloadHash == null || !payloadHash.matches("[a-f0-9]{64}")
                 || signature != null && !signature.matches("[A-Za-z0-9_-]{86}")) {
@@ -61,7 +75,8 @@ public record AuthorizedNotificationPermit(
         return ("customer-service".equals(callerService) && customerScope(operationCode, sceneCode, idempotencyKey))
                 || matchesMarketingRightsLossScope()
                 || matchesMarketingImageUpdateScope()
-                || matchesMarketingLibraryShareWithdrawalScope();
+                || matchesMarketingLibraryShareWithdrawalScope()
+                || matchesDerivativeWithdrawalScope();
     }
 
     public boolean matchesMarketingImageUpdateScope() {
@@ -75,6 +90,19 @@ public record AuthorizedNotificationPermit(
 
     public boolean matchesMarketingRightsLossScope() {
         return marketingScope(callerService, operationCode, sceneCode, idempotencyKey);
+    }
+
+    public boolean matchesDerivativeWithdrawalScope() {
+        return derivativeWithdrawalScope(callerService, operationCode, sceneCode, idempotencyKey, recipientUserId, title, content);
+    }
+
+    private static boolean derivativeWithdrawalScope(String caller, String operation, String scene, String key,
+                                                       long recipient, String title, String content) {
+        if (!"marketing-content-service".equals(caller) || !DERIVATIVE_WITHDRAWAL_OPERATION.equals(operation)
+                || !DERIVATIVE_WITHDRAWAL_SCENE.equals(scene) || !DERIVATIVE_WITHDRAWAL_TITLE.equals(title)
+                || !matchesNoticeRecipient(DERIVATIVE_WITHDRAWAL_KEY, key, recipient)) return false;
+        int start = DERIVATIVE_WITHDRAWAL_IDEMPOTENCY_PREFIX.length();
+        return derivativeWithdrawalContent(key.substring(start, start + 36)).equals(content);
     }
 
     private static boolean customerScope(String operation, String scene, String key) {

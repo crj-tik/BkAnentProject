@@ -110,7 +110,8 @@ class DraftImageLibraryTest {
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_publication.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_edit.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_parent_binding.sql")),
-                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_withdrawal_notice.sql"))).execute(source);
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_withdrawal_notice.sql")),
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_notice_delivery.sql"))).execute(source);
         generatedSource = mock(ReviewedImageArtifacts.class);
         var beans = new StaticListableBeanFactory(Map.of("generatedSource", generatedSource));
         var proxy = new ProxyFactory(new DraftImageLibraryService(jdbc, beans.getBeanProvider(ReviewedImageArtifacts.class)));
@@ -749,6 +750,7 @@ class DraftImageLibraryTest {
         drainNoticeQueue(noticeQueue());
         assertThat(count("marketing_derivative_notice_checkpoint")).isEqualTo(2);
         assertThat(count("marketing_derivative_notice_pending")).isEqualTo(3);
+        assertWithdrawalDeliveryFencesAndPersistsReceipts();
     }
 
     @Test
@@ -807,6 +809,43 @@ class DraftImageLibraryTest {
         assertThat(queued.scanned()).isZero();
         assertThat(queued.queued()).isZero();
         assertThat(count("marketing_derivative_notice_pending")).isZero();
+    }
+
+    private void assertWithdrawalDeliveryFencesAndPersistsReceipts() throws Exception {
+        var proxy = new ProxyFactory(new DerivativeWithdrawalNoticeDispatch(jdbc, grantService));
+        proxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
+        var dispatch = (DerivativeWithdrawalNoticeDispatch) proxy.getProxy();
+        var now = Instant.now();
+        var beforeLostReply = dispatch.claim(now);
+        assertThat(beforeLostReply).isNotNull();
+        assertThat(dispatch.stillEligible(beforeLostReply, now)).isTrue();
+        var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var signedBefore = DerivativeWithdrawalNoticeSender.permit(beforeLostReply.publication(),
+                beforeLostReply.candidate().recipient(), KEY, key.getPrivate(), now);
+        assertThat(signedBefore.matchesDerivativeWithdrawalScope()).isTrue();
+        assertThat(signedBefore.content()).doesNotContain("培训资料", beforeLostReply.candidate().hash());
+
+        // A second instance can claim other notices, but not an in-flight one.
+        var other = dispatch.claim(now);
+        var third = dispatch.claim(now);
+        assertThat(java.util.Set.of(beforeLostReply.publication(), other.publication(), third.publication())).hasSize(3);
+        assertThat(dispatch.claim(now)).isNull();
+        assertThat(dispatch.acknowledge(other, 102L, now)).isTrue();
+        assertThat(dispatch.acknowledge(third, 103L, now)).isTrue();
+        assertThat(dispatch.stillEligible(beforeLostReply, now.plusSeconds(60))).isFalse();
+        var reclaimed = dispatch.claim(now.plusSeconds(61));
+        assertThat(reclaimed.publication()).isEqualTo(beforeLostReply.publication());
+        assertThat(reclaimed.token()).isNotEqualTo(beforeLostReply.token());
+        assertThat(dispatch.acknowledge(beforeLostReply, 199L, now.plusSeconds(61))).isFalse();
+        assertThat(dispatch.stillEligible(reclaimed, now.plusSeconds(61))).isTrue();
+        var fresh = DerivativeWithdrawalNoticeSender.permit(reclaimed.publication(),
+                reclaimed.candidate().recipient(), KEY, key.getPrivate(), now.plusSeconds(61));
+        assertThat(fresh.idempotencyKey()).isEqualTo(signedBefore.idempotencyKey());
+        assertThat(fresh.signature()).isNotEqualTo(signedBefore.signature());
+        assertThat(dispatch.acknowledge(reclaimed, 101L, now.plusSeconds(62))).isTrue();
+        assertThat(dispatch.claim(now.plusSeconds(120))).isNull();
+        assertThat(jdbc.queryForList("SELECT notification_id FROM marketing_derivative_notice_delivery", Long.class))
+                .containsExactlyInAnyOrder(101L, 102L, 103L);
     }
 
     private DerivativeWithdrawalNoticeQueue noticeQueue() {

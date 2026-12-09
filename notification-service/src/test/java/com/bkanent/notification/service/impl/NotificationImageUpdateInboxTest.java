@@ -53,6 +53,7 @@ class NotificationImageUpdateInboxTest {
     private static final String CALLER = "marketing-content-service";
     private static final String KEY_ID = CALLER + "-current";
     private static final long RECIPIENT = 73L;
+    private static final String PUBLICATION = "3a4c7871-927c-4b50-a91e-123456789abc";
     private static final String CONTENT = "请查看图片使用记录";
 
     @ParameterizedTest
@@ -83,28 +84,48 @@ class NotificationImageUpdateInboxTest {
             var auth = mock(AuthPermissionRpcService.class);
             when(auth.hasPermission(RECIPIENT, "notification.message.read.own")).thenReturn(true);
             ReflectionTestUtils.setField(rpc, "authPermissionRpcService", auth);
-
-            var original = permit(reminder, marketing.getPrivate(), Instant.now().minusSeconds(5), CONTENT);
+            String text = reminder == Reminder.DERIVATIVE
+                    ? AuthorizedNotificationPermit.derivativeWithdrawalContent(PUBLICATION) : CONTENT;
+            var original = permit(reminder, marketing.getPrivate(), Instant.now().minusSeconds(5), text);
+            if (reminder == Reminder.DERIVATIVE) {
+                // Default closed, then require the user's current active Marketing permission as well as the inbox.
+                assertThatThrownBy(() -> rpc.sendAuthorizedDerivativeWithdrawal(original))
+                        .isInstanceOfSatisfying(AuthzException.class,
+                                error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.AUTHENTICATION_FAILED));
+                properties.setDerivativeWithdrawalEnabled(true);
+                assertThatThrownBy(() -> rpc.sendAuthorizedDerivativeWithdrawal(original))
+                        .isInstanceOfSatisfying(AuthzException.class,
+                                error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.PERMISSION_DENIED));
+                when(auth.hasPermission(RECIPIENT, AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_RECIPIENT_PERMISSION)).thenReturn(true);
+                assertThatThrownBy(() -> rpc.sendAuthorizedReminder(original))
+                        .isInstanceOfSatisfying(AuthzException.class,
+                                error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.AUTHENTICATION_FAILED));
+                assertThat(jdbc.queryForList("SELECT * FROM notification_record")).isEmpty();
+            }
             var callers = Executors.newFixedThreadPool(2);
             try {
-                var firstReply = callers.submit(() -> rpc.sendAuthorizedReminder(original));
-                var concurrentReplay = callers.submit(() -> rpc.sendAuthorizedReminder(original));
-                firstReply.get(15, TimeUnit.SECONDS);
-                concurrentReplay.get(15, TimeUnit.SECONDS);
+                var firstReply = callers.submit(() -> deliver(rpc, reminder, original));
+                var concurrentReplay = callers.submit(() -> deliver(rpc, reminder, original));
+                assertThat(firstReply.get(15, TimeUnit.SECONDS)).isEqualTo(concurrentReplay.get(15, TimeUnit.SECONDS));
             } finally {
                 callers.shutdownNow();
             }
 
             var committedRow = jdbc.queryForMap("SELECT * FROM notification_record");
             // Notification committed, but Marketing did not observe the response and signs a new permit.
-            var fresh = permit(reminder, marketing.getPrivate(), Instant.now(), CONTENT);
+            var fresh = permit(reminder, marketing.getPrivate(), Instant.now(), text);
             assertThat(fresh.signature()).isNotEqualTo(original.signature());
-            rpc.sendAuthorizedReminder(fresh);
-
-            var changed = permit(reminder, marketing.getPrivate(), Instant.now(), "另一条通知正文");
-            assertThatThrownBy(() -> rpc.sendAuthorizedReminder(changed))
-                    .isInstanceOfSatisfying(AuthzException.class,
-                            error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT));
+            Long receipt = deliver(rpc, reminder, fresh);
+            if (reminder == Reminder.DERIVATIVE) {
+                assertThat(receipt).isEqualTo(jdbc.queryForObject("SELECT id FROM notification_record", Long.class));
+                assertThatThrownBy(() -> permit(reminder, marketing.getPrivate(), Instant.now(), "另一条通知正文"))
+                        .isInstanceOf(IllegalArgumentException.class);
+            } else {
+                var changed = permit(reminder, marketing.getPrivate(), Instant.now(), "另一条通知正文");
+                assertThatThrownBy(() -> rpc.sendAuthorizedReminder(changed))
+                        .isInstanceOfSatisfying(AuthzException.class,
+                                error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT));
+            }
 
             // No extra or replaced physical row, including soft-deleted rows, and the row is in the recipient's inbox.
             assertThat(jdbc.queryForList("SELECT * FROM notification_record")).containsExactly(committedRow);
@@ -114,13 +135,19 @@ class NotificationImageUpdateInboxTest {
                 assertThat(row.getChannel()).isEqualTo("STATION");
                 assertThat(row.getSceneCode()).isEqualTo(reminder.scene);
                 assertThat(row.getTitle()).isEqualTo(reminder.title);
-                assertThat(row.getContent()).isEqualTo(CONTENT);
+                assertThat(row.getContent()).isEqualTo(text);
                 assertThat(row.getSendStatus()).isEqualTo("SENT");
                 assertThat(row.getReadStatus()).isEqualTo("UNREAD");
                 assertThat(row.getReceiverAddress()).isNull();
                 assertThat(row.getExternalWebhook()).isNull();
             });
         }
+    }
+
+    private static Long deliver(NotificationRpcServiceImpl rpc, Reminder reminder, AuthorizedNotificationPermit permit) {
+        if (reminder == Reminder.DERIVATIVE) return rpc.sendAuthorizedDerivativeWithdrawal(permit);
+        rpc.sendAuthorizedReminder(permit);
+        return null;
     }
 
     private static AuthorizedNotificationPermit permit(Reminder reminder, PrivateKey key, Instant instant, String content) {
@@ -135,7 +162,10 @@ class NotificationImageUpdateInboxTest {
         IMAGE_UPDATE(MARKETING_IMAGE_UPDATE_OPERATION, MARKETING_IMAGE_UPDATE_SCENE, "图片已有新版",
                 "marketing-image-update:3a4c7871-927c-4b50-a91e-123456789abc:73"),
         LIBRARY_SHARE_WITHDRAWAL(MARKETING_LIBRARY_SHARE_WITHDRAWAL_OPERATION, MARKETING_LIBRARY_SHARE_WITHDRAWAL_SCENE,
-                "图片库共享已撤回", "marketing-library-share-withdrawal:3a4c7871-927c-4b50-a91e-123456789abc:73");
+                "图片库共享已撤回", "marketing-library-share-withdrawal:3a4c7871-927c-4b50-a91e-123456789abc:73"),
+        DERIVATIVE(AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_OPERATION, AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_SCENE,
+                AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_TITLE,
+                AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_IDEMPOTENCY_PREFIX + PUBLICATION + ":73");
 
         private final String operation;
         private final String scene;

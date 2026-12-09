@@ -11,6 +11,12 @@ public interface NotificationRpcService {
                 com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
     }
 
+    /** Returns the durable inbox row ID for this exact signed derivative notice, including on replay. */
+    default Long sendAuthorizedDerivativeWithdrawal(AuthorizedNotificationPermit permit) {
+        throw new com.bkanent.common.authz.AuthzException(
+                com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
+    }
+
     /**
      * 业务方法：sendStationMessage。
      */

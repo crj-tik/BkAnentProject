@@ -27,6 +27,7 @@ public class AuthorizedNotificationPermitVerifier {
                 || (permit.matchesMarketingImageUpdateScope() && !properties.isMarketingImageUpdateEnabled())
                 || (permit.matchesMarketingLibraryShareWithdrawalScope()
                         && !properties.isMarketingLibraryShareWithdrawalEnabled())
+                || (permit.matchesDerivativeWithdrawalScope() && !properties.isDerivativeWithdrawalEnabled())
                 || permit.expiresAtEpochSecond() - permit.issuedAtEpochSecond() > MAX_LIFETIME_SECONDS
                 || permit.issuedAtEpochSecond() > now.getEpochSecond() + FUTURE_CLOCK_SKEW_SECONDS
                 || now.getEpochSecond() >= permit.expiresAtEpochSecond()) {

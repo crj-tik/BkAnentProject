@@ -15,6 +15,7 @@ public class NotificationAuthorizationProperties extends AuthzIngressProperties 
     private boolean marketingRightsLossEnabled;
     private boolean marketingImageUpdateEnabled;
     private boolean marketingLibraryShareWithdrawalEnabled;
+    private boolean derivativeWithdrawalEnabled;
 
     public NotificationAuthorizationProperties() {
         setAudience("notification-service");
@@ -35,6 +36,9 @@ public class NotificationAuthorizationProperties extends AuthzIngressProperties 
     public void setMarketingLibraryShareWithdrawalEnabled(boolean enabled) {
         this.marketingLibraryShareWithdrawalEnabled = enabled;
     }
+
+    public boolean isDerivativeWithdrawalEnabled() { return derivativeWithdrawalEnabled; }
+    public void setDerivativeWithdrawalEnabled(boolean enabled) { this.derivativeWithdrawalEnabled = enabled; }
 
     public Map<String, TrustedSystemCaller> getTrustedSystemCallers() { return trustedSystemCallers; }
 

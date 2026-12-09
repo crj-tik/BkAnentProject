@@ -32,11 +32,8 @@ public class NotificationRpcServiceImpl implements NotificationRpcService {
 
     @Override
     public void sendAuthorizedReminder(AuthorizedNotificationPermit permit) {
-        try {
-            permitVerifier.verify(permit, Instant.now());
-        } catch (IllegalArgumentException invalid) {
-            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
-        }
+        verifyPermit(permit);
+        if (permit.matchesDerivativeWithdrawalScope()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
         if (permit.matchesMarketingRightsLossScope() || permit.matchesMarketingImageUpdateScope()
                 || permit.matchesMarketingLibraryShareWithdrawalScope()) {
             requireActiveInbox(permit.recipientUserId());
@@ -44,14 +41,34 @@ public class NotificationRpcServiceImpl implements NotificationRpcService {
         notificationManagementService.sendAuthorizedReminder(permit);
     }
 
+    @Override
+    public Long sendAuthorizedDerivativeWithdrawal(AuthorizedNotificationPermit permit) {
+        verifyPermit(permit);
+        if (!permit.matchesDerivativeWithdrawalScope()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+        requirePermission(permit.recipientUserId(), AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_RECIPIENT_PERMISSION);
+        requireActiveInbox(permit.recipientUserId());
+        return notificationManagementService.sendAuthorizedReminder(permit);
+    }
+
+    private void verifyPermit(AuthorizedNotificationPermit permit) {
+        try {
+            permitVerifier.verify(permit, Instant.now());
+        } catch (IllegalArgumentException invalid) {
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+        }
+    }
+
     private void requireActiveInbox(long recipientUserId) {
+        requirePermission(recipientUserId, "notification.message.read.own");
+    }
+
+    private void requirePermission(long recipientUserId, String operation) {
         if (authPermissionRpcService == null) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
         boolean allowed;
         try {
-            // Auth checks account status for this baseline inbox operation; Marketing owns business recipient scope.
-            allowed = authPermissionRpcService.hasPermission(recipientUserId, "notification.message.read.own");
+            allowed = authPermissionRpcService.hasPermission(recipientUserId, operation);
         } catch (RuntimeException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
