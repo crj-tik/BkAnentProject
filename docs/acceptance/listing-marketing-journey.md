@@ -39,6 +39,10 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test \
 - 由用户点击后才发送 `PUBLISH`；以当前运行的批准 ID 和主体执行。再次查询运行应显示同一计划和回执。若可能已发但未确认，保持待核对，不自动切换到另一计划投递。
 
 
+### 同房源 Studio 后端入口联验
+
+本地三进程联验的 Agent 命令和刷新经过实际 Spring MVC 控制器：保存草稿、送审、明确决定、发布准备、人工核对与重发。源用户可看到确切待办；列表不带审批正文，按详情从同一待办读取，其他用户/未认证请求拿不到。已完结待办刷新不再出现；发布检查 HTTP 409 和原回执，新协调器重读不触发投递。入口签名身份、绑定 RPC、限流及会话存储由夹具提供，不代表浏览器、真实 Gateway/Auth、目标环境或外部渠道已经联验。
+
 ### 待审图版状态（刷新时读取）
 
 `GET /marketing/draft-images/drafts/{contentId}/reviews/{revision}/{contentHash}/image-state` 使用待审详情提供的精确草稿引用。与审核图预览使用同一审核权限及负责人范围，响应不缓存。不读取他人草稿，也不返回新图的 UUID、版本或链接。

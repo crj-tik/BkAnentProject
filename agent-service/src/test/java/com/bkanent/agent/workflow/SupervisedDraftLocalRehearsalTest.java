@@ -153,6 +153,7 @@ public class SupervisedDraftLocalRehearsalTest {
 
             var waiting = command(coordinator, run, "submit-registered", submit(draft));
             var firstReview = approval(coordinator, run, waiting);
+            assertStudioReview(coordinator, run, firstReview);
             Files.createFile(listing.resolve("reprice-through-http"));
             var reprice = command(coordinator, run, "approve-prior-price", decision(firstReview, "APPROVE"));
             var priceReview = approval(coordinator, run, reprice);
@@ -168,7 +169,12 @@ public class SupervisedDraftLocalRehearsalTest {
 
             var reopened = coordinator();
             try (var ignored = authorization.open(run, "refresh-run", canonical.hash(canonical.json("fixture run read")))) {
-                assertThat(reopened.get(ACTOR, run)).isEqualTo(approved);
+                var http = new LocalStudioWorkflowHttp(json, reopened, null);
+                var read = http.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true);
+                assertThat(read.path("status")).isEqualTo(approved.path("status"));
+                assertThat(read.path("draft")).isEqualTo(approved.path("draft"));
+                assertThat(http.read(LocalStudioWorkflowHttp.APPROVALS, 200, true).path("items")).isEmpty();
+                http.read(LocalStudioWorkflowHttp.APPROVALS + "/" + firstReview.path("approvalId").asText(), 404, true);
             }
             assertThat(command(reopened, run, "retain-noticed-price", retain)).isEqualTo(approved);
             assertThat(value(marketing, "approval")).isOne();
@@ -188,6 +194,29 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(events).extracting(SessionStreamEvent::eventType)
                     .containsExactly("supervisor.draft.saved", "supervisor.draft.waiting_human", "supervisor.draft.waiting_human",
                             "supervisor.draft.approved");
+        }
+
+        private void assertStudioReview(SupervisedDraftCoordinator coordinator, String run, JsonNode review) throws Exception {
+            String approvalId = review.path("approvalId").asText();
+            var http = new LocalStudioWorkflowHttp(json, coordinator, null);
+            String detail = LocalStudioWorkflowHttp.APPROVALS + "/" + approvalId;
+            http.read(detail, 401, false);
+            try (var ignored = authorization.open(run, "studio-read", canonical.hash(canonical.json("studio review read")))) {
+                var inbox = http.read(LocalStudioWorkflowHttp.APPROVALS, 200, true).path("items");
+                assertThat(inbox).hasSize(1);
+                assertThat(inbox.at("/0/approvalId").asText()).isEqualTo(approvalId);
+                assertThat(inbox.at("/0/view").isMissingNode()).isTrue();
+                var read = http.read(detail, 200, true);
+                assertThat(read.path("view")).isEqualTo(review.path("view"));
+                assertThat(read.path("subject")).isEqualTo(review.path("subject"));
+            }
+            var other = new LocalDraftBoundAuthorization(authority, "43", SESSION,
+                    List.of("marketing.draft.review.own"), Map.of("BROKER", 43L));
+            try (var ignored = other.open(run, "studio-not-owner", canonical.hash(canonical.json("foreign review read")))) {
+                assertThat(http.read(LocalStudioWorkflowHttp.APPROVALS, 200, true).path("items")).isEmpty();
+                http.read(detail, 404, true);
+                http.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 404, true);
+            }
         }
 
         private void publishApprovedImageDraft(Path migration) throws Exception {
@@ -378,7 +407,8 @@ public class SupervisedDraftLocalRehearsalTest {
                                          String run) throws Exception {
             try (var ignored = publisher.open(run, "read-publication", canonical.hash(canonical.json("fixture read")),
                     List.of(SupervisedWorkflowTransport.PUBLICATION_READ))) {
-                return coordinator.get(ACTOR, 24L, run);
+                return new LocalStudioWorkflowHttp(json, null, coordinator)
+                        .read(LocalStudioWorkflowHttp.PUBLICATION + "/" + run, 200, true);
             }
         }
 
@@ -388,7 +418,8 @@ public class SupervisedDraftLocalRehearsalTest {
             String digest = com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.publicationExecutionHash(
                     canonical, ACTOR, 24L, run, SESSION, request, input);
             try (var ignored = issuer.open(run, request, digest, List.of(action.operation()))) {
-                return coordinator.command(ACTOR, 24L, run, SESSION, request, input);
+                return new LocalStudioWorkflowHttp(json, null, coordinator)
+                        .publicationCommand(run, request, action.operation(), input);
             }
         }
 
@@ -570,6 +601,9 @@ public class SupervisedDraftLocalRehearsalTest {
             String digest = canonical.hash(canonical.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", ACTOR,
                     "runId", run, "sessionId", SESSION, "requestId", requestId, "command", command)));
             try (var ignored = authorization.open(run, requestId, digest)) {
+                if (run.startsWith("registered-listing-")) {
+                    return new LocalStudioWorkflowHttp(json, coordinator, null).draftCommand(run, requestId, command);
+                }
                 return coordinator.command(ACTOR, run, SESSION, requestId, command);
             }
         }
