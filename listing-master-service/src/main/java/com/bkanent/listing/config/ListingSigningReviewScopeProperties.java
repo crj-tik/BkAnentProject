@@ -13,7 +13,12 @@ import java.util.List;
 @Component
 @ConfigurationProperties(prefix = "listing.signing-review")
 public class ListingSigningReviewScopeProperties {
+    private volatile boolean approvalEnabled;
     private volatile List<ScopeGrant> grants = List.of();
+
+    public boolean isApprovalEnabled() { return approvalEnabled; }
+
+    public void setApprovalEnabled(boolean enabled) { approvalEnabled = enabled; }
 
     public List<ScopeGrant> getGrants() { return grants; }
 

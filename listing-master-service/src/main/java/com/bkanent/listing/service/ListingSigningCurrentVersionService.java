@@ -39,29 +39,42 @@ public class ListingSigningCurrentVersionService {
     }
 
     private Projection currentUnderListingLock(long listingId, UUID signingId) {
-        var owners = jdbc.query("""
-                SELECT owner_user_id,broker_id FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE
-                """, (r, n) -> new Owner(r.getObject(1, Long.class), r.getObject(2, Long.class)), listingId);
-        if (owners.size() != 1) throw denied();
-        var owner = owners.get(0);
+        return readLocked(listingId, signingId, lockListing(listingId));
+    }
+
+    LockedListing lockListing(long listingId) {
+        var rows = jdbc.query("""
+                SELECT owner_user_id,broker_id,version,status,owner_customer_id
+                FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE
+                """, (r, n) -> new LockedListing(r.getObject(1, Long.class), r.getObject(2, Long.class),
+                r.getObject(3, Long.class), r.getString(4), r.getObject(5, Long.class)), listingId);
+        if (rows.size() != 1) throw denied();
+        return rows.get(0);
+    }
+
+    boolean canReview(long listingId, LockedListing owner) {
+        long actor = AuthzRequestScope.actorId();
+        return AuthzRequestScope.businessAdmin() && AuthzRequestScope.hasOperation(REVIEW_READ)
+                && scope.getGrants().stream().anyMatch(g -> g.reviewerUserId() == actor && g.listingId() == listingId
+                && (owner.user() != null ? owner.user().equals(g.expectedOwnerUserId())
+                : owner.broker() != null && owner.broker().equals(g.expectedLegacyBrokerId())));
+    }
+
+    Projection readLocked(long listingId, UUID signingId, LockedListing owner) {
         long actor = AuthzRequestScope.actorId();
         Long broker = AuthzRequestScope.businessIdentity("BROKER");
         String id = signingId.toString();
         var registered = jdbc.query("""
-                SELECT r.actor_user_id,d.broker_id,r.initial_hold_id,r.status,r.registration_revision
+                SELECT r.actor_user_id,d.broker_id,r.initial_hold_id,r.status,r.registration_revision,d.seller_profile_id
                 FROM listing_signing_registration r JOIN listing_signing_draft d ON d.draft_id=r.draft_id
                 WHERE r.signing_id=? AND d.listing_id=?
-                """, (r, n) -> new Registration(r.getLong(1), r.getLong(2), r.getString(3), r.getString(4), r.getLong(5)), id, listingId);
+                """, (r, n) -> new Registration(r.getLong(1), r.getLong(2), r.getString(3), r.getString(4), r.getLong(5), r.getLong(6)), id, listingId);
         if (registered.size() != 1) throw denied();
         var row = registered.get(0);
         boolean own = AuthzRequestScope.hasOperation(ListingSigningRegistrationService.WRITE) && actor == row.actor()
                 && Objects.equals(broker, row.broker())
                 && (owner.user() != null ? owner.user().equals(actor) : Objects.equals(owner.broker(), broker));
-        boolean reviewer = AuthzRequestScope.businessAdmin() && AuthzRequestScope.hasOperation(REVIEW_READ)
-                && scope.getGrants().stream().anyMatch(g -> g.reviewerUserId() == actor && g.listingId() == listingId
-                && (owner.user() != null ? owner.user().equals(g.expectedOwnerUserId())
-                : owner.broker() != null && owner.broker().equals(g.expectedLegacyBrokerId())));
-        if (!own && !reviewer) throw denied();
+        if (!own && !canReview(listingId, owner)) throw denied();
 
         // Select effective submitted facts, not the most recent event (return/cancel are not submissions).
         var versions = jdbc.query("""
@@ -91,14 +104,17 @@ public class ListingSigningCurrentVersionService {
             returnReason = notes.get(0);
         }
         // Phase-specific token binds the exact draft facts to current decision revision and slot. It grants no permissions.
-        String content = String.join("\n", "listing-signing-current:v1", Long.toString(listingId), id, row.hold(),
-                Long.toString(row.revision()), row.status(), Boolean.toString(active),
+        boolean bindingCurrent = Objects.equals(owner.version(), facts.listingVersion()) && Objects.equals(owner.seller(), row.seller());
+        String content = String.join("\n", "listing-signing-current:v2", Long.toString(listingId), id, row.hold(),
+                Long.toString(row.revision()), row.status(), Boolean.toString(active), String.valueOf(owner.version()),
+                String.valueOf(owner.status()), Boolean.toString(bindingCurrent),
                 Long.toString(facts.revision()), Long.toString(facts.listingVersion()), Long.toString(facts.signedMs()),
                 facts.price().toPlainString(), facts.buyerProof(), Long.toString(facts.buyerRevision()), facts.sellerProof(),
                 Long.toString(facts.sellerRevision()), facts.evidence());
         String versionDigest = AuthzCanonicalHash.bodyHash(content.getBytes(StandardCharsets.UTF_8));
         return new Projection(listingId, id, row.hold(), active, row.status(), row.revision(), facts.revision(),
-                facts.listingVersion(), Instant.ofEpochMilli(facts.signedMs()), facts.price(), facts.evidence(), returnReason, versionDigest);
+                facts.listingVersion(), owner.version(), owner.status(), bindingCurrent, Instant.ofEpochMilli(facts.signedMs()),
+                facts.price(), facts.evidence(), returnReason, versionDigest);
     }
 
     private static Facts facts(java.sql.ResultSet r) throws java.sql.SQLException {
@@ -109,10 +125,11 @@ public class ListingSigningCurrentVersionService {
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
 
     public record Projection(long listingId, String signingId, String originalHoldId, boolean primaryHoldActive, String status,
-                             long registrationRevision, long factsRevision, long submittedListingVersion, Instant declaredSignedAt,
+                             long registrationRevision, long factsRevision, long submittedListingVersion, Long currentListingVersion,
+                             String currentListingStatus, boolean sourceBindingCurrent, Instant declaredSignedAt,
                              BigDecimal declaredPriceYuan, String evidenceNote, String returnReason, String versionDigest) { }
-    private record Owner(Long user, Long broker) { }
-    private record Registration(long actor, long broker, String hold, String status, long revision) { }
+    record LockedListing(Long user, Long broker, Long version, String status, Long seller) { }
+    private record Registration(long actor, long broker, String hold, String status, long revision, long seller) { }
     private record Facts(long revision, long listingVersion, long signedMs, BigDecimal price, String evidence,
                          String buyerProof, long buyerRevision, String sellerProof, long sellerRevision) { }
 }

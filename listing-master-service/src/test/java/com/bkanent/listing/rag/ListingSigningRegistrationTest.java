@@ -18,10 +18,12 @@ import com.bkanent.listing.config.ListingSigningCancellationScopeProperties;
 import com.bkanent.listing.config.ListingSigningReturnScopeProperties;
 import com.bkanent.listing.config.ListingSigningReviewScopeProperties;
 import com.bkanent.listing.controller.ListingSigningCancellationController;
+import com.bkanent.listing.controller.ListingSigningApprovalController;
 import com.bkanent.listing.controller.ListingViewingAppointmentController;
 import com.bkanent.listing.controller.ListingSigningCurrentVersionController;
 import com.bkanent.listing.controller.ListingSigningRevisionController;
 import com.bkanent.listing.service.ListingSigningCancellationService;
+import com.bkanent.listing.service.ListingSigningApprovalService;
 import com.bkanent.listing.service.ListingViewingAppointmentService;
 import com.bkanent.listing.service.ListingSigningCurrentVersionService;
 import com.bkanent.listing.service.ListingSigningReturnService;
@@ -64,6 +66,8 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private final ListingSigningReturnScopeProperties returnScope = new ListingSigningReturnScopeProperties();
     private final ListingSigningReviewScopeProperties reviewScope = new ListingSigningReviewScopeProperties();
     private static final List<String> REVIEW = List.of(ListingSigningCurrentVersionService.REVIEW_READ);
+    private static final List<String> APPROVE = List.of(ListingSigningCurrentVersionService.REVIEW_READ,
+            ListingSigningApprovalService.OPERATION);
     private static final List<String> RETURN = List.of(ListingSigningReturnService.OPERATION);
     private static final List<String> CANCEL = List.of(ListingSigningCancellationService.OPERATION);
     private static final String WRONG = "00000000-0000-4000-8000-000000000001";
@@ -71,7 +75,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     @BeforeEach
     void setupSigning() {
         insert(11);
-        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment")) {
+        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "signing_approval")) {
             var migration = Path.of("sql/migrations/20261209_listing_" + name + ".sql");
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
@@ -89,11 +93,13 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var revisions = new ListingSigningRevisionController(
                 new ListingSigningReturnService(jdbc, tx.getTransactionManager(), returnScope), registration);
         reviewScope.setGrants(List.of(new ListingSigningReviewScopeProperties.ScopeGrant(775, 11, 123L, null)));
-        var currentVersion = new ListingSigningCurrentVersionController(
-                new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope));
+        var versions = new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope);
+        var currentVersion = new ListingSigningCurrentVersionController(versions);
+        var approval = new ListingSigningApprovalController(
+                new ListingSigningApprovalService(jdbc, tx.getTransactionManager(), reviewScope, versions));
         var appointments = new ListingViewingAppointmentController(
                 new ListingViewingAppointmentService(jdbc, tx.getTransactionManager(), viewingSources));
-        signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion, appointments).setControllerAdvice(new AuthzRestExceptionHandler())
+        signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion, appointments, approval).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
         when(viewingSources.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Customer proof must precede the listing lock");
@@ -694,6 +700,112 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         byte[] body = json.writeValueAsBytes(Map.of("requestId", requestId, "inquiryId", inquiry,
                 "expectedListingVersion", version, "plannedAt", when.toString()));
         return signedAs(body, ops, Map.of("BROKER", 54L), "/listings/" + listing + "/viewing-appointments", false, "444", HttpMethod.POST);
+    }
+
+    @Test
+    void actualApprovalStopsNewRecommendationsAndAppointmentsButLeavesPriorPlansAndListingTruth() throws Exception {
+        var original = submit("actual-approval", 9);
+        var snapshot = current(original, REVIEW, true, "775");
+        assertTrue(buyerIds().contains(11L));
+        signing.perform(appointment(11, 18, 5, "planned-before", plannedAt, APPOINTMENT)).andExpect(status().isOk());
+        assertFalse(reviewScope.isApprovalEnabled(), "approval starts disabled");
+        signing.perform(approve(original, snapshot, "decision", "verified contract", "775", true, APPROVE))
+                .andExpect(status().isForbidden());
+        reviewScope.setApprovalEnabled(true);
+        var receipt = accepted(signing.perform(approve(original, snapshot, "decision", "verified contract", "775", true, APPROVE))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals("APPROVED", receipt.path("originalStatus").asText());
+        assertEquals(2, receipt.path("registrationRevision").asInt());
+        assertEquals(1, receipt.path("factsRevision").asInt());
+        assertEquals(receipt, accepted(signing.perform(approve(original, snapshot, "decision", "verified contract", "775", true, APPROVE))
+                .andExpect(status().isOk()).andReturn()));
+        signing.perform(approve(original, snapshot, "decision", "changed reason", "775", true, APPROVE))
+                .andExpect(status().isConflict());
+        assertEquals("APPROVED", current(original, REVIEW, true, "775").path("status").asText());
+        assertTrue(buyerIds().isEmpty());
+        try (var ignored = ListingAuthzScopeFixture.open(false,
+                List.of("listing.read"), List.of("listing.read"), Map.of("BROKER", 41L))) {
+            assertNull(new com.bkanent.listing.tool.ListingTools(management).getListingSummary(11L));
+            assertNotNull(management.getListingSummary(11L));
+        }
+        signing.perform(appointment(11, 18, 5, "planned-after", plannedAt, APPOINTMENT)).andExpect(status().isConflict());
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment WHERE status='SCHEDULED'"));
+        assertEquals(1, count("primary_hold"));
+        assertEquals(1, count("approval"));
+        assertEquals(775, value("SELECT actor_user_id FROM listing_signing_approval"));
+        assertEquals("verified contract", jdbc.queryForObject("SELECT reason FROM listing_signing_approval", String.class));
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_status_record"));
+        reviewScope.setGrants(List.of());
+        signing.perform(approve(original, snapshot, "decision", "verified contract", "775", true, APPROVE))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void approvalRequiresExactScopeAndCurrentResubmittedFactsAndListingVersion() throws Exception {
+        reviewScope.setApprovalEnabled(true);
+        var original = submit("approval-mismatch", 9);
+        var v1 = current(original, REVIEW, true, "775");
+        signing.perform(approve(original, v1, "read-only", "reason", "775", true, REVIEW)).andExpect(status().isForbidden());
+        signing.perform(approve(original, v1, "non-admin", "reason", "775", false, APPROVE)).andExpect(status().isForbidden());
+        signing.perform(approve(original, v1, "wrong-scope", "reason", "777", true, APPROVE)).andExpect(status().isForbidden());
+        var wrongDigest = (com.fasterxml.jackson.databind.node.ObjectNode) v1.deepCopy();
+        wrongDigest.put("versionDigest", "c".repeat(64));
+        signing.perform(approve(original, wrongDigest, "wrong-digest", "reason", "775", true, APPROVE)).andExpect(status().isConflict());
+        jdbc.update("UPDATE listing_info SET version=6 WHERE id=11");
+        var wrongVersion = current(original, REVIEW, true, "775");
+        assertFalse(wrongVersion.path("sourceBindingCurrent").asBoolean());
+        signing.perform(approve(original, wrongVersion, "out-of-date-listing", "reason", "775", true, APPROVE))
+                .andExpect(status().isConflict());
+        jdbc.update("UPDATE listing_info SET version=5 WHERE id=11");
+        signing.perform(returnRequest(original, "approval-return", 1, "reason", "776", RETURN)).andExpect(status().isOk());
+        var returned = current(original, REVIEW, true, "775");
+        signing.perform(approve(original, returned, "still-returned", "reason", "775", true, APPROVE)).andExpect(status().isConflict());
+        signing.perform(resubmitRequest(original, "approval-correction", 2, "375", "123")).andExpect(status().isOk());
+        signing.perform(approve(original, v1, "old-approval", "reason", "775", true, APPROVE)).andExpect(status().isConflict());
+        var v3 = current(original, REVIEW, true, "775");
+        signing.perform(approve(original, v3, "new-approval", "reason", "775", true, APPROVE)).andExpect(status().isOk());
+        assertEquals(3, value("SELECT facts_revision FROM listing_signing_approval"));
+        assertEquals(4, value("SELECT registration_revision FROM listing_signing_registration"));
+        assertEquals(1, count("primary_hold"));
+    }
+
+    @Test
+    void approvalAndCancellationRaceAllowsOnlyOneTransitionOnTheOriginalSlot() throws Exception {
+        reviewScope.setApprovalEnabled(true);
+        var original = submit("approval-race", 9);
+        var fresh = current(original, REVIEW, true, "775");
+        var pool = Executors.newFixedThreadPool(2);
+        var start = new CyclicBarrier(2);
+        try {
+            var approve = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return signing.perform(approve(original, fresh, "parallel-approve", "reason", "775", true, APPROVE))
+                        .andReturn().getResponse().getStatus();
+            });
+            var cancel = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return signing.perform(cancellationRequest(11, original, "parallel-cancel", 1, "reason", true, "777", CANCEL))
+                        .andReturn().getResponse().getStatus();
+            });
+            int got = approve.get(10, TimeUnit.SECONDS);
+            assertEquals(java.util.Set.of(200, 409), java.util.Set.of(got, cancel.get(10, TimeUnit.SECONDS)));
+            assertEquals(got == 200 ? 1 : 0, count("approval"));
+            assertEquals(got == 200 ? 1 : 0, count("primary_hold"));
+            assertEquals(got == 200 ? 0 : 1, count("cancellation"));
+            assertEquals(2, value("SELECT registration_revision FROM listing_signing_registration"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder approve(JsonNode registration,
+            JsonNode snapshot, String id, String reason, String actor, boolean admin, List<String> ops) throws Exception {
+        byte[] body = json.writeValueAsBytes(Map.of("requestId", id, "holdId", registration.path("holdId").asText(),
+                "expectedRegistrationRevision", snapshot.path("registrationRevision").asLong(),
+                "expectedFactsRevision", snapshot.path("factsRevision").asLong(),
+                "versionDigest", snapshot.path("versionDigest").asText(), "reason", reason));
+        return signedAs(body, ops, Map.of("BROKER", 41L), decisionPath(registration, "approve"), admin, actor, HttpMethod.POST);
     }
 
     private List<Long> buyerIds() throws Exception {

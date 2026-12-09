@@ -164,6 +164,10 @@ if [ -n "$baseline" ] && grep -Fxq 'listing-primary-signing-20261209-v1' <<<"$ex
     if grep -Fxq 'listing-viewing-appointment-20261209-v1' <<<"$expected"; then
         appointment_probe=true
     fi
+    approval_probe=false
+    if grep -Fxq 'listing-signing-approval-20261209-v1' <<<"$expected"; then
+        approval_probe=true
+    fi
     primary_slot="$(
     {
         cat <<'SQL'
@@ -292,6 +296,22 @@ SELECT COUNT(*) FROM bk_listing.listing_viewing_appointment WHERE listing_id=@sl
 SQL
             fi
         fi
+        if $approval_probe; then
+            cat <<'SQL'
+INSERT INTO bk_listing.listing_signing_approval(approval_id,listing_id,signing_id,hold_id,actor_user_id,request_id,
+    request_hash,revision_before,revision_after,facts_revision,listing_version,version_digest,reason,approved_ms)
+SELECT '00000000-0000-4000-8700-000000000001',@slot_listing,signing_id,@revised_hold,775,'synthetic-approval',
+    UNHEX(REPEAT('4',64)),3,4,3,1,UNHEX(REPEAT('5',64)),'synthetic decision',10
+FROM bk_listing.listing_signing_registration
+WHERE signing_id=@revised_signing AND status='APPROVED' AND registration_revision=3;
+UPDATE bk_listing.listing_signing_registration SET registration_revision=4 WHERE signing_id=@revised_signing
+AND status='APPROVED' AND registration_revision=3;
+SELECT COUNT(*) FROM bk_listing.listing_signing_approval a
+JOIN bk_listing.listing_signing_registration r ON r.signing_id=a.signing_id AND r.registration_revision=a.revision_after
+JOIN bk_listing.listing_signing_primary_hold h ON h.listing_id=a.listing_id AND h.signing_id=a.signing_id AND h.hold_id=a.hold_id
+WHERE a.listing_id=@slot_listing AND a.facts_revision=3 AND r.status='APPROVED';
+SQL
+        fi
         cat <<'SQL'
 ROLLBACK;
 SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing;
@@ -311,6 +331,11 @@ SQL
 SELECT COUNT(*) FROM bk_listing.listing_viewing_appointment WHERE listing_id=@slot_listing;
 SQL
         fi
+        if $approval_probe; then
+            cat <<'SQL'
+SELECT COUNT(*) FROM bk_listing.listing_signing_approval WHERE listing_id=@slot_listing;
+SQL
+        fi
     } | mysql
 )"
     expected_primary_slot="$(printf '0\n1\n0')"
@@ -325,6 +350,9 @@ SQL
     fi
     if $appointment_probe; then
         expected_primary_slot="$(printf '0\n1\n1\n1\n0\n1\n2\n1\n1\n1\n2\n1\n1\n0\n1\n0\n1\n0\n0\n0\n0')"
+    fi
+    if $approval_probe; then
+        expected_primary_slot="$(printf '0\n1\n1\n1\n0\n1\n2\n1\n1\n1\n2\n1\n1\n0\n1\n0\n1\n1\n0\n0\n0\n0\n0')"
     fi
     if [ "$primary_slot" != "$expected_primary_slot" ]; then
         echo 'MySQL primary signing guard, exact cancellation, or rollback did not hold' >&2
@@ -342,6 +370,9 @@ SQL
     fi
     if $appointment_probe; then
         printf '%s\n' 'Verified appointment SQL rejects a late plan while retaining the original scheduled row.'
+    fi
+    if $approval_probe; then
+        printf '%s\n' 'Verified approval receipt binds exact registration, facts revision and retained primary hold.'
     fi
 fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
