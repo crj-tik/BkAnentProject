@@ -29,6 +29,7 @@ import java.util.UUID;
 public class CustomerIdentityAttestationService {
     public static final String ATTEST = "customer.identity.attest.own";
     public static final String READ = "customer.identity.read.own";
+    public static final String SIGNING_CHECK = "customer.signing.identity.own";
     private static final int[] WEIGHTS = {7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2};
     private static final String CHECK_DIGITS = "10X98765432";
     private final JdbcTemplate jdbc;
@@ -52,21 +53,34 @@ public class CustomerIdentityAttestationService {
         byte[] fingerprint = fingerprint(id, profile);
         var existing = find(id);
         if (existing != null) {
-            if (!MessageDigest.isEqual(existing.document(), lookup)
-                    || !MessageDigest.isEqual(existing.profile(), fingerprint)) throw conflict();
-            AuthzRequestScope.requireOperation(ATTEST);
-            return evidence(existing, profile);
+            if (!MessageDigest.isEqual(existing.document(), lookup)) throw conflict();
+            if (MessageDigest.isEqual(existing.profile(), fingerprint)) {
+                AuthzRequestScope.requireOperation(ATTEST);
+                return evidence(existing, profile);
+            }
         }
-        // The key-guard row serializes enrollment; unique constraints also protect imports or concurrent nodes.
-        if (Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM customer_identity_attestation WHERE document_lookup_key=?)
-                """, Boolean.class, lookup))) throw conflict();
         var row = new Row(UUID.randomUUID().toString(), lookup, fingerprint,
                 AuthzRequestScope.actorId(), System.currentTimeMillis());
-        jdbc.update("""
-                INSERT INTO customer_identity_attestation(profile_id,attestation_id,document_lookup_key,profile_fingerprint,
-                    verified_by_user_id,verified_at_ms) VALUES (?,?,?,?,?,?)
-                """, id, row.id(), row.document(), row.profile(), row.actor(), row.at());
+        if (existing == null) {
+            // The key-guard row serializes enrollment; the unique constraint also protects other writers.
+            if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM customer_identity_attestation WHERE document_lookup_key=?)
+                    """, Boolean.class, lookup))) throw conflict();
+            jdbc.update("""
+                    INSERT INTO customer_identity_attestation(profile_id,attestation_id,document_lookup_key,profile_fingerprint,
+                        verified_by_user_id,verified_at_ms) VALUES (?,?,?,?,?,?)
+                    """, id, row.id(), row.document(), row.profile(), row.actor(), row.at());
+        } else {
+            // Manual re-check of the same document supersedes, never rewrites, earlier evidence.
+            jdbc.update("""
+                    INSERT INTO customer_identity_attestation_history(attestation_id,profile_id,profile_fingerprint,
+                        verified_by_user_id,verified_at_ms,superseded_at_ms) VALUES (?,?,?,?,?,?)
+                    """, existing.id(), id, existing.profile(), existing.actor(), existing.at(), row.at());
+            jdbc.update("""
+                    UPDATE customer_identity_attestation SET attestation_id=?,profile_fingerprint=?,
+                        verified_by_user_id=?,verified_at_ms=? WHERE profile_id=? AND attestation_id=?
+                    """, row.id(), row.profile(), row.actor(), row.at(), id, existing.id());
+        }
         AuthzRequestScope.requireOperation(ATTEST);
         return evidence(row, profile);
     }
@@ -83,17 +97,40 @@ public class CustomerIdentityAttestationService {
         return evidence(row, profile);
     }
 
+    /**
+     * Domain-only precondition. The caller must derive the seller from Listing truth; this method is not a
+     * transport endpoint, does not confer listing access, and cannot create a draft or acquire a hold.
+     */
+    @Transactional(readOnly = true)
+    public SigningPair requireSigningPair(long buyerId, long authoritativeSellerId) {
+        AuthzRequestScope.requireOperation(SIGNING_CHECK);
+        if (buyerId == authoritativeSellerId) throw denied();
+        var buyer = ownProfile(buyerId, SIGNING_CHECK, false);
+        var seller = ownProfile(authoritativeSellerId, SIGNING_CHECK, false);
+        if (!"CUSTOMER".equals(buyer.role()) || !"OWNER".equals(seller.role())) throw denied();
+        var buyProof = find(buyerId);
+        var sellProof = find(authoritativeSellerId);
+        if (buyProof == null || sellProof == null) throw denied();
+        checkKey(false);
+        if (!MessageDigest.isEqual(buyProof.profile(), fingerprint(buyerId, buyer))
+                || !MessageDigest.isEqual(sellProof.profile(), fingerprint(authoritativeSellerId, seller))
+                || MessageDigest.isEqual(buyProof.document(), sellProof.document())) throw denied();
+        AuthzRequestScope.requireOperation(SIGNING_CHECK);
+        return new SigningPair(new SigningParty(buyerId, buyProof.id(), buyer.revision()),
+                new SigningParty(authoritativeSellerId, sellProof.id(), seller.revision()));
+    }
+
     private Profile ownProfile(long id, String operation, boolean lock) {
         AuthzRequestScope.requireOperation(operation);
         long actor = AuthzRequestScope.actorId();
         long broker = AuthzRequestScope.requireBrokerIdentity();
         if (id <= 0 || actor <= 0 || broker <= 0) throw denied();
         var rows = jdbc.query("""
-                SELECT name,profile_type,updated_at FROM customer_profile WHERE id=? AND deleted=0
+                SELECT name,profile_type,identity_revision FROM customer_profile WHERE id=? AND deleted=0
                   AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?))
                   AND profile_type IN ('CUSTOMER','OWNER')
                 """ + (lock ? " FOR UPDATE" : ""), (r, n) ->
-                new Profile(r.getString(1), r.getString(2), r.getObject(3, java.time.LocalDateTime.class)), id, actor, broker);
+                new Profile(r.getString(1), r.getString(2), r.getLong(3)), id, actor, broker);
         if (rows.isEmpty()) throw denied();
         return rows.get(0);
     }
@@ -116,7 +153,7 @@ public class CustomerIdentityAttestationService {
     }
 
     private byte[] fingerprint(long id, Profile profile) {
-        return mac("CUSTOMER_PROFILE:v1", Long.toString(id), name(profile.name()), profile.role(), profile.updatedAt().toString());
+        return mac("CUSTOMER_PROFILE:v2", Long.toString(id), name(profile.name()), profile.role(), Long.toString(profile.revision()));
     }
 
     private byte[] mac(String... fields) {
@@ -179,6 +216,8 @@ public class CustomerIdentityAttestationService {
         @Override public String toString() { return "IdentityCheck[redacted]"; }
     }
     public record Evidence(String status, String attestationId, String profileRole, Long checkedByUserId, Instant checkedAt) {}
-    private record Profile(String name, String role, java.time.LocalDateTime updatedAt) {}
+    public record SigningParty(long profileId, String attestationId, long identityRevision) {}
+    public record SigningPair(SigningParty buyer, SigningParty seller) {}
+    private record Profile(String name, String role, long revision) {}
     private record Row(String id, byte[] document, byte[] profile, long actor, long at) {}
 }

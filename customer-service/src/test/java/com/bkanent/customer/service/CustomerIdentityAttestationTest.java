@@ -2,6 +2,7 @@ package com.bkanent.customer.service;
 
 import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzIngressFilter;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRestExceptionHandler;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.customer.controller.CustomerIdentityAttestationController;
@@ -36,6 +37,8 @@ import java.util.concurrent.TimeUnit;
 import static com.bkanent.customer.service.CustomerIdentityAttestationService.ATTEST;
 import static com.bkanent.customer.service.CustomerIdentityAttestationService.READ;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static com.bkanent.customer.service.CustomerIdentityAttestationService.SIGNING_CHECK;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class CustomerIdentityAttestationTest {
@@ -47,6 +50,7 @@ class CustomerIdentityAttestationTest {
     private EmbeddedDatabase database;
     private JdbcTemplate jdbc;
     private MockMvc mvc;
+    private String key;
     private KeyPair keys;
 
     @BeforeEach
@@ -56,10 +60,10 @@ class CustomerIdentityAttestationTest {
         jdbc.execute("SET MODE MySQL");
         jdbc.execute("""
                 CREATE TABLE customer_profile(id BIGINT PRIMARY KEY,profile_type VARCHAR(32),name VARCHAR(64),
-                  owner_user_id BIGINT,broker_id BIGINT,deleted INT,updated_at TIMESTAMP)
+                  owner_user_id BIGINT,broker_id BIGINT,deleted INT,updated_at TIMESTAMP,identity_revision BIGINT NOT NULL DEFAULT 0)
                 """);
         jdbc.update("""
-                INSERT INTO customer_profile VALUES
+                INSERT INTO customer_profile(id,profile_type,name,owner_user_id,broker_id,deleted,updated_at) VALUES
                   (9,'CUSTOMER','Synthetic Person',21,41,0,CURRENT_TIMESTAMP),
                   (10,'OWNER','Synthetic Person',21,41,0,CURRENT_TIMESTAMP),
                   (11,'CUSTOMER','Synthetic Person',22,42,0,CURRENT_TIMESTAMP)
@@ -67,8 +71,14 @@ class CustomerIdentityAttestationTest {
         Path migration = Path.of("sql/migrations/20261209_customer_identity_attestation.sql");
         if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
         new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
+        // Trigger behavior is exercised by the real isolated MySQL job; H2 tests the consuming version contract.
+        jdbc.execute("""
+                CREATE TABLE customer_identity_attestation_history(attestation_id CHAR(36) PRIMARY KEY,profile_id BIGINT,
+                    profile_fingerprint BINARY(32),verified_by_user_id BIGINT,verified_at_ms BIGINT,superseded_at_ms BIGINT)
+                """);
         keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-        mvc = mvc(fixtureKey());
+        key = fixtureKey();
+        mvc = mvc(key);
     }
 
     @AfterEach
@@ -100,11 +110,14 @@ class CustomerIdentityAttestationTest {
         mvc.perform(req("POST", P9, form(synthetic(102), true), 21, ATTEST)).andExpect(status().isConflict());
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_identity_attestation", Integer.class)).isOne();
         assertThat(jdbc.queryForObject("SELECT document_lookup_key FROM customer_identity_attestation", byte[].class)).hasSize(32);
-        jdbc.update("UPDATE customer_profile SET profile_type='OWNER',updated_at=DATEADD('SECOND', 1, updated_at) WHERE id=9");
+        jdbc.update("UPDATE customer_profile SET profile_type='OWNER',identity_revision=identity_revision+1 WHERE id=9");
         mvc.perform(req("GET", P9, "", 21, READ)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.status").value("PROFILE_CHANGED"))
                 .andExpect(jsonPath("$.data.attestationId").doesNotExist());
-        mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isConflict());
+        var renewed = mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(renewed).at("/data/attestationId").asText()).isNotEqualTo(proof);
+        assertThat(jdbc.queryForObject("SELECT attestation_id FROM customer_identity_attestation_history", String.class)).isEqualTo(proof);
     }
 
     @Test
@@ -139,12 +152,60 @@ class CustomerIdentityAttestationTest {
         }
     }
 
-    private MockMvc mvc(String key) {
+    @Test
+    void signingPairChecksDistinctRolesOwnershipAndCurrentRevisionNotOnlyAnExistingReceipt() throws Exception {
+        var customer = service(key);
+        mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isOk());
+        try (var current = CustomerAuthzScopeFixture.openAs(21, false, java.util.List.of(SIGNING_CHECK),
+                Map.of("BROKER", 41L), null, null)) {
+            assertThatThrownBy(() -> customer.requireSigningPair(9, 10)).isInstanceOf(AuthzException.class);
+        }
+        mvc.perform(req("POST", P10, form(synthetic(102), true), 21, ATTEST)).andExpect(status().isOk());
+        CustomerIdentityAttestationService.SigningPair first;
+        try (var current = CustomerAuthzScopeFixture.openAs(21, false, java.util.List.of(SIGNING_CHECK),
+                Map.of("BROKER", 41L), null, null)) {
+            first = customer.requireSigningPair(9, 10);
+            assertThat(first.buyer().profileId()).isEqualTo(9);
+            assertThat(first.seller().profileId()).isEqualTo(10);
+            assertThat(first.buyer().identityRevision()).isZero();
+            assertThatThrownBy(() -> customer.requireSigningPair(10, 9)).isInstanceOf(AuthzException.class);
+            assertThatThrownBy(() -> customer.requireSigningPair(9, 9)).isInstanceOf(AuthzException.class);
+        }
+        try (var other = CustomerAuthzScopeFixture.openAs(22, true, java.util.List.of(SIGNING_CHECK),
+                Map.of("BROKER", 41L), null, null)) {
+            assertThatThrownBy(() -> customer.requireSigningPair(9, 10)).isInstanceOf(AuthzException.class);
+        }
+        try (var readOnly = CustomerAuthzScopeFixture.openAs(21, false, java.util.List.of(READ),
+                Map.of("BROKER", 41L), null, null)) {
+            assertThatThrownBy(() -> customer.requireSigningPair(9, 10)).isInstanceOf(AuthzException.class);
+        }
+        // Restore identical type and timestamp; only the durable revision prevents old evidence from reviving.
+        jdbc.update("UPDATE customer_profile SET profile_type='OWNER',identity_revision=1 WHERE id=9");
+        jdbc.update("UPDATE customer_profile SET profile_type='CUSTOMER',identity_revision=2 WHERE id=9");
+        try (var current = CustomerAuthzScopeFixture.openAs(21, false, java.util.List.of(SIGNING_CHECK),
+                Map.of("BROKER", 41L), null, null)) {
+            assertThatThrownBy(() -> customer.requireSigningPair(9, 10)).isInstanceOf(AuthzException.class);
+        }
+        mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isOk());
+        try (var current = CustomerAuthzScopeFixture.openAs(21, false, java.util.List.of(SIGNING_CHECK),
+                Map.of("BROKER", 41L), null, null)) {
+            var later = customer.requireSigningPair(9, 10);
+            assertThat(later.buyer().identityRevision()).isEqualTo(2);
+            assertThat(later.buyer().attestationId()).isNotEqualTo(first.buyer().attestationId());
+            assertThat(later.seller()).isEqualTo(first.seller());
+        }
+    }
+
+    private CustomerIdentityAttestationService service(String key) {
         var proxy = new ProxyFactory(new CustomerIdentityAttestationService(jdbc, key));
         proxy.addAdvice(new TransactionInterceptor(new JdbcTransactionManager(database), new AnnotationTransactionAttributeSource()));
+        return (CustomerIdentityAttestationService) proxy.getProxy();
+    }
+
+    private MockMvc mvc(String key) {
         var filter = new AuthzIngressFilter("/customers", "customer-service", AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
-        return MockMvcBuilders.standaloneSetup(new CustomerIdentityAttestationController((CustomerIdentityAttestationService) proxy.getProxy()))
+        return MockMvcBuilders.standaloneSetup(new CustomerIdentityAttestationController(service(key)))
                 .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
     }
 

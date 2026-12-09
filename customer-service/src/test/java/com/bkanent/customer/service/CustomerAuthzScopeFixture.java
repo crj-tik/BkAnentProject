@@ -35,19 +35,25 @@ final class CustomerAuthzScopeFixture {
 
     static AuthzRequestScope.Scope open(boolean businessAdmin, List<String> permissions,
                                          Map<String, Long> identities, String runId, String sessionId) {
+        return openAs(123, businessAdmin, permissions, identities, runId, sessionId);
+    }
+
+    static AuthzRequestScope.Scope openAs(long actor, boolean businessAdmin, List<String> permissions,
+                                           Map<String, Long> identities, String runId, String sessionId) {
+        String actorId = Long.toString(actor);
         try {
             KeyPair key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             String path = "/customers/1";
             var binding = new RequestBinding("gateway", "customer-service", "PUT", path, path,
                     List.of(), "customer-request", runId, sessionId, HASH, HASH, NONCE, NOW, NOW + 60);
-            var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("123", 1, 1, businessAdmin,
+            var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actorId, 1, 1, businessAdmin,
                     permissions, null, identities, AuthzContract.ALGORITHM, KEY_ID, null), key.getPrivate());
             String permissionHash = AuthzCanonicalHash.snapshotHash(snapshot);
             String requestHash = AuthzCanonicalHash.resolveRequestHash(TOKEN, binding);
-            var context = AuthzSignature.sign(new AuthorizationContext("123", 1, 0, permissionHash, permissions,
+            var context = AuthzSignature.sign(new AuthorizationContext(actorId, 1, 0, permissionHash, permissions,
                     "customer-service", binding.requestId(), runId, sessionId, HASH, requestHash, NONCE,
                     NOW, NOW + 60, NOW + 300, identities, AuthzContract.ALGORITHM, KEY_ID, null), key.getPrivate());
-            var freshness = AuthzSignature.sign(new AuthzFreshness("123", 1, 0, AuthorizationStatus.ACTIVE,
+            var freshness = AuthzSignature.sign(new AuthzFreshness(actorId, 1, 0, AuthorizationStatus.ACTIVE,
                     permissionHash, NOW, NOW + 30, NONCE, AuthzContract.ALGORITHM, KEY_ID, null), key.getPrivate());
             var response = new AuthzResponse(snapshot, context, freshness);
             return AuthzRequestScope.verifyAndOpen(response, binding, TOKEN, "customer-service", "PUT",

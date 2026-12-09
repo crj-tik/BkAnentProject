@@ -123,6 +123,29 @@ if [ -n "$baseline" ] && [ "$(read_history)" != "$before" ]; then
     echo 'MySQL restart changed the migrated historical records' >&2
     exit 1
 fi
+if [ -n "$baseline" ] && grep -Fxq 'customer-identity-revision-20261209-v1' <<<"$expected"; then
+    # This transaction runs only against the disposable container and leaves no profile behind.
+    revisions="$(mysql <<'SQL'
+START TRANSACTION;
+INSERT INTO bk_customer.customer_profile(profile_type,name,mobile)
+VALUES ('CUSTOMER','Synthetic identity revision fixture','000');
+SET @synthetic_profile = LAST_INSERT_ID();
+SELECT identity_revision FROM bk_customer.customer_profile WHERE id=@synthetic_profile;
+UPDATE bk_customer.customer_profile SET preferred_area='synthetic district' WHERE id=@synthetic_profile;
+SELECT identity_revision FROM bk_customer.customer_profile WHERE id=@synthetic_profile;
+UPDATE bk_customer.customer_profile SET profile_type='OWNER',identity_revision=0 WHERE id=@synthetic_profile;
+SELECT identity_revision FROM bk_customer.customer_profile WHERE id=@synthetic_profile;
+UPDATE bk_customer.customer_profile SET profile_type='CUSTOMER',identity_revision=0 WHERE id=@synthetic_profile;
+SELECT identity_revision FROM bk_customer.customer_profile WHERE id=@synthetic_profile;
+ROLLBACK;
+SQL
+)"
+    if [ "$revisions" != "$(printf '0\n0\n1\n2')" ]; then
+        echo 'Identity revision did not preserve the role-change history' >&2
+        exit 1
+    fi
+    printf '%s\n' 'Verified MySQL identity revision: ordinary edits unchanged, changed-and-restored role advances twice.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"
