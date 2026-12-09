@@ -82,6 +82,11 @@ public class CampaignController {
         return ApiResponse.ok(campaigns.readEffect(attemptId, true));
     }
 
+    @GetMapping("/listings/{listingId}/effects")
+    public ApiResponse<List<CampaignEffectResponse>> effectsForListing(@PathVariable(name = "listingId") long listingId) {
+        return ApiResponse.ok(campaigns.effectsForListing(listingId));
+    }
+
     @GetMapping("/roi-report")
     public ApiResponse<List<CampaignRoiReportResponse>> roiReport(@RequestParam(name = "platform", required = false) String platform) {
         return ApiResponse.ok(campaigns.roiReport(platform));

@@ -6,12 +6,31 @@ import com.bkanent.common.marketing.campaign.CampaignPlanPrepareRequest;
 import com.bkanent.common.marketing.campaign.CampaignTargetRequest;
 import com.bkanent.common.marketing.campaign.MarketingContentDraftResponse;
 import com.bkanent.common.marketing.campaign.MarketingContentDraftsResponse;
-import com.bkanent.common.authz.AuthzFreshness;
+import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthorizationSnapshot;
+import com.bkanent.common.authz.AuthorizationStatus;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
-import com.bkanent.common.authz.AuthorizationContext;
-import com.bkanent.common.authz.AuthorizationStatus;
+import com.bkanent.common.authz.AuthzFreshness;
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.AuthzRestExceptionHandler;
+import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.authz.AuthzTransportHeaders;
+import com.bkanent.common.authz.AuthzWireCodec;
 import com.bkanent.common.authz.DelegationBinding;
+import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.marketing.config.MarketingAuthorizationProperties;
+import com.bkanent.marketing.controller.CampaignController;
+import com.bkanent.marketing.controller.CampaignExceptionHandler;
+import com.bkanent.marketing.controller.LegacyPromotionsController;
+import com.bkanent.marketing.security.MarketingAuthorizationIngressFilter;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import com.bkanent.common.mcp.authz.McpAuthorizationContract;
 import com.bkanent.common.mcp.authz.McpAuthorizationScope;
 import com.bkanent.common.model.MarketingContentDTO;
@@ -186,6 +205,101 @@ class CampaignLifecycleIntegrationTest {
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_effect_observation", Integer.class));
         assertNull(campaigns.roiReport(null).get(0).roi());
         assertNull(campaigns.roiReport(null).get(0).totalAttributableRevenue());
+    }
+
+    @Test
+    void listingEffectsReturnsOnlySavedObservationsForTheSignedOwnerAndListing() throws Exception {
+        String own = saveListingEffect("listing-own");
+        String other = saveListingEffect("listing-other");
+        jdbc.update("UPDATE marketing_campaign_plan SET owner_user_id=43 WHERE plan_id=(SELECT plan_id FROM marketing_campaign_publish_attempt WHERE attempt_id=?)", other);
+        jdbc.update("UPDATE marketing_campaign_effect_observation SET listing_id=51 WHERE attempt_id=?", own);
+        // An observation without a matching attempt must not break the reader or reveal data.
+        jdbc.update("INSERT INTO marketing_campaign_effect_observation(attempt_id,content_id,listing_id,platform,source_system,source_event_id,source_version,payload_hash,window_start,window_end,observed_at,data_mode) " +
+                        "SELECT 'orphan',content_id,listing_id,platform,source_system,'orphan-event',source_version,payload_hash,window_start,window_end,observed_at,data_mode " +
+                        "FROM marketing_campaign_effect_observation WHERE attempt_id=?", other);
+
+        var legacy = new LegacyPromotionsController(campaigns, campaignAssets, new ObjectMapper());
+        assertEquals(List.of(own), legacy.effects(51L).data().stream().map(effect -> effect.attemptId()).toList());
+        authorizationScope.close();
+        authorizationScope = null;
+        KeyPair key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        MockMvc mvc = listingEffectsMvc(key);
+        String base = "/marketing/campaigns/listings/";
+        mvc.perform(signedListingRequest(base + "50/effects", "42", true, key))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.length()").value(0));
+        mvc.perform(signedListingRequest(base + "50/effects", "43", true, key))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.length()").value(1))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data[0].attemptId").value(other));
+        mvc.perform(signedListingRequest(base + "51/effects", "42", true, key))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.length()").value(1))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data[0].attemptId").value(own))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data[0].dataMode").value("SIMULATED"));
+        assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_effect_observation", Integer.class));
+    }
+
+    @Test
+    void listingEffectsRejectsMissingAccessAndInvalidIdsBeforeReading() throws Exception {
+        authorizationScope.close();
+        authorizationScope = null;
+        KeyPair key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        MockMvc mvc = listingEffectsMvc(key);
+        String base = "/marketing/campaigns/listings/";
+        jdbc.execute("DROP TABLE marketing_campaign_effect_observation");
+        mvc.perform(signedListingRequest(base + "0/effects", "42", true, key))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
+        mvc.perform(signedListingRequest(base + "50/effects", "42", false, key))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden());
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base + "50/effects"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnauthorized());
+    }
+
+    @Test
+    void listingEffectsDoesNotTreatStorageFailuresAsEmptyResults() {
+        jdbc.execute("DROP TABLE marketing_campaign_effect_observation");
+        assertThrows(org.springframework.dao.DataAccessException.class, () -> campaigns.effectsForListing(50L));
+    }
+
+    private String saveListingEffect(String requestId) {
+        var plan = campaigns.prepare(new CampaignPlanPrepareRequest(5L, List.of(),
+                List.of(new CampaignTargetRequest("douyin", 1L, Map.of())), null));
+        var receipt = campaigns.confirm(plan.planId(), new CampaignConfirmRequest(requestId, 1, plan.snapshotHash()));
+        String attemptId = receipt.attempts().get(0).attemptId();
+        campaigns.readEffect(attemptId, true);
+        return attemptId;
+    }
+
+    private MockMvc listingEffectsMvc(KeyPair key) {
+        var properties = new MarketingAuthorizationProperties();
+        properties.setAuthorityPublicKeys(Map.of("auth-key", Base64.getEncoder().encodeToString(key.getPublic().getEncoded())));
+        return MockMvcBuilders.standaloneSetup(new CampaignController(campaigns, campaignAssets,
+                        new CampaignContentReviewService(actorResolver, authorization, marketingAssets)))
+                .setControllerAdvice(new AuthzRestExceptionHandler(), new CampaignExceptionHandler())
+                .addFilters(new MarketingAuthorizationIngressFilter(properties)).build();
+    }
+
+    private MockHttpServletRequestBuilder signedListingRequest(String path, String actor, boolean canRead, KeyPair key) {
+        long now = Instant.now().getEpochSecond();
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        String emptyHash = AuthzCanonicalHash.bodyHash(new byte[0]);
+        String audience = "marketing-content-service";
+        List<String> permissions = List.of(canRead ? "marketing.campaign.effects.read" : "marketing.campaign.read");
+        var binding = new RequestBinding("gateway", audience, "GET", path, path, List.of(),
+                "listing-request", null, null, emptyHash, emptyHash, nonce, now - 1, now + 59);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, permissions,
+                null, AuthzContract.ALGORITHM, "auth-key", null), key.getPrivate());
+        String hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 1, hash, permissions, audience,
+                "listing-request", null, null, emptyHash, AuthzCanonicalHash.resolveRequestHash("fixture-token", binding), nonce,
+                now - 1, now + 60, now + 60, AuthzContract.ALGORITHM, "auth-key", null), key.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 1, AuthorizationStatus.ACTIVE, hash,
+                now - 1, now + 29, nonce, AuthzContract.ALGORITHM, "auth-key", null), key.getPrivate());
+        return org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path)
+                .header("Authorization", "Bearer fixture-token")
+                .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot, context, freshness)))
+                .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding));
     }
 
     @Test

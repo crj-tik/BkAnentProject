@@ -119,7 +119,7 @@
 
 **发现日期与依据**：2026-11-09。`CampaignPlanPrepareRequest` 包含 `requestId`，但 `CampaignLifecycleService.prepare` 未读取该字段，每次生成新 `planId` 并插入计划；`/promotions/publish` 复用该请求。兼容接口 `/promotions/effects/sync` 的 `LegacyEffectSyncRequest` 包含 `statDate`，Controller 仅将 `publishRecordId` 传给服务。
 
-**影响与待处理**：调用方若把准备请求的 `requestId` 当作幂等键，重试可能生成多个计划。仓库中旧 `/promotions/**` 兼容入口已移除，因此旧 `statDate` 不再是当前接口参数；实际部署切换仍待验证。规范 prepare 的幂等问题仍未修复，需明确业务语义并实现可验证的幂等，或修订接口移除无效字段。
+**影响与待处理**：调用方若把准备请求的 `requestId` 当作幂等键，重试可能生成多个计划。仓库仍保留 `/promotions/**` 兼容入口，Studio 旧客户端仍调用其中的查询；`statDate` 仍是兼容同步请求的未使用字段。退役前须核对客户端迁移和实际部署。规范 prepare 的幂等问题仍未修复，需明确业务语义并实现可验证的幂等，或修订接口移除无效字段。
 
 ## KI-255 [FIXED·本提交·P2] Agent 部分查询和控制入口重复要求当前用户 ID
 

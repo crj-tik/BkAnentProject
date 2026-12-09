@@ -252,9 +252,11 @@ public class CampaignJdbcRepository {
                 (rs, row) -> effectResponse(rs));
     }
 
-    public List<CampaignEffectResponse> findEffectsByListingId(long listingId) {
-        return jdbc.query("SELECT attempt_id,legacy_publish_record_id,content_id,listing_id,platform,exposure_count,click_count,private_message_count,lead_count,attributable_revenue,attributable_cost,currency,roi_definition_version,source_system,source_event_id,source_version,window_start,window_end,observed_at,data_mode,unavailable_reason FROM marketing_campaign_effect_observation WHERE listing_id=? ORDER BY observed_at DESC",
-                (rs, row) -> effectResponse(rs), listingId);
+    public List<CampaignEffectResponse> findEffectsByOwnerAndListingId(long ownerUserId, long listingId) {
+        return jdbc.query("SELECT e.attempt_id,e.legacy_publish_record_id,e.content_id,e.listing_id,e.platform,e.exposure_count,e.click_count,e.private_message_count,e.lead_count,e.attributable_revenue,e.attributable_cost,e.currency,e.roi_definition_version,e.source_system,e.source_event_id,e.source_version,e.window_start,e.window_end,e.observed_at,e.data_mode,e.unavailable_reason " +
+                        "FROM marketing_campaign_effect_observation e JOIN marketing_campaign_publish_attempt a ON a.attempt_id=e.attempt_id " +
+                        "JOIN marketing_campaign_plan p ON p.plan_id=a.plan_id WHERE p.owner_user_id=? AND e.listing_id=? ORDER BY e.observed_at DESC",
+                (rs, row) -> effectResponse(rs), ownerUserId, listingId);
     }
 
     public String findAttemptIdByLegacyPublishId(long legacyPublishId) {

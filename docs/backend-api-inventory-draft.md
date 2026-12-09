@@ -260,9 +260,10 @@
 | 70 | `@PostMapping("/attempts/{attemptId}/reconcile")` | `public ApiResponse<CampaignReceiptResponse> reconcile(@PathVariable String attemptId)` |
 | 75 | `@GetMapping("/attempts/{attemptId}/effects")` | `public ApiResponse<CampaignEffectResponse> effect(@PathVariable String attemptId)` |
 | 80 | `@PostMapping("/attempts/{attemptId}/effects/sync")` | `public ApiResponse<CampaignEffectResponse> syncEffect(@PathVariable String attemptId)` |
-| 85 | `@GetMapping("/roi-report")` | `public ApiResponse<List<CampaignRoiReportResponse>> roiReport(@RequestParam(required = false) String platform)` |
-| 90 | `@PostMapping("/brand-assets")` | `public ApiResponse<CampaignBrandAssetResponse> createAsset(@RequestBody CampaignBrandAssetRequest request)` |
-| 95 | `@GetMapping("/brand-assets")` | `public ApiResponse<List<CampaignBrandAssetResponse>> listAssets(@RequestParam(required = false) String assetType, @RequestParam(required = false) String keyword)` |
+| 85 | `@GetMapping("/listings/{listingId}/effects")` | `public ApiResponse<List<CampaignEffectResponse>> effectsForListing(@PathVariable(name = "listingId") long listingId)` |
+| 90 | `@GetMapping("/roi-report")` | `public ApiResponse<List<CampaignRoiReportResponse>> roiReport(@RequestParam(required = false) String platform)` |
+| 95 | `@PostMapping("/brand-assets")` | `public ApiResponse<CampaignBrandAssetResponse> createAsset(@RequestBody CampaignBrandAssetRequest request)` |
+| 100 | `@GetMapping("/brand-assets")` | `public ApiResponse<List<CampaignBrandAssetResponse>> listAssets(@RequestParam(required = false) String assetType, @RequestParam(required = false) String keyword)` |
 
 ### [LegacyPromotionsController.java](../marketing-content-service/src/main/java/com/bkanent/marketing/controller/LegacyPromotionsController.java)
 类级路径：`/promotions`

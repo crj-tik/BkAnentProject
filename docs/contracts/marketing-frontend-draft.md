@@ -29,6 +29,7 @@
 | `POST /marketing/campaigns/attempts/{attemptId}/reconcile` | `attemptId:string`，无 body |
 | `GET /marketing/campaigns/attempts/{attemptId}/effects` | `attemptId:string` |
 | `POST /marketing/campaigns/attempts/{attemptId}/effects/sync` | `attemptId:string`，无 body |
+| `GET /marketing/campaigns/listings/{listingId}/effects` | `listingId:int64`，须为正数；需要 `marketing.campaign.effects.read`。只读当前用户拥有的历史 Campaign 计划关联的已保存效果记录，无记录返回空数组；不触发同步，不读取受控发布投递账本。 |
 | `GET /marketing/campaigns/roi-report` | 可选 query `platform:string` |
 | `POST /marketing/campaigns/brand-assets` | 必填 JSON body `CampaignBrandAssetRequest` |
 | `GET /marketing/campaigns/brand-assets` | 可选 query `assetType:string`、`keyword:string` |
@@ -49,7 +50,7 @@
 | `POST /promotions/{planId}/confirm` | `planId:string`、`CampaignConfirmRequest` body |
 | `GET /promotions/receipts/{receiptId}` | `receiptId:string` |
 | `POST /promotions/effects/sync` | 必填 body `{publishRecordId:int64,statDate:string}`；`publishRecordId` 必填，`statDate` 当前未使用，见 KI-254 |
-| `GET /promotions/effects` | 必填 query `listingId:int64` |
+| `GET /promotions/effects` | 必填 query `listingId:int64`；与新版按房源查询使用同一权限和归属检查 |
 | `GET /promotions/roi-report` | 无参数 |
 | `POST /promotions/brand-assets` | 必填 `CampaignBrandAssetRequest` body |
 | `GET /promotions/brand-assets` | 可选 query `assetType:string`、`keyword:string` |

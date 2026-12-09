@@ -320,8 +320,7 @@ public class CampaignLifecycleService {
         long actorId = actorResolver.currentActorId();
         authorization.require(actorId, CampaignAuthorizationService.EFFECT_READ);
         if (listingId <= 0) throw CampaignDomainException.invalid("listingId must be positive");
-        return repository.findEffectsByListingId(listingId).stream()
-                .filter(effect -> requirePlanForAttempt(effect.attemptId()).ownerUserId() == actorId).toList();
+        return repository.findEffectsByOwnerAndListingId(actorId, listingId);
     }
 
     public CampaignEffectResponse syncLegacyEffect(long legacyPublishId) {
@@ -353,12 +352,6 @@ public class CampaignLifecycleService {
                 ? revenue.subtract(cost).divide(cost, 6, RoundingMode.HALF_UP) : null;
         return new CampaignRoiReportResponse(first.platform(), first.dataMode(), rows.size(), exposure, leads, revenue, cost,
                 leadCost, roi, unknown, sameCurrency ? first.currency() : null, definition);
-    }
-
-    private CampaignPlanData requirePlanForAttempt(String attemptId) {
-        CampaignAttemptData attempt = repository.findAttempt(attemptId);
-        if (attempt == null) throw CampaignDomainException.missing(CampaignErrorCode.ATTEMPT_NOT_FOUND, "campaign attempt was not found");
-        return requirePlan(attempt.planId());
     }
 
     private CampaignEffectResponse unknownEffect(CampaignAttemptData attempt, String reason) {

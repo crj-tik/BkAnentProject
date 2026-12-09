@@ -1653,7 +1653,7 @@
 
 ## LR-183 退役旧入口后保留营销房源效果能力
 
-**结论**：取消独立 Compare、Promotion 的 HTTP 兼容入口后，房源比较只由 Listing 的版本化入口提供；按房源查询推广效果迁入 `/marketing/campaigns/listings/{listingId}/effects`，查询必须同时限定当前可信 actor 的计划 owner 和房源 ID，并检查效果读取操作。
+**结论**：房源比较只由 Listing 的版本化入口提供。按房源查询推广效果使用 `/marketing/campaigns/listings/{listingId}/effects`，在数据库中同时限定当前可信 actor 的计划 owner 和房源 ID，并检查效果读取操作。Studio 客户端迁移前保留 `/promotions/**`；旧效果读入口复用相同查询。该查询读取已保存的历史 Campaign 效果，不代表受控发布投递账本已接入效果归因。
 
 **根因**：旧路径属于已退役服务的 wire 契约，但房源效果查询仍是现行营销能力。不能因删除入口而删掉业务能力，也不能按房源先读取所有用户的数据再逐条过滤；历史发布 ID 与 campaign attempt ID 是不同身份，保留映射数据不表示可直接互换。
 
