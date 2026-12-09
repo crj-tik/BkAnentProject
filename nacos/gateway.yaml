@@ -24,10 +24,6 @@ spring:
             uri: lb://platform-operations-service
             predicates:
               - Path=/platform-operations/**
-          - id: listing-comparison-compatibility
-            uri: lb://listing-master-service
-            predicates:
-              - Path=/compare/**
           - id: marketing-promotion-compat
             uri: lb://marketing-content-service
             predicates:
@@ -87,7 +83,6 @@ gateway:
       interview-service: interview-service
       platform-operations-service: platform-operations-service
       listing-master-service: listing-master-service
-      listing-comparison-compatibility: listing-master-service
       customer-service: customer-service
       marketing-promotion-compat: marketing-content-service
       marketing-content-service: marketing-content-service

@@ -1,7 +1,7 @@
 # 内部房源业务 API（implement-internal-listing-business）
 
 > 2026-11-05 起：所有房源均为本系统内部登记和维护的数据，不接入外部房源系统。本系统是房源业务真源。
-> 所有 JSON 返回使用 `{success,code,message,data}` 包络。鉴权沿用版本化授权（可信 actor + BROKER 映射 + 具体操作码）；请求中的 brokerId 仅作提交校验，不作为身份。
+> 所有 JSON 返回使用 `{success,code,message,data}` 包络。受限房源权限沿用版本化授权和精确操作码；新记录负责人是签名 actor 的 Auth userId。本人数据优先按 `owner_user_id` 检查，只有负责人为空的迁移旧行才允许受信 BROKER 映射兼容；请求中的 brokerId 仅作提交校验，不作为身份。
 
 ## 1. 房源管理（listing-master-service）
 
@@ -32,7 +32,7 @@
 
 - **内部主值**：`askingPriceYuan`，CNY 元（DECIMAL(16,2)），所有新记录与买方输出使用。
 - **兼容投影**：`totalPrice`/`ListingDTO.totalPrice` 保持万元；由统一领域命令在同一事务换算（元 = 万元 × 10000，恰好一次）。旧接口在兼容期继续返回万元，不重复换算。
-- 存量数据已由迁移 `20261105_listing_internal_backfill.sql` 精确回填（×10000）并对账。
+- 受管迁移 `20261105_listing_internal_backfill.sql` 为未删除、总价非空且元价格为空的存量行执行 ×10000 回填；对应检查核对未删除有价行及价格/状态基线。迁移文件和检查存在不代表目标环境已执行或对账通过。
 
 ## 3. 房源状态机（无审批、无合同依赖）
 
@@ -55,7 +55,7 @@ PENDING_REVIEW(待上架) ──上架──> ON_SALE ──确认成交──> 
 
 - 买方输出仅返回 `visibility=BUYER` 且 `status=ACTIVE` 的素材；`PENDING_REVIEW` 待核对行不外露。
 - 产权证/合同类素材为 SENSITIVE：仅具备私有详情权限的调用方可访问；知道存储地址不构成权限。
-- 旧逗号拼接 URL 可经受权入口登记为 `PENDING_REVIEW` 行（幂等），迁移设计见变更目录 [backfill.md](../openspec/changes/archive/2026-11-09-implement-internal-listing-business/backfill.md)。
+- 旧逗号拼接 URL 可经受权入口登记为 `PENDING_REVIEW` 行（幂等）；迁移设计见历史归档 [backfill.md](../openspec/changes/archive/2026-11-09-implement-internal-listing-business/backfill.md)。
 
 ### 4a. 买方可见搜索与详情
 
@@ -97,10 +97,12 @@ PENDING_REVIEW(待上架) ──上架──> ON_SALE ──确认成交──> 
 
 ## 7. 兼容性保证（不变项）
 
-- `domain-parallel-v1` 契约、`legacy-local` 引用、规范化 contentHash 算法、UNKNOWN 数据模式、旧 `/compare/**` 兼容入口：全部保留，黄金样本 `ListingV1CompatibilityGoldenSampleTest` 固定 hash 防重构漂移。
+- `domain-parallel-v1` 契约、内部来源的 `legacy-local` 引用、规范化 contentHash 算法及 UNKNOWN 数据模式保留；黄金样本 `ListingV1CompatibilityGoldenSampleTest` 固定 hash 防重构漂移。
+- 旧 `/compare/**` 控制器及旧响应已移除；比较使用 `POST /listings/comparisons`，报告和 PDF 分别使用 `GET /listings/comparisons/{reportId}` 和 `GET /listings/comparisons/{reportId}/pdf`。调用方须提供来源引用与预期 revision，并继续满足签名操作、owner 和当前来源版本校验。网关配置和部署状态须另行核对；即使仍转发旧路径，也不代表旧接口仍可用。
 - 旧万元接口行为不变；内部数据不因"内部化"批量改标 REAL。
-- 外部房源 HTTP provider 已从正式配置退役（`LISTING_SOURCE_HTTP_*` 已删除）；fixture 仅限显式隔离的测试/演示环境（SIMULATED）。
+- 外部房源 HTTP provider 的 `LISTING_SOURCE_HTTP_*` 已从正式配置模板删除，但适配器源码仍存在；默认 `legacy-local`，fixture 仅限显式隔离的测试/演示环境（SIMULATED），不作为故障回退。
+- 若单独配置旧 HTTP source，受限读取契约必须处理 `X-Listing-Owner-User-Id`，并仅对 owner 为空的历史行使用可选 `X-Listing-Broker-Id`。搜索结果、当前批读快照和检查结果还必须返回可信 `ownerUserId`/`brokerId` 归属证据；Listing 客户端会再次本地过滤，显式属于其他用户的记录、缺少兼容映射的历史记录一律不返回。仅靠上游过滤请求头不足以授权。不支持该契约的上游不得用于新 owner 模式，正式运行默认不选择该 provider。
 
 ## 8. 数据模型与迁移
 
-表结构变更见受管迁移（manifest order 660/670/680/690）：`listing_info` 增量列（owner_customer_id/community_name/district_code/asking_price_yuan/version）+ `listing_asset`/`listing_private_info`/`listing_price_record`/`listing_status_record`/`listing_command_receipt` + `customer_listing_inquiry`/`customer_inquiry_command_receipt` + Auth 咨询操作码。回填与对账设计见变更目录 [backfill.md](../openspec/changes/archive/2026-11-09-implement-internal-listing-business/backfill.md)。
+表结构变更见受管迁移（manifest order 660/670/680/690）：`listing_info` 增量列（owner_customer_id/community_name/district_code/asking_price_yuan/version）+ `listing_asset`/`listing_private_info`/`listing_price_record`/`listing_status_record`/`listing_command_receipt` + `customer_listing_inquiry`/`customer_inquiry_command_receipt` + Auth 咨询操作码。回填与对账设计见历史归档 [backfill.md](../openspec/changes/archive/2026-11-09-implement-internal-listing-business/backfill.md)；清单登记不证明目标环境已迁移。

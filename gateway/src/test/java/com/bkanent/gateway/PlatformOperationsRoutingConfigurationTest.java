@@ -21,13 +21,24 @@ class PlatformOperationsRoutingConfigurationTest {
         Map<String, String> expected = Map.ofEntries(
                 Map.entry("auth-service", "auth-service"), Map.entry("agent-service", "agent-service"),
                 Map.entry("listing-master-service", "listing-master-service"),
-                Map.entry("listing-comparison-compatibility", "listing-master-service"),
                 Map.entry("customer-service", "customer-service"),
                 Map.entry("platform-operations-service", "platform-operations-service"),
                 Map.entry("marketing-promotion-compat", "marketing-content-service"),
                 Map.entry("marketing-content-service", "marketing-content-service"),
+                Map.entry("media-draft-image-batches", "media-worker-service"),
                 Map.entry("notification-service", "notification-service"),
                 Map.entry("interview-service", "interview-service"));
+        Map<String, String> expectedPaths = Map.ofEntries(
+                Map.entry("auth-service", "Path=/auth/**"),
+                Map.entry("agent-service", "Path=/agent/**"),
+                Map.entry("listing-master-service", "Path=/listings/**"),
+                Map.entry("customer-service", "Path=/customers/**"),
+                Map.entry("platform-operations-service", "Path=/platform-operations/**"),
+                Map.entry("marketing-promotion-compat", "Path=/promotions/**"),
+                Map.entry("marketing-content-service", "Path=/marketing/**"),
+                Map.entry("media-draft-image-batches", "Path=/media/tasks/batches/**"),
+                Map.entry("notification-service", "Path=/notifications/**"),
+                Map.entry("interview-service", "Path=/interviews/**"));
         Set<String> actualRoutes = new HashSet<>();
         Set<String> trustedAudiences = new HashSet<>();
         for (int i = 0; i < 40; i++) {
@@ -41,11 +52,19 @@ class PlatformOperationsRoutingConfigurationTest {
             assertThat(expected).as("route must have a reviewed target: %s", id).containsKey(id);
             String target = expected.get(id);
             assertThat(gateway.getProperty("gateway.authorization.route-audiences." + id)).isEqualTo(target);
-            if (!"auth-service".equals(id)) {
-                assertThat(gateway.getProperty(prefix + ".uri")).isEqualTo("lb://" + target);
+            assertThat(gateway.getProperty(prefix + ".predicates[0]")).isEqualTo(expectedPaths.get(id));
+            for (int j = 0; j < 40; j++) {
+                Object predicate = gateway.getProperty(prefix + ".predicates[" + j + "]");
+                if (predicate != null) {
+                    assertThat(predicate.toString()).doesNotContain("/compare/**");
+                }
             }
+            String uri = "auth-service".equals(id) ? "${AUTH_ROUTE_URI:lb://auth-service}" : "lb://" + target;
+            assertThat(gateway.getProperty(prefix + ".uri")).isEqualTo(uri);
         }
         assertThat(actualRoutes).containsExactlyInAnyOrderElementsOf(expected.keySet());
+        assertThat(gateway.getProperty("gateway.authorization.route-audiences.listing-comparison-compatibility"))
+                .isNull();
         assertThat(trustedAudiences).containsExactlyInAnyOrderElementsOf(new HashSet<>(expected.values()));
         assertThat(auth.getProperty("auth.authorization.trusted-callers.agent-service-current.operations[0]"))
                 .isEqualTo("BIND_EXECUTION");

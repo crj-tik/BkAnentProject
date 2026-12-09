@@ -6,7 +6,7 @@
 
 平台经营已维护 [OpenAPI 契约](contracts/platform-operations-v1.openapi.yaml) 和 [前端功能清单](platform-operations-frontend-function-list.md)。
 
-网关当前路由：`/auth/**`、`/agent/**`、`/listings/**`、`/customers/**`、`/platform-operations/**`、`/marketing/**`、`/notifications/**`、`/interviews/**`；`/compare/**`、`/promotions/**` 为兼容路由。媒体、Memory、RAG 等服务接口需要结合实际调用方式判断，不应直接假定为浏览器入口。
+仓库网关模板当前路由：`/auth/**`、`/agent/**`、`/listings/**`、`/customers/**`、`/platform-operations/**`、`/marketing/**`、`/notifications/**`、`/interviews/**`、`/media/tasks/batches/**`，另保留 `/promotions/**` 兼容路由。旧 `/compare/**` 已从模板移除。其他媒体、Memory、RAG 接口不应直接假定为浏览器入口；仓库模板不代表已部署配置。
 
 此前盘点涵盖 22 个控制器、226 个请求映射，补入遗漏的类级根路径和复盘诊断版本、Studio 命令回执等接口，并修正 Studio 控制器曾发生的注解/方法列错位；数量及方法声明并非持续自动更新。Gateway 模板的 10 条活动路由曾核对有精确受众映射，Auth `gateway-current` ACL 与去重后的受众一致；目标 Nacos 配置是否已发布及逐路由运行验收仍按 [KI-236](known-issues.md) 跟踪。路由存在不代表当前环境可直接联调。
 
@@ -136,14 +136,6 @@
 | 31 | `@PostMapping` | `public ApiResponse<ListingComparisonReportResponse> create(@RequestBody ListingComparisonCreateRequest request)` |
 | 36 | `@GetMapping("/{reportId}")` | `public ApiResponse<ListingComparisonReportResponse> get(@PathVariable String reportId)` |
 | 41 | `@GetMapping("/{reportId}/pdf")` | `public ResponseEntity<Resource> pdf(@PathVariable String reportId)` |
-
-### [ListingComparisonLegacyController.java](../listing-master-service/src/main/java/com/bkanent/listing/controller/ListingComparisonLegacyController.java)
-类级路径：`/compare`
-
-| 行 | 映射注解 | 方法声明（字段定义见源码） |
-| --- | --- | --- |
-| 26 | `@GetMapping("/listings")` | `public ApiResponse<ListingComparisonLegacySummaryResponse> compareListings(@RequestParam List<Long> listingIds)` |
-| 31 | `@GetMapping("/reports")` | `public ApiResponse<ListingComparisonLegacyReportResponse> createReport( @RequestParam List<Long> listingIds, @RequestParam(defaultValue = "true") boolean includeAiConclusion)` |
 
 ### [ListingController.java](../listing-master-service/src/main/java/com/bkanent/listing/controller/ListingController.java)
 类级路径：`/listings`

@@ -36,7 +36,7 @@
 
 - 平台经营 HTTP：`/platform-operations/**`
 - 平台经营 A2A：`/.well-known/agent.json` 与 `/a2a`
-- Listing：`/listings/**`；兼容旧比较入口时仍由 Listing Controller 验证来源与 owner
+- Listing：`/listings/**`；比较使用 `/listings/comparisons`，报告和 PDF 读取复核来源版本与 owner。仓库不再配置旧 `/compare/**`。
 - Supervisor：`/agent/**`
 - Nacos 活动配置清单：`nacos/README.md`
 - 前端设计输入：[平台经营域前端功能清单](platform-operations-frontend-function-list.md)

@@ -1,8 +1,20 @@
 package com.bkanent.listing.rag;
 
+import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthorizationSnapshot;
+import com.bkanent.common.authz.AuthorizationStatus;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzFreshness;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.authz.AuthzTransportHeaders;
+import com.bkanent.common.authz.AuthzWireCodec;
+import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.common.listing.ListingComparisonCreateRequest;
 import com.bkanent.common.listing.ListingDataMode;
 import com.bkanent.common.listing.ListingMoney;
@@ -19,6 +31,8 @@ import com.bkanent.listing.comparison.ListingComparisonPdfService;
 import com.bkanent.listing.comparison.ListingComparisonReportStore;
 import com.bkanent.listing.comparison.ListingComparisonService;
 import com.bkanent.listing.comparison.config.ListingComparisonProperties;
+import com.bkanent.listing.config.ListingAuthorizationProperties;
+import com.bkanent.listing.controller.ListingComparisonController;
 import com.bkanent.listing.source.ListingBusinessSourceService;
 import com.bkanent.listing.source.FixtureListingSourceAdapter;
 import com.bkanent.listing.source.ListingSourceProperties;
@@ -27,11 +41,18 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -39,6 +60,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class ListingComparisonServiceTest {
     private static final List<String> ALL_OPERATIONS = List.of(
@@ -183,6 +207,70 @@ class ListingComparisonServiceTest {
             assertEquals("SOURCE_VERSION_CONFLICT",
                     assertThrows(ListingComparisonException.class, () -> service.create(request())).code());
         }
+    }
+
+    @Test
+    void signedHttpComparisonRetainsOwnerPermissionsSourceVersionsAndPdf() throws Exception {
+        KeyPair authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var properties = new ListingAuthorizationProperties();
+        properties.setAuthorityPublicKeys(Map.of("test-key", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(new ListingComparisonController(service))
+                .addFilters(new ListingAuthorizationIngressFilter(properties)).build();
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        byte[] body = mapper.writeValueAsBytes(request());
+        String createPath = "/listings/comparisons";
+
+        var created = mvc.perform(signed(post(createPath).contentType(MediaType.APPLICATION_JSON).content(body),
+                        authority, "123", "POST", createPath, body, ALL_OPERATIONS))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.dataMode").value("UNKNOWN"))
+                .andReturn();
+        String reportId = mapper.readTree(created.getResponse().getContentAsByteArray()).path("data").path("reportId").asText();
+        assertFalse(reportId.isBlank());
+        String reportPath = createPath + "/" + reportId;
+        byte[] empty = new byte[0];
+        mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, ALL_OPERATIONS))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.reportId").value(reportId));
+        mvc.perform(signed(get(reportPath + "/pdf"), authority, "123", "GET", reportPath + "/pdf", empty, ALL_OPERATIONS))
+                .andExpect(status().isOk()).andExpect(content().contentType(MediaType.APPLICATION_PDF));
+        mvc.perform(signed(get(reportPath), authority, "124", "GET", reportPath, empty, ALL_OPERATIONS))
+                .andExpect(status().isForbidden());
+        mvc.perform(signed(get(reportPath + "/pdf"), authority, "124", "GET", reportPath + "/pdf", empty, ALL_OPERATIONS))
+                .andExpect(status().isForbidden());
+        mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, List.of("listing.read")))
+                .andExpect(status().isForbidden());
+        mvc.perform(signed(post(createPath).contentType(MediaType.APPLICATION_JSON).content(body),
+                        authority, "123", "POST", createPath, body, List.of("listing.read", "compare.report.read.own")))
+                .andExpect(status().isForbidden());
+        sourceStatus.set(ListingSourceStatus.STALE);
+        mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, ALL_OPERATIONS))
+                .andExpect(status().isConflict());
+        mvc.perform(signed(get(reportPath + "/pdf"), authority, "123", "GET", reportPath + "/pdf", empty, ALL_OPERATIONS))
+                .andExpect(status().isConflict());
+    }
+
+    private MockHttpServletRequestBuilder signed(MockHttpServletRequestBuilder request, KeyPair authority,
+                                                  String actor, String method, String path, byte[] body,
+                                                  List<String> operations) {
+        long now = Instant.now().getEpochSecond();
+        String token = "listing-http-test-token";
+        String keyId = "test-key";
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        String hash = AuthzCanonicalHash.bodyHash(body);
+        var binding = new RequestBinding("gateway", "listing-master-service", method, path, path, List.of(),
+                "listing-http-request", null, null, hash, hash, nonce, now, now + 60);
+        var identities = Map.of("BROKER", 77L);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, operations, null,
+                identities, AuthzContract.ALGORITHM, keyId, null), authority.getPrivate());
+        String permissionHash = AuthzCanonicalHash.snapshotHash(snapshot);
+        String requestHash = AuthzCanonicalHash.resolveRequestHash(token, binding);
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, permissionHash, operations,
+                "listing-master-service", binding.requestId(), null, null, hash, requestHash, nonce,
+                now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, keyId, null), authority.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE,
+                permissionHash, now, now + 30, nonce, AuthzContract.ALGORITHM, keyId, null), authority.getPrivate());
+        return request.header("Authorization", "Bearer " + token)
+                .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot, context, freshness)))
+                .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding));
     }
 
     private AuthzRequestScope.Scope scope(List<String> operations) {

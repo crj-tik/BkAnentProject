@@ -15,20 +15,15 @@ import com.bkanent.common.listing.ListingSnapshotCheckRequest;
 import com.bkanent.common.listing.ListingSourceSnapshot;
 import com.bkanent.common.listing.ListingSourceStatus;
 import com.bkanent.common.listing.ListingSourceVersionRef;
-import com.bkanent.common.model.ListingDTO;
 import com.bkanent.common.model.ListingComparisonFacts;
 import com.bkanent.listing.comparison.model.ListingComparisonMetric;
-import com.bkanent.listing.comparison.model.ListingComparisonLegacySummaryResponse;
 import com.bkanent.listing.comparison.model.ListingComparisonReportResponse;
 import com.bkanent.listing.comparison.model.ListingComparisonRow;
-import com.bkanent.listing.source.ListingBusinessApiException;
 import com.bkanent.listing.source.ListingBusinessSourceService;
-import com.bkanent.listing.source.ListingAccessScope;
 import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -70,19 +65,6 @@ public class ListingComparisonService {
         return ListingComparisonCardProjection.fill(store.createIfAbsent(actor, cacheKey, sourceHash, candidate));
     }
 
-    /** Authorized compatibility path; each old numeric ID is explicitly scoped to legacy-local. */
-    public ListingComparisonReportResponse createLegacyLocal(List<Long> listingIds, boolean includeConclusion) {
-        List<ListingRef> refs = ListingLegacyReferenceMapper.fromIds(listingIds);
-        VerifiedDomainAuthorization.requireOperation("compare.report.create");
-        var read = sources.batchRead(new ListingSnapshotBatchReadRequest(CONTRACT,
-                refs.stream().map(ref -> new ListingSourceVersionRef(ref, null)).toList())).items();
-        List<ListingSourceSnapshot> snapshots = requireSnapshots(read,
-                refs.stream().map(ref -> new ListingSourceVersionRef(ref, null)).toList());
-        List<ListingSourceVersionRef> versioned = snapshots.stream()
-                .map(snapshot -> new ListingSourceVersionRef(snapshot.listingRef(), snapshot.revision())).toList();
-        return create(new ListingComparisonCreateRequest(CONTRACT, versioned, includeConclusion));
-    }
-
     public ListingComparisonReportResponse getOwned(String reportId) {
         String actor = requireReportReader();
         ListingComparisonReportResponse report = store.findOwned(reportId, actor);
@@ -97,17 +79,6 @@ public class ListingComparisonService {
         verifyCurrent(report.sources());
         requireSameReader(actor);
         return store.loadPdf(reportId, actor);
-    }
-
-    /** Returns only the old DTO projection for old Long-ID consumers; no share credentials are exposed. */
-    public ListingComparisonLegacySummaryResponse createLegacyDto(List<Long> listingIds) {
-        ListingComparisonReportResponse report = createLegacyLocal(listingIds, true);
-        return new ListingComparisonLegacySummaryResponse(
-                legacyListings(report), report.comparisonTableMarkdown(), report.conclusion());
-    }
-
-    public List<ListingDTO> legacyListings(ListingComparisonReportResponse report) {
-        return report.sources().stream().map(this::legacyDto).toList();
     }
 
     private String requireReportReader() {
@@ -226,21 +197,6 @@ public class ListingComparisonService {
         List<ListingDataMode> modes = snapshots.stream().map(ListingSourceSnapshot::dataMode).distinct().toList();
         if (modes.contains(ListingDataMode.UNKNOWN)) return ListingDataMode.UNKNOWN;
         return modes.size() == 1 ? modes.get(0) : ListingDataMode.MIXED;
-    }
-
-    private ListingDTO legacyDto(ListingSourceSnapshot snapshot) {
-        if (!"legacy-local".equals(snapshot.listingRef().sourceSystem())) {
-            throw ListingComparisonException.invalidRequest();
-        }
-        long id;
-        try { id = Long.parseLong(snapshot.listingRef().sourceId()); }
-        catch (NumberFormatException invalid) { throw ListingComparisonException.invalidRequest(); }
-        Map<String, String> attributes = snapshot.facts().attributes();
-        BigDecimal totalWan = amount(snapshot.facts().totalPrice());
-        if (totalWan != null) totalWan = totalWan.divide(new BigDecimal("10000"), 4, RoundingMode.HALF_UP);
-        return new ListingDTO(id, snapshot.facts().title(), null, attributes.get("layout"), area(snapshot), totalWan,
-                attributes.get("status"), attributes.get("floorLevel"), attributes.get("decoration"),
-                attributes.get("schoolZone"), attributes.get("traffic"), attributes.get("verificationStatus"));
     }
 
     private void validateRequest(ListingComparisonCreateRequest request) {

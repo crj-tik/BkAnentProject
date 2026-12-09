@@ -115,7 +115,7 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 {"success":true,"code":"0","message":"OK","data":{"requestId":"request-003","workId":"<workId>","status":"COMPLETED","artifactRefs":[{"seriesId":"<新seriesId>","revisionId":"<新revisionId>","version":1}]}}
 ```
 
-比较成果仍写入 Studio 自己的 `listing.comparison` 工件并保留幂等回执，含 columns/rows/snapshots/snapshotHash/analysisMode/generatedAt；列及快照补充 `sourceSystem/sourceId/sourceRevision/contentHash/dataMode`，金额明确使用 CNY 元、面积使用平方米，未知事实标为未知。来源经精确 `listing.read` 签名 RPC 读取并在报告前后核验，不使用旧无凭据比较 RPC。共享 `ListingComparisonFacts` 负责元/㎡计算和稳定版本指纹；旧 `/compare` 分享读取已由房源域兼容入口按当前 owner 与来源权限围栏。
+比较成果仍写入 Studio 自己的 `listing.comparison` 工件并保留幂等回执，含 columns/rows/snapshots/snapshotHash/analysisMode/generatedAt；列及快照补充 `sourceSystem/sourceId/sourceRevision/contentHash/dataMode`，金额明确使用 CNY 元、面积使用平方米，未知事实标为未知。来源经精确 `listing.read` 签名 RPC 读取并在报告前后核验，不使用旧无凭据比较 RPC。共享 `ListingComparisonFacts` 负责元/㎡计算和稳定版本指纹。房源域独立的报告与 PDF 读取使用 `/listings/comparisons/{reportId}` 及其 `/pdf` 路径，须复核当前 owner 与来源权限；旧 `/compare` 和匿名分享都不再提供。
 
 `publish-plan:<草稿seriesId>` 的 input 为 seriesId/revisionId/version；当前仅保存正文快照及 contentHash，生成 `publish.plan`。planVersion=1、status=INCOMPLETE、providerMode=NOT_CONFIGURED、targets/materialRefs为空，无执行 action。COMPLETED 只表示准备命令保存完成，绝非发布成功。
 
