@@ -41,9 +41,13 @@ class ListingBusinessAuthorizationTest {
         when(identity.requireReader(any())).thenReturn(principal("BROKER"));
         try (var ignored = ListingRagCredentialContext.open(new RagCredentialContext("dedicated-access"))) {
             assertThrows(com.bkanent.common.authz.AuthzException.class, () -> tools.getListingDetail(11L));
-            assertThrows(RagException.class, () -> tools.getListingSummary(11L));
+            assertNull(tools.getListingSummary(11L), "non-prospect and missing use the same no-result contract");
+            assertThrows(RagException.class, () -> service.getListingSummary(11L));
             when(identity.requireReader(any())).thenReturn(principal("ADMIN"));
-            assertThrows(RagException.class, () -> tools.getListingSummary(11L));
+            assertNull(tools.getListingSummary(11L), "admin does not bypass new prospect eligibility");
+            assertThrows(RagException.class, () -> service.getListingSummary(11L));
+            when(domain.findProspectListing(11L)).thenReturn(row("ON_SALE", 0));
+            assertEquals("ON_SALE", tools.getListingSummary(11L).status());
         }
         assertThrows(RagException.class, ListingRagCredentialContext::current);
     }

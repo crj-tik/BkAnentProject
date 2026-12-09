@@ -104,8 +104,15 @@ public class ListingRagFacade {
             } catch (RuntimeException ignored) { /* reject invalid identity, never trust metadata ID */ }
         }
         if (byId.isEmpty()) { return List.of(); }
-        Map<Long, ListingEntity> current = listings.selectBatchIds(byId.keySet()).stream().collect(Collectors.toMap(ListingEntity::getId, e -> e));
         Map<Long, ListingRagOutbox.Revision> revisions = outbox.revisions(byId.keySet());
+        Map<Long, ListingEntity> current;
+        try {
+            current = listings.selectProspectReadback(byId.keySet()).stream()
+                    .collect(Collectors.toMap(ListingEntity::getId, e -> e));
+        } catch (org.springframework.dao.DataAccessException unavailable) {
+            // Do not expose stale content or treat an unavailable business read as an empty result.
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
         List<RagListingMatch> result = new ArrayList<>();
         byId.forEach((id, candidate) -> {
             ListingEntity entity = current.get(id);

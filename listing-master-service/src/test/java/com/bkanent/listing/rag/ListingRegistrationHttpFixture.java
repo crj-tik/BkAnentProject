@@ -63,6 +63,7 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
     static final String TOKEN = "registration-test-access";
     final ListingPrivateInfoProperties encryption = new ListingPrivateInfoProperties();
     MockMvc registrationMvc;
+    ListingManagementServiceImpl management;
     KeyPair authority;
 
     @BeforeEach void registrationSetup() throws Exception {
@@ -94,7 +95,7 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
                 session.getMapper(ListingPrivateInfoMapper.class), domain, encryption));
         var identity = new ListingRagIdentity(new ListingRagProperties(),
                 new StaticListableBeanFactory().getBeanProvider(RagPrincipalRpcService.class));
-        var management = transactional(new ListingManagementServiceImpl(domain, new ListingConverter(), null,
+        management = transactional(new ListingManagementServiceImpl(domain, new ListingConverter(), null,
                 new ListingKnowledgeDocumentAssembler(), outbox, identity,
                 session.getMapper(ListingPriceRecordMapper.class), history, receipts, customer, assets,
                 privateInfo, tx.getTransactionManager(), session.getMapper(ListingCorrectionRecordMapper.class)));

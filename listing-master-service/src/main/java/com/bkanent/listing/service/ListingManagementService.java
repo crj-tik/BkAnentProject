@@ -42,6 +42,8 @@ public interface ListingManagementService {
      */
     ListingDetailResponse getListingDetail(Long listingId);
 
+    ListingDetailResponse getProspectDetail(Long listingId);
+
     /**
      * 读取房源管理详情，按负责人或全量读取权限校验，包含非在售房源。
      */
@@ -57,6 +59,8 @@ public interface ListingManagementService {
      */
     List<ListingDTO> searchListingSummaries(String keyword);
 
+    List<ListingDTO> searchProspectSummaries(String keyword);
+
     /**
      * 使用 ES BM25 查询房源摘要候选。
      */
@@ -66,6 +70,8 @@ public interface ListingManagementService {
      * 获取房源摘要。
      */
     ListingDTO getListingSummary(Long listingId);
+
+    ListingDTO getProspectSummary(Long listingId);
 
     /**
      * 获取房源知识文档。

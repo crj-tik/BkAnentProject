@@ -34,6 +34,7 @@ public interface ListingDomainService extends IService<ListingEntity> {
     ListingOnSalePage searchOnSalePage(ListingBuyerSearchQuery query);
 
     /** Buyer prospecting is narrower than access to a current listing for other authorized purposes. */
+    List<ListingEntity> searchProspects(ListingQueryRequest query);
     ListingOnSalePage searchProspectListings(ListingBuyerSearchQuery query);
 
     ListingEntity findProspectListing(Long listingId);

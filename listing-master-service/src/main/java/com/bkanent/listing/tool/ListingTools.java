@@ -50,10 +50,10 @@ public class ListingTools {
         this.objectMapper = null;
     }
 
-    @Tool(description = "Get full detail of a property listing by its ID, including title, community, district, area, price, status, and attached assets.")
+    @Tool(description = "Get full detail of an eligible prospect listing by its ID, including title, community, district, area, price, status, and attached assets.")
     public ListingDetailResponse getListingDetail(
             @ToolParam(description = "Listing ID") Long listingId) {
-        return listingManagementService.getListingDetail(listingId);
+        return listingManagementService.getProspectDetail(listingId);
     }
 
     @Tool(description = "Search authorized active property listings using default hybrid keyword/vector recall and semantic rerank in the isolated RAG service. Requires current authenticated request credentials; never accepts user IDs as authentication. Returns latest SQL-verified listing summaries and relevance scores, or an explicit authentication/dependency failure.")
@@ -65,19 +65,19 @@ public class ListingTools {
                         topK == 0 ? 5 : topK));
     }
 
-    @Tool(description = "Search property listing summaries. Returns basic info (title, community, price) for matching listings.")
+    @Tool(description = "Search only listings eligible for a new buyer recommendation. Returns basic info (title, community, price) for matching listings.")
     public List<ListingDTO> searchListingSummaries(
             @ToolParam(description = "Search keyword") String keyword) {
-        return listingManagementService.searchListingSummaries(keyword);
+        return listingManagementService.searchProspectSummaries(keyword);
     }
 
-    @Tool(description = "Get a listing summary by its ID. Returns title, community, district, total price, unit price, area, and status.")
+    @Tool(description = "Get a summary for a listing eligible for a new buyer recommendation. Returns title, community, district, total price, unit price, area, and status.")
     public ListingDTO getListingSummary(
             @ToolParam(description = "Listing ID") Long listingId) {
-        return listingManagementService.getListingSummary(listingId);
+        return listingManagementService.getProspectSummary(listingId);
     }
 
-    @Tool(description = "Search the explicitly configured listing source and return stable sourceSystem/sourceId references, exact revisions, content hashes, explicit CNY/YUAN units, and server-confirmed dataMode. Use this result to prepare a version-bound comparison; never invent or convert a reference or revision.")
+    @Tool(description = "Search the explicitly configured listing source and return stable sourceSystem/sourceId references, exact revisions, content hashes, explicit CNY/YUAN units, and server-confirmed dataMode. This tool reads comparison source facts only, not eligibility for a buyer recommendation or a viewing appointment. Never invent or convert a reference or revision.")
     public ListingBusinessResponse<ListingSourceSnapshot> searchBusinessListings(
             @ToolParam(description = "Optional search keyword") String keyword,
             @ToolParam(description = "Page size from 1 to 100; default 20") Integer limit) {

@@ -58,7 +58,7 @@ class ListingRagFacadeTest {
         for (long id=1; id<=5; id++) {
             ListingEntity e = new ListingEntity(); e.setDeleted(0); e.setId(id); e.setTitle("SQL " + id); e.setAddress("滨江路"); e.setStatus(id==2 ? "SOLD" : "ON_SALE"); e.setArea(BigDecimal.valueOf(id == 3 ? 20 : 100)); rows.add(e);
         }
-        when(mapper.selectBatchIds(anyCollection())).thenReturn(rows);
+        when(mapper.selectProspectReadback(anyCollection())).thenReturn(rows);
         RagRetrievalRpcService rpc = (r,a,c,s) -> response(r, List.of(candidate(1),candidate(2),candidate(3),candidate(5)));
         var factory = new StaticListableBeanFactory(); factory.addBean("rpc", rpc);
         var facade = new ListingRagFacade(identity, grants, factory.getBeanProvider(RagRetrievalRpcService.class), mapper, new ListingConverter(), new ListingKnowledgeDocumentAssembler(), revisions());
@@ -68,13 +68,13 @@ class ListingRagFacadeTest {
         assertTrue(result.context().contains("SQL 1")); assertFalse(result.context().contains("STALE"));
         assertFalse(result.matches().get(0).candidate().content().contains("STALE"));
         assertEquals(2, result.retrieval().candidates().size());
-        verify(mapper, times(1)).selectBatchIds(anyCollection());
+        verify(mapper, times(1)).selectProspectReadback(anyCollection());
         assertThrows(RagException.class, () -> facade.search(req, new RagCredentialContext("token"), "8"));
     }
     @Test void atMostOneExpansionAndTotalCandidateBudgetAtMost500() {
         var identity = mock(ListingRagIdentity.class); var grants = mock(ListingRagGrantService.class); var mapper = mock(ListingMapper.class);
         when(identity.requireReader(any())).thenReturn(new AuthRagPrincipal(7L, "BROKER", true, true, Long.MAX_VALUE));
-        when(mapper.selectBatchIds(anyCollection())).thenReturn(List.of());
+        when(mapper.selectProspectReadback(anyCollection())).thenReturn(List.of());
         AtomicInteger calls = new AtomicInteger(); AtomicInteger budget = new AtomicInteger();
         RagRetrievalRpcService rpc = (r,a,c,s) -> {
             calls.incrementAndGet(); budget.addAndGet(r.recall().keywordCandidates()+r.recall().vectorCandidates());
@@ -83,12 +83,12 @@ class ListingRagFacadeTest {
         var factory = new StaticListableBeanFactory(); factory.addBean("rpc", rpc);
         var facade = new ListingRagFacade(identity,grants,factory.getBeanProvider(RagRetrievalRpcService.class),mapper,new ListingConverter(),new ListingKnowledgeDocumentAssembler(), revisions());
         assertTrue(facade.search(input(null,null,null),new RagCredentialContext("token"),"7").matches().isEmpty());
-        assertEquals(2,calls.get()); assertTrue(budget.get()<=500); verify(mapper,times(2)).selectBatchIds(anyCollection());
+        assertEquals(2,calls.get()); assertTrue(budget.get()<=500); verify(mapper,times(2)).selectProspectReadback(anyCollection());
     }
     @Test void explicitMaximumRouteCountsRemainUnchangedAndExhaustBudgetAfterOneCall() {
         var identity = mock(ListingRagIdentity.class); var grants = mock(ListingRagGrantService.class); var mapper = mock(ListingMapper.class);
         when(identity.requireReader(any())).thenReturn(new AuthRagPrincipal(7L, "BROKER", true, true, Long.MAX_VALUE));
-        when(mapper.selectBatchIds(anyCollection())).thenReturn(List.of());
+        when(mapper.selectProspectReadback(anyCollection())).thenReturn(List.of());
         AtomicInteger calls = new AtomicInteger(); AtomicInteger budget = new AtomicInteger();
         RagRetrievalRpcService rpc = (request, authentication, credentials, scope) -> {
             calls.incrementAndGet();
@@ -105,13 +105,13 @@ class ListingRagFacadeTest {
         assertTrue(facade.search(input(500, 500, 200), new RagCredentialContext("token"), "7").matches().isEmpty());
         assertEquals(1, calls.get());
         assertEquals(1000, budget.get());
-        verify(mapper, times(1)).selectBatchIds(anyCollection());
+        verify(mapper, times(1)).selectProspectReadback(anyCollection());
     }
     @Test void revisionUpdateStatusChangeAndOversizedProviderResponseFailClosed() {
         var identity=mock(ListingRagIdentity.class); var grants=mock(ListingRagGrantService.class); var mapper=mock(ListingMapper.class); var revisions=revisions();
         when(identity.requireReader(any())).thenReturn(new AuthRagPrincipal(7L,"BROKER",true,true,Long.MAX_VALUE));
         var e=new ListingEntity(); e.setDeleted(0); e.setId(1L); e.setStatus("ON_SALE"); e.setTitle("latest SQL");
-        when(mapper.selectBatchIds(anyCollection())).thenReturn(List.of(e));
+        when(mapper.selectProspectReadback(anyCollection())).thenReturn(List.of(e));
         var rpc=mock(RagRetrievalRpcService.class); when(rpc.search(any(),any(),any(),any())).thenAnswer(call->response(call.getArgument(0),List.of(candidate(1))));
         var factory=new StaticListableBeanFactory(); factory.addBean("rpc",rpc);
         var facade=new ListingRagFacade(identity,grants,factory.getBeanProvider(RagRetrievalRpcService.class),mapper,new ListingConverter(),new ListingKnowledgeDocumentAssembler(),revisions);
@@ -132,7 +132,7 @@ class ListingRagFacadeTest {
         var admin = new AuthRagPrincipal(7L,"ADMIN",true,true,Long.MAX_VALUE);
         var member = new AuthRagPrincipal(7L,"BROKER",true,true,Long.MAX_VALUE);
         var row = new ListingEntity(); row.setDeleted(0); row.setId(1L); row.setStatus("OFFLINE"); row.setTitle("latest SQL");
-        when(mapper.selectBatchIds(anyCollection())).thenReturn(List.of(row));
+        when(mapper.selectProspectReadback(anyCollection())).thenReturn(List.of(row));
         RagRetrievalRpcService rpc = (r,a,c,s) -> response(r,List.of(candidate(1)));
         var factory = new StaticListableBeanFactory(); factory.addBean("rpc",rpc);
         var facade = new ListingRagFacade(identity,grants,factory.getBeanProvider(RagRetrievalRpcService.class),mapper,
@@ -146,6 +146,19 @@ class ListingRagFacadeTest {
         when(identity.requireReader(any())).thenReturn(admin).thenThrow(new RagException(RagErrorCode.AUTHENTICATION_FAILED));
         assertEquals(RagErrorCode.AUTHENTICATION_FAILED,assertThrows(RagException.class, () -> facade.search(input(null,null,null),new RagCredentialContext("token"),"7")).code());
     }
+    @Test void unavailableProspectReadbackDoesNotYieldCachedContentOrEmptySuccess() {
+        var identity = mock(ListingRagIdentity.class); var mapper = mock(ListingMapper.class);
+        when(identity.requireReader(any())).thenReturn(new AuthRagPrincipal(7L, "BROKER", true, true, Long.MAX_VALUE));
+        when(mapper.selectProspectReadback(anyCollection())).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("offline"));
+        RagRetrievalRpcService rpc = (r, a, c, s) -> response(r, List.of(candidate(1)));
+        var factory = new StaticListableBeanFactory(); factory.addBean("rpc", rpc);
+        var facade = new ListingRagFacade(identity, mock(ListingRagGrantService.class), factory.getBeanProvider(RagRetrievalRpcService.class),
+                mapper, new ListingConverter(), new ListingKnowledgeDocumentAssembler(), revisions());
+        var error = assertThrows(RagException.class, () -> facade.search(input(null, null, null), new RagCredentialContext("token"), "7"));
+        assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, error.code());
+        verify(mapper, never()).selectBatchIds(anyCollection());
+    }
+
     @Test void unavailableRetrievalIsNotEmptySuccessOrSQLRecallFallback() {
         var identity=mock(ListingRagIdentity.class); when(identity.requireReader(any())).thenReturn(new AuthRagPrincipal(7L,"BROKER",true,true,Long.MAX_VALUE));
         var mapper=mock(ListingMapper.class); var factory=new StaticListableBeanFactory();

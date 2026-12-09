@@ -492,6 +492,60 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(0, value("SELECT COUNT(*) FROM listing_status_record"));
     }
 
+    @Test
+    void hybridRecallCannotReturnAnApprovedStaleHintAsARecommendation() throws Exception {
+        insert(12);
+        var original = submit("rag-stale", 9);
+        jdbc.update("UPDATE listing_info SET title='EXCLUDED OLD PROPERTY' WHERE id=11");
+        jdbc.update("UPDATE listing_info SET title='ELIGIBLE SQL PROPERTY' WHERE id=12");
+        var identity = mock(ListingRagIdentity.class);
+        when(identity.requireReader(any())).thenReturn(new com.bkanent.common.rag.AuthRagPrincipal(
+                123L, "BROKER", true, true, Long.MAX_VALUE));
+        var recalled = List.of(ListingRagFacadeTest.candidate(11), ListingRagFacadeTest.candidate(12));
+        var factory = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        com.bkanent.common.rpc.RagRetrievalRpcService rpc = (request, auth, credentials, scope) -> {
+            // The index's result was read while the signing was pending. The real DB changes before read-back.
+            jdbc.update("UPDATE listing_signing_registration SET status='APPROVED' WHERE signing_id=?",
+                    original.path("signingId").asText());
+            return ListingRagFacadeTest.response(request, recalled);
+        };
+        factory.addBean("rpc", rpc);
+        var facade = new ListingRagFacade(identity, mock(ListingRagGrantService.class),
+                factory.getBeanProvider(com.bkanent.common.rpc.RagRetrievalRpcService.class), domain.getBaseMapper(),
+                new com.bkanent.listing.converter.ListingConverter(),
+                new com.bkanent.listing.search.ListingKnowledgeDocumentAssembler(), ListingRagFacadeTest.revisions());
+        var result = facade.search(ListingRagFacadeTest.input(null, null, null),
+                new com.bkanent.common.rag.RagCredentialContext("synthetic-token"), "123");
+        assertEquals(List.of(12L), result.matches().stream().map(m -> m.listing().id()).toList());
+        assertEquals(List.of("12"), result.retrieval().candidates().stream().map(it -> it.sourceId()).toList());
+        assertFalse(result.context().contains("EXCLUDED"));
+        assertFalse(result.context().contains("STALE"));
+        assertTrue(result.context().contains("ELIGIBLE SQL PROPERTY"));
+        assertTrue(result.retrieval().stageStats().isEmpty());
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+    }
+
+    @Test
+    void actualAgentToolsUseProspectRoutesButGeneralAndHistoricalReadsKeepTheirBusinessFacts() throws Exception {
+        insert(12);
+        var original = submit("agent-ordinary", 9);
+        try (var ignored = ListingAuthzScopeFixture.open(false,
+                List.of("listing.read"), List.of("listing.read"), Map.of("BROKER", 41L))) {
+            var tools = new com.bkanent.listing.tool.ListingTools(management);
+            assertEquals(11, tools.getListingSummary(11L).id());
+            assertEquals(11, tools.getListingDetail(11L).id());
+            assertTrue(tools.searchListingSummaries(null).stream().anyMatch(dto -> dto.id() == 11L));
+            jdbc.update("UPDATE listing_signing_registration SET status='APPROVED' WHERE signing_id=?",
+                    original.path("signingId").asText());
+            assertNull(tools.getListingSummary(11L));
+            assertNull(tools.getListingDetail(11L));
+            assertEquals(List.of(12L), tools.searchListingSummaries(null).stream().map(dto -> dto.id()).toList());
+            assertEquals(11, management.getListingSummary(11L).id());
+            assertEquals(11, management.getListingDetail(11L).id());
+            assertTrue(management.searchListingSummaries(null).stream().anyMatch(dto -> dto.id() == 11L));
+        }
+    }
+
     private List<Long> buyerIds() throws Exception {
         var result = registrationMvc.perform(signedAs(new byte[0], List.of("listing.read"), Map.of("BROKER", 41L),
                 "/listings/buyer/search", false, "123", HttpMethod.GET)).andExpect(status().isOk())

@@ -433,6 +433,15 @@ public class ListingManagementServiceImpl implements ListingManagementService {
      */
     @Override
     public ListingDetailResponse getListingDetail(Long listingId) {
+        return readListingDetail(listingId, false);
+    }
+
+    @Override
+    public ListingDetailResponse getProspectDetail(Long listingId) {
+        return readListingDetail(listingId, true);
+    }
+
+    private ListingDetailResponse readListingDetail(Long listingId, boolean prospectOnly) {
         if (com.bkanent.common.authz.AuthzRequestScope.present()) {
             com.bkanent.common.authz.AuthzRequestScope.requireCurrent();
         } else if (com.bkanent.common.mcp.authz.McpAuthorizationScope.current() == null) {
@@ -440,7 +449,15 @@ public class ListingManagementServiceImpl implements ListingManagementService {
             throw new com.bkanent.common.authz.AuthzException(
                     com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
         }
-        ListingEntity entity = requireOwnedListingForRead(listingId);
+        ListingEntity entity;
+        if (prospectOnly) {
+            requireReadPermission();
+            entity = listingDomainService.findProspectListing(listingId);
+            if (entity == null) return null;
+            requireOwner(entity, "listing.read", "listing.read.all");
+        } else {
+            entity = requireOwnedListingForRead(listingId);
+        }
         requireReadable(entity, currentReader());
         return toDetail(entity);
     }
@@ -495,11 +512,21 @@ public class ListingManagementServiceImpl implements ListingManagementService {
      */
     @Override
     public List<ListingDTO> searchListingSummaries(String keyword) {
+        return readListingSummaries(keyword, false);
+    }
+
+    @Override
+    public List<ListingDTO> searchProspectSummaries(String keyword) {
+        return readListingSummaries(keyword, true);
+    }
+
+    private List<ListingDTO> readListingSummaries(String keyword, boolean prospectOnly) {
         ListingQueryRequest query = authorizedSummaryQuery(new ListingQueryRequest(keyword, null, null,
                 null, null, null, null, null));
         currentReader();
-        var rows = listingDomainService.search(new ListingQueryRequest(keyword, ListingStatusEnum.ON_SALE.name(),
-                query.brokerId(), null, null, null, null, null));
+        var onSale = new ListingQueryRequest(keyword, ListingStatusEnum.ON_SALE.name(),
+                query.brokerId(), null, null, null, null, null);
+        var rows = prospectOnly ? listingDomainService.searchProspects(onSale) : listingDomainService.search(onSale);
         var current = currentReader();
         List<ListingDTO> result = new java.util.ArrayList<>();
         for (ListingEntity row : rows) {
@@ -522,9 +549,18 @@ public class ListingManagementServiceImpl implements ListingManagementService {
      */
     @Override
     public ListingDTO getListingSummary(Long listingId) {
+        return readListingSummary(listingId, false);
+    }
+
+    @Override
+    public ListingDTO getProspectSummary(Long listingId) {
+        return readListingSummary(listingId, true);
+    }
+
+    private ListingDTO readListingSummary(Long listingId, boolean prospectOnly) {
         requireReadPermission();
         var principal = currentReader();
-        ListingEntity entity = listingDomainService.getById(listingId);
+        ListingEntity entity = prospectOnly ? listingDomainService.findProspectListing(listingId) : listingDomainService.getById(listingId);
         var current = currentReader();
         if (!principal.userId().equals(current.userId())) {
             throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.AUTHENTICATION_FAILED);
