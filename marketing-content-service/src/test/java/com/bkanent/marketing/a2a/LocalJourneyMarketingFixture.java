@@ -69,7 +69,8 @@ class LocalJourneyMarketingFixture {
                 INSERT INTO marketing_department_channel_grant
                   (account_id,actor_user_id,operation,binding_version,assigned_by) VALUES (?,42,'PUBLISH',?,1)
                 """, ACCOUNT.accountId(), ACCOUNT.version());
-        return new LocalPublicationChannel(Files.createDirectory(work.resolve("staging")), approved, artifacts);
+        return new LocalPublicationChannel(Files.createDirectory(work.resolve("staging")), approved, artifacts,
+                () -> Files.isRegularFile(work.resolve("channel-timeout")));
     }
 
     @Bean
@@ -137,13 +138,25 @@ class LocalJourneyMarketingFixture {
             var result = (com.fasterxml.jackson.databind.node.ObjectNode) drafts.get();
             var attempts = result.putArray("attempts");
             jdbc.query("""
-                    SELECT a.attempt_id,a.receipt_id,a.content_id,a.content_revision,a.content_hash,a.status,w.run_id
+                    SELECT a.attempt_id,a.receipt_id,a.content_id,a.content_revision,a.content_hash,a.status,a.attempt_version,w.run_id
                     FROM marketing_publication_delivery_attempt a JOIN marketing_publication_workflow w ON w.task_id=a.task_id
                     """, row -> {
                 attempts.addObject().put("attemptId", row.getString("attempt_id")).put("receiptId", row.getString("receipt_id"))
                         .put("contentId", row.getString("content_id")).put("revision", row.getLong("content_revision"))
                         .put("contentHash", row.getString("content_hash")).put("status", row.getString("status"))
-                        .put("runId", row.getString("run_id"));
+                        .put("attemptVersion", row.getLong("attempt_version")).put("runId", row.getString("run_id"));
+            });
+            var corrections = result.putArray("corrections");
+            jdbc.query("""
+                    SELECT c.correction_id,c.attempt_id,c.previous_status,c.decision,c.operator_user_id,c.reason,
+                           r.attempt_id AS resend_id
+                    FROM marketing_publication_delivery_correction c
+                    LEFT JOIN marketing_publication_delivery_resend r ON r.correction_id=c.correction_id
+                    """, row -> {
+                corrections.addObject().put("correctionId", row.getString("correction_id"))
+                        .put("attemptId", row.getString("attempt_id")).put("previousStatus", row.getString("previous_status"))
+                        .put("decision", row.getString("decision")).put("operatorUserId", row.getString("operator_user_id"))
+                        .put("reason", row.getString("reason")).put("resendAttemptId", row.getString("resend_id"));
             });
             var payloads = result.putArray("payloads");
             for (var submission : channel.submissions()) {

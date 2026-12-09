@@ -1,0 +1,21 @@
+# 房源营销切换与回退验收（OpenSpec 5.2）
+
+本清单区分静态清单校验、隔离 MySQL 演练和目标环境验收。通过前一项不代表后一项通过。演练使用合成账号与可追溯的同一房源；真实渠道测试另属 4.4，不能用生产账号或真实发帖代替回归。
+
+## 迁移前
+
+- 记录目标环境、基线提交、待上线提交、五个服务（Auth、Gateway、Agent、Listing、Marketing） 的实际镜像版本、有效配置及数据库版本。用隔离克隆和验证过可还原的备份演练，比例未知的历史数据不得直接填为已审批。
+- 先关实际渠道登录和投递（`marketing.campaign.xiaohongshu.login.enabled` / `marketing.campaign.xiaohongshu.delivery.enabled`），隔离期间关闭失权处置与通知（`marketing.publication-loss.worker-enabled` / `marketing.publication-loss.notices-enabled`）；目标环境配置以实际启动值为准。
+- 转记合成样本的房源 ID、旧价流水、送审申请及结果、营销内容 ID/修订/摘要、计划引用及各投递尝试 ID。样本包含旧在售房源、已完成和待审的旧记录、缺确切修订的历史发布资料及一条结果未知尝试；不能用“没有历史数据”的空库替代兼容验收。
+
+## 迁移与重新读取
+
+| 检查点 | 操作 | 通过证据 |
+| --- | --- | --- |
+| 清单静态校验 | `python3 scripts/deploy/test_init_manifest.py`；分别运行 `bash scripts/deploy/run-init-manifest.sh --mode fresh --dry-run` 和 `--mode upgrade --dry-run` | 版本、用途、目标库、SQL 与检查文件 SHA 正确。此步骤不连接 MySQL。 |
+| 空库与旧库升级 | 隔离空库使用 `docker/mysql/compose.init-check.yml`；对旧基线备份克隆用同一受管 runner 的 upgrade 模式，重复执行 upgrade | 真实 MySQL 通过全部适用 schema checks，迁移台账一致；第二次不重放已经应用的 SQL；原记录数量、ID 和关键字段一致。 |
+| 历史兼容 | 用升级后的 API 读旧房源、上架和营销历史；使用该用户的原请求精确重放，另用无权账号读取 | 原状态和版本准确；无权限不返回历史。不把旧记录提升为可发布批准；缺少确切已审版本须重新审核和独立确认，旧发布入口不得绕过。 |
+| 重启 | 保持数据库和下游渠道替身，依次重启 Listing、Marketing、Agent；刷新同一任务，重放原请求 | 同 ID、版本、金额、结果和回执；已发送数不增加；未确认任务继续等待；结果未知必须人工核对，不能因重启自动重发。 |
+| 回退 | 关闭新写入入口和相关调度后，回退应用制品与相匹配的 Auth/Gateway 签发版本；先在隔离克隆验证；保留新增表、历史行和迁移台账 | 旧基线的兼容读取和业务冒烟通过，期间没有投递；重新启用新制品后，核对新旧历史及未知回执均未变化。不能安全运行旧制品时停写并保留数据库，不能以删表或覆盖在线数据库充当回退。 |
+
+执行后记录服务/数据库版本、迁移清单、脱敏的 ID/版本与前后读回对照、每个目标的替身调用次数、重启和回退日志。只运行了静态检查，或只重建了协调器，不得勾选 5.2。变更逻辑见 [LR-197](../logic-rationale.md#lr-197-上架申请审核草稿自审与发布确认各自绑定业务版本)；同房源业务试验见 [5.1 本地联验](listing-marketing-journey.md)。

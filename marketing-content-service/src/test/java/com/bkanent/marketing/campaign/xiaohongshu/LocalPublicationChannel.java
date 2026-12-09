@@ -26,6 +26,11 @@ public final class LocalPublicationChannel {
 
     public LocalPublicationChannel(Path directory, ApprovedPublicationContent approved, ReviewedImageArtifacts artifacts)
             throws IOException {
+        this(directory, approved, artifacts, () -> false);
+    }
+
+    public LocalPublicationChannel(Path directory, ApprovedPublicationContent approved, ReviewedImageArtifacts artifacts,
+                                   java.util.function.BooleanSupplier timeoutAfterInvocation) throws IOException {
         Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));
         var transport = new XiaohongshuLoginTransport(PLATFORM_USER, ZoneOffset.UTC, Clock.systemUTC(),
                 (operation, body, protocol, session) -> switch (operation) {
@@ -46,6 +51,9 @@ public final class LocalPublicationChannel {
                         var images = new ArrayList<byte[]>();
                         for (var path : args.path("images")) images.add(Files.readAllBytes(Path.of(path.textValue())));
                         submissions.add(new Submission(args.path("title").textValue(), args.path("content").textValue(), images));
+                        if (timeoutAfterInvocation.getAsBoolean()) {
+                            throw new java.net.SocketTimeoutException("synthetic timeout after tool invocation");
+                        }
                         var result = JSON.createObjectNode();
                         result.putArray("content").addObject().put("type", "text").put("text",
                                 "内容发布成功: &{Title:标题 Content:正文 Images:" + images.size() + " AtUsers:[] Status:发布完成}");
