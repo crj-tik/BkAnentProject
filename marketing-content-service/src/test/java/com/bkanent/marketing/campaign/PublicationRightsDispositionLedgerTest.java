@@ -351,6 +351,83 @@ class PublicationRightsDispositionLedgerTest {
         mvc.perform(signedRead(list, 22, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
     }
 
+    @Test
+    void signedWaitingPlansSeparateLoginFromConfirmationAndRecheckRightsWithoutCallingChannel() throws Exception {
+        migration("workflow");
+        Path imageUpdate = Path.of("sql/migrations/20261205_marketing_publication_image_update.sql");
+        if (!Files.isRegularFile(imageUpdate)) imageUpdate = Path.of("..").resolve(imageUpdate);
+        new ResourceDatabasePopulator(new FileSystemResource(imageUpdate)).execute(database);
+        jdbc.execute("""
+                CREATE TABLE marketing_draft_image_publication (image_uuid CHAR(36) PRIMARY KEY,
+                    image_revision BIGINT NOT NULL,image_hash CHAR(64) NOT NULL)
+                """);
+        jdbc.update("INSERT INTO marketing_draft_image_publication VALUES (?,7,?)", IMAGE, IMAGE_HASH);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (?,21,'PUBLISH',1,1,1),(?,22,'PUBLISH',1,1,1)
+                """, EXTERNAL_ACCOUNT, EXTERNAL_ACCOUNT);
+        String right = right(EXTERNAL_ACCOUNT, IMAGE, APPROVED, null);
+        var now = System.currentTimeMillis();
+        seedWaitingPlan("confirm", "WAITING_CONFIRM", now + 600000, right, true);
+        seedWaitingPlan("login", "WAITING_LOGIN", now + 600000, right, true);
+        seedWaitingPlan("expired", "WAITING_CONFIRM", now - 10000, right, true);
+        seedWaitingPlan("legacy", "WAITING_CONFIRM", now + 600000, right, false);
+
+        var mapper = new ObjectMapper();
+        var authority = new DepartmentPublicationAuthority(jdbc, mapper);
+        var query = new PublicationWaitingQuery(jdbc, authority, mapper);
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var filter = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                java.util.Map.of("fixture-auth", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                        new com.bkanent.marketing.controller.PublicationWaitingController(query))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
+        var http = org.springframework.test.web.servlet.result.MockMvcResultMatchers.status();
+        var path = "/marketing/publication/waiting-plans?accountId=" + EXTERNAL_ACCOUNT;
+        var match = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items");
+        mvc.perform(signedRead(path, 99, 8, keys)).andExpect(http.isForbidden());
+        mvc.perform(signedRead(path, 21, 9, keys)).andExpect(http.isForbidden());
+        mvc.perform(signedRead(path, 22, 8, keys)).andExpect(http.isOk()).andExpect(match.isEmpty());
+        var one = mvc.perform(signedRead(path + "&limit=1", 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Cache-Control", "no-store"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(one).doesNotContain("sensitive-qr", "private-session", "rightIds");
+        var first = mapper.readTree(one).path("data");
+        assertThat(first.at("/items/0/status").asText()).isEqualTo("WAITING_CONFIRM");
+        assertThat(first.path("nextAfter").asText()).isEqualTo("confirm");
+        var following = mvc.perform(signedRead(path + "&after=confirm", 21, 8, keys)).andExpect(http.isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(mapper.readTree(following).at("/data/items/0/status").asText()).isEqualTo("WAITING_LOGIN");
+
+        jdbc.update("UPDATE marketing_publication_right SET revoked_at=? WHERE right_id=?", Timestamp.from(LOST), right);
+        // A replacement grant does not revive the frozen right of an old plan.
+        right(EXTERNAL_ACCOUNT, IMAGE, LOST.plusSeconds(1), null);
+        var changed = mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(mapper.readTree(changed).at("/data/items").valueStream().map(row -> row.path("status").asText()).toList())
+                .containsExactly("RECHECK_REQUIRED", "RECHECK_REQUIRED");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow_receipt", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+
+        attempt(21, EXTERNAL_ACCOUNT, "already-attempted", 1, "OUTCOME_UNKNOWN");
+        mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isOk()).andExpect(match.isEmpty());
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isForbidden());
+    }
+
+    private void seedWaitingPlan(String id, String stage, long expires, String right, boolean normalized) {
+        jdbc.update("""
+                INSERT INTO marketing_publication_workflow(task_id,actor_user_id,department_id,run_id,session_id,stage,
+                  frozen_state_json,wait_json,expires_ms) VALUES (?,21,8,?,'private-session',?,?,?,?)
+                """, id, "run-" + id, stage, "{\"rightIds\":[\"" + right + "\"]}", "{\"qrRef\":\"sensitive-qr\"}", expires);
+        if (!normalized) return;
+        jdbc.update("""
+                INSERT INTO marketing_publication_plan_image_ref(task_id,image_uuid,image_revision,image_hash,content_id,
+                  content_revision,content_hash,actor_user_id,department_id,platform,account_id,binding_version,
+                  plan_id,plan_version,snapshot_hash) VALUES (?,?,7,?,'draft',3,?,21,8,'XIAOHONGSHU',?,1,?,1,?)
+                """, id, IMAGE, IMAGE_HASH, CONTENT_HASH, EXTERNAL_ACCOUNT, "plan-" + id, "c".repeat(64));
+    }
+
     private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signedRead(String url, long actor,
             long department, java.security.KeyPair keys) {
         var uri = java.net.URI.create(url);

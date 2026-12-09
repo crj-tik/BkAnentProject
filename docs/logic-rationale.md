@@ -2327,6 +2327,8 @@
 
 **本人已核实未发且未关联后续尝试（2026-12-09）**：`GET /marketing/publication/unlinked-not-published` 仅从确切尝试的未发纠正和原回执投影；有任何新尝试关联该纠正即不再列出，不能因为新尝试失败而复用旧确认。证据冲突时不显示为未发工作；列表本身不证明有可执行计划，不代替权限、当前图版或新人工确认。
 
+**本人首次发布待确认／待扫码清单（2026-12-09）**：`GET /marketing/publication/waiting-plans` 取 Marketing 自身的持久等待阶段与确切冻结引用，用本人、当前账户绑定、期限和同方案账号下无投递尝试过滤。当前图版或冻结许可发生变化只显示需重新核对；不读二维码、不联系渠道、不延长待办、也不授权执行。旧计划缺确切引用、关联重发等不冒充首次发布待办。
+
 **代码位置**：迁移 1120、`DepartmentPublicationReviewService.markPublished`、`PublicationTargetHistory`、`SupervisedPublicationCoordinator` 的 `PUBLISHED_VERIFIED` 投影。外部 ID 只作为业务证据，不解析网址、不调用渠道验证。
 
 **关联**：LR-223、LR-227、LR-239、KI-336，OpenSpec 4.8。
