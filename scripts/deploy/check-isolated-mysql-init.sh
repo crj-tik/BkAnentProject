@@ -710,6 +710,38 @@ SQL
     [ "$trade_correction" = "$(printf '1\n0\n0\n0')" ] || { echo 'Draft remediation did not keep its original finding separate from the new revision' >&2; exit 1; }
     printf '%s\n' 'Verified trade draft correction links the exact finding without copying images or approvals.'
 fi
+if grep -Fxq 'customer-temporary-buyer-authorization-20261209-v1' <<<"$expected"; then
+    temporary_buyers="$(mysql <<'SQL'
+START TRANSACTION;
+SET @contact = UNHEX(SHA2(UUID(),256));
+SET @own_ref = UUID();
+SET @other_ref = UUID();
+SET @command = UUID();
+INSERT INTO bk_customer.customer_temporary_buyer_person VALUES (@contact);
+INSERT INTO bk_customer.customer_temporary_buyer_person VALUES (@contact)
+ON DUPLICATE KEY UPDATE contact_lookup_key=contact_lookup_key;
+INSERT INTO bk_customer.customer_temporary_buyer_owner VALUES (@own_ref,@contact,21,41,100);
+INSERT INTO bk_customer.customer_temporary_buyer_owner VALUES (UUID(),@contact,21,41,200)
+ON DUPLICATE KEY UPDATE buyer_ref=buyer_ref;
+INSERT INTO bk_customer.customer_temporary_buyer_owner VALUES (@other_ref,@contact,22,42,300);
+INSERT INTO bk_customer.customer_temporary_buyer_receipt VALUES (21,@command,@own_ref);
+INSERT INTO bk_customer.customer_temporary_buyer_receipt VALUES (21,@command,@own_ref)
+ON DUPLICATE KEY UPDATE buyer_ref=buyer_ref;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_buyer_person WHERE contact_lookup_key=@contact;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_buyer_owner WHERE contact_lookup_key=@contact;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_buyer_owner WHERE buyer_ref=@own_ref AND owner_user_id=22;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_buyer_receipt r
+JOIN bk_customer.customer_temporary_buyer_owner o USING (buyer_ref,owner_user_id)
+WHERE r.request_id=@command AND o.buyer_ref=@own_ref AND o.owner_user_id=21 AND o.verified_ms=100;
+SELECT COUNT(*) FROM bk_auth.auth_role_permission WHERE permission_code IN
+    ('customer.temporary-buyer.read.own','customer.temporary-buyer.verify.own');
+ROLLBACK;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_buyer_person WHERE contact_lookup_key=@contact;
+SQL
+)"
+    [ "$temporary_buyers" = "$(printf '1\n2\n0\n1\n0\n0')" ] || { echo 'Temporary buyer ownership/receipt probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified one temporary contact, independent owner references and rollback without default permission grants.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"
