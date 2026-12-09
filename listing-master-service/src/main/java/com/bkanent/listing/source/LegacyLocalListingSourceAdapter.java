@@ -69,6 +69,32 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
         return new ListingSourcePage(snapshots, next);
     }
 
+    /** In-sale and owner filters are SQL predicates before the page limit, not post-page visibility trimming. */
+    ListingSourcePage searchForSaleMarketingCandidates(String cursor, int limit, ListingAccessScope scope) {
+        Long afterId = decodeCursor(cursor);
+        var query = workflowFactsQuery().eq(ListingEntity::getDeleted, 0).gt(afterId != null, ListingEntity::getId, afterId)
+                .ge(ListingEntity::getVersion, 0)
+                .and(price -> price.gt(ListingEntity::getAskingPriceYuan, 0)
+                        .or(legacy -> legacy.isNull(ListingEntity::getAskingPriceYuan)
+                                .gt(ListingEntity::getTotalPrice, 0)));
+        requireOnSaleScope(query, scope);
+        query.orderByAsc(ListingEntity::getId).last("limit " + (limit + 1));
+        var rows = select(query);
+        boolean more = rows.size() > limit;
+        var items = rows.stream().limit(limit).map(entity -> {
+            if (!"ON_SALE".equals(entity.getStatus())) throw new IllegalArgumentException("Unexpected candidate status");
+            return workflowFacts(new ListingRef(SOURCE, String.valueOf(entity.getId())), entity);
+        }).toList();
+        return new ListingSourcePage(items, more ? encodeCursor(rows.get(limit - 1).getId()) : null);
+    }
+
+    private static LambdaQueryWrapper<ListingEntity> workflowFactsQuery() {
+        return new LambdaQueryWrapper<ListingEntity>()
+                .select(ListingEntity::getId, ListingEntity::getTitle, ListingEntity::getLayout, ListingEntity::getArea,
+                        ListingEntity::getAskingPriceYuan, ListingEntity::getTotalPrice, ListingEntity::getStatus,
+                        ListingEntity::getVersion);
+    }
+
     @Override
     public List<ListingSnapshotBatchReadItem> batchRead(ListingSnapshotBatchReadRequest request,
                                                        ListingAccessScope scope) {
@@ -135,14 +161,14 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
     ListingSnapshotBatchReadItem readWorkflowSnapshot(ListingRef ref, ListingAccessScope scope) {
         Long id = localId(ref);
         if (id == null) return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.NOT_ACCESSIBLE, null);
-        LambdaQueryWrapper<ListingEntity> query = new LambdaQueryWrapper<>();
-        query.select(ListingEntity::getId, ListingEntity::getTitle, ListingEntity::getLayout, ListingEntity::getArea,
-                        ListingEntity::getAskingPriceYuan, ListingEntity::getTotalPrice, ListingEntity::getStatus,
-                        ListingEntity::getVersion)
-                .eq(ListingEntity::getId, id).eq(ListingEntity::getDeleted, 0);
+        var query = workflowFactsQuery().eq(ListingEntity::getId, id).eq(ListingEntity::getDeleted, 0);
         requireOnSaleScope(query, scope);
         ListingEntity entity = select(query).stream().findFirst().orElse(null);
         if (entity == null) return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.NOT_ACCESSIBLE, null);
+        return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.CURRENT, workflowFacts(ref, entity));
+    }
+
+    private ListingSourceSnapshot workflowFacts(ListingRef ref, ListingEntity entity) {
         if (entity.getVersion() == null || entity.getVersion() < 0) {
             throw new IllegalArgumentException("Invalid listing row version");
         }
@@ -154,9 +180,8 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
                 ListingSourceSnapshotFactory.decimal(entity.getArea()),
                 ListingSourceSnapshotFactory.yuan(ListingConverter.askingPriceYuan(entity)), attributes, List.of());
         String revision = "listing-v" + entity.getVersion();
-        ListingSourceSnapshot snapshot = ListingSourceSnapshotFactory.create(ref, revision, Instant.now(),
+        return ListingSourceSnapshotFactory.create(ref, revision, Instant.now(),
                 ListingDataMode.UNKNOWN, properties.getDatasetId(), facts);
-        return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.CURRENT, snapshot);
     }
 
     private static void requireOnSaleScope(LambdaQueryWrapper<ListingEntity> query, ListingAccessScope scope) {
