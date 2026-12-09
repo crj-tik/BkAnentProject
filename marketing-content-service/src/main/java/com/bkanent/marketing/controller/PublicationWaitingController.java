@@ -22,4 +22,13 @@ public class PublicationWaitingController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .body(ApiResponse.ok(waiting.forAccount(accountId, after, limit)));
     }
+
+    @GetMapping("/marketing/publication/waiting-resend-plans")
+    public ResponseEntity<ApiResponse<PublicationWaitingQuery.Page>> waitingResend(
+            @RequestParam(name = "accountId") long accountId,
+            @RequestParam(name = "after", defaultValue = "") String after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(waiting.forResendAccount(accountId, after, limit)));
+    }
 }

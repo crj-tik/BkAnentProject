@@ -2331,6 +2331,8 @@
 
 **新重发计划的原核对关联（2026-12-09）**：迁移 1250 把通过原核对验权的重发任务和确切未发纠正记录连接起来，随新版计划、确切图版和待确认回执同一事务提交。不用旧 JSON 回填，记录不是关联的新投递尝试，也没有确认或发稿。旧待办继续按原路径恢复，不因本表尚无记录而绕过或改变原验证。
 
+**本人关联重发待办（2026-12-09）**：`GET /marketing/publication/waiting-resend-plans` 与首次发布分开。原因是未确认的重发有历史尝试，不能沿用首次发布的「无尝试」条件，也不能从任意旧回执推断重发意图。按 `PublicationWaitingQuery` 的持久关联、原办理人与当前账号权限、未过期冻结和同方案账号的投递历史分页；同一原核对已派生尝试、其他未解决尝试或可信正向核实均先排除。历史重发关联不猜补；只返回核对编号和待办元数据，图版／许可失配只提示重新核对，不读取二维码、不确认、不移交。关联 OpenSpec 4.7。
+
 **代码位置**：迁移 1120、`DepartmentPublicationReviewService.markPublished`、`PublicationTargetHistory`、`SupervisedPublicationCoordinator` 的 `PUBLISHED_VERIFIED` 投影。外部 ID 只作为业务证据，不解析网址、不调用渠道验证。
 
 **关联**：LR-223、LR-227、LR-239、KI-336，OpenSpec 4.8。

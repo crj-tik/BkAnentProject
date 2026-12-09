@@ -353,20 +353,7 @@ class PublicationRightsDispositionLedgerTest {
 
     @Test
     void signedWaitingPlansSeparateLoginFromConfirmationAndRecheckRightsWithoutCallingChannel() throws Exception {
-        migration("workflow");
-        Path imageUpdate = Path.of("sql/migrations/20261205_marketing_publication_image_update.sql");
-        if (!Files.isRegularFile(imageUpdate)) imageUpdate = Path.of("..").resolve(imageUpdate);
-        new ResourceDatabasePopulator(new FileSystemResource(imageUpdate)).execute(database);
-        jdbc.execute("""
-                CREATE TABLE marketing_draft_image_publication (image_uuid CHAR(36) PRIMARY KEY,
-                    image_revision BIGINT NOT NULL,image_hash CHAR(64) NOT NULL)
-                """);
-        jdbc.update("INSERT INTO marketing_draft_image_publication VALUES (?,7,?)", IMAGE, IMAGE_HASH);
-        jdbc.update("""
-                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
-                VALUES (?,21,'PUBLISH',1,1,1),(?,22,'PUBLISH',1,1,1)
-                """, EXTERNAL_ACCOUNT, EXTERNAL_ACCOUNT);
-        String right = right(EXTERNAL_ACCOUNT, IMAGE, APPROVED, null);
+        String right = waitingFixture();
         var now = System.currentTimeMillis();
         seedWaitingPlan("confirm", "WAITING_CONFIRM", now + 600000, right, true);
         seedWaitingPlan("login", "WAITING_LOGIN", now + 600000, right, true);
@@ -374,14 +361,8 @@ class PublicationRightsDispositionLedgerTest {
         seedWaitingPlan("legacy", "WAITING_CONFIRM", now + 600000, right, false);
 
         var mapper = new ObjectMapper();
-        var authority = new DepartmentPublicationAuthority(jdbc, mapper);
-        var query = new PublicationWaitingQuery(jdbc, authority, mapper);
         var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-        var filter = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
-                java.util.Map.of("fixture-auth", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
-        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
-                        new com.bkanent.marketing.controller.PublicationWaitingController(query))
-                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
+        var mvc = waitingMvc(mapper, keys);
         var http = org.springframework.test.web.servlet.result.MockMvcResultMatchers.status();
         var path = "/marketing/publication/waiting-plans?accountId=" + EXTERNAL_ACCOUNT;
         var match = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items");
@@ -413,6 +394,121 @@ class PublicationRightsDispositionLedgerTest {
         mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isOk()).andExpect(match.isEmpty());
         jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
         mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isForbidden());
+    }
+
+    @Test
+    void signedWaitingResendsRespectExactOriginalOutcomeAndDoNotCreateAnAttempt() throws Exception {
+        String right = waitingFixture();
+        applyMigration("20261205_marketing_publication_verification.sql");
+        long expiry = System.currentTimeMillis() + 600000;
+        for (String id : List.of("active", "a-expired", "a-old", "a-foreign", "a-stale", "scan")) {
+            seedWaitingPlan(id, id.equals("scan") ? "WAITING_LOGIN" : "WAITING_CONFIRM",
+                    id.equals("a-expired") ? expiry - 700000 : expiry, right, true);
+        }
+        String original = attempt(21, EXTERNAL_ACCOUNT, "original", 1, "OUTCOME_UNKNOWN");
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET content_revision=2 WHERE attempt_id=?", original);
+        String correction = correct(original);
+        jdbc.update("UPDATE marketing_publication_delivery_correction SET previous_status='OUTCOME_UNKNOWN' WHERE correction_id=?",
+                correction);
+        String foreign = attempt(22, EXTERNAL_ACCOUNT, "different-publisher", 1, "SUCCEEDED");
+        String foreignCorrection = correct(foreign);
+        String stale = attempt(21, EXTERNAL_ACCOUNT, "old-binding", 1, "SUCCEEDED");
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET binding_version=2 WHERE attempt_id=?", stale);
+        String staleCorrection = correct(stale);
+        for (String id : List.of("active", "a-expired", "scan")) {
+            jdbc.update("INSERT INTO marketing_publication_resend_origin VALUES (?,?)", id, correction);
+        }
+        jdbc.update("INSERT INTO marketing_publication_resend_origin VALUES ('a-foreign',?)", foreignCorrection);
+        jdbc.update("INSERT INTO marketing_publication_resend_origin VALUES ('a-stale',?)", staleCorrection);
+
+        var mapper = new ObjectMapper();
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var mvc = waitingMvc(mapper, keys);
+        var http = org.springframework.test.web.servlet.result.MockMvcResultMatchers.status();
+        var match = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items");
+        var path = "/marketing/publication/waiting-resend-plans?accountId=" + EXTERNAL_ACCOUNT;
+        mvc.perform(signedRead(path, 99, 8, keys)).andExpect(http.isForbidden());
+        mvc.perform(signedRead(path, 21, 9, keys)).andExpect(http.isForbidden());
+        mvc.perform(signedRead(path, 22, 8, keys)).andExpect(http.isOk()).andExpect(match.isEmpty());
+        mvc.perform(signedRead("/marketing/publication/waiting-plans?accountId=" + EXTERNAL_ACCOUNT, 21, 8, keys))
+                .andExpect(http.isOk()).andExpect(match.isEmpty());
+        var page = mvc.perform(signedRead(path + "&limit=1", 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Cache-Control", "no-store"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(page).doesNotContain("sensitive-qr", "private-session", "confirmed missing", "rightIds");
+        var data = mapper.readTree(page).path("data");
+        assertThat(data.at("/items/0/status").asText()).isEqualTo("WAITING_CONFIRM");
+        assertThat(data.at("/items/0/correctionId").asText()).isEqualTo(correction);
+        assertThat(data.at("/items/0/contentRevision").asLong()).isEqualTo(3);
+        assertThat(data.path("nextAfter").asText()).isEqualTo("active");
+        mvc.perform(signedRead(path + "&after=active", 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].status")
+                        .value("WAITING_LOGIN"));
+
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=8");
+        mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].status")
+                        .value("RECHECK_REQUIRED"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow_receipt", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_resend", Integer.class)).isZero();
+        assertThat(attemptStatus(original)).isEqualTo("OUTCOME_UNKNOWN");
+
+        String positive = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_verification(verification_id,attempt_id,attempt_version,previous_status,
+                    operator_user_id,task_id,message_id,reason,external_publish_id)
+                VALUES (?,?,2,'OUTCOME_UNKNOWN',21,?,'verify','synthetic evidence','synthetic-post')
+                """, positive, original, positive);
+        mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isOk()).andExpect(match.isNotEmpty());
+        jdbc.update("UPDATE marketing_publication_delivery_verification SET attempt_version=3 WHERE verification_id=?", positive);
+        mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isOk()).andExpect(match.isEmpty());
+        jdbc.update("DELETE FROM marketing_publication_delivery_verification WHERE verification_id=?", positive);
+        String newer = attempt(21, EXTERNAL_ACCOUNT, "other-revision", 1, "FAILED");
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET content_revision=4 WHERE attempt_id=?", newer);
+        mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isOk()).andExpect(match.isEmpty());
+        String newerCorrection = correct(newer);
+        jdbc.update("UPDATE marketing_publication_delivery_correction SET previous_status='FAILED' WHERE correction_id=?",
+                newerCorrection);
+        mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isOk()).andExpect(match.isNotEmpty());
+        jdbc.update("INSERT INTO marketing_publication_delivery_resend VALUES (?,?,?)", correction, newer, CONTENT_HASH);
+        mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isOk()).andExpect(match.isEmpty());
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isForbidden());
+    }
+
+    private void applyMigration(String filename) {
+        Path path = Path.of("sql/migrations").resolve(filename);
+        if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
+        new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
+    }
+
+    private String waitingFixture() {
+        migration("workflow");
+        applyMigration("20261209_marketing_publication_resend_origin.sql");
+        Path imageUpdate = Path.of("sql/migrations/20261205_marketing_publication_image_update.sql");
+        if (!Files.isRegularFile(imageUpdate)) imageUpdate = Path.of("..").resolve(imageUpdate);
+        new ResourceDatabasePopulator(new FileSystemResource(imageUpdate)).execute(database);
+        jdbc.execute("""
+                CREATE TABLE marketing_draft_image_publication (image_uuid CHAR(36) PRIMARY KEY,
+                    image_revision BIGINT NOT NULL,image_hash CHAR(64) NOT NULL)
+                """);
+        jdbc.update("INSERT INTO marketing_draft_image_publication VALUES (?,7,?)", IMAGE, IMAGE_HASH);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (?,21,'PUBLISH',1,1,1),(?,22,'PUBLISH',1,1,1)
+                """, EXTERNAL_ACCOUNT, EXTERNAL_ACCOUNT);
+        return right(EXTERNAL_ACCOUNT, IMAGE, APPROVED, null);
+    }
+
+    private org.springframework.test.web.servlet.MockMvc waitingMvc(ObjectMapper mapper, java.security.KeyPair keys) {
+        var authority = new DepartmentPublicationAuthority(jdbc, mapper);
+        var query = new PublicationWaitingQuery(jdbc, authority, mapper);
+        var filter = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                java.util.Map.of("fixture-auth", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        return org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                        new com.bkanent.marketing.controller.PublicationWaitingController(query))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
     }
 
     private void seedWaitingPlan(String id, String stage, long expires, String right, boolean normalized) {
