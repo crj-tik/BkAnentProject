@@ -155,6 +155,33 @@ public class RootDerivativeDraftService {
         return new PrivateDraftPage(page, items.size() > limit ? page.get(page.size() - 1).image().imageUuid() : null);
     }
 
+    /** Own frozen first publications and their private working heads are two independent references. */
+    @Transactional(readOnly = true)
+    public PublishedDraftPage publishedInventory(UUID after, int limit) {
+        long creator = actor();
+        if (limit < 1 || limit > 50) throw invalid();
+        var items = jdbc.query("""
+                SELECT d.image_uuid,d.creator_id,p.publication_id,p.content_hash AS published_hash,
+                       COALESCE(e.image_revision,1) AS current_revision,
+                       COALESCE(e.content_hash,d.content_hash) AS current_hash
+                FROM marketing_root_derivative_draft d
+                JOIN marketing_root_derivative_publication p ON p.image_uuid=d.image_uuid AND p.content_hash=d.content_hash
+                LEFT JOIN marketing_root_derivative_edit e ON e.image_uuid=d.image_uuid AND e.image_revision=(
+                    SELECT MAX(x.image_revision) FROM marketing_root_derivative_edit x WHERE x.image_uuid=d.image_uuid
+                )
+                WHERE d.creator_id=? AND d.image_uuid>?
+                ORDER BY d.image_uuid LIMIT ?
+                """, (rs, row) -> {
+            UUID id = UUID.fromString(rs.getString("image_uuid"));
+            return new PublishedDraftEntry(Long.toString(rs.getLong("creator_id")), UUID.fromString(rs.getString("publication_id")),
+                    new ImageRef(id, 1, rs.getString("published_hash")),
+                    new ImageRef(id, rs.getLong("current_revision"), rs.getString("current_hash")));
+        }, creator, after == null ? "" : after.toString(), limit + 1);
+        AuthzRequestScope.requireOperation(WRITE);
+        var page = List.copyOf(items.subList(0, Math.min(limit, items.size())));
+        return new PublishedDraftPage(page, items.size() > limit ? page.get(page.size() - 1).publication().imageUuid() : null);
+    }
+
     @Transactional(readOnly = true)
     public Draft get(UUID id) {
         return owned(id, actor());
@@ -279,6 +306,9 @@ public class RootDerivativeDraftService {
 
     public record PrivateDraftEntry(ImageRef image, String creatorUserId) { }
     public record PrivateDraftPage(List<PrivateDraftEntry> items, UUID nextAfter) { }
+
+    public record PublishedDraftEntry(String creatorUserId, UUID publicationId, ImageRef publication, ImageRef authoringHead) { }
+    public record PublishedDraftPage(List<PublishedDraftEntry> items, UUID nextAfter) { }
 
     public record Restoration(Draft draft, UUID originalDraftUuid, String originalGrantId, String priorRevocationRef) { }
 

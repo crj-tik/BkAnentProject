@@ -521,8 +521,26 @@ class DraftImageLibraryTest {
         call("GET", shelf + "/previews/" + preview, OWNER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY)
                 .andExpect(status().isOk()).andExpect(content().bytes(one));
 
+        String inventory = drafts + "/published-inventory";
+        String ownedPage = get(inventory + "?limit=1", MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].publication.imageUuid").value(id1))
+                .andExpect(jsonPath("$.data.items[0].publication.version").value(1))
+                .andExpect(jsonPath("$.data.items[0].publication.contentHash").value(hash(one)))
+                .andExpect(jsonPath("$.data.items[0].authoringHead.imageUuid").value(id1))
+                .andExpect(jsonPath("$.data.items[0].authoringHead.version").value(2))
+                .andExpect(jsonPath("$.data.items[0].authoringHead.contentHash").value(hash(privateEdit)))
+                .andExpect(jsonPath("$.data.items[0].creatorUserId").value(Long.toString(MEMBER)))
+                .andReturn().getResponse().getContentAsString();
+        get(inventory + "?after=" + id1, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items").isEmpty());
+        get(inventory, OWNER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+        get(inventory, 9L, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+        call("GET", inventory, MEMBER, STORE, List.of(), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isForbidden());
         call("PUT", base + "/grants/" + grant + "/revocation", OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY)
                 .andExpect(status().isOk());
+        get(inventory, MEMBER, STORE).andExpect(status().isOk()).andExpect(content().json(ownedPage));
         derivativeCreate(drafts, "after-revoke", MEMBER, second, grant, use, two).andExpect(status().isForbidden());
         derivativePut(publications + "/" + id2, MEMBER, STORE,
                 json.createObjectNode().put("version", 1).put("contentHash", hash(two)).put("title", "培训海报二"))

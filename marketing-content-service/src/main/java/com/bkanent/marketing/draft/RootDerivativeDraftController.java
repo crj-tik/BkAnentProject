@@ -47,6 +47,13 @@ class RootDerivativeDraftController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.unpublishedInventory(after, limit)));
     }
 
+    @GetMapping("/published-inventory")
+    ResponseEntity<ApiResponse<RootDerivativeDraftService.PublishedDraftPage>> publishedInventory(
+            @RequestParam(name = "after", required = false) UUID after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.publishedInventory(after, limit)));
+    }
+
     @GetMapping("/{id}/restoration")
     ResponseEntity<ApiResponse<RootDerivativeDraftService.Restoration>> restoration(@PathVariable(name = "id") UUID id) {
         var receipt = drafts.restoration(id);
