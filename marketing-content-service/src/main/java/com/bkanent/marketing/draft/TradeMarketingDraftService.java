@@ -404,7 +404,7 @@ public class TradeMarketingDraftService {
         }
     }
 
-    private static ListingMarketingCandidateCheckInput reviewCandidate(DraftView draft, SubmitRequest input) {
+    static ListingMarketingCandidateCheckInput reviewCandidate(DraftView draft, SubmitRequest input) {
         if (draft.revision() != input.revision() || !draft.contentDigest().equals(input.contentDigest())) throw conflict();
         if (!SHOWCASE.equals(draft.marketingUse()) && !CASE.equals(draft.marketingUse())) throw conflict();
         try {
@@ -419,7 +419,7 @@ public class TradeMarketingDraftService {
         }
     }
 
-    private ListingMarketingCandidatePage.Item checkCandidate(ListingMarketingCandidateCheckInput exact) {
+    ListingMarketingCandidatePage.Item checkCandidate(ListingMarketingCandidateCheckInput exact) {
         var checked = candidates.check(exact);
         if (checked == null || !checked.listingRef().equals(exact.listingRef()) || !checked.marketingUse().equals(exact.marketingUse())
                 || !checked.listingVersion().equals(exact.expectedListingVersion()) || !checked.basisRef().equals(exact.expectedBasisRef())) {

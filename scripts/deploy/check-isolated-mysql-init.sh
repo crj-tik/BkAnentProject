@@ -546,6 +546,39 @@ SQL
     [ "$review_decision" = "$(printf '1\n0\n0\n0')" ] || { echo 'Internal decision did not bind exact review or leaked to legacy approval' >&2; exit 1; }
     printf '%s\n' 'Verified trade draft internal decision binds the exact immutable review independently of legacy approval.'
 fi
+if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-image-candidate-20261209-v1' <<<"$expected"; then
+    image_candidate="$(mysql <<'SQL'
+START TRANSACTION;
+SET @draft='mtd-00000000-0000-4000-8000-000000000040';
+SET @candidate='mti-00000000-0000-4000-8000-000000000040';
+SET @batch='00000000-0000-4000-8000-000000000041';
+SET @image='00000000-0000-4000-8000-000000000042';
+SET @item='00000000-0000-4000-8000-000000000043';
+SET @basis=CONCAT('signing-approval:',REPEAT('a',64));
+SET @digest=UNHEX(REPEAT('b',64));
+SET @image_hash=REPEAT('e',64);
+INSERT INTO bk_marketing.marketing_trade_draft VALUES (@draft,42,'legacy-local','11','SHOWCASE',1);
+INSERT INTO bk_marketing.marketing_trade_draft_revision
+VALUES (@draft,1,42,'image-draft',UNHEX(REPEAT('c',64)),'legacy-local','11','SHOWCASE','listing-v5',
+    @basis,'internal','synthetic',@digest,1);
+INSERT INTO bk_marketing.marketing_draft_image_batch(batch_id,owner_user_id) VALUES (@batch,42);
+INSERT INTO bk_marketing.marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
+VALUES (@batch,@item,@image,1,@image_hash);
+INSERT INTO bk_marketing.marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
+VALUES (@image,1,@image_hash,42);
+INSERT INTO bk_marketing.marketing_trade_image_candidate
+VALUES (@candidate,@draft,1,42,'pick-image',UNHEX(REPEAT('d',64)),@digest,@image,1,@image_hash,'SHOWCASE','listing-v5',@basis,2);
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_candidate
+WHERE candidate_id=@candidate AND actor_user_id=42 AND revision=1 AND image_uuid=@image AND image_hash=@image_hash;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_review WHERE draft_id=@draft;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_candidate WHERE candidate_id=@candidate AND actor_user_id=43;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_candidate WHERE candidate_id=@candidate;
+SQL
+)"
+    [ "$image_candidate" = "$(printf '1\n0\n0\n0')" ] || { echo 'Private image candidate was not limited to exact owned draft and edition' >&2; exit 1; }
+    printf '%s\n' 'Verified trade image candidate binds the exact owned draft and generation without granting review or publication.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

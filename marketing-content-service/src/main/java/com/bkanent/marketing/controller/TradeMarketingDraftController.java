@@ -6,6 +6,7 @@ import com.bkanent.common.model.ApiResponse;
 import com.bkanent.common.rag.RagException;
 import com.bkanent.marketing.draft.TradeMarketingDraftService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
+import com.bkanent.marketing.draft.TradeMarketingImageCandidateService;
 import java.io.IOException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -20,15 +21,20 @@ import org.springframework.web.bind.annotation.*;
 public class TradeMarketingDraftController {
     private final TradeMarketingDraftService drafts;
     private final TradeMarketingDraftRecoveryService recovery;
+    private final TradeMarketingImageCandidateService images;
+    private final ObjectReader imageReader;
     private final ObjectReader inputReader;
     private final ObjectReader convertReader;
     private final ObjectReader submitReader;
     private final ObjectReader decisionReader;
 
     public TradeMarketingDraftController(TradeMarketingDraftService drafts, TradeMarketingDraftRecoveryService recovery,
-                                         ObjectMapper mapper) {
+                                         TradeMarketingImageCandidateService images, ObjectMapper mapper) {
         this.drafts = drafts;
         this.recovery = recovery;
+        this.images = images;
+        this.imageReader = mapper.readerFor(TradeMarketingImageCandidateService.Nomination.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.inputReader = mapper.readerFor(TradeMarketingDraftService.SaveRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.convertReader = mapper.readerFor(TradeMarketingDraftService.ConvertRequest.class)
@@ -91,6 +97,19 @@ public class TradeMarketingDraftController {
     public ResponseEntity<ApiResponse<TradeMarketingDraftService.DecisionReceipt>> readDecision(
             @PathVariable(name = "draftId") String id, @PathVariable(name = "revision") long revision) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.readDecision(id, revision)));
+    }
+
+    @PostMapping("/{draftId}/image-candidates")
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.Receipt>> nominateImage(
+            @PathVariable(name = "draftId") String id, @RequestBody JsonNode input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(images.nominate(id, readInput(input, imageReader))));
+    }
+
+    @GetMapping("/{draftId}/image-candidates/{candidateId}")
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.Receipt>> imageCandidate(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "candidateId") String candidate) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(images.read(id, candidate)));
     }
 
     private static <T> T readInput(JsonNode input, ObjectReader reader) {

@@ -165,3 +165,7 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 - `sourceCurrent=false` 表示正在读取旧版的续作，仍可以查看已转草稿及其历史；不表示可以拿旧版新增转换。新建转换必须重新通过原稿当前版本、房源用途及归属验证。
 - `nextAction` 为 `SUBMIT_REVIEW`（POST），`DECIDE_REVIEW`（有权限时 POST），`VIEW_REVIEW`／`VIEW_DECISION`（GET），或 `REVISE_DRAFT`（按当前版本用原保存接口）。用 `draftPath` 查看准确修订后再操作。前端按既有 API 请求字段组装；状态和链接不授权限，也不代替确认。
 - `previousReview` 如存在，只是同一转换根的上一份较旧送审及其决定，不能套给当前修订。无历史决定时只标历史已提交，不标当前待办。接口不读出旧正文、房价、图片、旧审核或发布权限，不接收 runId。Studio 前端需要用原工作里的已验证引用接入。
+
+### 样板或案例的内部 AI 示意图候选
+
+`POST /marketing/drafts/v2/trade/{draftId}/image-candidates` 需要 `{requestId,revision,contentDigest,marketingUse,imageUuid,imageVersion,imageHash}`。仅接受本人当前未送审的稿件、本人无房源及原稿绑定的独立生成初版及图库当前发布指针；不能通过共享、旧原稿图片、编辑上传或传图片地址来用。复核通过只登记候选，不改变正文、送审内容或决定。按 `GET /marketing/drafts/v2/trade/{draftId}/image-candidates/{candidateId}` 可读原回执（并非当前资格）。展示「AI 示意图」和待去识别，不从候选提供像素/预览链接/外发能力。

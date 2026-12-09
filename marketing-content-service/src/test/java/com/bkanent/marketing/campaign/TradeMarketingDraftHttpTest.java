@@ -8,6 +8,7 @@ import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.marketing.controller.TradeMarketingDraftController;
 import com.bkanent.marketing.draft.TradeMarketingDraftService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
+import com.bkanent.marketing.draft.TradeMarketingImageCandidateService;
 import com.bkanent.marketing.service.MarketingCandidateReadClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -67,7 +68,9 @@ class TradeMarketingDraftHttpTest {
         jdbc = new JdbcTemplate(database);
         for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
-                "20261209_marketing_trade_draft_decision.sql")) {
+                "20261209_marketing_trade_draft_decision.sql", "20261204_marketing_draft_image_candidates.sql",
+                "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
+                "20261209_marketing_trade_image_candidate.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -75,7 +78,8 @@ class TradeMarketingDraftHttpTest {
         var client = new MarketingCandidateReadClient("trade-key", SECRET);
         ReflectionTestUtils.setField(client, "listings", listings);
         var service = new TradeMarketingDraftService(jdbc, new DataSourceTransactionManager(database), client, json);
-        mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc), json))
+        mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
+                new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database)), json))
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
                         Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
         when(listings.checkMarketingCandidate(any(), any())).thenAnswer(call -> {
@@ -670,6 +674,132 @@ class TradeMarketingDraftHttpTest {
                                                        List<String> ops, int page) {
         return signed(HttpMethod.GET, PATH + "/from-sale/" + contentId + "/revisions/" + revision + "/conversions",
                 "", actor, ops, "contentHash=" + hash + "&page=" + page + "&pageSize=1");
+    }
+
+    @Test
+    void privateImageCandidateBindsExactIndependentEditionWithoutChangingTheReviewedText() throws Exception {
+        var draft = saved(post(body("image-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        String uuid = image(42, null, null, 1);
+        String input = nomination("pick-image", draft, uuid, "SHOWCASE");
+        var receipt = saved(nominate(id, input, "42"));
+        assertEquals("PRIVATE_CANDIDATE", receipt.path("status").asText());
+        assertEquals("AI 示意图", receipt.path("label").asText());
+        assertTrue(receipt.path("needsDeidentificationReview").asBoolean());
+        assertFalse(receipt.path("publishable").asBoolean(true));
+        assertEquals(draft.path("contentDigest"), receipt.path("contentDigest"));
+        assertEquals(uuid, receipt.path("imageUuid").asText());
+        assertFalse(receipt.has("imageUrl"));
+        assertFalse(receipt.has("reviewId"));
+        assertEquals(receipt, saved(nominate(id, input, "42")));
+        var receiptPath = PATH + "/" + id + "/image-candidates/" + receipt.path("candidateId").asText();
+        assertEquals(receipt, saved(signed(HttpMethod.GET, receiptPath, "", "42", OPS)));
+        mvc.perform(signed(HttpMethod.GET, receiptPath, "", "43", OPS)).andExpect(status().isForbidden());
+        mvc.perform(nominate(id, nomination("wrong-use", draft, uuid, "COMPLETED_CASE"), "42")).andExpect(status().isConflict());
+
+        var text = queued(draft, "review-after-candidate", "42");
+        assertEquals(draft.path("contentDigest"), text.path("contentDigest"));
+        assertFalse(text.has("imageUuid"));
+        mvc.perform(nominate(id, nomination("after-review", draft, image(42, null, null, 1), "SHOWCASE"), "42"))
+                .andExpect(status().isConflict());
+        var newer = saved(post(body("image-case-v2", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        assertEquals(receipt, saved(nominate(id, input, "42")));
+        mvc.perform(nominate(id, nomination("stale-draft", draft, uuid, "SHOWCASE"), "42")).andExpect(status().isConflict());
+        assertFalse(newer.has("imageUuid"));
+        assertEquals(1, count("marketing_trade_image_candidate"));
+        verify(listings, times(4)).checkMarketingCandidate(any(), any());
+    }
+
+    @Test
+    void rawSharedLinkedUnpublishedOrReplacedImagesAreNotEligible() throws Exception {
+        var draft = saved(post(body("image-policy", null, 0, "COMPLETED_CASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        String unshared = image(43, null, null, 1);
+        jdbc.update("INSERT INTO marketing_draft_image_share VALUES (?,'COMPANY',10)", unshared);
+        mvc.perform(nominate(id, nomination("shared", draft, unshared, "COMPLETED_CASE"), "42")).andExpect(status().isForbidden());
+        mvc.perform(nominate(id, nomination("listing-bound", draft, image(42, null, 10L, 1), "COMPLETED_CASE"), "42"))
+                .andExpect(status().isForbidden());
+        mvc.perform(nominate(id, nomination("attached-old", draft, image(42, oldDraft(), 10L, 1), "COMPLETED_CASE"), "42"))
+                .andExpect(status().isForbidden());
+        mvc.perform(nominate(id, nomination("unpublished", draft, image(42, null, null, 0), "COMPLETED_CASE"), "42"))
+                .andExpect(status().isForbidden());
+        mvc.perform(nominate(id, nomination("old-edition", draft, image(42, null, null, 2), "COMPLETED_CASE"), "42"))
+                .andExpect(status().isConflict());
+        var valid = image(42, null, null, 1);
+        mvc.perform(nominate(id, nomination("wrong-hash", draft, valid, "COMPLETED_CASE").replace("a".repeat(64), "b".repeat(64)),
+                "42")).andExpect(status().isConflict());
+        mvc.perform(nominate(id, nomination("injection", draft, valid, "COMPLETED_CASE")
+                .replace("\"requestId\"", "\"imageUrl\":\"fake\",\"requestId\""), "42")).andExpect(status().isBadRequest());
+        verify(listings, times(1)).checkMarketingCandidate(any(), any());
+        doThrow(new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(nominate(id, nomination("source-lost", draft, valid, "COMPLETED_CASE"), "42")).andExpect(status().isConflict());
+        assertEquals(0, count("marketing_trade_image_candidate"));
+    }
+
+    @Test
+    void imagePublicationChangeDuringAuthorityCheckCannotWriteCandidate() throws Exception {
+        var draft = saved(post(body("image-race", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        String uuid = image(42, null, null, 1);
+        doAnswer(call -> {
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?",
+                    "b".repeat(64), uuid);
+            var exact = ((RagContextAuthorizedMarketingCandidateCheckRequest) call.getArgument(0)).input();
+            return new ListingMarketingCandidatePage.Item(exact.listingRef(), "ON_SALE", exact.marketingUse(),
+                    exact.expectedListingVersion(), Instant.EPOCH.toString(), exact.expectedBasisRef());
+        }).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(nominate(id, nomination("image-race-submit", draft, uuid, "SHOWCASE"), "42")).andExpect(status().isConflict());
+        assertEquals(0, count("marketing_trade_image_candidate"));
+    }
+
+    @Test
+    void simultaneousImageNominationWritesOneExactPrivateReceipt() throws Exception {
+        var draft = saved(post(body("parallel-image", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        String uuid = image(42, null, null, 1);
+        String input = nomination("same-image-request", draft, uuid, "SHOWCASE");
+        var pool = Executors.newFixedThreadPool(2);
+        var ready = new CyclicBarrier(2);
+        try {
+            Callable<JsonNode> act = () -> {
+                ready.await(5, TimeUnit.SECONDS);
+                return saved(nominate(id, input, "42"));
+            };
+            var a = pool.submit(act);
+            var b = pool.submit(act);
+            assertEquals(a.get(12, TimeUnit.SECONDS), b.get(12, TimeUnit.SECONDS));
+            assertEquals(1, count("marketing_trade_image_candidate"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private String image(long actor, String oldId, Long listingId, int publishedVersion) {
+        String batch = UUID.randomUUID().toString();
+        String uuid = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id,draft_content_id,draft_revision_no,draft_content_hash)
+                VALUES (?,?,?,?,?,?)
+                """, batch, actor, listingId, oldId, oldId == null ? null : 1, oldId == null ? null : "a".repeat(64));
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash) VALUES (?,?,?,1,?)
+                """, batch, UUID.randomUUID().toString(), uuid, "a".repeat(64));
+        if (publishedVersion != 0) {
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id) VALUES (?,?,?,?)
+                    """, uuid, publishedVersion, (publishedVersion == 1 ? "a" : "b").repeat(64), actor);
+        }
+        return uuid;
+    }
+
+    private String nomination(String key, JsonNode draft, String uuid, String use) {
+        return json.createObjectNode().put("requestId", key).put("revision", draft.path("revision").asLong())
+                .put("contentDigest", draft.path("contentDigest").asText()).put("marketingUse", use)
+                .put("imageUuid", uuid).put("imageVersion", 1).put("imageHash", "a".repeat(64)).toString();
+    }
+
+    private MockHttpServletRequestBuilder nominate(String id, String body, String actor) {
+        return signed(HttpMethod.POST, PATH + "/" + id + "/image-candidates", body, actor, OPS);
     }
 
     private JsonNode saved(MockHttpServletRequestBuilder request) throws Exception {
