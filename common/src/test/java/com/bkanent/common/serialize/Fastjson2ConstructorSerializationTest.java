@@ -47,6 +47,23 @@ class Fastjson2ConstructorSerializationTest {
         assertThat(input.readObject(RagIndexStatus.class)).isEqualTo(status);
     }
 
+    @Test void actualViewingContractKeepsExactMillisAndTypedDispositionOnTheWire() throws Exception {
+        var request = new ListingActualViewingCheckRequest(1, "viewing-1", 11, 1716999999999L, "a".repeat(64));
+        var result = new com.bkanent.common.rpc.ListingActualViewingRpcService.Result(1, request.requestId(),
+                request.listingId(), 9, request.occurredMs(),
+                com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition.BEFORE_SIGNING_APPROVAL);
+        var bytes = new ByteArrayOutputStream();
+        ObjectOutput output = serialization.serialize(null, bytes);
+        output.writeObject(request);
+        output.writeObject(result);
+        output.flushBuffer();
+        ObjectInput input = serialization.deserialize(null, new ByteArrayInputStream(bytes.toByteArray()));
+        var restored = input.readObject(ListingActualViewingCheckRequest.class);
+        assertThat(restored).isEqualTo(request);
+        assertThat(RagCanonicalHash.requestHash(restored)).isEqualTo(RagCanonicalHash.requestHash(request));
+        assertThat(input.readObject(com.bkanent.common.rpc.ListingActualViewingRpcService.Result.class)).isEqualTo(result);
+    }
+
     @Test void primitivesAndStringsRoundTripThroughTheSpi() throws Exception {
         var bytes = new ByteArrayOutputStream();
         ObjectOutput output = serialization.serialize(null, bytes);

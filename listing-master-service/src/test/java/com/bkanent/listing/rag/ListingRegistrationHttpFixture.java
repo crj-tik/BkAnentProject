@@ -144,18 +144,24 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
 
     MockHttpServletRequestBuilder signedAs(byte[] body, List<String> operations, Map<String, Long> identities,
                                           String path, boolean administrator, String actor, HttpMethod method) {
+        return signedFor("listing-master-service", body, operations, identities, path, administrator, actor, method);
+    }
+
+    MockHttpServletRequestBuilder signedFor(String audience, byte[] body, List<String> operations,
+                                             Map<String, Long> identities, String path, boolean administrator,
+                                             String actor, HttpMethod method) {
         long now = Instant.now().getEpochSecond();
         String hash = AuthzCanonicalHash.bodyHash(body);
         byte[] nonceBytes = new byte[32];
         new java.security.SecureRandom().nextBytes(nonceBytes);
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
-        var binding = new RequestBinding("gateway", "listing-master-service", method.name(), path, path, List.of(),
+        var binding = new RequestBinding("gateway", audience, method.name(), path, path, List.of(),
                 UUID.randomUUID().toString(), null, null, hash, hash, nonce, now, now + 60);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, administrator, operations, null,
                 identities, AuthzContract.ALGORITHM, KEY_ID, null), authority.getPrivate());
         String permissionHash = AuthzCanonicalHash.snapshotHash(snapshot);
         var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, permissionHash, operations,
-                "listing-master-service", binding.requestId(), null, null, hash,
+                audience, binding.requestId(), null, null, hash,
                 AuthzCanonicalHash.resolveRequestHash(TOKEN, binding), nonce, now, now + 60, now + 300,
                 identities, AuthzContract.ALGORITHM, KEY_ID, null), authority.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE,

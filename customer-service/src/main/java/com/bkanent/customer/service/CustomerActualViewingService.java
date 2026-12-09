@@ -7,6 +7,8 @@ import com.bkanent.customer.enums.CustomerProfileTypeEnum;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -22,23 +24,58 @@ import java.util.UUID;
 @Service
 public class CustomerActualViewingService {
     public static final String READ = "customer.viewing.read.own";
-    public static final String WRITE = "customer.viewing.write.own";
+    public static final String WRITE = com.bkanent.common.rag.ListingActualViewingCheckRequest.CUSTOMER_OPERATION;
     private final JdbcTemplate jdbc;
+    private final ListingActualViewingClient listings;
+    private final TransactionTemplate transaction;
 
-    public CustomerActualViewingService(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+    public CustomerActualViewingService(JdbcTemplate jdbc, ListingActualViewingClient listings,
+                                        PlatformTransactionManager manager) {
+        this.jdbc = jdbc;
+        this.listings = listings;
+        this.transaction = new TransactionTemplate(manager);
+    }
 
-    @Transactional
     public Trip record(long buyerId, Registration request) {
         AuthzRequestScope.requireOperation(WRITE);
         long actor = AuthzRequestScope.actorId();
         long broker = AuthzRequestScope.requireBrokerIdentity();
         check(request);
-        // Lock the local source of buyer ownership and type until the write and all its items commit.
+        var command = new Registration(request.requestId(), List.copyOf(request.items()));
+        byte[] hash = hash(buyerId, command.items());
+        // Exact historical receipts never re-execute Listing policy; current Buyer ownership is still required.
+        if (findRequest(actor, command.requestId(), false) != null) {
+            return transaction.execute(status -> {
+                authorizeBuyer(buyerId, actor, broker, true);
+                return replay(findRequest(actor, command.requestId(), true), hash);
+            });
+        }
+        List<Source> checked;
+        try {
+            requireFormalBuyer(authorizeBuyer(buyerId, actor, broker, false));
+            checked = sources(buyerId, actor, broker, command.items(), false);
+            // No Customer database transaction/locks across Listing calls.
+            for (int i = 0; i < checked.size(); i++) {
+                listings.requireEligible(checked.get(i).listingId(), command.items().get(i).occurredAt().toEpochMilli());
+            }
+        } catch (AuthzException failure) {
+            return transaction.execute(status -> {
+                authorizeBuyer(buyerId, actor, broker, true);
+                var previous = findRequest(actor, command.requestId(), true);
+                if (previous != null) return replay(previous, hash);
+                throw failure;
+            });
+        }
+        return transaction.execute(status -> save(buyerId, command, actor, broker, hash, checked));
+    }
+
+    private Trip save(long buyerId, Registration request, long actor, long broker, byte[] hash, List<Source> checked) {
+        AuthzRequestScope.requireOperation(WRITE);
         String profile = authorizeBuyer(buyerId, actor, broker, true);
-        byte[] hash = hash(buyerId, request.items());
+        // Ordinary read after the Buyer lock; avoid a locking read on a missing unique key before insert.
         var previous = findRequest(actor, request.requestId(), false);
         if (previous != null) return replay(previous, hash);
-        if (!CustomerProfileTypeEnum.CUSTOMER.name().equalsIgnoreCase(profile)) throw denied();
+        requireFormalBuyer(profile);
 
         var tripId = UUID.randomUUID().toString();
         long recorded = System.currentTimeMillis();
@@ -49,28 +86,42 @@ public class CustomerActualViewingService {
         var accepted = findRequest(actor, request.requestId(), true);
         if (accepted == null) throw new IllegalStateException("Viewing receipt missing");
         if (!tripId.equals(accepted.id())) return replay(accepted, hash);
-        var listings = new HashSet<Long>();
-        int ordinal = 0;
-        for (var item : request.items()) {
-            // The referenced inquiry anchors identity and the once-verified listing; it does not imply a viewing
-            // happened, that the listing is still on sale, or that any feedback was provided.
-            var sources = jdbc.query("""
-                    SELECT listing_id,checked_listing_version FROM customer_listing_inquiry
-                    WHERE id=? AND customer_id=? AND deleted=0 AND validation_state='CONFIRMED'
-                      AND checked_at IS NOT NULL AND checked_listing_version IS NOT NULL
-                      AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?)) FOR UPDATE
-                    """, (row, n) -> new Source(row.getLong(1), row.getString(2)), item.inquiryId(), buyerId, actor, broker);
-            if (sources.isEmpty() || sources.get(0).listingId() <= 0 || sources.get(0).version().isBlank()) throw denied();
-            var source = sources.get(0);
-            if (!listings.add(source.listingId())) throw invalid();
+        var current = sources(buyerId, actor, broker, request.items(), true);
+        if (!checked.equals(current)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        for (int i = 0; i < current.size(); i++) {
+            var item = request.items().get(i);
+            var source = current.get(i);
             jdbc.update("""
                     INSERT INTO customer_actual_viewing_item(trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,
                       occurred_ms,intention,liked,concerns,next_step) VALUES (?,?,?,?,?,?,?,?,?,?)
-                    """, tripId, ++ordinal, source.listingId(), item.inquiryId(), source.version(),
+                    """, tripId, i + 1, source.listingId(), item.inquiryId(), source.version(),
                     item.occurredAt().toEpochMilli(), item.intention(), item.liked(), item.concerns(), item.nextStep());
         }
         AuthzRequestScope.requireOperation(WRITE);
         return load(accepted);
+    }
+
+    private List<Source> sources(long buyer, long actor, long broker, List<Entry> entries, boolean lock) {
+        var result = new ArrayList<Source>(entries.size());
+        var listings = new HashSet<Long>();
+        for (var item : entries) {
+            var sources = jdbc.query("""
+                    SELECT listing_id,checked_listing_version FROM customer_listing_inquiry
+                    WHERE id=? AND customer_id=? AND deleted=0 AND validation_state='CONFIRMED'
+                      AND checked_at IS NOT NULL AND checked_listing_version IS NOT NULL
+                      AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?))
+                    """ + (lock ? " FOR UPDATE" : ""), (row, n) -> new Source(row.getLong(1), row.getString(2)),
+                    item.inquiryId(), buyer, actor, broker);
+            if (sources.isEmpty() || sources.get(0).listingId() <= 0 || sources.get(0).version().isBlank()) throw denied();
+            var source = sources.get(0);
+            if (!listings.add(source.listingId())) throw invalid();
+            result.add(source);
+        }
+        return result;
+    }
+
+    private static void requireFormalBuyer(String profile) {
+        if (!CustomerProfileTypeEnum.CUSTOMER.name().equalsIgnoreCase(profile)) throw denied();
     }
 
     @Transactional(readOnly = true)
@@ -181,7 +232,7 @@ public class CustomerActualViewingService {
         var now = Instant.now();
         for (var item : req.items()) {
             if (item == null || item.inquiryId() <= 0 || item.occurredAt() == null
-                    || item.occurredAt().isBefore(Instant.EPOCH) || item.occurredAt().isAfter(now)
+                    || !item.occurredAt().isAfter(Instant.EPOCH) || item.occurredAt().isAfter(now)
                     || item.occurredAt().getNano() % 1_000_000 != 0
                     || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
                     || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)) throw invalid();

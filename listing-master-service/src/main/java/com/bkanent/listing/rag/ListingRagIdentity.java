@@ -170,6 +170,32 @@ public class ListingRagIdentity {
                 authorization, authorityKeys, "listing.read", "listing.read.all");
     }
 
+    /** Only Customer may forward its ingress evidence for this time check; neither A2A nor sell-side ownership. */
+    public com.bkanent.common.authz.AuthzRequestScope.Scope openActualViewingScope(
+            ListingActualViewingCheckRequest request, RagAuthEnvelope envelope,
+            com.bkanent.common.authz.AuthzResponse authorization,
+            java.util.Map<String, java.security.PublicKey> authorityKeys) {
+        if (request == null) throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        if (envelope == null || !ListingActualViewingCheckRequest.CUSTOMER_SERVICE.equals(envelope.callerService())) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        }
+        var scope = openAuthorizedOperationScope(request, request.requestId(), request.authorizationEvidenceHash(),
+                envelope, authorization, authorityKeys, ListingActualViewingCheckRequest.CUSTOMER_OPERATION,
+                ListingActualViewingCheckRequest.CUSTOMER_OPERATION);
+        try {
+            if (com.bkanent.common.authz.AuthzRequestScope.requireBrokerIdentity() <= 0) {
+                throw new RagException(RagErrorCode.FORBIDDEN);
+            }
+            return scope;
+        } catch (com.bkanent.common.authz.AuthzException failure) {
+            scope.close();
+            throw toRagException(failure);
+        } catch (RuntimeException failure) {
+            scope.close();
+            throw failure;
+        }
+    }
+
     /** Verifies an Auth-signed context carried by Marketing/MCP without forwarding a user bearer token. */
     public com.bkanent.listing.source.ListingAccessScope verifyAuthorizedBusinessSourceContext(
             com.bkanent.common.rag.RagContextAuthorizedListingBusinessBatchReadRequest request,

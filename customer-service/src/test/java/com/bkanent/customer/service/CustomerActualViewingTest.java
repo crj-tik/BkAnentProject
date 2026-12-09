@@ -2,6 +2,8 @@ package com.bkanent.customer.service;
 
 import com.bkanent.common.authz.*;
 import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.common.rag.*;
+import com.bkanent.common.rpc.ListingActualViewingRpcService;
 import com.bkanent.customer.controller.CustomerActualViewingController;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
@@ -45,6 +47,10 @@ class CustomerActualViewingTest {
     private JdbcTemplate jdbc;
     private KeyPair keys;
     private MockMvc mvc;
+    private volatile ListingActualViewingRpcService listingSource;
+    private static final String KEY = "customer-read-current";
+    private static final String SECRET = "only-for-the-customer-viewing-rpc-test";
+    private final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
 
     @BeforeEach
     void setUp() throws Exception {
@@ -68,8 +74,26 @@ class CustomerActualViewingTest {
                   (114,9,77,21,41,0,'CONFIRMED',CURRENT_TIMESTAMP,'4'),
                   (115,9,98,21,41,0,'NEEDS_RECHECK',CURRENT_TIMESTAMP,'9')
                 """);
-        var proxy = new ProxyFactory(new CustomerActualViewingService(jdbc));
-        proxy.addAdvice(new TransactionInterceptor(new JdbcTransactionManager(database), new AnnotationTransactionAttributeSource()));
+        var client = new ListingActualViewingClient(KEY, SECRET);
+        listingSource = (request, envelope, auth) -> result(request, request.listingId());
+        org.springframework.test.util.ReflectionTestUtils.setField(client, "listings", (ListingActualViewingRpcService)
+                (request, envelope, auth) -> {
+                    calls.incrementAndGet();
+                    assertThat(org.springframework.transaction.support.TransactionSynchronizationManager
+                            .isActualTransactionActive()).isFalse();
+                    RagRequestSigner.verify(envelope, RagCanonicalHash.requestHash(request), "listing-master-service",
+                            RagOperation.READ, request.requestId(), null,
+                            new RagSigningKey(KEY, SERVICE, null, java.util.Set.of(RagOperation.READ),
+                                    SECRET.getBytes(java.nio.charset.StandardCharsets.UTF_8)), Instant.now());
+                    assertThat(request.authorizationEvidenceHash()).isEqualTo(AuthzCanonicalHash.signedResponseHash(auth));
+                    assertThat(auth.context().audience()).isEqualTo(SERVICE);
+                    assertThat(auth.context().runId()).isNull();
+                    assertThat(envelope.actorId()).isEqualTo("21");
+                    return listingSource.check(request, envelope, auth);
+                });
+        var manager = new JdbcTransactionManager(database);
+        var proxy = new ProxyFactory(new CustomerActualViewingService(jdbc, client, manager));
+        proxy.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
         keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var filter = new AuthzIngressFilter("/customers", SERVICE, AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
@@ -198,6 +222,53 @@ class CustomerActualViewingTest {
         mvc.perform(signed("GET", PATH, "", 21, 41, READ)).andExpect(status().isForbidden());
         assertThat(count("trip")).isEqualTo(3);
         assertThat(count("item")).isEqualTo(4);
+    }
+
+    @Test
+    void actualTimeMustPassEveryPropertyAndExactReplayDoesNotNeedListing() throws Exception {
+        long cutoff = Instant.parse("2026-12-01T09:00:00Z").toEpochMilli();
+        listingSource = (request, envelope, auth) -> {
+            if (request.listingId() == 88 && request.occurredMs() >= cutoff) {
+                throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
+            }
+            return result(request, request.listingId());
+        };
+        mvc.perform(signed("POST", PATH, payload("cutoff", "111,112"), 21, 41, WRITE))
+                .andExpect(status().isConflict());
+        assertThat(count("trip")).isZero();
+        assertThat(count("item")).isZero();
+        String actual = payload("older", "111,112").replace("09:00:00Z", "08:59:59.999Z");
+        String trip = id(mvc.perform(signed("POST", PATH, actual, 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn());
+        int originalCalls = calls.get();
+        listingSource = (request, envelope, auth) -> { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); };
+        assertThat(id(mvc.perform(signed("POST", PATH, actual, 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(trip);
+        assertThat(calls.get()).isEqualTo(originalCalls);
+        mvc.perform(signed("POST", PATH, payload("new-during-outage", "111"), 21, 41, WRITE))
+                .andExpect(status().isServiceUnavailable());
+        assertThat(count("trip")).isOne();
+        assertThat(count("item")).isEqualTo(2);
+    }
+
+    @Test
+    void changedInquiryOrWrongRpcReceiptNeverPersistsAViewing() throws Exception {
+        listingSource = (request, envelope, auth) -> result(request, request.listingId() + 1);
+        mvc.perform(signed("POST", PATH, payload("wrong-property", "111"), 21, 41, WRITE))
+                .andExpect(status().isServiceUnavailable());
+        listingSource = (request, envelope, auth) -> {
+            jdbc.update("UPDATE customer_listing_inquiry SET checked_listing_version='4' WHERE id=111");
+            return result(request, request.listingId());
+        };
+        mvc.perform(signed("POST", PATH, payload("source-amended", "111"), 21, 41, WRITE))
+                .andExpect(status().isConflict());
+        assertThat(count("trip")).isZero();
+        assertThat(count("item")).isZero();
+    }
+
+    private static ListingActualViewingRpcService.Result result(ListingActualViewingCheckRequest request, long id) {
+        return new ListingActualViewingRpcService.Result(1, request.requestId(), id, 99, request.occurredMs(),
+                ListingActualViewingRpcService.Disposition.BEFORE_SIGNING_APPROVAL);
     }
 
     private int count(String table) {

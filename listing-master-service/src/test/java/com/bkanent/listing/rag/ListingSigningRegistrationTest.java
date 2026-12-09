@@ -1106,6 +1106,88 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"))).isEmpty());
     }
 
+    private static final String VIEWING_SECRET = "synthetic-key-only-for-actual-viewing-provider";
+    private static final String VIEWING_KEY = "customer-read-current";
+    private static final String VIEWING_WRITE = com.bkanent.common.rag.ListingActualViewingCheckRequest.CUSTOMER_OPERATION;
+
+    private com.bkanent.listing.rpc.ListingActualViewingRpcServiceImpl actualViewingRpc() {
+        var props = new ListingAuthorizationProperties();
+        props.setAuthorityPublicKeys(Map.of(KEY_ID, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        var callers = new com.bkanent.listing.config.ListingRagProperties();
+        for (String name : List.of("customer-service", "agent-service")) {
+            var caller = new com.bkanent.listing.config.ListingRagProperties.TrustedCaller();
+            caller.setCallerService(name);
+            caller.setSecret(VIEWING_SECRET);
+            callers.getTrustedCallers().put("customer-service".equals(name) ? VIEWING_KEY : "agent-current", caller);
+        }
+        var identity = new com.bkanent.listing.rag.ListingRagIdentity(callers,
+                new org.springframework.beans.factory.support.StaticListableBeanFactory()
+                        .getBeanProvider(com.bkanent.common.rpc.RagPrincipalRpcService.class));
+        return new com.bkanent.listing.rpc.ListingActualViewingRpcServiceImpl(identity, props,
+                new com.bkanent.listing.service.ListingActualViewingEligibility(jdbc), jdbc, tx.getTransactionManager());
+    }
+
+    private com.bkanent.common.authz.AuthzResponse viewingEvidence(String audience, List<String> grants, Map<String, Long> ids) {
+        var mockRequest = signedFor(audience, new byte[0], grants, ids,
+                "/customers/9/actual-viewings", false, "444", HttpMethod.POST)
+                .buildRequest(new org.springframework.mock.web.MockServletContext());
+        return com.bkanent.common.authz.AuthzWireCodec.decodeResponse(mockRequest.getHeader(
+                com.bkanent.common.authz.AuthzTransportHeaders.RESPONSE_HEADER));
+    }
+
+    private com.bkanent.common.rag.ListingActualViewingCheckRequest viewingCheck(long listing, long when,
+            com.bkanent.common.authz.AuthzResponse evidence) {
+        return new com.bkanent.common.rag.ListingActualViewingCheckRequest(1, java.util.UUID.randomUUID().toString(),
+                listing, when, com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(evidence));
+    }
+
+    private com.bkanent.common.rag.RagAuthEnvelope viewingProof(
+            com.bkanent.common.rag.ListingActualViewingCheckRequest request, String caller, String actor) {
+        long now = Instant.now().getEpochSecond();
+        return com.bkanent.common.rag.RagRequestSigner.sign(new com.bkanent.common.rag.RagAuthEnvelope(1,
+                "customer-service".equals(caller) ? VIEWING_KEY : "agent-current", "listing-master-service", caller,
+                com.bkanent.common.rag.RagOperation.READ, request.requestId(),
+                com.bkanent.common.rag.RagCanonicalHash.requestHash(request), com.bkanent.common.rag.RagActorMode.USER,
+                actor, now, now + 10, null, null), VIEWING_SECRET.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void actualViewingRpcRequiresExactCustomerAuthorityAndPayload() {
+        var rpc = actualViewingRpc();
+        long past = System.currentTimeMillis() - 1000;
+        var evidence = viewingEvidence("customer-service", List.of(VIEWING_WRITE), Map.of("BROKER", 54L));
+        var request = viewingCheck(11, past, evidence);
+        var proof = viewingProof(request, "customer-service", "444");
+        var result = rpc.check(request, proof, evidence);
+        assertEquals("ON_SALE_AT_CHECK", result.disposition().name());
+        assertEquals(request.requestId(), result.requestId());
+        assertEquals(past, result.occurredMs());
+        assertEquals(11, result.listingId());
+        assertFalse(com.bkanent.common.authz.AuthzRequestScope.present());
+
+        var edited = new com.bkanent.common.rag.ListingActualViewingCheckRequest(1, request.requestId(), 11,
+                past - 1, request.authorizationEvidenceHash());
+        assertThrows(com.bkanent.common.rag.RagException.class, () -> rpc.check(edited, proof, evidence));
+        assertThrows(com.bkanent.common.rag.RagException.class,
+                () -> rpc.check(request, viewingProof(request, "customer-service", "123"), evidence));
+
+        var agent = viewingEvidence("agent-service", List.of(VIEWING_WRITE), Map.of("BROKER", 54L));
+        var agentRequest = viewingCheck(11, past, agent);
+        assertThrows(com.bkanent.common.rag.RagException.class,
+                () -> rpc.check(agentRequest, viewingProof(agentRequest, "customer-service", "444"), agent));
+        assertThrows(com.bkanent.common.rag.RagException.class,
+                () -> rpc.check(agentRequest, viewingProof(agentRequest, "agent-service", "444"), agent));
+
+        for (var forbidden : List.of(viewingEvidence("customer-service", List.of("customer.viewing.read.own"),
+                            Map.of("BROKER", 54L)), viewingEvidence("customer-service", List.of(VIEWING_WRITE), Map.of()))) {
+            var unknown = viewingCheck(11, past, forbidden);
+            assertEquals(com.bkanent.common.rag.RagErrorCode.FORBIDDEN,
+                    assertThrows(com.bkanent.common.rag.RagException.class,
+                            () -> rpc.check(unknown, viewingProof(unknown, "customer-service", "444"), forbidden)).code());
+            assertFalse(com.bkanent.common.authz.AuthzRequestScope.present());
+        }
+    }
+
     @Test
     void actualViewingAuthoritySeparatesBeforeApprovalFromNewAppointmentsAndOtherListings() throws Exception {
         insert(12);
@@ -1121,7 +1203,16 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         long approved = jdbc.queryForObject("SELECT approved_ms FROM listing_signing_approval WHERE listing_id=11", Long.class);
         assertTrue(approved > past);
         var historical = eligibility.check(11, past);
-        assertEquals("BEFORE_SIGNING_APPROVAL", historical.disposition().name());
+        var rpc = actualViewingRpc();
+        var evidence = viewingEvidence("customer-service", List.of(VIEWING_WRITE), Map.of("BROKER", 54L));
+        var request = viewingCheck(11, past, evidence);
+        var proof = viewingProof(request, "customer-service", "444");
+        var originalTime = rpc.check(request, proof, evidence);
+        assertEquals("BEFORE_SIGNING_APPROVAL", originalTime.disposition().name());
+        var equalTime = viewingCheck(11, approved, evidence);
+        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
+                assertThrows(com.bkanent.common.rag.RagException.class, () -> rpc.check(equalTime,
+                        viewingProof(equalTime, "customer-service", "444"), evidence)).code());
         assertEquals(11, historical.listingId());
         assertEquals(past, historical.occurredMs());
         assertEquals(historical, eligibility.check(11, past));
@@ -1143,6 +1234,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         signing.perform(completeTransfer(original, transferReview(original), "history-boundary-confirm", "verified", "774", true, TRANSFER_CONFIRM))
                 .andExpect(status().isOk());
         assertEquals(historical, eligibility.check(11, past));
+        assertEquals(originalTime, rpc.check(request, viewingProof(request, "customer-service", "444"), evidence));
         assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment WHERE listing_id=11"));
         assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
     }
