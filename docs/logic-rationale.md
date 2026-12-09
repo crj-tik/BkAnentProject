@@ -2634,3 +2634,11 @@
 **根因**：按最新稿找到最近的打回会把别的图文或其他主体的决定错误套用。用新版本做整改并保留出处，比在旧包直接替换图片或重置原因更利于追溯和并发安全。
 
 **代码位置与关联**：`TradeMarketingDraftService.reviseFromFinding`、`TradeMarketingImageFindingService.useStatus`、迁移 1550、LR-273～275、KI-276；主变更 3.2/3.3。真实对外素材权限、去识别通过、Studio 前端未接。
+
+## LR-277 交易到营销的联验不从挂牌状态伪造成交
+
+**结论**：隔离联验用同一房源的实际签约和过户写入，驱动另一 JVM 的真实 Marketing 客户端与 Listing 认证 RPC。测试桥只转发签名 DTO，不构造业务候选。真实交易事实决定用途，Marketing 仅保存本人私有稿及准确版本回执。
+
+**根因**：来源和消费方各用固定响应虽能覆盖单元分支，却不能证明签约后拒绝在售、过户后改用案例、身份范围与原稿回读能在同一链路成立。用独立状态与签名边界可检验这些假设，同时不把回环传输或合成审批冒充生产接线。
+
+**代码位置与关联**：`LocalTradeMarketingAuthority`、`TradeMarketingDraftHttpTest.actualListingApprovalAndTransferDriveTheSameMarketingDraftAcrossProcesses`、`docs/acceptance/listing-marketing-journey.md`；LR-261～266、KI-307、主变更 2.4/5.1。未接目标 Auth/Gateway、Studio 网页及渠道。

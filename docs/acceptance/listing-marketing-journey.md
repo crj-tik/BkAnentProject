@@ -62,3 +62,28 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test \
 ### 营销工作断线重连（不带 `-DlocalListingJourney=true`）
 
 沿用上述两条命令，使用另一组相同的 rehearsal ID；第二条移除 `-DlocalListingJourney=true`，使用签名状态恢复夹具。营销先成功写入后丢失响应，Studio 的实际 GET 反复读取保留待恢复状态，不补发写入；本人按原请求明确恢复，仅重取业务回执。关闭旧会话流后，重新创建协调器与流订阅组件，读取同一 H2 持久审计，真实 SSE HTTP `Last-Event-ID` 只重播遗漏事件。待审不是成功；退回显示失败及本人的 GET 可见原因，流不带私有源正文或退回理由。KI-347：旧连接即使在容器完成回调前报告已结束，也会清除订阅与心跳。其他用户不能订阅或查询，重复 GET／同键重放不增加业务执行。这个测试没有真实 Studio 浏览器或生产消息总线。
+
+## 同一房源签约→过户→样板／案例（本地两进程）
+
+与上述投递演练分开。本测试让两个 JVM 各持独立 H2；Listing 的初始在售房源是合成夹具，之后签约登记、批准、过户材料提交及办结走 Listing 真实签名业务控制器。Marketing 的真实候选客户端把其签名 DTO 经回环测试桥交给 Listing 真正的 RPC 实现，后者检查签名并按数据库当前事实返回。测试桥替代 Dubbo 传输，不伪造查询结果；人员身份是合成的，未连接生产 Auth、Gateway、Studio 页面、对象存储或渠道。
+
+| 检查时点 | 验收结果 |
+| --- | --- |
+| 签约尚待审核 | 同一房源可作在售候选，尚无样板 |
+| 签约已审批 | 该套房仍登记为 `ON_SALE`，新在售候选不再出现，旧在售点查拒绝；原经纪人可选签约样板，另一用户看不到 |
+| 实际过户确认 | 权威成交事实带真实写入的业务时间，同一房源只允许案例；旧样板的新请求被拒；响应不返回过户材料 |
+| Marketing 刷新与重试 | 同一私有稿能新建案例修订；准确重放和历史 GET 返回原样板，现版 GET 返回案例，只写两个版本，不生成发布批准 |
+
+使用两条命令（第二条需保留第一条生成的 classpath；复跑前删除该次生成文件，不并行使用同一 ID）：
+
+```bash
+mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl listing-master-service -am test \
+  -Dtest=LocalDraftProviderClasspathTest -Dsurefire.failIfNoSpecifiedTests=false \
+  -DlocalDraftRehearsalId=trade-market-authority
+mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl marketing-content-service -am test \
+  -Dtest=TradeMarketingDraftHttpTest#actualListingApprovalAndTransferDriveTheSameMarketingDraftAcrossProcesses \
+  -Dsurefire.failIfNoSpecifiedTests=false -DtradeMarketingRehearsal=true
+rm -f listing-master-service/target/local-draft-trade-market-authority.classpath
+```
+
+该用例默认不启动子进程。测试 JVM 动态端口仅绑定 127.0.0.1，结束销毁子进程，使用合成数据和测试签名。不以本结果代替实际登录、真实 Dubbo／网关连线、目标环境迁移回退或渠道发布。

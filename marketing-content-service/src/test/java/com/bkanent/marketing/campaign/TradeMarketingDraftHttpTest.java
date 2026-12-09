@@ -8,6 +8,7 @@ import com.bkanent.common.rag.*;
 import com.bkanent.common.rpc.ListingBusinessSourceRpcService;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.marketing.controller.TradeMarketingDraftController;
+import com.bkanent.marketing.controller.MarketingCandidateController;
 import com.bkanent.marketing.draft.TradeMarketingDraftService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingImageCandidateService;
@@ -26,6 +27,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
@@ -38,6 +41,11 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -110,7 +118,8 @@ class TradeMarketingDraftHttpTest {
         var imageService = new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database), renderer);
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
                 imageService, new TradeMarketingImageFindingService(jdbc, imageService, new DataSourceTransactionManager(database)), json),
-                new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)))
+                new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)),
+                new MarketingCandidateController(client))
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
                         Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
         when(listings.checkMarketingCandidate(any(), any())).thenAnswer(call -> {
@@ -1239,6 +1248,124 @@ class TradeMarketingDraftHttpTest {
 
     private MockHttpServletRequestBuilder nominate(String id, String body, String actor) {
         return signed(HttpMethod.POST, PATH + "/" + id + "/image-candidates", body, actor, OPS);
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "tradeMarketingRehearsal", matches = "true")
+    void actualListingApprovalAndTransferDriveTheSameMarketingDraftAcrossProcesses(@TempDir Path work) throws Exception {
+        Path module = Path.of("../listing-master-service").toRealPath();
+        Path classpath = module.resolve("target/local-draft-trade-market-authority.classpath");
+        String fence = UUID.randomUUID().toString();
+        Path portFile = work.resolve("port");
+        Path log = work.resolve("listing.log");
+        String providerClasspath = Files.readString(classpath).trim();
+        String agent = java.util.Arrays.stream(providerClasspath.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator)))
+                .filter(entry -> Path.of(entry).getFileName().toString().matches("mockito-core-[^/]+[.]jar"))
+                .findFirst().orElseThrow();
+        var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-javaagent:" + agent, "-cp", providerClasspath, "com.bkanent.listing.rag.LocalTradeMarketingAuthority",
+                portFile.toString(), ServiceIdentityCrypto.encodePublicKey(authority.getPublic()), SECRET, fence)
+                .directory(module.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        URI base = null;
+        var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);
+            while ((!Files.isRegularFile(portFile) || Files.size(portFile) == 0)
+                    && process.isAlive() && System.nanoTime() < deadline) Thread.sleep(50);
+            assertTrue(Files.isRegularFile(portFile), () -> "Listing fixture did not start: " + fixtureLog(log));
+            base = URI.create("http://127.0.0.1:" + Integer.parseInt(Files.readString(portFile).trim()));
+            URI fixture = base;
+            doAnswer(call -> loopback(client, fixture, "/candidates", fence,
+                    Map.of("request", call.getArgument(0), "envelope", call.getArgument(1)), ListingMarketingCandidatePage.class))
+                    .when(listings).marketingCandidates(any(), any());
+            doAnswer(call -> loopback(client, fixture, "/check", fence,
+                    Map.of("request", call.getArgument(0), "envelope", call.getArgument(1)), ListingMarketingCandidatePage.Item.class))
+                    .when(listings).checkMarketingCandidate(any(), any());
+
+            var sale = candidatePage("FOR_SALE", "123").at("/items/0");
+            assertEquals("11", sale.at("/listingRef/sourceId").asText());
+            assertEquals(0, candidatePage("SHOWCASE", "123").path("items").size());
+            loopback(client, fixture, "/approve", fence, Map.of(), JsonNode.class);
+            assertEquals(0, candidatePage("FOR_SALE", "123").path("items").size());
+            mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
+                    exactJson(sale).toString(), "123", OPS)).andExpect(status().isForbidden());
+            var showcase = candidatePage("SHOWCASE", "123").at("/items/0");
+            assertEquals(sale.path("listingRef"), showcase.path("listingRef"));
+            assertTrue(showcase.path("basisRef").asText().startsWith("signing-approval:"));
+            assertEquals(0, candidatePage("SHOWCASE", "999").path("items").size());
+            String original = newTradeRequest("live-showcase", null, 0, showcase);
+            var draft = saved(post(original, "123", OPS));
+
+            loopback(client, fixture, "/transfer", fence, Map.of(), JsonNode.class);
+            assertEquals(0, candidatePage("SHOWCASE", "123").path("items").size());
+            assertEquals(0, candidatePage("FOR_SALE", "123").path("items").size());
+            mvc.perform(post(newTradeRequest("stale-showcase", null, 0, showcase), "123", OPS)).andExpect(status().isForbidden());
+            var completed = candidatePage("COMPLETED_CASE", "123").at("/items/0");
+            assertEquals(sale.path("listingRef"), completed.path("listingRef"));
+            assertEquals("2026-12-02T09:00:00Z", completed.path("observedAt").asText());
+            assertTrue(completed.path("basisRef").asText().startsWith("transfer-completion:"));
+            assertFalse(completed.toString().contains("synthetic private transfer text"));
+            assertEquals(0, candidatePage("COMPLETED_CASE", "999").path("items").size());
+            String id = draft.path("draftId").asText();
+            String update = newTradeRequest("live-completed", id, 1, completed);
+            var current = saved(post(update, "123", OPS));
+            assertEquals("COMPLETED_CASE", current.path("marketingUse").asText());
+            assertFalse(current.path("publishable").asBoolean(true));
+            assertEquals(current, saved(post(update, "123", OPS)));
+            assertEquals(draft, saved(post(original, "123", OPS)));
+            assertEquals(draft, saved(signed(HttpMethod.GET, PATH + "/" + id + "/revisions/1", "", "123", OPS)));
+            assertEquals(current, saved(signed(HttpMethod.GET, PATH + "/" + id, "", "123", OPS)));
+            assertEquals(2, count("marketing_trade_draft_revision"));
+            assertEquals(0, count("marketing_trade_draft_decision"));
+        } finally {
+            if (base != null && process.isAlive()) {
+                try { loopback(client, base, "/stop", fence, Map.of(), JsonNode.class); } catch (Exception ignored) { }
+            }
+            if (!process.waitFor(6, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                process.waitFor(6, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private static String fixtureLog(Path log) {
+        try {
+            String contents = Files.readString(log);
+            return contents.substring(Math.max(0, contents.length() - 3500));
+        } catch (IOException ignored) {
+            return "no fixture output";
+        }
+    }
+
+    private <T> T loopback(HttpClient client, URI base, String path, String fence, Object payload, Class<T> type) throws Exception {
+        var request = HttpRequest.newBuilder(base.resolve(path)).timeout(Duration.ofSeconds(8))
+                .header("X-Trade-Rehearsal", fence).POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(payload))).build();
+        var response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (response.statusCode() == 422) {
+            throw new RagException(RagErrorCode.valueOf(json.readTree(response.body()).path("error").asText()));
+        }
+        assertEquals(200, response.statusCode(), "Listing fixture failed at " + path);
+        return json.readValue(response.body(), type);
+    }
+
+    private JsonNode candidatePage(String use, String actor) throws Exception {
+        return saved(signed(HttpMethod.POST, "/marketing/draft-listing-candidates",
+                json.createObjectNode().put("marketingUse", use).toString(), actor, OPS));
+    }
+
+    private com.fasterxml.jackson.databind.node.ObjectNode exactJson(JsonNode item) {
+        var exact = json.createObjectNode().put("marketingUse", item.path("marketingUse").asText())
+                .put("expectedListingVersion", item.path("listingVersion").asText())
+                .put("expectedBasisRef", item.path("basisRef").asText());
+        exact.set("listingRef", item.path("listingRef"));
+        return exact;
+    }
+
+    private String newTradeRequest(String requestId, String id, long revision, JsonNode item) {
+        var body = json.createObjectNode().put("requestId", requestId).put("expectedRevision", revision);
+        if (id != null) body.put("draftId", id);
+        body.set("candidate", exactJson(item));
+        return body.toString();
     }
 
     private JsonNode saved(MockHttpServletRequestBuilder request) throws Exception {

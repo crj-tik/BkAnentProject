@@ -1106,6 +1106,27 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"))).isEmpty());
     }
 
+    JsonNode startTradeRehearsal() throws Exception {
+        return submit("trade-marketing-jvm", 9);
+    }
+
+    JsonNode approveTradeRehearsal(JsonNode registration) throws Exception {
+        return confirmSigning(registration, "trade-marketing-jvm-approve");
+    }
+
+    JsonNode completeTradeRehearsal(JsonNode registration, JsonNode approval) throws Exception {
+        authorizeTransferReviewer(registration);
+        transferScope.setCompletionEnabled(true);
+        signing.perform(transfer(registration, approval, "trade-marketing-jvm-evidence", 0, "synthetic private transfer text",
+                "", "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var result = accepted(signing.perform(completeTransfer(registration, transferReview(registration),
+                "trade-marketing-jvm-confirm", "synthetic verification", "774", true, TRANSFER_CONFIRM))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(1, completionCount());
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+        return result;
+    }
+
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder marketingPointRequest(
             String path, JsonNode candidate, String actor) throws Exception {
         var body = json.createObjectNode();

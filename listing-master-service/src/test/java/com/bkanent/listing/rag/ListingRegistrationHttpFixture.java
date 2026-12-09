@@ -65,6 +65,7 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
     MockMvc registrationMvc;
     ListingManagementServiceImpl management;
     KeyPair authority;
+    ListingBusinessSourceService businessSource;
 
     @BeforeEach void registrationSetup() throws Exception {
         jdbc.update("DELETE FROM listing_info");
@@ -104,7 +105,8 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
         ingress.setEnabled(true);
         ingress.setAuthorityPublicKeys(Map.of(KEY_ID, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
         var listingSource = new LegacyLocalListingSourceAdapter(session.getMapper(ListingMapper.class), new ListingSourceProperties());
-        var candidates = new ListingMarketingCandidateService(new ListingBusinessSourceService(listingSource), "");
+        businessSource = new ListingBusinessSourceService(listingSource);
+        var candidates = new ListingMarketingCandidateService(businessSource, "");
         registrationMvc = MockMvcBuilders.standaloneSetup(new ListingController(management),
                         new ListingApplicationController(applications), new ListingDelistController(service),
                         new ListingMarketingCandidateController(candidates))
