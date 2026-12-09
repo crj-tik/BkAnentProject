@@ -849,6 +849,62 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment_cancellation"));
     }
 
+    @Test
+    void temporaryAppointmentHistoryFiltersBeforePagingAndKeepsOriginalCancellation() throws Exception {
+        insert(12);
+        insert(13);
+        String buyer = "10000000-0000-4000-8000-000000000001";
+        String latest = "90000000-0000-4000-8000-000000000001";
+        String earlier = "80000000-0000-4000-8000-000000000001";
+        historyAppointment(latest, buyer, 11, 123, 41, 100);
+        historyAppointment(earlier, buyer, 12, 123, 41, 100);
+        historyAppointment("a0000000-0000-4000-8000-000000000001", buyer, 13, 123, 41, 200);
+        jdbc.update("UPDATE listing_info SET owner_user_id=444 WHERE id=13");
+        historyAppointment("b0000000-0000-4000-8000-000000000001", buyer, 11, 555, 41, 200);
+        historyAppointment("c0000000-0000-4000-8000-000000000001", buyer, 11, 123, 54, 200);
+        var rights = List.of("listing.read", ListingAppointmentLifecycleService.READ);
+        var write = List.of("listing.read", ListingAppointmentLifecycleService.CANCEL);
+        var receipt = accepted(signing.perform(lifecycleRequest("/listings/11/temporary-viewing-appointments/" + latest,
+                "history-cancel", "changed plan", "123", 41L, write)).andExpect(status().isOk()).andReturn());
+        var first = accepted(signing.perform(historyQuery(buyer, "123", 41L, rights, "1", ""))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals(1, first.path("items").size());
+        var item = first.path("items").get(0);
+        assertEquals(latest, item.path("appointmentId").asText());
+        assertEquals("CANCELLED", item.path("status").asText());
+        assertEquals(receipt.path("cancelledAt"), item.path("cancelledAt"));
+        assertFalse(first.toString().contains("changed plan"));
+        assertEquals("100~" + latest, first.path("nextAfter").asText());
+        var second = accepted(signing.perform(historyQuery(buyer, "123", 41L, rights, "1", first.path("nextAfter").asText()))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(earlier, second.path("items").get(0).path("appointmentId").asText());
+        assertTrue(second.path("nextAfter").isMissingNode() || second.path("nextAfter").isNull());
+        signing.perform(historyQuery(buyer, "123", 41L, write, "1", "")).andExpect(status().isForbidden());
+        signing.perform(historyQuery(buyer, "123", 41L, rights, "26", "")).andExpect(status().isBadRequest());
+        var wide = List.of("listing.read.all", ListingAppointmentLifecycleService.READ);
+        var expanded = accepted(signing.perform(historyQuery(buyer, "123", 41L, wide, "10", ""))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(3, expanded.path("items").size()); // Explicit Listing-wide read is not appointment-wide read.
+        jdbc.update("UPDATE listing_info SET owner_user_id=444 WHERE id=12");
+        var revoked = accepted(signing.perform(historyQuery(buyer, "123", 41L, rights, "1", first.path("nextAfter").asText()))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(0, revoked.path("items").size());
+    }
+
+    private void historyAppointment(String id, String buyer, long listing, long actor, long broker, long created) {
+        jdbc.update("INSERT INTO listing_temporary_viewing_appointment VALUES (?,?,?,?,?,?,?,?,?,?,'SCHEDULED')",
+                id, listing, 5, buyer, actor, broker, "history-" + id, new byte[32], 1000, created);
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder historyQuery(String ref,
+            String actor, long broker, List<String> rights, String limit, String after) {
+        return signedFor("listing-master-service", new byte[0], rights, Map.of("BROKER", broker),
+                "/listings/temporary-buyers/" + ref + "/viewing-appointment-history/v1", false, actor, HttpMethod.GET,
+                after.isEmpty() ? List.of(new com.bkanent.common.authz.RequestBinding.QueryParameter("limit", limit))
+                        : List.of(new com.bkanent.common.authz.RequestBinding.QueryParameter("limit", limit),
+                                  new com.bkanent.common.authz.RequestBinding.QueryParameter("after", after)));
+    }
+
     private ListingAppointmentLifecycleController appointmentLifecycle() {
         return new ListingAppointmentLifecycleController(new ListingAppointmentLifecycleService(jdbc, tx.getTransactionManager()));
     }

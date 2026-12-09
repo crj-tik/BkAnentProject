@@ -150,12 +150,18 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
     MockHttpServletRequestBuilder signedFor(String audience, byte[] body, List<String> operations,
                                              Map<String, Long> identities, String path, boolean administrator,
                                              String actor, HttpMethod method) {
+        return signedFor(audience, body, operations, identities, path, administrator, actor, method, List.of());
+    }
+
+    MockHttpServletRequestBuilder signedFor(String audience, byte[] body, List<String> operations,
+                                             Map<String, Long> identities, String path, boolean administrator,
+                                             String actor, HttpMethod method, List<RequestBinding.QueryParameter> query) {
         long now = Instant.now().getEpochSecond();
         String hash = AuthzCanonicalHash.bodyHash(body);
         byte[] nonceBytes = new byte[32];
         new java.security.SecureRandom().nextBytes(nonceBytes);
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
-        var binding = new RequestBinding("gateway", audience, method.name(), path, path, List.of(),
+        var binding = new RequestBinding("gateway", audience, method.name(), path, path, query,
                 UUID.randomUUID().toString(), null, null, hash, hash, nonce, now, now + 60);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, administrator, operations, null,
                 identities, AuthzContract.ALGORITHM, KEY_ID, null), authority.getPrivate());
@@ -166,7 +172,9 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
                 identities, AuthzContract.ALGORITHM, KEY_ID, null), authority.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE,
                 permissionHash, now, now + 30, nonce, AuthzContract.ALGORITHM, KEY_ID, null), authority.getPrivate());
-        return org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request(method, path).contentType(MediaType.APPLICATION_JSON).content(body).header("Authorization", "Bearer " + TOKEN)
+        var request = org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request(method, path);
+        query.forEach(pair -> request.queryParam(pair.name(), pair.value()));
+        return request.contentType(MediaType.APPLICATION_JSON).content(body).header("Authorization", "Bearer " + TOKEN)
                 .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot, context, freshness)))
                 .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding));
     }

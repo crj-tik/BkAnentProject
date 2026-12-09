@@ -2754,3 +2754,11 @@
 **原因与保证**：正式人员用于证明约束而不是扩展查询范围。一个只读快照内读取当前证明、固定范围的原行程和原逐套详情；按原登记时间与行程编号分页，原发生时间、反馈和原编号保留，不虚构咨询或计数、不复制。无关联、失效证明、他人引用均默认拒绝，原合法历史入口不受归档失效影响。Listing 预约与预约取消没有通过这个查询投影。
 
 **代码位置与关联**：`CustomerActualViewingTimelineService.archivedHistory`、`CustomerActualViewingTimelineController`、LR-286/289、KI-352、买方 1.3 与销售 1.2。
+
+## LR-291 临时买方预约历史从房源权威读取，独立于实际带看
+
+**结论**：`GET /listings/temporary-buyers/{buyerRef}/viewing-appointment-history/v1` 只读匹配原创建用户、经纪人和临时引用的房源预约，须有预约只读权限及当前房源可见性。房源全量读取权不扩展预约归属。
+
+**原因与保证**：SQL 在分页前筛选当前范围，以原登记时间和原预约 ID 稳定续页；左连接原取消回执但不返回原因、散列或内部身份。取消不改变原登记时间和排序，不增加实际带看。只查询 Listing 数据库，不声称已有跨域合并时间线或正式档案证明。
+
+**代码位置与关联**：`ListingAppointmentLifecycleService.temporaryHistory`、`ListingAppointmentLifecycleController`、LR-288/290、KI-352、买方 1.3 与销售 1.2。

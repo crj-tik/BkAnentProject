@@ -12,7 +12,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.UUID;
 
 @Service
@@ -39,6 +41,47 @@ public class ListingAppointmentLifecycleService {
         Row row = find(source, listing, appointment, broker);
         return new Current(appointment.toString(), listing, source, row.status(), at(row.plannedMs()),
                 at(row.createdMs()), row.cancelledMs() == null ? null : at(row.cancelledMs()));
+    }
+
+    public HistoryPage temporaryHistory(UUID buyerRef, int limit, String after) {
+        long broker = authorize(READ);
+        long actor = AuthzRequestScope.actorId();
+        boolean allListings = AuthzRequestScope.hasOperation("listing.read.all");
+        if (limit < 1 || limit > 25 || (after != null && !after.isEmpty()
+                && !after.matches("[1-9][0-9]{0,17}~[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"))) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        var args = new ArrayList<Object>(List.of(buyerRef.toString(), actor, broker));
+        String scope = "";
+        if (!allListings) {
+            scope = " AND (l.owner_user_id=? OR (l.owner_user_id IS NULL AND l.broker_id=?)) ";
+            args.add(actor);
+            args.add(broker);
+        }
+        String cursor = "";
+        if (after != null && !after.isEmpty()) {
+            String[] fields = after.split("~", 2);
+            long created = Long.parseLong(fields[0]);
+            cursor = " AND (a.created_ms < ? OR (a.created_ms = ? AND a.appointment_id < ?)) ";
+            args.addAll(List.of(created, created, fields[1]));
+        }
+        args.add(limit + 1);
+        // Authorization precedes LIMIT; even an explicit listing-wide reader cannot see other brokers' appointments.
+        var found = jdbc.query("""
+                SELECT a.appointment_id,a.listing_id,a.status,a.planned_ms,a.created_ms,c.cancelled_ms
+                FROM listing_temporary_viewing_appointment a JOIN listing_info l ON l.id=a.listing_id AND l.deleted=0
+                LEFT JOIN listing_viewing_appointment_cancellation c ON c.source_type='TEMPORARY'
+                    AND c.appointment_id=a.appointment_id AND c.listing_id=a.listing_id
+                    AND c.actor_user_id=a.actor_user_id AND c.broker_id=a.broker_id
+                WHERE a.temporary_buyer_ref=? AND a.actor_user_id=? AND a.broker_id=?
+                """ + scope + cursor + " ORDER BY a.created_ms DESC,a.appointment_id DESC LIMIT ?",
+                (r, n) -> new Current(r.getString(1), r.getLong(2), Source.TEMPORARY, r.getString(3), at(r.getLong(4)),
+                        at(r.getLong(5)), r.getObject(6, Long.class) == null ? null : at(r.getLong(6))), args.toArray());
+        authorize(READ);
+        var items = List.copyOf(found.subList(0, Math.min(found.size(), limit)));
+        if (found.size() <= limit) return new HistoryPage(items, null);
+        var last = items.get(items.size() - 1);
+        return new HistoryPage(items, last.createdAt().toEpochMilli() + "~" + last.appointmentId());
     }
 
     public Cancellation cancel(Source source, long listing, UUID appointment, CancelInput input) {
@@ -124,9 +167,13 @@ public class ListingAppointmentLifecycleService {
     }
 
     private static long authorize(String operation, long listing) {
+        if (listing <= 0) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        return authorize(operation);
+    }
+
+    private static long authorize(String operation) {
         AuthzRequestScope.requireOperation(operation);
         AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all") ? "listing.read.all" : "listing.read");
-        if (listing <= 0) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         return AuthzRequestScope.requireBrokerIdentity();
     }
 
@@ -138,6 +185,7 @@ public class ListingAppointmentLifecycleService {
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
+    public record HistoryPage(List<Current> items, String nextAfter) {}
     public record CancelInput(String requestId, String reason) {}
     public record Current(String appointmentId, long listingId, Source source, String status,
                           Instant plannedAt, Instant createdAt, Instant cancelledAt) {}
