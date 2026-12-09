@@ -256,9 +256,25 @@ public class MarketingDraftWorkflowService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public byte[] reviewImage(String contentId, long revision, String draftHash, UUID imageUuid) {
-        com.bkanent.common.authz.AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
-        if (contentId == null || !CONTENT_ID.matcher(contentId).matches() || revision < 1 || draftHash == null || imageUuid == null) return null;
-        long owner = com.bkanent.common.authz.AuthzRequestScope.actorId();
+        var review = inspectImageReview(contentId, revision, draftHash);
+        if (review == null || review.state() != ReviewImageState.CURRENT) return null;
+        var selected = review.images().stream().filter(ref -> ref.imageUuid().equals(imageUuid)).findFirst().orElse(null);
+        if (selected == null) return null;
+        byte[] png = artifacts.read(contentId, revision, selected);
+        return liveImageReview(review) ? png : null;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public ReviewImageState reviewImageState(String contentId, long revision, String draftHash) {
+        var review = inspectImageReview(contentId, revision, draftHash);
+        return review != null && liveImageReview(review) ? review.state() : null;
+    }
+
+    private OpenImageReview inspectImageReview(String contentId, long revision, String draftHash) {
+        AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
+        if (contentId == null || !CONTENT_ID.matcher(contentId).matches() || revision < 1 || draftHash == null) return null;
+        long owner = AuthzRequestScope.actorId();
+        // Licensed reviews must take the account lock before the draft/image locks.
         var licensed = store.activeLicensedReview(contentId, revision, owner);
         var target = licensed == null ? null : lockLicensedTarget(licensed.initial().path("payload"), MarketingDraftWorkflowHandler.REVIEW);
         if (licensed != null && target == null) return null;
@@ -267,18 +283,33 @@ public class MarketingDraftWorkflowService {
                 || draft.reviewExpiresAt() == null || !draft.reviewExpiresAt().isAfter(clock.instant())
                 || artifacts == null || !artifacts.matchesManifest(contentId, revision, draft.view())) return null;
         var refs = imageRefs(draft.view().path("assetRefs"));
-        var selected = refs.stream().filter(ref -> imageUuid.equals(ref.imageUuid())).findFirst().orElse(null);
-        if (selected == null) return null;
+        if (refs.isEmpty()) return null;
+        ReviewImageState state;
         if (licensed == null) {
-            if (store.activeLicensedReview(contentId, revision, owner) != null || !images.lockCurrentPublications(refs, owner)) return null;
-        } else if (!licensed.taskId().equals(draft.activeReviewTask())
-                || licensedBindings(target, licensed.initial().path("payload"), owner, refs, licensed.state()) == null) {
-            return null;
+            if (store.activeLicensedReview(contentId, revision, owner) != null) return null;
+            try {
+                var current = images.lockLatestVisible(refs, owner);
+                state = current.equals(refs) ? ReviewImageState.CURRENT : ReviewImageState.UPDATE_AVAILABLE;
+            } catch (AuthzException unavailable) {
+                if (unavailable.code() != AuthzErrorCode.PERMISSION_DENIED
+                        && unavailable.code() != AuthzErrorCode.CONTEXT_CONFLICT) throw unavailable;
+                state = ReviewImageState.UNAVAILABLE;
+            }
+        } else {
+            if (!licensed.taskId().equals(draft.activeReviewTask())) return null;
+            state = licensedBindings(target, licensed.initial().path("payload"), owner, refs, licensed.state()) == null
+                    ? ReviewImageState.UNAVAILABLE : ReviewImageState.CURRENT;
         }
-        byte[] png = artifacts.read(contentId, revision, selected);
-        com.bkanent.common.authz.AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
-        return draft.reviewExpiresAt().isAfter(clock.instant()) ? png : null;
+        return new OpenImageReview(refs, draft.reviewExpiresAt(), state);
     }
+
+    private boolean liveImageReview(OpenImageReview review) {
+        AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
+        return review.expiresAt().isAfter(clock.instant());
+    }
+
+    public enum ReviewImageState { CURRENT, UPDATE_AVAILABLE, UNAVAILABLE }
+    private record OpenImageReview(List<ImageRef> images, Instant expiresAt, ReviewImageState state) { }
 
     private Transition start(MarketingDraftJdbcStore.Task task, ObjectNode result) {
         JsonNode input = task.initial().path("payload");

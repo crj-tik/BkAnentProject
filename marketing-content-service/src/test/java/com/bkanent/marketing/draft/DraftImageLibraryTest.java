@@ -115,11 +115,13 @@ class DraftImageLibraryTest {
         var selectionProxy = new ProxyFactory(selections);
         selectionProxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
         var candidateLedger = new DraftImageCandidateLedger(jdbc, drafts, java.time.Clock.systemUTC());
-        var workflowProxy = new ProxyFactory(new MarketingDraftWorkflowService(drafts, selections, json, java.time.Clock.systemUTC()));
+        var workflowProxy = new ProxyFactory(new MarketingDraftWorkflowService(drafts, selections, json,
+                java.time.Clock.systemUTC(), generatedSource));
         workflowProxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
         mvc = MockMvcBuilders.standaloneSetup(new DraftImageLibraryController(library),
                 new DraftImageController(candidateLedger, (DraftImageSelectionService) selectionProxy.getProxy(),
-                        (MarketingDraftWorkflowService) workflowProxy.getProxy()))
+                        (MarketingDraftWorkflowService) workflowProxy.getProxy()),
+                new DraftReviewImageController((MarketingDraftWorkflowService) workflowProxy.getProxy()))
                 .setControllerAdvice(new com.bkanent.common.authz.AuthzRestExceptionHandler()).addFilters(ingress).build();
         generatedPng = png(0xd4c391);
         first = seed(new ImageRef(UUID.randomUUID(), 1, hash(generatedPng)), OWNER);
@@ -285,6 +287,66 @@ class DraftImageLibraryTest {
 
     private record Withdrawal(UUID id, UUID image, long actor, String previousScope, long previousScopeId,
                               Instant withdrawnAt) { }
+
+    @Test
+    void signedReviewStatusDistinguishesAnUpgradeFromRevokedVisibilityWithoutWriting() throws Exception {
+        jdbc.execute("""
+                CREATE TABLE marketing_workflow_draft_task (task_id VARCHAR(128) PRIMARY KEY, owner_user_id BIGINT,
+                    action_name VARCHAR(128), initial_request_json CLOB, state_json CLOB)
+                """);
+        var draftStore = new MarketingDraftJdbcStore(jdbc, json);
+        String id = "mwd-" + UUID.randomUUID();
+        String draftHash = "a".repeat(64);
+        var draft = json.createObjectNode();
+        draft.putArray("assetRefs").addObject().put("assetId", first.imageUuid().toString())
+                .put("version", 1).put("contentHash", first.contentHash());
+        draftStore.newDraft(id, MEMBER);
+        draftStore.revision(id, 1, draftHash, draft, json.createObjectNode(), Instant.now());
+        String task = UUID.randomUUID().toString();
+        jdbc.update("INSERT INTO marketing_workflow_draft_task VALUES (?,?,'marketing.draft.submit-with-images','{}','{}')", task, MEMBER);
+        draftStore.activeReview(id, task, Instant.now().plusSeconds(600));
+        when(generatedSource.matchesManifest(id, 1, draft)).thenReturn(true);
+        when(generatedSource.read(id, 1, first)).thenReturn(generatedPng);
+
+        String imagePath = BASE + "/" + first.imageUuid();
+        String review = "/marketing/draft-images/drafts/" + id + "/reviews/1/" + draftHash;
+        String state = review + "/image-state";
+        String png = review + "/images/" + first.imageUuid();
+        var reviewPermission = List.of(MarketingDraftWorkflowHandler.REVIEW);
+
+        publish(imagePath, first, OWNER).andExpect(status().isOk());
+        scope(imagePath, "STORE", OWNER, STORE).andExpect(status().isOk());
+        call("GET", state, MEMBER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isForbidden());
+        call("GET", state, OWNER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isNotFound());
+        call("GET", state, MEMBER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data").value("CURRENT"));
+        call("GET", png, MEMBER, STORE, reviewPermission, MediaType.IMAGE_PNG, EMPTY)
+                .andExpect(status().isOk()).andExpect(content().bytes(generatedPng));
+
+        byte[] edited = png(0x3e5a78);
+        var second = new ImageRef(first.imageUuid(), 2, hash(edited));
+        save(imagePath, first, edited, OWNER).andExpect(status().isOk());
+        call("GET", state, MEMBER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
+                .andExpect(jsonPath("$.data").value("CURRENT"));
+        publish(imagePath, second, OWNER).andExpect(status().isOk());
+        for (int read = 0; read < 2; read++) {
+            call("GET", state, MEMBER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("UPDATE_AVAILABLE"));
+        }
+        call("GET", png, MEMBER, STORE, reviewPermission, MediaType.IMAGE_PNG, EMPTY).andExpect(status().isNotFound());
+
+        scope(imagePath, "OWNER", OWNER, STORE).andExpect(status().isOk());
+        call("GET", state, MEMBER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("UNAVAILABLE"));
+        assertThat(count("marketing_workflow_draft_revision")).isOne();
+        assertThat(count("marketing_workflow_draft_approval")).isZero();
+        assertThat(jdbc.queryForObject("SELECT active_review_task_id FROM marketing_workflow_draft WHERE content_id=?", String.class, id))
+                .isEqualTo(task);
+
+        draftStore.activeReview(id, task, Instant.now().minusSeconds(30));
+        call("GET", state, MEMBER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isNotFound());
+    }
 
     @Test
     void signedRefreshFollowsOnePublicationForOwnerAndSharedDraftWithoutLeakingRevokedSelections() throws Exception {

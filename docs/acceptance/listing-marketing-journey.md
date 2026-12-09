@@ -37,3 +37,17 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test \
 - 通过 Gateway 读取 `GET /marketing/publication/image-updates`。这不是自动授权：只展示当前发布人有权且仍可跟版的目标。以返回的 `taskId` 关联原目标，不以房源 ID 或图 UUID 猜账号。
 - 作者核对新版工作稿并完成独立审核后，用 `POST /agent/supervisor/marketing-publication-runs/{runId}/commands` 发送新运行的 `PREPARE`，附精确的 `approvedDraft`、`platform: XIAOHONGSHU`、`followUpTaskId`、`sessionId` 和 `requestId`。显示返回的冻结图文和账号。不能沿用旧审批 ID、旧确认主体或旧运行。
 - 由用户点击后才发送 `PUBLISH`；以当前运行的批准 ID 和主体执行。再次查询运行应显示同一计划和回执。若可能已发但未确认，保持待核对，不自动切换到另一计划投递。
+
+
+### 待审图版状态（刷新时读取）
+
+`GET /marketing/draft-images/drafts/{contentId}/reviews/{revision}/{contentHash}/image-state` 使用待审详情提供的精确草稿引用。与审核图预览使用同一审核权限及负责人范围，响应不缓存。不读取他人草稿，也不返回新图的 UUID、版本或链接。
+
+| 结果 | 页面处理 |
+| --- | --- |
+| `CURRENT` | 可以请求当前待审的冻结图预览。状态查询不是批准或发布凭证，点击时后端仍会复查。 |
+| `UPDATE_AVAILABLE` | 停止使用旧预览，提示素材已更新；对原运行执行现有 `REFRESH_IMAGES`，读回工作修订再送审。 |
+| `UNAVAILABLE` | 素材不再可用或当前用权不能证明；禁止把它当作可跟版。 |
+| 404 | 精确待审版本不存在、已变更或过期，或不是本人；重新读取当前工作项。 |
+
+此查询不另存修订、不更换审核对象、不自动选新图。Studio 浏览器需实际接入并验证上述界面行为。
