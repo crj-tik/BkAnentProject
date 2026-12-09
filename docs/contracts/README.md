@@ -35,7 +35,7 @@ Auth 是登录令牌、角色授权和业务身份的唯一管理入口。除特
 
 ### 用户管理
 
-以下管理入口要求当前管理员 access token。版本化授权开启时，Auth 同时要求 `businessAdmin=true` 和 `auth.users.manage`；旧授权模式要求 `roleCode=ADMIN`。前端不能提交或覆盖自己的管理员声明。
+以下管理入口要求当前管理员 access token。版本化授权开启时，Auth 同时要求 Auth 快照确认的管理员身份和对应的精确管理权限码；账号管理还要求 `auth.users.manage`。旧授权模式要求 `roleCode=ADMIN`。响应中的 `businessAdmin` 是 Auth 对可信管理员链的兼容投影，前端不能提交或覆盖。
 
 | 方法和路径 | 请求 | 成功响应 |
 | --- | --- | --- |
@@ -62,13 +62,13 @@ Auth 登录/刷新方法内的失败通过 `ApiResponse.fail` 的 `success/code`
 
 | 方法和路径 | 请求 | 成功响应 | 权限规则 |
 | --- | --- | --- | --- |
-| `GET /auth/authorization/catalog` | 无 | `Permission[]` | `auth.roles.manage` |
-| `GET /auth/authorization/roles` | 无 | `Role[]` | `auth.roles.manage`，最多 1000 项 |
-| `POST /auth/authorization/roles` | `RoleDefinition` | `ManagementResult` | `auth.roles.manage` |
-| `PUT /auth/authorization/roles/{roleId}` | `RoleDefinition` | `ManagementResult` | `auth.roles.manage`；角色 code 不可修改 |
-| `DELETE /auth/authorization/roles/{roleId}` | 无 | `ManagementResult` | `auth.roles.manage`；执行停用/删除 |
-| `GET /auth/authorization/users/{userId}/roles` | 无 | `UserRoleGrant[]` | `auth.users.manage` |
-| `PUT /auth/authorization/users/{userId}/roles` | `{grants: UserRoleGrant[]}` | `ManagementResult` | `auth.users.manage`；全量替换，最多 100 项 |
+| `GET /auth/authorization/catalog` | 无 | `Permission[]` | 管理员身份 + `auth.roles.manage` |
+| `GET /auth/authorization/roles` | 无 | `Role[]` | 管理员身份 + `auth.roles.manage`，最多 1000 项 |
+| `POST /auth/authorization/roles` | `RoleDefinition` | `ManagementResult` | 管理员身份 + `auth.roles.manage` |
+| `PUT /auth/authorization/roles/{roleId}` | `RoleDefinition` | `ManagementResult` | 管理员身份 + `auth.roles.manage`；角色 code 不可修改 |
+| `DELETE /auth/authorization/roles/{roleId}` | 无 | `ManagementResult` | 管理员身份 + `auth.roles.manage`；执行停用/删除 |
+| `GET /auth/authorization/users/{userId}/roles` | 无 | `UserRoleGrant[]` | 管理员身份 + `auth.users.manage` |
+| `PUT /auth/authorization/users/{userId}/roles` | `{grants: UserRoleGrant[]}` | `ManagementResult` | 管理员身份 + `auth.users.manage`；全量替换，最多 100 项 |
 | `PUT /auth/authorization/users/{userId}/business-admin` | `{enabled}` | `ManagementResult` | `auth.users.manage` 且调用者是业务管理员；不能撤销自己的管理员标记 |
 | `GET /auth/authorization/users/{userId}/business-identities` | 无 | `BusinessIdentity[]` | `auth.business-identity.manage` 且调用者是业务管理员 |
 | `PUT /auth/authorization/users/{userId}/broker-identity` | `{brokerId}`，`null` 清除 | `BusinessIdentityChange` | `auth.business-identity.manage` 且调用者是业务管理员 |

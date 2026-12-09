@@ -20,7 +20,10 @@ class McpConfigurationRegressionTest {
                 .contains("mcp:")
                 .contains("type: STREAMABLE")
                 .contains("/mcp")
-                .contains("\"[a2a:listing-agent]\": listing.read")
+                .contains("baseline-capabilities: ${AGENT_AUTHORIZATION_BASELINE_CAPABILITIES:}")
+                .contains("com.bkanent.common.memory.MemoryV2RpcService:")
+                .contains("serialization: fastjson2ctor")
+                .doesNotContain("\"[a2a:listing-agent]\": listing.read")
                 .doesNotContain("business-mcp-server", "BUSINESS_MCP_ENDPOINT", "knowledge-agent",
                         "KNOWLEDGE_SERVICE_BASE_URL", "compare-mcp-server", "COMPARE_MCP_ENDPOINT",
                         "contract-mcp-server", "settlement-mcp-server");
