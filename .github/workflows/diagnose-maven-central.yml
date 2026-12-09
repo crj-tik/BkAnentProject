@@ -1,0 +1,30 @@
+name: Diagnose Quarkus artifact download
+on:
+  push:
+    branches: [diagnostics/maven-central-20261209]
+permissions: {}
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Download exact artifact and compare Maven mirrors
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cd "$work"
+          artifact="io/quarkus/quarkus-tls-registry-spi/3.22.3/quarkus-tls-registry-spi-3.22.3"
+          central="https://repo.maven.apache.org/maven2"
+          aliyun="https://maven.aliyun.com/repository/public"
+          for suffix in pom jar jar.sha1; do
+            curl -fsS --connect-timeout 10 --max-time 22 --retry 1 -o "central.$suffix" \
+              -w "Central $suffix: HTTP %{http_code}, %{size_download} bytes\n" "$central/$artifact.$suffix"
+          done
+          checksum="$(tr -d '[:space:]' < central.jar.sha1)"
+          [[ "$checksum" =~ ^[a-fA-F0-9]{40}$ ]]
+          printf '%s  central.jar\n' "$checksum" | sha1sum -c -
+          jar tf central.jar > jar-entries.txt
+          test -s jar-entries.txt
+          curl -fsS --connect-timeout 10 --max-time 22 -o aliyun.jar \
+            -w 'Aliyun jar: HTTP %{http_code}, %{size_download} bytes\n' "$aliyun/$artifact.jar" || true
