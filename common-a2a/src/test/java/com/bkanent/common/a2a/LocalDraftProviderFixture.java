@@ -67,6 +67,11 @@ public final class LocalDraftProviderFixture {
                 audience = "marketing-content-service";
                 configuration = "com.bkanent.marketing.a2a.LocalDraftMarketingFixture";
             }
+            case "marketing-journey" -> {
+                audience = "marketing-content-service";
+                configuration = "com.bkanent.marketing.a2a.LocalJourneyMarketingFixture";
+                agent = "marketing";
+            }
             case "publication" -> {
                 audience = "marketing-content-service";
                 configuration = "com.bkanent.marketing.a2a.LocalPublicationMarketingFixture";
@@ -81,8 +86,12 @@ public final class LocalDraftProviderFixture {
                 .withBean("rehearsalRoot", Path.class, () -> root)
                 .run(context -> {
                     if (context.getStartupFailure() != null) throw new IllegalStateException(context.getStartupFailure());
-                    boolean publication = "publication".equals(provider);
-                    var evidence = context.getBean(publication ? "publicationEvidence" : "rehearsalEvidence", Supplier.class);
+                    String evidenceBean = switch (provider) {
+                        case "publication" -> "publicationEvidence";
+                        case "marketing-journey" -> "journeyMarketingEvidence";
+                        default -> "rehearsalEvidence";
+                    };
+                    var evidence = context.getBean(evidenceBean, Supplier.class);
                     var beforeRequest = context.containsBean("rehearsalBeforeRequest")
                             ? context.getBean("rehearsalBeforeRequest", Runnable.class) : (Runnable) () -> { };
                     serve(context.getBean(JsonRpcA2aRequestHandler.class), mapper, work.getParent().resolve("server.p12"),

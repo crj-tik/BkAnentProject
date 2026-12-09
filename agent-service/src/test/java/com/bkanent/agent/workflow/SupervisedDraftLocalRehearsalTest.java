@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -58,16 +59,19 @@ public class SupervisedDraftLocalRehearsalTest {
             processes.createTls();
             var keygen = KeyPairGenerator.getInstance("Ed25519");
             processes.keys(keygen.generateKeyPair(), keygen.generateKeyPair());
-            String listing = Boolean.getBoolean("localListingJourney") ? "listing-journey" : "listing";
+            boolean journey = Boolean.getBoolean("localListingJourney");
+            String listing = journey ? "listing-journey" : "listing";
+            String marketing = journey ? "marketing-journey" : "marketing";
             processes.provider(listing, "listing-master-service", id);
-            processes.provider("marketing", "marketing-content-service", id);
-            var agent = processes.runAgent(Rehearsal.class.getName(), listing);
+            processes.provider(marketing, "marketing-content-service", id);
+            var agent = processes.runAgent(Rehearsal.class.getName(), listing, marketing,
+                    processes.migration("20261204_supervised_publication_workflow.sql").toString());
             boolean completed = agent.waitFor(80, TimeUnit.SECONDS);
             assertThat(completed && agent.exitValue() == 0).withFailMessage(
                     "Fixture failed (%s). Agent:%n%s%nListing:%n%s%nMarketing:%n%s",
                     completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"),
-                    processes.log(listing), processes.log("marketing")).isTrue();
-            for (String provider : List.of(listing, "marketing")) {
+                    processes.log(listing), processes.log(marketing)).isTrue();
+            for (String provider : List.of(listing, marketing)) {
                 assertThat(processes.directory.resolve(provider).resolve("error")).doesNotExist();
             }
         }
@@ -81,13 +85,14 @@ public class SupervisedDraftLocalRehearsalTest {
         private final Path marketing;
         private final LocalDraftBoundAuthorization authorization;
         private final SupervisedWorkflowTransport transport;
+        private final KeyPair authority;
         private JdbcTemplate jdbc;
         private SupervisedDraftStore store;
         private OrchestrationStore canonical;
 
-        private Rehearsal(Path work, String listingProvider) throws Exception {
+        private Rehearsal(Path work, String listingProvider, String marketingProvider) throws Exception {
             listing = work.resolve(listingProvider);
-            marketing = work.resolve("marketing");
+            marketing = work.resolve(marketingProvider);
             String listingEndpoint = LocalDraftProcesses.endpoint(listing);
             String marketingEndpoint = LocalDraftProcesses.endpoint(marketing);
             System.setProperty("javax.net.ssl.trustStore", work.resolve("trust.p12").toString());
@@ -95,8 +100,9 @@ public class SupervisedDraftLocalRehearsalTest {
                     java.util.Objects.requireNonNull(System.getenv("LOCAL_DRAFT_TLS_SECRET")));
             System.setProperty("javax.net.ssl.trustStoreType", "PKCS12");
             var authPublic = Files.readString(work.resolve("authority.pub"));
-            authorization = new LocalDraftBoundAuthorization(new KeyPair(ServiceIdentityCrypto.decodePublicKey(authPublic),
-                    ServiceIdentityCrypto.loadPrivateKey(work.resolve("authority.pem"))));
+            authority = new KeyPair(ServiceIdentityCrypto.decodePublicKey(authPublic),
+                    ServiceIdentityCrypto.loadPrivateKey(work.resolve("authority.pem")));
+            authorization = new LocalDraftBoundAuthorization(authority);
             var properties = new AgentAuthorizationProperties();
             properties.setEnabled(true);
             properties.setKeyId(CALLER_KEY_ID);
@@ -112,8 +118,8 @@ public class SupervisedDraftLocalRehearsalTest {
         }
 
         public static void main(String[] arguments) throws Exception {
-            if (arguments.length != 2) throw new IllegalArgumentException("Expected rehearsal work directory and Listing provider");
-            var rehearsal = new Rehearsal(Path.of(arguments[0]), arguments[1]);
+            if (arguments.length != 4) throw new IllegalArgumentException("Expected rehearsal directory, providers and migration");
+            var rehearsal = new Rehearsal(Path.of(arguments[0]), arguments[1], arguments[2]);
             var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
                     .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
             try {
@@ -122,6 +128,7 @@ public class SupervisedDraftLocalRehearsalTest {
                 rehearsal.canonical = new OrchestrationStore(rehearsal.jdbc, rehearsal.json);
                 if ("listing-journey".equals(arguments[1])) {
                     rehearsal.registeredListingPriceCorrectionFlowsToMarketingApproval();
+                    rehearsal.publishApprovedImageDraft(Path.of(arguments[3]));
                 } else {
                     rehearsal.committedResponseLossIsRecoverable();
                     rehearsal.saveSubmitRepriceTwiceAndApprove();
@@ -180,6 +187,86 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(events).extracting(SessionStreamEvent::eventType)
                     .containsExactly("supervisor.draft.saved", "supervisor.draft.waiting_human", "supervisor.draft.waiting_human",
                             "supervisor.draft.approved");
+        }
+
+        private void publishApprovedImageDraft(Path migration) throws Exception {
+            // A text-only approval is not publication evidence. Review the selected labeled image in its own draft,
+            // on the very same registered and corrected Listing (no seeded approval or prebuilt plan).
+            String listingId = Files.readString(listing.resolve("listing-id"));
+            String run = "registered-listing-image-draft";
+            var coordinator = coordinator();
+            var saved = command(coordinator, run, "save-current-listing", save(listingId));
+            assertThat(saved.path("status").asText()).isEqualTo("SAVED");
+            var ref = saved.at("/draft/ref");
+            var selection = ((ObjectNode) ref.deepCopy()).put("listingId", Long.parseLong(listingId));
+            Files.writeString(marketing.resolve("select-fixture-image"), selection.toString());
+            var submit = json.createObjectNode().put("type", "SUBMIT_WITH_IMAGES");
+            submit.set("draft", ref);
+            submit.putArray("selectedAssets").add(json.readTree(Files.readString(marketing.resolve("asset-spec.json"))));
+            var pending = command(coordinator, run, "submit-current-image", submit);
+            var review = approval(coordinator, run, pending);
+            var approved = command(coordinator, run, "approve-current-image", decision(review, "APPROVE"));
+            assertThat(approved.path("status").asText()).isEqualTo("APPROVED");
+            var draft = approved.path("draft");
+            assertThat(draft.at("/listingSnapshot/listingRef/sourceId").asText()).isEqualTo(listingId);
+            assertThat(draft.at("/listingSnapshot/askingPrice/amount").asText()).isEqualTo("3302500.23");
+            assertThat(draft.path("assetRefs")).isEqualTo(submit.path("selectedAssets"));
+            assertThat(evidence(marketing).path("payloads")).isEmpty();
+
+            jdbc.execute("SET MODE MySQL");
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                    new org.springframework.core.io.FileSystemResource(migration)).execute(jdbc.getDataSource());
+            var publishStore = new SupervisedPublicationStore(jdbc, json, new DataSourceTransactionManager(jdbc.getDataSource()));
+            var publication = new SupervisedPublicationCoordinator(publishStore, canonical, json, transport, Clock.systemUTC());
+            var publisher = new LocalDraftBoundAuthorization(authority, ACTOR, SESSION,
+                    List.of(SupervisedWorkflowTransport.PUBLICATION_PREPARE, SupervisedWorkflowTransport.PUBLICATION_PUBLISH,
+                            SupervisedWorkflowTransport.PUBLICATION_READ),
+                    Map.of(com.bkanent.common.authz.AuthzContract.DEPARTMENT_IDENTITY, 24L));
+            Files.createFile(marketing.resolve("allow-fixture-publication"));
+            var prepare = json.createObjectNode().put("type", "PREPARE").put("platform", "XIAOHONGSHU");
+            prepare.set("approvedDraft", draft.path("ref"));
+            String publishRun = "registered-listing-publication";
+            var planned = publicationCommand(publisher, publication, publishRun, "prepare", prepare);
+            assertThat(planned.path("status").asText()).isEqualTo("WAITING_CONFIRMATION");
+            assertThat(planned.at("/plan/approvedDraft/draft")).isEqualTo(draft);
+            assertThat(evidence(marketing).path("payloads")).isEmpty();
+
+            var click = json.createObjectNode().put("type", "PUBLISH").put("approvalId", planned.at("/approval/approvalId").asText());
+            click.set("subject", planned.at("/approval/subject"));
+            var published = publicationCommand(publisher, publication, publishRun, "click", click);
+            assertThat(published.path("status").asText()).isEqualTo("SUCCEEDED");
+            var fresh = new SupervisedPublicationCoordinator(publishStore, canonical, json, transport, Clock.systemUTC());
+            try (var ignored = publisher.open(publishRun, "read-publication", canonical.hash(canonical.json("fixture read")),
+                    List.of(SupervisedWorkflowTransport.PUBLICATION_READ))) {
+                assertThat(fresh.get(ACTOR, 24L, publishRun)).isEqualTo(published);
+            }
+            assertThat(publicationCommand(publisher, fresh, publishRun, "click", click)).isEqualTo(published);
+            assertThatThrownBy(() -> publicationCommand(publisher, fresh, publishRun, "extra-click", click))
+                    .hasMessage("PUBLICATION_APPROVAL_NOT_CURRENT");
+            var evidence = evidence(marketing);
+            assertThat(evidence.path("payloads")).hasSize(1);
+            assertThat(evidence.path("attempts")).hasSize(1);
+            var attempt = evidence.at("/attempts/0");
+            assertThat(attempt.path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(attempt.path("attemptId")).isEqualTo(published.at("/receipt/attemptId"));
+            assertThat(attempt.path("receiptId")).isEqualTo(published.at("/receipt/receiptId"));
+            assertThat(attempt.path("contentId")).isEqualTo(draft.at("/ref/contentId"));
+            assertThat(attempt.path("revision").longValue()).isEqualTo(draft.at("/ref/revision").longValue());
+            assertThat(attempt.path("contentHash")).isEqualTo(draft.at("/ref/contentHash"));
+            assertThat(evidence.path("deliveredArtifacts").asInt()).isOne();
+            assertThat(evidence.at("/payloads/0/body")).isEqualTo(draft.path("body"));
+            assertThat(evidence.at("/payloads/0/imageHashes/0")).isEqualTo(evidence.path("fixtureAssetHash"));
+            assertThat(evidence.path("fixtureAssetHash")).isNotEqualTo(draft.at("/assetRefs/0/contentHash"));
+        }
+
+        private JsonNode publicationCommand(LocalDraftBoundAuthorization issuer, SupervisedPublicationCoordinator coordinator,
+                                            String run, String request, ObjectNode input) throws Exception {
+            var action = SupervisedPublicationCoordinator.Action.valueOf(input.path("type").asText());
+            String digest = com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.publicationExecutionHash(
+                    canonical, ACTOR, 24L, run, SESSION, request, input);
+            try (var ignored = issuer.open(run, request, digest, List.of(action.operation()))) {
+                return coordinator.command(ACTOR, 24L, run, SESSION, request, input);
+            }
         }
 
         private void committedResponseLossIsRecoverable() throws Exception {

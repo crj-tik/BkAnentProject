@@ -1,0 +1,171 @@
+package com.bkanent.marketing.a2a;
+
+import com.bkanent.marketing.campaign.*;
+import com.bkanent.marketing.campaign.xiaohongshu.LocalPublicationChannel;
+import com.bkanent.marketing.draft.LocalJourneyReviewedImages;
+import com.bkanent.marketing.draft.ReviewedImageArtifacts;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HexFormat;
+import java.util.UUID;
+import java.util.function.Supplier;
+
+import static com.bkanent.marketing.campaign.xiaohongshu.LocalPublicationChannel.ACCOUNT;
+
+/** No prefabricated Marketing approvals or delivery rows. Media and department bootstrap data are synthetic. */
+@Configuration(proxyBeanMethods = false)
+@Import({LocalDraftMarketingFixture.class, ApprovedPublicationContent.class, DepartmentPublicationDeliveryLedger.class,
+        DepartmentPublicationHandler.class, DepartmentPublicationWorkflow.class, DepartmentPublicationReviewService.class})
+class LocalJourneyMarketingFixture {
+    private static final String IMAGE = "40fef8ca-db9f-453e-a478-9309da43b7af";
+
+    @Bean
+    LocalJourneyReviewedImages localJourneyImages() throws Exception { return new LocalJourneyReviewedImages(); }
+
+    @Bean
+    @Primary
+    ReviewedImageArtifacts journeyArtifacts(JdbcTemplate jdbc, LocalJourneyReviewedImages source) {
+        return source.artifacts(jdbc);
+    }
+
+    @Bean
+    LocalPublicationChannel journeyChannel(JdbcTemplate jdbc, ApprovedPublicationContent approved,
+            @Qualifier("journeyArtifacts") ReviewedImageArtifacts artifacts, @Qualifier("rehearsalRoot") Path root,
+            @Qualifier("rehearsalWork") Path work, LocalJourneyReviewedImages source, ObjectMapper json) throws Exception {
+        Files.writeString(work.resolve("asset-spec.json"), json.createObjectNode().put("assetId", IMAGE)
+                .put("version", 1).put("contentHash", source.hash()).toString());
+        var populator = new ResourceDatabasePopulator();
+        for (String migration : new String[]{"20261204_marketing_draft_image_candidates.sql",
+                "20261204_marketing_draft_image_selection.sql", "20261204_marketing_reviewed_image_artifacts.sql",
+                "20261204_campaign_department_authority.sql", "20261204_marketing_publication_workflow.sql",
+                "20261204_marketing_publication_delivery.sql", "20261204_marketing_publication_review.sql",
+                "20261205_marketing_publication_verification.sql", "20261205_marketing_publication_image_update.sql"}) {
+            populator.addScript(new FileSystemResource(root.resolve("sql/migrations").resolve(migration)));
+        }
+        populator.execute(jdbc.getDataSource());
+        jdbc.execute("""
+                CREATE TABLE marketing_campaign_account (id BIGINT PRIMARY KEY,platform VARCHAR(32),
+                  external_account_ref VARCHAR(128),data_mode VARCHAR(16),active TINYINT)
+                """);
+        jdbc.update("INSERT INTO marketing_campaign_account VALUES (?,'XIAOHONGSHU',?,'REAL',1)",
+                ACCOUNT.accountId(), ACCOUNT.externalUserId());
+        jdbc.update("""
+                INSERT INTO marketing_department_channel
+                  (account_id,department_id,external_user_id,endpoint_key,binding_version,bound_by) VALUES (?,?,?,?,?,1)
+                """, ACCOUNT.accountId(), ACCOUNT.departmentId(), ACCOUNT.externalUserId(), ACCOUNT.endpointKey(), ACCOUNT.version());
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant
+                  (account_id,actor_user_id,operation,binding_version,assigned_by) VALUES (?,42,'PUBLISH',?,1)
+                """, ACCOUNT.accountId(), ACCOUNT.version());
+        return new LocalPublicationChannel(Files.createDirectory(work.resolve("staging")), approved, artifacts);
+    }
+
+    @Bean
+    VerifiedPublicationPort verifiedPublicationPort(LocalPublicationChannel channel) { return channel.port(); }
+
+    @Bean
+    Runnable rehearsalBeforeRequest(JdbcTemplate jdbc, ObjectMapper json, LocalJourneyReviewedImages source,
+                                     @Qualifier("rehearsalWork") Path work) {
+        return () -> {
+            try {
+                var select = work.resolve("select-fixture-image");
+                if (Files.isRegularFile(select)) {
+                    var ref = json.readTree(Files.readString(select));
+                    Files.delete(select);
+                    selectFixtureImage(jdbc, ref, source.hash());
+                }
+                if (Files.deleteIfExists(work.resolve("allow-fixture-publication"))) {
+                    // Provision only the simulated channel's right for the exact independently approved image revision.
+                    int count = jdbc.update("""
+                            INSERT INTO marketing_publication_right
+                              (right_id,account_id,binding_version,content_id,content_revision,content_hash,image_uuid,image_version,
+                               image_hash,purpose,approved_by,evidence_ref)
+                            SELECT ?,?,?,a.content_id,a.revision_no,r.content_hash,i.image_uuid,i.image_version,i.source_hash,
+                              'SALES_PROMOTION',1,'test-only-right'
+                            FROM marketing_workflow_draft_approval a
+                            JOIN marketing_workflow_draft_revision r ON r.content_id=a.content_id AND r.revision_no=a.revision_no
+                            JOIN marketing_reviewed_image_artifact i ON i.content_id=a.content_id AND i.draft_revision=a.revision_no
+                            WHERE a.owner_user_id=42 AND i.image_uuid=?
+                            """, UUID.randomUUID().toString(), ACCOUNT.accountId(), ACCOUNT.version(), IMAGE);
+                    if (count != 1) throw new IllegalStateException("Expected one normally approved image draft");
+                }
+            } catch (IOException failed) {
+                throw new IllegalStateException("Could not read synthetic rehearsal input", failed);
+            }
+        };
+    }
+
+    private static void selectFixtureImage(JdbcTemplate jdbc, JsonNode ref, String hash) {
+        String id = ref.path("contentId").textValue();
+        long revision = ref.path("revision").longValue();
+        String batch = UUID.randomUUID().toString();
+        int count = jdbc.update("""
+                INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id,draft_content_id,draft_revision_no,draft_content_hash)
+                SELECT ?,42,?,d.content_id,r.revision_no,r.content_hash FROM marketing_workflow_draft d
+                JOIN marketing_workflow_draft_revision r ON r.content_id=d.content_id AND r.revision_no=d.current_revision
+                WHERE d.owner_user_id=42 AND d.content_id=? AND r.revision_no=? AND r.content_hash=?
+                """, batch, ref.path("listingId").longValue(), id, revision, ref.path("contentHash").textValue());
+        if (count != 1) throw new IllegalStateException("Expected exact current fixture draft");
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash) VALUES (?,?,?,1,?)
+                """, batch, UUID.randomUUID().toString(), IMAGE, hash);
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id) VALUES (?,1,?,42)
+                """, IMAGE, hash);
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_selection(draft_content_id,draft_revision_no,image_uuid,selected_image_revision,
+                  selected_image_hash,selected_by) VALUES (?,?,?,1,?,42)
+                """, id, revision, IMAGE, hash);
+    }
+
+    @Bean
+    Supplier<JsonNode> journeyMarketingEvidence(JdbcTemplate jdbc, LocalPublicationChannel channel,
+            @Qualifier("rehearsalEvidence") Supplier<JsonNode> drafts) {
+        return () -> {
+            var result = (com.fasterxml.jackson.databind.node.ObjectNode) drafts.get();
+            var attempts = result.putArray("attempts");
+            jdbc.query("""
+                    SELECT a.attempt_id,a.receipt_id,a.content_id,a.content_revision,a.content_hash,a.status,w.run_id
+                    FROM marketing_publication_delivery_attempt a JOIN marketing_publication_workflow w ON w.task_id=a.task_id
+                    """, row -> {
+                attempts.addObject().put("attemptId", row.getString("attempt_id")).put("receiptId", row.getString("receipt_id"))
+                        .put("contentId", row.getString("content_id")).put("revision", row.getLong("content_revision"))
+                        .put("contentHash", row.getString("content_hash")).put("status", row.getString("status"))
+                        .put("runId", row.getString("run_id"));
+            });
+            var payloads = result.putArray("payloads");
+            for (var submission : channel.submissions()) {
+                var output = payloads.addObject().put("body", submission.body()).put("title", submission.title());
+                var images = output.putArray("imageHashes");
+                for (byte[] image : submission.images()) images.add(digest(image));
+            }
+            result.put("draftApprovals", jdbc.queryForObject("SELECT COUNT(*) FROM marketing_workflow_draft_approval", Integer.class));
+            result.put("deliveredArtifacts", jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM marketing_reviewed_image_artifact i
+                    JOIN marketing_publication_delivery_attempt a ON a.content_id=i.content_id AND a.content_revision=i.draft_revision
+                    """, Integer.class));
+            String renderedHash = jdbc.query("""
+                    SELECT rendered_hash FROM marketing_reviewed_image_artifact WHERE image_uuid=?
+                    """, rows -> rows.next() ? rows.getString(1) : null, IMAGE);
+            result.put("fixtureAssetHash", renderedHash);
+            return result;
+        };
+    }
+
+    private static String digest(byte[] bytes) {
+        try { return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)); }
+        catch (java.security.NoSuchAlgorithmException failed) { throw new AssertionError(failed); }
+    }
+}
