@@ -309,8 +309,8 @@ public class MarketingDraftWorkflowService {
         } else if (images.lockExactSelection(draft.id(), draft.version(), task.owner(), requested).isEmpty()) {
             return imageSelectionChanged(result);
         }
-        if (AiImageClaims.misrepresents(draft.view().path("title").textValue(), draft.view().path("body").textValue())) {
-            return fail(result, "DRAFT_IMAGE_COPY_MISREPRESENTED", "AI imagery cannot describe itself as actual property evidence", "NONE");
+        if (AiImageClaims.misrepresents(draft.view())) {
+            return imageCopyMisrepresented(result);
         }
         List<ReviewedImageArtifacts.Artifact> rendered;
         try {
@@ -332,6 +332,10 @@ public class MarketingDraftWorkflowService {
             bindings.forEach(binding -> rights.put(binding.use().imageUuid(), binding.rightId()));
         }
         return next;
+    }
+
+    private Transition imageCopyMisrepresented(ObjectNode result) {
+        return fail(result, "DRAFT_IMAGE_COPY_MISREPRESENTED", "AI imagery cannot describe itself as actual property evidence", "NONE");
     }
 
     private Transition sourceForSave(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {
@@ -396,6 +400,11 @@ public class MarketingDraftWorkflowService {
             return fail(result, "DRAFT_FACTS_CHANGED", "Listing facts changed; save and submit the draft again", "NONE");
         }
         if (SUBMIT_WITH_IMAGES.equals(task.action()) || licensed) {
+            // A review may have opened before the current copy rule was rolled out.
+            if (AiImageClaims.misrepresents(draft.view())) {
+                releaseReview(draft);
+                return imageCopyMisrepresented(result);
+            }
             // The onsite image path cannot carry approval, selection or rights into a price rewrite.
             if (priceChanged) {
                 releaseReview(draft);

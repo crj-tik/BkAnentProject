@@ -4,6 +4,7 @@ import com.bkanent.marketing.campaign.ApprovedPublicationContent;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority;
 import com.bkanent.marketing.campaign.PublicationLoginQrStore;
 import com.bkanent.marketing.campaign.VerifiedPublicationPort;
+import com.bkanent.marketing.draft.AiImageClaims;
 import com.bkanent.marketing.draft.ReviewedImageArtifacts;
 import com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -62,13 +63,21 @@ final class XiaohongshuPublicationPort implements VerifiedPublicationPort.Delive
         if (!matches(channel)) return null;
         var content = approved.find(ref, channel);
         if (content == null || content.uses().isEmpty() || content.uses().size() > MAX_IMAGES) return null;
-        if (!artifacts.matchesManifest(ref.path("contentId").textValue(), ref.path("revision").longValue(),
-                content.approvedDraft().path("draft")) || !allCurrent(content)) return null;
+        if (!isDeliverable(content)) return null;
         return content;
     }
 
     private static ImageRef imageRef(DepartmentPublicationAuthority.Use use) {
         return new ImageRef(java.util.UUID.fromString(use.imageUuid()), use.imageVersion(), use.imageHash());
+    }
+
+    private boolean isDeliverable(PreparedContent content) {
+        var draft = content.approvedDraft().path("draft");
+        var ref = draft.path("ref");
+        // Already-approved drafts can predate the current AI copy rule. Keep history, but do not deliver it.
+        return !AiImageClaims.misrepresents(draft)
+                && artifacts.matchesManifest(ref.path("contentId").textValue(), ref.path("revision").longValue(), draft)
+                && allCurrent(content);
     }
 
     private boolean allCurrent(PreparedContent content) {
@@ -116,9 +125,7 @@ final class XiaohongshuPublicationPort implements VerifiedPublicationPort.Delive
         var staged = new ArrayList<Path>();
         try {
             var draft = content.approvedDraft().path("draft");
-            var ref = draft.path("ref");
-            if (!artifacts.matchesManifest(ref.path("contentId").textValue(), ref.path("revision").longValue(), draft)
-                    || !allCurrent(content)) return new DeliveryResult(DeliveryStatus.FAILED, null);
+            if (!isDeliverable(content)) return new DeliveryResult(DeliveryStatus.FAILED, null);
             operation = Files.createTempDirectory(sharedStaging, "publication-",
                     PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
             for (var use : content.uses()) {
