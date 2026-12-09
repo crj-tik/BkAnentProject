@@ -24,6 +24,7 @@ import com.bkanent.listing.service.ListingSigningReturnService;
 import com.bkanent.listing.service.ListingTransferEvidenceService;
 import com.bkanent.listing.service.ListingTransferCompletionService;
 import com.bkanent.listing.service.ListingViewingAppointmentService;
+import com.bkanent.listing.service.ListingTemporaryAppointmentService;
 import com.bkanent.listing.source.ListingBusinessSourceService;
 import com.bkanent.listing.source.ListingMarketingCandidateService;
 import org.junit.jupiter.api.Test;
@@ -77,6 +78,9 @@ class ListingComparisonControllerMappingTest {
             assertTrue(mappings.entrySet().stream().anyMatch(entry -> entry.getKey().getPatternValues()
                     .contains("/listings/{id}/signing/registrations/{signingId}")
                     && entry.getValue().getBeanType() == ListingSigningCurrentVersionController.class));
+            assertTrue(mappings.entrySet().stream().anyMatch(entry -> entry.getKey().getPatternValues()
+                    .contains("/listings/{id}/temporary-viewing-appointments")
+                    && entry.getValue().getBeanType() == ListingTemporaryAppointmentController.class));
             for (String action : List.of("return", "resubmit")) {
                 assertTrue(mappings.entrySet().stream().anyMatch(entry -> entry.getKey().getPatternValues()
                         .contains("/listings/{id}/signing/registrations/{signingId}/" + action)
@@ -141,6 +145,7 @@ class ListingComparisonControllerMappingTest {
         @Bean ListingSigningReturnService signingReturn() { return mock(ListingSigningReturnService.class); }
         @Bean ListingSigningCurrentVersionService signingVersion() { return mock(ListingSigningCurrentVersionService.class); }
         @Bean ListingViewingAppointmentService viewingAppointments() { return mock(ListingViewingAppointmentService.class); }
+        @Bean ListingTemporaryAppointmentService temporaryAppointments() { return mock(ListingTemporaryAppointmentService.class); }
         @Bean ListingSigningApprovalService signingApproval() { return mock(ListingSigningApprovalService.class); }
         @Bean ListingTransferEvidenceService transferEvidence() { return mock(ListingTransferEvidenceService.class); }
         @Bean ListingTransferCompletionService transferCompletion() { return mock(ListingTransferCompletionService.class); }

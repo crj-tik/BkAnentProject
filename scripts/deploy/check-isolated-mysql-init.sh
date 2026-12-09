@@ -806,6 +806,32 @@ SQL
     [ "$buyer_links" = "$(printf '1\n0\n0')" ] || { echo 'Temporary buyer link isolation probe failed' >&2; exit 1; }
     printf '%s\n' 'Verified temporary buyer link keeps the original viewing and has no default grant.'
 fi
+if grep -Fxq 'listing-temporary-appointment-auth-20261209-v1' <<<"$expected"; then
+    temporary_appointments="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+INSERT INTO bk_listing.listing_info(title,address,layout,area,total_price,status,version,owner_customer_id,owner_user_id)
+    VALUES ('synthetic temp appointment','synthetic address','2BR',70,100,'ON_SALE',1,901,123);
+SET @fixture_listing = LAST_INSERT_ID();
+SET @buyer = UUID();
+SET @appointment = UUID();
+SET @command = UUID();
+SET @digest = UNHEX(SHA2(@command,256));
+INSERT INTO bk_listing.listing_temporary_viewing_appointment VALUES
+    (@appointment,@fixture_listing,1,@buyer,123,41,@command,@digest,300,100,'SCHEDULED');
+INSERT INTO bk_listing.listing_temporary_viewing_appointment VALUES
+    (UUID(),@fixture_listing,1,@buyer,123,41,@command,@digest,300,200,'SCHEDULED')
+ON DUPLICATE KEY UPDATE appointment_id=appointment_id;
+SELECT COUNT(*) FROM bk_listing.listing_temporary_viewing_appointment WHERE listing_id=@fixture_listing
+    AND appointment_id=@appointment AND temporary_buyer_ref=@buyer AND created_ms=100 AND status='SCHEDULED';
+SELECT COUNT(*) FROM bk_listing.listing_viewing_appointment WHERE listing_id=@fixture_listing;
+SELECT COUNT(*) FROM bk_auth.auth_role_permission WHERE permission_code='customer.temporary-buyer.appointment.source.own';
+ROLLBACK;
+SELECT COUNT(*) FROM bk_listing.listing_temporary_viewing_appointment WHERE listing_id=@fixture_listing;
+SQL
+)"
+    [ "$temporary_appointments" = "$(printf '1\n0\n0\n0')" ] || { echo 'Temporary appointment isolation probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified temporary appointment receipt retained independently of formal viewing history.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

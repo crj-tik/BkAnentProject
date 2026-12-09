@@ -709,6 +709,92 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
     }
 
+    @Test
+    void temporaryAppointmentUsesItsOwnSignedCustomerProofAndApprovalGate() throws Exception {
+        insert(12);
+        Path migration = Path.of("sql/migrations/20261209_listing_temporary_appointment.sql");
+        if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+        new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
+        String secret = "synthetic-only-for-temporary-appointment-proofs";
+        var client = new com.bkanent.listing.customer.ListingTemporaryAppointmentClient(KEY_ID, secret);
+        var provider = mock(com.bkanent.common.rpc.ListingTemporaryAppointmentRpcService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(client, "customers", provider);
+        var temporaryRef = java.util.UUID.fromString("12222222-2222-4222-8222-222222222222");
+        when(provider.confirmSource(any(), any(), any())).thenAnswer(call -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            com.bkanent.common.rag.ListingTemporaryAppointmentRequest req = call.getArgument(0);
+            com.bkanent.common.rag.RagAuthEnvelope envelope = call.getArgument(1);
+            com.bkanent.common.authz.AuthzResponse evidence = call.getArgument(2);
+            String hash = com.bkanent.common.rag.RagCanonicalHash.requestHash(req);
+            com.bkanent.common.rag.RagRequestSigner.verify(envelope, hash, "customer-service",
+                    com.bkanent.common.rag.RagOperation.READ, req.requestId(), null,
+                    new com.bkanent.common.rag.RagSigningKey(KEY_ID, "listing-master-service", null,
+                            java.util.Set.of(com.bkanent.common.rag.RagOperation.READ), secret.getBytes(StandardCharsets.UTF_8)), Instant.now());
+            assertEquals(com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(evidence), req.authorizationEvidenceHash());
+            assertEquals(plannedAt.toEpochMilli(), req.plannedMs());
+            assertEquals(temporaryRef.toString(), req.temporaryBuyerRef());
+            return new com.bkanent.common.rpc.ListingTemporaryAppointmentRpcService.Proof(1, req.requestId(),
+                    "wrong-receipt".equals(req.commandId()) ? "a".repeat(64) : hash, envelope.expiresAtEpochSecond());
+        });
+        var auth = viewingAuthority();
+        auth.setEnabled(true);
+        var http = MockMvcBuilders.standaloneSetup(new com.bkanent.listing.controller.ListingTemporaryAppointmentController(
+                        new com.bkanent.listing.service.ListingTemporaryAppointmentService(jdbc, tx.getTransactionManager(), client)))
+                .setControllerAdvice(new AuthzRestExceptionHandler())
+                .addFilters(new ListingAuthorizationIngressFilter(auth)).build();
+        var ops = List.of(ListingViewingAppointmentRequest.OPERATION,
+                com.bkanent.common.rag.ListingTemporaryAppointmentRequest.CUSTOMER_OPERATION, "customer.read", "listing.read");
+        var original = submit("temp-appointment-signing", 9);
+        http.perform(temporaryAppointment(11, temporaryRef, 5, "no-temp-right", "123", APPOINTMENT))
+                .andExpect(status().isForbidden());
+        http.perform(temporaryAppointment(11, temporaryRef, 5, "listing-not-owned", "444", ops))
+                .andExpect(status().isForbidden());
+        http.perform(temporaryAppointment(11, temporaryRef, 5, "wrong-receipt", "123", ops))
+                .andExpect(status().isServiceUnavailable());
+        http.perform(temporaryAppointment(11, temporaryRef, 4, "stale", "123", ops))
+                .andExpect(status().isConflict());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment"));
+        var created = accepted(http.perform(temporaryAppointment(11, temporaryRef, 5, "temp-plan", "123", ops))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("SCHEDULED", created.path("originalStatus").asText());
+        assertEquals(temporaryRef.toString(), created.path("temporaryBuyerRef").asText());
+
+        confirmSigning(original, "temp-appointment-approval");
+        var recovered = accepted(http.perform(temporaryAppointment(11, temporaryRef, 5, "temp-plan", "123", ops))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(created, recovered);
+        http.perform(temporaryAppointment(11, temporaryRef, 5, "new-after-approval", "123", ops))
+                .andExpect(status().isConflict());
+        http.perform(temporaryAppointment(12, temporaryRef, 5, "temp-plan", "123", ops))
+                .andExpect(status().isConflict());
+        http.perform(temporaryAppointment(12, temporaryRef, 5, "other-listing", "123", ops))
+                .andExpect(status().isOk());
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var gate = new java.util.concurrent.CyclicBarrier(2);
+            java.util.concurrent.Callable<String> click = () -> {
+                var request = temporaryAppointment(12, temporaryRef, 5, "temp-plan-race", "123", ops);
+                gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                return accepted(http.perform(request).andExpect(status().isOk()).andReturn()).path("appointmentId").asText();
+            };
+            var first = pool.submit(click);
+            var second = pool.submit(click);
+            assertEquals(first.get(10, java.util.concurrent.TimeUnit.SECONDS), second.get(10, java.util.concurrent.TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+        assertEquals(3, value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder temporaryAppointment(long listing,
+            java.util.UUID ref, long version, String id, String actor, List<String> rights) throws Exception {
+        byte[] body = json.writeValueAsBytes(Map.of("requestId", id, "temporaryBuyerRef", ref.toString(),
+                "expectedListingVersion", version, "plannedAt", plannedAt.toString()));
+        return signedAs(body, rights, Map.of("BROKER", 41L), "/listings/" + listing + "/temporary-viewing-appointments",
+                false, actor, HttpMethod.POST);
+    }
+
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder appointment(long listing, long inquiry, long version,
             String requestId, Instant when, List<String> ops) throws Exception {
         byte[] body = json.writeValueAsBytes(Map.of("requestId", requestId, "inquiryId", inquiry,

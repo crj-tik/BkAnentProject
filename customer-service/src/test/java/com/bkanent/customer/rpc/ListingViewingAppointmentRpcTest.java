@@ -26,7 +26,11 @@ class ListingViewingAppointmentRpcTest {
     private static final String DIGEST = "a".repeat(64);
     private static final List<String> OPS = List.of(ListingViewingAppointmentRequest.OPERATION,
             ListingViewingAppointmentRequest.CUSTOMER_OPERATION, "customer.read");
+    private static final String TEMP_REF = "01111111-1111-4111-8111-111111111111";
+    private static final List<String> TEMP_OPS = List.of(ListingTemporaryAppointmentRequest.LISTING_OPERATION,
+            ListingTemporaryAppointmentRequest.CUSTOMER_OPERATION, "customer.read");
     private ListingViewingAppointmentRpcServiceImpl rpc;
+    private ListingTemporaryAppointmentRpcServiceImpl temporary;
     private KeyPair keys;
     private org.springframework.jdbc.core.JdbcTemplate jdbc;
 
@@ -54,7 +58,14 @@ class ListingViewingAppointmentRpcTest {
                 """);
         jdbc.update("INSERT INTO customer_profile VALUES (9,'CUSTOMER',0,21,41)");
         jdbc.update("INSERT INTO customer_listing_inquiry VALUES (18,9,77,0,'CONFIRMED',CURRENT_TIMESTAMP,'v4',21,41)");
-        rpc = new ListingViewingAppointmentRpcServiceImpl(new CustomerRpcIdentity(trusted, authorization), jdbc);
+        var identity = new CustomerRpcIdentity(trusted, authorization);
+        rpc = new ListingViewingAppointmentRpcServiceImpl(identity, jdbc);
+        jdbc.execute("""
+                CREATE TABLE customer_temporary_buyer_owner(buyer_ref VARCHAR(36),owner_user_id BIGINT,broker_id BIGINT,
+                    verified_ms BIGINT)
+                """);
+        jdbc.update("INSERT INTO customer_temporary_buyer_owner VALUES (?,?,?,?)", TEMP_REF, 21, 41, 100);
+        temporary = new ListingTemporaryAppointmentRpcServiceImpl(identity, jdbc);
     }
 
     @Test
@@ -95,6 +106,41 @@ class ListingViewingAppointmentRpcTest {
         }
     }
 
+    @Test
+    void temporaryAppointmentProofIsOwnedAndBoundToEveryCommandField() {
+        var auth = evidence(TEMP_OPS, LISTING);
+        var input = temporaryRequest(auth, 77, 4, 1840000000000L);
+        var signed = envelope(input, input.requestId(), SECRET);
+        var proof = temporary.confirmSource(input, signed, auth);
+        assertEquals(RagCanonicalHash.requestHash(input), proof.requestHash());
+        assertEquals(signed.expiresAtEpochSecond(), proof.expiresAtEpochSecond());
+        assertEquals(input.requestId(), proof.requestId());
+        for (var edited : List.of(temporaryRequest(auth, 78, 4, input.plannedMs()),
+                temporaryRequest(auth, 77, 5, input.plannedMs()), temporaryRequest(auth, 77, 4, input.plannedMs() + 1),
+                new ListingTemporaryAppointmentRequest(1, input.requestId(), "different-command", 77, 4, TEMP_REF,
+                        input.plannedMs(), input.authorizationEvidenceHash()),
+                new ListingTemporaryAppointmentRequest(1, input.requestId(), input.commandId(), 77, 4,
+                        "01111111-1111-4111-8111-111111111112", input.plannedMs(), input.authorizationEvidenceHash()))) {
+            assertThrows(RagException.class, () -> temporary.confirmSource(edited, signed, auth));
+        }
+        var oldGrant = evidence(OPS, LISTING);
+        var wrong = temporaryRequest(oldGrant, 77, 4, input.plannedMs());
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                () -> temporary.confirmSource(wrong, envelope(wrong, wrong.requestId(), SECRET), oldGrant)).code());
+        jdbc.update("UPDATE customer_temporary_buyer_owner SET owner_user_id=22");
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                () -> temporary.confirmSource(input, signed, auth)).code());
+        jdbc.update("UPDATE customer_temporary_buyer_owner SET owner_user_id=21,broker_id=42");
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                () -> temporary.confirmSource(input, signed, auth)).code());
+    }
+
+    private static ListingTemporaryAppointmentRequest temporaryRequest(AuthzResponse authorization, long listing,
+                                                                       long version, long time) {
+        return new ListingTemporaryAppointmentRequest(1, "rpc-temp-appointment", "command-temp", listing, version,
+                TEMP_REF, time, AuthzCanonicalHash.signedResponseHash(authorization));
+    }
+
     private void denied(AuthzResponse signed, ListingViewingAppointmentRequest req) {
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
                 () -> rpc.confirmSource(req, envelope(req, SECRET), signed)).code());
@@ -121,8 +167,12 @@ class ListingViewingAppointmentRpcTest {
     }
 
     private static RagAuthEnvelope envelope(ListingViewingAppointmentRequest req, byte[] key) {
+        return envelope(req, req.requestId(), key);
+    }
+
+    private static RagAuthEnvelope envelope(Object req, String requestId, byte[] key) {
         long now = Instant.now().getEpochSecond();
-        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, "customer-service", LISTING, RagOperation.READ, req.requestId(),
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, "customer-service", LISTING, RagOperation.READ, requestId,
                 RagCanonicalHash.requestHash(req), RagActorMode.USER, "21", now, now + 15, null, null), key);
     }
 }

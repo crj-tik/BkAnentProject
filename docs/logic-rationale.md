@@ -2721,3 +2721,12 @@
 **根因**：补证不是新的带看，不复制、重放或补写记录；不同源即使编号同值也不是同一行程。更名、重核或经办人变化不得静默恢复旧链接的投影。临时行程不虚构原咨询，略去证件、电话、查重值等。合并页不是签约凭据、带看统计或新业务确认。
 
 **代码位置与关联**：`CustomerActualViewingTimelineService`、`CustomerActualViewingTimelineController`、`CustomerTemporaryBuyerLinkTest`、LR-284/285、KI-352。仅本人及现行证据，跨经纪人补证、预约及前端仍未验。
+
+
+## LR-287 临时买方的预约只写计划，不借用正式咨询
+
+**结论**：`POST /listings/{id}/temporary-viewing-appointments` 提交临时 UUID、房源版本、未来时间及请求号；Customer 用短时签名精确核验原经纪人和本人临时引用。Listing 在 RPC 完成后锁房源，核对本人可见范围、挂牌版本和有效签约/过户边界；待审可新增，已经批准不新增。原同号请求在当前仍获权时回原计划，不重写、也不登记实看。新增权限仅登记目录，不默认授予。
+
+**根因**：临时人不是正式档案，不能伪造咨询满足旧预约合同；也不能把写了计划误当到场。旧预约重试保持原编号，用房源锁内同一个状态才能防止批准后竞速新增。即使历史批准记录与当前主位异常分离，也不能当作可预约；权威重新开放机制另行设计。这里只是系统内计划，不联系客户或发送外部邀请。
+
+**代码位置与关联**：`ListingTemporaryAppointmentService`、`ListingTemporaryAppointmentClient`、`ListingTemporaryAppointmentRpcServiceImpl`、受管迁移 1610/1620、LR-279/282 与 KI-352。尚未接预约取消、真实部署或前端。
