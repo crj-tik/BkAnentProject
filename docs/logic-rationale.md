@@ -2323,6 +2323,8 @@
 
 **根因**：渠道当时未回执与后来人工知悉已发可以同时为真。核实人不是发布人，核实时刻也不是实际发布时间。保留两组事实才能正确防重投、核对历史，并避免误计撤权期限或制造站内展示。
 
+**本人结果待核实清单（2026-12-09）**：`GET /marketing/publication/unverified-attempts` 从投递账本按本人、部门和当前确切小红书账号绑定分页。仅考虑结果未知的原始尝试；同次同版本已有正向核实或未发核对即从此清单排除，其他版本证据不覆盖。返回原尝试、回执、方案与内容版本、回执记录时间；不视作发布时间，不改写回执，查询与重发严格分开。
+
 **代码位置**：迁移 1120、`DepartmentPublicationReviewService.markPublished`、`PublicationTargetHistory`、`SupervisedPublicationCoordinator` 的 `PUBLISHED_VERIFIED` 投影。外部 ID 只作为业务证据，不解析网址、不调用渠道验证。
 
 **关联**：LR-223、LR-227、LR-239、KI-336，OpenSpec 4.8。

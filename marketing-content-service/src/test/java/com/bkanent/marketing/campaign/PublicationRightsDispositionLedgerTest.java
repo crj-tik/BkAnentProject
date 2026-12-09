@@ -253,6 +253,78 @@ class PublicationRightsDispositionLedgerTest {
         assertThat(receipt(attempt)).isEqualTo(loss.use().receiptId());
     }
 
+    @Test
+    void signedVerificationInventoryIsolatesPublisherAndUsesExactEvidenceWithoutRewritingOriginal() throws Exception {
+        Path verificationMigration = Path.of("sql/migrations/20261205_marketing_publication_verification.sql");
+        if (!Files.isRegularFile(verificationMigration)) verificationMigration = Path.of("..").resolve(verificationMigration);
+        new ResourceDatabasePopulator(new FileSystemResource(verificationMigration)).execute(database);
+
+        String first = attempt(21, EXTERNAL_ACCOUNT, "first", 1, "OUTCOME_UNKNOWN");
+        String second = attempt(21, EXTERNAL_ACCOUNT, "second", 1, "OUTCOME_UNKNOWN");
+        String foreign = attempt(22, EXTERNAL_ACCOUNT, "foreign", 1, "OUTCOME_UNKNOWN");
+        attempt(21, EXTERNAL_ACCOUNT, "failed", 1, "FAILED");
+        attempt(21, INTERNAL_ACCOUNT, "another-platform", 1, "OUTCOME_UNKNOWN");
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (?,21,'PUBLISH',1,1,1),(?,22,'PUBLISH',1,1,1)
+                """, EXTERNAL_ACCOUNT, EXTERNAL_ACCOUNT);
+
+        var authority = new DepartmentPublicationAuthority(jdbc, new ObjectMapper());
+        var query = new PublicationVerificationQuery(new PublicationTargetHistory(jdbc), authority);
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var filter = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                java.util.Map.of("fixture-auth", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                        new com.bkanent.marketing.controller.PublicationVerificationController(query))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
+        var http = org.springframework.test.web.servlet.result.MockMvcResultMatchers.status();
+        var values = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items");
+        String list = "/marketing/publication/unverified-attempts?accountId=" + EXTERNAL_ACCOUNT;
+        String originalReceipt = receipt(first);
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(list)).andExpect(http.isUnauthorized());
+        mvc.perform(signedRead(list, 21, 9, keys)).andExpect(http.isForbidden());
+        mvc.perform(signedRead(list, 99, 8, keys)).andExpect(http.isForbidden());
+        mvc.perform(signedRead(list, 22, 8, keys)).andExpect(http.isOk()).andExpect(values.isArray())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].attemptId").value(foreign));
+        var order = java.util.stream.Stream.of(first, second).sorted().toList();
+        var json = new ObjectMapper();
+        String page = mvc.perform(signedRead(list + "&limit=1", 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Cache-Control", "no-store"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(page).at("/data/items/0/attemptId").asText()).isEqualTo(order.get(0));
+        assertThat(json.readTree(page).at("/data/nextAfter").asText()).isEqualTo(order.get(0));
+        mvc.perform(signedRead(list + "&after=" + order.get(0), 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].attemptId").value(order.get(1)));
+
+        // An imported fact for another attempt version cannot resolve the current unknown receipt.
+        String positive = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_verification (verification_id,attempt_id,attempt_version,previous_status,
+                    operator_user_id,task_id,message_id,reason,external_publish_id)
+                VALUES (?,?,2,'OUTCOME_UNKNOWN',21,?,'verify','synthetic evidence','synthetic-post')
+                """, positive, first, positive);
+        assertThat(json.readTree(mvc.perform(signedRead(list + "&limit=1", 21, 8, keys)).andExpect(http.isOk())
+                .andReturn().getResponse().getContentAsString())).isEqualTo(json.readTree(page));
+        jdbc.update("UPDATE marketing_publication_delivery_verification SET attempt_version=3 WHERE verification_id=?", positive);
+        mvc.perform(signedRead(list, 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].attemptId").value(second));
+        String negative = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_correction(correction_id,attempt_id,attempt_version,previous_status,
+                    decision,operator_user_id,task_id,message_id,reason)
+                VALUES (?,?,3,'OUTCOME_UNKNOWN','NOT_PUBLISHED',21,?,'verify','synthetic missing')
+                """, negative, second, negative);
+        mvc.perform(signedRead(list, 21, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
+        assertThat(receipt(first)).isEqualTo(originalReceipt);
+        assertThat(attemptStatus(first)).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(attemptStatus(second)).isEqualTo("OUTCOME_UNKNOWN");
+
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        mvc.perform(signedRead(list, 21, 8, keys)).andExpect(http.isForbidden());
+        jdbc.update("UPDATE marketing_department_channel_grant SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        mvc.perform(signedRead(list, 22, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
+    }
+
     private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signedRead(String url, long actor,
             long department, java.security.KeyPair keys) {
         var uri = java.net.URI.create(url);

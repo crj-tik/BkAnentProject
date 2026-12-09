@@ -35,6 +35,25 @@ class PublicationTargetHistory {
         return summarize(attempts);
     }
 
+    List<Unverified> unverified(long actor, long department, long account, long binding, String after, int limit) {
+        return jdbc.query("""
+                SELECT a.attempt_id,a.receipt_id,a.attempt_version,a.plan_id,a.plan_version,a.content_id,
+                       a.content_revision,a.recorded_at
+                FROM marketing_publication_delivery_attempt a
+                WHERE a.actor_user_id=? AND a.department_id=? AND a.account_id=? AND a.binding_version=?
+                  AND a.platform='XIAOHONGSHU' AND a.status='OUTCOME_UNKNOWN' AND a.recorded_at IS NOT NULL
+                  AND a.attempt_id>?
+                  AND NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_correction c
+                      WHERE c.attempt_id=a.attempt_id AND c.attempt_version=a.attempt_version
+                        AND c.previous_status=a.status AND c.decision='NOT_PUBLISHED')
+                  AND NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_verification v
+                      WHERE v.attempt_id=a.attempt_id AND v.attempt_version=a.attempt_version AND v.previous_status=a.status)
+                ORDER BY a.attempt_id LIMIT ?
+                """, (rs, row) -> new Unverified(rs.getString(1), rs.getString(2), rs.getLong(3),
+                rs.getString(4), rs.getLong(5), rs.getString(6), rs.getLong(7), rs.getTimestamp(8).toInstant()),
+                actor, department, account, binding, after, limit);
+    }
+
     private static Outcome summarize(List<Attempt> attempts) {
         // Conflicting evidence must never authorize a resend, even if malformed rows were imported.
         var published = attempts.stream().filter(attempt -> attempt.verifiedPublished()
@@ -70,6 +89,9 @@ class PublicationTargetHistory {
                     "each prior attempt must be resolved before a linked resend on this target");
         }
     }
+
+    record Unverified(String attemptId, String receiptId, long attemptVersion, String planId, long planVersion,
+                      String contentId, long contentRevision, java.time.Instant recordedAt) { }
 
     record Target(String contentId, long revision, String contentHash, String platform, long accountId, long bindingVersion) { }
     record Attempt(String id, long actorId, String status, boolean notPublished, boolean verifiedPublished) { }
