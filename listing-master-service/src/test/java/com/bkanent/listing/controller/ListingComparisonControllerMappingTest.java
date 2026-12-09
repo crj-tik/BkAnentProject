@@ -22,6 +22,7 @@ import com.bkanent.listing.service.ListingSigningPrecheckService;
 import com.bkanent.listing.service.ListingSigningRegistrationService;
 import com.bkanent.listing.service.ListingSigningReturnService;
 import com.bkanent.listing.service.ListingTransferEvidenceService;
+import com.bkanent.listing.service.ListingTransferCompletionService;
 import com.bkanent.listing.service.ListingViewingAppointmentService;
 import com.bkanent.listing.source.ListingBusinessSourceService;
 import com.bkanent.listing.source.ListingMarketingCandidateService;
@@ -142,6 +143,7 @@ class ListingComparisonControllerMappingTest {
         @Bean ListingViewingAppointmentService viewingAppointments() { return mock(ListingViewingAppointmentService.class); }
         @Bean ListingSigningApprovalService signingApproval() { return mock(ListingSigningApprovalService.class); }
         @Bean ListingTransferEvidenceService transferEvidence() { return mock(ListingTransferEvidenceService.class); }
+        @Bean ListingTransferCompletionService transferCompletion() { return mock(ListingTransferCompletionService.class); }
         @Bean ListingOwnerBindingService ownerBindingService() { return mock(ListingOwnerBindingService.class); }
         @Bean ListingRagFacade ragFacade() { return mock(ListingRagFacade.class); }
         @Bean ListingRagGrantService ragGrants() { return mock(ListingRagGrantService.class); }

@@ -72,6 +72,7 @@ public class ListingTransferEvidenceService {
                                 r.getLong(6), Instant.ofEpochMilli(r.getLong(7)), SUBMITTED);
                     }, locked.actor(), in.requestId());
             if (!previous.isEmpty()) return previous.get(0);
+            if (completed(listing, id)) throw conflict();
             long now = System.currentTimeMillis();
             if (transferMs < binding.signedMs() || transferMs > now) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
             if (in.expectedEvidenceRevision() != latestRevision(listing, id)) throw conflict();
@@ -98,17 +99,31 @@ public class ListingTransferEvidenceService {
         String id = signing.toString();
         return Objects.requireNonNull(transaction.execute(tx -> {
             requireOwnRegistration(listing, id);
-            var binding = approvedInProgress(listing, id);
-            var next = jdbc.query("""
-                    SELECT submission_id,evidence_revision,reported_transfer_ms,evidence_note,revision_reason,submitted_ms,content_digest
-                    FROM listing_transfer_submission WHERE listing_id=? AND signing_id=? AND approval_id=? AND hold_id=?
-                    ORDER BY evidence_revision DESC LIMIT 1
-                    """, (r, n) -> new Current(listing, id, binding.approval(), binding.hold(), binding.revision(), r.getString(1), r.getLong(2),
-                    Instant.ofEpochMilli(r.getLong(3)), r.getString(4), r.getString(5), Instant.ofEpochMilli(r.getLong(6)),
-                    HexFormat.of().formatHex(r.getBytes(7)), SUBMITTED), listing, id, binding.approval(), binding.hold());
-            return next.isEmpty() ? new Current(listing, id, binding.approval(), binding.hold(), binding.revision(), null, 0,
-                    null, null, null, null, null, "NOT_SUBMITTED") : next.get(0);
+            return currentUnderListingLock(listing, id);
         }));
+    }
+
+    Current currentUnderListingLock(long listing, String id) {
+        var binding = approvedInProgress(listing, id);
+        boolean completed = completed(listing, id);
+        var next = jdbc.query("""
+                SELECT submission_id,evidence_revision,reported_transfer_ms,evidence_note,revision_reason,submitted_ms,content_digest
+                FROM listing_transfer_submission WHERE listing_id=? AND signing_id=? AND approval_id=? AND hold_id=?
+                    AND signing_revision=?
+                ORDER BY evidence_revision DESC LIMIT 1
+                """, (r, n) -> new Current(listing, id, binding.approval(), binding.hold(), binding.revision(), r.getString(1), r.getLong(2),
+                Instant.ofEpochMilli(r.getLong(3)), r.getString(4), r.getString(5), Instant.ofEpochMilli(r.getLong(6)),
+                HexFormat.of().formatHex(r.getBytes(7)), completed ? "CONFIRMED" : SUBMITTED),
+                listing, id, binding.approval(), binding.hold(), binding.revision());
+        if (completed && next.isEmpty()) throw conflict();
+        return next.isEmpty() ? new Current(listing, id, binding.approval(), binding.hold(), binding.revision(), null, 0,
+                null, null, null, null, null, "NOT_SUBMITTED") : next.get(0);
+    }
+
+    private boolean completed(long listing, String signing) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM listing_transfer_completion WHERE listing_id=? AND signing_id=?)
+                """, Boolean.class, listing, signing));
     }
 
     private Authenticated requireOwnRegistration(long listing, String signing) {
@@ -135,12 +150,14 @@ public class ListingTransferEvidenceService {
                 SELECT a.approval_id,h.hold_id,r.registration_revision,
                        CASE WHEN a.facts_revision=1 THEN r.signed_at_ms ELSE sr.signed_at_ms END
                 FROM listing_signing_registration r
+                JOIN listing_signing_draft d ON d.draft_id=r.draft_id
+                JOIN listing_info l ON l.id=d.listing_id AND l.owner_customer_id=d.seller_profile_id AND l.deleted=0
                 JOIN listing_signing_primary_hold h ON h.signing_id=r.signing_id AND h.hold_id=r.initial_hold_id
                 JOIN listing_signing_approval a ON a.signing_id=r.signing_id AND a.hold_id=h.hold_id
                     AND a.listing_id=h.listing_id AND a.revision_after=r.registration_revision
                 LEFT JOIN listing_signing_revision sr ON sr.signing_id=r.signing_id AND sr.listing_id=h.listing_id
                     AND sr.hold_id=h.hold_id AND sr.revision_after=a.facts_revision AND sr.action='RESUBMIT'
-                WHERE h.listing_id=? AND r.signing_id=? AND r.status='APPROVED'
+                WHERE h.listing_id=? AND h.listing_id=l.id AND r.signing_id=? AND r.status='APPROVED'
                 """, (r, n) -> new Binding(r.getString(1), r.getString(2), r.getLong(3), r.getObject(4, Long.class)), listing, signing);
         if (approvals.size() != 1 || approvals.get(0).signedMs() == null) throw conflict();
         return approvals.get(0);
