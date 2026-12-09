@@ -37,7 +37,7 @@ public final class RagCanonicalHash {
             RagListingIndexRequest.class, MemoryRagSearchRequest.class,
             RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
             ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingViewingAppointmentRequest.class,
-            ListingActualViewingCheckRequest.class);
+            ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
             RagFusionOptions.class, RagFilter.class, RagValue.class, RagDocument.class, RagIndexEvent.class,
             RagStatusRequest.class, RagInspectRequest.class, RagProvisionRequest.class, RagReplayRequest.class,
@@ -79,6 +79,11 @@ public final class RagCanonicalHash {
             return hash(encode("rag.listing-signing-identity.v1", List.of(signing.contractVersion(), signing.requestId(),
                     signing.commandId(), signing.listingId(), signing.listingVersion(), signing.buyerProfileId(),
                     signing.sellerProfileId(), signing.authorizationEvidenceHash()), false));
+        }
+        if (request instanceof ListingDirectActualViewingCheckRequest direct) {
+            return hash(encode("rag.listing-direct-actual-viewing-check.v1", List.of(direct.contractVersion(),
+                    direct.requestId(), direct.listingId(), direct.expectedListingVersion(),
+                    direct.occurredMs(), direct.authorizationEvidenceHash()), false));
         }
         if (request instanceof ListingActualViewingCheckRequest viewing) {
             return hash(encode("rag.listing-actual-viewing-check.v1", List.of(viewing.contractVersion(),

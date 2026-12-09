@@ -63,13 +63,14 @@ if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
     diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
     exit 1
 fi
+# Both modes run probes against this disposable Compose project, never the host socket.
+isolated_mysql() {
+    "${compose[@]}" exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot --batch --skip-column-names'
+}
 init_root=/opt/bk-init
 if [ -n "$baseline" ]; then
     # Insert and read only one synthetic draft revision in the already isolated old volume.
-    mysql() {
-        "${compose[@]}" exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot --batch --skip-column-names'
-    }
-    mysql <<'SQL'
+    isolated_mysql <<'SQL'
 INSERT INTO bk_marketing.marketing_workflow_draft (content_id,owner_user_id,current_revision)
 VALUES ('mwd-12345678-01f1-4a11-b123-000000000009',77,1);
 INSERT INTO bk_marketing.marketing_workflow_draft_revision
@@ -78,7 +79,7 @@ VALUES ('mwd-12345678-01f1-4a11-b123-000000000009',1,REPEAT('a',64),
     '{"body":"synthetic legacy sample"}','{"listingId":"101","askingPriceYuan":"3200000.01"}','2026-12-03 06:00:00.123456');
 SQL
     read_history() {
-        mysql <<'SQL'
+        isolated_mysql <<'SQL'
 SELECT d.content_id,d.owner_user_id,d.current_revision,r.content_hash,r.draft_json,r.listing_snapshot_json,r.created_at
   FROM bk_marketing.marketing_workflow_draft d JOIN bk_marketing.marketing_workflow_draft_revision r
     ON r.content_id=d.content_id AND r.revision_no=d.current_revision
@@ -125,7 +126,7 @@ if [ -n "$baseline" ] && [ "$(read_history)" != "$before" ]; then
 fi
 if [ -n "$baseline" ] && grep -Fxq 'customer-identity-revision-20261209-v1' <<<"$expected"; then
     # This transaction runs only against the disposable container and leaves no profile behind.
-    revisions="$(mysql <<'SQL'
+    revisions="$(isolated_mysql <<'SQL'
 START TRANSACTION;
 INSERT INTO bk_customer.customer_profile(profile_type,name,mobile)
 VALUES ('CUSTOMER','Synthetic identity revision fixture','000');
@@ -383,7 +384,7 @@ SQL
 SELECT COUNT(*) FROM bk_listing.listing_transfer_completion WHERE listing_id=@slot_listing;
 SQL
         fi
-    } | mysql
+    } | isolated_mysql
 )"
     expected_primary_slot="$(printf '0\n1\n0')"
     if $cancel_probe; then
@@ -435,7 +436,7 @@ SQL
     fi
 fi
 if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-draft-20261209-v1' <<<"$expected"; then
-    trade_draft="$(mysql <<'SQL'
+    trade_draft="$(isolated_mysql <<'SQL'
 START TRANSACTION;
 SET @trade_draft='mtd-00000000-0000-4000-8000-000000000001';
 INSERT INTO bk_marketing.marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
@@ -462,7 +463,7 @@ SQL
     printf '%s\n' 'Verified trade draft v2 preserves private revisions independently of legacy draft roots.'
 fi
 if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-draft-sale-origin-20261209-v1' <<<"$expected"; then
-    sale_origin="$(mysql <<'SQL'
+    sale_origin="$(isolated_mysql <<'SQL'
 START TRANSACTION;
 SET @origin='mwd-00000000-0000-4000-8000-000000000010';
 SET @converted='mtd-00000000-0000-4000-8000-000000000010';
@@ -485,7 +486,7 @@ SQL
     printf '%s\n' 'Verified trade draft conversion preserves exact private sale lineage and original review.'
 fi
 if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-draft-review-20261209-v1' <<<"$expected"; then
-    review_target="$(mysql <<'SQL'
+    review_target="$(isolated_mysql <<'SQL'
 START TRANSACTION;
 SET @draft='mtd-00000000-0000-4000-8000-000000000020';
 SET @review='mtr-00000000-0000-4000-8000-000000000020';
@@ -515,7 +516,7 @@ SQL
     printf '%s\n' 'Verified trade draft review freezes the exact owned revision without including its replacement.'
 fi
 if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-draft-decision-20261209-v1' <<<"$expected"; then
-    review_decision="$(mysql <<'SQL'
+    review_decision="$(isolated_mysql <<'SQL'
 START TRANSACTION;
 SET @draft='mtd-00000000-0000-4000-8000-000000000030';
 SET @review='mtr-00000000-0000-4000-8000-000000000030';
@@ -547,7 +548,7 @@ SQL
     printf '%s\n' 'Verified trade draft internal decision binds the exact immutable review independently of legacy approval.'
 fi
 if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-image-candidate-20261209-v1' <<<"$expected"; then
-    image_candidate="$(mysql <<'SQL'
+    image_candidate="$(isolated_mysql <<'SQL'
 START TRANSACTION;
 SET @draft='mtd-00000000-0000-4000-8000-000000000040';
 SET @candidate='mti-00000000-0000-4000-8000-000000000040';
@@ -586,7 +587,7 @@ SQL
     printf '%s\n' 'Verified trade image candidate binds the exact owned draft and generation without granting review or publication.'
 fi
 if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-image-review-packet-20261209-v1' <<<"$expected"; then
-    image_packet="$(mysql <<'SQL'
+    image_packet="$(isolated_mysql <<'SQL'
 START TRANSACTION;
 SET @draft='mtd-00000000-0000-4000-8000-000000000050';
 SET @candidate='mti-00000000-0000-4000-8000-000000000050';
@@ -625,7 +626,7 @@ SQL
     printf '%s\n' 'Verified trade review packet freezes exact private PNG bytes and original draft revision without approval.'
 fi
 if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-image-finding-20261209-v1' <<<"$expected"; then
-    image_finding="$(mysql <<'SQL'
+    image_finding="$(isolated_mysql <<'SQL'
 START TRANSACTION;
 SET @draft='mtd-00000000-0000-4000-8000-000000000060';
 SET @candidate='mti-00000000-0000-4000-8000-000000000060';
@@ -666,7 +667,7 @@ SQL
     printf '%s\n' 'Verified image changes request binds the private review packet without creating an approval or publication right.'
 fi
 if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-draft-correction-20261209-v1' <<<"$expected"; then
-    trade_correction="$(mysql <<'SQL'
+    trade_correction="$(isolated_mysql <<'SQL'
 START TRANSACTION;
 SET @draft='mtd-00000000-0000-4000-8000-000000000060';
 SET @candidate='mti-00000000-0000-4000-8000-000000000060';
@@ -711,7 +712,7 @@ SQL
     printf '%s\n' 'Verified trade draft correction links the exact finding without copying images or approvals.'
 fi
 if grep -Fxq 'customer-temporary-buyer-authorization-20261209-v1' <<<"$expected"; then
-    temporary_buyers="$(mysql <<'SQL'
+    temporary_buyers="$(isolated_mysql <<'SQL'
 START TRANSACTION;
 SET @contact = UNHEX(SHA2(UUID(),256));
 SET @own_ref = UUID();
@@ -750,7 +751,7 @@ if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     host="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$container_id")"
     [[ "$host" =~ ^(10[.]|172[.](1[6-9]|2[0-9]|3[01])[.]|192[.]168[.])[0-9.]+$ ]] || exit 1
     probe_secret="$(openssl rand -hex 32)"
-    mysql >/dev/null 2>&1 <<SQL
+    isolated_mysql >/dev/null 2>&1 <<SQL
 CREATE USER 'bk_initcheck_probe'@'%' IDENTIFIED BY '$probe_secret';
 GRANT SELECT, UPDATE ON bk_marketing.marketing_workflow_draft TO 'bk_initcheck_probe'@'%';
 GRANT SELECT, UPDATE ON bk_marketing.marketing_workflow_draft_revision TO 'bk_initcheck_probe'@'%';
@@ -790,7 +791,7 @@ SQL
                 printf 'CREATE TABLE bk_initcheck_site.%s LIKE bk_marketing.%s;\n' "$table" "$table"
                 printf "GRANT SELECT, INSERT, UPDATE ON bk_initcheck_site.%s TO 'bk_initcheck_site_probe'@'%%';\n" "$table"
             done
-        } | mysql >/dev/null 2>&1
+        } | isolated_mysql >/dev/null 2>&1
         "${build_env[@]}" BK_SITE_PROBE_HOST="$host" BK_SITE_PROBE_SECRET="$site_secret" \
             mvn -B -s .mvn-settings.xml -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
             '-Dtest=PublicationOnSiteDisplayTest#displayReadAndDeadlineKeepExactChannelAndIndependentCoverage' \

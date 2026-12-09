@@ -47,14 +47,7 @@ public class ListingActualViewingRpcServiceImpl implements ListingActualViewingR
                 if (jdbc.queryForList("SELECT id FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE",
                         Long.class, request.listingId()).isEmpty()) throw new RagException(RagErrorCode.FORBIDDEN);
                 requireLive(envelope);
-                long observedMs = System.currentTimeMillis();
-                var eligible = eligibility.check(request.listingId(), request.occurredMs());
-                // The next approval can take this lock in the very same millisecond: equality is not historical.
-                if (eligible.disposition() == ListingActualViewingEligibility.Disposition.ON_SALE_AT_CHECK
-                        && request.occurredMs() >= observedMs) throw new RagException(RagErrorCode.INVALID_ARGUMENT);
-                requireLive(envelope);
-                return new Result(ListingActualViewingCheckRequest.VERSION, request.requestId(), eligible.listingId(),
-                        eligible.listingVersion(), eligible.occurredMs(), Disposition.valueOf(eligible.disposition().name()));
+                return checkLocked(eligibility, request.requestId(), request.listingId(), request.occurredMs(), envelope);
             });
         } catch (AuthzException expired) {
             throw new RagException(expired.code() == AuthzErrorCode.EXPIRED
@@ -63,7 +56,19 @@ public class ListingActualViewingRpcServiceImpl implements ListingActualViewingR
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
     }
-    private static void requireLive(RagAuthEnvelope envelope) {
+    static Result checkLocked(ListingActualViewingEligibility eligibility, String requestId, long listingId,
+                              long occurredMs, RagAuthEnvelope envelope) {
+        long observedMs = System.currentTimeMillis();
+        var eligible = eligibility.check(listingId, occurredMs);
+        // Approval can take this same lock in the very same millisecond.
+        if (eligible.disposition() == ListingActualViewingEligibility.Disposition.ON_SALE_AT_CHECK
+                && occurredMs >= observedMs) throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        requireLive(envelope);
+        return new Result(ListingActualViewingCheckRequest.VERSION, requestId, eligible.listingId(),
+                eligible.listingVersion(), eligible.occurredMs(), Disposition.valueOf(eligible.disposition().name()));
+    }
+
+    static void requireLive(RagAuthEnvelope envelope) {
         AuthzRequestScope.requireOperation(ListingActualViewingCheckRequest.CUSTOMER_OPERATION);
         if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
             throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
