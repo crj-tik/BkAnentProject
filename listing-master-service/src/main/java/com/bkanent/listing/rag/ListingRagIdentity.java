@@ -174,15 +174,29 @@ public class ListingRagIdentity {
     public com.bkanent.listing.source.ListingAccessScope verifyAuthorizedBusinessSourceContext(
             com.bkanent.common.rag.RagContextAuthorizedListingBusinessBatchReadRequest request,
             RagAuthEnvelope envelope, java.util.Map<String, java.security.PublicKey> authorityKeys) {
+        return verifyMarketingBusinessContext(request, request == null ? null : request.requestId(),
+                request == null ? null : request.authorizationContext(), request == null ? null : request.freshness(),
+                envelope, authorityKeys);
+    }
+
+    public com.bkanent.listing.source.ListingAccessScope verifyMarketingCandidateContext(
+            com.bkanent.common.rag.RagContextAuthorizedMarketingCandidatesRequest request, RagAuthEnvelope envelope,
+            java.util.Map<String, java.security.PublicKey> authorityKeys) {
+        return verifyMarketingBusinessContext(request, request == null ? null : request.requestId(),
+                request == null ? null : request.authorizationContext(), request == null ? null : request.freshness(),
+                envelope, authorityKeys);
+    }
+
+    private com.bkanent.listing.source.ListingAccessScope verifyMarketingBusinessContext(Object request, String requestId,
+            com.bkanent.common.authz.AuthorizationContext context, com.bkanent.common.authz.AuthzFreshness freshness,
+            RagAuthEnvelope envelope, java.util.Map<String, java.security.PublicKey> authorityKeys) {
         try {
             if (request == null || envelope == null || authorityKeys == null || authorityKeys.isEmpty()) {
                 throw new com.bkanent.common.authz.AuthzException(
                         com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
             }
             String caller = "marketing-content-service";
-            verifyCaller(request, request.requestId(), RagOperation.READ, envelope, null);
-            var context = request.authorizationContext();
-            var freshness = request.freshness();
+            verifyCaller(request, requestId, RagOperation.READ, envelope, null);
             long now = Instant.now().getEpochSecond();
             if (envelope.actorMode() != RagActorMode.USER
                     || !caller.equals(envelope.callerService())

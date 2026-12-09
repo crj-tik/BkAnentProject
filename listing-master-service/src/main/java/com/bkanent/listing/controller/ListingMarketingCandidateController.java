@@ -2,6 +2,7 @@ package com.bkanent.listing.controller;
 
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.model.ApiResponse;
+import com.bkanent.common.listing.ListingMarketingCandidatePage;
 import com.bkanent.listing.source.ListingBusinessApiException;
 import com.bkanent.listing.source.ListingMarketingCandidateService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -17,7 +18,7 @@ public class ListingMarketingCandidateController {
     public ListingMarketingCandidateController(ListingMarketingCandidateService service) { this.service = service; }
 
     @PostMapping
-    ResponseEntity<ApiResponse<ListingMarketingCandidateService.Page>> search(@RequestBody JsonNode request) {
+    ResponseEntity<ApiResponse<ListingMarketingCandidatePage>> search(@RequestBody JsonNode request) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.search(request)));
     }
 

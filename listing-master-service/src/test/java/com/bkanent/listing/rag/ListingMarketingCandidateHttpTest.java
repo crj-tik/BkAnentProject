@@ -3,6 +3,10 @@ package com.bkanent.listing.rag;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.common.authz.*;
+import com.bkanent.common.rag.*;
+import com.bkanent.listing.config.ListingRagProperties;
+import com.bkanent.listing.rpc.ListingBusinessSourceRpcServiceImpl;
 import com.bkanent.listing.config.ListingAuthorizationProperties;
 import com.bkanent.listing.controller.ListingMarketingCandidateController;
 import com.bkanent.listing.mapper.ListingMapper;
@@ -22,6 +26,8 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.util.List;
+import java.time.Instant;
+import java.util.Base64;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -30,6 +36,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
     private static final String SEARCH = "/listings/business/v1/marketing-candidates";
     private MockMvc candidates;
+    private ListingBusinessSourceRpcServiceImpl rpc;
+    private static final String CALLER_SECRET = "candidate-test-only-abcdef1234567890";
 
     @BeforeEach void prepareCandidateApi() {
         var cfg = new MybatisConfiguration();
@@ -41,6 +49,15 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
         var ingress = new ListingAuthorizationProperties();
         ingress.setEnabled(true);
         ingress.setAuthorityPublicKeys(Map.of(KEY_ID, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        var caller = new ListingRagProperties.TrustedCaller();
+        caller.setCallerService("marketing-content-service");
+        caller.setSecret(CALLER_SECRET);
+        var rag = new ListingRagProperties();
+        rag.setTrustedCallers(Map.of("candidate-test-caller", caller));
+        rpc = new ListingBusinessSourceRpcServiceImpl(new ListingRagIdentity(rag,
+                new org.springframework.beans.factory.support.StaticListableBeanFactory()
+                        .getBeanProvider(com.bkanent.common.rpc.RagPrincipalRpcService.class)),
+                ingress, new ListingBusinessSourceService(local), service, json);
         candidates = MockMvcBuilders.standaloneSetup(new ListingMarketingCandidateController(service))
                 .addFilters(new ListingAuthorizationIngressFilter(ingress)).build();
         // Interleave ineligible records ahead of authorised rows to prove SQL filters precede LIMIT.
@@ -122,6 +139,43 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
                 .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.data").doesNotExist());
         candidates.perform(request("{\"marketingUse\":\"SHOWCASE\"}", "123", List.of(READ))).andExpect(status().isServiceUnavailable());
         candidates.perform(request("{\"includeStatuses\":[\"SOLD\"]}", "123", List.of("listing.create"))).andExpect(status().isForbidden());
+    }
+
+    @Test void signedMarketingRpcUsesSameCandidateRowsAndRejectsReboundQuery() {
+        String body = "{\"includeStatuses\":[\"ON_SALE\"],\"pageSize\":2}";
+        var first = wire(body, "123", List.of(READ));
+        var response = rpc.marketingCandidates(first, envelope(first, "123"));
+        assertThat(response.items().stream().map(row -> row.listingRef().sourceId())).containsExactly("10", "16");
+        assertThat(response.nextCursor()).isNotBlank();
+        var changed = new RagContextAuthorizedMarketingCandidatesRequest(1, first.requestId(), "{}",
+                first.authorizationContext(), first.freshness());
+        org.junit.jupiter.api.Assertions.assertThrows(RagException.class, () ->
+                rpc.marketingCandidates(changed, envelope(first, "123")));
+        org.junit.jupiter.api.Assertions.assertThrows(RagException.class, () ->
+                rpc.marketingCandidates(first, envelope(first, "124")));
+        var readOther = wire("{\"cursor\":\"" + response.nextCursor() + "\",\"pageSize\":2,\"includeStatuses\":[\"ON_SALE\"]}", "124", List.of(READ));
+        assertThat(org.junit.jupiter.api.Assertions.assertThrows(RagException.class,
+                () -> rpc.marketingCandidates(readOther, envelope(readOther, "124"))).code()).isEqualTo(RagErrorCode.INVALID_ARGUMENT);
+    }
+
+    private RagContextAuthorizedMarketingCandidatesRequest wire(String input, String actor, List<String> operations) {
+        long now = Instant.now().getEpochSecond();
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        String hash = "a".repeat(64);
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 9, 3, hash, operations,
+                "marketing-content-service", "user-http", null, null, hash, hash, nonce, now - 1, now + 60, now + 90,
+                Map.of("BROKER", 41L), AuthzContract.ALGORITHM, KEY_ID, null), authority.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 9, 3, AuthorizationStatus.ACTIVE,
+                hash, now - 1, now + 20, nonce, AuthzContract.ALGORITHM, KEY_ID, null), authority.getPrivate());
+        return new RagContextAuthorizedMarketingCandidatesRequest(1, java.util.UUID.randomUUID().toString(), input, context, freshness);
+    }
+
+    private RagAuthEnvelope envelope(RagContextAuthorizedMarketingCandidatesRequest request, String actor) {
+        long now = Instant.now().getEpochSecond();
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, "candidate-test-caller", ListingRagIdentity.SERVICE,
+                "marketing-content-service", RagOperation.READ, request.requestId(), RagCanonicalHash.requestHash(request),
+                RagActorMode.USER, actor, now, now + 15, null, null),
+                CALLER_SECRET.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     private JsonNode query(String body, String actor, List<String> permissions) throws Exception {

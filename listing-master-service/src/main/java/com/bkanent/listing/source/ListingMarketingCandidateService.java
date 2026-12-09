@@ -1,7 +1,6 @@
 package com.bkanent.listing.source;
 
-import com.bkanent.common.listing.ListingRef;
-import com.fasterxml.jackson.annotation.JsonInclude;
+import com.bkanent.common.listing.ListingMarketingCandidatePage;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -12,7 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.time.Instant;
+import java.util.function.Supplier;
 import java.util.Base64;
 import java.util.List;
 import java.util.Set;
@@ -37,8 +36,13 @@ public class ListingMarketingCandidateService {
         }
     }
 
-    public Page search(JsonNode input) {
-        var scope = source.marketingReadScope();
+    public ListingMarketingCandidatePage search(JsonNode input) {
+        return search(input, source::marketingReadScope);
+    }
+
+    /** The supplier re-verifies the user credential on both sides of the data read. */
+    public ListingMarketingCandidatePage search(JsonNode input, Supplier<ListingAccessScope> verifiedScope) {
+        var scope = verifiedScope.get();
         if (input == null || !input.isObject()) throw invalid();
         var fields = input.fieldNames();
         while (fields.hasNext()) if (!FIELDS.contains(fields.next())) throw invalid();
@@ -57,15 +61,15 @@ public class ListingMarketingCandidateService {
         String cursor = input.has("cursor") ? unwrap(text(input.get("cursor"), 260), binding) : null;
         if (!"FOR_SALE".equals(use)) throw ListingBusinessApiException.dependencyUnavailable();
 
-        var result = new Page(List.of(), null);
+        var result = new ListingMarketingCandidatePage(List.of(), null);
         // The only eligible status in this lane is ON_SALE; exclusion wins even in overlapping sets.
         if ((includes.isEmpty() || includes.contains("ON_SALE")) && !excludes.contains("ON_SALE")) {
             var page = source.searchForSaleMarketingCandidates(cursor, pageSize, scope);
-            result = new Page(page.items().stream().map(snapshot -> new Item(snapshot.listingRef(), "ON_SALE", use,
-                            snapshot.revision(), snapshot.observedAt(), "listing-snapshot:" + snapshot.contentHash())).toList(),
+            result = new ListingMarketingCandidatePage(page.items().stream().map(snapshot -> new ListingMarketingCandidatePage.Item(snapshot.listingRef(), "ON_SALE", use,
+                            snapshot.revision(), snapshot.observedAt().toString(), "listing-snapshot:" + snapshot.contentHash())).toList(),
                     page.nextCursor() == null ? null : wrap(page.nextCursor(), binding));
         }
-        if (!scope.equals(source.marketingReadScope())) throw ListingBusinessApiException.authenticationRequired();
+        if (!scope.equals(verifiedScope.get())) throw ListingBusinessApiException.authenticationRequired();
         return result;
     }
 
@@ -117,8 +121,4 @@ public class ListingMarketingCandidateService {
 
     private static ListingBusinessApiException invalid() { return ListingBusinessApiException.invalidArgument(); }
 
-    public record Item(ListingRef listingRef, String listingStatus, String marketingUse, String listingVersion,
-                       Instant observedAt, String basisRef) { }
-    @JsonInclude(JsonInclude.Include.NON_NULL)
-    public record Page(List<Item> items, String nextCursor) { }
 }

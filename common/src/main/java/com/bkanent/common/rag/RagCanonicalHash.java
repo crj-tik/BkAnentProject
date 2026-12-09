@@ -29,6 +29,7 @@ public final class RagCanonicalHash {
             RagStatusRequest.class, RagInspectRequest.class, RagProvisionRequest.class, RagReplayRequest.class,
             RagListingSearchRequest.class, RagListingReadRequest.class, RagAuthorizedListingReadRequest.class,
             RagAuthorizedListingBusinessSearchRequest.class, RagAuthorizedListingBusinessBatchReadRequest.class,
+            RagContextAuthorizedMarketingCandidatesRequest.class,
             RagContextAuthorizedListingBusinessBatchReadRequest.class,
             RagAuthorizedListingBusinessCheckRequest.class,
             RagContextAuthorizedListingReadRequest.class, RagAuthorizedListingAssetWriteRequest.class,
@@ -41,6 +42,7 @@ public final class RagCanonicalHash {
             RagStatusRequest.class, RagInspectRequest.class, RagProvisionRequest.class, RagReplayRequest.class,
             RagListingSearchRequest.class, RagListingReadRequest.class, RagAuthorizedListingReadRequest.class,
             RagAuthorizedListingBusinessSearchRequest.class, RagAuthorizedListingBusinessBatchReadRequest.class,
+            RagContextAuthorizedMarketingCandidatesRequest.class,
             RagAuthorizedListingBusinessCheckRequest.class,
             RagContextAuthorizedListingReadRequest.class, RagAuthorizedListingAssetWriteRequest.class,
             RagContextAuthorizedListingAssetWriteRequest.class, RagListingIndexRequest.class, MemoryRagSearchRequest.class,
@@ -85,6 +87,12 @@ public final class RagCanonicalHash {
             return hash(encode("rag.authorized-listing-business-batch-read.v1", Arrays.asList(
                     authorizedRead.contractVersion(), authorizedRead.requestId(), authorizedRead.request(),
                     authorizedRead.authorizationEvidenceHash()), false));
+        }
+        if (request instanceof RagContextAuthorizedMarketingCandidatesRequest candidates) {
+            return hash(encode("rag.context-authorized-marketing-candidates.v1", Arrays.asList(
+                    candidates.contractVersion(), candidates.requestId(), candidates.queryJson(),
+                    com.bkanent.common.authz.AuthzCanonicalHash.signedContextHash(candidates.authorizationContext()),
+                    com.bkanent.common.authz.AuthzCanonicalHash.signedFreshnessHash(candidates.freshness())), false));
         }
         if (request instanceof RagContextAuthorizedListingBusinessBatchReadRequest authorizedRead) {
             return hash(encode("rag.context-authorized-listing-business-batch-read.v1", Arrays.asList(

@@ -2,10 +2,14 @@ package com.bkanent.listing.rpc;
 
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.listing.ListingBusinessResponse;
+import com.bkanent.common.listing.ListingMarketingCandidatePage;
 import com.bkanent.common.listing.ListingSnapshotBatchReadItem;
 import com.bkanent.common.listing.ListingSnapshotCheckItem;
 import com.bkanent.common.listing.ListingSourceSnapshot;
 import com.bkanent.common.rag.RagAuthEnvelope;
+import com.bkanent.common.rag.RagException;
+import com.bkanent.common.rag.RagErrorCode;
+import com.bkanent.common.rag.RagContextAuthorizedMarketingCandidatesRequest;
 import com.bkanent.common.rag.RagAuthorizedListingBusinessBatchReadRequest;
 import com.bkanent.common.rag.RagAuthorizedListingBusinessCheckRequest;
 import com.bkanent.common.rag.RagAuthorizedListingBusinessSearchRequest;
@@ -22,13 +26,21 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
     private final com.bkanent.listing.rag.ListingRagIdentity identity;
     private final ListingAuthorizationProperties authorizationProperties;
     private final ListingBusinessSourceService source;
+    private final com.bkanent.listing.source.ListingMarketingCandidateService candidates;
+    private final com.fasterxml.jackson.databind.ObjectReader candidateInput;
 
     public ListingBusinessSourceRpcServiceImpl(com.bkanent.listing.rag.ListingRagIdentity identity,
                                                ListingAuthorizationProperties authorizationProperties,
-                                               ListingBusinessSourceService source) {
+                                               ListingBusinessSourceService source,
+                                               com.bkanent.listing.source.ListingMarketingCandidateService candidates,
+                                               com.fasterxml.jackson.databind.ObjectMapper mapper) {
         this.identity = identity;
         this.authorizationProperties = authorizationProperties;
         this.source = source;
+        this.candidates = candidates;
+        this.candidateInput = mapper.readerFor(com.fasterxml.jackson.databind.JsonNode.class)
+                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY,
+                        com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
 
     @Override
@@ -56,6 +68,27 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
         if (request == null) throw com.bkanent.listing.source.ListingBusinessApiException.invalidArgument();
         return source.batchRead(request.request(), () -> identity.verifyAuthorizedBusinessSourceContext(
                 request, authentication, authorizationProperties.decodedAuthorityPublicKeys()));
+    }
+
+    @Override
+    public ListingMarketingCandidatePage marketingCandidates(RagContextAuthorizedMarketingCandidatesRequest request,
+                                                               RagAuthEnvelope authentication) {
+        if (request == null) throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        var authority = authorizationProperties.decodedAuthorityPublicKeys();
+        identity.verifyMarketingCandidateContext(request, authentication, authority);
+        try {
+            return candidates.search(candidateInput.readTree(request.queryJson()),
+                    () -> identity.verifyMarketingCandidateContext(request, authentication, authority));
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+            throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        } catch (com.bkanent.listing.source.ListingBusinessApiException rejected) {
+            throw new RagException(switch (rejected.status().value()) {
+                case 400 -> RagErrorCode.INVALID_ARGUMENT;
+                case 401 -> RagErrorCode.AUTHENTICATION_FAILED;
+                case 403 -> RagErrorCode.FORBIDDEN;
+                default -> RagErrorCode.DEPENDENCY_UNAVAILABLE;
+            });
+        }
     }
 
     @Override
