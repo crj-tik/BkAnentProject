@@ -35,6 +35,12 @@ public class ListingDomainServiceImpl extends ServiceImpl<ListingMapper, Listing
      * 常量字符串避免拼接 SQL）。
      */
     private static final String PAGE_FETCH_LIMIT_SQL = "LIMIT 101";
+    private static final String APPROVED_PRIMARY_SIGNING = """
+            SELECT 1 FROM listing_signing_primary_hold h
+            JOIN listing_signing_registration r ON r.signing_id=h.signing_id AND r.initial_hold_id=h.hold_id
+            JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=h.listing_id
+            WHERE h.listing_id=listing_info.id AND r.status='APPROVED'
+            """;
 
     @Override
     public List<ListingEntity> searchByKeyword(String keyword) {
@@ -99,12 +105,31 @@ public class ListingDomainServiceImpl extends ServiceImpl<ListingMapper, Listing
      */
     @Override
     public ListingOnSalePage searchOnSalePage(ListingBuyerSearchQuery query) {
+        return searchOnSalePage(query, false);
+    }
+
+    @Override
+    public ListingOnSalePage searchProspectListings(ListingBuyerSearchQuery query) {
+        return searchOnSalePage(query, true);
+    }
+
+    @Override
+    public ListingEntity findProspectListing(Long listingId) {
+        if (listingId == null || listingId <= 0) return null;
+        return getOne(new LambdaQueryWrapper<ListingEntity>()
+                .eq(ListingEntity::getId, listingId)
+                .eq(ListingEntity::getStatus, ListingStatusEnum.ON_SALE.name())
+                .notExists(APPROVED_PRIMARY_SIGNING));
+    }
+
+    private ListingOnSalePage searchOnSalePage(ListingBuyerSearchQuery query, boolean prospectOnly) {
         ListingBuyerSearchQuery effective = query == null
                 ? new ListingBuyerSearchQuery(null, null, null, null, null, null, null, null, null)
                 : query;
         int limit = normalizeLimit(effective.limit());
         LambdaQueryWrapper<ListingEntity> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(ListingEntity::getStatus, ListingStatusEnum.ON_SALE.name());
+        wrapper.notExists(prospectOnly, APPROVED_PRIMARY_SIGNING);
         wrapper.eq(StringUtils.hasText(effective.districtCode()),
                 ListingEntity::getDistrictCode, effective.districtCode());
         wrapper.like(StringUtils.hasText(effective.communityName()),

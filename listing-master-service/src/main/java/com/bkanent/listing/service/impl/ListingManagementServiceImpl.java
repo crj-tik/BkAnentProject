@@ -649,7 +649,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     public ListingBuyerSearchResponse searchBuyerListings(ListingBuyerSearchQuery query) {
         com.bkanent.common.authz.AuthzRequestScope.requireCurrent();
         requireReadPermission();
-        var page = listingDomainService.searchOnSalePage(query);
+        var page = listingDomainService.searchProspectListings(query);
         var principal = currentReader();
         List<ListingBuyerViewResponse> items = new ArrayList<>();
         for (ListingEntity row : page.rows()) {
@@ -671,7 +671,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     public ListingBuyerViewResponse getBuyerDetail(Long listingId) {
         com.bkanent.common.authz.AuthzRequestScope.requireCurrent();
         requireReadPermission();
-        ListingEntity entity = listingDomainService.getById(listingId);
+        ListingEntity entity = listingDomainService.findProspectListing(listingId);
         if (entity == null || !Integer.valueOf(0).equals(entity.getDeleted())
                 || !ListingStatusEnum.ON_SALE.name().equals(entity.getStatus())) {
             return null;

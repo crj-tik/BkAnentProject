@@ -13,9 +13,12 @@ import com.bkanent.listing.service.ListingSigningPrecheckService;
 import com.bkanent.listing.service.ListingSigningRegistrationService;
 import com.bkanent.listing.config.ListingSigningCancellationScopeProperties;
 import com.bkanent.listing.config.ListingSigningReturnScopeProperties;
+import com.bkanent.listing.config.ListingSigningReviewScopeProperties;
 import com.bkanent.listing.controller.ListingSigningCancellationController;
+import com.bkanent.listing.controller.ListingSigningCurrentVersionController;
 import com.bkanent.listing.controller.ListingSigningRevisionController;
 import com.bkanent.listing.service.ListingSigningCancellationService;
+import com.bkanent.listing.service.ListingSigningCurrentVersionService;
 import com.bkanent.listing.service.ListingSigningReturnService;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.BeforeEach;
@@ -50,6 +53,8 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private MockMvc signing;
     private final ListingSigningCancellationScopeProperties cancelScope = new ListingSigningCancellationScopeProperties();
     private final ListingSigningReturnScopeProperties returnScope = new ListingSigningReturnScopeProperties();
+    private final ListingSigningReviewScopeProperties reviewScope = new ListingSigningReviewScopeProperties();
+    private static final List<String> REVIEW = List.of(ListingSigningCurrentVersionService.REVIEW_READ);
     private static final List<String> RETURN = List.of(ListingSigningReturnService.OPERATION);
     private static final List<String> CANCEL = List.of(ListingSigningCancellationService.OPERATION);
     private static final String WRONG = "00000000-0000-4000-8000-000000000001";
@@ -74,7 +79,10 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 new ListingSigningCancellationService(jdbc, tx.getTransactionManager(), cancelScope));
         var revisions = new ListingSigningRevisionController(
                 new ListingSigningReturnService(jdbc, tx.getTransactionManager(), returnScope), registration);
-        signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions).setControllerAdvice(new AuthzRestExceptionHandler())
+        reviewScope.setGrants(List.of(new ListingSigningReviewScopeProperties.ScopeGrant(775, 11, 123L, null)));
+        var currentVersion = new ListingSigningCurrentVersionController(
+                new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope));
+        signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
         when(signingIdentities.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Remote proof must precede the database lock");
@@ -384,6 +392,119 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
 
     private static String decisionPath(JsonNode registration, String action) {
         return "/listings/11/signing/registrations/" + registration.path("signingId").asText() + "/" + action;
+    }
+
+    @Test
+    void currentReadDistinguishesDecisionRevisionAndEffectiveFactsAcrossReturnCorrectionAndCancellation() throws Exception {
+        var original = submit("read-current", 9);
+        var initial = current(original, OPS, false, "123");
+        assertEquals(1, initial.path("registrationRevision").asInt());
+        assertEquals(1, initial.path("factsRevision").asInt());
+        assertTrue(initial.path("primaryHoldActive").asBoolean());
+        assertEquals("synthetic evidence", initial.path("evidenceNote").asText());
+        assertEquals(initial, current(original, REVIEW, true, "775"));
+        assertTrue(initial.path("versionDigest").asText().matches("[a-f0-9]{64}"));
+        assertFalse(initial.toString().contains("attestation"));
+        assertFalse(initial.toString().contains("buyerProfileId"));
+
+        signing.perform(returnRequest(original, "read-returned", 1, "please amend total", "776", RETURN))
+                .andExpect(status().isOk());
+        var returned = current(original, OPS, false, "123");
+        assertEquals("CORRECTION_REQUIRED", returned.path("status").asText());
+        assertEquals("please amend total", returned.path("returnReason").asText());
+        assertEquals(2, returned.path("registrationRevision").asInt());
+        assertEquals(1, returned.path("factsRevision").asInt());
+        assertNotEquals(initial.path("versionDigest"), returned.path("versionDigest"));
+
+        signing.perform(resubmitRequest(original, "read-corrected", 2, "400.75", "123")).andExpect(status().isOk());
+        var corrected = current(original, REVIEW, true, "775");
+        assertEquals(3, corrected.path("registrationRevision").asInt());
+        assertEquals(3, corrected.path("factsRevision").asInt());
+        assertEquals(400.75, corrected.path("declaredPriceYuan").asDouble());
+        assertTrue(corrected.path("returnReason").isNull() || corrected.path("returnReason").isMissingNode());
+        assertNotEquals(returned.path("versionDigest"), corrected.path("versionDigest"));
+
+        signing.perform(returnRequest(original, "read-returned-again", 3, "confirm supporting note", "776", RETURN))
+                .andExpect(status().isOk());
+        var returnedAgain = current(original, REVIEW, true, "775");
+        assertEquals(4, returnedAgain.path("registrationRevision").asInt());
+        assertEquals(3, returnedAgain.path("factsRevision").asInt());
+        signing.perform(cancellationRequest(11, original, "read-cancelled", 4, "synthetic", true, "777", CANCEL))
+                .andExpect(status().isOk());
+        submit("read-new-hold", 10);
+        var cancelled = current(original, REVIEW, true, "775");
+        assertEquals("CANCELLED", cancelled.path("status").asText());
+        assertEquals(5, cancelled.path("registrationRevision").asInt());
+        assertEquals(3, cancelled.path("factsRevision").asInt());
+        assertEquals(original.path("holdId"), cancelled.path("originalHoldId"));
+        assertFalse(cancelled.path("primaryHoldActive").asBoolean());
+        assertEquals(1, count("primary_hold"));
+        assertEquals(2, count("registration"));
+    }
+
+    @Test
+    void currentReadRequiresOriginalBrokerWithCurrentOwnershipOrExactScopeAndReviewPermission() throws Exception {
+        var original = submit("read-boundary", 9);
+        signing.perform(currentRequest(original, REVIEW, false, "775", 11, 41)).andExpect(status().isForbidden());
+        signing.perform(currentRequest(original, RETURN, true, "776", 11, 41)).andExpect(status().isForbidden());
+        signing.perform(currentRequest(original, REVIEW, true, "777", 11, 41)).andExpect(status().isForbidden());
+        signing.perform(currentRequest(original, OPS, false, "999", 11, 41)).andExpect(status().isForbidden());
+        signing.perform(currentRequest(original, OPS, false, "123", 11, 44)).andExpect(status().isForbidden());
+        insert(12);
+        signing.perform(currentRequest(original, OPS, false, "123", 12, 41)).andExpect(status().isForbidden());
+        jdbc.update("UPDATE listing_info SET owner_user_id=999 WHERE id=11");
+        signing.perform(currentRequest(original, OPS, false, "123", 11, 41)).andExpect(status().isForbidden());
+        signing.perform(currentRequest(original, REVIEW, true, "775", 11, 41)).andExpect(status().isForbidden());
+        assertEquals(1, count("registration"));
+        assertEquals(1, count("primary_hold"));
+    }
+
+    private JsonNode current(JsonNode registration, List<String> operations, boolean admin, String actor) throws Exception {
+        return accepted(signing.perform(currentRequest(registration, operations, admin, actor, 11, 41))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder currentRequest(JsonNode registration,
+            List<String> operations, boolean admin, String actor, long listing, long broker) {
+        String path = "/listings/" + listing + "/signing/registrations/" + registration.path("signingId").asText();
+        return signedAs(new byte[0], operations, Map.of("BROKER", broker), path, admin, actor, HttpMethod.GET);
+    }
+
+    @Test
+    void buyerHttpRechecksExactApprovedSlotWithoutChangingListingTruthOrOtherListings() throws Exception {
+        insert(12);
+        var original = submit("prospect-boundary", 9);
+        assertTrue(buyerIds().contains(11L));
+        assertEquals(11, buyerDetail(11).path("id").asInt());
+        signing.perform(returnRequest(original, "prospect-returned", 1, "synthetic", "776", RETURN))
+                .andExpect(status().isOk());
+        assertTrue(buyerIds().contains(11L));
+        assertEquals(11, buyerDetail(11).path("id").asInt());
+
+        // Exercise the read gate directly: there is deliberately no approval command in this slice.
+        jdbc.update("UPDATE listing_signing_registration SET status='APPROVED' WHERE signing_id=?",
+                original.path("signingId").asText());
+        assertEquals(List.of(12L), buyerIds());
+        assertTrue(buyerDetail(11).isNull() || buyerDetail(11).isMissingNode());
+        assertEquals(12, buyerDetail(12).path("id").asInt());
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+        assertTrue(domain.searchOnSalePage(null).rows().stream().anyMatch(row -> row.getId() == 11L));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_status_record"));
+    }
+
+    private List<Long> buyerIds() throws Exception {
+        var result = registrationMvc.perform(signedAs(new byte[0], List.of("listing.read"), Map.of("BROKER", 41L),
+                "/listings/buyer/search", false, "123", HttpMethod.GET)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn();
+        var ids = new java.util.ArrayList<Long>();
+        accepted(result).path("items").forEach(item -> ids.add(item.path("id").asLong()));
+        return ids;
+    }
+
+    private JsonNode buyerDetail(long listing) throws Exception {
+        return accepted(registrationMvc.perform(signedAs(new byte[0], List.of("listing.read"), Map.of("BROKER", 41L),
+                "/listings/buyer/" + listing, false, "123", HttpMethod.GET)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn());
     }
 
     private JsonNode submit(String key, long buyer) throws Exception {

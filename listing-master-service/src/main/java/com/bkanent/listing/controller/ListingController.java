@@ -16,6 +16,8 @@ import com.bkanent.listing.model.ListingUpsertRequest;
 import com.bkanent.listing.model.ListingVerifyRequest;
 import com.bkanent.listing.service.ListingManagementService;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -118,7 +120,7 @@ public class ListingController {
     }
 
     @GetMapping("/buyer/search")
-    public ApiResponse<ListingBuyerSearchResponse> searchBuyerListings(
+    public ResponseEntity<ApiResponse<ListingBuyerSearchResponse>> searchBuyerListings(
             @RequestParam(name = "districtCode", required = false) String districtCode,
             @RequestParam(name = "communityName", required = false) String communityName,
             @RequestParam(name = "layout", required = false) String layout,
@@ -128,14 +130,15 @@ public class ListingController {
             @RequestParam(name = "maxAskingPriceYuan", required = false) BigDecimal maxAskingPriceYuan,
             @RequestParam(name = "cursor", required = false) String cursor,
             @RequestParam(name = "limit", required = false) Integer limit) {
-        return ApiResponse.ok(listingManagementService.searchBuyerListings(new ListingBuyerSearchQuery(
-                districtCode, communityName, layout, minArea, maxArea,
-                minAskingPriceYuan, maxAskingPriceYuan, cursor, limit)));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(
+                ApiResponse.ok(listingManagementService.searchBuyerListings(new ListingBuyerSearchQuery(
+                        districtCode, communityName, layout, minArea, maxArea,
+                        minAskingPriceYuan, maxAskingPriceYuan, cursor, limit))));
     }
 
     @GetMapping("/buyer/{id}")
-    public ApiResponse<ListingBuyerViewResponse> getBuyerDetail(@PathVariable(name = "id") Long id) {
-        return ApiResponse.ok(listingManagementService.getBuyerDetail(id));
+    public ResponseEntity<ApiResponse<ListingBuyerViewResponse>> getBuyerDetail(@PathVariable(name = "id") Long id) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(listingManagementService.getBuyerDetail(id)));
     }
 
     @PostMapping("/{id}/ocr")

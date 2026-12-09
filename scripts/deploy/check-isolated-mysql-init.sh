@@ -156,6 +156,10 @@ if [ -n "$baseline" ] && grep -Fxq 'listing-primary-signing-20261209-v1' <<<"$ex
     if grep -Fxq 'listing-signing-revision-20261209-v1' <<<"$expected"; then
         revision_probe=true
     fi
+    prospect_probe=false
+    if grep -Fxq 'listing-signing-review-read-authorization-20261209-v1' <<<"$expected"; then
+        prospect_probe=true
+    fi
     primary_slot="$(
     {
         cat <<'SQL'
@@ -237,6 +241,27 @@ SELECT COUNT(*) FROM bk_listing.listing_signing_revision WHERE signing_id=@revis
 SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE signing_id=@revised_signing AND hold_id=@revised_hold;
 SQL
         fi
+        if $prospect_probe; then
+            cat <<'SQL'
+SELECT COUNT(*) FROM bk_listing.listing_info
+WHERE id=@slot_listing AND status='ON_SALE' AND deleted=0 AND NOT EXISTS (
+    SELECT 1 FROM bk_listing.listing_signing_primary_hold h
+    JOIN bk_listing.listing_signing_registration r ON r.signing_id=h.signing_id AND r.initial_hold_id=h.hold_id
+    JOIN bk_listing.listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=h.listing_id
+    WHERE h.listing_id=listing_info.id AND r.status='APPROVED'
+);
+UPDATE bk_listing.listing_signing_registration SET status='APPROVED'
+WHERE signing_id=@revised_signing AND status='PENDING_REVIEW';
+SELECT COUNT(*) FROM bk_listing.listing_info
+WHERE id=@slot_listing AND status='ON_SALE' AND deleted=0 AND NOT EXISTS (
+    SELECT 1 FROM bk_listing.listing_signing_primary_hold h
+    JOIN bk_listing.listing_signing_registration r ON r.signing_id=h.signing_id AND r.initial_hold_id=h.hold_id
+    JOIN bk_listing.listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=h.listing_id
+    WHERE h.listing_id=listing_info.id AND r.status='APPROVED'
+);
+SELECT COUNT(*) FROM bk_listing.listing_info WHERE id=@slot_listing AND status='ON_SALE' AND deleted=0;
+SQL
+        fi
         cat <<'SQL'
 ROLLBACK;
 SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing;
@@ -260,6 +285,9 @@ SQL
     if $revision_probe; then
         expected_primary_slot="$(printf '0\n1\n1\n1\n0\n1\n2\n1\n1\n1\n2\n1\n0\n0\n0')"
     fi
+    if $prospect_probe; then
+        expected_primary_slot="$(printf '0\n1\n1\n1\n0\n1\n2\n1\n1\n1\n2\n1\n1\n0\n1\n0\n0\n0')"
+    fi
     if [ "$primary_slot" != "$expected_primary_slot" ]; then
         echo 'MySQL primary signing guard, exact cancellation, or rollback did not hold' >&2
         exit 1
@@ -270,6 +298,9 @@ SQL
     fi
     if $revision_probe; then
         printf '%s\n' 'Verified signing return and correction preserve the original declaration and primary slot.'
+    fi
+    if $prospect_probe; then
+        printf '%s\n' 'Verified buyer SQL excludes an approved primary signing without changing ON_SALE truth.'
     fi
 fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
