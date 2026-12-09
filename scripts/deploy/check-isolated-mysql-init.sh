@@ -484,6 +484,36 @@ SQL
     [ "$sale_origin" = "$(printf '1\n0\n1\toriginal-review\n0')" ] || { echo 'Conversion did not preserve exact private sale lineage' >&2; exit 1; }
     printf '%s\n' 'Verified trade draft conversion preserves exact private sale lineage and original review.'
 fi
+if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-draft-review-20261209-v1' <<<"$expected"; then
+    review_target="$(mysql <<'SQL'
+START TRANSACTION;
+SET @draft='mtd-00000000-0000-4000-8000-000000000020';
+SET @review='mtr-00000000-0000-4000-8000-000000000020';
+SET @digest=UNHEX(REPEAT('c',64));
+INSERT INTO bk_marketing.marketing_trade_draft VALUES (@draft,42,'legacy-local','11','SHOWCASE',1);
+INSERT INTO bk_marketing.marketing_trade_draft_revision
+VALUES (@draft,1,42,'original',UNHEX(REPEAT('a',64)),'legacy-local','11','SHOWCASE','listing-v5',
+    CONCAT('signing-approval:',REPEAT('b',64)),'internal','synthetic',@digest,1);
+SELECT current_revision INTO @revision FROM bk_marketing.marketing_trade_draft
+WHERE draft_id=@draft AND actor_user_id=42 FOR UPDATE;
+INSERT INTO bk_marketing.marketing_trade_draft_review
+VALUES (@review,@draft,@revision,42,'submit',UNHEX(REPEAT('d',64)),@digest,'legacy-local','11','SHOWCASE','listing-v5',
+    CONCAT('signing-approval:',REPEAT('b',64)),'ON_SALE',1,2);
+UPDATE bk_marketing.marketing_trade_draft SET current_revision=2,marketing_use='COMPLETED_CASE' WHERE draft_id=@draft;
+INSERT INTO bk_marketing.marketing_trade_draft_revision
+VALUES (@draft,2,42,'replacement',UNHEX(REPEAT('d',64)),'legacy-local','11','COMPLETED_CASE','listing-v6',
+    CONCAT('transfer-completion:',REPEAT('e',64)),'internal','synthetic',UNHEX(REPEAT('f',64)),3);
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_review
+WHERE review_id=@review AND actor_user_id=42 AND revision=1 AND content_digest=@digest AND marketing_use='SHOWCASE';
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_review WHERE draft_id=@draft AND revision=2;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_review WHERE draft_id=@draft AND actor_user_id=43;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_review WHERE review_id=@review;
+SQL
+)"
+    [ "$review_target" = "$(printf '1\n0\n0\n0')" ] || { echo 'Draft review target crossed revisions or owners' >&2; exit 1; }
+    printf '%s\n' 'Verified trade draft review freezes the exact owned revision without including its replacement.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

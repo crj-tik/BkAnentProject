@@ -64,7 +64,7 @@ class TradeMarketingDraftHttpTest {
         database.setUser("sa");
         jdbc = new JdbcTemplate(database);
         for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
-                "20261209_marketing_trade_draft_sale_origin.sql")) {
+                "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -278,6 +278,129 @@ class TradeMarketingDraftHttpTest {
 
     private MockHttpServletRequestBuilder convert(String body, String actor) {
         return signed(HttpMethod.POST, PATH + "/from-sale", body, actor, OPS);
+    }
+
+    @Test
+    void submitsOnlyExactPrivateVersionAndReadsSameReceiptAfterNewRevision() throws Exception {
+        var draft = saved(post(body("review-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var submission = submitBody("review-request", draft);
+        mvc.perform(submit(id, submission, "43", OPS)).andExpect(status().isForbidden());
+        mvc.perform(submit(id, submission, "42", List.of("listing.read"))).andExpect(status().isForbidden());
+        mvc.perform(submit(id, submission.replace("\"requestId\"", "\"assetRefs\":[\"fake\"],\"requestId\""), "42", OPS))
+                .andExpect(status().isBadRequest());
+        mvc.perform(submit(id, submission.replace(draft.path("contentDigest").asText(), "b".repeat(64)), "42", OPS))
+                .andExpect(status().isConflict());
+        verify(listings, times(1)).checkMarketingCandidate(any(), any());
+
+        var receipt = saved(submit(id, submission, "42", OPS));
+        assertTrue(receipt.path("reviewId").asText().startsWith("mtr-"));
+        assertEquals("PENDING_REVIEW", receipt.path("status").asText());
+        assertFalse(receipt.path("publishable").asBoolean(true));
+        assertEquals(draft.path("contentDigest"), receipt.path("contentDigest"));
+        assertEquals(draft.path("basisRef"), receipt.path("basisRef"));
+        assertEquals("ON_SALE", receipt.path("listingStatus").asText());
+        assertFalse(receipt.has("approvalId"));
+        assertFalse(receipt.has("assetRefs"));
+        assertEquals(receipt, saved(review(id, 1, "42")));
+        mvc.perform(review(id, 1, "43")).andExpect(status().isForbidden());
+        mvc.perform(submit(id, submitBody("second-request", draft), "42", OPS)).andExpect(status().isConflict());
+
+        var newer = saved(post(body("review-case", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        assertEquals("DRAFT", newer.path("status").asText());
+        mvc.perform(review(id, 2, "42")).andExpect(status().isForbidden());
+        assertEquals(receipt, saved(submit(id, submission, "42", OPS)));
+        mvc.perform(submit(id, submitBody("review-request", newer), "42", OPS)).andExpect(status().isConflict());
+        var current = saved(submit(id, submitBody("review-case-revision", newer), "42", OPS));
+        assertEquals("SOLD", current.path("listingStatus").asText());
+        assertNotEquals(receipt.path("reviewId"), current.path("reviewId"));
+        assertEquals(2, count("marketing_trade_draft_review"));
+        assertEquals(receipt, saved(review(id, 1, "42")));
+        mvc.perform(signed(HttpMethod.POST, PATH + "/" + id + "/reviews/approve", "{}", "42", OPS)).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void staleOrUnavailableAuthorityAndMalformedObservationNeverCreateTarget() throws Exception {
+        var draft = saved(post(body("review-source", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        String input = submitBody("source-check", draft);
+        doThrow(new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(submit(id, input, "42", OPS)).andExpect(status().isConflict());
+        doThrow(new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(submit(id, input, "42", OPS)).andExpect(status().isServiceUnavailable());
+        doAnswer(call -> {
+            var exact = ((RagContextAuthorizedMarketingCandidateCheckRequest) call.getArgument(0)).input();
+            return new ListingMarketingCandidatePage.Item(exact.listingRef(), "ON_SALE", exact.marketingUse(),
+                    exact.expectedListingVersion(), "not-a-time", exact.expectedBasisRef());
+        }).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(submit(id, input, "42", OPS)).andExpect(status().isServiceUnavailable());
+        assertEquals(0, count("marketing_trade_draft_review"));
+    }
+
+    @Test
+    void submitRacesWithNewRevisionAndNeverAttachesToTheNewHead() throws Exception {
+        var draft = saved(post(body("review-race", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var seen = new CountDownLatch(1);
+        var released = new CountDownLatch(1);
+        doAnswer(call -> {
+            var exact = ((RagContextAuthorizedMarketingCandidateCheckRequest) call.getArgument(0)).input();
+            if ("SHOWCASE".equals(exact.marketingUse())) {
+                seen.countDown();
+                assertTrue(released.await(5, TimeUnit.SECONDS));
+            }
+            return new ListingMarketingCandidatePage.Item(exact.listingRef(),
+                    "SHOWCASE".equals(exact.marketingUse()) ? "ON_SALE" : "SOLD", exact.marketingUse(),
+                    exact.expectedListingVersion(), Instant.EPOCH.toString(), exact.expectedBasisRef());
+        }).when(listings).checkMarketingCandidate(any(), any());
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var submitted = pool.submit(() -> mvc.perform(submit(id, submitBody("head-change", draft), "42", OPS))
+                    .andExpect(status().isConflict()).andReturn());
+            assertTrue(seen.await(5, TimeUnit.SECONDS));
+            saved(post(body("new-head", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+            released.countDown();
+            submitted.get(8, TimeUnit.SECONDS);
+            assertEquals(0, count("marketing_trade_draft_review"));
+        } finally {
+            released.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void simultaneousExactSubmissionGetsOneFrozenTargetAndOriginalReceipt() throws Exception {
+        var draft = saved(post(body("parallel-review-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var pool = Executors.newFixedThreadPool(2);
+        var ready = new CyclicBarrier(2);
+        String id = draft.path("draftId").asText();
+        try {
+            String input = submitBody("parallel-submit", draft);
+            Callable<JsonNode> act = () -> {
+                ready.await(5, TimeUnit.SECONDS);
+                return saved(submit(id, input, "42", OPS));
+            };
+            var a = pool.submit(act);
+            var b = pool.submit(act);
+            assertEquals(a.get(12, TimeUnit.SECONDS), b.get(12, TimeUnit.SECONDS));
+            assertEquals(1, count("marketing_trade_draft_review"));
+            assertEquals(1, count("marketing_trade_draft_revision"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private String submitBody(String key, JsonNode draft) {
+        return json.createObjectNode().put("requestId", key).put("revision", draft.path("revision").asLong())
+                .put("contentDigest", draft.path("contentDigest").asText()).toString();
+    }
+
+    private MockHttpServletRequestBuilder submit(String id, String body, String actor, List<String> ops) {
+        return signed(HttpMethod.POST, PATH + "/" + id + "/reviews", body, actor, ops);
+    }
+
+    private MockHttpServletRequestBuilder review(String id, long revision, String actor) {
+        return signed(HttpMethod.GET, PATH + "/" + id + "/revisions/" + revision + "/review", "", actor, OPS);
     }
 
     private JsonNode saved(MockHttpServletRequestBuilder request) throws Exception {

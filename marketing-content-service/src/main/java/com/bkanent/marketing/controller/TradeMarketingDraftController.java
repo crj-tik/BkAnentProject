@@ -20,12 +20,15 @@ public class TradeMarketingDraftController {
     private final TradeMarketingDraftService drafts;
     private final ObjectReader inputReader;
     private final ObjectReader convertReader;
+    private final ObjectReader submitReader;
 
     public TradeMarketingDraftController(TradeMarketingDraftService drafts, ObjectMapper mapper) {
         this.drafts = drafts;
         this.inputReader = mapper.readerFor(TradeMarketingDraftService.SaveRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.convertReader = mapper.readerFor(TradeMarketingDraftService.ConvertRequest.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        this.submitReader = mapper.readerFor(TradeMarketingDraftService.SubmitRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
     }
 
@@ -38,6 +41,19 @@ public class TradeMarketingDraftController {
     public ResponseEntity<ApiResponse<TradeMarketingDraftService.DraftView>> fromSale(@RequestBody JsonNode input) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .body(ApiResponse.ok(drafts.fromSale(readInput(input, convertReader))));
+    }
+
+    @PostMapping("/{draftId}/reviews")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.ReviewReceipt>> submitReview(
+            @PathVariable(name = "draftId") String id, @RequestBody JsonNode input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(drafts.submitReview(id, readInput(input, submitReader))));
+    }
+
+    @GetMapping("/{draftId}/revisions/{revision}/review")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.ReviewReceipt>> readReview(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "revision") long revision) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.readReview(id, revision)));
     }
 
     private static <T> T readInput(JsonNode input, ObjectReader reader) {
@@ -64,7 +80,7 @@ public class TradeMarketingDraftController {
     @ExceptionHandler(AuthzException.class)
     ResponseEntity<ApiResponse<Void>> auth(AuthzException error) {
         return ResponseEntity.status(error.code().httpStatus()).cacheControl(CacheControl.noStore())
-                .body(ApiResponse.fail(error.code().name(), "无法保存或读取该草稿"));
+                .body(ApiResponse.fail(error.code().name(), "无法处理该草稿或其复核记录"));
     }
 
     @ExceptionHandler(RagException.class)
@@ -77,6 +93,6 @@ public class TradeMarketingDraftController {
             default -> 503;
         };
         return ResponseEntity.status(status).cacheControl(CacheControl.noStore())
-                .body(ApiResponse.fail(error.code().name(), "当前房源用途未通过复核，没有保存草稿"));
+                .body(ApiResponse.fail(error.code().name(), "当前房源用途未通过复核，没有保存本次请求"));
     }
 }

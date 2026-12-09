@@ -6,7 +6,9 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
 import com.bkanent.common.listing.ListingRef;
+import com.bkanent.common.listing.ListingMarketingCandidatePage;
 import com.bkanent.marketing.service.MarketingCandidateReadClient;
+import com.bkanent.common.rag.RagException;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -19,6 +21,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.UUID;
@@ -36,6 +39,13 @@ public class TradeMarketingDraftService {
             FROM marketing_trade_draft_revision r
             JOIN marketing_trade_draft d ON d.draft_id=r.draft_id AND d.actor_user_id=r.actor_user_id
             LEFT JOIN marketing_trade_draft_sale_origin l ON l.draft_id=d.draft_id AND l.actor_user_id=d.actor_user_id
+            """;
+
+    private static final String REVIEW_SELECT = """
+            SELECT review_id,draft_id,revision,content_digest,source_system,source_id,marketing_use,listing_version,
+                   basis_ref,listing_status,source_observed_ms,submitted_ms,request_hash
+            FROM marketing_trade_draft_review
+            WHERE actor_user_id=?
             """;
 
     private final JdbcTemplate jdbc;
@@ -66,8 +76,7 @@ public class TradeMarketingDraftService {
 
     private DraftView save(SaveRequest input, SaleOrigin origin) {
         long actor = actor();
-        if (input == null || input.candidate() == null || input.requestId() == null
-                || !input.requestId().matches("[A-Za-z0-9._:-]{1,96}") || input.expectedRevision() == null
+        if (input == null || input.candidate() == null || !validRequestId(input.requestId()) || input.expectedRevision() == null
                 || input.expectedRevision() == Long.MAX_VALUE
                 || (input.draftId() == null ? input.expectedRevision() != 0
                 : !input.draftId().matches(ID_PATTERN) || input.expectedRevision() < 1)) throw invalid();
@@ -95,11 +104,7 @@ public class TradeMarketingDraftService {
         if (origin != null) verifySaleOrigin(origin, exact.listingRef(), actor, false);
 
         // Network evidence must be obtained before taking a draft database lock. Only a private draft results.
-        var checked = candidates.check(exact);
-        if (checked == null || !checked.listingRef().equals(exact.listingRef()) || !checked.marketingUse().equals(exact.marketingUse())
-                || !checked.listingVersion().equals(exact.expectedListingVersion()) || !checked.basisRef().equals(exact.expectedBasisRef())) {
-            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-        }
+        var checked = checkCandidate(exact);
 
         try {
             return Objects.requireNonNull(transaction.execute(tx -> {
@@ -117,9 +122,7 @@ public class TradeMarketingDraftService {
                 long revision = input.expectedRevision() + 1;
                 long now = System.currentTimeMillis();
                 var template = template(exact.marketingUse());
-                String content = digest(String.join("\n", "trade-marketing-content:v2", checked.listingRef().sourceSystem(),
-                        checked.listingRef().sourceId(), checked.marketingUse(), checked.listingVersion(), checked.basisRef(),
-                        template.title(), template.body()));
+                String content = contentDigest(exact, template);
                 if (head == null) {
                     jdbc.update("""
                             INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
@@ -168,6 +171,131 @@ public class TradeMarketingDraftService {
         ensureActor(actor);
         if (rows.size() != 1) throw denied();
         return rows.get(0).view();
+    }
+
+    public ReviewReceipt submitReview(String id, SubmitRequest input) {
+        long actor = actor();
+        if (id == null || !id.matches(ID_PATTERN) || input == null || !validRequestId(input.requestId())
+                || input.revision() == null || input.revision() < 1
+                || input.contentDigest() == null || !input.contentDigest().matches("[a-f0-9]{64}")) throw invalid();
+
+        byte[] hash = bytes(digest(String.join("\n", "trade-marketing-review:v2", id, input.revision().toString(),
+                input.contentDigest())));
+        var previous = reviewByRequest(actor, input.requestId());
+        if (previous != null) return reviewReplay(previous, hash, actor);
+
+        ListingMarketingCandidateCheckInput exact;
+        ListingMarketingCandidatePage.Item checked;
+        long observedMs;
+        try {
+            exact = reviewCandidate(read(id, null), input);
+            if (reviewByRevision(actor, id, input.revision()) != null) throw conflict();
+            checked = checkCandidate(exact);
+            try {
+                observedMs = Instant.parse(checked.observedAt()).toEpochMilli();
+            } catch (DateTimeParseException | ArithmeticException invalidEvidence) {
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
+        } catch (AuthzException | RagException unavailable) {
+            // An identical concurrent submit may have committed while we validated or rechecked facts.
+            var committed = reviewByRequest(actor, input.requestId());
+            if (committed != null) return reviewReplay(committed, hash, actor);
+            throw unavailable;
+        }
+
+        try {
+            return Objects.requireNonNull(transaction.execute(tx -> {
+                ensureActor(actor);
+                var head = readHead(id, actor, true);
+                var repeated = reviewByRequest(actor, input.requestId());
+                if (repeated != null) return reviewReplay(repeated, hash, actor);
+                // Save and submit serialize on the same root. A changed head never inherits a pending review.
+                if (head.revision() != input.revision() || !head.ref().equals(exact.listingRef())
+                        || !head.use().equals(exact.marketingUse())
+                        || !exact.equals(reviewCandidate(read(id, null), input))) throw conflict();
+                String reviewId = "mtr-" + UUID.randomUUID();
+                long now = System.currentTimeMillis();
+                jdbc.update("""
+                        INSERT INTO marketing_trade_draft_review(review_id,draft_id,revision,actor_user_id,request_id,request_hash,
+                            content_digest,source_system,source_id,marketing_use,listing_version,basis_ref,listing_status,
+                            source_observed_ms,submitted_ms)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """, reviewId, id, input.revision(), actor, input.requestId(), hash, bytes(input.contentDigest()),
+                        checked.listingRef().sourceSystem(), checked.listingRef().sourceId(), checked.marketingUse(),
+                        checked.listingVersion(), checked.basisRef(), checked.listingStatus(), observedMs, now);
+                ensureActor(actor);
+                return new ReviewReceipt(reviewId, id, input.revision(), input.contentDigest(), checked.listingRef(),
+                        checked.marketingUse(), checked.listingVersion(), checked.basisRef(), checked.listingStatus(),
+                        Instant.ofEpochMilli(observedMs), Instant.ofEpochMilli(now), "PENDING_REVIEW", false);
+            }));
+        } catch (DuplicateKeyException race) {
+            var committed = reviewByRequest(actor, input.requestId());
+            if (committed != null) return reviewReplay(committed, hash, actor);
+            throw conflict();
+        }
+    }
+
+    public ReviewReceipt readReview(String id, long revision) {
+        long actor = actor();
+        if (id == null || !id.matches(ID_PATTERN) || revision < 1) throw invalid();
+        var review = reviewByRevision(actor, id, revision);
+        ensureActor(actor);
+        if (review == null) throw denied();
+        return review.receipt();
+    }
+
+    private static ListingMarketingCandidateCheckInput reviewCandidate(DraftView draft, SubmitRequest input) {
+        if (draft.revision() != input.revision() || !draft.contentDigest().equals(input.contentDigest())) throw conflict();
+        if (!SHOWCASE.equals(draft.marketingUse()) && !CASE.equals(draft.marketingUse())) throw conflict();
+        try {
+            var exact = new ListingMarketingCandidateCheckInput(draft.listingRef(), draft.marketingUse(),
+                    draft.listingVersion(), draft.basisRef());
+            var template = template(exact.marketingUse());
+            if (!template.title().equals(draft.title()) || !template.body().equals(draft.body())
+                    || !contentDigest(exact, template).equals(draft.contentDigest())) throw conflict();
+            return exact;
+        } catch (IllegalArgumentException invalidStoredFacts) {
+            throw conflict();
+        }
+    }
+
+    private ListingMarketingCandidatePage.Item checkCandidate(ListingMarketingCandidateCheckInput exact) {
+        var checked = candidates.check(exact);
+        if (checked == null || !checked.listingRef().equals(exact.listingRef()) || !checked.marketingUse().equals(exact.marketingUse())
+                || !checked.listingVersion().equals(exact.expectedListingVersion()) || !checked.basisRef().equals(exact.expectedBasisRef())) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        return checked;
+    }
+
+    private static String contentDigest(ListingMarketingCandidateCheckInput exact, Template template) {
+        return digest(String.join("\n", "trade-marketing-content:v2", exact.listingRef().sourceSystem(),
+                exact.listingRef().sourceId(), exact.marketingUse(), exact.expectedListingVersion(), exact.expectedBasisRef(),
+                template.title(), template.body()));
+    }
+
+    private StoredReview reviewByRequest(long actor, String requestId) {
+        return jdbc.query(REVIEW_SELECT + " AND request_id=?", TradeMarketingDraftService::reviewRow, actor, requestId)
+                .stream().findFirst().orElse(null);
+    }
+
+    private StoredReview reviewByRevision(long actor, String id, long revision) {
+        return jdbc.query(REVIEW_SELECT + " AND draft_id=? AND revision=?", TradeMarketingDraftService::reviewRow, actor, id, revision)
+                .stream().findFirst().orElse(null);
+    }
+
+    private static StoredReview reviewRow(java.sql.ResultSet row, int n) throws java.sql.SQLException {
+        return new StoredReview(new ReviewReceipt(row.getString(1), row.getString(2), row.getLong(3),
+                HexFormat.of().formatHex(row.getBytes(4)), new ListingRef(row.getString(5), row.getString(6)),
+                row.getString(7), row.getString(8), row.getString(9), row.getString(10),
+                Instant.ofEpochMilli(row.getLong(11)), Instant.ofEpochMilli(row.getLong(12)), "PENDING_REVIEW", false),
+                row.getBytes(13));
+    }
+
+    private static ReviewReceipt reviewReplay(StoredReview stored, byte[] hash, long actor) {
+        ensureActor(actor);
+        if (!MessageDigest.isEqual(stored.requestHash(), hash)) throw conflict();
+        return stored.receipt();
     }
 
     private void verifySaleOrigin(SaleOrigin origin, ListingRef ref, long actor, boolean locked) {
@@ -254,6 +382,7 @@ public class TradeMarketingDraftService {
         return AuthzRequestScope.actorId();
     }
     private static void ensureActor(long actor) { if (actor() != actor) throw denied(); }
+    private static boolean validRequestId(String id) { return id != null && id.matches("[A-Za-z0-9._:-]{1,96}"); }
     private static String digest(String content) { return AuthzCanonicalHash.bodyHash(content.getBytes(StandardCharsets.UTF_8)); }
     private static byte[] bytes(String hash) { return HexFormat.of().parseHex(hash); }
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
@@ -266,6 +395,12 @@ public class TradeMarketingDraftService {
     public record DraftView(String draftId, long revision, ListingRef listingRef, String marketingUse, String listingVersion,
                             String basisRef, String title, String body, String contentDigest, Instant savedAt, String status,
                             boolean publishable, @JsonInclude(JsonInclude.Include.NON_NULL) SaleOrigin saleOrigin) { }
+    public record SubmitRequest(String requestId, Long revision, String contentDigest) { }
+    public record ReviewReceipt(String reviewId, String draftId, long revision, String contentDigest, ListingRef listingRef,
+                                String marketingUse, String listingVersion, String basisRef, String listingStatus,
+                                Instant sourceObservedAt, Instant submittedAt, String status, boolean publishable) { }
+
+    private record StoredReview(ReviewReceipt receipt, byte[] requestHash) { }
     private record Template(String title, String body) { }
     private record Head(ListingRef ref, String use, long revision) { }
     private record Stored(DraftView view, byte[] requestHash) { }
