@@ -152,6 +152,23 @@ public final class SupervisedDraftCoordinator {
         }).toList();
     }
 
+    /** Read-only index of unresolved original commands whose execution lease is no longer active. */
+    public List<JsonNode> recoverable(String actor, int page, int pageSize) {
+        require(actor, READ_LISTING);
+        requireAnyDraftPermission(actor);
+        if (page < 1 || pageSize < 1 || pageSize > 50) throw new IllegalArgumentException("INVALID_DRAFT_PAGE");
+        var allowed = identity(actor).session().context().allowedOperations();
+        boolean write = allowed.contains(WRITE), review = allowed.contains(REVIEW);
+        if (write) require(actor, WRITE);
+        if (review) require(actor, REVIEW);
+        var rows = store.recoverable(actor, clock.millis(), write, review, pageSize + 1, (long) (page - 1) * pageSize);
+        require(actor, READ_LISTING);
+        if (write) require(actor, WRITE);
+        if (review) require(actor, REVIEW);
+        return rows.stream().<JsonNode>map(row -> json.createObjectNode().put("runId", row.run())
+                .put("status", "RECOVERY_REQUIRED").put("updatedAt", Instant.ofEpochMilli(row.updatedMs()).toString())).toList();
+    }
+
     public JsonNode approval(String actor, String approvalId) {
         id(approvalId);
         require(actor, REVIEW);

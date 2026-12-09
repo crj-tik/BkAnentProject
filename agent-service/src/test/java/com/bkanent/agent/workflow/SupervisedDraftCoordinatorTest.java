@@ -98,6 +98,15 @@ class SupervisedDraftCoordinatorTest {
             assertThat(view(restarted, ACTOR, WRITE).has("recoveryRequestId")).isFalse();
             assertThat(view(restarted, ACTOR, "marketing.draft.review.own", LISTING_READ).has("recoveryRequestId")).isFalse();
             assertThat(view(restarted, "99", WRITE, LISTING_READ)).isNull();
+            try (var ignored = AgentAuthorizationScope.open(reader(WRITE, LISTING_READ))) {
+                var expected = json.createObjectNode().put("runId", RUN).put("status", "RECOVERY_REQUIRED")
+                        .put("updatedAt", clock.instant().toString());
+                assertThat(restarted.recoverable(ACTOR, 1, 10)).containsExactly(expected);
+                assertThat(restarted.recoverable(ACTOR, 1, 10)).containsExactly(expected);
+            }
+            try (var ignored = AgentAuthorizationScope.open(reader("marketing.draft.review.own", LISTING_READ))) {
+                assertThat(restarted.recoverable(ACTOR, 1, 10)).isEmpty();
+            }
             store.atomic(() -> {
                 var row = store.find(ACTOR, RUN, true);
                 long now = clock.millis();
@@ -105,6 +114,9 @@ class SupervisedDraftCoordinatorTest {
                 return null;
             });
             assertThat(view(restarted, ACTOR, WRITE, LISTING_READ).has("recoveryRequestId")).isFalse();
+            try (var ignored = AgentAuthorizationScope.open(reader(WRITE, LISTING_READ))) {
+                assertThat(restarted.recoverable(ACTOR, 1, 10)).isEmpty();
+            }
             store.release(RUN, "fixture-lease");
             var recover = json.createObjectNode().put("type", "RECOVER");
             try (var ignored = AgentAuthorizationScope.open(reader(WRITE, LISTING_READ))) {
@@ -112,6 +124,9 @@ class SupervisedDraftCoordinatorTest {
                 assertThat(restarted.recoveryOperation(ACTOR, RUN, SESSION, "wrong-1")).isNull();
             }
             var recovered = command(restarted, hashes, "save-1", recover);
+            try (var ignored = AgentAuthorizationScope.open(reader(WRITE, LISTING_READ))) {
+                assertThat(restarted.recoverable(ACTOR, 1, 10)).isEmpty();
+            }
             assertThat(view(restarted, ACTOR, WRITE, LISTING_READ).has("recoveryRequestId")).isFalse();
             assertThat(recovered.at("/failure/code").textValue()).isEqualTo("DRAFT_LISTING_UNAVAILABLE");
             // Another retry can complete after preflight but before this caller reaches admission.

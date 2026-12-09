@@ -747,8 +747,15 @@ public class SupervisedDraftLocalRehearsalTest {
             var restarted = new SupervisedDraftCoordinator(store, canonical, json, transport, restartedStream);
             var http = new LocalStudioWorkflowHttp(json, restarted, null, restartedStream);
             String correlation = canonical.hash(canonical.json("fixture Studio read and reconnect"));
+            String recoveryInventory = "/agent/studio/v1/marketing-draft-recovery";
             try (var ignored = authorization.open(run, "read-lost-response", correlation)) {
                 for (int i = 0; i < 2; i++) {
+                    var pending = http.read(recoveryInventory, 200, true).path("items");
+                    assertThat(pending.valueStream().filter(item -> run.equals(item.path("runId").asText())).toList())
+                            .singleElement().satisfies(item -> {
+                                assertThat(item.path("status").asText()).isEqualTo("RECOVERY_REQUIRED");
+                                assertThat(item.size()).isEqualTo(3);
+                            });
                     var read = http.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true);
                     assertThat(read.path("status").asText()).isEqualTo("RECOVERY_REQUIRED");
                     assertThat(read.path("recoveryRequestId").asText()).isEqualTo("save-lost");
@@ -772,6 +779,10 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(recovered.path("status").asText()).isEqualTo("SAVED");
             assertThat(value(marketing, "revision")).isEqualTo(storedRevisions);
             assertThat(value(marketing, "verifiedTasks")).isEqualTo(outbound + 1);
+            try (var ignored = authorization.open(run, "read-after-recovery", correlation)) {
+                var pending = http.read(recoveryInventory, 200, true).path("items");
+                assertThat(pending.valueStream().noneMatch(item -> run.equals(item.path("runId").asText()))).isTrue();
+            }
             String savedCursor = auditCursor(run, "supervisor.draft.saved");
             assertThat(savedCursor).isNotBlank();
             var draft = recovered.path("draft");

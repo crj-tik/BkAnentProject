@@ -120,6 +120,25 @@ public class SupervisedDraftController {
         return ok(Map.of("items", items, "page", page, "pageSize", pageSize, "hasMore", rows.size() > pageSize));
     }
 
+    @GetMapping("/studio/v1/marketing-draft-recovery")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> recoverable(HttpServletRequest request,
+            @RequestParam(name = "page", defaultValue = "1") int page,
+            @RequestParam(name = "pageSize", defaultValue = "20") int pageSize) {
+        var entry = AgentAuthorizationScope.fromRequest(request);
+        String operation = requireDraftPermission(entry);
+        if (!entry.session().context().allowedOperations().contains("listing.read")) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        require(entry, "listing.read");
+        if (page < 1 || pageSize < 1 || pageSize > 50) return failure(400, "INVALID_DRAFT_PAGE");
+        var rows = drafts.recoverable(entry.requireActor(null), page, pageSize);
+        require(entry, operation);
+        require(entry, "listing.read");
+        var items = rows.stream().limit(pageSize).map(row -> Map.of("runId", row.path("runId").asText(),
+                "status", "RECOVERY_REQUIRED", "updatedAt", row.path("updatedAt").asText())).toList();
+        return ok(Map.of("items", items, "page", page, "pageSize", pageSize, "hasMore", rows.size() > pageSize));
+    }
+
     @GetMapping(RUNS + "/{runId}")
     public ResponseEntity<ApiResponse<JsonNode>> run(HttpServletRequest request, @PathVariable(name = "runId") String runId) {
         var entry = AgentAuthorizationScope.fromRequest(request);

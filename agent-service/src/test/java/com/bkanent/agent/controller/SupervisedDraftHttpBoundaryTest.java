@@ -306,6 +306,27 @@ class SupervisedDraftHttpBoundaryTest {
     }
 
     @Test
+    void recoveryInventoryNeedsListingAndDraftScopeAndNeverIncludesExecutionData() throws Exception {
+        var f = new Fixture();
+        String route = "/agent/studio/v1/marketing-draft-recovery";
+        var row = f.json.createObjectNode().put("runId", "run-1").put("updatedAt", "2026-12-03T09:00:00Z")
+                .put("status", "SAVED").put("recoveryRequestId", "hidden").put("sessionId", "hidden-session");
+        when(f.drafts.recoverable("42", 1, 1)).thenReturn(List.of(row, f.json.createObjectNode().put("runId", "run-2")));
+        f.read(route + "?pageSize=1", "42", List.of()).andExpect(status().isForbidden());
+        f.read(route + "?pageSize=51", "42", List.of(WRITE, "listing.read")).andExpect(status().isBadRequest());
+        f.read(route + "?pageSize=1", "42", List.of(WRITE, "listing.read")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.hasMore").value(true))
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].status").value("RECOVERY_REQUIRED"))
+                .andExpect(jsonPath("$.data.items[0].runId").value("run-1"))
+                .andExpect(jsonPath("$.data.items[0].recoveryRequestId").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].sessionId").doesNotExist());
+        verify(f.drafts).recoverable("42", 1, 1);
+        verifyNoMoreInteractions(f.drafts);
+        verifyNoInteractions(f.auth, f.memory);
+    }
+
+    @Test
     void recentRunsPageChecksExactPermissionAndNeverProjectsExecutionDetails() throws Exception {
         var f = new Fixture();
         String route = "/agent" + SupervisedDraftController.RUNS;

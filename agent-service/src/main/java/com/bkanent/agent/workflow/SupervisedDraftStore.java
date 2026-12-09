@@ -80,6 +80,21 @@ final class SupervisedDraftStore {
                 decode(rs.getString("state_json"), State.class), rs.getLong("updated_ms")), actor, limit, offset);
     }
 
+    List<RecoveryItem> recoverable(String actor, long now, boolean write, boolean review, int limit, long offset) {
+        return jdbc.query("""
+                SELECT w.run_id, w.updated_ms
+                FROM agent_supervised_draft_workflow w
+                JOIN agent_supervised_draft_command c ON c.run_id=w.run_id AND c.request_id=w.active_request_id
+                    AND c.result_json IS NULL
+                WHERE w.actor_id=? AND (w.lease_token IS NULL OR w.lease_until_ms<=?)
+                  AND ((? AND c.required_operation='marketing.draft.write.own')
+                       OR (? AND c.required_operation='marketing.draft.review.own'))
+                ORDER BY w.updated_ms DESC, w.run_id ASC
+                LIMIT ? OFFSET ?
+                """, (rs, row) -> new RecoveryItem(rs.getString("run_id"), rs.getLong("updated_ms")),
+                actor, now, write, review, limit, offset);
+    }
+
     String recoveryOperation(String actor, String run, String session, String request) {
         return first(jdbc.query("""
                 SELECT c.required_operation
@@ -167,6 +182,7 @@ final class SupervisedDraftStore {
             this(run, actor, session, state, activeRequest, null);
         }
     }
+    record RecoveryItem(String run, long updatedMs) { }
     record RecentRun(String run, State state, long updatedMs) { }
     record Receipt(String hash, String operation, JsonNode result) { }
     record Call(JsonNode request, JsonNode pendingDomain, JsonNode humanDecision, State refreshBase) {
