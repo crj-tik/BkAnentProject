@@ -730,6 +730,71 @@ class SupervisedDraftCoordinatorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"DRAFT_RETURNED", "DRAFT_REVIEW_EXPIRED"})
+    void returnReasonOnlyAppearsAfterAnAcceptedBoundDecisionAndSurvivesRecovery(String code) throws Exception {
+        var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        try {
+            var jdbc = new JdbcTemplate(db);
+            var store = new SupervisedDraftStore(jdbc, json, new DataSourceTransactionManager(db));
+            var hashes = new OrchestrationStore(jdbc, json);
+            var coordinator = new SupervisedDraftCoordinator(store, hashes, json, transport, stream, clock);
+            var draft = draftFixture();
+            seedImageDraft(store, "SAVED", draft, null);
+            var reviewed = draft.deepCopy();
+            ((ObjectNode) reviewed.path("ref")).put("revision", 2).put("contentHash", "b".repeat(64));
+            var submit = json.createObjectNode().put("type", "SUBMIT_WITH_IMAGES");
+            submit.set("draft", draft.path("ref"));
+            submit.set("selectedAssets", reviewed.path("assetRefs"));
+            when(transport.configured()).thenReturn(true);
+            when(transport.exchange(eq("marketing-agent"), eq(WRITE), anyString(), eq(SESSION), any())).thenAnswer(call -> {
+                var response = resultFor(call.getArgument(4));
+                reviewWait(response, reviewed.path("ref"), "marketing.review-draft", "RETURN_FOR_CHANGES").set("draft", reviewed);
+                return response;
+            });
+            var waiting = command(coordinator, hashes, "submit", submit);
+            assertThat(waiting.path("status").textValue()).isEqualTo("WAITING_HUMAN");
+            var decision = json.createObjectNode().put("type", "DECIDE").put("decision", "RETURN_FOR_CHANGES")
+                    .put("approvalId", waiting.path("approvalId").textValue());
+            try (var scope = AgentAuthorizationScope.open(reader(REVIEW))) {
+                decision.set("subject", coordinator.approval(ACTOR, waiting.path("approvalId").textValue()).path("subject"));
+            }
+            String reason = "请重写引导语";
+            decision.putObject("answers").put("reason", reason);
+            var first = new AtomicReference<JsonNode>();
+            when(transport.exchange(eq("marketing-agent"), eq(REVIEW), anyString(), eq(SESSION), any())).thenAnswer(call -> {
+                JsonNode outbound = call.getArgument(4);
+                if (first.compareAndSet(null, outbound)) throw new SupervisedWorkflowTransport.TransportException();
+                assertThat(outbound).isEqualTo(first.get());
+                assertThat(outbound.at("/payload/answers/reason").textValue()).isEqualTo(reason);
+                var response = resultFor(outbound);
+                response.put("status", "FAILED").putObject("payload").put("code", code)
+                        .put("message", "Provider message must not be exposed").put("recovery", "NONE");
+                return response;
+            });
+            var uncertain = command(coordinator, hashes, "return", decision, REVIEW);
+            assertThat(uncertain.path("status").textValue()).isEqualTo("RECOVERY_REQUIRED");
+            assertThat(uncertain.at("/failure").has("returnReason")).isFalse();
+            var restarted = new SupervisedDraftCoordinator(store, hashes, json, transport, stream, clock);
+            var recovered = command(restarted, hashes, "return", json.createObjectNode().put("type", "RECOVER"), REVIEW);
+            assertThat(recovered.path("status").textValue()).isEqualTo("FAILED");
+            assertThat(recovered.at("/failure/code").textValue()).isEqualTo(code);
+            assertThat(recovered.at("/failure/returnReason").textValue()).isEqualTo("DRAFT_RETURNED".equals(code) ? reason : null);
+            assertThat(recovered.path("draft")).isEqualTo(reviewed);
+            assertThat(recovered.has("approvalId")).isFalse();
+            assertThat(recovered.toString()).doesNotContain("Provider message");
+            assertThat(view(restarted, ACTOR, WRITE)).isEqualTo(recovered);
+            assertThat(view(restarted, "99", WRITE)).isNull();
+            assertThat(command(restarted, hashes, "return", decision, REVIEW)).isEqualTo(recovered);
+            verify(transport, times(2)).exchange(eq("marketing-agent"), eq(REVIEW), anyString(), eq(SESSION), any());
+            verify(stream).publish(argThat(event -> "supervisor.draft.failed".equals(event.eventType())
+                    && !event.toString().contains(reason)));
+        } finally {
+            db.shutdown();
+        }
+    }
+
     private void seedImageDraft(SupervisedDraftStore store, String status, ObjectNode draft, String approval) {
         draft.withArray("assetRefs").addObject().put("assetId", "3b648e15-ceb1-4d00-a375-14454bcfcc1b")
                 .put("version", 1).put("contentHash", "a".repeat(64));

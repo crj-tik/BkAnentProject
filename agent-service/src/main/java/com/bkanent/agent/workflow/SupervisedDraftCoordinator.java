@@ -456,7 +456,7 @@ public final class SupervisedDraftCoordinator {
                 }
                 yield new State(save ? "SAVED" : "APPROVED", draft, null, null, null, null, null, null, null, null);
             }
-            case "FAILED" -> failed(state.draft(), payload.path("code").asText());
+            case "FAILED" -> domainFailure(state, payload.path("code").asText());
             case "WAITING_HUMAN" -> waiting(state, response);
             default -> failed(state.draft(), "DRAFT_RESULT_INVALID");
         };
@@ -647,8 +647,25 @@ public final class SupervisedDraftCoordinator {
                 .put("targetAgent", target).put("action", action).put("sentAt", clock.instant().toString());
     }
 
+    private State domainFailure(State state, String code) {
+        var failure = json.createObjectNode().put("code", code);
+        var request = state.call().request();
+        // Only expose the accepted return's own signed input, never a provider's failure message.
+        if ("DRAFT_RETURNED".equals(code) && "RESUME_HUMAN".equals(request.path("kind").textValue())
+                && "marketing.review-draft".equals(request.at("/payload/humanAction").textValue())
+                && "RETURN_FOR_CHANGES".equals(request.at("/payload/decision").textValue())) {
+            String reason = request.at("/payload/answers/reason").textValue();
+            if (reason != null && !reason.isBlank()) failure.put("returnReason", reason);
+        }
+        return failed(state.draft(), failure);
+    }
+
     private State failed(JsonNode draft, String code) {
-        return new State("FAILED", draft, json.createObjectNode().put("code", code), null, null, null, null, null, null, null);
+        return failed(draft, json.createObjectNode().put("code", code));
+    }
+
+    private State failed(JsonNode draft, ObjectNode failure) {
+        return new State("FAILED", draft, failure, null, null, null, null, null, null, null);
     }
 
     private static State running(JsonNode draft, JsonNode root, String fingerprint, Call call) {

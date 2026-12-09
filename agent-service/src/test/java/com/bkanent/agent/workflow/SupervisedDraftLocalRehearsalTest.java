@@ -10,6 +10,7 @@ import com.bkanent.common.agent.SessionStreamEvent;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -120,6 +121,7 @@ public class SupervisedDraftLocalRehearsalTest {
                 rehearsal.canonical = new OrchestrationStore(rehearsal.jdbc, rehearsal.json);
                 rehearsal.committedResponseLossIsRecoverable();
                 rehearsal.saveSubmitRepriceTwiceAndApprove();
+                rehearsal.returnReasonSurvivesPullAndNewRevision();
             } finally {
                 db.shutdown();
             }
@@ -223,6 +225,34 @@ public class SupervisedDraftLocalRehearsalTest {
                     .containsExactly("supervisor.draft.saved", "supervisor.draft.waiting_human", "supervisor.draft.waiting_human",
                             "supervisor.draft.waiting_human", "supervisor.draft.approved");
             assertExchangeEvidence(run, 13);
+        }
+
+        private void returnReasonSurvivesPullAndNewRevision() throws Exception {
+            String run = "draft-return";
+            var coordinator = coordinator();
+            var saved = command(coordinator, run, "save", save()).path("draft");
+            var waiting = command(coordinator, run, "submit", submit(saved));
+            var decision = (ObjectNode) decision(approval(coordinator, run, waiting), "RETURN_FOR_CHANGES");
+            String reason = "Please clarify the listing example.";
+            decision.withObjectProperty("answers").put("reason", reason);
+            var returned = command(coordinator, run, "return", decision);
+            assertThat(returned.at("/failure/code").textValue()).isEqualTo("DRAFT_RETURNED");
+            assertThat(returned.at("/failure/returnReason").textValue()).isEqualTo(reason);
+            assertThat(returned.path("draft")).isEqualTo(saved);
+
+            var restarted = coordinator();
+            try (var ignored = authorization.open(run, "read-return", canonical.hash(canonical.json("returned draft read")))) {
+                assertThat(restarted.get(ACTOR, run)).isEqualTo(returned);
+            }
+            var edit = ((ObjectNode) save()).put("body", "Clarified example copy");
+            edit.set("expectedDraft", saved.path("ref"));
+            var continued = command(restarted, run, "save-edited", edit);
+            assertThat(continued.path("status").textValue()).isEqualTo("SAVED");
+            assertThat(continued.at("/draft/ref/contentId")).isEqualTo(saved.at("/ref/contentId"));
+            assertThat(continued.at("/draft/ref/revision").longValue()).isEqualTo(2);
+            assertThat(continued.has("failure")).isFalse();
+            assertThat(command(restarted, run, "return", decision)).isEqualTo(returned);
+            assertThat(events.stream().noneMatch(event -> event.toString().contains(reason))).isTrue();
         }
 
         private JsonNode save() throws Exception {

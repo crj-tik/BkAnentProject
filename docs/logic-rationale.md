@@ -2326,3 +2326,11 @@
 **根因**：改稿和图库用权分别成立。旧选图或审稿时间点不能证明新文案、房源和图版组合仍然适用。复用现有保存与送审流程，不新增审批层级和外部动作。
 
 **位置与切换**：`SupervisedDraftHttp`、`SupervisedDraftCoordinator`、`MarketingDraftWorkflowService`。新增字段改变 SAVE 的契约指纹；切换 Agent 和 Marketing 之前应先办结旧 SAVE 在途请求，不放松指纹校验。不增加迁移。关联 KI-341、OpenSpec 3.2。
+
+## LR-245 显示的营销退回意见与确切决定回执绑定
+
+**结论**：Supervisor 收到经关联验证的领域 `DRAFT_RETURNED` 后，从其本次已绑定的人工请求中取 `answers.reason`，写入 `failure.returnReason`。本人运行详情与命令回执可查询，列表和 SSE 只报告状态，不携带意见。
+
+**根因**：一次点击只代表意愿，网络断开或待办失效不能当作已退回；领域错误正文不是可信或适合公开的意见。保留原决定的只读回执，不从后续修订覆盖，不回填早期回执。
+
+**位置**：`SupervisedDraftCoordinator`，沿用状态与命令回执的同事务写入。无需更改 A2A 契约或数据库迁移。关联 KI-342、OpenSpec 3.2。
