@@ -55,6 +55,23 @@ class PublicationOnSiteDisplayTest {
 
     @BeforeEach
     void setUp() {
+        if (Boolean.getBoolean("isolatedSiteMysql")) {
+            String host = System.getenv("BK_SITE_PROBE_HOST");
+            String secret = System.getenv("BK_SITE_PROBE_SECRET");
+            assertThat(host).matches("(?:10[.]|172[.](?:1[6-9]|2[0-9]|3[01])[.]|192[.]168[.])[0-9.]+");
+            assertThat(secret != null && secret.matches("[a-f0-9]{64}")).isTrue();
+            var source = new org.springframework.jdbc.datasource.DriverManagerDataSource("jdbc:mysql://" + host
+                    + ":3306/bk_initcheck_site?connectTimeout=5000&socketTimeout=5000&sslMode=DISABLED"
+                    + "&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true",
+                    "bk_initcheck_site_probe", secret);
+            jdbc = new JdbcTemplate(source);
+            assertThat(jdbc.queryForObject("SELECT VERSION()", String.class)).startsWith("8.4.");
+            assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("bk_initcheck_site");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_account", Integer.class)).isZero();
+            transaction = new TransactionTemplate(new JdbcTransactionManager(source));
+            initializeScenario();
+            return;
+        }
         database = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
                 .addScript("classpath:campaign/department-publication-authority-fixture.sql").build();
         jdbc = new JdbcTemplate(database);
@@ -65,6 +82,10 @@ class PublicationOnSiteDisplayTest {
             new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
         }
         transaction = new TransactionTemplate(new JdbcTransactionManager(database));
+        initializeScenario();
+    }
+
+    private void initializeScenario() {
         ledger = new PublicationRightsDispositionLedger(jdbc);
         delivery = new DepartmentPublicationDeliveryLedger(jdbc);
         display = new PublicationOnSiteDisplay(jdbc, delivery);
@@ -118,6 +139,45 @@ class PublicationOnSiteDisplayTest {
                 .isEqualTo(new DisplayObservation(DisplayState.ALREADY_ABSENT, null, disposed.dispositionEvidence()));
         assertThat(tx(() -> display.register(old, Optional.empty()))).contains(current.revision());
         assertThat(visible(ACCOUNT, TARGET)).containsExactly(OTHER_IMAGE);
+    }
+
+    /** Uses the same production readers and disposition ledger on H2 or the isolated MySQL runner. */
+    @Test
+    void displayReadAndDeadlineKeepExactChannelAndIndependentCoverage() {
+        var original = success(ACCOUNT, ON_SITE, TARGET, PUBLISHED, 1, 7, IMAGE, OTHER_IMAGE);
+        var sibling = success(OTHER_SITE, ON_SITE, TARGET, PUBLISHED, 1, 7, IMAGE);
+        var originalFence = register(original, IMAGE_ROWS);
+        register(sibling, IMAGE_ROWS);
+        var lost = use(original, IMAGE);
+        var covered = use(original, OTHER_IMAGE);
+        assertThat(visible(ACCOUNT, TARGET)).containsExactlyInAnyOrder(IMAGE, OTHER_IMAGE);
+
+        jdbc.update("UPDATE marketing_campaign_account SET external_account_ref=? WHERE id=?", "ACCOUNT-" + ACCOUNT, ACCOUNT);
+        // Assert the database really sees the alias as equal before checking the application's exact comparison.
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_account WHERE id=? AND external_account_ref=?",
+                Integer.class, ACCOUNT, "account-" + ACCOUNT)).isOne();
+        assertThat(display.readCurrent(ACCOUNT, TARGET)).isEmpty();
+        assertThat(display.readRevision(ACCOUNT, TARGET)).contains(originalFence);
+        jdbc.update("UPDATE marketing_campaign_account SET external_account_ref=? WHERE id=?", "account-" + ACCOUNT, ACCOUNT);
+
+        right(ACCOUNT, covered.contentRevision(), OTHER_IMAGE, covered.imageVersion(), LOST.minusSeconds(1));
+        revoke(covered);
+        revoke(lost);
+        assertThat(tx(() -> ledger.trackFromHistory(original.attemptId(), OTHER_IMAGE, LOST))).isEmpty();
+        var loss = track(original, IMAGE);
+        assertThat(loss.deadline()).isEqualTo(DUE);
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), DUE.minusNanos(1000), display))).contains(loss);
+        assertThat(visible(ACCOUNT, TARGET)).containsExactlyInAnyOrder(IMAGE, OTHER_IMAGE);
+        var disposed = tx(() -> ledger.disposeDue(loss.lossId(), DUE, display)).orElseThrow();
+        assertThat(disposed.status()).isEqualTo(Status.IMAGE_REMOVED);
+        assertThat(visible(ACCOUNT, TARGET)).containsExactly(OTHER_IMAGE);
+        assertThat(visible(OTHER_SITE, TARGET)).containsExactly(IMAGE);
+        assertThat(use(original, IMAGE)).isEqualTo(lost);
+        assertThat(use(original, OTHER_IMAGE)).isEqualTo(covered);
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), DUE, display))).isEmpty();
+        if (Boolean.getBoolean("isolatedSiteMysql")) {
+            System.out.println("Verified MySQL 8.4 on-site exact binding, deadline, independent coverage and frozen receipts.");
+        }
     }
 
     @Test
@@ -380,7 +440,14 @@ class PublicationOnSiteDisplayTest {
     }
 
     private void account(long account, String platform) {
-        jdbc.update("INSERT INTO marketing_campaign_account VALUES (?,?,?,'REAL',1)", account, platform, "account-" + account);
+        if (Boolean.getBoolean("isolatedSiteMysql")) {
+            jdbc.update("""
+                    INSERT INTO marketing_campaign_account (id,platform,external_account_ref,permission_code,data_mode,active)
+                    VALUES (?,?,?,'fixture-only','REAL',1)
+                    """, account, platform, "account-" + account);
+        } else {
+            jdbc.update("INSERT INTO marketing_campaign_account VALUES (?,?,?,'REAL',1)", account, platform, "account-" + account);
+        }
         jdbc.update("""
                 INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
                 VALUES (?,8,?,?,1)

@@ -156,6 +156,28 @@ SQL
         mvn -B -s .mvn-settings.xml -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dtest=$probe_tests" "-DlegacyMarketingStoreSource=$old_store" "${artifact_args[@]}" test
     unset probe_secret
+    if [ "${BK_INITCHECK_SITE_PROBE:-}" = 1 ]; then
+        # Isolate all synthetic writes from the initialized and historical schema. Clone deployed column/index
+        # definitions and collations (CREATE TABLE LIKE does not copy foreign keys).
+        site_secret="$(openssl rand -hex 32)"
+        site_tables=(marketing_campaign_account marketing_department_channel marketing_publication_right
+            marketing_publication_delivery_attempt marketing_publication_delivery_use marketing_publication_delivery_correction
+            marketing_publication_right_loss marketing_publication_site_version marketing_publication_site_head
+            marketing_publication_site_image)
+        {
+            printf 'CREATE DATABASE bk_initcheck_site;\n'
+            printf "CREATE USER 'bk_initcheck_site_probe'@'%%' IDENTIFIED BY '%s';\n" "$site_secret"
+            for table in "${site_tables[@]}"; do
+                printf 'CREATE TABLE bk_initcheck_site.%s LIKE bk_marketing.%s;\n' "$table" "$table"
+                printf "GRANT SELECT, INSERT, UPDATE ON bk_initcheck_site.%s TO 'bk_initcheck_site_probe'@'%%';\n" "$table"
+            done
+        } | mysql >/dev/null 2>&1
+        "${build_env[@]}" BK_SITE_PROBE_HOST="$host" BK_SITE_PROBE_SECRET="$site_secret" \
+            mvn -B -s .mvn-settings.xml -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+            '-Dtest=PublicationOnSiteDisplayTest#displayReadAndDeadlineKeepExactChannelAndIndependentCoverage' \
+            -DisolatedSiteMysql=true test
+        unset site_secret
+    fi
     if [ "$(read_history)" != "$before" ]; then
         echo 'Legacy store compatibility probe changed historical records' >&2
         exit 1
