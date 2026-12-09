@@ -117,6 +117,7 @@ public class PublicationOnSiteDisplay implements OnSiteDisplay {
         return jdbc.query("""
                 SELECT h.display_revision,h.revision_token,a.attempt_id,a.receipt_id,a.plan_id,a.plan_version,
                        a.snapshot_hash,a.content_id,a.content_revision,a.content_hash,v.display_mode,
+                       ca.platform AS account_platform,ca.data_mode,ca.external_account_ref,ch.external_user_id,a.external_id,
                        u.image_uuid,u.image_version,u.image_hash
                 FROM marketing_publication_site_head h
                 JOIN marketing_publication_site_version v ON v.attempt_id=h.attempt_id AND v.hidden_at IS NULL
@@ -130,6 +131,11 @@ public class PublicationOnSiteDisplay implements OnSiteDisplay {
                 WHERE h.account_id=? AND h.target_id=? AND NOT EXISTS (
                 """ + NOT_PUBLISHED + ") ORDER BY u.image_uuid", rs -> {
             if (!rs.next()) return Optional.empty();
+            // Legacy account columns can fold case in SQL; the renderer must enforce the same exact binding as writes.
+            String accountRef = rs.getString("external_account_ref");
+            if (!ON_SITE.equals(rs.getString("account_platform")) || !"REAL".equals(rs.getString("data_mode"))
+                    || accountRef == null || accountRef.isBlank() || !accountRef.equals(rs.getString("external_user_id"))
+                    || !targetId.equals(rs.getString("external_id"))) return Optional.empty();
             var revision = readRevision(rs);
             String attempt = rs.getString("attempt_id"), receipt = rs.getString("receipt_id");
             String plan = rs.getString("plan_id"), snapshot = rs.getString("snapshot_hash");

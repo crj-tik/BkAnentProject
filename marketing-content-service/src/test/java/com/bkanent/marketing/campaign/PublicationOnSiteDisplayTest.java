@@ -228,6 +228,31 @@ class PublicationOnSiteDisplayTest {
     }
 
     @Test
+    void currentDisplayRejectsCaseFoldedLegacyAccountBindingWithoutMutatingHistory() {
+        var original = success(ACCOUNT, ON_SITE, TARGET, PUBLISHED, 1, 7, IMAGE, OTHER_IMAGE);
+        var fence = register(original, IMAGE_ROWS);
+        var exactUse = use(original, IMAGE);
+        assertThat(visible(ACCOUNT, TARGET)).containsExactlyInAnyOrder(IMAGE, OTHER_IMAGE);
+
+        // The legacy account table folds case in SQL. The trusted binding and target are exact identifiers.
+        jdbc.update("UPDATE marketing_campaign_account SET external_account_ref=? WHERE id=?", "ACCOUNT-" + ACCOUNT, ACCOUNT);
+        assertThat(tx(() -> display.inspect(exactUse)).state()).isEqualTo(DisplayState.UNKNOWN);
+        assertThat(display.readCurrent(ACCOUNT, TARGET)).isEmpty();
+        assertThat(display.readRevision(ACCOUNT, TARGET)).contains(fence);
+
+        jdbc.update("UPDATE marketing_campaign_account SET external_account_ref=?,data_mode='real' WHERE id=?",
+                "account-" + ACCOUNT, ACCOUNT);
+        assertThat(display.readCurrent(ACCOUNT, TARGET)).isEmpty();
+        jdbc.update("UPDATE marketing_campaign_account SET data_mode='REAL',platform='on_site' WHERE id=?", ACCOUNT);
+        assertThat(display.readCurrent(ACCOUNT, TARGET)).isEmpty();
+        jdbc.update("UPDATE marketing_campaign_account SET platform='ON_SITE' WHERE id=?", ACCOUNT);
+        assertThat(display.readCurrent(ACCOUNT, TARGET.toLowerCase(java.util.Locale.ROOT))).isEmpty();
+        assertThat(visible(ACCOUNT, TARGET)).containsExactlyInAnyOrder(IMAGE, OTHER_IMAGE);
+        assertThat(use(original, IMAGE)).isEqualTo(exactUse);
+        assertThat(display.readRevision(ACCOUNT, TARGET)).contains(fence);
+    }
+
+    @Test
     void independentCoverageKeepsTheProjectionAndCannotLeaveHideEvidence() {
         var original = success(ACCOUNT, ON_SITE, TARGET, PUBLISHED, 1, 7, IMAGE);
         var fence = register(original, IMAGE_ROWS);
