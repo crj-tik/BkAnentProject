@@ -277,7 +277,7 @@ public class MarketingDraftWorkflowService {
             if (input.has("expectedDraft")) {
                 var previous = exactDraft(input.path("expectedDraft"), task.owner());
                 if (previous == null) return draftUnavailable(result);
-                if (hasImages(previous)) return imagesRequireResubmit(result);
+                if (hasImages(previous) && !canRestartImageDraft(task, previous, input)) return imagesRequireResubmit(result);
             }
             return waitForSource(result, Stage.SAVE_SOURCE, input.path("listingRef"), CREATE_PURPOSE, mapper.createObjectNode());
         }
@@ -330,7 +330,9 @@ public class MarketingDraftWorkflowService {
         JsonNode listingRef = input.path("listingRef");
         var previous = input.has("expectedDraft") ? exactDraft(input.path("expectedDraft"), task.owner()) : null;
         if (input.has("expectedDraft") && previous == null) return draftUnavailable(result);
-        if (previous != null && hasImages(previous)) return imagesRequireResubmit(result);
+        if (previous != null && hasImages(previous) && !canRestartImageDraft(task, previous, input)) {
+            return imagesRequireResubmit(result);
+        }
         JsonNode source = listingObservation(task, request, listingRef, CREATE_PURPOSE, now);
         if (source == null) return sourceFailure(request, result);
         String id = previous == null ? "mwd-" + UUID.randomUUID() : previous.id();
@@ -587,6 +589,15 @@ public class MarketingDraftWorkflowService {
             return new ImageRef(UUID.fromString(asset.path("assetId").textValue()), version.longValue(),
                     asset.path("contentHash").textValue());
         }).toList();
+    }
+
+    private boolean canRestartImageDraft(MarketingDraftJdbcStore.Task task, MarketingDraftJdbcStore.Draft draft,
+                                         JsonNode input) {
+        // Only an explicit text-only restart of this run's draft; never copy previous image or review facts.
+        return input.path("clearImages").asBoolean()
+                && (draft.reviewExpiresAt() == null || !draft.reviewExpiresAt().isAfter(clock.instant()))
+                && !store.approved(draft)
+                && store.originatedInRun(draft.id(), task.owner(), task.run(), task.session());
     }
 
     private static boolean hasImages(MarketingDraftJdbcStore.Draft draft) {

@@ -52,7 +52,7 @@ final class SupervisedDraftHttp {
         if (typeValue == null) throw invalid();
         Type type = Type.valueOf(typeValue);
         Set<String> fields = switch (type) {
-            case SAVE -> Set.of("listingRef", "title", "body", "expectedDraft");
+            case SAVE -> Set.of("listingRef", "title", "body", "expectedDraft", "clearImages");
             case SUBMIT, SUBMIT_WITH_IMAGES -> Set.of("draft", "selectedAssets");
             case SUBMIT_WITH_LICENSED_IMAGES -> Set.of("draft", "selectedAssets", "publicationTarget");
             case REFRESH_IMAGES -> Set.of("draft");
@@ -67,6 +67,8 @@ final class SupervisedDraftHttp {
                 text(body.path("title"), 200);
                 text(body.path("body"), 10_000);
                 if (body.has("expectedDraft")) ref(body.path("expectedDraft"));
+                if (body.has("clearImages") && (!body.has("expectedDraft")
+                        || !body.path("clearImages").isBoolean() || !body.path("clearImages").booleanValue())) throw invalid();
             }
             case SUBMIT -> {
                 ref(body.path("draft"));

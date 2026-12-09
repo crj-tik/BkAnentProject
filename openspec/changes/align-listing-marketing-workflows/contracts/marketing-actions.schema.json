@@ -607,8 +607,10 @@
         "listingRef": { "$ref": "#/$defs/ListingRef" },
         "title": { "$ref": "#/$defs/DraftTitle" },
         "body": { "$ref": "#/$defs/DraftBody" },
-        "expectedDraft": { "$ref": "#/$defs/DraftRevisionRef" }
+        "expectedDraft": { "$ref": "#/$defs/DraftRevisionRef" },
+        "clearImages": { "const": true }
       },
+      "dependentRequired": { "clearImages": ["expectedDraft"] },
       "additionalProperties": false
     },
     "DraftRefreshImagesInput": {

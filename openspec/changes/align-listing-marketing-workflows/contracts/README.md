@@ -34,6 +34,7 @@ Listing 官方 `/a2a` 现接收单个 `DataPart` 内完整的 `listing.snapshot.
 ### 在售纯文案后端
 
 - `marketing.draft.save@1.0` 接收 `listingRef`、`title`、`body` 和可选的 `expectedDraft`，核实在售后返回未审的独立修订。`marketing.draft.submit@1.0` 接收 `draft` 与明确提交的 `selectedAssets: []`；审核完成才返回 `ApprovedDraft`。旧 `marketing.draft.create@1.0` 不变。领域 `RESUME_*` 的 `agentTaskId` 绑定原业务请求的 `messageId`，传输每次新建官方 SDK Task，不恢复旧队列。
+- 带图稿在待审结束且未获批准后，可以通过原运行的 `SAVE` 命令提交精确 `expectedDraft` 和 `clearImages: true`，明确另存空素材的文案修订。Studio 应在调用前提示本次不沿用原选图；省略标记时仍拒绝带图稿的普通保存。旧图版、批准记录、退回理由及已发记录均不修改。新修订可重新选图再送审，不自动开待办。
 - `POST /agent/supervisor/marketing-draft-runs/{runId}/commands` 使用 `sessionId`、`requestId`、`type` 加该命令的数据。`SAVE`、`SUBMIT` 形状同上；`DECIDE` 发送 `approvalId`、`subject`、`decision`、`answers`。退回须理由；调价更新须提交新文案并重审，沿用须再次确认当前价。`RECOVER` 必须使用原命令的 `requestId`，并重新核对本人、运行、会话、原命令权限与 `listing.read`。未完成时只续接同一在途消息；已完成时只返回原回执，不重派、不发事件、不替换为更新的草稿。原待办已过期时返回 `APPROVAL_EXPIRED`，已办结或被替换时返回 `FAILED`（`DRAFT_APPROVAL_NOT_CURRENT`），均不返回旧审批 ID。真正返回的业务失败与传输结果未知分开。下面是首次保存示例：
 
   ```json

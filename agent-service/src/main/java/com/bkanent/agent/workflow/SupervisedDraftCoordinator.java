@@ -659,7 +659,7 @@ public final class SupervisedDraftCoordinator {
         if (command == null || !command.isObject()) throw new IllegalArgumentException("INVALID_DRAFT_COMMAND");
         String type = command.path("type").asText();
         Set<String> fields = switch (type) {
-            case "SAVE" -> Set.of("type", "listingRef", "title", "body", "expectedDraft");
+            case "SAVE" -> Set.of("type", "listingRef", "title", "body", "expectedDraft", "clearImages");
             case "SUBMIT", "SUBMIT_WITH_IMAGES" -> Set.of("type", "draft", "selectedAssets");
             case "SUBMIT_WITH_LICENSED_IMAGES" -> Set.of("type", "draft", "selectedAssets", "publicationTarget");
             case "REFRESH_IMAGES" -> Set.of("type", "draft");

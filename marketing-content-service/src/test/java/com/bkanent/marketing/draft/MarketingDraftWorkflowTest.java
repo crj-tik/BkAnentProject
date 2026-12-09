@@ -491,6 +491,51 @@ class MarketingDraftWorkflowTest {
     }
 
     @Test
+    void returnedImageDraftCanExplicitlyRestartAsTextInTheSameWorkflow() {
+        var saved = save("100");
+        var image = privatePublication(17);
+        select(saved.path("ref"), image);
+        var initial = imageSubmit(saved.path("ref"), image);
+        var waiting = send(initial, WRITE);
+        var frozen = waiting.at("/payload/view/draft");
+        var ref = frozen.path("ref");
+        var contentId = ref.path("contentId").textValue();
+        byte[] frozenImage = artifacts.read(contentId, 2, image);
+        var edit = saveRequest(ref);
+        ((ObjectNode) edit.path("payload")).put("clearImages", true).put("body", "Updated after return");
+        assertThat(send(edit, WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_RESUBMIT_REQUIRED");
+
+        var decision = human(initial, waiting, "RETURN_FOR_CHANGES", json.createObjectNode().put("reason", "Correct the copy"));
+        var returned = send(decision, REVIEW);
+        assertThat(returned.at("/payload/code").textValue()).isEqualTo("DRAFT_RETURNED");
+        assertThat(send(saveRequest(ref), WRITE).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_RESUBMIT_REQUIRED");
+
+        var restart = edit.deepCopy().put("messageId", UUID.randomUUID().toString())
+                .put("idempotencyKey", UUID.randomUUID().toString());
+        var sourceWait = send(restart, WRITE);
+        var verified = source(restart, sourceWait, available("21", "v2", "200", "2BR"));
+        var result = send(verified, WRITE);
+        assertThat(result.path("status").textValue()).isEqualTo("SUCCEEDED");
+        var newDraft = result.path("payload");
+        assertThat(newDraft.at("/ref/contentId").textValue()).isEqualTo(contentId);
+        assertThat(newDraft.at("/ref/revision").longValue()).isEqualTo(3);
+        assertThat(newDraft.path("body").textValue()).isEqualTo("Updated after return");
+        assertThat(newDraft.at("/listingSnapshot/askingPrice/amount").textValue()).isEqualTo("200");
+        assertThat(newDraft.path("assetRefs")).isEmpty();
+        assertThat(count("approval")).isZero();
+        assertThat(count("revision")).isEqualTo(3);
+        assertThat(send(verified, WRITE)).isEqualTo(result);
+        assertThat(send(decision, REVIEW)).isEqualTo(returned);
+        assertThat(jdbc.queryForObject("SELECT draft_json FROM marketing_workflow_draft_revision WHERE revision_no=2", String.class))
+                .isEqualTo(frozen.toString());
+        assertThat(artifacts.read(contentId, 2, image)).isNotNull().isEqualTo(frozenImage);
+        assertThat(send(imageSubmit(newDraft.path("ref"), image), WRITE).at("/payload/code").textValue())
+                .isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        select(newDraft.path("ref"), image);
+        assertThat(send(imageSubmit(newDraft.path("ref"), image), WRITE).path("status").textValue()).isEqualTo("WAITING_HUMAN");
+    }
+
+    @Test
     void imagePriceChangeAndTextActionsDoNotEraseImagesOrCarryAnyApproval() {
         var saved = save("100");
         var image = privatePublication(17);

@@ -213,6 +213,13 @@ class A2aWorkflowContractTest {
         ObjectNode draft = (ObjectNode) example("draftWait").at("/payload/view/draft");
         payload(request).set("expectedDraft", draft.get("ref"));
         CONTRACTS.validateOutbound(MARKETING, save, VERSION, request);
+        var textRestart = request.deepCopy();
+        payload(textRestart).put("clearImages", true);
+        CONTRACTS.validateRequest(MARKETING, save, VERSION, textRestart);
+        payload(textRestart).put("clearImages", false);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, save, VERSION, textRestart));
+        payload(textRestart).put("clearImages", true).remove("expectedDraft");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, save, VERSION, textRestart));
         var tooLong = request.deepCopy();
         payload(tooLong).put("title", "x".repeat(201));
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, save, VERSION, tooLong));

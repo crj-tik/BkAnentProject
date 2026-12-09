@@ -2318,3 +2318,11 @@
 **代码位置**：迁移 1150，`DepartmentPublicationAuthority`、`ApprovedPublicationContent`、`DraftSelectionLineage` 及 `MarketingDraftWorkflowService`。
 
 **关联**：LR-223、LR-227、LR-228、LR-242、KI-340，OpenSpec 4.9。
+
+## LR-244 带图稿改文案需显式退出旧选图
+
+**结论**：原运行可以将未获批准且待审结束的带图稿，在同一方案另存为空素材的新文案修订。命令必须传入精确原修订及 `clearImages: true`，按当前权威房源事实落库，原图文和决定按旧版本保留。继续宣传带图时重新选用并送审，不隐式携带旧图或批准。
+
+**根因**：改稿和图库用权分别成立。旧选图或审稿时间点不能证明新文案、房源和图版组合仍然适用。复用现有保存与送审流程，不新增审批层级和外部动作。
+
+**位置与切换**：`SupervisedDraftHttp`、`SupervisedDraftCoordinator`、`MarketingDraftWorkflowService`。新增字段改变 SAVE 的契约指纹；切换 Agent 和 Marketing 之前应先办结旧 SAVE 在途请求，不放松指纹校验。不增加迁移。关联 KI-341、OpenSpec 3.2。

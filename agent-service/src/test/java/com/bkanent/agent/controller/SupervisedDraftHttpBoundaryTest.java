@@ -223,6 +223,33 @@ class SupervisedDraftHttpBoundaryTest {
     }
 
     @Test
+    void textRestartRequiresExplicitTrueAndExactDraftReferenceOverSignedHttp() throws Exception {
+        var f = new Fixture();
+        var input = (com.fasterxml.jackson.databind.node.ObjectNode) f.json.readTree(SAVE);
+        input.put("clearImages", true);
+        f.command(input.toString(), "42", List.of(WRITE)).andExpect(status().isBadRequest());
+        input.set("expectedDraft", f.json.readTree(SUBMIT).path("draft"));
+        input.put("clearImages", false);
+        f.command(input.toString(), "42", List.of(WRITE)).andExpect(status().isBadRequest());
+        input.put("clearImages", "true");
+        f.command(input.toString(), "42", List.of(WRITE)).andExpect(status().isBadRequest());
+        input.put("clearImages", true);
+        f.command(input.toString(), "42", List.of(WRITE)).andExpect(status().isNotFound());
+        f.ownsSession();
+        when(f.drafts.existingSession("42", "run-1")).thenReturn("session-1");
+        when(f.drafts.command(eq("42"), eq("run-1"), eq("session-1"), eq("save-1"), any()))
+                .thenAnswer(invocation -> {
+                    JsonNode mapped = invocation.getArgument(4);
+                    assertThat(mapped.path("clearImages").booleanValue()).isTrue();
+                    assertThat(mapped.path("expectedDraft")).isEqualTo(input.path("expectedDraft"));
+                    assertThat(AgentAuthorizationScope.current().executionBinding().executionHash())
+                            .isEqualTo(f.execution.supervisedDraftExecutionHash("42", "run-1", "session-1", "save-1", mapped));
+                    return f.json.createObjectNode().put("status", "SAVED");
+                });
+        f.command(input.toString(), "42", List.of(WRITE)).andExpect(status().isOk());
+    }
+
+    @Test
     void reviewerAloneCanRecoverAReviewButNotAWriteAndWrongBoundRunCannotExecute() throws Exception {
         var f = new Fixture();
         when(f.drafts.existingSession("42", "run-1")).thenReturn("session-1");
