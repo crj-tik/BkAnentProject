@@ -6,6 +6,8 @@ services:
     restart: "no"
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Explicit test root password required}
+      PLATFORM_OPERATIONS_DB_PASSWORD: ${PLATFORM_OPERATIONS_DB_PASSWORD:?Isolated app password required}
+      PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD: ${PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD:?Isolated source password required}
       TZ: Asia/Shanghai
     command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
     volumes:

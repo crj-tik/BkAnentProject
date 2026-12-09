@@ -1,0 +1,23 @@
+name: Isolated MySQL Initialization
+
+on:
+  push:
+    branches: [dev-fix]
+    paths:
+      - '.github/workflows/mysql-init-check.yml'
+      - 'docker/mysql/**'
+      - 'sql/**'
+      - 'scripts/deploy/run-init-manifest.sh'
+      - 'scripts/deploy/check-isolated-mysql-init.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  mysql-init:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify clean MySQL and restart
+        run: bash scripts/deploy/check-isolated-mysql-init.sh
