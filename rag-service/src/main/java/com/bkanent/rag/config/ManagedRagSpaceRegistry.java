@@ -197,7 +197,7 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
                 RagHttpDeadline.remainingNanos(deadline);
                 return null;
             }
-        }, operation);
+        }, operation::release);
         try {
             executor.execute(task);
             task.get(RagHttpDeadline.remainingNanos(deadline), TimeUnit.NANOSECONDS);
@@ -232,18 +232,45 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
         synchronized void release() { if (--references == 0) { active.remove(spaceId, this); done.countDown(); } }
         void awaitDone(long timeout, TimeUnit unit) throws InterruptedException { done.await(timeout, unit); }
     }
-    private static final class StageTask extends FutureTask<Void> {
+    static final class StageTask extends FutureTask<Void> {
         private final AtomicBoolean claimed = new AtomicBoolean();
-        private final Operation operation;
-        StageTask(Callable<Void> action, Operation operation) { super(action); this.operation = operation; }
+        private final AtomicBoolean released = new AtomicBoolean();
+        private final Runnable release;
+        StageTask(Callable<Void> action, Runnable release) {
+            super(action);
+            this.release = release;
+        }
+
+        // Callable has exited here. Make its lease release happen before get() can observe a result.
+        @Override protected void set(Void result) {
+            releaseOnce();
+            super.set(result);
+        }
+
+        @Override protected void setException(Throwable failure) {
+            releaseOnce();
+            super.setException(failure);
+        }
+
         @Override public void run() {
             if (!claimed.compareAndSet(false, true)) return;
-            try { super.run(); } finally { operation.release(); }
+            try {
+                super.run();
+            } finally {
+                // Cancellation can win after claim and before FutureTask actually runs the callable.
+                releaseOnce();
+            }
         }
+
         @Override public boolean cancel(boolean interrupt) {
             boolean cancelled = super.cancel(interrupt);
-            if (claimed.compareAndSet(false, true)) operation.release();
+            // A running probe may ignore interruption, so only an unclaimed stage releases here.
+            if (claimed.compareAndSet(false, true)) releaseOnce();
             return cancelled;
+        }
+
+        private void releaseOnce() {
+            if (released.compareAndSet(false, true)) release.run();
         }
     }
 

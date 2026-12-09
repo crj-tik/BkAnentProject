@@ -162,11 +162,11 @@ class ElasticsearchProjectionStoreTest {
         var client = mock(org.elasticsearch.client.RestClient.class);
         var calls = new java.util.concurrent.atomic.AtomicInteger();
         var cancellation = mock(org.elasticsearch.client.Cancellable.class);
+        var head = mock(org.elasticsearch.client.Response.class);
+        when(head.getStatusLine()).thenReturn(new org.apache.http.message.BasicStatusLine(org.apache.http.HttpVersion.HTTP_1_1, 200, "OK"));
         when(client.performRequestAsync(any(), any())).thenAnswer(call -> {
             if (calls.incrementAndGet() == 1) {
                 Thread.sleep(80);
-                var head = mock(org.elasticsearch.client.Response.class);
-                when(head.getStatusLine()).thenReturn(new org.apache.http.message.BasicStatusLine(org.apache.http.HttpVersion.HTTP_1_1, 200, "OK"));
                 call.<org.elasticsearch.client.ResponseListener>getArgument(1).onSuccess(head);
             }
             return cancellation;
@@ -215,21 +215,26 @@ class ElasticsearchProjectionStoreTest {
         logger.addAppender(appender);
         var client = mock(org.elasticsearch.client.RestClient.class);
         var requests = new ArrayList<org.elasticsearch.client.Request>();
+        // Prepare mock classes and JSON before the deadline; only simulated backend behavior consumes it.
+        var cancellation = mock(org.elasticsearch.client.Cancellable.class);
+        var headResponse = mock(org.elasticsearch.client.Response.class);
+        when(headResponse.getStatusLine()).thenReturn(new org.apache.http.message.BasicStatusLine(
+                org.apache.http.HttpVersion.HTTP_1_1, headStatus, "sensitive-status-reason"));
+        var mappingResponse = mock(org.elasticsearch.client.Response.class);
+        when(mappingResponse.getStatusLine()).thenReturn(new org.apache.http.message.BasicStatusLine(
+                org.apache.http.HttpVersion.HTTP_1_1, 200, "sensitive-status-reason"));
+        when(mappingResponse.getEntity()).thenReturn(new org.apache.http.entity.StringEntity(
+                new ObjectMapper().writeValueAsString(Map.of(space().elasticsearchIndex(), Map.of("mappings",
+                        Map.of("sensitive-body", "credentials https://private.invalid/secret")))), java.nio.charset.StandardCharsets.UTF_8));
         when(client.performRequestAsync(any(), any())).thenAnswer(call -> {
             var request = call.<org.elasticsearch.client.Request>getArgument(0);
             requests.add(request);
             boolean head = request.getMethod().equals("HEAD");
             if (!(head ? stallHead : stallMapping)) {
-                var response = mock(org.elasticsearch.client.Response.class);
-                when(response.getStatusLine()).thenReturn(new org.apache.http.message.BasicStatusLine(
-                        org.apache.http.HttpVersion.HTTP_1_1, head ? headStatus : 200, "sensitive-status-reason"));
-                if (!head) when(response.getEntity()).thenReturn(new org.apache.http.entity.StringEntity(
-                        new ObjectMapper().writeValueAsString(Map.of(space().elasticsearchIndex(), Map.of("mappings",
-                                Map.of("sensitive-body", "credentials https://private.invalid/secret")))), java.nio.charset.StandardCharsets.UTF_8));
                 // Real ES RestClient reports HEAD404 through onSuccess; the production reader returns that status.
-                call.<org.elasticsearch.client.ResponseListener>getArgument(1).onSuccess(response);
+                call.<org.elasticsearch.client.ResponseListener>getArgument(1).onSuccess(head ? headResponse : mappingResponse);
             }
-            return mock(org.elasticsearch.client.Cancellable.class);
+            return cancellation;
         });
         var reader = new ElasticsearchDeadlineReader(client);
         var operations = mock(ElasticsearchOperations.class);
