@@ -49,20 +49,84 @@ public class RootDerivativeDraftService {
         grants.requireSourceUse(actor, source, grant, use);
         var stored = byRequest(actor, requestId);
         if (stored != null) return exact(stored, source, grant, use, hash);
-        UUID own = UUID.randomUUID();
-        AuthzRequestScope.requireOperation(WRITE);
         try {
-            jdbc.update("""
-                    INSERT INTO marketing_root_derivative_draft
-                      (image_uuid,creator_id,request_id,source_uuid,source_revision,source_hash,direct_grant_id,
-                       requested_use,content_hash,png_bytes,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
-                    """, own.toString(), actor, requestId, source.imageUuid().toString(), source.version(), source.contentHash(),
-                    grant.toString(), use, hash, bytes, Timestamp.from(Instant.now()));
+            return insert(actor, requestId, source, grant, use, hash, bytes);
         } catch (DuplicateKeyException collision) {
             stored = byRequest(actor, requestId);
-            if (stored == null) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            if (stored == null) throw conflict();
             return exact(stored, source, grant, use, hash);
         }
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Restoration restore(UUID originalId, String requestId, UUID replacementGrant) {
+        long creator = actor();
+        if (originalId == null || requestId == null || !requestId.matches("[A-Za-z0-9._:-]{1,80}")
+                || replacementGrant == null) throw invalid();
+        var original = owned(originalId, creator);
+        if (original == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var event = grants.requireAfterDirectWithdrawal(creator, original.sourceImage(),
+                UUID.fromString(original.directGrant().grantId()), replacementGrant, original.requestedUse());
+        var replay = byRequest(creator, requestId);
+        if (replay != null) return exactRestoration(replay, original, replacementGrant, event.revocationRef());
+
+        // This entry restores only a never-published private draft's stored v1, never a published work or private edit head.
+        if (Boolean.TRUE.equals(jdbc.query("SELECT 1 FROM marketing_root_derivative_publication WHERE image_uuid=?",
+                (org.springframework.jdbc.core.ResultSetExtractor<Boolean>) rs -> rs.next(), originalId.toString()))) throw conflict();
+        byte[] bytes = png(originalId);
+        if (bytes == null || !DraftImageLibraryService.sha256(bytes).equals(original.image().contentHash())) throw conflict();
+        Draft restored;
+        try {
+            restored = insert(creator, requestId, original.sourceImage(), replacementGrant, original.requestedUse(),
+                    original.image().contentHash(), bytes);
+        } catch (DuplicateKeyException collision) {
+            replay = byRequest(creator, requestId);
+            if (replay == null) throw conflict();
+            return exactRestoration(replay, original, replacementGrant, event.revocationRef());
+        }
+        jdbc.update("""
+                INSERT INTO marketing_derivative_draft_restoration(restored_uuid,original_uuid,prior_revocation_id)
+                VALUES (?,?,?)
+                """, restored.image().imageUuid().toString(), originalId.toString(), event.revocationRef());
+        return new Restoration(restored, originalId, original.directGrant().grantId(), event.revocationRef());
+    }
+
+    @Transactional(readOnly = true)
+    public Restoration restoration(UUID id) {
+        long creator = actor();
+        var draft = owned(id, creator);
+        return draft == null ? null : restorationOf(draft, creator);
+    }
+
+    private Restoration restorationOf(Draft draft, long actor) {
+        return jdbc.query("""
+                SELECT x.original_uuid,o.direct_grant_id,x.prior_revocation_id
+                FROM marketing_derivative_draft_restoration x
+                JOIN marketing_root_derivative_draft o ON o.image_uuid=x.original_uuid
+                WHERE x.restored_uuid=? AND o.creator_id=?
+                """, (rs, row) -> new Restoration(draft, UUID.fromString(rs.getString(1)), rs.getString(2), rs.getString(3)),
+                draft.image().imageUuid().toString(), actor).stream().findFirst().orElse(null);
+    }
+
+    private Restoration exactRestoration(Draft replay, Draft original, UUID replacement, String event) {
+        var result = restorationOf(replay, Long.parseLong(original.creatorUserId()));
+        if (result == null || !result.originalDraftUuid().equals(original.image().imageUuid())
+                || !result.priorRevocationRef().equals(event) || !replay.directGrant().grantId().equals(replacement.toString())
+                || !replay.sourceImage().equals(original.sourceImage()) || !replay.requestedUse().equals(original.requestedUse())
+                || !replay.image().contentHash().equals(original.image().contentHash())) throw conflict();
+        AuthzRequestScope.requireOperation(WRITE);
+        return result;
+    }
+
+    private Draft insert(long actor, String requestId, ImageRef source, UUID grant, String use, String hash, byte[] bytes) {
+        UUID own = UUID.randomUUID();
+        AuthzRequestScope.requireOperation(WRITE);
+        jdbc.update("""
+                INSERT INTO marketing_root_derivative_draft
+                  (image_uuid,creator_id,request_id,source_uuid,source_revision,source_hash,direct_grant_id,
+                   requested_use,content_hash,png_bytes,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """, own.toString(), actor, requestId, source.imageUuid().toString(), source.version(), source.contentHash(),
+                grant.toString(), use, hash, bytes, Timestamp.from(Instant.now()));
         return owned(own, actor);
     }
 
@@ -99,10 +163,9 @@ public class RootDerivativeDraftService {
         // Check the original verified material/permit under the same lock as publication and revocation.
         grants.requireSourceUseForPublication(actor, original.sourceImage(),
                 UUID.fromString(original.directGrant().grantId()), original.requestedUse());
-        if (!Boolean.TRUE.equals(jdbc.query("SELECT 1 FROM marketing_root_derivative_publication WHERE image_uuid=?",
-                (org.springframework.jdbc.core.ResultSetExtractor<Boolean>) rs -> rs.next(), id.toString()))) {
-            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-        }
+        if (restorationOf(original, actor) == null && !Boolean.TRUE.equals(jdbc.query(
+                "SELECT 1 FROM marketing_root_derivative_publication WHERE image_uuid=?",
+                (org.springframework.jdbc.core.ResultSetExtractor<Boolean>) rs -> rs.next(), id.toString()))) throw conflict();
         var previous = jdbc.query("""
                 SELECT image_revision,based_on_revision,based_on_hash,content_hash FROM marketing_root_derivative_edit
                 WHERE image_uuid=? AND request_id=?
@@ -172,8 +235,8 @@ public class RootDerivativeDraftService {
                 DRAFT, actor, key).stream().findFirst().orElse(null);
     }
 
-    private static Draft exact(Draft draft, ImageRef source, UUID grant, String use, String hash) {
-        if (!draft.sourceImage().equals(source) || !draft.directGrant().grantId().equals(grant.toString())
+    private Draft exact(Draft draft, ImageRef source, UUID grant, String use, String hash) {
+        if (restorationOf(draft, Long.parseLong(draft.creatorUserId())) != null || !draft.sourceImage().equals(source) || !draft.directGrant().grantId().equals(grant.toString())
                 || !draft.requestedUse().equals(use) || !draft.image().contentHash().equals(hash)) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
@@ -187,6 +250,9 @@ public class RootDerivativeDraftService {
     }
 
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
+    private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+
+    public record Restoration(Draft draft, UUID originalDraftUuid, String originalGrantId, String priorRevocationRef) { }
 
     public record Draft(ImageRef image, ImageRef sourceImage, String creatorUserId, RootDerivativeGrantService.GrantRef directGrant,
                         String requestedUse) { }

@@ -198,3 +198,7 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 `GET /marketing/draft-images/derivative-publications/withdrawal-impacts?limit=20&after={nextAfter}` 需要既有签名 `marketing.draft.write.own`。每页扫描当前签名主体最多 50 个已发布成品；游标按成品 UUID 递增，仅是当前位置，不授予访问权限。即便本页 `items` 为空，只要返回 `nextAfter` 就继续；刷新从无游标开始。只返回已证实受影响的本人冻结图版、标题、站内发布引用、首个适用的撤权事件及时间。多次刷新或多个上游相继撤权不制造重复待办；历史无法验证的记录不作为撤权事实，也不代表仍然有权创作。清单是只读证据，不代表已发送通知、已自动下架、已确认外部发布权失效或已移交给现负责人。
 
 - 可选站内通知准备工作器 `marketing.derivative-withdrawal.notice-preparation-enabled` 默认关闭。只为已发布成品的首个真实撤权及固定创作者创建耐久待发任务；投递入口 `sendAuthorizedDerivativeWithdrawal` 另用 `marketing.derivative-withdrawal.notice-dispatch-enabled` 与 `notification.authorization.derivative-withdrawal-enabled` 两端开关，默认关闭且需已有受信签名调用者。只接受固定文案、当前合格收件人及 `marketing-derivative-withdrawal:{publicationUuid}:{recipient}`；回执为真实收件箱行 ID，丢回包重取原行。不会触发渠道或自动下架。
+
+### 重新获准后恢复从未发布的私稿
+
+`PUT /marketing/draft-images/derivative-drafts/{id}/restore-requests/{requestId}?replacementGrantId={id}` 只接受原作者签名，替代许可须在原直接许可撤回之后批准、覆盖同一创作者及原用途，且当前完整上游许可链有效。新私稿复制原 v1 字节及实际采用的父图版本，不跟随父图新版；回执及本人 `GET /{新稿ID}/restoration` 可追溯原稿、原许可和原撤回。恢复不写图库或发布记录；新稿可继续私下编辑。对已发布作品、仅上游许可撤回、真源异常或跨人请求不进行此类恢复。

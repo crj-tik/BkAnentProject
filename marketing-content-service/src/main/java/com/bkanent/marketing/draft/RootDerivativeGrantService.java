@@ -246,6 +246,25 @@ public class RootDerivativeGrantService {
         requireSourceUse(creator, source, grant, requestedUse, true);
     }
 
+    /** The existing root lock protects the original withdrawal proof, replacement grant and restored write. */
+    Revocation requireAfterDirectWithdrawal(long creator, DraftImageSelectionService.ImageRef source,
+                                             UUID previous, UUID replacement, String use) {
+        if (previous.equals(replacement)) throw denied();
+        requireSourceUse(creator, source, replacement, use, true);
+        var previousApplication = grantApplication(previous, source.imageUuid(), creator);
+        if (!previousApplication.requestedUse().equals(use)) throw denied();
+        var withdrawn = revocation(previous.toString());
+        if (withdrawn == null) throw denied(); // Ancestor-only loss needs an explicitly valid replacement parent, not a fake direct renewal.
+        Instant replacementDecision = jdbc.query("""
+                SELECT d.decided_at FROM marketing_derivative_root_grant g
+                JOIN marketing_derivative_decision d ON d.decision_id=g.decision_id AND d.outcome='APPROVE'
+                WHERE g.grant_id=?
+                """, (rs, row) -> rs.getTimestamp(1).toInstant(), replacement.toString()).stream()
+                .findFirst().orElseThrow(RootDerivativeGrantService::denied);
+        if (!replacementDecision.isAfter(withdrawn.effectiveAt())) throw denied();
+        return withdrawn;
+    }
+
     void requireSourceManager(UUID source) {
         requireTransaction();
         long manager = actor();

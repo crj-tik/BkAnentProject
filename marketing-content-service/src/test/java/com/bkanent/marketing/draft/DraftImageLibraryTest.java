@@ -111,7 +111,8 @@ class DraftImageLibraryTest {
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_edit.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_parent_binding.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_withdrawal_notice.sql")),
-                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_notice_delivery.sql"))).execute(source);
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_notice_delivery.sql")),
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_draft_restoration.sql"))).execute(source);
         generatedSource = mock(ReviewedImageArtifacts.class);
         var beans = new StaticListableBeanFactory(Map.of("generatedSource", generatedSource));
         var proxy = new ProxyFactory(new DraftImageLibraryService(jdbc, beans.getBeanProvider(ReviewedImageArtifacts.class)));
@@ -861,6 +862,95 @@ class DraftImageLibraryTest {
             if (result.eventId() == null) return;
         }
         throw new AssertionError("Notice scan did not reach the end of the synthetic event ledger");
+    }
+
+    @Test
+    void restoresNeverPublishedDraftWithFreshGrantWithoutRebindingOldVersion() throws Exception {
+        String base = "/marketing/draft-images/derivative-applications";
+        String drafts = "/marketing/draft-images/derivative-drafts";
+        String publications = "/marketing/draft-images/derivative-publications";
+        String src = first.imageUuid().toString();
+        String use = "门店培训";
+        publish(BASE + "/" + src, first, OWNER).andExpect(status().isOk());
+        scope(BASE + "/" + src, "STORE", OWNER, STORE).andExpect(status().isOk());
+        var application = json.createObjectNode().put("sourceImageUuid", src).put("requestedUse", use);
+        var approve = json.createObjectNode().put("decision", "APPROVE");
+        String initial = directGrant(base, "first-approval", MEMBER, application, approve);
+        String preissued = directGrant(base, "preissued", MEMBER, application, approve);
+        String sibling = directGrant(base, "sibling-approval", 9L, application, approve);
+        byte[] originalBytes = png(0x4a0b26);
+        String original = responseText(derivativeCreate(drafts, "first-private", MEMBER, first, initial, use, originalBytes),
+                "/data/image/imageUuid");
+        String other = responseText(derivativeCreate(drafts, "other-original", MEMBER, first, initial, use, png(0x6bab87)),
+                "/data/image/imageUuid");
+        String alreadyPublished = responseText(derivativeCreate(drafts, "old-publication", MEMBER, first, initial, use, originalBytes),
+                "/data/image/imageUuid");
+        var publish = json.createObjectNode().put("version", 1).put("contentHash", hash(originalBytes)).put("title", "冻结旧图");
+        derivativePut(publications + "/" + alreadyPublished, MEMBER, STORE, publish).andExpect(status().isOk());
+        String rootShelf = publications + "/sources/" + src;
+        String existingCatalog = get(rootShelf, OWNER, STORE).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+
+        String withdraw = base + "/grants/" + initial + "/revocation";
+        String oldEvent = responseText(call("PUT", withdraw, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY),
+                "/data/revocationRef");
+        restoreDraft(drafts, original, "no-old-approval", MEMBER, initial).andExpect(status().isForbidden());
+        restoreDraft(drafts, original, "already-granted", MEMBER, preissued).andExpect(status().isForbidden());
+        derivativeCreate(drafts, "sibling-still-works", 9L, first, sibling, use, originalBytes).andExpect(status().isOk());
+
+        byte[] parentEdit = png(0x521052);
+        var upgraded = new ImageRef(first.imageUuid(), 2, hash(parentEdit));
+        save(BASE + "/" + src, first, parentEdit, OWNER).andExpect(status().isOk());
+        publish(BASE + "/" + src, upgraded, OWNER).andExpect(status().isOk());
+        String wrongUser = directGrant(base, "fresh-other", 9L, application, approve);
+        String wrongUse = directGrant(base, "fresh-wrong-use", MEMBER, application.deepCopy().put("requestedUse", "对外营销"), approve);
+        String fresh = directGrant(base, "fresh-renewal", MEMBER, application, approve);
+        restoreDraft(drafts, original, "not-owner", OWNER, fresh).andExpect(status().isForbidden());
+        restoreDraft(drafts, original, "wrong-user", MEMBER, wrongUser).andExpect(status().isForbidden());
+        restoreDraft(drafts, original, "wrong-use", MEMBER, wrongUse).andExpect(status().isForbidden());
+        restoreDraft(drafts, alreadyPublished, "keep-frozen", MEMBER, fresh).andExpect(status().isConflict());
+
+        String receipt = restoreDraft(drafts, original, "restore", MEMBER, fresh).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.originalDraftUuid").value(original))
+                .andExpect(jsonPath("$.data.originalGrantId").value(initial))
+                .andExpect(jsonPath("$.data.priorRevocationRef").value(oldEvent))
+                .andExpect(jsonPath("$.data.draft.creatorUserId").value(Long.toString(MEMBER)))
+                .andExpect(jsonPath("$.data.draft.sourceImage.version").value(1))
+                .andExpect(jsonPath("$.data.draft.directGrant.grantId").value(fresh))
+                .andReturn().getResponse().getContentAsString();
+        String restored = json.readTree(receipt).at("/data/draft/image/imageUuid").textValue();
+        assertThat(restored).isNotIn(original, alreadyPublished, other);
+        restoreDraft(drafts, original, "restore", MEMBER, fresh).andExpect(status().isOk()).andExpect(content().json(receipt));
+        restoreDraft(drafts, other, "restore", MEMBER, fresh).andExpect(status().isConflict());
+        get(drafts + "/" + restored + "/restoration", MEMBER, STORE).andExpect(status().isOk()).andExpect(content().json(receipt));
+        get(drafts + "/" + restored + "/restoration", OWNER, STORE).andExpect(status().isNotFound());
+        call("GET", drafts + "/" + restored + "/image", MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY)
+                .andExpect(status().isOk()).andExpect(content().bytes(originalBytes));
+        get(rootShelf, OWNER, STORE).andExpect(status().isOk()).andExpect(content().json(existingCatalog));
+        assertThat(responseText(call("PUT", withdraw, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY),
+                "/data/revocationRef")).isEqualTo(oldEvent);
+
+        byte[] revised = png(0x127bb8);
+        String editQuery = "?expectedVersion=1&expectedHash=" + hash(originalBytes);
+        call("PUT", drafts + "/" + original + "/edit-requests/stale" + editQuery,
+                MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, revised).andExpect(status().isForbidden());
+        call("PUT", drafts + "/" + restored + "/edit-requests/resume" + editQuery,
+                MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, revised).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(2));
+        get(drafts + "/" + original, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.directGrant.grantId").value(initial));
+        assertThat(count("marketing_derivative_draft_restoration")).isOne();
+        assertThat(count("marketing_root_derivative_publication")).isOne();
+    }
+
+    private String directGrant(String base, String name, long requester, com.fasterxml.jackson.databind.JsonNode application,
+                               com.fasterxml.jackson.databind.JsonNode approval) throws Exception {
+        String id = responseText(derivativePut(base + "/requests/" + name, requester, STORE, application), "/data/applicationId");
+        return responseText(derivativePut(base + "/" + id + "/decision", OWNER, STORE, approval), "/data/grant/grantId");
+    }
+
+    private ResultActions restoreDraft(String base, String original, String key, long actor, String grant) throws Exception {
+        return call("PUT", base + "/" + original + "/restore-requests/" + key + "?replacementGrantId=" + grant,
+                actor, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY);
     }
 
     private String responseText(ResultActions call, String pointer) throws Exception {

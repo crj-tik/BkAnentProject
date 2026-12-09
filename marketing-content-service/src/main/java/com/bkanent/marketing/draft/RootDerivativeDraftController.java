@@ -32,6 +32,21 @@ class RootDerivativeDraftController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.saveEdit(id, requestId, version, hash, png)));
     }
 
+    @PutMapping("/{id}/restore-requests/{requestId}")
+    ResponseEntity<ApiResponse<RootDerivativeDraftService.Restoration>> restore(
+            @PathVariable(name = "id") UUID id, @PathVariable(name = "requestId") String requestId,
+            @RequestParam(name = "replacementGrantId") UUID replacementGrant) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(drafts.restore(id, requestId, replacementGrant)));
+    }
+
+    @GetMapping("/{id}/restoration")
+    ResponseEntity<ApiResponse<RootDerivativeDraftService.Restoration>> restoration(@PathVariable(name = "id") UUID id) {
+        var receipt = drafts.restoration(id);
+        if (receipt == null) return ResponseEntity.notFound().cacheControl(CacheControl.noStore()).build();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(receipt));
+    }
+
     @GetMapping("/{id}/edit-head")
     ResponseEntity<ApiResponse<DraftImageSelectionService.ImageRef>> editHead(@PathVariable(name = "id") UUID id) {
         var head = drafts.editHead(id);
