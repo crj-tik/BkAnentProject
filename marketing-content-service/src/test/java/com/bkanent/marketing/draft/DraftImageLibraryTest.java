@@ -540,6 +540,7 @@ class DraftImageLibraryTest {
         String base = "/marketing/draft-images/derivative-applications";
         String drafts = "/marketing/draft-images/derivative-drafts";
         String publications = "/marketing/draft-images/derivative-publications";
+        String impacts = publications + "/withdrawal-impacts";
         long next = 9L;
         String use = "本店培训";
         String nativeId = first.imageUuid().toString();
@@ -641,6 +642,11 @@ class DraftImageLibraryTest {
         get(base + "/" + childApplication, OWNER, STORE).andExpect(status().isForbidden());
         get(base + "/" + childApplication, next, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.effective").value(true));
 
+        get(impacts, next, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+        get(impacts, fourth, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+        get(impacts + "?limit=51", fourth, STORE).andExpect(status().isBadRequest());
+        call("GET", impacts, fourth, STORE, List.of(MarketingDraftWorkflowHandler.REVIEW), MediaType.APPLICATION_JSON, EMPTY)
+                .andExpect(status().isForbidden());
         String middleRevoke = base + "/grants/" + childGrant + "/revocation";
         call("PUT", middleRevoke, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isForbidden());
         String middleReceipt = responseText(call("PUT", middleRevoke, MEMBER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY),
@@ -656,10 +662,43 @@ class DraftImageLibraryTest {
         get(publications + "/sources/" + c, next, STORE).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[0].image.imageUuid").value(d));
         derivativeCreate(drafts, "ancestor-still-active", MEMBER, second, g1, use, cBytes).andExpect(status().isOk());
+        get(impacts, fourth, STORE).andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].image.imageUuid").value(d))
+                .andExpect(jsonPath("$.data.items[0].revocationRef").value(middleReceipt))
+                .andExpect(jsonPath("$.data.items[0].affectedSince").exists())
+                .andExpect(jsonPath("$.data.items[0].creatorUserId").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].sourceImage").doesNotExist())
+                .andExpect(jsonPath("$.data.nextAfter").doesNotExist());
+        get(impacts, MEMBER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+        get(impacts, OWNER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+        String firstPage = get(impacts + "?limit=1", next, STORE).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        var firstData = json.readTree(firstPage).path("data");
+        String cursor = firstData.path("nextAfter").textValue();
+        assertThat(cursor).isIn(c, sibling);
+        String nextPage = get(impacts + "?limit=1&after=" + cursor, next, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.nextAfter").doesNotExist()).andReturn().getResponse().getContentAsString();
+        get(impacts + "?limit=1&after=" + cursor, next, STORE).andExpect(status().isOk()).andExpect(content().json(nextPage));
+        var items = new java.util.ArrayList<com.fasterxml.jackson.databind.JsonNode>();
+        firstData.path("items").forEach(items::add);
+        json.readTree(nextPage).at("/data/items").forEach(items::add);
+        assertThat(items).hasSize(1);
+        assertThat(items.get(0).at("/image/imageUuid").textValue()).isEqualTo(c);
+        // Cursor contents cannot circumvent actor scope.
+        get(impacts + "?after=" + cursor, OWNER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items").isEmpty());
 
         String g1Revoke = base + "/grants/" + g1 + "/revocation";
+        String rootReceipt = responseText(call("PUT", g1Revoke, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY),
+                "/data/revocationRef");
         call("PUT", g1Revoke, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isOk());
-        call("PUT", g1Revoke, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isOk());
+        get(impacts, MEMBER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].image.imageUuid").value(b))
+                .andExpect(jsonPath("$.data.items[0].revocationRef").value(rootReceipt));
+        get(impacts, fourth, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].image.imageUuid").value(d))
+                .andExpect(jsonPath("$.data.items[0].revocationRef").value(middleReceipt));
         get(base + "/" + childApplication, next, STORE).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.effective").value(false))
                 .andExpect(jsonPath("$.data.outcome.grant.grantId").value(childGrant));

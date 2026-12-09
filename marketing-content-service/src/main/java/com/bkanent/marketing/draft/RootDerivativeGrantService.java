@@ -16,6 +16,7 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -266,7 +267,7 @@ public class RootDerivativeGrantService {
         if (!requestedUse.equals(parent.use()) || direct.version() != source.version()
                 || !direct.hash().equals(source.contentHash()) || direct.version() != application.sourceRevision()
                 || !direct.hash().equals(application.sourceHash())) throw denied();
-        requireLiveGrant(grant, application, direct.manager(), requestedUse);
+        requireGrant(grant, application, direct.manager(), requestedUse, true);
     }
 
     private Application grantApplication(UUID grant, UUID source, long creator) {
@@ -282,10 +283,15 @@ public class RootDerivativeGrantService {
 
     private void requireNativeUse(long creator, DraftImageSelectionService.ImageRef source, UUID grant,
                                   String requestedUse, boolean historical) {
-        var root = lockRoot(source.imageUuid());
+        requireNativeUse(creator, source, grant, requestedUse, historical, true);
+    }
+
+    private void requireNativeUse(long creator, DraftImageSelectionService.ImageRef source, UUID grant,
+                                  String requestedUse, boolean historical, boolean active) {
+        var root = readRoot(source.imageUuid(), active);
         var application = grantApplication(grant, source.imageUuid(), creator);
         if (binding(application) != null) throw denied();
-        requireLiveGrant(grant, application, root.manager(), requestedUse);
+        requireGrant(grant, application, root.manager(), requestedUse, active);
         if (source.version() == root.version() && root.hash().equals(source.contentHash())) return;
         if (!historical || !Boolean.TRUE.equals(jdbc.query("""
                 SELECT 1 FROM marketing_draft_image_publication_history
@@ -294,14 +300,14 @@ public class RootDerivativeGrantService {
                 source.imageUuid().toString(), source.version(), source.contentHash(), root.manager()))) throw conflict();
     }
 
-    private void requireLiveGrant(UUID grant, Application application, long manager, String requestedUse) {
+    private void requireGrant(UUID grant, Application application, long manager, String requestedUse, boolean active) {
         var use = jdbc.query("""
                 SELECT a.requested_use FROM marketing_derivative_root_grant g
                 JOIN marketing_derivative_decision d ON d.decision_id=g.decision_id AND d.outcome='APPROVE'
                 JOIN marketing_derivative_application a ON a.application_id=d.application_id
                 WHERE g.grant_id=? AND a.application_id=? AND d.decided_by=?
-                  AND NOT EXISTS (SELECT 1 FROM marketing_derivative_root_revocation r WHERE r.grant_id=g.grant_id)
-                """, (rs, row) -> rs.getString(1), grant.toString(), application.applicationId(), manager)
+                """ + (active ? " AND NOT EXISTS (SELECT 1 FROM marketing_derivative_root_revocation r WHERE r.grant_id=g.grant_id)" : ""),
+                (rs, row) -> rs.getString(1), grant.toString(), application.applicationId(), manager)
                 .stream().findFirst().orElseThrow(RootDerivativeGrantService::denied);
         if (!requestedUse.equals(use)) throw denied();
     }
@@ -326,13 +332,13 @@ public class RootDerivativeGrantService {
     private Parent publishedParent(UUID source, UUID publication) {
         return jdbc.query("""
                 SELECT p.publication_id,p.image_uuid,p.content_hash,d.creator_id,d.source_uuid,d.source_revision,
-                       d.source_hash,d.direct_grant_id,d.requested_use
+                       d.source_hash,d.direct_grant_id,d.requested_use,p.published_at
                 FROM marketing_root_derivative_publication p JOIN marketing_root_derivative_draft d ON d.image_uuid=p.image_uuid
                 WHERE p.image_uuid=? AND p.content_hash=d.content_hash
                 """ + (publication == null ? "" : " AND p.publication_id=?"), (rs, row) ->
                 new Parent(UUID.fromString(rs.getString(1)), UUID.fromString(rs.getString(2)), rs.getString(3), rs.getLong(4),
                         new DraftImageSelectionService.ImageRef(UUID.fromString(rs.getString(5)), rs.getLong(6), rs.getString(7)),
-                        UUID.fromString(rs.getString(8)), rs.getString(9)),
+                        UUID.fromString(rs.getString(8)), rs.getString(9), rs.getTimestamp(10).toInstant()),
                 publication == null ? new Object[]{source.toString()} : new Object[]{source.toString(), publication.toString()})
                 .stream().findFirst().orElseGet(() -> {
                     if (publication != null) throw denied();
@@ -370,16 +376,16 @@ public class RootDerivativeGrantService {
     private void requireParentForNewChild(Parent parent) {
         var path = lineage(parent);
         if (path.edges().size() >= MAX_DERIVATION_DEPTH) throw denied();
-        requireActiveLineage(path);
+        verifyLineage(path, true);
     }
 
     private void requireParentActive(Parent parent) {
-        requireActiveLineage(lineage(parent));
+        verifyLineage(lineage(parent), true);
     }
 
-    private void requireActiveLineage(Lineage path) {
+    private void verifyLineage(Lineage path, boolean active) {
         var root = path.rootEdge();
-        requireNativeUse(root.manager(), root.parentImage(), root.grant(), root.use(), true);
+        requireNativeUse(root.manager(), root.parentImage(), root.grant(), root.use(), true, active);
         for (int i = path.edges().size() - 2; i >= 0; i--) {
             var edge = path.edges().get(i);
             var earlier = path.edges().get(i + 1);
@@ -388,8 +394,26 @@ public class RootDerivativeGrantService {
             if (binding == null || !binding.publication().equals(earlier.publication())
                     || !binding.grant().equals(earlier.grant()) || application.sourceRevision() != edge.parentImage().version()
                     || !application.sourceHash().equals(earlier.hash()) || !edge.use().equals(earlier.use())) throw denied();
-            requireLiveGrant(edge.grant(), application, earlier.manager(), edge.use());
+            requireGrant(edge.grant(), application, earlier.manager(), edge.use(), active);
         }
+    }
+
+    /** Only this actor's frozen publication can enter the read-only impact projection. */
+    Revocation withdrawalImpact(UUID image, UUID publication) {
+        requireTransaction();
+        var published = publishedParent(image, publication);
+        if (published.manager() != actor()) throw denied();
+        var path = lineage(published);
+        // Verify the immutable positive proof, ignoring withdrawals only for reconstructing history.
+        // There is no lock or content mutation in this path; all authoring paths still check live authority.
+        verifyLineage(path, false);
+        var withdrawals = path.edges().stream().map(p -> revocation(p.grant().toString())).filter(Objects::nonNull).toList();
+        if (withdrawals.stream().anyMatch(revocation -> revocation.effectiveAt().isBefore(published.publishedAt()))) {
+            // A valid publication could not have first been released after a recorded ancestor withdrawal.
+            throw conflict();
+        }
+        return withdrawals.stream().min(Comparator.comparing(Revocation::effectiveAt).thenComparing(Revocation::revocationRef))
+                .orElse(null);
     }
 
     private boolean parentActive(Parent parent) {
@@ -408,6 +432,10 @@ public class RootDerivativeGrantService {
     }
 
     private Root lockRoot(UUID source) {
+        return readRoot(source, true);
+    }
+
+    private Root readRoot(UUID source, boolean lock) {
         // Initial gate: only a native generated v1 source whose current publication owner still matches its origin.
         // Do not infer inherited management, a derivative parent or scope from a shared image or from the caller.
         // The generation owner is immutable. Do not lock generation rows after taking the publication lock:
@@ -420,8 +448,8 @@ public class RootDerivativeGrantService {
         if (nativeOwner == null) throw denied();
         return jdbc.query("""
                 SELECT owner_user_id,image_revision,image_hash FROM marketing_draft_image_publication
-                WHERE image_uuid=? AND owner_user_id=? FOR UPDATE
-                """, (rs, row) -> new Root(rs.getLong(1), rs.getLong(2), rs.getString(3)), source.toString(), nativeOwner)
+                WHERE image_uuid=? AND owner_user_id=?
+                """ + (lock ? " FOR UPDATE" : ""), (rs, row) -> new Root(rs.getLong(1), rs.getLong(2), rs.getString(3)), source.toString(), nativeOwner)
                 .stream().findFirst().orElseThrow(RootDerivativeGrantService::denied);
     }
 
@@ -457,7 +485,7 @@ public class RootDerivativeGrantService {
     private record Root(long manager, long version, String hash) { }
     private record Binding(UUID publication, UUID grant) { }
     private record Parent(UUID publication, UUID image, String hash, long manager,
-                          DraftImageSelectionService.ImageRef parentImage, UUID grant, String use) { }
+                          DraftImageSelectionService.ImageRef parentImage, UUID grant, String use, Instant publishedAt) { }
     private record Lineage(List<Parent> edges) {
         Parent rootEdge() { return edges.get(edges.size() - 1); }
         List<GrantRef> reversedGrants() {

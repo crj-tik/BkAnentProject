@@ -192,3 +192,7 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 - `PUT /marketing/draft-images/derivative-applications/requests/{requestId}` 除 `sourceImageUuid`、`requestedUse` 及可选 `previousDecisionId`，对站内衍生父图必带其确切 `sourcePublicationRef`（父作品站内发布回执的 `publishedPreviewRef`）。仅持此引用不能读取预览或创建草稿；只有直接父的当前创作者可通过原 `/{applicationId}/decision` 决定。初始根图申请不传该字段，仍校验可读范围。
 - 批准回执的 `upstreamGrants` 列出实际依赖的许可 ID 和版本；`GET /{applicationId}` 的 `effective` 表示读取时的许可链状态，不是写权限或可长期缓存的许可。精确回放可读取历史决定，不视为重新授权。
 - 从根到当前成品最多 16 条衍生边，各级只能使用本次冻结的实际发布父版。没有经验证的用途包含关系时，只准相等的规范化用途。尚不开放整库交接、未发布图片、站内素材营销选用或任何渠道发布能力。
+
+### 本人已发布衍生成品撤权清单
+
+`GET /marketing/draft-images/derivative-publications/withdrawal-impacts?limit=20&after={nextAfter}` 需要既有签名 `marketing.draft.write.own`。每页扫描当前签名主体最多 50 个已发布成品；游标按成品 UUID 递增，仅是当前位置，不授予访问权限。即便本页 `items` 为空，只要返回 `nextAfter` 就继续；刷新从无游标开始。只返回已证实受影响的本人冻结图版、标题、站内发布引用、首个适用的撤权事件及时间。多次刷新或多个上游相继撤权不制造重复待办；历史无法验证的记录不作为撤权事实，也不代表仍然有权创作。清单是只读证据，不代表已发送通知、已自动下架、已确认外部发布权失效或已移交给现负责人。

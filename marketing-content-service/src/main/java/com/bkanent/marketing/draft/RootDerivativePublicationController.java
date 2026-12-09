@@ -22,6 +22,13 @@ class RootDerivativePublicationController {
         return ok(publications.publish(id, command.version(), command.contentHash(), command.title()));
     }
 
+    @GetMapping("/withdrawal-impacts")
+    ResponseEntity<ApiResponse<RootDerivativePublicationService.WithdrawalPage>> ownWithdrawalImpacts(
+            @RequestParam(name = "after", required = false) UUID after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ok(publications.ownWithdrawalImpacts(after, limit));
+    }
+
     @GetMapping("/sources/{source}")
     ResponseEntity<ApiResponse<List<RootDerivativePublicationService.Published>>> list(
             @PathVariable(name = "source") UUID source, @RequestParam(name = "after", required = false) UUID after,
