@@ -1106,6 +1106,65 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"))).isEmpty());
     }
 
+    @Test
+    void actualViewingAuthoritySeparatesBeforeApprovalFromNewAppointmentsAndOtherListings() throws Exception {
+        insert(12);
+        var eligibility = new com.bkanent.listing.service.ListingActualViewingEligibility(jdbc);
+        var original = submit("history-boundary", 9);
+        var scheduled = signing.perform(appointment(11, 18, 5, "before-approval-appointment", plannedAt, APPOINTMENT))
+                .andExpect(status().isOk()).andReturn();
+        assertEquals("SCHEDULED", accepted(scheduled).path("originalStatus").asText());
+        long past = System.currentTimeMillis() - 1000;
+        assertEquals("ON_SALE_AT_CHECK", eligibility.check(11, past).disposition().name());
+
+        var approval = confirmSigning(original, "history-boundary-approval");
+        long approved = jdbc.queryForObject("SELECT approved_ms FROM listing_signing_approval WHERE listing_id=11", Long.class);
+        assertTrue(approved > past);
+        var historical = eligibility.check(11, past);
+        assertEquals("BEFORE_SIGNING_APPROVAL", historical.disposition().name());
+        assertEquals(11, historical.listingId());
+        assertEquals(past, historical.occurredMs());
+        assertEquals(historical, eligibility.check(11, past));
+        var rejected = assertThrows(com.bkanent.common.rag.RagException.class, () -> eligibility.check(11, approved));
+        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT, rejected.code());
+        for (int i = 0; i < 20 && System.currentTimeMillis() <= approved; i++) Thread.sleep(1);
+        assertTrue(System.currentTimeMillis() > approved);
+        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
+                assertThrows(com.bkanent.common.rag.RagException.class, () -> eligibility.check(11, approved + 1)).code());
+        assertEquals("ON_SALE_AT_CHECK", eligibility.check(12, approved).disposition().name());
+        signing.perform(appointment(11, 18, 5, "after-approval-appointment", plannedAt, APPOINTMENT))
+                .andExpect(status().isConflict());
+        assertEquals(List.of(12L), buyerIds());
+
+        authorizeTransferReviewer(original);
+        transferScope.setCompletionEnabled(true);
+        signing.perform(transfer(original, approval, "history-boundary-transfer", 0, "synthetic history boundary",
+                "", "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        signing.perform(completeTransfer(original, transferReview(original), "history-boundary-confirm", "verified", "774", true, TRANSFER_CONFIRM))
+                .andExpect(status().isOk());
+        assertEquals(historical, eligibility.check(11, past));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment WHERE listing_id=11"));
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+    }
+
+    @Test
+    void actualViewingAuthorityDoesNotTrustBareSoldOrMissingApproval() throws Exception {
+        insert(12);
+        jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=12");
+        var eligibility = new com.bkanent.listing.service.ListingActualViewingEligibility(jdbc);
+        long past = System.currentTimeMillis() - 1000;
+        assertEquals(com.bkanent.common.rag.RagErrorCode.FORBIDDEN,
+                assertThrows(com.bkanent.common.rag.RagException.class, () -> eligibility.check(12, past)).code());
+        assertEquals(com.bkanent.common.rag.RagErrorCode.INVALID_ARGUMENT,
+                assertThrows(com.bkanent.common.rag.RagException.class,
+                        () -> eligibility.check(11, System.currentTimeMillis() + 30000)).code());
+        var original = submit("missing-approval-history", 9);
+        confirmSigning(original, "missing-approval-decision");
+        jdbc.update("DELETE FROM listing_signing_approval WHERE listing_id=11");
+        assertEquals(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE,
+                assertThrows(com.bkanent.common.rag.RagException.class, () -> eligibility.check(11, past)).code());
+    }
+
     JsonNode startTradeRehearsal() throws Exception {
         return submit("trade-marketing-jvm", 9);
     }
