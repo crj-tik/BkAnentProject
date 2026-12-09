@@ -208,10 +208,10 @@ public class SupervisedDraftLocalRehearsalTest {
             var review = approval(coordinator, run, pending);
             var approved = command(coordinator, run, "approve-current-image", decision(review, "APPROVE"));
             assertThat(approved.path("status").asText()).isEqualTo("APPROVED");
-            var draft = approved.path("draft");
-            assertThat(draft.at("/listingSnapshot/listingRef/sourceId").asText()).isEqualTo(listingId);
-            assertThat(draft.at("/listingSnapshot/askingPrice/amount").asText()).isEqualTo("3302500.23");
-            assertThat(draft.path("assetRefs")).isEqualTo(submit.path("selectedAssets"));
+            var oldDraft = approved.path("draft");
+            assertThat(oldDraft.at("/listingSnapshot/listingRef/sourceId").asText()).isEqualTo(listingId);
+            assertThat(oldDraft.at("/listingSnapshot/askingPrice/amount").asText()).isEqualTo("3302500.23");
+            assertThat(oldDraft.path("assetRefs")).isEqualTo(submit.path("selectedAssets"));
             assertThat(evidence(marketing).path("payloads")).isEmpty();
 
             jdbc.execute("SET MODE MySQL");
@@ -225,11 +225,56 @@ public class SupervisedDraftLocalRehearsalTest {
                     Map.of(com.bkanent.common.authz.AuthzContract.DEPARTMENT_IDENTITY, 24L));
             Files.createFile(marketing.resolve("allow-fixture-publication"));
             var prepare = json.createObjectNode().put("type", "PREPARE").put("platform", "XIAOHONGSHU");
+            prepare.set("approvedDraft", oldDraft.path("ref"));
+            String staleRun = "registered-listing-stale-plan";
+            var stale = publicationCommand(publisher, publication, staleRun, "prepare-v1", prepare);
+            assertThat(stale.path("status").asText()).isEqualTo("WAITING_CONFIRMATION");
+            var oldClick = json.createObjectNode().put("type", "PUBLISH").put("approvalId", stale.at("/approval/approvalId").asText());
+            oldClick.set("subject", stale.at("/approval/subject"));
+            assertThat(evidence(marketing).path("imageUpgrades").intValue()).isZero();
+            Files.createFile(marketing.resolve("publish-fixture-image-v2"));
+            var rejected = publicationCommand(publisher, publication, staleRun, "old-click", oldClick);
+            // The actual MCP port filters out stale approved content before the workflow checks the version.
+            assertThat(rejected.path("failureCode").asText()).isEqualTo("CONTENT_NOT_APPROVED");
+            var afterUpgrade = evidence(marketing);
+            assertThat(afterUpgrade.path("imageUpgrades").intValue()).isOne();
+            assertThat(afterUpgrade.path("payloads")).isEmpty();
+            assertThat(afterUpgrade.path("attempts")).isEmpty();
+            assertThat(publicationCommand(publisher, publication, staleRun, "old-click", oldClick)).isEqualTo(rejected);
+
+            var refresh = json.createObjectNode().put("type", "REFRESH_IMAGES");
+            refresh.set("draft", oldDraft.path("ref"));
+            var refreshed = command(coordinator, run, "follow-v2", refresh);
+            assertThat(refreshed.path("status").asText()).isEqualTo("SAVED");
+            var working = refreshed.path("draft");
+            assertThat(working.at("/assetRefs/0/assetId")).isEqualTo(oldDraft.at("/assetRefs/0/assetId"));
+            assertThat(working.at("/assetRefs/0/version").intValue()).isEqualTo(2);
+            assertThat(working.path("listingSnapshot")).isEqualTo(oldDraft.path("listingSnapshot"));
+            assertThat(command(coordinator, run, "follow-v2", refresh)).isEqualTo(refreshed);
+            assertThat(evidence(marketing).path("draftApprovals")).isEqualTo(afterUpgrade.path("draftApprovals"));
+
+            var submitNew = json.createObjectNode().put("type", "SUBMIT_WITH_IMAGES");
+            submitNew.set("draft", working.path("ref"));
+            submitNew.set("selectedAssets", working.path("assetRefs"));
+            var pendingNew = command(coordinator, run, "submit-v2", submitNew);
+            var reviewNew = approval(coordinator, run, pendingNew);
+            assertThat(reviewNew).isNotEqualTo(review);
+            var approvedNew = command(coordinator, run, "approve-v2", decision(reviewNew, "APPROVE"));
+            assertThat(approvedNew.path("status").asText()).isEqualTo("APPROVED");
+            var draft = approvedNew.path("draft");
+            assertThat(draft.at("/listingSnapshot/askingPrice/amount").asText()).isEqualTo("3302500.23");
+            assertThat(draft.at("/assetRefs/0/version").intValue()).isEqualTo(2);
+            assertThat(evidence(marketing).path("payloads")).isEmpty();
+
+            Files.createFile(marketing.resolve("allow-fixture-publication"));
             prepare.set("approvedDraft", draft.path("ref"));
+            prepare.put("followUpTaskId", afterUpgrade.path("stalePlanTaskId").textValue());
             String publishRun = "registered-listing-publication";
             var planned = publicationCommand(publisher, publication, publishRun, "prepare", prepare);
             assertThat(planned.path("status").asText()).isEqualTo("WAITING_CONFIRMATION");
             assertThat(planned.at("/plan/approvedDraft/draft")).isEqualTo(draft);
+            assertThat(planned.at("/plan/target")).isEqualTo(stale.at("/plan/target"));
+            assertThat(planned.at("/approval/approvalId")).isNotEqualTo(stale.at("/approval/approvalId"));
             assertThat(evidence(marketing).path("payloads")).isEmpty();
 
             var click = json.createObjectNode().put("type", "PUBLISH").put("approvalId", planned.at("/approval/approvalId").asText());

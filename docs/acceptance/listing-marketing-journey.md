@@ -11,6 +11,7 @@
 | 调价提醒与明确保留旧文案 | 旧稿及金额不被静默覆盖；Marketing 审核记录保存新的权威价格和原草稿 ID |
 | 刷新及原请求重放 | 从新建的 Supervisor 协调器读取同一个已审草稿；重复决定保留一条批准、一份修订，房源只有一次调价及对应索引事件 |
 | 本房源的图文稿与模拟发布 | 同一房源按最新真实报价另开图文稿，显式提交、实际渲染 AI 标识并审核；不预置审核记录或发布计划。发布二次确认前零投递；确认后实际小红书 MCP 适配器将冻结文件发给进程内工具替身 |
+| 待发时素材升级 | 实际图库保存并发布同一 UUID 的 v2，重复发布不重复记事件；v1 冻结计划的迟到确认被拒绝。工作稿跟版不复制审核；重新审核后，旧目标使用独立的新计划和确认。 |
 | 首次投递结果未知 | 模拟 MCP 在收到已审图文后超时，留存原尝试及未知回执；刷新、精确重放和另用请求键点旧确认均不会再次调用渠道 |
 | 人工核对与关联重发 | 原发布人按原尝试版本记录已核实未发布；原回执不改。重发须使用新确认，旧确认无效；模拟渠道成功后，新尝试关联原回执和核对记录 |
 | 图文、历史与去重 | 两次工具调用使用同一审核冻结的正文、图字节、内容 ID 和修订；重新创建 Supervisor 协调器后可读回三段原结果，重复确认不产生第三次调用 |
@@ -30,3 +31,9 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test \
   -Dtest=SupervisedDraftLocalRehearsalTest -Dsurefire.failIfNoSpecifiedTests=false \
   -DlocalDraftRehearsalId=local-listing-journey -DlocalListingJourney=true
 ```
+
+## Studio 待补验：原目标跟版
+
+- 通过 Gateway 读取 `GET /marketing/publication/image-updates`。这不是自动授权：只展示当前发布人有权且仍可跟版的目标。以返回的 `taskId` 关联原目标，不以房源 ID 或图 UUID 猜账号。
+- 作者核对新版工作稿并完成独立审核后，用 `POST /agent/supervisor/marketing-publication-runs/{runId}/commands` 发送新运行的 `PREPARE`，附精确的 `approvedDraft`、`platform: XIAOHONGSHU`、`followUpTaskId`、`sessionId` 和 `requestId`。显示返回的冻结图文和账号。不能沿用旧审批 ID、旧确认主体或旧运行。
+- 由用户点击后才发送 `PUBLISH`；以当前运行的批准 ID 和主体执行。再次查询运行应显示同一计划和回执。若可能已发但未确认，保持待核对，不自动切换到另一计划投递。

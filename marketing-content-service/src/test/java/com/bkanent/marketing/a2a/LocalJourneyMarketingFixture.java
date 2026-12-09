@@ -3,6 +3,11 @@ package com.bkanent.marketing.a2a;
 import com.bkanent.marketing.campaign.*;
 import com.bkanent.marketing.campaign.xiaohongshu.LocalPublicationChannel;
 import com.bkanent.marketing.draft.LocalJourneyReviewedImages;
+import com.bkanent.marketing.draft.DraftImageLibraryService;
+import com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthorizationContext;
+import org.springframework.beans.factory.ObjectProvider;
 import com.bkanent.marketing.draft.ReviewedImageArtifacts;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -36,8 +41,9 @@ class LocalJourneyMarketingFixture {
 
     @Bean
     @Primary
-    ReviewedImageArtifacts journeyArtifacts(JdbcTemplate jdbc, LocalJourneyReviewedImages source) {
-        return source.artifacts(jdbc);
+    ReviewedImageArtifacts journeyArtifacts(JdbcTemplate jdbc, LocalJourneyReviewedImages source,
+            ObjectProvider<DraftImageLibraryService> library) {
+        return source.artifacts(jdbc, library);
     }
 
     @Bean
@@ -48,7 +54,8 @@ class LocalJourneyMarketingFixture {
                 .put("version", 1).put("contentHash", source.hash()).toString());
         var populator = new ResourceDatabasePopulator();
         for (String migration : new String[]{"20261204_marketing_draft_image_candidates.sql",
-                "20261204_marketing_draft_image_selection.sql", "20261204_marketing_reviewed_image_artifacts.sql",
+                "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
+                "20261204_marketing_reviewed_image_artifacts.sql",
                 "20261204_campaign_department_authority.sql", "20261204_marketing_publication_workflow.sql",
                 "20261204_marketing_publication_delivery.sql", "20261204_marketing_publication_review.sql",
                 "20261205_marketing_publication_verification.sql", "20261205_marketing_publication_image_update.sql"}) {
@@ -78,6 +85,7 @@ class LocalJourneyMarketingFixture {
 
     @Bean
     Runnable rehearsalBeforeRequest(JdbcTemplate jdbc, ObjectMapper json, LocalJourneyReviewedImages source,
+                                     DraftImageLibraryService library,
                                      @Qualifier("rehearsalWork") Path work) {
         return () -> {
             try {
@@ -86,6 +94,9 @@ class LocalJourneyMarketingFixture {
                     var ref = json.readTree(Files.readString(select));
                     Files.delete(select);
                     selectFixtureImage(jdbc, ref, source.hash());
+                }
+                if (Files.deleteIfExists(work.resolve("publish-fixture-image-v2"))) {
+                    publishEditedImage(library, source.hash());
                 }
                 if (Files.deleteIfExists(work.resolve("allow-fixture-publication"))) {
                     // Provision only the simulated channel's right for the exact independently approved image revision.
@@ -98,6 +109,8 @@ class LocalJourneyMarketingFixture {
                             FROM marketing_workflow_draft_approval a
                             JOIN marketing_workflow_draft_revision r ON r.content_id=a.content_id AND r.revision_no=a.revision_no
                             JOIN marketing_reviewed_image_artifact i ON i.content_id=a.content_id AND i.draft_revision=a.revision_no
+                            JOIN marketing_draft_image_publication p ON p.image_uuid=i.image_uuid
+                              AND p.image_revision=i.image_version AND p.image_hash=i.source_hash
                             WHERE a.owner_user_id=42 AND i.image_uuid=?
                             """, UUID.randomUUID().toString(), ACCOUNT.accountId(), ACCOUNT.version(), IMAGE);
                     if (count != 1) throw new IllegalStateException("Expected one normally approved image draft");
@@ -106,6 +119,24 @@ class LocalJourneyMarketingFixture {
                 throw new IllegalStateException("Could not read synthetic rehearsal input", failed);
             }
         };
+    }
+
+    private static void publishEditedImage(DraftImageLibraryService library, String oldHash) throws IOException {
+        var image = new java.awt.image.BufferedImage(640, 400, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        image.setRGB(42, 42, 0x00ff00);
+        var bytes = new java.io.ByteArrayOutputStream();
+        if (!javax.imageio.ImageIO.write(image, "png", bytes)) throw new IOException("Fixture PNG writer unavailable");
+        var origin = new ImageRef(UUID.fromString(IMAGE), 1, oldHash);
+        var identity = org.mockito.Mockito.mock(AuthorizationContext.class);
+        var current = org.mockito.Mockito.mock(com.bkanent.common.authz.AuthzResponse.class);
+        org.mockito.Mockito.when(identity.actorId()).thenReturn("42");
+        org.mockito.Mockito.when(current.context()).thenReturn(identity);
+        try (var scope = org.mockito.Mockito.mockStatic(AuthzRequestScope.class)) {
+            scope.when(AuthzRequestScope::requireCurrent).thenReturn(current);
+            var edit = library.saveEdited(origin, bytes.toByteArray());
+            library.publish(edit);
+            library.publish(edit); // Exact repeat does not add another upgrade event.
+        }
     }
 
     private static void selectFixtureImage(JdbcTemplate jdbc, JsonNode ref, String hash) {
@@ -169,8 +200,13 @@ class LocalJourneyMarketingFixture {
                     SELECT COUNT(*) FROM marketing_reviewed_image_artifact i
                     JOIN marketing_publication_delivery_attempt a ON a.content_id=i.content_id AND a.content_revision=i.draft_revision
                     """, Integer.class));
+            result.put("imageUpgrades", jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_image_upgrade", Integer.class));
+            jdbc.query("SELECT run_id,task_id FROM marketing_publication_workflow WHERE run_id='registered-listing-stale-plan'",
+                    row -> { result.put("stalePlanTaskId", row.getString("task_id")); });
             String renderedHash = jdbc.query("""
-                    SELECT rendered_hash FROM marketing_reviewed_image_artifact WHERE image_uuid=?
+                    SELECT i.rendered_hash FROM marketing_reviewed_image_artifact i
+                    JOIN marketing_draft_image_publication p ON p.image_uuid=i.image_uuid AND p.image_revision=i.image_version
+                    WHERE i.image_uuid=?
                     """, rows -> rows.next() ? rows.getString(1) : null, IMAGE);
             result.put("fixtureAssetHash", renderedHash);
             return result;

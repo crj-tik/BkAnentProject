@@ -28,10 +28,11 @@ public final class LocalJourneyReviewedImages {
 
     public String hash() { return hash; }
 
-    public ReviewedImageArtifacts artifacts(JdbcTemplate jdbc) {
+    public ReviewedImageArtifacts artifacts(JdbcTemplate jdbc,
+            org.springframework.beans.factory.ObjectProvider<DraftImageLibraryService> library) {
         return new ReviewedImageArtifacts(jdbc, key -> {
             if (key.endsWith("/v1.png")) return source.clone();
             throw new IOException("Unexpected local fixture image revision");
-        }, labeler);
+        }, labeler, library);
     }
 }
