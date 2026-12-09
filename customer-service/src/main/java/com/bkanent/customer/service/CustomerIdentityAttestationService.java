@@ -160,6 +160,32 @@ public class CustomerIdentityAttestationService {
         return new SigningParty(id, evidence.id(), profile.revision());
     }
 
+    /** Internal identity match only; the link permission is not an authorization to read this profile. */
+    SigningParty requireBuyerForRestrictedArchive(String observedName, String observedDocument) {
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerLinkService.RESTRICTED_ARCHIVE);
+        checkKey(false);
+        byte[] lookup = mac("CN_RESIDENT_ID:v1", document(observedDocument));
+        var ids = jdbc.queryForList("""
+                SELECT profile_id FROM customer_identity_attestation WHERE document_lookup_key=?
+                """, Long.class, lookup);
+        if (ids.size() != 1) throw conflict();
+        long id = ids.get(0);
+        var profiles = jdbc.query("""
+                SELECT name,profile_type,identity_revision FROM customer_profile
+                WHERE id=? AND deleted=0 AND profile_type='CUSTOMER' FOR UPDATE
+                """, (r, n) -> new Profile(r.getString(1), r.getString(2), r.getLong(3)), id);
+        if (profiles.size() != 1) throw conflict();
+        var profile = profiles.get(0);
+        var evidence = find(id, true);
+        if (evidence == null || !MessageDigest.isEqual(evidence.document(), lookup)
+                || !MessageDigest.isEqual(evidence.profile(), fingerprint(id, profile))
+                || !CustomerTemporaryBuyerService.name(observedName).equals(CustomerTemporaryBuyerService.name(profile.name()))) {
+            throw conflict();
+        }
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerLinkService.RESTRICTED_ARCHIVE);
+        return new SigningParty(id, evidence.id(), profile.revision());
+    }
+
     private Profile ownProfile(long id, String operation, boolean lock) {
         AuthzRequestScope.requireOperation(operation);
         return ownProfile(id, AuthzRequestScope.actorId(), AuthzRequestScope.requireBrokerIdentity(), lock);

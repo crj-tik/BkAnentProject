@@ -15,6 +15,7 @@ import java.util.UUID;
 @Service
 public class CustomerTemporaryBuyerLinkService {
     public static final String LINK = "customer.temporary-buyer.link.own";
+    public static final String RESTRICTED_ARCHIVE = "customer.temporary-buyer.archive.identity";
     private final JdbcTemplate jdbc;
     private final CustomerTemporaryBuyerService temporary;
     private final CustomerIdentityAttestationService formal;
@@ -28,7 +29,19 @@ public class CustomerTemporaryBuyerLinkService {
 
     @Transactional
     public Evidence link(UUID temporaryRef, Command input) {
-        AuthzRequestScope.requireOperation(LINK);
+        Row stored = record(temporaryRef, input, LINK);
+        return new Evidence("LINKED_TO_EXISTING_BUYER", temporaryRef.toString(), stored.profile(), Instant.ofEpochMilli(stored.ms()));
+    }
+
+    @Transactional
+    public ArchiveReceipt archive(UUID temporaryRef, Command input) {
+        Row stored = record(temporaryRef, input, RESTRICTED_ARCHIVE);
+        // Own and other-owner matches intentionally use the same response fields and status.
+        return new ArchiveReceipt("IDENTITY_ARCHIVED", temporaryRef.toString(), Instant.ofEpochMilli(stored.ms()));
+    }
+
+    private Row record(UUID temporaryRef, Command input, String operation) {
+        AuthzRequestScope.requireOperation(operation);
         AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
         long actor = AuthzRequestScope.actorId();
         long broker = AuthzRequestScope.requireBrokerIdentity();
@@ -38,8 +51,10 @@ public class CustomerTemporaryBuyerLinkService {
         }
         String ref = temporaryRef.toString();
         // Lock order: temporary owner, formal profile, current formal proof, then the append-only link/receipt.
-        temporary.requireMatchingContactForLink(temporaryRef, input.name(), input.telephone());
-        var match = formal.requireOwnBuyerForTemporaryLink(input.name(), input.documentNumber());
+        temporary.requireMatchingContactForLink(temporaryRef, input.name(), input.telephone(), operation);
+        var match = RESTRICTED_ARCHIVE.equals(operation)
+                ? formal.requireBuyerForRestrictedArchive(input.name(), input.documentNumber())
+                : formal.requireOwnBuyerForTemporaryLink(input.name(), input.documentNumber());
         jdbc.update("""
                 INSERT INTO customer_temporary_buyer_link(temporary_buyer_ref,owner_user_id,broker_id,formal_profile_id,
                     identity_attestation_id,identity_revision,linked_ms) VALUES (?,?,?,?,?,?,?)
@@ -61,9 +76,9 @@ public class CustomerTemporaryBuyerLinkService {
                 SELECT temporary_buyer_ref FROM customer_temporary_buyer_link_receipt WHERE owner_user_id=? AND request_id=? FOR UPDATE
                 """, String.class, actor, input.requestId());
         if (!ref.equals(accepted)) throw conflict();
-        AuthzRequestScope.requireOperation(LINK);
+        AuthzRequestScope.requireOperation(operation);
         AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
-        return new Evidence("LINKED_TO_EXISTING_BUYER", ref, linked.profile(), Instant.ofEpochMilli(linked.ms()));
+        return linked;
     }
 
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
@@ -75,5 +90,6 @@ public class CustomerTemporaryBuyerLinkService {
         @Override public String toString() { return "TemporaryBuyerLink[redacted]"; }
     }
     public record Evidence(String status, String temporaryBuyerRef, long formalBuyerId, Instant linkedAt) {}
+    public record ArchiveReceipt(String status, String temporaryBuyerRef, Instant linkedAt) {}
     private record Row(long broker, long profile, String attestation, long revision, long ms) {}
 }

@@ -806,6 +806,36 @@ SQL
     [ "$buyer_links" = "$(printf '1\n0\n0')" ] || { echo 'Temporary buyer link isolation probe failed' >&2; exit 1; }
     printf '%s\n' 'Verified temporary buyer link keeps the original viewing and has no default grant.'
 fi
+if grep -Fxq 'customer-temporary-buyer-archive-auth-20261209-v1' <<<"$expected"; then
+    restricted_archive="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+SET @contact = UNHEX(SHA2(UUID(),256));
+SET @temp = UUID();
+SET @trip = UUID();
+SET @cmd = UUID();
+INSERT INTO bk_customer.customer_profile(profile_type,name,mobile,owner_user_id)
+    VALUES ('CUSTOMER','Synthetic restricted archive','000',21);
+SET @formal = LAST_INSERT_ID();
+INSERT INTO bk_customer.customer_temporary_buyer_person VALUES (@contact);
+INSERT INTO bk_customer.customer_temporary_buyer_owner VALUES (@temp,@contact,22,42,100);
+INSERT INTO bk_customer.customer_temporary_actual_viewing_trip VALUES
+    (@trip,@temp,22,42,'synthetic-archive-trip',UNHEX(SHA2(@trip,256)),200);
+INSERT INTO bk_customer.customer_temporary_buyer_link VALUES (@temp,22,42,@formal,UUID(),0,300);
+INSERT INTO bk_customer.customer_temporary_buyer_link_receipt VALUES (22,@cmd,@temp);
+SELECT COUNT(*) FROM bk_customer.customer_temporary_buyer_link l
+JOIN bk_customer.customer_temporary_buyer_link_receipt r USING (temporary_buyer_ref,owner_user_id)
+JOIN bk_customer.customer_temporary_actual_viewing_trip t USING (temporary_buyer_ref,owner_user_id)
+JOIN bk_customer.customer_profile p ON p.id=l.formal_profile_id
+WHERE p.owner_user_id=21 AND l.owner_user_id=22 AND l.broker_id=42 AND l.linked_ms=300
+    AND r.request_id=@cmd AND t.trip_id=@trip AND t.recorded_ms=200;
+SELECT COUNT(*) FROM bk_auth.auth_role_permission WHERE permission_code='customer.temporary-buyer.archive.identity';
+ROLLBACK;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_buyer_link WHERE temporary_buyer_ref=@temp;
+SQL
+)"
+    [ "$restricted_archive" = "$(printf '1\n0\n0')" ] || { echo 'Restricted buyer archive isolation probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified restricted buyer archive preserves owners and original trip.'
+fi
 if grep -Fxq 'listing-temporary-appointment-auth-20261209-v1' <<<"$expected"; then
     temporary_appointments="$(isolated_mysql <<'SQL'
 START TRANSACTION;

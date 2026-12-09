@@ -85,8 +85,10 @@ public class CustomerTemporaryBuyerService {
     }
 
     /** Domain-only, under the caller's transaction; never emits contact fingerprints or another broker's match. */
-    void requireMatchingContactForLink(UUID ref, String observedName, String observedTelephone) {
-        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerLinkService.LINK);
+    void requireMatchingContactForLink(UUID ref, String observedName, String observedTelephone, String operation) {
+        if (!CustomerTemporaryBuyerLinkService.LINK.equals(operation)
+                && !CustomerTemporaryBuyerLinkService.RESTRICTED_ARCHIVE.equals(operation)) throw denied();
+        AuthzRequestScope.requireOperation(operation);
         var rows = jdbc.query("""
                 SELECT contact_lookup_key FROM customer_temporary_buyer_owner
                 WHERE buyer_ref=? AND owner_user_id=? AND broker_id=? FOR UPDATE

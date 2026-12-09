@@ -250,6 +250,60 @@ class CustomerTemporaryBuyerLinkTest {
         assertThat(count("customer_temporary_buyer_link")).isOne();
     }
 
+    @Test
+    void restrictedArchiveMatchesAnotherBrokerWithoutRevealingOrMovingHistory() throws Exception {
+        String crossTrip = "33333333-3333-4333-8333-333333333333";
+        jdbc.update("INSERT INTO customer_temporary_actual_viewing_trip VALUES (?,?,?,?,?,?,?)",
+                crossTrip, other, 22, 42, "other-trip", new byte[32], 300);
+        formalTrip(TRIP, "official", 21, 41, 150);
+        var payload = form("archive", NAME, PHONE, DOCUMENT, true, true);
+        archive(other, payload, 22, 42, GRANTS).andExpect(status().isForbidden());
+        archive(other, payload, 21, 41, ARCHIVE_GRANTS).andExpect(status().isForbidden());
+        archive(other, payload, 22, 41, ARCHIVE_GRANTS).andExpect(status().isForbidden());
+        link(other, payload, 22, 42, GRANTS).andExpect(status().isConflict());
+        archive(other, form("archive", "Wrong name", PHONE, DOCUMENT, true, true),
+                22, 42, ARCHIVE_GRANTS).andExpect(status().isConflict());
+        archive(other, form("archive", NAME, PHONE, DOCUMENT, true, false),
+                22, 42, ARCHIVE_GRANTS).andExpect(status().isBadRequest());
+
+        var created = archive(other, payload, 22, 42, ARCHIVE_GRANTS).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(created).path("data").size()).isEqualTo(3);
+        assertThat(json.readTree(created).path("data").path("status").asText()).isEqualTo("IDENTITY_ARCHIVED");
+        assertThat(created).doesNotContain("formalBuyerId", "profileId", "ownerUserId", "attestation", PHONE, DOCUMENT, crossTrip);
+        assertThat(archive(other, payload, 22, 42, ARCHIVE_GRANTS).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).isEqualTo(created);
+        archive(other, form("archive", NAME, PHONE, OTHER_DOCUMENT, true, true), 22, 42, ARCHIVE_GRANTS)
+                .andExpect(status().isConflict()); // Same telephone/name is not the identity key.
+        assertThat(jdbc.queryForObject("SELECT formal_profile_id FROM customer_temporary_buyer_link WHERE owner_user_id=22",
+                Long.class)).isEqualTo(9L);
+        assertThat(jdbc.queryForObject("SELECT owner_user_id FROM customer_profile WHERE id=9", Long.class)).isEqualTo(21L);
+        assertThat(jdbc.queryForObject("SELECT recorded_ms FROM customer_temporary_actual_viewing_trip WHERE trip_id=? AND owner_user_id=22",
+                Long.class, crossTrip)).isEqualTo(300L);
+        assertThat(count("customer_profile")).isEqualTo(2);
+        assertThat(count("customer_actual_viewing_trip")).isOne();
+        assertThat(count("customer_temporary_actual_viewing_trip")).isEqualTo(2);
+        assertThat(count("customer_temporary_buyer_link_receipt")).isOne();
+        read(TIMELINE, 21, 41, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].origin").value("FORMAL"));
+        read(TIMELINE, 22, 42, TIMELINE_GRANTS).andExpect(status().isForbidden());
+
+        jdbc.update("UPDATE customer_profile SET identity_revision=1 WHERE id=9");
+        archive(other, payload, 22, 42, ARCHIVE_GRANTS).andExpect(status().isConflict());
+        attest(9, 21, 41, DOCUMENT);
+        archive(other, payload, 22, 42, ARCHIVE_GRANTS).andExpect(status().isConflict());
+        assertThat(count("customer_temporary_buyer_link_receipt")).isOne();
+    }
+
+    private static final List<String> ARCHIVE_GRANTS = List.of(CustomerTemporaryBuyerLinkService.RESTRICTED_ARCHIVE,
+            CustomerTemporaryBuyerService.READ);
+
+    private org.springframework.test.web.servlet.ResultActions archive(String ref, String body, long user, long broker,
+                                                                      List<String> grants) throws Exception {
+        return mvc.perform(signed(BASE + "/" + ref + "/identity-archive", body, user, broker, grants));
+    }
+
     private void formalTrip(String trip, String command, long owner, long broker, long recorded) {
         jdbc.update("INSERT INTO customer_actual_viewing_trip VALUES (?,?,?,?,?,?,?)",
                 trip, 9L, owner, broker, command, new byte[32], recorded);
