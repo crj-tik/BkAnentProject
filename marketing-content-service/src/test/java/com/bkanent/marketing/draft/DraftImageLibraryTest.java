@@ -940,6 +940,38 @@ class DraftImageLibraryTest {
                 .andExpect(jsonPath("$.data.directGrant.grantId").value(initial));
         assertThat(count("marketing_derivative_draft_restoration")).isOne();
         assertThat(count("marketing_root_derivative_publication")).isOne();
+
+        String inventory = drafts + "/unpublished-inventory";
+        long draftCount = count("marketing_root_derivative_draft");
+        long editCount = count("marketing_root_derivative_edit");
+        get(inventory, OWNER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+        call("GET", inventory, MEMBER, STORE, List.of(), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isForbidden());
+        get(inventory + "?limit=51", MEMBER, STORE).andExpect(status().isBadRequest());
+        String firstPage = get(inventory + "?limit=1", MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andReturn().getResponse().getContentAsString();
+        var decoded = json.readTree(firstPage).path("data");
+        assertThat(decoded.path("nextAfter").textValue()).isEqualTo(decoded.at("/items/0/image/imageUuid").textValue());
+        var remainder = json.readTree(get(inventory + "?after=" + decoded.path("nextAfter").textValue(), MEMBER, STORE)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(2))
+                .andReturn().getResponse().getContentAsString()).path("data");
+        var rows = java.util.stream.Stream.concat(decoded.path("items").valueStream(), remainder.path("items").valueStream()).toList();
+        assertThat(rows).extracting(row -> row.at("/image/imageUuid").textValue())
+                .containsExactlyInAnyOrder(original, other, restored);
+        assertThat(rows).allSatisfy(row -> {
+            assertThat(row.path("creatorUserId").textValue()).isEqualTo(Long.toString(MEMBER));
+            assertThat(row.size()).isEqualTo(2);
+        });
+        assertThat(rows).filteredOn(row -> restored.equals(row.at("/image/imageUuid").textValue())).singleElement()
+                .satisfies(row -> {
+                    assertThat(row.at("/image/version").longValue()).isEqualTo(2);
+                    assertThat(row.at("/image/contentHash").textValue()).isEqualTo(hash(revised));
+                });
+        get(inventory + "?limit=1", MEMBER, STORE).andExpect(status().isOk()).andExpect(content().json(firstPage));
+        assertThat(count("marketing_root_derivative_draft")).isEqualTo(draftCount);
+        assertThat(count("marketing_root_derivative_edit")).isEqualTo(editCount);
+        assertThat(count("marketing_root_derivative_publication")).isOne();
     }
 
     private String directGrant(String base, String name, long requester, com.fasterxml.jackson.databind.JsonNode application,

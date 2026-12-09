@@ -13,6 +13,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 import static com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef;
@@ -128,6 +129,30 @@ public class RootDerivativeDraftService {
                 """, own.toString(), actor, requestId, source.imageUuid().toString(), source.version(), source.contentHash(),
                 grant.toString(), use, hash, bytes, Timestamp.from(Instant.now()));
         return owned(own, actor);
+    }
+
+    /** Owner-only inventory of never-published derivatives, not a handover or a grant check. */
+    @Transactional(readOnly = true)
+    public PrivateDraftPage unpublishedInventory(UUID after, int limit) {
+        long creator = actor();
+        if (limit < 1 || limit > 50) throw invalid();
+        var items = jdbc.query("""
+                SELECT d.image_uuid,d.creator_id,COALESCE(e.image_revision,1) AS current_revision,
+                       COALESCE(e.content_hash,d.content_hash) AS current_hash
+                FROM marketing_root_derivative_draft d
+                LEFT JOIN marketing_root_derivative_edit e ON e.image_uuid=d.image_uuid AND e.image_revision=(
+                    SELECT MAX(x.image_revision) FROM marketing_root_derivative_edit x WHERE x.image_uuid=d.image_uuid
+                )
+                WHERE d.creator_id=? AND d.image_uuid>? AND NOT EXISTS (
+                    SELECT 1 FROM marketing_root_derivative_publication p WHERE p.image_uuid=d.image_uuid
+                )
+                ORDER BY d.image_uuid LIMIT ?
+                """, (rs, row) -> new PrivateDraftEntry(new ImageRef(UUID.fromString(rs.getString(1)),
+                        rs.getLong(3), rs.getString(4)), Long.toString(rs.getLong(2))),
+                creator, after == null ? "" : after.toString(), limit + 1);
+        AuthzRequestScope.requireOperation(WRITE);
+        var page = List.copyOf(items.subList(0, Math.min(limit, items.size())));
+        return new PrivateDraftPage(page, items.size() > limit ? page.get(page.size() - 1).image().imageUuid() : null);
     }
 
     @Transactional(readOnly = true)
@@ -251,6 +276,9 @@ public class RootDerivativeDraftService {
 
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+
+    public record PrivateDraftEntry(ImageRef image, String creatorUserId) { }
+    public record PrivateDraftPage(List<PrivateDraftEntry> items, UUID nextAfter) { }
 
     public record Restoration(Draft draft, UUID originalDraftUuid, String originalGrantId, String priorRevocationRef) { }
 
