@@ -123,4 +123,31 @@ if [ -n "$baseline" ] && [ "$(read_history)" != "$before" ]; then
     echo 'MySQL restart changed the migrated historical records' >&2
     exit 1
 fi
+if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
+    container_id="$("${compose[@]}" ps --quiet mysql)"
+    owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"
+    [ "$owner" = "bk-initcheck-${nonce}:mysql" ] || { echo 'Refusing non-rehearsal MySQL container' >&2; exit 1; }
+    # Linux CI can reach the isolated bridge from the Docker host; no host port is published.
+    host="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$container_id")"
+    [[ "$host" =~ ^(10[.]|172[.](1[6-9]|2[0-9]|3[01])[.]|192[.]168[.])[0-9.]+$ ]] || exit 1
+    probe_secret="$(openssl rand -hex 32)"
+    mysql >/dev/null 2>&1 <<SQL
+CREATE USER 'bk_initcheck_probe'@'%' IDENTIFIED BY '$probe_secret';
+GRANT SELECT, UPDATE ON bk_marketing.marketing_workflow_draft TO 'bk_initcheck_probe'@'%';
+GRANT SELECT, UPDATE ON bk_marketing.marketing_workflow_draft_revision TO 'bk_initcheck_probe'@'%';
+SQL
+    # UPDATE is needed by MySQL for SELECT ... FOR UPDATE; the probe calls only the repository read path.
+    old_store="$legacy/MarketingDraftJdbcStore.java"
+    git show "$baseline:marketing-content-service/src/main/java/com/bkanent/marketing/draft/MarketingDraftJdbcStore.java" >"$old_store"
+    env -u MYSQL_ROOT_PASSWORD -u PLATFORM_OPERATIONS_DB_PASSWORD -u PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD \
+        BK_ROLLBACK_MYSQL_HOST="$host" BK_ROLLBACK_MYSQL_SECRET="$probe_secret" \
+        mvn -B -s .mvn-settings.xml -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+        -Dtest=LegacyDraftStoreCompatibilityTest "-DlegacyMarketingStoreSource=$old_store" test
+    unset probe_secret
+    if [ "$(read_history)" != "$before" ]; then
+        echo 'Legacy store compatibility probe changed historical records' >&2
+        exit 1
+    fi
+    printf 'Verified incumbent → legacy → incumbent draft-store read path without changing the upgraded MySQL volume.\n'
+fi
 printf 'Verified %s MySQL migrations and retained ledger after restart.\n' "$(wc -l <<<"$expected" | tr -d ' ')"

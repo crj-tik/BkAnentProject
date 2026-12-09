@@ -25,3 +25,8 @@
 `bash scripts/deploy/check-isolated-mysql-init.sh` 使用本次独立 Compose 项目和空卷，随机生成三个测试口令，不映射宿主端口；完成后只移除该临时项目和卷。它核对初始化日志与整个清单，再重启 MySQL 并确认所有已应用版本仍由原台账验证，不重放 SQL。需要 Docker Engine 与 Compose，GitHub 上见 `Isolated MySQL Initialization`。这只覆盖空库和同库重启，不替代旧库升级、应用回退和目标环境验收。
 
 `bash scripts/deploy/check-isolated-mysql-init.sh 21c57086e1ad7dca02f6a3786604b886fbbc5274` 另起临时项目，从该固定历史版本初始化旧库并写入一条合成草稿；候选版本只应用新增迁移。对照升级和重启前后同一草稿、精确价格、版本内容及原迁移签名和时间戳；没有生产数据，也不代表历史应用制品回退已验证。
+
+
+[真实旧库升级 CI](https://github.com/crj-tik/BkAnentProject/actions/runs/48263235236) 已验证从 `21c5708` 执行 24 项新增迁移，合成草稿与旧回执前后相同，重启后验证全部 115 条历史台账。没有部署或使用生产数据。
+
+若设置 `BK_INITCHECK_STORE_PROBE=1`，旧库演练在升级后的数据库上，用候选、历史 commit 编译的真实草稿仓储类、再用候选类读取同一草稿，并检查另一用户读不到。目标是验证两个版本的**应用查询代码**能兼容同一数据库，数据库还须在探针前后读回相同历史。在本机无 MySQL 时可只用 H2 验证探针；完整旧应用制品、Gateway/Auth 和目标环境回退仍须另验。
