@@ -104,7 +104,8 @@ class DraftImageLibraryTest {
         Path derivative = migration.resolveSibling("20261209_marketing_derivative_root_grant.sql");
         Path revoke = migration.resolveSibling("20261209_marketing_derivative_root_revocation.sql");
         new ResourceDatabasePopulator(new FileSystemResource(migration), new FileSystemResource(derivative),
-                new FileSystemResource(revoke)).execute(source);
+                new FileSystemResource(revoke),
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_draft.sql"))).execute(source);
         generatedSource = mock(ReviewedImageArtifacts.class);
         var beans = new StaticListableBeanFactory(Map.of("generatedSource", generatedSource));
         var proxy = new ProxyFactory(new DraftImageLibraryService(jdbc, beans.getBeanProvider(ReviewedImageArtifacts.class)));
@@ -123,8 +124,12 @@ class DraftImageLibraryTest {
         workflowProxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
         var grants = new ProxyFactory(new RootDerivativeGrantService(jdbc, library));
         grants.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
+        var grantService = (RootDerivativeGrantService) grants.getProxy();
+        var derivatives = new ProxyFactory(new RootDerivativeDraftService(jdbc, grantService));
+        derivatives.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
         mvc = MockMvcBuilders.standaloneSetup(new DraftImageLibraryController(library),
-                new RootDerivativeGrantController((RootDerivativeGrantService) grants.getProxy()),
+                new RootDerivativeGrantController(grantService),
+                new RootDerivativeDraftController((RootDerivativeDraftService) derivatives.getProxy()),
                 new DraftImageController(candidateLedger, (DraftImageSelectionService) selectionProxy.getProxy(),
                         (MarketingDraftWorkflowService) workflowProxy.getProxy()),
                 new DraftReviewImageController((MarketingDraftWorkflowService) workflowProxy.getProxy()))
@@ -393,6 +398,76 @@ class DraftImageLibraryTest {
         derivativePut(base + "/" + nextId + "/decision", OWNER, STORE, approve).andExpect(status().isForbidden());
         derivativePut(base + "/" + nextId + "/decision", 9L, STORE, approve).andExpect(status().isForbidden());
         assertThat(count("marketing_derivative_decision")).isZero();
+    }
+
+    @Test
+    void oneLiveGrantCreatesTwoPrivateDraftsFromActualRootVersionsWithoutLeakingOrPublishing() throws Exception {
+        String base = "/marketing/draft-images/derivative-applications";
+        String drafts = "/marketing/draft-images/derivative-drafts";
+        String imagePath = BASE + "/" + first.imageUuid();
+        String use = "本店培训";
+        publish(imagePath, first, OWNER).andExpect(status().isOk());
+        scope(imagePath, "STORE", OWNER, STORE).andExpect(status().isOk());
+        var application = json.createObjectNode().put("sourceImageUuid", first.imageUuid().toString()).put("requestedUse", use);
+        var submitted = derivativePut(base + "/requests/source", MEMBER, STORE, application).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String applicationId = json.readTree(submitted).at("/data/applicationId").textValue();
+        var reply = derivativePut(base + "/" + applicationId + "/decision", OWNER, STORE,
+                json.createObjectNode().put("decision", "APPROVE")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String grant = json.readTree(reply).at("/data/grant/grantId").textValue();
+
+        byte[] one = png(0x112233);
+        var v1 = derivativeCreate(drafts, "one", MEMBER, first, grant, use, one).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourceImage.version").value(1))
+                .andExpect(jsonPath("$.data.creatorUserId").value(Long.toString(MEMBER)))
+                .andExpect(jsonPath("$.data.directGrant.grantId").value(grant)).andReturn().getResponse().getContentAsString();
+        String id1 = json.readTree(v1).at("/data/image/imageUuid").textValue();
+        assertThat(id1).isNotEqualTo(first.imageUuid().toString());
+        derivativeCreate(drafts, "one", MEMBER, first, grant, use, one).andExpect(status().isOk()).andExpect(content().json(v1));
+        derivativeCreate(drafts, "one", MEMBER, first, grant, use, png(0x223344)).andExpect(status().isConflict());
+        derivativeCreate(drafts, "other-user", 9L, first, grant, use, one).andExpect(status().isForbidden());
+        derivativeCreate(drafts, "wrong-purpose", MEMBER, first, grant, "公开广告", one).andExpect(status().isForbidden());
+        var anotherSource = seed(new ImageRef(UUID.randomUUID(), 1, hash(generatedPng)), OWNER);
+        publish(BASE + "/" + anotherSource.imageUuid(), anotherSource, OWNER).andExpect(status().isOk());
+        derivativeCreate(drafts, "wrong-source", MEMBER, anotherSource, grant, use, one).andExpect(status().isForbidden());
+
+        byte[] edited = png(0xccbbbb);
+        var second = new ImageRef(first.imageUuid(), 2, hash(edited));
+        save(imagePath, first, edited, OWNER).andExpect(status().isOk());
+        publish(imagePath, second, OWNER).andExpect(status().isOk());
+        derivativeCreate(drafts, "stale", MEMBER, first, grant, use, one).andExpect(status().isConflict());
+        byte[] two = png(0x89abcd);
+        var v2 = derivativeCreate(drafts, "two", MEMBER, second, grant, use, two).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourceImage.version").value(2)).andReturn().getResponse().getContentAsString();
+        String id2 = json.readTree(v2).at("/data/image/imageUuid").textValue();
+        assertThat(id2).isNotIn(id1, first.imageUuid().toString());
+
+        get(drafts + "/" + id1, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourceImage.version").value(1)).andExpect(header().string("Cache-Control", "no-store"));
+        get(drafts + "/" + id1, OWNER, STORE).andExpect(status().isNotFound());
+        get(drafts + "/" + id2, 9L, STORE).andExpect(status().isNotFound());
+        call("GET", drafts + "/" + id2 + "/image", OWNER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY)
+                .andExpect(status().isNotFound());
+        call("GET", drafts + "/" + id2 + "/image", MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY)
+                .andExpect(status().isOk()).andExpect(content().bytes(two));
+        get(BASE + "/" + id2, MEMBER, STORE).andExpect(status().isNotFound());
+        assertThat(count("marketing_draft_image_publication")).isEqualTo(2);
+
+        call("PUT", base + "/grants/" + grant + "/revocation", OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY)
+                .andExpect(status().isOk());
+        derivativeCreate(drafts, "after-revoke", MEMBER, second, grant, use, two).andExpect(status().isForbidden());
+        get(drafts + "/" + id2, MEMBER, STORE).andExpect(status().isOk());
+        assertThat(count("marketing_root_derivative_draft")).isEqualTo(2);
+    }
+
+    private ResultActions derivativeCreate(String base, String requestId, long actor, ImageRef source, String grant, String use, byte[] png)
+            throws Exception {
+        var path = org.springframework.web.util.UriComponentsBuilder.fromPath(base + "/requests/" + requestId)
+                .queryParam("sourceUuid", source.imageUuid()).queryParam("sourceRevision", source.version())
+                .queryParam("sourceHash", source.contentHash()).queryParam("grantId", grant).queryParam("requestedUse", use)
+                .build().encode().toUriString();
+        return call("PUT", path, actor, STORE, List.of(WRITE), MediaType.IMAGE_PNG, png);
     }
 
     private ResultActions derivativePut(String path, long actor, Map<String, Long> scope, com.fasterxml.jackson.databind.JsonNode body)

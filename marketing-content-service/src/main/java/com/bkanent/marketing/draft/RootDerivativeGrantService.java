@@ -197,6 +197,26 @@ public class RootDerivativeGrantService {
         return existing;
     }
 
+    /** Caller and revoke share the publication lock through the caller's enclosing transaction. */
+    void requireRootUse(long creator, DraftImageSelectionService.ImageRef source, UUID grant, String requestedUse) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Derivative use requires a transaction");
+        }
+        if (actor() != creator) throw denied();
+        var root = lockRoot(source.imageUuid());
+        var use = jdbc.query("""
+                SELECT a.requested_use FROM marketing_derivative_root_grant g
+                JOIN marketing_derivative_decision d ON d.decision_id=g.decision_id AND d.outcome='APPROVE'
+                JOIN marketing_derivative_application a ON a.application_id=d.application_id
+                WHERE g.grant_id=? AND a.source_uuid=? AND a.requester_id=? AND d.decided_by=?
+                  AND NOT EXISTS (SELECT 1 FROM marketing_derivative_root_revocation r WHERE r.grant_id=g.grant_id)
+                """, (rs, row) -> rs.getString(1), grant.toString(), source.imageUuid().toString(), creator, root.manager())
+                .stream().findFirst().orElseThrow(RootDerivativeGrantService::denied);
+        if (!requestedUse.equals(use)) throw denied();
+        // The grant is for the work, not its first edition. Record only the exact published edition actually used.
+        if (source.version() != root.version() || !root.hash().equals(source.contentHash())) throw conflict();
+    }
+
     private Root lockRoot(UUID source) {
         // Initial gate: only a native generated v1 source whose current publication owner still matches its origin.
         // Do not infer inherited management, a derivative parent or scope from a shared image or from the caller.

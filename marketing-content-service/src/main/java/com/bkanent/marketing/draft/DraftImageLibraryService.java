@@ -297,7 +297,7 @@ public class DraftImageLibraryService {
                 || !ref.contentHash().matches("[0-9a-f]{64}")) throw invalid();
     }
 
-    private static void validatePng(byte[] bytes) {
+    static void validatePng(byte[] bytes) {
         if (bytes.length < 45 || Arrays.mismatch(PNG_SIGNATURE, 0, PNG_SIGNATURE.length, bytes, 0, PNG_SIGNATURE.length) >= 0) {
             throw invalid();
         }
@@ -344,7 +344,7 @@ public class DraftImageLibraryService {
         }
     }
 
-    private static String sha256(byte[] bytes) {
+    static String sha256(byte[] bytes) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
         } catch (NoSuchAlgorithmException impossible) {
