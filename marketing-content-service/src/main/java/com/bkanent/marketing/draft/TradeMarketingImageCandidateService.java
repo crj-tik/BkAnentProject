@@ -4,16 +4,19 @@ import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.RagException;
+import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -27,12 +30,14 @@ public class TradeMarketingImageCandidateService {
             """;
     private final JdbcTemplate jdbc;
     private final TradeMarketingDraftService drafts;
+    private final ReviewedImageArtifacts artifacts;
     private final TransactionTemplate tx;
 
     public TradeMarketingImageCandidateService(JdbcTemplate jdbc, TradeMarketingDraftService drafts,
-                                               PlatformTransactionManager transactionManager) {
+                                               PlatformTransactionManager transactionManager, ReviewedImageArtifacts artifacts) {
         this.jdbc = jdbc;
         this.drafts = drafts;
+        this.artifacts = artifacts;
         this.tx = new TransactionTemplate(transactionManager);
     }
 
@@ -104,6 +109,50 @@ public class TradeMarketingImageCandidateService {
         return row.receipt();
     }
 
+    public byte[] preview(String id, String candidateId) {
+        long actor = TradeMarketingDraftService.actor();
+        var observed = read(id, candidateId);
+        var exact = previewCandidate(observed);
+        long listingId = exactListingId(exact.listingRef());
+        ensureOpen(id, observed.revision(), actor);
+        verifyImage(observed.imageUuid(), observed.imageVersion(), observed.imageHash(), actor, listingId, false);
+        drafts.checkCandidate(exact);
+
+        // The original is resolved by the renderer from the immutable generated reference, never a caller URL.
+        byte[] labelled;
+        var source = new DraftImageSelectionService.ImageRef(UUID.fromString(observed.imageUuid()),
+                observed.imageVersion(), observed.imageHash());
+        try {
+            var png = artifacts.render(List.of(source)).get(0);
+            labelled = png.bytes();
+        } catch (IOException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        drafts.checkCandidate(exact);
+
+        return Objects.requireNonNull(tx.execute(status -> {
+            TradeMarketingDraftService.ensureActor(actor);
+            var head = jdbc.query("""
+                    SELECT current_revision FROM marketing_trade_draft WHERE draft_id=? AND actor_user_id=? FOR UPDATE
+                    """, (rs, n) -> rs.getLong(1), id, actor);
+            if (head.size() != 1) throw denied();
+            if (head.get(0) != observed.revision() || !observed.equals(read(id, candidateId))
+                    || !exact.equals(previewCandidate(observed))) throw conflict();
+            ensureOpen(id, observed.revision(), actor);
+            verifyImage(observed.imageUuid(), observed.imageVersion(), observed.imageHash(), actor, listingId, true);
+            TradeMarketingDraftService.ensureActor(actor);
+            return labelled;
+        }));
+    }
+
+    private ListingMarketingCandidateCheckInput previewCandidate(Receipt receipt) {
+        var exact = TradeMarketingDraftService.reviewCandidate(drafts.read(receipt.draftId(), null),
+                new TradeMarketingDraftService.SubmitRequest(null, receipt.revision(), receipt.contentDigest()));
+        if (!exact.marketingUse().equals(receipt.marketingUse()) || !exact.expectedListingVersion().equals(receipt.listingVersion())
+                || !exact.expectedBasisRef().equals(receipt.basisRef())) throw conflict();
+        return exact;
+    }
+
     private void ensureOpen(String draft, long revision, long actor) {
         var found = jdbc.query("""
                 SELECT review_id FROM marketing_trade_draft_review WHERE draft_id=? AND revision=? AND actor_user_id=?
@@ -121,23 +170,27 @@ public class TradeMarketingImageCandidateService {
     }
 
     private void verifyImage(Nomination input, long actor, long listingId, boolean lock) {
+        verifyImage(input.imageUuid(), input.imageVersion(), input.imageHash(), actor, listingId, lock);
+    }
+
+    private void verifyImage(String uuid, long version, String hash, long actor, long listingId, boolean lock) {
         String suffix = lock ? " FOR UPDATE" : "";
         var generation = jdbc.query("""
                 SELECT s.image_revision,s.image_hash
                 FROM marketing_draft_image_success s JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
                 WHERE s.image_uuid=? AND b.owner_user_id=? AND b.listing_id=?
                     AND b.draft_content_id IS NULL AND b.draft_revision_no IS NULL AND b.draft_content_hash IS NULL
-                """ + suffix, (rs, n) -> new Edition(rs.getLong(1), rs.getString(2)), input.imageUuid(), actor, listingId);
+                """ + suffix, (rs, n) -> new Edition(rs.getLong(1), rs.getString(2)), uuid, actor, listingId);
         if (generation.size() != 1) throw denied();
         var original = generation.get(0);
         if (original.version() != 1) throw denied();
         var publication = jdbc.query("""
                 SELECT image_revision,image_hash FROM marketing_draft_image_publication
                 WHERE image_uuid=? AND owner_user_id=?
-                """ + suffix, (rs, n) -> new Edition(rs.getLong(1), rs.getString(2)), input.imageUuid(), actor);
+                """ + suffix, (rs, n) -> new Edition(rs.getLong(1), rs.getString(2)), uuid, actor);
         if (publication.size() != 1) throw denied();
-        if (!original.equals(publication.get(0)) || original.version() != input.imageVersion()
-                || !original.hash().equals(input.imageHash())) throw conflict();
+        if (!original.equals(publication.get(0)) || original.version() != version
+                || !original.hash().equals(hash)) throw conflict();
     }
 
     private Stored byRequest(long actor, String requestId) {

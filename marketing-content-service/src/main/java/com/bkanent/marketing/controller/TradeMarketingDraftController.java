@@ -13,6 +13,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import org.springframework.http.CacheControl;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -110,6 +111,17 @@ public class TradeMarketingDraftController {
     public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.Receipt>> imageCandidate(
             @PathVariable(name = "draftId") String id, @PathVariable(name = "candidateId") String candidate) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(images.read(id, candidate)));
+    }
+
+    @GetMapping("/{draftId}/image-candidates/{candidateId}/preview")
+    public ResponseEntity<byte[]> previewImage(@PathVariable(name = "draftId") String id,
+                                               @PathVariable(name = "candidateId") String candidate) {
+        byte[] png = images.preview(id, candidate);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate()).contentType(MediaType.IMAGE_PNG)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Content-Disposition", "inline; filename=ai-preview.png")
+                .header("Content-Security-Policy", "default-src 'none'; sandbox")
+                .body(png);
     }
 
     private static <T> T readInput(JsonNode input, ObjectReader reader) {

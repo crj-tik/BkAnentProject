@@ -15,6 +15,10 @@ import com.bkanent.marketing.draft.DraftImageCandidateLedger;
 import com.bkanent.marketing.draft.DraftImageController;
 import com.bkanent.marketing.draft.DraftImageLibraryController;
 import com.bkanent.marketing.draft.DraftImageLibraryService;
+import com.bkanent.marketing.draft.LocalJourneyReviewedImages;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.util.concurrent.atomic.AtomicInteger;
 import com.bkanent.marketing.service.MarketingCandidateReadClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -62,6 +66,9 @@ class TradeMarketingDraftHttpTest {
     private final ListingBusinessSourceRpcService listings = mock(ListingBusinessSourceRpcService.class);
     private KeyPair authority;
     private KeyPair mediaAuthority;
+    private LocalJourneyReviewedImages previewFixture;
+    private LocalJourneyReviewedImages.TestObjectSource objectSource;
+    private AtomicInteger sourceReads;
     private JdbcDataSource database;
     private JdbcTemplate jdbc;
     private MockMvc mvc;
@@ -91,8 +98,16 @@ class TradeMarketingDraftHttpTest {
         ledgerConstructor.setAccessible(true);
         var ledger = ledgerConstructor.newInstance(jdbc, null, "test-worker",
                 ServiceIdentityCrypto.encodePublicKey(mediaAuthority.getPublic()));
+        previewFixture = new LocalJourneyReviewedImages();
+        objectSource = key -> previewFixture.original();
+        sourceReads = new AtomicInteger();
+        var renderer = previewFixture.withObjectSource(jdbc, key -> {
+            assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+            sourceReads.incrementAndGet();
+            return objectSource.read(key);
+        });
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
-                new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database)), json),
+                new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database), renderer), json),
                 new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)))
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
                         Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
@@ -791,11 +806,14 @@ class TradeMarketingDraftHttpTest {
     }
 
     private String admitWorkerImage(long listingId) throws Exception {
+        return admitWorkerImage(listingId, "a".repeat(64));
+    }
+
+    private String admitWorkerImage(long listingId, String imageHash) throws Exception {
         String base = "/marketing/draft-images";
         String batch = saved(signed(HttpMethod.POST, base + "/batches",
                 json.createObjectNode().put("listingId", listingId).toString(), "42", OPS)).path("batchId").asText();
         String uuid = UUID.randomUUID().toString();
-        String imageHash = "a".repeat(64);
         var fact = new MediaImageFact(UUID.randomUUID().toString(), uuid, 1, imageHash);
         var evidence = new MediaImageEvidence(batch, "42", listingId, Instant.now().toEpochMilli(), fact, "test-worker", null)
                 .sign(mediaAuthority.getPrivate());
@@ -811,6 +829,69 @@ class TradeMarketingDraftHttpTest {
         assertEquals(ref, saved(signed(HttpMethod.POST, base + "/library/" + uuid + "/publish",
                 publication.toString(), "42", OPS)));
         return uuid;
+    }
+
+    @Test
+    void privatePreviewUsesExactObjectAndReencodesWithVisibleLabelOnlyForOwner() throws Exception {
+        var draft = saved(post(body("preview-good", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        String image = admitWorkerImage(10, previewFixture.hash());
+        var receipt = saved(nominate(id, nomination("preview-image", draft, image, "SHOWCASE")
+                .replace("a".repeat(64), previewFixture.hash()), "42"));
+        String batch = jdbc.queryForObject("SELECT batch_id FROM marketing_draft_image_success WHERE image_uuid=?", String.class, image);
+        objectSource = key -> {
+            assertEquals("10/" + batch + "/" + image + "/v1.png", key);
+            return previewFixture.original();
+        };
+        String path = previewPath(id, receipt);
+        mvc.perform(signed(HttpMethod.GET, path, "", "43", OPS)).andExpect(status().isForbidden());
+        assertEquals(0, sourceReads.get());
+
+        var response = mvc.perform(signed(HttpMethod.GET, path, "", "42", OPS)).andExpect(status().isOk())
+                .andExpect(content().contentType("image/png"))
+                .andExpect(header().string("Cache-Control", "no-store, private"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(header().doesNotExist("Location")).andReturn().getResponse();
+        byte[] rendered = response.getContentAsByteArray();
+        assertFalse(java.util.Arrays.equals(previewFixture.original(), rendered));
+        var png = javax.imageio.ImageIO.read(new ByteArrayInputStream(rendered));
+        assertEquals(640, png.getWidth());
+        assertEquals(400, png.getHeight());
+        assertEquals(1, sourceReads.get());
+        assertEquals(0, count("marketing_trade_draft_review"));
+        verify(listings, times(4)).checkMarketingCandidate(any(), any());
+    }
+
+    @Test
+    void previewRejectsHashMismatchStorageOutageAndEditionChangeWhileFetching() throws Exception {
+        var draft = saved(post(body("preview-race", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        String malformed = image(42, null, 10L, 1);
+        var broken = saved(nominate(id, nomination("preview-wrong-hash", draft, malformed, "SHOWCASE"), "42"));
+        mvc.perform(signed(HttpMethod.GET, previewPath(id, broken), "", "42", OPS))
+                .andExpect(status().isServiceUnavailable());
+
+        String image = admitWorkerImage(10, previewFixture.hash());
+        var receipt = saved(nominate(id, nomination("preview-other", draft, image, "SHOWCASE")
+                .replace("a".repeat(64), previewFixture.hash()), "42"));
+        String path = previewPath(id, receipt);
+        objectSource = key -> { throw new IOException("synthetic storage unavailable"); };
+        mvc.perform(signed(HttpMethod.GET, path, "", "42", OPS)).andExpect(status().isServiceUnavailable());
+        objectSource = key -> {
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?",
+                    "b".repeat(64), image);
+            return previewFixture.original();
+        };
+        mvc.perform(signed(HttpMethod.GET, path, "", "42", OPS)).andExpect(status().isConflict());
+        assertEquals(3, sourceReads.get());
+
+        saved(post(body("preview-new-case", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        mvc.perform(signed(HttpMethod.GET, path, "", "42", OPS)).andExpect(status().isConflict());
+        assertEquals(3, sourceReads.get());
+    }
+
+    private String previewPath(String id, JsonNode receipt) {
+        return PATH + "/" + id + "/image-candidates/" + receipt.path("candidateId").asText() + "/preview";
     }
 
     private String image(long actor, String oldId, Long listingId, int publishedVersion) {

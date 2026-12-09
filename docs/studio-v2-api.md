@@ -169,3 +169,5 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 ### 样板或案例的内部 AI 示意图候选
 
 `POST /marketing/drafts/v2/trade/{draftId}/image-candidates` 需要 `{requestId,revision,contentDigest,marketingUse,imageUuid,imageVersion,imageHash}`。仅接受本人当前未送审的稿件、本人在同一房源下、未绑定任何原稿的独立生成初版及图库当前发布指针；不能通过共享、旧原稿图片、编辑上传或传图片地址来用。复核通过只登记候选，不改变正文、送审内容或决定。按 `GET /marketing/drafts/v2/trade/{draftId}/image-candidates/{candidateId}` 可读原回执（并非当前资格）。展示「AI 示意图」和待去识别，不从候选提供像素/预览链接/外发能力。
+
+若要显示私有候选的带标预览，以已认证会话 `GET /marketing/drafts/v2/trade/{draftId}/image-candidates/{candidateId}/preview` 并从 `image/png` 响应显示，不把凭证写入图片 URL，也不在失败时回退到原图。此接口只允许本人当前未送审稿；房源资格、稿件或图版变化时刷新，不沿用旧响应。响应为不可缓存的服务端标识图，仍须完成授权和人工去识别，本接口不构成图文审核或可发布证明。

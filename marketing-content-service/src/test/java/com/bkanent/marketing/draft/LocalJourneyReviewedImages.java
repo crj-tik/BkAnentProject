@@ -28,6 +28,17 @@ public final class LocalJourneyReviewedImages {
 
     public String hash() { return hash; }
 
+    public byte[] original() { return source.clone(); }
+
+    public ReviewedImageArtifacts withObjectSource(JdbcTemplate jdbc, TestObjectSource reader) {
+        return new ReviewedImageArtifacts(jdbc, reader::read, labeler);
+    }
+
+    @FunctionalInterface
+    public interface TestObjectSource {
+        byte[] read(String key) throws IOException;
+    }
+
     public ReviewedImageArtifacts artifacts(JdbcTemplate jdbc,
             org.springframework.beans.factory.ObjectProvider<DraftImageLibraryService> library) {
         return new ReviewedImageArtifacts(jdbc, key -> {
