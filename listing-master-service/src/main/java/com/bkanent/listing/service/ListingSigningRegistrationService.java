@@ -1,0 +1,217 @@
+package com.bkanent.listing.service;
+
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.rag.ListingSigningIdentityRequest;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.Objects;
+import java.util.UUID;
+
+/** Minimal primary signing declaration. Drafts reserve nothing, and declarations do not mark a sale or verify a contract. */
+@Service
+public class ListingSigningRegistrationService {
+    public static final String WRITE = "listing.signing.write.own";
+    private static final String PENDING = "PENDING_REVIEW";
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate transaction;
+    private final ListingSigningPrecheckService identities;
+
+    public ListingSigningRegistrationService(JdbcTemplate jdbc, PlatformTransactionManager tx, ListingSigningPrecheckService identities) {
+        this.jdbc = jdbc;
+        this.transaction = new TransactionTemplate(tx);
+        this.identities = identities;
+    }
+
+    public DraftReceipt draft(long listing, ListingSigningPrecheckService.Input in) {
+        var actor = actor();
+        if (listing <= 0 || in == null || in.buyerProfileId() == null || in.buyerProfileId() <= 0
+                || in.expectedVersion() == null || in.expectedVersion() < 0 || !requestId(in.requestId())) throw invalid();
+        identities.current(listing, actor.user(), actor.broker());
+        var previous = draftByRequest(actor.user(), in.requestId());
+        if (previous != null) return replayDraft(previous, listing, in);
+        var proof = identities.check(listing, in);
+        return Objects.requireNonNull(transaction.execute(status -> {
+            var current = lockListing(listing, actor);
+            var repeated = draftByRequest(actor.user(), in.requestId());
+            if (repeated != null) return replayDraft(repeated, listing, in);
+            ensureProof(current, proof, in.buyerProfileId());
+            var row = new Draft(UUID.randomUUID().toString(), listing, current.version(), in.buyerProfileId(), current.seller(),
+                    actor.user(), System.currentTimeMillis());
+            try {
+                jdbc.update("""
+                        INSERT INTO listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,
+                          actor_user_id,broker_id,request_id,created_ms) VALUES (?,?,?,?,?,?,?,?,?)
+                        """, row.id(), listing, row.version(), row.buyer(), row.seller(), actor.user(), actor.broker(),
+                        in.requestId(), row.created());
+            } catch (DuplicateKeyException race) {
+                throw conflict();
+            }
+            return draftReceipt(row);
+        }));
+    }
+
+    public SigningReceipt submit(long listing, UUID draftId, Submission in) {
+        var actor = actor();
+        if (listing <= 0 || draftId == null) throw invalid();
+        var facts = declaration(in, draftId);
+        identities.current(listing, actor.user(), actor.broker());
+        var draft = requireDraft(listing, draftId.toString(), actor.user());
+        var previous = signingByRequest(actor.user(), in.requestId());
+        if (previous != null) return replaySubmit(previous, draft, facts.hash());
+
+        // The HTTP preview isn't authority: request fresh verified parties for this very submission.
+        var proof = identities.check(listing, new ListingSigningPrecheckService.Input(draft.buyer(), draft.version(), in.requestId()));
+        return Objects.requireNonNull(transaction.execute(status -> {
+            var current = lockListing(listing, actor);
+            var repeated = signingByRequest(actor.user(), in.requestId());
+            if (repeated != null) return replaySubmit(repeated, draft, facts.hash());
+            if (draft.version() != current.version() || draft.seller() != current.seller()) throw conflict();
+            ensureProof(current, proof, draft.buyer());
+            if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM listing_signing_primary_hold WHERE listing_id=?)
+                       OR EXISTS(SELECT 1 FROM listing_signing_registration WHERE draft_id=?)
+                    """, Boolean.class, listing, draft.id()))) throw conflict();
+            var row = new Signing(UUID.randomUUID().toString(), draft.id(), UUID.randomUUID().toString(),
+                    facts.hash(), System.currentTimeMillis());
+            var pair = proof.receipt();
+            try {
+                jdbc.update("""
+                        INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,request_hash,
+                          signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
+                          seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+                        """, row.id(), draft.id(), row.hold(), actor.user(), in.requestId(), row.hash(),
+                        facts.signedMs(), facts.price(), facts.evidence(), pair.buyer().attestationId(),
+                        pair.buyer().identityRevision(), pair.seller().attestationId(), pair.seller().identityRevision(),
+                        row.registered(), PENDING);
+                jdbc.update("""
+                        INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES (?,?,?,?)
+                        """, listing, row.hold(), row.id(), row.registered());
+            } catch (DuplicateKeyException race) {
+                // Covers global request-key races across different listing locks as well as the primary-slot guard.
+                throw conflict();
+            }
+            return signingReceipt(row, draft);
+        }));
+    }
+
+    private static Facts declaration(Submission input, UUID draftId) {
+        if (input == null || !requestId(input.requestId()) || !Boolean.TRUE.equals(input.signedConfirmed())
+                || input.signedAt() == null || input.signedAt().isBefore(Instant.EPOCH) || input.signedAt().isAfter(Instant.now())
+                || input.signedAt().getNano() % 1_000_000 != 0 || input.declaredPriceYuan() == null
+                || input.declaredPriceYuan().scale() < -14 || input.declaredPriceYuan().scale() > 2
+                || input.declaredPriceYuan().signum() <= 0
+                || input.declaredPriceYuan().compareTo(new BigDecimal("99999999999999.99")) > 0
+                || input.evidenceNote() == null || input.evidenceNote().isBlank() || input.evidenceNote().length() > 600) throw invalid();
+        long signedMs = input.signedAt().toEpochMilli();
+        var price = input.declaredPriceYuan().setScale(2, RoundingMode.UNNECESSARY);
+        String evidence = input.evidenceNote().strip();
+        byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(
+                ("listing-signing:v1\n" + draftId + "\n" + signedMs + "\n" + price.toPlainString() + "\n" + evidence)
+                        .getBytes(StandardCharsets.UTF_8)));
+        return new Facts(signedMs, price, evidence, hash);
+    }
+
+    private ListingSigningPrecheckService.Binding lockListing(long id, Actor actor) {
+        var rows = jdbc.query("""
+                SELECT version,owner_customer_id,owner_user_id,broker_id,status,deleted FROM listing_info WHERE id=? FOR UPDATE
+                """, (row, n) -> new ListingRow(row.getObject(1, Long.class), row.getObject(2, Long.class),
+                row.getObject(3, Long.class), row.getObject(4, Long.class), row.getString(5), row.getInt(6)), id);
+        if (rows.isEmpty()) throw denied();
+        var row = rows.get(0);
+        if (row.deleted() != 0 || !"ON_SALE".equals(row.status()) || row.version() == null || row.seller() == null
+                || row.seller() <= 0 || !(row.owner() == null ? Objects.equals(row.broker(), actor.broker())
+                : Objects.equals(row.owner(), actor.user()))) throw denied();
+        return new ListingSigningPrecheckService.Binding(row.version(), row.seller());
+    }
+
+    private static void ensureProof(ListingSigningPrecheckService.Binding current, ListingSigningPrecheckService.CheckedIdentity proof,
+                                    long buyer) {
+        actor(); // Recheck signed operations inside the transaction, after acquiring the listing row.
+        if (!current.equals(proof.binding()) || proof.receipt().buyer().profileId() != buyer
+                || proof.receipt().seller().profileId() != current.seller()) throw conflict();
+        if (Instant.now().getEpochSecond() >= proof.receipt().expiresAtEpochSecond()) throw new AuthzException(AuthzErrorCode.EXPIRED);
+    }
+
+    private Draft draftByRequest(long actor, String id) {
+        return findDraft("actor_user_id=? AND request_id=?", actor, id);
+    }
+
+    private Draft requireDraft(long listing, String id, long actor) {
+        var row = findDraft("actor_user_id=? AND draft_id=? AND listing_id=?", actor, id, listing);
+        if (row == null) throw denied();
+        return row;
+    }
+
+    private Draft findDraft(String where, Object... args) {
+        var rows = jdbc.query("""
+                SELECT draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,actor_user_id,created_ms
+                FROM listing_signing_draft WHERE
+                """ + where, (r, n) -> new Draft(r.getString(1), r.getLong(2), r.getLong(3),
+                r.getLong(4), r.getLong(5), r.getLong(6), r.getLong(7)), args);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private Signing signingByRequest(long actor, String requestId) {
+        var rows = jdbc.query("""
+                SELECT signing_id,draft_id,initial_hold_id,request_hash,registered_ms FROM listing_signing_registration
+                WHERE actor_user_id=? AND request_id=?
+                """, (r, n) -> new Signing(r.getString(1), r.getString(2), r.getString(3), r.getBytes(4), r.getLong(5)), actor, requestId);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private static DraftReceipt replayDraft(Draft row, long listing, ListingSigningPrecheckService.Input in) {
+        actor();
+        if (row.listing() != listing || row.buyer() != in.buyerProfileId() || row.version() != in.expectedVersion()) throw conflict();
+        return draftReceipt(row);
+    }
+
+    private static SigningReceipt replaySubmit(Signing row, Draft draft, byte[] hash) {
+        actor();
+        if (!row.draft().equals(draft.id()) || !MessageDigest.isEqual(row.hash(), hash)) throw conflict();
+        return signingReceipt(row, draft);
+    }
+
+    private static DraftReceipt draftReceipt(Draft row) {
+        return new DraftReceipt(row.id(), row.listing(), row.version(), Instant.ofEpochMilli(row.created()), "DRAFT");
+    }
+    private static SigningReceipt signingReceipt(Signing row, Draft draft) {
+        // Original declaration receipt, not the current business state after a later review or cancellation.
+        return new SigningReceipt(row.id(), draft.id(), draft.listing(), row.hold(), 1, Instant.ofEpochMilli(row.registered()), PENDING);
+    }
+
+    private static Actor actor() {
+        AuthzRequestScope.requireOperation(WRITE);
+        AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
+        AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
+        return new Actor(AuthzRequestScope.actorId(), AuthzRequestScope.requireBrokerIdentity());
+    }
+    private static boolean requestId(String id) { return id != null && id.matches("[A-Za-z0-9._:-]{1,96}"); }
+    private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
+    private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
+    private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+
+    public record Submission(String requestId, Boolean signedConfirmed, Instant signedAt, BigDecimal declaredPriceYuan,
+                             String evidenceNote) {}
+    public record DraftReceipt(String draftId, long listingId, long listingVersion, Instant createdAt, String status) {}
+    public record SigningReceipt(String signingId, String draftId, long listingId, String holdId, long registrationRevision,
+                                 Instant registeredAt, String originalStatus) {}
+    private record Actor(long user, long broker) {}
+    private record Draft(String id, long listing, long version, long buyer, long seller, long actor, long created) {}
+    private record Signing(String id, String draft, String hold, byte[] hash, long registered) {}
+    private record ListingRow(Long version, Long seller, Long owner, Long broker, String status, int deleted) {}
+    private record Facts(long signedMs, BigDecimal price, String evidence, byte[] hash) {}
+}

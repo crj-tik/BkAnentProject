@@ -146,6 +146,40 @@ SQL
     fi
     printf '%s\n' 'Verified MySQL identity revision: ordinary edits unchanged, changed-and-restored role advances twice.'
 fi
+if [ -n "$baseline" ] && grep -Fxq 'listing-primary-signing-20261209-v1' <<<"$expected"; then
+    # Assert the actual MySQL uniqueness boundary with two distinct synthetic buyers, then roll back.
+    primary_slot="$(mysql <<'SQL'
+START TRANSACTION;
+INSERT INTO bk_listing.listing_info(title,address,layout,area,total_price,status,version,owner_customer_id,owner_user_id)
+VALUES ('synthetic primary slot','synthetic address','2BR',70,100,'ON_SALE',1,901,123);
+SET @slot_listing = LAST_INSERT_ID();
+INSERT INTO bk_listing.listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,
+    actor_user_id,broker_id,request_id,created_ms) VALUES
+    ('00000000-0000-4000-8000-000000000001',@slot_listing,1,501,901,123,41,'synthetic-draft-a',1),
+    ('00000000-0000-4000-8000-000000000002',@slot_listing,1,502,901,123,41,'synthetic-draft-b',1);
+INSERT INTO bk_listing.listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,request_hash,
+    signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
+    seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision)
+SELECT CONCAT('00000000-0000-4000-8100-',RIGHT(draft_id,12)),draft_id,CONCAT('00000000-0000-4000-8200-',RIGHT(draft_id,12)),
+    123,CONCAT('synthetic-submit-',RIGHT(draft_id,1)),UNHEX(REPEAT('a',64)),1,100,'synthetic',
+    '00000000-0000-4000-8300-000000000001',0,'00000000-0000-4000-8300-000000000002',0,1,'PENDING_REVIEW',1
+FROM bk_listing.listing_signing_draft WHERE listing_id=@slot_listing;
+INSERT INTO bk_listing.listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms)
+VALUES (@slot_listing,'00000000-0000-4000-8200-000000000001','00000000-0000-4000-8100-000000000001',1);
+INSERT IGNORE INTO bk_listing.listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms)
+VALUES (@slot_listing,'00000000-0000-4000-8200-000000000002','00000000-0000-4000-8100-000000000002',1);
+SELECT ROW_COUNT();
+SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing;
+SQL
+)"
+    if [ "$primary_slot" != "$(printf '0\n1\n0')" ]; then
+        echo 'Primary signing slot did not fence a second buyer on the same listing' >&2
+        exit 1
+    fi
+    printf '%s\n' 'Verified MySQL one primary signing slot across buyers and synthetic rollback.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

@@ -15,6 +15,8 @@ import com.bkanent.listing.service.ListingApplicationService;
 import com.bkanent.listing.service.ListingDelistService;
 import com.bkanent.listing.service.ListingManagementService;
 import com.bkanent.listing.service.ListingOwnerBindingService;
+import com.bkanent.listing.service.ListingSigningPrecheckService;
+import com.bkanent.listing.service.ListingSigningRegistrationService;
 import com.bkanent.listing.source.ListingBusinessSourceService;
 import com.bkanent.listing.source.ListingMarketingCandidateService;
 import org.junit.jupiter.api.Test;
@@ -115,6 +117,8 @@ class ListingComparisonControllerMappingTest {
         @Bean ListingManagementService managementService() { return mock(ListingManagementService.class); }
         @Bean ListingApplicationService applicationService() { return mock(ListingApplicationService.class); }
         @Bean ListingDelistService delistService() { return mock(ListingDelistService.class); }
+        @Bean ListingSigningPrecheckService signingPrecheck() { return mock(ListingSigningPrecheckService.class); }
+        @Bean ListingSigningRegistrationService signingRegistration() { return mock(ListingSigningRegistrationService.class); }
         @Bean ListingOwnerBindingService ownerBindingService() { return mock(ListingOwnerBindingService.class); }
         @Bean ListingRagFacade ragFacade() { return mock(ListingRagFacade.class); }
         @Bean ListingRagGrantService ragGrants() { return mock(ListingRagGrantService.class); }

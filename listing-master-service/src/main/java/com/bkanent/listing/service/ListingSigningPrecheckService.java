@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import com.bkanent.listing.customer.ListingSigningIdentityClient;
+import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -22,6 +23,11 @@ public class ListingSigningPrecheckService {
 
     // Deliberately not cached or wrapped in a repeatable-read transaction: re-read after the network call.
     public Result preview(long listingId, Input in) {
+        var proof = check(listingId, in);
+        return new Result(listingId, proof.binding().version(), "IDENTITIES_PRECHECKED");
+    }
+
+    CheckedIdentity check(long listingId, Input in) {
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
         if (listingId <= 0 || in == null || in.buyerProfileId() == null || in.buyerProfileId() <= 0
@@ -39,10 +45,10 @@ public class ListingSigningPrecheckService {
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
         if (Instant.now().getEpochSecond() >= receipt.expiresAtEpochSecond()) throw new AuthzException(AuthzErrorCode.EXPIRED);
-        return new Result(listingId, first.version(), "IDENTITIES_PRECHECKED");
+        return new CheckedIdentity(first, receipt);
     }
 
-    private Binding current(long id, long actor, long broker) {
+    Binding current(long id, long actor, long broker) {
         var listing = listings.getById(id);
         if (listing == null || !Integer.valueOf(0).equals(listing.getDeleted())
                 || !Objects.equals(listing.getId(), id) || !"ON_SALE".equals(listing.getStatus())
@@ -57,5 +63,6 @@ public class ListingSigningPrecheckService {
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
     public record Input(Long buyerProfileId, Long expectedVersion, String requestId) {}
     public record Result(long listingId, long listingVersion, String status) {}
-    private record Binding(long version, long seller) {}
+    record Binding(long version, long seller) {}
+    record CheckedIdentity(Binding binding, ListingSigningIdentityReceipt receipt) {}
 }
