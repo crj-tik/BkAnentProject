@@ -13,7 +13,9 @@ __pycache__/
 .codex/config.toml
 .codex/config.toml.bak
 
-/runtime-logs/diagnostics/
+# Generated runtime logs and session output
+/runtime-logs/
+logs/
 /derby.log
 /.work/
 
