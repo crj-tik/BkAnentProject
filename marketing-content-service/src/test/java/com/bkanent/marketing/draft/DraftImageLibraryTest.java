@@ -92,6 +92,7 @@ class DraftImageLibraryTest {
     private MockMvc mvc;
     private ImageRef first;
     private byte[] generatedPng;
+    private RootDerivativeGrantService grantService;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -108,7 +109,8 @@ class DraftImageLibraryTest {
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_draft.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_publication.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_edit.sql")),
-                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_parent_binding.sql"))).execute(source);
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_parent_binding.sql")),
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_withdrawal_notice.sql"))).execute(source);
         generatedSource = mock(ReviewedImageArtifacts.class);
         var beans = new StaticListableBeanFactory(Map.of("generatedSource", generatedSource));
         var proxy = new ProxyFactory(new DraftImageLibraryService(jdbc, beans.getBeanProvider(ReviewedImageArtifacts.class)));
@@ -127,7 +129,7 @@ class DraftImageLibraryTest {
         workflowProxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
         var grants = new ProxyFactory(new RootDerivativeGrantService(jdbc, library));
         grants.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
-        var grantService = (RootDerivativeGrantService) grants.getProxy();
+        grantService = (RootDerivativeGrantService) grants.getProxy();
         var derivatives = new ProxyFactory(new RootDerivativeDraftService(jdbc, grantService));
         derivatives.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
         var derivativeDrafts = (RootDerivativeDraftService) derivatives.getProxy();
@@ -715,6 +717,38 @@ class DraftImageLibraryTest {
         assertThat(count("marketing_derivative_root_revocation")).isEqualTo(2);
         assertThat(count("marketing_derivative_parent_binding")).isEqualTo(4);
         assertThat(count("marketing_root_derivative_publication")).isEqualTo(4);
+
+        var noticeQueue = noticeQueue();
+        var rolledBack = new org.springframework.transaction.support.TransactionTemplate(new DataSourceTransactionManager(source))
+                .execute(transaction -> {
+                    var result = noticeQueue.scanPage(1);
+                    transaction.setRollbackOnly();
+                    return result;
+                });
+        assertThat(rolledBack).isNotNull();
+        assertThat(rolledBack.eventId()).isEqualTo(middleReceipt);
+        assertThat(count("marketing_derivative_notice_checkpoint")).isZero();
+        assertThat(count("marketing_derivative_notice_pending")).isZero();
+        assertThat(noticeQueue.scanPage(1).scanned()).isOne();
+        var resumed = noticeQueue(); // No in-memory cursor is retained across workers.
+        drainNoticeQueue(resumed);
+        assertThat(count("marketing_derivative_notice_pending")).isEqualTo(3);
+        assertThat(jdbc.queryForList("""
+                SELECT image_uuid FROM marketing_derivative_notice_pending WHERE revocation_id=? ORDER BY image_uuid
+                """, String.class, middleReceipt)).containsExactlyInAnyOrder(c, d);
+        assertThat(jdbc.queryForList("SELECT image_uuid FROM marketing_derivative_notice_pending WHERE revocation_id=?",
+                String.class, rootReceipt)).containsExactly(b);
+        assertThat(jdbc.queryForObject("SELECT creator_user_id FROM marketing_derivative_notice_pending WHERE image_uuid=?",
+                Long.class, d)).isEqualTo(fourth);
+        assertThat(jdbc.queryForObject("SELECT image_hash FROM marketing_derivative_notice_pending WHERE image_uuid=?",
+                String.class, c)).isEqualTo(hash(cBytes));
+
+        // Even a deliberate checkpoint rewind is idempotent for its exact publication/evidence/recipient.
+        jdbc.update("UPDATE marketing_derivative_notice_checkpoint SET after_image_uuid=NULL,completed=FALSE WHERE revocation_id=?",
+                middleReceipt);
+        drainNoticeQueue(noticeQueue());
+        assertThat(count("marketing_derivative_notice_checkpoint")).isEqualTo(2);
+        assertThat(count("marketing_derivative_notice_pending")).isEqualTo(3);
     }
 
     @Test
@@ -752,6 +786,42 @@ class DraftImageLibraryTest {
         get(base + "/" + last, manager, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.effective").value(true));
         assertThat(count("marketing_derivative_application")).isEqualTo(16);
         assertThat(count("marketing_root_derivative_publication")).isEqualTo(16);
+    }
+
+    @Test
+    void withdrawalWithoutAnAffectedPublicationCompletesScanWithoutNotices() throws Exception {
+        String base = "/marketing/draft-images/derivative-applications";
+        publish(BASE + "/" + first.imageUuid(), first, OWNER).andExpect(status().isOk());
+        scope(BASE + "/" + first.imageUuid(), "STORE", OWNER, STORE).andExpect(status().isOk());
+        String application = responseText(derivativePut(base + "/requests/no-work", MEMBER, STORE, json.createObjectNode()
+                .put("sourceImageUuid", first.imageUuid().toString()).put("requestedUse", "本店培训")), "/data/applicationId");
+        String grant = responseText(derivativePut(base + "/" + application + "/decision", OWNER, STORE,
+                json.createObjectNode().put("decision", "APPROVE")), "/data/grant/grantId");
+        derivativeCreate("/marketing/draft-images/derivative-drafts", "only-private", MEMBER, first, grant,
+                "本店培训", png(0x341211)).andExpect(status().isOk());
+        String event = responseText(call("PUT", base + "/grants/" + grant + "/revocation", OWNER, STORE,
+                List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY), "/data/revocationRef");
+        var queued = noticeQueue().scanPage(1);
+        assertThat(queued.eventId()).isEqualTo(event);
+        assertThat(queued.completed()).isTrue();
+        assertThat(queued.scanned()).isZero();
+        assertThat(queued.queued()).isZero();
+        assertThat(count("marketing_derivative_notice_pending")).isZero();
+    }
+
+    private DerivativeWithdrawalNoticeQueue noticeQueue() {
+        var proxy = new ProxyFactory(new DerivativeWithdrawalNoticeQueue(jdbc, grantService));
+        proxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
+        return (DerivativeWithdrawalNoticeQueue) proxy.getProxy();
+    }
+
+    private void drainNoticeQueue(DerivativeWithdrawalNoticeQueue queue) {
+        for (int i = 0; i < 12; i++) {
+            var result = queue.scanPage(1);
+            assertThat(result.scanned()).isBetween(0, 1);
+            if (result.eventId() == null) return;
+        }
+        throw new AssertionError("Notice scan did not reach the end of the synthetic event ledger");
     }
 
     private String responseText(ResultActions call, String pointer) throws Exception {

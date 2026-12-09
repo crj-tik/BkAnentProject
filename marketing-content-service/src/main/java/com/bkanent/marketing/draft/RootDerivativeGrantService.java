@@ -400,9 +400,14 @@ public class RootDerivativeGrantService {
 
     /** Only this actor's frozen publication can enter the read-only impact projection. */
     Revocation withdrawalImpact(UUID image, UUID publication) {
+        return withdrawalImpactForFrozenCreator(image, publication, actor());
+    }
+
+    /** Internal scanner: creator is taken only from the frozen publication's own stored lineage. */
+    Revocation withdrawalImpactForFrozenCreator(UUID image, UUID publication, long creator) {
         requireTransaction();
         var published = publishedParent(image, publication);
-        if (published.manager() != actor()) throw denied();
+        if (published.manager() != creator) throw denied();
         var path = lineage(published);
         // Verify the immutable positive proof, ignoring withdrawals only for reconstructing history.
         // There is no lock or content mutation in this path; all authoring paths still check live authority.

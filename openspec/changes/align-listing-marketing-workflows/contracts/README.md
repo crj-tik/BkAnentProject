@@ -196,3 +196,5 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 ### 本人已发布衍生成品撤权清单
 
 `GET /marketing/draft-images/derivative-publications/withdrawal-impacts?limit=20&after={nextAfter}` 需要既有签名 `marketing.draft.write.own`。每页扫描当前签名主体最多 50 个已发布成品；游标按成品 UUID 递增，仅是当前位置，不授予访问权限。即便本页 `items` 为空，只要返回 `nextAfter` 就继续；刷新从无游标开始。只返回已证实受影响的本人冻结图版、标题、站内发布引用、首个适用的撤权事件及时间。多次刷新或多个上游相继撤权不制造重复待办；历史无法验证的记录不作为撤权事实，也不代表仍然有权创作。清单是只读证据，不代表已发送通知、已自动下架、已确认外部发布权失效或已移交给现负责人。
+
+- 可选站内通知准备工作器 `marketing.derivative-withdrawal.notice-preparation-enabled` 默认关闭。只为已发布成品的首个真实撤权及固定创作者创建耐久待发任务；签名 Notification 投递未接，不会自动发消息或下架。
