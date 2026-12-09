@@ -42,6 +42,30 @@ class InMemorySessionStreamServiceTest {
         emitter.complete();
     }
 
+    @Test
+    void secondSendToCompletedEmitterUnregistersBeforeServletCallback() {
+        var bus = org.mockito.Mockito.spy(new InMemorySessionEventBus());
+        var audit = mock(SessionEventAuditService.class);
+        when(audit.recordAndEnrich(any())).thenAnswer(invocation -> invocation.getArgument(0));
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var completed = new SseEmitter() {
+            @Override public void send(SseEventBuilder builder) {
+                attempts.incrementAndGet();
+                throw new IllegalStateException("ResponseBodyEmitter has already completed");
+            }
+        };
+        var service = new InMemorySessionStreamService(new LocalSessionEventBus(bus), bus, audit) {
+            @Override SseEmitter createEmitter() { return completed; }
+        };
+        service.subscribe("session-1", "parent-1", null, null);
+        service.publish(event("child-1", "parent-1", 1L, "progress"));
+        service.publish(event("child-1", "parent-1", 2L, "progress"));
+        assertThat(attempts).hasValue(1);
+        org.mockito.Mockito.verify(bus).unregister(org.mockito.ArgumentMatchers.eq("session-1"),
+                org.mockito.ArgumentMatchers.anyString());
+        org.mockito.Mockito.verify(audit, org.mockito.Mockito.times(2)).recordAndEnrich(any());
+    }
+
     private SessionStreamEvent event(String taskId, String parentTaskId, long sequence, String visibility) {
         return new SessionStreamEvent("session-1", taskId, "agent", "agent.delta", "chunk", Map.of(), "trace",
                 sequence, "event-" + sequence, sequence, "child-run", parentTaskId, null,

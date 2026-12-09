@@ -2,15 +2,23 @@ package com.bkanent.agent.workflow;
 
 import com.bkanent.agent.authorization.AgentAuthorizationScope;
 import com.bkanent.agent.authorization.AgentExecutionBindingCoordinator;
+import com.bkanent.agent.controller.AgentController;
+import com.bkanent.agent.controller.AgentPrincipalExceptionHandler;
 import com.bkanent.agent.controller.SupervisedDraftController;
+import com.bkanent.agent.security.AgentPrincipalContext;
+import com.bkanent.agent.stream.SessionStreamService;
 import com.bkanent.agent.controller.SupervisedPublicationController;
 import com.bkanent.agent.memory.MemoryStoreClient;
 import com.bkanent.agent.service.SupervisorGovernanceService;
 import com.bkanent.agent.service.SupervisorSessionOwnershipService;
 import com.bkanent.common.agent.SessionMemoryResponse;
+import com.bkanent.common.agent.SessionStreamEvent;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -32,8 +40,14 @@ final class LocalStudioWorkflowHttp {
     private final ObjectMapper json;
     private final MockMvc mvc;
     private final AgentExecutionBindingCoordinator binding = mock(AgentExecutionBindingCoordinator.class);
+    private final AtomicReference<SseEmitter> subscribed = new AtomicReference<>();
 
     LocalStudioWorkflowHttp(ObjectMapper json, SupervisedDraftCoordinator draft, SupervisedPublicationCoordinator publication) {
+        this(json, draft, publication, null);
+    }
+
+    LocalStudioWorkflowHttp(ObjectMapper json, SupervisedDraftCoordinator draft, SupervisedPublicationCoordinator publication,
+                            SessionStreamService stream) {
         this.json = json;
         var memory = mock(MemoryStoreClient.class);
         when(memory.getSessionMemory(SESSION)).thenReturn(Optional.of(new SessionMemoryResponse(
@@ -42,7 +56,27 @@ final class LocalStudioWorkflowHttp {
         var governance = mock(SupervisorGovernanceService.class);
         Object controller = draft == null ? new SupervisedPublicationController(publication, binding, ownership, governance, json)
                 : new SupervisedDraftController(draft, binding, ownership, governance, json);
-        mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        if (stream == null) {
+            mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        } else {
+            var capture = new SessionStreamService() {
+                @Override public SseEmitter subscribe(String session) {
+                    return subscribe(session, null, null, null);
+                }
+                @Override public SseEmitter subscribe(String session, String task, String cursor, Long sequence) {
+                    var emitter = stream.subscribe(session, task, cursor, sequence);
+                    subscribed.set(emitter);
+                    return emitter;
+                }
+                @Override public void publish(SessionStreamEvent event) { stream.publish(event); }
+            };
+            var principal = mock(AgentPrincipalContext.class);
+            when(principal.userId()).thenAnswer(call -> AgentAuthorizationScope.current().requireActor(null));
+            var streams = new AgentController(null, null, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, capture, null, null, null, principal, ownership);
+            mvc = MockMvcBuilders.standaloneSetup(streams, controller)
+                    .setControllerAdvice(new AgentPrincipalExceptionHandler()).build();
+        }
     }
 
     JsonNode publicationCommand(String run, String request, String operation, JsonNode input) throws Exception {
@@ -84,14 +118,41 @@ final class LocalStudioWorkflowHttp {
         return result.message().path("data");
     }
 
+    SseSubscription openStream(String run, String lastEventId, int expectedHttp) throws Exception {
+        var request = get("/agent/supervisor/stream").param("sessionId", SESSION).param("taskId", run)
+                .accept(MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_JSON);
+        if (lastEventId != null) request.header("Last-Event-ID", lastEventId);
+        attributeAuthorization(request);
+        var exchange = mvc.perform(request).andReturn();
+        var reply = exchange.getResponse();
+        assertThat(reply.getStatus()).isEqualTo(expectedHttp);
+        assertThat(exchange.getRequest().isAsyncStarted()).isEqualTo(expectedHttp == 200);
+        var emitter = subscribed.getAndSet(null);
+        if (expectedHttp == 200) {
+            assertThat(emitter).isNotNull();
+            // MockMvc does not commit a content type on an idle emitter until it emits bytes.
+            if (reply.getContentAsByteArray().length > 0) {
+                assertThat(reply.getContentType()).startsWith(MediaType.TEXT_EVENT_STREAM_VALUE);
+            }
+        } else assertThat(emitter).isNull();
+        return new SseSubscription(reply, emitter);
+    }
+
+    record SseSubscription(MockHttpServletResponse response, SseEmitter emitter) implements AutoCloseable {
+        String body() throws Exception { return response.getContentAsString(java.nio.charset.StandardCharsets.UTF_8); }
+        @Override public void close() { if (emitter != null) emitter.complete(); }
+    }
+
+    private void attributeAuthorization(MockHttpServletRequestBuilder request) {
+        var entry = AgentAuthorizationScope.current();
+        assertThat(entry).isNotNull();
+        request.requestAttr(AgentAuthorizationScope.VERIFIED_ATTRIBUTE, entry)
+                .requestAttr(AgentAuthorizationScope.RESPONSE_ATTRIBUTE, entry.response());
+        if (entry.binding() != null) request.requestAttr(AgentAuthorizationScope.BINDING_ATTRIBUTE, entry.binding());
+    }
+
     private HttpResult response(MockHttpServletRequestBuilder request, boolean signed) throws Exception {
-        if (signed) {
-            var entry = AgentAuthorizationScope.current();
-            assertThat(entry).isNotNull();
-            request.requestAttr(AgentAuthorizationScope.VERIFIED_ATTRIBUTE, entry)
-                    .requestAttr(AgentAuthorizationScope.RESPONSE_ATTRIBUTE, entry.response());
-            if (entry.binding() != null) request.requestAttr(AgentAuthorizationScope.BINDING_ATTRIBUTE, entry.binding());
-        }
+        if (signed) attributeAuthorization(request);
         var reply = mvc.perform(request).andReturn().getResponse();
         return new HttpResult(reply.getStatus(), reply.getHeader("Cache-Control"), json.readTree(reply.getContentAsByteArray()));
     }

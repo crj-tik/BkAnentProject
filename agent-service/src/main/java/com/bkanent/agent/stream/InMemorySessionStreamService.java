@@ -18,6 +18,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.UUID;
 
 @Service
@@ -74,13 +75,12 @@ public class InMemorySessionStreamService implements SessionStreamService {
         Queue<SessionStreamEvent> pendingLiveEvents = new ArrayDeque<>();
         AtomicBoolean replaying = new AtomicBoolean(true);
         AtomicLong lastNotificationAtMs = new AtomicLong(System.currentTimeMillis());
-        ScheduledFuture<?>[] heartbeatRef = new ScheduledFuture<?>[1];
+        var heartbeatRef = new AtomicReference<ScheduledFuture<?>>();
         Runnable cleanup = () -> {
             if (closed.compareAndSet(false, true)) {
                 subscriberRegistry.unregister(sessionId, subscriberId);
-                if (heartbeatRef[0] != null) {
-                    heartbeatRef[0].cancel(false);
-                }
+                var heartbeat = heartbeatRef.getAndSet(null);
+                if (heartbeat != null) heartbeat.cancel(false);
             }
         };
         synchronized (lockForSession(sessionId)) {
@@ -96,23 +96,23 @@ public class InMemorySessionStreamService implements SessionStreamService {
                                 return;
                             }
                             boolean replayComplete = replayPersistedEvents(
-                                    sessionId, taskId, subscriberId, emitter, replayCursor, lastDeliveredSequence, closed);
+                                    sessionId, taskId, emitter, replayCursor, lastDeliveredSequence, closed, cleanup);
                             if (replayComplete && (event.sequence() == null || event.sequence() > replayCursor.get())) {
-                                sendEvent(sessionId, taskId, subscriberId, emitter, event, lastDeliveredSequence, closed);
+                                sendEvent(taskId, emitter, event, lastDeliveredSequence, closed, cleanup);
                             }
                         }
                     });
             synchronized (subscriptionGate) {
-                replayPersistedEvents(sessionId, taskId, subscriberId, emitter,
-                        replayCursor, lastDeliveredSequence, closed);
+                replayPersistedEvents(sessionId, taskId, emitter,
+                        replayCursor, lastDeliveredSequence, closed, cleanup);
                 replaying.set(false);
                 while (!pendingLiveEvents.isEmpty()) {
                     SessionStreamEvent event = pendingLiveEvents.poll();
                     boolean replayComplete = replayPersistedEvents(
-                            sessionId, taskId, subscriberId, emitter, replayCursor, lastDeliveredSequence, closed);
+                            sessionId, taskId, emitter, replayCursor, lastDeliveredSequence, closed, cleanup);
                     if (event != null && replayComplete
                             && (event.sequence() == null || event.sequence() > replayCursor.get())) {
-                        sendEvent(sessionId, taskId, subscriberId, emitter, event, lastDeliveredSequence, closed);
+                        sendEvent(taskId, emitter, event, lastDeliveredSequence, closed, cleanup);
                     }
                 }
             }
@@ -120,18 +120,20 @@ public class InMemorySessionStreamService implements SessionStreamService {
         emitter.onCompletion(cleanup);
         emitter.onTimeout(cleanup);
         emitter.onError(throwable -> cleanup.run());
-        heartbeatRef[0] = heartbeatExecutor.scheduleAtFixedRate(
+        var heartbeat = heartbeatExecutor.scheduleAtFixedRate(
                 () -> {
                     synchronized (subscriptionGate) {
                         long now = System.currentTimeMillis();
                         if (!closed.get() && now - lastNotificationAtMs.get() >= IDLE_REPLAY_INTERVAL_MS) {
-                            replayPersistedEvents(sessionId, taskId, subscriberId, emitter,
-                                    replayCursor, lastDeliveredSequence, closed);
+                            replayPersistedEvents(sessionId, taskId, emitter,
+                                    replayCursor, lastDeliveredSequence, closed, cleanup);
                             lastNotificationAtMs.set(now);
                         }
                     }
                     sendHeartbeat(emitter, cleanup, closed);
                 }, 15, 15, TimeUnit.SECONDS);
+        heartbeatRef.set(heartbeat);
+        if (closed.get()) heartbeat.cancel(false);
         return emitter;
     }
 
@@ -150,11 +152,11 @@ public class InMemorySessionStreamService implements SessionStreamService {
 
     private boolean replayPersistedEvents(String sessionId,
                                          String taskId,
-                                         String subscriberId,
                                          SseEmitter emitter,
                                          AtomicLong replayCursor,
                                          AtomicLong lastDeliveredSequence,
-                                         AtomicBoolean closed) {
+                                         AtomicBoolean closed,
+                                         Runnable cleanup) {
         for (int page = 0; page < MAX_REPLAY_PAGES_PER_PASS && !closed.get(); page++) {
             long cursor = replayCursor.get();
             List<SessionStreamEvent> events = sessionEventAuditService.replay(
@@ -172,7 +174,7 @@ public class InMemorySessionStreamService implements SessionStreamService {
                     replayCursor.set(sequence);
                     advanced = true;
                 }
-                sendEvent(sessionId, taskId, subscriberId, emitter, event, lastDeliveredSequence, closed);
+                sendEvent(taskId, emitter, event, lastDeliveredSequence, closed, cleanup);
             }
             if (events.size() < REPLAY_PAGE_SIZE || !advanced) {
                 return true;
@@ -181,13 +183,12 @@ public class InMemorySessionStreamService implements SessionStreamService {
         return false;
     }
 
-    private void sendEvent(String sessionId,
-                           String taskId,
-                           String subscriberId,
+    private void sendEvent(String taskId,
                            SseEmitter emitter,
                            SessionStreamEvent event,
                            AtomicLong lastDeliveredSequence,
-                           AtomicBoolean closed) {
+                           AtomicBoolean closed,
+                           Runnable cleanup) {
         if (closed.get() || !SessionStreamVisibility.isVisibleToTask(event, taskId)) {
             return;
         }
@@ -207,11 +208,9 @@ public class InMemorySessionStreamService implements SessionStreamService {
                 if (sequence != null && sequence > 0) {
                     lastDeliveredSequence.accumulateAndGet(sequence, Math::max);
                 }
-            } catch (IOException exception) {
-                emitter.completeWithError(exception);
-                if (closed.compareAndSet(false, true)) {
-                    subscriberRegistry.unregister(sessionId, subscriberId);
-                }
+            } catch (IOException | IllegalStateException disconnected) {
+                cleanup.run(); // a completed emitter may throw before the servlet completion callback arrives
+                emitter.completeWithError(disconnected);
             }
         }
     }
@@ -226,9 +225,9 @@ public class InMemorySessionStreamService implements SessionStreamService {
                         .name("heartbeat")
                         .data(Map.of("timestamp", System.currentTimeMillis())));
             }
-        } catch (IOException exception) {
-            emitter.completeWithError(exception);
+        } catch (IOException | IllegalStateException disconnected) {
             cleanup.run();
+            emitter.completeWithError(disconnected);
         }
     }
 

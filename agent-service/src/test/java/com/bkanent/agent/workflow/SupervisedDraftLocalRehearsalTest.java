@@ -135,6 +135,8 @@ public class SupervisedDraftLocalRehearsalTest {
                     rehearsal.committedResponseLossIsRecoverable();
                     rehearsal.saveSubmitRepriceTwiceAndApprove();
                     rehearsal.returnReasonSurvivesPullAndNewRevision();
+                    rehearsal.studioReconnectUsesPersistedEvents(Path.of(arguments[3])
+                            .resolveSibling("20261013_mysql_init_bootstrap.sql"));
                 }
             } finally {
                 db.shutdown();
@@ -707,6 +709,100 @@ public class SupervisedDraftLocalRehearsalTest {
             }
         }
 
+        private void studioReconnectUsesPersistedEvents(Path bootstrap) throws Exception {
+            String run = "studio-recovery-events";
+            var audit = new LocalStudioEventAudit(jdbc, json, bootstrap);
+            var stream = audit.stream();
+            var coordinator = new SupervisedDraftCoordinator(store, canonical, json, transport, stream);
+            Files.createFile(marketing.resolve("drop-save-response"));
+            var unknown = command(coordinator, run, "save-lost", save());
+            assertThat(unknown.path("status").asText()).isEqualTo("RECOVERY_REQUIRED");
+            int storedRevisions = value(marketing, "revision");
+            int outbound = value(marketing, "verifiedTasks");
+            var restartedStream = audit.stream();
+            var restarted = new SupervisedDraftCoordinator(store, canonical, json, transport, restartedStream);
+            var http = new LocalStudioWorkflowHttp(json, restarted, null, restartedStream);
+            String correlation = canonical.hash(canonical.json("fixture Studio read and reconnect"));
+            try (var ignored = authorization.open(run, "read-lost-response", correlation)) {
+                for (int i = 0; i < 2; i++) {
+                    var read = http.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true);
+                    assertThat(read.path("status").asText()).isEqualTo("RECOVERY_REQUIRED");
+                    assertThat(read.path("recoveryRequestId").asText()).isEqualTo("save-lost");
+                }
+                try (var before = http.openStream(run, null, 200)) {
+                    assertThat(before.body()).doesNotContain("supervisor.draft.saved", "supervisor.draft.approved");
+                }
+            }
+            assertThat(auditCursor(run, "supervisor.draft.saved")).isNull();
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(outbound);
+            var foreign = new LocalDraftBoundAuthorization(authority, "43", SESSION,
+                    List.of("marketing.draft.review.own"), Map.of("BROKER", 43L));
+            try (var ignored = foreign.open(run, "read-foreign-run", correlation)) {
+                http.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 404, true);
+                try (var denied = http.openStream(run, null, 403)) {
+                    assertThat(denied.body()).doesNotContain("recoveryRequestId", "supervisor.draft");
+                }
+            }
+
+            var recovered = command(restarted, run, "save-lost", json.createObjectNode().put("type", "RECOVER"));
+            assertThat(recovered.path("status").asText()).isEqualTo("SAVED");
+            assertThat(value(marketing, "revision")).isEqualTo(storedRevisions);
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(outbound + 1);
+            String savedCursor = auditCursor(run, "supervisor.draft.saved");
+            assertThat(savedCursor).isNotBlank();
+            var draft = recovered.path("draft");
+            try (var ignored = authorization.open(run, "stream-before-disconnect", correlation);
+                 var connected = http.openStream(run, null, 200)) {
+                assertThat(connected.body()).contains("event:supervisor.draft.saved", "id:" + savedCursor);
+            } // Close the connection before any further event is committed.
+
+            var waiting = command(restarted, run, "submit-while-disconnected", submit(draft));
+            var approval = approval(restarted, run, waiting);
+            var reconnectStream = audit.stream(); // No connection registry, events or request receipts shared in memory.
+            var reconnect = new SupervisedDraftCoordinator(store, canonical, json, transport, reconnectStream);
+            var reopened = new LocalStudioWorkflowHttp(json, reconnect, null, reconnectStream);
+            String waitCursor = auditCursor(run, "supervisor.draft.waiting_human");
+            assertThat(waitCursor).isNotBlank();
+            try (var ignored = authorization.open(run, "stream-after-disconnect", correlation);
+                 var replay = reopened.openStream(run, savedCursor, 200)) {
+                var body = replay.body();
+                assertThat(body).contains("id:" + waitCursor, "event:supervisor.draft.waiting_human", approval.path("approvalId").asText(),
+                                "\"terminal\":false")
+                        .doesNotContain("event:supervisor.draft.saved", "event:supervisor.draft.approved", "Fixture marketing copy");
+                assertThat(reopened.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true).path("status").asText())
+                        .isEqualTo("WAITING_HUMAN");
+            }
+            assertThat(value(marketing, "revision")).isEqualTo(storedRevisions);
+            int approvals = value(marketing, "approval");
+            var returned = decision(approval, "RETURN_FOR_CHANGES");
+            String privateReason = "Private review details must not travel in SSE.";
+            ((ObjectNode) returned.path("answers")).put("reason", privateReason);
+            var outcome = command(reconnect, run, "return-while-disconnected", returned);
+            assertThat(outcome.path("status").asText()).isEqualTo("FAILED");
+            assertThat(outcome.at("/failure/code").asText()).isEqualTo("DRAFT_RETURNED");
+            assertThat(outcome.at("/failure/returnReason").asText()).isEqualTo(privateReason);
+            int afterDecision = value(marketing, "verifiedTasks");
+            try (var ignored = authorization.open(run, "stream-after-return", correlation);
+                 var replay = reopened.openStream(run, waitCursor, 200)) {
+                assertThat(replay.body()).contains("event:supervisor.draft.failed", "\"terminal\":true")
+                        .doesNotContain("event:supervisor.draft.approved", "event:supervisor.draft.waiting_human", privateReason);
+                var read = reopened.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true);
+                assertThat(read).isEqualTo(outcome);
+                assertThat(reopened.read(LocalStudioWorkflowHttp.APPROVALS, 200, true).path("items")).isEmpty();
+            }
+            assertThat(command(reconnect, run, "return-while-disconnected", returned)).isEqualTo(outcome);
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(afterDecision);
+            assertThat(value(marketing, "approval")).isEqualTo(approvals);
+            assertThat(value(marketing, "revision")).isEqualTo(storedRevisions);
+            assertThat(jdbc.queryForList("SELECT event_type FROM agent_event_audit WHERE task_id=? ORDER BY id", String.class, run))
+                    .containsExactly("supervisor.draft.saved", "supervisor.draft.waiting_human", "supervisor.draft.failed");
+        }
+
+        private String auditCursor(String run, String type) {
+            return jdbc.queryForList("SELECT event_id FROM agent_event_audit WHERE task_id=? AND event_type=? ORDER BY id",
+                    String.class, run, type).stream().findFirst().orElse(null);
+        }
+
         private void assertPriceWait(JsonNode review, String amount) {
             assertThat(review.path("humanAction").asText()).isEqualTo("marketing.resolve-draft-price");
             assertThat(review.at("/view/draftPrice/amount").asText()).isEqualTo("3202500.17");
@@ -725,7 +821,7 @@ public class SupervisedDraftLocalRehearsalTest {
             String digest = canonical.hash(canonical.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", ACTOR,
                     "runId", run, "sessionId", SESSION, "requestId", requestId, "command", command)));
             try (var ignored = authorization.open(run, requestId, digest)) {
-                if (run.startsWith("registered-listing-")) {
+                if (run.startsWith("registered-listing-") || run.startsWith("studio-recovery-")) {
                     return new LocalStudioWorkflowHttp(json, coordinator, null).draftCommand(run, requestId, command);
                 }
                 return coordinator.command(ACTOR, run, SESSION, requestId, command);
