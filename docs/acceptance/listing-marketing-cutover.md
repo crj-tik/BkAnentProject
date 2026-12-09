@@ -23,3 +23,5 @@
 ### 隔离 MySQL 自动演练
 
 `bash scripts/deploy/check-isolated-mysql-init.sh` 使用本次独立 Compose 项目和空卷，随机生成三个测试口令，不映射宿主端口；完成后只移除该临时项目和卷。它核对初始化日志与整个清单，再重启 MySQL 并确认所有已应用版本仍由原台账验证，不重放 SQL。需要 Docker Engine 与 Compose，GitHub 上见 `Isolated MySQL Initialization`。这只覆盖空库和同库重启，不替代旧库升级、应用回退和目标环境验收。
+
+`bash scripts/deploy/check-isolated-mysql-init.sh 21c57086e1ad7dca02f6a3786604b886fbbc5274` 另起临时项目，从该固定历史版本初始化旧库并写入一条合成草稿；候选版本只应用新增迁移。对照升级和重启前后同一草稿、精确价格、版本内容及原迁移签名和时间戳；没有生产数据，也不代表历史应用制品回退已验证。

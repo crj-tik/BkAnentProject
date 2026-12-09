@@ -21,3 +21,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify clean MySQL and restart
         run: bash scripts/deploy/check-isolated-mysql-init.sh
+
+  mysql-upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify historical MySQL upgrade and readback
+        run: bash scripts/deploy/check-isolated-mysql-init.sh 21c57086e1ad7dca02f6a3786604b886fbbc5274
