@@ -1,0 +1,62 @@
+package com.bkanent.listing.a2a;
+
+import com.bkanent.listing.config.ListingAgentProperties;
+import com.bkanent.listing.rag.LocalListingMarketingJourney;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.ToolCallbackProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.function.Supplier;
+
+/** Real signed registration/application/correction and the official point read on the same database. */
+@Configuration(proxyBeanMethods = false)
+@Import(ListingOfficialA2aAgent.class)
+class LocalJourneyListingFixture {
+    @Bean
+    LocalListingMarketingJourney localJourney(@Qualifier("rehearsalWork") Path work) throws Exception {
+        var journey = new LocalListingMarketingJourney();
+        Files.writeString(work.resolve("listing-id"), Long.toString(journey.id()));
+        return journey;
+    }
+
+    @Bean
+    JdbcTemplate rehearsalJdbc(LocalListingMarketingJourney journey) { return journey.database(); }
+
+    @Bean
+    ListingSnapshotWorkflowHandler rehearsalSnapshot(JdbcTemplate jdbc, ObjectMapper json) {
+        return new LocalDraftListingFixture().rehearsalSnapshot(jdbc, json);
+    }
+
+    @Bean
+    ListingAgentProperties rehearsalListingProperties() { return new ListingAgentProperties(); }
+
+    @Bean
+    ToolCallbackProvider listingToolCallbackProvider() { return () -> new ToolCallback[0]; }
+
+    @Bean
+    Runnable rehearsalBeforeRequest(LocalListingMarketingJourney journey, @Qualifier("rehearsalWork") Path work) {
+        return () -> {
+            try {
+                if (Files.deleteIfExists(work.resolve("reprice-through-http"))) journey.reprice();
+            } catch (Exception | AssertionError failed) {
+                org.slf4j.LoggerFactory.getLogger(LocalJourneyListingFixture.class)
+                        .warn("Signed correction failed for the synthetic Listing fixture", failed);
+                throw new IllegalStateException("Signed local Listing correction failed", failed);
+            }
+        };
+    }
+
+    @Bean
+    Supplier<JsonNode> rehearsalEvidence(LocalListingMarketingJourney journey) {
+        return () -> journey.evidence()
+                .put("verifiedTasks", journey.database().queryForObject("SELECT COUNT(*) FROM a2a_task_owner WHERE actor_id=42", Integer.class));
+    }
+}

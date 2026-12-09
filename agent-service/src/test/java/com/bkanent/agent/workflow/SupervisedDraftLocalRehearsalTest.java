@@ -58,15 +58,16 @@ public class SupervisedDraftLocalRehearsalTest {
             processes.createTls();
             var keygen = KeyPairGenerator.getInstance("Ed25519");
             processes.keys(keygen.generateKeyPair(), keygen.generateKeyPair());
-            processes.provider("listing", "listing-master-service", id);
+            String listing = Boolean.getBoolean("localListingJourney") ? "listing-journey" : "listing";
+            processes.provider(listing, "listing-master-service", id);
             processes.provider("marketing", "marketing-content-service", id);
-            var agent = processes.runAgent(Rehearsal.class.getName());
+            var agent = processes.runAgent(Rehearsal.class.getName(), listing);
             boolean completed = agent.waitFor(80, TimeUnit.SECONDS);
             assertThat(completed && agent.exitValue() == 0).withFailMessage(
                     "Fixture failed (%s). Agent:%n%s%nListing:%n%s%nMarketing:%n%s",
                     completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"),
-                    processes.log("listing"), processes.log("marketing")).isTrue();
-            for (String provider : List.of("listing", "marketing")) {
+                    processes.log(listing), processes.log("marketing")).isTrue();
+            for (String provider : List.of(listing, "marketing")) {
                 assertThat(processes.directory.resolve(provider).resolve("error")).doesNotExist();
             }
         }
@@ -84,8 +85,8 @@ public class SupervisedDraftLocalRehearsalTest {
         private SupervisedDraftStore store;
         private OrchestrationStore canonical;
 
-        private Rehearsal(Path work) throws Exception {
-            listing = work.resolve("listing");
+        private Rehearsal(Path work, String listingProvider) throws Exception {
+            listing = work.resolve(listingProvider);
             marketing = work.resolve("marketing");
             String listingEndpoint = LocalDraftProcesses.endpoint(listing);
             String marketingEndpoint = LocalDraftProcesses.endpoint(marketing);
@@ -111,20 +112,74 @@ public class SupervisedDraftLocalRehearsalTest {
         }
 
         public static void main(String[] arguments) throws Exception {
-            if (arguments.length != 1) throw new IllegalArgumentException("Expected rehearsal work directory");
-            var rehearsal = new Rehearsal(Path.of(arguments[0]));
+            if (arguments.length != 2) throw new IllegalArgumentException("Expected rehearsal work directory and Listing provider");
+            var rehearsal = new Rehearsal(Path.of(arguments[0]), arguments[1]);
             var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
                     .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
             try {
                 rehearsal.jdbc = new JdbcTemplate(db);
                 rehearsal.store = new SupervisedDraftStore(rehearsal.jdbc, rehearsal.json, new DataSourceTransactionManager(db));
                 rehearsal.canonical = new OrchestrationStore(rehearsal.jdbc, rehearsal.json);
-                rehearsal.committedResponseLossIsRecoverable();
-                rehearsal.saveSubmitRepriceTwiceAndApprove();
-                rehearsal.returnReasonSurvivesPullAndNewRevision();
+                if ("listing-journey".equals(arguments[1])) {
+                    rehearsal.registeredListingPriceCorrectionFlowsToMarketingApproval();
+                } else {
+                    rehearsal.committedResponseLossIsRecoverable();
+                    rehearsal.saveSubmitRepriceTwiceAndApprove();
+                    rehearsal.returnReasonSurvivesPullAndNewRevision();
+                }
             } finally {
                 db.shutdown();
             }
+        }
+
+        private void registeredListingPriceCorrectionFlowsToMarketingApproval() throws Exception {
+            String run = "registered-listing-draft";
+            String listingId = Files.readString(listing.resolve("listing-id"));
+            var coordinator = coordinator();
+            var create = save(listingId);
+            var saved = command(coordinator, run, "save-registered", create);
+            assertThat(saved.path("status").asText()).isEqualTo("SAVED");
+            var draft = saved.path("draft");
+            assertThat(draft.at("/listingSnapshot/listingRef/sourceId").asText()).isEqualTo(listingId);
+            assertThat(new java.math.BigDecimal(draft.at("/listingSnapshot/askingPrice/amount").asText())).isEqualByComparingTo("3202500.00");
+
+            var waiting = command(coordinator, run, "submit-registered", submit(draft));
+            var firstReview = approval(coordinator, run, waiting);
+            Files.createFile(listing.resolve("reprice-through-http"));
+            var reprice = command(coordinator, run, "approve-prior-price", decision(firstReview, "APPROVE"));
+            var priceReview = approval(coordinator, run, reprice);
+            assertThat(priceReview.path("humanAction").asText()).isEqualTo("marketing.resolve-draft-price");
+            assertThat(new java.math.BigDecimal(priceReview.at("/view/draftPrice/amount").asText())).isEqualByComparingTo("3202500.00");
+            assertThat(priceReview.at("/view/currentListingSnapshot/askingPrice/amount").asText()).isEqualTo("3302500.23");
+            assertThat(priceReview.at("/view/currentListingSnapshot/listingRef/sourceId").asText()).isEqualTo(listingId);
+            assertThat(value(marketing, "approval")).isZero();
+            var retain = decision(priceReview, "KEEP_DRAFT_PRICE");
+            var approved = command(coordinator, run, "retain-noticed-price", retain);
+            assertThat(approved.path("status").asText()).isEqualTo("APPROVED");
+            assertThat(approved.path("draft")).isEqualTo(draft);
+
+            var reopened = coordinator();
+            try (var ignored = authorization.open(run, "refresh-run", canonical.hash(canonical.json("fixture run read")))) {
+                assertThat(reopened.get(ACTOR, run)).isEqualTo(approved);
+            }
+            assertThat(command(reopened, run, "retain-noticed-price", retain)).isEqualTo(approved);
+            assertThat(value(marketing, "approval")).isOne();
+            assertThat(value(marketing, "revision")).isOne();
+            var audit = approvalEvidence(firstReview.path("approvalId").asText());
+            assertThat(audit.path("contentId")).isEqualTo(draft.at("/ref/contentId"));
+            assertThat(audit.at("/listingSnapshot/listingId").asText()).isEqualTo(listingId);
+            assertThat(audit.at("/listingSnapshot/askingPriceYuan").asText()).isEqualTo("3302500.23");
+            var history = evidence(listing);
+            assertThat(history.path("listingId").asText()).isEqualTo(listingId);
+            assertThat(history.path("prices").valueStream().map(JsonNode::asText).toList()).containsExactly("3202500.00", "3302500.23");
+            assertThat(history.path("statuses").valueStream().map(JsonNode::asText).toList()).containsExactly("PENDING_REVIEW", "ON_SALE");
+            assertThat(history.path("approvedApplications").asInt()).isOne();
+            assertThat(history.path("corrections").asInt()).isOne();
+            assertThat(history.path("indexEvents").asInt()).isEqualTo(3);
+            assertThat(history.path("verifiedTasks").asInt()).isEqualTo(3);
+            assertThat(events).extracting(SessionStreamEvent::eventType)
+                    .containsExactly("supervisor.draft.saved", "supervisor.draft.waiting_human", "supervisor.draft.waiting_human",
+                            "supervisor.draft.approved");
         }
 
         private void committedResponseLossIsRecoverable() throws Exception {
@@ -255,11 +310,14 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(events.stream().noneMatch(event -> event.toString().contains(reason))).isTrue();
         }
 
-        private JsonNode save() throws Exception {
-            return json.readTree("""
-                    {"type":"SAVE","title":"Fixture draft","body":"Fixture marketing copy",
-                     "listingRef":{"sourceSystem":"legacy-local","sourceId":"21"}}
-                    """);
+        private JsonNode save() {
+            return save("21");
+        }
+
+        private JsonNode save(String id) {
+            var request = json.createObjectNode().put("type", "SAVE").put("title", "Fixture draft").put("body", "Fixture marketing copy");
+            request.putObject("listingRef").put("sourceSystem", "legacy-local").put("sourceId", id);
+            return request;
         }
 
         private JsonNode submit(JsonNode draft) {

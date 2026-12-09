@@ -58,6 +58,11 @@ public final class LocalDraftProviderFixture {
                 audience = "listing-master-service";
                 configuration = "com.bkanent.listing.a2a.LocalDraftListingFixture";
             }
+            case "listing-journey" -> {
+                audience = "listing-master-service";
+                configuration = "com.bkanent.listing.a2a.LocalJourneyListingFixture";
+                agent = "listing";
+            }
             case "marketing" -> {
                 audience = "marketing-content-service";
                 configuration = "com.bkanent.marketing.a2a.LocalDraftMarketingFixture";
