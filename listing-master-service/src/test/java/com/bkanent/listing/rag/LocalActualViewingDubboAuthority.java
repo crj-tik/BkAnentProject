@@ -1,0 +1,109 @@
+package com.bkanent.listing.rag;
+
+import com.bkanent.common.rpc.ListingActualViewingRpcService;
+import com.bkanent.common.rpc.RagPrincipalRpcService;
+import com.bkanent.listing.config.ListingAuthorizationProperties;
+import com.bkanent.listing.config.ListingRagProperties;
+import com.bkanent.listing.rpc.ListingActualViewingRpcServiceImpl;
+import com.bkanent.listing.service.ListingActualViewingEligibility;
+import com.fasterxml.jackson.databind.JsonNode;
+import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.config.ProtocolConfig;
+import org.apache.dubbo.config.RegistryConfig;
+import org.apache.dubbo.config.ServiceConfig;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+
+/** Test-only, independent provider JVM. Stdin advances the signed Listing business fixture. */
+public final class LocalActualViewingDubboAuthority {
+    private LocalActualViewingDubboAuthority() { }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length != 3) throw new IllegalArgumentException("fixture arguments");
+        var fixture = new ListingSigningRegistrationTest();
+        var service = new ServiceConfig<ListingActualViewingRpcService>();
+        try {
+            fixture.setUp();
+            fixture.createApplications();
+            fixture.registrationSetup();
+            fixture.setupSigning();
+            fixture.insert(12);
+            var registration = fixture.startTradeRehearsal();
+            var authorization = new ListingAuthorizationProperties();
+            authorization.setAuthorityPublicKeys(Map.of("f", args[0]));
+            var caller = new ListingRagProperties.TrustedCaller();
+            caller.setCallerService("customer-service");
+            caller.setSecret(args[1]);
+            var props = new ListingRagProperties();
+            props.setTrustedCallers(Map.of("customer-read-current", caller));
+            var identity = new ListingRagIdentity(props,
+                    new StaticListableBeanFactory().getBeanProvider(RagPrincipalRpcService.class));
+            var app = new ApplicationConfig("actual-viewing-listing-fixture");
+            app.setQosEnable(false);
+            app.setEnableFileCache(false);
+            int port;
+            try (var socket = new ServerSocket(0, 1, InetAddress.getByName("::1"))) {
+                port = socket.getLocalPort();
+            }
+            var protocol = new ProtocolConfig("dubbo", port);
+            protocol.setSerialization("fastjson2ctor");
+            protocol.setPreferSerialization("fastjson2ctor");
+            service.setApplication(app);
+            service.setRegistry(new RegistryConfig("N/A"));
+            service.setProtocol(protocol);
+            service.setScope("remote");
+            service.setInterface(ListingActualViewingRpcService.class);
+            service.setRef(new ListingActualViewingRpcServiceImpl(identity, authorization,
+                    new ListingActualViewingEligibility(fixture.jdbc), fixture.jdbc, fixture.tx.getTransactionManager()));
+            service.export();
+            var url = service.getExportedUrls().stream().filter(item -> "dubbo".equals(item.getProtocol()))
+                    .findFirst().orElseThrow();
+            if (!isLoopback(url.getHost()) || !isLoopback(url.getParameter("bind.ip"))
+                    || url.getPort() != port) throw new IllegalStateException("Fixture must bind only to loopback");
+            signal(args[2], "ready", url.getPort());
+
+            JsonNode approved = null;
+            try (var commands = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+                String command;
+                while ((command = commands.readLine()) != null) {
+                    switch (command) {
+                        case "approve" -> {
+                            if (approved != null) throw new IllegalStateException("Fixture already approved");
+                            approved = fixture.approveTradeRehearsal(registration);
+                            signal(args[2], "approved", fixture.jdbc.queryForObject(
+                                    "SELECT approved_ms FROM listing_signing_approval WHERE listing_id=11", Long.class));
+                        }
+                        case "transfer" -> {
+                            fixture.completeTradeRehearsal(registration, approved);
+                            signal(args[2], "transferred", 1);
+                        }
+                        case "stop" -> { return; }
+                        default -> throw new IllegalArgumentException("Unknown fixture operation");
+                    }
+                }
+            }
+        } finally {
+            try {
+                service.unexport();
+                service.getScopeModel().getApplicationModel().destroy();
+            } finally {
+                fixture.close();
+            }
+        }
+    }
+
+    private static boolean isLoopback(String address) throws java.net.UnknownHostException {
+        return address != null && !address.isBlank() && InetAddress.getByName(address).isLoopbackAddress();
+    }
+
+    private static void signal(String fence, String event, long value) {
+        System.out.printf("%s:%s:%d%n", fence, event, value);
+        System.out.flush();
+    }
+}

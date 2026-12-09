@@ -271,6 +271,55 @@ class CustomerActualViewingTest {
                 ListingActualViewingRpcService.Disposition.BEFORE_SIGNING_APPROVAL);
     }
 
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "actualViewingDubboRehearsal", matches = "true")
+    void signedCustomerWritesTravelAcrossNativeDubboAndObserveSigningAndTransfer(
+            @org.junit.jupiter.api.io.TempDir Path work) throws Exception {
+        jdbc.update("UPDATE customer_listing_inquiry SET listing_id=11 WHERE id=111");
+        jdbc.update("UPDATE customer_listing_inquiry SET listing_id=12 WHERE id=112");
+        try (var authority = ActualViewingDubboRehearsal.start(work, keys, SECRET)) {
+            listingSource = authority.rpc();
+            Instant earlier = Instant.now().minusSeconds(30).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+            String first = timed("before-approval", earlier, "111");
+            String firstId = id(mvc.perform(signed("POST", PATH, first, 21, 41, WRITE))
+                    .andExpect(status().isOk()).andReturn());
+            Instant approved = Instant.ofEpochMilli(authority.step("approve", "approved"));
+            assertThat(approved).isAfter(earlier);
+            mvc.perform(signed("POST", PATH, timed("at-approval", approved, "112,111"), 21, 41, WRITE))
+                    .andExpect(status().isConflict());
+            assertThat(count("trip")).isOne();
+            assertThat(count("item")).isOne();
+            assertThat(authority.step("transfer", "transferred")).isOne();
+
+            String historical = timed("historical", earlier.minusSeconds(5), "111,112");
+            var saved = mvc.perform(signed("POST", PATH, historical, 21, 41, WRITE)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items[0].listingId").value(11))
+                    .andExpect(jsonPath("$.data.items[1].listingId").value(12)).andReturn();
+            String historicalId = id(saved);
+            mvc.perform(signed("POST", PATH, timed("too-late", approved.plusMillis(1), "111"), 21, 41, WRITE))
+                    .andExpect(status().isConflict());
+            assertThat(count("trip")).isEqualTo(2);
+            assertThat(count("item")).isEqualTo(3);
+
+            authority.stop();
+            assertThat(id(mvc.perform(signed("POST", PATH, first, 21, 41, WRITE))
+                    .andExpect(status().isOk()).andReturn())).isEqualTo(firstId);
+            assertThat(id(mvc.perform(signed("POST", PATH, historical, 21, 41, WRITE))
+                    .andExpect(status().isOk()).andReturn())).isEqualTo(historicalId);
+            var reloaded = mvc.perform(signed("GET", PATH + "/" + historicalId, "", 21, 41, READ))
+                    .andExpect(status().isOk()).andReturn();
+            assertThat(data(reloaded)).isEqualTo(data(saved));
+            mvc.perform(signed("POST", PATH, timed("not-written-on-outage", earlier, "111"), 21, 41, WRITE))
+                    .andExpect(status().isServiceUnavailable());
+            assertThat(count("trip")).isEqualTo(2);
+        }
+        System.out.println("ACTUAL_VIEWING_DUBBO_REHEARSAL_OK");
+    }
+
+    private static String timed(String id, Instant occurred, String sources) {
+        return payload(id, sources).replace("2026-12-01T09:00:00Z", occurred.toString());
+    }
+
     private int count(String table) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM customer_actual_viewing_" + table, Integer.class);
     }

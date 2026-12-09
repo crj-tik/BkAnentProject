@@ -2667,3 +2667,12 @@
 **根因**：跨库无法用一个本地事务安全覆盖 RPC；持客户锁去问房源会放大超时，也可能与房源查客户形成反向等待。重新比对源引用防止 RPC 返回时咨询已换房或失效。早前真实发生资格不同于当前预约资格，咨询原版本不是当前 Listing 版本；不得因后续改价或过户抹掉历史，也不能当成到访证据。同一毫秒内待审核验不允许把当前毫秒当历史，依赖房源服务实例时钟同步，回拨和旧签约周期重开需另验。
 
 **代码位置与关联**：`ListingActualViewingRpcServiceImpl`、`ListingActualViewingClient`、`CustomerActualViewingService`，KI-351、LR-279。沿用现有 Customer→Listing 读取密钥，无生产启用或新授权默认值；目标运行环境仍待验。
+
+
+## LR-281 客户实看用原生 Dubbo 联验，区分本地业务验证与上线
+
+**结论**：客户签名 HTTP 测试经真实客户端、原生 Dubbo 和 `fastjson2ctor` 到独立 JVM 的 Listing 服务。该进程走真实签约／过户业务控制器推进数据库，再核验客户入口的精确时间边界和服务停止后的原回执。脚本必须真正运行并得到本轮成功标记。
+
+**根因**：应用层两头各用夹具可以漏掉协议序列化和错误码映射；也不能把 Listing 停止后的重试成功误记成一次新写入。当前 Dubbo 版本会把 IPv4 的回环写法重写成本机非回环地址，本验收明确固定 IPv6 回环并禁用注册中心及 QOS，不需要外部网卡或真实凭证。
+
+**代码位置与关联**：`LocalActualViewingDubboAuthority`、`ActualViewingDubboRehearsal`、`scripts/verification/run-actual-viewing-dubbo-rehearsal.sh`、LR-279／280、KI-351。没有验证 Nacos、真实网关、目标数据库或 Studio。
