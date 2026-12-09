@@ -1057,6 +1057,59 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 admin, actor, HttpMethod.POST);
     }
 
+    @Test
+    void marketingCandidateUsesAuthorityFromTheRealApprovalAndCompletionChainWithoutPrivateEvidence() throws Exception {
+        String path = "/listings/business/v1/marketing-candidates";
+        insert(12);
+        jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=12"); // no transferred fact for the impostor
+        var original = submit("case-chain", 9);
+        assertEquals(List.of("11"), candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"FOR_SALE\"}", "123", List.of("listing.read"))));
+        assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"COMPLETED_CASE\"}", "123", List.of("listing.read"))).isEmpty());
+        var approval = confirmSigning(original, "case-chain-approval");
+        assertTrue(candidateRefs(marketingCandidates(path, "{}", "123", List.of("listing.read"))).isEmpty());
+        var showcase = marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"));
+        assertEquals(List.of("11"), candidateRefs(showcase));
+        assertEquals("ON_SALE", showcase.at("/items/0/listingStatus").asText());
+        assertTrue(showcase.at("/items/0/basisRef").asText().startsWith("signing-approval:"));
+
+        authorizeTransferReviewer(original);
+        transferScope.setCompletionEnabled(true);
+        signing.perform(transfer(original, approval, "case-evidence", 0, "unique protected transfer material",
+                "", "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"COMPLETED_CASE\"}", "123", List.of("listing.read"))).isEmpty());
+        signing.perform(completeTransfer(original, transferReview(original), "case-confirmed", "verified", "774", true, TRANSFER_CONFIRM))
+                .andExpect(status().isOk());
+
+        var claims = "{\"marketingUse\":\"COMPLETED_CASE\",\"includeStatuses\":[\"SOLD\"],\"excludeStatuses\":[\"ON_SALE\"]}";
+        var cases = marketingCandidates(path, claims, "123", List.of("listing.read"));
+        assertEquals(List.of("11"), candidateRefs(cases));
+        assertEquals("SOLD", cases.at("/items/0/listingStatus").asText());
+        assertEquals("listing-v5", cases.at("/items/0/listingVersion").asText());
+        assertTrue(cases.at("/items/0/basisRef").asText().matches("transfer-completion:[a-f0-9]{64}"));
+        assertEquals("2026-12-02T09:00:00Z", cases.at("/items/0/observedAt").asText());
+        assertEquals(cases, marketingCandidates(path, claims, "123", List.of("listing.read")));
+        assertFalse(cases.toString().contains("protected transfer material"));
+        assertFalse(cases.toString().contains(original.path("signingId").asText()));
+        assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"))).isEmpty());
+        assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"COMPLETED_CASE\",\"excludeStatuses\":[\"SOLD\"]}", "123", List.of("listing.read"))).isEmpty());
+        assertTrue(candidateRefs(marketingCandidates(path, claims, "999", List.of("listing.read.all"))).isEmpty());
+        assertTrue(buyerIds().isEmpty());
+        signing.perform(appointment(11, 18, 5, "case-not-available", plannedAt, APPOINTMENT)).andExpect(status().isConflict());
+
+        jdbc.update("UPDATE listing_transfer_completion SET content_digest=? WHERE listing_id=11", new byte[32]);
+        assertTrue(candidateRefs(marketingCandidates(path, claims, "123", List.of("listing.read"))).isEmpty());
+        assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"))).isEmpty());
+    }
+
+    private JsonNode marketingCandidates(String path, String body, String actor, List<String> ops) throws Exception {
+        return accepted(registrationMvc.perform(signedAs(body.getBytes(StandardCharsets.UTF_8), ops, Map.of("BROKER", 41L),
+                path, false, actor, HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+    }
+
+    private static List<String> candidateRefs(JsonNode result) {
+        return result.path("items").valueStream().map(row -> row.at("/listingRef/sourceId").asText()).toList();
+    }
+
     private List<Long> buyerIds() throws Exception {
         var result = registrationMvc.perform(signedAs(new byte[0], List.of("listing.read"), Map.of("BROKER", 41L),
                 "/listings/buyer/search", false, "123", HttpMethod.GET)).andExpect(status().isOk())

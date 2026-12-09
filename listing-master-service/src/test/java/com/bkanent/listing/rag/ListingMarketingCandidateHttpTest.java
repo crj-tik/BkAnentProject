@@ -40,6 +40,12 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
     private static final String CALLER_SECRET = "candidate-test-only-abcdef1234567890";
 
     @BeforeEach void prepareCandidateApi() {
+        for (String name : List.of("signing_approval", "transfer_submission", "transfer_completion")) {
+            var file = java.nio.file.Path.of("sql/migrations/20261209_listing_" + name + ".sql");
+            if (!java.nio.file.Files.isRegularFile(file)) file = java.nio.file.Path.of("..").resolve(file);
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                    new org.springframework.core.io.FileSystemResource(file)).execute(jdbc.getDataSource());
+        }
         var cfg = new MybatisConfiguration();
         cfg.setEnvironment(new Environment("candidate-h2", new SpringManagedTransactionFactory(), jdbc.getDataSource()));
         cfg.addMapper(ListingMapper.class);
@@ -118,7 +124,7 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
         assertThat(query(query.toString(), "123", List.of(READ)).path("items")).isEmpty();
     }
 
-    @Test void cursorCannotBeReusedAcrossActorsQueriesOrAlteredAndTradeUseFailsClosed() throws Exception {
+    @Test void cursorCannotBeReusedAcrossActorsQueriesOrAlteredAndFakeSoldIsNotACompletedCase() throws Exception {
         var first = query("{\"pageSize\":1}", "123", List.of(READ));
         String cursor = first.path("nextCursor").textValue();
         var body = json.createObjectNode().put("pageSize", 1).put("cursor", cursor);
@@ -136,8 +142,9 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
             candidates.perform(request(invalid, "123", List.of(READ))).andExpect(status().isBadRequest());
         }
         candidates.perform(request("{\"marketingUse\":\"COMPLETED_CASE\",\"includeStatuses\":[\"SOLD\"]}", "123", List.of(READ)))
-                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.data").doesNotExist());
-        candidates.perform(request("{\"marketingUse\":\"SHOWCASE\"}", "123", List.of(READ))).andExpect(status().isServiceUnavailable());
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+        candidates.perform(request("{\"marketingUse\":\"SHOWCASE\"}", "123", List.of(READ))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items").isEmpty());
         candidates.perform(request("{\"includeStatuses\":[\"SOLD\"]}", "123", List.of("listing.create"))).andExpect(status().isForbidden());
     }
 
@@ -156,6 +163,64 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
         var readOther = wire("{\"cursor\":\"" + response.nextCursor() + "\",\"pageSize\":2,\"includeStatuses\":[\"ON_SALE\"]}", "124", List.of(READ));
         assertThat(org.junit.jupiter.api.Assertions.assertThrows(RagException.class,
                 () -> rpc.marketingCandidates(readOther, envelope(readOther, "124"))).code()).isEqualTo(RagErrorCode.INVALID_ARGUMENT);
+    }
+
+    @Test void actualTradeScopeAndStatusFilteringPrecedePagingOnSignedRpc() throws Exception {
+        seedApproved(10, 123);
+        seedApproved(13, 124);
+        seedApproved(16, 123);
+        seedApproved(17, 123);
+        String query = "{\"marketingUse\":\"SHOWCASE\",\"includeStatuses\":[\"ON_SALE\",\"SOLD\"],\"excludeStatuses\":[\"SOLD\"],\"pageSize\":1}";
+        var first = wire(query, "123", List.of(READ));
+        var response = rpc.marketingCandidates(first, envelope(first, "123"));
+        assertThat(response.items()).hasSize(1);
+        assertThat(response.items().get(0).listingRef().sourceId()).isEqualTo("10");
+        assertThat(response.items().get(0).basisRef()).matches("signing-approval:[a-f0-9]{64}");
+        assertThat(response.nextCursor()).isNotBlank();
+        var page2 = json.readTree(query).deepCopy();
+        ((ObjectNode)page2).put("cursor", response.nextCursor());
+        assertThat(query(page2.toString(), "123", List.of(READ)).at("/items/0/listingRef/sourceId").asText()).isEqualTo("16");
+        ((ObjectNode)page2).put("marketingUse", "COMPLETED_CASE");
+        candidates.perform(request(page2.toString(), "123", List.of(READ))).andExpect(status().isBadRequest());
+        var all = query("{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read.all"));
+        assertThat(all.path("items").valueStream().map(it -> it.at("/listingRef/sourceId").asText())).containsExactly("10", "16");
+        assertThat(query("{\"marketingUse\":\"SHOWCASE\",\"excludeStatuses\":[\"ON_SALE\"]}", "123", List.of(READ))
+                .path("items")).isEmpty();
+        jdbc.update("UPDATE listing_info SET owner_user_id=999 WHERE id=10");
+        assertThat(query("{\"marketingUse\":\"SHOWCASE\"}", "123", List.of(READ))
+                .path("items").valueStream().map(it -> it.at("/listingRef/sourceId").asText())).containsExactly("16", "17");
+    }
+
+    @Test void nonLocalProviderDoesNotFallBackToLocalTransactionFacts() {
+        var external = org.mockito.Mockito.mock(com.bkanent.listing.source.ListingSourceAdapter.class);
+        var service = new ListingMarketingCandidateService(new ListingBusinessSourceService(external), "");
+        var query = json.createObjectNode().put("marketingUse", "COMPLETED_CASE");
+        var problem = org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.listing.source.ListingBusinessApiException.class,
+                () -> service.search(query, () -> new com.bkanent.listing.source.ListingAccessScope(123, 41L, false)));
+        assertThat(problem.status().value()).isEqualTo(503);
+        org.mockito.Mockito.verifyNoInteractions(external);
+    }
+
+    private void seedApproved(long listing, long actor) {
+        String d = java.util.UUID.randomUUID().toString(), s = java.util.UUID.randomUUID().toString(),
+                h = java.util.UUID.randomUUID().toString(), a = java.util.UUID.randomUUID().toString();
+        byte[] hash = new byte[32];
+        jdbc.update("""
+                INSERT INTO listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,
+                  actor_user_id,broker_id,request_id,created_ms) VALUES (?,?,5,9,901,?,41,?,1)
+                """, d, listing, actor, "draft" + listing);
+        jdbc.update("""
+                INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,
+                  request_hash,signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
+                  seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision)
+                VALUES (?,?,?,?,?,?,1,100,'synthetic',?,1,?,1,1,'APPROVED',2)
+                """, s, d, h, actor, "registration" + listing, hash, d, d);
+        jdbc.update("INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES (?,?,?,1)",listing,h,s);
+        jdbc.update("""
+                INSERT INTO listing_signing_approval(approval_id,listing_id,signing_id,hold_id,actor_user_id,request_id,
+                  request_hash,revision_before,revision_after,facts_revision,listing_version,version_digest,reason,approved_ms)
+                VALUES (?,?,?,?,775,?,?,1,2,1,5,?,'synthetic',2)
+                """, a, listing, s, h, "approve" + listing, hash, hash);
     }
 
     private RagContextAuthorizedMarketingCandidatesRequest wire(String input, String actor, List<String> operations) {

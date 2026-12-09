@@ -78,6 +78,25 @@ class MarketingCandidateHttpTest {
                 .andExpect(jsonPath("$.data.items[0].address").doesNotExist())
                 .andExpect(jsonPath("$.data.nextCursor").value("header.signature"));
 
+        for (String use : List.of("SHOWCASE", "COMPLETED_CASE")) {
+            var tradeQuery = "{\"marketingUse\":\"" + use + "\"}";
+            boolean completed = "COMPLETED_CASE".equals(use);
+            String effectiveStatus = completed ? "SOLD" : "ON_SALE";
+            String basis = (completed ? "transfer-completion:" : "signing-approval:") + "d".repeat(64);
+            doAnswer(call -> {
+                RagContextAuthorizedMarketingCandidatesRequest forwarded = call.getArgument(0);
+                assertThat(forwarded.queryJson()).isEqualTo(tradeQuery);
+                return roundTrip(new ListingMarketingCandidatePage(List.of(new ListingMarketingCandidatePage.Item(
+                        new ListingRef("legacy-local", "10"), effectiveStatus, use, "listing-v8", Instant.EPOCH.toString(), basis)), null),
+                        ListingMarketingCandidatePage.class);
+            }).when(provider).marketingCandidates(any(), any());
+            mvc.perform(signed(authority, tradeQuery, List.of(WRITE, "listing.read")))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].marketingUse").value(use))
+                    .andExpect(jsonPath("$.data.items[0].basisRef").value(basis))
+                    .andExpect(jsonPath("$.data.items[0].listingStatus").value(effectiveStatus))
+                    .andExpect(jsonPath("$.data.items[0].evidenceNote").doesNotExist());
+        }
+
         doThrow(new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE)).when(provider).marketingCandidates(any(), any());
         mvc.perform(signed(authority, "{\"marketingUse\":\"COMPLETED_CASE\"}", List.of(WRITE, "listing.read")))
                 .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.data").doesNotExist());

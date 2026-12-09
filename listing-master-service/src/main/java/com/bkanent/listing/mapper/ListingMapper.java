@@ -3,6 +3,8 @@ package com.bkanent.listing.mapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.bkanent.listing.entity.ListingEntity;
+import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 
 import java.util.Collection;
 import java.util.List;
@@ -23,4 +25,53 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
                 .eq(ListingEntity::getStatus, "ON_SALE")
                 .notExists(APPROVED_PRIMARY_SIGNING));
     }
+
+    @Select("""
+            <script>
+            SELECT l.id AS listingId, l.version AS listingVersion,
+            <choose>
+                <when test="completed">c.completion_id AS basisId, c.transferred_ms AS observedMs</when>
+                <otherwise>a.approval_id AS basisId, a.approved_ms AS observedMs</otherwise>
+            </choose>
+            FROM listing_info l
+            JOIN listing_signing_primary_hold h ON h.listing_id=l.id
+            JOIN listing_signing_registration r ON r.signing_id=h.signing_id AND r.initial_hold_id=h.hold_id
+            JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=l.id AND d.seller_profile_id=l.owner_customer_id
+            JOIN listing_signing_approval a ON a.signing_id=r.signing_id AND a.hold_id=h.hold_id
+                AND a.listing_id=l.id AND a.revision_after=r.registration_revision
+            <if test="completed">
+                JOIN listing_transfer_completion c ON c.listing_id=l.id AND c.signing_id=r.signing_id
+                    AND c.approval_id=a.approval_id AND c.hold_id=h.hold_id AND c.signing_revision=r.registration_revision
+                JOIN listing_transfer_submission s ON s.submission_id=c.submission_id AND s.signing_id=r.signing_id
+                    AND s.listing_id=l.id AND s.approval_id=a.approval_id AND s.hold_id=h.hold_id
+                    AND s.signing_revision=r.registration_revision AND s.evidence_revision=c.evidence_revision
+                    AND s.content_digest=c.content_digest AND s.reported_transfer_ms=c.transferred_ms
+            </if>
+            WHERE l.deleted=0 AND l.version &gt;= 0 AND r.status='APPROVED'
+              AND r.actor_user_id=#{actor} AND d.actor_user_id=#{actor}
+              AND (l.owner_user_id=#{actor}
+                <if test="broker != null">
+                    OR (l.owner_user_id IS NULL AND l.broker_id=#{broker} AND d.broker_id=#{broker})
+                </if>
+              )
+            <choose>
+                <when test="completed">
+                    AND l.status IN ('ON_SALE','SOLD')
+                    AND NOT EXISTS (SELECT 1 FROM listing_transfer_submission newer
+                                    WHERE newer.signing_id=r.signing_id AND newer.evidence_revision &gt; c.evidence_revision)
+                </when>
+                <otherwise>
+                    AND l.status='ON_SALE'
+                    AND NOT EXISTS (SELECT 1 FROM listing_transfer_completion any_completion
+                                    WHERE any_completion.signing_id=r.signing_id)
+                </otherwise>
+            </choose>
+            <if test="afterId != null"> AND l.id &gt; #{afterId} </if>
+            ORDER BY l.id ASC LIMIT #{limit}
+            </script>
+            """)
+    List<TradeCandidate> selectTradeMarketingCandidates(@Param("completed") boolean completed, @Param("afterId") Long afterId,
+                                                        @Param("limit") int limit, @Param("actor") long actor, @Param("broker") Long broker);
+
+    record TradeCandidate(long listingId, long listingVersion, String basisId, long observedMs) { }
 }

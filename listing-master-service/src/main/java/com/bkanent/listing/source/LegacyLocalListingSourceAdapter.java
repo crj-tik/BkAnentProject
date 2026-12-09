@@ -1,7 +1,9 @@
 package com.bkanent.listing.source;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.listing.ListingBusinessSearchRequest;
+import com.bkanent.common.listing.ListingMarketingCandidatePage;
 import com.bkanent.common.listing.ListingDataMode;
 import com.bkanent.common.listing.ListingRef;
 import com.bkanent.common.listing.ListingSnapshotBatchReadItem;
@@ -78,6 +80,8 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
                         .or(legacy -> legacy.isNull(ListingEntity::getAskingPriceYuan)
                                 .gt(ListingEntity::getTotalPrice, 0)));
         requireOnSaleScope(query, scope);
+        query.notExists(ListingMapper.APPROVED_PRIMARY_SIGNING)
+                .notExists("SELECT 1 FROM listing_transfer_completion c WHERE c.listing_id=listing_info.id");
         query.orderByAsc(ListingEntity::getId).last("limit " + (limit + 1));
         var rows = select(query);
         boolean more = rows.size() > limit;
@@ -87,6 +91,29 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
         }).toList();
         return new ListingSourcePage(items, more ? encodeCursor(rows.get(limit - 1).getId()) : null);
     }
+
+    TradeCandidatePage searchTradeMarketingCandidates(boolean completed, String cursor, int limit, ListingAccessScope scope) {
+        List<ListingMapper.TradeCandidate> rows;
+        try {
+            rows = mapper.selectTradeMarketingCandidates(completed, decodeCursor(cursor), limit + 1, scope.actorId(), scope.brokerId());
+        } catch (DataAccessException failure) {
+            throw new ListingSourceUnavailableException();
+        }
+        String use = completed ? "COMPLETED_CASE" : "SHOWCASE";
+        String status = completed ? "SOLD" : "ON_SALE";
+        String prefix = completed ? "transfer-completion:" : "signing-approval:";
+        var items = rows.stream().limit(limit).map(row -> {
+            String version = "listing-v" + row.listingVersion();
+            String digest = AuthzCanonicalHash.bodyHash(String.join("\n", "listing-marketing-trade-candidate:v1",
+                    SOURCE, String.valueOf(row.listingId()), version, use, row.basisId(),
+                    String.valueOf(row.observedMs())).getBytes(StandardCharsets.UTF_8));
+            return new ListingMarketingCandidatePage.Item(new ListingRef(SOURCE, String.valueOf(row.listingId())),
+                    status, use, version, Instant.ofEpochMilli(row.observedMs()).toString(), prefix + digest);
+        }).toList();
+        return new TradeCandidatePage(items, rows.size() > limit ? encodeCursor(rows.get(limit - 1).listingId()) : null);
+    }
+
+    record TradeCandidatePage(List<ListingMarketingCandidatePage.Item> items, String nextCursor) { }
 
     private static LambdaQueryWrapper<ListingEntity> workflowFactsQuery() {
         return new LambdaQueryWrapper<ListingEntity>()

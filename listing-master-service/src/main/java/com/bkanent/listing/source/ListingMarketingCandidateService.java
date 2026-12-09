@@ -59,15 +59,20 @@ public class ListingMarketingCandidateService {
         String binding = "candidate-v1|" + scope.actorId() + "|" + scope.brokerId() + "|" + scope.businessWideRead()
                 + "|" + use + "|" + String.join(",", includes) + "|" + String.join(",", excludes) + "|" + pageSize;
         String cursor = input.has("cursor") ? unwrap(text(input.get("cursor"), 260), binding) : null;
-        if (!"FOR_SALE".equals(use)) throw ListingBusinessApiException.dependencyUnavailable();
-
+        String effective = "COMPLETED_CASE".equals(use) ? "SOLD" : "ON_SALE";
         var result = new ListingMarketingCandidatePage(List.of(), null);
-        // The only eligible status in this lane is ON_SALE; exclusion wins even in overlapping sets.
-        if ((includes.isEmpty() || includes.contains("ON_SALE")) && !excludes.contains("ON_SALE")) {
-            var page = source.searchForSaleMarketingCandidates(cursor, pageSize, scope);
-            result = new ListingMarketingCandidatePage(page.items().stream().map(snapshot -> new ListingMarketingCandidatePage.Item(snapshot.listingRef(), "ON_SALE", use,
-                            snapshot.revision(), snapshot.observedAt().toString(), "listing-snapshot:" + snapshot.contentHash())).toList(),
-                    page.nextCursor() == null ? null : wrap(page.nextCursor(), binding));
+        // Status filters only narrow the purpose-specific eligible set. Exclusion wins on overlap.
+        if ((includes.isEmpty() || includes.contains(effective)) && !excludes.contains(effective)) {
+            if ("FOR_SALE".equals(use)) {
+                var page = source.searchForSaleMarketingCandidates(cursor, pageSize, scope);
+                result = new ListingMarketingCandidatePage(page.items().stream().map(snapshot ->
+                                new ListingMarketingCandidatePage.Item(snapshot.listingRef(), effective, use, snapshot.revision(),
+                                        snapshot.observedAt().toString(), "listing-snapshot:" + snapshot.contentHash())).toList(),
+                        page.nextCursor() == null ? null : wrap(page.nextCursor(), binding));
+            } else {
+                var page = source.searchTradeMarketingCandidates("COMPLETED_CASE".equals(use), cursor, pageSize, scope);
+                result = new ListingMarketingCandidatePage(page.items(), page.nextCursor() == null ? null : wrap(page.nextCursor(), binding));
+            }
         }
         if (!scope.equals(verifiedScope.get())) throw ListingBusinessApiException.authenticationRequired();
         return result;

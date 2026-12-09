@@ -57,6 +57,12 @@ public class ListingBusinessSourceService {
         return call(() -> local.searchForSaleMarketingCandidates(cursor, limit, scope));
     }
 
+    LegacyLocalListingSourceAdapter.TradeCandidatePage searchTradeMarketingCandidates(
+            boolean completed, String cursor, int limit, ListingAccessScope scope) {
+        if (!(source instanceof LegacyLocalListingSourceAdapter local)) throw ListingBusinessApiException.dependencyUnavailable();
+        return call(() -> local.searchTradeMarketingCandidates(completed, cursor, limit, scope));
+    }
+
     public ListingBusinessResponse<ListingSnapshotBatchReadItem> batchRead(ListingSnapshotBatchReadRequest request) {
         return batchRead(request, this::requireReadScope);
     }
