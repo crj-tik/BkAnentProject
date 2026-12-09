@@ -175,3 +175,5 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 若要提交一张图与当前文案供内部去识别复核，从预览响应取 `X-Marketing-Preview-SHA256`。在用户确认后 `POST /marketing/drafts/v2/trade/{draftId}/image-review-packets`，参数 `{requestId,candidateId,revision,contentDigest,previewSha256}`。摘要不同、稿件或图版变化时提示刷新，不自动提交。每个修订只冻结一份包，重复原请求返回原收据。本人可通过 `GET .../image-review-packets/{packetId}` 查看绑定材料，通过其 `/preview` 读取冻结的带标图。该读取不重新渲染或提供原图链接；状态 `PENDING_DEIDENTIFICATION_REVIEW` 不进入纯文案批准且不准发布。
 
 `GET .../image-review-packets/{packetId}/use-status` 返回原包的准确图版和审核状态，并明确 `NO_APPLICABLE_PUBLICATION_RIGHT`：图库、衍生许可、旧在售授权均不能用于该包。发起人有独立审核权限、检查实际图文后，可以 `POST .../image-review-packets/{packetId}/findings` 提交 `{requestId,previewSha256,reason}`：地址定位、人脸或联系方式、原件、组合定位、缺少用权、可售或预约误导，见 API 的 `FindingReason` 固定枚举。不填具体身份或地址，服务端按类别给整改建议。成功回执为 `CHANGES_REQUESTED`，不会生成通过或发布权；改稿后从新包重新开始，不改写历史。
+
+从准确打回开始整改：`POST .../image-review-packets/{packetId}/revisions`，提交 `{requestId,findingId}`。仅本人、原包确有此打回且仍是当前版本时，另存一个只含固定文案的新修订；不传原图、权限声明或自报房源。原包 `use-status` 的 `correction.draftPath` 可找回这次新修订，新稿标记 `correctionOrigin` 并可重新选图送复核或仅提纯文案。打回历史及旧版带标图不改写，复核和发布权限不继承。

@@ -665,6 +665,51 @@ SQL
     [ "$image_finding" = "$(printf '1\n0\n0\n0')" ] || { echo 'Image review finding did not remain an exact private rejection' >&2; exit 1; }
     printf '%s\n' 'Verified image changes request binds the private review packet without creating an approval or publication right.'
 fi
+if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-draft-correction-20261209-v1' <<<"$expected"; then
+    trade_correction="$(mysql <<'SQL'
+START TRANSACTION;
+SET @draft='mtd-00000000-0000-4000-8000-000000000060';
+SET @candidate='mti-00000000-0000-4000-8000-000000000060';
+SET @packet='mtp-00000000-0000-4000-8000-000000000060';
+SET @finding='mtf-00000000-0000-4000-8000-000000000060';
+SET @batch='00000000-0000-4000-8000-000000000061';
+SET @image='00000000-0000-4000-8000-000000000062';
+SET @item='00000000-0000-4000-8000-000000000063';
+SET @basis=CONCAT('signing-approval:',REPEAT('a',64));
+SET @digest=UNHEX(REPEAT('b',64));
+SET @image_hash=REPEAT('e',64);
+SET @bytes=UNHEX(REPEAT('1a',64));
+INSERT INTO bk_marketing.marketing_trade_draft VALUES (@draft,42,'legacy-local','11','SHOWCASE',1);
+INSERT INTO bk_marketing.marketing_trade_draft_revision
+VALUES (@draft,1,42,'finding-draft',UNHEX(REPEAT('c',64)),'legacy-local','11','SHOWCASE','listing-v5',
+    @basis,'internal','synthetic',@digest,1);
+INSERT INTO bk_marketing.marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (@batch,42,11);
+INSERT INTO bk_marketing.marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
+VALUES (@batch,@item,@image,1,@image_hash);
+INSERT INTO bk_marketing.marketing_trade_image_candidate
+VALUES (@candidate,@draft,1,42,'finding-image',UNHEX(REPEAT('d',64)),@digest,@image,1,@image_hash,'SHOWCASE','listing-v5',@basis,2);
+INSERT INTO bk_marketing.marketing_trade_image_review_packet
+VALUES (@packet,@candidate,@draft,1,42,'finding-packet',UNHEX(REPEAT('f',64)),UNHEX(SHA2(@bytes,256)),@bytes,1,3);
+INSERT INTO bk_marketing.marketing_trade_image_finding
+VALUES (@finding,@packet,42,'finding',UNHEX(REPEAT('a',64)),'USAGE_EVIDENCE_MISSING',4);
+UPDATE bk_marketing.marketing_trade_draft SET current_revision=2 WHERE draft_id=@draft AND actor_user_id=42 AND current_revision=1;
+INSERT INTO bk_marketing.marketing_trade_draft_revision
+VALUES (@draft,2,42,'new-edition',UNHEX(REPEAT('a',64)),'legacy-local','11','SHOWCASE','listing-v5',
+    @basis,'internal','synthetic',@digest,5);
+INSERT INTO bk_marketing.marketing_trade_draft_correction VALUES (@draft,2,42,@packet,@finding,1);
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_correction c
+JOIN bk_marketing.marketing_trade_image_finding f ON f.finding_id=c.source_finding_id AND f.actor_user_id=c.actor_user_id
+JOIN bk_marketing.marketing_trade_image_review_packet p ON p.packet_id=c.source_packet_id AND p.packet_id=f.packet_id
+WHERE c.draft_id=@draft AND c.revision=2 AND c.source_revision=1 AND p.revision=1;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_candidate WHERE draft_id=@draft AND revision=2;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_review WHERE draft_id=@draft AND revision=2;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_correction WHERE draft_id=@draft;
+SQL
+)"
+    [ "$trade_correction" = "$(printf '1\n0\n0\n0')" ] || { echo 'Draft remediation did not keep its original finding separate from the new revision' >&2; exit 1; }
+    printf '%s\n' 'Verified trade draft correction links the exact finding without copying images or approvals.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

@@ -44,11 +44,17 @@ public class TradeMarketingImageFindingService {
         var packet = images.readPacket(draftId, packetId);
         var found = jdbc.query(SELECT + " AND f.packet_id=? AND p.draft_id=?", TradeMarketingImageFindingService::row,
                 actor, packetId, draftId).stream().findFirst().map(Stored::receipt).orElse(null);
+        var corrected = jdbc.query("""
+                SELECT c.draft_id,c.revision FROM marketing_trade_draft_correction c
+                WHERE c.actor_user_id=? AND c.draft_id=? AND c.source_packet_id=? AND c.source_finding_id=?
+                """, (r, n) -> new CorrectionRef(r.getLong(2), "/marketing/drafts/v2/trade/" + r.getString(1)
+                        + "/revisions/" + r.getLong(2)), actor, draftId, packetId, found == null ? "" : found.findingId())
+                .stream().findFirst().orElse(null);
         TradeMarketingDraftService.ensureActor(actor);
         // Legacy sales rights and derivative authoring grants bind different operations/assets, never this private packet.
         return new UseStatus(packet.packetId(), packet.revision(), packet.previewSha256(), packet.imageUuid(),
                 packet.imageVersion(), packet.imageHash(), packet.marketingUse(), "NO_APPLICABLE_PUBLICATION_RIGHT",
-                found == null ? "PENDING_DEIDENTIFICATION_REVIEW" : "CHANGES_REQUESTED", found, false);
+                found == null ? "PENDING_DEIDENTIFICATION_REVIEW" : "CHANGES_REQUESTED", found, corrected, false);
     }
 
     public Receipt requestChanges(String draftId, String packetId, FindingRequest input) {
@@ -136,6 +142,7 @@ public class TradeMarketingImageFindingService {
                           boolean publishable) { }
     public record UseStatus(String packetId, long revision, String previewSha256, String imageUuid, long imageVersion,
                             String imageHash, String marketingUse, String publicationStatus, String reviewStatus,
-                            Receipt finding, boolean publishable) { }
+                            Receipt finding, CorrectionRef correction, boolean publishable) { }
+    public record CorrectionRef(long revision, String draftPath) { }
     private record Stored(Receipt receipt, byte[] requestHash) { }
 }

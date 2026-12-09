@@ -26,6 +26,7 @@ public class TradeMarketingDraftController {
     private final TradeMarketingImageCandidateService images;
     private final TradeMarketingImageFindingService findings;
     private final ObjectReader findingReader;
+    private final ObjectReader correctionReader;
     private final ObjectReader imageReader;
     private final ObjectReader packetReader;
     private final ObjectReader inputReader;
@@ -40,6 +41,8 @@ public class TradeMarketingDraftController {
         this.recovery = recovery;
         this.images = images;
         this.findings = findings;
+        this.correctionReader = mapper.readerFor(TradeMarketingDraftService.CorrectionRequest.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.findingReader = mapper.readerFor(TradeMarketingImageFindingService.FindingRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .with(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
@@ -161,6 +164,14 @@ public class TradeMarketingDraftController {
             @RequestBody JsonNode input) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .body(ApiResponse.ok(findings.requestChanges(id, packet, readInput(input, findingReader))));
+    }
+
+    @PostMapping("/{draftId}/image-review-packets/{packetId}/revisions")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.DraftView>> reviseAfterFinding(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "packetId") String packet,
+            @RequestBody JsonNode input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(drafts.reviseFromFinding(id, packet, readInput(input, correctionReader))));
     }
 
     private static ResponseEntity<byte[]> png(TradeMarketingImageCandidateService.Preview preview) {

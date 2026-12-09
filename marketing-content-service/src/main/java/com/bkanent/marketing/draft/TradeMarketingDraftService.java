@@ -34,13 +34,17 @@ public class TradeMarketingDraftService {
     private static final String SHOWCASE = "SHOWCASE";
     private static final String CASE = "COMPLETED_CASE";
     private static final String PREFIX = "mtd-";
-    private static final String ID_PATTERN = "mtd-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+    private static final String UUID_PATTERN = "[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+    private static final String ID_PATTERN = PREFIX + UUID_PATTERN;
     private static final String REVISION_SELECT = """
             SELECT r.draft_id,r.revision,r.source_system,r.source_id,r.marketing_use,r.listing_version,r.basis_ref,
-                   r.title,r.body,r.content_digest,r.saved_ms,r.request_hash, l.legacy_content_id,l.legacy_revision,l.legacy_hash
+                   r.title,r.body,r.content_digest,r.saved_ms,r.request_hash, l.legacy_content_id,l.legacy_revision,l.legacy_hash,
+                   fix.source_packet_id,fix.source_finding_id,fix.source_revision
             FROM marketing_trade_draft_revision r
             JOIN marketing_trade_draft d ON d.draft_id=r.draft_id AND d.actor_user_id=r.actor_user_id
             LEFT JOIN marketing_trade_draft_sale_origin l ON l.draft_id=d.draft_id AND l.actor_user_id=d.actor_user_id
+            LEFT JOIN marketing_trade_draft_correction fix
+              ON fix.draft_id=r.draft_id AND fix.revision=r.revision AND fix.actor_user_id=r.actor_user_id
             """;
 
     private static final String REVIEW_SELECT = """
@@ -72,12 +76,37 @@ public class TradeMarketingDraftService {
     }
 
     public DraftView save(SaveRequest input) {
-        return save(input, null);
+        return save(input, null, null);
     }
 
     public DraftView fromSale(ConvertRequest input) {
         if (input == null || !validSaleOrigin(input.origin())) throw invalid();
-        return save(new SaveRequest(input.requestId(), null, 0L, input.candidate()), input.origin());
+        return save(new SaveRequest(input.requestId(), null, 0L, input.candidate()), input.origin(), null);
+    }
+
+    public DraftView reviseFromFinding(String id, String packetId, CorrectionRequest input) {
+        long actor = actor();
+        if (id == null || !id.matches(ID_PATTERN) || packetId == null || !packetId.matches("mtp-" + UUID_PATTERN)
+                || input == null || !validRequestId(input.requestId())
+                || input.findingId() == null || !input.findingId().matches("mtf-" + UUID_PATTERN)) throw invalid();
+        var source = correctionSource(id, packetId, input.findingId(), actor);
+        var original = read(id, source.origin().revision());
+        var exact = reviewCandidate(original, new SubmitRequest(input.requestId(), source.origin().revision(), source.digest()));
+        return save(new SaveRequest(input.requestId(), id, source.origin().revision(), exact), null, source);
+    }
+
+    private CorrectionSource correctionSource(String id, String packet, String finding, long actor) {
+        var rows = jdbc.query("""
+                SELECT p.revision,c.content_digest
+                FROM marketing_trade_image_finding f
+                JOIN marketing_trade_image_review_packet p ON p.packet_id=f.packet_id AND p.actor_user_id=f.actor_user_id
+                JOIN marketing_trade_image_candidate c ON c.candidate_id=p.candidate_id AND c.draft_id=p.draft_id
+                  AND c.actor_user_id=p.actor_user_id AND c.revision=p.revision
+                WHERE p.draft_id=? AND p.packet_id=? AND f.finding_id=? AND p.actor_user_id=?
+                """, (r, n) -> new CorrectionSource(new CorrectionOrigin(packet, finding, r.getLong(1)),
+                HexFormat.of().formatHex(r.getBytes(2))), id, packet, finding, actor);
+        if (rows.size() != 1) throw denied();
+        return rows.get(0);
     }
 
     static boolean validSaleOrigin(SaleOrigin origin) {
@@ -87,7 +116,7 @@ public class TradeMarketingDraftService {
                 && origin.contentHash() != null && origin.contentHash().matches("[a-f0-9]{64}");
     }
 
-    private DraftView save(SaveRequest input, SaleOrigin origin) {
+    private DraftView save(SaveRequest input, SaleOrigin origin, CorrectionSource correction) {
         long actor = actor();
         if (input == null || input.candidate() == null || !validRequestId(input.requestId()) || input.expectedRevision() == null
                 || input.expectedRevision() == Long.MAX_VALUE
@@ -105,6 +134,10 @@ public class TradeMarketingDraftService {
             requestMaterial = String.join("\n", requestMaterial, "from-sale", origin.contentId(),
                     origin.revision().toString(), origin.contentHash());
         }
+        if (correction != null) {
+            requestMaterial = String.join("\n", requestMaterial, "after-image-finding", correction.origin().packetId(),
+                    correction.origin().findingId(), correction.digest());
+        }
         byte[] hash = bytes(digest(requestMaterial));
         var observed = input.draftId() == null ? null : readHead(input.draftId(), actor, false);
         var previous = byRequest(actor, input.requestId());
@@ -116,10 +149,9 @@ public class TradeMarketingDraftService {
 
         if (origin != null) verifySaleOrigin(origin, exact.listingRef(), actor, false);
 
-        // Network evidence must be obtained before taking a draft database lock. Only a private draft results.
-        var checked = checkCandidate(exact);
-
         try {
+            // Network evidence must be obtained before taking a draft database lock. Only a private draft results.
+            var checked = checkCandidate(exact);
             return Objects.requireNonNull(transaction.execute(tx -> {
                 ensureActor(actor);
                 var head = input.draftId() == null ? null : readHead(input.draftId(), actor, true);
@@ -130,6 +162,12 @@ public class TradeMarketingDraftService {
                 if (head != null) {
                     ensureEditable(head, input);
                     if (head.revision() != input.expectedRevision()) throw conflict();
+                }
+                if (correction != null) {
+                    var current = correctionSource(input.draftId(), correction.origin().packetId(),
+                            correction.origin().findingId(), actor);
+                    if (!correction.equals(current) || !exact.equals(reviewCandidate(read(input.draftId(), null),
+                            new SubmitRequest(input.requestId(), correction.origin().revision(), correction.digest())))) throw conflict();
                 }
                 String id = head == null ? PREFIX + UUID.randomUUID() : input.draftId();
                 long revision = input.expectedRevision() + 1;
@@ -162,14 +200,23 @@ public class TradeMarketingDraftService {
                             VALUES (?,?,?,?,?)
                             """, id, actor, origin.contentId(), origin.revision(), origin.contentHash());
                 }
+                if (correction != null) {
+                    jdbc.update("""
+                            INSERT INTO marketing_trade_draft_correction
+                              (draft_id,revision,actor_user_id,source_packet_id,source_finding_id,source_revision)
+                            VALUES (?,?,?,?,?,?)
+                            """, id, revision, actor, correction.origin().packetId(), correction.origin().findingId(),
+                            correction.origin().revision());
+                }
                 ensureActor(actor);
                 return read(id, revision);
             }));
-        } catch (DuplicateKeyException race) {
-            // A first-save loser rolls back its temporary parent. Return only the committed matching original receipt.
+        } catch (DuplicateKeyException | RagException | AuthzException failure) {
+            // A first-save loser or interrupted authority check may now have a matching original receipt.
             var committed = byRequest(actor, input.requestId());
             if (committed != null) return replay(committed, hash, actor);
-            throw conflict();
+            if (failure instanceof DuplicateKeyException) throw conflict();
+            throw failure;
         }
     }
 
@@ -518,9 +565,11 @@ public class TradeMarketingDraftService {
     private static Stored row(java.sql.ResultSet r, int n) throws java.sql.SQLException {
         String oldId = r.getString(13);
         var origin = oldId == null ? null : new SaleOrigin(oldId, r.getLong(14), r.getString(15));
+        String packetId = r.getString(16);
+        var correction = packetId == null ? null : new CorrectionOrigin(packetId, r.getString(17), r.getLong(18));
         return new Stored(new DraftView(r.getString(1), r.getLong(2), new ListingRef(r.getString(3), r.getString(4)),
                 r.getString(5), r.getString(6), r.getString(7), r.getString(8), r.getString(9),
-                HexFormat.of().formatHex(r.getBytes(10)), Instant.ofEpochMilli(r.getLong(11)), "DRAFT", false, origin), r.getBytes(12));
+                HexFormat.of().formatHex(r.getBytes(10)), Instant.ofEpochMilli(r.getLong(11)), "DRAFT", false, origin, correction), r.getBytes(12));
     }
 
     private static DraftView replay(Stored stored, byte[] hash, long actor) {
@@ -556,10 +605,14 @@ public class TradeMarketingDraftService {
 
     public record SaveRequest(String requestId, String draftId, Long expectedRevision, ListingMarketingCandidateCheckInput candidate) { }
     public record ConvertRequest(String requestId, SaleOrigin origin, ListingMarketingCandidateCheckInput candidate) { }
+    public record CorrectionRequest(String requestId, String findingId) { }
+    public record CorrectionOrigin(String packetId, String findingId, long revision) { }
+    private record CorrectionSource(CorrectionOrigin origin, String digest) { }
     public record SaleOrigin(String contentId, Long revision, String contentHash) { }
     public record DraftView(String draftId, long revision, ListingRef listingRef, String marketingUse, String listingVersion,
                             String basisRef, String title, String body, String contentDigest, Instant savedAt, String status,
-                            boolean publishable, @JsonInclude(JsonInclude.Include.NON_NULL) SaleOrigin saleOrigin) { }
+                            boolean publishable, @JsonInclude(JsonInclude.Include.NON_NULL) SaleOrigin saleOrigin,
+                            @JsonInclude(JsonInclude.Include.NON_NULL) CorrectionOrigin correctionOrigin) { }
     public record SubmitRequest(String requestId, Long revision, String contentDigest) { }
     public record ReviewReceipt(String reviewId, String draftId, long revision, String contentDigest, ListingRef listingRef,
                                 String marketingUse, String listingVersion, String basisRef, String listingStatus,

@@ -85,7 +85,7 @@ class TradeMarketingDraftHttpTest {
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
                 "20261209_marketing_trade_draft_decision.sql", "20261204_marketing_draft_image_candidates.sql",
                 "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
-                "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql", "20261209_marketing_trade_image_finding.sql")) {
+                "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql", "20261209_marketing_trade_image_finding.sql", "20261209_marketing_trade_draft_correction.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -1080,6 +1080,117 @@ class TradeMarketingDraftHttpTest {
 
     private String findingPath(JsonNode receipt) {
         return PATH + "/" + receipt.path("draftId").asText() + "/image-review-packets/" + receipt.path("packetId").asText();
+    }
+
+    @Test
+    void exactFindingStartsANewCleanVersionAndRetainsTheOldPacket() throws Exception {
+        var draft = saved(post(body("correct-image-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var old = freezeForFinding(draft, "correct-old");
+        var finding = recordFinding(old, "correct-finding");
+        String path = findingPath(old);
+        var request = correctionBody("restart", finding.path("findingId").asText());
+        mvc.perform(signed(HttpMethod.POST, path + "/revisions", request, "43", OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, path + "/revisions", correctionBody("wrong-finding", "mtf-" + UUID.randomUUID()), "42", OPS))
+                .andExpect(status().isForbidden());
+        var newDraft = saved(signed(HttpMethod.POST, path + "/revisions", request, "42", OPS));
+        assertEquals(2, newDraft.path("revision").asInt());
+        assertEquals("DRAFT", newDraft.path("status").asText());
+        assertFalse(newDraft.path("publishable").asBoolean(true));
+        assertEquals(finding.path("findingId"), newDraft.at("/correctionOrigin/findingId"));
+        assertEquals(old.path("packetId"), newDraft.at("/correctionOrigin/packetId"));
+        assertEquals(1, newDraft.at("/correctionOrigin/revision").asInt());
+        assertFalse(newDraft.has("imageUuid"));
+        assertFalse(newDraft.has("reviewId"));
+        assertEquals(old, saved(signed(HttpMethod.GET, path, "", "42", OPS)));
+        var oldStatus = saved(signed(HttpMethod.GET, path + "/use-status", "", "42", OPS));
+        assertEquals(2, oldStatus.at("/correction/revision").asInt());
+        assertEquals(finding, oldStatus.path("finding"));
+        assertEquals(newDraft, saved(signed(HttpMethod.GET, oldStatus.at("/correction/draftPath").asText(), "", "42", OPS)));
+        assertEquals(1, count("marketing_trade_image_candidate"));
+        assertEquals(0, count("marketing_trade_draft_review"));
+        var nextPacket = freezeForFinding(newDraft, "correct-replacement");
+        assertNotEquals(old.path("imageUuid"), nextPacket.path("imageUuid"));
+        assertEquals("PENDING_DEIDENTIFICATION_REVIEW", nextPacket.path("status").asText());
+        assertFalse(nextPacket.path("publishable").asBoolean(true));
+        assertEquals(2, count("marketing_trade_image_review_packet"));
+        assertEquals(1, count("marketing_trade_draft_correction"));
+        assertEquals(newDraft, saved(signed(HttpMethod.POST, path + "/revisions", request, "42", OPS)));
+    }
+
+    @Test
+    void authorityLossAndCompetingEditCannotStartARemediationOnTheWrongHead() throws Exception {
+        var draft = saved(post(body("correct-race-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var old = freezeForFinding(draft, "correct-race");
+        var finding = recordFinding(old, "correct-race-finding");
+        String path = findingPath(old) + "/revisions";
+        var input = correctionBody("correct-race-request", finding.path("findingId").asText());
+        doThrow(new RagException(RagErrorCode.FORBIDDEN)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(signed(HttpMethod.POST, path, input, "42", OPS)).andExpect(status().isForbidden());
+        var started = new CountDownLatch(1);
+        var competing = new CountDownLatch(1);
+        doAnswer(call -> {
+            var exact = ((RagContextAuthorizedMarketingCandidateCheckRequest) call.getArgument(0)).input();
+            boolean showcase = "SHOWCASE".equals(exact.marketingUse());
+            if (showcase) {
+                started.countDown();
+                assertTrue(competing.await(5, TimeUnit.SECONDS));
+            }
+            return new ListingMarketingCandidatePage.Item(exact.listingRef(), showcase ? "ON_SALE" : "SOLD",
+                    exact.marketingUse(), exact.expectedListingVersion(), Instant.EPOCH.toString(), exact.expectedBasisRef());
+        }).when(listings).checkMarketingCandidate(any(), any());
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var outdated = pool.submit(() -> mvc.perform(signed(HttpMethod.POST, path, input, "42", OPS))
+                    .andExpect(status().isConflict()).andReturn());
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            var newer = saved(post(body("correct-competing-save", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+            competing.countDown();
+            outdated.get(8, TimeUnit.SECONDS);
+            assertFalse(newer.has("correctionOrigin"));
+            assertEquals(0, count("marketing_trade_draft_correction"));
+        } finally {
+            competing.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void identicalConcurrentCorrectionWritesOneRevisionAndItCanGoToTextOnlyReview() throws Exception {
+        var draft = saved(post(body("correct-parallel-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var old = freezeForFinding(draft, "correct-parallel");
+        var finding = recordFinding(old, "correct-parallel-finding");
+        String path = findingPath(old) + "/revisions";
+        var input = correctionBody("correct-same", finding.path("findingId").asText());
+        var barrier = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            Callable<JsonNode> act = () -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return saved(signed(HttpMethod.POST, path, input, "42", OPS));
+            };
+            var a = pool.submit(act);
+            var b = pool.submit(act);
+            var revised = a.get(12, TimeUnit.SECONDS);
+            assertEquals(revised, b.get(12, TimeUnit.SECONDS));
+            assertEquals(2, count("marketing_trade_draft_revision"));
+            assertEquals(1, count("marketing_trade_draft_correction"));
+            var pending = queued(revised, "correct-submit-text", "42");
+            assertEquals("PENDING_REVIEW", pending.path("status").asText());
+            assertEquals(2, pending.path("revision").asInt());
+            assertFalse(pending.has("imageUuid"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private JsonNode recordFinding(JsonNode packet, String key) throws Exception {
+        return saved(signed(HttpMethod.POST, findingPath(packet) + "/findings",
+                findingInput(key, packet, "USAGE_EVIDENCE_MISSING"), "42", REVIEW_OPS));
+    }
+
+    private String correctionBody(String requestId, String findingId) {
+        return json.createObjectNode().put("requestId", requestId).put("findingId", findingId).toString();
     }
 
     private JsonNode candidateWithValidPng(JsonNode draft, String request) throws Exception {
