@@ -74,16 +74,11 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test \
 | 实际过户确认 | 权威成交事实带真实写入的业务时间，同一房源只允许案例；旧样板的新请求被拒；响应不返回过户材料 |
 | Marketing 刷新与重试 | 同一私有稿能新建案例修订；准确重放和历史 GET 返回原样板，现版 GET 返回案例，只写两个版本，不生成发布批准 |
 
-使用两条命令（第二条需保留第一条生成的 classpath；复跑前删除该次生成文件，不并行使用同一 ID）：
+用同一脚本在本地或仓库质量门槛复跑。脚本使用本次独立 ID 导出 Listing fixture classpath，在同一 Maven reactor 的 Marketing 步骤执行两 JVM 联验；必须出现用例实际通过的标记，缺 fixture 或用例没跑都会失败。退出自动清理本次文件，不占外网端口。
 
 ```bash
-mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl listing-master-service -am test \
-  -Dtest=LocalDraftProviderClasspathTest -Dsurefire.failIfNoSpecifiedTests=false \
-  -DlocalDraftRehearsalId=trade-market-authority
-mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl marketing-content-service -am test \
-  -Dtest=TradeMarketingDraftHttpTest#actualListingApprovalAndTransferDriveTheSameMarketingDraftAcrossProcesses \
-  -Dsurefire.failIfNoSpecifiedTests=false -DtradeMarketingRehearsal=true
-rm -f listing-master-service/target/local-draft-trade-market-authority.classpath
+bash scripts/verification/run-trade-marketing-rehearsal.sh -s .mvn-settings.xml
 ```
 
+基线的负例使用合成签名请求，证明 Listing 拒绝失效测试签名；同一正常签名点查随后成功。CI 中「Rehearse signing, transfer, and Marketing together」只在常规编译/测试之后运行，不使用生产凭据或渠道。
 该用例默认不启动子进程。测试 JVM 动态端口仅绑定 127.0.0.1，结束销毁子进程，使用合成数据和测试签名。不以本结果代替实际登录、真实 Dubbo／网关连线、目标环境迁移回退或渠道发布。

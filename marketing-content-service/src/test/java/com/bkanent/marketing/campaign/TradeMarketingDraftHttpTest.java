@@ -1254,7 +1254,10 @@ class TradeMarketingDraftHttpTest {
     @EnabledIfSystemProperty(named = "tradeMarketingRehearsal", matches = "true")
     void actualListingApprovalAndTransferDriveTheSameMarketingDraftAcrossProcesses(@TempDir Path work) throws Exception {
         Path module = Path.of("../listing-master-service").toRealPath();
-        Path classpath = module.resolve("target/local-draft-trade-market-authority.classpath");
+        String rehearsalId = System.getProperty("localDraftRehearsalId", "trade-market-authority");
+        assertTrue(rehearsalId.matches("[A-Za-z0-9_-]{1,50}"), "Invalid rehearsal fixture ID");
+        Path classpath = module.resolve("target/local-draft-" + rehearsalId + ".classpath");
+        assertTrue(Files.isRegularFile(classpath), "Missing Listing fixture classpath; run the trade marketing rehearsal script");
         String fence = UUID.randomUUID().toString();
         Path portFile = work.resolve("port");
         Path log = work.resolve("listing.log");
@@ -1278,12 +1281,28 @@ class TradeMarketingDraftHttpTest {
             doAnswer(call -> loopback(client, fixture, "/candidates", fence,
                     Map.of("request", call.getArgument(0), "envelope", call.getArgument(1)), ListingMarketingCandidatePage.class))
                     .when(listings).marketingCandidates(any(), any());
-            doAnswer(call -> loopback(client, fixture, "/check", fence,
-                    Map.of("request", call.getArgument(0), "envelope", call.getArgument(1)), ListingMarketingCandidatePage.Item.class))
-                    .when(listings).checkMarketingCandidate(any(), any());
+            var rejectTestSignature = new java.util.concurrent.atomic.AtomicBoolean(false);
+            doAnswer(call -> {
+                Object envelope = call.getArgument(1);
+                if (rejectTestSignature.getAndSet(false)) {
+                    var invalid = (com.fasterxml.jackson.databind.node.ObjectNode) json.valueToTree(envelope);
+                    invalid.put("signature", "invalid-synthetic-signature");
+                    envelope = invalid;
+                }
+                return loopback(client, fixture, "/check", fence,
+                        Map.of("request", call.getArgument(0), "envelope", envelope), ListingMarketingCandidatePage.Item.class);
+            }).when(listings).checkMarketingCandidate(any(), any());
 
             var sale = candidatePage("FOR_SALE", "123").at("/items/0");
             assertEquals("11", sale.at("/listingRef/sourceId").asText());
+            rejectTestSignature.set(true);
+            mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
+                    exactJson(sale).toString(), "123", OPS)).andExpect(status().isUnauthorized());
+            var checkedSale = saved(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
+                    exactJson(sale).toString(), "123", OPS));
+            // Each fresh read has its own observedAt; the verified facts and basis must still match exactly.
+            assertEquals(exactJson(sale), exactJson(checkedSale));
+            assertEquals("ON_SALE", checkedSale.path("listingStatus").asText());
             assertEquals(0, candidatePage("SHOWCASE", "123").path("items").size());
             loopback(client, fixture, "/approve", fence, Map.of(), JsonNode.class);
             assertEquals(0, candidatePage("FOR_SALE", "123").path("items").size());
@@ -1317,6 +1336,7 @@ class TradeMarketingDraftHttpTest {
             assertEquals(current, saved(signed(HttpMethod.GET, PATH + "/" + id, "", "123", OPS)));
             assertEquals(2, count("marketing_trade_draft_revision"));
             assertEquals(0, count("marketing_trade_draft_decision"));
+            System.out.println("TRADE_MARKETING_REHEARSAL_OK");
         } finally {
             if (base != null && process.isAlive()) {
                 try { loopback(client, base, "/stop", fence, Map.of(), JsonNode.class); } catch (Exception ignored) { }

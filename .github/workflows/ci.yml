@@ -38,3 +38,7 @@ jobs:
 
       - name: Compile, test, and package all modules
         run: mvn -B -s .mvn-settings.xml clean package
+
+      - name: Rehearse signing, transfer, and Marketing together
+        timeout-minutes: 10
+        run: bash scripts/verification/run-trade-marketing-rehearsal.sh -s .mvn-settings.xml

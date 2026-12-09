@@ -2642,3 +2642,11 @@
 **根因**：来源和消费方各用固定响应虽能覆盖单元分支，却不能证明签约后拒绝在售、过户后改用案例、身份范围与原稿回读能在同一链路成立。用独立状态与签名边界可检验这些假设，同时不把回环传输或合成审批冒充生产接线。
 
 **代码位置与关联**：`LocalTradeMarketingAuthority`、`TradeMarketingDraftHttpTest.actualListingApprovalAndTransferDriveTheSameMarketingDraftAcrossProcesses`、`docs/acceptance/listing-marketing-journey.md`；LR-261～266、KI-307、主变更 2.4/5.1。未接目标 Auth/Gateway、Studio 网页及渠道。
+
+## LR-278 联验必须有执行证据，不能因条件跳过静默通过
+
+**结论**：质量门槛以同一个独立 ID 在同一 Maven reactor 导出 Listing 子进程 classpath 和运行 Marketing 场景；成功须有该用例完成后的输出标记。fixture 缺失、失效签名未被拒绝、用例跳过或任何命令失败都会令门槛失败。本地命令与 CI 共用入口，仅使用回环和合成数据。
+
+**根因**：日常单测不启动多进程，如果直接依赖默认跳过，构建是绿的却不能证明实际联验运行过。临时文件按本次 ID 清理，减少旧夹具被错当作当前证据。
+
+**代码位置与关联**：`scripts/verification/run-trade-marketing-rehearsal.sh`、`.github/workflows/ci.yml`、LR-277 与主变更 2.4/5.1；生产通道、网关接线与上线仍独立验收。
