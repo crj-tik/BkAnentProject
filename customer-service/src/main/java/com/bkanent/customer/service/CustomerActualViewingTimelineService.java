@@ -14,6 +14,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /** Strictly read-only projection; never makes a second copy of a trip or grants access by linkage alone. */
 @Service
@@ -64,6 +65,46 @@ public class CustomerActualViewingTimelineService {
                 ) eligible
                 """ + tail + " ORDER BY recorded_ms DESC,source_rank DESC,trip_id DESC LIMIT ?",
                 (r, n) -> new Header(r.getString(1), r.getLong(2), r.getLong(3), r.getInt(4)), args.toArray());
+        return project(trips, limit);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Page archivedHistory(UUID temporaryRef, int limit, String after) {
+        requirePermissions();
+        if (limit < 1 || limit > 25) throw invalid();
+        Cursor cursor = parse(after);
+        if (cursor != null && cursor.rank() != 1) throw invalid();
+        long actor = AuthzRequestScope.actorId();
+        long broker = AuthzRequestScope.requireBrokerIdentity();
+        var scope = List.of(temporaryRef.toString(), actor, broker);
+        // Use the formal profile only as a proof guard, never as a read scope for this caller.
+        if (jdbc.queryForList("""
+                SELECT l.temporary_buyer_ref FROM customer_temporary_buyer_link l
+                JOIN customer_temporary_buyer_owner o ON o.buyer_ref=l.temporary_buyer_ref
+                    AND o.owner_user_id=l.owner_user_id AND o.broker_id=l.broker_id
+                JOIN customer_profile p ON p.id=l.formal_profile_id AND p.deleted=0 AND p.profile_type='CUSTOMER'
+                    AND p.identity_revision=l.identity_revision
+                JOIN customer_identity_attestation a ON a.profile_id=p.id AND a.attestation_id=l.identity_attestation_id
+                WHERE l.temporary_buyer_ref=? AND l.owner_user_id=? AND l.broker_id=?
+                """, String.class, scope.toArray()).size() != 1) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        var args = new ArrayList<Object>(scope);
+        String tail = "";
+        if (cursor != null) {
+            tail = " AND (recorded_ms < ? OR (recorded_ms = ? AND trip_id < ?)) ";
+            args.addAll(List.of(cursor.ms(), cursor.ms(), cursor.trip()));
+        }
+        args.add(limit + 1);
+        var trips = jdbc.query("""
+                SELECT trip_id,owner_user_id,recorded_ms FROM customer_temporary_actual_viewing_trip
+                WHERE temporary_buyer_ref=? AND owner_user_id=? AND broker_id=?
+                """ + tail + " ORDER BY recorded_ms DESC,trip_id DESC LIMIT ?",
+                (r, n) -> new Header(r.getString(1), r.getLong(2), r.getLong(3), 1), args.toArray());
+        return project(trips, limit);
+    }
+
+    private Page project(List<Header> trips, int limit) {
         if (trips.isEmpty()) {
             requirePermissions();
             return new Page(List.of(), null);

@@ -2746,3 +2746,11 @@
 **原因与保证**：证件查重与资料授权独立。按临时归属、正式档案、当期证明顺序加锁，检查正式姓名及不可回退的证明版本；只追加归档和回执，不建档、不转移角色、不改历史。同请求重放不重写，内容不一致或旧证明失效时不另建。原正式时间线不因关联而放宽，完整跨经纪人回查另验。
 
 **代码位置与关联**：`CustomerIdentityAttestationService`、`CustomerTemporaryBuyerLinkService`、`CustomerTemporaryBuyerLinkController`、受管迁移 1650、LR-285/286、KI-352；买方任务 1.3、销售任务 1.2。
+
+## LR-290 跨经纪人归档的带看回查仍使用本人临时引用
+
+**结论**：`GET /customers/temporary-buyers/{buyerRef}/archived-viewing-timeline/v1` 校验两个现行读取权限、原登记者和原经纪人、归档与正式证明的精确版本。该入口只投影此临时引用的原始实际带看。正式方原入口不变；归档不授权双方互查。
+
+**原因与保证**：正式人员用于证明约束而不是扩展查询范围。一个只读快照内读取当前证明、固定范围的原行程和原逐套详情；按原登记时间与行程编号分页，原发生时间、反馈和原编号保留，不虚构咨询或计数、不复制。无关联、失效证明、他人引用均默认拒绝，原合法历史入口不受归档失效影响。Listing 预约与预约取消没有通过这个查询投影。
+
+**代码位置与关联**：`CustomerActualViewingTimelineService.archivedHistory`、`CustomerActualViewingTimelineController`、LR-286/289、KI-352、买方 1.3 与销售 1.2。

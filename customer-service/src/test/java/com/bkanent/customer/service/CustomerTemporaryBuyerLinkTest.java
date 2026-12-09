@@ -296,6 +296,53 @@ class CustomerTemporaryBuyerLinkTest {
         assertThat(count("customer_temporary_buyer_link_receipt")).isOne();
     }
 
+    @Test
+    void archivedTimelineIsScopedToOriginalBrokerAndProofAndPagesOriginalTrips() throws Exception {
+        String path = BASE + "/" + other + "/archived-viewing-timeline/v1";
+        String highTrip = "33333333-3333-4333-8333-333333333333";
+        String lowTrip = "22222222-2222-4222-8222-222222222222";
+        for (String trip : List.of(lowTrip, highTrip)) {
+            jdbc.update("INSERT INTO customer_temporary_actual_viewing_trip VALUES (?,?,?,?,?,?,?)",
+                    trip, other, 22, 42, "archive-" + trip, new byte[32], 300L);
+            jdbc.update("""
+                    INSERT INTO customer_temporary_actual_viewing_item
+                        (trip_id,ordinal_no,listing_id,verified_listing_version,occurred_ms,time_basis,liked)
+                    VALUES (?,1,11,5,90,'ON_SALE_AT_CHECK','original feedback')
+                    """, trip);
+        }
+        formalTrip(TRIP, "other-broker-formal", 21, 41, 400);
+        read(path, 22, 42, TIMELINE_GRANTS).andExpect(status().isForbidden());
+        archive(other, form("timeline-archive", NAME, PHONE, DOCUMENT, true, true), 22, 42, ARCHIVE_GRANTS)
+                .andExpect(status().isOk());
+        read(path, 21, 41, TIMELINE_GRANTS).andExpect(status().isForbidden());
+        read(path, 22, 41, TIMELINE_GRANTS).andExpect(status().isForbidden());
+        read(path, 22, 42, ARCHIVE_GRANTS).andExpect(status().isForbidden());
+        var first = read(path + "?limit=1", 22, 42, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items[0].tripId").value(highTrip))
+                .andExpect(jsonPath("$.data.items[0].recordedByUserId").value(22))
+                .andExpect(jsonPath("$.data.items[0].items[0].occurredAt").value(0.09))
+                .andExpect(jsonPath("$.data.items[0].items[0].liked").value("original feedback"))
+                .andExpect(jsonPath("$.data.items[0].items[0].sourceInquiryId").doesNotExist())
+                .andExpect(jsonPath("$.data.nextAfter").value("300~1~" + highTrip)).andReturn();
+        assertThat(first.getResponse().getContentAsString()).doesNotContain("formalBuyerId", "profileId", "attestation", DOCUMENT, TRIP);
+        read(path + "?limit=1&after=300~1~" + highTrip, 22, 42, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].tripId").value(lowTrip))
+                .andExpect(jsonPath("$.data.nextAfter").doesNotExist());
+        read(path + "?after=300~0~" + highTrip, 22, 42, TIMELINE_GRANTS).andExpect(status().isBadRequest());
+        read(TIMELINE, 21, 41, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].tripId").value(TRIP));
+        read(TIMELINE, 22, 42, TIMELINE_GRANTS).andExpect(status().isForbidden());
+        jdbc.update("UPDATE customer_profile SET identity_revision=1 WHERE id=9");
+        read(path, 22, 42, TIMELINE_GRANTS).andExpect(status().isForbidden());
+        attest(9, 21, 41, DOCUMENT);
+        read(path, 22, 42, TIMELINE_GRANTS).andExpect(status().isForbidden());
+        assertThat(count("customer_actual_viewing_trip")).isOne();
+        assertThat(count("customer_temporary_actual_viewing_trip")).isEqualTo(3);
+    }
+
     private static final List<String> ARCHIVE_GRANTS = List.of(CustomerTemporaryBuyerLinkService.RESTRICTED_ARCHIVE,
             CustomerTemporaryBuyerService.READ);
 
