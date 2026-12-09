@@ -11,6 +11,10 @@ import com.bkanent.listing.controller.ListingSigningRegistrationController;
 import com.bkanent.listing.customer.ListingSigningIdentityClient;
 import com.bkanent.listing.service.ListingSigningPrecheckService;
 import com.bkanent.listing.service.ListingSigningRegistrationService;
+import com.bkanent.listing.config.ListingSigningCancellationScopeProperties;
+import com.bkanent.listing.controller.ListingSigningCancellationController;
+import com.bkanent.listing.service.ListingSigningCancellationService;
+import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.FileSystemResource;
@@ -41,19 +45,27 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
             ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION);
     private final ListingSigningIdentityClient signingIdentities = mock(ListingSigningIdentityClient.class);
     private MockMvc signing;
+    private final ListingSigningCancellationScopeProperties cancelScope = new ListingSigningCancellationScopeProperties();
+    private static final List<String> CANCEL = List.of(ListingSigningCancellationService.OPERATION);
+    private static final String WRONG = "00000000-0000-4000-8000-000000000001";
 
     @BeforeEach
     void setupSigning() {
         insert(11);
-        var migration = Path.of("sql/migrations/20261209_listing_primary_signing.sql");
-        if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
-        new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
+        for (String name : List.of("primary_signing", "signing_cancellation")) {
+            var migration = Path.of("sql/migrations/20261209_listing_" + name + ".sql");
+            if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+            new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
+        }
+        cancelScope.setGrants(List.of(new ListingSigningCancellationScopeProperties.ScopeGrant(777, 11, 123L, null)));
         var props = new ListingAuthorizationProperties();
         props.setEnabled(true);
         props.setAuthorityPublicKeys(Map.of(KEY_ID, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
         var precheck = new ListingSigningPrecheckService(domain, signingIdentities);
         var controller = new ListingSigningRegistrationController(new ListingSigningRegistrationService(jdbc, tx.getTransactionManager(), precheck));
-        signing = MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(new AuthzRestExceptionHandler())
+        var cancellation = new ListingSigningCancellationController(
+                new ListingSigningCancellationService(jdbc, tx.getTransactionManager(), cancelScope));
+        signing = MockMvcBuilders.standaloneSetup(controller, cancellation).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
         when(signingIdentities.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Remote proof must precede the database lock");
@@ -144,6 +156,132 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         }
         assertEquals(1, count("registration"));
         assertEquals(1, count("primary_hold"));
+    }
+
+    @Test
+    void cancellationPersistsReasonAndReplaysWithoutReleasingTheNextBuyer() throws Exception {
+        var original = submit("first", 9);
+        var decision = cancellationRequest(11, original, "cancel-original", 1, "synthetic cancellation", true, "777", CANCEL);
+        var receipt = accepted(signing.perform(decision).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals("CANCELLED", receipt.path("status").asText());
+        assertEquals(2, receipt.path("registrationRevision").asLong());
+        assertEquals(original.path("holdId").asText(), receipt.path("releasedHoldId").asText());
+        assertFalse(receipt.toString().contains("synthetic cancellation"));
+        assertEquals(0, count("primary_hold"));
+        assertEquals(1, count("registration"));
+        assertEquals(777, value("SELECT actor_user_id FROM listing_signing_cancellation"));
+        assertEquals("synthetic cancellation", jdbc.queryForObject("SELECT reason FROM listing_signing_cancellation", String.class));
+        assertEquals("CANCELLED", jdbc.queryForObject("SELECT status FROM listing_signing_registration", String.class));
+
+        var next = submit("next", 10);
+        assertEquals(receipt, accepted(signing.perform(cancellationRequest(11, original, "cancel-original",
+                1, "synthetic cancellation", true, "777", CANCEL)).andExpect(status().isOk()).andReturn()));
+        signing.perform(cancellationRequest(11, original, "cancel-original", 1, "changed reason", true, "777", CANCEL))
+                .andExpect(status().isConflict());
+        signing.perform(cancellationRequest(11, original, "different-key", 1, "synthetic cancellation", true, "777", CANCEL))
+                .andExpect(status().isConflict());
+        assertEquals(next.path("holdId").asText(), jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold", String.class));
+        assertEquals(1, count("cancellation"));
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_status_record"));
+    }
+
+    @Test
+    void permissionAndScopeAreIndependentAndRecheckedEvenForReplay() throws Exception {
+        var registration = submit("permissions", 9);
+        signing.perform(cancellationRequest(11, registration, "not-admin", 1, "reason", false, "777", CANCEL))
+                .andExpect(status().isForbidden());
+        signing.perform(cancellationRequest(11, registration, "not-exact", 1, "reason", true, "777", List.of("listing.application.review","listing.write.all")))
+                .andExpect(status().isForbidden());
+        signing.perform(cancellationRequest(11, registration, "not-scoped", 1, "reason", true, "999", CANCEL))
+                .andExpect(status().isForbidden());
+        jdbc.update("UPDATE listing_info SET owner_user_id=124 WHERE id=11");
+        signing.perform(cancellationRequest(11, registration, "transferred", 1, "reason", true, "777", CANCEL))
+                .andExpect(status().isForbidden());
+        assertEquals(1, count("primary_hold"));
+        assertEquals(0, count("cancellation"));
+        jdbc.update("UPDATE listing_info SET owner_user_id=123 WHERE id=11");
+        signing.perform(cancellationRequest(11, registration, "valid", 1, "reason", true, "777", CANCEL))
+                .andExpect(status().isOk());
+        cancelScope.setGrants(List.of());
+        signing.perform(cancellationRequest(11, registration, "valid", 1, "reason", true, "777", CANCEL))
+                .andExpect(status().isForbidden());
+        assertEquals(1, count("cancellation"));
+    }
+
+    @Test
+    void wrongTargetsAndNonPendingLeaveEveryRowAlone() throws Exception {
+        var original = submit("bound", 9);
+        var wrongHold = original.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) wrongHold).put("holdId", WRONG);
+        signing.perform(cancellationRequest(11, wrongHold, "wrong-hold", 1, "reason", true, "777", CANCEL))
+                .andExpect(status().isConflict());
+        var draft = original.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) draft).put("signingId", original.path("draftId").asText());
+        signing.perform(cancellationRequest(11, draft, "draft-is-not-signing", 1, "reason", true, "777", CANCEL))
+                .andExpect(status().isConflict());
+        signing.perform(cancellationRequest(11, original, "outdated", 2, "reason", true, "777", CANCEL))
+                .andExpect(status().isConflict());
+        insert(12);
+        cancelScope.setGrants(List.of(new ListingSigningCancellationScopeProperties.ScopeGrant(777, 11, 123L, null),
+                new ListingSigningCancellationScopeProperties.ScopeGrant(777, 12, 123L, null)));
+        signing.perform(cancellationRequest(12, original, "wrong-listing", 1, "reason", true, "777", CANCEL))
+                .andExpect(status().isConflict());
+        jdbc.update("UPDATE listing_signing_registration SET status='COMPLETED'");
+        signing.perform(cancellationRequest(11, original, "already-completed", 1, "reason", true, "777", CANCEL))
+                .andExpect(status().isConflict());
+        assertEquals(1, count("primary_hold"));
+        assertEquals(0, count("cancellation"));
+        assertEquals(1, value("SELECT registration_revision FROM listing_signing_registration"));
+    }
+
+    @Test
+    void missingExactActiveHoldRollsBackRegistrationUpdate() throws Exception {
+        var original = submit("no-active", 9);
+        jdbc.update("UPDATE listing_signing_primary_hold SET hold_id=?", WRONG);
+        signing.perform(cancellationRequest(11, original, "no-active", 1, "reason", true, "777", CANCEL))
+                .andExpect(status().isConflict());
+        assertEquals("PENDING_REVIEW", jdbc.queryForObject("SELECT status FROM listing_signing_registration", String.class));
+        assertEquals(1, value("SELECT registration_revision FROM listing_signing_registration"));
+        assertEquals(WRONG, jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold", String.class));
+        assertEquals(0, count("cancellation"));
+    }
+
+    @Test
+    void twoConcurrentIdenticalDecisionsReturnExactlyOneStoredReceipt() throws Exception {
+        var starting = submit("cancel-race", 9);
+        var barrier = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Callable<JsonNode> cancel = () -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return accepted(signing.perform(cancellationRequest(11, starting, "same-decision",
+                        1, "reason", true, "777", CANCEL)).andExpect(status().isOk()).andReturn());
+            };
+            var a = pool.submit(cancel);
+            var b = pool.submit(cancel);
+            assertEquals(a.get(12, TimeUnit.SECONDS), b.get(12, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+        assertEquals(0, count("primary_hold"));
+        assertEquals(1, count("cancellation"));
+        assertEquals(2, value("SELECT registration_revision FROM listing_signing_registration"));
+    }
+
+    private JsonNode submit(String key, long buyer) throws Exception {
+        var id = draft(key + "-draft", buyer);
+        return accepted(signing.perform(signedSubmission(id, declaration(key + "-submit", "320.25")))
+                .andExpect(status().isOk()).andReturn());
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder cancellationRequest(long listing,
+            JsonNode registration, String requestId, long revision, String reason, boolean admin, String actor, List<String> ops) throws Exception {
+        String path = "/listings/" + listing + "/signing/registrations/" + registration.path("signingId").asText() + "/cancel";
+        byte[] body = json.writeValueAsBytes(Map.of("requestId", requestId, "holdId", registration.path("holdId").asText(),
+                "expectedRegistrationRevision", revision, "reason", reason));
+        return signedAs(body, ops, Map.of("BROKER", 41L, "STORE", 8L), path, admin, actor, HttpMethod.POST);
     }
 
     private String draft(String requestId, long buyer) throws Exception {

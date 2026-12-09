@@ -148,7 +148,13 @@ SQL
 fi
 if [ -n "$baseline" ] && grep -Fxq 'listing-primary-signing-20261209-v1' <<<"$expected"; then
     # Assert the actual MySQL uniqueness boundary with two distinct synthetic buyers, then roll back.
-    primary_slot="$(mysql <<'SQL'
+    cancel_probe=false
+    if grep -Fxq 'listing-signing-cancellation-20261209-v1' <<<"$expected"; then
+        cancel_probe=true
+    fi
+    primary_slot="$(
+    {
+        cat <<'SQL'
 START TRANSACTION;
 INSERT INTO bk_listing.listing_info(title,address,layout,area,total_price,status,version,owner_customer_id,owner_user_id)
 VALUES ('synthetic primary slot','synthetic address','2BR',70,100,'ON_SALE',1,901,123);
@@ -170,15 +176,54 @@ INSERT IGNORE INTO bk_listing.listing_signing_primary_hold(listing_id,hold_id,si
 VALUES (@slot_listing,'00000000-0000-4000-8200-000000000002','00000000-0000-4000-8100-000000000002',1);
 SELECT ROW_COUNT();
 SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing;
+SQL
+        if $cancel_probe; then
+            cat <<'SQL'
+SET @old_signing='00000000-0000-4000-8100-000000000001';
+SET @old_hold='00000000-0000-4000-8200-000000000001';
+SELECT id INTO @locked_listing FROM bk_listing.listing_info WHERE id=@slot_listing FOR UPDATE;
+UPDATE bk_listing.listing_signing_registration SET status='CANCELLED', registration_revision=2
+WHERE signing_id=@old_signing AND initial_hold_id=@old_hold AND registration_revision=1 AND status='PENDING_REVIEW'
+AND draft_id IN (SELECT draft_id FROM bk_listing.listing_signing_draft WHERE listing_id=@slot_listing);
+SELECT ROW_COUNT();
+DELETE FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing AND signing_id=@old_signing AND hold_id=@old_hold;
+SELECT ROW_COUNT();
+INSERT INTO bk_listing.listing_signing_cancellation(cancellation_id,listing_id,signing_id,released_hold_id,
+    actor_user_id,request_id,request_hash,reason,revision_before,revision_after,cancelled_ms)
+VALUES ('00000000-0000-4000-8400-000000000001',@slot_listing,@old_signing,@old_hold,777,'synthetic-cancel',
+    UNHEX(REPEAT('b',64)),'synthetic',1,2,2);
+INSERT INTO bk_listing.listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms)
+VALUES (@slot_listing,'00000000-0000-4000-8200-000000000002','00000000-0000-4000-8100-000000000002',3);
+DELETE FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing AND signing_id=@old_signing AND hold_id=@old_hold;
+SELECT ROW_COUNT();
+SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing
+    AND signing_id='00000000-0000-4000-8100-000000000002';
+SELECT revision_after FROM bk_listing.listing_signing_cancellation WHERE listing_id=@slot_listing AND signing_id=@old_signing;
+SQL
+        fi
+        cat <<'SQL'
 ROLLBACK;
 SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing;
 SQL
+        if $cancel_probe; then
+            cat <<'SQL'
+SELECT COUNT(*) FROM bk_listing.listing_signing_cancellation WHERE listing_id=@slot_listing;
+SQL
+        fi
+    } | mysql
 )"
-    if [ "$primary_slot" != "$(printf '0\n1\n0')" ]; then
-        echo 'Primary signing slot did not fence a second buyer on the same listing' >&2
+    expected_primary_slot="$(printf '0\n1\n0')"
+    if $cancel_probe; then
+        expected_primary_slot="$(printf '0\n1\n1\n1\n0\n1\n2\n0\n0')"
+    fi
+    if [ "$primary_slot" != "$expected_primary_slot" ]; then
+        echo 'MySQL primary signing guard, exact cancellation, or rollback did not hold' >&2
         exit 1
     fi
     printf '%s\n' 'Verified MySQL one primary signing slot across buyers and synthetic rollback.'
+    if $cancel_probe; then
+        printf '%s\n' 'Verified exact primary signing cancellation protects the later slot and rolls back synthetic writes.'
+    fi
 fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
