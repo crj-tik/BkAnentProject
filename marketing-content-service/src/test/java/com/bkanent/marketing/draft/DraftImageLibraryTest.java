@@ -1013,6 +1013,11 @@ class DraftImageLibraryTest {
         call("GET", state, MEMBER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
                 .andExpect(jsonPath("$.data").value("CURRENT"));
         publish(imagePath, second, OWNER).andExpect(status().isOk());
+        var pendingRef = new DraftImageCandidateLedger.DraftRef(id, 1, draftHash);
+        selectionUpdate(MEMBER, STORE, pendingRef, reviewPermission).andExpect(status().isForbidden());
+        selectionUpdate(MEMBER, STORE, pendingRef, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("UPDATE_AVAILABLE"))
+                .andExpect(jsonPath("$.data.currentAssets[0].version").value(2));
         for (int read = 0; read < 2; read++) {
             call("GET", state, MEMBER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("UPDATE_AVAILABLE"));
@@ -1046,17 +1051,42 @@ class DraftImageLibraryTest {
         String path = BASE + "/" + first.imageUuid();
         publish(path, first, OWNER).andExpect(status().isOk());
         scope(path, "STORE", OWNER, STORE).andExpect(status().isOk());
+        selectionUpdate(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("NO_SELECTION"))
+                .andExpect(jsonPath("$.data.currentAssets").isEmpty());
         select(OWNER, STORE, ownerDraft.contentId(), hash, first).andExpect(status().isOk());
         select(MEMBER, STORE, memberDraft.contentId(), hash, first).andExpect(status().isOk());
         byte[] edited = png(0x2aaabb);
         var second = new ImageRef(first.imageUuid(), 2, hash(edited));
         save(path, first, edited, OWNER).andExpect(status().isOk());
+        selectionUpdate(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("CURRENT"))
+                .andExpect(jsonPath("$.data.currentAssets").isEmpty());
         refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.draft.revision").value(1))
                 .andExpect(jsonPath("$.data.selectedAssets[0].version").value(1));
         assertThat(count("marketing_workflow_draft_revision")).isEqualTo(2);
 
         publish(path, second, OWNER).andExpect(status().isOk());
+        for (int read = 0; read < 2; read++) {
+            for (var draft : List.of(ownerDraft, memberDraft)) {
+                long reader = draft == ownerDraft ? OWNER : MEMBER;
+                selectionUpdate(reader, STORE, draft, List.of(WRITE)).andExpect(status().isOk())
+                        .andExpect(header().string("Cache-Control", "no-store"))
+                        .andExpect(jsonPath("$.data.state").value("UPDATE_AVAILABLE"))
+                        .andExpect(jsonPath("$.data.currentAssets.length()").value(1))
+                        .andExpect(jsonPath("$.data.currentAssets[0].imageUuid").value(first.imageUuid().toString()))
+                        .andExpect(jsonPath("$.data.currentAssets[0].version").value(2))
+                        .andExpect(jsonPath("$.data.currentAssets[0].contentHash").value(second.contentHash()));
+            }
+        }
+        selectionUpdate(MEMBER, STORE, ownerDraft, List.of(WRITE)).andExpect(status().isForbidden());
+        selectionUpdate(MEMBER, STORE, memberDraft, List.of()).andExpect(status().isForbidden());
+        selectionUpdate(MEMBER, OTHER_STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("UNAVAILABLE"))
+                .andExpect(jsonPath("$.data.currentAssets").isEmpty());
+        assertThat(count("marketing_workflow_draft_revision")).isEqualTo(2);
+        assertThat(count("marketing_draft_image_selection")).isEqualTo(2);
         refresh(MEMBER, STORE, ownerDraft, List.of(WRITE)).andExpect(status().isForbidden());
         refresh(MEMBER, LEGACY_ONLY, memberDraft, List.of(WRITE)).andExpect(status().isForbidden());
         refresh(MEMBER, STORE, memberDraft, List.of()).andExpect(status().isForbidden());
@@ -1070,6 +1100,11 @@ class DraftImageLibraryTest {
                 .andExpect(jsonPath("$.data.selectedAssets[0].contentHash").value(second.contentHash()))
                 .andReturn().getResponse().getContentAsString();
         refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk()).andExpect(content().json(response));
+        selectionUpdate(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isConflict());
+        var newMemberRef = new DraftImageCandidateLedger.DraftRef(memberDraft.contentId(), 2,
+                json.readTree(response).at("/data/draft/contentHash").asText());
+        selectionUpdate(MEMBER, STORE, newMemberRef, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("CURRENT"));
         assertThat(count("marketing_workflow_draft_revision")).isEqualTo(4);
         assertThat(count("marketing_workflow_draft_approval")).isZero();
 
@@ -1078,9 +1113,19 @@ class DraftImageLibraryTest {
         publish(path, new ImageRef(first.imageUuid(), 3, hash(next)), OWNER).andExpect(status().isOk());
         refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isConflict());
         scope(path, "OWNER", OWNER, STORE).andExpect(status().isOk());
+        selectionUpdate(MEMBER, STORE, newMemberRef, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("UNAVAILABLE"))
+                .andExpect(jsonPath("$.data.currentAssets").isEmpty());
         refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isForbidden());
         assertThat(count("marketing_workflow_draft_revision")).isEqualTo(4);
         assertThat(count("marketing_draft_image_selection")).isEqualTo(4);
+    }
+
+    private ResultActions selectionUpdate(long actor, Map<String, Long> scope, DraftImageCandidateLedger.DraftRef draft,
+                                          List<String> operations) throws Exception {
+        String path = "/marketing/draft-images/drafts/" + draft.contentId() + "/selection-update?revision="
+                + draft.revision() + "&contentHash=" + draft.contentHash();
+        return call("GET", path, actor, scope, operations, MediaType.APPLICATION_JSON, EMPTY);
     }
 
     private ResultActions refresh(long actor, Map<String, Long> scope, DraftImageCandidateLedger.DraftRef draft,

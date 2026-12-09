@@ -190,12 +190,53 @@ public class MarketingDraftWorkflowService {
         return result;
     }
 
-    private RefreshResult refreshImages(DraftRef expected, long owner, Runnable reauthorize,
-                                        List<ImageRef> replacement, boolean reopen) {
+    /** Read the exact current draft without adopting a new image or creating review work. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public SelectionUpdate selectionUpdate(DraftRef expected) {
+        AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.WRITE);
+        long owner = VerifiedDomainAuthorization.requireActorId();
+        requireDraftReference(expected);
+        var draft = store.lockDraft(expected.contentId(), owner);
+        if (draft == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        if (draft.version() != expected.revision() || !draft.hash().equals(expected.contentHash())) throw refreshConflict();
+        SelectionUpdate result;
+        try {
+            var selected = images.lockStoredSelections(draft.id(), draft.version(), owner);
+            var attached = imageRefs(draft.view().path("assetRefs"));
+            requireMatchingSelections(attached, selected);
+            var previous = attached.isEmpty() ? selected : attached;
+            if (previous.isEmpty()) {
+                result = new SelectionUpdate(SelectionUpdateState.NO_SELECTION, List.of());
+            } else {
+                var current = images.lockLatestVisible(previous, owner);
+                result = current.equals(previous) ? new SelectionUpdate(SelectionUpdateState.CURRENT, List.of())
+                        : new SelectionUpdate(SelectionUpdateState.UPDATE_AVAILABLE, current);
+            }
+        } catch (AuthzException unavailable) {
+            if (unavailable.code() != AuthzErrorCode.PERMISSION_DENIED
+                    && unavailable.code() != AuthzErrorCode.CONTEXT_CONFLICT) throw unavailable;
+            // A single unavailable image makes the proposed change unusable. Do not disclose partial results.
+            result = new SelectionUpdate(SelectionUpdateState.UNAVAILABLE, List.of());
+        }
+        AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.WRITE);
+        return result;
+    }
+
+    private static void requireDraftReference(DraftRef expected) {
         if (expected == null || expected.contentId() == null || !CONTENT_ID.matcher(expected.contentId()).matches()
                 || expected.revision() < 1 || expected.contentHash() == null || !expected.contentHash().matches("[a-f0-9]{64}")) {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         }
+    }
+
+    private static void requireMatchingSelections(List<ImageRef> attached, List<ImageRef> selected) {
+        if (!attached.isEmpty() && !selected.isEmpty()
+                && (attached.size() != selected.size() || !selected.containsAll(attached))) throw refreshConflict();
+    }
+
+    private RefreshResult refreshImages(DraftRef expected, long owner, Runnable reauthorize,
+                                        List<ImageRef> replacement, boolean reopen) {
+        requireDraftReference(expected);
         var draft = store.lockDraft(expected.contentId(), owner);
         if (draft == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         boolean replace = replacement != null;
@@ -208,8 +249,7 @@ public class MarketingDraftWorkflowService {
 
         var selected = images.lockStoredSelections(draft.id(), draft.version(), owner);
         var attached = imageRefs(draft.view().path("assetRefs"));
-        if ((!exact || !replace) && !attached.isEmpty() && !selected.isEmpty()
-                && (attached.size() != selected.size() || !selected.containsAll(attached))) throw refreshConflict();
+        if (!exact || !replace) requireMatchingSelections(attached, selected);
         var previous = attached.isEmpty() ? selected : attached;
         List<ImageRef> current;
         if (replace) {
@@ -780,6 +820,9 @@ public class MarketingDraftWorkflowService {
     }
 
     private static AuthzException refreshConflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+
+    public enum SelectionUpdateState { NO_SELECTION, CURRENT, UPDATE_AVAILABLE, UNAVAILABLE }
+    public record SelectionUpdate(SelectionUpdateState state, List<ImageRef> currentAssets) { }
 
     public record RefreshResult(DraftRef draft, List<ImageRef> selectedAssets) { }
     record Actor(long owner, String run, String session) { }

@@ -75,6 +75,13 @@ public class DraftImageController {
         return response(workflow.refreshImages(command.draft()));
     }
 
+    @GetMapping("/drafts/{draftId}/selection-update")
+    public ResponseEntity<ApiResponse<MarketingDraftWorkflowService.SelectionUpdate>> selectionUpdate(
+            @PathVariable(name = "draftId") String draftId, @RequestParam(name = "revision") long revision,
+            @RequestParam(name = "contentHash") String contentHash) {
+        return response(workflow.selectionUpdate(new DraftRef(draftId, revision, contentHash)));
+    }
+
     @GetMapping("/drafts/{draftId}/selections")
     public ResponseEntity<ApiResponse<List<ImageRef>>> selections(@PathVariable(name = "draftId") String draftId,
             @RequestParam(name = "revision") long revision, @RequestParam(name = "contentHash") String contentHash) {
