@@ -19,11 +19,13 @@ import com.bkanent.listing.config.ListingSigningReturnScopeProperties;
 import com.bkanent.listing.config.ListingSigningReviewScopeProperties;
 import com.bkanent.listing.controller.ListingSigningCancellationController;
 import com.bkanent.listing.controller.ListingSigningApprovalController;
+import com.bkanent.listing.controller.ListingTransferEvidenceController;
 import com.bkanent.listing.controller.ListingViewingAppointmentController;
 import com.bkanent.listing.controller.ListingSigningCurrentVersionController;
 import com.bkanent.listing.controller.ListingSigningRevisionController;
 import com.bkanent.listing.service.ListingSigningCancellationService;
 import com.bkanent.listing.service.ListingSigningApprovalService;
+import com.bkanent.listing.service.ListingTransferEvidenceService;
 import com.bkanent.listing.service.ListingViewingAppointmentService;
 import com.bkanent.listing.service.ListingSigningCurrentVersionService;
 import com.bkanent.listing.service.ListingSigningReturnService;
@@ -66,6 +68,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private final ListingSigningReturnScopeProperties returnScope = new ListingSigningReturnScopeProperties();
     private final ListingSigningReviewScopeProperties reviewScope = new ListingSigningReviewScopeProperties();
     private static final List<String> REVIEW = List.of(ListingSigningCurrentVersionService.REVIEW_READ);
+    private static final List<String> TRANSFER = List.of(ListingTransferEvidenceService.OPERATION);
     private static final List<String> APPROVE = List.of(ListingSigningCurrentVersionService.REVIEW_READ,
             ListingSigningApprovalService.OPERATION);
     private static final List<String> RETURN = List.of(ListingSigningReturnService.OPERATION);
@@ -75,7 +78,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     @BeforeEach
     void setupSigning() {
         insert(11);
-        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "signing_approval")) {
+        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "signing_approval", "transfer_submission")) {
             var migration = Path.of("sql/migrations/20261209_listing_" + name + ".sql");
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
@@ -99,7 +102,9 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 new ListingSigningApprovalService(jdbc, tx.getTransactionManager(), reviewScope, versions));
         var appointments = new ListingViewingAppointmentController(
                 new ListingViewingAppointmentService(jdbc, tx.getTransactionManager(), viewingSources));
-        signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion, appointments, approval).setControllerAdvice(new AuthzRestExceptionHandler())
+        var transferEvidence = new ListingTransferEvidenceController(new ListingTransferEvidenceService(jdbc,
+                tx.getTransactionManager(), versions));
+        signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion, appointments, approval, transferEvidence).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
         when(viewingSources.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Customer proof must precede the listing lock");
@@ -806,6 +811,110 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 "expectedFactsRevision", snapshot.path("factsRevision").asLong(),
                 "versionDigest", snapshot.path("versionDigest").asText(), "reason", reason));
         return signedAs(body, ops, Map.of("BROKER", 41L), decisionPath(registration, "approve"), admin, actor, HttpMethod.POST);
+    }
+
+    @Test
+    void transferSubmissionAndSupplementAreVersionedAndDoNotCompleteTheTransaction() throws Exception {
+        var original = submit("transfer-evidence", 9);
+        var approval = confirmSigning(original, "transfer-signing-approved");
+        var empty = accepted(signing.perform(currentTransfer(original, "123", TRANSFER)).andExpect(status().isOk()).andReturn());
+        assertEquals("NOT_SUBMITTED", empty.path("status").asText());
+        assertEquals(0, empty.path("evidenceRevision").asInt());
+        var prior = accepted(signing.perform(transfer(original, approval, "transfer-v1", 0, "synthetic registrar note", "",
+                        "2026-12-02T09:00:00Z", "123", TRANSFER))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals("SUBMITTED", prior.path("originalStatus").asText());
+        assertEquals(1, prior.path("evidenceRevision").asInt());
+        assertFalse(prior.toString().contains("registrar note"));
+        signing.perform(transfer(original, approval, "transfer-v2-no-reason", 1, "more", "", "2026-12-02T09:00:00Z", "123", TRANSFER))
+                .andExpect(status().isBadRequest());
+        signing.perform(transfer(original, approval, "transfer-stale", 0, "more", "", "2026-12-02T09:00:00Z", "123", TRANSFER))
+                .andExpect(status().isConflict());
+        signing.perform(transfer(original, approval, "transfer-v2", 1, "synthetic updated note", "supplement",
+                "2026-12-04T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        assertEquals(prior, accepted(signing.perform(transfer(original, approval, "transfer-v1", 0, "synthetic registrar note", "",
+                        "2026-12-02T09:00:00Z", "123", TRANSFER))
+                .andExpect(status().isOk()).andReturn()));
+        signing.perform(transfer(original, approval, "transfer-v1", 0, "changed content", "", "2026-12-02T09:00:00Z", "123", TRANSFER))
+                .andExpect(status().isConflict());
+        var latest = accepted(signing.perform(currentTransfer(original, "123", TRANSFER)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals(2, latest.path("evidenceRevision").asInt());
+        assertEquals("synthetic updated note", latest.path("evidenceNote").asText());
+        assertEquals("supplement", latest.path("revisionReason").asText());
+        assertTrue(latest.path("contentDigest").asText().matches("[a-f0-9]{64}"));
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        assertEquals("synthetic registrar note", jdbc.queryForObject(
+                "SELECT evidence_note FROM listing_transfer_submission WHERE evidence_revision=1", String.class));
+        assertEquals("APPROVED", jdbc.queryForObject("SELECT status FROM listing_signing_registration", String.class));
+        assertEquals(1, count("primary_hold"));
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_status_record"));
+    }
+
+    @Test
+    void transferOnlyAcceptsBoundApprovedSigningOriginalBrokerAndSensibleEventTime() throws Exception {
+        var original = submit("bound-transfer", 9);
+        signing.perform(currentTransfer(original, "123", TRANSFER)).andExpect(status().isConflict());
+        var approval = confirmSigning(original, "bound-transfer-approval");
+        signing.perform(currentTransfer(original, "777", TRANSFER)).andExpect(status().isForbidden());
+        signing.perform(currentTransfer(original, "123", OPS)).andExpect(status().isForbidden());
+        signing.perform(transfer(original, approval, "wrong-actor", 0, "proof", "", "2026-12-02T09:00:00Z", "777", TRANSFER))
+                .andExpect(status().isForbidden());
+        var wrong = (com.fasterxml.jackson.databind.node.ObjectNode) approval.deepCopy();
+        wrong.put("approvalId", WRONG);
+        signing.perform(transfer(original, wrong, "wrong-approval", 0, "proof", "", "2026-12-02T09:00:00Z", "123", TRANSFER))
+                .andExpect(status().isConflict());
+        signing.perform(transfer(original, approval, "before-contract", 0, "proof", "", "2026-11-30T09:00:00Z", "123", TRANSFER))
+                .andExpect(status().isBadRequest());
+        signing.perform(transfer(original, approval, "future", 0, "proof", "", plannedAt.toString(), "123", TRANSFER))
+                .andExpect(status().isBadRequest());
+        jdbc.update("UPDATE listing_info SET owner_user_id=777 WHERE id=11");
+        signing.perform(currentTransfer(original, "123", TRANSFER)).andExpect(status().isForbidden());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_transfer_submission"));
+    }
+
+    @Test
+    void simultaneousDifferentTransferSubmissionsCannotBothCreateTheFirstVersion() throws Exception {
+        var original = submit("transfer-race", 9);
+        var approval = confirmSigning(original, "transfer-race-approval");
+        var pool = Executors.newFixedThreadPool(2);
+        var start = new CyclicBarrier(2);
+        try {
+            java.util.function.Function<String, java.util.concurrent.Future<Integer>> submit = key -> pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return signing.perform(transfer(original, approval, key, 0, "proof", "", "2026-12-02T09:00:00Z", "123", TRANSFER))
+                        .andReturn().getResponse().getStatus();
+            });
+            var first = submit.apply("transfer-first");
+            var second = submit.apply("transfer-second");
+            assertEquals(java.util.Set.of(200, 409), java.util.Set.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS)));
+            assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private JsonNode confirmSigning(JsonNode original, String key) throws Exception {
+        reviewScope.setApprovalEnabled(true);
+        var snapshot = current(original, REVIEW, true, "775");
+        return accepted(signing.perform(approve(original, snapshot, key, "synthetic approval", "775", true, APPROVE))
+                .andExpect(status().isOk()).andReturn());
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder transfer(JsonNode registration,
+            JsonNode approval, String requestId, long expected, String note, String reason, String at, String actor,
+            List<String> ops) throws Exception {
+        byte[] body = json.writeValueAsBytes(Map.of("requestId", requestId, "approvalId", approval.path("approvalId").asText(),
+                "holdId", approval.path("holdId").asText(), "expectedRegistrationRevision", approval.path("registrationRevision").asLong(),
+                "expectedEvidenceRevision", expected, "reportedTransferredAt", at, "evidenceNote", note, "revisionReason", reason));
+        return signedAs(body, ops, Map.of("BROKER", 41L), decisionPath(registration, "transfer-submissions"), false, actor, HttpMethod.POST);
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder currentTransfer(JsonNode registration,
+            String actor, List<String> operations) {
+        return signedAs(new byte[0], operations, Map.of("BROKER", 41L), decisionPath(registration, "transfer-submissions/current"),
+                false, actor, HttpMethod.GET);
     }
 
     private List<Long> buyerIds() throws Exception {
