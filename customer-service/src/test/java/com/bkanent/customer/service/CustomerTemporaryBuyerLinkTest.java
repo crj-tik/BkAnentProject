@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzIngressFilter;
 import com.bkanent.common.authz.AuthzRestExceptionHandler;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.customer.controller.CustomerIdentityAttestationController;
+import com.bkanent.customer.controller.CustomerActualViewingTimelineController;
 import com.bkanent.customer.controller.CustomerTemporaryBuyerController;
 import com.bkanent.customer.controller.CustomerTemporaryBuyerLinkController;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -53,6 +54,8 @@ class CustomerTemporaryBuyerLinkTest {
     private MockMvc mvc;
     private String own;
     private String other;
+    private static final String TIMELINE = "/customers/9/actual-viewing-timeline/v1";
+    private static final List<String> TIMELINE_GRANTS = List.of(CustomerActualViewingService.READ, CustomerTemporaryBuyerService.READ);
     private static final String TRIP = "11111111-1111-4111-8111-111111111111";
 
     @BeforeEach
@@ -68,7 +71,7 @@ class CustomerTemporaryBuyerLinkTest {
                 INSERT INTO customer_profile VALUES
                 (9,'CUSTOMER','Synthetic Person',21,41,0,0),(10,'CUSTOMER','Synthetic Person',22,42,0,0)
                 """);
-        for (String suffix : List.of("identity_attestation", "temporary_buyer", "temporary_actual_viewing", "temporary_buyer_link")) {
+        for (String suffix : List.of("identity_attestation", "temporary_buyer", "actual_viewing", "temporary_actual_viewing", "temporary_buyer_link")) {
             Path migration = Path.of("sql/migrations/20261209_customer_" + suffix + ".sql");
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(db);
@@ -85,11 +88,17 @@ class CustomerTemporaryBuyerLinkTest {
         var temp = proxy(new CustomerTemporaryBuyerService(jdbc, key), tx, CustomerTemporaryBuyerService.class);
         var official = proxy(new CustomerIdentityAttestationService(jdbc, key), tx, CustomerIdentityAttestationService.class);
         var links = proxy(new CustomerTemporaryBuyerLinkService(jdbc, temp, official), tx, CustomerTemporaryBuyerLinkService.class);
+        var timeline = proxy(new CustomerActualViewingTimelineService(jdbc), tx, CustomerActualViewingTimelineService.class);
+        // The old history endpoint still uses its existing source and response schema.
+        var ordinary = proxy(new CustomerActualViewingService(jdbc, new ListingActualViewingClient("", ""), tx),
+                tx, CustomerActualViewingService.class);
         keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var filter = new AuthzIngressFilter("/customers", "customer-service", AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
         mvc = MockMvcBuilders.standaloneSetup(new CustomerTemporaryBuyerLinkController(links),
-                        new CustomerTemporaryBuyerController(temp), new CustomerIdentityAttestationController(official))
+                        new CustomerTemporaryBuyerController(temp), new CustomerIdentityAttestationController(official),
+                        new CustomerActualViewingTimelineController(timeline),
+                        new com.bkanent.customer.controller.CustomerActualViewingController(ordinary))
                 .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
         own = temporary(21, 41, "register");
         other = temporary(22, 42, "register");
@@ -179,6 +188,81 @@ class CustomerTemporaryBuyerLinkTest {
         assertThat(count("customer_temporary_buyer_link")).isOne();
         assertThat(count("customer_temporary_buyer_link_receipt")).isOne();
         assertThat(jdbc.queryForObject("SELECT identity_revision FROM customer_temporary_buyer_link", Long.class)).isZero();
+    }
+
+    @Test
+    void linkedAndFormalTripsPageAcrossSameMillisecondWithoutCopyingOrInventingAnInquiry() throws Exception {
+        // Deliberately collide IDs across authorities to prove that neither pagination nor items mix them.
+        formalTrip(TRIP, "official", 21, 41, 100);
+        read(TIMELINE, 21, 41, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].origin").value("FORMAL"));
+        link(own, form("history", NAME, PHONE, DOCUMENT, true, true), 21, 41, GRANTS).andExpect(status().isOk());
+        var first = read(TIMELINE + "?limit=1", 21, 41, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items[0].tripId").value(TRIP))
+                .andExpect(jsonPath("$.data.items[0].origin").value("LINKED_TEMPORARY"))
+                .andExpect(jsonPath("$.data.items[0].items[0].listingId").value(11))
+                .andExpect(jsonPath("$.data.items[0].items[0].sourceInquiryId").doesNotExist()).andReturn();
+        var receipt = json.readTree(first.getResponse().getContentAsByteArray()).path("data");
+        String cursor = receipt.path("nextAfter").asText();
+        assertThat(cursor).isEqualTo("100~1~" + TRIP);
+        read(TIMELINE + "?limit=1&after=" + cursor, 21, 41, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].tripId").value(TRIP))
+                .andExpect(jsonPath("$.data.items[0].origin").value("FORMAL"))
+                .andExpect(jsonPath("$.data.items[0].items[0].sourceInquiryId").value(51))
+                .andExpect(jsonPath("$.data.items[0].items[0].listingId").value(12))
+                .andExpect(jsonPath("$.data.nextAfter").doesNotExist());
+        read("/customers/9/actual-viewings", 21, 41, List.of(CustomerActualViewingService.READ))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].origin").doesNotExist());
+        assertThat(count("customer_actual_viewing_trip")).isOne();
+        assertThat(count("customer_temporary_actual_viewing_trip")).isOne();
+        assertThat(first.getResponse().getContentAsString()).doesNotContain(PHONE, DOCUMENT, "attestation", "proof", own);
+    }
+
+    @Test
+    void timelineRechecksBothReadPermissionsOwnershipAndExactProofVersion() throws Exception {
+        formalTrip(TRIP, "formal-only", 21, 41, 100);
+        formalTrip("22222222-2222-4222-8222-222222222222", "former-owner", 22, 42, 200);
+        link(own, form("scope", NAME, PHONE, DOCUMENT, true, true), 21, 41, GRANTS).andExpect(status().isOk());
+        read(TIMELINE, 21, 41, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(2));
+        read(TIMELINE, 21, 41, GRANTS).andExpect(status().isForbidden());
+        read(TIMELINE, 21, 41, List.of(CustomerActualViewingService.READ)).andExpect(status().isForbidden());
+        read(TIMELINE, 22, 42, TIMELINE_GRANTS).andExpect(status().isForbidden());
+        read(TIMELINE + "?after=not-a-cursor", 21, 41, TIMELINE_GRANTS).andExpect(status().isBadRequest());
+        read(TIMELINE + "?limit=26", 21, 41, TIMELINE_GRANTS).andExpect(status().isBadRequest());
+        read(TIMELINE, 21, 42, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1));
+        jdbc.update("UPDATE customer_profile SET name='Different Person',identity_revision=1 WHERE id=9");
+        jdbc.update("UPDATE customer_profile SET name='Synthetic Person',identity_revision=2 WHERE id=9");
+        attest(9, 21, 41, DOCUMENT); // A new proof is not the proof approved by the old link.
+        read(TIMELINE, 21, 41, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].origin").value("FORMAL"));
+        jdbc.update("UPDATE customer_profile SET owner_user_id=22 WHERE id=9");
+        read(TIMELINE, 21, 41, TIMELINE_GRANTS).andExpect(status().isForbidden());
+        read(TIMELINE, 22, 42, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].recordedByUserId").value(22));
+        assertThat(count("customer_temporary_actual_viewing_trip")).isOne();
+        assertThat(count("customer_temporary_buyer_link")).isOne();
+    }
+
+    private void formalTrip(String trip, String command, long owner, long broker, long recorded) {
+        jdbc.update("INSERT INTO customer_actual_viewing_trip VALUES (?,?,?,?,?,?,?)",
+                trip, 9L, owner, broker, command, new byte[32], recorded);
+        jdbc.update("""
+                INSERT INTO customer_actual_viewing_item
+                (trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,liked)
+                VALUES (?,1,12,51,'9',80,'synthetic formal feedback')
+                """, trip);
+    }
+
+    private org.springframework.test.web.servlet.ResultActions read(String path, long actor, long broker, List<String> grants)
+            throws Exception {
+        return mvc.perform(CustomerSignedHttpFixture.signed(keys, "GET", path, "", actor, broker, grants));
     }
 
     private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }

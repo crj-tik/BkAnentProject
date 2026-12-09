@@ -1,0 +1,134 @@
+package com.bkanent.customer.service;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Strictly read-only projection; never makes a second copy of a trip or grants access by linkage alone. */
+@Service
+public class CustomerActualViewingTimelineService {
+    private final JdbcTemplate jdbc;
+
+    public CustomerActualViewingTimelineService(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Page history(long buyerId, int limit, String after) {
+        requirePermissions();
+        long actor = AuthzRequestScope.actorId();
+        long broker = AuthzRequestScope.requireBrokerIdentity();
+        if (buyerId <= 0 || limit < 1 || limit > 25) throw invalid();
+        Cursor cursor = parse(after);
+        // These reads share one DB snapshot: current owner/proof and projected item details cannot come from different states.
+        if (jdbc.queryForList("""
+                SELECT id FROM customer_profile WHERE id=? AND deleted=0 AND profile_type='CUSTOMER'
+                    AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?))
+                """, Long.class, buyerId, actor, broker).size() != 1) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        var args = new ArrayList<Object>(List.of(buyerId, actor, buyerId, actor, broker));
+        String tail = "";
+        if (cursor != null) {
+            tail = """
+                    WHERE (recorded_ms < ? OR (recorded_ms = ? AND (source_rank < ?
+                        OR (source_rank = ? AND trip_id < ?))))
+                    """;
+            args.addAll(List.of(cursor.ms(), cursor.ms(), cursor.rank(), cursor.rank(), cursor.trip()));
+        }
+        args.add(limit + 1);
+        var trips = jdbc.query("""
+                SELECT trip_id,owner_user_id,recorded_ms,source_rank FROM (
+                    SELECT f.trip_id,f.owner_user_id,f.recorded_ms,0 AS source_rank
+                    FROM customer_actual_viewing_trip f WHERE f.buyer_id=? AND f.owner_user_id=?
+                    UNION ALL
+                    SELECT t.trip_id,t.owner_user_id,t.recorded_ms,1 AS source_rank
+                    FROM customer_temporary_buyer_link l
+                    JOIN customer_profile p ON p.id=l.formal_profile_id AND p.deleted=0 AND p.profile_type='CUSTOMER'
+                        AND p.identity_revision=l.identity_revision
+                    JOIN customer_identity_attestation a ON a.profile_id=p.id AND a.attestation_id=l.identity_attestation_id
+                    JOIN customer_temporary_buyer_owner o ON o.buyer_ref=l.temporary_buyer_ref
+                        AND o.owner_user_id=l.owner_user_id AND o.broker_id=l.broker_id
+                    JOIN customer_temporary_actual_viewing_trip t ON t.temporary_buyer_ref=o.buyer_ref
+                        AND t.owner_user_id=o.owner_user_id AND t.broker_id=o.broker_id
+                    WHERE l.formal_profile_id=? AND l.owner_user_id=? AND l.broker_id=?
+                ) eligible
+                """ + tail + " ORDER BY recorded_ms DESC,source_rank DESC,trip_id DESC LIMIT ?",
+                (r, n) -> new Header(r.getString(1), r.getLong(2), r.getLong(3), r.getInt(4)), args.toArray());
+        if (trips.isEmpty()) {
+            requirePermissions();
+            return new Page(List.of(), null);
+        }
+        var page = trips.subList(0, Math.min(trips.size(), limit));
+        var formal = loadItems(page, 0);
+        var temporary = loadItems(page, 1);
+        var result = new ArrayList<Trip>(page.size());
+        for (var row : page) {
+            boolean historic = row.rank() == 1;
+            List<Item> items = (historic ? temporary : formal).get(row.id());
+            if (items == null || items.isEmpty()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            result.add(new Trip(row.id(), historic ? "LINKED_TEMPORARY" : "FORMAL", row.actor(),
+                    Instant.ofEpochMilli(row.ms()), List.copyOf(items)));
+        }
+        requirePermissions();
+        var last = page.get(page.size() - 1);
+        String next = trips.size() > limit ? last.ms() + "~" + last.rank() + "~" + last.id() : null;
+        return new Page(List.copyOf(result), next);
+    }
+
+    private Map<String, List<Item>> loadItems(List<Header> page, int rank) {
+        var ids = page.stream().filter(row -> row.rank() == rank).map(Header::id).toArray(String[]::new);
+        var result = new HashMap<String, List<Item>>();
+        if (ids.length == 0) return result;
+        String selection = rank == 1
+                ? """
+                    SELECT trip_id,listing_id,NULL,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step
+                    FROM customer_temporary_actual_viewing_item
+                    """
+                : """
+                    SELECT trip_id,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,NULL,intention,liked,concerns,next_step
+                    FROM customer_actual_viewing_item
+                    """;
+        String placeholders = String.join(",", Collections.nCopies(ids.length, "?"));
+        jdbc.query(selection + " WHERE trip_id IN (" + placeholders + ") ORDER BY trip_id,ordinal_no",
+                r -> {
+                    var item = new Item(r.getLong(2), r.getObject(3, Long.class), r.getString(4),
+                            Instant.ofEpochMilli(r.getLong(5)), r.getString(6), r.getString(7), r.getString(8),
+                            r.getString(9), r.getString(10));
+                    result.computeIfAbsent(r.getString(1), key -> new ArrayList<>()).add(item);
+                }, (Object[]) ids);
+        return result;
+    }
+
+    private static void requirePermissions() {
+        AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
+    }
+
+    private static Cursor parse(String raw) {
+        if (raw != null && raw.isEmpty()) return null;
+        if (raw == null || !raw.matches("[1-9][0-9]{0,17}~[01]~[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
+            throw invalid();
+        }
+        var fields = raw.split("~", 3);
+        return new Cursor(Long.parseLong(fields[0]), Integer.parseInt(fields[1]), fields[2]);
+    }
+
+    private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
+
+    public record Page(List<Trip> items, String nextAfter) {}
+    public record Trip(String tripId, String origin, long recordedByUserId, Instant recordedAt, List<Item> items) {}
+    public record Item(long listingId, Long sourceInquiryId, String checkedListingVersion, Instant occurredAt,
+                       String timeBasis, String intention, String liked, String concerns, String nextStep) {}
+    private record Header(String id, long actor, long ms, int rank) {}
+    private record Cursor(long ms, int rank, String trip) {}
+}
