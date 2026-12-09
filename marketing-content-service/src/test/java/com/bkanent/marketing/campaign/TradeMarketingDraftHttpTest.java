@@ -2,6 +2,8 @@ package com.bkanent.marketing.campaign;
 
 import com.bkanent.common.authz.*;
 import com.bkanent.common.listing.ListingMarketingCandidatePage;
+import com.bkanent.common.model.MediaImageEvidence;
+import com.bkanent.common.model.MediaImageFact;
 import com.bkanent.common.rag.*;
 import com.bkanent.common.rpc.ListingBusinessSourceRpcService;
 import com.bkanent.common.security.ServiceIdentityCrypto;
@@ -9,6 +11,10 @@ import com.bkanent.marketing.controller.TradeMarketingDraftController;
 import com.bkanent.marketing.draft.TradeMarketingDraftService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingImageCandidateService;
+import com.bkanent.marketing.draft.DraftImageCandidateLedger;
+import com.bkanent.marketing.draft.DraftImageController;
+import com.bkanent.marketing.draft.DraftImageLibraryController;
+import com.bkanent.marketing.draft.DraftImageLibraryService;
 import com.bkanent.marketing.service.MarketingCandidateReadClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -55,6 +61,7 @@ class TradeMarketingDraftHttpTest {
     private final ObjectMapper json = new ObjectMapper();
     private final ListingBusinessSourceRpcService listings = mock(ListingBusinessSourceRpcService.class);
     private KeyPair authority;
+    private KeyPair mediaAuthority;
     private JdbcDataSource database;
     private JdbcTemplate jdbc;
     private MockMvc mvc;
@@ -78,8 +85,15 @@ class TradeMarketingDraftHttpTest {
         var client = new MarketingCandidateReadClient("trade-key", SECRET);
         ReflectionTestUtils.setField(client, "listings", listings);
         var service = new TradeMarketingDraftService(jdbc, new DataSourceTransactionManager(database), client, json);
+        mediaAuthority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var ledgerConstructor = DraftImageCandidateLedger.class.getDeclaredConstructor(JdbcTemplate.class,
+                Class.forName("com.bkanent.marketing.draft.MarketingDraftJdbcStore"), String.class, String.class);
+        ledgerConstructor.setAccessible(true);
+        var ledger = ledgerConstructor.newInstance(jdbc, null, "test-worker",
+                ServiceIdentityCrypto.encodePublicKey(mediaAuthority.getPublic()));
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
-                new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database)), json))
+                new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database)), json),
+                new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)))
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
                         Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
         when(listings.checkMarketingCandidate(any(), any())).thenAnswer(call -> {
@@ -680,7 +694,7 @@ class TradeMarketingDraftHttpTest {
     void privateImageCandidateBindsExactIndependentEditionWithoutChangingTheReviewedText() throws Exception {
         var draft = saved(post(body("image-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
         String id = draft.path("draftId").asText();
-        String uuid = image(42, null, null, 1);
+        String uuid = admitWorkerImage(10);
         String input = nomination("pick-image", draft, uuid, "SHOWCASE");
         var receipt = saved(nominate(id, input, "42"));
         assertEquals("PRIVATE_CANDIDATE", receipt.path("status").asText());
@@ -700,7 +714,7 @@ class TradeMarketingDraftHttpTest {
         var text = queued(draft, "review-after-candidate", "42");
         assertEquals(draft.path("contentDigest"), text.path("contentDigest"));
         assertFalse(text.has("imageUuid"));
-        mvc.perform(nominate(id, nomination("after-review", draft, image(42, null, null, 1), "SHOWCASE"), "42"))
+        mvc.perform(nominate(id, nomination("after-review", draft, image(42, null, 10L, 1), "SHOWCASE"), "42"))
                 .andExpect(status().isConflict());
         var newer = saved(post(body("image-case-v2", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
         assertEquals(receipt, saved(nominate(id, input, "42")));
@@ -714,18 +728,20 @@ class TradeMarketingDraftHttpTest {
     void rawSharedLinkedUnpublishedOrReplacedImagesAreNotEligible() throws Exception {
         var draft = saved(post(body("image-policy", null, 0, "COMPLETED_CASE", "listing-v5"), "42", OPS));
         String id = draft.path("draftId").asText();
-        String unshared = image(43, null, null, 1);
+        String unshared = image(43, null, 10L, 1);
         jdbc.update("INSERT INTO marketing_draft_image_share VALUES (?,'COMPANY',10)", unshared);
         mvc.perform(nominate(id, nomination("shared", draft, unshared, "COMPLETED_CASE"), "42")).andExpect(status().isForbidden());
-        mvc.perform(nominate(id, nomination("listing-bound", draft, image(42, null, 10L, 1), "COMPLETED_CASE"), "42"))
+        mvc.perform(nominate(id, nomination("different-listing", draft, image(42, null, 11L, 1), "COMPLETED_CASE"), "42"))
+                .andExpect(status().isForbidden());
+        mvc.perform(nominate(id, nomination("unknown-listing", draft, image(42, null, null, 1), "COMPLETED_CASE"), "42"))
                 .andExpect(status().isForbidden());
         mvc.perform(nominate(id, nomination("attached-old", draft, image(42, oldDraft(), 10L, 1), "COMPLETED_CASE"), "42"))
                 .andExpect(status().isForbidden());
-        mvc.perform(nominate(id, nomination("unpublished", draft, image(42, null, null, 0), "COMPLETED_CASE"), "42"))
+        mvc.perform(nominate(id, nomination("unpublished", draft, image(42, null, 10L, 0), "COMPLETED_CASE"), "42"))
                 .andExpect(status().isForbidden());
-        mvc.perform(nominate(id, nomination("old-edition", draft, image(42, null, null, 2), "COMPLETED_CASE"), "42"))
+        mvc.perform(nominate(id, nomination("old-edition", draft, image(42, null, 10L, 2), "COMPLETED_CASE"), "42"))
                 .andExpect(status().isConflict());
-        var valid = image(42, null, null, 1);
+        var valid = image(42, null, 10L, 1);
         mvc.perform(nominate(id, nomination("wrong-hash", draft, valid, "COMPLETED_CASE").replace("a".repeat(64), "b".repeat(64)),
                 "42")).andExpect(status().isConflict());
         mvc.perform(nominate(id, nomination("injection", draft, valid, "COMPLETED_CASE")
@@ -740,7 +756,7 @@ class TradeMarketingDraftHttpTest {
     void imagePublicationChangeDuringAuthorityCheckCannotWriteCandidate() throws Exception {
         var draft = saved(post(body("image-race", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
         String id = draft.path("draftId").asText();
-        String uuid = image(42, null, null, 1);
+        String uuid = image(42, null, 10L, 1);
         doAnswer(call -> {
             jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?",
                     "b".repeat(64), uuid);
@@ -756,7 +772,7 @@ class TradeMarketingDraftHttpTest {
     void simultaneousImageNominationWritesOneExactPrivateReceipt() throws Exception {
         var draft = saved(post(body("parallel-image", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
         String id = draft.path("draftId").asText();
-        String uuid = image(42, null, null, 1);
+        String uuid = image(42, null, 10L, 1);
         String input = nomination("same-image-request", draft, uuid, "SHOWCASE");
         var pool = Executors.newFixedThreadPool(2);
         var ready = new CyclicBarrier(2);
@@ -772,6 +788,29 @@ class TradeMarketingDraftHttpTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    private String admitWorkerImage(long listingId) throws Exception {
+        String base = "/marketing/draft-images";
+        String batch = saved(signed(HttpMethod.POST, base + "/batches",
+                json.createObjectNode().put("listingId", listingId).toString(), "42", OPS)).path("batchId").asText();
+        String uuid = UUID.randomUUID().toString();
+        String imageHash = "a".repeat(64);
+        var fact = new MediaImageFact(UUID.randomUUID().toString(), uuid, 1, imageHash);
+        var evidence = new MediaImageEvidence(batch, "42", listingId, Instant.now().toEpochMilli(), fact, "test-worker", null)
+                .sign(mediaAuthority.getPrivate());
+        var changed = new MediaImageEvidence(batch, "42", listingId + 1, evidence.admittedAtMillis(), fact,
+                "test-worker", evidence.signature());
+        var rejected = assertThrows(jakarta.servlet.ServletException.class,
+                () -> mvc.perform(signed(HttpMethod.POST, base + "/evidence", json.writeValueAsString(changed), "42", OPS)));
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED, assertInstanceOf(AuthzException.class, rejected.getCause()).code());
+        assertEquals(uuid, saved(signed(HttpMethod.POST, base + "/evidence", json.writeValueAsString(evidence), "42", OPS))
+                .path("imageUuid").asText());
+        var ref = json.createObjectNode().put("imageUuid", uuid).put("version", 1).put("contentHash", imageHash);
+        var publication = json.createObjectNode().put("version", 1).put("contentHash", imageHash);
+        assertEquals(ref, saved(signed(HttpMethod.POST, base + "/library/" + uuid + "/publish",
+                publication.toString(), "42", OPS)));
+        return uuid;
     }
 
     private String image(long actor, String oldId, Long listingId, int publishedVersion) {

@@ -168,4 +168,4 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 ### 样板或案例的内部 AI 示意图候选
 
-`POST /marketing/drafts/v2/trade/{draftId}/image-candidates` 需要 `{requestId,revision,contentDigest,marketingUse,imageUuid,imageVersion,imageHash}`。仅接受本人当前未送审的稿件、本人无房源及原稿绑定的独立生成初版及图库当前发布指针；不能通过共享、旧原稿图片、编辑上传或传图片地址来用。复核通过只登记候选，不改变正文、送审内容或决定。按 `GET /marketing/drafts/v2/trade/{draftId}/image-candidates/{candidateId}` 可读原回执（并非当前资格）。展示「AI 示意图」和待去识别，不从候选提供像素/预览链接/外发能力。
+`POST /marketing/drafts/v2/trade/{draftId}/image-candidates` 需要 `{requestId,revision,contentDigest,marketingUse,imageUuid,imageVersion,imageHash}`。仅接受本人当前未送审的稿件、本人在同一房源下、未绑定任何原稿的独立生成初版及图库当前发布指针；不能通过共享、旧原稿图片、编辑上传或传图片地址来用。复核通过只登记候选，不改变正文、送审内容或决定。按 `GET /marketing/drafts/v2/trade/{draftId}/image-candidates/{candidateId}` 可读原回执（并非当前资格）。展示「AI 示意图」和待去识别，不从候选提供像素/预览链接/外发能力。

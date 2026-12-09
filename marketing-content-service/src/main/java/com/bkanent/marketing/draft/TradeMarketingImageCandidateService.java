@@ -56,7 +56,8 @@ public class TradeMarketingImageCandidateService {
             var exact = TradeMarketingDraftService.reviewCandidate(drafts.read(id, null), revision);
             if (!exact.marketingUse().equals(input.marketingUse())) throw conflict();
             ensureOpen(id, input.revision(), actor);
-            verifyImage(input, actor, false);
+            long listingId = exactListingId(exact.listingRef());
+            verifyImage(input, actor, listingId, false);
             // Source proof is obtained without holding either the draft or image locks.
             drafts.checkCandidate(exact);
             return Objects.requireNonNull(tx.execute(status -> {
@@ -71,7 +72,7 @@ public class TradeMarketingImageCandidateService {
                         || !exact.equals(TradeMarketingDraftService.reviewCandidate(drafts.read(id, null), revision))) throw conflict();
                 ensureOpen(id, input.revision(), actor);
                 // Resolve origin before locking its publication, as the library editor does.
-                verifyImage(input, actor, true);
+                verifyImage(input, actor, listingId, true);
                 String candidate = "mti-" + UUID.randomUUID();
                 long now = System.currentTimeMillis();
                 jdbc.update("""
@@ -110,14 +111,23 @@ public class TradeMarketingImageCandidateService {
         if (!found.isEmpty()) throw conflict();
     }
 
-    private void verifyImage(Nomination input, long actor, boolean lock) {
+    private static long exactListingId(com.bkanent.common.listing.ListingRef ref) {
+        if (!"legacy-local".equals(ref.sourceSystem()) || !matches(ref.sourceId(), "[1-9][0-9]{0,18}")) throw conflict();
+        try {
+            return Long.parseLong(ref.sourceId());
+        } catch (NumberFormatException invalidListing) {
+            throw conflict();
+        }
+    }
+
+    private void verifyImage(Nomination input, long actor, long listingId, boolean lock) {
         String suffix = lock ? " FOR UPDATE" : "";
         var generation = jdbc.query("""
                 SELECT s.image_revision,s.image_hash
                 FROM marketing_draft_image_success s JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
-                WHERE s.image_uuid=? AND b.owner_user_id=? AND b.listing_id IS NULL
+                WHERE s.image_uuid=? AND b.owner_user_id=? AND b.listing_id=?
                     AND b.draft_content_id IS NULL AND b.draft_revision_no IS NULL AND b.draft_content_hash IS NULL
-                """ + suffix, (rs, n) -> new Edition(rs.getLong(1), rs.getString(2)), input.imageUuid(), actor);
+                """ + suffix, (rs, n) -> new Edition(rs.getLong(1), rs.getString(2)), input.imageUuid(), actor, listingId);
         if (generation.size() != 1) throw denied();
         var original = generation.get(0);
         if (original.version() != 1) throw denied();

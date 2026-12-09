@@ -561,15 +561,21 @@ INSERT INTO bk_marketing.marketing_trade_draft VALUES (@draft,42,'legacy-local',
 INSERT INTO bk_marketing.marketing_trade_draft_revision
 VALUES (@draft,1,42,'image-draft',UNHEX(REPEAT('c',64)),'legacy-local','11','SHOWCASE','listing-v5',
     @basis,'internal','synthetic',@digest,1);
-INSERT INTO bk_marketing.marketing_draft_image_batch(batch_id,owner_user_id) VALUES (@batch,42);
+INSERT INTO bk_marketing.marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (@batch,42,11);
 INSERT INTO bk_marketing.marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
 VALUES (@batch,@item,@image,1,@image_hash);
 INSERT INTO bk_marketing.marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
 VALUES (@image,1,@image_hash,42);
 INSERT INTO bk_marketing.marketing_trade_image_candidate
 VALUES (@candidate,@draft,1,42,'pick-image',UNHEX(REPEAT('d',64)),@digest,@image,1,@image_hash,'SHOWCASE','listing-v5',@basis,2);
-SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_candidate
-WHERE candidate_id=@candidate AND actor_user_id=42 AND revision=1 AND image_uuid=@image AND image_hash=@image_hash;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_candidate c
+JOIN bk_marketing.marketing_trade_draft d ON d.draft_id=c.draft_id AND d.actor_user_id=c.actor_user_id
+JOIN bk_marketing.marketing_draft_image_success s ON s.image_uuid=c.image_uuid AND s.image_revision=c.image_revision
+JOIN bk_marketing.marketing_draft_image_batch b ON b.batch_id=s.batch_id
+JOIN bk_marketing.marketing_draft_image_publication p ON p.image_uuid=s.image_uuid
+WHERE c.candidate_id=@candidate AND c.actor_user_id=42 AND c.revision=1 AND c.image_uuid=@image AND c.image_hash=@image_hash
+  AND d.source_system='legacy-local' AND b.owner_user_id=c.actor_user_id AND b.listing_id=CAST(d.source_id AS UNSIGNED)
+  AND b.draft_content_id IS NULL AND p.owner_user_id=c.actor_user_id AND p.image_revision=c.image_revision AND p.image_hash=c.image_hash;
 SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_review WHERE draft_id=@draft;
 SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_candidate WHERE candidate_id=@candidate AND actor_user_id=43;
 ROLLBACK;
