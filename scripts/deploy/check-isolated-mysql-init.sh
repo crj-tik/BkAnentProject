@@ -772,6 +772,40 @@ SQL
     [ "$temporary_viewings" = "$(printf '1\n2\n1\n0')" ] || { echo 'Temporary actual viewing isolation probe failed' >&2; exit 1; }
     printf '%s\n' 'Verified temporary actual viewing receipt and both properties without changing formal history.'
 fi
+if grep -Fxq 'customer-temporary-buyer-link-auth-20261209-v1' <<<"$expected"; then
+    buyer_links="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+SET @contact = UNHEX(SHA2(UUID(),256));
+SET @temp = UUID();
+SET @trip = UUID();
+SET @command = UUID();
+SET @evidence = UUID();
+INSERT INTO bk_customer.customer_profile(profile_type,name,mobile)
+    VALUES ('CUSTOMER','Synthetic link fixture','000');
+SET @formal_profile = LAST_INSERT_ID();
+INSERT INTO bk_customer.customer_temporary_buyer_person VALUES (@contact);
+INSERT INTO bk_customer.customer_temporary_buyer_owner VALUES (@temp,@contact,21,41,100);
+INSERT INTO bk_customer.customer_temporary_actual_viewing_trip VALUES
+    (@trip,@temp,21,41,'synthetic-link-trip',UNHEX(SHA2(@trip,256)),200);
+INSERT INTO bk_customer.customer_temporary_buyer_link VALUES (@temp,21,41,@formal_profile,@evidence,0,300);
+INSERT INTO bk_customer.customer_temporary_buyer_link VALUES (@temp,21,41,@formal_profile,@evidence,0,500)
+ON DUPLICATE KEY UPDATE temporary_buyer_ref=temporary_buyer_ref;
+INSERT INTO bk_customer.customer_temporary_buyer_link_receipt VALUES (21,@command,@temp);
+INSERT INTO bk_customer.customer_temporary_buyer_link_receipt VALUES (21,@command,@temp)
+ON DUPLICATE KEY UPDATE temporary_buyer_ref=temporary_buyer_ref;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_buyer_link_receipt r
+JOIN bk_customer.customer_temporary_buyer_link l USING (temporary_buyer_ref,owner_user_id)
+JOIN bk_customer.customer_temporary_actual_viewing_trip t USING (temporary_buyer_ref,owner_user_id)
+WHERE r.request_id=@command AND l.broker_id=41 AND l.formal_profile_id=@formal_profile
+  AND l.linked_ms=300 AND t.trip_id=@trip AND t.recorded_ms=200;
+SELECT COUNT(*) FROM bk_auth.auth_role_permission WHERE permission_code='customer.temporary-buyer.link.own';
+ROLLBACK;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_buyer_link WHERE temporary_buyer_ref=@temp;
+SQL
+)"
+    [ "$buyer_links" = "$(printf '1\n0\n0')" ] || { echo 'Temporary buyer link isolation probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified temporary buyer link keeps the original viewing and has no default grant.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

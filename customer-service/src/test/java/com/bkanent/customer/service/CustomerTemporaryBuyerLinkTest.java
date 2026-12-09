@@ -1,0 +1,231 @@
+package com.bkanent.customer.service;
+
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzIngressFilter;
+import com.bkanent.common.authz.AuthzRestExceptionHandler;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.customer.controller.CustomerIdentityAttestationController;
+import com.bkanent.customer.controller.CustomerTemporaryBuyerController;
+import com.bkanent.customer.controller.CustomerTemporaryBuyerLinkController;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.embedded.*;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.SecureRandom;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+class CustomerTemporaryBuyerLinkTest {
+    private static final String PHONE = "+447700900123";
+    private static final String NAME = "Synthetic Person";
+    private static final String DOCUMENT = syntheticDocument(111);
+    private static final String OTHER_DOCUMENT = syntheticDocument(112);
+    private static final String UNKNOWN_DOCUMENT = syntheticDocument(113);
+    private static final String BASE = "/customers/temporary-buyers";
+    private static final String LINK = CustomerTemporaryBuyerLinkService.LINK;
+    private static final List<String> GRANTS = List.of(LINK, CustomerTemporaryBuyerService.READ);
+    private final ObjectMapper json = new ObjectMapper();
+    private EmbeddedDatabase db;
+    private JdbcTemplate jdbc;
+    private KeyPair keys;
+    private MockMvc mvc;
+    private String own;
+    private String other;
+    private static final String TRIP = "11111111-1111-4111-8111-111111111111";
+
+    @BeforeEach
+    void setUp() throws Exception {
+        db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
+        jdbc = new JdbcTemplate(db);
+        jdbc.execute("SET MODE MySQL");
+        jdbc.execute("""
+                CREATE TABLE customer_profile(id BIGINT PRIMARY KEY,profile_type VARCHAR(32),name VARCHAR(128),
+                    owner_user_id BIGINT,broker_id BIGINT,deleted INT,identity_revision BIGINT)
+                """);
+        jdbc.update("""
+                INSERT INTO customer_profile VALUES
+                (9,'CUSTOMER','Synthetic Person',21,41,0,0),(10,'CUSTOMER','Synthetic Person',22,42,0,0)
+                """);
+        for (String suffix : List.of("identity_attestation", "temporary_buyer", "temporary_actual_viewing", "temporary_buyer_link")) {
+            Path migration = Path.of("sql/migrations/20261209_customer_" + suffix + ".sql");
+            if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+            new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(db);
+        }
+        // Real MySQL applies the version trigger; H2 exercises the consumers with the resulting revision values.
+        jdbc.execute("""
+                CREATE TABLE customer_identity_attestation_history(attestation_id CHAR(36) PRIMARY KEY,profile_id BIGINT,
+                    profile_fingerprint BINARY(32),verified_by_user_id BIGINT,verified_at_ms BIGINT,superseded_at_ms BIGINT)
+                """);
+        var tx = new JdbcTransactionManager(db);
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        String key = Base64.getEncoder().encodeToString(random);
+        var temp = proxy(new CustomerTemporaryBuyerService(jdbc, key), tx, CustomerTemporaryBuyerService.class);
+        var official = proxy(new CustomerIdentityAttestationService(jdbc, key), tx, CustomerIdentityAttestationService.class);
+        var links = proxy(new CustomerTemporaryBuyerLinkService(jdbc, temp, official), tx, CustomerTemporaryBuyerLinkService.class);
+        keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var filter = new AuthzIngressFilter("/customers", "customer-service", AuthzContract.MAX_BODY_BYTES,
+                Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        mvc = MockMvcBuilders.standaloneSetup(new CustomerTemporaryBuyerLinkController(links),
+                        new CustomerTemporaryBuyerController(temp), new CustomerIdentityAttestationController(official))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
+        own = temporary(21, 41, "register");
+        other = temporary(22, 42, "register");
+        attest(9, 21, 41, DOCUMENT);
+        attest(10, 22, 42, OTHER_DOCUMENT);
+        jdbc.update("INSERT INTO customer_temporary_actual_viewing_trip VALUES (?,?,?,?,?,?,?)",
+                TRIP, own, 21, 41, "actual-trip", new byte[32], 100L);
+        jdbc.update("""
+                INSERT INTO customer_temporary_actual_viewing_item
+                (trip_id,ordinal_no,listing_id,verified_listing_version,occurred_ms,time_basis)
+                VALUES (?,1,11,5,90,'ON_SALE_AT_CHECK')
+                """, TRIP);
+    }
+
+    @AfterEach
+    void close() { if (db != null) db.shutdown(); }
+
+    @Test
+    void ownCurrentDocumentLinksSamePersonAndLeavesTripAndProfileUnchanged() throws Exception {
+        var first = link(own, form("link", NAME, PHONE, DOCUMENT, true, true), 21, 41, GRANTS)
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.formalBuyerId").value(9)).andReturn();
+        String receipt = first.getResponse().getContentAsString();
+        assertThat(receipt).doesNotContain(PHONE, DOCUMENT, NAME, "identityAttestation", "identityRevision");
+        String replay = link(own, form("link", " Synthetic  Person ", "+44 (7700) 900-123", DOCUMENT, true, true),
+                21, 41, GRANTS).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(replay).isEqualTo(receipt);
+        String secondPhone = "+447700900124"; // A second reserved synthetic number.
+        String secondRef = temporary(21, 41, "second-contact", secondPhone);
+        link(secondRef, form("link", NAME, secondPhone, DOCUMENT, true, true), 21, 41, GRANTS)
+                .andExpect(status().isConflict());
+        assertThat(count("customer_temporary_buyer_link")).isOne();
+        assertThat(count("customer_temporary_buyer_link_receipt")).isOne();
+        assertThat(count("customer_profile")).isEqualTo(2);
+        assertThat(jdbc.queryForMap("""
+                SELECT temporary_buyer_ref, owner_user_id, recorded_ms FROM customer_temporary_actual_viewing_trip WHERE trip_id=?
+                """, TRIP).values()).containsExactly(own, 21L, 100L);
+        assertThat(jdbc.queryForObject("SELECT occurred_ms FROM customer_temporary_actual_viewing_item WHERE trip_id=?", Long.class, TRIP))
+                .isEqualTo(90L);
+    }
+
+    @Test
+    void scopesRejectAndOtherBrokerDocumentIsIndistinguishableFromNoMatch() throws Exception {
+        link(other, form("wrong-owner", NAME, PHONE, DOCUMENT, true, true), 21, 41, GRANTS)
+                .andExpect(status().isForbidden());
+        link(own, form("wrong-broker", NAME, PHONE, DOCUMENT, true, true), 21, 42, GRANTS)
+                .andExpect(status().isForbidden());
+        link(own, form("no-right", NAME, PHONE, DOCUMENT, true, true), 21, 41, List.of(CustomerTemporaryBuyerService.READ))
+                .andExpect(status().isForbidden());
+        link(own, form("not-checked", NAME, PHONE, DOCUMENT, false, true), 21, 41, GRANTS)
+                .andExpect(status().isBadRequest());
+        link(own, form("not-checked", NAME, PHONE, DOCUMENT, true, false), 21, 41, GRANTS)
+                .andExpect(status().isBadRequest());
+        link(own, form("same-phone-wrong-name", "Different Person", PHONE, DOCUMENT, true, true), 21, 41, GRANTS)
+                .andExpect(status().isConflict());
+        String inaccessible = link(own, form("other-doc", NAME, PHONE, OTHER_DOCUMENT, true, true), 21, 41, GRANTS)
+                .andExpect(status().isConflict()).andReturn().getResponse().getContentAsString();
+        String notFound = link(own, form("unknown-doc", NAME, PHONE, UNKNOWN_DOCUMENT, true, true), 21, 41, GRANTS)
+                .andExpect(status().isConflict()).andReturn().getResponse().getContentAsString();
+        assertThat(inaccessible).isEqualTo(notFound);
+        jdbc.update("UPDATE customer_profile SET identity_revision=2 WHERE id=9");
+        link(own, form("stale", NAME, PHONE, DOCUMENT, true, true), 21, 41, GRANTS).andExpect(status().isConflict());
+        assertThat(count("customer_temporary_buyer_link")).isZero();
+        assertThat(count("customer_temporary_buyer_link_receipt")).isZero();
+    }
+
+    @Test
+    void concurrentFirstLinkCreatesOneReceiptAndIdentityChangeCannotRewriteOldLink() throws Exception {
+        var pool = Executors.newFixedThreadPool(2);
+        var barrier = new CyclicBarrier(2);
+        try {
+            java.util.concurrent.Callable<String> click = () -> {
+                var body = form("race", NAME, PHONE, DOCUMENT, true, true);
+                barrier.await(5, TimeUnit.SECONDS);
+                return link(own, body, 21, 41, GRANTS).andExpect(status().isOk()).andReturn()
+                        .getResponse().getContentAsString();
+            };
+            var a = pool.submit(click);
+            var b = pool.submit(click);
+            assertThat(a.get(12, TimeUnit.SECONDS)).isEqualTo(b.get(12, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+        jdbc.update("UPDATE customer_profile SET identity_revision=5 WHERE id=9");
+        attest(9, 21, 41, DOCUMENT);
+        link(own, form("race", NAME, PHONE, DOCUMENT, true, true), 21, 41, GRANTS).andExpect(status().isConflict());
+        assertThat(count("customer_temporary_buyer_link")).isOne();
+        assertThat(count("customer_temporary_buyer_link_receipt")).isOne();
+        assertThat(jdbc.queryForObject("SELECT identity_revision FROM customer_temporary_buyer_link", Long.class)).isZero();
+    }
+
+    private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }
+
+    private String temporary(long actor, long broker, String id) throws Exception {
+        return temporary(actor, broker, id, PHONE);
+    }
+
+    private String temporary(long actor, long broker, String id, String telephone) throws Exception {
+        String payload = json.writeValueAsString(Map.of("requestId", id, "name", NAME, "telephone", telephone, "contactChecked", true));
+        var reply = mvc.perform(signed(BASE, payload, actor, broker, List.of(CustomerTemporaryBuyerService.VERIFY)))
+                .andExpect(status().isOk()).andReturn();
+        return json.readTree(reply.getResponse().getContentAsByteArray()).at("/data/buyerRef").asText();
+    }
+
+    private void attest(long id, long actor, long broker, String doc) throws Exception {
+        var body = json.writeValueAsString(Map.of("documentName", NAME, "documentNumber", doc, "originalChecked", true));
+        mvc.perform(signed("/customers/" + id + "/identity-attestation", body, actor, broker,
+                List.of(CustomerIdentityAttestationService.ATTEST))).andExpect(status().isOk());
+    }
+
+    private org.springframework.test.web.servlet.ResultActions link(String ref, String body, long user, long broker,
+                                                                    List<String> grants) throws Exception {
+        return mvc.perform(signed(BASE + "/" + ref + "/formal-link", body, user, broker, grants));
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signed(
+            String path, String body, long user, long broker, List<String> grants) {
+        return CustomerSignedHttpFixture.signed(keys, "POST", path, body, user, broker, grants);
+    }
+
+    private String form(String id, String name, String phone, String doc, boolean contact, boolean document) throws Exception {
+        return json.writeValueAsString(Map.of("requestId", id, "name", name, "telephone", phone, "documentNumber", doc,
+                "contactRechecked", contact, "documentOriginalChecked", document));
+    }
+
+    private static <T> T proxy(T service, JdbcTransactionManager manager, Class<T> type) {
+        var facade = new ProxyFactory(service);
+        facade.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
+        return type.cast(facade.getProxy());
+    }
+
+    private static String syntheticDocument(int counter) {
+        String prefix = "99999919900101" + counter; // Nonexistent issuing region, test only.
+        int[] weights = {7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2};
+        int sum = 0;
+        for (int i = 0; i < weights.length; i++) sum += (prefix.charAt(i) - '0') * weights[i];
+        return prefix + "10X98765432".charAt(sum % 11);
+    }
+}

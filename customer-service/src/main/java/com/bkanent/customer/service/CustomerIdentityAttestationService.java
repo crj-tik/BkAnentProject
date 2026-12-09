@@ -134,6 +134,32 @@ public class CustomerIdentityAttestationService {
                 new SigningParty(authoritativeSellerId, sellProof.id(), seller.revision()));
     }
 
+    /** Resolves only an already verified own formal buyer, not a caller-provided profile or proof number. */
+    SigningParty requireOwnBuyerForTemporaryLink(String observedName, String observedDocument) {
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerLinkService.LINK);
+        long actor = AuthzRequestScope.actorId();
+        long broker = AuthzRequestScope.requireBrokerIdentity();
+        checkKey(false);
+        byte[] lookup = mac("CN_RESIDENT_ID:v1", document(observedDocument));
+        var matches = jdbc.queryForList("""
+                SELECT c.id FROM customer_profile c JOIN customer_identity_attestation e ON e.profile_id=c.id
+                WHERE e.document_lookup_key=? AND c.deleted=0 AND c.profile_type='CUSTOMER'
+                  AND (c.owner_user_id=? OR (c.owner_user_id IS NULL AND c.broker_id=?))
+                """, Long.class, lookup, actor, broker);
+        // Other owners, absent proof and changed proof are all the same unavailable match to this actor.
+        if (matches.size() != 1) throw conflict();
+        long id = matches.get(0);
+        var profile = ownProfile(id, actor, broker, true);
+        var evidence = find(id, true);
+        if (!"CUSTOMER".equals(profile.role()) || evidence == null || !MessageDigest.isEqual(evidence.document(), lookup)
+                || !MessageDigest.isEqual(evidence.profile(), fingerprint(id, profile))
+                || !CustomerTemporaryBuyerService.name(observedName).equals(CustomerTemporaryBuyerService.name(profile.name()))) {
+            throw conflict();
+        }
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerLinkService.LINK);
+        return new SigningParty(id, evidence.id(), profile.revision());
+    }
+
     private Profile ownProfile(long id, String operation, boolean lock) {
         AuthzRequestScope.requireOperation(operation);
         return ownProfile(id, AuthzRequestScope.actorId(), AuthzRequestScope.requireBrokerIdentity(), lock);
@@ -160,11 +186,13 @@ public class CustomerIdentityAttestationService {
         } else if (prior == null || !MessageDigest.isEqual(prior, fingerprint)) throw unavailable();
     }
 
-    private Row find(long profile) {
+    private Row find(long profile) { return find(profile, false); }
+
+    private Row find(long profile, boolean lock) {
         var rows = jdbc.query("""
                 SELECT attestation_id,document_lookup_key,profile_fingerprint,verified_by_user_id,verified_at_ms
                 FROM customer_identity_attestation WHERE profile_id=?
-                """, (r, n) -> new Row(r.getString(1), r.getBytes(2), r.getBytes(3), r.getLong(4), r.getLong(5)), profile);
+                """ + (lock ? " FOR UPDATE" : ""), (r, n) -> new Row(r.getString(1), r.getBytes(2), r.getBytes(3), r.getLong(4), r.getLong(5)), profile);
         return rows.isEmpty() ? null : rows.get(0);
     }
 

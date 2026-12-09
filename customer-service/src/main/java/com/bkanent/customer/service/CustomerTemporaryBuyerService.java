@@ -40,7 +40,7 @@ public class CustomerTemporaryBuyerService {
                 || !input.requestId().matches("[A-Za-z0-9._:-]{1,96}")) throw invalid();
         String name = name(input.name());
         String phone = phone(input.telephone());
-        boundKey();
+        boundKey(true);
         byte[] lookup = mac("temporary-buyer-contact:v1", name, phone);
         // A global match never provides authorization. The per-owner reference and its first evidence are independent.
         jdbc.update("""
@@ -84,11 +84,24 @@ public class CustomerTemporaryBuyerService {
         return evidence(own.get(0));
     }
 
-    private void boundKey() {
+    /** Domain-only, under the caller's transaction; never emits contact fingerprints or another broker's match. */
+    void requireMatchingContactForLink(UUID ref, String observedName, String observedTelephone) {
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerLinkService.LINK);
+        var rows = jdbc.query("""
+                SELECT contact_lookup_key FROM customer_temporary_buyer_owner
+                WHERE buyer_ref=? AND owner_user_id=? AND broker_id=? FOR UPDATE
+                """, (r, n) -> r.getBytes(1), ref.toString(), AuthzRequestScope.actorId(), AuthzRequestScope.requireBrokerIdentity());
+        if (rows.size() != 1) throw denied();
+        boundKey(false);
+        byte[] requested = mac("temporary-buyer-contact:v1", name(observedName), phone(observedTelephone));
+        if (!MessageDigest.isEqual(rows.get(0), requested)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+    }
+
+    private void boundKey(boolean initialize) {
         byte[] fingerprint = mac("temporary-buyer-key-guard:v1");
         var stored = jdbc.queryForList("SELECT key_fingerprint FROM customer_temporary_buyer_key_guard WHERE guard_id=1",
                 byte[].class);
-        if (stored.isEmpty()) {
+        if (initialize && stored.isEmpty()) {
             jdbc.update("""
                     INSERT INTO customer_temporary_buyer_key_guard(guard_id,key_fingerprint) VALUES (1,?)
                     ON DUPLICATE KEY UPDATE guard_id=guard_id
