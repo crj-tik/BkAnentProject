@@ -72,6 +72,17 @@ class LocalDraftMarketingFixture {
             }
             evidence.put("verifiedTasks", jdbc.queryForObject("SELECT COUNT(*) FROM a2a_task_owner WHERE actor_id=42", Integer.class));
             evidence.put("priceNotices", jdbc.queryForObject("SELECT COUNT(*) FROM marketing_workflow_draft_audit WHERE event_kind='PRICE_NOTICE'", Integer.class));
+            var revisions = evidence.putArray("revisionViews");
+            jdbc.query("SELECT draft_json FROM marketing_workflow_draft_revision ORDER BY content_id,revision_no", row -> {
+                try {
+                    revisions.add(json.readTree(row.getString(1)));
+                } catch (java.io.IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+            var decisions = evidence.putArray("humanDecisions");
+            jdbc.query("SELECT approval_id FROM marketing_workflow_draft_audit WHERE event_kind='HUMAN_DECISION' AND approval_id IS NOT NULL",
+                    row -> { decisions.add(row.getString(1)); });
             var approvals = evidence.putArray("approvedRevisions");
             jdbc.query("SELECT approval_id, content_id, revision_no, confirmed_listing_snapshot_json FROM marketing_workflow_draft_approval", row -> {
                 var approval = approvals.addObject().put("approvalId", row.getString(1)).put("contentId", row.getString(2))

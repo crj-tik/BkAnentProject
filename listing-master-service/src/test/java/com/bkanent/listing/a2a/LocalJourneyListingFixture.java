@@ -47,6 +47,9 @@ class LocalJourneyListingFixture {
         return () -> {
             try {
                 if (Files.deleteIfExists(work.resolve("reprice-through-http"))) journey.reprice();
+                if (Files.deleteIfExists(work.resolve("register-replacements-through-http"))) {
+                    Files.writeString(work.resolve("replacement-candidates.json"), journey.registerReplacementCandidates().toString());
+                }
                 if (Files.deleteIfExists(work.resolve("delist-through-http"))) {
                     Files.writeString(work.resolve("candidate-before-delist.json"), journey.candidates().toString());
                     journey.delistThroughHttp();

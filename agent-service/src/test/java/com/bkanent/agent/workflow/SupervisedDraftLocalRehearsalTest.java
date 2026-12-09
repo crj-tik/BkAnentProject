@@ -205,9 +205,14 @@ public class SupervisedDraftLocalRehearsalTest {
             String listingId = Files.readString(listing.resolve("listing-id"));
             // Select the signed candidate loaded earlier. Do not pass its status or revision as authority.
             var create = saveCandidate(candidatePage("candidate-before-save.json").at("/items/0"));
+            var coordinator = coordinator();
+            String recoveryRun = "registered-listing-replace-delisted";
+            var oldDraft = command(coordinator, recoveryRun, "before-delist-save", create).path("draft");
+            assertThat(oldDraft.at("/listingSnapshot/listingRef/sourceId").asText()).isEqualTo(listingId);
+            var oldReview = approval(coordinator, recoveryRun,
+                    command(coordinator, recoveryRun, "before-delist-submit", submit(oldDraft)));
             int revisions = value(marketing, "revision");
             int approvals = value(marketing, "approval");
-            var coordinator = coordinator();
             Files.createFile(listing.resolve("delist-through-http"));
 
             var failed = command(coordinator, run, "save-stale-candidate", create);
@@ -230,6 +235,77 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(command(reopened, run, "save-stale-candidate", create)).isEqualTo(failed);
             assertThat(value(marketing, "revision")).isEqualTo(revisions);
             assertThat(value(marketing, "approval")).isEqualTo(approvals);
+            replaceDelistedSource(reopened, recoveryRun, oldDraft, oldReview, revisions, approvals);
+
+        }
+
+        private void replaceDelistedSource(SupervisedDraftCoordinator coordinator, String run, JsonNode oldDraft,
+                                           JsonNode oldReview, int revisions, int approvals) throws Exception {
+            var oldDecision = decision(oldReview, "APPROVE");
+            Files.createFile(listing.resolve("register-replacements-through-http"));
+            var notApproved = command(coordinator, run, "attempt-approve-delisted", oldDecision);
+            assertThat(notApproved.path("status").asText()).isEqualTo("FAILED");
+            assertThat(notApproved.at("/failure/code").asText()).isEqualTo("DRAFT_LISTING_UNAVAILABLE");
+            assertThat(notApproved.path("draft")).isEqualTo(oldDraft);
+            assertThat(value(marketing, "approval")).isEqualTo(approvals);
+
+            var choices = candidatePage("replacement-candidates.json");
+            assertThat(choices.at("/selection/items")).hasSize(1);
+            var inaccessible = (ObjectNode) save(choices.path("notOwnedId").textValue());
+            inaccessible.set("expectedDraft", oldDraft.path("ref"));
+            var declined = command(coordinator, run, "attempt-inaccessible-replacement", inaccessible);
+            assertThat(declined.path("status").asText()).isEqualTo("FAILED");
+            assertThat(declined.at("/failure/code").asText()).isEqualTo("DRAFT_LISTING_UNAVAILABLE");
+            assertThat(declined.path("draft")).isEqualTo(oldDraft);
+            assertThat(value(marketing, "revision")).isEqualTo(revisions);
+
+            var replacement = (ObjectNode) saveCandidate(choices.at("/selection/items/0"));
+            replacement.put("title", "Replacement listing draft");
+            replacement.put("body", "Revised fixture marketing copy for the selected listing");
+            replacement.set("expectedDraft", oldDraft.path("ref"));
+            var saved = command(coordinator, run, "explicit-replace-listing", replacement);
+            var newDraft = saved.path("draft");
+            assertThat(saved.path("status").asText()).isEqualTo("SAVED");
+            assertThat(newDraft.at("/ref/contentId")).isEqualTo(oldDraft.at("/ref/contentId"));
+            assertThat(newDraft.at("/ref/revision").asLong()).isEqualTo(oldDraft.at("/ref/revision").asLong() + 1);
+            assertThat(newDraft.at("/ref/contentHash")).isNotEqualTo(oldDraft.at("/ref/contentHash"));
+            assertThat(newDraft.at("/listingSnapshot/listingRef")).isEqualTo(replacement.path("listingRef"));
+            assertThat(newDraft.at("/listingSnapshot/listingRef")).isNotEqualTo(oldDraft.at("/listingSnapshot/listingRef"));
+            assertThat(newDraft.at("/listingSnapshot/askingPrice/amount").asText()).isEqualTo("4551234.57");
+            assertThat(value(marketing, "revision")).isEqualTo(revisions + 1);
+            assertThat(value(marketing, "approval")).isEqualTo(approvals);
+
+            var reopened = coordinator();
+            try (var ignored = authorization.open(run, "read-replacement", canonical.hash(canonical.json("fixture replacement read")))) {
+                var http = new LocalStudioWorkflowHttp(json, reopened, null);
+                assertThat(http.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true).path("draft")).isEqualTo(newDraft);
+                assertThat(http.read(LocalStudioWorkflowHttp.APPROVALS, 200, true).path("items")).isEmpty();
+            }
+            var freshReview = approval(reopened, run, command(reopened, run, "submit-replacement", submit(newDraft)));
+            assertThat(freshReview.path("approvalId")).isNotEqualTo(oldReview.path("approvalId"));
+            assertThat(freshReview.at("/view/draft")).isEqualTo(newDraft);
+            String staleRequest = "click-old-after-replacement";
+            String digest = canonical.hash(canonical.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", ACTOR,
+                    "runId", run, "sessionId", SESSION, "requestId", staleRequest, "command", oldDecision)));
+            try (var ignored = authorization.open(run, staleRequest, digest)) {
+                new LocalStudioWorkflowHttp(json, reopened, null)
+                        .expectDraftConflict(run, staleRequest, oldDecision, "DRAFT_APPROVAL_NOT_CURRENT");
+            }
+            assertThat(command(reopened, run, "attempt-approve-delisted", oldDecision)).isEqualTo(notApproved);
+            assertThat(value(marketing, "approval")).isEqualTo(approvals);
+            var accepted = command(reopened, run, "approve-replacement", decision(freshReview, "APPROVE"));
+            assertThat(accepted.path("status").asText()).isEqualTo("APPROVED");
+            assertThat(accepted.path("draft")).isEqualTo(newDraft);
+            var proof = approvalEvidence(freshReview.path("approvalId").asText());
+            assertThat(proof.at("/listingSnapshot/listingId")).isEqualTo(replacement.at("/listingRef/sourceId"));
+            assertThat(proof.at("/listingSnapshot/askingPriceYuan").asText()).isEqualTo("4551234.57");
+
+            var audit = evidence(marketing);
+            assertThat(audit.path("revisionViews").valueStream().toList()).contains(oldDraft, newDraft);
+            assertThat(audit.path("humanDecisions").valueStream().toList()).contains(oldReview.path("approvalId"));
+            assertThat(audit.path("approvedRevisions").valueStream().toList())
+                    .noneMatch(row -> row.path("approvalId").equals(oldReview.path("approvalId")));
+            assertThat(value(marketing, "approval")).isEqualTo(approvals + 1);
         }
 
         private JsonNode candidatePage(String filename) throws Exception {

@@ -1,6 +1,7 @@
 package com.bkanent.listing.rag;
 
 import com.bkanent.listing.config.ListingApplicationReviewScopeProperties.ScopeGrant;
+import com.bkanent.listing.model.ListingUpsertRequest;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.http.HttpMethod;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -63,6 +64,39 @@ public final class LocalListingMarketingJourney extends ListingRegistrationHttpF
         assertEquals(id, result.path("listingId").asLong());
         assertEquals("OFFLINE", result.path("status").asText());
         assertEquals(3L, result.path("resultingVersion").asLong());
+    }
+
+    public JsonNode registerReplacementCandidates() throws Exception {
+        long permitted = registerAndApproveReplacement("replacement", OWNER, 41L, "455.123457");
+        long foreign = registerAndApproveReplacement("foreign", "43", 43L, "505.432112");
+        var page = candidates();
+        assertEquals(List.of(Long.toString(permitted)), page.path("items").valueStream()
+                .map(row -> row.at("/listingRef/sourceId").asText()).toList());
+        return json.createObjectNode().put("notOwnedId", Long.toString(foreign)).set("selection", page);
+    }
+
+    private long registerAndApproveReplacement(String key, String actor, long broker, String price) throws Exception {
+        var identity = Map.of("BROKER", broker, "STORE", 8L);
+        var payload = new ListingUpsertRequest(broker, 901L, key + "-register", "广州联验房源 " + key,
+                "广州市天河区测试路 " + key, "测试小区 " + key, "440106", "2室1厅", new BigDecimal("62.50"),
+                new BigDecimal(price), "中层", "简装", "", "", "测试业主", null, null, null,
+                List.of(), List.of(), List.of());
+        var register = accepted(registrationMvc.perform(signedAs(json.writeValueAsBytes(payload), List.of(CREATE, "customer.read"),
+                identity, "/listings", false, actor, HttpMethod.POST)).andReturn());
+        long replacement = register.path("id").asLong();
+        assertEquals("PENDING_REVIEW", register.path("status").asText());
+        String path = "/listings/" + replacement + "/listing-applications";
+        var submit = accepted(registrationMvc.perform(signedAs(json.writeValueAsBytes(
+                Map.of("requestId", key + "-submit", "expectedVersion", 0)), List.of(OWN, READ, "customer.read"), identity,
+                path, false, actor, HttpMethod.POST)).andReturn());
+        assertEquals("PENDING", submit.path("status").asText());
+        reviewScopes.setGrants(List.of(new ScopeGrant(123L, replacement, Long.parseLong(actor), null)));
+        var approved = accepted(registrationMvc.perform(signed(json.writeValueAsBytes(
+                Map.of("requestId", key + "-approve", "expectedSubmittedVersion", 0, "decision", "APPROVE")),
+                List.of("listing.application.review"), Map.of(),
+                path + "/" + submit.path("applicationId").asText() + "/review", true)).andReturn());
+        assertEquals("ON_SALE", approved.path("listingStatus").asText());
+        return replacement;
     }
 
     private JsonNode ownerRequest(HttpMethod method, String path, List<String> operations, byte[] body) throws Exception {
