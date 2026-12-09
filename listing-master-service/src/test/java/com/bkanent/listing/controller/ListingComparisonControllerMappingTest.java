@@ -25,6 +25,7 @@ import com.bkanent.listing.service.ListingTransferEvidenceService;
 import com.bkanent.listing.service.ListingTransferCompletionService;
 import com.bkanent.listing.service.ListingViewingAppointmentService;
 import com.bkanent.listing.service.ListingTemporaryAppointmentService;
+import com.bkanent.listing.service.ListingAppointmentLifecycleService;
 import com.bkanent.listing.source.ListingBusinessSourceService;
 import com.bkanent.listing.source.ListingMarketingCandidateService;
 import org.junit.jupiter.api.Test;
@@ -145,6 +146,7 @@ class ListingComparisonControllerMappingTest {
         @Bean ListingSigningReturnService signingReturn() { return mock(ListingSigningReturnService.class); }
         @Bean ListingSigningCurrentVersionService signingVersion() { return mock(ListingSigningCurrentVersionService.class); }
         @Bean ListingViewingAppointmentService viewingAppointments() { return mock(ListingViewingAppointmentService.class); }
+        @Bean ListingAppointmentLifecycleService appointmentLifecycle() { return mock(ListingAppointmentLifecycleService.class); }
         @Bean ListingTemporaryAppointmentService temporaryAppointments() { return mock(ListingTemporaryAppointmentService.class); }
         @Bean ListingSigningApprovalService signingApproval() { return mock(ListingSigningApprovalService.class); }
         @Bean ListingTransferEvidenceService transferEvidence() { return mock(ListingTransferEvidenceService.class); }

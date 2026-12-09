@@ -23,6 +23,8 @@ import com.bkanent.listing.controller.ListingSigningApprovalController;
 import com.bkanent.listing.controller.ListingTransferEvidenceController;
 import com.bkanent.listing.controller.ListingTransferCompletionController;
 import com.bkanent.listing.controller.ListingViewingAppointmentController;
+import com.bkanent.listing.controller.ListingAppointmentLifecycleController;
+import com.bkanent.listing.service.ListingAppointmentLifecycleService;
 import com.bkanent.listing.controller.ListingSigningCurrentVersionController;
 import com.bkanent.listing.controller.ListingSigningRevisionController;
 import com.bkanent.listing.service.ListingSigningCancellationService;
@@ -84,7 +86,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     @BeforeEach
     void setupSigning() {
         insert(11);
-        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "signing_approval", "transfer_submission", "transfer_completion")) {
+        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "temporary_appointment", "appointment_cancellation", "signing_approval", "transfer_submission", "transfer_completion")) {
             var migration = Path.of("sql/migrations/20261209_listing_" + name + ".sql");
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
@@ -113,7 +115,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var transferCompletion = new ListingTransferCompletionController(new ListingTransferCompletionService(
                 jdbc, tx.getTransactionManager(), versions, transferService, transferScope));
         signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion, appointments,
-                approval, transferEvidence, transferCompletion).setControllerAdvice(new AuthzRestExceptionHandler())
+                appointmentLifecycle(), approval, transferEvidence, transferCompletion).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
         when(viewingSources.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Customer proof must precede the listing lock");
@@ -712,9 +714,6 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     @Test
     void temporaryAppointmentUsesItsOwnSignedCustomerProofAndApprovalGate() throws Exception {
         insert(12);
-        Path migration = Path.of("sql/migrations/20261209_listing_temporary_appointment.sql");
-        if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
-        new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
         String secret = "synthetic-only-for-temporary-appointment-proofs";
         var client = new com.bkanent.listing.customer.ListingTemporaryAppointmentClient(KEY_ID, secret);
         var provider = mock(com.bkanent.common.rpc.ListingTemporaryAppointmentRpcService.class);
@@ -739,7 +738,8 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var auth = viewingAuthority();
         auth.setEnabled(true);
         var http = MockMvcBuilders.standaloneSetup(new com.bkanent.listing.controller.ListingTemporaryAppointmentController(
-                        new com.bkanent.listing.service.ListingTemporaryAppointmentService(jdbc, tx.getTransactionManager(), client)))
+                        new com.bkanent.listing.service.ListingTemporaryAppointmentService(jdbc, tx.getTransactionManager(), client)),
+                        appointmentLifecycle())
                 .setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(auth)).build();
         var ops = List.of(ListingViewingAppointmentRequest.OPERATION,
@@ -785,6 +785,101 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         }
         assertEquals(3, value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment"));
         assertEquals(0, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        String id = created.path("appointmentId").asText();
+        String path = "/listings/11/temporary-viewing-appointments/" + id;
+        var rights = List.of("listing.read", ListingAppointmentLifecycleService.READ, ListingAppointmentLifecycleService.CANCEL);
+        var state = accepted(http.perform(lifecycleRequest(path, null, null, "123", 41L, rights))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals("SCHEDULED", state.path("status").asText());
+        http.perform(lifecycleRequest(path, "missing-permission", "changed plans", "123", 41L, ops))
+                .andExpect(status().isForbidden());
+        http.perform(lifecycleRequest(path, "wrong-broker", "changed plans", "123", 54L, rights))
+                .andExpect(status().isForbidden());
+        http.perform(lifecycleRequest(path, "wrong-user", "changed plans", "444", 41L,
+                        List.of("listing.read.all", ListingAppointmentLifecycleService.CANCEL)))
+                .andExpect(status().isForbidden());
+        http.perform(lifecycleRequest(path.replace("/11/", "/12/"), null, null, "123", 41L, rights))
+                .andExpect(status().isForbidden());
+        http.perform(lifecycleRequest(path.replace("temporary-viewing", "viewing"), null, null, "123", 41L, rights))
+                .andExpect(status().isForbidden());
+        var cancelled = concurrentAppointmentCancellation(http, path, rights, "123", 41L);
+        assertEquals("CANCELLED", cancelled.path("originalStatus").asText());
+        assertEquals(created, accepted(http.perform(temporaryAppointment(11, temporaryRef, 5, "temp-plan", "123", ops))
+                .andExpect(status().isOk()).andReturn()));
+        var fresh = accepted(http.perform(lifecycleRequest(path, null, null, "123", 41L, rights))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("CANCELLED", fresh.path("status").asText());
+        assertEquals(state.path("plannedAt"), fresh.path("plannedAt"));
+        assertEquals(state.path("createdAt"), fresh.path("createdAt"));
+        assertEquals(cancelled.path("cancelledAt"), fresh.path("cancelledAt"));
+        http.perform(lifecycleRequest(path, "cancel-race", "different reason", "123", 41L, rights))
+                .andExpect(status().isConflict());
+        http.perform(lifecycleRequest(path, "new-request", "changed plans", "123", 41L, rights))
+                .andExpect(status().isConflict());
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment_cancellation WHERE reason='changed plans'"));
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment WHERE status='SCHEDULED'"));
+        assertEquals(1, count("primary_hold"));
+        assertEquals(1, count("approval"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_transfer_completion"));
+    }
+
+    @Test
+    void formalCancellationDoesNotAffectAnotherSourceOrAppointmentAndCannotReuseRequestAcrossTargets() throws Exception {
+        String a = java.util.UUID.randomUUID().toString();
+        String b = java.util.UUID.randomUUID().toString();
+        for (String id : List.of(a, b)) {
+            jdbc.update("INSERT INTO listing_viewing_appointment VALUES (?,?,?,?,?,?,?,?,?,?,?,'SCHEDULED')",
+                    id, 11, 5, 901, 9, 123, 41, "formal-" + id, new byte[32], 300, 100);
+        }
+        jdbc.update("INSERT INTO listing_temporary_viewing_appointment VALUES (?,?,?,?,?,?,?,?,?,?,'SCHEDULED')",
+                a, 11, 5, b, 123, 41, "temp-" + a, new byte[32], 300, 100);
+        var rights = List.of("listing.read", ListingAppointmentLifecycleService.READ, ListingAppointmentLifecycleService.CANCEL);
+        String base = "/listings/11/viewing-appointments/";
+        var first = accepted(signing.perform(lifecycleRequest(base + a, "formal-cancel", "changed plans", "123", 41L, rights))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("FORMAL", first.path("source").asText());
+        assertEquals(first, accepted(signing.perform(lifecycleRequest(base + a, "formal-cancel", "changed plans", "123", 41L, rights))
+                .andExpect(status().isOk()).andReturn()));
+        signing.perform(lifecycleRequest(base + b, "formal-cancel", "changed plans", "123", 41L, rights))
+                .andExpect(status().isConflict());
+        signing.perform(lifecycleRequest("/listings/11/temporary-viewing-appointments/" + a,
+                        "formal-cancel", "changed plans", "123", 41L, rights)).andExpect(status().isConflict());
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment WHERE status='SCHEDULED'"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment WHERE status='SCHEDULED'"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment_cancellation"));
+    }
+
+    private ListingAppointmentLifecycleController appointmentLifecycle() {
+        return new ListingAppointmentLifecycleController(new ListingAppointmentLifecycleService(jdbc, tx.getTransactionManager()));
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder lifecycleRequest(String path,
+            String request, String reason, String actor, long broker, List<String> rights) throws Exception {
+        if (request == null) {
+            return signedAs(new byte[0], rights, Map.of("BROKER", broker), path, false, actor, HttpMethod.GET);
+        }
+        return signedAs(json.writeValueAsBytes(Map.of("requestId", request, "reason", reason)),
+                rights, Map.of("BROKER", broker), path + "/cancel", false, actor, HttpMethod.POST);
+    }
+
+    private JsonNode concurrentAppointmentCancellation(MockMvc http, String path, List<String> rights,
+            String actor, long broker) throws Exception {
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var gate = new CyclicBarrier(2);
+            java.util.concurrent.Callable<JsonNode> click = () -> {
+                var request = lifecycleRequest(path, "cancel-race", "changed plans", actor, broker, rights);
+                gate.await(5, TimeUnit.SECONDS);
+                return accepted(http.perform(request).andExpect(status().isOk()).andReturn());
+            };
+            var first = pool.submit(click);
+            var second = pool.submit(click);
+            var receipt = first.get(10, TimeUnit.SECONDS);
+            assertEquals(receipt, second.get(10, TimeUnit.SECONDS));
+            return receipt;
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder temporaryAppointment(long listing,

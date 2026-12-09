@@ -832,6 +832,45 @@ SQL
     [ "$temporary_appointments" = "$(printf '1\n0\n0\n0')" ] || { echo 'Temporary appointment isolation probe failed' >&2; exit 1; }
     printf '%s\n' 'Verified temporary appointment receipt retained independently of formal viewing history.'
 fi
+if grep -Fxq 'listing-appointment-lifecycle-auth-20261209-v1' <<<"$expected"; then
+    appointment_cancellations="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+INSERT INTO bk_listing.listing_info(title,address,layout,area,total_price,status,version,owner_customer_id,owner_user_id)
+    VALUES ('synthetic appointment lifecycle','synthetic address','2BR',70,100,'ON_SALE',1,901,123);
+SET @fixture_listing = LAST_INSERT_ID();
+SET @appointment = UUID();
+SET @other = UUID();
+SET @command = UUID();
+SET @cancellation = UUID();
+SET @digest = UNHEX(SHA2(@command,256));
+INSERT INTO bk_listing.listing_viewing_appointment VALUES
+    (@appointment,@fixture_listing,1,901,902,123,41,UUID(),@digest,300,100,'SCHEDULED');
+INSERT INTO bk_listing.listing_temporary_viewing_appointment VALUES
+    (@appointment,@fixture_listing,1,UUID(),123,41,UUID(),@digest,300,100,'SCHEDULED'),
+    (@other,@fixture_listing,1,UUID(),123,41,UUID(),@digest,400,200,'SCHEDULED');
+INSERT INTO bk_listing.listing_viewing_appointment_cancellation VALUES
+    (@cancellation,'FORMAL',@appointment,@fixture_listing,123,41,@command,@digest,'synthetic reason',500)
+ON DUPLICATE KEY UPDATE cancellation_id=cancellation_id;
+UPDATE bk_listing.listing_viewing_appointment SET status='CANCELLED' WHERE appointment_id=@appointment;
+INSERT INTO bk_listing.listing_viewing_appointment_cancellation VALUES
+    (UUID(),'FORMAL',@appointment,@fixture_listing,123,41,@command,@digest,'synthetic reason',600),
+    (UUID(),'TEMPORARY',@other,@fixture_listing,123,41,@command,@digest,'synthetic reason',601)
+ON DUPLICATE KEY UPDATE cancellation_id=cancellation_id;
+SELECT COUNT(*) FROM bk_listing.listing_viewing_appointment a
+JOIN bk_listing.listing_viewing_appointment_cancellation c USING (appointment_id,listing_id,actor_user_id,broker_id)
+WHERE a.appointment_id=@appointment AND a.status='CANCELLED' AND a.planned_ms=300 AND a.created_ms=100
+    AND c.cancellation_id=@cancellation AND c.cancelled_ms=500 AND c.source_type='FORMAL';
+SELECT COUNT(*) FROM bk_listing.listing_temporary_viewing_appointment WHERE listing_id=@fixture_listing AND status='SCHEDULED';
+SELECT COUNT(*) FROM bk_listing.listing_viewing_appointment_cancellation WHERE listing_id=@fixture_listing;
+SELECT COUNT(*) FROM bk_auth.auth_role_permission WHERE permission_code IN
+    ('listing.viewing.appointment.read.own','listing.viewing.appointment.cancel.own');
+ROLLBACK;
+SELECT COUNT(*) FROM bk_listing.listing_viewing_appointment_cancellation WHERE cancellation_id=@cancellation;
+SQL
+)"
+    [ "$appointment_cancellations" = "$(printf '1\n2\n1\n0\n0')" ] || { echo 'Appointment cancellation isolation probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified appointment cancellation receipt and cross-source isolation.'
+fi
 if [ -n "$baseline" ] && [ "${BK_INITCHECK_STORE_PROBE:-}" = 1 ]; then
     container_id="$("${compose[@]}" ps --quiet mysql)"
     owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$container_id")"

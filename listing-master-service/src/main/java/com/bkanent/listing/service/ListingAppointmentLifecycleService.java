@@ -1,0 +1,149 @@
+package com.bkanent.listing.service;
+
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.UUID;
+
+@Service
+public class ListingAppointmentLifecycleService {
+    public static final String READ = "listing.viewing.appointment.read.own";
+    public static final String CANCEL = "listing.viewing.appointment.cancel.own";
+
+    public enum Source {
+        FORMAL("listing_viewing_appointment"), TEMPORARY("listing_temporary_viewing_appointment");
+        private final String table;
+        Source(String table) { this.table = table; }
+    }
+
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate transaction;
+
+    public ListingAppointmentLifecycleService(JdbcTemplate jdbc, PlatformTransactionManager manager) {
+        this.jdbc = jdbc;
+        this.transaction = new TransactionTemplate(manager);
+    }
+
+    public Current current(Source source, long listing, UUID appointment) {
+        long broker = authorize(READ, listing);
+        Row row = find(source, listing, appointment, broker);
+        return new Current(appointment.toString(), listing, source, row.status(), at(row.plannedMs()),
+                at(row.createdMs()), row.cancelledMs() == null ? null : at(row.cancelledMs()));
+    }
+
+    public Cancellation cancel(Source source, long listing, UUID appointment, CancelInput input) {
+        long broker = authorize(CANCEL, listing);
+        long actor = AuthzRequestScope.actorId();
+        if (input == null || input.requestId() == null || !input.requestId().matches("[A-Za-z0-9._:-]{1,96}")
+                || input.reason() == null || input.reason().isBlank() || input.reason().length() > 600
+                || input.reason().codePoints().anyMatch(Character::isISOControl)) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        String reason = input.reason().strip();
+        byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(("appointment-cancel:v1\n" + source
+                + "\n" + listing + "\n" + appointment + "\n" + reason).getBytes(StandardCharsets.UTF_8)));
+        return transaction.execute(ignored -> {
+            // Same lock order as appointment creation, without its new-booking or signing fence.
+            var listingRows = jdbc.query("""
+                    SELECT owner_user_id,broker_id FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE
+                    """, (r, n) -> new ListingOwner(r.getObject(1, Long.class), r.getObject(2, Long.class)), listing);
+            if (listingRows.size() != 1) throw denied();
+            authorize(CANCEL, listing);
+            requireListing(listingRows.get(0));
+            var appointments = jdbc.queryForList("SELECT appointment_id FROM " + source.table
+                            + " WHERE appointment_id=? AND listing_id=? AND actor_user_id=? AND broker_id=? FOR UPDATE",
+                    String.class, appointment.toString(), listing, actor, broker);
+            if (appointments.size() != 1) throw denied();
+            Row row = find(source, listing, appointment, broker);
+            Journal prior = journal(actor, input.requestId(), false);
+            if (prior != null) return replay(prior, source, listing, appointment, broker, hash);
+            if (!"SCHEDULED".equals(row.status())) throw conflict();
+
+            String cancellationId = UUID.randomUUID().toString();
+            jdbc.update("""
+                    INSERT INTO listing_viewing_appointment_cancellation
+                        (cancellation_id,source_type,appointment_id,listing_id,actor_user_id,broker_id,request_id,
+                         request_hash,reason,cancelled_ms)
+                    VALUES (?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE cancellation_id=cancellation_id
+                    """, cancellationId, source.name(), appointment.toString(), listing, actor, broker,
+                    input.requestId(), hash, reason, System.currentTimeMillis());
+            Journal accepted = journal(actor, input.requestId(), true);
+            if (accepted == null) throw conflict();
+            Cancellation receipt = replay(accepted, source, listing, appointment, broker, hash);
+            if (cancellationId.equals(receipt.cancellationId()) && jdbc.update(
+                    "UPDATE " + source.table + " SET status='CANCELLED' WHERE appointment_id=? AND listing_id=? AND status='SCHEDULED'",
+                    appointment.toString(), listing) != 1) throw conflict();
+            return receipt;
+        });
+    }
+
+    private Row find(Source source, long listing, UUID appointment, long broker) {
+        // The only interpolated identifier is the fixed enum table; request values are bound parameters.
+        var rows = jdbc.query("""
+                SELECT a.status,a.planned_ms,a.created_ms,l.owner_user_id,l.broker_id,c.cancelled_ms
+                FROM %s a JOIN listing_info l ON l.id=a.listing_id AND l.deleted=0
+                LEFT JOIN listing_viewing_appointment_cancellation c ON c.source_type=? AND c.appointment_id=a.appointment_id
+                    AND c.listing_id=a.listing_id AND c.actor_user_id=a.actor_user_id AND c.broker_id=a.broker_id
+                WHERE a.listing_id=? AND a.appointment_id=? AND a.actor_user_id=? AND a.broker_id=?
+                """.formatted(source.table), (r, n) ->
+                new Row(r.getString(1), r.getLong(2), r.getLong(3),
+                        new ListingOwner(r.getObject(4, Long.class), r.getObject(5, Long.class)), r.getObject(6, Long.class)),
+                source.name(), listing, appointment.toString(), AuthzRequestScope.actorId(), broker);
+        if (rows.size() != 1) throw denied();
+        Row row = rows.get(0);
+        requireListing(row.owner());
+        return row;
+    }
+
+    private Journal journal(long actor, String request, boolean locked) {
+        var rows = jdbc.query("""
+                SELECT cancellation_id,source_type,appointment_id,listing_id,broker_id,request_hash,cancelled_ms
+                FROM listing_viewing_appointment_cancellation WHERE actor_user_id=? AND request_id=?
+                """ + (locked ? " FOR UPDATE" : ""), (r, n) ->
+                new Journal(r.getString(1), r.getString(2), r.getString(3), r.getLong(4), r.getLong(5),
+                        r.getBytes(6), r.getLong(7)), actor, request);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private static Cancellation replay(Journal row, Source source, long listing, UUID appointment, long broker, byte[] hash) {
+        if (!source.name().equals(row.source()) || !appointment.toString().equals(row.appointment())
+                || row.listing() != listing || row.broker() != broker || !MessageDigest.isEqual(row.hash(), hash)) {
+            throw conflict();
+        }
+        return new Cancellation(row.id(), row.appointment(), listing, source, at(row.cancelledMs()), "CANCELLED");
+    }
+
+    private static long authorize(String operation, long listing) {
+        AuthzRequestScope.requireOperation(operation);
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all") ? "listing.read.all" : "listing.read");
+        if (listing <= 0) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        return AuthzRequestScope.requireBrokerIdentity();
+    }
+
+    private static void requireListing(ListingOwner owner) {
+        AuthzRequestScope.requireUserOrLegacyBrokerOwnership(owner.actor(), owner.broker(), "listing.read", "listing.read.all");
+    }
+
+    private static Instant at(long millis) { return Instant.ofEpochMilli(millis); }
+    private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
+    private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+
+    public record CancelInput(String requestId, String reason) {}
+    public record Current(String appointmentId, long listingId, Source source, String status,
+                          Instant plannedAt, Instant createdAt, Instant cancelledAt) {}
+    public record Cancellation(String cancellationId, String appointmentId, long listingId, Source source,
+                               Instant cancelledAt, String originalStatus) {}
+    private record ListingOwner(Long actor, Long broker) {}
+    private record Row(String status, long plannedMs, long createdMs, ListingOwner owner, Long cancelledMs) {}
+    private record Journal(String id, String source, String appointment, long listing, long broker, byte[] hash, long cancelledMs) {}
+}
