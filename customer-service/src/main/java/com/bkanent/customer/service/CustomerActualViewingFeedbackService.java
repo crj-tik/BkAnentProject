@@ -15,6 +15,7 @@ import java.util.UUID;
 @Service
 public class CustomerActualViewingFeedbackService {
     public static final String CONFIRM = "customer.viewing.feedback.confirm.own";
+    public static final String CONFIRM_TEMPORARY = "customer.viewing.feedback.confirm.temporary.own";
     private final JdbcTemplate jdbc;
 
     public CustomerActualViewingFeedbackService(JdbcTemplate jdbc) {
@@ -24,87 +25,151 @@ public class CustomerActualViewingFeedbackService {
     @Transactional(readOnly = true)
     public Feedback current(long buyer, UUID trip, long listing) {
         var caller = caller(CustomerActualViewingService.READ);
-        var original = original(buyer, trip, listing, caller, false);
-        var revision = latest(trip, listing);
+        var original = formal(buyer, trip, listing, caller, false);
+        var revision = latest(Source.FORMAL, trip, listing);
         AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
-        return revision == null ? original : feedback(buyer, original.occurredAt(), revision);
+        return feedback(buyer, original, revision);
     }
 
     @Transactional
     public Feedback confirm(long buyer, UUID trip, long listing, Confirmation command) {
         var caller = caller(CONFIRM);
+        var values = values(command);
+        var original = formal(buyer, trip, listing, caller, true);
+        return feedback(buyer, original, save(Source.FORMAL, original, caller, command, values));
+    }
+
+    @Transactional(readOnly = true)
+    public TemporaryFeedback currentTemporary(UUID buyer, UUID trip, long listing) {
+        var caller = caller(CustomerActualViewingService.READ);
+        var original = temporary(buyer, trip, listing, caller, false);
+        var revision = latest(Source.TEMPORARY, trip, listing);
+        AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
+        return temporaryFeedback(buyer, original, revision);
+    }
+
+    @Transactional
+    public TemporaryFeedback confirmTemporary(UUID buyer, UUID trip, long listing, Confirmation command) {
+        var caller = caller(CONFIRM_TEMPORARY);
+        var values = values(command);
+        var original = temporary(buyer, trip, listing, caller, true);
+        var revision = save(Source.TEMPORARY, original, caller, command, values);
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
+        return temporaryFeedback(buyer, original, revision);
+    }
+
+    private static Values values(Confirmation command) {
         if (command == null || !Boolean.TRUE.equals(command.confirmed()) || command.expectedVersion() == null
                 || command.expectedVersion() < 0 || command.expectedVersion() == Long.MAX_VALUE
                 || command.requestId() == null || !command.requestId().matches("[A-Za-z0-9._:-]{1,96}")) throw invalid();
-        var values = new Values(optional(command.intention(), 240), optional(command.liked(), 1000),
+        return new Values(optional(command.intention(), 240), optional(command.liked(), 1000),
                 optional(command.concerns(), 1000), optional(command.nextStep(), 1000));
-        // Lock current buyer ownership and the original item before inspecting or assigning a revision.
-        var original = original(buyer, trip, listing, caller, true);
-        var previous = byRequest(caller.actor(), command.requestId(), false);
-        if (previous != null) return receipt(original, previous, command, values);
+    }
 
-        var latest = latest(trip, listing);
+    private Revision save(Source source, Original original, Caller caller, Confirmation command, Values values) {
+        // Each entry point has already locked its own buyer and original item.
+        var previous = byRequest(source, caller.actor(), command.requestId(), false);
+        if (previous != null) return receipt(source, original, previous, command, values);
+
+        var latest = latest(source, original.tripId(), original.listingId());
         long currentVersion = latest == null ? 0 : latest.version();
         if (command.expectedVersion() != currentVersion) throw conflict();
 
         var id = UUID.randomUUID();
         jdbc.update("""
-                INSERT INTO customer_actual_viewing_feedback(revision_id,trip_id,listing_id,feedback_version,
+                INSERT INTO %s(revision_id,trip_id,listing_id,feedback_version,
                     confirmed_by_user_id,broker_id,confirmed_ms,request_id,intention,liked,concerns,next_step)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE revision_id=revision_id
-                """, id.toString(), trip.toString(), listing, currentVersion + 1, caller.actor(), caller.broker(),
+                """.formatted(source.table), id.toString(), original.tripId().toString(), original.listingId(),
+                currentVersion + 1, caller.actor(), caller.broker(),
                 System.currentTimeMillis(), command.requestId(), values.intention(), values.liked(),
                 values.concerns(), values.nextStep());
         // Unique actor + request also covers simultaneous clicks addressed to different buyers/items.
-        var accepted = byRequest(caller.actor(), command.requestId(), true);
+        var accepted = byRequest(source, caller.actor(), command.requestId(), true);
         if (accepted == null) throw conflict();
-        return receipt(original, accepted, command, values);
+        return receipt(source, original, accepted, command, values);
     }
 
-    private Feedback original(long buyer, UUID trip, long listing, Caller caller, boolean lock) {
+    private Original formal(long buyer, UUID trip, long listing, Caller caller, boolean lock) {
         if (buyer <= 0 || listing <= 0 || trip == null) throw invalid();
         var profiles = jdbc.queryForList("""
                 SELECT id FROM customer_profile WHERE id=? AND deleted=0 AND profile_type='CUSTOMER'
                   AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?))
                 """ + (lock ? " FOR UPDATE" : ""), Long.class, buyer, caller.actor(), caller.broker());
         if (profiles.isEmpty()) throw denied();
-        var items = jdbc.query("""
+        return original("""
                 SELECT i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step
                 FROM customer_actual_viewing_trip t JOIN customer_actual_viewing_item i ON i.trip_id=t.trip_id
                 WHERE t.trip_id=? AND t.buyer_id=? AND t.owner_user_id=? AND t.broker_id=? AND i.listing_id=?
-                """ + (lock ? " FOR UPDATE" : ""), (r, n) -> new Feedback(buyer, trip, listing,
-                Instant.ofEpochMilli(r.getLong(1)), 0, null, null, null,
-                new Values(r.getString(2), r.getString(3), r.getString(4), r.getString(5))),
+                """, buyer, trip, listing, caller, lock);
+    }
+
+    private Original temporary(UUID buyer, UUID trip, long listing, Caller caller, boolean lock) {
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
+        if (buyer == null || trip == null || listing <= 0) throw invalid();
+        var refs = jdbc.queryForList("""
+                SELECT buyer_ref FROM customer_temporary_buyer_owner
+                WHERE buyer_ref=? AND owner_user_id=? AND broker_id=?
+                """ + (lock ? " FOR UPDATE" : ""), String.class, buyer.toString(), caller.actor(), caller.broker());
+        if (refs.size() != 1) throw denied();
+        // An identity link or archive is not a grant to become the original broker.
+        return original("""
+                SELECT i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step
+                FROM customer_temporary_actual_viewing_trip t
+                JOIN customer_temporary_actual_viewing_item i ON i.trip_id=t.trip_id
+                WHERE t.trip_id=? AND t.temporary_buyer_ref=? AND t.owner_user_id=? AND t.broker_id=? AND i.listing_id=?
+                """, buyer.toString(), trip, listing, caller, lock);
+    }
+
+    private Original original(String sql, Object buyer, UUID trip, long listing, Caller caller, boolean lock) {
+        var items = jdbc.query(sql + (lock ? " FOR UPDATE" : ""),
+                (r, n) -> new Original(trip, listing, Instant.ofEpochMilli(r.getLong(1)),
+                        new Values(r.getString(2), r.getString(3), r.getString(4), r.getString(5))),
                 trip.toString(), buyer, caller.actor(), caller.broker(), listing);
+
         if (items.isEmpty()) throw denied();
         return items.get(0);
     }
 
-    private Revision latest(UUID trip, long listing) {
-        var revisions = jdbc.query(SELECT + " WHERE trip_id=? AND listing_id=? ORDER BY feedback_version DESC LIMIT 1",
+    private Revision latest(Source source, UUID trip, long listing) {
+        var revisions = jdbc.query(SELECT.formatted(source.table) + " WHERE trip_id=? AND listing_id=? ORDER BY feedback_version DESC LIMIT 1",
                 REVISION, trip.toString(), listing);
         return revisions.isEmpty() ? null : revisions.get(0);
     }
 
-    private Revision byRequest(long actor, String requestId, boolean lock) {
-        var rows = jdbc.query(SELECT + " WHERE confirmed_by_user_id=? AND request_id=?" + (lock ? " FOR UPDATE" : ""),
+    private Revision byRequest(Source source, long actor, String requestId, boolean lock) {
+        var rows = jdbc.query(SELECT.formatted(source.table) + " WHERE confirmed_by_user_id=? AND request_id=?" + (lock ? " FOR UPDATE" : ""),
                 REVISION, actor, requestId);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
-    private static Feedback receipt(Feedback original, Revision revision, Confirmation command, Values values) {
+    private static Revision receipt(Source source, Original original, Revision revision, Confirmation command, Values values) {
         // Validate the entire scoped payload even on replay; never substitute the latest feedback for a past receipt.
         if (!Objects.equals(original.tripId(), revision.trip()) || original.listingId() != revision.listing()
                 || command.expectedVersion() + 1 != revision.version() || !values.equals(revision.values())) {
             throw conflict();
         }
-        AuthzRequestScope.requireOperation(CONFIRM);
-        return feedback(original.buyerId(), original.occurredAt(), revision);
+        AuthzRequestScope.requireOperation(source.permission);
+        return revision;
     }
 
-    private static Feedback feedback(long buyer, Instant occurredAt, Revision revision) {
-        return new Feedback(buyer, revision.trip(), revision.listing(), occurredAt, revision.version(), revision.id(),
-                revision.actor(), revision.confirmedAt(), revision.values());
+    private static Feedback feedback(long buyer, Original original, Revision revision) {
+        if (revision == null) {
+            return new Feedback(buyer, original.tripId(), original.listingId(), original.occurredAt(), 0,
+                    null, null, null, original.values());
+        }
+        return new Feedback(buyer, original.tripId(), original.listingId(), original.occurredAt(), revision.version(),
+                revision.id(), revision.actor(), revision.confirmedAt(), revision.values());
+    }
+
+    private static TemporaryFeedback temporaryFeedback(UUID buyer, Original original, Revision revision) {
+        if (revision == null) {
+            return new TemporaryFeedback(buyer, original.tripId(), original.listingId(), original.occurredAt(), 0,
+                    null, null, null, original.values());
+        }
+        return new TemporaryFeedback(buyer, original.tripId(), original.listingId(), original.occurredAt(),
+                revision.version(), revision.id(), revision.actor(), revision.confirmedAt(), revision.values());
     }
 
     private static Caller caller(String permission) {
@@ -123,7 +188,7 @@ public class CustomerActualViewingFeedbackService {
 
     private static final String SELECT = """
             SELECT revision_id,trip_id,listing_id,feedback_version,confirmed_by_user_id,confirmed_ms,
-                intention,liked,concerns,next_step FROM customer_actual_viewing_feedback
+                intention,liked,concerns,next_step FROM %s
             """;
     private static final RowMapper<Revision> REVISION = (r, n) -> new Revision(UUID.fromString(r.getString(1)),
             UUID.fromString(r.getString(2)), r.getLong(3), r.getLong(4), r.getLong(5),
@@ -134,6 +199,21 @@ public class CustomerActualViewingFeedbackService {
     public record Values(String intention, String liked, String concerns, String nextStep) {}
     public record Feedback(long buyerId, UUID tripId, long listingId, Instant occurredAt, long version, UUID revisionId,
                            Long confirmedByUserId, Instant confirmedAt, Values values) {}
+    public record TemporaryFeedback(UUID buyerRef, UUID tripId, long listingId, Instant occurredAt, long version,
+                                    UUID revisionId, Long confirmedByUserId, Instant confirmedAt, Values values) {}
+    private record Original(UUID tripId, long listingId, Instant occurredAt, Values values) {}
+    private enum Source {
+        FORMAL("customer_actual_viewing_feedback", CONFIRM),
+        TEMPORARY("customer_temporary_actual_viewing_feedback", CONFIRM_TEMPORARY);
+
+        private final String table;
+        private final String permission;
+
+        Source(String table, String permission) {
+            this.table = table;
+            this.permission = permission;
+        }
+    }
     private record Caller(long actor, long broker) {}
     private record Revision(UUID id, UUID trip, long listing, long version, long actor, Instant confirmedAt, Values values) {}
 }

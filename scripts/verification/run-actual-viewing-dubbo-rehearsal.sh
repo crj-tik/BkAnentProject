@@ -24,6 +24,7 @@ trap 'exit 143' TERM
     | tee "$work/maven.log"
 if [ ! -s "$classpath" ] || ! grep -qx 'ACTUAL_VIEWING_DUBBO_REHEARSAL_OK' "$work/maven.log" \
     || ! grep -qx 'TEMPORARY_ACTUAL_VIEWING_DUBBO_REHEARSAL_OK' "$work/maven.log" \
+    || ! grep -qx 'TEMPORARY_VIEWING_FEEDBACK_DUBBO_REHEARSAL_OK' "$work/maven.log" \
     || ! grep -qx 'ARCHIVED_APPOINTMENT_HISTORY_DUBBO_REHEARSAL_OK' "$work/maven.log" \
     || ! grep -qx 'ARCHIVED_COMBINED_TIMELINE_DUBBO_REHEARSAL_OK' "$work/maven.log"; then
     echo 'Customer-to-Listing Dubbo rehearsal did not finish all required scenarios' >&2

@@ -6,6 +6,7 @@ import com.bkanent.common.rpc.ListingActualViewingRpcService;
 import com.bkanent.common.rpc.ListingDirectActualViewingRpcService;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.customer.controller.CustomerTemporaryActualViewingController;
+import com.bkanent.customer.controller.CustomerTemporaryActualViewingFeedbackController;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -47,9 +48,11 @@ class CustomerTemporaryActualViewingTest {
     private static final String SECRET = "synthetic-only-direct-viewing-proof-key";
     private static final String KEY = "customer-read-current";
     private static final String WRITE = CustomerActualViewingService.WRITE;
+    private static final String CONFIRM = CustomerActualViewingFeedbackService.CONFIRM_TEMPORARY;
     private static final String TEMP = CustomerTemporaryBuyerService.READ;
     private static final List<String> WRITES = List.of(WRITE, TEMP, "listing.read");
     private static final List<String> READS = List.of(CustomerActualViewingService.READ, TEMP);
+    private static final List<String> FEEDBACK = List.of(CONFIRM, TEMP);
     private static final Instant EARLIER = Instant.parse("2026-12-01T09:00:00Z");
     private final ObjectMapper json = new ObjectMapper();
     private final AtomicInteger calls = new AtomicInteger();
@@ -64,8 +67,10 @@ class CustomerTemporaryActualViewingTest {
         database = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
         jdbc = new JdbcTemplate(database);
         jdbc.execute("SET MODE MySQL");
-        for (String part : List.of("temporary_buyer", "temporary_actual_viewing")) {
-            Path path = Path.of("sql/migrations/20261209_customer_" + part + ".sql");
+        jdbc.execute("CREATE TABLE customer_profile(id BIGINT PRIMARY KEY, owner_user_id BIGINT)");
+        for (String migration : List.of("20261209_customer_temporary_buyer.sql", "20261209_customer_temporary_actual_viewing.sql",
+                "20261209_customer_temporary_buyer_link.sql", "20261210_customer_temporary_actual_viewing_feedback.sql")) {
+            Path path = Path.of("sql/migrations", migration);
             if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
             new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
         }
@@ -97,10 +102,14 @@ class CustomerTemporaryActualViewingTest {
         var manager = new JdbcTransactionManager(database);
         var proxy = new ProxyFactory(new CustomerTemporaryActualViewingService(jdbc, client, manager));
         proxy.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
+        var feedback = new ProxyFactory(new CustomerActualViewingFeedbackService(jdbc));
+        feedback.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
         var filter = new AuthzIngressFilter("/customers", "customer-service", AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
         mvc = MockMvcBuilders.standaloneSetup(new CustomerTemporaryActualViewingController(
-                        (CustomerTemporaryActualViewingService) proxy.getProxy())).addFilters(filter)
+                        (CustomerTemporaryActualViewingService) proxy.getProxy()),
+                        new CustomerTemporaryActualViewingFeedbackController((CustomerActualViewingFeedbackService) feedback.getProxy()))
+                .addFilters(filter)
                 .setControllerAdvice(new AuthzRestExceptionHandler()).build();
     }
 
@@ -180,6 +189,84 @@ class CustomerTemporaryActualViewingTest {
     }
 
     @Test
+    void confirmedFeedbackKeepsOriginalAndRestrictedArchiveDoesNotGiveNewOwnerAccess() throws Exception {
+        var registered = data(mvc.perform(signed("POST", path(OWN),
+                command("feedback-trip", item(11, 5, EARLIER), item(12, 6, EARLIER)), 21, 41, WRITES))
+                .andExpect(status().isOk()).andReturn());
+        String trip = registered.path("tripId").asText();
+        String item = feedbackPath(OWN, trip, 11);
+        jdbc.update("INSERT INTO customer_profile VALUES (91,22)");
+        jdbc.update("INSERT INTO customer_temporary_buyer_link VALUES (?,?,?,?,?,?,?)",
+                OWN, 21, 41, 91, "10000000-0000-4000-8000-000000000091", 0, 999);
+        String command = feedback("first", 0, "morning light");
+        mvc.perform(signed("GET", item, "", 21, 41, READS))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(0));
+        mvc.perform(signed("POST", item, command, 22, 42, FEEDBACK)).andExpect(status().isForbidden());
+        mvc.perform(signed("GET", item, "", 22, 42, READS)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", item, command, 22, 41, FEEDBACK)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", item, command, 21, 42, FEEDBACK)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", item, command, 21, 41, List.of(CONFIRM))).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", item, command, 21, 41,
+                List.of(CustomerActualViewingFeedbackService.CONFIRM, TEMP))).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", feedbackPath(SECOND, trip, 11), command, 21, 41, FEEDBACK)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", feedbackPath(OWN, trip, 99), command, 21, 41, FEEDBACK)).andExpect(status().isForbidden());
+        assertThat(count("feedback")).isZero();
+        var first = data(mvc.perform(signed("POST", item, command, 21, 41, FEEDBACK))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.buyerRef").value(OWN))
+                .andExpect(jsonPath("$.data.confirmedByUserId").value(21))
+                .andExpect(jsonPath("$.data.values.liked").value("morning light"))
+                .andExpect(jsonPath("$.data.values.concerns").doesNotExist()).andReturn());
+        var second = data(mvc.perform(signed("POST", item, feedback("second", 1, ""), 21, 41, FEEDBACK))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.values.liked").doesNotExist()).andReturn());
+        assertThat(first.path("occurredAt")).isEqualTo(registered.at("/items/0/occurredAt"));
+        assertThat(data(mvc.perform(signed("POST", item, command, 21, 41, FEEDBACK))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(first);
+        assertThat(data(mvc.perform(signed("GET", item, "", 21, 41, READS))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(second);
+        assertThat(data(mvc.perform(signed("GET", path(OWN) + "/" + trip, "", 21, 41, READS))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(registered);
+        mvc.perform(signed("POST", feedbackPath(OWN, trip, 12), command, 21, 41, FEEDBACK))
+                .andExpect(status().isConflict());
+        assertThat(count("trip")).isOne();
+        assertThat(count("item")).isEqualTo(2);
+        assertThat(count("feedback")).isEqualTo(2);
+    }
+
+    @Test
+    void simultaneousFeedbackForSameTemporaryItemAcceptsOneVersion() throws Exception {
+        var registered = data(mvc.perform(signed("POST", path(OWN), command("race-trip", item(11, 5, EARLIER)),
+                21, 41, WRITES)).andExpect(status().isOk()).andReturn());
+        String item = feedbackPath(OWN, registered.path("tripId").asText(), 11);
+        var barrier = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var results = new java.util.ArrayList<java.util.concurrent.Future<Integer>>();
+            for (String request : List.of("left", "right")) {
+                results.add(pool.submit(() -> {
+                    var http = signed("POST", item, feedback(request, 0, request), 21, 41, FEEDBACK);
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return mvc.perform(http).andReturn().getResponse().getStatus();
+                }));
+            }
+            assertThat(List.of(results.get(0).get(10, TimeUnit.SECONDS), results.get(1).get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 409);
+            assertThat(count("feedback")).isOne();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static String feedbackPath(String buyer, String trip, long listing) {
+        return path(buyer) + "/" + trip + "/items/" + listing + "/feedback/v1";
+    }
+
+    private String feedback(String request, long version, String liked) throws Exception {
+        return json.writeValueAsString(Map.of("requestId", request, "expectedVersion", version,
+                "confirmed", true, "liked", liked));
+    }
+
+    @Test
     @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "actualViewingDubboRehearsal", matches = "true")
     void temporaryBuyerUsesNativeListingSourceWithoutFormalProfileOrInquiry(
             @org.junit.jupiter.api.io.TempDir Path work) throws Exception {
@@ -208,9 +295,17 @@ class CustomerTemporaryActualViewingTest {
                     .andExpect(status().isOk()).andReturn())).isEqualTo(data(recorded));
             assertThat(data(mvc.perform(signed("GET", path(OWN) + "/" + trip, "", 123, 41, READS))
                     .andExpect(status().isOk()).andReturn())).isEqualTo(data(recorded));
+            String item = feedbackPath(OWN, trip, 11);
+            var feedback = data(mvc.perform(signed("POST", item, feedback("historical-feedback", 0, "kept"),
+                    123, 41, FEEDBACK)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.version").value(1)).andReturn());
+            assertThat(feedback.path("occurredAt")).isEqualTo(data(recorded).at("/items/0/occurredAt"));
+            assertThat(data(mvc.perform(signed("GET", item, "", 123, 41, READS))
+                    .andExpect(status().isOk()).andReturn())).isEqualTo(feedback);
             assertThat(count("trip")).isEqualTo(2);
         }
         System.out.println("TEMPORARY_ACTUAL_VIEWING_DUBBO_REHEARSAL_OK");
+        System.out.println("TEMPORARY_VIEWING_FEEDBACK_DUBBO_REHEARSAL_OK");
     }
 
     private static ListingActualViewingRpcService.Result accepted(ListingDirectActualViewingCheckRequest request, long version) {

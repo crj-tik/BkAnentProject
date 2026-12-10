@@ -2786,3 +2786,11 @@
 **根因**：原发生时点曾由 Listing 核验，反馈补正不是带看重登记；原接口、预约、签约状态和需求都不能被反馈改动。锁定当前客户与原记录后校验版本，同一请求回的是原修订回执而不是当前版本。补正不新增带看，不接入统计，也没有额外管理员队列。
 
 **代码位置**：Customer `CustomerActualViewingFeedbackService` 与 `/customers/{buyerId}/actual-viewings/{tripId}/items/{listingId}/feedback/v1`。GET 用原本人实际带看读取权限查当前反馈，POST 用默认不授予的 `customer.viewing.feedback.confirm.own`。
+
+## LR-295 临时实看复用反馈规则，补证关联不迁移反馈所有人
+
+**结论**：临时入口按原临时引用、经纪人用户及经纪编号核权后，复用 LR-294 的确认、版本预期、未知值与原回执规则，并单独绑定临时逐套记录的外键。新确认权限独立且默认不授予，也要求临时买方本人读取权限。
+
+**原因**：补证关联只证明是同一人，不是委托、记录迁移或共享。新的正式档案所属经纪人不能凭关联调用原临时反馈读写；原经纪人通过原临时引用办理，不复制到正式档案，不重写原登记，不增加实看次数。既有归档时间线仍按现行证明读取原历史。
+
+**代码位置**：`CustomerTemporaryActualViewingFeedbackController`、`CustomerActualViewingFeedbackService`。原生 Dubbo 联验先登记临时实看，再验证房源服务停止后仍能补反馈，未改实际发生时点。
