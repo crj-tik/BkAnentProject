@@ -1330,6 +1330,17 @@ class TradeMarketingDraftHttpTest {
             assertEquals(showcase, stillShowcase);
             assertEquals(showcaseReview, saved(review(id, 1, "123")));
 
+            loopback(client, fixture, "/supplement", fence, Map.of(), JsonNode.class);
+            // 补交只增加材料版本；业务尚未确认办结，不能更换成成交案例或恢复在售。
+            assertEquals(0, candidatePage("COMPLETED_CASE", "123").path("items").size());
+            assertEquals(0, candidatePage("FOR_SALE", "123").path("items").size());
+            assertEquals(showcase, candidatePage("SHOWCASE", "123").at("/items/0"));
+            var guessedCase = exactJson(showcase).deepCopy();
+            guessedCase.put("marketingUse", "COMPLETED_CASE");
+            guessedCase.put("expectedBasisRef", "transfer-completion:" + "a".repeat(64));
+            mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
+                    guessedCase.toString(), "123", OPS)).andExpect(status().isForbidden());
+
             var completion = loopback(client, fixture, "/transfer", fence, Map.of(), JsonNode.class);
             assertEquals(approvedSigning.path("signingId"), completion.path("signingId"));
             assertEquals(2, completion.path("evidenceRevision").asLong());

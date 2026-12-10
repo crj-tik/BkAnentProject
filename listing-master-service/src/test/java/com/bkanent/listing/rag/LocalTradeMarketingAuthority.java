@@ -74,12 +74,19 @@ public final class LocalTradeMarketingAuthority {
                             state.firstEvidence = fixture.returnTradeEvidenceForRehearsal(registration, state.approval, TRANSFERRED_AT);
                             yield Map.of("accepted", true);
                         }
-                        case "/transfer" -> {
-                            if (state.firstEvidence == null || state.completed) {
-                                throw new IllegalStateException("completion requires returned evidence before supplement");
+                        case "/supplement" -> {
+                            if (state.firstEvidence == null || state.supplement != null) {
+                                throw new IllegalStateException("supplement requires returned evidence");
                             }
-                            var completion = fixture.supplementAndCompleteTradeRehearsal(
+                            state.supplement = fixture.submitSupplementForTradeRehearsal(
                                     registration, state.approval, TRANSFERRED_AT, state.firstEvidence);
+                            yield Map.of("accepted", true);
+                        }
+                        case "/transfer" -> {
+                            if (state.supplement == null || state.completed) {
+                                throw new IllegalStateException("completion requires submitted supplement");
+                            }
+                            var completion = fixture.completeSupplementForTradeRehearsal(registration, state.supplement);
                             state.completed = true;
                             yield completion;
                         }
@@ -121,6 +128,7 @@ public final class LocalTradeMarketingAuthority {
     private static final class TradeStage {
         private JsonNode approval;
         private JsonNode firstEvidence;
+        private JsonNode supplement;
         private boolean completed;
     }
 }

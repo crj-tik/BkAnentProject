@@ -2482,10 +2482,23 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
 
     JsonNode supplementAndCompleteTradeRehearsal(JsonNode registration, JsonNode approval, String transferredAt,
                                                 JsonNode firstEvidence) throws Exception {
+        return completeSupplementForTradeRehearsal(registration,
+                submitSupplementForTradeRehearsal(registration, approval, transferredAt, firstEvidence));
+    }
+
+    JsonNode submitSupplementForTradeRehearsal(JsonNode registration, JsonNode approval, String transferredAt,
+                                               JsonNode firstEvidence) throws Exception {
         signing.perform(transfer(registration, approval, "trade-marketing-jvm-evidence-v2", 1, "synthetic private transfer text; corrected",
                 "synthetic supplement", transferredAt, "123", TRANSFER)).andExpect(status().isOk());
         var current = transferReview(registration);
         assertNotEquals(firstEvidence.path("submissionId"), current.path("submissionId"));
+        assertEquals(2, current.path("evidenceRevision").asLong());
+        assertEquals("SUBMITTED", current.path("status").asText());
+        assertEquals(0, completionCount());
+        return current;
+    }
+
+    JsonNode completeSupplementForTradeRehearsal(JsonNode registration, JsonNode current) throws Exception {
         var result = accepted(signing.perform(completeTransfer(registration, current,
                 "trade-marketing-jvm-confirm", "synthetic verification", "774", true, TRANSFER_CONFIRM))
                 .andExpect(status().isOk()).andReturn());
