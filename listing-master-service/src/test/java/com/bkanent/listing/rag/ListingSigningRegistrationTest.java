@@ -22,6 +22,7 @@ import com.bkanent.listing.controller.ListingSigningCancellationController;
 import com.bkanent.listing.controller.ListingSigningApprovalController;
 import com.bkanent.listing.controller.ListingTransferEvidenceController;
 import com.bkanent.listing.controller.ListingTransferCompletionController;
+import com.bkanent.listing.controller.ListingTransferReviewQueueController;
 import com.bkanent.listing.controller.ListingViewingAppointmentController;
 import com.bkanent.listing.controller.ListingAppointmentLifecycleController;
 import com.bkanent.listing.service.ListingAppointmentLifecycleService;
@@ -31,6 +32,7 @@ import com.bkanent.listing.service.ListingSigningCancellationService;
 import com.bkanent.listing.service.ListingSigningApprovalService;
 import com.bkanent.listing.service.ListingTransferEvidenceService;
 import com.bkanent.listing.service.ListingTransferCompletionService;
+import com.bkanent.listing.service.ListingTransferReviewQueueService;
 import com.bkanent.listing.service.ListingViewingAppointmentService;
 import com.bkanent.listing.service.ListingSigningCurrentVersionService;
 import com.bkanent.listing.service.ListingSigningReturnService;
@@ -116,12 +118,13 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 new ListingViewingAppointmentService(jdbc, tx.getTransactionManager(), viewingSources));
         var transferService = new ListingTransferEvidenceService(jdbc, tx.getTransactionManager(), versions);
         var transferEvidence = new ListingTransferEvidenceController(transferService);
+        var transferQueue = new ListingTransferReviewQueueService(jdbc, transferScope);
         var transferCompletion = new ListingTransferCompletionController(new ListingTransferCompletionService(
-                jdbc, tx.getTransactionManager(), versions, transferService, transferScope));
+                jdbc, tx.getTransactionManager(), versions, transferService, transferScope, transferQueue));
         var history = new com.bkanent.listing.controller.ListingOwnSigningHistoryController(
                 new com.bkanent.listing.service.ListingOwnSigningHistoryService(jdbc, tx.getTransactionManager(), versions, transferService));
         signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion, appointments,
-                appointmentLifecycle(), approval, transferEvidence, transferCompletion, history).setControllerAdvice(new AuthzRestExceptionHandler())
+                appointmentLifecycle(), approval, transferEvidence, transferCompletion, new ListingTransferReviewQueueController(transferQueue), history).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
         when(viewingSources.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Customer proof must precede the listing lock");
@@ -1288,6 +1291,85 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         byte[] body = json.writeValueAsBytes(Map.of("requestId", key, "holdId", registration.path("holdId").asText(),
                 "expectedRegistrationRevision", revision, "reason", "synthetic decision"));
         return signedAs(body, ops, identity, decisionPath(registration, action), false, actor, HttpMethod.POST);
+    }
+
+    @Test
+    void companyTransferQueueReadsOnlyLatestPendingMaterialWithoutGrantingDecisions() throws Exception {
+        var registration = submitForCompany("company-transfer");
+        var reviewer = Map.of("COMPANY", 101L, "STORE", 82L);
+        var other = Map.of("COMPANY", 102L, "STORE", 91L);
+        var route = "/listings/transfer-review/queue";
+        var detail = decisionPath(registration, "transfer-review/current");
+        signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, reviewer, route, false, "774", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L, 102L));
+        assertEquals(0, companyTransferQueue(reviewer, "774").path("items").size());
+        var approval = confirmSigning(registration, "company-transfer-signing-approved");
+        assertEquals(0, companyTransferQueue(reviewer, "774").path("items").size());
+        var first = accepted(signing.perform(transfer(registration, approval, "company-transfer-v1", 0, "synthetic first", "",
+                        "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk()).andReturn());
+        var page = companyTransferQueue(reviewer, "774");
+        assertEquals(first.path("submissionId"), page.at("/items/0/submissionId"));
+        assertFalse(page.toString().contains("synthetic first"));
+        assertEquals(0, companyTransferQueue(other, "774").path("items").size());
+        assertEquals(0, companyTransferQueue(reviewer, "123").path("items").size());
+        for (var operations : List.of(REVIEW, APPROVE, List.of("listing.application.review"), TRANSFER)) {
+            signing.perform(signedAs(new byte[0], operations, reviewer, route, false, "774", HttpMethod.GET))
+                    .andExpect(status().isForbidden());
+        }
+        signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, other, detail, false, "774", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, reviewer, detail, false, "123", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        var current = accepted(signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, reviewer, detail, false, "774", HttpMethod.GET))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals(first.path("submissionId"), current.path("submissionId"));
+        assertEquals("synthetic first", current.path("evidenceNote").asText());
+        transferScope.setCompletionEnabled(true);
+        signing.perform(completeTransfer(registration, current, "not-authorized", "synthetic", "774", false, TRANSFER_CONFIRM))
+                .andExpect(status().isForbidden());
+        assertEquals(0, completionCount());
+        transferScope.setGrants(List.of(new ListingTransferReviewScopeProperties.Grant(
+                774, 11, java.util.UUID.fromString(registration.path("signingId").asText()), 123L, null)));
+        transferScope.setReturnEnabled(true);
+        signing.perform(returnTransfer(registration, current, "company-transfer-return", "supplement", "774", true, TRANSFER_RETURN))
+                .andExpect(status().isOk());
+        assertEquals(0, companyTransferQueue(reviewer, "774").path("items").size());
+        signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, reviewer, detail, false, "774", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        var second = accepted(signing.perform(transfer(registration, approval, "company-transfer-v2", 1, "synthetic replacement",
+                        "supplement", "2026-12-02T10:00:00Z", "123", TRANSFER)).andExpect(status().isOk()).andReturn());
+        assertEquals(second.path("submissionId"), companyTransferQueue(reviewer, "774").at("/items/0/submissionId"));
+        assertEquals(2, companyTransferQueue(reviewer, "774").at("/items/0/evidenceRevision").asInt());
+        signing.perform(signedFor("listing-master-service", new byte[0], TRANSFER_REVIEW, reviewer, route, false, "774", HttpMethod.GET,
+                        List.of(new com.bkanent.common.authz.RequestBinding.QueryParameter("after", first.path("submissionId").asText()))))
+                .andExpect(status().isForbidden());
+        signing.perform(completeTransfer(registration, transferReview(registration), "company-transfer-confirm",
+                        "synthetic", "774", true, TRANSFER_CONFIRM)).andExpect(status().isOk());
+        assertEquals(0, companyTransferQueue(reviewer, "774").path("items").size());
+        assertEquals(1, completionCount());
+        transferScope.setQueueCompanyIds(java.util.Set.of(102L));
+        signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, reviewer, route, false, "774", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void companyTransferQueueDoesNotGuessCompanyForOlderRegistration() throws Exception {
+        var registration = submit("legacy-transfer-no-company", 9);
+        var reviewer = Map.of("COMPANY", 101L);
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L));
+        var approval = confirmSigning(registration, "legacy-transfer-approve");
+        signing.perform(transfer(registration, approval, "legacy-transfer-submit", 0, "synthetic legacy", "",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        assertEquals(0, companyTransferQueue(reviewer, "774").path("items").size());
+        signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, reviewer, decisionPath(registration, "transfer-review/current"),
+                false, "774", HttpMethod.GET)).andExpect(status().isForbidden());
+    }
+
+    private JsonNode companyTransferQueue(Map<String, Long> identities, String actor) throws Exception {
+        return accepted(signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, identities, "/listings/transfer-review/queue",
+                false, actor, HttpMethod.GET)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn());
     }
 
     @Test

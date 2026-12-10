@@ -5,6 +5,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 @Component
@@ -13,6 +14,7 @@ public class ListingTransferReviewScopeProperties {
     private volatile boolean completionEnabled;
     private volatile boolean returnEnabled;
     private volatile boolean terminationEnabled;
+    private volatile Set<Long> queueCompanyIds = Set.of();
     private volatile List<Grant> grants = List.of();
 
     public boolean isCompletionEnabled() { return completionEnabled; }
@@ -21,6 +23,17 @@ public class ListingTransferReviewScopeProperties {
     public void setReturnEnabled(boolean enabled) { returnEnabled = enabled; }
     public boolean isTerminationEnabled() { return terminationEnabled; }
     public void setTerminationEnabled(boolean enabled) { terminationEnabled = enabled; }
+    public Set<Long> getQueueCompanyIds() { return queueCompanyIds; }
+
+    public void setQueueCompanyIds(Set<Long> companies) {
+        queueCompanyIds = Set.of();
+        if (companies == null) return;
+        if (companies.stream().anyMatch(id -> id == null || id <= 0)) {
+            throw new IllegalArgumentException("Invalid transfer review company");
+        }
+        queueCompanyIds = Set.copyOf(companies);
+    }
+
     public List<Grant> getGrants() { return grants; }
 
     public void setGrants(List<Grant> values) {

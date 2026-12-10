@@ -2875,7 +2875,7 @@
 
 **根因**：岗位能处理同公司申请，但不能仅凭一张历史凭据写当前主位。签约批准不是过户完成；既有逐房管理员路径只保留兼容，不扩大其他动作授权。
 
-**位置**：`ListingSigningRegistrationService`、`ListingSigningCurrentVersionService`、`ListingSigningApprovalService`、迁移 1750。关联 LR-255、LR-304、KI-354。退回、取消见 LR-306；过户另验。
+**位置**：`ListingSigningRegistrationService`、`ListingSigningCurrentVersionService`、`ListingSigningApprovalService`、迁移 1750。关联 LR-255、LR-304、KI-354。退回、取消见 LR-306；过户队列见 LR-307。
 
 ## LR-306 签约退回保留本笔主位，取消只释放本笔主位
 
@@ -2884,3 +2884,11 @@
 **根因**：专项分派不等于整域管理员；退回是更正，不是让出房源。已批准后的终止属于另一流程，不能由未批准取消入口处理。
 
 **位置**：`ListingSigningCurrentVersionService`、`ListingSigningReturnService`、`ListingSigningCancellationService`；关联 LR-305、KI-354。不新增数据库迁移。
+
+## LR-307 过户待审按独立专项授权发现，不借签约审批权限
+
+**结论**：只有同一启用公司持精确过户读权限的人，可发现已批准签约下仍匹配当前主位、归属和批准版本的最新待审材料。公司沿用正式签约冻结的可信范围；未冻结的历史不猜补。自审、跨公司、跨专项、退回或办结均不进入待审队列。列表只返回定位与版本，正文另经锁内授权点读。此入口不授过户决定或办结回执权限。
+
+**根因**：签约正式登记提供原始组织范围，但签约与过户由不同审核业务经办。列表不是授权凭据，旧材料或旧游标不得绕过当前范围；不改原登记、既有权限或交易事实。
+
+**位置**：`ListingTransferReviewQueueService`、`ListingTransferCompletionService#review`，关联 LR-305/306、KI-354。无迁移。

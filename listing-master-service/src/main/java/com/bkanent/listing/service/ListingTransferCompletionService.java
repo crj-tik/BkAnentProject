@@ -31,23 +31,31 @@ public class ListingTransferCompletionService {
     private final ListingSigningCurrentVersionService versions;
     private final ListingTransferEvidenceService evidence;
     private final ListingTransferReviewScopeProperties scope;
+    private final ListingTransferReviewQueueService queue;
 
     public ListingTransferCompletionService(JdbcTemplate jdbc, PlatformTransactionManager tx,
                                             ListingSigningCurrentVersionService versions, ListingTransferEvidenceService evidence,
-                                            ListingTransferReviewScopeProperties scope) {
+                                            ListingTransferReviewScopeProperties scope, ListingTransferReviewQueueService queue) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(tx);
         this.versions = versions;
         this.evidence = evidence;
         this.scope = scope;
+        this.queue = queue;
     }
 
     public ListingTransferEvidenceService.Current review(long listing, UUID signing) {
-        reviewer();
+        AuthzRequestScope.requireOperation(READ);
         if (listing <= 0 || signing == null) throw invalid();
+        if (!AuthzRequestScope.businessAdmin() && queue.queueCompany() == null) throw denied();
         return Objects.requireNonNull(transaction.execute(tx -> {
-            lockAndAuthorize(listing, signing);
-            return evidence.currentUnderListingLock(listing, signing.toString());
+            // 新路径只读确切待审材料；锁内重新核对范围，不给确认、退回或终止权限。
+            var owner = versions.lockListing(listing);
+            boolean companyRead = queue.canReadPending(listing, signing);
+            if (!companyRead) authorizeLegacy(listing, signing, owner);
+            var current = evidence.currentUnderListingLock(listing, signing.toString());
+            if (companyRead && (!"SUBMITTED".equals(current.status()) || !queue.canReadPending(listing, signing))) throw denied();
+            return current;
         }));
     }
 
@@ -226,7 +234,10 @@ public class ListingTransferCompletionService {
     }
 
     private long lockAndAuthorize(long listing, UUID signing) {
-        var owner = versions.lockListing(listing);
+        return authorizeLegacy(listing, signing, versions.lockListing(listing));
+    }
+
+    private long authorizeLegacy(long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
         long actor = reviewer();
         boolean allowed = scope.getGrants().stream().anyMatch(g -> g.reviewerUserId() == actor && g.listingId() == listing
                 && g.signingId().equals(signing)
