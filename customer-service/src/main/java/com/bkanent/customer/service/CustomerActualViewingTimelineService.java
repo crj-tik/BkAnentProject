@@ -77,18 +77,7 @@ public class CustomerActualViewingTimelineService {
         long actor = AuthzRequestScope.actorId();
         long broker = AuthzRequestScope.requireBrokerIdentity();
         var scope = List.of(temporaryRef.toString(), actor, broker);
-        // Use the formal profile only as a proof guard, never as a read scope for this caller.
-        if (jdbc.queryForList("""
-                SELECT l.temporary_buyer_ref FROM customer_temporary_buyer_link l
-                JOIN customer_temporary_buyer_owner o ON o.buyer_ref=l.temporary_buyer_ref
-                    AND o.owner_user_id=l.owner_user_id AND o.broker_id=l.broker_id
-                JOIN customer_profile p ON p.id=l.formal_profile_id AND p.deleted=0 AND p.profile_type='CUSTOMER'
-                    AND p.identity_revision=l.identity_revision
-                JOIN customer_identity_attestation a ON a.profile_id=p.id AND a.attestation_id=l.identity_attestation_id
-                WHERE l.temporary_buyer_ref=? AND l.owner_user_id=? AND l.broker_id=?
-                """, String.class, scope.toArray()).size() != 1) {
-            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-        }
+        currentArchive(scope);
         var args = new ArrayList<Object>(scope);
         String tail = "";
         if (cursor != null) {
@@ -103,6 +92,36 @@ public class CustomerActualViewingTimelineService {
                 (r, n) -> new Header(r.getString(1), r.getLong(2), r.getLong(3), 1), args.toArray());
         return project(trips, limit);
     }
+
+    @Transactional(readOnly = true)
+    public String archiveDigest(UUID temporaryRef) {
+        requirePermissions();
+        long actor = AuthzRequestScope.actorId();
+        long broker = AuthzRequestScope.requireBrokerIdentity();
+        var proof = currentArchive(List.of(temporaryRef.toString(), actor, broker));
+        String binding = "customer-appointment-archive:v1\n" + temporaryRef + "\n" + actor + "\n"
+                + broker + "\n" + proof.id() + "\n" + proof.revision() + "\n" + proof.linkedMs();
+        return com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(binding.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private ArchiveProof currentArchive(List<?> scope) {
+        // Use the formal profile only as a proof guard, never as a read scope for this caller.
+        var proofs = jdbc.query("""
+                SELECT l.identity_attestation_id,l.identity_revision,l.linked_ms FROM customer_temporary_buyer_link l
+                JOIN customer_temporary_buyer_owner o ON o.buyer_ref=l.temporary_buyer_ref
+                    AND o.owner_user_id=l.owner_user_id AND o.broker_id=l.broker_id
+                JOIN customer_profile p ON p.id=l.formal_profile_id AND p.deleted=0 AND p.profile_type='CUSTOMER'
+                    AND p.identity_revision=l.identity_revision
+                JOIN customer_identity_attestation a ON a.profile_id=p.id AND a.attestation_id=l.identity_attestation_id
+                WHERE l.temporary_buyer_ref=? AND l.owner_user_id=? AND l.broker_id=?
+                """, (r, n) -> new ArchiveProof(r.getString(1), r.getLong(2), r.getLong(3)), scope.toArray());
+        if (proofs.size() != 1) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        return proofs.get(0);
+    }
+
+    private record ArchiveProof(String id, long revision, long linkedMs) {}
 
     private Page project(List<Header> trips, int limit) {
         if (trips.isEmpty()) {

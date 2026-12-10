@@ -1441,6 +1441,38 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         }
     }
 
+    @Test
+    void appointmentHistoryRpcBindsArchiveAndPageToSignedCustomerAndCurrentListingScope() {
+        var rpc = new com.bkanent.listing.rpc.ListingAppointmentHistoryRpcServiceImpl(viewingIdentity(), viewingAuthority(),
+                new com.bkanent.listing.service.ListingAppointmentLifecycleService(jdbc, tx.getTransactionManager()));
+        String buyer = "10000000-0000-4000-8000-000000000001";
+        String id = "90000000-0000-4000-8000-000000000001";
+        historyAppointment(id, buyer, 11, 123, 41, 100);
+        var grants = List.of("listing.read", ListingAppointmentLifecycleService.READ,
+                "customer.temporary-buyer.read.own", "customer.viewing.read.own");
+        var evidence = viewingEvidence("customer-service", grants, Map.of("BROKER", 41L), "123");
+        String signed = com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(evidence);
+        String requestId = java.util.UUID.randomUUID().toString();
+        var request = new com.bkanent.common.rag.ListingAppointmentHistoryRequest(1, requestId, buyer, 1, "", "a".repeat(64), signed);
+        var proof = viewingProof(request, requestId, "customer-service", "123");
+        assertEquals(id, rpc.history(request, proof, evidence).items().get(0).appointmentId());
+        var altered = new com.bkanent.common.rag.ListingAppointmentHistoryRequest(1, requestId, buyer, 2, "", "b".repeat(64), signed);
+        assertThrows(com.bkanent.common.rag.RagException.class, () -> rpc.history(altered, proof, evidence));
+        var wrongActor = viewingProof(request, requestId, "customer-service", "555");
+        assertThrows(com.bkanent.common.rag.RagException.class, () -> rpc.history(request, wrongActor, evidence));
+        var wrongCaller = viewingProof(request, requestId, "agent-service", "123");
+        assertThrows(com.bkanent.common.rag.RagException.class, () -> rpc.history(request, wrongCaller, evidence));
+        var missing = viewingEvidence("customer-service", List.of("listing.read", ListingAppointmentLifecycleService.READ),
+                Map.of("BROKER", 41L), "123");
+        var limited = new com.bkanent.common.rag.ListingAppointmentHistoryRequest(1, requestId, buyer, 1, "", "a".repeat(64),
+                com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(missing));
+        assertThrows(com.bkanent.common.rag.RagException.class,
+                () -> rpc.history(limited, viewingProof(limited, requestId, "customer-service", "123"), missing));
+        jdbc.update("UPDATE listing_info SET owner_user_id=444 WHERE id=11");
+        assertTrue(rpc.history(request, proof, evidence).items().isEmpty());
+        assertFalse(com.bkanent.common.authz.AuthzRequestScope.present());
+    }
+
     private com.bkanent.listing.rpc.ListingDirectActualViewingRpcServiceImpl directViewingRpc() {
         return new com.bkanent.listing.rpc.ListingDirectActualViewingRpcServiceImpl(viewingIdentity(), viewingAuthority(),
                 new com.bkanent.listing.service.ListingActualViewingEligibility(jdbc), jdbc, tx.getTransactionManager());

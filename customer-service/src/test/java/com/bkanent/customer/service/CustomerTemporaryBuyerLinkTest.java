@@ -58,6 +58,8 @@ class CustomerTemporaryBuyerLinkTest {
     private static final List<String> TIMELINE_GRANTS = List.of(CustomerActualViewingService.READ, CustomerTemporaryBuyerService.READ);
     private static final String TRIP = "11111111-1111-4111-8111-111111111111";
 
+    private com.bkanent.common.rpc.ListingAppointmentHistoryRpcService appointmentRpc;
+    private static final String APPOINTMENT_SECRET = "synthetic-appointment-history-signed-key";
     @BeforeEach
     void setUp() throws Exception {
         db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
@@ -92,12 +94,16 @@ class CustomerTemporaryBuyerLinkTest {
         // The old history endpoint still uses its existing source and response schema.
         var ordinary = proxy(new CustomerActualViewingService(jdbc, new ListingActualViewingClient("", ""), tx),
                 tx, CustomerActualViewingService.class);
+        var listingClient = new ListingAppointmentHistoryClient("fixture", APPOINTMENT_SECRET);
+        appointmentRpc = org.mockito.Mockito.mock(com.bkanent.common.rpc.ListingAppointmentHistoryRpcService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(listingClient, "listings", appointmentRpc);
         keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var filter = new AuthzIngressFilter("/customers", "customer-service", AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
         mvc = MockMvcBuilders.standaloneSetup(new CustomerTemporaryBuyerLinkController(links),
                         new CustomerTemporaryBuyerController(temp), new CustomerIdentityAttestationController(official),
                         new CustomerActualViewingTimelineController(timeline),
+                        new com.bkanent.customer.controller.CustomerArchivedAppointmentController(timeline, listingClient),
                         new com.bkanent.customer.controller.CustomerActualViewingController(ordinary))
                 .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
         own = temporary(21, 41, "register");
@@ -341,6 +347,46 @@ class CustomerTemporaryBuyerLinkTest {
         read(path, 22, 42, TIMELINE_GRANTS).andExpect(status().isForbidden());
         assertThat(count("customer_actual_viewing_trip")).isOne();
         assertThat(count("customer_temporary_actual_viewing_trip")).isEqualTo(3);
+    }
+
+    @Test
+    void archiveAppointmentHttpNeverHoldsTransactionAndRejectsMidReadProofChange() throws Exception {
+        String path = BASE + "/" + other + "/archived-appointment-history/v1";
+        var grants = List.of("listing.read", "listing.viewing.appointment.read.own",
+                CustomerActualViewingService.READ, CustomerTemporaryBuyerService.READ);
+        var changed = new java.util.concurrent.atomic.AtomicBoolean();
+        org.mockito.Mockito.when(appointmentRpc.history(org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
+            assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            com.bkanent.common.rag.ListingAppointmentHistoryRequest request = call.getArgument(0);
+            com.bkanent.common.rag.RagAuthEnvelope proof = call.getArgument(1);
+            com.bkanent.common.authz.AuthzResponse auth = call.getArgument(2);
+            String hash = com.bkanent.common.rag.RagCanonicalHash.requestHash(request);
+            com.bkanent.common.rag.RagRequestSigner.verify(proof, hash, "listing-master-service",
+                    com.bkanent.common.rag.RagOperation.READ, request.requestId(), null,
+                    new com.bkanent.common.rag.RagSigningKey("fixture", "customer-service", null,
+                            java.util.Set.of(com.bkanent.common.rag.RagOperation.READ),
+                            APPOINTMENT_SECRET.getBytes(java.nio.charset.StandardCharsets.UTF_8)), java.time.Instant.now());
+            assertThat(request.temporaryBuyerRef()).isEqualTo(other);
+            assertThat(proof.actorId()).isEqualTo("22");
+            assertThat(request.authorizationEvidenceHash())
+                    .isEqualTo(com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(auth));
+            if (changed.get()) jdbc.update("UPDATE customer_profile SET identity_revision=1 WHERE id=9");
+            return new com.bkanent.common.rpc.ListingAppointmentHistoryRpcService.Result(1, request.requestId(), hash,
+                    List.of(new com.bkanent.common.rpc.ListingAppointmentHistoryRpcService.Appointment(
+                            "44444444-4444-4444-8444-444444444444", 11, "CANCELLED", 400, 100, 200L)), null);
+        });
+        read(path, 22, 42, grants).andExpect(status().isForbidden());
+        archive(other, form("appointment-archive", NAME, PHONE, DOCUMENT, true, true), 22, 42, ARCHIVE_GRANTS)
+                .andExpect(status().isOk());
+        read(path, 21, 41, grants).andExpect(status().isForbidden());
+        read(path, 22, 42, TIMELINE_GRANTS).andExpect(status().isForbidden());
+        read(path, 22, 42, grants).andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items[0].status").value("CANCELLED"))
+                .andExpect(jsonPath("$.data.items[0].cancelledMs").value(200))
+                .andExpect(jsonPath("$.data.items[0].formalBuyerId").doesNotExist());
+        changed.set(true);
+        read(path, 22, 42, grants).andExpect(status().isForbidden());
     }
 
     private static final List<String> ARCHIVE_GRANTS = List.of(CustomerTemporaryBuyerLinkService.RESTRICTED_ARCHIVE,

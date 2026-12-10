@@ -2762,3 +2762,11 @@
 **原因与保证**：SQL 在分页前筛选当前范围，以原登记时间和原预约 ID 稳定续页；左连接原取消回执但不返回原因、散列或内部身份。取消不改变原登记时间和排序，不增加实际带看。只查询 Listing 数据库，不声称已有跨域合并时间线或正式档案证明。
 
 **代码位置与关联**：`ListingAppointmentLifecycleService.temporaryHistory`、`ListingAppointmentLifecycleController`、LR-288/290、KI-352、买方 1.3 与销售 1.2。
+
+## LR-292 补证后回查预约以 Listing 为权威，证明失效拒绝返回
+
+**结论**：`GET /customers/temporary-buyers/{buyerRef}/archived-appointment-history/v1` 从本人临时引用定位当期归档，向 Listing 发送带原经办人 Auth 签名、服务签名、精确分页及证明摘要的独立读取。Listing 按自身原预约和读权限裁决，客户域不跨库、不用缓存或本地实看数字代替预约。
+
+**原因与保证**：远端读取前后核验同一份当前归档证明；远程调用不持客户数据库事务。仅允许 Customer 服务针对明确受众调用，不转发证件、其他经纪人资料或原认证令牌。预约取消仍单独返回，不增加实际带看；对依赖失败不返回伪造空列表。
+
+**代码位置与关联**：`CustomerArchivedAppointmentController`、`ListingAppointmentHistoryClient`、`ListingAppointmentHistoryRpcServiceImpl`、LR-290/291、KI-352。独立列表接通，本段的新 RPC 跨进程联验和目标环境待验。
