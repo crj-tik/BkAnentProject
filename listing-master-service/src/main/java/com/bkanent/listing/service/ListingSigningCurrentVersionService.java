@@ -103,14 +103,25 @@ public class ListingSigningCurrentVersionService {
             if (notes.size() != 1) throw ListingSigningRevisionJournal.conflict();
             returnReason = notes.get(0);
         }
+        CancellationSummary cancellation = null;
         TerminationSummary termination = null;
         if ("CANCELLED".equals(row.status())) {
+            var cancellations = jdbc.query("""
+                    SELECT cancellation_id,actor_user_id,reason,cancelled_ms
+                    FROM listing_signing_cancellation
+                    WHERE listing_id=? AND signing_id=? AND released_hold_id=? AND revision_after=?
+                    """, (r, n) -> new CancellationSummary(r.getString(1), r.getLong(2), r.getString(3),
+                            Instant.ofEpochMilli(r.getLong(4))), listingId, id, row.hold(), row.revision());
+            if (!cancellations.isEmpty()) cancellation = cancellations.get(0);
             var decisions = jdbc.query("""
                     SELECT termination_id,actor_user_id,reason,terminated_ms FROM listing_transfer_termination
                     WHERE listing_id=? AND signing_id=? AND released_hold_id=? AND revision_after=?
                     """, (r, n) -> new TerminationSummary(r.getString(1), r.getLong(2), r.getString(3),
                             Instant.ofEpochMilli(r.getLong(4))), listingId, id, row.hold(), row.revision());
-            if (!decisions.isEmpty()) termination = decisions.get(0);
+            if (!decisions.isEmpty()) {
+                if (cancellation != null) throw ListingSigningRevisionJournal.conflict();
+                termination = decisions.get(0);
+            }
         }
         // Phase-specific token binds the exact draft facts to current decision revision and slot. It grants no permissions.
         boolean bindingCurrent = Objects.equals(owner.version(), facts.listingVersion()) && Objects.equals(owner.seller(), row.seller());
@@ -123,7 +134,7 @@ public class ListingSigningCurrentVersionService {
         String versionDigest = AuthzCanonicalHash.bodyHash(content.getBytes(StandardCharsets.UTF_8));
         return new Projection(listingId, id, row.hold(), active, row.status(), row.revision(), facts.revision(),
                 facts.listingVersion(), owner.version(), owner.status(), bindingCurrent, Instant.ofEpochMilli(facts.signedMs()),
-                facts.price(), facts.evidence(), returnReason, versionDigest, termination);
+                facts.price(), facts.evidence(), returnReason, versionDigest, termination, cancellation);
     }
 
     private static Facts facts(java.sql.ResultSet r) throws java.sql.SQLException {
@@ -137,7 +148,8 @@ public class ListingSigningCurrentVersionService {
                              long registrationRevision, long factsRevision, long submittedListingVersion, Long currentListingVersion,
                              String currentListingStatus, boolean sourceBindingCurrent, Instant declaredSignedAt,
                              BigDecimal declaredPriceYuan, String evidenceNote, String returnReason, String versionDigest,
-                             TerminationSummary termination) { }
+                             TerminationSummary termination, CancellationSummary cancellation) { }
+    public record CancellationSummary(String cancellationId, long cancelledByUserId, String reason, Instant cancelledAt) { }
     public record TerminationSummary(String terminationId, long terminatedByUserId, String reason, Instant terminatedAt) { }
     record LockedListing(Long user, Long broker, Long version, String status, Long seller) { }
     private record Registration(long actor, long broker, String hold, String status, long revision, long seller) { }

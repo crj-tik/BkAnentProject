@@ -470,15 +470,29 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var returnedAgain = current(original, REVIEW, true, "775");
         assertEquals(4, returnedAgain.path("registrationRevision").asInt());
         assertEquals(3, returnedAgain.path("factsRevision").asInt());
-        signing.perform(cancellationRequest(11, original, "read-cancelled", 4, "synthetic", true, "777", CANCEL))
-                .andExpect(status().isOk());
-        submit("read-new-hold", 10);
+        var cancellationReceipt = accepted(signing.perform(cancellationRequest(11, original, "read-cancelled",
+                4, "synthetic", true, "777", CANCEL)).andExpect(status().isOk()).andReturn());
+        var next = submit("read-new-hold", 10);
         var cancelled = current(original, REVIEW, true, "775");
         assertEquals("CANCELLED", cancelled.path("status").asText());
         assertEquals(5, cancelled.path("registrationRevision").asInt());
         assertEquals(3, cancelled.path("factsRevision").asInt());
         assertEquals(original.path("holdId"), cancelled.path("originalHoldId"));
         assertFalse(cancelled.path("primaryHoldActive").asBoolean());
+        assertEquals(cancellationReceipt.path("cancellationId"), cancelled.at("/cancellation/cancellationId"));
+        assertEquals(cancellationReceipt.path("cancelledAt"), cancelled.at("/cancellation/cancelledAt"));
+        assertEquals(777, cancelled.at("/cancellation/cancelledByUserId").asLong());
+        assertEquals("synthetic", cancelled.at("/cancellation/reason").asText());
+        assertFalse(cancelled.path("termination").isObject());
+        assertEquals(cancelled, current(original, OPS, false, "123"));
+        assertFalse(current(next, OPS, false, "123").path("cancellation").isObject());
+        signing.perform(currentRequest(original, OPS, false, "999", 11, 41)).andExpect(status().isForbidden());
+        signing.perform(currentRequest(original, CANCEL, true, "777", 11, 41)).andExpect(status().isForbidden());
+        assertEquals(next.path("holdId").asText(), jdbc.queryForObject(
+                "SELECT hold_id FROM listing_signing_primary_hold", String.class));
+        jdbc.update("UPDATE listing_info SET owner_user_id=999 WHERE id=11");
+        signing.perform(currentRequest(original, OPS, false, "123", 11, 41)).andExpect(status().isForbidden());
+        signing.perform(currentRequest(original, REVIEW, true, "775", 11, 41)).andExpect(status().isForbidden());
         assertEquals(1, count("primary_hold"));
         assertEquals(2, count("registration"));
     }
@@ -1423,6 +1437,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(approval.path("holdId"), receipt.path("releasedHoldId"));
         var projection = current(registration, OPS, false, "123");
         assertEquals(receipt.path("terminationId"), projection.at("/termination/terminationId"));
+        assertFalse(projection.path("cancellation").isObject());
         assertEquals("withdrawn", projection.at("/termination/reason").asText());
         assertFalse(projection.path("primaryHoldActive").asBoolean());
         signing.perform(currentRequest(registration, OPS, false, "444", 11L, 41L)).andExpect(status().isForbidden());
