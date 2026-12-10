@@ -279,7 +279,8 @@ public class ListingTransferCompletionService {
                 && g.signingId().equals(signing)
                 && (owner.user() != null ? owner.user().equals(g.expectedOwnerUserId())
                     : owner.broker() != null && owner.broker().equals(g.expectedLegacyBrokerId())));
-        if (!allowed) throw denied();
+        // 旧逐笔许可也不能把过户专项交给本笔的买卖经纪。
+        if (!allowed || versions.isCollaborationParticipant(listing, signing)) throw denied();
         return actor;
     }
 

@@ -32,7 +32,7 @@ public class ListingTransferReviewQueueService {
             WHERE r.registered_company_id=? AND r.actor_user_id<>? AND r.status='APPROVED' AND l.status='ON_SALE'
                 AND NOT EXISTS (SELECT 1 FROM listing_transfer_termination t
                     WHERE t.listing_id=l.id AND t.signing_id=r.signing_id)
-            """;
+            """ + ListingSigningCurrentVersionService.COLLABORATION_BUYER_EXCLUSION;
     private static final String PENDING = APPROVED_SCOPE + """
             JOIN listing_transfer_submission s ON s.listing_id=l.id AND s.signing_id=r.signing_id
                 AND s.approval_id=a.approval_id AND s.hold_id=h.hold_id
@@ -56,7 +56,7 @@ public class ListingTransferReviewQueueService {
                     WHERE c.listing_id=l.id AND c.signing_id=r.signing_id)
                 AND NOT EXISTS (SELECT 1 FROM listing_signing_primary_hold h
                     WHERE h.listing_id=l.id AND h.signing_id=r.signing_id)
-            """;
+            """ + ListingSigningCurrentVersionService.COLLABORATION_BUYER_EXCLUSION;
 
     private final JdbcTemplate jdbc;
     private final ListingTransferReviewScopeProperties scope;
@@ -83,7 +83,7 @@ public class ListingTransferReviewQueueService {
         long actor = AuthzRequestScope.actorId();
         return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + TERMINATED_SCOPE
                 + " AND l.id=? AND r.signing_id=? AND t.actor_user_id=?)",
-                Boolean.class, company, actor, listing, signing.toString(), actor));
+                Boolean.class, company, actor, actor, listing, signing.toString(), actor));
     }
 
     boolean canReadPending(long listing, UUID signing) {
@@ -93,7 +93,7 @@ public class ListingTransferReviewQueueService {
     private boolean inCompanyScope(String fromAndWhere, long listing, UUID signing) {
         Long company = queueCompany();
         return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + fromAndWhere
-                + " AND l.id=? AND r.signing_id=?)", Boolean.class, company, AuthzRequestScope.actorId(), listing, signing.toString()));
+                + " AND l.id=? AND r.signing_id=?)", Boolean.class, company, AuthzRequestScope.actorId(), AuthzRequestScope.actorId(), listing, signing.toString()));
     }
 
     public Page list(UUID after, int limit) {
@@ -101,12 +101,12 @@ public class ListingTransferReviewQueueService {
         if (company == null) throw denied();
         if (limit < 1 || limit > 50) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         long actor = AuthzRequestScope.actorId();
-        var args = new ArrayList<Object>(List.of(company, actor));
+        var args = new ArrayList<Object>(List.of(company, actor, actor));
         String seek = "";
         if (after != null) {
             // 游标也要在本公司当前待审范围内；材料出队后请从首页刷新。
             var anchor = jdbc.query("SELECT s.submitted_ms " + PENDING + " AND s.submission_id=?",
-                    (r, n) -> r.getLong(1), company, actor, after.toString());
+                    (r, n) -> r.getLong(1), company, actor, actor, after.toString());
             if (anchor.size() != 1) throw denied();
             seek = " AND (s.submitted_ms>? OR (s.submitted_ms=? AND s.submission_id>?))";
             args.addAll(List.of(anchor.get(0), anchor.get(0), after.toString()));

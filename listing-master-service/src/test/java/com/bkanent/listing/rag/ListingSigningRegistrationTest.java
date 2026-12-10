@@ -1533,6 +1533,50 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 .andExpect(status().isForbidden());
     }
 
+    @Test
+    void transferSpecialistScopeExcludesBothParticipantsEvenWithLegacyGrants() throws Exception {
+        var registration=submitForCompany("transfer-independent-parties");
+        var approval=confirmSigning(registration,"transfer-independent-approved");
+        String signingId=registration.path("signingId").asText();
+        String collaboration=java.util.UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO listing_signing_collaboration(collaboration_id,listing_id,listing_version,seller_profile_id,
+                  seller_user_id,buyer_user_id,seller_broker_id,buyer_broker_id,company_id,request_id,created_ms,expires_ms)
+                VALUES (?,11,5,901,123,456,41,42,101,'isolation-participants',100,200)
+                """,collaboration);
+        jdbc.update("INSERT INTO listing_signing_collaboration_registration VALUES (?,?,1)",collaboration,signingId);
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L));
+        transferScope.setReturnEnabled(true);
+        transferScope.setCompletionEnabled(true);
+        transferScope.setTerminationEnabled(true);
+        transferScope.setGrants(List.of(new ListingTransferReviewScopeProperties.Grant(123,11,java.util.UUID.fromString(signingId),123L,null),
+                new ListingTransferReviewScopeProperties.Grant(456,11,java.util.UUID.fromString(signingId),123L,null)));
+        var company=Map.of("COMPANY",101L);
+        accepted(signing.perform(transfer(registration,approval,"independent-material",0,"合成材料","",
+                "2026-12-02T09:00:00Z","123",TRANSFER)).andReturn());
+        String detail=decisionPath(registration,"transfer-review/current");
+        var material=accepted(signing.perform(signedAs(new byte[0],TRANSFER_REVIEW,company,detail,false,"774",HttpMethod.GET)).andReturn());
+        for (String actor : List.of("123","456")) {
+            assertTrue(companyTransferQueue(company,actor).path("items").isEmpty());
+            for (boolean legacy : List.of(false,true)) {
+                signing.perform(signedAs(new byte[0],TRANSFER_REVIEW,company,detail,legacy,actor,HttpMethod.GET))
+                        .andExpect(status().isForbidden());
+                signing.perform(signedAs(new byte[0],TRANSFER_REVIEW,company,decisionPath(registration,"transfer-review/completion"),
+                        legacy,actor,HttpMethod.GET)).andExpect(status().isForbidden());
+                signing.perform(companyTransferDecision(registration,material,"own-confirm",company,actor,TRANSFER_CONFIRM,"confirm",legacy))
+                        .andExpect(status().isForbidden());
+                signing.perform(companyTransferDecision(registration,material,"own-return",company,actor,TRANSFER_RETURN,"return",legacy))
+                        .andExpect(status().isForbidden());
+            }
+            signing.perform(companyTermination(registration,approval,"own-end",company,actor,TERMINATE)).andExpect(status().isForbidden());
+        }
+        var receipt=accepted(signing.perform(companyTransferDecision(registration,material,"independent-confirm",company,"774",
+                TRANSFER_CONFIRM,"confirm")).andReturn());
+        assertEquals("TRANSFER_COMPLETED",receipt.path("originalStatus").asText());
+        assertEquals(1,completionCount());
+        assertEquals(1,count("primary_hold"));
+    }
+
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder companyTermination(JsonNode registration,
             JsonNode approval, String request, Map<String, Long> identities, String actor, List<String> operations) throws Exception {
         var body = json.writeValueAsBytes(Map.of("requestId", request, "approvalId", approval.path("approvalId").asText(),
@@ -1544,11 +1588,16 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder companyTransferDecision(JsonNode registration,
             JsonNode proof, String request, Map<String, Long> identity, String actor, List<String> ops, String action) throws Exception {
+        return companyTransferDecision(registration,proof,request,identity,actor,ops,action,false);
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder companyTransferDecision(JsonNode registration,
+            JsonNode proof,String request,Map<String,Long> identity,String actor,List<String> ops,String action,boolean admin) throws Exception {
         byte[] body = json.writeValueAsBytes(Map.of("requestId", request, "approvalId", proof.path("approvalId").asText(),
                 "holdId", proof.path("holdId").asText(), "registrationRevision", proof.path("registrationRevision").asLong(),
                 "submissionId", proof.path("submissionId").asText(), "evidenceRevision", proof.path("evidenceRevision").asLong(),
                 "contentDigest", proof.path("contentDigest").asText(), "reason", "synthetic decision"));
-        return signedAs(body, ops, identity, decisionPath(registration, "transfer-review/" + action), false, actor, HttpMethod.POST);
+        return signedAs(body, ops, identity, decisionPath(registration, "transfer-review/" + action), admin, actor, HttpMethod.POST);
     }
 
     @Test

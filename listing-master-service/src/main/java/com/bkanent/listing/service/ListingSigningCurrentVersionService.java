@@ -81,16 +81,20 @@ public class ListingSigningCurrentVersionService {
                 """, Boolean.class, signing.toString(), listing, actor, actor));
     }
 
+    // 两个专项共用确切双侧归属过滤；调用方仍须各自核对本专项的公司和动作。
+    static final String COLLABORATION_BUYER_EXCLUSION = """
+            AND NOT EXISTS (
+            """ + COLLABORATION_PARTICIPANT + """
+                WHERE interest.signing_id=r.signing_id AND c.listing_id=l.id AND c.buyer_user_id=?)
+            """;
+
     private static final String QUEUE_SCOPE = """
             FROM listing_signing_registration r
             JOIN listing_signing_draft d ON d.draft_id=r.draft_id
             JOIN listing_info l ON l.id=d.listing_id AND l.owner_user_id=r.actor_user_id
                 AND l.owner_customer_id=d.seller_profile_id AND l.deleted=0
             WHERE r.registered_company_id=? AND r.actor_user_id<>? AND d.actor_user_id=r.actor_user_id
-                AND NOT EXISTS (
-            """ + COLLABORATION_PARTICIPANT + """
-                     WHERE interest.signing_id=r.signing_id AND c.listing_id=l.id AND c.buyer_user_id=?)
-            """;
+            """ + COLLABORATION_BUYER_EXCLUSION;
 
     boolean canReview(long listing, UUID signing, LockedListing owner) {
         // 本人办理入口仍可读本笔；专项路径不因兼任旧管理员而放开双经纪任一侧。

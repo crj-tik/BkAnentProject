@@ -2988,3 +2988,11 @@
 **根因**：双经纪登记的操作者只记了卖方；把「非登记操作者」当成独立审核人会漏掉买方。协作消费关联保存了两个稳定平台主体，以它排除利益冲突，不按现时门店、角色名或请求中的经纪人字段猜测。
 
 **位置与关联**：`ListingSigningCurrentVersionService#reviewQueue/#canReviewCompany/#canReview`、`ListingSigningReturnService`、`ListingSigningCancellationService`；销售 2.1、LR-315~318、KI-359。保留旧单经办的专项作用域和既有审批开关。
+
+## LR-320 过户专项分权，且同一笔的双方经纪均不得自审
+
+**结论**：过户审核权限独立于签约审核。过户公司队列、游标、材料详情、确认、退回、终止及历史回执都从同笔正式登记的双侧绑定排除参与人；旧逐笔兼容授权同样不能覆盖此规则。原经纪还可通过本人入口报送材料。
+
+**根因**：正式登记的操作者记的是卖方，不能仅凭登记操作者之外推断审核独立。过户以最新范围内的确切报送版本做决定；签约批准、单方提交或材料退回还不是过户完成。
+
+**位置与关联**：`ListingTransferReviewQueueService`、`ListingTransferCompletionService#authorizeLegacy`、`ListingSigningCurrentVersionService#COLLABORATION_BUYER_EXCLUSION`；销售 2.3、LR-319、KI-360。
