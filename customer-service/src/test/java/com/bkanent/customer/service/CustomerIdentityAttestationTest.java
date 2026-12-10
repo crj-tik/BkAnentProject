@@ -196,6 +196,28 @@ class CustomerIdentityAttestationTest {
         }
     }
 
+    @Test
+    void twoSeparatelyVerifiedProfilesCannotSupplyASecondHandlerThroughTheExistingSigningProof() throws Exception {
+        jdbc.update("UPDATE customer_profile SET owner_user_id=22, broker_id=42 WHERE id=10");
+        mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isOk());
+        mvc.perform(CustomerSignedHttpFixture.signed(keys, "POST", P10, form(synthetic(102), true),
+                22, 42, ATTEST)).andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_identity_attestation", Integer.class))
+                .isEqualTo(2);
+        var customer = service(key);
+        // STORE is only the current caller's authorization context; it is not a second party's attribution.
+        try (var sameStore = CustomerAuthzScopeFixture.openAs(21, true, java.util.List.of(SIGNING_CHECK),
+                Map.of("BROKER", 41L, "STORE", 8L), null, null)) {
+            assertThatThrownBy(() -> customer.requireSigningPair(9, 10))
+                    .isInstanceOfSatisfying(AuthzException.class, denied ->
+                            assertThat(denied.code()).isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED));
+        }
+        assertThatThrownBy(() -> customer.requirePairForVerifiedListing(9, 10, 21, 41L))
+                .isInstanceOf(AuthzException.class);
+        assertThatThrownBy(() -> customer.requirePairForVerifiedListing(9, 10, 22, 42L))
+                .isInstanceOf(AuthzException.class);
+    }
+
     private CustomerIdentityAttestationService service(String key) {
         var proxy = new ProxyFactory(new CustomerIdentityAttestationService(jdbc, key));
         proxy.addAdvice(new TransactionInterceptor(new JdbcTransactionManager(database), new AnnotationTransactionAttributeSource()));
