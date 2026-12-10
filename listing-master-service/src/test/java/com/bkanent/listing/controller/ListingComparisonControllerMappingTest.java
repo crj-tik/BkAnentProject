@@ -15,6 +15,7 @@ import com.bkanent.listing.service.ListingApplicationService;
 import com.bkanent.listing.service.ListingDelistService;
 import com.bkanent.listing.service.ListingManagementService;
 import com.bkanent.listing.service.ListingOwnerBindingService;
+import com.bkanent.listing.service.ListingOwnSigningHistoryService;
 import com.bkanent.listing.service.ListingSigningCancellationService;
 import com.bkanent.listing.service.ListingSigningApprovalService;
 import com.bkanent.listing.service.ListingSigningCurrentVersionService;
@@ -80,6 +81,9 @@ class ListingComparisonControllerMappingTest {
                     .contains("/listings/{id}/signing/registrations/{signingId}")
                     && entry.getValue().getBeanType() == ListingSigningCurrentVersionController.class));
             assertTrue(mappings.entrySet().stream().anyMatch(entry -> entry.getKey().getPatternValues()
+                    .contains("/listings/{id}/signing/registrations")
+                    && entry.getValue().getBeanType() == ListingOwnSigningHistoryController.class));
+            assertTrue(mappings.entrySet().stream().anyMatch(entry -> entry.getKey().getPatternValues()
                     .contains("/listings/{id}/temporary-viewing-appointments")
                     && entry.getValue().getBeanType() == ListingTemporaryAppointmentController.class));
             for (String action : List.of("return", "resubmit")) {
@@ -96,6 +100,12 @@ class ListingComparisonControllerMappingTest {
             when(service.getOwned("report-1")).thenReturn(report);
             when(service.loadPdf("report-1")).thenReturn(new ByteArrayResource("%PDF-1.4".getBytes(StandardCharsets.US_ASCII)));
             MockMvc mvc = MockMvcBuilders.webAppContextSetup(context).build();
+            var history = context.getBean(ListingOwnSigningHistoryService.class);
+            when(history.page(11, null, 12)).thenReturn(new ListingOwnSigningHistoryService.Page(List.of(), null));
+            mvc.perform(get("/listings/11/signing/registrations").param("limit", "12"))
+                    .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(jsonPath("$.data.items").isArray());
+            verify(history).page(11, null, 12);
 
             mvc.perform(get("/compare/listings").param("listingIds", "1,2")).andExpect(status().isNotFound());
             mvc.perform(get("/compare/reports").param("listingIds", "1,2")).andExpect(status().isNotFound());
@@ -144,6 +154,7 @@ class ListingComparisonControllerMappingTest {
         @Bean ListingSigningRegistrationService signingRegistration() { return mock(ListingSigningRegistrationService.class); }
         @Bean ListingSigningCancellationService signingCancellation() { return mock(ListingSigningCancellationService.class); }
         @Bean ListingSigningReturnService signingReturn() { return mock(ListingSigningReturnService.class); }
+        @Bean ListingOwnSigningHistoryService ownSigningHistory() { return mock(ListingOwnSigningHistoryService.class); }
         @Bean ListingSigningCurrentVersionService signingVersion() { return mock(ListingSigningCurrentVersionService.class); }
         @Bean ListingViewingAppointmentService viewingAppointments() { return mock(ListingViewingAppointmentService.class); }
         @Bean ListingAppointmentLifecycleService appointmentLifecycle() { return mock(ListingAppointmentLifecycleService.class); }
