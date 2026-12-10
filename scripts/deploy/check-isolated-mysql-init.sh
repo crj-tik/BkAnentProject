@@ -177,6 +177,10 @@ if [ -n "$baseline" ] && grep -Fxq 'listing-primary-signing-20261209-v1' <<<"$ex
     if grep -Fxq 'listing-transfer-completion-20261209-v1' <<<"$expected"; then
         completion_probe=true
     fi
+    return_probe=false
+    if $completion_probe && grep -Fxq 'listing-transfer-return-authorization-20261210-v1' <<<"$expected"; then
+        return_probe=true
+    fi
     primary_slot="$(
     {
         cat <<'SQL'
@@ -335,6 +339,15 @@ JOIN bk_listing.listing_signing_primary_hold h ON h.signing_id=r.signing_id AND 
 WHERE h.listing_id=@slot_listing AND r.status='APPROVED';
 SQL
         fi
+        if $return_probe; then
+            cat <<'SQL'
+INSERT INTO bk_listing.listing_transfer_return(return_id,listing_id,signing_id,submission_id,evidence_revision,
+    actor_user_id,request_id,request_hash,reason,returned_ms)
+SELECT UUID(),s.listing_id,s.signing_id,s.submission_id,s.evidence_revision,774,UUID(),
+    UNHEX(SHA2('synthetic return',256)),'synthetic missing proof',13
+FROM bk_listing.listing_transfer_submission s WHERE s.listing_id=@slot_listing AND s.evidence_revision=1;
+SQL
+        fi
         if $completion_probe; then
             cat <<'SQL'
 INSERT INTO bk_listing.listing_transfer_completion(completion_id,listing_id,signing_id,approval_id,hold_id,signing_revision,
@@ -348,6 +361,17 @@ SELECT COUNT(*) FROM bk_listing.listing_transfer_completion c JOIN bk_listing.li
     ON s.submission_id=c.submission_id AND s.evidence_revision=c.evidence_revision AND s.content_digest=c.content_digest
 WHERE c.listing_id=@slot_listing AND c.evidence_revision=2 AND c.transferred_ms=11 AND c.confirmed_ms=13;
 SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@slot_listing AND hold_id=@revised_hold;
+SQL
+        fi
+        if $return_probe; then
+            cat <<'SQL'
+SET @transfer_return_check = (
+    SELECT COUNT(*) FROM bk_listing.listing_transfer_return rr
+    JOIN bk_listing.listing_transfer_completion c ON c.listing_id=rr.listing_id AND c.signing_id=rr.signing_id
+    JOIN bk_listing.listing_signing_primary_hold h ON h.listing_id=rr.listing_id AND h.signing_id=rr.signing_id
+    WHERE rr.listing_id=@slot_listing AND rr.evidence_revision=1 AND c.evidence_revision=2
+        AND rr.submission_id<>c.submission_id AND h.hold_id=@revised_hold
+);
 SQL
         fi
         cat <<'SQL'
@@ -384,6 +408,13 @@ SQL
 SELECT COUNT(*) FROM bk_listing.listing_transfer_completion WHERE listing_id=@slot_listing;
 SQL
         fi
+        if $return_probe; then
+            cat <<'SQL'
+SELECT @transfer_return_check;
+SELECT COUNT(*) FROM bk_listing.listing_transfer_return WHERE listing_id=@slot_listing;
+SELECT COUNT(*) FROM bk_auth.auth_role_permission WHERE permission_code='listing.transfer.evidence.return';
+SQL
+        fi
     } | isolated_mysql
 )"
     expected_primary_slot="$(printf '0\n1\n0')"
@@ -408,9 +439,15 @@ SQL
     if $completion_probe; then
         expected_primary_slot="$(printf '0\n1\n1\n1\n0\n1\n2\n1\n1\n1\n2\n1\n1\n0\n1\n0\n1\n1\n2\n1\n1\n1\n0\n0\n0\n0\n0\n0\n0')"
     fi
+    if $return_probe; then
+        expected_primary_slot="$expected_primary_slot"$(printf '\n1\n0\n0')
+    fi
     if [ "$primary_slot" != "$expected_primary_slot" ]; then
         echo 'MySQL primary signing guard, exact cancellation, or rollback did not hold' >&2
         exit 1
+    fi
+    if $return_probe; then
+        printf '%s\n' 'Verified transfer evidence return, later-version completion, unchanged hold and no default grant.'
     fi
     printf '%s\n' 'Verified MySQL one primary signing slot across buyers and synthetic rollback.'
     if $cancel_probe; then

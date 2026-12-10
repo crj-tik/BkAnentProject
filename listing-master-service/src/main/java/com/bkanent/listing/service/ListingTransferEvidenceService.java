@@ -113,11 +113,22 @@ public class ListingTransferEvidenceService {
                 ORDER BY evidence_revision DESC LIMIT 1
                 """, (r, n) -> new Current(listing, id, binding.approval(), binding.hold(), binding.revision(), r.getString(1), r.getLong(2),
                 Instant.ofEpochMilli(r.getLong(3)), r.getString(4), r.getString(5), Instant.ofEpochMilli(r.getLong(6)),
-                HexFormat.of().formatHex(r.getBytes(7)), completed ? "CONFIRMED" : SUBMITTED),
+                HexFormat.of().formatHex(r.getBytes(7)), completed ? "CONFIRMED" : SUBMITTED, null),
                 listing, id, binding.approval(), binding.hold(), binding.revision());
         if (completed && next.isEmpty()) throw conflict();
-        return next.isEmpty() ? new Current(listing, id, binding.approval(), binding.hold(), binding.revision(), null, 0,
-                null, null, null, null, null, "NOT_SUBMITTED") : next.get(0);
+        if (next.isEmpty()) return new Current(listing, id, binding.approval(), binding.hold(), binding.revision(),
+                null, 0, null, null, null, null, null, "NOT_SUBMITTED", null);
+        var current = next.get(0);
+        var returns = jdbc.query("""
+                SELECT return_id,actor_user_id,reason,returned_ms FROM listing_transfer_return WHERE submission_id=?
+                """, (r, n) -> new ReturnDetails(r.getString(1), r.getLong(2), r.getString(3),
+                        Instant.ofEpochMilli(r.getLong(4))), current.submissionId());
+        if (returns.isEmpty()) return current;
+        if (completed) throw conflict();
+        return new Current(current.listingId(), current.signingId(), current.approvalId(), current.holdId(),
+                current.registrationRevision(), current.submissionId(), current.evidenceRevision(),
+                current.reportedTransferredAt(), current.evidenceNote(), current.revisionReason(), current.submittedAt(),
+                current.contentDigest(), "RETURNED", returns.get(0));
     }
 
     private boolean completed(long listing, String signing) {
@@ -179,7 +190,8 @@ public class ListingTransferEvidenceService {
                           Instant submittedAt, String originalStatus) { }
     public record Current(long listingId, String signingId, String approvalId, String holdId, long registrationRevision, String submissionId,
                           long evidenceRevision, Instant reportedTransferredAt, String evidenceNote, String revisionReason, Instant submittedAt,
-                          String contentDigest, String status) { }
+                          String contentDigest, String status, ReturnDetails returnDetails) { }
+    public record ReturnDetails(String returnId, long returnedByUserId, String reason, Instant returnedAt) { }
     private record Binding(String approval, String hold, long revision, Long signedMs) { }
     private record Authenticated(long actor, long broker) { }
     private record Source(long reporter, long draftReporter, long broker, long seller) { }

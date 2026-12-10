@@ -11,10 +11,13 @@ import java.util.UUID;
 @ConfigurationProperties(prefix = "listing.transfer-review")
 public class ListingTransferReviewScopeProperties {
     private volatile boolean completionEnabled;
+    private volatile boolean returnEnabled;
     private volatile List<Grant> grants = List.of();
 
     public boolean isCompletionEnabled() { return completionEnabled; }
     public void setCompletionEnabled(boolean enabled) { completionEnabled = enabled; }
+    public boolean isReturnEnabled() { return returnEnabled; }
+    public void setReturnEnabled(boolean enabled) { returnEnabled = enabled; }
     public List<Grant> getGrants() { return grants; }
 
     public void setGrants(List<Grant> values) {

@@ -22,6 +22,7 @@ import java.util.UUID;
 public class ListingTransferCompletionService {
     public static final String READ = "listing.transfer.evidence.review.read";
     public static final String CONFIRM = "listing.transfer.complete";
+    public static final String RETURN = "listing.transfer.evidence.return";
     private static final String COMPLETED = "TRANSFER_COMPLETED";
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
@@ -50,12 +51,7 @@ public class ListingTransferCompletionService {
 
     public Receipt confirm(long listing, UUID signing, Decision in) {
         authorizeCompletion();
-        if (listing <= 0 || signing == null || in == null || in.approvalId() == null || in.holdId() == null
-                || in.submissionId() == null || in.evidenceRevision() == null || in.evidenceRevision() < 1
-                || in.registrationRevision() == null || in.registrationRevision() < 1
-                || in.contentDigest() == null || !in.contentDigest().matches("[a-f0-9]{64}")
-                || in.requestId() == null || !in.requestId().matches("[A-Za-z0-9._:-]{1,96}")
-                || in.reason() == null || in.reason().isBlank() || in.reason().length() > 600) throw invalid();
+        validate(listing, signing, in);
         String id = signing.toString();
         String reason = in.reason().strip();
         String approval = in.approvalId().toString();
@@ -78,10 +74,8 @@ public class ListingTransferCompletionService {
             if (!previous.isEmpty()) return previous.get(0);
             var current = evidence.currentUnderListingLock(listing, id);
             long now = System.currentTimeMillis();
-            if (!"SUBMITTED".equals(current.status()) || !approval.equals(current.approvalId()) || !hold.equals(current.holdId())
-                    || !submission.equals(current.submissionId()) || in.evidenceRevision() != current.evidenceRevision()
-                    || in.registrationRevision() != current.registrationRevision() || !in.contentDigest().equals(current.contentDigest())
-                    || current.reportedTransferredAt() == null || current.reportedTransferredAt().toEpochMilli() > now) throw conflict();
+            requirePending(current, in);
+            if (current.reportedTransferredAt() == null || current.reportedTransferredAt().toEpochMilli() > now) throw conflict();
             var receipt = new Receipt(UUID.randomUUID().toString(), listing, id, submission, current.evidenceRevision(),
                     current.reportedTransferredAt(), Instant.ofEpochMilli(now), COMPLETED);
             try {
@@ -101,6 +95,62 @@ public class ListingTransferCompletionService {
         }));
     }
 
+    public ReturnReceipt returnEvidence(long listing, UUID signing, Decision in) {
+        authorizeReturn();
+        validate(listing, signing, in);
+        String id = signing.toString();
+        String reason = in.reason().strip();
+        byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n", "listing-transfer-return:v1",
+                Long.toString(listing), id, in.approvalId().toString(), in.holdId().toString(), in.submissionId().toString(),
+                in.registrationRevision().toString(), in.evidenceRevision().toString(), in.contentDigest(), reason)
+                .getBytes(StandardCharsets.UTF_8)));
+        return Objects.requireNonNull(transaction.execute(tx -> {
+            long actor = lockAndAuthorize(listing, signing);
+            authorizeReturn();
+            var previous = jdbc.query("""
+                    SELECT return_id,listing_id,signing_id,submission_id,evidence_revision,actor_user_id,reason,returned_ms,request_hash
+                    FROM listing_transfer_return WHERE actor_user_id=? AND request_id=?
+                    """, (r, n) -> {
+                        if (!MessageDigest.isEqual(hash, r.getBytes(9))) throw conflict();
+                        return new ReturnReceipt(r.getString(1), r.getLong(2), r.getString(3), r.getString(4), r.getLong(5),
+                                r.getLong(6), r.getString(7), Instant.ofEpochMilli(r.getLong(8)), "RETURNED");
+                    }, actor, in.requestId());
+            if (!previous.isEmpty()) return previous.get(0);
+            var current = evidence.currentUnderListingLock(listing, id);
+            requirePending(current, in);
+            long now = System.currentTimeMillis();
+            var receipt = new ReturnReceipt(UUID.randomUUID().toString(), listing, id, current.submissionId(),
+                    current.evidenceRevision(), actor, reason, Instant.ofEpochMilli(now), "RETURNED");
+            try {
+                jdbc.update("""
+                        INSERT INTO listing_transfer_return(return_id,listing_id,signing_id,submission_id,evidence_revision,
+                            actor_user_id,request_id,request_hash,reason,returned_ms)
+                        VALUES (?,?,?,?,?,?,?,?,?,?)
+                        """, receipt.returnId(), listing, id, current.submissionId(), current.evidenceRevision(),
+                        actor, in.requestId(), hash, reason, now);
+            } catch (DuplicateKeyException race) {
+                throw conflict();
+            }
+            return receipt;
+        }));
+    }
+
+    private static void validate(long listing, UUID signing, Decision in) {
+        if (listing <= 0 || signing == null || in == null || in.approvalId() == null || in.holdId() == null
+                || in.submissionId() == null || in.evidenceRevision() == null || in.evidenceRevision() < 1
+                || in.registrationRevision() == null || in.registrationRevision() < 1
+                || in.contentDigest() == null || !in.contentDigest().matches("[a-f0-9]{64}")
+                || in.requestId() == null || !in.requestId().matches("[A-Za-z0-9._:-]{1,96}")
+                || in.reason() == null || in.reason().isBlank() || in.reason().length() > 600) throw invalid();
+    }
+
+    private static void requirePending(ListingTransferEvidenceService.Current current, Decision in) {
+        if (!"SUBMITTED".equals(current.status()) || !in.approvalId().toString().equals(current.approvalId())
+                || !in.holdId().toString().equals(current.holdId()) || !in.submissionId().toString().equals(current.submissionId())
+                || in.evidenceRevision() != current.evidenceRevision() || in.registrationRevision() != current.registrationRevision()
+                || !in.contentDigest().equals(current.contentDigest())) throw conflict();
+    }
+
     private long lockAndAuthorize(long listing, UUID signing) {
         var owner = versions.lockListing(listing);
         long actor = reviewer();
@@ -118,6 +168,12 @@ public class ListingTransferCompletionService {
         if (!scope.isCompletionEnabled()) throw denied();
     }
 
+    private void authorizeReturn() {
+        reviewer();
+        AuthzRequestScope.requireOperation(RETURN);
+        if (!scope.isReturnEnabled()) throw denied();
+    }
+
     private static long reviewer() {
         AuthzRequestScope.requireOperation(READ);
         if (!AuthzRequestScope.businessAdmin()) throw denied();
@@ -129,6 +185,8 @@ public class ListingTransferCompletionService {
 
     public record Decision(String requestId, UUID approvalId, UUID holdId, Long registrationRevision, UUID submissionId,
                            Long evidenceRevision, String contentDigest, String reason) { }
+    public record ReturnReceipt(String returnId, long listingId, String signingId, String submissionId, long evidenceRevision,
+                                long returnedByUserId, String reason, Instant returnedAt, String originalStatus) { }
     public record Receipt(String completionId, long listingId, String signingId, String submissionId, long evidenceRevision,
                           Instant transferredAt, Instant confirmedAt, String originalStatus) { }
 }

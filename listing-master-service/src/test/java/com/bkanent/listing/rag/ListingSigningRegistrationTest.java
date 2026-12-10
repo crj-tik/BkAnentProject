@@ -75,6 +75,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private static final List<String> REVIEW = List.of(ListingSigningCurrentVersionService.REVIEW_READ);
     private final ListingTransferReviewScopeProperties transferScope = new ListingTransferReviewScopeProperties();
     private static final List<String> TRANSFER_REVIEW = List.of(ListingTransferCompletionService.READ);
+    private static final List<String> TRANSFER_RETURN = List.of(ListingTransferCompletionService.READ, ListingTransferCompletionService.RETURN);
     private static final List<String> TRANSFER_CONFIRM = List.of(ListingTransferCompletionService.READ, ListingTransferCompletionService.CONFIRM);
     private static final List<String> TRANSFER = List.of(ListingTransferEvidenceService.OPERATION);
     private static final List<String> APPROVE = List.of(ListingSigningCurrentVersionService.REVIEW_READ,
@@ -86,8 +87,9 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     @BeforeEach
     void setupSigning() {
         insert(11);
-        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "temporary_appointment", "appointment_cancellation", "signing_approval", "transfer_submission", "transfer_completion")) {
-            var migration = Path.of("sql/migrations/20261209_listing_" + name + ".sql");
+        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "temporary_appointment", "appointment_cancellation", "signing_approval", "transfer_submission", "transfer_completion", "transfer_return")) {
+            var date = "transfer_return".equals(name) ? "20261210" : "20261209";
+            var migration = Path.of("sql/migrations/" + date + "_listing_" + name + ".sql");
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
         }
@@ -1275,6 +1277,96 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         }
     }
 
+    @Test
+    void returningCurrentTransferPreservesHoldAndOnlySupplementCanBeConfirmed() throws Exception {
+        var registration = submit("returned-transfer", 9);
+        var approval = confirmSigning(registration, "returned-transfer-approval");
+        authorizeTransferReviewer(registration);
+        signing.perform(transfer(registration, approval, "return-v1", 0, "synthetic initial evidence", "",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var first = transferReview(registration);
+        signing.perform(returnTransfer(registration, first, "return-one", "missing reference", "774", true, TRANSFER_RETURN))
+                .andExpect(status().isForbidden());
+        transferScope.setReturnEnabled(true);
+        transferScope.setCompletionEnabled(true);
+        signing.perform(returnTransfer(registration, first, "return-one", "missing reference", "775", true, TRANSFER_RETURN))
+                .andExpect(status().isForbidden());
+        signing.perform(returnTransfer(registration, first, "return-one", "missing reference", "774", true, TRANSFER_CONFIRM))
+                .andExpect(status().isForbidden());
+        signing.perform(returnTransfer(registration, first, "return-one", "   ", "774", true, TRANSFER_RETURN))
+                .andExpect(status().isBadRequest());
+        var receipt = accepted(signing.perform(returnTransfer(registration, first, "return-one", "missing reference", "774", true, TRANSFER_RETURN))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals("RETURNED", receipt.path("originalStatus").asText());
+        assertEquals("missing reference", receipt.path("reason").asText());
+        assertEquals(774, receipt.path("returnedByUserId").asLong());
+        var returned = accepted(signing.perform(currentTransfer(registration, "123", TRANSFER))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("RETURNED", returned.path("status").asText());
+        assertEquals(receipt.path("returnId"), returned.at("/returnDetails/returnId"));
+        assertEquals(first.path("submissionId"), returned.path("submissionId"));
+        signing.perform(completeTransfer(registration, first, "too-late", "checked", "774", true, TRANSFER_CONFIRM))
+                .andExpect(status().isConflict());
+        signing.perform(appointment(11, 18, 5, "no-reopened-appointment", plannedAt, APPOINTMENT)).andExpect(status().isConflict());
+        assertTrue(buyerIds().isEmpty());
+        assertEquals(0, completionCount());
+        assertEquals(1, count("primary_hold"));
+        assertEquals("APPROVED", jdbc.queryForObject("SELECT status FROM listing_signing_registration", String.class));
+
+        signing.perform(transfer(registration, approval, "return-v2", 1, "synthetic added reference", "supplement",
+                "2026-12-03T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var second = transferReview(registration);
+        assertEquals("SUBMITTED", second.path("status").asText());
+        assertEquals(2, second.path("evidenceRevision").asLong());
+        signing.perform(returnTransfer(registration, first, "old-new-key", "old", "774", true, TRANSFER_RETURN))
+                .andExpect(status().isConflict());
+        assertEquals(receipt, accepted(signing.perform(returnTransfer(registration, first, "return-one", "missing reference", "774", true, TRANSFER_RETURN))
+                .andExpect(status().isOk()).andReturn()));
+        signing.perform(returnTransfer(registration, first, "return-one", "another reason", "774", true, TRANSFER_RETURN))
+                .andExpect(status().isConflict());
+        signing.perform(completeTransfer(registration, second, "confirm-v2", "checked", "774", true, TRANSFER_CONFIRM))
+                .andExpect(status().isOk());
+        assertEquals(1, completionCount());
+        assertEquals(2, value("SELECT evidence_revision FROM listing_transfer_completion"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_return"));
+        assertEquals(1, count("primary_hold"));
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+        transferScope.setGrants(List.of());
+        signing.perform(returnTransfer(registration, first, "return-one", "missing reference", "774", true, TRANSFER_RETURN))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void returnAndApprovalOnSameSubmissionCannotBothSucceed() throws Exception {
+        var registration = submit("return-transfer-race", 9);
+        var approval = confirmSigning(registration, "return-race-approval");
+        authorizeTransferReviewer(registration);
+        transferScope.setReturnEnabled(true);
+        transferScope.setCompletionEnabled(true);
+        signing.perform(transfer(registration, approval, "race-return-v1", 0, "synthetic proof", "",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var first = transferReview(registration);
+        var start = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var returned = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return signing.perform(returnTransfer(registration, first, "race-return", "missing ref", "774", true, TRANSFER_RETURN))
+                        .andReturn().getResponse().getStatus();
+            });
+            var confirmed = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return signing.perform(completeTransfer(registration, first, "race-approve", "checked", "774", true, TRANSFER_CONFIRM))
+                        .andReturn().getResponse().getStatus();
+            });
+            assertEquals(java.util.Set.of(200, 409), java.util.Set.of(returned.get(10, TimeUnit.SECONDS), confirmed.get(10, TimeUnit.SECONDS)));
+            assertEquals(1, completionCount() + value("SELECT COUNT(*) FROM listing_transfer_return"));
+            assertEquals(1, count("primary_hold"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private void authorizeTransferReviewer(JsonNode registration) {
         transferScope.setGrants(List.of(new ListingTransferReviewScopeProperties.Grant(774, 11,
                 java.util.UUID.fromString(registration.path("signingId").asText()), 123L, null)));
@@ -1297,11 +1389,22 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder completeTransfer(JsonNode registration,
             JsonNode proof, String request, String reason, String actor, boolean admin, List<String> operations) throws Exception {
+        return transferDecision(registration, proof, request, reason, actor, admin, operations, "confirm");
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder returnTransfer(JsonNode registration,
+            JsonNode proof, String request, String reason, String actor, boolean admin, List<String> operations) throws Exception {
+        return transferDecision(registration, proof, request, reason, actor, admin, operations, "return");
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder transferDecision(JsonNode registration,
+            JsonNode proof, String request, String reason, String actor, boolean admin, List<String> operations,
+            String action) throws Exception {
         byte[] body = json.writeValueAsBytes(Map.of("requestId", request, "approvalId", proof.path("approvalId").asText(),
                 "holdId", proof.path("holdId").asText(), "registrationRevision", proof.path("registrationRevision").asLong(),
                 "submissionId", proof.path("submissionId").asText(), "evidenceRevision", proof.path("evidenceRevision").asLong(),
                 "contentDigest", proof.path("contentDigest").asText(), "reason", reason));
-        return signedAs(body, operations, Map.of("BROKER", 41L), decisionPath(registration, "transfer-review/confirm"),
+        return signedAs(body, operations, Map.of("BROKER", 41L), decisionPath(registration, "transfer-review/" + action),
                 admin, actor, HttpMethod.POST);
     }
 
@@ -1620,8 +1723,17 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     JsonNode completeTradeRehearsal(JsonNode registration, JsonNode approval) throws Exception {
         authorizeTransferReviewer(registration);
         transferScope.setCompletionEnabled(true);
+        transferScope.setReturnEnabled(true);
         signing.perform(transfer(registration, approval, "trade-marketing-jvm-evidence", 0, "synthetic private transfer text",
                 "", "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var first = transferReview(registration);
+        signing.perform(returnTransfer(registration, first, "trade-marketing-jvm-return", "supplement reference", "774", true,
+                TRANSFER_RETURN)).andExpect(status().isOk());
+        assertEquals(0, completionCount());
+        signing.perform(completeTransfer(registration, first, "trade-marketing-jvm-stale", "old version", "774", true,
+                TRANSFER_CONFIRM)).andExpect(status().isConflict());
+        signing.perform(transfer(registration, approval, "trade-marketing-jvm-evidence-v2", 1, "synthetic private transfer text; corrected",
+                "synthetic supplement", "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
         var result = accepted(signing.perform(completeTransfer(registration, transferReview(registration),
                 "trade-marketing-jvm-confirm", "synthetic verification", "774", true, TRANSFER_CONFIRM))
                 .andExpect(status().isOk()).andReturn());
