@@ -3022,3 +3022,11 @@
 **根因**：版本冲突不能用旧凭据重试；资格不存在、房源不再归本人与外部依赖故障也不应混用。续作只投影准确新依据，不更新原修订、素材或审核。经纪人显式另存且重新送审时，原写端独立复核。
 
 **位置与关联**：`TradeMarketingDraftController#continuation`、`MarketingCandidateReadClient#findOwnTradeListing`、`ListingBusinessSourceRpcServiceImpl#marketingCandidates`、`ListingMarketingCandidateService#findOwnTradeListing`；营销 2.4/3.2/3.3、LR-321/322。
+
+## LR-324 图文去识别是人工内部记录，不是对外用权
+
+**结论**：内部确认只接收本人明确勾选、确切图文包及预览字节摘要。服务端复用拒绝分支的草稿、图库当前版、冻结图和房源闸门，和退回共享本人草稿头锁。原图文包只接受一个当前决定，旧回执重放不推进新版本。
+
+**根因**：人工去识别确认既不能推导逐图公开许可，也不等同已有纯文案批准。独立可追加表让旧版本继续读旧退回格式；混跑旧写入实例不是互斥保证，切换须先统一退回写入版本。历史有退回时，查询始终优先呈现退回，不对外发消息、不写发布计划。
+
+**位置与关联**：`TradeMarketingImageFindingService#confirmInternal/#useStatus`、`TradeMarketingImageCandidateService#checkPacketForInternalReview/#lockCheckedPacket`、受管迁移 1900，营销 3.3、LR-322。

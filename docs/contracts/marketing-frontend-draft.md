@@ -71,3 +71,9 @@
 用当前 `draftId`、`expectedRevision`、新的 `requestId` 和返回的 `candidate` 调用既有 `POST /marketing/drafts/v2/trade`。另存会重新核验权威来源；新修订不继承旧审批，仍走原送审接口。查续作期间草稿换版返回 409，重新读取本人当前稿；依赖不可用返回 503，不提示另一用途。整个续作查询不另存、不送审、不外发。此节是后端接口约定，不代表 Studio 已接通。
 
 隔离联验入口：`scripts/verification/run-trade-marketing-rehearsal.sh`。由网关 HTTP 端口进入，使用仓库营销路由的 Path 和实际网关签名过滤器，经测试授权签发与本地转发，进入 Marketing 正式 HTTP 控制器和独立 Listing 提供方。覆盖读取、显式另存、送审重试及回执回读；未使用目标网关的服务发现、真实用户授权服务或 Studio 页面。
+
+## 图文案例：人工内部去识别确认
+
+`POST /marketing/drafts/v2/trade/{draftId}/image-review-packets/{packetId}/internal-confirmation` 的请求体为 `{requestId,previewSha256,humanReviewedDeidentification:true}`。仅本人且有内部审核权限，在查看确切的冻结图文后显式提交；校验当前草稿、当前图片、预览字节摘要和房源依据。已退回、过期、错误摘要或另一账号不接受。同号只返回原历史回执；新修订及新图文包必须独立复核。
+
+`GET .../use-status` 对准确图文包返回 `INTERNAL_DEIDENTIFICATION_CONFIRMED` 和私有回执，`publishable` 仍为 `false`。这是人工确认记录，不是算法判定、普通纯文案批准、图片用权或外发许可；不产生发布或渠道计划。历史旧包的状态不能渲染为当前修订的复核。

@@ -195,7 +195,7 @@ public class TradeMarketingImageCandidateService {
         return new Preview(png, stored.receipt().previewSha256());
     }
 
-    PacketCheck checkPacketForFinding(String id, String packetId, String expectedHash, long actor) {
+    PacketCheck checkPacketForInternalReview(String id, String packetId, String expectedHash, long actor) {
         TradeMarketingDraftService.ensureActor(actor);
         var packet = readPacket(id, packetId);
         if (!packet.previewSha256().equals(expectedHash)) throw conflict();
@@ -203,7 +203,7 @@ public class TradeMarketingImageCandidateService {
         var exact = previewCandidate(candidate);
         long listingId = exactListingId(exact.listingRef());
         verifyImage(candidate.imageUuid(), candidate.imageVersion(), candidate.imageHash(), actor, listingId, false);
-        readPacketPng(id, packetId); // Refuse a finding attributed to unavailable or corrupted pixels.
+        readPacketPng(id, packetId); // 预览缺失或损坏时，不能记录任何人工判断。
         drafts.checkCandidate(exact);
         return new PacketCheck(packet, candidate, exact, listingId);
     }

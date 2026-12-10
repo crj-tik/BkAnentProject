@@ -94,7 +94,8 @@ class TradeMarketingDraftHttpTest {
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
                 "20261209_marketing_trade_draft_decision.sql", "20261204_marketing_draft_image_candidates.sql",
                 "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
-                "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql", "20261209_marketing_trade_image_finding.sql", "20261209_marketing_trade_draft_correction.sql")) {
+                "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql", "20261209_marketing_trade_image_finding.sql", "20261209_marketing_trade_draft_correction.sql",
+                "20261210_marketing_trade_image_internal_confirmation.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -1076,6 +1077,108 @@ class TradeMarketingDraftHttpTest {
         }
     }
 
+    @Test
+    void exactManualImageConfirmationKeepsPublicationBlockedAndOldReceiptHistorical() throws Exception {
+        var draft = saved(post(body("internal-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var frozen = freezeForFinding(draft, "internal");
+        String path = findingPath(frozen);
+        String confirmed = internalInput("confirm-internal", frozen);
+        mvc.perform(signed(HttpMethod.POST, path + "/internal-confirmation", confirmed, "42", OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, path + "/internal-confirmation", confirmed, "43", REVIEW_OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, path + "/internal-confirmation", confirmed.replace("true", "\"true\""), "42", REVIEW_OPS))
+                .andExpect(status().isBadRequest());
+        mvc.perform(signed(HttpMethod.POST, path + "/internal-confirmation", confirmed.replace("true", "false"), "42", REVIEW_OPS))
+                .andExpect(status().isBadRequest());
+        mvc.perform(signed(HttpMethod.POST, path + "/internal-confirmation",
+                confirmed.replace(frozen.path("previewSha256").asText(), "a".repeat(64)), "42", REVIEW_OPS)).andExpect(status().isConflict());
+        var entry = saved(signed(HttpMethod.POST, path + "/internal-confirmation", confirmed, "42", REVIEW_OPS));
+        assertEquals("INTERNAL_DEIDENTIFICATION_CONFIRMED", entry.path("reviewStatus").asText());
+        assertEquals(frozen.path("packetId"), entry.path("packetId"));
+        assertEquals(frozen.path("previewSha256"), entry.path("previewSha256"));
+        assertFalse(entry.path("publishable").asBoolean(true));
+        var state = saved(signed(HttpMethod.GET, path + "/use-status", "", "42", OPS));
+        assertEquals(entry, state.path("internalConfirmation"));
+        assertEquals("NO_APPLICABLE_PUBLICATION_RIGHT", state.path("publicationStatus").asText());
+        assertFalse(state.path("publishable").asBoolean(true));
+        mvc.perform(signed(HttpMethod.POST, path + "/findings", findingInput("later", frozen, "FACE_OR_CONTACT"),
+                "42", REVIEW_OPS)).andExpect(status().isConflict());
+        var newDraft = saved(post(body("internal-next", draft.path("draftId").asText(), 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        assertEquals(2, newDraft.path("revision").asInt());
+        var cleanPacket = freezeForFinding(newDraft, "internal-replacement");
+        var cleanState = saved(signed(HttpMethod.GET, findingPath(cleanPacket) + "/use-status", "", "42", OPS));
+        assertEquals("PENDING_DEIDENTIFICATION_REVIEW", cleanState.path("reviewStatus").asText());
+        assertFalse(cleanState.has("internalConfirmation"));
+        assertEquals(entry, saved(signed(HttpMethod.POST, path + "/internal-confirmation", confirmed, "42", REVIEW_OPS)));
+        mvc.perform(signed(HttpMethod.POST, path + "/internal-confirmation", internalInput("old-again", frozen),
+                "42", REVIEW_OPS)).andExpect(status().isConflict());
+        var caseReceipt = saved(signed(HttpMethod.POST, findingPath(cleanPacket) + "/internal-confirmation",
+                internalInput("confirm-case-independently", cleanPacket), "42", REVIEW_OPS));
+        assertEquals(2, caseReceipt.path("revision").asInt());
+        assertNotEquals(entry.path("confirmationId"), caseReceipt.path("confirmationId"));
+        assertFalse(caseReceipt.path("publishable").asBoolean(true));
+        assertEquals(2, count("marketing_trade_image_internal_confirmation"));
+        assertEquals(0, count("marketing_trade_image_finding"));
+        assertTradeReviewWrites(0, 0);
+    }
+
+    @Test
+    void internalConfirmationRefusesReturnedPacketInvalidSourceAndDamagedPreview() throws Exception {
+        var draft = saved(post(body("internal-invalid", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var frozen = freezeForFinding(draft, "internal-validate");
+        String path = findingPath(frozen);
+        String input = internalInput("internal-refused", frozen);
+        doThrow(new RagException(RagErrorCode.FORBIDDEN)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(signed(HttpMethod.POST, path + "/internal-confirmation", input, "42", REVIEW_OPS)).andExpect(status().isForbidden());
+        byte[] png = jdbc.queryForObject("SELECT preview_png FROM marketing_trade_image_review_packet WHERE packet_id=?",
+                byte[].class, frozen.path("packetId").asText());
+        jdbc.update("UPDATE marketing_trade_image_review_packet SET preview_png=? WHERE packet_id=?",
+                new byte[png.length], frozen.path("packetId").asText());
+        mvc.perform(signed(HttpMethod.POST, path + "/internal-confirmation", input, "42", REVIEW_OPS))
+                .andExpect(status().isServiceUnavailable());
+        jdbc.update("UPDATE marketing_trade_image_review_packet SET preview_png=? WHERE packet_id=?", png, frozen.path("packetId").asText());
+        doAnswer(call -> {
+            var exact = ((RagContextAuthorizedMarketingCandidateCheckRequest) call.getArgument(0)).input();
+            return new ListingMarketingCandidatePage.Item(exact.listingRef(), "ON_SALE", exact.marketingUse(),
+                    exact.expectedListingVersion(), Instant.EPOCH.toString(), exact.expectedBasisRef());
+        }).when(listings).checkMarketingCandidate(any(), any());
+        recordFinding(frozen, "returned-before-internal");
+        mvc.perform(signed(HttpMethod.POST, path + "/internal-confirmation", input, "42", REVIEW_OPS)).andExpect(status().isConflict());
+        assertEquals(0, count("marketing_trade_image_internal_confirmation"));
+        assertEquals(1, count("marketing_trade_image_finding"));
+        assertTradeReviewWrites(0, 0);
+    }
+
+    @Test
+    void concurrentNegativeAndPositiveImageDecisionsCannotBothCommit() throws Exception {
+        var draft = saved(post(body("internal-concurrent", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var frozen = freezeForFinding(draft, "internal-concurrent");
+        String path = findingPath(frozen);
+        var pool = Executors.newFixedThreadPool(2);
+        var barrier = new CyclicBarrier(2);
+        try {
+            var positive = pool.submit(() -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return mvc.perform(signed(HttpMethod.POST, path + "/internal-confirmation", internalInput("confirm-race", frozen),
+                        "42", REVIEW_OPS)).andReturn().getResponse().getStatus();
+            });
+            var negative = pool.submit(() -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return mvc.perform(signed(HttpMethod.POST, path + "/findings", findingInput("return-race", frozen, "FACE_OR_CONTACT"),
+                        "42", REVIEW_OPS)).andReturn().getResponse().getStatus();
+            });
+            assertEquals(Set.of(200, 409), Set.of(positive.get(12, TimeUnit.SECONDS), negative.get(12, TimeUnit.SECONDS)));
+            assertEquals(1, count("marketing_trade_image_finding") + count("marketing_trade_image_internal_confirmation"));
+            assertTradeReviewWrites(0, 0);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private String internalInput(String key, JsonNode packet) {
+        return json.createObjectNode().put("requestId", key).put("previewSha256", packet.path("previewSha256").asText())
+                .put("humanReviewedDeidentification", true).toString();
+    }
+
     private JsonNode freezeForFinding(JsonNode draft, String key) throws Exception {
         String id = draft.path("draftId").asText();
         var candidate = candidateWithValidPng(draft, key + "-candidate");
@@ -1206,7 +1309,7 @@ class TradeMarketingDraftHttpTest {
 
     private JsonNode candidateWithValidPng(JsonNode draft, String request) throws Exception {
         String image = admitWorkerImage(10, previewFixture.hash());
-        return saved(nominate(draft.path("draftId").asText(), nomination(request, draft, image, "SHOWCASE")
+        return saved(nominate(draft.path("draftId").asText(), nomination(request, draft, image, draft.path("marketingUse").asText())
                 .replace("a".repeat(64), previewFixture.hash()), "42"));
     }
 

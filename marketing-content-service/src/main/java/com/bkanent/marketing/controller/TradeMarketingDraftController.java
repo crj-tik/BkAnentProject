@@ -26,6 +26,7 @@ public class TradeMarketingDraftController {
     private final TradeMarketingImageCandidateService images;
     private final TradeMarketingImageFindingService findings;
     private final ObjectReader findingReader;
+    private final ObjectReader internalImageReviewReader;
     private final ObjectReader correctionReader;
     private final ObjectReader imageReader;
     private final ObjectReader packetReader;
@@ -42,6 +43,8 @@ public class TradeMarketingDraftController {
         this.images = images;
         this.findings = findings;
         this.correctionReader = mapper.readerFor(TradeMarketingDraftService.CorrectionRequest.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        this.internalImageReviewReader = mapper.readerFor(TradeMarketingImageFindingService.InternalRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.findingReader = mapper.readerFor(TradeMarketingImageFindingService.FindingRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -171,6 +174,18 @@ public class TradeMarketingDraftController {
             @RequestBody JsonNode input) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .body(ApiResponse.ok(findings.requestChanges(id, packet, readInput(input, findingReader))));
+    }
+
+    @PostMapping("/{draftId}/image-review-packets/{packetId}/internal-confirmation")
+    public ResponseEntity<ApiResponse<TradeMarketingImageFindingService.InternalConfirmation>> confirmInternalImageReview(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "packetId") String packet,
+            @RequestBody JsonNode input) {
+        // 只有明确的 JSON 布尔确认可记为人工复核，不把字符串或数字当成确认。
+        if (input == null || !input.path("humanReviewedDeidentification").isBoolean()) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(findings.confirmInternal(id, packet, readInput(input, internalImageReviewReader))));
     }
 
     @PostMapping("/{draftId}/image-review-packets/{packetId}/revisions")

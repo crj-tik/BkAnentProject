@@ -787,6 +787,48 @@ SQL
     [ "$trade_correction" = "$(printf '1\n0\n0\n0')" ] || { echo 'Draft remediation did not keep its original finding separate from the new revision' >&2; exit 1; }
     printf '%s\n' 'Verified trade draft correction links the exact finding without copying images or approvals.'
 fi
+if grep -Fxq 'marketing-trade-image-internal-confirmation-20261210-v1' <<<"$expected"; then
+    image_internal="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+SET @draft='mtd-00000000-0000-4000-8000-000000000064';
+SET @candidate='mti-00000000-0000-4000-8000-000000000064';
+SET @packet='mtp-00000000-0000-4000-8000-000000000064';
+SET @confirmation='mtv-00000000-0000-4000-8000-000000000064';
+SET @batch='00000000-0000-4000-8000-000000000065';
+SET @image='00000000-0000-4000-8000-000000000066';
+SET @item='00000000-0000-4000-8000-000000000067';
+SET @basis=CONCAT('signing-approval:',REPEAT('a',64));
+SET @digest=UNHEX(REPEAT('b',64));
+SET @image_hash=REPEAT('e',64);
+SET @bytes=UNHEX(REPEAT('1a',64));
+INSERT INTO bk_marketing.marketing_trade_draft VALUES (@draft,42,'legacy-local','11','SHOWCASE',1);
+INSERT INTO bk_marketing.marketing_trade_draft_revision
+VALUES (@draft,1,42,'finding-draft',UNHEX(REPEAT('c',64)),'legacy-local','11','SHOWCASE','listing-v5',
+    @basis,'internal','synthetic',@digest,1);
+INSERT INTO bk_marketing.marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (@batch,42,11);
+INSERT INTO bk_marketing.marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
+VALUES (@batch,@item,@image,1,@image_hash);
+INSERT INTO bk_marketing.marketing_trade_image_candidate
+VALUES (@candidate,@draft,1,42,'finding-image',UNHEX(REPEAT('d',64)),@digest,@image,1,@image_hash,'SHOWCASE','listing-v5',@basis,2);
+INSERT INTO bk_marketing.marketing_trade_image_review_packet
+VALUES (@packet,@candidate,@draft,1,42,'finding-packet',UNHEX(REPEAT('f',64)),UNHEX(SHA2(@bytes,256)),@bytes,1,3);
+INSERT INTO bk_marketing.marketing_trade_image_internal_confirmation
+VALUES (@confirmation,@packet,42,'manual-review',UNHEX(REPEAT('a',64)),UNHEX(SHA2(@bytes,256)),4);
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_internal_confirmation c
+JOIN bk_marketing.marketing_trade_image_review_packet p
+  ON c.packet_id=p.packet_id AND c.actor_user_id=p.actor_user_id AND c.preview_hash=p.preview_hash
+WHERE c.confirmation_id=@confirmation AND c.actor_user_id=42 AND p.draft_id=@draft AND p.revision=1;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_finding WHERE packet_id=@packet;
+SELECT COUNT(*) FROM bk_marketing.marketing_publication_right WHERE content_id=@draft;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_decision d
+JOIN bk_marketing.marketing_trade_draft_review r ON d.review_id=r.review_id WHERE r.draft_id=@draft;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_marketing.marketing_trade_image_internal_confirmation WHERE confirmation_id=@confirmation;
+SQL
+)"
+    [ "$image_internal" = "$(printf '1\n0\n0\n0\n0')" ] || { echo 'Internal image confirmation did not stay private and exact' >&2; exit 1; }
+    printf '%s\n' 'Verified internal image confirmation binds exact private PNG bytes without generating a publishing right or another approval.'
+fi
 if grep -Fxq 'customer-temporary-buyer-authorization-20261209-v1' <<<"$expected"; then
     temporary_buyers="$(isolated_mysql <<'SQL'
 START TRANSACTION;
