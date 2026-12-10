@@ -4,6 +4,9 @@ import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.a2a.A2aInputException;
 import com.bkanent.common.a2a.A2aTerminalAction;
 import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
+import org.springframework.beans.factory.ObjectProvider;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.a2a.server.agentexecution.RequestContext;
@@ -26,28 +29,32 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String SUBMIT_WITH_LICENSED_IMAGES = "marketing.draft.submit-with-licensed-images";
     static final String REFRESH_IMAGES = "marketing.draft.refresh-images";
     static final String REPLACE_IMAGES = "marketing.draft.replace-images";
+    static final String TRADE_SOURCE = "marketing.trade-draft.source.read";
     static final String WRITE = "marketing.draft.write.own";
     static final String REVIEW = "marketing.draft.review.own";
 
     private final MarketingDraftWorkflowService workflow;
     private final ObjectMapper mapper;
     private final DepartmentPublicationHandler publication;
+    private final TradeMarketingDraftService trade;
+    private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
 
     public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper) {
-        this(workflow, mapper, (DepartmentPublicationHandler) null);
+        this(workflow, mapper, (DepartmentPublicationHandler) null, null);
     }
 
     @Autowired
     public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
-                                          org.springframework.beans.factory.ObjectProvider<DepartmentPublicationHandler> publication) {
-        this(workflow, mapper, publication.getIfAvailable());
+                                          ObjectProvider<DepartmentPublicationHandler> publication, ObjectProvider<TradeMarketingDraftService> trade) {
+        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable());
     }
 
-    private MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
-                                          DepartmentPublicationHandler publication) {
+    MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
+                                  DepartmentPublicationHandler publication, TradeMarketingDraftService trade) {
         this.workflow = workflow;
         this.mapper = mapper;
         this.publication = publication;
+        this.trade = trade;
     }
 
     @Override
@@ -63,12 +70,54 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
                 || !(message.getParts().get(0) instanceof DataPart data)) throw invalidRequest();
         JsonNode request = mapper.valueToTree(data.getData());
         try {
-            return dispatch(request);
+            return TRADE_SOURCE.equals(request.path("action").textValue()) ? readTradeSource(request) : dispatch(request);
         } catch (AuthzException failure) {
             throw new A2aInputException(failure.code().name(), "Marketing workflow is not authorized");
         } catch (IllegalArgumentException failure) {
             throw invalidRequest();
         }
+    }
+
+    private JsonNode readTradeSource(JsonNode request) {
+        contracts.validateRequest(AGENT, TRADE_SOURCE, VERSION, request);
+        var result = mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "RESULT")
+                .put("messageId", java.util.UUID.randomUUID().toString()).put("workflowId", request.path("workflowId").textValue())
+                .put("inReplyTo", request.path("messageId").textValue()).put("sourceAgent", AGENT)
+                .put("targetAgent", "supervisor").put("action", TRADE_SOURCE).put("contractVersion", VERSION)
+                .put("sentAt", java.time.Instant.now().toString()).put("status", "SUCCEEDED");
+        try {
+            if (trade == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            var lease = A2aCredentialContext.required();
+            if (!WRITE.equals(lease.requireDelegatedOperation())) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            var signed = lease.authorizationContext();
+            if (!request.path("workflowId").textValue().equals(signed.runId())) {
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            }
+            Runnable reauthorize = () -> {
+                lease.requireOperation(WRITE);
+                lease.requireOperation("listing.read");
+            };
+            var draft = request.path("payload");
+            var source = trade.readWorkflowSource(draft.path("draftId").textValue(), draft.path("revision").longValue(),
+                    draft.path("contentDigest").textValue(), Long.parseLong(signed.actorId()), reauthorize);
+            var payload = result.putObject("payload");
+            payload.set("draft", draft.deepCopy());
+            var exact = payload.putObject("source").put("purpose", "MARKETING_DRAFT_CONFIRM").put("marketingUse", source.marketingUse())
+                    .put("expectedListingVersion", source.expectedListingVersion()).put("expectedBasisRef", source.expectedBasisRef());
+            exact.set("listingRef", mapper.valueToTree(source.listingRef()));
+            reauthorize.run();
+        } catch (AuthzException failure) {
+            result.put("status", "FAILED").putObject("payload").put("code", failure.code().name())
+                    .put("message", "Current trade draft source could not be read").put("recovery", "NONE");
+        } catch (com.bkanent.common.rag.RagException failure) {
+            result.put("status", "FAILED").putObject("payload").put("code", failure.code().name())
+                    .put("message", "Trade draft authorization could not be verified").put("recovery", "NONE");
+        } catch (org.springframework.dao.DataAccessException failure) {
+            result.put("status", "FAILED").putObject("payload").put("code", "DEPENDENCY_UNAVAILABLE")
+                    .put("message", "Current trade draft source could not be verified").put("recovery", "SAFE_RETRY");
+        }
+        contracts.validateResponse(AGENT, TRADE_SOURCE, VERSION, request, result);
+        return result;
     }
 
     private JsonNode dispatch(JsonNode request) {
@@ -97,7 +146,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     }
 
     private static boolean workflowData(Map<String, Object> data) {
-        return data != null && (SAVE.equals(data.get("action")) || SUBMIT.equals(data.get("action"))
+        return data != null && (TRADE_SOURCE.equals(data.get("action")) || SAVE.equals(data.get("action")) || SUBMIT.equals(data.get("action"))
                 || SUBMIT_WITH_IMAGES.equals(data.get("action")) || data.containsKey("workflowId") || data.containsKey("contractVersion")
                 && (data.containsKey("action") || data.containsKey("kind")));
     }

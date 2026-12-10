@@ -43,3 +43,5 @@
 - 建议先对一个隔离 task 执行非blocking SEND，再用同原关联 GET/RESUBSCRIBE/CANCEL；另一个隔离 task 用 STREAM。resubscribe/cancel 对已终态任务的真实协议拒绝必须记录为拒绝，不能当作传输未覆盖或自动创建替代任务。
 
 退出码 0 表示本次调用通过本工具检查；1 为结构化失败，124 为 deadline/远端结果未确认。有限样本不是完整角色撤销矩阵、真实模型质量、两索引水位或跨进程恢复验收证明。
+
+- `run-trade-source-preflight.sh`：在独立 HTTPS 进程里运行实际 A2A 签名，验证 Supervisor 从本人当前交易草稿取准确快照、房源复核及营销回查，并拒绝其他经纪人与过时来源；本脚本不做送审、批准或发布。

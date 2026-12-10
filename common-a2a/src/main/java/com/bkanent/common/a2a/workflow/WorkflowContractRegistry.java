@@ -28,6 +28,7 @@ public final class WorkflowContractRegistry {
             new Key("marketing-agent", "marketing.draft.submit-with-licensed-images", VERSION);
     private static final Key SNAPSHOT = new Key("listing-agent", "listing.snapshot.read", VERSION);
     private static final Key TRADE_SOURCE = new Key("listing-agent", "listing.marketing.trade-source.check", VERSION);
+    private static final Key TRADE_DRAFT_SOURCE = new Key("marketing-agent", "marketing.trade-draft.source.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
 
@@ -143,6 +144,17 @@ public final class WorkflowContractRegistry {
                     match(expected, "marketingUse", source, "marketingUse");
                     match(expected, "expectedListingVersion", source, "listingVersion");
                     match(expected, "expectedBasisRef", source, "basisRef");
+                }
+                if (TRADE_DRAFT_SOURCE.equals(new Key(agentId, action, contractVersion))
+                        && "SUCCEEDED".equals(result.path("status").textValue())) {
+                    var expected = sentRequestOrResume.path("payload");
+                    var draft = result.path("payload").path("draft");
+                    match(expected, "draftId", draft, "draftId");
+                    match(expected, "contentDigest", draft, "contentDigest");
+                    if (!expected.path("revision").isIntegralNumber() || !expected.path("revision").canConvertToLong()
+                            || expected.path("revision").longValue() != draft.path("revision").longValue()) {
+                        throw new IllegalArgumentException("Mismatched trade draft revision");
+                    }
                 }
             }
             default -> throw new IllegalArgumentException("Result must answer a dispatch or resume");

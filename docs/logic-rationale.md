@@ -3004,3 +3004,11 @@
 **根因**：在售状态和挂牌快照不能证明交易办结，也不能提供素材授权。独立只读响应只返回最小依据和真实挂牌状态，不透出双方档案和原材料；仍具资格但已换版本时失败并要求重新取证，资格不存在或越权则统一不可用，不能借错误区分他人的房源。
 
 **位置与关联**：`listing-actions.schema.json`、`ListingSnapshotWorkflowHandler`、`ListingBusinessSourceService#checkWorkflowTradeSource`、`WorkflowContractRegistry`；营销 2.4/3.2/3.3、KI-355。只接收单笔复核，不注册样板或成交案例的素材动作，不自动改造现有 Supervisor 工作。
+
+## LR-322 交易草稿来源预检必须双向夹读，不能充当送审凭据
+
+**结论**：Supervisor 的只读资格复核先由 Marketing 从本人当前准确草稿读取冻结来源，再由 Listing 对该依据复核，随后用同一草稿 ID、修订和摘要回读 Marketing。各次请求独立由已绑定的本人会话签名。客户端只提交草稿版本，不自报用途、事实或审核结果。
+
+**根因**：浏览器旧候选、缓存、模型输出以及在核实途中已变更的草稿都不能作为当前记录。只读结果时刻之后仍可能变更，所以不发可复用凭据、不推进送审；正式写入仍须在原域对确切修订和权限作原子检查。
+
+**位置与关联**：`SupervisedTradeSourceController`、`SupervisedWorkflowTransport#checkTradeDraftSource`、`MarketingDraftWorkflowHandler#readTradeSource`、`TradeMarketingDraftService#readWorkflowSource`；营销 2.4/3.2、LR-321。

@@ -46,13 +46,18 @@ public final class ListingMybatisH2Fixture implements AutoCloseable {
     public final ListingPrivateInfoMapper privateInfoMapper;
 
     public ListingMybatisH2Fixture() {
+        this(java.nio.file.Files.isDirectory(java.nio.file.Path.of("sql/migrations"))
+                ? java.nio.file.Path.of(".") : java.nio.file.Path.of(".."));
+    }
+
+    public ListingMybatisH2Fixture(java.nio.file.Path root) {
         JdbcDataSource dataSource = new JdbcDataSource();
         dataSource.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
         jdbc = new JdbcTemplate(dataSource);
         createTables();
         for (String module : java.util.List.of("primary_signing", "signing_approval", "transfer_submission", "transfer_completion")) {
-            var migration = java.nio.file.Path.of("sql/migrations/20261209_listing_" + module + ".sql");
-            if (!java.nio.file.Files.isRegularFile(migration)) migration = java.nio.file.Path.of("..").resolve(migration);
+            // 隔离子进程显式传仓库根，不依赖测试进程的工作目录。
+            var migration = root.resolve("sql/migrations/20261209_listing_" + module + ".sql");
             new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
                     new org.springframework.core.io.FileSystemResource(migration)).execute(dataSource);
         }

@@ -4,6 +4,11 @@
   "title": "受 Supervisor 编排的营销领域动作载荷",
   "description": "通过动作登记选择对应请求或结果载荷引用。人工待办的 view 与答案按照已登记的人工作业及决定校验。信封、主体和可信授权上下文采用共享契约。",
   "x-actions": {
+    "marketing.trade-draft.source.read": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+      "result": { "$ref": "#/$defs/TradeDraftSourceReadResult" }
+    },
     "marketing.draft.create": {
       "contractVersion": "1.0",
       "request": {
@@ -175,6 +180,26 @@
     }
   },
   "$defs": {
+    "TradeDraftSourceReadInput": {
+      "type": "object", "additionalProperties": false, "required": ["draftId", "revision", "contentDigest"],
+      "properties": {
+        "draftId": { "type": "string", "pattern": "^mtd-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+        "revision": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
+        "contentDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "TradeDraftSourceReadResult": {
+      "type": "object", "additionalProperties": false, "required": ["draft", "source"],
+      "properties": {
+        "draft": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+        "source": {
+          "allOf": [
+            { "$ref": "urn:bkanent:a2a:listing-actions:1.0#/$defs/TradeSourceCheckRequest" },
+            { "properties": { "purpose": { "const": "MARKETING_DRAFT_CONFIRM" } } }
+          ]
+        }
+      }
+    },
     "DraftCandidateSearchInput": {
       "type": "object", "additionalProperties": false,
       "properties": {

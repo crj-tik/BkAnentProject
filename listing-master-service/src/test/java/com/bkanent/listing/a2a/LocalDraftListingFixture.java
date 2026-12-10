@@ -32,12 +32,35 @@ import java.util.function.Supplier;
 @Import(ListingOfficialA2aAgent.class)
 class LocalDraftListingFixture {
     @Bean
-    ListingMybatisH2Fixture listingFixture() {
-        var fixture = new ListingMybatisH2Fixture();
+    ListingMybatisH2Fixture listingFixture(@Qualifier("rehearsalWork") Path work, @Qualifier("rehearsalRoot") Path root) {
+        var fixture = new ListingMybatisH2Fixture(root);
         fixture.insertListing(21, 41, "ON_SALE", "2026-11-25 10:00:00", new BigDecimal("88.50"),
                 new BigDecimal("3202500.17"), new BigDecimal("101.234567"), "310101", "Fixture estate", "2BR", 0);
         fixture.jdbc.update("UPDATE listing_info SET owner_user_id=42, version=5, address=?, certificate_no=? WHERE id=21",
                 "fixture-private-address", "fixture-private-certificate");
+        if (Files.exists(work.getParent().resolve("trade-preflight-only"))) {
+            var jdbc = fixture.jdbc;
+            String draft = "11111111-1111-4111-8111-111111111111", signing = "22222222-2222-4222-8222-222222222222",
+                    hold = "33333333-3333-4333-8333-333333333333", approval = "44444444-4444-4444-8444-444444444444";
+            byte[] hash = new byte[32];
+            jdbc.update("UPDATE listing_info SET owner_customer_id=901 WHERE id=21");
+            jdbc.update("""
+                    INSERT INTO listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,
+                      actor_user_id,broker_id,request_id,created_ms) VALUES (?,21,5,9,901,42,41,'trade-preflight-draft',1)
+                    """,draft);
+            jdbc.update("""
+                    INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,
+                      request_hash,signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
+                      seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision)
+                    VALUES (?,?,?,42,'trade-preflight-register',?,1,100,'内部样板测试',?,1,?,1,1,'APPROVED',2)
+                    """,signing,draft,hold,hash,draft,draft);
+            jdbc.update("INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES (21,?,?,1)",hold,signing);
+            jdbc.update("""
+                    INSERT INTO listing_signing_approval(approval_id,listing_id,signing_id,hold_id,actor_user_id,request_id,
+                      request_hash,revision_before,revision_after,facts_revision,listing_version,version_digest,reason,approved_ms)
+                    VALUES (?,21,?,?,775,'trade-preflight-approve',?,1,2,1,5,?,'隔离签约审核',1234)
+                    """,approval,signing,hold,hash,hash);
+        }
         return fixture;
     }
 

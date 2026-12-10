@@ -44,6 +44,8 @@ public class SupervisedWorkflowTransport {
     private static final String MARKETING = "marketing-agent";
     private static final String WRITE = "marketing.draft.write.own";
     private static final String REVIEW = "marketing.draft.review.own";
+    private static final String TRADE_DRAFT_SOURCE = "marketing.trade-draft.source.read";
+    private static final String TRADE_LISTING_CHECK = "listing.marketing.trade-source.check";
     public static final String DRAFT_REFRESH_IMAGES = "marketing.draft.refresh-images";
     public static final String DRAFT_REPLACE_IMAGES = "marketing.draft.replace-images";
     public static final String DRAFT_SUBMIT_LICENSED_IMAGES = "marketing.draft.submit-with-licensed-images";
@@ -100,6 +102,62 @@ public class SupervisedWorkflowTransport {
     /** Each call uses a fresh physical SDK task supplied by the caller, even for continuations. */
     public JsonNode exchange(String targetAgent, String operation, String sdkTaskId, String sdkContextId, JsonNode envelope) {
         return exchange(targetAgent, operation, sdkTaskId, sdkContextId, envelope, null);
+    }
+
+    /**
+     * 续作只读预检。先从营销当前版本取冻结引用，再查房源，返回前重新确认草稿仍指向原证据。
+     * 该结果不是可跨请求重用的写入凭据，不能触发送审或批准。
+     */
+    public JsonNode checkTradeDraftSource(String draftId, long revision, String digest) {
+        var entry = AgentAuthorizationScope.current();
+        if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireRunAssociation();
+        var session = entry.session();
+        session.requirePermission(WRITE);
+        session.requirePermission("listing.read");
+        var request = mapper.createObjectNode().put("draftId", draftId).put("revision", revision).put("contentDigest", digest);
+        String run = session.context().runId();
+        String context = session.context().sessionId();
+        var prepared = readCurrentTradeDraft(run, context, request);
+        var authority = exchange(LISTING, "listing.read", UUID.randomUUID().toString(), context,
+                tradeRequest(run, LISTING, TRADE_LISTING_CHECK, prepared.path("source")));
+        requireTradeSuccess(authority);
+        if (!"AVAILABLE".equals(authority.at("/payload/status").textValue())) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        if (!prepared.equals(readCurrentTradeDraft(run, context, request))) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        return authority.at("/payload/source").deepCopy();
+    }
+
+    private JsonNode readCurrentTradeDraft(String run, String context, JsonNode request) {
+        var result = exchange(MARKETING, WRITE, UUID.randomUUID().toString(), context,
+                tradeRequest(run, MARKETING, TRADE_DRAFT_SOURCE, request));
+        requireTradeSuccess(result);
+        return result.path("payload");
+    }
+
+    private static void requireTradeSuccess(JsonNode result) {
+        if ("FAILED".equals(result.path("status").textValue())) {
+            switch (result.at("/payload/code").asText()) {
+                case "SOURCE_VERSION_CONFLICT", "CONTEXT_CONFLICT" -> throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                case "PERMISSION_DENIED" -> throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                case "AUTHENTICATION_REQUIRED", "AUTHENTICATION_FAILED", "EXPIRED" ->
+                        throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+                default -> throw new TransportException();
+            }
+        }
+        if (!"SUCCEEDED".equals(result.path("status").textValue())) throw new ProtocolException();
+    }
+
+    private JsonNode tradeRequest(String run, String target, String action, JsonNode payload) {
+        String id = UUID.randomUUID().toString();
+        var message = mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "REQUEST").put("messageId", id)
+                .put("workflowId", run).put("sourceAgent", "supervisor").put("targetAgent", target).put("action", action)
+                .put("contractVersion", VERSION).put("sentAt", Instant.now().toString()).put("idempotencyKey", id);
+        message.set("payload", payload.deepCopy());
+        return message;
     }
 
     /** Only the fixed human publication lane may send this action; it never needs Listing. */
@@ -223,17 +281,18 @@ public class SupervisedWorkflowTransport {
     }
 
     private Route requireRoute(String target, String action, String kind, String operation) {
-        if (LISTING.equals(target) && "listing.snapshot.read".equals(action) && "REQUEST".equals(kind)
+        if (LISTING.equals(target) && ("listing.snapshot.read".equals(action) || TRADE_LISTING_CHECK.equals(action)) && "REQUEST".equals(kind)
                 && "listing.read".equals(operation)) {
             return new Route(listingUri, "listing-master-service");
         }
         if (MARKETING.equals(target) && ("REQUEST".equals(kind) || "RESUME_HUMAN".equals(kind) || "RESUME_DOMAIN".equals(kind))) {
+            boolean tradeRead = TRADE_DRAFT_SOURCE.equals(action) && "REQUEST".equals(kind) && WRITE.equals(operation);
             boolean save = "marketing.draft.save".equals(action) && !"RESUME_HUMAN".equals(kind) && WRITE.equals(operation);
             boolean submit = ("marketing.draft.submit".equals(action) || "marketing.draft.submit-with-images".equals(action)
                     || DRAFT_SUBMIT_LICENSED_IMAGES.equals(action))
                     && ("REQUEST".equals(kind) ? WRITE : REVIEW).equals(operation);
             boolean refresh = isDraftImageAdjustment(action) && "REQUEST".equals(kind) && WRITE.equals(operation);
-            if (save || submit || refresh) return new Route(marketingUri, "marketing-content-service");
+            if (save || submit || refresh || tradeRead) return new Route(marketingUri, "marketing-content-service");
         }
         throw new IllegalArgumentException("Unsupported supervised workflow operation");
     }

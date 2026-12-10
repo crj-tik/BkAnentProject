@@ -222,13 +222,25 @@ public class TradeMarketingDraftService {
 
     public DraftView read(String id, Long revision) {
         long actor = actor();
+        return readOwn(id, revision, actor, () -> ensureActor(actor));
+    }
+
+    ListingMarketingCandidateCheckInput readWorkflowSource(String id, long revision, String digest,
+                                                            long actor, Runnable reauthorize) {
+        reauthorize.run();
+        var draft = readOwn(id, null, actor, reauthorize);
+        // 只从数据库当前修订取来源；别的草稿、旧版本和客户端提供的房源都不能替代。
+        return reviewCandidate(draft, new SubmitRequest("internal-read-only", revision, digest));
+    }
+
+    private DraftView readOwn(String id, Long revision, long actor, Runnable reauthorize) {
         if (id == null || !id.matches(ID_PATTERN) || revision != null && revision <= 0) throw invalid();
         var rows = revision == null ? jdbc.query(REVISION_SELECT + """
                 WHERE d.actor_user_id=? AND d.draft_id=? AND r.revision=d.current_revision
                 """, TradeMarketingDraftService::row, actor, id) : jdbc.query(REVISION_SELECT + """
                 WHERE d.actor_user_id=? AND d.draft_id=? AND r.revision=?
                 """, TradeMarketingDraftService::row, actor, id, revision);
-        ensureActor(actor);
+        reauthorize.run();
         if (rows.size() != 1) throw denied();
         return rows.get(0).view();
     }

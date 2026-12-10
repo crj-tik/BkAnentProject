@@ -436,6 +436,86 @@ class SupervisedWorkflowTransportTest {
         }
     }
 
+    @Test
+    void tradePreflightUsesFrozenSourceFromTheCurrentDraftAndRechecksAfterListing() throws Exception {
+        String id = "mtd-11111111-1111-4111-8111-111111111111", digest = "a".repeat(64), basis = "signing-approval:" + "b".repeat(64);
+        var fixture = fixture();
+        var observed = new java.util.ArrayList<String>();
+        var responseMode = new AtomicReference<>("exact");
+        var wire = mock(A2AHttpClient.class);
+        var post = mock(A2AHttpClient.PostBuilder.class, Answers.RETURNS_SELF);
+        var response = mock(A2AHttpResponse.class);
+        var rpcBody = new AtomicReference<String>();
+        var headers = new java.util.HashMap<String, String>();
+        when(wire.createPost()).thenReturn(post);
+        when(post.body(anyString())).thenAnswer(call -> { rpcBody.set(call.getArgument(0)); return post; });
+        when(post.addHeader(anyString(), anyString())).thenAnswer(call -> {
+            headers.put(call.getArgument(0), call.getArgument(1)); return post;
+        });
+        when(post.post()).thenReturn(response);
+        when(response.success()).thenReturn(true);
+        when(response.body()).thenAnswer(call -> {
+            var rpc = JSON.readTree(rpcBody.get());
+            var message = rpc.at("/params/message");
+            var request = message.at("/parts/0/data");
+            var action = request.path("action").asText();
+            var target = request.path("targetAgent").asText();
+            observed.add(action);
+            var delegated = AuthzWireCodec.decodeDelegatedAuthorizationRequest(headers.get(BeaconA2aHttpClient.AUTHORIZATION_HEADER));
+            assertThat(delegated.binding().operations()).containsExactly(MARKETING.equals(target) ? WRITE : READ);
+            assertThat(delegated.binding().bodyHash()).isEqualTo(AuthzCanonicalHash.bodyHash(rpcBody.get().getBytes(StandardCharsets.UTF_8)));
+            var result = envelope("RESULT",action,target,"supervisor","trade-result")
+                    .put("inReplyTo",request.path("messageId").asText()).put("status","SUCCEEDED");
+            var payload = result.putObject("payload");
+            String state = "completed";
+            if (MARKETING.equals(target)) {
+                assertThat(request.path("payload").size()).isEqualTo(3);
+                assertThat(request.at("/payload/draftId").asText()).isEqualTo(id);
+                payload.set("draft", request.path("payload").deepCopy());
+                var source = payload.putObject("source").put("purpose","MARKETING_DRAFT_CONFIRM").put("marketingUse","SHOWCASE")
+                        .put("expectedListingVersion","listing-v9").put("expectedBasisRef",basis);
+                source.putObject("listingRef").put("sourceSystem","legacy-local").put("sourceId","31");
+                if ("changed-draft".equals(responseMode.get()) && observed.size()==3) {
+                    ((ObjectNode)payload.path("draft")).put("revision",4);
+                }
+            } else {
+                assertThat(request.at("/payload/listingRef/sourceId").asText()).isEqualTo("31");
+                assertThat(request.at("/payload/expectedBasisRef").asText()).isEqualTo(basis);
+                switch (responseMode.get()) {
+                    case "unavailable" -> payload.put("status","UNAVAILABLE");
+                    case "stale" -> {
+                        state="failed"; result.put("status","FAILED");
+                        payload.put("code","SOURCE_VERSION_CONFLICT").put("message","Source changed").put("recovery","NONE");
+                    }
+                    default -> {
+                        var source=payload.put("status","AVAILABLE").putObject("source");
+                        source.set("listingRef",request.at("/payload/listingRef"));
+                        source.put("marketingUse","SHOWCASE").put("listingVersion","listing-v9")
+                                .put("basisRef","wrong-receipt".equals(responseMode.get())?"signing-approval:"+"c".repeat(64):basis)
+                                .put("observedAt","2026-12-10T12:00:00Z").put("actualListingStatus","ON_SALE");
+                    }
+                }
+            }
+            return JSON.createObjectNode().put("jsonrpc","2.0").put("id",rpc.path("id").asText())
+                    .set("result",task(target,state,"result",message.path("taskId").asText(),CONTEXT,result)).toString();
+        });
+        var transport=fixture.transport((uri,identity,timeout)->new A2AClient(
+                new BeaconA2aHttpClient(wire,mock(A2aBeaconAuthentication.class),identity),uri.toString()));
+        try (var ignored=AgentAuthorizationScope.open(fixture.entry())) {
+            assertThat(transport.checkTradeDraftSource(id,3,digest).path("basisRef").asText()).isEqualTo(basis);
+            assertThat(observed).containsExactly("marketing.trade-draft.source.read","listing.marketing.trade-source.check",
+                    "marketing.trade-draft.source.read");
+            for (String result : List.of("unavailable","stale","wrong-receipt","changed-draft")) {
+                observed.clear();
+                responseMode.set(result);
+                assertThatThrownBy(()->transport.checkTradeDraftSource(id,3,digest))
+                        .isInstanceOf(result.equals("wrong-receipt")||result.equals("changed-draft")
+                                ? SupervisedWorkflowTransport.ProtocolException.class : AuthzException.class);
+                assertThat(observed).hasSize(result.equals("changed-draft")?3:2);
+            }
+        }
+    }
+
     private static Fixture fixture() throws Exception {
         return fixture(List.of(READ, REVIEW, WRITE), Map.of());
     }

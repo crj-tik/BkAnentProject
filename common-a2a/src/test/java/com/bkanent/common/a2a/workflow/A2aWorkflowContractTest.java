@@ -507,6 +507,8 @@ class A2aWorkflowContractTest {
         var trade = "listing.marketing.trade-source.check";
         ((ObjectNode) previous.path("x-actions")).remove(trade);
         ((ObjectNode) previous.path("$defs")).remove(List.of("TradeSourceCheckRequest", "TradeSourceCheckResult", "CheckedTradeSource"));
+        ((ObjectNode) marketing.path("x-actions")).remove("marketing.trade-draft.source.read");
+        ((ObjectNode) marketing.path("$defs")).remove(List.of("TradeDraftSourceReadInput", "TradeDraftSourceReadResult"));
         var legacy = registry(previous, marketing);
         assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
         marketing.path("x-actions").fieldNames().forEachRemaining(action ->

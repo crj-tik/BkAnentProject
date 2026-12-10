@@ -81,6 +81,7 @@ class TradeMarketingDraftHttpTest {
     private JdbcDataSource database;
     private JdbcTemplate jdbc;
     private MockMvc mvc;
+    private TradeMarketingDraftService tradeService;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -101,6 +102,7 @@ class TradeMarketingDraftHttpTest {
         var client = new MarketingCandidateReadClient("trade-key", SECRET);
         ReflectionTestUtils.setField(client, "listings", listings);
         var service = new TradeMarketingDraftService(jdbc, new DataSourceTransactionManager(database), client, json);
+        tradeService = service;
         mediaAuthority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var ledgerConstructor = DraftImageCandidateLedger.class.getDeclaredConstructor(JdbcTemplate.class,
                 Class.forName("com.bkanent.marketing.draft.MarketingDraftJdbcStore"), String.class, String.class);
@@ -1248,6 +1250,63 @@ class TradeMarketingDraftHttpTest {
 
     private MockHttpServletRequestBuilder nominate(String id, String body, String actor) {
         return signed(HttpMethod.POST, PATH + "/" + id + "/image-candidates", body, actor, OPS);
+    }
+
+    @Test
+    void workflowReadsOnlyCurrentFrozenTradeDraftSourceAndDoesNotCreateAReview() throws Exception {
+        var first = saved(post(body("workflow-source-first",null,0,"SHOWCASE","listing-v1"),"123",OPS));
+        String id=first.path("draftId").asText();
+        var beanFactory=new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        beanFactory.addBean("tradeFixture",tradeService);
+        var handler=new com.bkanent.marketing.draft.MarketingDraftWorkflowHandler(
+                mock(com.bkanent.marketing.draft.MarketingDraftWorkflowService.class),json,
+                beanFactory.getBeanProvider(DepartmentPublicationHandler.class),beanFactory.getBeanProvider(TradeMarketingDraftService.class));
+        var result = tradeSourceResult(handler,first,"123","marketing.draft.write.own",false);
+        assertEquals("SUCCEEDED",result.path("status").asText());
+        assertEquals("SHOWCASE",result.at("/payload/source/marketingUse").asText());
+        assertEquals(first.path("basisRef"),result.at("/payload/source/expectedBasisRef"));
+        assertEquals(first.path("listingVersion"),result.at("/payload/source/expectedListingVersion"));
+        assertEquals(5,result.at("/payload/source").size());
+        assertFalse(result.toString().contains(first.path("body").asText()));
+        assertEquals("PERMISSION_DENIED",tradeSourceResult(handler,first,"456","marketing.draft.write.own",false)
+                .at("/payload/code").asText());
+        assertEquals("PERMISSION_DENIED",tradeSourceResult(handler,first,"123","marketing.draft.review.own",false)
+                .at("/payload/code").asText());
+        assertEquals("PERMISSION_DENIED",tradeSourceResult(handler,first,"123","marketing.draft.write.own",true)
+                .at("/payload/code").asText());
+        var next = saved(post(body("workflow-source-next",id,1,"SHOWCASE","listing-v2"),"123",OPS));
+        assertEquals("CONTEXT_CONFLICT",tradeSourceResult(handler,first,"123","marketing.draft.write.own",false)
+                .at("/payload/code").asText());
+        assertEquals("listing-v2",tradeSourceResult(handler,next,"123","marketing.draft.write.own",false)
+                .at("/payload/source/expectedListingVersion").asText());
+        assertEquals(0,count("marketing_trade_draft_review"));
+        assertEquals(0,count("marketing_trade_draft_decision"));
+    }
+
+    private JsonNode tradeSourceResult(com.bkanent.marketing.draft.MarketingDraftWorkflowHandler handler,
+                                       JsonNode draft,String actor,String operation,boolean revoked) throws Exception {
+        var request=json.createObjectNode().put("schemaVersion","1.0").put("kind","REQUEST").put("messageId",UUID.randomUUID().toString())
+                .put("workflowId","trade-run").put("sourceAgent","supervisor").put("targetAgent","marketing-agent")
+                .put("action","marketing.trade-draft.source.read").put("contractVersion","1.0").put("sentAt",Instant.now().toString())
+                .put("idempotencyKey",UUID.randomUUID().toString());
+        request.putObject("payload").put("draftId",draft.path("draftId").asText())
+                .put("revision",draft.path("revision").asLong()).put("contentDigest",draft.path("contentDigest").asText());
+        var auth = mock(AuthorizationContext.class);
+        when(auth.actorId()).thenReturn(actor);
+        when(auth.runId()).thenReturn("trade-run");
+        var lease=mock(com.bkanent.common.a2a.A2aCredentialContext.Lease.class);
+        when(lease.requireDelegatedOperation()).thenReturn(operation);
+        when(lease.authorizationContext()).thenReturn(auth);
+        if (revoked) doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(lease).requireOperation("listing.read");
+        var part=new io.a2a.spec.DataPart(json.convertValue(request,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}));
+        String task="sdk-"+UUID.randomUUID();
+        var message = new io.a2a.spec.Message.Builder().role(io.a2a.spec.Message.Role.USER).taskId(task).contextId(task)
+                .messageId(UUID.randomUUID().toString()).parts(List.of(part)).build();
+        var context=new io.a2a.server.agentexecution.RequestContext.Builder()
+                .setParams(new io.a2a.spec.MessageSendParams(message,null,Map.of())).setTaskId(task).setContextId(task).build();
+        try (var ignored=com.bkanent.common.a2a.A2aCredentialContext.open(lease)) {
+            return handler.handle(context);
+        }
     }
 
     @Test

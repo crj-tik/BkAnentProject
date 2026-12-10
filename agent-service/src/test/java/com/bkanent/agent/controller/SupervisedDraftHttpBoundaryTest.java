@@ -85,6 +85,38 @@ class SupervisedDraftHttpBoundaryTest {
             """;
 
     @Test
+    void tradePreflightUsesSignedOwnSessionAndOnlyReturnsStatusForAnExactDraft() throws Exception {
+        var f = new Fixture();
+        f.ownsSession();
+        String draft = "mtd-11111111-1111-4111-8111-111111111111", digest = "a".repeat(64);
+        String route = "/agent/supervisor/marketing-trade-drafts/" + draft + "/source-check";
+        String body = """
+                {"sessionId":"session-1","requestId":"trade-source-1","revision":2,"contentDigest":"%s"}
+                """.formatted(digest);
+        when(f.tradeTransport.checkTradeDraftSource(draft,2,digest)).thenAnswer(c -> {
+            var bound=AgentAuthorizationScope.current();
+            assertThat(bound.requireActor(null)).isEqualTo("42");
+            assertThat(bound.session().context().allowedOperations()).containsExactly("listing.read",WRITE);
+            assertThat(bound.session().context().sessionId()).isEqualTo("session-1");
+            assertThat(bound.session().context().runId()).startsWith("trade-source-");
+            return f.json.createObjectNode().put("basisRef","cannot-leak").put("listingRef","private");
+        });
+        f.signed(post(route).contentType(MediaType.APPLICATION_JSON).content(body),"POST",route,body,"42",List.of("listing.read",WRITE))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control","no-store"))
+                .andExpect(jsonPath("$.data.draftId").value(draft)).andExpect(jsonPath("$.data.revision").value(2))
+                .andExpect(jsonPath("$.data.status").value("SOURCE_VERIFIED")).andExpect(jsonPath("$.data.basisRef").doesNotExist());
+        f.signed(post(route).contentType(MediaType.APPLICATION_JSON).content(body),"POST",route,body,"43",List.of("listing.read",WRITE))
+                .andExpect(status().isNotFound());
+        f.signed(post(route).contentType(MediaType.APPLICATION_JSON).content(body),"POST",route,body,"42",List.of("listing.read",REVIEW))
+                .andExpect(status().isForbidden());
+        String injected=body.strip().replaceFirst("}$",",\"source\":{}}");
+        f.signed(post(route).contentType(MediaType.APPLICATION_JSON).content(injected),"POST",route,injected,"42",List.of("listing.read",WRITE))
+                .andExpect(status().isBadRequest());
+        verify(f.tradeTransport,times(1)).checkTradeDraftSource(draft,2,digest);
+        verifyNoInteractions(f.drafts);
+    }
+
+    @Test
     void commandsUseSignedActorAndBindNarrowRunSessionAndCommandBeforeUse() throws Exception {
         var f = new Fixture();
         when(f.drafts.existingSession("42", "run-1")).thenReturn(null, "session-1");
@@ -402,6 +434,7 @@ class SupervisedDraftHttpBoundaryTest {
         final InMemorySessionStreamService stream;
         final AgentExecutionBindingCoordinator execution;
         final MockMvc mvc;
+        final com.bkanent.agent.client.SupervisedWorkflowTransport tradeTransport = mock(com.bkanent.agent.client.SupervisedWorkflowTransport.class);
         SseEmitter emitter;
         long revision;
         boolean wrongBoundRun;
@@ -452,7 +485,9 @@ class SupervisedDraftHttpBoundaryTest {
                     null, null, null, null, null, null, stream, null, null, null, principal, ownership);
             var draftController = new SupervisedDraftController(drafts, execution, ownership,
                     mock(com.bkanent.agent.service.SupervisorGovernanceService.class), json);
-            mvc = MockMvcBuilders.standaloneSetup(oldController, draftController)
+            var tradeController = new SupervisedTradeSourceController(tradeTransport, execution, ownership,
+                    mock(com.bkanent.agent.service.SupervisorGovernanceService.class), json);
+            mvc = MockMvcBuilders.standaloneSetup(oldController, draftController, tradeController)
                     .setControllerAdvice(new AgentPrincipalExceptionHandler())
                     .addFilters(new AgentRagCredentialFilter(leases, props, beans.getBeanProvider(AgentAuthorizationConsumer.class),
                             beans.getBeanProvider(AuthAuthorizationRpcService.class), clock)).build();

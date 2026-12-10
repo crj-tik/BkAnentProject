@@ -39,12 +39,46 @@ import static org.mockito.Mockito.mock;
         includeFilters = @ComponentScan.Filter(type = FilterType.REGEX, pattern = "com\\.bkanent\\.marketing\\.draft\\.MarketingDraftJdbcStore"))
 class LocalDraftMarketingFixture {
     @Bean
-    JdbcTemplate rehearsalJdbc(@Qualifier("rehearsalRoot") Path root) {
+    JdbcTemplate rehearsalJdbc(@Qualifier("rehearsalRoot") Path root, @Qualifier("rehearsalWork") Path work) throws Exception {
         var db = new JdbcDataSource();
         db.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
         new ResourceDatabasePopulator(new FileSystemResource(
                 root.resolve("sql/migrations/20261203_marketing_workflow_drafts.sql"))).execute(db);
-        return new JdbcTemplate(db);
+        var jdbc = new JdbcTemplate(db);
+        if (java.nio.file.Files.exists(work.getParent().resolve("trade-preflight-only"))) {
+            for (String file : new String[]{"20261209_marketing_trade_draft.sql", "20261209_marketing_trade_draft_sale_origin.sql",
+                    "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql"}) {
+                new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/" + file))).execute(db);
+            }
+            // 此只读试点不引入图文表，只建立从未写入的兼容联查表。
+            jdbc.execute("CREATE TABLE marketing_trade_draft_correction(draft_id CHAR(40),revision BIGINT,actor_user_id BIGINT,"
+                    + "source_packet_id CHAR(40),source_finding_id CHAR(40),source_revision BIGINT)");
+            String id = "mtd-55555555-5555-4555-8555-555555555555";
+            var utf8 = java.nio.charset.StandardCharsets.UTF_8;
+            String basis = "signing-approval:" + com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(String.join("\n",
+                    "listing-marketing-trade-candidate:v1","legacy-local","21","listing-v5","SHOWCASE",
+                    "44444444-4444-4444-8444-444444444444","1234").getBytes(utf8));
+            String title = "签约样板·内部草稿";
+            String body = "历史签约流程示例，仅供内部草拟。本房源不作为在售房对外宣传，不接受购买咨询或带看预约。";
+            String digest = com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(String.join("\n","trade-marketing-content:v2",
+                    "legacy-local","21","SHOWCASE","listing-v5",basis,title,body).getBytes(utf8));
+            jdbc.update("INSERT INTO marketing_trade_draft VALUES (?,42,'legacy-local','21','SHOWCASE',1)",id);
+            jdbc.update("""
+                    INSERT INTO marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,
+                      source_system,source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
+                    VALUES (?,1,42,'trade-preflight-row',?,'legacy-local','21','SHOWCASE','listing-v5',?,?,?,?,1)
+                    """,id,new byte[32],basis,title,body,java.util.HexFormat.of().parseHex(digest));
+            java.nio.file.Files.writeString(work.resolve("trade-draft-input.json"),
+                    new ObjectMapper().createObjectNode().put("draftId",id).put("contentDigest",digest).toString());
+        }
+        return jdbc;
+    }
+
+    @Bean
+    com.bkanent.marketing.draft.TradeMarketingDraftService rehearsalTradeDraft(JdbcTemplate jdbc,
+            DataSourceTransactionManager tx, ObjectMapper json) {
+        return new com.bkanent.marketing.draft.TradeMarketingDraftService(jdbc,tx,
+                mock(com.bkanent.marketing.service.MarketingCandidateReadClient.class),json);
     }
 
     @Bean

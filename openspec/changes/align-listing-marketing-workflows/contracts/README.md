@@ -36,7 +36,7 @@ Listing 官方 `/a2a` 现接收单个 `DataPart` 内完整的 `listing.snapshot.
 
 `listing.marketing.trade-source.check@1.0` 在官方 `/a2a` 只接受单个结构化请求，需精确委派 `listing.read` 并在同一已验签主体上具有 `marketing.draft.write.own`。请求工作流必须匹配签名运行。只用当前平台用户的经办归属，不扩大至全量读取，不按旧经纪号推断所有人，不从载荷接收身份。
 
-`SHOWCASE` 必须使用签约审核依据，`COMPLETED_CASE` 必须使用当前正式过户办结依据。回执只给房源引用、用途、来源版本、当前挂牌主状态、观察时间及不透明依据；接收端必须把引用、用途、版本和依据逐项与原请求比较，不能凭 `SUCCEEDED` 或挂牌状态推定成交。不存在、无权或该用途已不可用统一回 `UNAVAILABLE`。仍可访问但版本或依据不同回 `SOURCE_VERSION_CONFLICT`，要求重新选择，不把旧审核挪过来。不返回原件、图文、成交金额或身份材料，不授予公开使用权。所在文件根校验与旧 `listing.snapshot.read@1.0` 保持原形；新动作只按对应的注册指针校验。此段还未把 Supervisor 的营销续作任务和发布流程切到新动作。
+`SHOWCASE` 必须使用签约审核依据，`COMPLETED_CASE` 必须使用当前正式过户办结依据。回执只给房源引用、用途、来源版本、当前挂牌主状态、观察时间及不透明依据；接收端必须把引用、用途、版本和依据逐项与原请求比较，不能凭 `SUCCEEDED` 或挂牌状态推定成交。不存在、无权或该用途已不可用统一回 `UNAVAILABLE`。仍可访问但版本或依据不同回 `SOURCE_VERSION_CONFLICT`，要求重新选择，不把旧审核挪过来。不返回原件、图文、成交金额或身份材料，不授予公开使用权。所在文件根校验与旧 `listing.snapshot.read@1.0` 保持原形；新动作只按对应的注册指针校验。Supervisor 可用只读预检 `POST /agent/supervisor/marketing-trade-drafts/{draftId}/source-check`，仅接收 `sessionId`、`requestId`、`revision`、`contentDigest`。只接受已有的本人会话，绑定当前短时签名运行，依次调用营销 `marketing.trade-draft.source.read@1.0`、房源确切依据复核、再回读营销当前修订。旧稿、来源冲突、撤权、错回执或依赖异常不能返回 `SOURCE_VERIFIED`。成功仅回草稿 ID、修订和状态，不发可复用凭据，不写送审、审核或发布，不替代既有 v2 正式提交的最终权威复核。
 
 ### 在售纯文案后端
 
