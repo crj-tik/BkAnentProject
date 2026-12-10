@@ -81,6 +81,19 @@ bash scripts/verification/run-trade-marketing-rehearsal.sh -s .mvn-settings.xml
 
 必须出现 `TRADE_GATEWAY_REHEARSAL_OK` 与 `TRADE_MARKETING_REHEARSAL_OK`。隔离结果只用于 2.4 的后端合同验证；目标切换、Studio 操作和真实渠道另按 3.x、4.x、5.x 验收。
 
+## OpenSpec 3.2：改稿、换房与确认前复查
+
+| 验收点 | 当前证据与缺口 |
+| --- | --- |
+| 原稿退回、按原版本回读、改稿重审 | `TradeMarketingDraftHttpTest` 的隔离网关验收拒绝无权决定，只有本人按准确版本读取退回理由；同键重试返回原决定。新稿用不同审核号，原退回留在原版本。 |
+| 签约审核后新建或用原在售稿另存样板 | 同房源的签名隔离联验先读在售事实，再由实际 Listing 签约审核批准。新建和原稿另存均使用本房真实样板依据。另存经 Gateway，转换来源指向原修订；输入仍声称在售的正文拒绝，样板固定文案不能约看，原稿、旧审核租约不变；显式送审生成独立待审。旧在售稿在此用例用隔离历史夹具，不把 SQL 写入说成 Studio 经办。 |
+| 原 Supervisor 任务续作 | 签名 `trade-conversions` 已可找回本人原在售运行准确修订的转换稿，且不带旧批准。**待完成**：原在售审核遇到签约获批时，目前通用失败仍是不可用；未从原运行提供确切的样板续作行动，再由经纪人明确另存。不能以独立营销写入口和事后查回代替这个环节。 |
+| 调价改稿、知情沿用与提醒审计 | 上面的同房源联验读回实际两个价格、保留原稿及审批使用的权威价。 `MarketingDraftWorkflowTest#updateCreatesImmutableRevisionAndRequiresNewApprovalWhileReturnKeepsRefEditable` 覆盖调价改稿形成同稿新版、旧稿不可重提。 |
+| 普通下架换房 | 上面的签名三进程联验确认另一本人实际在售房可以在同一工作替换，外人房拒绝；新提交才可审批，同一旧决定重放不能复活。 |
+| 来源不可用、等待中再次调价、旧批准 | `MarketingDraftWorkflowTest#changedFactsUnavailableAndTransportFailureDoNotApprove` 验证无来源与故障均零批准，原修订仍保留。 `changedPriceIsRecheckedKeepRecordsBothPricesAndIgnoresStaleChallenge` 验证再次调价发新提醒、旧动作无效，新旧价及知情决定进审计。交易稿独立签名预检及实际送审均核当前版本、用途和交易事实，旧依据不能新增审核。 |
+
+3.2 整项保持未勾；未验 Studio 浏览器、目标服务发现和真实渠道。
+
 ### 样板退回后转案例（3.2／3.3 后端切片）
 
 同一隔离联验在过户前冻结样板图文包并记录退回；过户只补件时拒绝猜测办结依据。实际办结后，经纪人经网关使用同房候选，从原退回另存案例：错房、无权以及相同请求号换内容被拒绝；重复提交返回同一修订。原包和退回仍可回读，并指向准确的新稿；即使随后挂牌换版，新稿仍须用最新依据另存并重新送审。原图、旧审核和外发权都不迁移。该结果不等同于 Studio 页面验收。
