@@ -2770,3 +2770,11 @@
 **原因与保证**：远端读取前后核验同一份当前归档证明；远程调用不持客户数据库事务。仅允许 Customer 服务针对明确受众调用，不转发证件、其他经纪人资料或原认证令牌。预约取消仍单独返回，不增加实际带看；对依赖失败不返回伪造空列表。
 
 **代码位置与关联**：`CustomerArchivedAppointmentController`、`ListingAppointmentHistoryClient`、`ListingAppointmentHistoryRpcServiceImpl`、LR-290/291、KI-352。独立列表通过两 JVM 原生 Dubbo 合成联验。签名客户入口、房源真实取消入口、同毫秒分页、访问撤回、远端断开不回空页纳入 CI 门槛；未验证目标环境。
+
+## LR-293 合并时间线按原登记键续页，预约不冒充实际带看
+
+**结论**：`GET /customers/temporary-buyers/{buyerRef}/archived-timeline/v1` 每次使用现行归档证明，读取本人 Customer 实看及 Listing 预约两权威页。保留既有独立入口。事件按原登记时间、来源类型、原编号倒序，内容标明 APPOINTMENT 或 ACTUAL_VIEWING；取消只展示预约现态，绝不生成或计入实际带看。
+
+**原因与保证**：以最后一条真正返回的事件作为全局边界，翻译为每源的独立排他查询；同毫秒优先实看，不跳过尚未返回的同毫秒预约。游标绑定原临时引用；每次重核权限，明示依赖失败，不以部分历史冒充完整。不跨域建立固定快照；新增较新的记录要刷新首页。返回前重核归档证明，不复制、不写业务事实。
+
+**代码位置与关联**：`CustomerArchivedTimelineService`、`CustomerArchivedTimelineController`、原生 Dubbo 演练、LR-290/291/292、KI-352、买方 1.3 与销售 1.2。

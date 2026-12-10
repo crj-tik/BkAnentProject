@@ -105,6 +105,8 @@ class CustomerTemporaryBuyerLinkTest {
                         new CustomerTemporaryBuyerController(temp), new CustomerIdentityAttestationController(official),
                         new CustomerActualViewingTimelineController(timeline),
                         new com.bkanent.customer.controller.CustomerArchivedAppointmentController(timeline, listingClient),
+                        new com.bkanent.customer.controller.CustomerArchivedTimelineController(
+                                new CustomerArchivedTimelineService(timeline, listingClient)),
                         new com.bkanent.customer.controller.CustomerActualViewingController(ordinary))
                 .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
         own = temporary(21, 41, "register");
@@ -391,6 +393,65 @@ class CustomerTemporaryBuyerLinkTest {
     }
 
     @Test
+    void combinedTimelineKeepsUnconsumedSourceRowsAndNeverReturnsPartialFailure() throws Exception {
+        String route = BASE + "/" + other + "/archived-timeline/v1";
+        String actual = "50000000-0000-4000-8000-000000000001";
+        String appointment = "90000000-0000-4000-8000-000000000001";
+        addArchivedActual(actual);
+        var grants = List.of("listing.read", "listing.viewing.appointment.read.own",
+                CustomerActualViewingService.READ, CustomerTemporaryBuyerService.READ);
+        var status = new java.util.concurrent.atomic.AtomicInteger();
+        org.mockito.Mockito.when(appointmentRpc.history(org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
+            com.bkanent.common.rag.ListingAppointmentHistoryRequest request = call.getArgument(0);
+            int mode = status.get();
+            if (mode == 1) throw new IllegalStateException("synthetic remote unavailable");
+            if (mode == 2) jdbc.update("UPDATE customer_profile SET identity_revision=1 WHERE id=9");
+            var items = switch (request.after()) {
+                case "", "101~00000000-0000-0000-0000-000000000000" -> List.of(
+                        new com.bkanent.common.rpc.ListingAppointmentHistoryRpcService.Appointment(
+                                appointment, 11, "CANCELLED", 900, 100, 200L));
+                case "100~90000000-0000-4000-8000-000000000001" -> List.<com.bkanent.common.rpc.ListingAppointmentHistoryRpcService.Appointment>of();
+                default -> throw new AssertionError(request.after());
+            };
+            return new com.bkanent.common.rpc.ListingAppointmentHistoryRpcService.Result(1, request.requestId(),
+                    com.bkanent.common.rag.RagCanonicalHash.requestHash(request), items, null);
+        });
+        read(route, 22, 42, grants).andExpect(status().isForbidden());
+        archive(other, form("combined", NAME, PHONE, DOCUMENT, true, true), 22, 42, ARCHIVE_GRANTS)
+                .andExpect(status().isOk());
+        read(route, 21, 41, grants).andExpect(status().isForbidden());
+        var firstAfter = "v1~" + other + "~100~1~" + actual;
+        read(route + "?limit=1", 22, 42, grants).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items[0].kind").value("ACTUAL_VIEWING"))
+                .andExpect(jsonPath("$.data.items[0].actualViewing.tripId").value(actual))
+                .andExpect(jsonPath("$.data.items[0].appointment").doesNotExist())
+                .andExpect(jsonPath("$.data.nextAfter").value(firstAfter));
+        read(route + "?limit=1&after=" + firstAfter, 22, 42, grants).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].kind").value("APPOINTMENT"))
+                .andExpect(jsonPath("$.data.items[0].appointment.status").value("CANCELLED"))
+                .andExpect(jsonPath("$.data.items[0].actualViewing").doesNotExist())
+                .andExpect(jsonPath("$.data.nextAfter").doesNotExist());
+        read(route + "?limit=1&after=" + firstAfter.replace(other, own), 22, 42, grants).andExpect(status().isBadRequest());
+        status.set(1);
+        read(route, 22, 42, grants).andExpect(status().isServiceUnavailable());
+        status.set(2);
+        read(route, 22, 42, grants).andExpect(status().isForbidden());
+        assertThat(count("customer_temporary_actual_viewing_trip")).isEqualTo(2);
+    }
+
+    private void addArchivedActual(String trip) {
+        jdbc.update("INSERT INTO customer_temporary_actual_viewing_trip VALUES (?,?,?,?,?,?,?)",
+                trip, other, 22, 42, "merged-" + trip, new byte[32], 100L);
+        jdbc.update("""
+                INSERT INTO customer_temporary_actual_viewing_item
+                    (trip_id,ordinal_no,listing_id,verified_listing_version,occurred_ms,time_basis)
+                VALUES (?,1,11,5,90,'ON_SALE_AT_CHECK')
+                """, trip);
+    }
+
+    @Test
     @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "actualViewingDubboRehearsal", matches = "true")
     void archivedAppointmentHistoryTravelsAcrossNativeDubbo(@org.junit.jupiter.api.io.TempDir Path work) throws Exception {
         String base = BASE + "/" + other + "/archived-appointment-history/v1";
@@ -415,15 +476,33 @@ class CustomerTemporaryBuyerLinkTest {
                     .andExpect(jsonPath("$.data.items[0].listingId").value(12))
                     .andExpect(jsonPath("$.data.items[0].status").value("SCHEDULED"))
                     .andExpect(jsonPath("$.data.nextAfter").doesNotExist());
+            String actual = "50000000-0000-4000-8000-000000000001";
+            addArchivedActual(actual);
+            String merged = BASE + "/" + other + "/archived-timeline/v1?limit=1";
+            String actualCursor = "v1~" + other + "~100~1~" + actual;
+            String appointmentCursor = "v1~" + other + "~100~0~" + firstId;
+            read(merged, 22, 42, grants).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items[0].kind").value("ACTUAL_VIEWING"))
+                    .andExpect(jsonPath("$.data.nextAfter").value(actualCursor));
+            read(merged + "&after=" + actualCursor, 22, 42, grants).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items[0].appointment.appointmentId").value(firstId))
+                    .andExpect(jsonPath("$.data.nextAfter").value(appointmentCursor));
+            read(merged + "&after=" + appointmentCursor, 22, 42, grants).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items[0].appointment.listingId").value(12))
+                    .andExpect(jsonPath("$.data.nextAfter").doesNotExist());
             authority.step("revoke", "revoked");
+            read(merged + "&after=" + appointmentCursor, 22, 42, grants).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items.length()").value(0));
+
             read(base + "?limit=1&after=100~" + firstId, 22, 42, grants).andExpect(status().isOk())
                     .andExpect(jsonPath("$.data.items.length()").value(0));
             authority.stop();
             read(base, 22, 42, grants).andExpect(status().isServiceUnavailable());
         }
         assertThat(count("customer_actual_viewing_trip")).isZero();
-        assertThat(count("customer_temporary_actual_viewing_trip")).isOne();
+        assertThat(count("customer_temporary_actual_viewing_trip")).isEqualTo(2);
         System.out.println("ARCHIVED_APPOINTMENT_HISTORY_DUBBO_REHEARSAL_OK");
+        System.out.println("ARCHIVED_COMBINED_TIMELINE_DUBBO_REHEARSAL_OK");
     }
 
     private static final List<String> ARCHIVE_GRANTS = List.of(CustomerTemporaryBuyerLinkService.RESTRICTED_ARCHIVE,
