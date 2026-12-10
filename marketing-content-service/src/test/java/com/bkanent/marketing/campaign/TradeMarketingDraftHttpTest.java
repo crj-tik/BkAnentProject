@@ -92,7 +92,8 @@ class TradeMarketingDraftHttpTest {
         jdbc = new JdbcTemplate(database);
         for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
-                "20261209_marketing_trade_draft_decision.sql", "20261204_marketing_draft_image_candidates.sql",
+                "20261209_marketing_trade_draft_decision.sql", "20261210_marketing_trade_draft_return_reason.sql",
+                "20261204_marketing_draft_image_candidates.sql",
                 "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
                 "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql", "20261209_marketing_trade_image_finding.sql", "20261209_marketing_trade_draft_correction.sql",
                 "20261210_marketing_trade_image_internal_confirmation.sql")) {
@@ -470,11 +471,16 @@ class TradeMarketingDraftHttpTest {
 
         var returned = saved(decide(id, input, "42", REVIEW_OPS));
         assertEquals("REQUEST_CHANGES", returned.path("decision").asText());
+        assertEquals("案例表述需要去掉可定位细节", returned.path("reason").asText());
         assertFalse(returned.path("publishable").asBoolean(true));
         assertEquals(target.path("contentDigest"), returned.path("contentDigest"));
         assertEquals(target.path("reviewId"), returned.path("reviewId"));
         assertEquals(returned, saved(decision(id, 1, "42")));
-        mvc.perform(decision(id, 1, "43")).andExpect(status().isForbidden());
+        mvc.perform(decision(id, 1, "43")).andExpect(status().isForbidden()).andExpect(jsonPath("$.data.reason").doesNotExist());
+        mvc.perform(decide(id, input.replace("案例表述需要去掉可定位细节", "另一条意见"), "42", REVIEW_OPS))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.data.reason").doesNotExist());
+        assertFalse(saved(review(id, 1, "42")).has("reason"));
+        assertFalse(saved(pending("42", REVIEW_OPS, 1, 20)).toString().contains(returned.path("reason").asText()));
         mvc.perform(decide(id, decisionBody("override", target, "APPROVE_INTERNAL"), "42", REVIEW_OPS)).andExpect(status().isConflict());
 
         var newer = saved(post(body("decision-case", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
@@ -485,7 +491,9 @@ class TradeMarketingDraftHttpTest {
         var approval = saved(decide(id, decisionBody("approve-case", current, "APPROVE_INTERNAL"), "42", REVIEW_OPS));
         assertEquals("APPROVE_INTERNAL", approval.path("decision").asText());
         assertEquals("COMPLETED_CASE", approval.path("marketingUse").asText());
+        assertFalse(approval.has("reason"));
         assertFalse(approval.path("publishable").asBoolean(true));
+        assertEquals(1, count("marketing_trade_draft_return_reason"));
         assertEquals(returned, saved(decision(id, 1, "42")));
         assertEquals(2, count("marketing_trade_draft_decision"));
         assertEquals(0, count("marketing_workflow_draft_approval"));
@@ -554,10 +562,47 @@ class TradeMarketingDraftHttpTest {
         }
     }
 
+    @Test
+    void rejectsInvalidReasonsButPreservesHistoryAndReplayFromBeforeTheReasonMigration() throws Exception {
+        var draft = saved(post(body("legacy-reason-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var target = queued(draft, "legacy-reason-review", "42");
+        var input = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(decisionBody("legacy-reason-write",
+                target, "REQUEST_CHANGES"));
+        var missing = input.deepCopy();
+        missing.remove("reason");
+        for (var bad : List.of(missing, input.deepCopy().put("reason", "　 "),
+                input.deepCopy().put("reason", "过".repeat(501)), input.deepCopy().put("reason", "内\n部"),
+                input.deepCopy().put("reason", 123), input.deepCopy().putNull("reason"),
+                input.deepCopy().put("decision", "APPROVE_INTERNAL"))) {
+            mvc.perform(decide(id, bad.toString(), "42", REVIEW_OPS)).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.data.reason").doesNotExist());
+        }
+        assertEquals(0, count("marketing_trade_draft_decision"));
+        String legacyMaterial = String.join("\n", "trade-marketing-decision:v2", id, target.path("reviewId").asText(),
+                "1", target.path("contentDigest").asText(), "REQUEST_CHANGES");
+        byte[] oldHash = java.util.HexFormat.of().parseHex(com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(
+                legacyMaterial.getBytes(StandardCharsets.UTF_8)));
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_decision
+                    (decision_id,review_id,actor_user_id,request_id,request_hash,outcome,observed_ms,decided_ms)
+                VALUES (?,?,?,?,?,?,?,?)
+                """, "mrc-" + UUID.randomUUID(), target.path("reviewId").asText(), 42L, "legacy-reason-write", oldHash,
+                "REQUEST_CHANGES", 0L, 1L);
+        var historical = saved(decision(id, 1, "42"));
+        assertFalse(historical.has("reason"));
+        assertEquals(historical, saved(decide(id, missing.toString(), "42", REVIEW_OPS)));
+        mvc.perform(decide(id, input.toString(), "42", REVIEW_OPS)).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.data.reason").doesNotExist());
+        assertEquals(0, count("marketing_trade_draft_return_reason"));
+    }
+
     private String decisionBody(String key, JsonNode review, String decision) {
-        return json.createObjectNode().put("requestId", key).put("reviewId", review.path("reviewId").asText())
+        var body = json.createObjectNode().put("requestId", key).put("reviewId", review.path("reviewId").asText())
                 .put("revision", review.path("revision").asLong()).put("contentDigest", review.path("contentDigest").asText())
-                .put("decision", decision).toString();
+                .put("decision", decision);
+        if ("REQUEST_CHANGES".equals(decision)) body.put("reason", "案例表述需要去掉可定位细节");
+        return body.toString();
     }
 
     private MockHttpServletRequestBuilder decide(String id, String body, String actor, List<String> ops) {
@@ -631,6 +676,7 @@ class TradeMarketingDraftHttpTest {
 
     @Test
     void unavailablePendingStoreIsNotAnEmptyQueue() throws Exception {
+        jdbc.execute("DROP TABLE marketing_trade_draft_return_reason");
         jdbc.execute("DROP TABLE marketing_trade_draft_decision");
         mvc.perform(pending("42", REVIEW_OPS, 1, 20)).andExpect(status().isServiceUnavailable())
                 .andExpect(header().string("Cache-Control", "no-store"));
@@ -1936,6 +1982,28 @@ class TradeMarketingDraftHttpTest {
             assertEquals(caseReview, saved(review(id, 3, "123")));
             assertEquals(4, count("marketing_trade_draft_revision"));
             assertTradeReviewWrites(2, 1);
+            var returnedTextDraft = saved(post(newTradeRequest("live-return-text-case", waitingId, 1, refreshed), "123", OPS));
+            var returnedTextReview = queued(returnedTextDraft, "live-return-text-submit", "123");
+            String textInput = decisionBody("live-return-text-reason", returnedTextReview, "REQUEST_CHANGES");
+            String textDecisionPath = PATH + "/" + waitingId + "/reviews/decision";
+            String textHistoryPath = PATH + "/" + waitingId + "/revisions/2/review/decision";
+            var textReturn = gateway == null
+                    ? saved(decide(waitingId, textInput, "123", REVIEW_OPS))
+                    : gateway.ok("POST", textDecisionPath, textInput, "owner-review");
+            assertEquals("案例表述需要去掉可定位细节", textReturn.path("reason").asText());
+            if (gateway != null) {
+                gateway.expect("POST", textDecisionPath, textInput, "owner", 403);
+                gateway.expect("GET", textHistoryPath, "", "other-broker", 403);
+                assertEquals(textReturn, gateway.ok("GET", textHistoryPath, "", "owner"));
+                assertEquals(textReturn, gateway.ok("POST", textDecisionPath, textInput, "owner-review"));
+            }
+            var newText = saved(post(newTradeRequest("live-text-resaved", waitingId, 2, refreshed), "123", OPS));
+            var newTextReview = queued(newText, "live-text-resubmitted", "123");
+            assertNotEquals(returnedTextReview.path("reviewId"), newTextReview.path("reviewId"));
+            assertEquals("PENDING_REVIEW", newTextReview.path("status").asText());
+            mvc.perform(decision(waitingId, 3, "123")).andExpect(status().isForbidden());
+            assertEquals(textReturn, saved(decision(waitingId, 2, "123")));
+            assertEquals(1, count("marketing_trade_draft_return_reason"));
             // 转交给另一个合成账号，确认旧草稿历史仍可读，但不可重取当前房源依据。
             try {
                 loopback(client, fixture, "/remove-current-owner", fence, Map.of(), JsonNode.class);
@@ -1947,8 +2015,8 @@ class TradeMarketingDraftHttpTest {
             assertFalse(noLongerOwned.has("candidate"));
             assertEquals(decision, saved(signed(HttpMethod.GET, PATH + "/" + id + "/revisions/3/review/decision",
                     "", "123", REVIEW_OPS)));
-            assertEquals(4, count("marketing_trade_draft_revision"));
-            assertTradeReviewWrites(2, 1);
+            assertEquals(6, count("marketing_trade_draft_revision"));
+            assertTradeReviewWrites(4, 2);
             if (gateway != null) System.out.println("TRADE_GATEWAY_REHEARSAL_OK");
             System.out.println("TRADE_MARKETING_REHEARSAL_OK");
         } finally {

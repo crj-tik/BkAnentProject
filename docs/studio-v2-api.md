@@ -153,6 +153,7 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 - `data` 含 `items,page,pageSize,hasMore`，页码 1–500、每页 1–50，按送审时间及唯一 ID 倒序。队列不是可发布清单；`publishable=false`。失败返回错误而非空数组，刷新从第 1 页重新读取。
 - 点开一行，通过 `draftPath` 和 `reviewPath` 读取**该修订**和送审回执。用户明确选「内部批准」或「要求修改」时，POST 该行的 `decisionPath`，请求 `{requestId,reviewId,revision,contentDigest,decision}`，其中决定值只能是 `APPROVE_INTERNAL` / `REQUEST_CHANGES`。重试同一动作沿用 requestId。
+  - 新的 `REQUEST_CHANGES` 必须附 `reason`（1–500 个字符，不能全空白或带控制字符）；`APPROVE_INTERNAL` 不传理由。只在动作结果和本人精确修订的 `decisionReceiptPath` 回读理由，待办、普通送审回执及流事件不带理由。旧退回可能没有该字段，只能按原输入重放，不能补改历史。新稿需独立送审，不沿用旧决定。
 - 由决定回执确认是否写入。丢失响应后，GET `decisionReceiptPath` 可回查该修订的决定。决定成功或保存新修订后，原行不再待审；房源复核失败不会被当成已处理，失败期间仍留在列表。403/409 后刷新，不自动重送或改判。此路不触发渠道、通知或公开授权。
 
 ### 从原在售工作找回转换稿

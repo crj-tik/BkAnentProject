@@ -114,6 +114,9 @@ public class TradeMarketingDraftController {
     @PostMapping("/{draftId}/reviews/decision")
     public ResponseEntity<ApiResponse<TradeMarketingDraftService.DecisionReceipt>> decideReview(
             @PathVariable(name = "draftId") String id, @RequestBody JsonNode input) {
+        if (input != null && input.has("reason") && !input.path("reason").isTextual()) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .body(ApiResponse.ok(drafts.decideReview(id, readInput(input, decisionReader))));
     }

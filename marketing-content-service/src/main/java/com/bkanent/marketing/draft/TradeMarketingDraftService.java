@@ -56,9 +56,10 @@ public class TradeMarketingDraftService {
 
     private static final String DECISION_SELECT = """
             SELECT d.decision_id,d.review_id,r.draft_id,r.revision,r.content_digest,r.marketing_use,r.listing_version,
-                   r.basis_ref,d.outcome,d.observed_ms,d.decided_ms,d.request_hash
+                   r.basis_ref,d.outcome,d.observed_ms,d.decided_ms,d.request_hash,n.reason
             FROM marketing_trade_draft_decision d JOIN marketing_trade_draft_review r
             ON d.review_id=r.review_id AND d.actor_user_id=r.actor_user_id
+            LEFT JOIN marketing_trade_draft_return_reason n ON n.decision_id=d.decision_id AND d.outcome='REQUEST_CHANGES'
             WHERE d.actor_user_id=?
             """;
 
@@ -385,10 +386,18 @@ public class TradeMarketingDraftService {
                 || input.revision() == null || input.revision() < 1 || input.contentDigest() == null
                 || !input.contentDigest().matches("[a-f0-9]{64}") || input.decision() == null) throw invalid();
 
-        byte[] hash = bytes(digest(String.join("\n", "trade-marketing-decision:v2", id, input.reviewId(),
-                input.revision().toString(), input.contentDigest(), input.decision().name())));
+        String reason = input.reason();
+        if (reason != null && (input.decision() != DecisionOutcome.REQUEST_CHANGES
+                || reason.length() > 1000 || reason.codePointCount(0, reason.length()) > 500
+                || reason.codePoints().allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c))
+                || reason.codePoints().anyMatch(Character::isISOControl))) throw invalid();
+        String material = String.join("\n", "trade-marketing-decision:v2", id, input.reviewId(),
+                input.revision().toString(), input.contentDigest(), input.decision().name());
+        // 旧版无理由的请求仅可精确重放；新退回将原文与原审核一起绑定到请求号。
+        byte[] hash = bytes(digest(reason == null ? material : String.join("\n", material, "return-reason", reason)));
         var prior = decisionByRequest(actor, input.requestId());
         if (prior != null) return decisionReplay(prior, hash, actor);
+        if (input.decision() == DecisionOutcome.REQUEST_CHANGES && reason == null) throw invalid();
 
         ReviewReceipt target;
         ListingMarketingCandidateCheckInput exact;
@@ -428,10 +437,14 @@ public class TradeMarketingDraftService {
                         VALUES (?,?,?,?,?,?,?,?)
                         """, decisionId, target.reviewId(), actor, input.requestId(), hash, input.decision().name(),
                         observedMs, now);
+                // 退回理由和决定同事务落账，不让刷新读到只有决定、没有理由的新记录。
+                if (reason != null) jdbc.update("""
+                        INSERT INTO marketing_trade_draft_return_reason(decision_id,reason) VALUES (?,?)
+                        """, decisionId, reason);
                 ensureReviewer(actor);
                 return new DecisionReceipt(decisionId, target.reviewId(), id, target.revision(), target.contentDigest(),
                         target.marketingUse(), target.listingVersion(), target.basisRef(), input.decision(),
-                        Instant.ofEpochMilli(observedMs), Instant.ofEpochMilli(now), false);
+                        Instant.ofEpochMilli(observedMs), Instant.ofEpochMilli(now), false, reason);
             }));
         } catch (DuplicateKeyException race) {
             var committed = decisionByRequest(actor, input.requestId());
@@ -473,7 +486,7 @@ public class TradeMarketingDraftService {
         return new StoredDecision(new DecisionReceipt(row.getString(1), row.getString(2), row.getString(3),
                 row.getLong(4), HexFormat.of().formatHex(row.getBytes(5)), row.getString(6), row.getString(7),
                 row.getString(8), DecisionOutcome.valueOf(row.getString(9)), Instant.ofEpochMilli(row.getLong(10)),
-                Instant.ofEpochMilli(row.getLong(11)), false), row.getBytes(12));
+                Instant.ofEpochMilli(row.getLong(11)), false, row.getString(13)), row.getBytes(12));
     }
 
     private static DecisionReceipt decisionReplay(StoredDecision stored, byte[] hash, long actor) {
@@ -667,10 +680,12 @@ public class TradeMarketingDraftService {
                                 boolean publishable) { }
 
     public enum DecisionOutcome { APPROVE_INTERNAL, REQUEST_CHANGES }
-    public record DecisionRequest(String requestId, String reviewId, Long revision, String contentDigest, DecisionOutcome decision) { }
+    public record DecisionRequest(String requestId, String reviewId, Long revision, String contentDigest,
+                                  DecisionOutcome decision, String reason) { }
     public record DecisionReceipt(String decisionId, String reviewId, String draftId, long revision, String contentDigest,
                                   String marketingUse, String listingVersion, String basisRef, DecisionOutcome decision,
-                                  Instant sourceObservedAt, Instant decidedAt, boolean publishable) { }
+                                  Instant sourceObservedAt, Instant decidedAt, boolean publishable,
+                                  @JsonInclude(JsonInclude.Include.NON_NULL) String reason) { }
 
     private record StoredDecision(DecisionReceipt receipt, byte[] requestHash) { }
     private record StoredReview(ReviewReceipt receipt, byte[] requestHash) { }

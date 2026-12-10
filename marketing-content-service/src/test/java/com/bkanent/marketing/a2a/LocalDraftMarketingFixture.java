@@ -47,7 +47,8 @@ class LocalDraftMarketingFixture {
         var jdbc = new JdbcTemplate(db);
         if (java.nio.file.Files.exists(work.getParent().resolve("trade-preflight-only"))) {
             for (String file : new String[]{"20261209_marketing_trade_draft.sql", "20261209_marketing_trade_draft_sale_origin.sql",
-                    "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql"}) {
+                    "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql",
+                    "20261210_marketing_trade_draft_return_reason.sql"}) {
                 new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/" + file))).execute(db);
             }
             // 此只读试点不引入图文表，只建立从未写入的兼容联查表。
