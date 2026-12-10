@@ -93,6 +93,8 @@ class ListingSnapshotWorkflowHttpTest {
     private static final String AUDIENCE = "listing-master-service";
     private static final String CALLER = "agent-service";
     private static final String ACTION = "listing.snapshot.read";
+    private static final String TRADE = "listing.marketing.trade-source.check";
+    private static final String DRAFT = "marketing.draft.write.own";
     private static final String VERSION = "1.0";
     private static final String READ = "listing.read";
     private static final String READ_ALL = "listing.read.all";
@@ -230,6 +232,95 @@ class ListingSnapshotWorkflowHttpTest {
         });
     }
 
+    @Test
+    void signedTradeCheckBindsPurposeVersionAndExactReceiptWithoutExposingSourceMaterials() throws Exception {
+        var hash = new byte[32];
+        String draft = UUID.randomUUID().toString(), signing = UUID.randomUUID().toString(),
+                hold = UUID.randomUUID().toString(), approval = UUID.randomUUID().toString(),
+                submission=UUID.randomUUID().toString(), completion=UUID.randomUUID().toString();
+        db.jdbc.update("UPDATE listing_info SET owner_customer_id=901 WHERE id=11");
+        db.jdbc.update("""
+                INSERT INTO listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,
+                  actor_user_id,broker_id,request_id,created_ms) VALUES (?,11,5,9,901,123,41,'fixture-trade-draft',1)
+                """,draft);
+        db.jdbc.update("""
+                INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,
+                  request_hash,signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
+                  seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision)
+                VALUES (?,?,?,123,'fixture-trade-registration',?,1,100,'fixture-private-signing',?,1,?,1,1,'APPROVED',2)
+                """,signing,draft,hold,hash,draft,draft);
+        db.jdbc.update("INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES (11,?,?,1)",hold,signing);
+        db.jdbc.update("""
+                INSERT INTO listing_signing_approval(approval_id,listing_id,signing_id,hold_id,actor_user_id,request_id,
+                  request_hash,revision_before,revision_after,facts_revision,listing_version,version_digest,reason,approved_ms)
+                VALUES (?,11,?,?,775,'fixture-trade-approve',?,1,2,1,5,?,'fixture-private-review',1234)
+                """,approval,signing,hold,hash,hash);
+        db.jdbc.update("""
+                INSERT INTO listing_transfer_submission(submission_id,listing_id,signing_id,approval_id,hold_id,signing_revision,
+                   evidence_revision,actor_user_id,broker_id,request_id,request_hash,content_digest,reported_transfer_ms,evidence_note,
+                   revision_reason,submitted_ms)
+                VALUES (?,11,?,?,?,2,2,123,41,'fixture-trade-supplement',?,?,5678,'fixture-private-transfer','internal',5680)
+                """,submission,signing,approval,hold,hash,hash);
+        String showcase = tradeBasis("SHOWCASE", "signing-approval:", approval,1234,5);
+        String completed = tradeBasis("COMPLETED_CASE", "transfer-completion:", completion,5678,5);
+        withHttp(http -> {
+            assertUnavailable(http,11,READ);
+            var result=tradeResult(http,tradeRequest("SHOWCASE",showcase,5),READ,ACTOR,true);
+            assertThat(result.at("/payload/source/basisRef").textValue()).isEqualTo(showcase);
+            assertThat(result.at("/payload/source/actualListingStatus").textValue()).isEqualTo("ON_SALE");
+            assertThat(result.at("/payload/source").size()).isEqualTo(6);
+            assertThat(result.toString()).doesNotContain("fixture-private","requestHash",approval);
+            assertThat(tradeResult(http,tradeRequest("COMPLETED_CASE",completed,5),READ,ACTOR,true)
+                    .at("/payload/status").textValue()).isEqualTo("UNAVAILABLE");
+            assertThat(tradeResult(http,tradeRequest("SHOWCASE",showcase,4),READ,ACTOR,true)
+                    .at("/payload/code").textValue()).isEqualTo("SOURCE_VERSION_CONFLICT");
+            assertThat(tradeResult(http,tradeRequest("SHOWCASE",showcase,5),READ,"456",true)
+                    .at("/payload/status").textValue()).isEqualTo("UNAVAILABLE");
+            assertThat(tradeResult(http,tradeRequest("SHOWCASE",showcase,5),READ_ALL,ACTOR,true)
+                    .at("/payload/code").textValue()).isEqualTo("PERMISSION_DENIED");
+            assertThat(tradeResult(http,tradeRequest("SHOWCASE",showcase,5),READ,ACTOR,false)
+                    .at("/payload/code").textValue()).isEqualTo("PERMISSION_DENIED");
+            assertThat(tradeResult(http,tradeRequest("SHOWCASE",showcase,5).put("workflowId","unrelated-run"),READ,ACTOR,true)
+                    .at("/payload/code").textValue()).isEqualTo("CONTEXT_CONFLICT");
+            assertInvalid(http,dataPart(tradeRequest("SHOWCASE",completed,5)));
+            assertInvalid(http,dataPart(tradeRequest("FOR_SALE",showcase,5)));
+
+            db.jdbc.update("""
+                    INSERT INTO listing_transfer_completion(completion_id,listing_id,signing_id,approval_id,hold_id,signing_revision,
+                      submission_id,evidence_revision,content_digest,actor_user_id,request_id,request_hash,reason,transferred_ms,confirmed_ms)
+                    VALUES (?,11,?,?,?,2,?,2,?,776,'fixture-trade-completion',?,'fixture-private-completion',5678,5681)
+                    """,completion,signing,approval,hold,submission,hash,hash);
+            assertThat(tradeResult(http,tradeRequest("SHOWCASE",showcase,5),READ,ACTOR,true)
+                    .at("/payload/status").textValue()).isEqualTo("UNAVAILABLE");
+            var expected=tradeRequest("COMPLETED_CASE",completed,5);
+            var completedResult=tradeResult(http,expected,READ,ACTOR,true);
+            assertThat(completedResult.at("/payload/source/basisRef").textValue()).isEqualTo(completed);
+            assertThat(completedResult.at("/payload/source/actualListingStatus").textValue()).isEqualTo("ON_SALE");
+            assertThat(completedResult.toString()).doesNotContain("fixture-private",completion,submission,approval);
+            ((ObjectNode)completedResult.at("/payload/source")).put("basisRef","transfer-completion:"+"b".repeat(64));
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                    ()->contracts.validateResponse(AGENT,TRADE,VERSION,expected,completedResult));
+            assertUnavailable(http,11,READ);
+        });
+    }
+
+    private ObjectNode tradeRequest(String use,String basis,long version) {
+        var envelope=request(11,CONFIRM).put("action",TRADE);
+        ((ObjectNode)envelope.path("payload")).put("marketingUse",use).put("expectedListingVersion","listing-v"+version)
+                .put("expectedBasisRef",basis);
+        return envelope;
+    }
+
+    private JsonNode tradeResult(MockMvc http,ObjectNode request,String operation,String actor,boolean allowed) throws Exception {
+        return workflowResult(sendAs(http,operation,actor,allowed,dataPart(request)),request);
+    }
+
+    private static String tradeBasis(String use,String prefix,String evidence,long at,long version) {
+        var input=String.join("\n","listing-marketing-trade-candidate:v1","legacy-local","11","listing-v"+version,
+                use,evidence,Long.toString(at));
+        return prefix+AuthzCanonicalHash.bodyHash(input.getBytes(StandardCharsets.UTF_8));
+    }
+
     private void withHttp(HttpChecks checks) {
         var config = new MybatisConfiguration();
         config.setEnvironment(new Environment("snapshot-h2", new SpringManagedTransactionFactory(),
@@ -336,7 +427,7 @@ class ListingSnapshotWorkflowHttpTest {
                 .filter(part -> "data".equals(part.path("kind").asText())).toList();
         assertThat(dataParts).as("official result DataPart on task %s", task.path("id").asText()).hasSize(1);
         JsonNode result = dataParts.get(0).path("data");
-        contracts.validateResponse(AGENT, ACTION, VERSION, request, result);
+        contracts.validateResponse(AGENT, request.path("action").textValue(), VERSION, request, result);
         return result;
     }
 
@@ -356,6 +447,10 @@ class ListingSnapshotWorkflowHttpTest {
     }
 
     private JsonNode send(MockMvc http, String operation, Part<?>... parts) throws Exception {
+        return sendAs(http,operation,ACTOR,true,parts);
+    }
+
+    private JsonNode sendAs(MockMvc http,String operation,String actor,boolean marketing,Part<?>... parts) throws Exception {
         String taskId = UUID.randomUUID().toString();
         String requestId = "rpc-" + taskId;
         var message = new Message.Builder().role(Message.Role.USER).messageId(UUID.randomUUID().toString())
@@ -364,7 +459,7 @@ class ListingSnapshotWorkflowHttpTest {
                 new MessageSendConfiguration(List.of("application/json"), null, null, true), null);
         String body = Utils.OBJECT_MAPPER.writeValueAsString(new SendMessageRequest(requestId, params));
         String responseBody = http.perform(post("/a2a").contentType(MediaType.APPLICATION_JSON).content(body)
-                        .header(BeaconA2aHttpClient.AUTHORIZATION_HEADER, signed(body, requestId, taskId, operation)))
+                        .header(BeaconA2aHttpClient.AUTHORIZATION_HEADER, signed(body, requestId, taskId, operation, actor, marketing)))
                 .andExpect(status().isOk()).andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                 .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
         JsonNode response = json.readTree(responseBody);
@@ -377,16 +472,16 @@ class ListingSnapshotWorkflowHttpTest {
         return task;
     }
 
-    private String signed(String body, String requestId, String taskId, String operation) {
+    private String signed(String body,String requestId,String taskId,String operation,String actor,boolean marketing) {
         long now = Instant.now().getEpochSecond();
         String permissionHash = "a".repeat(64);
-        var parent = AuthzSignature.sign(new AuthorizationContext(ACTOR, 4, 2, permissionHash,
-                List.of(READ, READ_ALL, WRONG_OPERATION), CALLER, "fixture-entry", RUN_ID, "fixture-session",
+        var parent = AuthzSignature.sign(new AuthorizationContext(actor, 4, 2, permissionHash,
+                marketing ? List.of(READ, READ_ALL, WRONG_OPERATION,DRAFT) : List.of(READ, READ_ALL, WRONG_OPERATION), CALLER, "fixture-entry", RUN_ID, "fixture-session",
                 "b".repeat(64), permissionHash, nonce(), now, now + 300, now + 300, Map.of("BROKER", 41L),
                 AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
-        var freshness = AuthzSignature.sign(new AuthzFreshness(ACTOR, 4, 2, AuthorizationStatus.ACTIVE, permissionHash,
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 4, 2, AuthorizationStatus.ACTIVE, permissionHash,
                 now, now + 30, parent.nonce(), AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
-        var binding = new DelegationBinding(CALLER, AUDIENCE, ACTOR, List.of(operation), RUN_ID, taskId, requestId,
+        var binding = new DelegationBinding(CALLER, AUDIENCE, actor, List.of(operation), RUN_ID, taskId, requestId,
                 AuthzCanonicalHash.bodyHash(body.getBytes(StandardCharsets.UTF_8)), parent.policyDigest(),
                 nonce(), now, now + 25);
         var proof = AuthzSignature.sign(new CallerProof(CALLER, AUDIENCE, AuthzRpcOperation.VALIDATE_DELEGATION,

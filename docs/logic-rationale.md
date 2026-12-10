@@ -2996,3 +2996,11 @@
 **根因**：正式登记的操作者记的是卖方，不能仅凭登记操作者之外推断审核独立。过户以最新范围内的确切报送版本做决定；签约批准、单方提交或材料退回还不是过户完成。
 
 **位置与关联**：`ListingTransferReviewQueueService`、`ListingTransferCompletionService#authorizeLegacy`、`ListingSigningCurrentVersionService#COLLABORATION_BUYER_EXCLUSION`；销售 2.3、LR-319、KI-360。
+
+## LR-321 营销交易依据独立于旧在售 A2A 快照
+
+**结论**：`listing.marketing.trade-source.check@1.0` 独立校验确切用途、房源版本和签约批准／过户办结依据；旧 `listing.snapshot.read@1.0` 根形状、路由和依赖指纹不变。新动作只认本人平台归属与本次精确委派的 `listing.read`，同时检查同一签名主体的 `marketing.draft.write.own`，不接受全量读当作本人读。
+
+**根因**：在售状态和挂牌快照不能证明交易办结，也不能提供素材授权。独立只读响应只返回最小依据和真实挂牌状态，不透出双方档案和原材料；仍具资格但已换版本时失败并要求重新取证，资格不存在或越权则统一不可用，不能借错误区分他人的房源。
+
+**位置与关联**：`listing-actions.schema.json`、`ListingSnapshotWorkflowHandler`、`ListingBusinessSourceService#checkWorkflowTradeSource`、`WorkflowContractRegistry`；营销 2.4/3.2/3.3、KI-355。只接收单笔复核，不注册样板或成交案例的素材动作，不自动改造现有 Supervisor 工作。

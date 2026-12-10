@@ -1,10 +1,13 @@
 package com.bkanent.listing.a2a;
 
 import com.bkanent.common.a2a.A2aInputException;
+import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.a2a.A2aTerminalAction;
 import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
 import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.listing.ListingMoney;
+import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
 import com.bkanent.common.listing.ListingRef;
 import com.bkanent.common.listing.ListingSourceSnapshot;
 import com.bkanent.common.listing.ListingSourceStatus;
@@ -23,11 +26,12 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
 
-/** Listing's registered 1.0 point read. No trade evidence or marketing materials are inferred here. */
+/** 房源域只读动作分派：旧在售快照和独立交易依据各走自己的契约。 */
 @Component
 public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
     private static final String AGENT = "listing-agent";
     private static final String ACTION = "listing.snapshot.read";
+    private static final String TRADE_CHECK = "listing.marketing.trade-source.check";
     private static final String VERSION = "1.0";
 
     private final ListingBusinessSourceService source;
@@ -50,6 +54,8 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
         }
 
         JsonNode request = mapper.valueToTree(data.getData());
+        // 新动作单独路由；旧在售请求不接受交易用途字段，也不回交易证据。
+        if (TRADE_CHECK.equals(request.path("action").textValue())) return checkTradeSource(request);
         ListingRef ref;
         try {
             contracts.validateRequest(AGENT, ACTION, VERSION, request);
@@ -86,6 +92,60 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
         return result;
     }
 
+    private JsonNode checkTradeSource(JsonNode request) {
+        ListingMarketingCandidateCheckInput input;
+        try {
+            contracts.validateRequest(AGENT, TRADE_CHECK, VERSION, request);
+            var payload = request.path("payload");
+            var ref = payload.path("listingRef");
+            Long.parseLong(ref.path("sourceId").textValue());
+            input = new ListingMarketingCandidateCheckInput(new ListingRef(ref.path("sourceSystem").textValue(),
+                    ref.path("sourceId").textValue()), payload.path("marketingUse").textValue(),
+                    payload.path("expectedListingVersion").textValue(), payload.path("expectedBasisRef").textValue());
+        } catch (IllegalArgumentException failure) {
+            throw invalidRequest();
+        }
+        var result = mapper.createObjectNode()
+                .put("schemaVersion", VERSION).put("kind", "RESULT").put("messageId", UUID.randomUUID().toString())
+                .put("workflowId", request.path("workflowId").textValue()).put("inReplyTo", request.path("messageId").textValue())
+                .put("sourceAgent", AGENT).put("targetAgent", "supervisor").put("action", TRADE_CHECK)
+                .put("contractVersion", VERSION).put("sentAt", Instant.now().toString()).put("status", "SUCCEEDED");
+        try {
+            var lease = A2aCredentialContext.required();
+            // 确切请求的工作流也必须属于同一个已验签运行，不能串到另一个待办。
+            if (!lease.versioned() || !request.path("workflowId").textValue().equals(lease.authorizationContext().runId())) {
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            }
+            var item = source.checkWorkflowTradeSource(input);
+            var payload = result.putObject("payload");
+            if (item == null) {
+                // 对不存在、不可访问或已不适用的来源统一回不可用，不泄露另一笔成交。
+                payload.put("status", "UNAVAILABLE");
+            } else {
+                var checked = payload.put("status", "AVAILABLE").putObject("source");
+                checked.set("listingRef", mapper.valueToTree(item.listingRef()));
+                checked.put("marketingUse", item.marketingUse()).put("listingVersion", item.listingVersion())
+                        .put("basisRef", item.basisRef()).put("observedAt", item.observedAt())
+                        .put("actualListingStatus", item.actualListingStatus());
+            }
+            contracts.validateResponse(AGENT, TRADE_CHECK, VERSION, request, result);
+        } catch (AuthzException failure) {
+            fail(result, failure.code().name(), "Trade source read is not authorized", "NONE");
+        } catch (RagException failure) {
+            fail(result, failure.code().name(), "Listing authorization could not be verified", "NONE");
+        } catch (ListingBusinessApiException failure) {
+            if ("SOURCE_VERSION_CONFLICT".equals(failure.code())) {
+                fail(result, failure.code(), "Expected trade source is no longer current", "NONE");
+            } else {
+                fail(result, "DEPENDENCY_UNAVAILABLE", "Current trade facts could not be verified", "SAFE_RETRY");
+            }
+        } catch (IllegalArgumentException failure) {
+            fail(result, "DEPENDENCY_UNAVAILABLE", "Current trade facts could not be verified", "SAFE_RETRY");
+        }
+        contracts.validateResponse(AGENT, TRADE_CHECK, VERSION, request, result);
+        return result;
+    }
+
     private ObjectNode snapshot(ListingSourceSnapshot snapshot) {
         var facts = snapshot.facts();
         ListingMoney price = facts.totalPrice();
@@ -103,7 +163,7 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
     }
 
     private static boolean workflowData(Map<String, Object> data) {
-        return data != null && (ACTION.equals(data.get("action")) || data.containsKey("workflowId")
+        return data != null && (ACTION.equals(data.get("action")) || TRADE_CHECK.equals(data.get("action")) || data.containsKey("workflowId")
                 || data.containsKey("contractVersion") && (data.containsKey("action") || data.containsKey("kind")));
     }
 

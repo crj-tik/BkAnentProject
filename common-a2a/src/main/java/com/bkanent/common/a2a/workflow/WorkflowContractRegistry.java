@@ -27,6 +27,7 @@ public final class WorkflowContractRegistry {
     private static final Key SUBMIT_LICENSED_IMAGE_DRAFT =
             new Key("marketing-agent", "marketing.draft.submit-with-licensed-images", VERSION);
     private static final Key SNAPSHOT = new Key("listing-agent", "listing.snapshot.read", VERSION);
+    private static final Key TRADE_SOURCE = new Key("listing-agent", "listing.marketing.trade-source.check", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
 
@@ -130,7 +131,20 @@ public final class WorkflowContractRegistry {
         validateResponse(agentId, action, contractVersion, result);
         checkEnvelope(new Key(agentId, action, contractVersion), sentRequestOrResume, false);
         switch (sentRequestOrResume.path("kind").asText()) {
-            case "REQUEST", "RESUME_HUMAN", "RESUME_DOMAIN" -> checkReply(sentRequestOrResume, result);
+            case "REQUEST", "RESUME_HUMAN", "RESUME_DOMAIN" -> {
+                checkReply(sentRequestOrResume, result);
+                if (TRADE_SOURCE.equals(new Key(agentId, action, contractVersion))
+                        && "SUCCEEDED".equals(result.path("status").textValue())
+                        && "AVAILABLE".equals(result.path("payload").path("status").textValue())) {
+                    // 事务事实回执不能替换请求原定的房源、用途或版本。
+                    var expected = sentRequestOrResume.path("payload");
+                    var source = result.path("payload").path("source");
+                    match(expected, "listingRef", source, "listingRef");
+                    match(expected, "marketingUse", source, "marketingUse");
+                    match(expected, "expectedListingVersion", source, "listingVersion");
+                    match(expected, "expectedBasisRef", source, "basisRef");
+                }
+            }
             default -> throw new IllegalArgumentException("Result must answer a dispatch or resume");
         }
     }

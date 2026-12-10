@@ -12,10 +12,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Structural contracts only. No identity, approval store, channel, or domain workflow is simulated. */
 class A2aWorkflowContractTest {
@@ -496,6 +498,21 @@ class A2aWorkflowContractTest {
                 reply.deepCopy().put("sentAt", "2026-11-25")));
         ((ObjectNode) reply.at("/payload/snapshot")).put("observedAt", "not-a-date");
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, READ, VERSION, reply));
+    }
+
+    @Test
+    void independentTradeSourceActionDoesNotChangeExistingWorkflowFingerprints() {
+        var previous = resource("listing-actions.schema.json");
+        var marketing = resource("marketing-actions.schema.json");
+        var trade = "listing.marketing.trade-source.check";
+        ((ObjectNode) previous.path("x-actions")).remove(trade);
+        ((ObjectNode) previous.path("$defs")).remove(List.of("TradeSourceCheckRequest", "TradeSourceCheckResult", "CheckedTradeSource"));
+        var legacy = registry(previous, marketing);
+        assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
+        marketing.path("x-actions").fieldNames().forEachRemaining(action ->
+                assertEquals(legacy.fingerprint(MARKETING, action, VERSION), CONTRACTS.fingerprint(MARKETING, action, VERSION), action));
+        assertThrows(IllegalArgumentException.class, () -> legacy.fingerprint(LISTING, trade, VERSION));
+        assertTrue(CONTRACTS.fingerprint(LISTING, trade, VERSION).matches("[0-9a-f]{64}"));
     }
 
     @Test

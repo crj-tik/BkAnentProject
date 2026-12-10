@@ -8,6 +8,7 @@ import com.bkanent.common.listing.ListingBusinessResponse;
 import com.bkanent.common.listing.ListingBusinessSearchRequest;
 import com.bkanent.common.listing.ListingRef;
 import com.bkanent.common.listing.ListingMarketingCandidatePage;
+import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
 import com.bkanent.common.listing.ListingSnapshotBatchReadItem;
 import com.bkanent.common.listing.ListingSnapshotBatchReadRequest;
 import com.bkanent.common.listing.ListingSnapshotCheckItem;
@@ -85,6 +86,32 @@ public class ListingBusinessSourceService {
         validateBatchReadResult(List.of(versionRef), List.of(item));
         if (!scope.equals(requireWorkflowReadScope())) throw ListingBusinessApiException.authenticationRequired();
         return item;
+    }
+
+    public ListingMarketingCandidatePage.Item checkWorkflowTradeSource(ListingMarketingCandidateCheckInput input) {
+        if (input == null || !Set.of("SHOWCASE", "COMPLETED_CASE").contains(input.marketingUse())) {
+            throw ListingBusinessApiException.invalidArgument();
+        }
+        var before = requireTradeWorkflowScope();
+        var item = checkMarketingCandidate(input.listingRef(), input.marketingUse(), before);
+        if (!before.equals(requireTradeWorkflowScope())) throw ListingBusinessApiException.authenticationRequired();
+        if (item == null) return null;
+        if (!input.expectedListingVersion().equals(item.listingVersion()) || !input.expectedBasisRef().equals(item.basisRef())) {
+            throw ListingBusinessApiException.sourceVersionConflict();
+        }
+        return item;
+    }
+
+    private static ListingAccessScope requireTradeWorkflowScope() {
+        var lease = A2aCredentialContext.required();
+        // 只接受本次委派的本人房源读权，且发起人同时持本人营销草稿权；不吃全量或旧经纪号回退。
+        if (!"listing.read".equals(lease.requireDelegatedOperation())) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        lease.requireOperation("marketing.draft.write.own");
+        try {
+            return new ListingAccessScope(Long.parseLong(lease.authorizationContext().actorId()), null, false);
+        } catch (IllegalArgumentException failure) {
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+        }
     }
 
     private static ListingAccessScope requireWorkflowReadScope() {

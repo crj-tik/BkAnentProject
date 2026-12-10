@@ -21,6 +21,7 @@
 | 动作 | 执行方 | 正常结果及适用条件 |
 | --- | --- | --- |
 | `listing.snapshot.read` | Listing Agent | 1.0 的 `AVAILABLE` 仅能承载真实在售快照；记录不存在、无权读取或非在售返回 `UNAVAILABLE`，来源不可达走信封 `FAILED`。该结果不是签约审核通过后禁止样板起草的业务决定，见下文字段边界 |
+| `listing.marketing.trade-source.check` | Listing Agent | 独立只读动作，按确切房源、用途、版本和签约／过户依据复核；没有素材、公开用权或发布结果。 |
 | `marketing.draft.create` | 营销 Agent | 保存草稿后发起草稿待办。同任务可能经过改稿、调价选择和换房源。最终结果是已审核 revision |
 | `marketing.publish.prepare` | 营销 Agent | 根据已审内容准备计划并等待人工确认，必要时处理登录。可附 `followUpTaskId`：它只定位原办理人仍有权且尚无投递尝试的升版待办，由营销域锁定原渠道账号和绑定；仍须传同方案较高的确切审核修订，验证新版图和用权。完成实际调用后才返回尝试回执。 |
 | `marketing.publish.mark-not-published` | 营销 Agent | 原确认人或本部门发布管理员提交未刊登结论，返回人工纠正记录 |
@@ -30,6 +31,12 @@
 房源引用沿用内部来源 `legacy-local` 的 `sourceId`。营销域将 Listing 返回的 `listingVersion`、`observedAt`、`contentHash`、`askingPriceYuan` 映射到自己的审计快照，与自己的草稿版本分开。人民币金额在跨域数据中使用元和十进制字符串，实施时按十进制值比较价格。
 
 Listing 官方 `/a2a` 现接收单个 `DataPart` 内完整的 `listing.snapshot.read@1.0` 请求，使用由 `agent-service` 签名委托的精确 `listing.read` 或 `listing.read.all`，不从请求正文取得身份。返回的独立结果产物保留完整信封及 `inReplyTo`。元价优先读 `asking_price_yuan`；只在该字段为空时换算兼容万元。`listingVersion` 是本动作用的房源行版本，`contentHash` 对应白名单事实，不能与旧 `domain-parallel-v1` 的来源修订互换。Supervisor 的结构化发送和消费已接入下文的在售纯文案切片；全面联调仍属任务 1.2。
+
+### 样板／成交案例依据复核
+
+`listing.marketing.trade-source.check@1.0` 在官方 `/a2a` 只接受单个结构化请求，需精确委派 `listing.read` 并在同一已验签主体上具有 `marketing.draft.write.own`。请求工作流必须匹配签名运行。只用当前平台用户的经办归属，不扩大至全量读取，不按旧经纪号推断所有人，不从载荷接收身份。
+
+`SHOWCASE` 必须使用签约审核依据，`COMPLETED_CASE` 必须使用当前正式过户办结依据。回执只给房源引用、用途、来源版本、当前挂牌主状态、观察时间及不透明依据；接收端必须把引用、用途、版本和依据逐项与原请求比较，不能凭 `SUCCEEDED` 或挂牌状态推定成交。不存在、无权或该用途已不可用统一回 `UNAVAILABLE`。仍可访问但版本或依据不同回 `SOURCE_VERSION_CONFLICT`，要求重新选择，不把旧审核挪过来。不返回原件、图文、成交金额或身份材料，不授予公开使用权。所在文件根校验与旧 `listing.snapshot.read@1.0` 保持原形；新动作只按对应的注册指针校验。此段还未把 Supervisor 的营销续作任务和发布流程切到新动作。
 
 ### 在售纯文案后端
 
@@ -61,7 +68,7 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 
 ## 用途与字段草案
 
-以下均为两份动作 Schema 中**未注册**的 `$defs`，需单独按 JSON Pointer 校验；双方 Schema 的 `$id` 应加入同一离线解析表。名称不是可调用动作。启用前应另定动作版本、待办视图及权限映射，不回退到 1.0。
+除上节单独注册的依据复核外，以下均为两份动作 Schema 中**未注册**的 `$defs`，需单独按 JSON Pointer 校验；双方 Schema 的 `$id` 应加入同一离线解析表。名称不是可调用动作。启用前应另定动作版本、待办视图及权限映射，不回退到 1.0。
 
 | 边界 | 输入 | 输出及消费方式 |
 | --- | --- | --- |

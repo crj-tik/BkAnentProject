@@ -12,6 +12,11 @@
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/SnapshotReadRequest" },
       "result": { "$ref": "#/$defs/SnapshotReadResult" }
+    },
+    "listing.marketing.trade-source.check": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeSourceCheckRequest" },
+      "result": { "$ref": "#/$defs/TradeSourceCheckResult" }
     }
   },
   "$defs": {
@@ -159,6 +164,50 @@
           "properties": { "status": { "const": "UNAVAILABLE" } }
         }
       ]
+    },
+    "TradeSourceCheckRequest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["listingRef", "marketingUse", "purpose", "expectedListingVersion", "expectedBasisRef"],
+      "properties": {
+        "listingRef": { "$ref": "#/$defs/ListingRef" },
+        "purpose": { "$ref": "#/$defs/SnapshotReadRequest/properties/purpose" },
+        "marketingUse": { "$ref": "#/$defs/DraftShowcaseUse" },
+        "expectedListingVersion": { "type": "string", "pattern": "^listing-v[0-9]{1,19}$" },
+        "expectedBasisRef": { "type": "string", "pattern": "^(signing-approval:|transfer-completion:)[0-9a-f]{64}$" }
+      },
+      "if": { "properties": { "marketingUse": { "const": "SHOWCASE" } } },
+      "then": { "properties": { "expectedBasisRef": { "pattern": "^signing-approval:" } } },
+      "else": { "properties": { "expectedBasisRef": { "pattern": "^transfer-completion:" } } }
+    },
+    "TradeSourceCheckResult": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["status"],
+          "properties": { "status": { "const": "UNAVAILABLE" } }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["status", "source"],
+          "properties": {
+            "status": { "const": "AVAILABLE" },
+            "source": { "$ref": "#/$defs/CheckedTradeSource" }
+          }
+        }
+      ]
+    },
+    "CheckedTradeSource": {
+      "type": "object", "additionalProperties": false,
+      "required": ["listingRef", "marketingUse", "listingVersion", "observedAt", "basisRef", "actualListingStatus"],
+      "properties": {
+        "listingRef": { "$ref": "#/$defs/ListingRef" },
+        "marketingUse": { "$ref": "#/$defs/DraftShowcaseUse" },
+        "listingVersion": { "$ref": "#/$defs/TradeSourceCheckRequest/properties/expectedListingVersion" },
+        "observedAt": { "type": "string", "format": "date-time" },
+        "basisRef": { "$ref": "#/$defs/TradeSourceCheckRequest/properties/expectedBasisRef" },
+        "actualListingStatus": { "enum": ["ON_SALE", "SOLD"] }
+      },
+      "if": { "properties": { "marketingUse": { "const": "SHOWCASE" } } },
+      "then": { "properties": { "basisRef": { "pattern": "^signing-approval:" }, "actualListingStatus": { "const": "ON_SALE" } } },
+      "else": { "properties": { "basisRef": { "pattern": "^transfer-completion:" } } }
     },
     "SnapshotReadResult": {
       "oneOf": [
