@@ -21,6 +21,8 @@ import java.util.concurrent.CountDownLatch;
 
 /** Loopback transport for test DTOs; the provider and signed business writes use the actual Listing code. */
 public final class LocalTradeMarketingAuthority {
+    private static final String TRANSFERRED_AT = "2026-12-02T09:00:00Z";
+
     private LocalTradeMarketingAuthority() { }
 
     public static void main(String[] args) throws Exception {
@@ -44,7 +46,8 @@ public final class LocalTradeMarketingAuthority {
                 new ListingMarketingCandidateService(fixture.businessSource, ""), fixture.json);
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         var closed = new CountDownLatch(1);
-        var state = new JsonNode[1];
+        var state = new TradeStage();
+        // HttpServer processes this loopback fixture serially on its default executor.
         server.createContext("/", exchange -> {
             int status = 200;
             Object result;
@@ -60,13 +63,25 @@ public final class LocalTradeMarketingAuthority {
                     JsonNode body = fixture.json.readTree(bytes);
                     result = switch (path) {
                         case "/approve" -> {
-                            if (state[0] != null) throw new IllegalStateException("already approved");
-                            state[0] = fixture.approveTradeRehearsal(registration);
+                            if (state.approval != null) throw new IllegalStateException("already approved");
+                            state.approval = fixture.approveTradeRehearsal(registration);
+                            yield state.approval;
+                        }
+                        case "/return-evidence" -> {
+                            if (state.approval == null || state.firstEvidence != null) {
+                                throw new IllegalStateException("return requires an approved signing without evidence");
+                            }
+                            state.firstEvidence = fixture.returnTradeEvidenceForRehearsal(registration, state.approval, TRANSFERRED_AT);
                             yield Map.of("accepted", true);
                         }
                         case "/transfer" -> {
-                            fixture.completeTradeRehearsal(registration, state[0]);
-                            yield Map.of("accepted", true);
+                            if (state.firstEvidence == null || state.completed) {
+                                throw new IllegalStateException("completion requires returned evidence before supplement");
+                            }
+                            var completion = fixture.supplementAndCompleteTradeRehearsal(
+                                    registration, state.approval, TRANSFERRED_AT, state.firstEvidence);
+                            state.completed = true;
+                            yield completion;
                         }
                         case "/candidates" -> provider.marketingCandidates(fixture.json.treeToValue(body.path("request"),
                                 RagContextAuthorizedMarketingCandidatesRequest.class),
@@ -101,5 +116,11 @@ public final class LocalTradeMarketingAuthority {
             server.stop(0);
             fixture.close();
         }
+    }
+
+    private static final class TradeStage {
+        private JsonNode approval;
+        private JsonNode firstEvidence;
+        private boolean completed;
     }
 }

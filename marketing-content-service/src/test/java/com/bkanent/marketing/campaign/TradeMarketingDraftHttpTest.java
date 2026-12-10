@@ -1304,28 +1304,43 @@ class TradeMarketingDraftHttpTest {
             assertEquals(exactJson(sale), exactJson(checkedSale));
             assertEquals("ON_SALE", checkedSale.path("listingStatus").asText());
             assertEquals(0, candidatePage("SHOWCASE", "123").path("items").size());
-            loopback(client, fixture, "/approve", fence, Map.of(), JsonNode.class);
+            var approvedSigning = loopback(client, fixture, "/approve", fence, Map.of(), JsonNode.class);
+            assertEquals("11", approvedSigning.path("listingId").asText());
             assertEquals(0, candidatePage("FOR_SALE", "123").path("items").size());
             mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
                     exactJson(sale).toString(), "123", OPS)).andExpect(status().isForbidden());
             var showcase = candidatePage("SHOWCASE", "123").at("/items/0");
             assertEquals(sale.path("listingRef"), showcase.path("listingRef"));
-            assertTrue(showcase.path("basisRef").asText().startsWith("signing-approval:"));
+            assertReceiptBasis(showcase, "signing-approval:", approvedSigning.path("approvalId").asText());
             assertEquals(0, candidatePage("SHOWCASE", "999").path("items").size());
             String original = newTradeRequest("live-showcase", null, 0, showcase);
             var draft = saved(post(original, "123", OPS));
 
-            loopback(client, fixture, "/transfer", fence, Map.of(), JsonNode.class);
+            String id = draft.path("draftId").asText();
+            var showcaseReview = saved(submit(id, submitBody("live-showcase-review", draft), "123", OPS));
+
+            loopback(client, fixture, "/return-evidence", fence, Map.of(), JsonNode.class);
+            assertEquals(0, candidatePage("COMPLETED_CASE", "123").path("items").size());
+            assertEquals(0, candidatePage("FOR_SALE", "123").path("items").size());
+            var stillShowcase = candidatePage("SHOWCASE", "123").at("/items/0");
+            assertEquals(showcase, stillShowcase);
+            assertEquals(showcaseReview, saved(review(id, 1, "123")));
+
+            var completion = loopback(client, fixture, "/transfer", fence, Map.of(), JsonNode.class);
+            assertEquals(approvedSigning.path("signingId"), completion.path("signingId"));
+            assertEquals(2, completion.path("evidenceRevision").asLong());
             assertEquals(0, candidatePage("SHOWCASE", "123").path("items").size());
+            mvc.perform(decide(id, decisionBody("stale-showcase-decision", showcaseReview, "APPROVE_INTERNAL"),
+                    "123", REVIEW_OPS)).andExpect(status().isForbidden());
+            assertEquals(showcaseReview, saved(review(id, 1, "123")));
             assertEquals(0, candidatePage("FOR_SALE", "123").path("items").size());
             mvc.perform(post(newTradeRequest("stale-showcase", null, 0, showcase), "123", OPS)).andExpect(status().isForbidden());
             var completed = candidatePage("COMPLETED_CASE", "123").at("/items/0");
             assertEquals(sale.path("listingRef"), completed.path("listingRef"));
             assertEquals("2026-12-02T09:00:00Z", completed.path("observedAt").asText());
-            assertTrue(completed.path("basisRef").asText().startsWith("transfer-completion:"));
+            assertReceiptBasis(completed, "transfer-completion:", completion.path("completionId").asText());
             assertFalse(completed.toString().contains("synthetic private transfer text"));
             assertEquals(0, candidatePage("COMPLETED_CASE", "999").path("items").size());
-            String id = draft.path("draftId").asText();
             String update = newTradeRequest("live-completed", id, 1, completed);
             var current = saved(post(update, "123", OPS));
             assertEquals("COMPLETED_CASE", current.path("marketingUse").asText());
@@ -1334,8 +1349,19 @@ class TradeMarketingDraftHttpTest {
             assertEquals(draft, saved(post(original, "123", OPS)));
             assertEquals(draft, saved(signed(HttpMethod.GET, PATH + "/" + id + "/revisions/1", "", "123", OPS)));
             assertEquals(current, saved(signed(HttpMethod.GET, PATH + "/" + id, "", "123", OPS)));
-            assertEquals(2, count("marketing_trade_draft_revision"));
             assertEquals(0, count("marketing_trade_draft_decision"));
+            var caseReview = saved(submit(id, submitBody("live-case-review", current), "123", OPS));
+            assertNotEquals(showcaseReview.path("reviewId"), caseReview.path("reviewId"));
+            var decision = saved(decide(id, decisionBody("live-case-decision", caseReview, "APPROVE_INTERNAL"),
+                    "123", REVIEW_OPS));
+            assertEquals(completed.path("basisRef"), decision.path("basisRef"));
+            assertEquals("APPROVE_INTERNAL", decision.path("decision").asText());
+            assertFalse(decision.path("publishable").asBoolean(true));
+            assertEquals(showcaseReview, saved(review(id, 1, "123")));
+            assertEquals(2, count("marketing_trade_draft_revision"));
+            assertEquals(2, count("marketing_trade_draft_review"));
+            assertEquals(1, count("marketing_trade_draft_decision"));
+            assertEquals(0, count("marketing_workflow_draft_approval"));
             System.out.println("TRADE_MARKETING_REHEARSAL_OK");
         } finally {
             if (base != null && process.isAlive()) {
@@ -1346,6 +1372,16 @@ class TradeMarketingDraftHttpTest {
                 process.waitFor(6, TimeUnit.SECONDS);
             }
         }
+    }
+
+    private static void assertReceiptBasis(JsonNode item, String prefix, String receiptId) {
+        assertFalse(receiptId.isBlank());
+        String binding = String.join("\n", "listing-marketing-trade-candidate:v1",
+                item.at("/listingRef/sourceSystem").asText(), item.at("/listingRef/sourceId").asText(),
+                item.path("listingVersion").asText(), item.path("marketingUse").asText(), receiptId,
+                Long.toString(Instant.parse(item.path("observedAt").asText()).toEpochMilli()));
+        assertEquals(prefix + AuthzCanonicalHash.bodyHash(binding.getBytes(StandardCharsets.UTF_8)),
+                item.path("basisRef").asText());
     }
 
     private static String fixtureLog(Path log) {

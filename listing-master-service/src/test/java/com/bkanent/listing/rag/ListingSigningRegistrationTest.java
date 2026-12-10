@@ -1909,6 +1909,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     JsonNode completeTradeRehearsal(JsonNode registration, JsonNode approval, String transferredAt) throws Exception {
+        return supplementAndCompleteTradeRehearsal(registration, approval, transferredAt,
+                returnTradeEvidenceForRehearsal(registration, approval, transferredAt));
+    }
+
+    JsonNode returnTradeEvidenceForRehearsal(JsonNode registration, JsonNode approval, String transferredAt) throws Exception {
         authorizeTransferReviewer(registration);
         transferScope.setCompletionEnabled(true);
         transferScope.setReturnEnabled(true);
@@ -1920,9 +1925,16 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(0, completionCount());
         signing.perform(completeTransfer(registration, first, "trade-marketing-jvm-stale", "old version", "774", true,
                 TRANSFER_CONFIRM)).andExpect(status().isConflict());
+        assertEquals("RETURNED", transferReview(registration).path("status").asText());
+        return first;
+    }
+
+    JsonNode supplementAndCompleteTradeRehearsal(JsonNode registration, JsonNode approval, String transferredAt,
+                                                JsonNode firstEvidence) throws Exception {
         signing.perform(transfer(registration, approval, "trade-marketing-jvm-evidence-v2", 1, "synthetic private transfer text; corrected",
                 "synthetic supplement", transferredAt, "123", TRANSFER)).andExpect(status().isOk());
         var current = transferReview(registration);
+        assertNotEquals(firstEvidence.path("submissionId"), current.path("submissionId"));
         var result = accepted(signing.perform(completeTransfer(registration, current,
                 "trade-marketing-jvm-confirm", "synthetic verification", "774", true, TRANSFER_CONFIRM))
                 .andExpect(status().isOk()).andReturn());
