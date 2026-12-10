@@ -3,6 +3,7 @@ package com.bkanent.customer.controller;
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.customer.service.CustomerActualViewingFeedbackService;
 import com.bkanent.customer.service.CustomerActualViewingFeedbackService.Confirmation;
+import com.bkanent.customer.service.CustomerActualViewingFeedbackService.History;
 import com.bkanent.customer.service.CustomerActualViewingFeedbackService.Feedback;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
@@ -11,6 +12,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.UUID;
@@ -28,6 +30,15 @@ public class CustomerActualViewingFeedbackController {
     public ResponseEntity<ApiResponse<Feedback>> current(@PathVariable(name = "buyerId") long buyer,
             @PathVariable(name = "tripId") UUID trip, @PathVariable(name = "listingId") long listing) {
         return response(service.current(buyer, trip, listing));
+    }
+
+    @GetMapping("/history")
+    public ResponseEntity<ApiResponse<History<Feedback>>> history(@PathVariable(name = "buyerId") long buyer,
+            @PathVariable(name = "tripId") UUID trip, @PathVariable(name = "listingId") long listing,
+            @RequestParam(name = "before", defaultValue = "") String before,
+            @RequestParam(name = "limit", defaultValue = "10") int limit) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(service.history(buyer, trip, listing, before, limit)));
     }
 
     @PostMapping

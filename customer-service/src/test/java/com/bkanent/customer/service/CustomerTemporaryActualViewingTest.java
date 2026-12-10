@@ -230,6 +230,17 @@ class CustomerTemporaryActualViewingTest {
                 .andExpect(status().isConflict());
         assertThat(count("trip")).isOne();
         assertThat(count("item")).isEqualTo(2);
+        mvc.perform(signed("GET", item + "/history", "", 22, 42, READS)).andExpect(status().isForbidden());
+        mvc.perform(signed("GET", item + "/history", "", 21, 41, List.of(CustomerActualViewingService.READ)))
+                .andExpect(status().isForbidden());
+        var page = data(mvc.perform(signed("GET", item + "/history?limit=2", "", 21, 41, READS))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(2)).andReturn());
+        assertThat(page.at("/items/0")).isEqualTo(second);
+        assertThat(page.at("/items/1")).isEqualTo(first);
+        mvc.perform(signed("GET", item + "/history?before=" + page.path("nextBefore").asText(), "", 21, 41, READS))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].version").value(0))
+                .andExpect(jsonPath("$.data.items[0].values.intention").value("considering"))
+                .andExpect(jsonPath("$.data.nextBefore").doesNotExist());
         assertThat(count("feedback")).isEqualTo(2);
     }
 
@@ -302,6 +313,9 @@ class CustomerTemporaryActualViewingTest {
             assertThat(feedback.path("occurredAt")).isEqualTo(data(recorded).at("/items/0/occurredAt"));
             assertThat(data(mvc.perform(signed("GET", item, "", 123, 41, READS))
                     .andExpect(status().isOk()).andReturn())).isEqualTo(feedback);
+            mvc.perform(signed("GET", item + "/history", "", 123, 41, READS))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].version").value(1))
+                    .andExpect(jsonPath("$.data.items[1].version").value(0));
             assertThat(count("trip")).isEqualTo(2);
         }
         System.out.println("TEMPORARY_ACTUAL_VIEWING_DUBBO_REHEARSAL_OK");

@@ -9,7 +9,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
 import java.util.UUID;
 
 @Service
@@ -59,6 +62,61 @@ public class CustomerActualViewingFeedbackService {
         return temporaryFeedback(buyer, original, revision);
     }
 
+    @Transactional(readOnly = true)
+    public History<Feedback> history(long buyer, UUID trip, long listing, String before, int limit) {
+        var caller = caller(CustomerActualViewingService.READ);
+        var original = formal(buyer, trip, listing, caller, false);
+        var page = history(Source.FORMAL, original, before, limit, revision -> feedback(buyer, original, revision));
+        AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
+        return page;
+    }
+
+    @Transactional(readOnly = true)
+    public History<TemporaryFeedback> temporaryHistory(UUID buyer, UUID trip, long listing, String before, int limit) {
+        var caller = caller(CustomerActualViewingService.READ);
+        var original = temporary(buyer, trip, listing, caller, false);
+        var page = history(Source.TEMPORARY, original, before, limit,
+                revision -> temporaryFeedback(buyer, original, revision));
+        AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
+        return page;
+    }
+
+    private <T> History<T> history(Source source, Original original, String before, int limit,
+                                   Function<Revision, T> render) {
+        if (limit < 1 || limit > 25) throw invalid();
+        String prefix = source.name() + "~" + original.tripId() + "~" + original.listingId() + "~";
+        var sql = SELECT.formatted(source.table) + " WHERE trip_id=? AND listing_id=?";
+        var trip = original.tripId().toString();
+        var listing = original.listingId();
+        var revisions = before.isEmpty()
+                ? jdbc.query(sql + " ORDER BY feedback_version DESC LIMIT ?", REVISION, trip, listing, limit)
+                : jdbc.query(sql + " AND feedback_version<? ORDER BY feedback_version DESC LIMIT ?", REVISION,
+                        trip, listing, beforeVersion(prefix, before), limit);
+        var items = new ArrayList<T>(limit);
+        for (var revision : revisions) items.add(render.apply(revision));
+        // Version zero is the immutable original record, not a confirmed feedback revision.
+        // When a full page ends at version one, version zero is returned alone on the next page.
+        String nextBefore = null;
+        if (items.size() == limit) {
+            nextBefore = prefix + revisions.get(items.size() - 1).version();
+        } else {
+            items.add(render.apply(null));
+        }
+        return new History<>(original.recordedBy(), original.recordedAt(), List.copyOf(items), nextBefore);
+    }
+
+    private static long beforeVersion(String prefix, String before) {
+        if (!before.startsWith(prefix)) throw invalid();
+        String number = before.substring(prefix.length());
+        if (!number.matches("[1-9][0-9]{0,18}")) throw invalid();
+        try {
+            return Long.parseLong(number);
+        } catch (NumberFormatException overflow) {
+            throw invalid();
+        }
+    }
+
     private static Values values(Confirmation command) {
         if (command == null || !Boolean.TRUE.equals(command.confirmed()) || command.expectedVersion() == null
                 || command.expectedVersion() < 0 || command.expectedVersion() == Long.MAX_VALUE
@@ -99,7 +157,7 @@ public class CustomerActualViewingFeedbackService {
                 """ + (lock ? " FOR UPDATE" : ""), Long.class, buyer, caller.actor(), caller.broker());
         if (profiles.isEmpty()) throw denied();
         return original("""
-                SELECT i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step
+                SELECT i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step,t.owner_user_id,t.recorded_ms
                 FROM customer_actual_viewing_trip t JOIN customer_actual_viewing_item i ON i.trip_id=t.trip_id
                 WHERE t.trip_id=? AND t.buyer_id=? AND t.owner_user_id=? AND t.broker_id=? AND i.listing_id=?
                 """, buyer, trip, listing, caller, lock);
@@ -115,7 +173,7 @@ public class CustomerActualViewingFeedbackService {
         if (refs.size() != 1) throw denied();
         // An identity link or archive is not a grant to become the original broker.
         return original("""
-                SELECT i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step
+                SELECT i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step,t.owner_user_id,t.recorded_ms
                 FROM customer_temporary_actual_viewing_trip t
                 JOIN customer_temporary_actual_viewing_item i ON i.trip_id=t.trip_id
                 WHERE t.trip_id=? AND t.temporary_buyer_ref=? AND t.owner_user_id=? AND t.broker_id=? AND i.listing_id=?
@@ -125,7 +183,8 @@ public class CustomerActualViewingFeedbackService {
     private Original original(String sql, Object buyer, UUID trip, long listing, Caller caller, boolean lock) {
         var items = jdbc.query(sql + (lock ? " FOR UPDATE" : ""),
                 (r, n) -> new Original(trip, listing, Instant.ofEpochMilli(r.getLong(1)),
-                        new Values(r.getString(2), r.getString(3), r.getString(4), r.getString(5))),
+                        new Values(r.getString(2), r.getString(3), r.getString(4), r.getString(5)),
+                        r.getLong(6), Instant.ofEpochMilli(r.getLong(7))),
                 trip.toString(), buyer, caller.actor(), caller.broker(), listing);
 
         if (items.isEmpty()) throw denied();
@@ -201,7 +260,9 @@ public class CustomerActualViewingFeedbackService {
                            Long confirmedByUserId, Instant confirmedAt, Values values) {}
     public record TemporaryFeedback(UUID buyerRef, UUID tripId, long listingId, Instant occurredAt, long version,
                                     UUID revisionId, Long confirmedByUserId, Instant confirmedAt, Values values) {}
-    private record Original(UUID tripId, long listingId, Instant occurredAt, Values values) {}
+    public record History<T>(long recordedByUserId, Instant recordedAt, List<T> items, String nextBefore) {}
+    private record Original(UUID tripId, long listingId, Instant occurredAt, Values values, long recordedBy,
+                            Instant recordedAt) {}
     private enum Source {
         FORMAL("customer_actual_viewing_feedback", CONFIRM),
         TEMPORARY("customer_temporary_actual_viewing_feedback", CONFIRM_TEMPORARY);

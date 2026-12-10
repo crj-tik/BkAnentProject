@@ -315,6 +315,43 @@ class CustomerActualViewingTest {
     }
 
     @Test
+    void feedbackHistoryUsesStableExclusivePagesAndRepeatsAuthorization() throws Exception {
+        var trip = data(mvc.perform(signed("POST", PATH, payload("version-history", "111,112"), 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn());
+        String id = trip.path("tripId").asText();
+        String item = feedbackPath(id, 77);
+        String history = item + "/history";
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(signed("POST", item, feedback("history-" + i, i, "revision " + i), 21, 41, CONFIRM))
+                    .andExpect(status().isOk());
+        }
+        var first = data(mvc.perform(signed("GET", history + "?limit=1", "", 21, 41, READ))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items[0].version").value(2))
+                .andExpect(jsonPath("$.data.items[0].confirmedByUserId").value(21)).andReturn());
+        assertThat(first.path("recordedAt")).isEqualTo(trip.path("recordedAt"));
+        assertThat(first.path("recordedByUserId").asLong()).isEqualTo(21);
+        mvc.perform(signed("POST", item, feedback("newer", 2, "later revision"), 21, 41, CONFIRM))
+                .andExpect(status().isOk());
+        String before = first.path("nextBefore").asText();
+        var second = data(mvc.perform(signed("GET", history + "?limit=1&before=" + before, "", 21, 41, READ))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].version").value(1))
+                .andExpect(jsonPath("$.data.items[0].values.liked").value("revision 0")).andReturn());
+        mvc.perform(signed("GET", history + "?limit=1&before=" + second.path("nextBefore").asText(), "", 21, 41, READ))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].version").value(0))
+                .andExpect(jsonPath("$.data.items[0].values.intention").value("considering"))
+                .andExpect(jsonPath("$.data.items[0].confirmedByUserId").doesNotExist())
+                .andExpect(jsonPath("$.data.nextBefore").doesNotExist());
+        mvc.perform(signed("GET", feedbackPath(id, 88) + "/history?before=" + before, "", 21, 41, READ))
+                .andExpect(status().isBadRequest());
+        mvc.perform(signed("GET", history + "?limit=26", "", 21, 41, READ)).andExpect(status().isBadRequest());
+        jdbc.update("UPDATE customer_profile SET owner_user_id=22 WHERE id=9");
+        mvc.perform(signed("GET", history + "?before=" + before, "", 21, 41, READ)).andExpect(status().isForbidden());
+        mvc.perform(signed("GET", history, "", 22, 41, READ)).andExpect(status().isForbidden());
+        assertThat(count("feedback")).isEqualTo(3);
+    }
+
+    @Test
     void feedbackNeedsExplicitConfirmationExactOwnershipAndDedicatedGrant() throws Exception {
         String trip = id(mvc.perform(signed("POST", PATH, payload("ownership-trip", "111"), 21, 41, WRITE))
                 .andExpect(status().isOk()).andReturn());
