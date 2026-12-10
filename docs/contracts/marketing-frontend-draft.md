@@ -83,3 +83,9 @@
 `GET /marketing/drafts/v2/trade/image-review-packets/pending?page=1&pageSize=20` 需本人草稿与内部审核权限。独立于纯文案待审：在服务端先过滤当前稿、当前自有图版、未确认且未退回的包，再按提交时间及包 ID 倒序分页。清单不携带图片标识、候选原件、房源依据或预览字节；返回确切包的 `packetPath`、`previewPath`、`useStatusPath`、`readinessPath`。
 
 打开待审条目时先读 `readinessPath`，再进入私有预览和人工复核。就绪检查在线核验房源用途、当前稿和图版、冻结预览字节及尚未办结的状态；失败需刷新或恢复原稿，不发起审批写入。清单本身不把局部待审状态当作跨服务资格；已办或旧版不再出现在待审页，原包、已办状态和原回执仍可按本人确切引用查阅。
+
+### 原图版失效后的换图续作
+
+`GET /marketing/drafts/v2/trade/{draftId}/image-review-packets/{packetId}/replacement-options?page=1&pageSize=20` 只接收本人当前确切的图文包。先向房源域核实该现行稿用途；失效房源依据不返回候选。如果原图版仍有效，返回 `CURRENT_IMAGE` 和空候选；如图版已升版、撤回或不再适用，返回 `RESELECT_IMAGE`，并只列同一套房、本人独立生成且图库当前仍为确切可信初版的图片。未发布到图库、其他房源、别的作者、旧营销稿生成图和缺少版本证据的新版均不返回。候选没有文件地址，也不代表公开使用许可。
+
+经纪人明确选图后，按返回的 `saveDraftPath`、`expectedDraftRevision` 和 `saveCandidate` 走既有另存，再调用现有 `image-candidates`、带标预览和显式送审接口。各写入独立复查，并按各自请求号进行幂等。旧稿、冻结预览和审核留档；新包进入待人工去识别，不继承旧决定，不自动换图或对外发。

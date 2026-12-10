@@ -6,6 +6,8 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.RagException;
 import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
 import com.bkanent.marketing.imagelabel.AiImageLabelService;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -178,6 +180,54 @@ public class TradeMarketingImageCandidateService {
         var stored = ownedPacket(id, packetId, actor);
         TradeMarketingDraftService.ensureActor(actor);
         return stored.receipt();
+    }
+
+    public ReplacementPage replacementOptions(String id, String packetId, int page, int pageSize) {
+        long actor = TradeMarketingDraftService.actor();
+        if (page < 1 || page > 500 || pageSize < 1 || pageSize > 50) throw invalid();
+        try {
+            var packet = readPacket(id, packetId);
+            var candidate = read(id, packet.candidateId());
+            var exact = previewCandidate(candidate);
+            long listingId = exactListingId(exact.listingRef());
+            // 先核本人当前房源和用途。交易依据过期时走原草稿续作，不从失效包暴露选图。
+            drafts.checkCandidate(exact);
+            boolean replace = !hasCurrentImage(candidate, actor, listingId);
+            List<ReplacementImage> choices = replace ? jdbc.query("""
+                    SELECT s.image_uuid,s.image_revision,s.image_hash
+                    FROM marketing_draft_image_batch b
+                    JOIN marketing_draft_image_success s ON s.batch_id=b.batch_id
+                    JOIN marketing_draft_image_publication pub ON pub.image_uuid=s.image_uuid
+                      AND pub.owner_user_id=b.owner_user_id AND pub.image_revision=s.image_revision AND pub.image_hash=s.image_hash
+                    WHERE b.owner_user_id=? AND b.listing_id=? AND b.draft_content_id IS NULL
+                      AND b.draft_revision_no IS NULL AND b.draft_content_hash IS NULL
+                      AND s.image_revision=1 AND s.image_uuid<>?
+                    ORDER BY pub.published_at DESC,s.image_uuid DESC LIMIT ? OFFSET ?
+                    """, (r, n) -> new ReplacementImage(r.getString(1), r.getLong(2), r.getString(3), "AI 示意图"),
+                    actor, listingId, packet.imageUuid(), pageSize + 1, (page - 1) * pageSize) : List.of();
+            if (!candidate.equals(read(id, packet.candidateId())) || !packet.equals(readPacket(id, packetId))
+                    || !exact.equals(previewCandidate(candidate))) throw conflict();
+            TradeMarketingDraftService.ensureActor(actor);
+            // 只返回候选引用和原另存入口；不替换现稿、不复用旧审批，也不产生素材对外用权。
+            return new ReplacementPage(packetId, id, packet.revision(),
+                    replace ? "RESELECT_IMAGE" : "CURRENT_IMAGE", page, pageSize, choices.size() > pageSize,
+                    List.copyOf(choices.subList(0, Math.min(choices.size(), pageSize))),
+                    replace ? exact : null, replace ? "/marketing/drafts/v2/trade" : null, false);
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private boolean hasCurrentImage(Receipt candidate, long actor, long listingId) {
+        try {
+            verifyImage(candidate.imageUuid(), candidate.imageVersion(), candidate.imageHash(), actor, listingId, false);
+            return true;
+        } catch (AuthzException unavailable) {
+            if (unavailable.code() == AuthzErrorCode.PERMISSION_DENIED || unavailable.code() == AuthzErrorCode.CONTEXT_CONFLICT) {
+                return false;
+            }
+            throw unavailable;
+        }
     }
 
     public Preview readPacketPng(String id, String packetId) {
@@ -397,6 +447,13 @@ public class TradeMarketingImageCandidateService {
                           long imageVersion, String imageHash, String marketingUse, String listingVersion, String basisRef,
                           Instant savedAt, String label, String status, boolean needsDeidentificationReview,
                           boolean publishable) { }
+
+    public record ReplacementImage(String imageUuid, long imageVersion, String imageHash, String label) { }
+    public record ReplacementPage(String originalPacketId, String draftId, long expectedDraftRevision, String status,
+                                  int page, int pageSize, boolean hasMore, List<ReplacementImage> items,
+                                  @JsonInclude(JsonInclude.Include.NON_NULL) ListingMarketingCandidateCheckInput saveCandidate,
+                                  @JsonInclude(JsonInclude.Include.NON_NULL) String saveDraftPath,
+                                  boolean publishable) { }
 
     public record Preview(byte[] png, String sha256) { }
     public record PacketRequest(String requestId, String candidateId, Long revision, String contentDigest, String previewSha256) { }

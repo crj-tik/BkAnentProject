@@ -1258,6 +1258,109 @@ class TradeMarketingDraftHttpTest {
         assertTradeReviewWrites(0, 0);
     }
 
+    @Test
+    void expiredImageCanBeReplacedByAnotherOwnTrustedImageWithoutInheritingApproval() throws Exception {
+        var draft = saved(post(body("replace-draft", null, 0, "COMPLETED_CASE", "listing-v5"), "42", OPS));
+        var packet = freezeForFinding(draft, "replace-old");
+        String base = findingPath(packet);
+        var oldDecision = saved(signed(HttpMethod.POST, base + "/internal-confirmation", internalInput("replace-old-ok", packet),
+                "42", REVIEW_OPS));
+        var oldPreview = mvc.perform(signed(HttpMethod.GET, base + "/preview", "", "42", OPS)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+
+        var alternativePixels = new java.awt.image.BufferedImage(640, 400, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        var graphics = alternativePixels.createGraphics();
+        try {
+            graphics.setColor(java.awt.Color.ORANGE);
+            graphics.fillRect(30, 40, 260, 200);
+        } finally {
+            graphics.dispose();
+        }
+        byte[] alternativeBytes;
+        try (var out = new java.io.ByteArrayOutputStream()) {
+            javax.imageio.ImageIO.write(alternativePixels, "png", out);
+            alternativeBytes = out.toByteArray();
+        }
+        String hash = AuthzCanonicalHash.bodyHash(alternativeBytes);
+        String replacement = admitWorkerImage(10, hash);
+        objectSource = key -> key.contains("/" + replacement + "/") ? alternativeBytes : previewFixture.original();
+        String optionsPath = base + "/replacement-options";
+        var current = saved(signed(HttpMethod.GET, optionsPath, "", "42", OPS));
+        assertEquals("CURRENT_IMAGE", current.path("status").asText());
+        assertTrue(current.path("items").isEmpty());
+        assertFalse(current.has("saveCandidate"));
+
+        image(43, null, 10L, 1);
+        image(42, null, 11L, 1);
+        image(42, oldDraft(), 10L, 1);
+        image(42, null, 10L, 0);
+        image(42, null, 10L, 2);
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?",
+                "b".repeat(64), packet.path("imageUuid").asText());
+        mvc.perform(signed(HttpMethod.GET, optionsPath, "", "43", OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.GET, optionsPath, "", "42", OPS, "page=1&pageSize=51")).andExpect(status().isBadRequest());
+        var choices = saved(signed(HttpMethod.GET, optionsPath, "", "42", OPS, "page=1&pageSize=1"));
+        assertEquals("RESELECT_IMAGE", choices.path("status").asText());
+        assertEquals(packet.path("packetId"), choices.path("originalPacketId"));
+        assertEquals(1, choices.path("expectedDraftRevision").asInt());
+        assertFalse(choices.path("hasMore").asBoolean());
+        assertEquals(1, choices.path("items").size());
+        assertEquals(replacement, choices.at("/items/0/imageUuid").asText());
+        assertEquals(hash, choices.at("/items/0/imageHash").asText());
+        assertEquals(1, choices.at("/items/0/imageVersion").asInt());
+        assertEquals("AI 示意图", choices.at("/items/0/label").asText());
+        assertEquals(choices, saved(signed(HttpMethod.GET, optionsPath, "", "42", OPS, "page=1&pageSize=1")));
+        assertEquals(1, count("marketing_trade_draft_revision"));
+        assertEquals(1, count("marketing_trade_image_review_packet"));
+        assertEquals(1, count("marketing_trade_image_internal_confirmation"));
+
+        String id = draft.path("draftId").asText();
+        String update = json.createObjectNode().put("requestId", "replace-clean-draft").put("draftId", id)
+                .put("expectedRevision", 1).set("candidate", choices.path("saveCandidate")).toString();
+        var next = saved(signed(HttpMethod.POST, choices.path("saveDraftPath").asText(), update, "42", OPS));
+        assertEquals(next, saved(post(update, "42", OPS)));
+        assertEquals(2, next.path("revision").asInt());
+        assertFalse(next.has("imageUuid"));
+        mvc.perform(signed(HttpMethod.GET, optionsPath, "", "42", OPS)).andExpect(status().isConflict());
+        var item = saved(nominate(id, nomination("replace-new-image", next, replacement, "COMPLETED_CASE")
+                .replace("a".repeat(64), hash), "42"));
+        var newPreview = mvc.perform(signed(HttpMethod.GET, previewPath(id, item), "", "42", OPS))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        assertNotEquals(packet.path("previewSha256").asText(), newPreview.getHeader("X-Marketing-Preview-SHA256"));
+        String freeze = packetBody("replace-new-packet", item, newPreview.getHeader("X-Marketing-Preview-SHA256"));
+        var nextPacket = saved(packet(id, freeze, "42"));
+        assertEquals(nextPacket, saved(packet(id, freeze, "42")));
+        assertNotEquals(packet.path("packetId"), nextPacket.path("packetId"));
+        var nextStatus = saved(signed(HttpMethod.GET, findingPath(nextPacket) + "/use-status", "", "42", OPS));
+        assertEquals("PENDING_DEIDENTIFICATION_REVIEW", nextStatus.path("reviewStatus").asText());
+        assertFalse(nextStatus.has("internalConfirmation"));
+        assertFalse(nextStatus.path("publishable").asBoolean(true));
+        assertEquals(oldDecision, saved(signed(HttpMethod.GET, base + "/use-status", "", "42", OPS)).path("internalConfirmation"));
+        assertArrayEquals(oldPreview, mvc.perform(signed(HttpMethod.GET, base + "/preview", "", "42", OPS))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+        assertEquals(2, count("marketing_trade_image_review_packet"));
+        assertEquals(1, count("marketing_trade_image_internal_confirmation"));
+        assertTradeReviewWrites(0, 0);
+    }
+
+    @Test
+    void staleOrUnauthorizedTransactionSourceCannotReturnReplacementImages() throws Exception {
+        var packet = queuePacket("replace-stale-source");
+        admitWorkerImage(10, previewFixture.hash());
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?",
+                "b".repeat(64), packet.path("imageUuid").asText());
+        String path = findingPath(packet) + "/replacement-options";
+        doThrow(new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(signed(HttpMethod.GET, path, "", "42", OPS)).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.data.items").doesNotExist());
+        doThrow(new RagException(RagErrorCode.FORBIDDEN)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(signed(HttpMethod.GET, path, "", "42", OPS)).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.data.items").doesNotExist());
+        assertEquals(1, count("marketing_trade_draft_revision"));
+        assertEquals(1, count("marketing_trade_image_review_packet"));
+        assertTradeReviewWrites(0, 0);
+    }
+
     private JsonNode queuePacket(String key) throws Exception {
         return freezeForFinding(saved(post(body(key + "-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS)), key);
     }

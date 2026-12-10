@@ -3038,3 +3038,11 @@
 **根因**：先分页再排除旧记录会漏掉排在它们后面的有效待办；每次列清单逐条调用远端既损害分页一致性，也把读操作误作可提交凭据。另设就绪读取仍不写状态，正式决定独立复核，历史点查保持稳定。
 
 **位置与关联**：`TradeMarketingImageFindingService#pending/#readiness`、`TradeMarketingImageCandidateService#checkPacketForInternalReview`；营销 1.3/3.3、LR-324。
+
+## LR-326 图文换图候选只认同房本人当前可核版本
+
+**结论**：旧包换图选项是只读。先以当前稿和确切包查 Listing 权威用途，仅当原图已不再满足现行条件时，按本人、同房、独立生成和图库当前可核初版分页返回候选。已成为历史的包不能为当前草稿发起续作。
+
+**根因**：图库升版不自动证明该版具有原始来源或本次营销用权；仅凭旧图 UUID 直接带入新版本可能绕过预览及复核。另存、选图、冻结与送审复用原正式入口，旧包及其内部决定不改。
+
+**位置与关联**：`TradeMarketingImageCandidateService#replacementOptions/#verifyImage`、`TradeMarketingDraftService#save`，营销 3.3/3.9、LR-324/325。
