@@ -96,3 +96,25 @@ bash scripts/verification/run-actual-viewing-dubbo-rehearsal.sh -s .mvn-settings
 脚本从同一次 Maven reactor 获取独立 classpath，要求 `ACTUAL_VIEWING_DUBBO_REHEARSAL_OK`；只用 IPv6 回环临时端口、测试签名和合成数据。这条验收独立于上面的 Marketing 联验，尚不是同一客户、经纪人和营销稿三方的目标环境验收，也没有验证真实 Gateway、Nacos、MySQL 或 Studio。
 
 同一脚本还须输出 `TEMPORARY_ACTUAL_VIEWING_DUBBO_REHEARSAL_OK`，即客户域临时买方的**无咨询实看**经过原生 Dubbo 调用独立 Listing 权威，使用第二套隔离夹具。已覆盖错误房源读取范围、旧版本、待审登记、批准时点整单拒绝、过户后早前补录、房源停止后原回执与详情。没有创建正式档案、咨询、预约或营销稿；目标环境与补证关联不在这条联验内。
+
+## OpenSpec 4.1：发布工具及固定部门账号
+
+| 验收点 | 证据 |
+| --- | --- |
+| 注册与隔离 | `MarketingMcpToolsTest` 以 Spring AI 实际注册器核对工具目录；兼容工具不能绕过正式渠道确认。 `XiaohongshuLoginConfiguration` 对登录和真实投递分别设默认关闭开关，发布适配用固定终端、账号和私有暂存路径。 |
+| 部门、绑定与登录 | `DepartmentPublicationAuthorityTest`、`DepartmentPublicationWorkflowTest`、`XiaohongshuLoginTransportTest`：账号绑定版本和部门动作必须匹配。只接受结构化的平台账号 ID；昵称、异账号、未获权限和不明确的会话不放行。二维码 MCP 协商绑定当前会话和应答，仅向有权主体提供短期私有引用。 |
+| 受控 MCP 回执 | `XiaohongshuLoginTransportTest#registeredDeliveryAdapterPassesOnlyExactFrozenBytesToThePinnedMcpTool` 执行正式配置生成的同一适配器，送入已审核合成图版的确切字节，只向固定会话调用一次 `publish_content` 并验收业务完成应答；异终端零请求，临时文件及目录清理。丢包、失配应答、权限与重复处理在各自真实入口验证。 |
+| Supervisor 到营销 Agent | `SupervisedPublicationLocalRehearsalTest` 启动独立进程，使用官方 A2A 签名 HTTPS 和实际 Marketing 执行器；只在明确确认后投递，扫码仅恢复登录，重试不重复，模糊结果走原尝试核实。此联验用受控渠道端口，上一步正式适配测试使用受控 MCP 应答，未合并成生产环境。 |
+
+复跑用 Java 17。先用同一新的测试标识（例如 `pub41`），分别跑：
+
+```bash
+mvn -s .mvn-settings.xml -pl marketing-content-service -am test -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dtest=LocalDraftProviderClasspathTest,MarketingMcpToolsTest,MarketingRpcReferenceConfigurationTest,DepartmentPublicationAuthorityTest,DepartmentPublicationWorkflowTest,DepartmentPublicationDeliveryLedgerTest,XiaohongshuProtocolParserTest,XiaohongshuLoginTransportTest,XiaohongshuHttpsExchangeTest \
+  -DlocalDraftRehearsalId=pub41
+mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dtest=SupervisedPublicationLocalRehearsalTest,SupervisedPublicationHttpBoundaryTest,SupervisedPublicationCoordinatorTest,SupervisedPublicationResendTest \
+  -DlocalPublicationRehearsalId=pub41
+```
+
+这是 4.1 的后端注册和适配验收；不代表实际小红书账号、现场扫码点击、真实发帖或目标 Studio 验收，不勾 4.4 或 5.2。
