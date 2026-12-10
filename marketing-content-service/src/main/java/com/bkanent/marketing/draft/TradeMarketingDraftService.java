@@ -123,9 +123,73 @@ public class TradeMarketingDraftService {
                 && origin.contentHash() != null && origin.contentHash().matches("[a-f0-9]{64}");
     }
 
+    DraftView fromSaleShowcaseWorkflow(SaleOrigin origin, String originalRunId, String requestId,
+                                           com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {
+        if (!validSaleOrigin(origin) || originalRunId == null || requestId == null
+                || !originalRunId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+                || !requestId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) throw invalid();
+        Runnable authorize = () -> {
+            if (!WRITE.equals(lease.requireDelegatedOperation())
+                    || lease.authorizationContext().allowedOperations().contains("listing.read.all")) throw denied();
+            lease.requireOperation("listing.read");
+        };
+        authorize.run();
+        long actor = Long.parseLong(lease.authorizationContext().actorId());
+        // 业务键只绑定本次明确动作和原修订；挂牌后来换版或办结，同键回读仍返回原私稿。
+        String key = "showcase:" + digest(requestId);
+        byte[] hash = bytes(digest(String.join("\n", "supervised-showcase:v1", originalRunId,
+                origin.contentId(), origin.revision().toString(), origin.contentHash())));
+        var previous = byRequest(actor, key);
+        if (previous != null) return replay(previous, hash, authorize);
+        try {
+            var listing = workflowSaleListing(origin, actor);
+            var candidate = candidates.findWorkflowShowcase(listing, lease);
+            if (candidate != null) {
+                return save(new SaveRequest(key, null, 0L, candidate), origin, null, actor, authorize,
+                        exact -> candidates.checkWorkflowShowcase(exact, lease), hash);
+            }
+            authorize.run();
+            var committed = byRequest(actor, key);
+            if (committed != null) return replay(committed, hash, authorize);
+            verifySaleOrigin(origin, listing, actor, false);
+            return null;
+        } catch (RagException | AuthzException failure) {
+            var committed = byRequest(actor, key);
+            if (committed != null) return replay(committed, hash, authorize);
+            throw failure;
+        }
+    }
+
+    private ListingRef workflowSaleListing(SaleOrigin origin, long actor) {
+        long head = readSaleHead(origin, actor, false);
+        if (head != origin.revision()) throw conflict();
+        var refs = jdbc.query("""
+                SELECT draft_json FROM marketing_workflow_draft_revision
+                WHERE content_id=? AND revision_no=? AND content_hash=?
+                """, (r, n) -> {
+            try {
+                var ref = mapper.readTree(r.getString(1)).at("/listingSnapshot/listingRef");
+                return new ListingRef(ref.path("sourceSystem").asText(), ref.path("sourceId").asText());
+            } catch (JsonProcessingException | IllegalArgumentException malformed) {
+                throw conflict();
+            }
+        }, origin.contentId(), origin.revision(), origin.contentHash());
+        if (refs.size() != 1) throw conflict();
+        var ref = refs.get(0);
+        verifySaleRevision(origin, ref, head, false);
+        return ref;
+    }
+
     private DraftView save(SaveRequest input, SaleOrigin origin, CorrectionContext remediation) {
-        var correction = remediation == null ? null : remediation.source();
         long actor = actor();
+        return save(input, origin, remediation, actor, () -> ensureActor(actor), this::checkCandidate, null);
+    }
+
+    private DraftView save(SaveRequest input, SaleOrigin origin, CorrectionContext remediation, long actor,
+                           Runnable authorize, java.util.function.Function<ListingMarketingCandidateCheckInput,
+                           ListingMarketingCandidatePage.Item> verifySource, byte[] commandHash) {
+        authorize.run();
+        var correction = remediation == null ? null : remediation.source();
         if (input == null || input.candidate() == null || !validRequestId(input.requestId()) || input.expectedRevision() == null
                 || input.expectedRevision() == Long.MAX_VALUE
                 || (input.draftId() == null ? input.expectedRevision() != 0
@@ -146,10 +210,10 @@ public class TradeMarketingDraftService {
             requestMaterial = String.join("\n", requestMaterial, "after-image-finding", correction.origin().packetId(),
                     correction.origin().findingId(), correction.digest());
         }
-        byte[] hash = bytes(digest(requestMaterial));
+        byte[] hash = commandHash == null ? bytes(digest(requestMaterial)) : commandHash;
         var observed = input.draftId() == null ? null : readHead(input.draftId(), actor, false);
         var previous = byRequest(actor, input.requestId());
-        if (previous != null) return replay(previous, hash, actor);
+        if (previous != null) return replay(previous, hash, authorize);
         if (observed != null) {
             ensureEditable(observed, input);
             if (observed.revision() != input.expectedRevision()) throw conflict();
@@ -159,13 +223,13 @@ public class TradeMarketingDraftService {
 
         try {
             // Network evidence must be obtained before taking a draft database lock. Only a private draft results.
-            var checked = checkCandidate(exact);
+            var checked = verifySource.apply(exact);
             return Objects.requireNonNull(transaction.execute(tx -> {
-                ensureActor(actor);
+                authorize.run();
                 var head = input.draftId() == null ? null : readHead(input.draftId(), actor, true);
                 Long saleHead = origin == null ? null : readSaleHead(origin, actor, true);
                 var repeated = byRequest(actor, input.requestId());
-                if (repeated != null) return replay(repeated, hash, actor);
+                if (repeated != null) return replay(repeated, hash, authorize);
                 if (origin != null) verifySaleRevision(origin, exact.listingRef(), saleHead, true);
                 if (head != null) {
                     ensureEditable(head, input);
@@ -218,13 +282,13 @@ public class TradeMarketingDraftService {
                             """, id, revision, actor, correction.origin().packetId(), correction.origin().findingId(),
                             correction.origin().revision());
                 }
-                ensureActor(actor);
-                return read(id, revision);
+                authorize.run();
+                return readOwn(id, revision, actor, authorize);
             }));
         } catch (DuplicateKeyException | RagException | AuthzException failure) {
             // A first-save loser or interrupted authority check may now have a matching original receipt.
             var committed = byRequest(actor, input.requestId());
-            if (committed != null) return replay(committed, hash, actor);
+            if (committed != null) return replay(committed, hash, authorize);
             if (failure instanceof DuplicateKeyException) throw conflict();
             throw failure;
         }
@@ -640,8 +704,8 @@ public class TradeMarketingDraftService {
                 HexFormat.of().formatHex(r.getBytes(10)), Instant.ofEpochMilli(r.getLong(11)), "DRAFT", false, origin, correction), r.getBytes(12));
     }
 
-    private static DraftView replay(Stored stored, byte[] hash, long actor) {
-        ensureActor(actor);
+    private static DraftView replay(Stored stored, byte[] hash, Runnable authorize) {
+        authorize.run();
         if (!MessageDigest.isEqual(hash, stored.requestHash())) throw conflict();
         return stored.view();
     }

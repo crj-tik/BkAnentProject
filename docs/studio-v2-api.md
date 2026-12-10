@@ -153,6 +153,14 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 结果包含原运行、原修订及精确关联的转换稿。当前纯文案审核单独标 `tradeReviewId`；上一版的审核只列历史状态，不能代替新稿的待审、决定或发布许可。原工作和转换稿都不写入，不生成或恢复审批。尚未关联真实 Studio 页面。
 
+### 从原审核任务继续做签约样板
+
+当本人在售稿确认因当前房源不可选失败时，原工作结果可包含 `failure.showcaseCommand`，其中有 `path`、原审核回执的 `sourceRequestId`，以及 `requiresExplicitChoice=true`。这是用户可主动选择的确切命令，**不代表已核实签约，也不能由页面自动执行**。普通保存失败或房源依赖失败不给该命令。
+
+用户选「核对并继续做样板」后，请求 `POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/showcase`，提交 `{requestId,sourceRequestId}`。只认本人原工作里已完成的审核失败回执，不传房源、原稿 ID、摘要或正文。普通下架或尚无样板资格返回 `NO_SHOWCASE` 和 `SELECT_REPLACEMENT_LISTING` 且不落稿，不应自动重试；按原流程让用户选一套本人仍在售的房源。依赖异常返回 503，保持未推进，不当作普通下架。
+
+`SHOWCASE_DRAFT_SAVED` 带 `SUBMIT_REVIEW` 和私稿 `draftId,revision,contentDigest`。显示该新稿并等待经纪人明确送审；不得继承在售文案、图片、旧审批或发布资格。响应丢失可重用原动作 `requestId` 找回同一稿，不能拿该请求号改作另一原任务；成功后重新打开原任务也可查到该转换稿。尚未接入真实 Studio 页面。
+
 ## 签约样板与成交案例：本人待审（Marketing V2）
 
 后端已实现，尚未在前端仓库接入。浏览器通过 Gateway 对 `GET /marketing/drafts/v2/trade/reviews/pending?page=1&pageSize=20` 发起认证请求，不转发 Agent 服务签发的上下文。只列原作者自己的当前、已送审且尚无决定的纯文案；需要 `marketing.draft.write.own`、`marketing.draft.review.own` 与房源读取。使用独立的 `TRADE_DRAFT_TEXT_REVIEW` 类型，不把它并进旧 `/agent/studio/v1/marketing-draft-approvals` 的通用待审批 ID。

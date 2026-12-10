@@ -118,6 +118,11 @@ class LocalDraftMarketingFixture {
                       (draft_id,actor_user_id,legacy_content_id,legacy_revision,legacy_hash)
                     VALUES (?,42,?,1,?)
                     """, id, original, originalHash);
+            if (java.nio.file.Files.isRegularFile(work.getParent().resolve("trade-rpc-port"))) {
+                seedSaleSource(jdbc, "mwd-33333333-3333-4333-8333-333333333333", "c".repeat(64), 11);
+                seedSaleSource(jdbc, "mwd-44444444-4444-4444-8444-444444444444", "e".repeat(64), 13);
+                seedSaleSource(jdbc, "mwd-77777777-7777-4777-8777-777777777777", "f".repeat(64), 11);
+            }
             java.nio.file.Files.writeString(work.resolve("trade-draft-input.json"), new ObjectMapper().createObjectNode()
                     .put("draftId", id).put("contentDigest", digest).put("reviewId", review)
                     .put("packetId", packet).put("previewSha256", labeled.sha256())
@@ -126,11 +131,64 @@ class LocalDraftMarketingFixture {
         return jdbc;
     }
 
+    private static void seedSaleSource(JdbcTemplate jdbc, String content, String hash, int listing) {
+        var json = new ObjectMapper();
+        var draft = json.createObjectNode().put("body", "这套房还在出售并接受带看");
+        draft.putObject("listingSnapshot").put("status", "ON_SALE").putObject("listingRef")
+                .put("sourceSystem", "legacy-local").put("sourceId", Integer.toString(listing));
+        jdbc.update("INSERT INTO marketing_workflow_draft(content_id,owner_user_id,current_revision) VALUES (?,123,1)", content);
+        jdbc.update("INSERT INTO marketing_workflow_draft_revision VALUES (?,1,?,?,?,CURRENT_TIMESTAMP)", content, hash,
+                draft.toString(), json.createObjectNode().put("listingId", Integer.toString(listing))
+                        .put("listingStatus", "ON_SALE").toString());
+    }
+
     @Bean
     com.bkanent.marketing.draft.TradeMarketingDraftService rehearsalTradeDraft(JdbcTemplate jdbc,
-            DataSourceTransactionManager tx, ObjectMapper json) {
-        return new com.bkanent.marketing.draft.TradeMarketingDraftService(jdbc,tx,
-                mock(com.bkanent.marketing.service.MarketingCandidateReadClient.class),json);
+            DataSourceTransactionManager tx, ObjectMapper json, @Qualifier("rehearsalWork") Path work) throws Exception {
+        var parent = work.getParent();
+        var portFile = parent.resolve("trade-rpc-port");
+        if (!java.nio.file.Files.exists(portFile)) {
+            return new com.bkanent.marketing.draft.TradeMarketingDraftService(jdbc, tx,
+                    mock(com.bkanent.marketing.service.MarketingCandidateReadClient.class), json);
+        }
+        int port = Integer.parseInt(java.nio.file.Files.readString(portFile));
+        var client = java.net.http.HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(2)).build();
+        var base = java.net.URI.create("http://127.0.0.1:" + port);
+        var fence = java.nio.file.Files.readString(parent.resolve("trade-rpc-fence"));
+        var rpc = mock(com.bkanent.common.rpc.ListingBusinessSourceRpcService.class);
+        org.mockito.Mockito.when(rpc.marketingCandidates(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(call -> tradeAuthority(client, base, fence, json, "/candidates",
+                        call.getArgument(0), call.getArgument(1), com.bkanent.common.listing.ListingMarketingCandidatePage.class));
+        org.mockito.Mockito.when(rpc.checkMarketingCandidate(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(call -> tradeAuthority(client, base, fence, json, "/check",
+                        call.getArgument(0), call.getArgument(1), com.bkanent.common.listing.ListingMarketingCandidatePage.Item.class));
+        var candidates = new com.bkanent.marketing.service.MarketingCandidateReadClient("trade-key",
+                java.nio.file.Files.readString(parent.resolve("trade-rpc-secret")));
+        org.springframework.test.util.ReflectionTestUtils.setField(candidates, "listings", rpc);
+        return new com.bkanent.marketing.draft.TradeMarketingDraftService(jdbc, tx, candidates, json);
+    }
+
+    private static <T> T tradeAuthority(java.net.http.HttpClient client, java.net.URI base, String fence,
+                                         ObjectMapper json, String path, Object request, Object envelope, Class<T> type) throws Exception {
+        // 只适配隔离进程之间的测试传输，不改 DTO、签名、授权或权威业务答复。
+        org.junit.jupiter.api.Assertions.assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+        var wire = java.net.http.HttpRequest.newBuilder(base.resolve(path)).timeout(java.time.Duration.ofSeconds(7))
+                .header("X-Trade-Rehearsal", fence).POST(java.net.http.HttpRequest.BodyPublishers.ofString(
+                        json.writeValueAsString(java.util.Map.of("request", request, "envelope", envelope)))).build();
+        java.net.http.HttpResponse<String> response;
+        try {
+            response = client.send(wire, java.net.http.HttpResponse.BodyHandlers.ofString());
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        } catch (java.io.IOException failure) {
+            throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        if (response.statusCode() == 422) throw new com.bkanent.common.rag.RagException(
+                com.bkanent.common.rag.RagErrorCode.valueOf(json.readTree(response.body()).path("error").asText()));
+        if (response.statusCode() != 200) throw new com.bkanent.common.rag.RagException(
+                com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        return json.readValue(response.body(), type);
     }
 
     @Bean
@@ -179,6 +237,15 @@ class LocalDraftMarketingFixture {
                     throw new java.io.UncheckedIOException(failure);
                 }
             });
+            if (jdbc.queryForObject("SELECT COUNT(*) FROM marketing_workflow_draft WHERE owner_user_id=123", Integer.class) > 0) {
+                evidence.put("showcaseWrites", jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM marketing_trade_draft_revision WHERE actor_user_id=123", Integer.class));
+                evidence.put("showcaseApprovals", jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM marketing_trade_draft_review WHERE actor_user_id=123", Integer.class));
+                var saved = evidence.putArray("showcases");
+                jdbc.query("SELECT draft_id,title,body FROM marketing_trade_draft_revision WHERE actor_user_id=123 ORDER BY draft_id",
+                        row -> { saved.addObject().put("draftId", row.getString(1)).put("title", row.getString(2)).put("body", row.getString(3)); });
+            }
             return evidence;
         };
     }

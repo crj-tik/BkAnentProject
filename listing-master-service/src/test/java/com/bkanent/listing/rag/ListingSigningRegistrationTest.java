@@ -2515,6 +2515,12 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         jdbc.update("UPDATE listing_info SET owner_user_id=999 WHERE id=12");
     }
 
+    void seedOrdinaryDelistForTradeRehearsal() {
+        // 单独一套普通下架的合成房，无签约或成交事实。
+        insert(13);
+        assertEquals(1, jdbc.update("UPDATE listing_info SET status='OFFLINE',version=version+1 WHERE id=13"));
+    }
+
     void clearTradeCandidatePaging() {
         assertEquals(2, jdbc.update("DELETE FROM listing_info WHERE id IN (12,13)"));
     }

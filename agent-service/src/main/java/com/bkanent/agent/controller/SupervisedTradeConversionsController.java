@@ -30,7 +30,7 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.UUID;
 
-/** 以本人原在售工作的已保存草稿查转换记录，不重新执行原工作。 */
+/** 以本人原在售工作的已保存草稿查转换记录，或明确另存样板。 */
 @RestController
 public final class SupervisedTradeConversionsController {
     private static final String WRITE = "marketing.draft.write.own";
@@ -101,6 +101,52 @@ public final class SupervisedTradeConversionsController {
                 .put("page", page).put("pageSize", pageSize).put("sourceCurrent", pageResult.path("sourceCurrent").booleanValue())
                 .put("hasMore", pageResult.path("hasMore").booleanValue());
         view.set("items", pageResult.path("items"));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(view));
+    }
+
+    @PostMapping(value = "/agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/showcase",
+            consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<JsonNode>> createShowcase(HttpServletRequest request,
+            @PathVariable(name = "runId") String runId, @RequestBody byte[] raw) throws IOException {
+        var entry = AgentAuthorizationScope.fromRequest(request);
+        String actor = entry.requireActor(null);
+        SupervisedDraftHttp.id(runId);
+        var input = reader.<JsonNode>readValue(raw);
+        if (input == null || !input.isObject() || input.size() != 2 || !input.path("requestId").isTextual()
+                || !input.path("sourceRequestId").isTextual()) throw new IllegalArgumentException("Invalid showcase command");
+        String requestId = SupervisedDraftHttp.id(input.path("requestId").textValue());
+        String source = SupervisedDraftHttp.id(input.path("sourceRequestId").textValue());
+        entry.session().requirePermission(WRITE);
+        entry.session().requirePermission(LISTING);
+        var origin = drafts.tradeShowcaseOrigin(actor, runId, source);
+        if (origin == null) return failure(404, "DRAFT_SHOWCASE_SOURCE_NOT_FOUND");
+        ownership.assertOwned(origin.sessionId(), actor);
+        try {
+            governance.assertRateLimit("supervisor.tasks", new SupervisorTaskRequest(origin.sessionId(), actor,
+                    requestId, null, null, Map.of(), "studio", false));
+        } catch (IllegalStateException failure) {
+            if (!"rate limit exceeded for supervisor.tasks".equals(failure.getMessage())) throw failure;
+            return failure(429, "DRAFT_RATE_LIMITED");
+        }
+        // 只有经纪人显式调用才另存，使用原审核失败回执内的确切草稿，不接受客户端房源或文案。
+        var command = mapper.createObjectNode().put("type", "CREATE_SALE_SHOWCASE").put("originalRunId", runId)
+                .put("sourceRequestId", source).put("contentId", origin.contentId()).put("revision", origin.revision())
+                .put("contentHash", origin.contentHash());
+        execution.bindSupervisedDraft(actor, "sale-showcase-" + UUID.randomUUID(), origin.sessionId(), requestId, command, WRITE);
+        var saved = transport.createSaleShowcase(runId, requestId, origin.contentId(), origin.revision(), origin.contentHash());
+        if (!origin.equals(drafts.tradeShowcaseOrigin(actor, runId, source))) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        ownership.assertOwned(origin.sessionId(), actor);
+        entry.session().requirePermission(WRITE);
+        entry.session().requirePermission(LISTING);
+        var view = mapper.createObjectNode().put("originalRunId", runId).put("originalRevision", origin.revision())
+                .put("state", saved.path("state").textValue());
+        if (saved.has("draft")) {
+            view.put("nextAction", "SUBMIT_REVIEW").set("draft", saved.path("draft"));
+        } else {
+            view.put("nextAction", "SELECT_REPLACEMENT_LISTING");
+        }
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(view));
     }
 

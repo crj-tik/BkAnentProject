@@ -41,6 +41,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
             var generator = KeyPairGenerator.getInstance("Ed25519");
             processes.keys(generator.generateKeyPair(), generator.generateKeyPair());
             processes.provider("listing", "listing-master-service", id);
+            processes.tradeAuthority();
             processes.provider("marketing", "marketing-content-service", id);
             var agent = processes.runAgent(Driver.class.getName());
             boolean done = agent.waitFor(75, TimeUnit.SECONDS);
@@ -49,7 +50,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                     .isTrue();
             assertThat(processes.log("agent")).contains("TRADE_PREFLIGHT_SIGNED_TWO_PROVIDERS_OK",
                     "TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK", "TRADE_PENDING_IMAGE_SIGNED_READ_ONLY_OK",
-                    "TRADE_CONVERSION_SIGNED_ORIGINAL_RUN_OK");
+                    "TRADE_CONVERSION_SIGNED_ORIGINAL_RUN_OK", "TRADE_SHOWCASE_WRITE_FROM_ORIGINAL_RUN_OK");
         }
     }
 
@@ -158,6 +159,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                         .isInstanceOfSatisfying(AuthzException.class, ex -> assertThat(ex.code()).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT));
             }
             System.out.println("TRADE_PREFLIGHT_SIGNED_TWO_PROVIDERS_OK");
+            writeShowcase(keys, mapper, work, reviewTransport);
         }
 
         private static void checkOriginalRun(KeyPair keys, ObjectMapper mapper, com.fasterxml.jackson.databind.JsonNode stored,
@@ -222,6 +224,140 @@ class SupervisedTradeSourceLocalRehearsalTest {
             } finally {
                 db.shutdown();
             }
+        }
+
+        private static void writeShowcase(KeyPair keys, ObjectMapper json, Path work, SupervisedWorkflowTransport transport)
+                throws Exception {
+            var db = new org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder().generateUniqueName(true)
+                    .setType(org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType.H2)
+                    .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+            try {
+                var jdbc = new org.springframework.jdbc.core.JdbcTemplate(db);
+                var tx = new org.springframework.jdbc.datasource.DataSourceTransactionManager(db);
+                var store = new SupervisedDraftStore(jdbc, json, tx);
+                var coordinator = new SupervisedDraftCoordinator(store, new com.bkanent.agent.orchestration.OrchestrationStore(jdbc, json),
+                        json, transport, org.mockito.Mockito.mock(com.bkanent.agent.stream.SessionStreamService.class));
+                String session = "sale-showcase-session";
+                String sourceRequest = "original-approval-click";
+                seedFailure(json, store, "signed-sale", session, sourceRequest, "33333333-3333-4333-8333-333333333333",
+                        "c", "DRAFT_LISTING_UNAVAILABLE");
+                seedFailure(json, store, "ordinary-delist", session, sourceRequest, "44444444-4444-4444-8444-444444444444",
+                        "e", "DRAFT_LISTING_UNAVAILABLE");
+                seedFailure(json, store, "same-house-other-copy", session, sourceRequest, "77777777-7777-4777-8777-777777777777",
+                        "f", "DRAFT_LISTING_UNAVAILABLE");
+                seedFailure(json, store, "source-failure", session, sourceRequest, "33333333-3333-4333-8333-333333333333",
+                        "c", "DRAFT_LISTING_SOURCE_FAILED");
+                var binding = org.mockito.Mockito.mock(com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.class);
+                var ownership = org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorSessionOwnershipService.class);
+                var gov = org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorGovernanceService.class);
+                var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                        new com.bkanent.agent.controller.SupervisedTradeConversionsController(coordinator, binding, ownership,
+                                gov, transport, json)).build();
+                var owner = new LocalDraftBoundAuthorization(keys, "123", session, OPS, Map.of("BROKER", 41L));
+                var other = new LocalDraftBoundAuthorization(keys, "999", session, OPS, Map.of("BROKER", 41L));
+                control(work, "/seed-ordinary-delist");
+                String route = showcaseRoute("signed-sale");
+                var explicit = json.createObjectNode().put("requestId", "choose-showcase").put("sourceRequestId", sourceRequest);
+                try (var ignored = owner.open("showcase-before", "before", "a".repeat(64))) {
+                    var waiting = explicit.deepCopy().put("requestId", "before-approval");
+                    var noSigning = readConversion(mvc, route, waiting.toString());
+                    assertThat(noSigning.getStatus()).isEqualTo(200);
+                    assertThat(json.readTree(noSigning.getContentAsString()).at("/data/state").asText()).isEqualTo("NO_SHOWCASE");
+                    var ordinary = readConversion(mvc, showcaseRoute("ordinary-delist"), waiting.toString());
+                    assertThat(ordinary.getStatus()).isEqualTo(200);
+                    var unavailable = json.readTree(ordinary.getContentAsString()).path("data");
+                    assertThat(unavailable.path("state").asText()).isEqualTo("NO_SHOWCASE");
+                    assertThat(unavailable.path("nextAction").asText()).isEqualTo("SELECT_REPLACEMENT_LISTING");
+                    assertThat(unavailable.has("draft")).isFalse();
+                    assertThat(readConversion(mvc, showcaseRoute("source-failure"), waiting.toString()).getStatus()).isEqualTo(404);
+                    assertThat(readConversion(mvc, route, explicit.deepCopy().put("sourceRequestId", "not-in-this-run")
+                            .toString()).getStatus()).isEqualTo(404);
+                    assertThat(readConversion(mvc, route, explicit.deepCopy().put("body", "仍可购买")
+                            .toString()).getStatus()).isEqualTo(400);
+                }
+                control(work, "/approve");
+                String firstBody;
+                try (var ignored = owner.open("showcase-after", "after", "b".repeat(64))) {
+                    var saved = readConversion(mvc, route, explicit.toString());
+                    assertThat(saved.getStatus()).as("save: %s", saved.getContentAsString()).isEqualTo(200);
+                    firstBody = saved.getContentAsString();
+                    var data = json.readTree(firstBody).path("data");
+                    assertThat(data.path("state").asText()).isEqualTo("SHOWCASE_DRAFT_SAVED");
+                    assertThat(data.path("nextAction").asText()).isEqualTo("SUBMIT_REVIEW");
+                    assertThat(data.path("originalRunId").asText()).isEqualTo("signed-sale");
+                    assertThat(data.at("/draft/draftId").asText()).startsWith("mtd-");
+                    assertThat(data.at("/draft/revision").asInt()).isEqualTo(1);
+                    assertThat(firstBody).doesNotContain("approvalId", "reviewId", "listingRef");
+                    assertThat(readConversion(mvc, route, explicit.toString()).getContentAsString()).isEqualTo(firstBody);
+                    var refresh = readConversion(mvc, route.substring(0, route.length() - "/showcase".length()),
+                            json.createObjectNode().put("requestId", "read-new-showcase").put("sourceRequestId", sourceRequest)
+                                    .put("page", 1).put("pageSize", 20).toString());
+                    assertThat(refresh.getStatus()).isEqualTo(200);
+                    var found = json.readTree(refresh.getContentAsString()).at("/data/items/0");
+                    assertThat(found.path("draftId")).isEqualTo(data.at("/draft/draftId"));
+                    assertThat(found.path("status").asText()).isEqualTo("DRAFT");
+                    assertThat(found.has("tradeReviewId")).isFalse();
+                    assertThat(readConversion(mvc, showcaseRoute("same-house-other-copy"), explicit.toString()).getStatus()).isEqualTo(409);
+                    org.mockito.Mockito.verify(ownership, org.mockito.Mockito.atLeastOnce()).assertOwned(session, "123");
+                }
+                try (var ignored = other.open("showcase-other", "other", "c".repeat(64))) {
+                    assertThat(readConversion(mvc, route, explicit.toString()).getStatus()).isEqualTo(404);
+                    assertThatThrownBy(() -> transport.createSaleShowcase("signed-sale", "choose-showcase",
+                            "mwd-33333333-3333-4333-8333-333333333333", 1, "c".repeat(64)))
+                            .isInstanceOfSatisfying(AuthzException.class, ex -> assertThat(ex.code()).isEqualTo(AuthzErrorCode.PERMISSION_DENIED));
+                }
+                var readOnly = new LocalDraftBoundAuthorization(keys, "123", session, List.of("listing.read"), Map.of("BROKER", 41L));
+                try (var ignored = readOnly.open("showcase-read-only", "denied", "e".repeat(64))) {
+                    assertThat(readConversion(mvc, route, explicit.toString()).getStatus()).isEqualTo(403);
+                }
+                control(work, "/stop");
+                try (var ignored = owner.open("showcase-replay", "replay", "d".repeat(64))) {
+                    assertThat(readConversion(mvc, route, explicit.toString()).getContentAsString()).isEqualTo(firstBody);
+                    var failure = readConversion(mvc, route, explicit.deepCopy().put("requestId", "fresh-write-source-down").toString());
+                    assertThat(failure.getStatus()).isEqualTo(503);
+                    assertThat(failure.getContentAsString()).doesNotContain("SHOWCASE_DRAFT_SAVED", "NO_SHOWCASE");
+                }
+                var evidence = json.readTree(Files.readString(work.resolve("marketing/evidence.json")));
+                assertThat(evidence.path("showcaseWrites").intValue()).isEqualTo(1);
+                assertThat(evidence.path("showcaseApprovals").intValue()).isZero();
+                assertThat(evidence.at("/showcases/0/body").asText()).contains("不作为在售房对外宣传")
+                        .doesNotContain("这套房还在出售");
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_supervised_draft_command", Long.class)).isEqualTo(4L);
+                assertThat(store.find("123", "signed-sale", false).state().failure().path("code").asText())
+                        .isEqualTo("DRAFT_LISTING_UNAVAILABLE");
+                System.out.println("TRADE_SHOWCASE_WRITE_FROM_ORIGINAL_RUN_OK");
+            } finally {
+                db.shutdown();
+            }
+        }
+
+        private static void seedFailure(ObjectMapper mapper, SupervisedDraftStore store, String run, String session,
+                                        String sourceRequest, String uuid, String digest, String reason) {
+            var draft = mapper.createObjectNode();
+            draft.putObject("ref").put("contentId", "mwd-" + uuid).put("revision", 1).put("contentHash", digest.repeat(64));
+            var failed = mapper.createObjectNode().put("status", "FAILED");
+            failed.set("draft", draft);
+            failed.putObject("failure").put("code", reason);
+            var state = new SupervisedDraftStore.State("FAILED", draft, failed.path("failure"), null, null, null, null, null, null, null);
+            long now = System.currentTimeMillis();
+            store.register(run, "123", session, now);
+            store.insertReceipt(run, sourceRequest, "0".repeat(64), "marketing.draft.review.own");
+            store.claim(store.find("123", run, false), sourceRequest, state, "seed-review", now + 30_000, now);
+            store.finish(run, sourceRequest, "seed-review", state, failed, null, now);
+        }
+
+        private static String showcaseRoute(String run) {
+            return "/agent/supervisor/marketing-draft-runs/" + run + "/trade-conversions/showcase";
+        }
+
+        private static void control(Path directory, String path) throws Exception {
+            int port = Integer.parseInt(Files.readString(directory.resolve("trade-rpc-port")));
+            var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + port + path))
+                    .header("X-Trade-Rehearsal", Files.readString(directory.resolve("trade-rpc-fence")))
+                    .timeout(java.time.Duration.ofSeconds(8))
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{}")).build();
+            var response = java.net.http.HttpClient.newHttpClient().send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).as("fixture %s: %s", path, response.body()).isEqualTo(200);
         }
 
         private static org.springframework.mock.web.MockHttpServletResponse readConversion(

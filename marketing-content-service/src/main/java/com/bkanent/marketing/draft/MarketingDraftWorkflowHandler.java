@@ -32,6 +32,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String TRADE_SOURCE = "marketing.trade-draft.source.read";
     static final String TRADE_REVIEW_READ = "marketing.trade-draft.pending-review.read";
     static final String TRADE_IMAGE_REVIEW_READ = "marketing.trade-draft.pending-image-review.read";
+    static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
     static final String TRADE_CONVERSION_READ = "marketing.trade-draft.sale-conversions.read";
     static final String WRITE = "marketing.draft.write.own";
     static final String REVIEW = "marketing.draft.review.own";
@@ -94,6 +95,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         JsonNode request = mapper.valueToTree(data.getData());
         try {
             String action = request.path("action").textValue();
+            if (SALE_SHOWCASE_CREATE.equals(action)) return createShowcase(request);
             return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) || TRADE_IMAGE_REVIEW_READ.equals(action) || TRADE_CONVERSION_READ.equals(action)
                     ? readTrade(request, action) : dispatch(request);
         } catch (AuthzException failure) {
@@ -101,6 +103,51 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         } catch (IllegalArgumentException failure) {
             throw invalidRequest();
         }
+    }
+
+    private JsonNode createShowcase(JsonNode request) {
+        String action = SALE_SHOWCASE_CREATE;
+        contracts.validateRequest(AGENT, action, VERSION, request);
+        var result = mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "RESULT")
+                .put("messageId", java.util.UUID.randomUUID().toString()).put("workflowId", request.path("workflowId").textValue())
+                .put("inReplyTo", request.path("messageId").textValue()).put("sourceAgent", AGENT)
+                .put("targetAgent", "supervisor").put("action", action).put("contractVersion", VERSION)
+                .put("sentAt", java.time.Instant.now().toString()).put("status", "SUCCEEDED");
+        try {
+            if (trade == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            var lease = A2aCredentialContext.required();
+            if (!WRITE.equals(lease.requireDelegatedOperation())) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            if (!request.path("workflowId").textValue().equals(lease.authorizationContext().runId())) {
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            }
+            var command = request.path("payload");
+            var origin = command.path("origin");
+            var exact = new TradeMarketingDraftService.SaleOrigin(origin.path("contentId").textValue(),
+                    origin.path("revision").longValue(), origin.path("contentHash").textValue());
+            var draft = trade.fromSaleShowcaseWorkflow(exact, command.path("originalRunId").textValue(),
+                    command.path("requestId").textValue(), lease);
+            var payload = result.putObject("payload");
+            payload.set("command", command.deepCopy());
+            payload.put("state", draft == null ? "NO_SHOWCASE" : "SHOWCASE_DRAFT_SAVED");
+            if (draft != null) {
+                // 只回私稿引用，不产生送审、旧审批或发布凭证。
+                payload.putObject("draft").put("draftId", draft.draftId()).put("revision", draft.revision())
+                        .put("contentDigest", draft.contentDigest());
+            }
+        } catch (AuthzException failure) {
+            showcaseFailure(result, failure.code().name());
+        } catch (com.bkanent.common.rag.RagException failure) {
+            showcaseFailure(result, failure.code().name());
+        } catch (org.springframework.dao.DataAccessException failure) {
+            showcaseFailure(result, "DEPENDENCY_UNAVAILABLE");
+        }
+        contracts.validateResponse(AGENT, action, VERSION, request, result);
+        return result;
+    }
+
+    private static void showcaseFailure(com.fasterxml.jackson.databind.node.ObjectNode result, String code) {
+        result.put("status", "FAILED").putObject("payload").put("code", code)
+                .put("message", "Showcase could not be saved").put("recovery", "NONE");
     }
 
     private JsonNode readTrade(JsonNode request, String action) {

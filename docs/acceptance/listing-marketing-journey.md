@@ -87,12 +87,12 @@ bash scripts/verification/run-trade-marketing-rehearsal.sh -s .mvn-settings.xml
 | --- | --- |
 | 原稿退回、按原版本回读、改稿重审 | `TradeMarketingDraftHttpTest` 的隔离网关验收拒绝无权决定，只有本人按准确版本读取退回理由；同键重试返回原决定。新稿用不同审核号，原退回留在原版本。 |
 | 签约审核后新建或用原在售稿另存样板 | 同房源的签名隔离联验先读在售事实，再由实际 Listing 签约审核批准。新建和原稿另存均使用本房真实样板依据。另存经 Gateway，转换来源指向原修订；输入仍声称在售的正文拒绝，样板固定文案不能约看，原稿、旧审核租约不变；显式送审生成独立待审。旧在售稿在此用例用隔离历史夹具，不把 SQL 写入说成 Studio 经办。 |
-| 原 Supervisor 任务续作 | 签名 `trade-conversions` 已可找回本人原在售运行准确修订的转换稿，且不带旧批准。**待完成**：原在售审核遇到签约获批时，目前通用失败仍是不可用；未从原运行提供确切的样板续作行动，再由经纪人明确另存。不能以独立营销写入口和事后查回代替这个环节。 |
+| 原 Supervisor 任务续作 | 审核遇到来源不可选时返回仅可由本人显式选择的 `showcaseCommand`，不是资格承诺。独立签名写动作读原审核回执里的同一原稿，经 Marketing 签名 RPC 查实际 Listing 签约及点核；只有获批后另存非在售样板。同键重放只返回同一私稿，另一同房工作不能复用；普通下架零写，依赖失联时新操作返回 503，已落账可回读。新稿从原任务查得到，无审核，须经纪人另行送审。 |
 | 调价改稿、知情沿用与提醒审计 | 上面的同房源联验读回实际两个价格、保留原稿及审批使用的权威价。 `MarketingDraftWorkflowTest#updateCreatesImmutableRevisionAndRequiresNewApprovalWhileReturnKeepsRefEditable` 覆盖调价改稿形成同稿新版、旧稿不可重提。 |
 | 普通下架换房 | 上面的签名三进程联验确认另一本人实际在售房可以在同一工作替换，外人房拒绝；新提交才可审批，同一旧决定重放不能复活。 |
 | 来源不可用、等待中再次调价、旧批准 | `MarketingDraftWorkflowTest#changedFactsUnavailableAndTransportFailureDoNotApprove` 验证无来源与故障均零批准，原修订仍保留。 `changedPriceIsRecheckedKeepRecordsBothPricesAndIgnoresStaleChallenge` 验证再次调价发新提醒、旧动作无效，新旧价及知情决定进审计。交易稿独立签名预检及实际送审均核当前版本、用途和交易事实，旧依据不能新增审核。 |
 
-3.2 整项保持未勾；未验 Studio 浏览器、目标服务发现和真实渠道。
+`scripts/verification/run-trade-source-preflight.sh` 以隔离 Agent HTTP、Marketing 官方签名 A2A 和真实 Listing 授权提供方验写入，要求子进程产生 `TRADE_SHOWCASE_WRITE_FROM_ORIGINAL_RUN_OK`。正反例用已保存的合成历史回执和隔离 Listing 真正签约批准；上面的三进程验收另证明原审核在实际不可选结果中产生确切动作入口，保存失败不误给入口。仅验后端，未接 Studio 浏览器、目标服务发现或真实渠道。
 
 ### 样板退回后转案例（3.2／3.3 后端切片）
 

@@ -231,6 +231,7 @@ public class SupervisedDraftLocalRehearsalTest {
             var failed = command(coordinator, run, "save-stale-candidate", create);
             assertThat(failed.path("status").asText()).isEqualTo("FAILED");
             assertThat(failed.at("/failure/code").asText()).isEqualTo("DRAFT_LISTING_UNAVAILABLE");
+            assertThat(failed.at("/failure/showcaseCommand").isMissingNode()).isTrue();
             assertThat(failed.path("draft").isMissingNode()).isTrue();
             assertThat(candidatePage("candidate-before-delist.json").at("/items/0/listingRef/sourceId").asText())
                     .isEqualTo(listingId);
@@ -259,6 +260,10 @@ public class SupervisedDraftLocalRehearsalTest {
             var notApproved = command(coordinator, run, "attempt-approve-delisted", oldDecision);
             assertThat(notApproved.path("status").asText()).isEqualTo("FAILED");
             assertThat(notApproved.at("/failure/code").asText()).isEqualTo("DRAFT_LISTING_UNAVAILABLE");
+            assertThat(notApproved.at("/failure/showcaseCommand/requiresExplicitChoice").asBoolean()).isTrue();
+            assertThat(notApproved.at("/failure/showcaseCommand/sourceRequestId").asText()).isEqualTo("attempt-approve-delisted");
+            assertThat(notApproved.at("/failure/showcaseCommand/path").asText()).endsWith("/" + run + "/trade-conversions/showcase");
+            assertThat(notApproved.at("/failure/showcaseCommand/state").isMissingNode()).isTrue();
             assertThat(notApproved.path("draft")).isEqualTo(oldDraft);
             assertThat(value(marketing, "approval")).isEqualTo(approvals);
 
@@ -269,6 +274,7 @@ public class SupervisedDraftLocalRehearsalTest {
             var declined = command(coordinator, run, "attempt-inaccessible-replacement", inaccessible);
             assertThat(declined.path("status").asText()).isEqualTo("FAILED");
             assertThat(declined.at("/failure/code").asText()).isEqualTo("DRAFT_LISTING_UNAVAILABLE");
+            assertThat(declined.at("/failure/showcaseCommand").isMissingNode()).isTrue();
             assertThat(declined.path("draft")).isEqualTo(oldDraft);
             assertThat(value(marketing, "revision")).isEqualTo(revisions);
 

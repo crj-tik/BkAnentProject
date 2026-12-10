@@ -65,6 +65,25 @@ final class LocalDraftProcesses implements AutoCloseable {
         endpoint(work);
     }
 
+    void tradeAuthority() throws Exception {
+        Path port = directory.resolve("trade-rpc-port");
+        String secret = java.util.UUID.randomUUID().toString();
+        String fence = java.util.UUID.randomUUID().toString();
+        Files.writeString(directory.resolve("trade-rpc-secret"), secret);
+        Files.writeString(directory.resolve("trade-rpc-fence"), fence);
+        String classpath = resolvedClasspath(Files.readString(directory.resolve("listing.classpath")));
+        Process child = launchJvm("trade-rpc", root.resolve("listing-master-service"), classpath,
+                "com.bkanent.listing.rag.LocalTradeMarketingAuthority",
+                port.toString(), Files.readString(directory.resolve("authority.pub")), secret, fence);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(25);
+        while (!Files.isRegularFile(port) || Files.size(port) == 0) {
+            if (!child.isAlive() || System.nanoTime() >= deadline) {
+                throw new AssertionError("Listing 交易夹具未就绪：\n" + log("trade-rpc"));
+            }
+            Thread.sleep(50);
+        }
+    }
+
     static String endpoint(Path providerDirectory) throws IOException {
         int port = Integer.parseInt(Files.readString(providerDirectory.resolve("ready")));
         if (port < 1 || port > 65535) throw new IllegalStateException("Invalid fixture port");
@@ -108,6 +127,10 @@ final class LocalDraftProcesses implements AutoCloseable {
     }
 
     private Process launchJvm(String name, String classpath, String main, String... arguments) throws IOException {
+        return launchJvm(name, directory, classpath, main, arguments);
+    }
+
+    private Process launchJvm(String name, Path cwd, String classpath, String main, String... arguments) throws IOException {
         // JDK argfile avoids exceeding the Windows CreateProcess command-line limit.
         var args = new ArrayList<String>();
         args.add("-Duser.timezone=UTC");
@@ -125,21 +148,21 @@ final class LocalDraftProcesses implements AutoCloseable {
         args.addAll(List.of(arguments));
         Path argfile = directory.resolve(name + ".args");
         Files.write(argfile, args.stream().map(LocalDraftProcesses::quote).toList());
-        return start(name, List.of(tool("java"), "@" + argfile));
+        return start(name, cwd, List.of(tool("java"), "@" + argfile));
     }
 
     private void runKeytool(String... args) throws Exception {
         var command = new ArrayList<>(List.of(tool("keytool")));
         command.addAll(List.of(args));
-        Process process = start("keytool", command);
+        Process process = start("keytool", directory, command);
         if (!process.waitFor(12, TimeUnit.SECONDS) || process.exitValue() != 0) {
             throw new AssertionError("Fixture keytool failed:\n" + log("keytool"));
         }
         running.remove(process);
     }
 
-    private Process start(String name, List<String> args) throws IOException {
-        var builder = new ProcessBuilder(args).directory(directory.toFile()).redirectErrorStream(true)
+    private Process start(String name, Path cwd, List<String> args) throws IOException {
+        var builder = new ProcessBuilder(args).directory(cwd.toFile()).redirectErrorStream(true)
                 .redirectOutput(directory.resolve(name + ".log").toFile());
         Map<String, String> environment = builder.environment();
         // Don't pass real application settings, TLS config, proxies, keys or java-agent options to child JVMs.

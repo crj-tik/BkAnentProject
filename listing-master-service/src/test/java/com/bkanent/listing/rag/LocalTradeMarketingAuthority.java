@@ -35,7 +35,7 @@ public final class LocalTradeMarketingAuthority {
         var history = fixture.openTradeProspectHistory();
         var registration = new ListingSigningCollaborationHttpTest().registerDualForTradeRehearsal(fixture);
         var authorization = new ListingAuthorizationProperties();
-        authorization.setAuthorityPublicKeys(Map.of("issuer", args[1]));
+        authorization.setAuthorityPublicKeys(Map.of("issuer", args[1], "fixture-auth", args[1]));
         var caller = new ListingRagProperties.TrustedCaller();
         caller.setCallerService("marketing-content-service");
         caller.setSecret(args[2]);
@@ -73,6 +73,10 @@ public final class LocalTradeMarketingAuthority {
                             if (!state.paging) throw new IllegalStateException("sale paging stage");
                             fixture.clearTradeCandidatePaging();
                             state.paging = false;
+                            yield Map.of("accepted", true);
+                        }
+                        case "/seed-ordinary-delist" -> {
+                            fixture.seedOrdinaryDelistForTradeRehearsal();
                             yield Map.of("accepted", true);
                         }
                         case "/approve" -> {

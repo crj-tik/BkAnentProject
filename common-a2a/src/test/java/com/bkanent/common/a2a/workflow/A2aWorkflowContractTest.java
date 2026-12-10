@@ -509,17 +509,49 @@ class A2aWorkflowContractTest {
         ((ObjectNode) previous.path("$defs")).remove(List.of("TradeSourceCheckRequest", "TradeSourceCheckResult", "CheckedTradeSource"));
         ((ObjectNode) marketing.path("x-actions")).remove(List.of("marketing.trade-draft.source.read",
                 "marketing.trade-draft.pending-review.read", "marketing.trade-draft.pending-image-review.read",
-                "marketing.trade-draft.sale-conversions.read"));
+                "marketing.trade-draft.sale-conversions.read", "marketing.trade-draft.sale-showcase.create"));
         ((ObjectNode) marketing.path("$defs")).remove(List.of("TradeDraftSourceReadInput", "TradeDraftSourceReadResult",
                 "TradeDraftPendingReviewReadResult", "TradeDraftPendingImageReadInput", "TradeDraftPendingImageReadResult",
                 "TradeDraftReviewPacketId", "TradeSaleOrigin", "TradeSaleConversionsInput", "TradeSaleConversion",
-                "TradeSaleConversionsResult"));
+                "TradeSaleConversionsResult", "SaleShowcaseCommandId", "SaleShowcaseCommand", "SaleShowcaseResult"));
         var legacy = registry(previous, marketing);
         assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
         marketing.path("x-actions").fieldNames().forEachRemaining(action ->
                 assertEquals(legacy.fingerprint(MARKETING, action, VERSION), CONTRACTS.fingerprint(MARKETING, action, VERSION), action));
         assertThrows(IllegalArgumentException.class, () -> legacy.fingerprint(LISTING, trade, VERSION));
         assertTrue(CONTRACTS.fingerprint(LISTING, trade, VERSION).matches("[0-9a-f]{64}"));
+    }
+
+    @Test
+    void explicitShowcaseWriteCorrelatesOriginalWorkAndCannotReturnApproval() {
+        String action = "marketing.trade-draft.sale-showcase.create";
+        var request = example("draftRequest").put("action", action);
+        var command = request.putObject("payload").put("originalRunId", "original-work").put("requestId", "choose-showcase");
+        command.putObject("origin").put("contentId", "mwd-11111111-1111-4111-8111-111111111111")
+                .put("revision", 2L).put("contentHash", "a".repeat(64));
+        CONTRACTS.validateRequest(MARKETING, action, VERSION, request);
+        var reply = example("draftWait").put("action", action).put("status", "SUCCEEDED")
+                .put("inReplyTo", request.path("messageId").textValue());
+        var payload = reply.putObject("payload").put("state", "SHOWCASE_DRAFT_SAVED");
+        payload.set("command", command.deepCopy());
+        ((ObjectNode) payload.at("/command/origin")).put("revision", 2);
+        payload.putObject("draft").put("draftId", "mtd-22222222-2222-4222-8222-222222222222")
+                .put("revision", 1).put("contentDigest", "b".repeat(64));
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply);
+        ((ObjectNode) payload.at("/command/origin")).put("revision", 3);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply));
+        ((ObjectNode) payload.at("/command/origin")).put("revision", 2);
+        ((ObjectNode) payload.path("command")).put("originalRunId", "other-work");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply));
+        payload.set("command", command.deepCopy());
+        payload.put("approvalId", "inherited");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply));
+        payload.remove("approvalId");
+        payload.remove("draft");
+        payload.put("state", "NO_SHOWCASE");
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply);
+        command.put("body", "仍可售");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, action, VERSION, request));
     }
 
     @Test

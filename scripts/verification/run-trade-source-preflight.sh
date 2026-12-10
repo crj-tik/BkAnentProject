@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 仅以合成数据验交易草稿来源复核及本人待审点查，不写送审或外发。
+# 仅以合成数据验来源复核、本人待审点查和原审核另存样板，不写送审或外发。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work="$(mktemp -d "${TMPDIR:-/tmp}/bk-source-preflight.XXXXXXXX")"

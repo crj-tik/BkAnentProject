@@ -3086,3 +3086,11 @@
 **结论**：从 Supervisor 本人原工作取当前草稿引用，或者按该工作已落账命令的准确回执取历史引用。Marketing 再核同人原稿、原版本和摘要，分页读转换结果。当前 v2 审核单独标记，历史只记结论。查询返回前复核原引用，避免慢响应挂在已换版的工作上。
 
 **原因及位置**：同房不等于同稿。不能用房源号猜原工作，也不能沿用旧批准或客户端提供的摘要。见 `SupervisedTradeConversionsController`、`SupervisedDraftCoordinator#tradeConversionOrigin`、`TradeMarketingDraftRecoveryService#readForWorkflow`，营销 3.2。
+
+## LR-333 原在售审核显式改作样板与自动批准是两回事
+
+**结论**：原审核因房源不可选返回的动作仅表示可由本人主动申请续作，不断言签约。Supervisor 从原审核回执取准确旧稿；Marketing 从旧稿持久记录取同房，签名查本人样板资格并独立点核，锁内重查旧稿头。成功只存新私稿及原稿关系，普通下架不落稿，依赖失败不降为可换稿或批准。
+
+**原因**：通用「不可选」可能是普通下架、签约获批、已成交或归属变化；只有当前 Listing 权威事实可以分出样板。Marketing RPC 使用原 A2A 委派已签名的本人身份和新鲜度，不伪造 HTTP 身份。成功幂等键绑定原运行与原修订，不随挂牌变化重算，已落账后可重取原回执；不恢复旧审批，不触发送审或外发。未落稿的否定不重试为写操作。
+
+**位置与关联**：`SupervisedDraftCoordinator#tradeShowcaseOrigin`、`SupervisedTradeConversionsController#createShowcase`、`TradeMarketingDraftService#fromSaleShowcaseWorkflow`、`MarketingCandidateReadClient`；营销 3.2、LR-332、KI-365。

@@ -1,6 +1,9 @@
 package com.bkanent.marketing.service;
 
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthzFreshness;
+import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.listing.ListingMarketingCandidatePage;
 import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
 import com.bkanent.common.listing.ListingRef;
@@ -24,7 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.UUID;
 
-/** Calls the Listing authority for the verified HTTP user; never synthesizes candidates or sends bearer tokens. */
+/** 仅用已验证的本人权限向房源权威查询，不猜测候选、不转发登录令牌。 */
 @Component
 public class MarketingCandidateReadClient {
     private static final String WRITE = "marketing.draft.write.own";
@@ -51,10 +54,17 @@ public class MarketingCandidateReadClient {
         AuthzRequestScope.requireOperation(WRITE);
         String operation = AuthzRequestScope.hasOperation("listing.read.all") ? "listing.read.all" : "listing.read";
         AuthzRequestScope.requireOperation(operation);
+        return fetch(input, authorization.context(), authorization.freshness(), () -> {
+            AuthzRequestScope.requireOperation(WRITE);
+            AuthzRequestScope.requireOperation(operation);
+        });
+    }
+
+    private ListingMarketingCandidatePage fetch(JsonNode input, AuthorizationContext context, AuthzFreshness freshness,
+                                                 Runnable authorize) {
+        authorize.run();
         if (listings == null || signingKey.length < 32) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
 
-        var context = authorization.context();
-        var freshness = authorization.freshness();
         String requestId = UUID.randomUUID().toString();
         var request = new RagContextAuthorizedMarketingCandidatesRequest(1, requestId, input.toString(), context, freshness);
         long now = Instant.now().getEpochSecond();
@@ -72,18 +82,47 @@ public class MarketingCandidateReadClient {
         } catch (RuntimeException unavailable) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
-        AuthzRequestScope.requireOperation(WRITE);
-        AuthzRequestScope.requireOperation(operation);
+        authorize.run();
         if (page == null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         return page;
     }
 
     public ListingMarketingCandidateCheckInput findOwnTradeListing(ListingRef ref, String use) {
         AuthzRequestScope.requireOperation("listing.read");
+        var result = fetch(exactQuery(ref, use));
+        AuthzRequestScope.requireOperation("listing.read");
+        return exactCandidate(ref, use, result);
+    }
+
+    public ListingMarketingCandidateCheckInput findWorkflowShowcase(ListingRef ref, A2aCredentialContext.Lease lease) {
+        var result = fetch(exactQuery(ref, "SHOWCASE"), lease.authorizationContext(), lease.freshness(),
+                () -> authorizeWorkflow(lease));
+        return exactCandidate(ref, "SHOWCASE", result);
+    }
+
+    public ListingMarketingCandidatePage.Item checkWorkflowShowcase(ListingMarketingCandidateCheckInput input,
+                                                                      A2aCredentialContext.Lease lease) {
+        if (input == null || !"SHOWCASE".equals(input.marketingUse())) throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        return check(input, lease.authorizationContext(), lease.freshness(), () -> authorizeWorkflow(lease));
+    }
+
+    private static void authorizeWorkflow(A2aCredentialContext.Lease lease) {
+        // 直接沿用已验证的 A2A 委派及其签名；不能把父令牌当成 HTTP 用户，也不能用全量房源读权。
+        if (!WRITE.equals(lease.requireDelegatedOperation())
+                || lease.authorizationContext().allowedOperations().contains("listing.read.all")) {
+            throw new RagException(RagErrorCode.FORBIDDEN);
+        }
+        lease.requireOperation("listing.read");
+    }
+
+    private static JsonNode exactQuery(ListingRef ref, String use) {
         var query = JsonNodeFactory.instance.objectNode().put("marketingUse", use);
         query.putObject("ownListingRef").put("sourceSystem", ref.sourceSystem()).put("sourceId", ref.sourceId());
-        var result = fetch(query);
-        AuthzRequestScope.requireOperation("listing.read");
+        return query;
+    }
+
+    private static ListingMarketingCandidateCheckInput exactCandidate(ListingRef ref, String use,
+                                                                       ListingMarketingCandidatePage result) {
         if (result.nextCursor() != null || result.items().size() > 1) throw unavailable();
         if (result.items().isEmpty()) return null;
         var item = result.items().get(0);
@@ -105,9 +144,16 @@ public class MarketingCandidateReadClient {
         AuthzRequestScope.requireOperation(WRITE);
         String operation = AuthzRequestScope.hasOperation("listing.read.all") ? "listing.read.all" : "listing.read";
         AuthzRequestScope.requireOperation(operation);
+        return check(input, authorization.context(), authorization.freshness(), () -> {
+            AuthzRequestScope.requireOperation(WRITE);
+            AuthzRequestScope.requireOperation(operation);
+        });
+    }
+
+    private ListingMarketingCandidatePage.Item check(ListingMarketingCandidateCheckInput input, AuthorizationContext context,
+                                                      AuthzFreshness freshness, Runnable authorize) {
+        authorize.run();
         if (listings == null || signingKey.length < 32) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
-        var context = authorization.context();
-        var freshness = authorization.freshness();
         String requestId = UUID.randomUUID().toString();
         var request = new RagContextAuthorizedMarketingCandidateCheckRequest(1, requestId, input, context, freshness);
         long now = Instant.now().getEpochSecond();
@@ -125,8 +171,7 @@ public class MarketingCandidateReadClient {
         } catch (RuntimeException unavailable) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
-        AuthzRequestScope.requireOperation(WRITE);
-        AuthzRequestScope.requireOperation(operation);
+        authorize.run();
         if (current == null || !input.listingRef().equals(current.listingRef())
                 || !input.marketingUse().equals(current.marketingUse())
                 || !input.expectedListingVersion().equals(current.listingVersion()) || !input.expectedBasisRef().equals(current.basisRef())) {

@@ -31,6 +31,7 @@ public final class WorkflowContractRegistry {
     private static final Key TRADE_DRAFT_SOURCE = new Key("marketing-agent", "marketing.trade-draft.source.read", VERSION);
     private static final Key TRADE_PENDING_REVIEW = new Key("marketing-agent", "marketing.trade-draft.pending-review.read", VERSION);
     private static final Key TRADE_PENDING_IMAGE = new Key("marketing-agent", "marketing.trade-draft.pending-image-review.read", VERSION);
+    private static final Key SALE_SHOWCASE_CREATE = new Key("marketing-agent", "marketing.trade-draft.sale-showcase.create", VERSION);
     private static final Key TRADE_SALE_CONVERSIONS = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
@@ -149,6 +150,18 @@ public final class WorkflowContractRegistry {
                     match(expected, "expectedBasisRef", source, "basisRef");
                 }
                 var responseKey = new Key(agentId, action, contractVersion);
+                if (SALE_SHOWCASE_CREATE.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())) {
+                    var expected = sentRequestOrResume.path("payload");
+                    var received = result.path("payload").path("command");
+                    match(expected, "originalRunId", received, "originalRunId");
+                    match(expected, "requestId", received, "requestId");
+                    match(expected.path("origin"), "contentId", received.path("origin"), "contentId");
+                    match(expected.path("origin"), "contentHash", received.path("origin"), "contentHash");
+                    if (expected.path("origin").path("revision").longValue()
+                            != received.path("origin").path("revision").longValue()) {
+                        throw new IllegalArgumentException("Mismatched sale showcase revision");
+                    }
+                }
                 if (TRADE_SALE_CONVERSIONS.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())) {
                     var expected = sentRequestOrResume.path("payload");
                     var page = result.path("payload");

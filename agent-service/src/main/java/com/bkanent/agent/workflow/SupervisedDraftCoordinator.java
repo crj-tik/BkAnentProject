@@ -139,6 +139,19 @@ public final class SupervisedDraftCoordinator {
         return new TradeConversionOrigin(row.session(), content, revision.longValue(), hash);
     }
 
+    public TradeConversionOrigin tradeShowcaseOrigin(String actor, String runId, String sourceRequestId) {
+        if (sourceRequestId == null) return null;
+        var origin = tradeConversionOrigin(actor, runId, sourceRequestId);
+        if (origin == null) return null;
+        var receipt = store.receipt(runId, sourceRequestId);
+        if (receipt == null || receipt.result() == null) return null;
+        var result = receipt.result();
+        // 只认原审核因房源不可选留下的失败回执；故障、退回、保存失败和成功都不是本动作的来源。
+        return REVIEW.equals(receipt.operation()) && "FAILED".equals(result.path("status").asText())
+                && "DRAFT_LISTING_UNAVAILABLE".equals(result.at("/failure/code").asText())
+                ? origin : null;
+    }
+
     public record TradeConversionOrigin(String sessionId, String contentId, long revision, String contentHash) { }
 
     public JsonNode get(String actor, String runId) {
@@ -622,6 +635,11 @@ public final class SupervisedDraftCoordinator {
 
     private JsonNode finish(Row row, String request, String token, State state, Exchange exchange) {
         requireAnyDraftPermission(row.actor());
+        if (state.failure() instanceof ObjectNode failure && failure.path("showcaseCommand").isObject()) {
+            var choice = (ObjectNode) failure.path("showcaseCommand");
+            choice.put("path", "/agent/supervisor/marketing-draft-runs/" + row.run() + "/trade-conversions/showcase")
+                    .put("sourceRequestId", request);
+        }
         JsonNode result = runView(row, state);
         store.finish(row.run(), request, token, state, result, exchange, clock.millis());
         boolean waiting = "WAITING_HUMAN".equals(state.status());
@@ -704,6 +722,12 @@ public final class SupervisedDraftCoordinator {
                 && "RETURN_FOR_CHANGES".equals(request.at("/payload/decision").textValue())) {
             String reason = request.at("/payload/answers/reason").textValue();
             if (reason != null && !reason.isBlank()) failure.put("returnReason", reason);
+        }
+        var decision = state.call().humanDecision();
+        if ("DRAFT_LISTING_UNAVAILABLE".equals(code) && decision != null
+                && Set.of("APPROVE", "KEEP_DRAFT_PRICE", "UPDATE_DRAFT_PRICE").contains(decision.path("decision").asText())) {
+            // 仅提供显式命令入口，不声称已获样板资格。房源故障时不提供此动作。
+            failure.putObject("showcaseCommand").put("requiresExplicitChoice", true);
         }
         return failed(state.draft(), failure);
     }
