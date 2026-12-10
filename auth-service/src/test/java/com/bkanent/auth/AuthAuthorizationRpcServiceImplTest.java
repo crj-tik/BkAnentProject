@@ -112,6 +112,108 @@ class AuthAuthorizationRpcServiceImplTest {
     }
 
     @Test
+    void signingPairUsesLiveSameCompanyExactPartiesAndVerifiableShortReceipt() throws Exception {
+        var f = new SigningFixture();
+        var req = new SigningBrokerPair.Request(11, 5, 8, true);
+        var proof = f.proof(req, f.seller, 44);
+        var receipt = f.base.service.checkSigningBrokerPair(req, f.seller, proof);
+        SigningBrokerPair.verify(receipt, proof, f.base.authorityKeys(), f.base.clock.instant());
+        assertThat(receipt.companyId()).isEqualTo(100L);
+        assertThat(receipt.sellerBrokerId()).isEqualTo(41L);
+        assertThat(receipt.buyerBrokerId()).isEqualTo(42L);
+        assertThat(receipt.expiresAtEpochSecond()).isEqualTo(f.base.now + 7);
+        assertThatThrownBy(() -> f.base.service.checkSigningBrokerPair(req, f.seller, proof)).hasMessage("REPLAY_DETECTED");
+        assertThatThrownBy(() -> SigningBrokerPair.verify(receipt, f.proof(req, f.seller, 45),
+                f.base.authorityKeys(), f.base.clock.instant())).hasMessage("AUTHORIZATION_UNAVAILABLE");
+
+        var reverse = new SigningBrokerPair.Request(11, 5, 7, false);
+        assertThat(f.base.service.checkSigningBrokerPair(reverse, f.buyer, f.proof(reverse, f.buyer, 46)).sellerBrokerId())
+                .isEqualTo(41L);
+        f.base.clock.advance(7);
+        assertThatThrownBy(() -> SigningBrokerPair.verify(receipt, proof, f.base.authorityKeys(), f.base.clock.instant()))
+                .hasMessage("EXPIRED");
+    }
+
+    @Test
+    void signingPairRejectsTamperingCrossCompanyDisabledBrokerAndRevokedGrant() throws Exception {
+        var f = new SigningFixture();
+        var req = new SigningBrokerPair.Request(11, 5, 8, true);
+        assertThatThrownBy(() -> f.base.service.checkSigningBrokerPair(new SigningBrokerPair.Request(11, 6, 8, true),
+                f.seller, f.proof(req, f.seller, 51))).hasMessage("AUTHENTICATION_FAILED");
+        f.role(8, 200, 42L, SigningBrokerPair.RECEIVE, "ACTIVE", 2);
+        assertThatThrownBy(() -> f.base.service.checkSigningBrokerPair(req, f.seller, f.proof(req, f.seller, 52)))
+                .hasMessage("PERMISSION_DENIED");
+        f.role(8, 100, 42L, SigningBrokerPair.RECEIVE, "DISABLED", 2);
+        assertThatThrownBy(() -> f.base.service.checkSigningBrokerPair(req, f.seller, f.proof(req, f.seller, 53)))
+                .hasMessage("PERMISSION_DENIED");
+        f.role(8, 100, null, SigningBrokerPair.RECEIVE, "ACTIVE", 3);
+        assertThatThrownBy(() -> f.base.service.checkSigningBrokerPair(req, f.seller, f.proof(req, f.seller, 54)))
+                .hasMessage("PERMISSION_DENIED");
+        f.role(8, 100, 42L, "listing.read", "ACTIVE", 3);
+        assertThatThrownBy(() -> f.base.service.checkSigningBrokerPair(req, f.seller, f.proof(req, f.seller, 55)))
+                .hasMessage("PERMISSION_DENIED");
+        f.role(8, 100, 42L, SigningBrokerPair.RECEIVE, "ACTIVE", 4);
+        f.role(7, 100, 41L, SigningBrokerPair.INVITE, "ACTIVE", 2);
+        assertThatThrownBy(() -> f.base.service.checkSigningBrokerPair(req, f.seller, f.proof(req, f.seller, 56)))
+                .hasMessage("PERMISSION_DENIED");
+    }
+
+    @Test
+    void signingPairRequiresDedicatedServicePermission() throws Exception {
+        var f = new SigningFixture();
+        var req = new SigningBrokerPair.Request(11, 5, 8, true);
+        f.base.properties.getTrustedCallers().get("listing-key").setOperations(Set.of("VALIDATE_DELEGATION"));
+        assertThatThrownBy(() -> f.base.service.checkSigningBrokerPair(req, f.seller, f.proof(req, f.seller, 62)))
+                .isInstanceOf(AuthzException.class);
+        verify(f.base.repository, never()).withWriterLock(any());
+    }
+
+    private static final class SigningFixture {
+        final Fixture base = new Fixture();
+        final KeyPair listingKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        final AuthzResponse seller;
+        final AuthzResponse buyer;
+
+        SigningFixture() throws Exception {
+            base.register("listing-key", SigningBrokerPair.LISTING, listingKey, Set.of(SigningBrokerPair.LISTING));
+            base.properties.getTrustedCallers().get("listing-key").setOperations(Set.of("CHECK_SIGNING_BROKER_PAIR"));
+            base.properties.getTrustedCallers().get("gateway-key").setAudiences(Set.of(SigningBrokerPair.LISTING));
+            when(base.repository.withWriterLock(any())).thenAnswer(c -> c.<java.util.function.Supplier<?>>getArgument(0).get());
+            role(7, 100, 41L, SigningBrokerPair.INVITE, "ACTIVE", 1);
+            role(8, 100, 42L, SigningBrokerPair.RECEIVE, "ACTIVE", 1);
+            seller = entry(7, 30);
+            buyer = entry(8, 31);
+        }
+
+        void role(long user, long company, Long broker, String operation, String status, long revision) {
+            var ids = new java.util.HashMap<>(Map.of("COMPANY", company, "STORE", user + 300));
+            if (broker != null) ids.put("BROKER", broker);
+            when(base.repository.snapshot(eq(user), any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
+                    user, revision, 1, status, false, 1, List.of(operation), user == 8 ? Instant.ofEpochSecond(base.now + 7) : null, ids)));
+            when(base.repository.currentVersion(user)).thenReturn(Optional.of(new AuthorizationRepository.UserVersion(
+                    user, revision, 1, status)));
+        }
+
+        AuthzResponse entry(long actor, int n) {
+            String token = "synthetic-" + actor;
+            when(base.tokens.parse(token)).thenReturn(new AuthTokenService.TokenPrincipal(actor, "access", base.now + 600));
+            var request = new RequestBinding("gateway", SigningBrokerPair.LISTING, "POST", "/listings/11/signing/collaborations",
+                    "/listings/11/signing/collaborations", List.of(), "signing-" + n, null, null, HASH, HASH,
+                    nonce(n), base.now, base.now + 25);
+            var proof = AuthzSignature.sign(new CallerProof("gateway", SigningBrokerPair.AUTH,
+                    AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION, request.requestId(), AuthzCanonicalHash.resolveRequestHash(token, request),
+                    request.nonce(), base.now, base.now + 25, AuthzContract.ALGORITHM, "gateway-key", null), base.gateway.getPrivate());
+            return base.service.resolveRequestAuthorization(token, request, proof);
+        }
+
+        CallerProof proof(SigningBrokerPair.Request request, AuthzResponse actor, int n) {
+            return AuthzSignature.sign(new CallerProof(SigningBrokerPair.LISTING, SigningBrokerPair.AUTH,
+                    AuthzRpcOperation.CHECK_SIGNING_BROKER_PAIR, actor.context().requestId(), SigningBrokerPair.hash(request, actor),
+                    nonce(n), base.now, base.now + 10, AuthzContract.ALGORITHM, "listing-key", null), listingKey.getPrivate());
+        }
+    }
+
+    @Test
     void agentRefreshRequiresTheExactConfiguredOperationAndAudience() throws Exception {
         Fixture f = new Fixture();
         var agentCaller = f.properties.getTrustedCallers().get("agent-key");

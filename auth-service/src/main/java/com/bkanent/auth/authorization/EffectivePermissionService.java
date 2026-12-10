@@ -1,6 +1,7 @@
 package com.bkanent.auth.authorization;
 
 import com.bkanent.common.authz.AuthzOperationPolicy;
+import com.bkanent.common.authz.SigningBrokerPair;
 
 import java.time.Instant;
 import java.util.Collections;
@@ -13,7 +14,8 @@ import java.util.TreeSet;
 /** Pure explicit-operation calculation. Business resource authorization remains in each domain. */
 public final class EffectivePermissionService {
     private static final Set<String> EXPLICIT_GRANT_OPERATIONS = Set.of(
-            "marketing.campaign.publish.manage", "marketing.campaign.channel.bind", "marketing.campaign.rights.review");
+            "marketing.campaign.publish.manage", "marketing.campaign.channel.bind", "marketing.campaign.rights.review",
+            SigningBrokerPair.INVITE, SigningBrokerPair.RECEIVE);
 
     public static boolean requiresExplicitGrant(String operation) {
         return operation != null && EXPLICIT_GRANT_OPERATIONS.contains(operation);

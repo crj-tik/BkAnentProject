@@ -20,6 +20,7 @@ import com.bkanent.listing.service.ListingSigningCancellationService;
 import com.bkanent.listing.service.ListingSigningApprovalService;
 import com.bkanent.listing.service.ListingSigningCurrentVersionService;
 import com.bkanent.listing.service.ListingSigningPrecheckService;
+import com.bkanent.listing.service.ListingSigningCollaborationService;
 import com.bkanent.listing.service.ListingSigningRegistrationService;
 import com.bkanent.listing.service.ListingSigningReturnService;
 import com.bkanent.listing.service.ListingTransferEvidenceService;
@@ -151,6 +152,7 @@ class ListingComparisonControllerMappingTest {
         @Bean ListingManagementService managementService() { return mock(ListingManagementService.class); }
         @Bean ListingApplicationService applicationService() { return mock(ListingApplicationService.class); }
         @Bean ListingDelistService delistService() { return mock(ListingDelistService.class); }
+        @Bean ListingSigningCollaborationService signingCollaboration() { return mock(ListingSigningCollaborationService.class); }
         @Bean ListingSigningPrecheckService signingPrecheck() { return mock(ListingSigningPrecheckService.class); }
         @Bean ListingSigningRegistrationService signingRegistration() { return mock(ListingSigningRegistrationService.class); }
         @Bean ListingSigningCancellationService signingCancellation() { return mock(ListingSigningCancellationService.class); }

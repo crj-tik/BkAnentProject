@@ -2916,3 +2916,11 @@
 **根因**：不能用活动主位判断已终止记录的回执权限，也不能只凭请求号返回历史决定。终止不是材料退回，也不能撤销已完成的过户。
 
 **位置**：`ListingTransferReviewQueueService#canReplayTermination`、`ListingTransferCompletionService#terminate`；关联 LR-307/308/309、KI-354。无迁移。
+
+## LR-311 双经纪协作不是档案授权，也不是签约主位
+
+**结论**：双经纪第一段仅有独立邀请记录。新入口不信任客户端公司和客户 ID，不从管理员位推断权限。Auth 在受控写锁内核对真实签名请求、双方当前组织、版本及精确动作，给 Listing 一个绑定房源、相对方、请求摘要和随机数的短期签名证明。只有指定的两位经纪可点读最小字段；过期、撤权、改绑或老挂牌版本不能用于后续动作。
+
+**根因**：同店、知道记录号、曾经有权限或单方核身，都不等于当前交易两侧身份。邀请不应同时修改房源归属、买卖方档案或独占主位；正式签署需要后续两侧各自确认和原子登记。锁内只复核短期证明及本域绑定，不等待 Auth 网络。
+
+**位置与关联**：`AuthAuthorizationRpcServiceImpl#checkSigningBrokerPair`、`SigningBrokerPair`、`ListingSigningBrokerPairClient`、`ListingSigningCollaborationService`、迁移 1760／1770；销售 2.1、LR-254/305、KI-357。

@@ -1,0 +1,31 @@
+package com.bkanent.listing.controller;
+
+import com.bkanent.common.model.ApiResponse;
+import com.bkanent.listing.service.ListingSigningCollaborationService;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/listings/{id}/signing/collaborations")
+public class ListingSigningCollaborationController {
+    private final ListingSigningCollaborationService service;
+
+    public ListingSigningCollaborationController(ListingSigningCollaborationService service) {
+        this.service = service;
+    }
+
+    @PostMapping
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationService.View>> invite(@PathVariable(name = "id") long id,
+            @RequestBody ListingSigningCollaborationService.Invite input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.invite(id, input)));
+    }
+
+    @GetMapping("/{collaborationId}")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationService.View>> read(@PathVariable(name = "id") long id,
+            @PathVariable(name = "collaborationId") UUID collaborationId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.read(id, collaborationId)));
+    }
+}

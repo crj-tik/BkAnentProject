@@ -26,4 +26,7 @@ public interface AuthAuthorizationRpcService {
      */
     AuthzResponse validateDelegation(AuthorizationContext context, DelegationBinding binding,
                                      CallerProof originProof, CallerProof receiverProof) throws AuthzException;
+    /** 仅供 Listing 核对本笔的两名经纪，不返回用户目录或客户数据。 */
+    SigningBrokerPair.Receipt checkSigningBrokerPair(SigningBrokerPair.Request request, AuthzResponse actor,
+                                                   CallerProof proof) throws AuthzException;
 }
