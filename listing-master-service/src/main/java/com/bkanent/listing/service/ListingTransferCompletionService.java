@@ -142,8 +142,11 @@ public class ListingTransferCompletionService {
                 in.registrationRevision().toString(), in.evidenceRevision().toString(), in.contentDigest(), reason)
                 .getBytes(StandardCharsets.UTF_8)));
         return Objects.requireNonNull(transaction.execute(tx -> {
-            long actor = lockAndAuthorize(listing, signing);
+            var owner = versions.lockListing(listing);
             authorizeReturn();
+            boolean companyReview = authorizeApproved(listing, signing, owner);
+            long actor = AuthzRequestScope.actorId();
+            // 重试先核当前范围，仍有权时只返回原退回回执，不作用于后来补件。
             var previous = jdbc.query("""
                     SELECT return_id,listing_id,signing_id,submission_id,evidence_revision,actor_user_id,reason,returned_ms,request_hash
                     FROM listing_transfer_return WHERE actor_user_id=? AND request_id=?
@@ -152,7 +155,12 @@ public class ListingTransferCompletionService {
                         return new ReturnReceipt(r.getString(1), r.getLong(2), r.getString(3), r.getString(4), r.getLong(5),
                                 r.getLong(6), r.getString(7), Instant.ofEpochMilli(r.getLong(8)), "RETURNED");
                     }, actor, in.requestId());
-            if (!previous.isEmpty()) return previous.get(0);
+            if (!previous.isEmpty()) {
+                if (companyReview && !queue.canReviewApproved(listing, signing)) throw denied();
+                return previous.get(0);
+            }
+            // 退回只作用于当前待审材料，必须匹配该笔签约、主位、材料版本和摘要。
+            if (companyReview && !queue.canReadPending(listing, signing)) throw conflict();
             var current = evidence.currentUnderListingLock(listing, id);
             requirePending(current, in);
             long now = System.currentTimeMillis();
@@ -168,6 +176,9 @@ public class ListingTransferCompletionService {
             } catch (DuplicateKeyException race) {
                 throw conflict();
             }
+            // 只追加退回历史，保留签约主位；补件由原经办人提交并重新入队。
+            authorizeReturn();
+            authorizeApproved(listing, signing, owner);
             return receipt;
         }));
     }
@@ -279,7 +290,7 @@ public class ListingTransferCompletionService {
     }
 
     private void authorizeReturn() {
-        reviewer();
+        requireReviewAccess();
         AuthzRequestScope.requireOperation(RETURN);
         if (!scope.isReturnEnabled()) throw denied();
     }
