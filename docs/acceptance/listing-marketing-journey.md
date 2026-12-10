@@ -118,3 +118,9 @@ mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecified
 ```
 
 这是 4.1 的后端注册和适配验收；不代表实际小红书账号、现场扫码点击、真实发帖或目标 Studio 验收，不勾 4.4 或 5.2。
+
+## OpenSpec 3.6：核对审核所见与渠道接收图
+
+`MarketingDraftWorkflowTest#mcpReceivesTheSameTwoDistinctLabeledImagesShownForReviewInOrder` 用两张不同且原本无标的合成 PNG，从审核服务逐图绘制、重编码和冻结。由签名 HTTP 读取每份真正的审核预览，核对其数据库摘要和防缓存响应；错稿摘要和非本人不得读，有本人但缺审核操作也不得读。再从正式渠道适配器的受控 MCP `publish_content` 入口提取实际暂存文件，逐一比对预览与投递顺序及字节。将其中一张替换为无标原图，或给旧已审稿换成明确拿示意图证明房况的陈述，均无工具调用。
+
+这段证明的是出站内容，不证明平台二次处理或页面最终呈现。当前也未放行未经可信来源、确切版本及用途授权证明的实拍混用（LR-248）；3.6 整项仍需针对这两条验证，不把模拟发帖算作 4.4。

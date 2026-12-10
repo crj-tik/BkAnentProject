@@ -6,7 +6,7 @@ import java.text.Normalizer;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
-/** Reject clear real-photo claims; the human decision still covers contextual misrepresentation. */
+/** 拦截明确冒充实拍或以示意图举证的文案，具体语境仍须人工审核。 */
 public final class AiImageClaims {
     private static final Pattern MISREPRESENTATION = Pattern.compile(
             "实拍|真实照片|现场照片|现场拍摄|房屋现状证明|实际装修证明|实际户型证明|所见即所得|realphoto|actualphoto");
@@ -18,7 +18,12 @@ public final class AiImageClaims {
     private static final Pattern IMAGE_AS_EVIDENCE = Pattern.compile(
             PROPERTY_FACT + "(?:请)?(?:以" + IMAGE + "为准|(?:详?见|参见|请看)" + IMAGE + ")"
                     + "|(?:看|通过|根据)" + IMAGE + "(?:即|就)?可(?:以)?(?:确认|核实|证明)(?:本房|房屋)?"
-                    + PROPERTY_FACT);
+                    + PROPERTY_FACT
+                    + "|(?:" + IMAGE + ")(?:所)?(?:展示|反映|记录|还原)(?:的)?(?:就是|是|了)?(?:本房|房屋|本套)?"
+                    + PROPERTY_FACT
+                    + "|(?:" + IMAGE + ")(?:可|可以|能够)?(?:用来|用于)?(?:证明|证实|直接反映)(?:本房|房屋|本套)?"
+                    + PROPERTY_FACT
+                    + "|(?:" + IMAGE + ")(?:就是|即是|是|为)(?:本房|房屋|本套)?" + PROPERTY_FACT + "(?:的)?(?:证据|佐证|依据)");
     private static final Pattern DISCLAIMER = Pattern.compile("非实拍|不是实拍|不得作为(?:房屋现状|实际装修|实际户型)证明");
 
     private AiImageClaims() { }

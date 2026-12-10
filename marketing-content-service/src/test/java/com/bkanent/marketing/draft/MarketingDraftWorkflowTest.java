@@ -4,6 +4,19 @@ import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.a2a.A2aInputException;
 import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthorizationSnapshot;
+import com.bkanent.common.authz.AuthorizationStatus;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzFreshness;
+import com.bkanent.common.authz.AuthzIngressFilter;
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.AuthzRestExceptionHandler;
+import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.authz.AuthzTransportHeaders;
+import com.bkanent.common.authz.AuthzWireCodec;
+import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.rag.A2aBeaconBinding;
 import com.bkanent.common.rag.RagCredentialContext;
@@ -187,16 +200,44 @@ class MarketingDraftWorkflowTest {
         var id = ref.path("contentId").asText();
         var version = ref.path("revision").longValue();
         var hash = ref.path("contentHash").asText();
-        byte[] previewFirst;
-        byte[] previewSecond;
-        try (var scope = mockStatic(AuthzRequestScope.class)) {
-            scope.when(AuthzRequestScope::actorId).thenReturn(17L);
-            previewFirst = tx.execute(status -> workflow.reviewImage(id, version, hash, first.imageUuid()));
-            previewSecond = tx.execute(status -> workflow.reviewImage(id, version, hash, second.imageUuid()));
+        var authority = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var proxy = new org.springframework.aop.framework.ProxyFactory(workflow);
+        proxy.addAdvice(new org.springframework.transaction.interceptor.TransactionInterceptor(
+                new DataSourceTransactionManager(jdbc.getDataSource()),
+                new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()));
+        var ingress = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                Map.of("fixture-preview", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                new DraftReviewImageController((MarketingDraftWorkflowService) proxy.getProxy()))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(ingress).build();
+        String reviewPath = "/marketing/draft-images/drafts/" + id + "/reviews/" + version + "/" + hash + "/images/";
+        var firstResponse = signedPreview(mvc, authority, reviewPath + first.imageUuid(), "17", REVIEW);
+        var secondResponse = signedPreview(mvc, authority, reviewPath + second.imageUuid(), "17", REVIEW);
+        for (var response : List.of(firstResponse, secondResponse)) {
+            assertThat(response.getStatus()).isEqualTo(200);
+            assertThat(response.getContentType()).isEqualTo("image/png");
+            assertThat(response.getHeader("Cache-Control")).isEqualTo("no-store");
+            assertThat(response.getHeader("X-Content-Type-Options")).isEqualTo("nosniff");
         }
+        var altered = signedPreview(mvc, authority, reviewPath.replace(hash, "0".repeat(64)) + first.imageUuid(), "17", REVIEW);
+        assertThat(altered.getStatus()).isEqualTo(404);
+        assertThat(altered.getContentAsByteArray()).isEmpty();
+        assertThat(signedPreview(mvc, authority, reviewPath + first.imageUuid(), "18", REVIEW).getStatus()).isEqualTo(404);
+        assertThat(signedPreview(mvc, authority, reviewPath + first.imageUuid(), "17", WRITE).getStatus()).isEqualTo(403);
+        byte[] previewFirst = firstResponse.getContentAsByteArray();
+        byte[] previewSecond = secondResponse.getContentAsByteArray();
         assertThat(previewFirst).isEqualTo(renderer.label(SOURCE_PNG, first.contentHash()).bytes()).isNotEqualTo(SOURCE_PNG);
         assertThat(previewSecond).isEqualTo(renderer.label(secondSource, second.contentHash()).bytes()).isNotEqualTo(secondSource);
         assertThat(previewFirst).isNotEqualTo(previewSecond);
+        // HTTP 预览字节必须命中这次审核随两张图分别冻结的摘要。
+        String digestQuery = """
+                SELECT rendered_hash FROM marketing_reviewed_image_artifact
+                WHERE content_id=? AND draft_revision=? AND image_uuid=?
+                """;
+        assertThat(sha256Bytes(previewFirst)).isEqualTo(jdbc.queryForObject(digestQuery,
+                String.class, id, version, first.imageUuid().toString()));
+        assertThat(sha256Bytes(previewSecond)).isEqualTo(jdbc.queryForObject(digestQuery,
+                String.class, id, version, second.imageUuid().toString()));
 
         var channel = new LocalPublicationChannel(staging, new ApprovedPublicationContent(jdbc, json), testArtifacts);
         var account = LocalPublicationChannel.ACCOUNT;
@@ -214,7 +255,7 @@ class MarketingDraftWorkflowTest {
         // Simulate an already-approved revision from before the new wording check.
         var priorDraft = content.approvedDraft().path("draft");
         var oldUnsafeDraft = (ObjectNode) priorDraft.deepCopy();
-        oldUnsafeDraft.put("body", "图片仅供参考，但实际户型以图二为准。");
+        oldUnsafeDraft.put("body", "图片仅供参考，但图二反映的是本房实际户型。");
         jdbc.update("UPDATE marketing_workflow_draft_revision SET draft_json=? WHERE content_id=? AND revision_no=?",
                 oldUnsafeDraft.toString(), id, version);
         var historical = new ApprovedPublicationContent(jdbc, json).find(ref, account);
@@ -250,6 +291,36 @@ class MarketingDraftWorkflowTest {
         assertThat(staging.toFile().list()).isEmpty();
     }
 
+    private static org.springframework.mock.web.MockHttpServletResponse signedPreview(
+            org.springframework.test.web.servlet.MockMvc mvc, java.security.KeyPair authority,
+            String path, String actor, String operation) throws Exception {
+        String service = "marketing-content-service";
+        String key = "fixture-preview";
+        String token = "fixture-preview-token";
+        var salt = new byte[32];
+        new java.security.SecureRandom().nextBytes(salt);
+        String nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(salt);
+        String digest = AuthzCanonicalHash.bodyHash(new byte[0]);
+        long now = Instant.now().getEpochSecond();
+        var permissions = List.of(operation);
+        var identities = Map.of("BROKER", Long.parseLong(actor));
+        var binding = new RequestBinding("gateway", service, "GET", path, path, List.of(),
+                UUID.randomUUID().toString(), null, null, digest, digest, nonce, now, now + 60);
+        var snap = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, permissions, null, identities,
+                AuthzContract.ALGORITHM, key, null), authority.getPrivate());
+        String hash = AuthzCanonicalHash.snapshotHash(snap);
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, hash, permissions, service,
+                binding.requestId(), null, null, digest, AuthzCanonicalHash.resolveRequestHash(token, binding),
+                nonce, now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, key, null), authority.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE, hash,
+                now, now + 30, nonce, AuthzContract.ALGORITHM, key, null), authority.getPrivate());
+        return mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path)
+                .header("Authorization", "Bearer " + token)
+                .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
+                .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snap, context, freshness))))
+                .andReturn().getResponse();
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "装修实拍",
@@ -260,7 +331,10 @@ class MarketingDraftWorkflowTest {
             "非实拍。实际户型请以第２张图为准。",
             "非实拍，实际装修见图二。",
             "通过第 2 张图片即可核实实际房况。",
-            "房屋现状详见最后一张效果图。"
+            "房屋现状详见最后一张效果图。",
+            "图二反映的是本房实际户型。",
+            "示意图能够用于证明实际装修。",
+            "第２张图片是本房实际房况的证据。"
     })
     void knowinglyMisrepresentingAiImageryNeverOpensReview(String body) {
         var initial = saveRequest(null);
