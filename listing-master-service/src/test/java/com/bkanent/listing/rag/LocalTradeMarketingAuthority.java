@@ -95,6 +95,11 @@ public final class LocalTradeMarketingAuthority {
                             fixture.advanceMarketingListingVersionForRehearsal();
                             yield Map.of("accepted", true);
                         }
+                        case "/remove-current-owner" -> {
+                            if (!state.completed) throw new IllegalStateException("owner scenario requires a completed case");
+                            fixture.removeMarketingOwnerForRehearsal();
+                            yield Map.of("accepted", true);
+                        }
                         case "/candidates" -> provider.marketingCandidates(fixture.json.treeToValue(body.path("request"),
                                 RagContextAuthorizedMarketingCandidatesRequest.class),
                                 fixture.json.treeToValue(body.path("envelope"), RagAuthEnvelope.class));

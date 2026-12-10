@@ -3,6 +3,7 @@ package com.bkanent.marketing.service;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.listing.ListingMarketingCandidatePage;
 import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
+import com.bkanent.common.listing.ListingRef;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagCanonicalHash;
@@ -14,6 +15,7 @@ import com.bkanent.common.rag.RagOperation;
 import com.bkanent.common.rag.RagRequestSigner;
 import com.bkanent.common.rpc.ListingBusinessSourceRpcService;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -39,6 +41,11 @@ public class MarketingCandidateReadClient {
     }
 
     public ListingMarketingCandidatePage search(JsonNode input) {
+        if (input != null && input.has("ownListingRef")) throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        return fetch(input);
+    }
+
+    private ListingMarketingCandidatePage fetch(JsonNode input) {
         if (input == null || !input.isObject() || input.toString().length() > 4096) throw new RagException(RagErrorCode.INVALID_ARGUMENT);
         var authorization = AuthzRequestScope.requireCurrent();
         AuthzRequestScope.requireOperation(WRITE);
@@ -69,6 +76,27 @@ public class MarketingCandidateReadClient {
         AuthzRequestScope.requireOperation(operation);
         if (page == null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         return page;
+    }
+
+    public ListingMarketingCandidateCheckInput findOwnTradeListing(ListingRef ref, String use) {
+        AuthzRequestScope.requireOperation("listing.read");
+        var query = JsonNodeFactory.instance.objectNode().put("marketingUse", use);
+        query.putObject("ownListingRef").put("sourceSystem", ref.sourceSystem()).put("sourceId", ref.sourceId());
+        var result = fetch(query);
+        AuthzRequestScope.requireOperation("listing.read");
+        if (result.nextCursor() != null || result.items().size() > 1) throw unavailable();
+        if (result.items().isEmpty()) return null;
+        var item = result.items().get(0);
+        if (item == null || !ref.equals(item.listingRef()) || !use.equals(item.marketingUse())) throw unavailable();
+        try {
+            return new ListingMarketingCandidateCheckInput(ref, use, item.listingVersion(), item.basisRef());
+        } catch (IllegalArgumentException invalidEvidence) {
+            throw unavailable();
+        }
+    }
+
+    private static RagException unavailable() {
+        return new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
     }
 
     public ListingMarketingCandidatePage.Item check(ListingMarketingCandidateCheckInput input) {

@@ -2,6 +2,7 @@ package com.bkanent.listing.source;
 
 import com.bkanent.common.listing.ListingMarketingCandidatePage;
 import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
+import com.bkanent.common.listing.ListingRef;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -20,7 +21,7 @@ import java.util.TreeSet;
 
 @Service
 public class ListingMarketingCandidateService {
-    private static final Set<String> FIELDS = Set.of("includeStatuses", "excludeStatuses", "marketingUse", "pageSize", "cursor");
+    private static final Set<String> FIELDS = Set.of("includeStatuses", "excludeStatuses", "marketingUse", "pageSize", "cursor", "ownListingRef");
     private static final Set<String> STATUSES = Set.of("PENDING_REVIEW", "ON_SALE", "OFFLINE", "SOLD");
     private final ListingBusinessSourceService source;
     private final byte[] key;
@@ -38,6 +39,7 @@ public class ListingMarketingCandidateService {
     }
 
     public ListingMarketingCandidatePage search(JsonNode input) {
+        if (input != null && input.has("ownListingRef")) throw invalid();
         return search(input, source::marketingReadScope);
     }
 
@@ -49,6 +51,7 @@ public class ListingMarketingCandidateService {
         while (fields.hasNext()) if (!FIELDS.contains(fields.next())) throw invalid();
         String use = input.has("marketingUse") ? text(input.get("marketingUse"), 40) : "FOR_SALE";
         if (!Set.of("FOR_SALE", "SHOWCASE", "COMPLETED_CASE").contains(use)) throw invalid();
+        if (input.has("ownListingRef")) return findOwnTradeListing(input, use, scope, verifiedScope);
         var includes = statuses(input.get("includeStatuses"));
         var excludes = statuses(input.get("excludeStatuses"));
         int pageSize = 20;
@@ -80,6 +83,23 @@ public class ListingMarketingCandidateService {
         }
         if (!scope.equals(verifiedScope.get())) throw ListingBusinessApiException.authenticationRequired();
         return result;
+    }
+
+    private ListingMarketingCandidatePage findOwnTradeListing(JsonNode input, String use, ListingAccessScope scope,
+                                                              Supplier<ListingAccessScope> verifiedScope) {
+        var node = input.get("ownListingRef");
+        if (input.size() != 2 || !input.has("marketingUse") || "FOR_SALE".equals(use)
+                || !node.isObject() || node.size() != 2 || !node.has("sourceSystem") || !node.has("sourceId")) {
+            throw invalid();
+        }
+        String system = text(node.get("sourceSystem"), 32);
+        String id = text(node.get("sourceId"), 19);
+        if (!"legacy-local".equals(system) || !id.matches("[1-9][0-9]{0,18}")) throw invalid();
+        // 续作只凭平台账号匹配本人同房；即使有全量读权，也不能用旧经纪号回退。
+        var own = new ListingAccessScope(scope.actorId(), null, false);
+        var item = source.checkMarketingCandidate(new ListingRef(system, id), use, own);
+        if (!scope.equals(verifiedScope.get())) throw ListingBusinessApiException.authenticationRequired();
+        return new ListingMarketingCandidatePage(item == null ? List.of() : List.of(item), null);
     }
 
     public ListingMarketingCandidatePage.Item check(ListingMarketingCandidateCheckInput input) {

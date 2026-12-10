@@ -3014,3 +3014,11 @@
 **位置与关联**：`SupervisedTradeSourceController`、`SupervisedWorkflowTransport#checkTradeDraftSource`、`MarketingDraftWorkflowHandler#readTradeSource`、`TradeMarketingDraftService#readWorkflowSource`；营销 2.4/3.2、LR-321。
 
 **写入验收边界**：现有 v2 正式送审从当前草稿取签约或办结依据，重新调用 Listing 点复核，再在同一草稿头锁内校验修订及摘要。用实际隔离 Listing 提供方触发用途失效及挂牌换版后，验证不新增送审、决定或旧在售审批；相同已提交请求仅回读旧回执。只读预检的 HTTPS 证据单独验收，两者还不是同一条 Studio 操作链，也不是跨域数据库原子提交。
+
+## LR-323 草稿续作按原房源精确重取，不复用整页候选或旧审批
+
+**结论**：`TradeMarketingDraftService#continuation` 前后读取本人当前确切草稿，仅在同房原用途不存在时尝试从样板查成交案例。Marketing 签名复用 Listing 候选 RPC 的受限精确分支；提供方核对本人营销草稿权、本人房源读权和平台账号归属，不接受全量范围或旧经纪号回退。
+
+**根因**：版本冲突不能用旧凭据重试；资格不存在、房源不再归本人与外部依赖故障也不应混用。续作只投影准确新依据，不更新原修订、素材或审核。经纪人显式另存且重新送审时，原写端独立复核。
+
+**位置与关联**：`TradeMarketingDraftController#continuation`、`MarketingCandidateReadClient#findOwnTradeListing`、`ListingBusinessSourceRpcServiceImpl#marketingCandidates`、`ListingMarketingCandidateService#findOwnTradeListing`；营销 2.4/3.2/3.3、LR-321/322。

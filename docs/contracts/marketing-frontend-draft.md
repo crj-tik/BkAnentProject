@@ -56,3 +56,16 @@
 | `GET /promotions/brand-assets` | 可选 query `assetType:string`、`keyword:string` |
 
 准备计划、审核、确认和效果读取有不同授权及业务状态要求；模拟数据和真实效果必须按服务返回的数据模式区分。接口路径存在不代表对应 provider 已配置或运行验收通过。
+
+## 样板与成交案例：旧稿续作
+
+`GET /marketing/drafts/v2/trade/{draftId}/continuation?revision={revision}&contentDigest={digest}`：只查本人当前草稿，房源引用取自服务端，不由页面指定。须有 `listing.read` 和 `marketing.draft.write.own`。响应不缓存，`data` 始终包括草稿 ID、修订和 `status`；只有如下两个续作分支携带 `candidate={listingRef,marketingUse,expectedListingVersion,expectedBasisRef}`：
+
+| 状态 | 页面处理 |
+| --- | --- |
+| `CURRENT` | 依据目前匹配，仍由经纪人显式送审；不是批准凭据 |
+| `REFRESH_LISTING_SOURCE` | 同房、原用途的新依据，可由经纪人显式另存新修订 |
+| `CONVERT_TO_COMPLETED_CASE` | 原样板已不适用，有同房权威成交事实，可由经纪人显式改作成交案例 |
+| `SOURCE_UNAVAILABLE` | 没有可返回的同房候选。不区分权威事实不存在或当前房源不可见，不展示房源详情 |
+
+用当前 `draftId`、`expectedRevision`、新的 `requestId` 和返回的 `candidate` 调用既有 `POST /marketing/drafts/v2/trade`。另存会重新核验权威来源；新修订不继承旧审批，仍走原送审接口。查续作期间草稿换版返回 409，重新读取本人当前稿；依赖不可用返回 503，不提示另一用途。整个续作查询不另存、不送审、不外发。此节是后端接口约定，不代表 Studio 已接通。

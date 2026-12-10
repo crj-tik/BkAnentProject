@@ -245,6 +245,24 @@ public class TradeMarketingDraftService {
         return rows.get(0).view();
     }
 
+    public Continuation continuation(String id, long revision, String digest) {
+        if (revision < 1 || digest == null || !digest.matches("[a-f0-9]{64}")) throw invalid();
+        var requested = new SubmitRequest("internal-continuation-read", revision, digest);
+        var old = reviewCandidate(read(id, null), requested);
+        var fresh = candidates.findOwnTradeListing(old.listingRef(), old.marketingUse());
+        if (fresh == null && SHOWCASE.equals(old.marketingUse())) {
+            // 只有真实的同房办结事实才能指引转案例；依赖异常不会降级为候选。
+            fresh = candidates.findOwnTradeListing(old.listingRef(), CASE);
+        }
+        // 核查过程中若本人草稿换版，不向旧页面返回可续作的依据。
+        if (!old.equals(reviewCandidate(read(id, null), requested))) throw conflict();
+        AuthzRequestScope.requireOperation("listing.read");
+        if (fresh == null) return new Continuation(id, revision, "SOURCE_UNAVAILABLE", null);
+        if (fresh.equals(old)) return new Continuation(id, revision, "CURRENT", null);
+        String action = old.marketingUse().equals(fresh.marketingUse()) ? "REFRESH_LISTING_SOURCE" : "CONVERT_TO_COMPLETED_CASE";
+        return new Continuation(id, revision, action, fresh);
+    }
+
     public ReviewReceipt submitReview(String id, SubmitRequest input) {
         long actor = actor();
         if (id == null || !id.matches(ID_PATTERN) || input == null || !validRequestId(input.requestId())
@@ -625,6 +643,8 @@ public class TradeMarketingDraftService {
                             String basisRef, String title, String body, String contentDigest, Instant savedAt, String status,
                             boolean publishable, @JsonInclude(JsonInclude.Include.NON_NULL) SaleOrigin saleOrigin,
                             @JsonInclude(JsonInclude.Include.NON_NULL) CorrectionOrigin correctionOrigin) { }
+    public record Continuation(String draftId, long revision, String status,
+                               @JsonInclude(JsonInclude.Include.NON_NULL) ListingMarketingCandidateCheckInput candidate) { }
     public record SubmitRequest(String requestId, Long revision, String contentDigest) { }
     public record ReviewReceipt(String reviewId, String draftId, long revision, String contentDigest, ListingRef listingRef,
                                 String marketingUse, String listingVersion, String basisRef, String listingStatus,

@@ -1310,6 +1310,55 @@ class TradeMarketingDraftHttpTest {
     }
 
     @Test
+    void continuationDoesNotUseUntrustedProviderOutputOrReportFallbackOnProviderFailure() throws Exception {
+        var draft = saved(post(body("continuation-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var versionSwapped = new ListingMarketingCandidatePage.Item(
+                new com.bkanent.common.listing.ListingRef("legacy-local", "11"), "ON_SALE", "SHOWCASE",
+                "listing-v8", Instant.EPOCH.toString(), "signing-approval:" + "c".repeat(64));
+        doReturn(new ListingMarketingCandidatePage(List.of(versionSwapped), null))
+                .when(listings).marketingCandidates(any(), any());
+        mvc.perform(continuation(draft, "42", OPS)).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.data.candidate").doesNotExist());
+        verify(listings, times(1)).marketingCandidates(any(), any());
+        assertEquals(1, count("marketing_trade_draft_revision"));
+        assertTradeReviewWrites(0, 0);
+    }
+
+    @Test
+    void continuationDoesNotReturnSourceWhenDraftChangesDuringLookup() throws Exception {
+        var draft = saved(post(body("continuation-before-edit", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var observed = new CountDownLatch(1);
+        var released = new CountDownLatch(1);
+        doAnswer(call -> {
+            observed.countDown();
+            assertTrue(released.await(6, TimeUnit.SECONDS));
+            var item = new ListingMarketingCandidatePage.Item(
+                    new com.bkanent.common.listing.ListingRef("legacy-local", "10"), "ON_SALE", "SHOWCASE",
+                    "listing-v6", Instant.EPOCH.toString(), "signing-approval:" + "c".repeat(64));
+            return new ListingMarketingCandidatePage(List.of(item), null);
+        }).when(listings).marketingCandidates(any(), any());
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var result = executor.submit(() -> mvc.perform(continuation(draft, "42", OPS))
+                    .andExpect(status().isConflict()).andExpect(jsonPath("$.data.candidate").doesNotExist()).andReturn());
+            assertTrue(observed.await(5, TimeUnit.SECONDS));
+            saved(post(body("continuation-after-edit", draft.path("draftId").asText(), 1L, "SHOWCASE", "listing-v6"), "42", OPS));
+            released.countDown();
+            result.get(8, TimeUnit.SECONDS);
+            assertEquals(2, count("marketing_trade_draft_revision"));
+            assertTradeReviewWrites(0, 0);
+        } finally {
+            released.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private MockHttpServletRequestBuilder continuation(JsonNode draft, String actor, List<String> operations) {
+        return signed(HttpMethod.GET, PATH + "/" + draft.path("draftId").asText() + "/continuation", "", actor,
+                operations, "revision=" + draft.path("revision").asLong() + "&contentDigest=" + draft.path("contentDigest").asText());
+    }
+
+    @Test
     @EnabledIfSystemProperty(named = "tradeMarketingRehearsal", matches = "true")
     void actualListingApprovalAndTransferDriveTheSameMarketingDraftAcrossProcesses(@TempDir Path work) throws Exception {
         Path module = Path.of("../listing-master-service").toRealPath();
@@ -1387,6 +1436,15 @@ class TradeMarketingDraftHttpTest {
             var checkedShowcase = saved(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
                     exactJson(showcase).toString(), "123", OPS));
             assertEquals(exactJson(showcase), exactJson(checkedShowcase));
+            var currentGuidance = saved(continuation(waitingDraft, "123", OPS));
+            assertEquals("CURRENT", currentGuidance.path("status").asText());
+            assertFalse(currentGuidance.has("candidate"));
+            mvc.perform(continuation(waitingDraft, "999", OPS)).andExpect(status().isForbidden());
+            mvc.perform(continuation(waitingDraft, "123", List.of("listing.read.all", "marketing.draft.write.own")))
+                    .andExpect(status().isForbidden());
+            mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates",
+                    "{\"marketingUse\":\"SHOWCASE\",\"ownListingRef\":{\"sourceSystem\":\"legacy-local\",\"sourceId\":\"11\"}}",
+                    "123", OPS)).andExpect(status().isBadRequest());
             assertTradeReviewWrites(1, 0);
 
             loopback(client, fixture, "/return-evidence", fence, Map.of(), JsonNode.class);
@@ -1433,7 +1491,13 @@ class TradeMarketingDraftHttpTest {
             assertReceiptBasis(completed, "transfer-completion:", completion.path("completionId").asText());
             assertFalse(completed.toString().contains("synthetic private transfer text"));
             assertEquals(0, candidatePage("COMPLETED_CASE", "999").path("items").size());
-            String update = newTradeRequest("live-completed", id, 1, completed);
+            var recovery = saved(continuation(draft, "123", OPS));
+            assertEquals("CONVERT_TO_COMPLETED_CASE", recovery.path("status").asText());
+            assertEquals(exactJson(completed), recovery.path("candidate"));
+            assertEquals(2, count("marketing_trade_draft_revision"));
+            assertTradeReviewWrites(1, 0);
+            String update = json.createObjectNode().put("requestId", "live-completed").put("draftId", id)
+                    .put("expectedRevision", 1).set("candidate", recovery.path("candidate")).toString();
             var current = saved(post(update, "123", OPS));
             assertEquals("COMPLETED_CASE", current.path("marketingUse").asText());
             assertFalse(current.path("publishable").asBoolean(true));
@@ -1456,7 +1520,15 @@ class TradeMarketingDraftHttpTest {
             assertEquals(completed.path("listingRef"), refreshed.path("listingRef"));
             assertNotEquals(completed.path("listingVersion"), refreshed.path("listingVersion"));
             assertReceiptBasis(refreshed, "transfer-completion:", completion.path("completionId").asText());
-            var newDraft = saved(post(newTradeRequest("live-refreshed-case", id, 2, refreshed), "123", OPS));
+            var refresh = saved(continuation(current, "123", OPS));
+            assertEquals("REFRESH_LISTING_SOURCE", refresh.path("status").asText());
+            assertEquals(exactJson(refreshed), refresh.path("candidate"));
+            assertEquals(3, count("marketing_trade_draft_revision"));
+            assertTradeReviewWrites(1, 0);
+            String refreshDraft = json.createObjectNode().put("requestId", "live-refreshed-case").put("draftId", id)
+                    .put("expectedRevision", 2).set("candidate", refresh.path("candidate")).toString();
+            var newDraft = saved(post(refreshDraft, "123", OPS));
+            mvc.perform(continuation(current, "123", OPS)).andExpect(status().isConflict());
             assertEquals(3, newDraft.path("revision").asInt());
             mvc.perform(submit(id, oldCaseSubmission, "123", OPS)).andExpect(status().isConflict());
             assertTradeReviewWrites(1, 0);
@@ -1478,6 +1550,19 @@ class TradeMarketingDraftHttpTest {
             assertFalse(decision.path("publishable").asBoolean(true));
             assertEquals(showcaseReview, saved(review(id, 1, "123")));
             assertEquals(caseReview, saved(review(id, 3, "123")));
+            assertEquals(4, count("marketing_trade_draft_revision"));
+            assertTradeReviewWrites(2, 1);
+            // 转交给另一个合成账号，确认旧草稿历史仍可读，但不可重取当前房源依据。
+            try {
+                loopback(client, fixture, "/remove-current-owner", fence, Map.of(), JsonNode.class);
+            } catch (AssertionError failure) {
+                throw new AssertionError(fixtureLog(log), failure);
+            }
+            var noLongerOwned = saved(continuation(newDraft, "123", OPS));
+            assertEquals("SOURCE_UNAVAILABLE", noLongerOwned.path("status").asText());
+            assertFalse(noLongerOwned.has("candidate"));
+            assertEquals(decision, saved(signed(HttpMethod.GET, PATH + "/" + id + "/revisions/3/review/decision",
+                    "", "123", REVIEW_OPS)));
             assertEquals(4, count("marketing_trade_draft_revision"));
             assertTradeReviewWrites(2, 1);
             System.out.println("TRADE_MARKETING_REHEARSAL_OK");

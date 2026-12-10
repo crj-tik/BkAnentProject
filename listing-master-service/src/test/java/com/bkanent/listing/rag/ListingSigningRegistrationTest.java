@@ -2435,6 +2435,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, jdbc.update("UPDATE listing_info SET version=version+1 WHERE id=11"));
     }
 
+    void removeMarketingOwnerForRehearsal() {
+        // 保留成交记录，单独模拟当前房源不再归原经纪的平台账号。
+        assertEquals(1, jdbc.update("UPDATE listing_info SET owner_user_id=999 WHERE id=11"));
+    }
+
     JsonNode startViewingTradeRehearsal(long buyer, long listing, Instant viewedAt) throws Exception {
         assertEquals(11, listing, "The signing fixture must refer to the listing actually viewed");
         assertEquals(0, count("registration"));

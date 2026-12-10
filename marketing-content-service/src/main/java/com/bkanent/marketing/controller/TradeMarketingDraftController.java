@@ -81,6 +81,13 @@ public class TradeMarketingDraftController {
                 .body(ApiResponse.ok(drafts.fromSale(readInput(input, convertReader))));
     }
 
+    @GetMapping("/{draftId}/continuation")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftService.Continuation>> continuation(
+            @PathVariable(name = "draftId") String id, @RequestParam(name = "revision") long revision,
+            @RequestParam(name = "contentDigest") String digest) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.continuation(id, revision, digest)));
+    }
+
     @PostMapping("/{draftId}/reviews")
     public ResponseEntity<ApiResponse<TradeMarketingDraftService.ReviewReceipt>> submitReview(
             @PathVariable(name = "draftId") String id, @RequestBody JsonNode input) {

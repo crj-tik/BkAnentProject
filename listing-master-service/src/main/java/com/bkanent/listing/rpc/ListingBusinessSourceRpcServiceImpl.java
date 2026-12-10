@@ -77,8 +77,15 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
         var authority = authorizationProperties.decodedAuthorityPublicKeys();
         identity.verifyMarketingCandidateContext(request, authentication, authority);
         try {
-            return candidates.search(candidateInput.readTree(request.queryJson()),
-                    () -> identity.verifyMarketingCandidateContext(request, authentication, authority));
+            var query = candidateInput.readTree(request.queryJson());
+            if (query != null && query.has("ownListingRef")) {
+                // 精确续作只能从本人草稿发起，不接受仅有全量房源读权的主体。
+                var operations = request.authorizationContext().allowedOperations();
+                if (!operations.contains("listing.read") || !operations.contains("marketing.draft.write.own")) {
+                    throw new RagException(RagErrorCode.FORBIDDEN);
+                }
+            }
+            return candidates.search(query, () -> identity.verifyMarketingCandidateContext(request, authentication, authority));
         } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT);
         } catch (com.bkanent.listing.source.ListingBusinessApiException rejected) {
