@@ -667,6 +667,135 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_collaboration_correction_confirm"));
     }
 
+    @Test
+    void sameConfirmedCorrectionSubmitsExactlyOnceWithOriginalHoldAndReturnsToSpecialist() throws Exception {
+        var c=registerForCorrection("resubmit");
+        returnBySpecialist(c);
+        enableCorrectionProof();
+        String path=newCorrection(c,0,"corrected");
+        enableResubmitProof();
+        http.perform(submit(path,123,41,2,1,"none",SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS))
+                .andExpect(status().isConflict());
+        accepted(http.perform(reconfirm(path+"/confirmation",456,42,101,2,1,"buy",BUYER_RECONFIRM)).andReturn());
+        http.perform(submit(path,123,41,2,1,"one",SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS))
+                .andExpect(status().isConflict());
+        accepted(http.perform(reconfirm(path+"/confirmation",123,41,101,2,1,"sell",SELLER_RECONFIRM)).andReturn());
+        http.perform(submit(path,456,42,2,1,"foreign",SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS))
+                .andExpect(status().isForbidden());
+        http.perform(submit(path,123,41,2,1,"missing-write",SELLER_RECONFIRM)).andExpect(status().isForbidden());
+        var ops=SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS;
+        var barrier=new CyclicBarrier(2);
+        var executor=Executors.newFixedThreadPool(2);
+        try {
+            var first=executor.submit(() -> { barrier.await(5,TimeUnit.SECONDS); return accepted(http.perform(submit(path,123,41,2,1,"same",ops)).andReturn()); });
+            var second=executor.submit(() -> { barrier.await(5,TimeUnit.SECONDS); return accepted(http.perform(submit(path,123,41,2,1,"same",ops)).andReturn()); });
+            var receipt=first.get(10,TimeUnit.SECONDS);
+            assertEquals(receipt,second.get(10,TimeUnit.SECONDS));
+            assertEquals(receipt, accepted(http.perform(submit(path,123,41,2,1,"same",ops)).andReturn()));
+            assertEquals(c.hold(),receipt.path("holdId").asText());
+            assertEquals(3,receipt.path("registrationRevision").asInt());
+            assertEquals("PENDING_REVIEW",receipt.path("status").asText());
+        } finally { executor.shutdownNow(); }
+        http.perform(submit(path,123,41,2,1,"new",ops)).andExpect(status().isConflict());
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_registration"));
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_signing_revision"));
+        var queue = accepted(http.perform(read("/listings/signing-review/queue",779,82,101,
+                List.of(ListingSigningCurrentVersionService.REVIEW_READ),false)).andReturn());
+        assertEquals(3,queue.path("items").get(0).path("registrationRevision").asInt());
+        assertEquals("PENDING_REVIEW",jdbc.queryForObject("SELECT status FROM listing_signing_registration",String.class));
+        assertEquals(new java.math.BigDecimal("310.60"),jdbc.queryForObject("SELECT declared_price_yuan FROM listing_signing_registration",java.math.BigDecimal.class));
+        assertEquals(new java.math.BigDecimal("322.10"),jdbc.queryForObject("SELECT declared_price_yuan FROM listing_signing_revision WHERE action='RESUBMIT'",java.math.BigDecimal.class));
+    }
+
+    @Test
+    void staleProposalRevocationAndChangeDuringResubmitNeverModifyTheOriginalHold() throws Exception {
+        var c=registerForCorrection("resubmit-stale");
+        returnBySpecialist(c);
+        enableCorrectionProof();
+        String former=newCorrection(c,0,"older");
+        confirmBoth(former,1,"older");
+        String current=newCorrection(c,1,"newer");
+        confirmBoth(current,2,"newer");
+        enableResubmitProof();
+        var ops=SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS;
+        http.perform(submit(former,123,41,2,1,"old",ops)).andExpect(status().isConflict());
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(pair).checkCorrection(any());
+        http.perform(submit(current,123,41,2,2,"revoked",ops)).andExpect(status().isForbidden());
+        doReturn(qualificationGrant()).when(pair).checkCorrection(any());
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(identity).verifyCorrectionQualification(any(),any());
+        http.perform(submit(current,123,41,2,2,"identity-changed",ops)).andExpect(status().isForbidden());
+        doAnswer(call -> {
+            jdbc.update("UPDATE listing_info SET owner_customer_id=777 WHERE id=11");
+            return Instant.now().getEpochSecond()+18;
+        }).when(identity).verifyCorrectionQualification(any(),any());
+        http.perform(submit(current,123,41,2,2,"rebound",ops)).andExpect(status().isConflict());
+        assertEquals("CORRECTION_REQUIRED",jdbc.queryForObject("SELECT status FROM listing_signing_registration",String.class));
+        assertEquals(c.hold(),jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold",String.class));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_revision"));
+    }
+
+    @Test
+    void cancelledSupplementReplayCannotAffectAnotherSigningOrItsHold() throws Exception {
+        var c=registerForCorrection("resubmit-cancel");
+        returnBySpecialist(c);
+        enableCorrectionProof();
+        enableResubmitProof();
+        var path=newCorrection(c,0,"only-snapshot");
+        confirmBoth(path,1,"confirmed");
+        var ops=SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS;
+        var receipt=accepted(http.perform(submit(path,123,41,2,1,"prior-submission",ops)).andReturn());
+        var reviewer=List.of(ListingSigningCurrentVersionService.REVIEW_READ,ListingSigningCancellationService.OPERATION);
+        var effective=accepted(http.perform(read(c.registration(),779,82,101,reviewer,false)).andReturn());
+        assertEquals(receipt.path("registrationRevision"),effective.path("factsRevision"));
+        assertEquals(322.10,effective.path("declaredPriceYuan").asDouble(),0.001);
+        var body=json.writeValueAsBytes(Map.of("requestId","resubmit-cancelled","expectedRegistrationRevision",3,
+                "holdId",c.hold(),"reason","隔离测试取消原补正"));
+        accepted(http.perform(signedAs(body,reviewer,ids(82,101),c.registration()+"/cancel",false,"779",HttpMethod.POST)).andReturn());
+        var next=readyToRegister(11,"after-cancel");
+        var nextReceipt=accepted(http.perform(register(next,123,41,101,"second-signing",true,"300.00",REGISTER)).andReturn());
+        http.perform(submit(path,123,41,2,1,"prior-submission",ops)).andExpect(status().isConflict());
+        assertNotEquals(c.hold(),nextReceipt.path("holdId").asText());
+        assertEquals(nextReceipt.path("holdId").asText(),jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold",String.class));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_revision WHERE action='RESUBMIT'"));
+    }
+
+    private String newCorrection(CorrectionCase c, int preceding, String request) throws Exception {
+        var proposal=accepted(http.perform(propose(c.path(),123,41,101,2,preceding,request,"322.10",PREPARE_CORRECTION)).andReturn());
+        return c.path()+"/"+proposal.path("proposalId").asText();
+    }
+
+    private void confirmBoth(String path, int version, String prefix) throws Exception {
+        accepted(http.perform(reconfirm(path+"/confirmation",456,42,101,2,version,prefix+"-buy",BUYER_RECONFIRM)).andReturn());
+        accepted(http.perform(reconfirm(path+"/confirmation",123,41,101,2,version,prefix+"-sell",SELLER_RECONFIRM)).andReturn());
+    }
+
+    private void enableResubmitProof() {
+        when(pair.checkCorrection(any())).thenAnswer(call -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            var request=call.<SigningRegistrationQualification.CorrectionRequest>getArgument(0);
+            assertEquals(11L, request.listingId());
+            assertEquals(2L, request.registrationRevision());
+            assertEquals(456L, request.buyerUserId());
+            assertEquals(SELLER_PROOF, request.seller().attestationId());
+            assertEquals(PROOF, request.buyer().attestationId());
+            assertEquals(901L, request.seller().profileId());
+            assertEquals(902L, request.buyer().profileId());
+            return qualificationGrant();
+        });
+        when(identity.verifyCorrectionQualification(any(),any())).thenAnswer(call -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            return Instant.now().getEpochSecond()+18;
+        });
+    }
+
+    private MockHttpServletRequestBuilder submit(String path, long user, long broker, long base, long version,
+                                                 String request, List<String> operations) throws Exception {
+        return signedAs(json.writeValueAsBytes(Map.of("expectedRegistrationRevision",base,"expectedProposalVersion",version,
+                "submitConfirmed",true,"requestId",request)),operations,ids(broker,101),path+"/resubmit",false,
+                Long.toString(user),HttpMethod.POST);
+    }
+
     private void enableCorrectionProof() {
         doAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());

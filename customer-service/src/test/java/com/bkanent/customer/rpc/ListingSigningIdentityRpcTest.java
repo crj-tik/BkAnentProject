@@ -186,6 +186,43 @@ class ListingSigningIdentityRpcTest {
         verifyNoMoreInteractions(identities);
     }
 
+    @Test
+    void correctionResubmitRequiresItsOwnGrantAndRejectsProofForDifferentSnapshot() {
+        var auth = evidence(SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS, LISTING);
+        var request = correctionQualification("a".repeat(64));
+        long now = Instant.now().getEpochSecond();
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        var proof = new CallerProof(LISTING, SigningBrokerPair.AUTH, AuthzRpcOperation.CHECK_SIGNING_CORRECTION_PAIR,
+                auth.context().requestId(), SigningRegistrationQualification.authHash(request, auth), nonce,
+                now, now+12, AuthzContract.ALGORITHM, KEY, null);
+        var grant = new SigningRegistrationQualification.Grant(proof,
+                SigningBrokerPair.sign(100, 41, 42, now+10, AUTH, proof, keys.getPrivate()));
+        var envelope = correctionEnvelope(request, grant, auth, now);
+        var result = rpc.checkCorrectionQualification(request,grant,envelope,auth);
+        RagRequestSigner.verify(result, SigningRegistrationQualification.checkedHash(envelope.requestHash()), LISTING,
+                RagOperation.READ, envelope.requestId(), null,
+                new RagSigningKey(KEY, "customer-service", null, Set.of(RagOperation.READ), SECRET), Instant.now());
+        verify(identities).requireCurrentCorrectionQualification(request,21,41L,42);
+        var changed = correctionQualification("b".repeat(64));
+        assertThrows(RagException.class, () -> rpc.checkCorrectionQualification(changed,grant,correctionEnvelope(changed,grant,auth,now),auth));
+        var initial = registration(4,3);
+        assertThrows(RagException.class, () -> rpc.checkRegistrationQualification(initial,grant,qualificationEnvelope(initial,grant,auth,now,now+8),auth));
+        verifyNoMoreInteractions(identities);
+    }
+
+    private static SigningRegistrationQualification.CorrectionRequest correctionQualification(String digest) {
+        var r=registration(4,3);
+        return new SigningRegistrationQualification.CorrectionRequest(77,4,r.collaborationId(),"44444444-4444-4444-8444-444444444444",
+                2,"55555555-5555-4555-8555-555555555555","66666666-6666-4666-8666-666666666666",3,digest,r.buyerUserId(),r.seller(),r.buyer());
+    }
+
+    private static RagAuthEnvelope correctionEnvelope(SigningRegistrationQualification.CorrectionRequest request,
+            SigningRegistrationQualification.Grant grant, AuthzResponse auth, long now) {
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, "customer-service", LISTING, RagOperation.READ, "rpc-current",
+                SigningRegistrationQualification.customerHash(request, grant, auth), RagActorMode.USER, "21",
+                now, now+8, null, null), SECRET);
+    }
+
     private static RagAuthEnvelope qualificationEnvelope(SigningRegistrationQualification.Request request,
             SigningRegistrationQualification.Grant grant, AuthzResponse auth, long now, long expires) {
         return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, "customer-service", LISTING, RagOperation.READ, "rpc-current",

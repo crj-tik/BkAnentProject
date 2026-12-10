@@ -2972,3 +2972,11 @@
 **根因**：确认金额的候选快照不是临时草稿文本，不能把旧确认搬到新金额、新版本或新经办人。双方自己的证明不应被交给对侧，确认也不能替代变更正式签约登记及主位的原子守卫。
 
 **位置与关联**：`ListingSigningCollaborationCorrectionService#confirm/#readConfirmation`、`ListingSigningIdentityRpcServiceImpl#checkOwnCorrectionParty`、迁移 1870／1880；销售 2.1、LR-312~316、KI-357。
+
+## LR-318 双侧补正正式再提交只推进原主位的当前待审版本
+
+**结论**：当前挂在同一签约和主位上的退回修订、最新快照及两侧独立确认共同构成可补正对象；两侧存在确认记录不代表此刻仍有资格。原卖方在本次写请求经两个服务重新核验双方权限及确切身份后，才可推进并追加不可变的提交历史。
+
+**根因**：首次登记凭据不含本笔退回事件、补正快照及补正权限。复用旧声明或只检查两条确认将绕过权限变化和同版约束；重新登记则会扭曲主位与历史。短时跨服务结论与房源锁内数据校验缺一不可，重复只在原待审版本读回，不能恢复已释放主位。
+
+**位置与关联**：`ListingSigningCollaborationCorrectionService#resubmit`、`SigningRegistrationQualification.CorrectionRequest`、`AuthAuthorizationRpcServiceImpl#checkSigningCorrectionPair`、`ListingSigningIdentityRpcServiceImpl#checkCorrectionQualification`、迁移 1890；销售 2.1、LR-315~317、KI-357。

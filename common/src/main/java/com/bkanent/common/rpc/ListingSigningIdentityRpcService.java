@@ -25,6 +25,10 @@ public interface ListingSigningIdentityRpcService {
     RagAuthEnvelope checkRegistrationQualification(SigningRegistrationQualification.Request request,
             SigningRegistrationQualification.Grant grant, RagAuthEnvelope envelope, AuthzResponse authorization) throws RagException;
 
+    /** 对精确补正快照复核双方现时核验，只返回签名结论。 */
+    RagAuthEnvelope checkCorrectionQualification(SigningRegistrationQualification.CorrectionRequest request,
+            SigningRegistrationQualification.Grant grant, RagAuthEnvelope envelope, AuthzResponse authorization) throws RagException;
+
     /** 补正只用当前调用人核验其本侧的正式档案。 */
     ListingSigningCorrectionIdentityReceipt checkOwnCorrectionParty(ListingSigningCorrectionIdentityRequest request,
             RagAuthEnvelope envelope, AuthzResponse authorization) throws RagException;

@@ -3,6 +3,7 @@ package com.bkanent.listing.controller;
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.listing.service.ListingSigningCollaborationCorrectionService;
 import com.bkanent.listing.service.ListingSigningCollaborationCorrectionService.ProposalView;
+import com.bkanent.listing.service.ListingSigningRegistrationService.RevisionReceipt;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -51,6 +52,13 @@ public class ListingSigningCollaborationCorrectionController {
             @RequestParam(name = "expectedProposalVersion") long version) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
                 service.readConfirmation(id, signing, proposal, revision, version)));
+    }
+
+    @PostMapping("/{proposalId}/resubmit")
+    public ResponseEntity<ApiResponse<RevisionReceipt>> resubmit(
+            @PathVariable(name = "id") long id, @PathVariable(name = "signingId") UUID signing,
+            @PathVariable(name = "proposalId") UUID proposal, @RequestBody ListingSigningCollaborationCorrectionService.Resubmit in) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.resubmit(id, signing, proposal, in)));
     }
 
     private static ResponseEntity<ApiResponse<ProposalView>> reply(ProposalView value) {

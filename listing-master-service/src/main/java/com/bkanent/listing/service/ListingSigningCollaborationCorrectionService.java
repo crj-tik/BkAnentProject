@@ -26,6 +26,7 @@ import java.util.UUID;
 public class ListingSigningCollaborationCorrectionService {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
+    private final ListingSigningRevisionJournal journal;
     private final ListingSigningCurrentVersionService versions;
     private final ListingSigningBrokerPairClient auth;
     private final ListingSigningIdentityClient identities;
@@ -36,6 +37,7 @@ public class ListingSigningCollaborationCorrectionService {
             @Value("${listing.signing-collaboration.enabled:false}") boolean enabled) {
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(tm);
+        this.journal = new ListingSigningRevisionJournal(jdbc);
         this.versions = versions;
         this.auth = auth;
         this.identities = identities;
@@ -149,6 +151,100 @@ public class ListingSigningCollaborationCorrectionService {
         }));
     }
 
+    public ListingSigningRegistrationService.RevisionReceipt resubmit(long listing, UUID signing, UUID id, Resubmit in) {
+        requireResubmitOperations();
+        if (listing <= 0 || signing == null || id == null || in == null || in.expectedRegistrationRevision() == null
+                || in.expectedRegistrationRevision() <= 0 || in.expectedRegistrationRevision() == Long.MAX_VALUE
+                || in.expectedProposalVersion() == null || in.expectedProposalVersion() <= 0
+                || !Boolean.TRUE.equals(in.submitConfirmed()) || in.requestId() == null
+                || !in.requestId().matches("[A-Za-z0-9._:-]{1,96}")) throw invalid();
+        var actor = actor();
+        var before = resubmitScope(listing, signing, id, actor, in);
+        var state = before.state();
+        var buyer = before.buyer();
+        var seller = before.seller();
+        var proposal = before.proposal();
+        var verification = new SigningRegistrationQualification.CorrectionRequest(listing, state.listingVersion(),
+                signing.toString(), state.hold(), in.expectedRegistrationRevision(), state.returnEvent(), id.toString(),
+                proposal.version(), before.digest(), state.buyer(), party(seller), party(buyer));
+        var grant = auth.checkCorrection(verification);
+        requireGrant(state, grant.receipt());
+        long expiresAt = identities.verifyCorrectionQualification(verification, grant);
+        byte[] hash = ListingSigningRevisionJournal.hash("COLLAB_RESUBMIT", listing, signing, UUID.fromString(state.hold()),
+                in.expectedRegistrationRevision(), HexFormat.of().parseHex(before.digest()), id.toString());
+
+        return Objects.requireNonNull(tx.execute(status -> {
+            // 同一房源锁与专项退回、审核、取消串行；等锁后重读本版和两份确认。
+            versions.lockListing(listing);
+            requireResubmitOperations();
+            var current = resubmitScope(listing, signing, id, actor, in);
+            if (!sameFacts(before, current)) throw conflict();
+            requireResubmitProof(current.state(), grant.receipt(), expiresAt);
+            var existing = journal.replay(actor.user(), ListingSigningRevisionJournal.RESUBMIT, in.requestId(), hash);
+            if (existing != null) {
+                // 仅当前待审版本可重试读取；旧请求不能恢复已取消、再退回或已获批的登记。
+                if (!ListingSigningRevisionJournal.PENDING.equals(current.state().status())
+                        || existing.registrationRevision() != current.state().revision()) throw conflict();
+                return existing;
+            }
+            requireCurrent(current.state(), in.expectedRegistrationRevision());
+            var facts = new ListingSigningRevisionJournal.Facts(proposal.signedAt(), proposal.price(), proposal.evidence(),
+                    state.listingVersion(), buyer.attestation(), buyer.identityRevision(), seller.attestation(), seller.identityRevision());
+            // 不重建主位或初次申报；修订和流水任一失败则整笔回滚。
+            journal.advance(listing, signing.toString(), state.hold(), in.expectedRegistrationRevision(),
+                    ListingSigningRevisionJournal.CORRECTION, ListingSigningRevisionJournal.PENDING);
+            var result = journal.append(listing, signing.toString(), state.hold(), actor.user(), ListingSigningRevisionJournal.RESUBMIT,
+                    in.requestId(), hash, proposal.reason(), in.expectedRegistrationRevision(), facts);
+            requireResubmitOperations();
+            requireResubmitProof(current.state(), grant.receipt(), expiresAt);
+            return result;
+        }));
+    }
+
+    private ResubmitScope resubmitScope(long listing, UUID signing, UUID id, Actor actor, Resubmit in) {
+        long base = in.expectedRegistrationRevision();
+        var state = state(listing, signing, actor, true, base);
+        if (!state.bound() || !state.held() || state.returnEvent() == null
+                || !(state.revision() == base && ListingSigningRevisionJournal.CORRECTION.equals(state.status())
+                || state.revision() == base + 1 && ListingSigningRevisionJournal.PENDING.equals(state.status()))) throw conflict();
+        var proposal = latest(state, base);
+        if (proposal == null || !proposal.id().equals(id) || proposal.version() != in.expectedProposalVersion()) throw conflict();
+        String digest = frozenHash(state, proposal, base);
+        var seller = confirmationFor(id, "SELLER", state.seller());
+        var buyer = confirmationFor(id, "BUYER", state.buyer());
+        if (!sameConfirmedParty(seller, digest, state.sellerProfile()) || !sameConfirmedParty(buyer, digest, state.buyerProfile())) {
+            throw conflict();
+        }
+        return new ResubmitScope(state, proposal, digest, seller, buyer);
+    }
+
+    private static boolean sameFacts(ResubmitScope before, ResubmitScope after) {
+        // 并发同请求可从待补正变为待审；仅修订和状态由流水重放分支判定。
+        var s = before.state();
+        var t = after.state();
+        return s.seller() == t.seller() && s.buyer() == t.buyer() && s.sellerBroker() == t.sellerBroker()
+                && s.buyerBroker() == t.buyerBroker() && s.company() == t.company() && s.listingVersion() == t.listingVersion()
+                && s.hold().equals(t.hold()) && s.returnEvent().equals(t.returnEvent())
+                && before.digest().equals(after.digest()) && before.seller().equals(after.seller()) && before.buyer().equals(after.buyer());
+    }
+
+    private static boolean sameConfirmedParty(Confirmed c, String digest, long profile) {
+        return c != null && c.profile() == profile && digest.equals(c.snapshotHash());
+    }
+
+    private static SigningRegistrationQualification.PartyFact party(Confirmed c) {
+        return new SigningRegistrationQualification.PartyFact(c.profile(), c.attestation(), c.identityRevision());
+    }
+
+    private void requireResubmitOperations() {
+        for (String op : SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS) requireOperation(op);
+    }
+
+    private static void requireResubmitProof(State state, SigningBrokerPair.Receipt receipt, long expiresAt) {
+        requireGrant(state, receipt);
+        if (expiresAt <= Instant.now().getEpochSecond()) throw new AuthzException(AuthzErrorCode.EXPIRED);
+    }
+
     private ConfirmationScope checkConfirmation(long listing, UUID signing, UUID id, Long baseRevision, Long proposalVersion) {
         requireConfirmationOperations();
         if (id == null || proposalVersion == null || proposalVersion <= 0) throw invalid();
@@ -192,11 +288,15 @@ public class ListingSigningCollaborationCorrectionService {
     }
 
     private Confirmed confirmationFor(ConfirmationScope scoped) {
+        return confirmationFor(scoped.proposal().id(), scoped.side(), scoped.check().actor().user());
+    }
+
+    private Confirmed confirmationFor(UUID proposal, String side, long actor) {
         var rows = jdbc.query("""
                 SELECT request_id,snapshot_hash,profile_id,attestation_id,identity_revision,confirmed_ms
                 FROM listing_signing_collaboration_correction_confirm WHERE proposal_id=? AND side=? AND actor_user_id=?
                 """, (r, n) -> new Confirmed(r.getString(1), r.getString(2), r.getLong(3), r.getString(4), r.getLong(5), r.getLong(6)),
-                scoped.proposal().id().toString(), scoped.side(), scoped.check().actor().user());
+                proposal.toString(), side, actor);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
@@ -208,13 +308,17 @@ public class ListingSigningCollaborationCorrectionService {
     }
 
     private static String frozenHash(State state, Proposal proposal) {
+        return frozenHash(state, proposal, state.revision());
+    }
+
+    private static String frozenHash(State state, Proposal proposal, long baseRevision) {
         // 重建冻结摘要；换页读到不同条款或旧摘要被错误沿用时，不生成确认。
         var normalized = ListingSigningRegistrationService.declarationFor(new ListingSigningRegistrationService.Submission(
                 "internal-proof", true, Instant.ofEpochMilli(proposal.signedAt()), proposal.price(), proposal.evidence()),
                 "listing-signing-collaboration-correction:v1",
-                state.signing() + "\n" + state.revision() + "\n" + (proposal.version()-1));
+                state.signing() + "\n" + baseRevision + "\n" + (proposal.version()-1));
         byte[] expected = ListingSigningRevisionJournal.hash("COLLAB_PROPOSE", state.listing(), state.signing(),
-                UUID.fromString(state.hold()), state.revision(), normalized.hash(), proposal.reason());
+                UUID.fromString(state.hold()), baseRevision, normalized.hash(), proposal.reason());
         if (!MessageDigest.isEqual(expected, proposal.hash())) throw conflict();
         return HexFormat.of().formatHex(expected);
     }
@@ -255,6 +359,10 @@ public class ListingSigningCollaborationCorrectionService {
     }
 
     private State state(long listing, UUID signing, Actor actor, boolean sellerOnly) {
+        return state(listing, signing, actor, sellerOnly, null);
+    }
+
+    private State state(long listing, UUID signing, Actor actor, boolean sellerOnly, Long returnRevision) {
         // 参与人、签名公司和本笔匹配后才判状态；知道编号不等于获得旁观权。
         var rows = jdbc.query("""
                 SELECT c.seller_user_id,c.buyer_user_id,c.seller_broker_id,c.buyer_broker_id,c.company_id,c.listing_version,
@@ -264,7 +372,7 @@ public class ListingSigningCollaborationCorrectionService {
                        EXISTS(SELECT 1 FROM listing_signing_primary_hold h WHERE h.listing_id=l.id
                          AND h.signing_id=r.signing_id AND h.hold_id=r.initial_hold_id) AS held,
                        (SELECT j.event_id FROM listing_signing_revision j WHERE j.signing_id=r.signing_id
-                         AND j.revision_after=r.registration_revision AND j.listing_id=l.id
+                         AND j.revision_after=COALESCE(?,r.registration_revision) AND j.listing_id=l.id
                          AND j.hold_id=r.initial_hold_id AND j.action='RETURN') AS return_event, d.buyer_profile_id,d.seller_profile_id
                 FROM listing_signing_collaboration_registration link
                 JOIN listing_signing_collaboration c ON c.collaboration_id=link.collaboration_id
@@ -277,16 +385,20 @@ public class ListingSigningCollaborationCorrectionService {
                 AND ((c.seller_user_id=? AND c.seller_broker_id=?) OR (?=1 AND c.buyer_user_id=? AND c.buyer_broker_id=?))
                 """, (r, n) -> new State(listing, signing, r.getLong(1), r.getLong(2), r.getLong(3), r.getLong(4), r.getLong(5),
                 r.getLong(6), r.getString(7), r.getLong(8), r.getString(9), r.getBoolean(10), r.getBoolean(11), r.getString(12), r.getLong(13), r.getLong(14)),
-                listing, signing.toString(), actor.company(), actor.user(), actor.broker(), sellerOnly ? 0 : 1, actor.user(), actor.broker());
+                returnRevision, listing, signing.toString(), actor.company(), actor.user(), actor.broker(), sellerOnly ? 0 : 1, actor.user(), actor.broker());
         if (rows.size() != 1) throw denied();
         return rows.get(0);
     }
 
     private Proposal latest(State state) {
+        return latest(state, state.revision());
+    }
+
+    private Proposal latest(State state, long baseRevision) {
         return proposal("""
                 WHERE signing_id=? AND hold_id=? AND base_registration_revision=? AND return_event_id=?
                 ORDER BY proposal_version DESC LIMIT 1
-                """, state.signing().toString(), state.hold(), state.revision(), state.returnEvent());
+                """, state.signing().toString(), state.hold(), baseRevision, state.returnEvent());
     }
 
     private Proposal byRequest(long actor, String request) {
@@ -361,6 +473,13 @@ public class ListingSigningCollaborationCorrectionService {
     }
     public record ConfirmationView(UUID proposalId, UUID signingId, String holdId, long baseRegistrationRevision,
                                    long proposalVersion, String side, Instant confirmedAt, String status) {}
+    public record Resubmit(Long expectedRegistrationRevision, Long expectedProposalVersion, Boolean submitConfirmed, String requestId) {
+        @com.fasterxml.jackson.annotation.JsonAnySetter
+        public void rejectExtra(String name, Object value) {
+            throw new IllegalArgumentException("Unexpected correction resubmit field");
+        }
+    }
+    private record ResubmitScope(State state, Proposal proposal, String digest, Confirmed seller, Confirmed buyer) {}
     private record ConfirmationScope(Check check, Proposal proposal, String snapshotHash, String side, long profile) {}
     private record Confirmed(String request, String snapshotHash, long profile, String attestation, long identityRevision, long at) {}
     private record Proposal(UUID id, long version, byte[] hash, long signedAt, BigDecimal price, long proposedAt,

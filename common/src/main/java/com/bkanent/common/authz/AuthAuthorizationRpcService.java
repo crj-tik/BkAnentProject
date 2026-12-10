@@ -31,6 +31,9 @@ public interface AuthAuthorizationRpcService {
                                                    CallerProof proof) throws AuthzException;
 
     /** 指定协作的双方现行组织与办理权限，不能替代 Customer 对照。 */
+    SigningBrokerPair.Receipt checkSigningCorrectionPair(SigningRegistrationQualification.CorrectionRequest request,
+                                                        AuthzResponse actor, CallerProof proof);
+
     SigningBrokerPair.Receipt checkSigningRegistrationPair(SigningRegistrationQualification.Request request,
                                                           AuthzResponse actor, CallerProof proof) throws AuthzException;
 }

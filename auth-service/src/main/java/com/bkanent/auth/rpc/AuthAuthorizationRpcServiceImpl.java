@@ -257,6 +257,16 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
                 SigningRegistrationQualification.BUYER_OPERATIONS);
     }
 
+    @Override
+    public SigningBrokerPair.Receipt checkSigningCorrectionPair(SigningRegistrationQualification.CorrectionRequest request,
+                                                                AuthzResponse actor, CallerProof proof) {
+        require(request != null && actor != null && proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        // 正式补正复核使用独立用途和两侧当前的补正权限，不能复用首次登记许可。
+        return qualifiedBrokerPair(request.buyerUserId(), true, actor, proof, AuthzRpcOperation.CHECK_SIGNING_CORRECTION_PAIR,
+                SigningRegistrationQualification.authHash(request, actor), SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS,
+                SigningRegistrationQualification.CORRECTION_BUYER_OPERATIONS);
+    }
+
     private SigningBrokerPair.Receipt qualifiedBrokerPair(long counterparty, boolean sellerSide, AuthzResponse actor,
             CallerProof proof, AuthzRpcOperation operation, String hash, List<String> ownOperations, List<String> otherOperations) {
         try {

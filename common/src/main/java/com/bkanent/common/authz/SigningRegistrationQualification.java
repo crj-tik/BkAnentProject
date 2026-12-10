@@ -17,11 +17,16 @@ public final class SigningRegistrationQualification {
     public static final String PREPARE_CORRECTION = "listing.signing.collaboration.correction.prepare.own";
     public static final String READ_CORRECTION = "listing.signing.collaboration.correction.read.own";
     public static final String CONFIRM_CORRECTION = "listing.signing.collaboration.correction.confirm.own";
+    public static final String RESUBMIT_CORRECTION = "listing.signing.collaboration.correction.resubmit.own";
     public static final String IDENTITY = ListingSigningBuyerRequest.CUSTOMER_OPERATION;
     public static final List<String> SELLER_OPERATIONS = List.of(SigningBrokerPair.INVITE,
             ListingSigningSellerRequest.OPERATION, IDENTITY, OPERATION);
     public static final List<String> BUYER_OPERATIONS = List.of(SigningBrokerPair.RECEIVE,
             ListingSigningBuyerRequest.OPERATION, IDENTITY);
+    public static final List<String> CORRECTION_SELLER_OPERATIONS = List.of(SigningBrokerPair.INVITE,
+            READ_CORRECTION, CONFIRM_CORRECTION, IDENTITY, RESUBMIT_CORRECTION);
+    public static final List<String> CORRECTION_BUYER_OPERATIONS = List.of(SigningBrokerPair.RECEIVE,
+            READ_CORRECTION, CONFIRM_CORRECTION, IDENTITY);
     private static final String UUID = "[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}";
 
     private SigningRegistrationQualification() { }
@@ -44,6 +49,40 @@ public final class SigningRegistrationQualification {
         @Override public String toString() { return "SigningRegistrationQualification.PartyFact[REDACTED]"; }
     }
 
+    /** 本次复核只用于消费精确退回事件下、两侧均确认的冻结快照。 */
+    public record CorrectionRequest(long listingId, long listingVersion, String signingId, String holdId,
+                                    long registrationRevision, String returnEvent, String proposalId, long proposalVersion,
+                                    String snapshotHash, long buyerUserId, PartyFact seller, PartyFact buyer) implements Serializable {
+        public CorrectionRequest {
+            AuthzContract.require(listingId > 0 && listingVersion >= 0 && validId(signingId) && validId(holdId)
+                    && registrationRevision > 0 && validId(returnEvent) && validId(proposalId) && proposalVersion > 0
+                    && snapshotHash != null && snapshotHash.matches("[a-f0-9]{64}") && buyerUserId > 0
+                    && seller != null && buyer != null && seller.profileId() != buyer.profileId()
+                    && !seller.attestationId().equals(buyer.attestationId()));
+        }
+        @Override public String toString() { return "SigningRegistrationQualification.CorrectionRequest[REDACTED]"; }
+
+        private static boolean validId(String value) { return value != null && value.matches(UUID); }
+    }
+
+    public static String authHash(CorrectionRequest r, AuthzResponse actor) {
+        return digest("bkanent:signing-correction-resubmit:v1\n" + r.listingId() + "\n" + r.listingVersion()
+                + "\n" + r.signingId() + "\n" + r.holdId() + "\n" + r.registrationRevision() + "\n" + r.returnEvent()
+                + "\n" + r.proposalId() + "\n" + r.proposalVersion() + "\n" + r.snapshotHash() + "\n" + r.buyerUserId()
+                + "\n" + fields(r.seller()) + "\n" + fields(r.buyer()) + "\n" + AuthzCanonicalHash.signedResponseHash(actor));
+    }
+
+    public static SigningBrokerPair.Receipt verifyGrant(CorrectionRequest request, Grant grant, AuthzResponse actor,
+                                                       Map<String, PublicKey> keys, Instant now) {
+        return verifyPair(request.buyerUserId(), authHash(request, actor), AuthzRpcOperation.CHECK_SIGNING_CORRECTION_PAIR,
+                grant, actor, keys, now);
+    }
+
+    public static String customerHash(CorrectionRequest request, Grant grant, AuthzResponse actor) {
+        return digest("bkanent:signing-correction-resubmit-customer:v1\n" + authHash(request, actor)
+                + "\n" + grant.proof().nonce() + "\n" + grant.receipt().signature());
+    }
+
     public record Grant(CallerProof proof, SigningBrokerPair.Receipt receipt) implements Serializable {
         public Grant { AuthzContract.require(proof != null && receipt != null); }
     }
@@ -56,14 +95,20 @@ public final class SigningRegistrationQualification {
 
     public static SigningBrokerPair.Receipt verifyGrant(Request request, Grant grant, AuthzResponse actor,
                                                        Map<String, PublicKey> keys, Instant now) {
+        return verifyPair(request.buyerUserId(), authHash(request, actor), AuthzRpcOperation.CHECK_SIGNING_REGISTRATION_PAIR,
+                grant, actor, keys, now);
+    }
+
+    private static SigningBrokerPair.Receipt verifyPair(long buyerUser, String hash, AuthzRpcOperation operation,
+                                                        Grant grant, AuthzResponse actor, Map<String, PublicKey> keys, Instant now) {
         var proof = grant.proof();
         var ctx = actor.context();
-        AuthzContract.check(proof.operation() == AuthzRpcOperation.CHECK_SIGNING_REGISTRATION_PAIR
+        AuthzContract.check(proof.operation() == operation
                 && SigningBrokerPair.LISTING.equals(proof.callerService())
                 && SigningBrokerPair.AUTH.equals(proof.audience())
                 && proof.requestId().equals(ctx.requestId())
-                && proof.requestHash().equals(authHash(request, actor))
-                && request.buyerUserId() != Long.parseLong(ctx.actorId()), AuthzErrorCode.PERMISSION_DENIED);
+                && proof.requestHash().equals(hash)
+                && buyerUser != Long.parseLong(ctx.actorId()), AuthzErrorCode.PERMISSION_DENIED);
         var receipt = SigningBrokerPair.verify(grant.receipt(), proof, keys, now);
         AuthzContract.check(java.util.Objects.equals(ctx.companyId(), receipt.companyId())
                 && java.util.Objects.equals(ctx.businessIdentities().get("BROKER"), receipt.sellerBrokerId()),

@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzDeadlines;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.SigningRegistrationQualification;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import com.bkanent.common.rag.ListingSigningBuyerRequest;
@@ -163,7 +164,22 @@ public class ListingSigningIdentityClient {
 
     public long verifyRegistrationQualification(SigningRegistrationQualification.Request request,
                                                SigningRegistrationQualification.Grant grant) {
-        AuthzRequestScope.requireOperation(SigningRegistrationQualification.OPERATION);
+        return verifyQualification(grant, SigningRegistrationQualification.OPERATION,
+                auth -> SigningRegistrationQualification.customerHash(request, grant, auth),
+                (envelope, auth) -> customers.checkRegistrationQualification(request, grant, envelope, auth));
+    }
+
+    public long verifyCorrectionQualification(SigningRegistrationQualification.CorrectionRequest request,
+                                               SigningRegistrationQualification.Grant grant) {
+        return verifyQualification(grant, SigningRegistrationQualification.RESUBMIT_CORRECTION,
+                auth -> SigningRegistrationQualification.customerHash(request, grant, auth),
+                (envelope, auth) -> customers.checkCorrectionQualification(request, grant, envelope, auth));
+    }
+
+    private long verifyQualification(SigningRegistrationQualification.Grant grant, String operation,
+            java.util.function.Function<AuthzResponse, String> hash,
+            java.util.function.BiFunction<RagAuthEnvelope, AuthzResponse, RagAuthEnvelope> rpc) {
+        AuthzRequestScope.requireOperation(operation);
         AuthzRequestScope.requireOperation(SigningRegistrationQualification.IDENTITY);
         var auth = AuthzRequestScope.requireCurrent();
         var context = auth.context();
@@ -177,12 +193,12 @@ public class ListingSigningIdentityClient {
         if (expiry <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
         String id = UUID.randomUUID().toString();
         String customerService = "customer-service";
-        String digest = SigningRegistrationQualification.customerHash(request, grant, auth);
+        String digest = hash.apply(auth);
         var requestProof = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, customerService, CALLER, RagOperation.READ,
                 id, digest, RagActorMode.USER, context.actorId(), now, expiry, null, null), key);
         final RagAuthEnvelope result;
         try {
-            result = customers.checkRegistrationQualification(request, grant, requestProof, auth);
+            result = rpc.apply(requestProof, auth);
         } catch (RagException ex) {
             throw new AuthzException(switch (ex.code()) {
                 case FORBIDDEN, NOT_FOUND -> AuthzErrorCode.PERMISSION_DENIED;

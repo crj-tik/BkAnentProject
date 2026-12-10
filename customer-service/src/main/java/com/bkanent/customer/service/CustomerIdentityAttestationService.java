@@ -138,6 +138,14 @@ public class CustomerIdentityAttestationService {
         requireSameParty(request.buyer(), requireOwnCollaborationParty(request.buyer().profileId(), request.buyerUserId(), buyerBroker, "CUSTOMER"));
     }
 
+    @Transactional(readOnly = true)
+    public void requireCurrentCorrectionQualification(com.bkanent.common.authz.SigningRegistrationQualification.CorrectionRequest request,
+                                                        long sellerUser, Long sellerBroker, long buyerBroker) {
+        // 比较的是各侧补正确认所用的确切核验，不接受仅同名、同店或旧证明。
+        requireSameParty(request.seller(), requireOwnCollaborationParty(request.seller().profileId(), sellerUser, sellerBroker, "OWNER"));
+        requireSameParty(request.buyer(), requireOwnCollaborationParty(request.buyer().profileId(), request.buyerUserId(), buyerBroker, "CUSTOMER"));
+    }
+
     private static void requireSameParty(com.bkanent.common.authz.SigningRegistrationQualification.PartyFact expected,
                                          SigningParty current) {
         if (!expected.attestationId().equals(current.attestationId()) || expected.identityRevision() != current.identityRevision()) {

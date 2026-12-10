@@ -61,6 +61,22 @@ public class ListingSigningBrokerPairClient {
         }
     }
 
+    public SigningRegistrationQualification.Grant checkCorrection(SigningRegistrationQualification.CorrectionRequest request) {
+        var actor = AuthzRequestScope.requireCurrent();
+        var proof = proof(actor, AuthzRpcOperation.CHECK_SIGNING_CORRECTION_PAIR, SigningRegistrationQualification.authHash(request, actor));
+        try {
+            var receipt = signingBrokerPairAuthRpc.checkSigningCorrectionPair(request, actor, proof);
+            if (receipt == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            var grant = new SigningRegistrationQualification.Grant(proof, receipt);
+            SigningRegistrationQualification.verifyGrant(request, grant, actor, ingress.decodedAuthorityPublicKeys(), Instant.now());
+            return grant;
+        } catch (AuthzException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
     private CallerProof proof(AuthzResponse actor, AuthzRpcOperation op, String hash) {
         if (signingBrokerPairAuthRpc == null || key == null || !ingress.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         long now = Instant.now().getEpochSecond();

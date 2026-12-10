@@ -194,6 +194,27 @@ public class CustomerRpcIdentity {
         }
     }
 
+    VerifiedProfileCaller verifyCorrectionQualification(SigningRegistrationQualification.CorrectionRequest request,
+            SigningRegistrationQualification.Grant grant, RagAuthEnvelope envelope, AuthzResponse authorization) {
+        if (request == null || grant == null || envelope == null || authorization == null) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        }
+        var caller = verifyListingCommandCaller(envelope.requestId(),
+                SigningRegistrationQualification.customerHash(request, grant, authorization),
+                AuthzCanonicalHash.signedResponseHash(authorization), SigningRegistrationQualification.RESUBMIT_CORRECTION,
+                SigningRegistrationQualification.IDENTITY, envelope, authorization);
+        try {
+            // 对侧资料只允许在 Auth 签名的同一补正用途内作现时比对。
+            var receipt = SigningRegistrationQualification.verifyGrant(request, grant, authorization, decodedAuthorityPublicKeys(), Instant.now());
+            if (envelope.expiresAtEpochSecond() > receipt.expiresAtEpochSecond()) {
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }
+            return caller;
+        } catch (AuthzException failure) {
+            throw toRagException(failure);
+        }
+    }
+
     RagAuthEnvelope signRegistrationChecked(RagAuthEnvelope envelope) {
         long now = Instant.now().getEpochSecond();
         if (now >= envelope.expiresAtEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);

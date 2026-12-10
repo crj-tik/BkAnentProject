@@ -123,6 +123,22 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
     }
 
     @Override
+    public RagAuthEnvelope checkCorrectionQualification(SigningRegistrationQualification.CorrectionRequest request,
+            SigningRegistrationQualification.Grant grant, RagAuthEnvelope envelope, AuthzResponse authorization) {
+        var caller = identity.verifyCorrectionQualification(request, grant, envelope, authorization);
+        try {
+            attestations.requireCurrentCorrectionQualification(request, caller.actorUserId(), caller.brokerId(),
+                    grant.receipt().buyerBrokerId());
+        } catch (AuthzException ex) {
+            throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
+                    ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);
+        } catch (RuntimeException ex) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        return identity.signRegistrationChecked(envelope);
+    }
+
+    @Override
     public ListingSigningCorrectionIdentityReceipt checkOwnCorrectionParty(ListingSigningCorrectionIdentityRequest request,
                                                                           RagAuthEnvelope envelope, AuthzResponse authorization) {
         if (request == null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);

@@ -196,6 +196,47 @@ class AuthAuthorizationRpcServiceImplTest {
                 .isInstanceOf(AuthzException.class);
     }
 
+    @Test
+    void correctionGrantBindsSpecificSnapshotAndBothCurrentCorrectionPermissions() throws Exception {
+        var f = new SigningFixture();
+        f.base.properties.getTrustedCallers().get("listing-key").setOperations(Set.of("CHECK_SIGNING_CORRECTION_PAIR"));
+        f.role(7, 100, 41L, SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS, "ACTIVE", 2);
+        f.role(8, 100, 42L, SigningRegistrationQualification.CORRECTION_BUYER_OPERATIONS, "ACTIVE", 2);
+        var seller = f.entry(7, 107);
+        var request = correctionRegistration(2);
+        var proof = correctionGrantProof(f, request, seller, 108);
+        var receipt = f.base.service.checkSigningCorrectionPair(request, seller, proof);
+        var grant = new SigningRegistrationQualification.Grant(proof, receipt);
+        assertThat(SigningRegistrationQualification.verifyGrant(request, grant, seller, f.base.authorityKeys(),
+                f.base.clock.instant()).buyerBrokerId()).isEqualTo(42L);
+        assertThatThrownBy(() -> SigningRegistrationQualification.verifyGrant(correctionRegistration(3), grant, seller,
+                f.base.authorityKeys(), f.base.clock.instant())).hasMessage("PERMISSION_DENIED");
+        assertThatThrownBy(() -> SigningRegistrationQualification.verifyGrant(registration(11, 8, 3), grant, seller,
+                f.base.authorityKeys(), f.base.clock.instant())).hasMessage("PERMISSION_DENIED");
+        f.role(8, 100, 42L, List.of(SigningBrokerPair.RECEIVE, SigningRegistrationQualification.IDENTITY,
+                SigningRegistrationQualification.READ_CORRECTION), "ACTIVE", 3);
+        assertThatThrownBy(() -> f.base.service.checkSigningCorrectionPair(request, seller, correctionGrantProof(f, request, seller, 109)))
+                .hasMessage("PERMISSION_DENIED");
+    }
+
+    private static SigningRegistrationQualification.CorrectionRequest correctionRegistration(long proposalVersion) {
+        var r = registration(11, 8, 3);
+        return new SigningRegistrationQualification.CorrectionRequest(11, 5, r.collaborationId(),
+                "44444444-4444-4444-8444-444444444444", 2, "55555555-5555-4555-8555-555555555555",
+                "66666666-6666-4666-8666-666666666666", proposalVersion, "b".repeat(64), r.buyerUserId(), r.seller(), r.buyer());
+    }
+
+    private static CallerProof correctionGrantProof(SigningFixture f, SigningRegistrationQualification.CorrectionRequest request,
+                                                     AuthzResponse seller, int salt) {
+        var bytes = new byte[32];
+        bytes[0] = (byte) salt;
+        long now = f.base.clock.instant().getEpochSecond();
+        return AuthzSignature.sign(new CallerProof(SigningBrokerPair.LISTING, SigningBrokerPair.AUTH,
+                AuthzRpcOperation.CHECK_SIGNING_CORRECTION_PAIR, seller.context().requestId(),
+                SigningRegistrationQualification.authHash(request, seller), Base64.getUrlEncoder().withoutPadding().encodeToString(bytes),
+                now, now+10, AuthzContract.ALGORITHM, "listing-key", null), f.listingKey.getPrivate());
+    }
+
     private static SigningRegistrationQualification.Request registration(long listing, long buyerUser, long buyerRevision) {
         return new SigningRegistrationQualification.Request(listing, 5, "11111111-1111-4111-8111-111111111111", 1, buyerUser,
                 new SigningRegistrationQualification.PartyFact(901, "22222222-2222-4222-8222-222222222222", 4),
