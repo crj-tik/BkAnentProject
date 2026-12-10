@@ -134,6 +134,51 @@ public class ListingSigningCollaborationService {
         return sellerReceipt(readSide(Side.SELLER, listingId, id));
     }
 
+    public RegistrationQualification recheckRegistration(long listingId, UUID id, long expectedVersion) {
+        var actor = actor();
+        requireRegistrationCheck();
+        if (listingId <= 0 || id == null || expectedVersion <= 0) throw invalid();
+        var row = sideCollaboration(listingId, id, actor, Side.SELLER, false);
+        if (clock.millis() >= row.expires()) throw expired();
+        if (expectedVersion != INVITATION_VERSION) throw conflict();
+        var before = listing(listingId, false);
+        requireListingBinding(row, before);
+        var seller = confirmationFor(row, Side.SELLER);
+        var buyer = confirmationFor(row, Side.BUYER);
+        if (seller == null || buyer == null || seller.profile() != row.sellerProfile() || seller.profile() == buyer.profile()) {
+            throw conflict();
+        }
+        // 对方和两个核验引用均从本笔存档取，不接受页面提交的档案或授权。
+        var request = new SigningRegistrationQualification.Request(listingId, row.listingVersion(), id.toString(),
+                expectedVersion, row.buyer(), fact(seller), fact(buyer));
+        var grant = auth.checkRegistration(request);
+        checkPair(grant.receipt(), actor, true);
+        requireCurrent(row, before, grant.receipt());
+        long verifiedUntil = identities.verifyRegistrationQualification(request, grant);
+        return Objects.requireNonNull(tx.execute(status -> {
+            var current = listing(listingId, true);
+            var locked = sideCollaboration(listingId, id, actor, Side.SELLER, true);
+            if (!locked.equals(row)) throw conflict();
+            requireRegistrationCheck();
+            checkPair(grant.receipt(), actor, true);
+            requireCurrent(locked, current, grant.receipt());
+            if (!seller.equals(confirmationFor(row, Side.SELLER)) || !buyer.equals(confirmationFor(row, Side.BUYER))) {
+                throw conflict();
+            }
+            if (Instant.now().getEpochSecond() >= verifiedUntil) throw expired();
+            // 此结果不带凭据，不登记、不占主位；正式写入须重做当前复核。
+            return new RegistrationQualification(id, listingId, expectedVersion, "QUALIFICATIONS_RECHECKED");
+        }));
+    }
+
+    private static void requireRegistrationCheck() {
+        SigningRegistrationQualification.SELLER_OPERATIONS.forEach(AuthzRequestScope::requireOperation);
+    }
+
+    private static SigningRegistrationQualification.PartyFact fact(Confirmed confirmed) {
+        return new SigningRegistrationQualification.PartyFact(confirmed.profile(), confirmed.attestation(), confirmed.revision());
+    }
+
     private SideResult confirmSide(Side side, long listingId, UUID id, Long version, String requestId, Long selectedBuyer) {
         if (version == null || version <= 0 || requestId == null || !requestId.matches("[A-Za-z0-9._:-]{1,96}")) throw invalid();
         var scope = prepareSide(side, listingId, id, version, selectedBuyer);
@@ -331,6 +376,7 @@ public class ListingSigningCollaborationService {
     public record BuyerInput(Long buyerProfileId, Long expectedCollaborationVersion, String requestId) {}
     public record BuyerConfirmation(UUID collaborationId, long listingId, long collaborationVersion,
                                     Instant confirmedAt, String status) {}
+    public record RegistrationQualification(UUID collaborationId, long listingId, long collaborationVersion, String status) {}
     public record SellerInput(Long expectedCollaborationVersion, String requestId) {
         @com.fasterxml.jackson.annotation.JsonAnySetter
         public void rejectExtra(String name, Object value) {

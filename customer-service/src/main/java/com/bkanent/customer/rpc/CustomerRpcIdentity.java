@@ -9,6 +9,8 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzFreshness;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.SigningRegistrationQualification;
+import com.bkanent.common.authz.SigningBrokerPair;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagContextAuthorizedCustomerProfileVerifyRequest;
@@ -169,6 +171,36 @@ public class CustomerRpcIdentity {
         } catch (AuthzException failure) {
             throw toRagException(failure);
         }
+    }
+
+    VerifiedProfileCaller verifyRegistrationQualification(SigningRegistrationQualification.Request request,
+            SigningRegistrationQualification.Grant grant, RagAuthEnvelope envelope, AuthzResponse authorization) {
+        if (request == null || grant == null || envelope == null || authorization == null) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        }
+        var caller = verifyListingCommandCaller(envelope.requestId(),
+                SigningRegistrationQualification.customerHash(request, grant, authorization),
+                AuthzCanonicalHash.signedResponseHash(authorization), SigningRegistrationQualification.OPERATION,
+                SigningRegistrationQualification.IDENTITY, envelope, authorization);
+        try {
+            // 仅 Listing 的 HMAC 不足以查对方；还须是 Auth 为原卖方本次确切双侧事实签出的许可。
+            var receipt = SigningRegistrationQualification.verifyGrant(request, grant, authorization, decodedAuthorityPublicKeys(), Instant.now());
+            if (envelope.expiresAtEpochSecond() > receipt.expiresAtEpochSecond()) {
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }
+            return caller;
+        } catch (AuthzException failure) {
+            throw toRagException(failure);
+        }
+    }
+
+    RagAuthEnvelope signRegistrationChecked(RagAuthEnvelope envelope) {
+        long now = Instant.now().getEpochSecond();
+        if (now >= envelope.expiresAtEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, envelope.keyId(), SigningBrokerPair.LISTING, SERVICE,
+                RagOperation.READ, envelope.requestId(), SigningRegistrationQualification.checkedHash(envelope.requestHash()),
+                RagActorMode.USER, envelope.actorId(), now, envelope.expiresAtEpochSecond(), null, null),
+                trustedCaller(envelope).getSecret().getBytes(StandardCharsets.UTF_8));
     }
 
     /**

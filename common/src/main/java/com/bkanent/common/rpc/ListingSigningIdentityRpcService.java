@@ -1,6 +1,7 @@
 package com.bkanent.common.rpc;
 
 import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.SigningRegistrationQualification;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import com.bkanent.common.rag.ListingSigningBuyerRequest;
 import com.bkanent.common.rag.ListingSigningSellerRequest;
@@ -18,4 +19,8 @@ public interface ListingSigningIdentityRpcService {
     /** 只核 Listing 从当前绑定取得的业主，不查询另一侧。 */
     ListingSigningSellerReceipt checkOwnSeller(ListingSigningSellerRequest request, RagAuthEnvelope envelope,
                                               AuthzResponse authorization) throws RagException;
+
+    /** 双侧现时资格；只返回同笔限时签名结论，不返回档案事实。 */
+    RagAuthEnvelope checkRegistrationQualification(SigningRegistrationQualification.Request request,
+            SigningRegistrationQualification.Grant grant, RagAuthEnvelope envelope, AuthzResponse authorization) throws RagException;
 }

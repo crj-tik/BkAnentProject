@@ -3,6 +3,7 @@ package com.bkanent.customer.rpc;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.SigningRegistrationQualification;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import com.bkanent.common.rag.ListingSigningBuyerRequest;
 import com.bkanent.common.rag.ListingSigningSellerRequest;
@@ -101,6 +102,22 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         }
         return new ListingSigningSellerReceipt(ListingSigningSellerRequest.VERSION, request.requestId(), hash,
                 envelope.expiresAtEpochSecond(), party(seller));
+    }
+
+    @Override
+    public RagAuthEnvelope checkRegistrationQualification(SigningRegistrationQualification.Request request,
+            SigningRegistrationQualification.Grant grant, RagAuthEnvelope envelope, AuthzResponse authorization) {
+        var caller = identity.verifyRegistrationQualification(request, grant, envelope, authorization);
+        try {
+            attestations.requireCurrentRegistrationQualification(request, caller.actorUserId(), caller.brokerId(),
+                    grant.receipt().buyerBrokerId());
+        } catch (AuthzException ex) {
+            throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
+                    ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);
+        } catch (RuntimeException ex) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        return identity.signRegistrationChecked(envelope);
     }
 
     private static ListingSigningIdentityReceipt.Party party(CustomerIdentityAttestationService.SigningParty proof) {

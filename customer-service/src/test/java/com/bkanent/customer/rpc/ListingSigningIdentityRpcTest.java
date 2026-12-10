@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -159,9 +160,48 @@ class ListingSigningIdentityRpcTest {
         verifyNoMoreInteractions(identities);
     }
 
+    @Test
+    void registrationRequiresTheAuthGrantAndReturnsOnlyTheSignedSameRequestVerdict() {
+        var auth = evidence(SigningRegistrationQualification.SELLER_OPERATIONS, LISTING);
+        var request = registration(4, 3);
+        long now = Instant.now().getEpochSecond();
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        var authCall = new CallerProof(LISTING, SigningBrokerPair.AUTH, AuthzRpcOperation.CHECK_SIGNING_REGISTRATION_PAIR,
+                auth.context().requestId(), SigningRegistrationQualification.authHash(request, auth), nonce,
+                now, now + 12, AuthzContract.ALGORITHM, KEY, null);
+        var grant = new SigningRegistrationQualification.Grant(authCall,
+                SigningBrokerPair.sign(100, 41, 42, now + 10, AUTH, authCall, keys.getPrivate()));
+        var envelope = qualificationEnvelope(request, grant, auth, now, now + 8);
+        var result = rpc.checkRegistrationQualification(request, grant, envelope, auth);
+        assertEquals(now + 8, result.expiresAtEpochSecond());
+        RagRequestSigner.verify(result, SigningRegistrationQualification.checkedHash(envelope.requestHash()), LISTING,
+                RagOperation.READ, envelope.requestId(), null,
+                new RagSigningKey(KEY, "customer-service", null, Set.of(RagOperation.READ), SECRET), Instant.now());
+        verify(identities).requireCurrentRegistrationQualification(request, 21, 41L, 42);
+        var revisionChanged = registration(4, 4);
+        assertThrows(RagException.class, () -> rpc.checkRegistrationQualification(revisionChanged, grant,
+                qualificationEnvelope(revisionChanged, grant, auth, now, now + 8), auth));
+        assertThrows(RagException.class, () -> rpc.checkRegistrationQualification(request, grant,
+                qualificationEnvelope(request, grant, auth, now, now + 11), auth));
+        verifyNoMoreInteractions(identities);
+    }
+
+    private static RagAuthEnvelope qualificationEnvelope(SigningRegistrationQualification.Request request,
+            SigningRegistrationQualification.Grant grant, AuthzResponse auth, long now, long expires) {
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, "customer-service", LISTING, RagOperation.READ, "rpc-current",
+                SigningRegistrationQualification.customerHash(request, grant, auth), RagActorMode.USER, "21",
+                now, expires, null, null), SECRET);
+    }
+
+    private static SigningRegistrationQualification.Request registration(long listingVersion, long buyerRevision) {
+        return new SigningRegistrationQualification.Request(77, listingVersion, "11111111-1111-4111-8111-111111111111", 1, 22,
+                new SigningRegistrationQualification.PartyFact(10, "22222222-2222-4222-8222-222222222222", 4),
+                new SigningRegistrationQualification.PartyFact(9, "33333333-3333-4333-8333-333333333333", buyerRevision));
+    }
+
     private AuthzResponse evidence(List<String> grants, String audience) {
         long now = Instant.now().getEpochSecond();
-        var identities = Map.of("BROKER", 41L);
+        var identities = Map.of("BROKER", 41L, "COMPANY", 100L);
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("21", 1, 1, true, grants, now + 30, identities,
                 AuthzContract.ALGORITHM, AUTH, null), keys.getPrivate());

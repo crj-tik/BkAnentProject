@@ -168,6 +168,40 @@ class AuthAuthorizationRpcServiceImplTest {
         verify(f.base.repository, never()).withWriterLock(any());
     }
 
+    @Test
+    void registrationGrantRechecksBothCurrentRolesAndCannotBeUsedForAnotherFact() throws Exception {
+        var f = new SigningFixture();
+        var acl = f.base.properties.getTrustedCallers().get("listing-key");
+        acl.setOperations(Set.of("CHECK_SIGNING_REGISTRATION_PAIR"));
+        f.role(7, 100, 41L, SigningRegistrationQualification.SELLER_OPERATIONS, "ACTIVE", 2);
+        f.role(8, 100, 42L, SigningRegistrationQualification.BUYER_OPERATIONS, "ACTIVE", 2);
+        var seller = f.entry(7, 83);
+        var request = registration(11, 8, 3);
+        var proof = f.registrationProof(request, seller, 85);
+        var receipt = f.base.service.checkSigningRegistrationPair(request, seller, proof);
+        var grant = new SigningRegistrationQualification.Grant(proof, receipt);
+        assertThat(SigningRegistrationQualification.verifyGrant(request, grant, seller, f.base.authorityKeys(),
+                f.base.clock.instant()).buyerBrokerId()).isEqualTo(42L);
+        assertThatThrownBy(() -> SigningRegistrationQualification.verifyGrant(registration(11, 8, 4), grant, seller,
+                f.base.authorityKeys(), f.base.clock.instant())).hasMessage("PERMISSION_DENIED");
+        assertThatThrownBy(() -> f.base.service.checkSigningRegistrationPair(request, seller, proof)).hasMessage("REPLAY_DETECTED");
+        f.role(8, 100, 42L, List.of(SigningBrokerPair.RECEIVE, SigningRegistrationQualification.IDENTITY), "ACTIVE", 3);
+        assertThatThrownBy(() -> f.base.service.checkSigningRegistrationPair(request, seller, f.registrationProof(request, seller, 86)))
+                .hasMessage("PERMISSION_DENIED");
+        f.role(8, 200, 42L, SigningRegistrationQualification.BUYER_OPERATIONS, "ACTIVE", 4);
+        assertThatThrownBy(() -> f.base.service.checkSigningRegistrationPair(request, seller, f.registrationProof(request, seller, 87)))
+                .hasMessage("PERMISSION_DENIED");
+        acl.setOperations(Set.of("CHECK_SIGNING_BROKER_PAIR"));
+        assertThatThrownBy(() -> f.base.service.checkSigningRegistrationPair(request, seller, f.registrationProof(request, seller, 88)))
+                .isInstanceOf(AuthzException.class);
+    }
+
+    private static SigningRegistrationQualification.Request registration(long listing, long buyerUser, long buyerRevision) {
+        return new SigningRegistrationQualification.Request(listing, 5, "11111111-1111-4111-8111-111111111111", 1, buyerUser,
+                new SigningRegistrationQualification.PartyFact(901, "22222222-2222-4222-8222-222222222222", 4),
+                new SigningRegistrationQualification.PartyFact(902, "33333333-3333-4333-8333-333333333333", buyerRevision));
+    }
+
     private static final class SigningFixture {
         final Fixture base = new Fixture();
         final KeyPair listingKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
@@ -186,10 +220,14 @@ class AuthAuthorizationRpcServiceImplTest {
         }
 
         void role(long user, long company, Long broker, String operation, String status, long revision) {
+            role(user, company, broker, List.of(operation), status, revision);
+        }
+
+        void role(long user, long company, Long broker, List<String> operations, String status, long revision) {
             var ids = new java.util.HashMap<>(Map.of("COMPANY", company, "STORE", user + 300));
             if (broker != null) ids.put("BROKER", broker);
             when(base.repository.snapshot(eq(user), any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
-                    user, revision, 1, status, false, 1, List.of(operation), user == 8 ? Instant.ofEpochSecond(base.now + 7) : null, ids)));
+                    user, revision, 1, status, false, 1, operations, user == 8 ? Instant.ofEpochSecond(base.now + 7) : null, ids)));
             when(base.repository.currentVersion(user)).thenReturn(Optional.of(new AuthorizationRepository.UserVersion(
                     user, revision, 1, status)));
         }
@@ -204,6 +242,13 @@ class AuthAuthorizationRpcServiceImplTest {
                     AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION, request.requestId(), AuthzCanonicalHash.resolveRequestHash(token, request),
                     request.nonce(), base.now, base.now + 25, AuthzContract.ALGORITHM, "gateway-key", null), base.gateway.getPrivate());
             return base.service.resolveRequestAuthorization(token, request, proof);
+        }
+
+        CallerProof registrationProof(SigningRegistrationQualification.Request request, AuthzResponse actor, int n) {
+            return AuthzSignature.sign(new CallerProof(SigningBrokerPair.LISTING, SigningBrokerPair.AUTH,
+                    AuthzRpcOperation.CHECK_SIGNING_REGISTRATION_PAIR, actor.context().requestId(),
+                    SigningRegistrationQualification.authHash(request, actor), nonce(n), base.now, base.now + 10,
+                    AuthzContract.ALGORITHM, "listing-key", null), listingKey.getPrivate());
         }
 
         CallerProof proof(SigningBrokerPair.Request request, AuthzResponse actor, int n) {

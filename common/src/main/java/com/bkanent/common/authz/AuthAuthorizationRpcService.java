@@ -29,4 +29,8 @@ public interface AuthAuthorizationRpcService {
     /** 仅供 Listing 核对本笔的两名经纪，不返回用户目录或客户数据。 */
     SigningBrokerPair.Receipt checkSigningBrokerPair(SigningBrokerPair.Request request, AuthzResponse actor,
                                                    CallerProof proof) throws AuthzException;
+
+    /** 指定协作的双方现行组织与办理权限，不能替代 Customer 对照。 */
+    SigningBrokerPair.Receipt checkSigningRegistrationPair(SigningRegistrationQualification.Request request,
+                                                          AuthzResponse actor, CallerProof proof) throws AuthzException;
 }

@@ -130,6 +130,21 @@ public class CustomerIdentityAttestationService {
         return requireOwnCollaborationParty(sellerId, actor, broker, "OWNER");
     }
 
+    /** 内部签约前复查：对照两个已冻结档案的当前证据，不返回双方资料。 */
+    @Transactional(readOnly = true)
+    public void requireCurrentRegistrationQualification(com.bkanent.common.authz.SigningRegistrationQualification.Request request,
+                                                        long sellerUser, Long sellerBroker, long buyerBroker) {
+        requireSameParty(request.seller(), requireOwnCollaborationParty(request.seller().profileId(), sellerUser, sellerBroker, "OWNER"));
+        requireSameParty(request.buyer(), requireOwnCollaborationParty(request.buyer().profileId(), request.buyerUserId(), buyerBroker, "CUSTOMER"));
+    }
+
+    private static void requireSameParty(com.bkanent.common.authz.SigningRegistrationQualification.PartyFact expected,
+                                         SigningParty current) {
+        if (!expected.attestationId().equals(current.attestationId()) || expected.identityRevision() != current.identityRevision()) {
+            throw denied();
+        }
+    }
+
     private SigningParty requireOwnCollaborationParty(long id, long actor, Long broker, String role) {
         if (id <= 0 || actor <= 0 || broker == null || broker <= 0) throw denied();
         // 不能借管理员读权、同店或旧经纪号认领别人的档案。

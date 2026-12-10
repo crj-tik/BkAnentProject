@@ -241,27 +241,41 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     @Override
     public SigningBrokerPair.Receipt checkSigningBrokerPair(SigningBrokerPair.Request request, AuthzResponse actor,
                                                             CallerProof proof) {
+        require(request != null && actor != null && proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        return qualifiedBrokerPair(request.otherUserId(), request.sellerSide(), actor, proof,
+                AuthzRpcOperation.CHECK_SIGNING_BROKER_PAIR, SigningBrokerPair.hash(request, actor),
+                List.of(request.sellerSide() ? SigningBrokerPair.INVITE : SigningBrokerPair.RECEIVE),
+                List.of(request.sellerSide() ? SigningBrokerPair.RECEIVE : SigningBrokerPair.INVITE));
+    }
+
+    @Override
+    public SigningBrokerPair.Receipt checkSigningRegistrationPair(SigningRegistrationQualification.Request request,
+                                                                  AuthzResponse actor, CallerProof proof) {
+        require(request != null && actor != null && proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        return qualifiedBrokerPair(request.buyerUserId(), true, actor, proof, AuthzRpcOperation.CHECK_SIGNING_REGISTRATION_PAIR,
+                SigningRegistrationQualification.authHash(request, actor), SigningRegistrationQualification.SELLER_OPERATIONS,
+                SigningRegistrationQualification.BUYER_OPERATIONS);
+    }
+
+    private SigningBrokerPair.Receipt qualifiedBrokerPair(long counterparty, boolean sellerSide, AuthzResponse actor,
+            CallerProof proof, AuthzRpcOperation operation, String hash, List<String> ownOperations, List<String> otherOperations) {
         try {
             var now = clock.instant();
-            require(request != null && actor != null && proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
             var context = actor.context();
-            String hash = SigningBrokerPair.hash(request, actor);
             var caller = verifyProof(proof, SigningBrokerPair.LISTING, AUTH_AUDIENCE,
-                    AuthzRpcOperation.CHECK_SIGNING_BROKER_PAIR, context.requestId(), hash, proof.nonce(), now);
+                    operation, context.requestId(), hash, proof.nonce(), now);
             require(caller.getAudiences().contains(SigningBrokerPair.LISTING), AuthzErrorCode.PERMISSION_DENIED);
             require(context.runId() == null && context.sessionId() == null, AuthzErrorCode.PERMISSION_DENIED);
             AuthzSignature.verifyResponse(actor, SigningBrokerPair.LISTING, context.requestId(), context.requestHash(),
                     context.nonce(), authorityKeys, now);
-            String ownOperation = request.sellerSide() ? SigningBrokerPair.INVITE : SigningBrokerPair.RECEIVE;
-            String otherOperation = request.sellerSide() ? SigningBrokerPair.RECEIVE : SigningBrokerPair.INVITE;
-            require(AuthzOperationPolicy.allows(ownOperation, context.allowedOperations(), actor.snapshot().permissions()),
-                    AuthzErrorCode.PERMISSION_DENIED);
+            require(ownOperations.stream().allMatch(code -> AuthzOperationPolicy.allows(code,
+                    context.allowedOperations(), actor.snapshot().permissions())), AuthzErrorCode.PERMISSION_DENIED);
             long actorId = Long.parseLong(context.actorId());
-            require(actorId != request.otherUserId(), AuthzErrorCode.PERMISSION_DENIED);
+            require(actorId != counterparty, AuthzErrorCode.PERMISSION_DENIED);
             return repository.withWriterLock(() -> {
                 // 组织、启用状态和精确权限由 Auth 现查；历史快照与客户端输入都不是组织证据。
                 var checkedAt = clock.instant();
-                verifyProof(proof, SigningBrokerPair.LISTING, AUTH_AUDIENCE, AuthzRpcOperation.CHECK_SIGNING_BROKER_PAIR,
+                verifyProof(proof, SigningBrokerPair.LISTING, AUTH_AUDIENCE, operation,
                         context.requestId(), hash, proof.nonce(), checkedAt);
                 AuthzSignature.verifyResponse(actor, SigningBrokerPair.LISTING, context.requestId(), context.requestHash(),
                         context.nonce(), authorityKeys, checkedAt);
@@ -269,11 +283,11 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
                 requireCurrent(own);
                 require(own.permissionRevision() == context.permissionRevision() && own.credentialEpoch() == context.credentialEpoch()
                         && own.businessIdentities().equals(context.businessIdentities())
-                        && own.permissions().contains(ownOperation), AuthzErrorCode.PERMISSION_DENIED);
-                var other = repository.snapshot(request.otherUserId(), checkedAt)
+                        && own.permissions().containsAll(ownOperations), AuthzErrorCode.PERMISSION_DENIED);
+                var other = repository.snapshot(counterparty, checkedAt)
                         .orElseThrow(() -> new AuthzException(AuthzErrorCode.PERMISSION_DENIED));
                 require("ACTIVE".equals(other.status()) && other.catalogVersion() > 0
-                        && other.permissions().contains(otherOperation), AuthzErrorCode.PERMISSION_DENIED);
+                        && other.permissions().containsAll(otherOperations), AuthzErrorCode.PERMISSION_DENIED);
                 requireCurrent(other);
                 var company = own.businessIdentities().get(AuthzContract.COMPANY_IDENTITY);
                 var ownBroker = own.businessIdentities().get("BROKER");
@@ -287,8 +301,8 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
                 if (deadline(other) != null) expiry = Math.min(expiry, deadline(other));
                 require(clock.instant().getEpochSecond() < expiry, AuthzErrorCode.EXPIRED);
                 consume(proof, checkedAt);
-                return SigningBrokerPair.sign(company, request.sellerSide() ? ownBroker : otherBroker,
-                        request.sellerSide() ? otherBroker : ownBroker, expiry, properties.getResponseKeyId(), proof, signingKey);
+                return SigningBrokerPair.sign(company, sellerSide ? ownBroker : otherBroker,
+                        sellerSide ? otherBroker : ownBroker, expiry, properties.getResponseKeyId(), proof, signingKey);
             });
         } catch (AuthzException failure) {
             throw failure;

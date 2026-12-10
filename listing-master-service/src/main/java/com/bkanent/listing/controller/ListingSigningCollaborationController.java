@@ -58,4 +58,12 @@ public class ListingSigningCollaborationController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
                 service.readSellerConfirmation(id, collaborationId)));
     }
+
+    @GetMapping("/{collaborationId}/registration-qualification")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationService.RegistrationQualification>> recheckRegistration(
+            @PathVariable(name = "id") long id, @PathVariable(name = "collaborationId") UUID collaborationId,
+            @RequestParam(name = "expectedCollaborationVersion") long expectedCollaborationVersion) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
+                service.recheckRegistration(id, collaborationId, expectedCollaborationVersion)));
+    }
 }

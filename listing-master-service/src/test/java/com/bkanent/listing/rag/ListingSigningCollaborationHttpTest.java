@@ -45,6 +45,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     private static final List<String> CONFIRM_SELLER = List.of(SigningBrokerPair.INVITE, ListingSigningSellerRequest.OPERATION,
             ListingSigningSellerRequest.CUSTOMER_OPERATION);
     private static final String PROOF = "11111111-1111-4111-8111-111111111111";
+    private static final String SELLER_PROOF = "22222222-2222-4222-8222-222222222222";
     private final ListingSigningIdentityClient identity = mock(ListingSigningIdentityClient.class);
     private final ListingSigningBrokerPairClient pair = mock(ListingSigningBrokerPairClient.class);
     private MockMvc http;
@@ -292,7 +293,91 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
 
     private static ListingSigningSellerReceipt sellerProof(long revision) {
         return new ListingSigningSellerReceipt(1, "rpc-seller", "c".repeat(64), Instant.now().plusSeconds(15).getEpochSecond(),
-                new ListingSigningIdentityReceipt.Party(901, PROOF, revision));
+                new ListingSigningIdentityReceipt.Party(901, SELLER_PROOF, revision));
+    }
+
+    @Test
+    void registrationQualificationIsPrivateToCurrentSellerAndRechecksBothFrozenFactsWithoutHoldingSlot() throws Exception {
+        var buyerPath = confirmationPath();
+        var checkPath = buyerPath.replace("buyer-confirmation", "registration-qualification");
+        http.perform(qualify(checkPath, 123, 41, 101, 1, SigningRegistrationQualification.SELLER_OPERATIONS))
+                .andExpect(status().isConflict());
+        var buyer = accepted(http.perform(confirm(buyerPath, 456, 42, 101, 902, 1, "confirmed-buyer", CONFIRM)).andReturn());
+        http.perform(qualify(checkPath, 123, 41, 101, 1, SigningRegistrationQualification.SELLER_OPERATIONS))
+                .andExpect(status().isConflict());
+        var sellerPath = buyerPath.replace("buyer-confirmation", "seller-confirmation");
+        var seller = accepted(http.perform(sell(sellerPath, 123, 41, 101, 1, "confirmed-seller", CONFIRM_SELLER)).andReturn());
+        http.perform(qualify(checkPath, 456, 42, 101, 1, SigningRegistrationQualification.SELLER_OPERATIONS))
+                .andExpect(status().isForbidden());
+        http.perform(qualify(checkPath, 457, 43, 101, 1, SigningRegistrationQualification.SELLER_OPERATIONS))
+                .andExpect(status().isForbidden());
+        http.perform(qualify(checkPath, 123, 41, 101, 1, CONFIRM_SELLER)).andExpect(status().isForbidden());
+        http.perform(qualify(checkPath, 123, 41, 101, 2, SigningRegistrationQualification.SELLER_OPERATIONS))
+                .andExpect(status().isConflict());
+        verify(pair, never()).checkRegistration(any());
+        when(pair.checkRegistration(any())).thenAnswer(call -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            var request = call.<SigningRegistrationQualification.Request>getArgument(0);
+            assertEquals(11, request.listingId());
+            assertEquals(5, request.listingVersion());
+            assertEquals(456, request.buyerUserId());
+            assertEquals(seller.path("collaborationId").asText(), request.collaborationId());
+            assertEquals(new SigningRegistrationQualification.PartyFact(901, SELLER_PROOF, 4), request.seller());
+            assertEquals(new SigningRegistrationQualification.PartyFact(902, PROOF, 3), request.buyer());
+            return qualificationGrant();
+        });
+        when(identity.verifyRegistrationQualification(any(), any())).thenAnswer(call -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            return Instant.now().getEpochSecond()+10;
+        });
+        var qualified = accepted(http.perform(qualify(checkPath, 123, 41, 101, 1, SigningRegistrationQualification.SELLER_OPERATIONS))
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertKeys(qualified, "collaborationId", "listingId", "collaborationVersion", "status");
+        assertEquals("QUALIFICATIONS_RECHECKED", qualified.path("status").asText());
+        assertEquals(buyer, accepted(http.perform(read(buyerPath, 456, 42, 101, CONFIRM, false)).andReturn()));
+        assertEquals(seller, accepted(http.perform(read(sellerPath, 123, 41, 101, CONFIRM_SELLER, false)).andReturn()));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_registration"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+    }
+
+    @Test
+    void registrationQualificationRejectsLiveRevocationExpiredResponseAndRebindWhileChecking() throws Exception {
+        var buyerPath = confirmationPath();
+        var checkPath = buyerPath.replace("buyer-confirmation", "registration-qualification");
+        accepted(http.perform(confirm(buyerPath, 456, 42, 101, 902, 1, "confirmed-buyer", CONFIRM)).andReturn());
+        accepted(http.perform(sell(buyerPath.replace("buyer-confirmation", "seller-confirmation"),
+                123, 41, 101, 1, "confirmed-seller", CONFIRM_SELLER)).andReturn());
+        var ops = SigningRegistrationQualification.SELLER_OPERATIONS;
+        when(pair.checkRegistration(any())).thenThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED));
+        http.perform(qualify(checkPath, 123, 41, 101, 1, ops)).andExpect(status().isForbidden());
+        verify(identity, never()).verifyRegistrationQualification(any(), any());
+        doAnswer(call -> qualificationGrant()).when(pair).checkRegistration(any());
+        when(identity.verifyRegistrationQualification(any(), any())).thenThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED));
+        http.perform(qualify(checkPath, 123, 41, 101, 1, ops)).andExpect(status().isForbidden());
+        doAnswer(call -> Instant.now().getEpochSecond()-1).when(identity).verifyRegistrationQualification(any(), any());
+        http.perform(qualify(checkPath, 123, 41, 101, 1, ops)).andExpect(status().isUnauthorized());
+        doAnswer(call -> {
+            jdbc.update("UPDATE listing_info SET version=6,owner_customer_id=999 WHERE id=11");
+            return Instant.now().getEpochSecond()+10;
+        }).when(identity).verifyRegistrationQualification(any(), any());
+        http.perform(qualify(checkPath, 123, 41, 101, 1, ops)).andExpect(status().isConflict());
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_buyer_confirmation"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_seller_confirmation"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+    }
+
+    private MockHttpServletRequestBuilder qualify(String path, long actor, long broker, long company, long version, List<String> ops) {
+        return signedFor("listing-master-service", new byte[0], ops, ids(broker, company), path, false,
+                Long.toString(actor), HttpMethod.GET,
+                List.of(new RequestBinding.QueryParameter("expectedCollaborationVersion", Long.toString(version))));
+    }
+
+    private static SigningRegistrationQualification.Grant qualificationGrant() {
+        long now = Instant.now().getEpochSecond();
+        var proof = new CallerProof(SigningBrokerPair.LISTING, SigningBrokerPair.AUTH, AuthzRpcOperation.CHECK_SIGNING_REGISTRATION_PAIR,
+                "fixture", "a".repeat(64), "A".repeat(43), now, now+20, AuthzContract.ALGORITHM, "fixture", null);
+        return new SigningRegistrationQualification.Grant(proof,
+                new SigningBrokerPair.Receipt(101, 41, 42, now+20, "unused", "unused"));
     }
 
     private String confirmationPath() throws Exception {

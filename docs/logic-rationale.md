@@ -2940,3 +2940,11 @@
 **根因**：两位经纪分别确认身份不等于开放互读，也不等于签约、占主位，或者在正式提交时双方身份仍未变化。把旧确认当作现时有效会跳过撤权、改绑或更正后的复核。
 
 **位置与关联**：`ListingSigningCollaborationService#confirmSeller/#readSellerConfirmation`、`ListingSigningIdentityRpcServiceImpl#checkOwnSeller`、`CustomerIdentityAttestationService#requireOwnSellerForVerifiedCollaboration`、迁移 1800／1810；销售 2.1、LR-311/312、KI-357。
+
+## LR-314 两份单侧历史不能代替同笔双方现时资格复核
+
+**结论**：原卖方以精确复核权发起，Listing 从本笔存档读取两侧核验和确认的绑定。Auth 现查两人的具体操作、启用状态和组织，为本笔确切元组签短授权。Customer 必须验明这个狭窄用途和 Listing 服务签名，再对照两侧当前归属、角色及核验修订。Customer 回执绑定本次请求和期限，Listing 锁内复核当前状态，外部只得布尔式业务结论。
+
+**根因**：已有单侧回执可能在撤权、换绑、资料更正后留下；服务器既不能将它们当作现时真值，也不能为复查把对方登录凭据、档案或广域浏览权限交给卖方。当前读取不创造跨域原子能力，正式登记仍须重新执行复核，锁内写本笔与唯一主位。
+
+**位置与关联**：`SigningRegistrationQualification`、`AuthAuthorizationRpcServiceImpl#checkSigningRegistrationPair`、`ListingSigningIdentityRpcServiceImpl#checkRegistrationQualification`、`ListingSigningCollaborationService#recheckRegistration`、迁移 1820；销售 2.1、LR-311~313、KI-357。

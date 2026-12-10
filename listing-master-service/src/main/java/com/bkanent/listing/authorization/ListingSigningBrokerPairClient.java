@@ -32,18 +32,8 @@ public class ListingSigningBrokerPairClient {
     }
 
     public SigningBrokerPair.Receipt check(SigningBrokerPair.Request request) {
-        if (signingBrokerPairAuthRpc == null || key == null || !ingress.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         var actor = AuthzRequestScope.requireCurrent();
-        var context = actor.context();
-        long now = Instant.now().getEpochSecond();
-        long expiry = Math.min(now + 10, AuthzDeadlines.effectiveDeadline(context, actor.snapshot(), actor.freshness()));
-        if (expiry <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
-        var nonce = new byte[32];
-        random.nextBytes(nonce);
-        var proof = AuthzSignature.sign(new CallerProof(SigningBrokerPair.LISTING, SigningBrokerPair.AUTH,
-                AuthzRpcOperation.CHECK_SIGNING_BROKER_PAIR, context.requestId(), SigningBrokerPair.hash(request, actor),
-                Base64.getUrlEncoder().withoutPadding().encodeToString(nonce), now, expiry,
-                AuthzContract.ALGORITHM, keyId, null), key);
+        var proof = proof(actor, AuthzRpcOperation.CHECK_SIGNING_BROKER_PAIR, SigningBrokerPair.hash(request, actor));
         try {
             // 只接受 Auth 针对本次完整请求与随机数签名的短期证明。
             return SigningBrokerPair.verify(signingBrokerPairAuthRpc.checkSigningBrokerPair(request, actor, proof), proof,
@@ -53,5 +43,33 @@ public class ListingSigningBrokerPairClient {
         } catch (RuntimeException failure) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
+    }
+
+    public SigningRegistrationQualification.Grant checkRegistration(SigningRegistrationQualification.Request request) {
+        var actor = AuthzRequestScope.requireCurrent();
+        var proof = proof(actor, AuthzRpcOperation.CHECK_SIGNING_REGISTRATION_PAIR, SigningRegistrationQualification.authHash(request, actor));
+        try {
+            var receipt = signingBrokerPairAuthRpc.checkSigningRegistrationPair(request, actor, proof);
+            if (receipt == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            var grant = new SigningRegistrationQualification.Grant(proof, receipt);
+            SigningRegistrationQualification.verifyGrant(request, grant, actor, ingress.decodedAuthorityPublicKeys(), Instant.now());
+            return grant;
+        } catch (AuthzException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private CallerProof proof(AuthzResponse actor, AuthzRpcOperation op, String hash) {
+        if (signingBrokerPairAuthRpc == null || key == null || !ingress.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        long now = Instant.now().getEpochSecond();
+        long expiry = Math.min(now + 10, AuthzDeadlines.effectiveDeadline(actor.context(), actor.snapshot(), actor.freshness()));
+        if (expiry <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var nonce = new byte[32];
+        random.nextBytes(nonce);
+        return AuthzSignature.sign(new CallerProof(SigningBrokerPair.LISTING, SigningBrokerPair.AUTH,
+                op, actor.context().requestId(), hash, Base64.getUrlEncoder().withoutPadding().encodeToString(nonce), now,
+                expiry, AuthzContract.ALGORITHM, keyId, null), key);
     }
 }

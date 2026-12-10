@@ -231,6 +231,37 @@ class CustomerIdentityAttestationTest {
     }
 
     @Test
+    void registrationRechecksBothFrozenProofsAndBuyerTransferDoesNotReuseHistory() throws Exception {
+        var customer = service(key);
+        String buyerPath = "/customers/11/identity-attestation";
+        mvc.perform(req("POST", buyerPath, form(SYNTHETIC_DOC, true), 22, ATTEST)).andExpect(status().isOk());
+        mvc.perform(req("POST", P10, form(synthetic(102), true), 21, ATTEST)).andExpect(status().isOk());
+        var seller = customer.requireOwnSellerForVerifiedCollaboration(10, 21, 41L);
+        var buyer = customer.requireOwnBuyerForVerifiedCollaboration(11, 22, 42L);
+        var request = new com.bkanent.common.authz.SigningRegistrationQualification.Request(77, 5,
+                "11111111-1111-4111-8111-111111111111", 1, 22, partyFor(seller), partyFor(buyer));
+        customer.requireCurrentRegistrationQualification(request, 21, 41L, 42);
+        jdbc.update("UPDATE customer_profile SET identity_revision=identity_revision+1 WHERE id=11");
+        assertThatThrownBy(() -> customer.requireCurrentRegistrationQualification(request, 21, 41L, 42))
+                .isInstanceOf(AuthzException.class);
+        mvc.perform(req("POST", buyerPath, form(SYNTHETIC_DOC, true), 22, ATTEST)).andExpect(status().isOk());
+        assertThatThrownBy(() -> customer.requireCurrentRegistrationQualification(request, 21, 41L, 42))
+                .isInstanceOf(AuthzException.class);
+        var renewed = new com.bkanent.common.authz.SigningRegistrationQualification.Request(77, 5,
+                request.collaborationId(), 1, 22, partyFor(seller), partyFor(customer.requireOwnBuyerForVerifiedCollaboration(11, 22, 42L)));
+        customer.requireCurrentRegistrationQualification(renewed, 21, 41L, 42);
+        jdbc.update("UPDATE customer_profile SET owner_user_id=21 WHERE id=11");
+        assertThatThrownBy(() -> customer.requireCurrentRegistrationQualification(renewed, 21, 41L, 42))
+                .isInstanceOf(AuthzException.class);
+    }
+
+    private static com.bkanent.common.authz.SigningRegistrationQualification.PartyFact partyFor(
+            CustomerIdentityAttestationService.SigningParty party) {
+        return new com.bkanent.common.authz.SigningRegistrationQualification.PartyFact(
+                party.profileId(), party.attestationId(), party.identityRevision());
+    }
+
+    @Test
     void twoSeparatelyVerifiedProfilesCannotSupplyASecondHandlerThroughTheExistingSigningProof() throws Exception {
         jdbc.update("UPDATE customer_profile SET owner_user_id=22, broker_id=42 WHERE id=10");
         mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isOk());

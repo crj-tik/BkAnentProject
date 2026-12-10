@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzDeadlines;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.SigningRegistrationQualification;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import com.bkanent.common.rag.ListingSigningBuyerRequest;
 import com.bkanent.common.rag.ListingSigningSellerRequest;
@@ -14,6 +15,7 @@ import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagException;
 import com.bkanent.common.rag.RagOperation;
 import com.bkanent.common.rag.RagRequestSigner;
+import com.bkanent.common.rag.RagSigningKey;
 import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
 import com.bkanent.common.rpc.ListingSigningBuyerReceipt;
 import com.bkanent.common.rpc.ListingSigningSellerReceipt;
@@ -25,6 +27,7 @@ import org.springframework.stereotype.Component;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.Set;
 
 @Component
 public class ListingSigningIdentityClient {
@@ -154,6 +157,50 @@ public class ListingSigningIdentityClient {
                 || !valid(result.seller(), seller)) throw unavailable();
         if (Instant.now().getEpochSecond() >= expiry) throw new AuthzException(AuthzErrorCode.EXPIRED);
         return result;
+    }
+
+    public long verifyRegistrationQualification(SigningRegistrationQualification.Request request,
+                                               SigningRegistrationQualification.Grant grant) {
+        AuthzRequestScope.requireOperation(SigningRegistrationQualification.OPERATION);
+        AuthzRequestScope.requireOperation(SigningRegistrationQualification.IDENTITY);
+        var auth = AuthzRequestScope.requireCurrent();
+        var context = auth.context();
+        if (!CALLER.equals(context.audience()) || context.runId() != null || context.sessionId() != null) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        if (customers == null || keyId.isBlank() || key.length < 32) throw unavailable();
+        long now = Instant.now().getEpochSecond();
+        long expiry = Math.min(grant.receipt().expiresAtEpochSecond(),
+                AuthzDeadlines.effectiveDeadline(context, auth.snapshot(), auth.freshness()) - 1);
+        if (expiry <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        String id = UUID.randomUUID().toString();
+        String customerService = "customer-service";
+        String digest = SigningRegistrationQualification.customerHash(request, grant, auth);
+        var requestProof = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, customerService, CALLER, RagOperation.READ,
+                id, digest, RagActorMode.USER, context.actorId(), now, expiry, null, null), key);
+        final RagAuthEnvelope result;
+        try {
+            result = customers.checkRegistrationQualification(request, grant, requestProof, auth);
+        } catch (RagException ex) {
+            throw new AuthzException(switch (ex.code()) {
+                case FORBIDDEN, NOT_FOUND -> AuthzErrorCode.PERMISSION_DENIED;
+                case AUTHENTICATION_EXPIRED -> AuthzErrorCode.EXPIRED;
+                default -> AuthzErrorCode.AUTHORIZATION_UNAVAILABLE;
+            });
+        } catch (RuntimeException ex) {
+            throw unavailable();
+        }
+        // 只接受 Customer 对本次挑战签发的同笔结论，回执不给客户端。
+        if (result == null || result.actorMode() != RagActorMode.USER || !context.actorId().equals(result.actorId())
+                || result.expiresAtEpochSecond() != expiry || result.issuedAtEpochSecond() < now) throw unavailable();
+        if (Instant.now().getEpochSecond() >= expiry) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        try {
+            RagRequestSigner.verify(result, SigningRegistrationQualification.checkedHash(digest), CALLER,
+                    RagOperation.READ, id, null, new RagSigningKey(keyId, customerService, null, Set.of(RagOperation.READ), key), Instant.now());
+        } catch (RagException ex) {
+            throw unavailable();
+        }
+        return expiry;
     }
 
     private static boolean valid(ListingSigningIdentityReceipt.Party party, long profileId) {
