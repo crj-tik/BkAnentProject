@@ -2964,3 +2964,11 @@
 **根因**：专项退回提供补正机会，不是授权释放主位或接受新条款。冻结的候选内容和已提交的证据是不同事实；后续须两侧分别确认同一版本，再持当前资格正式再提交。
 
 **位置与关联**：`ListingSigningCollaborationCorrectionService`、`ListingSigningRevisionJournal`、迁移 1850／1860；销售 2.1、LR-311~315、KI-357。
+
+## LR-317 双侧补正确认只属于本人及同一冻结内容
+
+**结论**：从已登记双方取本侧档案，用具有确切补正确认权限的人做新核验。Customer 的请求签名绑定签约、退回、候选快照、版本和摘要。挂牌锁内重核仍是当前快照及内容无变化，一侧至多写一份；回查只给本人且核验仍须有效。共同状态只表示两侧有记录，不能作为再次提交时的现行授权。
+
+**根因**：确认金额的候选快照不是临时草稿文本，不能把旧确认搬到新金额、新版本或新经办人。双方自己的证明不应被交给对侧，确认也不能替代变更正式签约登记及主位的原子守卫。
+
+**位置与关联**：`ListingSigningCollaborationCorrectionService#confirm/#readConfirmation`、`ListingSigningIdentityRpcServiceImpl#checkOwnCorrectionParty`、迁移 1870／1880；销售 2.1、LR-312~316、KI-357。

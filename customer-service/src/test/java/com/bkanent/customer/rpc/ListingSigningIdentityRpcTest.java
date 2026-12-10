@@ -199,6 +199,37 @@ class ListingSigningIdentityRpcTest {
                 new SigningRegistrationQualification.PartyFact(9, "33333333-3333-4333-8333-333333333333", buyerRevision));
     }
 
+    @Test
+    void correctionProofIsPurposeAndSnapshotBoundAndReadsOnlyTheRequestedActorSide() {
+        var auth = evidence(List.of(ListingSigningCorrectionIdentityRequest.OPERATION, ListingSigningCorrectionIdentityRequest.IDENTITY), LISTING);
+        var request = correction(auth, false, "b".repeat(64), 9);
+        when(identities.requireOwnBuyerForVerifiedCollaboration(9,21,41L))
+                .thenReturn(new CustomerIdentityAttestationService.SigningParty(9,"own-buy-attestation",4));
+        var envelope=envelope(request.requestId(),request,SECRET);
+        var checked=rpc.checkOwnCorrectionParty(request,envelope,auth);
+        assertEquals(9, checked.party().profileId());
+        assertEquals(RagCanonicalHash.requestHash(request), checked.requestHash());
+        assertThrows(RagException.class, () -> rpc.checkOwnCorrectionParty(correction(auth,false,"c".repeat(64),9),envelope,auth));
+        assertThrows(RagException.class, () -> rpc.checkOwnCorrectionParty(correction(auth,true,"b".repeat(64),10),envelope,auth));
+        var seller=correction(auth,true,"b".repeat(64),10);
+        when(identities.requireOwnSellerForVerifiedCollaboration(10,21,41L))
+                .thenReturn(new CustomerIdentityAttestationService.SigningParty(10,"own-sell-attestation",5));
+        assertEquals(10,rpc.checkOwnCorrectionParty(seller,envelope(seller.requestId(),seller,SECRET),auth).party().profileId());
+        var onlyOld = evidence(List.of(ListingSigningBuyerRequest.OPERATION,ListingSigningCorrectionIdentityRequest.IDENTITY),LISTING);
+        var no=correction(onlyOld,false,"b".repeat(64),9);
+        assertEquals(RagErrorCode.FORBIDDEN,assertThrows(RagException.class,
+                () -> rpc.checkOwnCorrectionParty(no,envelope(no.requestId(),no,SECRET),onlyOld)).code());
+        verify(identities).requireOwnBuyerForVerifiedCollaboration(9,21,41L);
+        verify(identities).requireOwnSellerForVerifiedCollaboration(10,21,41L);
+        verifyNoMoreInteractions(identities);
+    }
+
+    private static ListingSigningCorrectionIdentityRequest correction(AuthzResponse actor,boolean seller,String hash,long profile) {
+        return new ListingSigningCorrectionIdentityRequest(1,"rpc-correction-test",77,4,
+                "11111111-1111-4111-8111-111111111111",2,"22222222-2222-4222-8222-222222222222",1,hash,seller,profile,
+                AuthzCanonicalHash.signedResponseHash(actor));
+    }
+
     private AuthzResponse evidence(List<String> grants, String audience) {
         long now = Instant.now().getEpochSecond();
         var identities = Map.of("BROKER", 41L, "COMPANY", 100L);

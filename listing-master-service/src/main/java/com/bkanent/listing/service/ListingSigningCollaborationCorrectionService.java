@@ -6,6 +6,8 @@ import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.SigningBrokerPair;
 import com.bkanent.common.authz.SigningRegistrationQualification;
 import com.bkanent.listing.authorization.ListingSigningBrokerPairClient;
+import com.bkanent.listing.customer.ListingSigningIdentityClient;
+import com.bkanent.common.rpc.ListingSigningCorrectionIdentityReceipt;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -17,6 +19,7 @@ import java.math.BigDecimal;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.HexFormat;
 import java.util.UUID;
 
 @Service
@@ -25,15 +28,17 @@ public class ListingSigningCollaborationCorrectionService {
     private final TransactionTemplate tx;
     private final ListingSigningCurrentVersionService versions;
     private final ListingSigningBrokerPairClient auth;
+    private final ListingSigningIdentityClient identities;
     private final boolean enabled;
 
     public ListingSigningCollaborationCorrectionService(JdbcTemplate jdbc, PlatformTransactionManager tm,
-            ListingSigningCurrentVersionService versions, ListingSigningBrokerPairClient auth,
+            ListingSigningCurrentVersionService versions, ListingSigningBrokerPairClient auth, ListingSigningIdentityClient identities,
             @Value("${listing.signing-collaboration.enabled:false}") boolean enabled) {
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(tm);
         this.versions = versions;
         this.auth = auth;
+        this.identities = identities;
         this.enabled = enabled;
     }
 
@@ -55,6 +60,7 @@ public class ListingSigningCollaborationCorrectionService {
             lockAndRecheck(check, true);
             var previous = byRequest(state.seller(), input.requestId());
             var latest = latest(state);
+            if (latest != null) frozenHash(state, latest);
             if (previous != null) {
                 // 旧快照即使曾成功，也不能通过旧请求重新成为当前补正。
                 if (latest == null || !previous.id().equals(latest.id()) || !MessageDigest.isEqual(previous.hash(), hash)) throw conflict();
@@ -79,7 +85,7 @@ public class ListingSigningCollaborationCorrectionService {
             }
             requireOperation(SigningRegistrationQualification.PREPARE_CORRECTION);
             check.grant().requireLive(Instant.now());
-            return view(state, new Proposal(id, preceding + 1, hash, facts.signedMs(), facts.price(), now));
+            return view(state, new Proposal(id, preceding + 1, hash, facts.signedMs(), facts.price(), now, facts.evidence(), reason));
         }));
     }
 
@@ -90,8 +96,127 @@ public class ListingSigningCollaborationCorrectionService {
             lockAndRecheck(check, false);
             var latest = latest(check.state());
             if (latest == null || proposal != null && !proposal.equals(latest.id())) throw conflict();
-            return view(check.state(), latest);
+            String digest = frozenHash(check.state(), latest);
+            return view(check.state(), latest, confirmationsRecorded(check.state(), latest, digest)
+                    ? "SIDE_CONFIRMATIONS_RECORDED" : "AWAITING_SIDE_CONFIRMATIONS");
         }));
+    }
+
+    public ConfirmationView confirm(long listing, UUID signing, UUID proposal, Confirm in) {
+        if (in == null || !Boolean.TRUE.equals(in.confirmed()) || in.requestId() == null
+                || !in.requestId().matches("[A-Za-z0-9._:-]{1,96}")) throw invalid();
+        var scoped = checkConfirmation(listing, signing, proposal, in.expectedRegistrationRevision(), in.expectedProposalVersion());
+        var proof = verifyCurrentParty(scoped);
+        return Objects.requireNonNull(tx.execute(status -> {
+            lockConfirmation(scoped);
+            requireProof(scoped, proof);
+            var previous = confirmationFor(scoped);
+            if (previous != null) {
+                // 同一请求只回本人仍有效的同一版；不覆盖既有核验或改变已登记条款。
+                if (!previous.request().equals(in.requestId()) || !matches(scoped, previous, proof)) throw conflict();
+                return confirmationView(scoped, previous.at());
+            }
+            long now = Instant.now().toEpochMilli();
+            try {
+                jdbc.update("""
+                        INSERT INTO listing_signing_collaboration_correction_confirm
+                        (proposal_id,side,actor_user_id,request_id,snapshot_hash,profile_id,attestation_id,identity_revision,confirmed_ms)
+                        VALUES (?,?,?,?,?,?,?,?,?)
+                        """, proposal.toString(), scoped.side(), scoped.check().actor().user(), in.requestId(), scoped.snapshotHash(),
+                        proof.party().profileId(), proof.party().attestationId(), proof.party().identityRevision(), now);
+            } catch (DuplicateKeyException concurrent) {
+                throw conflict();
+            }
+            requireConfirmationOperations();
+            scoped.check().grant().requireLive(Instant.now());
+            requireProof(scoped, proof);
+            return confirmationView(scoped, now);
+        }));
+    }
+
+    public ConfirmationView readConfirmation(long listing, UUID signing, UUID proposal, long baseRevision, long proposalVersion) {
+        var scoped = checkConfirmation(listing, signing, proposal, baseRevision, proposalVersion);
+        var previous = confirmationFor(scoped);
+        var proof = previous == null ? null : verifyCurrentParty(scoped);
+        return Objects.requireNonNull(tx.execute(status -> {
+            lockConfirmation(scoped);
+            if (!Objects.equals(previous, confirmationFor(scoped))) throw conflict();
+            if (previous != null) {
+                requireProof(scoped, proof);
+                if (!matches(scoped, previous, proof)) throw conflict();
+            }
+            return confirmationView(scoped, previous == null ? null : previous.at());
+        }));
+    }
+
+    private ConfirmationScope checkConfirmation(long listing, UUID signing, UUID id, Long baseRevision, Long proposalVersion) {
+        requireConfirmationOperations();
+        if (id == null || proposalVersion == null || proposalVersion <= 0) throw invalid();
+        var check = check(listing, signing, baseRevision, false);
+        var proposal = latest(check.state());
+        if (proposal == null || !proposal.id().equals(id) || proposal.version() != proposalVersion) throw conflict();
+        boolean seller = check.state().seller() == check.actor().user();
+        return new ConfirmationScope(check, proposal, frozenHash(check.state(), proposal),
+                seller ? "SELLER" : "BUYER", seller ? check.state().sellerProfile() : check.state().buyerProfile());
+    }
+
+    private void lockConfirmation(ConfirmationScope scoped) {
+        lockAndRecheck(scoped.check(), false);
+        requireConfirmationOperations();
+        var latest = latest(scoped.check().state());
+        if (latest == null || !latest.id().equals(scoped.proposal().id()) || latest.version() != scoped.proposal().version()
+                || !frozenHash(scoped.check().state(), latest).equals(scoped.snapshotHash())) throw conflict();
+    }
+
+    private ListingSigningCorrectionIdentityReceipt verifyCurrentParty(ConfirmationScope scoped) {
+        var state = scoped.check().state();
+        // 只把从原登记取出的本人档案用于本次新核验，不向 Customer 或客户端提交对侧档案。
+        return identities.verifyCorrection(state.listing(), state.listingVersion(), state.signing(), state.revision(),
+                scoped.proposal().id(), scoped.proposal().version(), scoped.snapshotHash(), scoped.side().equals("SELLER"), scoped.profile());
+    }
+
+    private void requireConfirmationOperations() {
+        requireOperation(SigningRegistrationQualification.READ_CORRECTION);
+        requireOperation(SigningRegistrationQualification.CONFIRM_CORRECTION);
+        requireOperation(SigningRegistrationQualification.IDENTITY);
+    }
+
+    private static void requireProof(ConfirmationScope scoped, ListingSigningCorrectionIdentityReceipt proof) {
+        if (proof == null || proof.party() == null || proof.party().profileId() != scoped.profile()) throw conflict();
+        if (Instant.now().getEpochSecond() >= proof.expiresAtEpochSecond()) throw new AuthzException(AuthzErrorCode.EXPIRED);
+    }
+
+    private static boolean matches(ConfirmationScope scoped, Confirmed stored, ListingSigningCorrectionIdentityReceipt proof) {
+        return stored.snapshotHash().equals(scoped.snapshotHash()) && stored.profile() == proof.party().profileId()
+                && stored.attestation().equals(proof.party().attestationId()) && stored.identityRevision() == proof.party().identityRevision();
+    }
+
+    private Confirmed confirmationFor(ConfirmationScope scoped) {
+        var rows = jdbc.query("""
+                SELECT request_id,snapshot_hash,profile_id,attestation_id,identity_revision,confirmed_ms
+                FROM listing_signing_collaboration_correction_confirm WHERE proposal_id=? AND side=? AND actor_user_id=?
+                """, (r, n) -> new Confirmed(r.getString(1), r.getString(2), r.getLong(3), r.getString(4), r.getLong(5), r.getLong(6)),
+                scoped.proposal().id().toString(), scoped.side(), scoped.check().actor().user());
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private static ConfirmationView confirmationView(ConfirmationScope scoped, Long at) {
+        var s = scoped.check().state();
+        return new ConfirmationView(scoped.proposal().id(), s.signing(), s.hold(), s.revision(), scoped.proposal().version(),
+                scoped.side(), at == null ? null : Instant.ofEpochMilli(at),
+                at == null ? "AWAITING_OWN_CONFIRMATION" : "SIDE_CONFIRMED");
+    }
+
+    private static String frozenHash(State state, Proposal proposal) {
+        // 重建冻结摘要；换页读到不同条款或旧摘要被错误沿用时，不生成确认。
+        var normalized = ListingSigningRegistrationService.declarationFor(new ListingSigningRegistrationService.Submission(
+                "internal-proof", true, Instant.ofEpochMilli(proposal.signedAt()), proposal.price(), proposal.evidence()),
+                "listing-signing-collaboration-correction:v1",
+                state.signing() + "\n" + state.revision() + "\n" + (proposal.version()-1));
+        byte[] expected = ListingSigningRevisionJournal.hash("COLLAB_PROPOSE", state.listing(), state.signing(),
+                UUID.fromString(state.hold()), state.revision(), normalized.hash(), proposal.reason());
+        if (!MessageDigest.isEqual(expected, proposal.hash())) throw conflict();
+        return HexFormat.of().formatHex(expected);
     }
 
     private Check check(long listing, UUID signing, Long revision, boolean write) {
@@ -140,7 +265,7 @@ public class ListingSigningCollaborationCorrectionService {
                          AND h.signing_id=r.signing_id AND h.hold_id=r.initial_hold_id) AS held,
                        (SELECT j.event_id FROM listing_signing_revision j WHERE j.signing_id=r.signing_id
                          AND j.revision_after=r.registration_revision AND j.listing_id=l.id
-                         AND j.hold_id=r.initial_hold_id AND j.action='RETURN') AS return_event
+                         AND j.hold_id=r.initial_hold_id AND j.action='RETURN') AS return_event, d.buyer_profile_id,d.seller_profile_id
                 FROM listing_signing_collaboration_registration link
                 JOIN listing_signing_collaboration c ON c.collaboration_id=link.collaboration_id
                 JOIN listing_signing_registration r ON r.signing_id=link.signing_id AND r.actor_user_id=c.seller_user_id
@@ -151,7 +276,7 @@ public class ListingSigningCollaborationCorrectionService {
                 WHERE l.id=? AND r.signing_id=? AND c.company_id=?
                 AND ((c.seller_user_id=? AND c.seller_broker_id=?) OR (?=1 AND c.buyer_user_id=? AND c.buyer_broker_id=?))
                 """, (r, n) -> new State(listing, signing, r.getLong(1), r.getLong(2), r.getLong(3), r.getLong(4), r.getLong(5),
-                r.getLong(6), r.getString(7), r.getLong(8), r.getString(9), r.getBoolean(10), r.getBoolean(11), r.getString(12)),
+                r.getLong(6), r.getString(7), r.getLong(8), r.getString(9), r.getBoolean(10), r.getBoolean(11), r.getString(12), r.getLong(13), r.getLong(14)),
                 listing, signing.toString(), actor.company(), actor.user(), actor.broker(), sellerOnly ? 0 : 1, actor.user(), actor.broker());
         if (rows.size() != 1) throw denied();
         return rows.get(0);
@@ -170,10 +295,10 @@ public class ListingSigningCollaborationCorrectionService {
 
     private Proposal proposal(String where, Object... args) {
         var rows = jdbc.query("""
-                SELECT proposal_id,proposal_version,request_hash,signed_at_ms,declared_price_yuan,proposed_ms
+                SELECT proposal_id,proposal_version,request_hash,signed_at_ms,declared_price_yuan,proposed_ms,declared_evidence,reason
                 FROM listing_signing_collaboration_correction
                 """ + where, (r, n) -> new Proposal(UUID.fromString(r.getString(1)), r.getLong(2), r.getBytes(3),
-                r.getLong(4), r.getBigDecimal(5), r.getLong(6)), args);
+                r.getLong(4), r.getBigDecimal(5), r.getLong(6), r.getString(7), r.getString(8)), args);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
@@ -188,10 +313,25 @@ public class ListingSigningCollaborationCorrectionService {
         AuthzRequestScope.requireOperation(operation);
     }
 
+    private boolean confirmationsRecorded(State state, Proposal proposal, String digest) {
+        // 汇总仅表示本版两侧已有记录，不意味着两份身份证明在提交时仍有效。
+        var count = jdbc.queryForObject("""
+                SELECT COUNT(*) FROM listing_signing_collaboration_correction_confirm
+                WHERE proposal_id=? AND snapshot_hash=? AND ((side='BUYER' AND actor_user_id=? AND profile_id=?)
+                  OR (side='SELLER' AND actor_user_id=? AND profile_id=?))
+                """, Integer.class, proposal.id().toString(), digest, state.buyer(), state.buyerProfile(),
+                state.seller(), state.sellerProfile());
+        return Integer.valueOf(2).equals(count);
+    }
+
     private static ProposalView view(State state, Proposal proposal) {
+        return view(state, proposal, "AWAITING_SIDE_CONFIRMATIONS");
+    }
+
+    private static ProposalView view(State state, Proposal proposal, String status) {
         // 对双方只开放共同条款，不回证据附注、核验信息或对方档案。
         return new ProposalView(proposal.id(), state.listing(), state.signing(), state.hold(), state.revision(), proposal.version(),
-                Instant.ofEpochMilli(proposal.signedAt()), proposal.price(), Instant.ofEpochMilli(proposal.proposedAt()), "AWAITING_SIDE_CONFIRMATIONS");
+                Instant.ofEpochMilli(proposal.signedAt()), proposal.price(), Instant.ofEpochMilli(proposal.proposedAt()), status);
     }
 
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
@@ -211,7 +351,18 @@ public class ListingSigningCollaborationCorrectionService {
     private record Actor(long user, long broker, long company) {}
     private record State(long listing, UUID signing, long seller, long buyer, long sellerBroker, long buyerBroker,
                          long company, long listingVersion, String hold, long revision, String status, boolean bound,
-                         boolean held, String returnEvent) {}
+                         boolean held, String returnEvent, long buyerProfile, long sellerProfile) {}
     private record Check(Actor actor, State state, SigningBrokerPair.Receipt grant) {}
-    private record Proposal(UUID id, long version, byte[] hash, long signedAt, BigDecimal price, long proposedAt) {}
+    public record Confirm(Long expectedRegistrationRevision, Long expectedProposalVersion, Boolean confirmed, String requestId) {
+        @com.fasterxml.jackson.annotation.JsonAnySetter
+        public void rejectExtra(String name, Object value) {
+            throw new IllegalArgumentException("Unexpected correction confirmation field");
+        }
+    }
+    public record ConfirmationView(UUID proposalId, UUID signingId, String holdId, long baseRegistrationRevision,
+                                   long proposalVersion, String side, Instant confirmedAt, String status) {}
+    private record ConfirmationScope(Check check, Proposal proposal, String snapshotHash, String side, long profile) {}
+    private record Confirmed(String request, String snapshotHash, long profile, String attestation, long identityRevision, long at) {}
+    private record Proposal(UUID id, long version, byte[] hash, long signedAt, BigDecimal price, long proposedAt,
+                            String evidence, String reason) {}
 }

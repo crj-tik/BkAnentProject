@@ -37,6 +37,22 @@ public class ListingSigningCollaborationCorrectionController {
         return reply(service.read(id, signing, proposal, revision));
     }
 
+    @PostMapping("/{proposalId}/confirmation")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationCorrectionService.ConfirmationView>> confirm(
+            @PathVariable(name = "id") long id, @PathVariable(name = "signingId") UUID signing,
+            @PathVariable(name = "proposalId") UUID proposal, @RequestBody ListingSigningCollaborationCorrectionService.Confirm in) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.confirm(id, signing, proposal, in)));
+    }
+
+    @GetMapping("/{proposalId}/confirmation")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationCorrectionService.ConfirmationView>> confirmation(
+            @PathVariable(name = "id") long id, @PathVariable(name = "signingId") UUID signing, @PathVariable(name = "proposalId") UUID proposal,
+            @RequestParam(name = "expectedRegistrationRevision") long revision,
+            @RequestParam(name = "expectedProposalVersion") long version) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
+                service.readConfirmation(id, signing, proposal, revision, version)));
+    }
+
     private static ResponseEntity<ApiResponse<ProposalView>> reply(ProposalView value) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(value));
     }

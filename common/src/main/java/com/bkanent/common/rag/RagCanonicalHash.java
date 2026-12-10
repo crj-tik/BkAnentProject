@@ -36,7 +36,7 @@ public final class RagCanonicalHash {
             RagContextAuthorizedListingAssetWriteRequest.class,
             RagListingIndexRequest.class, MemoryRagSearchRequest.class,
             RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
-            ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingViewingAppointmentRequest.class,
+            ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
             ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
             RagFusionOptions.class, RagFilter.class, RagValue.class, RagDocument.class, RagIndexEvent.class,
@@ -89,6 +89,11 @@ public final class RagCanonicalHash {
             return hash(encode("rag.listing-signing-seller.v1", List.of(signing.contractVersion(), signing.requestId(),
                     signing.commandId(), signing.listingId(), signing.listingVersion(), signing.collaborationId(),
                     signing.collaborationVersion(), signing.sellerProfileId(), signing.authorizationEvidenceHash()), false));
+        }
+        if (request instanceof ListingSigningCorrectionIdentityRequest signing) {
+            return hash(encode("rag.listing-signing-correction-own-party.v1", List.of(signing.contractVersion(), signing.requestId(),
+                    signing.listingId(), signing.listingVersion(), signing.signingId(), signing.registrationRevision(), signing.proposalId(),
+                    signing.proposalVersion(), signing.snapshotHash(), signing.sellerSide(), signing.profileId(), signing.authorizationEvidenceHash()), false));
         }
         if (request instanceof ListingDirectActualViewingCheckRequest direct) {
             return hash(encode("rag.listing-direct-actual-viewing-check.v1", List.of(direct.contractVersion(),

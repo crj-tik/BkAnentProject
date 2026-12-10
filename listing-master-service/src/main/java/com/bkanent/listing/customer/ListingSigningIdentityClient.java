@@ -9,6 +9,7 @@ import com.bkanent.common.authz.SigningRegistrationQualification;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import com.bkanent.common.rag.ListingSigningBuyerRequest;
 import com.bkanent.common.rag.ListingSigningSellerRequest;
+import com.bkanent.common.rag.ListingSigningCorrectionIdentityRequest;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagCanonicalHash;
@@ -19,6 +20,7 @@ import com.bkanent.common.rag.RagSigningKey;
 import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
 import com.bkanent.common.rpc.ListingSigningBuyerReceipt;
 import com.bkanent.common.rpc.ListingSigningSellerReceipt;
+import com.bkanent.common.rpc.ListingSigningCorrectionIdentityReceipt;
 import com.bkanent.common.rpc.ListingSigningIdentityRpcService;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.annotation.Value;
@@ -201,6 +203,45 @@ public class ListingSigningIdentityClient {
             throw unavailable();
         }
         return expiry;
+    }
+
+    public ListingSigningCorrectionIdentityReceipt verifyCorrection(long listing, long listingVersion, UUID signing,
+            long registrationRevision, UUID proposal, long proposalVersion, String snapshotHash, boolean seller, long profile) {
+        AuthzRequestScope.requireOperation(ListingSigningCorrectionIdentityRequest.OPERATION);
+        AuthzRequestScope.requireOperation(ListingSigningCorrectionIdentityRequest.IDENTITY);
+        var auth = AuthzRequestScope.requireCurrent();
+        var context = auth.context();
+        if (!CALLER.equals(context.audience()) || context.runId() != null || context.sessionId() != null) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        if (customers == null || keyId.isBlank() || key.length < 32) throw unavailable();
+        long now = Instant.now().getEpochSecond();
+        long expiry = Math.min(now + 8, AuthzDeadlines.effectiveDeadline(context, auth.snapshot(), auth.freshness()) - 1);
+        if (expiry <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var request = new ListingSigningCorrectionIdentityRequest(ListingSigningCorrectionIdentityRequest.VERSION,
+                UUID.randomUUID().toString(), listing, listingVersion, signing.toString(), registrationRevision, proposal.toString(),
+                proposalVersion, snapshotHash, seller, profile, AuthzCanonicalHash.signedResponseHash(auth));
+        String digest = RagCanonicalHash.requestHash(request);
+        var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, "customer-service", CALLER, RagOperation.READ,
+                request.requestId(), digest, RagActorMode.USER, context.actorId(), now, expiry, null, null), key);
+        final ListingSigningCorrectionIdentityReceipt result;
+        try {
+            result = customers.checkOwnCorrectionParty(request, envelope, auth);
+        } catch (RagException ex) {
+            throw new AuthzException(switch (ex.code()) {
+                case FORBIDDEN, NOT_FOUND -> AuthzErrorCode.PERMISSION_DENIED;
+                case AUTHENTICATION_EXPIRED -> AuthzErrorCode.EXPIRED;
+                default -> AuthzErrorCode.AUTHORIZATION_UNAVAILABLE;
+            });
+        } catch (RuntimeException ex) {
+            throw unavailable();
+        }
+        // 只接受匹配本次快照挑战和档案的短核验；不是可复用的对侧凭证。
+        if (result == null || result.contractVersion() != ListingSigningCorrectionIdentityRequest.VERSION
+                || !request.requestId().equals(result.requestId()) || !digest.equals(result.requestHash())
+                || result.expiresAtEpochSecond() != expiry || !valid(result.party(), profile)) throw unavailable();
+        if (Instant.now().getEpochSecond() >= expiry) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        return result;
     }
 
     private static boolean valid(ListingSigningIdentityReceipt.Party party, long profileId) {

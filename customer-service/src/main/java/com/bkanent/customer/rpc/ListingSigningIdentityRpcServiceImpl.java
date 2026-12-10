@@ -7,6 +7,7 @@ import com.bkanent.common.authz.SigningRegistrationQualification;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import com.bkanent.common.rag.ListingSigningBuyerRequest;
 import com.bkanent.common.rag.ListingSigningSellerRequest;
+import com.bkanent.common.rag.ListingSigningCorrectionIdentityRequest;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagErrorCode;
@@ -14,6 +15,7 @@ import com.bkanent.common.rag.RagException;
 import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
 import com.bkanent.common.rpc.ListingSigningBuyerReceipt;
 import com.bkanent.common.rpc.ListingSigningSellerReceipt;
+import com.bkanent.common.rpc.ListingSigningCorrectionIdentityReceipt;
 import com.bkanent.common.rpc.ListingSigningIdentityRpcService;
 import com.bkanent.customer.service.CustomerIdentityAttestationService;
 import org.apache.dubbo.config.annotation.DubboService;
@@ -118,6 +120,32 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
         return identity.signRegistrationChecked(envelope);
+    }
+
+    @Override
+    public ListingSigningCorrectionIdentityReceipt checkOwnCorrectionParty(ListingSigningCorrectionIdentityRequest request,
+                                                                          RagAuthEnvelope envelope, AuthzResponse authorization) {
+        if (request == null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        String hash = RagCanonicalHash.requestHash(request);
+        var caller = identity.verifyListingCommandCaller(request.requestId(), hash, request.authorizationEvidenceHash(),
+                ListingSigningCorrectionIdentityRequest.OPERATION, ListingSigningCorrectionIdentityRequest.IDENTITY, envelope, authorization);
+        final CustomerIdentityAttestationService.SigningParty party;
+        try {
+            // 补正只能核本人现时有效的角色档案，不接受对侧操作者和历史核验作为输入。
+            party = request.sellerSide()
+                    ? attestations.requireOwnSellerForVerifiedCollaboration(request.profileId(), caller.actorUserId(), caller.brokerId())
+                    : attestations.requireOwnBuyerForVerifiedCollaboration(request.profileId(), caller.actorUserId(), caller.brokerId());
+        } catch (AuthzException ex) {
+            throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
+                    ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);
+        } catch (RuntimeException ex) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        }
+        return new ListingSigningCorrectionIdentityReceipt(ListingSigningCorrectionIdentityRequest.VERSION, request.requestId(),
+                hash, envelope.expiresAtEpochSecond(), party(party));
     }
 
     private static ListingSigningIdentityReceipt.Party party(CustomerIdentityAttestationService.SigningParty proof) {

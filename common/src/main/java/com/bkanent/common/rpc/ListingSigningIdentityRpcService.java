@@ -5,6 +5,7 @@ import com.bkanent.common.authz.SigningRegistrationQualification;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import com.bkanent.common.rag.ListingSigningBuyerRequest;
 import com.bkanent.common.rag.ListingSigningSellerRequest;
+import com.bkanent.common.rag.ListingSigningCorrectionIdentityRequest;
 import com.bkanent.common.rag.RagException;
 import com.bkanent.common.rag.RagAuthEnvelope;
 
@@ -23,4 +24,8 @@ public interface ListingSigningIdentityRpcService {
     /** 双侧现时资格；只返回同笔限时签名结论，不返回档案事实。 */
     RagAuthEnvelope checkRegistrationQualification(SigningRegistrationQualification.Request request,
             SigningRegistrationQualification.Grant grant, RagAuthEnvelope envelope, AuthzResponse authorization) throws RagException;
+
+    /** 补正只用当前调用人核验其本侧的正式档案。 */
+    ListingSigningCorrectionIdentityReceipt checkOwnCorrectionParty(ListingSigningCorrectionIdentityRequest request,
+            RagAuthEnvelope envelope, AuthzResponse authorization) throws RagException;
 }

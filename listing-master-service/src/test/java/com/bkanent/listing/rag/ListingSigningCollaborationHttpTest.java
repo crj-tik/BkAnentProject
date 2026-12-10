@@ -10,6 +10,7 @@ import com.bkanent.common.rag.ListingSigningSellerRequest;
 import com.bkanent.common.rpc.ListingSigningBuyerReceipt;
 import com.bkanent.common.rpc.ListingSigningSellerReceipt;
 import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
+import com.bkanent.common.rpc.ListingSigningCorrectionIdentityReceipt;
 import com.bkanent.listing.controller.ListingSigningCollaborationController;
 import com.bkanent.listing.controller.ListingSigningCollaborationCorrectionController;
 import com.bkanent.listing.config.ListingSigningReturnScopeProperties;
@@ -64,6 +65,10 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     private static final List<String> PREPARE_CORRECTION = List.of(SigningBrokerPair.INVITE, SigningRegistrationQualification.PREPARE_CORRECTION);
     private static final List<String> BUYER_CORRECTION_READ = List.of(SigningBrokerPair.RECEIVE, SigningRegistrationQualification.READ_CORRECTION);
     private static final List<String> SELLER_CORRECTION_READ = List.of(SigningBrokerPair.INVITE, SigningRegistrationQualification.READ_CORRECTION);
+    private static final List<String> BUYER_RECONFIRM = List.of(SigningBrokerPair.RECEIVE, SigningRegistrationQualification.READ_CORRECTION,
+            SigningRegistrationQualification.CONFIRM_CORRECTION, SigningRegistrationQualification.IDENTITY);
+    private static final List<String> SELLER_RECONFIRM = List.of(SigningBrokerPair.INVITE, SigningRegistrationQualification.READ_CORRECTION,
+            SigningRegistrationQualification.CONFIRM_CORRECTION, SigningRegistrationQualification.IDENTITY);
     private final String signedAt = Instant.now().minusSeconds(30).truncatedTo(java.time.temporal.ChronoUnit.MILLIS).toString();
     private static final String PROOF = "11111111-1111-4111-8111-111111111111";
     private static final String SELLER_PROOF = "22222222-2222-4222-8222-222222222222";
@@ -83,6 +88,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         apply("20261210_listing_signing_seller_confirmation");
         apply("20261210_listing_signing_collaboration_registration");
         apply("20261210_listing_signing_collaboration_correction");
+        apply("20261210_listing_signing_collaboration_correction_confirm");
         jdbc.execute("ALTER TABLE listing_signing_registration ADD COLUMN registered_company_id BIGINT");
         http = endpoint(true);
         when(pair.check(any())).thenAnswer(call -> {
@@ -583,6 +589,115 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
     }
 
+    @Test
+    void eachOriginalAgentConfirmsOnlyOwnPartyAndExactlyTheSameFrozenCorrectionVersion() throws Exception {
+        var c=registerForCorrection("both-confirm");
+        returnBySpecialist(c);
+        var proposal=accepted(http.perform(propose(c.path(),123,41,101,2,0,"same-terms","311.10",PREPARE_CORRECTION)).andReturn());
+        var path=c.path()+"/"+proposal.path("proposalId").asText()+"/confirmation";
+        enableCorrectionProof();
+        assertEquals("AWAITING_OWN_CONFIRMATION", accepted(http.perform(readReconfirm(path,456,42,101,2,1,BUYER_RECONFIRM))
+                .andReturn()).path("status").asText());
+        http.perform(reconfirm(path,777,77,101,2,1,"third",BUYER_RECONFIRM)).andExpect(status().isForbidden());
+        http.perform(reconfirm(path,456,42,102,2,1,"foreign-company",BUYER_RECONFIRM)).andExpect(status().isForbidden());
+        http.perform(reconfirm(path,456,42,101,2,1,"only-read",BUYER_CORRECTION_READ)).andExpect(status().isForbidden());
+        http.perform(reconfirm(path,456,42,101,2,2,"wrong-version",BUYER_RECONFIRM)).andExpect(status().isConflict());
+        var buyer=accepted(http.perform(reconfirm(path,456,42,101,2,1,"buyer-yes",BUYER_RECONFIRM))
+                .andExpect(header().string("Cache-Control","no-store")).andReturn());
+        assertKeys(buyer,"proposalId","signingId","holdId","baseRegistrationRevision","proposalVersion","side","confirmedAt","status");
+        assertEquals("BUYER", buyer.path("side").asText());
+        assertEquals("SIDE_CONFIRMED", buyer.path("status").asText());
+        assertEquals("AWAITING_OWN_CONFIRMATION", accepted(http.perform(readReconfirm(path,123,41,101,2,1,SELLER_RECONFIRM))
+                .andReturn()).path("status").asText());
+        assertEquals("AWAITING_SIDE_CONFIRMATIONS", accepted(http.perform(readCorrection(c.path()+"/current",123,41,101,2,
+                SELLER_CORRECTION_READ)).andReturn()).path("status").asText());
+        var seller=accepted(http.perform(reconfirm(path,123,41,101,2,1,"seller-yes",SELLER_RECONFIRM)).andReturn());
+        assertEquals("SELLER", seller.path("side").asText());
+        assertEquals(buyer.path("proposalId"),seller.path("proposalId"));
+        assertEquals(buyer, accepted(http.perform(reconfirm(path,456,42,101,2,1,"buyer-yes",BUYER_RECONFIRM)).andReturn()));
+        assertEquals(buyer, accepted(http.perform(readReconfirm(path,456,42,101,2,1,BUYER_RECONFIRM)).andReturn()));
+        assertEquals("SIDE_CONFIRMATIONS_RECORDED", accepted(http.perform(readCorrection(c.path()+"/current",456,42,101,2,
+                BUYER_CORRECTION_READ)).andReturn()).path("status").asText());
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_signing_collaboration_correction_confirm"));
+        assertEquals(1,value("SELECT COUNT(DISTINCT snapshot_hash) FROM listing_signing_collaboration_correction_confirm"));
+        assertEquals(c.hold(),jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold",String.class));
+        assertEquals("CORRECTION_REQUIRED",jdbc.queryForObject("SELECT status FROM listing_signing_registration",String.class));
+        assertEquals(2,value("SELECT registration_revision FROM listing_signing_registration"));
+    }
+
+    @Test
+    void correctionConfirmationCannotSurviveReplacementRevokedProofOrRebindBetweenLookupAndWrite() throws Exception {
+        var c=registerForCorrection("stale-reconfirm");
+        returnBySpecialist(c);
+        var first=accepted(http.perform(propose(c.path(),123,41,101,2,0,"first-terms","311.10",PREPARE_CORRECTION)).andReturn());
+        var firstPath=c.path()+"/"+first.path("proposalId").asText()+"/confirmation";
+        enableCorrectionProof();
+        accepted(http.perform(reconfirm(firstPath,456,42,101,2,1,"first-buy",BUYER_RECONFIRM)).andReturn());
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(identity)
+                .verifyCorrection(anyLong(),anyLong(),any(),anyLong(),any(),anyLong(),anyString(),anyBoolean(),anyLong());
+        http.perform(readReconfirm(firstPath,456,42,101,2,1,BUYER_RECONFIRM)).andExpect(status().isForbidden());
+        enableCorrectionProof();
+        var second=accepted(http.perform(propose(c.path(),123,41,101,2,1,"second-terms","311.20",PREPARE_CORRECTION)).andReturn());
+        var secondPath=c.path()+"/"+second.path("proposalId").asText()+"/confirmation";
+        http.perform(readReconfirm(firstPath,456,42,101,2,1,BUYER_RECONFIRM)).andExpect(status().isConflict());
+        http.perform(reconfirm(firstPath,456,42,101,2,1,"first-buy",BUYER_RECONFIRM)).andExpect(status().isConflict());
+        assertEquals("AWAITING_OWN_CONFIRMATION", accepted(http.perform(readReconfirm(secondPath,456,42,101,2,2,BUYER_RECONFIRM))
+                .andReturn()).path("status").asText());
+        doAnswer(call -> {
+            jdbc.update("UPDATE listing_info SET owner_customer_id=999,version=6 WHERE id=11");
+            return correctionProof(901, SELLER_PROOF);
+        }).when(identity).verifyCorrection(anyLong(),anyLong(),any(),anyLong(),any(),anyLong(),anyString(),anyBoolean(),anyLong());
+        http.perform(reconfirm(secondPath,123,41,101,2,2,"rebound",SELLER_RECONFIRM)).andExpect(status().isConflict());
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_collaboration_correction_confirm"));
+        assertEquals(c.hold(),jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold",String.class));
+    }
+
+    @Test
+    void correctionConfirmationRejectsChangedTermsUnderTheSameProposalIdAndVersion() throws Exception {
+        var c=registerForCorrection("snapshot-tamper");
+        returnBySpecialist(c);
+        var proposal=accepted(http.perform(propose(c.path(),123,41,101,2,0,"terms-hash","311.10",PREPARE_CORRECTION)).andReturn());
+        var path=c.path()+"/"+proposal.path("proposalId").asText()+"/confirmation";
+        enableCorrectionProof();
+        doAnswer(call -> {
+            jdbc.update("UPDATE listing_signing_collaboration_correction SET declared_price_yuan=900 WHERE proposal_version=1");
+            return correctionProof(902, PROOF);
+        }).when(identity).verifyCorrection(anyLong(),anyLong(),any(),anyLong(),any(),anyLong(),anyString(),anyBoolean(),anyLong());
+        http.perform(reconfirm(path,456,42,101,2,1,"did-not-agree-to-900",BUYER_RECONFIRM)).andExpect(status().isConflict());
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_collaboration_correction_confirm"));
+    }
+
+    private void enableCorrectionProof() {
+        doAnswer(call -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            assertEquals(2L, call.<Long>getArgument(3));
+            assertTrue(call.<String>getArgument(6).matches("[a-f0-9]{64}"));
+            boolean seller = call.getArgument(7);
+            assertEquals(seller ? 901L : 902L, call.<Long>getArgument(8));
+            assertEquals(seller ? 123L : 456L, AuthzRequestScope.actorId());
+            return correctionProof(seller ? 901L : 902L, seller ? SELLER_PROOF : PROOF);
+        }).when(identity).verifyCorrection(anyLong(),anyLong(),any(),anyLong(),any(),anyLong(),anyString(),anyBoolean(),anyLong());
+    }
+
+    private static ListingSigningCorrectionIdentityReceipt correctionProof(long profile, String attestation) {
+        return new ListingSigningCorrectionIdentityReceipt(1,"fixture","e".repeat(64),Instant.now().getEpochSecond()+18,
+                new ListingSigningIdentityReceipt.Party(profile,attestation,3));
+    }
+
+    private MockHttpServletRequestBuilder reconfirm(String path, long user, long broker, long company, long base, long proposal,
+                                                    String request, List<String> ops) throws Exception {
+        var body=json.writeValueAsBytes(Map.of("expectedRegistrationRevision",base,"expectedProposalVersion",proposal,
+                "confirmed",true,"requestId",request));
+        return signedAs(body,ops,ids(broker,company),path,false,Long.toString(user),HttpMethod.POST);
+    }
+
+    private MockHttpServletRequestBuilder readReconfirm(String path, long user, long broker, long company, long base, long proposal,
+                                                        List<String> ops) {
+        return signedFor("listing-master-service",new byte[0],ops,ids(broker,company),path,false,Long.toString(user),HttpMethod.GET,
+                List.of(new RequestBinding.QueryParameter("expectedProposalVersion",Long.toString(proposal)),
+                        new RequestBinding.QueryParameter("expectedRegistrationRevision",Long.toString(base))));
+    }
+
     private CorrectionCase registerForCorrection(String tag) throws Exception {
         var path = readyToRegister(11, tag);
         enableRegistrationProof();
@@ -694,7 +809,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
                 new ListingSigningRevisionController(new ListingSigningReturnService(jdbc, tx.getTransactionManager(),
                         new ListingSigningReturnScopeProperties(), versions), oldRegistration),
                 new ListingSigningCollaborationCorrectionController(new ListingSigningCollaborationCorrectionService(jdbc,
-                        tx.getTransactionManager(), versions, pair, enabled)))
+                        tx.getTransactionManager(), versions, pair, identity, enabled)))
                 .setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
     }
