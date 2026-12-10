@@ -151,6 +151,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 后端已实现，尚未在前端仓库接入。浏览器通过 Gateway 对 `GET /marketing/drafts/v2/trade/reviews/pending?page=1&pageSize=20` 发起认证请求，不转发 Agent 服务签发的上下文。只列原作者自己的当前、已送审且尚无决定的纯文案；需要 `marketing.draft.write.own`、`marketing.draft.review.own` 与房源读取。使用独立的 `TRADE_DRAFT_TEXT_REVIEW` 类型，不把它并进旧 `/agent/studio/v1/marketing-draft-approvals` 的通用待审批 ID。
 
+在 Supervisor 已有本人会话内，可用 `POST /agent/supervisor/marketing-trade-drafts/{draftId}/pending-review-check` 点查已知稿件，提交 `{sessionId,requestId,revision,contentDigest}`。`PENDING_REVIEW` 带准确 `reviewId`；本人当前稿尚未送审或已有决定时为 `NO_PENDING_REVIEW`，不返回历史决定或理由。旧稿或摘要错配报 409；非本人或无权不能读取。点查不产生任务、草稿、送审或批准，也不表示当前房源允许批准；实际确认仍独立核验。不要把查询的签名执行上下文显示为原业务运行或用来关联旧审批。
+
+
 - `data` 含 `items,page,pageSize,hasMore`，页码 1–500、每页 1–50，按送审时间及唯一 ID 倒序。队列不是可发布清单；`publishable=false`。失败返回错误而非空数组，刷新从第 1 页重新读取。
 - 点开一行，通过 `draftPath` 和 `reviewPath` 读取**该修订**和送审回执。用户明确选「内部批准」或「要求修改」时，POST 该行的 `decisionPath`，请求 `{requestId,reviewId,revision,contentDigest,decision}`，其中决定值只能是 `APPROVE_INTERNAL` / `REQUEST_CHANGES`。重试同一动作沿用 requestId。
   - 新的 `REQUEST_CHANGES` 必须附 `reason`（1–500 个字符，不能全空白或带控制字符）；`APPROVE_INTERNAL` 不传理由。只在动作结果和本人精确修订的 `decisionReceiptPath` 回读理由，待办、普通送审回执及流事件不带理由。旧退回可能没有该字段，只能按原输入重放，不能补改历史。新稿需独立送审，不沿用旧决定。

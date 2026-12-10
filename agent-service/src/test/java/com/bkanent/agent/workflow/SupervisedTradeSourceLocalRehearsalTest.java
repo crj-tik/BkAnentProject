@@ -47,7 +47,8 @@ class SupervisedTradeSourceLocalRehearsalTest {
             assertThat(done && agent.exitValue() == 0)
                     .withFailMessage("交易草稿复核失败：%s%n%s%n%s", processes.log("agent"), processes.log("listing"), processes.log("marketing"))
                     .isTrue();
-            assertThat(processes.log("agent")).contains("TRADE_PREFLIGHT_SIGNED_TWO_PROVIDERS_OK");
+            assertThat(processes.log("agent")).contains("TRADE_PREFLIGHT_SIGNED_TWO_PROVIDERS_OK",
+                    "TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK");
         }
     }
 
@@ -86,6 +87,50 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 assertThatThrownBy(() -> transport.checkTradeDraftSource(draft,1,digest))
                         .isInstanceOfSatisfying(AuthzException.class, ex -> assertThat(ex.code()).isEqualTo(AuthzErrorCode.PERMISSION_DENIED));
             }
+            var reviewOps = List.of("listing.read", "marketing.draft.write.own", "marketing.draft.review.own");
+            var reviewReader = new LocalDraftBoundAuthorization(keys, "42", "session-trade-review", reviewOps, Map.of("BROKER", 41L));
+            var reviewTransport = new SupervisedWorkflowTransport(mapper, config, new A2aBeaconAuthentication(env),
+                    "", LocalDraftProcesses.endpoint(work.resolve("marketing")));
+            try (var ignored = reviewReader.open("run-trade-review", "request-review", "d".repeat(64))) {
+                var readback = reviewTransport.readTradePendingReview(draft, 1, digest);
+                assertThat(readback.path("state").asText()).isEqualTo("PENDING_REVIEW");
+                assertThat(readback.path("reviewId")).isEqualTo(stored.path("reviewId"));
+                assertThat(readback).isEqualTo(reviewTransport.readTradePendingReview(draft, 1, digest));
+                // 在 Agent HTTP 边界使用测试签发的本人会话，再由实际传输验 Marketing。
+                var entry = com.bkanent.agent.authorization.AgentAuthorizationScope.current();
+                var binding = org.mockito.Mockito.mock(com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.class);
+                var ownership = org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorSessionOwnershipService.class);
+                var gov = org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorGovernanceService.class);
+                var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                        new com.bkanent.agent.controller.SupervisedTradeSourceController(reviewTransport, binding, ownership, gov, mapper)).build();
+                String path = "/agent/supervisor/marketing-trade-drafts/" + draft + "/pending-review-check";
+                String json = mapper.createObjectNode().put("sessionId", "session-trade-review").put("requestId", "review-check")
+                        .put("revision", 1).put("contentDigest", digest).toString();
+                var response = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                        .contentType("application/json").content(json)
+                        .requestAttr(com.bkanent.agent.authorization.AgentAuthorizationScope.VERIFIED_ATTRIBUTE, entry)
+                        .requestAttr(com.bkanent.agent.authorization.AgentAuthorizationScope.RESPONSE_ATTRIBUTE, entry.response()))
+                        .andReturn().getResponse();
+                assertThat(response.getStatus()).isEqualTo(200);
+                assertThat(response.getHeader("Cache-Control")).isEqualTo("no-store");
+                var data = mapper.readTree(response.getContentAsString()).path("data");
+                assertThat(data.path("status").asText()).isEqualTo("PENDING_REVIEW");
+                assertThat(data.path("reviewId")).isEqualTo(stored.path("reviewId"));
+                assertThat(data.has("runId")).isFalse();
+                org.mockito.Mockito.verify(ownership).assertOwned("session-trade-review", "42");
+                assertThatThrownBy(() -> reviewTransport.readTradePendingReview(draft, 2, digest))
+                        .isInstanceOfSatisfying(AuthzException.class, ex -> assertThat(ex.code()).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT));
+            }
+            var otherReviewer = new LocalDraftBoundAuthorization(keys, "43", "session-trade-review-other", reviewOps, Map.of("BROKER", 41L));
+            try (var ignored = otherReviewer.open("run-trade-review-other", "request-review-other", "e".repeat(64))) {
+                assertThatThrownBy(() -> reviewTransport.readTradePendingReview(draft, 1, digest))
+                        .isInstanceOfSatisfying(AuthzException.class, ex -> assertThat(ex.code()).isEqualTo(AuthzErrorCode.PERMISSION_DENIED));
+            }
+            try (var ignored = actor.open("run-trade-review-revoked", "request-review-revoked", "f".repeat(64))) {
+                assertThatThrownBy(() -> reviewTransport.readTradePendingReview(draft, 1, digest))
+                        .isInstanceOf(AuthzException.class);
+            }
+            System.out.println("TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK");
             Files.createFile(work.resolve("listing/first-reprice"));
             try (var ignored = actor.open("run-trade-stale","request-stale","c".repeat(64))) {
                 assertThatThrownBy(() -> transport.checkTradeDraftSource(draft,1,digest))

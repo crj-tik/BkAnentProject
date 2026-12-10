@@ -243,6 +243,22 @@ public class TradeMarketingDraftService {
         return reviewCandidate(draft, new SubmitRequest("internal-read-only", revision, digest));
     }
 
+    String readWorkflowPendingReview(String id, long revision, String digest, long actor, Runnable reauthorize) {
+        reauthorize.run();
+        var requested = new SubmitRequest("internal-pending-review-read", revision, digest);
+        var head = reviewCandidate(readOwn(id, null, actor, reauthorize), requested);
+        // 原待审必须仍指向同一草稿头，且没有任何决定；历史回执和退回理由都不进入此投影。
+        String receipt = jdbc.query("""
+                SELECT r.review_id FROM marketing_trade_draft_review r
+                JOIN marketing_trade_draft d ON d.draft_id=r.draft_id AND d.actor_user_id=r.actor_user_id
+                                            AND d.current_revision=r.revision
+                WHERE r.actor_user_id=? AND r.draft_id=? AND r.revision=? AND r.content_digest=?
+                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_draft_decision x WHERE x.review_id=r.review_id)
+                """, (row, n) -> row.getString(1), actor, id, revision, bytes(digest)).stream().findFirst().orElse(null);
+        if (!head.equals(reviewCandidate(readOwn(id, null, actor, reauthorize), requested))) throw conflict();
+        return receipt;
+    }
+
     private DraftView readOwn(String id, Long revision, long actor, Runnable reauthorize) {
         if (id == null || !id.matches(ID_PATTERN) || revision != null && revision <= 0) throw invalid();
         var rows = revision == null ? jdbc.query(REVISION_SELECT + """

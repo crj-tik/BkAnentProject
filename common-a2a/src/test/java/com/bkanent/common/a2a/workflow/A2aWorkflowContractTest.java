@@ -507,14 +507,39 @@ class A2aWorkflowContractTest {
         var trade = "listing.marketing.trade-source.check";
         ((ObjectNode) previous.path("x-actions")).remove(trade);
         ((ObjectNode) previous.path("$defs")).remove(List.of("TradeSourceCheckRequest", "TradeSourceCheckResult", "CheckedTradeSource"));
-        ((ObjectNode) marketing.path("x-actions")).remove("marketing.trade-draft.source.read");
-        ((ObjectNode) marketing.path("$defs")).remove(List.of("TradeDraftSourceReadInput", "TradeDraftSourceReadResult"));
+        ((ObjectNode) marketing.path("x-actions")).remove(List.of("marketing.trade-draft.source.read",
+                "marketing.trade-draft.pending-review.read"));
+        ((ObjectNode) marketing.path("$defs")).remove(List.of("TradeDraftSourceReadInput", "TradeDraftSourceReadResult",
+                "TradeDraftPendingReviewReadResult"));
         var legacy = registry(previous, marketing);
         assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
         marketing.path("x-actions").fieldNames().forEachRemaining(action ->
                 assertEquals(legacy.fingerprint(MARKETING, action, VERSION), CONTRACTS.fingerprint(MARKETING, action, VERSION), action));
         assertThrows(IllegalArgumentException.class, () -> legacy.fingerprint(LISTING, trade, VERSION));
         assertTrue(CONTRACTS.fingerprint(LISTING, trade, VERSION).matches("[0-9a-f]{64}"));
+    }
+
+    @Test
+    void pendingReviewIsCorrelatedAndCannotCarryPrivateDecisionOrUnrelatedTask() {
+        String action = "marketing.trade-draft.pending-review.read";
+        var request = example("draftRequest").put("action", action);
+        var subject = request.putObject("payload").put("draftId", "mtd-11111111-1111-4111-8111-111111111111")
+                .put("revision", 2).put("contentDigest", "a".repeat(64));
+        CONTRACTS.validateRequest(MARKETING, action, VERSION, request);
+        var result = example("draftWait").put("action", action).put("status", "SUCCEEDED")
+                .put("inReplyTo", request.path("messageId").textValue());
+        var view = result.putObject("payload").put("state", "PENDING_REVIEW")
+                .put("reviewId", "mtr-11111111-1111-4111-8111-111111111111");
+        view.set("draft", subject.deepCopy());
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result);
+        for (var invalid : List.of(view.deepCopy().put("state", "NO_PENDING_REVIEW"),
+                view.deepCopy().put("reason", "private"), view.deepCopy().put("runId", "some-original-work"),
+                view.deepCopy().without("reviewId"), view.deepCopy().set("draft", subject.deepCopy().put("revision", 3)))) {
+            assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION,
+                    request, result.deepCopy().set("payload", invalid)));
+        }
+        view.put("state", "NO_PENDING_REVIEW").remove("reviewId");
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result);
     }
 
     @Test

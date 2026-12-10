@@ -9,6 +9,11 @@
       "request": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
       "result": { "$ref": "#/$defs/TradeDraftSourceReadResult" }
     },
+    "marketing.trade-draft.pending-review.read": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+      "result": { "$ref": "#/$defs/TradeDraftPendingReviewReadResult" }
+    },
     "marketing.draft.create": {
       "contractVersion": "1.0",
       "request": {
@@ -199,6 +204,17 @@
           ]
         }
       }
+    },
+    "TradeDraftPendingReviewReadResult": {
+      "type": "object", "additionalProperties": false, "required": ["draft", "state"],
+      "properties": {
+        "draft": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+        "state": { "enum": ["PENDING_REVIEW", "NO_PENDING_REVIEW"] },
+        "reviewId": { "type": "string", "pattern": "^mtr-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" }
+      },
+      "if": { "properties": { "state": { "const": "PENDING_REVIEW" } } },
+      "then": { "required": ["reviewId"] },
+      "else": { "not": { "required": ["reviewId"] } }
     },
     "DraftCandidateSearchInput": {
       "type": "object", "additionalProperties": false,

@@ -94,6 +94,16 @@ public final class AgentExecutionBindingCoordinator {
                 adjustsImages ? java.util.List.of(operation) : java.util.List.of("listing.read", operation));
     }
 
+    public void bindSupervisedTradeReviewRead(String actor, String runId, String sessionId, String requestId,
+                                              JsonNode command) {
+        if (!properties.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        if (!"READ_TRADE_PENDING_REVIEW".equals(command.path("type").textValue()))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        // 待读权限与营销工作台相同；此绑定只对应本次精确查询，不复制原审批或原运行。
+        bindTuple(actor, runId, sessionId, supervisedDraftExecutionHash(actor, runId, sessionId, requestId, command),
+                java.util.List.of("listing.read", "marketing.draft.write.own", "marketing.draft.review.own"));
+    }
+
     public String supervisedDraftExecutionHash(String actor, String runId, String sessionId, String requestId,
                                                JsonNode command) {
         return store.hash(store.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", actor,

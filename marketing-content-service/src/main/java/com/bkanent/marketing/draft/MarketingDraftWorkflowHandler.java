@@ -30,6 +30,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String REFRESH_IMAGES = "marketing.draft.refresh-images";
     static final String REPLACE_IMAGES = "marketing.draft.replace-images";
     static final String TRADE_SOURCE = "marketing.trade-draft.source.read";
+    static final String TRADE_REVIEW_READ = "marketing.trade-draft.pending-review.read";
     static final String WRITE = "marketing.draft.write.own";
     static final String REVIEW = "marketing.draft.review.own";
 
@@ -70,7 +71,8 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
                 || !(message.getParts().get(0) instanceof DataPart data)) throw invalidRequest();
         JsonNode request = mapper.valueToTree(data.getData());
         try {
-            return TRADE_SOURCE.equals(request.path("action").textValue()) ? readTradeSource(request) : dispatch(request);
+            String action = request.path("action").textValue();
+            return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) ? readTrade(request, action) : dispatch(request);
         } catch (AuthzException failure) {
             throw new A2aInputException(failure.code().name(), "Marketing workflow is not authorized");
         } catch (IllegalArgumentException failure) {
@@ -78,17 +80,20 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         }
     }
 
-    private JsonNode readTradeSource(JsonNode request) {
-        contracts.validateRequest(AGENT, TRADE_SOURCE, VERSION, request);
+    private JsonNode readTrade(JsonNode request, String action) {
+        boolean pending = TRADE_REVIEW_READ.equals(action);
+        contracts.validateRequest(AGENT, action, VERSION, request);
         var result = mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "RESULT")
                 .put("messageId", java.util.UUID.randomUUID().toString()).put("workflowId", request.path("workflowId").textValue())
                 .put("inReplyTo", request.path("messageId").textValue()).put("sourceAgent", AGENT)
-                .put("targetAgent", "supervisor").put("action", TRADE_SOURCE).put("contractVersion", VERSION)
+                .put("targetAgent", "supervisor").put("action", action).put("contractVersion", VERSION)
                 .put("sentAt", java.time.Instant.now().toString()).put("status", "SUCCEEDED");
         try {
             if (trade == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             var lease = A2aCredentialContext.required();
-            if (!WRITE.equals(lease.requireDelegatedOperation())) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            if (!(pending ? REVIEW : WRITE).equals(lease.requireDelegatedOperation())) {
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }
             var signed = lease.authorizationContext();
             if (!request.path("workflowId").textValue().equals(signed.runId())) {
                 throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
@@ -96,15 +101,25 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             Runnable reauthorize = () -> {
                 lease.requireOperation(WRITE);
                 lease.requireOperation("listing.read");
+                if (pending) lease.requireOperation(REVIEW);
             };
             var draft = request.path("payload");
-            var source = trade.readWorkflowSource(draft.path("draftId").textValue(), draft.path("revision").longValue(),
-                    draft.path("contentDigest").textValue(), Long.parseLong(signed.actorId()), reauthorize);
+            String id = draft.path("draftId").textValue();
+            long revision = draft.path("revision").longValue();
+            String digest = draft.path("contentDigest").textValue();
+            long actor = Long.parseLong(signed.actorId());
             var payload = result.putObject("payload");
             payload.set("draft", draft.deepCopy());
-            var exact = payload.putObject("source").put("purpose", "MARKETING_DRAFT_CONFIRM").put("marketingUse", source.marketingUse())
-                    .put("expectedListingVersion", source.expectedListingVersion()).put("expectedBasisRef", source.expectedBasisRef());
-            exact.set("listingRef", mapper.valueToTree(source.listingRef()));
+            if (pending) {
+                var review = trade.readWorkflowPendingReview(id, revision, digest, actor, reauthorize);
+                payload.put("state", review == null ? "NO_PENDING_REVIEW" : "PENDING_REVIEW");
+                if (review != null) payload.put("reviewId", review);
+            } else {
+                var source = trade.readWorkflowSource(id, revision, digest, actor, reauthorize);
+                var exact = payload.putObject("source").put("purpose", "MARKETING_DRAFT_CONFIRM").put("marketingUse", source.marketingUse())
+                        .put("expectedListingVersion", source.expectedListingVersion()).put("expectedBasisRef", source.expectedBasisRef());
+                exact.set("listingRef", mapper.valueToTree(source.listingRef()));
+            }
             reauthorize.run();
         } catch (AuthzException failure) {
             result.put("status", "FAILED").putObject("payload").put("code", failure.code().name())
@@ -116,7 +131,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             result.put("status", "FAILED").putObject("payload").put("code", "DEPENDENCY_UNAVAILABLE")
                     .put("message", "Current trade draft source could not be verified").put("recovery", "SAFE_RETRY");
         }
-        contracts.validateResponse(AGENT, TRADE_SOURCE, VERSION, request, result);
+        contracts.validateResponse(AGENT, action, VERSION, request, result);
         return result;
     }
 
@@ -146,7 +161,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     }
 
     private static boolean workflowData(Map<String, Object> data) {
-        return data != null && (TRADE_SOURCE.equals(data.get("action")) || SAVE.equals(data.get("action")) || SUBMIT.equals(data.get("action"))
+        return data != null && (TRADE_SOURCE.equals(data.get("action")) || TRADE_REVIEW_READ.equals(data.get("action")) || SAVE.equals(data.get("action")) || SUBMIT.equals(data.get("action"))
                 || SUBMIT_WITH_IMAGES.equals(data.get("action")) || data.containsKey("workflowId") || data.containsKey("contractVersion")
                 && (data.containsKey("action") || data.containsKey("kind")));
     }

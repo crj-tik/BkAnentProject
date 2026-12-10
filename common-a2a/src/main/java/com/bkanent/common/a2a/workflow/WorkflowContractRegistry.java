@@ -29,6 +29,7 @@ public final class WorkflowContractRegistry {
     private static final Key SNAPSHOT = new Key("listing-agent", "listing.snapshot.read", VERSION);
     private static final Key TRADE_SOURCE = new Key("listing-agent", "listing.marketing.trade-source.check", VERSION);
     private static final Key TRADE_DRAFT_SOURCE = new Key("marketing-agent", "marketing.trade-draft.source.read", VERSION);
+    private static final Key TRADE_PENDING_REVIEW = new Key("marketing-agent", "marketing.trade-draft.pending-review.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
 
@@ -145,7 +146,8 @@ public final class WorkflowContractRegistry {
                     match(expected, "expectedListingVersion", source, "listingVersion");
                     match(expected, "expectedBasisRef", source, "basisRef");
                 }
-                if (TRADE_DRAFT_SOURCE.equals(new Key(agentId, action, contractVersion))
+                var responseKey = new Key(agentId, action, contractVersion);
+                if ((TRADE_DRAFT_SOURCE.equals(responseKey) || TRADE_PENDING_REVIEW.equals(responseKey))
                         && "SUCCEEDED".equals(result.path("status").textValue())) {
                     var expected = sentRequestOrResume.path("payload");
                     var draft = result.path("payload").path("draft");

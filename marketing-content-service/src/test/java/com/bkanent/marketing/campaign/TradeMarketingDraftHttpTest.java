@@ -1640,11 +1640,54 @@ class TradeMarketingDraftHttpTest {
         assertEquals(0,count("marketing_trade_draft_decision"));
     }
 
+    @Test
+    void workflowPendingReadOnlyReportsTheExactCurrentReviewWithoutLeakingReturnReason() throws Exception {
+        String action = "marketing.trade-draft.pending-review.read";
+        String reviewer = "marketing.draft.review.own";
+        var draft = saved(post(body("workflow-pending-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var id = draft.path("draftId").asText();
+        var beans = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        beans.addBean("tradeFixture", tradeService);
+        var handler = new com.bkanent.marketing.draft.MarketingDraftWorkflowHandler(
+                mock(com.bkanent.marketing.draft.MarketingDraftWorkflowService.class), json,
+                beans.getBeanProvider(DepartmentPublicationHandler.class), beans.getBeanProvider(TradeMarketingDraftService.class));
+        assertEquals("NO_PENDING_REVIEW", tradeWorkflowResult(handler, action, draft, "42", reviewer, false)
+                .at("/payload/state").asText());
+        var review = queued(draft, "workflow-pending-submit", "42");
+        var view = tradeWorkflowResult(handler, action, draft, "42", reviewer, false).path("payload");
+        assertEquals(review.path("reviewId"), view.path("reviewId"));
+        assertEquals("PENDING_REVIEW", view.path("state").asText());
+        assertEquals(view, tradeWorkflowResult(handler, action, draft, "42", reviewer, false).path("payload"));
+        assertEquals(3, view.size());
+        assertEquals("PERMISSION_DENIED", tradeWorkflowResult(handler, action, draft, "43", reviewer, false)
+                .at("/payload/code").asText());
+        assertEquals("PERMISSION_DENIED", tradeWorkflowResult(handler, action, draft, "42", reviewer, true)
+                .at("/payload/code").asText());
+        assertEquals("PERMISSION_DENIED", tradeWorkflowResult(handler, action, draft, "42", "marketing.draft.write.own", false)
+                .at("/payload/code").asText());
+        var returned = saved(decide(id, decisionBody("workflow-pending-return", review, "REQUEST_CHANGES"), "42", REVIEW_OPS));
+        var closed = tradeWorkflowResult(handler, action, draft, "42", reviewer, false).path("payload");
+        assertEquals("NO_PENDING_REVIEW", closed.path("state").asText());
+        assertFalse(closed.has("reviewId"));
+        assertFalse(closed.toString().contains(returned.path("reason").asText()));
+        var newer = saved(post(body("workflow-pending-newer", id, 1, "SHOWCASE", "listing-v6"), "42", OPS));
+        assertEquals("CONTEXT_CONFLICT", tradeWorkflowResult(handler, action, draft, "42", reviewer, false)
+                .at("/payload/code").asText());
+        assertEquals("NO_PENDING_REVIEW", tradeWorkflowResult(handler, action, newer, "42", reviewer, false)
+                .at("/payload/state").asText());
+        assertTradeReviewWrites(1, 1);
+    }
+
     private JsonNode tradeSourceResult(com.bkanent.marketing.draft.MarketingDraftWorkflowHandler handler,
-                                       JsonNode draft,String actor,String operation,boolean revoked) throws Exception {
+                                       JsonNode draft, String actor, String operation, boolean revoked) throws Exception {
+        return tradeWorkflowResult(handler, "marketing.trade-draft.source.read", draft, actor, operation, revoked);
+    }
+
+    private JsonNode tradeWorkflowResult(com.bkanent.marketing.draft.MarketingDraftWorkflowHandler handler, String action,
+                                         JsonNode draft, String actor, String operation, boolean revoked) throws Exception {
         var request=json.createObjectNode().put("schemaVersion","1.0").put("kind","REQUEST").put("messageId",UUID.randomUUID().toString())
                 .put("workflowId","trade-run").put("sourceAgent","supervisor").put("targetAgent","marketing-agent")
-                .put("action","marketing.trade-draft.source.read").put("contractVersion","1.0").put("sentAt",Instant.now().toString())
+                .put("action",action).put("contractVersion","1.0").put("sentAt",Instant.now().toString())
                 .put("idempotencyKey",UUID.randomUUID().toString());
         request.putObject("payload").put("draftId",draft.path("draftId").asText())
                 .put("revision",draft.path("revision").asLong()).put("contentDigest",draft.path("contentDigest").asText());

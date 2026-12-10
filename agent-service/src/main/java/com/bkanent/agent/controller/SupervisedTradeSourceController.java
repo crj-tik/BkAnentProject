@@ -24,12 +24,13 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.UUID;
 
-/** 当前交易文案的独立只读资格复核；不生成草稿、送审、批准或发布凭据。 */
+/** 当前交易文案的只读资格和待审查询，不生成送审、批准或发布凭据。 */
 @RestController
 @RequestMapping(value = "/agent/supervisor/marketing-trade-drafts", produces = MediaType.APPLICATION_JSON_VALUE)
 public final class SupervisedTradeSourceController {
     private static final String WRITE = "marketing.draft.write.own";
     private static final String READ = "listing.read";
+    private static final String REVIEW = "marketing.draft.review.own";
     private static final String ID = "^mtd-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$";
 
     private final SupervisedWorkflowTransport transport;
@@ -54,6 +55,17 @@ public final class SupervisedTradeSourceController {
     @PostMapping(value = "/{draftId}/source-check", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<ApiResponse<Map<String, Object>>> check(HttpServletRequest request,
             @PathVariable(name = "draftId") String draftId, @RequestBody byte[] raw) throws IOException {
+        return query(request, draftId, raw, false);
+    }
+
+    @PostMapping(value = "/{draftId}/pending-review-check", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<Map<String, Object>>> pendingReview(HttpServletRequest request,
+            @PathVariable(name = "draftId") String draftId, @RequestBody byte[] raw) throws IOException {
+        return query(request, draftId, raw, true);
+    }
+
+    private ResponseEntity<ApiResponse<Map<String, Object>>> query(HttpServletRequest request, String draftId,
+                                                                    byte[] raw, boolean pending) throws IOException {
         var entry = AgentAuthorizationScope.fromRequest(request);
         var actor = entry.requireActor(null);
         var input = reader.<JsonNode>readValue(raw);
@@ -71,6 +83,7 @@ public final class SupervisedTradeSourceController {
         long revision = input.path("revision").longValue();
         entry.session().requirePermission(WRITE);
         entry.session().requirePermission(READ);
+        if (pending) entry.session().requirePermission(REVIEW);
         ownership.assertOwned(session, actor);
         try {
             governance.assertRateLimit("supervisor.tasks", new SupervisorTaskRequest(session, actor, id, null,
@@ -81,15 +94,27 @@ public final class SupervisedTradeSourceController {
         }
 
         // 新建的是一次短读的签名运行，不借旧在售工作流，不把前端的来源或身份签成事实。
-        var bound = mapper.createObjectNode().put("type","CHECK_TRADE_SOURCE").put("draftId",draftId)
-                .put("revision",revision).put("contentDigest",digest);
-        String run = "trade-source-" + UUID.randomUUID();
-        execution.bindSupervisedDraft(actor, run, session, id, bound, WRITE);
-        transport.checkTradeDraftSource(draftId, revision, digest);
+        var bound = mapper.createObjectNode().put("type", pending ? "READ_TRADE_PENDING_REVIEW" : "CHECK_TRADE_SOURCE")
+                .put("draftId", draftId).put("revision", revision).put("contentDigest", digest);
+        String run = (pending ? "trade-review-read-" : "trade-source-") + UUID.randomUUID();
+        Map<String, Object> result;
+        if (pending) {
+            execution.bindSupervisedTradeReviewRead(actor, run, session, id, bound);
+            var view = transport.readTradePendingReview(draftId, revision, digest);
+            String state = view.path("state").textValue();
+            result = view.has("reviewId")
+                    ? Map.of("draftId", draftId, "revision", revision, "status", state,
+                            "reviewId", view.path("reviewId").textValue())
+                    : Map.of("draftId", draftId, "revision", revision, "status", state);
+            entry.session().requirePermission(REVIEW);
+        } else {
+            execution.bindSupervisedDraft(actor, run, session, id, bound, WRITE);
+            transport.checkTradeDraftSource(draftId, revision, digest);
+            result = Map.of("draftId", draftId, "revision", revision, "status", "SOURCE_VERIFIED");
+        }
         entry.session().requirePermission(WRITE);
         entry.session().requirePermission(READ);
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
-                Map.of("draftId",draftId,"revision",revision,"status","SOURCE_VERIFIED")));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(result));
     }
 
     @ExceptionHandler(AuthzException.class)

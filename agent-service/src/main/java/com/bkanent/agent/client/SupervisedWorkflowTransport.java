@@ -45,6 +45,7 @@ public class SupervisedWorkflowTransport {
     private static final String WRITE = "marketing.draft.write.own";
     private static final String REVIEW = "marketing.draft.review.own";
     private static final String TRADE_DRAFT_SOURCE = "marketing.trade-draft.source.read";
+    private static final String TRADE_PENDING_REVIEW = "marketing.trade-draft.pending-review.read";
     private static final String TRADE_LISTING_CHECK = "listing.marketing.trade-source.check";
     public static final String DRAFT_REFRESH_IMAGES = "marketing.draft.refresh-images";
     public static final String DRAFT_REPLACE_IMAGES = "marketing.draft.replace-images";
@@ -131,6 +132,23 @@ public class SupervisedWorkflowTransport {
         return authority.at("/payload/source").deepCopy();
     }
 
+    public JsonNode readTradePendingReview(String draftId, long revision, String digest) {
+        var entry = AgentAuthorizationScope.current();
+        if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireRunAssociation();
+        var session = entry.session();
+        session.requirePermission(WRITE);
+        session.requirePermission("listing.read");
+        session.requirePermission(REVIEW);
+        var request = mapper.createObjectNode().put("draftId", draftId).put("revision", revision).put("contentDigest", digest);
+        var result = exchange(MARKETING, REVIEW, UUID.randomUUID().toString(), session.context().sessionId(),
+                tradeRequest(session.context().runId(), MARKETING, TRADE_PENDING_REVIEW, request));
+        requireTradeSuccess(result);
+        session.requirePermission(WRITE);
+        session.requirePermission("listing.read");
+        return result.path("payload").deepCopy();
+    }
+
     private JsonNode readCurrentTradeDraft(String run, String context, JsonNode request) {
         var result = exchange(MARKETING, WRITE, UUID.randomUUID().toString(), context,
                 tradeRequest(run, MARKETING, TRADE_DRAFT_SOURCE, request));
@@ -179,7 +197,8 @@ public class SupervisedWorkflowTransport {
         Route route = publication ? requirePublicationRoute(action, kind, operation, outbound)
                 : requireRoute(targetAgent, action, kind, operation);
         contracts.validateOutbound(targetAgent, action, VERSION, outbound);
-        if (!(publication || isDraftImageAdjustment(action) ? marketingConfigured() : configured())) {
+        if (!(publication || isDraftImageAdjustment(action) || TRADE_PENDING_REVIEW.equals(action)
+                ? marketingConfigured() : configured())) {
             throw new TransportException();
         }
 
@@ -286,7 +305,8 @@ public class SupervisedWorkflowTransport {
             return new Route(listingUri, "listing-master-service");
         }
         if (MARKETING.equals(target) && ("REQUEST".equals(kind) || "RESUME_HUMAN".equals(kind) || "RESUME_DOMAIN".equals(kind))) {
-            boolean tradeRead = TRADE_DRAFT_SOURCE.equals(action) && "REQUEST".equals(kind) && WRITE.equals(operation);
+            boolean tradeRead = "REQUEST".equals(kind) && (TRADE_DRAFT_SOURCE.equals(action) && WRITE.equals(operation)
+                    || TRADE_PENDING_REVIEW.equals(action) && REVIEW.equals(operation));
             boolean save = "marketing.draft.save".equals(action) && !"RESUME_HUMAN".equals(kind) && WRITE.equals(operation);
             boolean submit = ("marketing.draft.submit".equals(action) || "marketing.draft.submit-with-images".equals(action)
                     || DRAFT_SUBMIT_LICENSED_IMAGES.equals(action))

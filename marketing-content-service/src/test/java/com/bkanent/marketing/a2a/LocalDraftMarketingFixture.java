@@ -69,8 +69,14 @@ class LocalDraftMarketingFixture {
                       source_system,source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
                     VALUES (?,1,42,'trade-preflight-row',?,'legacy-local','21','SHOWCASE','listing-v5',?,?,?,?,1)
                     """,id,new byte[32],basis,title,body,java.util.HexFormat.of().parseHex(digest));
-            java.nio.file.Files.writeString(work.resolve("trade-draft-input.json"),
-                    new ObjectMapper().createObjectNode().put("draftId",id).put("contentDigest",digest).toString());
+            String review = "mtr-55555555-5555-4555-8555-555555555555";
+            jdbc.update("""
+                    INSERT INTO marketing_trade_draft_review
+                    VALUES (?, ?, 1, 42, 'fixture-review', ?, ?, 'legacy-local', '21', 'SHOWCASE',
+                            'listing-v5', ?, 'ON_SALE', 1234, 2000)
+                    """, review, id, new byte[32], java.util.HexFormat.of().parseHex(digest), basis);
+            java.nio.file.Files.writeString(work.resolve("trade-draft-input.json"), new ObjectMapper().createObjectNode()
+                    .put("draftId", id).put("contentDigest", digest).put("reviewId", review).toString());
         }
         return jdbc;
     }
