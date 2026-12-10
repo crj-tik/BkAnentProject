@@ -62,7 +62,7 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
         try (var ignored = actorScope(REVIEWER, true, List.of(REVIEW), "GET", path(11, id), new byte[0])) {
             assertEquals(application, call(get(path(11, id))).accepted());
         }
-        var result = approveThroughIngress(id).accepted();
+        var result = approveThroughIngress(id, true).accepted();
         assertReview(result, id, "APPROVE", "APPROVED", "ON_SALE", 6);
         assertTrue(result.get("reason").isNull());
         long history = Long.parseLong(result.get("statusRecordId").textValue());
@@ -84,7 +84,7 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
         }
     }
 
-    private Reply approveThroughIngress(String applicationId) throws Exception {
+    private Reply approveThroughIngress(String applicationId, boolean administrator) throws Exception {
         var authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var properties = new ListingAuthorizationProperties();
         properties.setEnabled(true);
@@ -95,7 +95,7 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
         String route = path(11, applicationId) + "/review";
         byte[] body = "{\"requestId\":\"approve-first\",\"expectedSubmittedVersion\":5,\"decision\":\"APPROVE\"}"
                 .getBytes(StandardCharsets.UTF_8);
-        var signed = sign(authority, REVIEWER, true, List.of(REVIEW), "POST", route, body);
+        var signed = sign(authority, REVIEWER, administrator, List.of(REVIEW), "POST", route, body);
         var response = ingress.perform(post(route).contentType(MediaType.APPLICATION_JSON).content(body)
                 .header("Authorization", "Bearer " + TOKEN)
                 .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(signed.binding()))
@@ -105,6 +105,36 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
                 response.getContentAsByteArray());
         assertSchema(body, reply);
         return reply;
+    }
+
+    @Test void explicitlyDelegatedReviewerCanDecideOnlyForCurrentOwnerAndCannotReplayAfterRevocation() throws Exception {
+        firstDraft();
+        var application = application("delegated-application", 5, null);
+        String id = application.get("applicationId").textValue();
+        reviewScopes.setGrants(List.of(new ScopeGrant(REVIEWER, 11, 123L, null, true)));
+        try (var ignored = actorScope(REVIEWER, false, List.of(REVIEW), "GET", path(11, id), new byte[0])) {
+            assertEquals(application, call(get(path(11, id))).accepted());
+        }
+        reviewAs(REVIEWER + 1, false, List.of(REVIEW), id, "different-reviewer", 5, "APPROVE", null)
+                .rejected(403, "PERMISSION_DENIED");
+        reviewAs(REVIEWER, false, List.of("listing.signing.review.approve"), id, "wrong-action", 5, "APPROVE", null)
+                .rejected(403, "PERMISSION_DENIED");
+        reviewScopes.setGrants(List.of(new ScopeGrant(REVIEWER, 11, 124L, null, true)));
+        reviewAs(REVIEWER, false, List.of(REVIEW), id, "stale-owner", 5, "APPROVE", null)
+                .rejected(403, "PERMISSION_DENIED");
+        assertPendingUnchanged(5);
+        assertThrows(IllegalArgumentException.class,
+                () -> reviewScopes.setGrants(List.of(new ScopeGrant(123, 11, 123L, null, true))));
+        assertThrows(IllegalArgumentException.class,
+                () -> reviewScopes.setGrants(List.of(new ScopeGrant(REVIEWER, 11, null, 41L, true))));
+        reviewScopes.setGrants(List.of(new ScopeGrant(REVIEWER, 11, 123L, null, true)));
+        var approved = approveThroughIngress(id, false).accepted();
+        assertReview(approved, id, "APPROVE", "APPROVED", "ON_SALE", 6);
+        assertEquals(approved, approveThroughIngress(id, false).accepted());
+        reviewScopes.setGrants(List.of(new ScopeGrant(REVIEWER, 11, 123L, null)));
+        reviewAs(REVIEWER, false, List.of(REVIEW), id, "approve-first", 5, "APPROVE", null)
+                .rejected(403, "PERMISSION_DENIED");
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_application_review"));
     }
 
     @Test void unchangedRelistStillNeedsNewApprovalAndKeepsDelistSnapshot() throws Exception {

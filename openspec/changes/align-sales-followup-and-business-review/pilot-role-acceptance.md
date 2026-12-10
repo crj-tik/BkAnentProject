@@ -25,6 +25,7 @@
 
 ### 审批联验的真实前置条件
 
+- 房源真实性委派默认关闭。仅明确配置 `listing.application-review.grants[].delegated=true` 的逐房、逐审核人、当前负责人范围可接受有 `listing.application.review` 的非管理员；不可自审且不支持旧经纪 ID 委派。其他专项仍按各自规则。
 - 签约审核权限与范围独立。读取需 `listing.signing.review.read`，批准还需 `listing.signing.review.approve` 与隔离环境的 `listing.signing-review.approval-enabled`。范围为 reviewerUserId、listingId 加确切当前归属。
 - 过户读取需 `listing.transfer.evidence.review.read`；确认、退回、终止分别需要 `listing.transfer.complete`、`listing.transfer.evidence.return`、`listing.transfer.terminate`，且各自开关启用。配置前缀为 `listing.transfer-review`，范围比签约多一个确切 `signingId`。两种范围都以 `expectedOwnerUserId` 或旧记录适用的 `expectedLegacyBrokerId` 二选一；批准旧材料或归属改变必须拒绝。回执 GET 不要求确认开关保持开启；未办结为 404，无权为 403。
 - **当前机制阻塞**：以上审核还要求签名上下文的 `businessAdmin`。在 role-only 模式，一个普通专项角色能拿到精确动作权限，却拿不到该标识；普通 `ADMIN` 或 `MANAGER` 也不会凭名称获得。现行配置只能先用**已有获准管理员**在隔离环境做正例，不给新测试户临时升平台管理员，也不切回旧模式。若必须建独立专项审核员，先补专项权限机制再验，而不是靠角色名或配置绕过（KI-354）。

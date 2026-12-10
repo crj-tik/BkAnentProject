@@ -1,6 +1,7 @@
 package com.bkanent.listing.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 import org.springframework.stereotype.Component;
 
 import java.util.HashSet;
@@ -27,6 +28,8 @@ public class ListingApplicationReviewScopeProperties {
                     || (value.expectedOwnerUserId() == null) == (value.expectedLegacyBrokerId() == null)
                     || value.expectedOwnerUserId() != null && value.expectedOwnerUserId() <= 0
                     || value.expectedLegacyBrokerId() != null && value.expectedLegacyBrokerId() <= 0
+                    || value.delegated() && (value.expectedOwnerUserId() == null
+                            || value.expectedOwnerUserId() == value.reviewerUserId())
                     || !identities.add(value.reviewerUserId() + ":" + value.listingId())) {
                 throw new IllegalArgumentException("Invalid explicit listing review scope");
             }
@@ -35,5 +38,12 @@ public class ListingApplicationReviewScopeProperties {
     }
 
     public record ScopeGrant(long reviewerUserId, long listingId,
-                             Long expectedOwnerUserId, Long expectedLegacyBrokerId) { }
+                             Long expectedOwnerUserId, Long expectedLegacyBrokerId, boolean delegated) {
+        @ConstructorBinding
+        public ScopeGrant { }
+
+        public ScopeGrant(long reviewerUserId, long listingId, Long expectedOwnerUserId, Long expectedLegacyBrokerId) {
+            this(reviewerUserId, listingId, expectedOwnerUserId, expectedLegacyBrokerId, false);
+        }
+    }
 }

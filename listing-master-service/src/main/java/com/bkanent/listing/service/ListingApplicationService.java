@@ -146,13 +146,13 @@ public class ListingApplicationService {
     }
 
     private void authorizeApplicationRead(long id) {
-        if (AuthzRequestScope.businessAdmin() && AuthzRequestScope.hasOperation(ListingApplicationReviewAuthorization.OPERATION)) {
+        if (reviewAuthorization.mayAttempt(id)) {
             try {
                 authorizeReview(id, false);
                 return;
             } catch (AuthzException denied) {
                 if (denied.code() != AuthzErrorCode.PERMISSION_DENIED) throw denied;
-                // 一个管理员也可能是房源负责人。负责人读取和审核使用各自的权限。
+                // 负责人读取和审核使用各自的权限。
             }
         }
         delists.requireOwnedListing(id, ListingDelistService.managementReadOperation(), false);
@@ -160,8 +160,7 @@ public class ListingApplicationService {
 
     /** 决定、上架、流水、索引事件和不可变回执在同一数据库事务中完成。 */
     public ListingApplicationReviewResponse review(long id, String applicationId, ListingApplicationReviewRequest request) {
-        AuthzRequestScope.requireOperation(ListingApplicationReviewAuthorization.OPERATION);
-        if (!AuthzRequestScope.businessAdmin()) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        reviewAuthorization.requireAttempt(id);
         validateTarget(id, applicationId);
         if (request == null || request.requestId() == null || !REQUEST_ID.matcher(request.requestId()).matches()
                 || request.expectedSubmittedVersion() == null || request.expectedSubmittedVersion() < 0

@@ -6,7 +6,7 @@ import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.listing.config.ListingApplicationReviewScopeProperties;
 import org.springframework.stereotype.Component;
 
-/** 管理员身份、精确操作及服务端房源范围分别校验，不能由 .all 或同店推断。 */
+/** 精确操作及服务端房源范围分别校验，普通专项审核须按逐房配置显式启用，不能由 .all 或同店推断。 */
 @Component
 public class ListingApplicationReviewAuthorization {
     public static final String OPERATION = "listing.application.review";
@@ -17,13 +17,29 @@ public class ListingApplicationReviewAuthorization {
         this.properties = properties;
     }
 
+    /** Preflight before looking up a resource; it does not authorize a decision or a read. */
+    boolean mayAttempt(long listingId) {
+        if (!AuthzRequestScope.hasOperation(OPERATION)) return false;
+        if (AuthzRequestScope.businessAdmin()) return true;
+        long actor = AuthzRequestScope.actorId();
+        return properties.getGrants().stream().anyMatch(g -> g.delegated()
+                && g.reviewerUserId() == actor && g.listingId() == listingId);
+    }
+
+    void requireAttempt(long listingId) {
+        AuthzRequestScope.requireOperation(OPERATION);
+        if (!mayAttempt(listingId)) throw denied();
+    }
+
     public void require(long listingId, Long ownerUserId, Long brokerId) {
         AuthzRequestScope.requireOperation(OPERATION);
-        if (!AuthzRequestScope.businessAdmin() || listingId <= 0) throw denied();
+        if (listingId <= 0) throw denied();
+        boolean admin = AuthzRequestScope.businessAdmin();
         long actor = AuthzRequestScope.actorId();
         // 每次调用重新读取当前服务端不可变范围快照；批准事务中还需以锁内当前归属再次调用。
         for (var grant : properties.getGrants()) {
             if (grant.reviewerUserId() != actor || grant.listingId() != listingId) continue;
+            if (!admin && (!grant.delegated() || ownerUserId == null || ownerUserId == actor)) continue;
             if (ownerUserId != null) {
                 if (ownerUserId > 0 && ownerUserId.equals(grant.expectedOwnerUserId())) return;
             } else if (brokerId != null && brokerId > 0

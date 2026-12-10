@@ -2852,3 +2852,11 @@
 **根因**：刷新或丢回包后不能要求记住签约 ID；旧取消也不能定位成后来生效的记录。清单不等于原件、管理员审核清单或真实经营统计。
 
 **位置**：`ListingOwnSigningHistoryService`、`ListingTransferEvidenceService`；关联 LR-299/300 与销售 2.1/2.3。无迁移，不改变写入、审核及历史授权。
+
+## LR-303 房源真实性可逐房委派，不授业务管理员标识
+
+**结论**：原管理员路径不变。普通审核员只在 `listing.application-review.grants[].delegated=true` 且精确动作、审核人、房源和当前负责人都匹配时，可读该申请并批准/退回该申请。委派只支持已绑定的当前用户负责人，不能自审、不接受存量经纪 ID。既有范围缺该字段即关闭，省略不扩权。写入与重放在原锁内重新鉴权，不改普通房源读取、签约、过户或用户管理。
+
+**根因**：Auth 的操作权限不能替代资源范围；管理员标识也不应授给只做真实性审核的人。明确逐项委派可以兼容现有范围和事故回退。
+
+**位置**：`ListingApplicationReviewAuthorization`、`ListingApplicationService`；关联 LR-197、KI-354。
