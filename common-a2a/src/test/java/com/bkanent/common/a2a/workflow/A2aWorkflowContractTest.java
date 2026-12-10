@@ -508,9 +508,10 @@ class A2aWorkflowContractTest {
         ((ObjectNode) previous.path("x-actions")).remove(trade);
         ((ObjectNode) previous.path("$defs")).remove(List.of("TradeSourceCheckRequest", "TradeSourceCheckResult", "CheckedTradeSource"));
         ((ObjectNode) marketing.path("x-actions")).remove(List.of("marketing.trade-draft.source.read",
-                "marketing.trade-draft.pending-review.read"));
+                "marketing.trade-draft.pending-review.read", "marketing.trade-draft.pending-image-review.read"));
         ((ObjectNode) marketing.path("$defs")).remove(List.of("TradeDraftSourceReadInput", "TradeDraftSourceReadResult",
-                "TradeDraftPendingReviewReadResult"));
+                "TradeDraftPendingReviewReadResult", "TradeDraftPendingImageReadInput", "TradeDraftPendingImageReadResult",
+                "TradeDraftReviewPacketId"));
         var legacy = registry(previous, marketing);
         assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
         marketing.path("x-actions").fieldNames().forEachRemaining(action ->
@@ -539,6 +540,30 @@ class A2aWorkflowContractTest {
                     request, result.deepCopy().set("payload", invalid)));
         }
         view.put("state", "NO_PENDING_REVIEW").remove("reviewId");
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result);
+    }
+
+    @Test
+    void imagePendingReadRequiresExactPacketAndReturnsNoImageOrDecisionData() {
+        String action = "marketing.trade-draft.pending-image-review.read";
+        var request = example("draftRequest").put("action", action);
+        var subject = object().put("draftId", "mtd-11111111-1111-4111-8111-111111111111")
+                .put("revision", 2).put("contentDigest", "a".repeat(64));
+        String packet = "mtp-11111111-1111-4111-8111-111111111111";
+        request.set("payload", subject.deepCopy().put("packetId", packet).put("previewSha256", "b".repeat(64)));
+        CONTRACTS.validateRequest(MARKETING, action, VERSION, request);
+        var result = example("draftWait").put("action", action).put("status", "SUCCEEDED")
+                .put("inReplyTo", request.path("messageId").textValue());
+        var view = result.putObject("payload").put("state", "PENDING_DEIDENTIFICATION_REVIEW").put("packetId", packet);
+        view.set("draft", subject);
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result);
+        for (var bad : List.of(view.deepCopy().put("packetId", "mtp-22222222-2222-4222-8222-222222222222"),
+                view.deepCopy().put("previewUrl", "unused"), view.deepCopy().put("reason", "private"),
+                view.deepCopy().put("state", "NO_PENDING_IMAGE_REVIEW"))) {
+            assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION,
+                    request, result.deepCopy().set("payload", bad)));
+        }
+        view.put("state", "NO_PENDING_IMAGE_REVIEW").remove("packetId");
         CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result);
     }
 

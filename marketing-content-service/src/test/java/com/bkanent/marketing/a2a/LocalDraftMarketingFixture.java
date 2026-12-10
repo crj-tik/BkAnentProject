@@ -34,7 +34,9 @@ import static org.mockito.Mockito.mock;
 @EnableTransactionManagement(proxyTargetClass = true)
 @Import({MarketingOfficialA2aAgent.class, MarketingDraftWorkflowService.class, MarketingDraftWorkflowHandler.class,
         DraftImageSelectionService.class, DraftImageLibraryService.class, ReviewedImageArtifacts.class,
-        DepartmentPublicationAuthority.class})
+        DepartmentPublicationAuthority.class,
+        com.bkanent.marketing.draft.TradeMarketingImageCandidateService.class,
+        com.bkanent.marketing.draft.TradeMarketingImageFindingService.class})
 @ComponentScan(basePackageClasses = MarketingDraftWorkflowService.class, useDefaultFilters = false,
         includeFilters = @ComponentScan.Filter(type = FilterType.REGEX, pattern = "com\\.bkanent\\.marketing\\.draft\\.MarketingDraftJdbcStore"))
 class LocalDraftMarketingFixture {
@@ -48,12 +50,14 @@ class LocalDraftMarketingFixture {
         if (java.nio.file.Files.exists(work.getParent().resolve("trade-preflight-only"))) {
             for (String file : new String[]{"20261209_marketing_trade_draft.sql", "20261209_marketing_trade_draft_sale_origin.sql",
                     "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql",
-                    "20261210_marketing_trade_draft_return_reason.sql"}) {
+                    "20261210_marketing_trade_draft_return_reason.sql",
+                    "20261204_marketing_draft_image_candidates.sql", "20261204_marketing_draft_image_selection.sql",
+                    "20261204_marketing_draft_image_library.sql",
+                    "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql",
+                    "20261209_marketing_trade_image_finding.sql", "20261209_marketing_trade_draft_correction.sql",
+                    "20261210_marketing_trade_image_internal_confirmation.sql"}) {
                 new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/" + file))).execute(db);
             }
-            // 此只读试点不引入图文表，只建立从未写入的兼容联查表。
-            jdbc.execute("CREATE TABLE marketing_trade_draft_correction(draft_id CHAR(40),revision BIGINT,actor_user_id BIGINT,"
-                    + "source_packet_id CHAR(40),source_finding_id CHAR(40),source_revision BIGINT)");
             String id = "mtd-55555555-5555-4555-8555-555555555555";
             var utf8 = java.nio.charset.StandardCharsets.UTF_8;
             String basis = "signing-approval:" + com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(String.join("\n",
@@ -75,8 +79,36 @@ class LocalDraftMarketingFixture {
                     VALUES (?, ?, 1, 42, 'fixture-review', ?, ?, 'legacy-local', '21', 'SHOWCASE',
                             'listing-v5', ?, 'ON_SALE', 1234, 2000)
                     """, review, id, new byte[32], java.util.HexFormat.of().parseHex(digest), basis);
+            // 此只读联验预置提交历史，实际预览用同一个带标渲染器编码。
+            var fixture = new com.bkanent.marketing.draft.LocalJourneyReviewedImages();
+            var font = Path.of(getClass().getResource("/imagelabel/MarketingLabelFixture.ttf").toURI());
+            var labeled = new com.bkanent.marketing.imagelabel.AiImageLabelService(font).label(fixture.original(), fixture.hash());
+            String batch = UUID.randomUUID().toString();
+            String image = UUID.randomUUID().toString();
+            String candidate = "mti-" + UUID.randomUUID();
+            String packet = "mtp-" + UUID.randomUUID();
+            byte[] contentHash = java.util.HexFormat.of().parseHex(digest);
+            byte[] previewHash = java.util.HexFormat.of().parseHex(labeled.sha256());
+            jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (?,42,21)", batch);
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
+                    VALUES (?,?,?,1,?)
+                    """, batch, UUID.randomUUID().toString(), image, fixture.hash());
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
+                    VALUES (?,1,?,42)
+                    """, image, fixture.hash());
+            jdbc.update("""
+                    INSERT INTO marketing_trade_image_candidate
+                    VALUES (?,?,1,42,'fixture-image',?,?,?,1,?,'SHOWCASE','listing-v5',?,2000)
+                    """, candidate, id, new byte[32], contentHash, image, fixture.hash(), basis);
+            jdbc.update("""
+                    INSERT INTO marketing_trade_image_review_packet
+                    VALUES (?,?,?,1,42,'fixture-packet',?,?,?,1234,2000)
+                    """, packet, candidate, id, new byte[32], previewHash, labeled.bytes());
             java.nio.file.Files.writeString(work.resolve("trade-draft-input.json"), new ObjectMapper().createObjectNode()
-                    .put("draftId", id).put("contentDigest", digest).put("reviewId", review).toString());
+                    .put("draftId", id).put("contentDigest", digest).put("reviewId", review)
+                    .put("packetId", packet).put("previewSha256", labeled.sha256()).toString());
         }
         return jdbc;
     }

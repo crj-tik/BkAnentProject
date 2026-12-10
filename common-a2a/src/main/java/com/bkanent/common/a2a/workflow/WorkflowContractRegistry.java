@@ -30,6 +30,7 @@ public final class WorkflowContractRegistry {
     private static final Key TRADE_SOURCE = new Key("listing-agent", "listing.marketing.trade-source.check", VERSION);
     private static final Key TRADE_DRAFT_SOURCE = new Key("marketing-agent", "marketing.trade-draft.source.read", VERSION);
     private static final Key TRADE_PENDING_REVIEW = new Key("marketing-agent", "marketing.trade-draft.pending-review.read", VERSION);
+    private static final Key TRADE_PENDING_IMAGE = new Key("marketing-agent", "marketing.trade-draft.pending-image-review.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
 
@@ -147,7 +148,8 @@ public final class WorkflowContractRegistry {
                     match(expected, "expectedBasisRef", source, "basisRef");
                 }
                 var responseKey = new Key(agentId, action, contractVersion);
-                if ((TRADE_DRAFT_SOURCE.equals(responseKey) || TRADE_PENDING_REVIEW.equals(responseKey))
+                if ((TRADE_DRAFT_SOURCE.equals(responseKey) || TRADE_PENDING_REVIEW.equals(responseKey)
+                        || TRADE_PENDING_IMAGE.equals(responseKey))
                         && "SUCCEEDED".equals(result.path("status").textValue())) {
                     var expected = sentRequestOrResume.path("payload");
                     var draft = result.path("payload").path("draft");
@@ -156,6 +158,9 @@ public final class WorkflowContractRegistry {
                     if (!expected.path("revision").isIntegralNumber() || !expected.path("revision").canConvertToLong()
                             || expected.path("revision").longValue() != draft.path("revision").longValue()) {
                         throw new IllegalArgumentException("Mismatched trade draft revision");
+                    }
+                    if (TRADE_PENDING_IMAGE.equals(responseKey) && result.path("payload").has("packetId")) {
+                        match(expected, "packetId", result.path("payload"), "packetId");
                     }
                 }
             }

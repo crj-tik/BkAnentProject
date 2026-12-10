@@ -82,6 +82,7 @@ class TradeMarketingDraftHttpTest {
     private JdbcTemplate jdbc;
     private MockMvc mvc;
     private TradeMarketingDraftService tradeService;
+    private TradeMarketingImageFindingService findingService;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -120,8 +121,9 @@ class TradeMarketingDraftHttpTest {
             return objectSource.read(key);
         });
         var imageService = new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database), renderer);
+        findingService = new TradeMarketingImageFindingService(jdbc, imageService, new DataSourceTransactionManager(database));
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
-                imageService, new TradeMarketingImageFindingService(jdbc, imageService, new DataSourceTransactionManager(database)), json),
+                imageService, findingService, json),
                 new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)),
                 new MarketingCandidateController(client))
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
@@ -1678,6 +1680,59 @@ class TradeMarketingDraftHttpTest {
         assertTradeReviewWrites(1, 1);
     }
 
+    @Test
+    void workflowImageReadChecksExactFrozenBytesAndSuppressesAllClosedOrSupersededPackets() throws Exception {
+        String action = "marketing.trade-draft.pending-image-review.read", op = "marketing.draft.review.own";
+        var beans = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        beans.addBean("tradeFixture", tradeService);
+        beans.addBean("findings", findingService);
+        var handler = new com.bkanent.marketing.draft.MarketingDraftWorkflowHandler(
+                mock(com.bkanent.marketing.draft.MarketingDraftWorkflowService.class), json,
+                beans.getBeanProvider(DepartmentPublicationHandler.class), beans.getBeanProvider(TradeMarketingDraftService.class),
+                beans.getBeanProvider(TradeMarketingImageFindingService.class));
+        var draft = saved(post(body("workflow-image-read", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var packet = freezeForFinding(draft, "workflow-image-read");
+        var initial = tradeWorkflowResult(handler, action, packet, "42", op, false).path("payload");
+        assertEquals("PENDING_DEIDENTIFICATION_REVIEW", initial.path("state").asText());
+        assertEquals(packet.path("packetId"), initial.path("packetId"));
+        assertEquals(3, initial.size());
+        assertEquals(initial, tradeWorkflowResult(handler, action, packet, "42", op, false).path("payload"));
+        assertEquals("PERMISSION_DENIED", tradeWorkflowResult(handler, action, packet, "43", op, false).at("/payload/code").asText());
+        assertEquals("PERMISSION_DENIED", tradeWorkflowResult(handler, action, packet, "42", op, true).at("/payload/code").asText());
+        var wrong = ((com.fasterxml.jackson.databind.node.ObjectNode) packet.deepCopy()).put("previewSha256", "5".repeat(64));
+        assertEquals("CONTEXT_CONFLICT", tradeWorkflowResult(handler, action, wrong, "42", op, false).at("/payload/code").asText());
+        var wrongPacket = ((com.fasterxml.jackson.databind.node.ObjectNode) packet.deepCopy()).put("packetId", "mtp-" + UUID.randomUUID());
+        assertEquals("NO_PENDING_IMAGE_REVIEW", tradeWorkflowResult(handler, action, wrongPacket, "42", op, false).at("/payload/state").asText());
+        var otherDraft = saved(post(body("workflow-image-different", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var wrongDraft = ((com.fasterxml.jackson.databind.node.ObjectNode) packet.deepCopy())
+                .put("draftId", otherDraft.path("draftId").asText());
+        assertEquals("NO_PENDING_IMAGE_REVIEW", tradeWorkflowResult(handler, action, wrongDraft, "42", op, false).at("/payload/state").asText());
+
+        var image = packet.path("imageUuid").asText();
+        var id = packet.path("packetId").asText();
+        byte[] before = jdbc.queryForObject("SELECT preview_png FROM marketing_trade_image_review_packet WHERE packet_id=?", byte[].class, id);
+        jdbc.update("UPDATE marketing_trade_image_review_packet SET preview_png=? WHERE packet_id=?", previewFixture.original(), id);
+        assertEquals("AUTHORIZATION_UNAVAILABLE", tradeWorkflowResult(handler, action, packet, "42", op, false).at("/payload/code").asText());
+        jdbc.update("UPDATE marketing_trade_image_review_packet SET preview_png=? WHERE packet_id=?", before, id);
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?", "f".repeat(64), image);
+        assertEquals("NO_PENDING_IMAGE_REVIEW", tradeWorkflowResult(handler, action, packet, "42", op, false).at("/payload/state").asText());
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1,image_hash=? WHERE image_uuid=?", packet.path("imageHash").asText(), image);
+        recordFinding(packet, "workflow-image-return");
+        var closed = tradeWorkflowResult(handler, action, packet, "42", op, false).path("payload");
+        assertEquals("NO_PENDING_IMAGE_REVIEW", closed.path("state").asText());
+        assertEquals(2, closed.size());
+        assertEquals(1, count("marketing_trade_image_finding"));
+        assertEquals(1, count("marketing_trade_image_review_packet"));
+        var confirmedPacket = freezeForFinding(otherDraft, "workflow-image-confirmed");
+        saved(signed(HttpMethod.POST, findingPath(confirmedPacket) + "/internal-confirmation",
+                internalInput("workflow-image-confirm", confirmedPacket), "42", REVIEW_OPS));
+        var confirmed = tradeWorkflowResult(handler, action, confirmedPacket, "42", op, false).path("payload");
+        assertEquals("NO_PENDING_IMAGE_REVIEW", confirmed.path("state").asText());
+        assertFalse(confirmed.has("packetId"));
+        assertEquals(1, count("marketing_trade_image_internal_confirmation"));
+        assertTradeReviewWrites(0, 0);
+    }
+
     private JsonNode tradeSourceResult(com.bkanent.marketing.draft.MarketingDraftWorkflowHandler handler,
                                        JsonNode draft, String actor, String operation, boolean revoked) throws Exception {
         return tradeWorkflowResult(handler, "marketing.trade-draft.source.read", draft, actor, operation, revoked);
@@ -1689,8 +1744,11 @@ class TradeMarketingDraftHttpTest {
                 .put("workflowId","trade-run").put("sourceAgent","supervisor").put("targetAgent","marketing-agent")
                 .put("action",action).put("contractVersion","1.0").put("sentAt",Instant.now().toString())
                 .put("idempotencyKey",UUID.randomUUID().toString());
-        request.putObject("payload").put("draftId",draft.path("draftId").asText())
+        var input = request.putObject("payload").put("draftId",draft.path("draftId").asText())
                 .put("revision",draft.path("revision").asLong()).put("contentDigest",draft.path("contentDigest").asText());
+        if ("marketing.trade-draft.pending-image-review.read".equals(action)) {
+            input.put("packetId", draft.path("packetId").asText()).put("previewSha256", draft.path("previewSha256").asText());
+        }
         var auth = mock(AuthorizationContext.class);
         when(auth.actorId()).thenReturn(actor);
         when(auth.runId()).thenReturn("trade-run");

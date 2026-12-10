@@ -97,7 +97,8 @@ public final class AgentExecutionBindingCoordinator {
     public void bindSupervisedTradeReviewRead(String actor, String runId, String sessionId, String requestId,
                                               JsonNode command) {
         if (!properties.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
-        if (!"READ_TRADE_PENDING_REVIEW".equals(command.path("type").textValue()))
+        String type = command.path("type").textValue();
+        if (!"READ_TRADE_PENDING_REVIEW".equals(type) && !"READ_TRADE_PENDING_IMAGE_REVIEW".equals(type))
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         // 待读权限与营销工作台相同；此绑定只对应本次精确查询，不复制原审批或原运行。
         bindTuple(actor, runId, sessionId, supervisedDraftExecutionHash(actor, runId, sessionId, requestId, command),

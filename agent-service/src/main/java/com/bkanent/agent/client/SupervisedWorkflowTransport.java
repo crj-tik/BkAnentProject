@@ -46,6 +46,7 @@ public class SupervisedWorkflowTransport {
     private static final String REVIEW = "marketing.draft.review.own";
     private static final String TRADE_DRAFT_SOURCE = "marketing.trade-draft.source.read";
     private static final String TRADE_PENDING_REVIEW = "marketing.trade-draft.pending-review.read";
+    private static final String TRADE_PENDING_IMAGE = "marketing.trade-draft.pending-image-review.read";
     private static final String TRADE_LISTING_CHECK = "listing.marketing.trade-source.check";
     public static final String DRAFT_REFRESH_IMAGES = "marketing.draft.refresh-images";
     public static final String DRAFT_REPLACE_IMAGES = "marketing.draft.replace-images";
@@ -133,6 +134,16 @@ public class SupervisedWorkflowTransport {
     }
 
     public JsonNode readTradePendingReview(String draftId, long revision, String digest) {
+        return readTradeReview(TRADE_PENDING_REVIEW,
+                mapper.createObjectNode().put("draftId", draftId).put("revision", revision).put("contentDigest", digest));
+    }
+
+    public JsonNode readTradePendingImage(String draftId, long revision, String digest, String packet, String previewDigest) {
+        return readTradeReview(TRADE_PENDING_IMAGE, mapper.createObjectNode().put("draftId", draftId)
+                .put("revision", revision).put("contentDigest", digest).put("packetId", packet).put("previewSha256", previewDigest));
+    }
+
+    private JsonNode readTradeReview(String action, JsonNode request) {
         var entry = AgentAuthorizationScope.current();
         if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         entry.requireRunAssociation();
@@ -140,9 +151,8 @@ public class SupervisedWorkflowTransport {
         session.requirePermission(WRITE);
         session.requirePermission("listing.read");
         session.requirePermission(REVIEW);
-        var request = mapper.createObjectNode().put("draftId", draftId).put("revision", revision).put("contentDigest", digest);
         var result = exchange(MARKETING, REVIEW, UUID.randomUUID().toString(), session.context().sessionId(),
-                tradeRequest(session.context().runId(), MARKETING, TRADE_PENDING_REVIEW, request));
+                tradeRequest(session.context().runId(), MARKETING, action, request));
         requireTradeSuccess(result);
         session.requirePermission(WRITE);
         session.requirePermission("listing.read");
@@ -197,7 +207,7 @@ public class SupervisedWorkflowTransport {
         Route route = publication ? requirePublicationRoute(action, kind, operation, outbound)
                 : requireRoute(targetAgent, action, kind, operation);
         contracts.validateOutbound(targetAgent, action, VERSION, outbound);
-        if (!(publication || isDraftImageAdjustment(action) || TRADE_PENDING_REVIEW.equals(action)
+        if (!(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action)
                 ? marketingConfigured() : configured())) {
             throw new TransportException();
         }
@@ -306,7 +316,7 @@ public class SupervisedWorkflowTransport {
         }
         if (MARKETING.equals(target) && ("REQUEST".equals(kind) || "RESUME_HUMAN".equals(kind) || "RESUME_DOMAIN".equals(kind))) {
             boolean tradeRead = "REQUEST".equals(kind) && (TRADE_DRAFT_SOURCE.equals(action) && WRITE.equals(operation)
-                    || TRADE_PENDING_REVIEW.equals(action) && REVIEW.equals(operation));
+                    || isTradeReviewRead(action) && REVIEW.equals(operation));
             boolean save = "marketing.draft.save".equals(action) && !"RESUME_HUMAN".equals(kind) && WRITE.equals(operation);
             boolean submit = ("marketing.draft.submit".equals(action) || "marketing.draft.submit-with-images".equals(action)
                     || DRAFT_SUBMIT_LICENSED_IMAGES.equals(action))
@@ -315,6 +325,10 @@ public class SupervisedWorkflowTransport {
             if (save || submit || refresh || tradeRead) return new Route(marketingUri, "marketing-content-service");
         }
         throw new IllegalArgumentException("Unsupported supervised workflow operation");
+    }
+
+    private static boolean isTradeReviewRead(String action) {
+        return TRADE_PENDING_REVIEW.equals(action) || TRADE_PENDING_IMAGE.equals(action);
     }
 
     public static boolean isDraftImageAdjustment(String action) {

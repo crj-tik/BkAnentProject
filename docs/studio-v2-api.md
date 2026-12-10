@@ -153,6 +153,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 在 Supervisor 已有本人会话内，可用 `POST /agent/supervisor/marketing-trade-drafts/{draftId}/pending-review-check` 点查已知稿件，提交 `{sessionId,requestId,revision,contentDigest}`。`PENDING_REVIEW` 带准确 `reviewId`；本人当前稿尚未送审或已有决定时为 `NO_PENDING_REVIEW`，不返回历史决定或理由。旧稿或摘要错配报 409；非本人或无权不能读取。点查不产生任务、草稿、送审或批准，也不表示当前房源允许批准；实际确认仍独立核验。不要把查询的签名执行上下文显示为原业务运行或用来关联旧审批。
 
+图文包通过独立 `POST /agent/supervisor/marketing-trade-drafts/{draftId}/pending-image-review-check` 回读，在上述参数上另带原送审的 `packetId` 与 `previewSha256`。只在这份包仍对应本人当前草稿、当前图版、冻结字节完好且未办时返回 `PENDING_DEIDENTIFICATION_REVIEW` 与原包 ID；图版升版、包不属于该稿或已经退回/内部确认时返回 `NO_PENDING_IMAGE_REVIEW`，不返回旧信息。该读取不检查当前房源是否允许批准，仍须到原 `readiness` 入口验权威房源。不要将此状态用作送审、批准或发布凭证。
+
+
 
 - `data` 含 `items,page,pageSize,hasMore`，页码 1–500、每页 1–50，按送审时间及唯一 ID 倒序。队列不是可发布清单；`publishable=false`。失败返回错误而非空数组，刷新从第 1 页重新读取。
 - 点开一行，通过 `draftPath` 和 `reviewPath` 读取**该修订**和送审回执。用户明确选「内部批准」或「要求修改」时，POST 该行的 `decisionPath`，请求 `{requestId,reviewId,revision,contentDigest,decision}`，其中决定值只能是 `APPROVE_INTERNAL` / `REQUEST_CHANGES`。重试同一动作沿用 requestId。

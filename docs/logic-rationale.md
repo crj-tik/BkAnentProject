@@ -3074,3 +3074,9 @@
 **结论**：使用独立签名只读动作，按本人当前稿 ID、修订和摘要逐项回读；只指向已主动送审且无决定的准确审核号。现行未送或已办不返待审号，旧稿冲突，无权拒绝，不投影退回理由。查询不声明房源仍然可批，不生成业务运行或审批。
 
 **原因及位置**：两版工作流的任务 ID 和数据源独立，没有可靠映射。把查询时产生的短期签名执行 ID 当成业务任务，会让重试挂到不存在的业务记录。见 `SupervisedTradeSourceController#pendingReview`、`MarketingDraftWorkflowHandler`、`TradeMarketingDraftService#readWorkflowPendingReview`；营销 1.3、3.1。
+
+## LR-331 图文待审点查不是现行批准资格
+
+**结论**：Supervisor 图文点查复用 Marketing 清单的本人、当前稿、图库和未办条件，另要求精确包与冻结预览摘要，按实际字节校验。返回前复核包仍未办且草稿仍是同一版本。仅返回状态及原包标识，不返图片、审核意见或其他动作权限。
+
+**原因及位置**：清单不逐条跨域取证，准确包仍须与正式去识别复核、当前房源资格区分。用旧工作 ID、空图或已答复包替代真实待审会让不同操作混淆。见 `TradeMarketingImageFindingService#readWorkflowPendingImage`、独立签名动作、LR-325/330。

@@ -31,6 +31,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String REPLACE_IMAGES = "marketing.draft.replace-images";
     static final String TRADE_SOURCE = "marketing.trade-draft.source.read";
     static final String TRADE_REVIEW_READ = "marketing.trade-draft.pending-review.read";
+    static final String TRADE_IMAGE_REVIEW_READ = "marketing.trade-draft.pending-image-review.read";
     static final String WRITE = "marketing.draft.write.own";
     static final String REVIEW = "marketing.draft.review.own";
 
@@ -38,24 +39,33 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     private final ObjectMapper mapper;
     private final DepartmentPublicationHandler publication;
     private final TradeMarketingDraftService trade;
+    private final TradeMarketingImageFindingService tradeImages;
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
 
     public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper) {
-        this(workflow, mapper, (DepartmentPublicationHandler) null, null);
+        this(workflow, mapper, (DepartmentPublicationHandler) null, null, null);
     }
 
     @Autowired
     public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
-                                          ObjectProvider<DepartmentPublicationHandler> publication, ObjectProvider<TradeMarketingDraftService> trade) {
-        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable());
+                                          ObjectProvider<DepartmentPublicationHandler> publication, ObjectProvider<TradeMarketingDraftService> trade,
+                                          ObjectProvider<TradeMarketingImageFindingService> images) {
+        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable(), images.getIfAvailable());
+    }
+
+    public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
+                                          ObjectProvider<DepartmentPublicationHandler> publication,
+                                          ObjectProvider<TradeMarketingDraftService> trade) {
+        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable(), null);
     }
 
     MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
-                                  DepartmentPublicationHandler publication, TradeMarketingDraftService trade) {
+                                  DepartmentPublicationHandler publication, TradeMarketingDraftService trade, TradeMarketingImageFindingService tradeImages) {
         this.workflow = workflow;
         this.mapper = mapper;
         this.publication = publication;
         this.trade = trade;
+        this.tradeImages = tradeImages;
     }
 
     @Override
@@ -72,7 +82,8 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         JsonNode request = mapper.valueToTree(data.getData());
         try {
             String action = request.path("action").textValue();
-            return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) ? readTrade(request, action) : dispatch(request);
+            return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) || TRADE_IMAGE_REVIEW_READ.equals(action)
+                    ? readTrade(request, action) : dispatch(request);
         } catch (AuthzException failure) {
             throw new A2aInputException(failure.code().name(), "Marketing workflow is not authorized");
         } catch (IllegalArgumentException failure) {
@@ -81,7 +92,8 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     }
 
     private JsonNode readTrade(JsonNode request, String action) {
-        boolean pending = TRADE_REVIEW_READ.equals(action);
+        boolean image = TRADE_IMAGE_REVIEW_READ.equals(action);
+        boolean pending = image || TRADE_REVIEW_READ.equals(action);
         contracts.validateRequest(AGENT, action, VERSION, request);
         var result = mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "RESULT")
                 .put("messageId", java.util.UUID.randomUUID().toString()).put("workflowId", request.path("workflowId").textValue())
@@ -109,12 +121,25 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             String digest = draft.path("contentDigest").textValue();
             long actor = Long.parseLong(signed.actorId());
             var payload = result.putObject("payload");
-            payload.set("draft", draft.deepCopy());
-            if (pending) {
+            if (image) {
+                if (tradeImages == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                var verified = trade.readWorkflowSource(id, revision, digest, actor, reauthorize);
+                String packet = draft.path("packetId").textValue();
+                boolean current = tradeImages.readWorkflowPendingImage(id, revision, digest, packet,
+                        draft.path("previewSha256").textValue(), actor, reauthorize);
+                if (!verified.equals(trade.readWorkflowSource(id, revision, digest, actor, reauthorize))) {
+                    throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                }
+                payload.putObject("draft").put("draftId", id).put("revision", revision).put("contentDigest", digest);
+                payload.put("state", current ? "PENDING_DEIDENTIFICATION_REVIEW" : "NO_PENDING_IMAGE_REVIEW");
+                if (current) payload.put("packetId", packet);
+            } else if (pending) {
+                payload.set("draft", draft.deepCopy());
                 var review = trade.readWorkflowPendingReview(id, revision, digest, actor, reauthorize);
                 payload.put("state", review == null ? "NO_PENDING_REVIEW" : "PENDING_REVIEW");
                 if (review != null) payload.put("reviewId", review);
             } else {
+                payload.set("draft", draft.deepCopy());
                 var source = trade.readWorkflowSource(id, revision, digest, actor, reauthorize);
                 var exact = payload.putObject("source").put("purpose", "MARKETING_DRAFT_CONFIRM").put("marketingUse", source.marketingUse())
                         .put("expectedListingVersion", source.expectedListingVersion()).put("expectedBasisRef", source.expectedBasisRef());
@@ -161,7 +186,8 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     }
 
     private static boolean workflowData(Map<String, Object> data) {
-        return data != null && (TRADE_SOURCE.equals(data.get("action")) || TRADE_REVIEW_READ.equals(data.get("action")) || SAVE.equals(data.get("action")) || SUBMIT.equals(data.get("action"))
+        return data != null && (TRADE_SOURCE.equals(data.get("action")) || TRADE_REVIEW_READ.equals(data.get("action"))
+                || TRADE_IMAGE_REVIEW_READ.equals(data.get("action")) || SAVE.equals(data.get("action")) || SUBMIT.equals(data.get("action"))
                 || SUBMIT_WITH_IMAGES.equals(data.get("action")) || data.containsKey("workflowId") || data.containsKey("contractVersion")
                 && (data.containsKey("action") || data.containsKey("kind")));
     }

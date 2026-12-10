@@ -37,6 +37,32 @@ public class TradeMarketingImageFindingService {
               ON p.packet_id=c.packet_id AND p.actor_user_id=c.actor_user_id AND p.preview_hash=c.preview_hash
             WHERE c.actor_user_id=?
             """;
+    private static final String PENDING_IMAGE = """
+            FROM marketing_trade_image_review_packet p
+            JOIN marketing_trade_draft d
+              ON d.draft_id=p.draft_id AND d.actor_user_id=p.actor_user_id AND d.current_revision=p.revision
+            JOIN marketing_trade_draft_revision v
+              ON v.draft_id=p.draft_id AND v.actor_user_id=p.actor_user_id AND v.revision=p.revision
+            JOIN marketing_trade_image_candidate c
+              ON c.candidate_id=p.candidate_id AND c.actor_user_id=p.actor_user_id
+                AND c.draft_id=p.draft_id AND c.revision=p.revision AND c.content_digest=v.content_digest
+                AND c.marketing_use=v.marketing_use AND c.listing_version=v.listing_version AND c.basis_ref=v.basis_ref
+            JOIN marketing_draft_image_publication pub
+              ON pub.image_uuid=c.image_uuid AND pub.owner_user_id=p.actor_user_id
+                AND pub.image_revision=c.image_revision AND pub.image_hash=c.image_hash
+            WHERE p.actor_user_id=? AND v.source_system='legacy-local' AND c.image_revision=1
+              AND EXISTS (
+                SELECT 1 FROM marketing_draft_image_success s
+                JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
+                WHERE s.image_uuid=c.image_uuid AND s.image_revision=c.image_revision AND s.image_hash=c.image_hash
+                  AND b.owner_user_id=p.actor_user_id AND CONCAT('',b.listing_id)=v.source_id
+                  AND b.draft_content_id IS NULL AND b.draft_revision_no IS NULL AND b.draft_content_hash IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_finding f WHERE f.packet_id=p.packet_id)
+              AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_internal_confirmation cf WHERE cf.packet_id=p.packet_id)
+            """;
+    private static final String EXACT_PENDING_IMAGE = PENDING_IMAGE + """
+            AND p.draft_id=? AND p.packet_id=? AND p.revision=? AND v.content_digest=?
+            """;
     private final JdbcTemplate jdbc;
     private final TradeMarketingImageCandidateService images;
     private final TransactionTemplate tx;
@@ -58,27 +84,7 @@ public class TradeMarketingImageFindingService {
             // 本人、当前修订、当前图库版本和未办结先于分页；列表不读取图片字节或跨域逐条取证。
             rows = jdbc.query("""
                     SELECT p.packet_id,p.draft_id,p.revision,c.marketing_use,p.saved_ms
-                    FROM marketing_trade_image_review_packet p
-                    JOIN marketing_trade_draft d
-                      ON d.draft_id=p.draft_id AND d.actor_user_id=p.actor_user_id AND d.current_revision=p.revision
-                    JOIN marketing_trade_draft_revision v
-                      ON v.draft_id=p.draft_id AND v.actor_user_id=p.actor_user_id AND v.revision=p.revision
-                    JOIN marketing_trade_image_candidate c
-                      ON c.candidate_id=p.candidate_id AND c.actor_user_id=p.actor_user_id
-                        AND c.draft_id=p.draft_id AND c.revision=p.revision AND c.content_digest=v.content_digest
-                        AND c.marketing_use=v.marketing_use AND c.listing_version=v.listing_version AND c.basis_ref=v.basis_ref
-                    JOIN marketing_draft_image_publication pub
-                      ON pub.image_uuid=c.image_uuid AND pub.owner_user_id=p.actor_user_id
-                        AND pub.image_revision=c.image_revision AND pub.image_hash=c.image_hash
-                    WHERE p.actor_user_id=? AND v.source_system='legacy-local' AND c.image_revision=1
-                      AND EXISTS (
-                        SELECT 1 FROM marketing_draft_image_success s
-                        JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
-                        WHERE s.image_uuid=c.image_uuid AND s.image_revision=c.image_revision AND s.image_hash=c.image_hash
-                          AND b.owner_user_id=p.actor_user_id AND CONCAT('',b.listing_id)=v.source_id
-                          AND b.draft_content_id IS NULL AND b.draft_revision_no IS NULL AND b.draft_content_hash IS NULL)
-                      AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_finding f WHERE f.packet_id=p.packet_id)
-                      AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_internal_confirmation cf WHERE cf.packet_id=p.packet_id)
+                    """ + PENDING_IMAGE + """
                     ORDER BY p.saved_ms DESC,p.packet_id DESC
                     LIMIT ? OFFSET ?
                     """, (rs, n) -> pendingRow(rs.getString(1), rs.getString(2), rs.getLong(3),
@@ -90,6 +96,31 @@ public class TradeMarketingImageFindingService {
         return new PendingImagePage(List.copyOf(rows.subList(0, Math.min(pageSize, rows.size()))), page, pageSize,
                 rows.size() > pageSize);
     }
+
+    boolean readWorkflowPendingImage(String draftId, long revision, String contentDigest, String packetId,
+                                     String previewDigest, long actor, Runnable reauthorize) {
+        reauthorize.run();
+        byte[] expected = HexFormat.of().parseHex(previewDigest);
+        byte[] draftHash = HexFormat.of().parseHex(contentDigest);
+        var row = jdbc.query("SELECT p.preview_hash,p.preview_png " + EXACT_PENDING_IMAGE,
+                (rs, n) -> new PendingBytes(rs.getBytes(1), rs.getBytes(2)), actor, draftId, packetId, revision, draftHash)
+                .stream().findFirst().orElse(null);
+        reauthorize.run();
+        if (row == null) return false;
+        // 只读点查绑定已冻结的真实预览；不调用 Listing，不把这个结果当可批准凭据。
+        if (!MessageDigest.isEqual(expected, row.hash())) throw conflict();
+        if (row.png() == null || row.png().length < 45
+                || row.png().length > com.bkanent.marketing.imagelabel.AiImageLabelService.MAX_PNG_BYTES
+                || !previewDigest.equals(AuthzCanonicalHash.bodyHash(row.png()))) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        var latest = jdbc.query("SELECT p.preview_hash " + EXACT_PENDING_IMAGE,
+                (rs, n) -> rs.getBytes(1), actor, draftId, packetId, revision, draftHash).stream().findFirst().orElse(null);
+        reauthorize.run();
+        return latest != null && MessageDigest.isEqual(expected, latest);
+    }
+
+    private record PendingBytes(byte[] hash, byte[] png) { }
 
     private static PendingImage pendingRow(String packet, String draft, long revision, String use, long submitted) {
         String path = "/marketing/drafts/v2/trade/" + draft + "/image-review-packets/" + packet;

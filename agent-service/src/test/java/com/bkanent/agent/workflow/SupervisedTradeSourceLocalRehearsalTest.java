@@ -48,7 +48,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                     .withFailMessage("交易草稿复核失败：%s%n%s%n%s", processes.log("agent"), processes.log("listing"), processes.log("marketing"))
                     .isTrue();
             assertThat(processes.log("agent")).contains("TRADE_PREFLIGHT_SIGNED_TWO_PROVIDERS_OK",
-                    "TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK");
+                    "TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK", "TRADE_PENDING_IMAGE_SIGNED_READ_ONLY_OK");
         }
     }
 
@@ -118,6 +118,25 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 assertThat(data.path("reviewId")).isEqualTo(stored.path("reviewId"));
                 assertThat(data.has("runId")).isFalse();
                 org.mockito.Mockito.verify(ownership).assertOwned("session-trade-review", "42");
+                String packet = stored.path("packetId").textValue();
+                String preview = stored.path("previewSha256").textValue();
+                String imagePath = path.replace("pending-review-check", "pending-image-review-check");
+                String imageBody = ((com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(json))
+                        .put("packetId", packet).put("previewSha256", preview).toString();
+                var imageResponse = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(imagePath)
+                        .contentType("application/json").content(imageBody)
+                        .requestAttr(com.bkanent.agent.authorization.AgentAuthorizationScope.VERIFIED_ATTRIBUTE, entry)
+                        .requestAttr(com.bkanent.agent.authorization.AgentAuthorizationScope.RESPONSE_ATTRIBUTE, entry.response()))
+                        .andReturn().getResponse();
+                assertThat(imageResponse.getStatus()).isEqualTo(200);
+                var imageData = mapper.readTree(imageResponse.getContentAsString()).path("data");
+                assertThat(imageData.path("status").asText()).isEqualTo("PENDING_DEIDENTIFICATION_REVIEW");
+                assertThat(imageData.path("packetId").asText()).isEqualTo(packet);
+                assertThat(imageData.has("previewSha256")).isFalse();
+                assertThat(imageData.has("reviewId")).isFalse();
+                assertThatThrownBy(() -> reviewTransport.readTradePendingImage(draft, 1, digest, packet, "0".repeat(64)))
+                        .isInstanceOfSatisfying(AuthzException.class, ex -> assertThat(ex.code()).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT));
+                System.out.println("TRADE_PENDING_IMAGE_SIGNED_READ_ONLY_OK");
                 assertThatThrownBy(() -> reviewTransport.readTradePendingReview(draft, 2, digest))
                         .isInstanceOfSatisfying(AuthzException.class, ex -> assertThat(ex.code()).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT));
             }

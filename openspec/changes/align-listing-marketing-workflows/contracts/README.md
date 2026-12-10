@@ -213,3 +213,5 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 `PUT /marketing/draft-images/derivative-drafts/{id}/restore-requests/{requestId}?replacementGrantId={id}` 只接受原作者签名，替代许可须在原直接许可撤回之后批准、覆盖同一创作者及原用途，且当前完整上游许可链有效。新私稿复制原 v1 字节及实际采用的父图版本，不跟随父图新版；回执及本人 `GET /{新稿ID}/restoration` 可追溯原稿、原许可和原撤回。恢复不写图库或发布记录；新稿可继续私下编辑。对已发布作品、仅上游许可撤回、真源异常或跨人请求不进行此类恢复。
 
 - `marketing.trade-draft.pending-review.read@1.0` 单独读取当前 v2 纯文案的本人待审，输入精确草稿 ID、修订及摘要；仅返回同一稿引用、状态和待审时的原审核 ID。要求确切复核操作与同工作台的写稿、房源读权限，不返回历史决定或审核理由。与 `marketing.trade-draft.source.read@1.0` 的房源来源预检互不替代，不产生批准或发布资格。
+
+- `marketing.trade-draft.pending-image-review.read@1.0` 与纯文案动作独立：另要求确切 `packetId` 和冻结预览摘要，检查当前稿、当前图版、原包未作决定以及实际 PNG 摘要。只投影同一草稿引用、状态和待审包 ID，不返回预览、意见或权限。房源实时可审性仍以原图文 `readiness` 为准。

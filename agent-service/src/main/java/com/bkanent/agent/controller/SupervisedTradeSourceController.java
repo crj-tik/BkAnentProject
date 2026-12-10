@@ -32,6 +32,8 @@ public final class SupervisedTradeSourceController {
     private static final String READ = "listing.read";
     private static final String REVIEW = "marketing.draft.review.own";
     private static final String ID = "^mtd-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$";
+    private static final String PACKET = "^mtp-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$";
+    private enum Query { SOURCE, TEXT_REVIEW, IMAGE_REVIEW }
 
     private final SupervisedWorkflowTransport transport;
     private final AgentExecutionBindingCoordinator execution;
@@ -55,26 +57,36 @@ public final class SupervisedTradeSourceController {
     @PostMapping(value = "/{draftId}/source-check", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<ApiResponse<Map<String, Object>>> check(HttpServletRequest request,
             @PathVariable(name = "draftId") String draftId, @RequestBody byte[] raw) throws IOException {
-        return query(request, draftId, raw, false);
+        return query(request, draftId, raw, Query.SOURCE);
     }
 
     @PostMapping(value = "/{draftId}/pending-review-check", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<ApiResponse<Map<String, Object>>> pendingReview(HttpServletRequest request,
             @PathVariable(name = "draftId") String draftId, @RequestBody byte[] raw) throws IOException {
-        return query(request, draftId, raw, true);
+        return query(request, draftId, raw, Query.TEXT_REVIEW);
+    }
+
+    @PostMapping(value = "/{draftId}/pending-image-review-check", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<Map<String, Object>>> pendingImageReview(HttpServletRequest request,
+            @PathVariable(name = "draftId") String draftId, @RequestBody byte[] raw) throws IOException {
+        return query(request, draftId, raw, Query.IMAGE_REVIEW);
     }
 
     private ResponseEntity<ApiResponse<Map<String, Object>>> query(HttpServletRequest request, String draftId,
-                                                                    byte[] raw, boolean pending) throws IOException {
+                                                                    byte[] raw, Query kind) throws IOException {
+        boolean pending = kind != Query.SOURCE;
+        boolean image = kind == Query.IMAGE_REVIEW;
         var entry = AgentAuthorizationScope.fromRequest(request);
         var actor = entry.requireActor(null);
         var input = reader.<JsonNode>readValue(raw);
-        if (!draftId.matches(ID) || input == null || !input.isObject() || input.size() != 4
+        if (!draftId.matches(ID) || input == null || !input.isObject() || input.size() != (image ? 6 : 4)
                 || !input.path("contentDigest").asText("").matches("[a-f0-9]{64}")
                 || !input.path("contentDigest").isTextual()
                 || !input.path("revision").isIntegralNumber() || !input.path("revision").canConvertToLong()
                 || input.path("revision").longValue() < 1
-                || !input.path("sessionId").isTextual() || !input.path("requestId").isTextual()) {
+                || !input.path("sessionId").isTextual() || !input.path("requestId").isTextual()
+                || image && (!input.path("packetId").isTextual() || !input.path("packetId").textValue().matches(PACKET)
+                    || !input.path("previewSha256").isTextual() || !input.path("previewSha256").textValue().matches("[a-f0-9]{64}"))) {
             throw new IllegalArgumentException("Invalid trade source check");
         }
         var session = SupervisedDraftHttp.id(input.path("sessionId").textValue());
@@ -94,17 +106,25 @@ public final class SupervisedTradeSourceController {
         }
 
         // 新建的是一次短读的签名运行，不借旧在售工作流，不把前端的来源或身份签成事实。
-        var bound = mapper.createObjectNode().put("type", pending ? "READ_TRADE_PENDING_REVIEW" : "CHECK_TRADE_SOURCE")
-                .put("draftId", draftId).put("revision", revision).put("contentDigest", digest);
+        var bound = mapper.createObjectNode().put("type", switch (kind) {
+            case IMAGE_REVIEW -> "READ_TRADE_PENDING_IMAGE_REVIEW";
+            case TEXT_REVIEW -> "READ_TRADE_PENDING_REVIEW";
+            case SOURCE -> "CHECK_TRADE_SOURCE";
+        }).put("draftId", draftId).put("revision", revision).put("contentDigest", digest);
         String run = (pending ? "trade-review-read-" : "trade-source-") + UUID.randomUUID();
         Map<String, Object> result;
         if (pending) {
+            String packet = image ? input.path("packetId").textValue() : null;
+            String preview = image ? input.path("previewSha256").textValue() : null;
+            if (image) bound.put("packetId", packet).put("previewSha256", preview);
             execution.bindSupervisedTradeReviewRead(actor, run, session, id, bound);
-            var view = transport.readTradePendingReview(draftId, revision, digest);
+            var view = image ? transport.readTradePendingImage(draftId, revision, digest, packet, preview)
+                    : transport.readTradePendingReview(draftId, revision, digest);
             String state = view.path("state").textValue();
-            result = view.has("reviewId")
+            String reference = image ? "packetId" : "reviewId";
+            result = view.has(reference)
                     ? Map.of("draftId", draftId, "revision", revision, "status", state,
-                            "reviewId", view.path("reviewId").textValue())
+                            reference, view.path(reference).textValue())
                     : Map.of("draftId", draftId, "revision", revision, "status", state);
             entry.session().requirePermission(REVIEW);
         } else {

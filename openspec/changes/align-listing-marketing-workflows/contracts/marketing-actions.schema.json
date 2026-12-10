@@ -14,6 +14,11 @@
       "request": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
       "result": { "$ref": "#/$defs/TradeDraftPendingReviewReadResult" }
     },
+    "marketing.trade-draft.pending-image-review.read": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeDraftPendingImageReadInput" },
+      "result": { "$ref": "#/$defs/TradeDraftPendingImageReadResult" }
+    },
     "marketing.draft.create": {
       "contractVersion": "1.0",
       "request": {
@@ -215,6 +220,31 @@
       "if": { "properties": { "state": { "const": "PENDING_REVIEW" } } },
       "then": { "required": ["reviewId"] },
       "else": { "not": { "required": ["reviewId"] } }
+    },
+    "TradeDraftPendingImageReadInput": {
+      "type": "object", "additionalProperties": false,
+      "required": ["draftId", "revision", "contentDigest", "packetId", "previewSha256"],
+      "properties": {
+        "draftId": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/draftId" },
+        "revision": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/revision" },
+        "contentDigest": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/contentDigest" },
+        "packetId": { "$ref": "#/$defs/TradeDraftReviewPacketId" },
+        "previewSha256": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/contentDigest" }
+      }
+    },
+    "TradeDraftReviewPacketId": {
+      "type": "string", "pattern": "^mtp-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
+    },
+    "TradeDraftPendingImageReadResult": {
+      "type": "object", "additionalProperties": false, "required": ["draft", "state"],
+      "properties": {
+        "draft": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+        "state": { "enum": ["PENDING_DEIDENTIFICATION_REVIEW", "NO_PENDING_IMAGE_REVIEW"] },
+        "packetId": { "$ref": "#/$defs/TradeDraftReviewPacketId" }
+      },
+      "if": { "properties": { "state": { "const": "PENDING_DEIDENTIFICATION_REVIEW" } } },
+      "then": { "required": ["packetId"] },
+      "else": { "not": { "required": ["packetId"] } }
     },
     "DraftCandidateSearchInput": {
       "type": "object", "additionalProperties": false,
