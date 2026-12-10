@@ -1410,6 +1410,9 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         }
         assertEquals("TRANSFER_COMPLETED", receipt.path("originalStatus").asText());
         assertEquals(1, completionCount());
+        transferScope.setTerminationEnabled(true);
+        signing.perform(companyTermination(registration, approval, "already-completed", company, "774", TERMINATE))
+                .andExpect(status().isConflict());
         assertEquals(1, count("primary_hold"));
         assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
         assertEquals(0, companyTransferQueue(company, "774").path("items").size());
@@ -1479,6 +1482,63 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_return"));
         assertEquals(2, value("SELECT COUNT(*) FROM listing_transfer_submission"));
         assertEquals(0, completionCount());
+    }
+
+    @Test
+    void companyTransferTerminationReplaysOnlyItsHistoryAndLeavesNewHoldIntact() throws Exception {
+        var registration = submitForCompany("company-end");
+        var company = Map.of("COMPANY", 101L, "STORE", 82L);
+        var other = Map.of("COMPANY", 102L);
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L, 102L));
+        var approval = confirmSigning(registration, "company-end-approval");
+        signing.perform(transfer(registration, approval, "company-end-material", 0, "synthetic retained", "",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        signing.perform(companyTermination(registration, approval, "disabled", company, "774", TERMINATE))
+                .andExpect(status().isForbidden());
+        transferScope.setTerminationEnabled(true);
+        for (var operations : List.of(TRANSFER_REVIEW, TRANSFER_CONFIRM, TRANSFER_RETURN, APPROVE)) {
+            signing.perform(companyTermination(registration, approval, "wrong-action", company, "774", operations))
+                    .andExpect(status().isForbidden());
+        }
+        signing.perform(companyTermination(registration, approval, "other-company", other, "774", TERMINATE))
+                .andExpect(status().isForbidden());
+        signing.perform(companyTermination(registration, approval, "self", company, "123", TERMINATE))
+                .andExpect(status().isForbidden());
+        var wrong = ((com.fasterxml.jackson.databind.node.ObjectNode) approval.deepCopy()).put("holdId", WRONG);
+        signing.perform(companyTermination(registration, wrong, "wrong-hold", company, "774", TERMINATE))
+                .andExpect(status().isConflict());
+        var receipt = accepted(signing.perform(companyTermination(registration, approval, "end-original", company, "774", TERMINATE))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("TERMINATED_BEFORE_COMPLETION", receipt.path("originalStatus").asText());
+        assertEquals(approval.path("holdId"), receipt.path("releasedHoldId"));
+        assertEquals(0, count("primary_hold"));
+        assertEquals(0, companyTransferQueue(company, "774").path("items").size());
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_approval"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        assertEquals(0, completionCount());
+        var next = submitForCompany("company-end-next");
+        assertEquals(receipt, accepted(signing.perform(companyTermination(registration, approval, "end-original", company, "774", TERMINATE))
+                .andExpect(status().isOk()).andReturn()));
+        signing.perform(companyTermination(registration, approval, "end-original", company, "775", TERMINATE))
+                .andExpect(status().isForbidden());
+        signing.perform(companyTermination(registration, approval, "fresh-key", company, "774", TERMINATE))
+                .andExpect(status().isConflict());
+        signing.perform(companyTermination(next, approval, "end-original", company, "774", TERMINATE))
+                .andExpect(status().isForbidden());
+        assertEquals(next.path("holdId").asText(), jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold", String.class));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_termination"));
+        transferScope.setQueueCompanyIds(java.util.Set.of(102L));
+        signing.perform(companyTermination(registration, approval, "end-original", company, "774", TERMINATE))
+                .andExpect(status().isForbidden());
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder companyTermination(JsonNode registration,
+            JsonNode approval, String request, Map<String, Long> identities, String actor, List<String> operations) throws Exception {
+        var body = json.writeValueAsBytes(Map.of("requestId", request, "approvalId", approval.path("approvalId").asText(),
+                "holdId", approval.path("holdId").asText(), "registrationRevision", approval.path("registrationRevision").asLong(),
+                "reason", "synthetic termination"));
+        return signedAs(body, operations, identities, decisionPath(registration, "transfer-review/terminate"),
+                false, actor, HttpMethod.POST);
     }
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder companyTransferDecision(JsonNode registration,

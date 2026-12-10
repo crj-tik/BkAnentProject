@@ -198,8 +198,13 @@ public class ListingTransferCompletionService {
         byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n", "listing-transfer-terminate:v1",
                 Long.toString(listing), id, approval, hold, Long.toString(revision), reason).getBytes(StandardCharsets.UTF_8)));
         return Objects.requireNonNull(transaction.execute(tx -> {
-            long actor = lockAndAuthorize(listing, signing);
+            var owner = versions.lockListing(listing);
             authorizeTermination();
+            boolean companyActive = queue.canReviewApproved(listing, signing);
+            boolean companyReplay = !companyActive && queue.canReplayTermination(listing, signing);
+            if (!companyActive && !companyReplay) authorizeLegacy(listing, signing, owner);
+            long actor = AuthzRequestScope.actorId();
+            // 当前归属和原决定范围通过后才查旧回执；历史入口只允许回读，不允许再次终止。
             var receipts = jdbc.query("""
                     SELECT termination_id,listing_id,signing_id,approval_id,released_hold_id,revision_after,
                            actor_user_id,reason,terminated_ms,request_hash
@@ -210,8 +215,13 @@ public class ListingTransferCompletionService {
                                 r.getString(5), r.getLong(6), r.getLong(7), r.getString(8), Instant.ofEpochMilli(r.getLong(9)),
                                 "TERMINATED_BEFORE_COMPLETION");
                     }, actor, in.requestId());
-            if (!receipts.isEmpty()) return receipts.get(0);
+            if (!receipts.isEmpty()) {
+                if ((companyActive || companyReplay) && !queue.canReplayTermination(listing, signing)) throw denied();
+                return receipts.get(0);
+            }
+            if (companyReplay) throw conflict();
 
+            // 首次只终止尚未办结且仍占用原主位的签约，批准和修订必须完全匹配。
             var active = evidence.currentUnderListingLock(listing, id);
             if ("CONFIRMED".equals(active.status()) || !approval.equals(active.approvalId())
                     || !hold.equals(active.holdId()) || revision != active.registrationRevision()) throw conflict();
@@ -236,6 +246,12 @@ public class ListingTransferCompletionService {
             } catch (DuplicateKeyException race) {
                 throw conflict();
             }
+            authorizeTermination();
+            if (companyActive) {
+                if (!queue.canReplayTermination(listing, signing)) throw denied();
+            } else {
+                authorizeLegacy(listing, signing, owner);
+            }
             return new TerminationReceipt(key, listing, id, approval, hold, revision + 1, actor, reason,
                     Instant.ofEpochMilli(now), "TERMINATED_BEFORE_COMPLETION");
         }));
@@ -255,10 +271,6 @@ public class ListingTransferCompletionService {
                 || !in.holdId().toString().equals(current.holdId()) || !in.submissionId().toString().equals(current.submissionId())
                 || in.evidenceRevision() != current.evidenceRevision() || in.registrationRevision() != current.registrationRevision()
                 || !in.contentDigest().equals(current.contentDigest())) throw conflict();
-    }
-
-    private long lockAndAuthorize(long listing, UUID signing) {
-        return authorizeLegacy(listing, signing, versions.lockListing(listing));
     }
 
     private long authorizeLegacy(long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
@@ -296,7 +308,7 @@ public class ListingTransferCompletionService {
     }
 
     private void authorizeTermination() {
-        reviewer();
+        requireReviewAccess();
         AuthzRequestScope.requireOperation(TERMINATE);
         if (!scope.isTerminationEnabled()) throw denied();
     }

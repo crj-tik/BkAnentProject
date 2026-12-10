@@ -16,11 +16,13 @@ import java.util.UUID;
 @Service
 public class ListingTransferReviewQueueService {
     // 只认正式签约冻结的公司和仍匹配的原经办人、业主；不按当前组织关系猜补历史。
-    private static final String APPROVED_SCOPE = """
+    private static final String BOUND_REGISTRATION = """
             FROM listing_signing_registration r
             JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.actor_user_id=r.actor_user_id
             JOIN listing_info l ON l.id=d.listing_id AND l.owner_user_id=r.actor_user_id
                 AND l.owner_customer_id=d.seller_profile_id AND l.deleted=0
+            """;
+    private static final String APPROVED_SCOPE = BOUND_REGISTRATION + """
             JOIN listing_signing_primary_hold h ON h.listing_id=l.id AND h.signing_id=r.signing_id
                 AND h.hold_id=r.initial_hold_id
             JOIN listing_signing_approval a ON a.listing_id=l.id AND a.signing_id=r.signing_id
@@ -43,6 +45,19 @@ public class ListingTransferReviewQueueService {
                     WHERE c.listing_id=l.id AND c.signing_id=r.signing_id)
             """;
 
+    private static final String TERMINATED_SCOPE = BOUND_REGISTRATION + """
+            JOIN listing_transfer_termination t ON t.listing_id=l.id AND t.signing_id=r.signing_id
+                AND t.released_hold_id=r.initial_hold_id AND t.revision_after=r.registration_revision
+                AND t.revision_after=t.revision_before+1
+            JOIN listing_signing_approval a ON a.listing_id=l.id AND a.signing_id=r.signing_id
+                AND a.approval_id=t.approval_id AND a.hold_id=t.released_hold_id AND a.revision_after=t.revision_before
+            WHERE r.registered_company_id=? AND r.actor_user_id<>? AND r.status='CANCELLED'
+                AND NOT EXISTS (SELECT 1 FROM listing_transfer_completion c
+                    WHERE c.listing_id=l.id AND c.signing_id=r.signing_id)
+                AND NOT EXISTS (SELECT 1 FROM listing_signing_primary_hold h
+                    WHERE h.listing_id=l.id AND h.signing_id=r.signing_id)
+            """;
+
     private final JdbcTemplate jdbc;
     private final ListingTransferReviewScopeProperties scope;
 
@@ -60,6 +75,15 @@ public class ListingTransferReviewQueueService {
     // 办结后仍核对原批准范围，不能用已经出队的待审条件拒绝原回执。
     boolean canReviewApproved(long listing, UUID signing) {
         return inCompanyScope(APPROVED_SCOPE + SAME_COMPANY_APPROVED, listing, signing);
+    }
+
+    // 终止回放核原批准、原主位和原操作人，不依赖也不触碰后来签约的主位。
+    boolean canReplayTermination(long listing, UUID signing) {
+        Long company = queueCompany();
+        long actor = AuthzRequestScope.actorId();
+        return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + TERMINATED_SCOPE
+                + " AND l.id=? AND r.signing_id=? AND t.actor_user_id=?)",
+                Boolean.class, company, actor, listing, signing.toString(), actor));
     }
 
     boolean canReadPending(long listing, UUID signing) {
