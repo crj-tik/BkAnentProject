@@ -28,6 +28,7 @@ import com.bkanent.listing.service.ListingSigningPrecheckService;
 import com.bkanent.listing.service.ListingSigningRegistrationService;
 import com.bkanent.listing.service.ListingSigningReturnService;
 import com.bkanent.listing.service.ListingSigningCollaborationService;
+import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.ByteArrayResource;
@@ -93,6 +94,10 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         apply("20261210_listing_signing_collaboration_correction");
         apply("20261210_listing_signing_collaboration_correction_confirm");
         jdbc.execute("ALTER TABLE listing_signing_registration ADD COLUMN registered_company_id BIGINT");
+        setupPairAndIdentityProofs();
+    }
+
+    private void setupPairAndIdentityProofs() {
         http = endpoint(true);
         when(pair.check(any())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
@@ -121,6 +126,26 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
             assertEquals(1L, call.<Long>getArgument(4));
             return sellerProof(4);
         });
+    }
+
+    JsonNode registerDualForTradeRehearsal(ListingSigningRegistrationTest fixture) throws Exception {
+        // 共用房源与交易库；走真实邀请、双边确认和登记接口，不手工补协作关联。
+        jdbc = fixture.jdbc;
+        tx = fixture.tx;
+        domain = fixture.domain;
+        json = fixture.json;
+        authority = fixture.authority;
+        apply("20261210_listing_signing_buyer_confirmation");
+        apply("20261210_listing_signing_seller_confirmation");
+        setupPairAndIdentityProofs();
+        enableRegistrationProof();
+        var path = readyToRegister(11, "live-trade-dual");
+        var result = accepted(http.perform(register(path, 123, 41, 101, "live-trade-dual-register", true, "310.60",
+                REGISTER, "2026-12-01T09:00:00Z")).andExpect(status().isOk()).andReturn());
+        assertWriteCounts(1);
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_buyer_confirmation WHERE buyer_user_id=456"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_seller_confirmation WHERE seller_user_id=123"));
+        return result;
     }
 
     @Test
@@ -935,8 +960,13 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
 
     private MockHttpServletRequestBuilder register(String path, long actor, long broker, long company, String request,
                                                    boolean confirmed, String amount, List<String> ops) throws Exception {
+        return register(path, actor, broker, company, request, confirmed, amount, ops, signedAt);
+    }
+
+    private MockHttpServletRequestBuilder register(String path, long actor, long broker, long company, String request,
+                                                   boolean confirmed, String amount, List<String> ops, String declaredTime) throws Exception {
         return signedAs(json.writeValueAsBytes(Map.of("expectedCollaborationVersion", 1, "requestId", request,
-                "signedConfirmed", confirmed, "signedAt", signedAt, "declaredPriceYuan", new java.math.BigDecimal(amount),
+                "signedConfirmed", confirmed, "signedAt", declaredTime, "declaredPriceYuan", new java.math.BigDecimal(amount),
                 "evidenceNote", "合成签署声明，仅用于隔离测试")), ops, ids(broker, company), path, false, Long.toString(actor), HttpMethod.POST);
     }
 

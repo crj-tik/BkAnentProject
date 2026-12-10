@@ -184,8 +184,15 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
         candidates.perform(request(page2.toString(), "123", List.of(READ))).andExpect(status().isBadRequest());
         var all = query("{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read.all"));
         assertThat(all.path("items").valueStream().map(it -> it.at("/listingRef/sourceId").asText())).containsExactly("10", "16");
-        assertThat(query("{\"marketingUse\":\"SHOWCASE\",\"excludeStatuses\":[\"ON_SALE\"]}", "123", List.of(READ))
-                .path("items")).isEmpty();
+        for (String filters : List.of("", ",\"includeStatuses\":[\"ON_SALE\"]", ",\"excludeStatuses\":[\"SOLD\"]",
+                ",\"includeStatuses\":[\"ON_SALE\",\"SOLD\"],\"excludeStatuses\":[\"SOLD\"]")) {
+            assertThat(query("{\"marketingUse\":\"SHOWCASE\"" + filters + "}", "123", List.of(READ))
+                    .path("items").valueStream().map(it -> it.at("/listingRef/sourceId").asText())).containsExactly("10", "16", "17");
+        }
+        for (String filters : List.of(",\"includeStatuses\":[\"SOLD\"]", ",\"excludeStatuses\":[\"ON_SALE\"]",
+                ",\"includeStatuses\":[\"ON_SALE\",\"SOLD\"],\"excludeStatuses\":[\"ON_SALE\"]")) {
+            assertThat(query("{\"marketingUse\":\"SHOWCASE\"" + filters + "}", "123", List.of(READ)).path("items")).isEmpty();
+        }
         jdbc.update("UPDATE listing_info SET owner_user_id=999 WHERE id=10");
         assertThat(query("{\"marketingUse\":\"SHOWCASE\"}", "123", List.of(READ))
                 .path("items").valueStream().map(it -> it.at("/listingRef/sourceId").asText())).containsExactly("16", "17");

@@ -1680,9 +1680,12 @@ class TradeMarketingDraftHttpTest {
             assertTrue(Files.isRegularFile(portFile), () -> "Listing fixture did not start: " + fixtureLog(log));
             base = URI.create("http://127.0.0.1:" + Integer.parseInt(Files.readString(portFile).trim()));
             URI fixture = base;
-            doAnswer(call -> loopback(client, fixture, "/candidates", fence,
-                    Map.of("request", call.getArgument(0), "envelope", call.getArgument(1)), ListingMarketingCandidatePage.class))
-                    .when(listings).marketingCandidates(any(), any());
+            var failCandidateRead = new java.util.concurrent.atomic.AtomicBoolean(false);
+            doAnswer(call -> {
+                if (failCandidateRead.getAndSet(false)) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+                return loopback(client, fixture, "/candidates", fence,
+                        Map.of("request", call.getArgument(0), "envelope", call.getArgument(1)), ListingMarketingCandidatePage.class);
+            }).when(listings).marketingCandidates(any(), any());
             var rejectTestSignature = new java.util.concurrent.atomic.AtomicBoolean(false);
             var legacyCheckProjection = new java.util.concurrent.atomic.AtomicBoolean(false);
             doAnswer(call -> {
@@ -1704,8 +1707,21 @@ class TradeMarketingDraftHttpTest {
                 assertTrue(gateway.ok("GET", route, "", "owner-review").path("items").isEmpty());
                 gateway.expect("GET", route, "", "owner", 403);
             }
+            loopback(client, fixture, "/seed-sale-page", fence, Map.of(), JsonNode.class);
+            var salePage = candidatePage("FOR_SALE", "123", ",\"pageSize\":1");
+            assertEquals("11", salePage.at("/items/0/listingRef/sourceId").asText());
+            assertFalse(salePage.path("nextCursor").asText().isEmpty());
+            String tail = ",\"pageSize\":1,\"cursor\":" + salePage.path("nextCursor");
+            assertEquals("13", candidatePage("FOR_SALE", "123", tail).at("/items/0/listingRef/sourceId").asText());
+            mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates", "{\"marketingUse\":\"FOR_SALE\"" + tail + "}",
+                    "999", OPS)).andExpect(status().isBadRequest());
+            loopback(client, fixture, "/clear-sale-page", fence, Map.of(), JsonNode.class);
+            failCandidateRead.set(true);
+            mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates", "{}", "123", OPS))
+                    .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.data.items").doesNotExist());
             var sale = candidatePage("FOR_SALE", "123").at("/items/0");
             assertEquals("11", sale.at("/listingRef/sourceId").asText());
+            assertCandidateStatusMatrix("FOR_SALE", sale);
             rejectTestSignature.set(true);
             mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
                     exactJson(sale).toString(), "123", OPS)).andExpect(status().isUnauthorized());
@@ -1724,6 +1740,8 @@ class TradeMarketingDraftHttpTest {
             assertEquals(sale.path("listingRef"), showcase.path("listingRef"));
             assertReceiptBasis(showcase, "signing-approval:", approvedSigning.path("approvalId").asText());
             assertEquals(0, candidatePage("SHOWCASE", "999").path("items").size());
+            assertEquals(0, candidatePage("SHOWCASE", "456").path("items").size());
+            assertCandidateStatusMatrix("SHOWCASE", showcase);
             String original = newTradeRequest("live-showcase", null, 0, showcase);
             var draft = saved(post(original, "123", OPS));
 
@@ -1784,12 +1802,12 @@ class TradeMarketingDraftHttpTest {
             assertEquals(sale.path("listingRef"), completed.path("listingRef"));
             assertEquals("ON_SALE", completed.path("actualListingStatus").asText());
             assertEquals("SOLD", completed.path("listingStatus").asText());
-            assertEquals(completed, candidatePage("COMPLETED_CASE", "123", ",\"includeStatuses\":[\"ON_SALE\"]").at("/items/0"));
-            assertEquals(0, candidatePage("COMPLETED_CASE", "123", ",\"excludeStatuses\":[\"ON_SALE\"]").path("items").size());
+            assertCandidateStatusMatrix("COMPLETED_CASE", completed);
             assertEquals("2026-12-02T09:00:00Z", completed.path("observedAt").asText());
             assertReceiptBasis(completed, "transfer-completion:", completion.path("completionId").asText());
             assertFalse(completed.toString().contains("synthetic private transfer text"));
             assertEquals(0, candidatePage("COMPLETED_CASE", "999").path("items").size());
+            assertEquals(0, candidatePage("COMPLETED_CASE", "456").path("items").size());
             var recovery = saved(continuation(draft, "123", OPS));
             if (gateway != null) {
                 String route = continuationPath(draft);
@@ -2038,6 +2056,18 @@ class TradeMarketingDraftHttpTest {
         }
         assertEquals(200, response.statusCode(), "Listing fixture failed at " + path);
         return json.readValue(response.body(), type);
+    }
+
+    private void assertCandidateStatusMatrix(String use, JsonNode expected) throws Exception {
+        // 过滤依据是真实挂牌状态；案例的 SOLD 用途投影不能替代它。
+        for (String filters : List.of("", ",\"includeStatuses\":[\"ON_SALE\"]", ",\"excludeStatuses\":[\"SOLD\"]",
+                ",\"includeStatuses\":[\"ON_SALE\",\"SOLD\"],\"excludeStatuses\":[\"SOLD\"]")) {
+            assertEquals(exactJson(expected), exactJson(candidatePage(use, "123", filters).at("/items/0")));
+        }
+        for (String filters : List.of(",\"includeStatuses\":[\"SOLD\"]", ",\"excludeStatuses\":[\"ON_SALE\"]",
+                ",\"includeStatuses\":[\"ON_SALE\",\"SOLD\"],\"excludeStatuses\":[\"ON_SALE\"]")) {
+            assertEquals(0, candidatePage(use, "123", filters).path("items").size());
+        }
     }
 
     private JsonNode candidatePage(String use, String actor) throws Exception {

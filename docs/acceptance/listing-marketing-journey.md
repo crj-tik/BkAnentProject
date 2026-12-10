@@ -63,26 +63,23 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test \
 
 沿用上述两条命令，使用另一组相同的 rehearsal ID；第二条移除 `-DlocalListingJourney=true`，使用签名状态恢复夹具。营销先成功写入后丢失响应，Studio 的实际 GET 反复读取保留待恢复状态，不补发写入；本人按原请求明确恢复，仅重取业务回执。关闭旧会话流后，重新创建协调器与流订阅组件，读取同一 H2 持久审计，真实 SSE HTTP `Last-Event-ID` 只重播遗漏事件。待审不是成功；退回显示失败及本人的 GET 可见原因，流不带私有源正文或退回理由。KI-347：旧连接即使在容器完成回调前报告已结束，也会清除订阅与心跳。其他用户不能订阅或查询，重复 GET／同键重放不增加业务执行。这个测试没有真实 Studio 浏览器或生产消息总线。
 
-## 同一房源签约→过户→样板／案例（本地两进程）
+## OpenSpec 2.4：同一房源双经纪签约 → 过户 → 样板／案例
 
-与上述投递演练分开。本测试让两个 JVM 各持独立 H2；Listing 的初始在售房源是合成夹具，之后签约登记、批准、过户材料提交及办结走 Listing 真实签名业务控制器。Marketing 的真实候选客户端把其签名 DTO 经回环测试桥交给 Listing 真正的 RPC 实现，后者检查签名并按数据库当前事实返回。测试桥替代 Dubbo 传输，不伪造查询结果；人员身份是合成的，未连接生产 Auth、Gateway、Studio 页面、对象存储或渠道。
+采用隔离合成房源，真实 Listing HTTP 控制器由买卖经纪各自确认，再由卖方经纪正式登记。同一房经独立签约审核员批准，随后独立过户审核员退回旧材料、审核补件并办结。Auth 和 Customer 的上游取证使用测试签发或受控响应，不是目标数据。Marketing 的签名候选调用经回环桥进入真实 Listing RPC 提供方；网关使用仓库实际授权过滤器和本地转发，不等同目标 Dubbo、Gateway 服务发现或 Studio 页面。
 
-| 检查时点 | 验收结果 |
+| 2.4 验收点 | 可重复证据 |
 | --- | --- |
-| 签约尚待审核 | 同一房源可作在售候选，尚无样板 |
-| 签约已审批 | 该套房仍登记为 `ON_SALE`，新在售候选不再出现，旧在售点查拒绝；原经纪人可选签约样板，另一用户看不到 |
-| 实际过户确认 | 权威成交事实带真实写入的业务时间，同一房源只允许案例；旧样板的新请求被拒；响应不返回过户材料 |
-| Marketing 刷新与重试 | 同一私有稿能新建案例修订；准确重放和历史 GET 返回原样板，现版 GET 返回案例，只写两个版本，不生成发布批准 |
-
-用同一脚本在本地或仓库质量门槛复跑。脚本使用本次独立 ID 导出 Listing fixture classpath，在同一 Maven reactor 的 Marketing 步骤执行两 JVM 联验；必须出现用例实际通过的标记，缺 fixture 或用例没跑都会失败。退出自动清理本次文件，不占外网端口。
+| 在售快照不扩作案例 | `ListingSnapshotWorkflowHttpTest` 的官方 A2A HTTP 分别核验 `listing.snapshot.read@1.0` 与独立的 `listing.marketing.trade-source.check@1.0`；草稿建稿与确认均查权威源，拒绝错误用途、过期依据、坏结构。 |
+| 样板、案例及新业务限制 | `TradeMarketingDraftHttpTest#actualListingApprovalAndTransferDriveTheSameMarketingDraftAcrossProcesses` 从真实双经纪登记开始：待审可作在售，批准后只作样板，材料退回/补件不等于成交，办结后只作案例。批准和办结阶段均在同一 Listing 数据库验真实买方推荐/详情与 RAG 最终复核、拒绝新预约与批准时点及之后的实看；原预约仍可依当前权限读回，早前发生的实看仍通过历史校验。真实挂牌保持 `ON_SALE`，不将挂牌字段冒充交易结果。 |
+| 双入口筛选和分页 | `ListingMarketingCandidateHttpTest` 验房源 HTTP 与签名 RPC 的省略、仅包含、仅排除、组合及重叠，先限现行状态、权属与用途再分页；上述 Marketing 跨进程用例对在售、样板、案例走同一过滤矩阵，并用三条房源验证他人夹在两条本人记录之间不会占页、游标不能换账号使用。案例筛选以真实挂牌状态为准，不误用用途投影 `SOLD`。 |
+| 伪造成交、普通下架、越权、故障、金额 | `ListingSigningRegistrationTest#marketingCandidateUsesAuthorityFromTheRealApprovalAndCompletionChainWithoutPrivateEvidence` 中手置 `SOLD`、损坏办结摘要均无法制造案例。普通下架、金额精确到元分、来源数据库故障在 `ListingSnapshotWorkflowHttpTest` 覆盖；非本人、错误签名、失效依据及依赖不可用由房源和营销入口负例覆盖。原材料、身份和交易正文不返回。 |
+| 交易后历史和跨进程 | 原签约、过户和 Marketing 记录有独立回执；Marketing 用途转换生成新审查，旧审核和回执可读、不进入新稿。下面独立的原生 Dubbo 用例额外验证 Customer 实看登记与实际时间，不把上一条 Marketing 回环桥说成 Dubbo。 |
 
 ```bash
 bash scripts/verification/run-trade-marketing-rehearsal.sh -s .mvn-settings.xml
 ```
 
-基线的负例使用合成签名请求，证明 Listing 拒绝失效测试签名；同一正常签名点查随后成功。CI 中「Rehearse signing, transfer, and Marketing together」只在常规编译/测试之后运行，不使用生产凭据或渠道。
-该用例默认不启动子进程。测试 JVM 动态端口仅绑定 127.0.0.1，结束销毁子进程，使用合成数据和测试签名。不以本结果代替实际登录、真实 Dubbo／网关连线、目标环境迁移回退或渠道发布。
-
+必须出现 `TRADE_GATEWAY_REHEARSAL_OK` 与 `TRADE_MARKETING_REHEARSAL_OK`。隔离结果只用于 2.4 的后端合同验证；目标切换、Studio 操作和真实渠道另按 3.x、4.x、5.x 验收。
 
 ## 同一买方与房源：实看 → 签约发起及批准 → 过户退回、补件并办结
 

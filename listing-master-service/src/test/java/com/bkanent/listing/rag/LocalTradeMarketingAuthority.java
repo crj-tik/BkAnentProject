@@ -32,7 +32,8 @@ public final class LocalTradeMarketingAuthority {
         fixture.createApplications();
         fixture.registrationSetup();
         fixture.setupSigning();
-        var registration = fixture.startTradeRehearsal();
+        var history = fixture.openTradeProspectHistory();
+        var registration = new ListingSigningCollaborationHttpTest().registerDualForTradeRehearsal(fixture);
         var authorization = new ListingAuthorizationProperties();
         authorization.setAuthorityPublicKeys(Map.of("issuer", args[1]));
         var caller = new ListingRagProperties.TrustedCaller();
@@ -62,9 +63,22 @@ public final class LocalTradeMarketingAuthority {
                     if (bytes.length > 32768) throw new IllegalArgumentException("fixture too large");
                     JsonNode body = fixture.json.readTree(bytes);
                     result = switch (path) {
+                        case "/seed-sale-page" -> {
+                            if (state.approval != null || state.paging) throw new IllegalStateException("sale paging stage");
+                            fixture.seedTradeCandidatePaging();
+                            state.paging = true;
+                            yield Map.of("accepted", true);
+                        }
+                        case "/clear-sale-page" -> {
+                            if (!state.paging) throw new IllegalStateException("sale paging stage");
+                            fixture.clearTradeCandidatePaging();
+                            state.paging = false;
+                            yield Map.of("accepted", true);
+                        }
                         case "/approve" -> {
                             if (state.approval != null) throw new IllegalStateException("already approved");
                             state.approval = fixture.approveTradeRehearsal(registration);
+                            fixture.assertTradeProspectClosed(history, "approved");
                             yield state.approval;
                         }
                         case "/return-evidence" -> {
@@ -87,6 +101,7 @@ public final class LocalTradeMarketingAuthority {
                                 throw new IllegalStateException("completion requires submitted supplement");
                             }
                             var completion = fixture.completeSupplementForTradeRehearsal(registration, state.supplement);
+                            fixture.assertTradeProspectClosed(history, "transferred");
                             state.completed = true;
                             yield completion;
                         }
@@ -140,5 +155,6 @@ public final class LocalTradeMarketingAuthority {
         private JsonNode firstEvidence;
         private JsonNode supplement;
         private boolean completed;
+        private boolean paging;
     }
 }

@@ -2426,8 +2426,97 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 assertThrows(com.bkanent.common.rag.RagException.class, () -> eligibility.check(11, past)).code());
     }
 
+    record TradeProspectHistory(JsonNode appointment, long actualViewingMs) { }
+
+    TradeProspectHistory openTradeProspectHistory() throws Exception {
+        // 让买方经纪先对同一套房预约并核验早前实看；预约本身不等于发生实看。
+        when(viewingSources.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call ->
+                new ListingViewingAppointmentSource(1, "synthetic-dual-viewing", "b".repeat(64),
+                        Instant.now().getEpochSecond() + 20, 902));
+        assertEquals(11, buyerDetail(11).path("id").asInt());
+        var appointment = accepted(signing.perform(dualTradeAppointment("dual-trade-before-approval"))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("SCHEDULED", appointment.path("originalStatus").asText());
+        long earlier = Instant.parse("2026-11-30T09:00:00Z").toEpochMilli();
+        assertEquals("ON_SALE_AT_CHECK", dualActualViewingAt(earlier).disposition().name());
+        return new TradeProspectHistory(appointment, earlier);
+    }
+
+    void assertTradeProspectClosed(TradeProspectHistory original, String phase) throws Exception {
+        assertFalse(buyerIds().contains(11L));
+        assertTrue(buyerDetail(11).isNull() || buyerDetail(11).isMissingNode());
+        try (var ignored = ListingAuthzScopeFixture.open(false,
+                List.of("listing.read"), List.of("listing.read"), Map.of("BROKER", 41L))) {
+            var tools = new com.bkanent.listing.tool.ListingTools(management);
+            assertNull(tools.getListingSummary(11L));
+            assertNull(tools.getListingDetail(11L));
+        }
+        // 即使检索索引仍返回旧在售提示，也要按当前 Listing 事实清掉这套房。
+        var identity = mock(ListingRagIdentity.class);
+        when(identity.requireReader(any())).thenReturn(new com.bkanent.common.rag.AuthRagPrincipal(
+                456L, "BROKER", true, true, Long.MAX_VALUE));
+        var providers = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        com.bkanent.common.rpc.RagRetrievalRpcService retrieval = (request, auth, credentials, scope) ->
+                ListingRagFacadeTest.response(request, List.of(ListingRagFacadeTest.candidate(11)));
+        providers.addBean("retrieval", retrieval);
+        var finder = new ListingRagFacade(identity, mock(ListingRagGrantService.class),
+                providers.getBeanProvider(com.bkanent.common.rpc.RagRetrievalRpcService.class), domain.getBaseMapper(),
+                new com.bkanent.listing.converter.ListingConverter(),
+                new com.bkanent.listing.search.ListingKnowledgeDocumentAssembler(), ListingRagFacadeTest.revisions());
+        var found = finder.search(ListingRagFacadeTest.input(null, null, null),
+                new com.bkanent.common.rag.RagCredentialContext("synthetic-dual-buyer"), "456");
+        assertTrue(found.matches().isEmpty());
+        assertTrue(found.retrieval().candidates().isEmpty());
+        signing.perform(dualTradeAppointment("dual-trade-denied-" + phase)).andExpect(status().isConflict());
+        String appointmentId = original.appointment().path("appointmentId").asText();
+        String historyPath = "/listings/11/viewing-appointments/" + appointmentId;
+        // 原计划保留，但查看仍须满足房源范围与本人预约归属两道门槛。
+        signing.perform(signedAs(new byte[0], List.of("listing.read", ListingAppointmentLifecycleService.READ),
+                Map.of("BROKER", 42L), historyPath, false, "456", HttpMethod.GET)).andExpect(status().isForbidden());
+        var history = accepted(signing.perform(signedAs(new byte[0], List.of("listing.read.all", ListingAppointmentLifecycleService.READ),
+                Map.of("BROKER", 42L), historyPath, false, "456", HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        signing.perform(signedAs(new byte[0], List.of("listing.read.all", ListingAppointmentLifecycleService.READ),
+                Map.of("BROKER", 41L), historyPath, false, "123", HttpMethod.GET)).andExpect(status().isForbidden());
+        assertEquals(appointmentId, history.path("appointmentId").asText());
+        assertEquals("SCHEDULED", history.path("status").asText());
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        assertEquals(902, value("SELECT buyer_id FROM listing_viewing_appointment WHERE listing_id=11"));
+        long approvedAt = jdbc.queryForObject("SELECT approved_ms FROM listing_signing_approval WHERE listing_id=11", Long.class);
+        for (long boundary : List.of(approvedAt, approvedAt + 1)) {
+            assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
+                    assertThrows(com.bkanent.common.rag.RagException.class, () -> dualActualViewingAt(boundary)).code());
+        }
+        var past = dualActualViewingAt(original.actualViewingMs());
+        assertEquals(original.actualViewingMs(), past.occurredMs());
+        assertEquals("BEFORE_SIGNING_APPROVAL", past.disposition().name());
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder dualTradeAppointment(String request) throws Exception {
+        var body = json.writeValueAsBytes(Map.of("requestId", request, "inquiryId", 18,
+                "expectedListingVersion", 5, "plannedAt", plannedAt.toString()));
+        return signedAs(body, APPOINTMENT, Map.of("BROKER", 42L), "/listings/11/viewing-appointments", false, "456", HttpMethod.POST);
+    }
+
+    private com.bkanent.common.rpc.ListingActualViewingRpcService.Result dualActualViewingAt(long at) {
+        var evidence = viewingEvidence("customer-service", List.of(VIEWING_WRITE), Map.of("BROKER", 42L), "456");
+        var request = viewingCheck(11, at, evidence);
+        return actualViewingRpc().check(request, viewingProof(request, "customer-service", "456"), evidence);
+    }
+
     JsonNode startTradeRehearsal() throws Exception {
         return submit("trade-marketing-jvm", 9);
+    }
+
+    void seedTradeCandidatePaging() {
+        // 在主交易开始前另加两套隔离房源，用于验证分页不会被非本人房源占用。
+        insert(12);
+        insert(13);
+        jdbc.update("UPDATE listing_info SET owner_user_id=999 WHERE id=12");
+    }
+
+    void clearTradeCandidatePaging() {
+        assertEquals(2, jdbc.update("DELETE FROM listing_info WHERE id IN (12,13)"));
     }
 
     void advanceMarketingListingVersionForRehearsal() {
