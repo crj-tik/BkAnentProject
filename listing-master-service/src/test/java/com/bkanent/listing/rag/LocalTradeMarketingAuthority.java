@@ -90,6 +90,11 @@ public final class LocalTradeMarketingAuthority {
                             state.completed = true;
                             yield completion;
                         }
+                        case "/advance-listing-version" -> {
+                            if (!state.completed) throw new IllegalStateException("version scenario requires a completed case");
+                            fixture.advanceMarketingListingVersionForRehearsal();
+                            yield Map.of("accepted", true);
+                        }
                         case "/candidates" -> provider.marketingCandidates(fixture.json.treeToValue(body.path("request"),
                                 RagContextAuthorizedMarketingCandidatesRequest.class),
                                 fixture.json.treeToValue(body.path("envelope"), RagAuthEnvelope.class));

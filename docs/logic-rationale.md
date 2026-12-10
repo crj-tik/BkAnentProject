@@ -3012,3 +3012,5 @@
 **根因**：浏览器旧候选、缓存、模型输出以及在核实途中已变更的草稿都不能作为当前记录。只读结果时刻之后仍可能变更，所以不发可复用凭据、不推进送审；正式写入仍须在原域对确切修订和权限作原子检查。
 
 **位置与关联**：`SupervisedTradeSourceController`、`SupervisedWorkflowTransport#checkTradeDraftSource`、`MarketingDraftWorkflowHandler#readTradeSource`、`TradeMarketingDraftService#readWorkflowSource`；营销 2.4/3.2、LR-321。
+
+**写入验收边界**：现有 v2 正式送审从当前草稿取签约或办结依据，重新调用 Listing 点复核，再在同一草稿头锁内校验修订及摘要。用实际隔离 Listing 提供方触发用途失效及挂牌换版后，验证不新增送审、决定或旧在售审批；相同已提交请求仅回读旧回执。只读预检的 HTTPS 证据单独验收，两者还不是同一条 Studio 操作链，也不是跨域数据库原子提交。

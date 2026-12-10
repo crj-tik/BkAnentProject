@@ -1380,7 +1380,14 @@ class TradeMarketingDraftHttpTest {
             var draft = saved(post(original, "123", OPS));
 
             String id = draft.path("draftId").asText();
-            var showcaseReview = saved(submit(id, submitBody("live-showcase-review", draft), "123", OPS));
+            String originalSubmission = submitBody("live-showcase-review", draft);
+            var showcaseReview = saved(submit(id, originalSubmission, "123", OPS));
+            var waitingDraft = saved(post(newTradeRequest("live-unsubmitted-showcase", null, 0, showcase), "123", OPS));
+            String waitingId = waitingDraft.path("draftId").asText();
+            var checkedShowcase = saved(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
+                    exactJson(showcase).toString(), "123", OPS));
+            assertEquals(exactJson(showcase), exactJson(checkedShowcase));
+            assertTradeReviewWrites(1, 0);
 
             loopback(client, fixture, "/return-evidence", fence, Map.of(), JsonNode.class);
             assertEquals(0, candidatePage("COMPLETED_CASE", "123").path("items").size());
@@ -1407,6 +1414,13 @@ class TradeMarketingDraftHttpTest {
             mvc.perform(decide(id, decisionBody("stale-showcase-decision", showcaseReview, "APPROVE_INTERNAL"),
                     "123", REVIEW_OPS)).andExpect(status().isForbidden());
             assertEquals(showcaseReview, saved(review(id, 1, "123")));
+            // 预先核验过但还未送审的样板，不能沿用已经失效的签约用途。
+            mvc.perform(submit(waitingId, submitBody("late-showcase-review", waitingDraft), "123", OPS))
+                    .andExpect(status().isForbidden());
+            assertEquals(waitingDraft, saved(signed(HttpMethod.GET, PATH + "/" + waitingId, "", "123", OPS)));
+            mvc.perform(review(waitingId, 1, "123")).andExpect(status().isForbidden());
+            assertEquals(showcaseReview, saved(submit(id, originalSubmission, "123", OPS)));
+            assertTradeReviewWrites(1, 0);
             assertEquals(0, candidatePage("FOR_SALE", "123").path("items").size());
             mvc.perform(post(newTradeRequest("stale-showcase", null, 0, showcase), "123", OPS)).andExpect(status().isForbidden());
             var completed = candidatePage("COMPLETED_CASE", "123").at("/items/0");
@@ -1427,22 +1441,45 @@ class TradeMarketingDraftHttpTest {
             assertEquals(draft, saved(post(original, "123", OPS)));
             assertEquals(draft, saved(signed(HttpMethod.GET, PATH + "/" + id + "/revisions/1", "", "123", OPS)));
             assertEquals(current, saved(signed(HttpMethod.GET, PATH + "/" + id, "", "123", OPS)));
-            assertEquals(0, count("marketing_trade_draft_decision"));
-            // A pending review frozen from a pre-upgrade provider can still be decided after the change.
+            var checkedCase = saved(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
+                    exactJson(completed).toString(), "123", OPS));
+            assertEquals(exactJson(completed), exactJson(checkedCase));
+            String oldCaseSubmission = submitBody("live-case-old-version", current);
+            mvc.perform(submit(id, oldCaseSubmission, "999", OPS)).andExpect(status().isForbidden());
+            mvc.perform(submit(id, oldCaseSubmission, "123", List.of("listing.read"))).andExpect(status().isForbidden());
+            // 仍有成交资格时，挂牌换版也不能用先前读到的依据送审。
+            loopback(client, fixture, "/advance-listing-version", fence, Map.of(), JsonNode.class);
+            mvc.perform(submit(id, oldCaseSubmission, "123", OPS)).andExpect(status().isConflict());
+            mvc.perform(review(id, 2, "123")).andExpect(status().isForbidden());
+            assertTradeReviewWrites(1, 0);
+            var refreshed = candidatePage("COMPLETED_CASE", "123").at("/items/0");
+            assertEquals(completed.path("listingRef"), refreshed.path("listingRef"));
+            assertNotEquals(completed.path("listingVersion"), refreshed.path("listingVersion"));
+            assertReceiptBasis(refreshed, "transfer-completion:", completion.path("completionId").asText());
+            var newDraft = saved(post(newTradeRequest("live-refreshed-case", id, 2, refreshed), "123", OPS));
+            assertEquals(3, newDraft.path("revision").asInt());
+            mvc.perform(submit(id, oldCaseSubmission, "123", OPS)).andExpect(status().isConflict());
+            assertTradeReviewWrites(1, 0);
+
+            // 旧房源提供方没有真实挂牌状态字段，兼容回执仍可在升级后核准。
             legacyCheckProjection.set(true);
-            var caseReview = saved(submit(id, submitBody("live-case-review", current), "123", OPS));
+            String newSubmission = submitBody("live-case-review", newDraft);
+            var caseReview = saved(submit(id, newSubmission, "123", OPS));
             legacyCheckProjection.set(false);
             assertNotEquals(showcaseReview.path("reviewId"), caseReview.path("reviewId"));
+            assertEquals(newDraft.path("contentDigest"), caseReview.path("contentDigest"));
+            assertEquals("PENDING_REVIEW", caseReview.path("status").asText());
+            assertTradeReviewWrites(2, 0);
+            assertEquals(caseReview, saved(submit(id, newSubmission, "123", OPS)));
             var decision = saved(decide(id, decisionBody("live-case-decision", caseReview, "APPROVE_INTERNAL"),
                     "123", REVIEW_OPS));
-            assertEquals(completed.path("basisRef"), decision.path("basisRef"));
+            assertEquals(refreshed.path("basisRef"), decision.path("basisRef"));
             assertEquals("APPROVE_INTERNAL", decision.path("decision").asText());
             assertFalse(decision.path("publishable").asBoolean(true));
             assertEquals(showcaseReview, saved(review(id, 1, "123")));
-            assertEquals(2, count("marketing_trade_draft_revision"));
-            assertEquals(2, count("marketing_trade_draft_review"));
-            assertEquals(1, count("marketing_trade_draft_decision"));
-            assertEquals(0, count("marketing_workflow_draft_approval"));
+            assertEquals(caseReview, saved(review(id, 3, "123")));
+            assertEquals(4, count("marketing_trade_draft_revision"));
+            assertTradeReviewWrites(2, 1);
             System.out.println("TRADE_MARKETING_REHEARSAL_OK");
         } finally {
             if (base != null && process.isAlive()) {
@@ -1453,6 +1490,12 @@ class TradeMarketingDraftHttpTest {
                 process.waitFor(6, TimeUnit.SECONDS);
             }
         }
+    }
+
+    private void assertTradeReviewWrites(long reviews, long decisions) {
+        assertEquals(reviews, count("marketing_trade_draft_review"));
+        assertEquals(decisions, count("marketing_trade_draft_decision"));
+        assertEquals(0, count("marketing_workflow_draft_approval"));
     }
 
     private static void assertReceiptBasis(JsonNode item, String prefix, String receiptId) {

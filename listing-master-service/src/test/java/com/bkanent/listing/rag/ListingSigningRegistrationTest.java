@@ -2430,6 +2430,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         return submit("trade-marketing-jvm", 9);
     }
 
+    void advanceMarketingListingVersionForRehearsal() {
+        // 仅改变隔离库的挂牌版本，保留签约和办结事实，以单独覆盖版本冲突。
+        assertEquals(1, jdbc.update("UPDATE listing_info SET version=version+1 WHERE id=11"));
+    }
+
     JsonNode startViewingTradeRehearsal(long buyer, long listing, Instant viewedAt) throws Exception {
         assertEquals(11, listing, "The signing fixture must refer to the listing actually viewed");
         assertEquals(0, count("registration"));
