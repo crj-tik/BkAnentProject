@@ -1,6 +1,7 @@
 package com.bkanent.customer.service;
 
 import com.bkanent.common.rpc.ListingActualViewingRpcService;
+import com.bkanent.common.rpc.ListingAppointmentHistoryRpcService;
 import com.bkanent.common.rpc.ListingDirectActualViewingRpcService;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import org.apache.dubbo.config.ApplicationConfig;
@@ -34,6 +35,11 @@ final class ActualViewingDubboRehearsal<T> implements AutoCloseable {
     static ActualViewingDubboRehearsal<ListingDirectActualViewingRpcService> startDirect(
             Path work, KeyPair keys, String secret) throws Exception {
         return start(work, keys, secret, ListingDirectActualViewingRpcService.class, "direct");
+    }
+
+    static ActualViewingDubboRehearsal<ListingAppointmentHistoryRpcService> startAppointment(
+            Path work, KeyPair keys, String secret) throws Exception {
+        return start(work, keys, secret, ListingAppointmentHistoryRpcService.class, "appointment");
     }
 
     private static <T> ActualViewingDubboRehearsal<T> start(Path work, KeyPair keys, String secret,

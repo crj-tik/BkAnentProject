@@ -891,6 +891,17 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(0, revoked.path("items").size());
     }
 
+    void seedAppointmentHistoryForRehearsal(String buyerRef) throws Exception {
+        jdbc.update("UPDATE listing_info SET owner_user_id=22,broker_id=42 WHERE id IN (11,12)");
+        String latest = "90000000-0000-4000-8000-000000000001";
+        historyAppointment(latest, buyerRef, 11, 22, 42, 100);
+        historyAppointment("80000000-0000-4000-8000-000000000001", buyerRef, 12, 22, 42, 100);
+        historyAppointment("70000000-0000-4000-8000-000000000001", buyerRef, 11, 21, 41, 200);
+        signing.perform(lifecycleRequest("/listings/11/temporary-viewing-appointments/" + latest,
+                "native-history-cancel", "changed plan", "22", 42L,
+                List.of("listing.read", ListingAppointmentLifecycleService.CANCEL))).andExpect(status().isOk());
+    }
+
     private void historyAppointment(String id, String buyer, long listing, long actor, long broker, long created) {
         jdbc.update("INSERT INTO listing_temporary_viewing_appointment VALUES (?,?,?,?,?,?,?,?,?,?,'SCHEDULED')",
                 id, listing, 5, buyer, actor, broker, "history-" + id, new byte[32], 1000, created);

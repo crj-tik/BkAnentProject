@@ -19,11 +19,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 "${MAVEN_BIN:-mvn}" -B -ntp "$@" -pl listing-master-service,customer-service -am test \
-    '-Dtest=com.bkanent.listing.a2a.LocalDraftProviderClasspathTest,com.bkanent.customer.service.CustomerActualViewingTest#signedCustomerWritesTravelAcrossNativeDubboAndObserveSigningAndTransfer,com.bkanent.customer.service.CustomerTemporaryActualViewingTest#temporaryBuyerUsesNativeListingSourceWithoutFormalProfileOrInquiry' \
+    '-Dtest=com.bkanent.listing.a2a.LocalDraftProviderClasspathTest,com.bkanent.customer.service.CustomerActualViewingTest#signedCustomerWritesTravelAcrossNativeDubboAndObserveSigningAndTransfer,com.bkanent.customer.service.CustomerTemporaryActualViewingTest#temporaryBuyerUsesNativeListingSourceWithoutFormalProfileOrInquiry,com.bkanent.customer.service.CustomerTemporaryBuyerLinkTest#archivedAppointmentHistoryTravelsAcrossNativeDubbo' \
     -Dsurefire.failIfNoSpecifiedTests=false "-DlocalDraftRehearsalId=$id" -DactualViewingDubboRehearsal=true \
     | tee "$work/maven.log"
 if [ ! -s "$classpath" ] || ! grep -qx 'ACTUAL_VIEWING_DUBBO_REHEARSAL_OK' "$work/maven.log" \
-    || ! grep -qx 'TEMPORARY_ACTUAL_VIEWING_DUBBO_REHEARSAL_OK' "$work/maven.log"; then
-    echo 'Actual Viewing Dubbo rehearsal did not execute or did not reach its assertions' >&2
+    || ! grep -qx 'TEMPORARY_ACTUAL_VIEWING_DUBBO_REHEARSAL_OK' "$work/maven.log" \
+    || ! grep -qx 'ARCHIVED_APPOINTMENT_HISTORY_DUBBO_REHEARSAL_OK' "$work/maven.log"; then
+    echo 'Customer-to-Listing Dubbo rehearsal did not finish all three scenarios' >&2
     exit 1
 fi

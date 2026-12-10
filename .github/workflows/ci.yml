@@ -43,6 +43,6 @@ jobs:
         timeout-minutes: 10
         run: bash scripts/verification/run-trade-marketing-rehearsal.sh -s .mvn-settings.xml
 
-      - name: Rehearse Customer viewing against native Listing Dubbo
+      - name: Rehearse Customer viewing and appointment history against native Listing Dubbo
         timeout-minutes: 10
         run: bash scripts/verification/run-actual-viewing-dubbo-rehearsal.sh -s .mvn-settings.xml

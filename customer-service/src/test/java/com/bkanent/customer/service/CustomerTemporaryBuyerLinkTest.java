@@ -59,6 +59,7 @@ class CustomerTemporaryBuyerLinkTest {
     private static final String TRIP = "11111111-1111-4111-8111-111111111111";
 
     private com.bkanent.common.rpc.ListingAppointmentHistoryRpcService appointmentRpc;
+    private ListingAppointmentHistoryClient listingClient;
     private static final String APPOINTMENT_SECRET = "synthetic-appointment-history-signed-key";
     @BeforeEach
     void setUp() throws Exception {
@@ -94,7 +95,7 @@ class CustomerTemporaryBuyerLinkTest {
         // The old history endpoint still uses its existing source and response schema.
         var ordinary = proxy(new CustomerActualViewingService(jdbc, new ListingActualViewingClient("", ""), tx),
                 tx, CustomerActualViewingService.class);
-        var listingClient = new ListingAppointmentHistoryClient("fixture", APPOINTMENT_SECRET);
+        listingClient = new ListingAppointmentHistoryClient("customer-read-current", APPOINTMENT_SECRET);
         appointmentRpc = org.mockito.Mockito.mock(com.bkanent.common.rpc.ListingAppointmentHistoryRpcService.class);
         org.springframework.test.util.ReflectionTestUtils.setField(listingClient, "listings", appointmentRpc);
         keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
@@ -364,7 +365,7 @@ class CustomerTemporaryBuyerLinkTest {
             String hash = com.bkanent.common.rag.RagCanonicalHash.requestHash(request);
             com.bkanent.common.rag.RagRequestSigner.verify(proof, hash, "listing-master-service",
                     com.bkanent.common.rag.RagOperation.READ, request.requestId(), null,
-                    new com.bkanent.common.rag.RagSigningKey("fixture", "customer-service", null,
+                    new com.bkanent.common.rag.RagSigningKey("customer-read-current", "customer-service", null,
                             java.util.Set.of(com.bkanent.common.rag.RagOperation.READ),
                             APPOINTMENT_SECRET.getBytes(java.nio.charset.StandardCharsets.UTF_8)), java.time.Instant.now());
             assertThat(request.temporaryBuyerRef()).isEqualTo(other);
@@ -387,6 +388,42 @@ class CustomerTemporaryBuyerLinkTest {
                 .andExpect(jsonPath("$.data.items[0].formalBuyerId").doesNotExist());
         changed.set(true);
         read(path, 22, 42, grants).andExpect(status().isForbidden());
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "actualViewingDubboRehearsal", matches = "true")
+    void archivedAppointmentHistoryTravelsAcrossNativeDubbo(@org.junit.jupiter.api.io.TempDir Path work) throws Exception {
+        String base = BASE + "/" + other + "/archived-appointment-history/v1";
+        var grants = List.of("listing.read", "listing.viewing.appointment.read.own",
+                CustomerActualViewingService.READ, CustomerTemporaryBuyerService.READ);
+        archive(other, form("native-archive", NAME, PHONE, DOCUMENT, true, true), 22, 42, ARCHIVE_GRANTS)
+                .andExpect(status().isOk());
+        String firstId = "90000000-0000-4000-8000-000000000001";
+        try (var authority = ActualViewingDubboRehearsal.startAppointment(work, keys, APPOINTMENT_SECRET)) {
+            org.springframework.test.util.ReflectionTestUtils.setField(listingClient, "listings", authority.rpc());
+            authority.step("seed:" + other, "seeded");
+            read(base, 21, 41, grants).andExpect(status().isForbidden());
+            read(base, 22, 41, grants).andExpect(status().isForbidden());
+            read(base + "?limit=1", 22, 42, grants).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items[0].appointmentId").value(firstId))
+                    .andExpect(jsonPath("$.data.items[0].status").value("CANCELLED"))
+                    .andExpect(jsonPath("$.data.items[0].plannedMs").value(1000))
+                    .andExpect(jsonPath("$.data.items[0].createdMs").value(100))
+                    .andExpect(jsonPath("$.data.items[0].cancelledMs").isNumber())
+                    .andExpect(jsonPath("$.data.nextAfter").value("100~" + firstId));
+            read(base + "?limit=1&after=100~" + firstId, 22, 42, grants).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items[0].listingId").value(12))
+                    .andExpect(jsonPath("$.data.items[0].status").value("SCHEDULED"))
+                    .andExpect(jsonPath("$.data.nextAfter").doesNotExist());
+            authority.step("revoke", "revoked");
+            read(base + "?limit=1&after=100~" + firstId, 22, 42, grants).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items.length()").value(0));
+            authority.stop();
+            read(base, 22, 42, grants).andExpect(status().isServiceUnavailable());
+        }
+        assertThat(count("customer_actual_viewing_trip")).isZero();
+        assertThat(count("customer_temporary_actual_viewing_trip")).isOne();
+        System.out.println("ARCHIVED_APPOINTMENT_HISTORY_DUBBO_REHEARSAL_OK");
     }
 
     private static final List<String> ARCHIVE_GRANTS = List.of(CustomerTemporaryBuyerLinkService.RESTRICTED_ARCHIVE,

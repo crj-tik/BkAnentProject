@@ -2769,4 +2769,4 @@
 
 **原因与保证**：远端读取前后核验同一份当前归档证明；远程调用不持客户数据库事务。仅允许 Customer 服务针对明确受众调用，不转发证件、其他经纪人资料或原认证令牌。预约取消仍单独返回，不增加实际带看；对依赖失败不返回伪造空列表。
 
-**代码位置与关联**：`CustomerArchivedAppointmentController`、`ListingAppointmentHistoryClient`、`ListingAppointmentHistoryRpcServiceImpl`、LR-290/291、KI-352。独立列表接通，本段的新 RPC 跨进程联验和目标环境待验。
+**代码位置与关联**：`CustomerArchivedAppointmentController`、`ListingAppointmentHistoryClient`、`ListingAppointmentHistoryRpcServiceImpl`、LR-290/291、KI-352。独立列表通过两 JVM 原生 Dubbo 合成联验。签名客户入口、房源真实取消入口、同毫秒分页、访问撤回、远端断开不回空页纳入 CI 门槛；未验证目标环境。

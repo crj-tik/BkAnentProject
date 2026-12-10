@@ -1,11 +1,14 @@
 package com.bkanent.listing.rag;
 
 import com.bkanent.common.rpc.ListingActualViewingRpcService;
+import com.bkanent.common.rpc.ListingAppointmentHistoryRpcService;
 import com.bkanent.common.rpc.ListingDirectActualViewingRpcService;
 import com.bkanent.common.rpc.RagPrincipalRpcService;
 import com.bkanent.listing.config.ListingAuthorizationProperties;
 import com.bkanent.listing.config.ListingRagProperties;
 import com.bkanent.listing.rpc.ListingActualViewingRpcServiceImpl;
+import com.bkanent.listing.rpc.ListingAppointmentHistoryRpcServiceImpl;
+import com.bkanent.listing.service.ListingAppointmentLifecycleService;
 import com.bkanent.listing.rpc.ListingDirectActualViewingRpcServiceImpl;
 import com.bkanent.listing.service.ListingActualViewingEligibility;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -27,7 +30,7 @@ public final class LocalActualViewingDubboAuthority {
     private LocalActualViewingDubboAuthority() { }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4 || !java.util.Set.of("inquiry", "direct").contains(args[3])) throw new IllegalArgumentException("fixture arguments");
+        if (args.length != 4 || !java.util.Set.of("inquiry", "direct", "appointment").contains(args[3])) throw new IllegalArgumentException("fixture arguments");
         var fixture = new ListingSigningRegistrationTest();
         ServiceConfig<?> service = null;
         try {
@@ -36,7 +39,8 @@ public final class LocalActualViewingDubboAuthority {
             fixture.registrationSetup();
             fixture.setupSigning();
             fixture.insert(12);
-            var registration = fixture.startTradeRehearsal();
+            boolean appointment = "appointment".equals(args[3]);
+            var registration = appointment ? null : fixture.startTradeRehearsal();
             var authorization = new ListingAuthorizationProperties();
             authorization.setAuthorityPublicKeys(Map.of("f", args[0]));
             var caller = new ListingRagProperties.TrustedCaller();
@@ -58,11 +62,15 @@ public final class LocalActualViewingDubboAuthority {
             protocol.setPreferSerialization("fastjson2ctor");
             var eligibility = new ListingActualViewingEligibility(fixture.jdbc);
             var manager = fixture.tx.getTransactionManager();
-            service = "direct".equals(args[3])
-                    ? service(app, protocol, ListingDirectActualViewingRpcService.class,
-                        new ListingDirectActualViewingRpcServiceImpl(identity, authorization, eligibility, fixture.jdbc, manager))
-                    : service(app, protocol, ListingActualViewingRpcService.class,
+            service = switch (args[3]) {
+                case "appointment" -> service(app, protocol, ListingAppointmentHistoryRpcService.class,
+                        new ListingAppointmentHistoryRpcServiceImpl(identity, authorization,
+                                new ListingAppointmentLifecycleService(fixture.jdbc, manager)));
+                case "direct" -> service(app, protocol, ListingDirectActualViewingRpcService.class,
+                        new ListingDirectActualViewingRpcServiceImpl(identity, authorization, eligibility, fixture.jdbc, manager));
+                default -> service(app, protocol, ListingActualViewingRpcService.class,
                         new ListingActualViewingRpcServiceImpl(identity, authorization, eligibility, fixture.jdbc, manager));
+            };
             service.export();
             var url = service.getExportedUrls().stream().filter(item -> "dubbo".equals(item.getProtocol()))
                     .findFirst().orElseThrow();
@@ -74,7 +82,17 @@ public final class LocalActualViewingDubboAuthority {
             try (var commands = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
                 String command;
                 while ((command = commands.readLine()) != null) {
+                    if (appointment && command.startsWith("seed:")) {
+                        fixture.seedAppointmentHistoryForRehearsal(java.util.UUID.fromString(command.substring(5)).toString());
+                        signal(args[2], "seeded", 1);
+                        continue;
+                    }
                     switch (command) {
+                        case "revoke" -> {
+                            if (!appointment) throw new IllegalStateException("Not an appointment fixture");
+                            fixture.jdbc.update("UPDATE listing_info SET owner_user_id=444 WHERE id=12");
+                            signal(args[2], "revoked", 1);
+                        }
                         case "approve" -> {
                             if (approved != null) throw new IllegalStateException("Fixture already approved");
                             approved = fixture.approveTradeRehearsal(registration);
