@@ -115,6 +115,32 @@ public final class SupervisedDraftCoordinator {
         return operation;
     }
 
+    public TradeConversionOrigin tradeConversionOrigin(String actor, String runId, String sourceRequestId) {
+        id(runId);
+        if (sourceRequestId != null) id(sourceRequestId);
+        require(actor, WRITE);
+        require(actor, READ_LISTING);
+        Row row = store.find(actor, runId, false);
+        if (row == null) return null;
+        // 历史只认同一本人工作已落账的命令回执，不接客户端抄来的稿号、修订和摘要。
+        var receipt = sourceRequestId == null ? null : store.receipt(runId, sourceRequestId);
+        JsonNode draft = sourceRequestId == null ? row.state().draft()
+                : receipt == null || receipt.result() == null ? null : receipt.result().path("draft");
+        if (draft == null || !draft.isObject()) return null;
+        var ref = draft.path("ref");
+        String content = ref.path("contentId").asText("");
+        String hash = ref.path("contentHash").asText("");
+        var revision = ref.path("revision");
+        if (!content.matches("mwd-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+                || !hash.matches("[a-f0-9]{64}") || !revision.isIntegralNumber() || !revision.canConvertToLong()
+                || revision.longValue() < 1) throw new IllegalStateException("DRAFT_STATE_INVALID");
+        require(actor, WRITE);
+        require(actor, READ_LISTING);
+        return new TradeConversionOrigin(row.session(), content, revision.longValue(), hash);
+    }
+
+    public record TradeConversionOrigin(String sessionId, String contentId, long revision, String contentHash) { }
+
     public JsonNode get(String actor, String runId) {
         id(runId);
         requireAnyDraftPermission(actor);

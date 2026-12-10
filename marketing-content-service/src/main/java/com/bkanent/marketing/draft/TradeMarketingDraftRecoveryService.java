@@ -26,10 +26,19 @@ public class TradeMarketingDraftRecoveryService {
 
     public ConversionPage read(SaleOrigin origin, int page, int pageSize) {
         long actor = TradeMarketingDraftService.actor();
+        return readScoped(origin, page, pageSize, actor, AuthzRequestScope.hasOperation(MarketingDraftWorkflowHandler.REVIEW),
+                () -> TradeMarketingDraftService.ensureActor(actor));
+    }
+
+    ConversionPage readForWorkflow(SaleOrigin origin, int page, int pageSize, long actor, Runnable reauthorize) {
+        return readScoped(origin, page, pageSize, actor, false, reauthorize);
+    }
+
+    private ConversionPage readScoped(SaleOrigin origin, int page, int pageSize, long actor, boolean reviewer, Runnable reauthorize) {
+        reauthorize.run();
         if (!TradeMarketingDraftService.validSaleOrigin(origin) || page < 1 || page > 500 || pageSize < 1 || pageSize > 50) {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         }
-        boolean reviewer = AuthzRequestScope.hasOperation(MarketingDraftWorkflowHandler.REVIEW);
         try {
             var owned = jdbc.query("""
                     SELECT d.current_revision, v.content_hash
@@ -63,7 +72,7 @@ public class TradeMarketingDraftRecoveryService {
                     LIMIT ? OFFSET ?
                     """, (row, n) -> row(row, reviewer), actor, origin.contentId(), origin.revision(), origin.contentHash(),
                     pageSize + 1, (long) (page - 1) * pageSize);
-            TradeMarketingDraftService.ensureActor(actor);
+            reauthorize.run();
             return new ConversionPage(origin.contentId(), origin.revision(), origin.revision() == source.current(),
                     rows.stream().limit(pageSize).toList(), page, pageSize, page < 500 && rows.size() > pageSize);
         } catch (DataAccessException unavailable) {

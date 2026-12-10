@@ -215,3 +215,5 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 - `marketing.trade-draft.pending-review.read@1.0` 单独读取当前 v2 纯文案的本人待审，输入精确草稿 ID、修订及摘要；仅返回同一稿引用、状态和待审时的原审核 ID。要求确切复核操作与同工作台的写稿、房源读权限，不返回历史决定或审核理由。与 `marketing.trade-draft.source.read@1.0` 的房源来源预检互不替代，不产生批准或发布资格。
 
 - `marketing.trade-draft.pending-image-review.read@1.0` 与纯文案动作独立：另要求确切 `packetId` 和冻结预览摘要，检查当前稿、当前图版、原包未作决定以及实际 PNG 摘要。只投影同一草稿引用、状态和待审包 ID，不返回预览、意见或权限。房源实时可审性仍以原图文 `readiness` 为准。
+
+- `marketing.trade-draft.sale-conversions.read@1.0` 读取精确原在售稿已经发生的交易用途转换。原工作的引用由 Supervisor 本人工作或该工作已落账命令回执确定，业务域再核原稿归属、原修订和摘要。回包相关性精确绑定原稿和页，当前审核号与历史状态独立；不携原批准、决定链接、退回理由或发布能力。

@@ -36,7 +36,8 @@ import static org.mockito.Mockito.mock;
         DraftImageSelectionService.class, DraftImageLibraryService.class, ReviewedImageArtifacts.class,
         DepartmentPublicationAuthority.class,
         com.bkanent.marketing.draft.TradeMarketingImageCandidateService.class,
-        com.bkanent.marketing.draft.TradeMarketingImageFindingService.class})
+        com.bkanent.marketing.draft.TradeMarketingImageFindingService.class,
+        com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.class})
 @ComponentScan(basePackageClasses = MarketingDraftWorkflowService.class, useDefaultFilters = false,
         includeFilters = @ComponentScan.Filter(type = FilterType.REGEX, pattern = "com\\.bkanent\\.marketing\\.draft\\.MarketingDraftJdbcStore"))
 class LocalDraftMarketingFixture {
@@ -106,9 +107,21 @@ class LocalDraftMarketingFixture {
                     INSERT INTO marketing_trade_image_review_packet
                     VALUES (?,?,?,1,42,'fixture-packet',?,?,?,1234,2000)
                     """, packet, candidate, id, new byte[32], previewHash, labeled.bytes());
+            String original = "mwd-55555555-5555-4555-8555-555555555555";
+            String originalHash = "b".repeat(64);
+            jdbc.update("INSERT INTO marketing_workflow_draft(content_id,owner_user_id,current_revision) VALUES (?,42,1)", original);
+            jdbc.update("""
+                    INSERT INTO marketing_workflow_draft_revision VALUES (?,1,?,'{}','{}',CURRENT_TIMESTAMP)
+                    """, original, originalHash);
+            jdbc.update("""
+                    INSERT INTO marketing_trade_draft_sale_origin
+                      (draft_id,actor_user_id,legacy_content_id,legacy_revision,legacy_hash)
+                    VALUES (?,42,?,1,?)
+                    """, id, original, originalHash);
             java.nio.file.Files.writeString(work.resolve("trade-draft-input.json"), new ObjectMapper().createObjectNode()
                     .put("draftId", id).put("contentDigest", digest).put("reviewId", review)
-                    .put("packetId", packet).put("previewSha256", labeled.sha256()).toString());
+                    .put("packetId", packet).put("previewSha256", labeled.sha256())
+                    .put("originalContentId", original).put("originalContentHash", originalHash).toString());
         }
         return jdbc;
     }

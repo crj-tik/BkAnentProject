@@ -1733,6 +1733,44 @@ class TradeMarketingDraftHttpTest {
         assertTradeReviewWrites(0, 0);
     }
 
+    @Test
+    void supervisorConversionReadDoesNotMixSameListingDraftsOrRestoreHistoricalReview() throws Exception {
+        String origin = oldDraft();
+        String unrelated = oldDraft();
+        var first = saved(convert(fromSale("workflow-conversion-first", origin, 1, "SHOWCASE", "10"), "42"));
+        var other = saved(convert(fromSale("workflow-conversion-other", unrelated, 1, "SHOWCASE", "10"), "42"));
+        var approval = queued(first, "workflow-conversion-old-review", "42");
+        saved(decide(first.path("draftId").asText(), decisionBody("workflow-conversion-approve", approval, "APPROVE_INTERNAL"), "42", REVIEW_OPS));
+        saved(post(body("workflow-conversion-case", first.path("draftId").asText(), 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        jdbc.update("INSERT INTO marketing_workflow_draft_revision VALUES (?,2,?,'{}','{}',CURRENT_TIMESTAMP)", origin, "b".repeat(64));
+        jdbc.update("UPDATE marketing_workflow_draft SET current_revision=2 WHERE content_id=?", origin);
+        var beans = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        beans.addBean("tradeFixture", tradeService);
+        beans.addBean("recovery", new TradeMarketingDraftRecoveryService(jdbc));
+        var handler = new com.bkanent.marketing.draft.MarketingDraftWorkflowHandler(
+                mock(com.bkanent.marketing.draft.MarketingDraftWorkflowService.class), json,
+                beans.getBeanProvider(DepartmentPublicationHandler.class), beans.getBeanProvider(TradeMarketingDraftService.class),
+                beans.getBeanProvider(TradeMarketingImageFindingService.class), beans.getBeanProvider(TradeMarketingDraftRecoveryService.class));
+        String action = "marketing.trade-draft.sale-conversions.read", op = "marketing.draft.write.own";
+        var input = json.createObjectNode().put("page", 1).put("pageSize", 1);
+        input.putObject("origin").put("contentId", origin).put("revision", 1).put("contentHash", "a".repeat(64));
+        var view = runTradeWorkflow(handler, action, input, "42", op, false).path("payload");
+        assertFalse(view.path("sourceCurrent").asBoolean(true));
+        assertEquals(1, view.path("items").size());
+        assertEquals(first.path("draftId"), view.at("/items/0/draftId"));
+        assertFalse(view.toString().contains(other.path("draftId").asText()));
+        assertEquals("COMPLETED_CASE", view.at("/items/0/marketingUse").asText());
+        assertEquals("DRAFT", view.at("/items/0/status").asText());
+        assertEquals("APPROVE_INTERNAL", view.at("/items/0/previousReview/status").asText());
+        assertFalse(view.at("/items/0").has("tradeReviewId"));
+        assertFalse(view.toString().contains("decisionPath"));
+        assertEquals(view, runTradeWorkflow(handler, action, input, "42", op, false).path("payload"));
+        assertEquals("PERMISSION_DENIED", runTradeWorkflow(handler, action, input, "43", op, false).at("/payload/code").asText());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) input.path("origin")).put("contentHash", "0".repeat(64));
+        assertEquals("CONTEXT_CONFLICT", runTradeWorkflow(handler, action, input, "42", op, false).at("/payload/code").asText());
+        assertTradeReviewWrites(1, 1);
+    }
+
     private JsonNode tradeSourceResult(com.bkanent.marketing.draft.MarketingDraftWorkflowHandler handler,
                                        JsonNode draft, String actor, String operation, boolean revoked) throws Exception {
         return tradeWorkflowResult(handler, "marketing.trade-draft.source.read", draft, actor, operation, revoked);
@@ -1740,15 +1778,21 @@ class TradeMarketingDraftHttpTest {
 
     private JsonNode tradeWorkflowResult(com.bkanent.marketing.draft.MarketingDraftWorkflowHandler handler, String action,
                                          JsonNode draft, String actor, String operation, boolean revoked) throws Exception {
-        var request=json.createObjectNode().put("schemaVersion","1.0").put("kind","REQUEST").put("messageId",UUID.randomUUID().toString())
-                .put("workflowId","trade-run").put("sourceAgent","supervisor").put("targetAgent","marketing-agent")
-                .put("action",action).put("contractVersion","1.0").put("sentAt",Instant.now().toString())
-                .put("idempotencyKey",UUID.randomUUID().toString());
-        var input = request.putObject("payload").put("draftId",draft.path("draftId").asText())
+        var input = json.createObjectNode().put("draftId",draft.path("draftId").asText())
                 .put("revision",draft.path("revision").asLong()).put("contentDigest",draft.path("contentDigest").asText());
         if ("marketing.trade-draft.pending-image-review.read".equals(action)) {
             input.put("packetId", draft.path("packetId").asText()).put("previewSha256", draft.path("previewSha256").asText());
         }
+        return runTradeWorkflow(handler, action, input, actor, operation, revoked);
+    }
+
+    private JsonNode runTradeWorkflow(com.bkanent.marketing.draft.MarketingDraftWorkflowHandler handler, String action,
+                                      JsonNode input, String actor, String operation, boolean revoked) throws Exception {
+        var request=json.createObjectNode().put("schemaVersion","1.0").put("kind","REQUEST").put("messageId",UUID.randomUUID().toString())
+                .put("workflowId","trade-run").put("sourceAgent","supervisor").put("targetAgent","marketing-agent")
+                .put("action",action).put("contractVersion","1.0").put("sentAt",Instant.now().toString())
+                .put("idempotencyKey",UUID.randomUUID().toString());
+        request.set("payload", input);
         var auth = mock(AuthorizationContext.class);
         when(auth.actorId()).thenReturn(actor);
         when(auth.runId()).thenReturn("trade-run");

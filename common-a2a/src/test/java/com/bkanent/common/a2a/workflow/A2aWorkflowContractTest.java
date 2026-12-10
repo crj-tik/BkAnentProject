@@ -508,10 +508,12 @@ class A2aWorkflowContractTest {
         ((ObjectNode) previous.path("x-actions")).remove(trade);
         ((ObjectNode) previous.path("$defs")).remove(List.of("TradeSourceCheckRequest", "TradeSourceCheckResult", "CheckedTradeSource"));
         ((ObjectNode) marketing.path("x-actions")).remove(List.of("marketing.trade-draft.source.read",
-                "marketing.trade-draft.pending-review.read", "marketing.trade-draft.pending-image-review.read"));
+                "marketing.trade-draft.pending-review.read", "marketing.trade-draft.pending-image-review.read",
+                "marketing.trade-draft.sale-conversions.read"));
         ((ObjectNode) marketing.path("$defs")).remove(List.of("TradeDraftSourceReadInput", "TradeDraftSourceReadResult",
                 "TradeDraftPendingReviewReadResult", "TradeDraftPendingImageReadInput", "TradeDraftPendingImageReadResult",
-                "TradeDraftReviewPacketId"));
+                "TradeDraftReviewPacketId", "TradeSaleOrigin", "TradeSaleConversionsInput", "TradeSaleConversion",
+                "TradeSaleConversionsResult"));
         var legacy = registry(previous, marketing);
         assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
         marketing.path("x-actions").fieldNames().forEachRemaining(action ->
@@ -565,6 +567,31 @@ class A2aWorkflowContractTest {
         }
         view.put("state", "NO_PENDING_IMAGE_REVIEW").remove("packetId");
         CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result);
+    }
+
+    @Test
+    void conversionResultCannotSubstituteOriginalOrReturnOldApprovalAsCurrent() {
+        String action = "marketing.trade-draft.sale-conversions.read";
+        var request = example("draftRequest").put("action", action);
+        request.putObject("payload").put("page", 1).put("pageSize", 1).putObject("origin")
+                .put("contentId", "mwd-11111111-1111-4111-8111-111111111111").put("revision", 2).put("contentHash", "a".repeat(64));
+        var result = example("draftWait").put("action", action).put("status", "SUCCEEDED")
+                .put("inReplyTo", request.path("messageId").textValue());
+        var payload = result.putObject("payload").put("page", 1).put("pageSize", 1).put("hasMore", false).put("sourceCurrent", false);
+        payload.set("origin", request.at("/payload/origin").deepCopy());
+        var item = payload.putArray("items").addObject().put("draftId", "mtd-11111111-1111-4111-8111-111111111111")
+                .put("revision", 3).put("contentDigest", "b".repeat(64)).put("marketingUse", "COMPLETED_CASE").put("status", "DRAFT");
+        item.putObject("previousReview").put("revision", 2).put("status", "APPROVE_INTERNAL");
+        CONTRACTS.validateRequest(MARKETING, action, VERSION, request);
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result);
+        item.put("tradeReviewId", "mtr-11111111-1111-4111-8111-111111111111");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+        item.remove("tradeReviewId");
+        ((ObjectNode) payload.path("origin")).put("revision", 1);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+        ((ObjectNode) payload.path("origin")).put("revision", 2);
+        payload.put("page", 2);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
     }
 
     @Test

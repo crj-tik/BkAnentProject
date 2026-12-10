@@ -3080,3 +3080,9 @@
 **结论**：Supervisor 图文点查复用 Marketing 清单的本人、当前稿、图库和未办条件，另要求精确包与冻结预览摘要，按实际字节校验。返回前复核包仍未办且草稿仍是同一版本。仅返回状态及原包标识，不返图片、审核意见或其他动作权限。
 
 **原因及位置**：清单不逐条跨域取证，准确包仍须与正式去识别复核、当前房源资格区分。用旧工作 ID、空图或已答复包替代真实待审会让不同操作混淆。见 `TradeMarketingImageFindingService#readWorkflowPendingImage`、独立签名动作、LR-325/330。
+
+## LR-332 从原在售工作回看转换只认实际保存引用
+
+**结论**：从 Supervisor 本人原工作取当前草稿引用，或者按该工作已落账命令的准确回执取历史引用。Marketing 再核同人原稿、原版本和摘要，分页读转换结果。当前 v2 审核单独标记，历史只记结论。查询返回前复核原引用，避免慢响应挂在已换版的工作上。
+
+**原因及位置**：同房不等于同稿。不能用房源号猜原工作，也不能沿用旧批准或客户端提供的摘要。见 `SupervisedTradeConversionsController`、`SupervisedDraftCoordinator#tradeConversionOrigin`、`TradeMarketingDraftRecoveryService#readForWorkflow`，营销 3.2。

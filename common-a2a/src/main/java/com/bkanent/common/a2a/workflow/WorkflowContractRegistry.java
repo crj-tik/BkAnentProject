@@ -31,6 +31,7 @@ public final class WorkflowContractRegistry {
     private static final Key TRADE_DRAFT_SOURCE = new Key("marketing-agent", "marketing.trade-draft.source.read", VERSION);
     private static final Key TRADE_PENDING_REVIEW = new Key("marketing-agent", "marketing.trade-draft.pending-review.read", VERSION);
     private static final Key TRADE_PENDING_IMAGE = new Key("marketing-agent", "marketing.trade-draft.pending-image-review.read", VERSION);
+    private static final Key TRADE_SALE_CONVERSIONS = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
 
@@ -148,6 +149,18 @@ public final class WorkflowContractRegistry {
                     match(expected, "expectedBasisRef", source, "basisRef");
                 }
                 var responseKey = new Key(agentId, action, contractVersion);
+                if (TRADE_SALE_CONVERSIONS.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())) {
+                    var expected = sentRequestOrResume.path("payload");
+                    var page = result.path("payload");
+                    match(expected.path("origin"), "contentId", page.path("origin"), "contentId");
+                    match(expected.path("origin"), "contentHash", page.path("origin"), "contentHash");
+                    if (expected.path("origin").path("revision").longValue() != page.path("origin").path("revision").longValue()
+                            || expected.path("page").intValue() != page.path("page").intValue()
+                            || expected.path("pageSize").intValue() != page.path("pageSize").intValue()
+                            || page.path("items").size() > expected.path("pageSize").intValue()) {
+                        throw new IllegalArgumentException("Mismatched sale conversion page");
+                    }
+                }
                 if ((TRADE_DRAFT_SOURCE.equals(responseKey) || TRADE_PENDING_REVIEW.equals(responseKey)
                         || TRADE_PENDING_IMAGE.equals(responseKey))
                         && "SUCCEEDED".equals(result.path("status").textValue())) {

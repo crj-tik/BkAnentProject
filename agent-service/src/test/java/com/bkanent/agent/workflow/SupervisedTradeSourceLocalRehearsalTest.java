@@ -48,7 +48,8 @@ class SupervisedTradeSourceLocalRehearsalTest {
                     .withFailMessage("交易草稿复核失败：%s%n%s%n%s", processes.log("agent"), processes.log("listing"), processes.log("marketing"))
                     .isTrue();
             assertThat(processes.log("agent")).contains("TRADE_PREFLIGHT_SIGNED_TWO_PROVIDERS_OK",
-                    "TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK", "TRADE_PENDING_IMAGE_SIGNED_READ_ONLY_OK");
+                    "TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK", "TRADE_PENDING_IMAGE_SIGNED_READ_ONLY_OK",
+                    "TRADE_CONVERSION_SIGNED_ORIGINAL_RUN_OK");
         }
     }
 
@@ -150,12 +151,87 @@ class SupervisedTradeSourceLocalRehearsalTest {
                         .isInstanceOf(AuthzException.class);
             }
             System.out.println("TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK");
+            checkOriginalRun(keys, mapper, stored, reviewTransport);
             Files.createFile(work.resolve("listing/first-reprice"));
             try (var ignored = actor.open("run-trade-stale","request-stale","c".repeat(64))) {
                 assertThatThrownBy(() -> transport.checkTradeDraftSource(draft,1,digest))
                         .isInstanceOfSatisfying(AuthzException.class, ex -> assertThat(ex.code()).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT));
             }
             System.out.println("TRADE_PREFLIGHT_SIGNED_TWO_PROVIDERS_OK");
+        }
+
+        private static void checkOriginalRun(KeyPair keys, ObjectMapper mapper, com.fasterxml.jackson.databind.JsonNode stored,
+                                             SupervisedWorkflowTransport transport) throws Exception {
+            var db = new org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder().generateUniqueName(true)
+                    .setType(org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType.H2)
+                    .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+            try {
+                var jdbc = new org.springframework.jdbc.core.JdbcTemplate(db);
+                var store = new SupervisedDraftStore(jdbc, mapper, new org.springframework.jdbc.datasource.DataSourceTransactionManager(db));
+                var coordinator = new SupervisedDraftCoordinator(store, new com.bkanent.agent.orchestration.OrchestrationStore(jdbc, mapper),
+                        mapper, transport, org.mockito.Mockito.mock(com.bkanent.agent.stream.SessionStreamService.class));
+                String content = stored.path("originalContentId").textValue(), digest = stored.path("originalContentHash").textValue();
+                String originalRun = "test-original-sale-work";
+                String session = "test-original-sale-session";
+                var oldDraft = mapper.createObjectNode();
+                oldDraft.putObject("ref").put("contentId", content).put("revision", 1).put("contentHash", digest);
+                var current = oldDraft.deepCopy();
+                ((com.fasterxml.jackson.databind.node.ObjectNode) current.path("ref")).put("revision", 2).put("contentHash", "d".repeat(64));
+                var history = mapper.createObjectNode().put("approvalId", "expired-test-approval");
+                history.set("draft", oldDraft);
+                long now = System.currentTimeMillis();
+                store.register(originalRun, "42", session, now);
+                var state = new SupervisedDraftStore.State("SAVED", current, null, null, null, null, null, null, null, null);
+                store.insertReceipt(originalRun, "original-sale-save", "0".repeat(64), "marketing.draft.write.own");
+                store.claim(store.find("42", originalRun, false), "original-sale-save", state, "token-original", now + 30_000, now);
+                store.finish(originalRun, "original-sale-save", "token-original", state, history, null, now);
+                var binding = org.mockito.Mockito.mock(com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.class);
+                var ownership = org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorSessionOwnershipService.class);
+                var gov = org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorGovernanceService.class);
+                var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                        new com.bkanent.agent.controller.SupervisedTradeConversionsController(coordinator, binding, ownership,
+                                gov, transport, mapper)).build();
+                var owner = new LocalDraftBoundAuthorization(keys,"42",session,OPS,Map.of("BROKER",41L));
+                var other = new LocalDraftBoundAuthorization(keys,"43",session,OPS,Map.of("BROKER",41L));
+                String route = "/agent/supervisor/marketing-draft-runs/" + originalRun + "/trade-conversions";
+                String request = """
+                        {"requestId":"read-conversions","sourceRequestId":"original-sale-save","page":1,"pageSize":1}
+                        """;
+                try (var ignored = owner.open("read-conversions", "read-conversions", "a".repeat(64))) {
+                    var first = readConversion(mvc, route, request);
+                    assertThat(first.getStatus()).isEqualTo(200);
+                    var page = mapper.readTree(first.getContentAsString()).path("data");
+                    assertThat(page.path("originalRunId").textValue()).isEqualTo(originalRun);
+                    assertThat(page.path("originalRevision").longValue()).isEqualTo(1);
+                    assertThat(page.at("/items/0/draftId")).isEqualTo(stored.path("draftId"));
+                    assertThat(page.at("/items/0/tradeReviewId")).isEqualTo(stored.path("reviewId"));
+                    assertThat(page.toString()).doesNotContain("approvalId", "decisionPath", "reason", digest);
+                    assertThat(readConversion(mvc, route, request).getContentAsString()).isEqualTo(first.getContentAsString());
+                    assertThat(readConversion(mvc, route, request.replace("original-sale-save", "not-in-this-work")).getStatus()).isEqualTo(404);
+                    assertThat(readConversion(mvc, route, request.replace("\"page\":1", "\"contentHash\":\"forged\"")).getStatus()).isEqualTo(400);
+                }
+                try (var ignored = other.open("read-conversions-other", "read-other", "c".repeat(64))) {
+                    assertThat(readConversion(mvc, route, request).getStatus()).isEqualTo(404);
+                }
+                org.mockito.Mockito.verify(binding, org.mockito.Mockito.times(2)).bindSupervisedDraft(
+                        org.mockito.Mockito.eq("42"), org.mockito.Mockito.startsWith("trade-sale-read-"), org.mockito.Mockito.eq(session),
+                        org.mockito.Mockito.eq("read-conversions"), org.mockito.Mockito.any(), org.mockito.Mockito.eq("marketing.draft.write.own"));
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_supervised_draft_command", Long.class)).isEqualTo(1L);
+                assertThat(store.find("42", originalRun, false).state().draft()).isEqualTo(current);
+                System.out.println("TRADE_CONVERSION_SIGNED_ORIGINAL_RUN_OK");
+            } finally {
+                db.shutdown();
+            }
+        }
+
+        private static org.springframework.mock.web.MockHttpServletResponse readConversion(
+                org.springframework.test.web.servlet.MockMvc mvc, String path, String body) throws Exception {
+            var entry = com.bkanent.agent.authorization.AgentAuthorizationScope.current();
+            return mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                    .contentType("application/json").content(body)
+                    .requestAttr(com.bkanent.agent.authorization.AgentAuthorizationScope.VERIFIED_ATTRIBUTE, entry)
+                    .requestAttr(com.bkanent.agent.authorization.AgentAuthorizationScope.RESPONSE_ATTRIBUTE, entry.response()))
+                    .andReturn().getResponse();
         }
     }
 }

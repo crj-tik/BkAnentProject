@@ -147,6 +147,12 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 回退代码时保留新增 Studio 表及已有用户草稿，恢复原前端/agent/gateway制品；不删除个人工作，不回放命令。新功能关闭后可使用原临时任务入口。KI-110/111已修的事实保持，当前环境状态另行核实。
 
+## 从本人原在售运行找回转换稿
+
+`POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions`，提交 `{requestId,page,pageSize,sourceRequestId?}`。默认使用原工作中保存的当前稿；若用户从该工作的一条已保存命令回执进入，给出该条 `sourceRequestId`，可查那版原稿的转换历史。不要传房源号、稿号、摘要或另一会话：这些以 Supervisor 实际保存的本人工作和 Marketing 原稿记录为准。分页上限 500 页，每页最多 50 条。
+
+结果包含原运行、原修订及精确关联的转换稿。当前纯文案审核单独标 `tradeReviewId`；上一版的审核只列历史状态，不能代替新稿的待审、决定或发布许可。原工作和转换稿都不写入，不生成或恢复审批。尚未关联真实 Studio 页面。
+
 ## 签约样板与成交案例：本人待审（Marketing V2）
 
 后端已实现，尚未在前端仓库接入。浏览器通过 Gateway 对 `GET /marketing/drafts/v2/trade/reviews/pending?page=1&pageSize=20` 发起认证请求，不转发 Agent 服务签发的上下文。只列原作者自己的当前、已送审且尚无决定的纯文案；需要 `marketing.draft.write.own`、`marketing.draft.review.own` 与房源读取。使用独立的 `TRADE_DRAFT_TEXT_REVIEW` 类型，不把它并进旧 `/agent/studio/v1/marketing-draft-approvals` 的通用待审批 ID。
