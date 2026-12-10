@@ -2924,3 +2924,11 @@
 **根因**：同店、知道记录号、曾经有权限或单方核身，都不等于当前交易两侧身份。邀请不应同时修改房源归属、买卖方档案或独占主位；正式签署需要后续两侧各自确认和原子登记。锁内只复核短期证明及本域绑定，不等待 Auth 网络。
 
 **位置与关联**：`AuthAuthorizationRpcServiceImpl#checkSigningBrokerPair`、`SigningBrokerPair`、`ListingSigningBrokerPairClient`、`ListingSigningCollaborationService`、迁移 1760／1770；销售 2.1、LR-254/305、KI-357。
+
+## LR-312 买方确认冻结一侧事实，回查不复活旧身份证明
+
+**结论**：只有精确受邀经纪以本人接收、确认和核身权确认当前协作；Customer 只读当前平台用户所有的有效正式买方核验。Listing 锁房源和本笔后复核版本、时效和归属，只追加一份买方确认。重复写入和本人无请求号回查都会重新核对同一核验号及身份修订；权限、归属、版本或核验变化，历史不修改且不能回作当前有效确认。
+
+**根因**：同一签约协作不能被看作双方档案开放。仅有回执不证明当前身份，单侧确认也没有完成交易或取得主位的含义。Customer 和 Auth 调用均在 Listing 锁外；正式登记仍须重新核对两侧有效身份。
+
+**位置与关联**：`ListingSigningIdentityRpcServiceImpl#checkOwnBuyer`、`CustomerIdentityAttestationService#requireOwnBuyerForVerifiedCollaboration`、`ListingSigningCollaborationService#confirmBuyer/#readBuyerConfirmation`、迁移 1780／1790；销售 2.1、LR-311、KI-357。

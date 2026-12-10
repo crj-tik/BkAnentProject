@@ -2,6 +2,9 @@ package com.bkanent.listing.service;
 
 import com.bkanent.common.authz.*;
 import com.bkanent.listing.authorization.ListingSigningBrokerPairClient;
+import com.bkanent.listing.customer.ListingSigningIdentityClient;
+import com.bkanent.common.rag.ListingSigningBuyerRequest;
+import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -18,23 +21,26 @@ import java.util.UUID;
 @Service
 public class ListingSigningCollaborationService {
     private static final Duration INVITATION_LIFETIME = Duration.ofHours(24);
+    private static final long INVITATION_VERSION = 1;
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
     private final ListingSigningBrokerPairClient auth;
+    private final ListingSigningIdentityClient identities;
     private final Clock clock;
     private final boolean enabled;
 
     @org.springframework.beans.factory.annotation.Autowired
     public ListingSigningCollaborationService(JdbcTemplate jdbc, PlatformTransactionManager tx, ListingSigningBrokerPairClient auth,
-            @Value("${listing.signing-collaboration.enabled:false}") boolean enabled) {
-        this(jdbc, tx, auth, enabled, Clock.systemUTC());
+            ListingSigningIdentityClient identities, @Value("${listing.signing-collaboration.enabled:false}") boolean enabled) {
+        this(jdbc, tx, auth, identities, enabled, Clock.systemUTC());
     }
 
     ListingSigningCollaborationService(JdbcTemplate jdbc, PlatformTransactionManager tx, ListingSigningBrokerPairClient auth,
-                                      boolean enabled, Clock clock) {
+                                      ListingSigningIdentityClient identities, boolean enabled, Clock clock) {
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(tx);
         this.auth = auth;
+        this.identities = identities;
         this.enabled = enabled;
         this.clock = clock;
     }
@@ -107,10 +113,126 @@ public class ListingSigningCollaborationService {
         }));
     }
 
+    public BuyerConfirmation confirmBuyer(long listingId, UUID id, BuyerInput input) {
+        var actor = actor();
+        requireBuyerOperation();
+        if (listingId <= 0 || id == null || input == null || input.buyerProfileId() == null
+                || input.buyerProfileId() <= 0 || input.expectedCollaborationVersion() == null
+                || input.expectedCollaborationVersion() <= 0 || input.requestId() == null
+                || !input.requestId().matches("[A-Za-z0-9._:-]{1,96}")) throw invalid();
+        var row = buyerCollaboration(listingId, id, actor, false);
+        if (clock.millis() >= row.expires()) throw expired();
+        if (input.expectedCollaborationVersion() != INVITATION_VERSION) throw conflict();
+        if (input.buyerProfileId() == row.sellerProfile()) throw denied();
+        var before = listing(listingId, false);
+        requireListingBinding(row, before);
+        var pair = auth.check(new SigningBrokerPair.Request(listingId, row.listingVersion(), row.seller(), false));
+        checkPair(pair, actor, false);
+        requireCurrent(row, before, pair);
+        var verified = identities.verifyBuyer(input.requestId(), listingId, row.listingVersion(), id,
+                INVITATION_VERSION, input.buyerProfileId());
+        return Objects.requireNonNull(tx.execute(status -> {
+            // 先锁房源再锁协作；等锁期间过期、房源换版或改绑，不写确认。
+            var current = listing(listingId, true);
+            var locked = buyerCollaboration(listingId, id, actor, true);
+            if (!locked.equals(row)) throw conflict();
+            requireBuyerOperation();
+            checkPair(pair, actor, false);
+            requireCurrent(locked, current, pair);
+            if (Instant.now().getEpochSecond() >= verified.expiresAtEpochSecond()) throw expired();
+            var proof = verified.buyer();
+            var previous = confirmationFor(row);
+            if (previous != null) {
+                // 只回放同一请求和同一份仍有效的原核验证明，永不替换已确认的买方。
+                if (!previous.request().equals(input.requestId()) || previous.profile() != input.buyerProfileId()
+                        || !matches(previous, proof)) throw conflict();
+                return buyerReceipt(row, previous.confirmed());
+            }
+            long now = clock.millis();
+            try {
+                jdbc.update("""
+                        INSERT INTO listing_signing_buyer_confirmation(collaboration_id,collaboration_version,buyer_user_id,
+                            buyer_profile_id,buyer_attestation_id,buyer_identity_revision,request_id,confirmed_ms)
+                        VALUES (?,?,?,?,?,?,?,?)
+                        """, id.toString(), INVITATION_VERSION, actor.user(), proof.profileId(),
+                        proof.attestationId(), proof.identityRevision(), input.requestId(), now);
+            } catch (DuplicateKeyException race) {
+                throw conflict();
+            }
+            return buyerReceipt(row, now);
+        }));
+    }
+
+    public BuyerConfirmation readBuyerConfirmation(long listingId, UUID id) {
+        var actor = actor();
+        requireBuyerOperation();
+        if (listingId <= 0 || id == null) throw invalid();
+        var row = buyerCollaboration(listingId, id, actor, false);
+        if (clock.millis() >= row.expires()) throw expired();
+        var before = listing(listingId, false);
+        requireListingBinding(row, before);
+        var pair = auth.check(new SigningBrokerPair.Request(listingId, row.listingVersion(), row.seller(), false));
+        checkPair(pair, actor, false);
+        var previous = confirmationFor(row);
+        // 刷新不要求页面记住请求号，也不把历史凭据当作仍然有效的核验。
+        var proof = previous == null ? null : identities.verifyBuyer(previous.request(), listingId,
+                row.listingVersion(), id, INVITATION_VERSION, previous.profile());
+        return Objects.requireNonNull(tx.execute(status -> {
+            var current = listing(listingId, true);
+            var locked = buyerCollaboration(listingId, id, actor, true);
+            if (!locked.equals(row)) throw conflict();
+            requireBuyerOperation();
+            checkPair(pair, actor, false);
+            requireCurrent(row, current, pair);
+            if (!Objects.equals(previous, confirmationFor(row))) throw conflict();
+            if (previous == null) return new BuyerConfirmation(row.id(), row.listing(), INVITATION_VERSION,
+                    null, "BUYER_AWAITING_CONFIRMATION");
+            if (Instant.now().getEpochSecond() >= proof.expiresAtEpochSecond()) throw expired();
+            if (!matches(previous, proof.buyer())) throw conflict();
+            return buyerReceipt(row, previous.confirmed());
+        }));
+    }
+
+    private static boolean matches(Confirmed previous, ListingSigningIdentityReceipt.Party party) {
+        return previous.profile() == party.profileId() && previous.attestation().equals(party.attestationId())
+                && previous.revision() == party.identityRevision();
+    }
+
+    private Collaboration buyerCollaboration(long listingId, UUID id, Actor actor, boolean lock) {
+        var rows = jdbc.query(SELECT + """
+                WHERE collaboration_id=? AND listing_id=? AND company_id=? AND buyer_user_id=? AND buyer_broker_id=?
+                """ + (lock ? " FOR UPDATE" : ""), this::map, id.toString(), listingId, actor.company(), actor.user(), actor.broker());
+        if (rows.isEmpty()) throw denied();
+        return rows.get(0);
+    }
+
+    private Confirmed confirmationFor(Collaboration row) {
+        var rows = jdbc.query("""
+                SELECT buyer_profile_id,buyer_attestation_id,buyer_identity_revision,request_id,confirmed_ms
+                FROM listing_signing_buyer_confirmation WHERE collaboration_id=? AND collaboration_version=? AND buyer_user_id=?
+                """, (r, n) -> new Confirmed(r.getLong(1), r.getString(2), r.getLong(3), r.getString(4), r.getLong(5)),
+                row.id().toString(), INVITATION_VERSION, row.buyer());
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private static void requireBuyerOperation() {
+        AuthzRequestScope.requireOperation(SigningBrokerPair.RECEIVE);
+        AuthzRequestScope.requireOperation(ListingSigningBuyerRequest.OPERATION);
+        AuthzRequestScope.requireOperation(ListingSigningBuyerRequest.CUSTOMER_OPERATION);
+    }
+
+    private static BuyerConfirmation buyerReceipt(Collaboration row, long at) {
+        return new BuyerConfirmation(row.id(), row.listing(), INVITATION_VERSION, Instant.ofEpochMilli(at), "BUYER_CONFIRMED");
+    }
+
     private void requireCurrent(Collaboration row, Listing current, SigningBrokerPair.Receipt pair) {
         if (clock.millis() >= row.expires()) throw expired();
         if (row.company() != pair.companyId() || row.sellerBroker() != pair.sellerBrokerId()
                 || row.buyerBroker() != pair.buyerBrokerId()) throw denied();
+        requireListingBinding(row, current);
+    }
+
+    private static void requireListingBinding(Collaboration row, Listing current) {
         if (!Objects.equals(current.version(), row.listingVersion()) || !Objects.equals(current.sellerProfile(), row.sellerProfile())
                 || !Objects.equals(current.owner(), row.seller()) || !current.active()) throw conflict();
     }
@@ -161,7 +283,7 @@ public class ListingSigningCollaborationService {
     }
 
     private static View view(Collaboration row) {
-        return new View(row.id(), row.listing(), row.listingVersion(), 1,
+        return new View(row.id(), row.listing(), row.listingVersion(), INVITATION_VERSION,
                 Instant.ofEpochMilli(row.created()), Instant.ofEpochMilli(row.expires()), "AWAITING_CONFIRMATIONS");
     }
 
@@ -173,6 +295,10 @@ public class ListingSigningCollaborationService {
     public record Invite(Long buyerUserId, Long expectedListingVersion, String requestId) {}
     public record View(UUID collaborationId, long listingId, long listingVersion, long collaborationVersion,
                        Instant createdAt, Instant expiresAt, String status) {}
+    public record BuyerInput(Long buyerProfileId, Long expectedCollaborationVersion, String requestId) {}
+    public record BuyerConfirmation(UUID collaborationId, long listingId, long collaborationVersion,
+                                    Instant confirmedAt, String status) {}
+    private record Confirmed(long profile, String attestation, long revision, String request, long confirmed) {}
     private record Actor(long user, long broker, long company) {}
     private record Listing(Long version, Long sellerProfile, Long owner, boolean active) {}
     private record Collaboration(UUID id, long listing, long listingVersion, long sellerProfile, long seller, long buyer,

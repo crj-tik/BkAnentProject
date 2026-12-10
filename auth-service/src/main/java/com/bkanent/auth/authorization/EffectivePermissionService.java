@@ -2,6 +2,7 @@ package com.bkanent.auth.authorization;
 
 import com.bkanent.common.authz.AuthzOperationPolicy;
 import com.bkanent.common.authz.SigningBrokerPair;
+import com.bkanent.common.rag.ListingSigningBuyerRequest;
 
 import java.time.Instant;
 import java.util.Collections;
@@ -15,7 +16,7 @@ import java.util.TreeSet;
 public final class EffectivePermissionService {
     private static final Set<String> EXPLICIT_GRANT_OPERATIONS = Set.of(
             "marketing.campaign.publish.manage", "marketing.campaign.channel.bind", "marketing.campaign.rights.review",
-            SigningBrokerPair.INVITE, SigningBrokerPair.RECEIVE);
+            SigningBrokerPair.INVITE, SigningBrokerPair.RECEIVE, ListingSigningBuyerRequest.OPERATION);
 
     public static boolean requiresExplicitGrant(String operation) {
         return operation != null && EXPLICIT_GRANT_OPERATIONS.contains(operation);

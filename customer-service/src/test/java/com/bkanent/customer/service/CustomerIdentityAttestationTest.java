@@ -197,6 +197,26 @@ class CustomerIdentityAttestationTest {
     }
 
     @Test
+    void collaborationBuyerRequiresFormalCurrentIdentityAndCanonicalOwner() throws Exception {
+        var customer = service(key);
+        assertThatThrownBy(() -> customer.requireOwnBuyerForVerifiedCollaboration(9, 21, 41L))
+                .isInstanceOf(AuthzException.class);
+        mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isOk());
+        mvc.perform(req("POST", P10, form(synthetic(102), true), 21, ATTEST)).andExpect(status().isOk());
+        var buyer = customer.requireOwnBuyerForVerifiedCollaboration(9, 21, 41L);
+        assertThat(buyer.profileId()).isEqualTo(9);
+        assertThatThrownBy(() -> customer.requireOwnBuyerForVerifiedCollaboration(9, 22, 41L)).isInstanceOf(AuthzException.class);
+        assertThatThrownBy(() -> customer.requireOwnBuyerForVerifiedCollaboration(9, 21, null)).isInstanceOf(AuthzException.class);
+        assertThatThrownBy(() -> customer.requireOwnBuyerForVerifiedCollaboration(10, 21, 41L)).isInstanceOf(AuthzException.class);
+        jdbc.update("UPDATE customer_profile SET identity_revision=identity_revision+1 WHERE id=9");
+        assertThatThrownBy(() -> customer.requireOwnBuyerForVerifiedCollaboration(9, 21, 41L)).isInstanceOf(AuthzException.class);
+        mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isOk());
+        assertThat(customer.requireOwnBuyerForVerifiedCollaboration(9, 21, 41L).identityRevision()).isEqualTo(1);
+        jdbc.update("UPDATE customer_profile SET owner_user_id=NULL WHERE id=9");
+        assertThatThrownBy(() -> customer.requireOwnBuyerForVerifiedCollaboration(9, 21, 41L)).isInstanceOf(AuthzException.class);
+    }
+
+    @Test
     void twoSeparatelyVerifiedProfilesCannotSupplyASecondHandlerThroughTheExistingSigningProof() throws Exception {
         jdbc.update("UPDATE customer_profile SET owner_user_id=22, broker_id=42 WHERE id=10");
         mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isOk());

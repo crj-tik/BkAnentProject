@@ -97,6 +97,43 @@ class ListingSigningIdentityRpcTest {
         assertFalse(blocked.getMessage().contains("private diagnostics"));
     }
 
+    @Test
+    void collaborationBuyerResponseCanOnlyProveTheSignedActorAndExactRequest() {
+        var grants = List.of(ListingSigningBuyerRequest.OPERATION, ListingSigningBuyerRequest.CUSTOMER_OPERATION);
+        var auth = evidence(grants, LISTING);
+        var request = buyer(auth, 9, 1, "11111111-1111-4111-8111-111111111111");
+        var envelope = envelope(request.requestId(), request, SECRET);
+        when(identities.requireOwnBuyerForVerifiedCollaboration(9, 21, 41L))
+                .thenReturn(new CustomerIdentityAttestationService.SigningParty(9, "fixture-buyer-only", 3));
+        var receipt = rpc.checkOwnBuyer(request, envelope, auth);
+        assertEquals(9, receipt.buyer().profileId());
+        assertEquals(3, receipt.buyer().identityRevision());
+        assertEquals(RagCanonicalHash.requestHash(request), receipt.requestHash());
+        assertEquals(envelope.expiresAtEpochSecond(), receipt.expiresAtEpochSecond());
+        for (var altered : List.of(buyer(auth, 10, 1, request.collaborationId()),
+                buyer(auth, 9, 2, request.collaborationId()),
+                buyer(auth, 9, 1, "22222222-2222-4222-8222-222222222222"))) {
+            assertThrows(RagException.class, () -> rpc.checkOwnBuyer(altered, envelope, auth));
+        }
+        verify(identities).requireOwnBuyerForVerifiedCollaboration(9, 21, 41L);
+        verifyNoMoreInteractions(identities);
+    }
+
+    @Test
+    void legacyPairOrWideReadPermissionCannotSubstituteNewBuyerPermission() {
+        var auth = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningBuyerRequest.CUSTOMER_OPERATION,
+                "customer.read.all"), LISTING);
+        var request = buyer(auth, 9, 1, "11111111-1111-4111-8111-111111111111");
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                () -> rpc.checkOwnBuyer(request, envelope(request.requestId(), request, SECRET), auth)).code());
+        verifyNoInteractions(identities);
+    }
+
+    private static ListingSigningBuyerRequest buyer(AuthzResponse auth, long profile, long version, String collaboration) {
+        return new ListingSigningBuyerRequest(1, "rpc-buyer-test", "command-1", 77, 4, collaboration, version, profile,
+                AuthzCanonicalHash.signedResponseHash(auth));
+    }
+
     private AuthzResponse evidence(List<String> grants, String audience) {
         long now = Instant.now().getEpochSecond();
         var identities = Map.of("BROKER", 41L);
@@ -118,8 +155,12 @@ class ListingSigningIdentityRpcTest {
     }
 
     private static RagAuthEnvelope envelope(ListingSigningIdentityRequest req, byte[] key) {
+        return envelope(req.requestId(), req, key);
+    }
+
+    private static RagAuthEnvelope envelope(String requestId, Object request, byte[] key) {
         long now = Instant.now().getEpochSecond();
-        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, "customer-service", LISTING, RagOperation.READ, req.requestId(),
-                RagCanonicalHash.requestHash(req), RagActorMode.USER, "21", now, now + 15, null, null), key);
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, "customer-service", LISTING, RagOperation.READ, requestId,
+                RagCanonicalHash.requestHash(request), RagActorMode.USER, "21", now, now + 15, null, null), key);
     }
 }

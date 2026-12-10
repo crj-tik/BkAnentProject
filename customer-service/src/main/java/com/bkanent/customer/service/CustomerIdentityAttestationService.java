@@ -118,6 +118,24 @@ public class CustomerIdentityAttestationService {
         return checkPair(buyerId, authoritativeSellerId, actor, broker);
     }
 
+    /** 双经纪新入口只接受明确归属到当前平台用户的正式买方。 */
+    @Transactional(readOnly = true)
+    public SigningParty requireOwnBuyerForVerifiedCollaboration(long buyerId, long actor, Long broker) {
+        if (buyerId <= 0 || actor <= 0 || broker == null || broker <= 0) throw denied();
+        // 不能借管理员读权、同店或旧经纪号认领别人的档案。
+        var matches = jdbc.query("""
+                SELECT name,profile_type,identity_revision FROM customer_profile
+                WHERE id=? AND deleted=0 AND owner_user_id=? AND profile_type='CUSTOMER'
+                """, (r, n) -> new Profile(r.getString(1), r.getString(2), r.getLong(3)), buyerId, actor);
+        if (matches.size() != 1) throw denied();
+        var buyer = matches.get(0);
+        var proof = find(buyerId);
+        if (proof == null) throw denied();
+        checkKey(false);
+        if (!MessageDigest.isEqual(proof.profile(), fingerprint(buyerId, buyer))) throw denied();
+        return new SigningParty(buyerId, proof.id(), buyer.revision());
+    }
+
     private SigningPair checkPair(long buyerId, long authoritativeSellerId, long actor, long broker) {
         if (buyerId == authoritativeSellerId) throw denied();
         var buyer = ownProfile(buyerId, actor, broker, false);
