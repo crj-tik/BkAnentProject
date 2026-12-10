@@ -89,16 +89,21 @@ public class ListingSigningRegistrationService {
             var row = new Signing(UUID.randomUUID().toString(), draft.id(), UUID.randomUUID().toString(),
                     facts.hash(), System.currentTimeMillis());
             var pair = proof.receipt();
+            // 只冻结正式发起时的签名公司；旧经纪号归属不自动进入公司队列。
+            Long company = Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM listing_info WHERE id=? AND owner_user_id=?)
+                    """, Boolean.class, listing, actor.user()))
+                    ? AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY) : null;
             try {
                 jdbc.update("""
                         INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,request_hash,
                           signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
-                          seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+                          seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision,registered_company_id)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)
                         """, row.id(), draft.id(), row.hold(), actor.user(), in.requestId(), row.hash(),
                         facts.signedMs(), facts.price(), facts.evidence(), pair.buyer().attestationId(),
                         pair.buyer().identityRevision(), pair.seller().attestationId(), pair.seller().identityRevision(),
-                        row.registered(), PENDING);
+                        row.registered(), PENDING, company);
                 jdbc.update("""
                         INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES (?,?,?,?)
                         """, listing, row.hold(), row.id(), row.registered());

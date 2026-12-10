@@ -55,7 +55,7 @@ public class ListingSigningApprovalService {
         return Objects.requireNonNull(transaction.execute(tx -> {
             var currentListing = versions.lockListing(listing);
             long actor = authorize();
-            if (!versions.canReview(listing, currentListing)) throw denied();
+            if (!versions.canReview(listing, signing, currentListing)) throw denied();
             var previous = jdbc.query("""
                     SELECT approval_id,listing_id,signing_id,hold_id,revision_after,facts_revision,approved_ms,request_hash
                     FROM listing_signing_approval WHERE actor_user_id=? AND request_id=?
@@ -86,7 +86,9 @@ public class ListingSigningApprovalService {
             } catch (DuplicateKeyException conflict) {
                 throw ListingSigningRevisionJournal.conflict();
             }
-            // Buyer recommendation and appointment checks now observe APPROVED. The listing remains ON_SALE for other uses.
+            // 锁内提交前再核权限，撤权不应留下审批决定；获批不改挂牌主状态。
+            authorize();
+            if (!versions.canReview(listing, signing, currentListing)) throw denied();
             return new Receipt(approval, listing, signingId, hold, expected + 1, current.factsRevision(), Instant.ofEpochMilli(now), APPROVED);
         }));
     }
@@ -94,7 +96,7 @@ public class ListingSigningApprovalService {
     private long authorize() {
         AuthzRequestScope.requireOperation(OPERATION);
         AuthzRequestScope.requireOperation(ListingSigningCurrentVersionService.REVIEW_READ);
-        if (!scope.isApprovalEnabled() || !AuthzRequestScope.businessAdmin()) throw denied();
+        if (!scope.isApprovalEnabled() || (!AuthzRequestScope.businessAdmin() && versions.queueCompany() == null)) throw denied();
         return AuthzRequestScope.actorId();
     }
 

@@ -94,6 +94,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
         }
+        jdbc.execute("ALTER TABLE listing_signing_registration ADD COLUMN registered_company_id BIGINT");
         cancelScope.setGrants(List.of(new ListingSigningCancellationScopeProperties.ScopeGrant(777, 11, 123L, null)));
         var props = new ListingAuthorizationProperties();
         props.setEnabled(true);
@@ -1149,6 +1150,59 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 "expectedFactsRevision", snapshot.path("factsRevision").asLong(),
                 "versionDigest", snapshot.path("versionDigest").asText(), "reason", reason));
         return signedAs(body, ops, Map.of("BROKER", 41L), decisionPath(registration, "approve"), admin, actor, HttpMethod.POST);
+    }
+
+    @Test
+    void companySigningQueueApprovesWithoutPerListingGrantAndRejectsOtherScopes() throws Exception {
+        var ownerIdentity = Map.of("BROKER", 41L, "STORE", 81L, "COMPANY", 101L);
+        String draftId = draft("company-signing-draft", 9);
+        var registration = accepted(signing.perform(signedAs(
+                declaration("company-signing", "320.25").getBytes(StandardCharsets.UTF_8), OPS,
+                ownerIdentity, DRAFT + "/" + draftId + "/submit", false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(101, value("SELECT registered_company_id FROM listing_signing_registration"));
+        String route = "/listings/signing-review/queue";
+        var reviewer = Map.of("STORE", 82L, "COMPANY", 101L);
+        var otherCompany = Map.of("STORE", 91L, "COMPANY", 102L);
+        reviewScope.setGrants(List.of());
+        signing.perform(signedAs(new byte[0], REVIEW, reviewer, route, false, "775", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        reviewScope.setQueueCompanyIds(java.util.Set.of(101L, 102L));
+        var queue = accepted(signing.perform(signedAs(new byte[0], REVIEW, reviewer, route, false, "775", HttpMethod.GET))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals(registration.path("signingId"), queue.at("/items/0/signingId"));
+        assertFalse(queue.toString().contains("evidenceNote"));
+        signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, reviewer, route, false, "774", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        for (var check : List.of(Map.entry("123", ownerIdentity), Map.entry("775", otherCompany))) {
+            var empty = accepted(signing.perform(signedAs(new byte[0], REVIEW, check.getValue(), route, false, check.getKey(), HttpMethod.GET))
+                    .andExpect(status().isOk()).andReturn());
+            assertEquals(0, empty.path("items").size());
+        }
+        String detail = DRAFT.substring(0, DRAFT.lastIndexOf('/')) + "/registrations/" + registration.path("signingId").asText();
+        signing.perform(signedAs(new byte[0], REVIEW, otherCompany, detail, false, "775", HttpMethod.GET)).andExpect(status().isForbidden());
+        var snapshot = accepted(signing.perform(signedAs(new byte[0], REVIEW, reviewer, detail, false, "775", HttpMethod.GET))
+                .andExpect(status().isOk()).andReturn());
+        byte[] body = json.writeValueAsBytes(Map.of("requestId", "company-signing-approval", "holdId", registration.path("holdId").asText(),
+                "expectedRegistrationRevision", snapshot.path("registrationRevision").asLong(),
+                "expectedFactsRevision", snapshot.path("factsRevision").asLong(),
+                "versionDigest", snapshot.path("versionDigest").asText(), "reason", "synthetic decision"));
+        String approve = decisionPath(registration, "approve");
+        signing.perform(signedAs(body, APPROVE, reviewer, approve, false, "775", HttpMethod.POST)).andExpect(status().isForbidden());
+        reviewScope.setApprovalEnabled(true);
+        signing.perform(signedAs(body, APPROVE, otherCompany, approve, false, "775", HttpMethod.POST)).andExpect(status().isForbidden());
+        signing.perform(signedAs(body, APPROVE, ownerIdentity, approve, false, "123", HttpMethod.POST)).andExpect(status().isForbidden());
+        signing.perform(signedAs(body, REVIEW, reviewer, approve, false, "775", HttpMethod.POST)).andExpect(status().isForbidden());
+        var decision = accepted(signing.perform(signedAs(body, APPROVE, reviewer, approve, false, "775", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("APPROVED", decision.path("originalStatus").asText());
+        assertEquals(decision, accepted(signing.perform(signedAs(body, APPROVE, reviewer, approve, false, "775", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn()));
+        assertEquals(0, accepted(signing.perform(signedAs(new byte[0], REVIEW, reviewer, route, false, "775", HttpMethod.GET))
+                .andExpect(status().isOk()).andReturn()).path("items").size());
+        reviewScope.setQueueCompanyIds(java.util.Set.of(102L));
+        signing.perform(signedAs(body, APPROVE, reviewer, approve, false, "775", HttpMethod.POST)).andExpect(status().isForbidden());
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_approval"));
     }
 
     @Test

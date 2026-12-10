@@ -7,12 +7,13 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.UUID;
 
 @RestController
-@RequestMapping("/listings/{id}/signing/registrations/{signingId}")
+@RequestMapping("/listings")
 public class ListingSigningCurrentVersionController {
     private final ListingSigningCurrentVersionService service;
 
@@ -20,9 +21,15 @@ public class ListingSigningCurrentVersionController {
         this.service = service;
     }
 
-    @GetMapping
+    @GetMapping("/{id}/signing/registrations/{signingId}")
     public ResponseEntity<ApiResponse<ListingSigningCurrentVersionService.Projection>> current(
             @PathVariable(name = "id") long listingId, @PathVariable(name = "signingId") UUID signingId) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.current(listingId, signingId)));
+    }
+    @GetMapping("/signing-review/queue")
+    public ResponseEntity<ApiResponse<ListingSigningCurrentVersionService.QueuePage>> queue(
+            @RequestParam(name = "after", required = false) UUID after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.reviewQueue(after, limit)));
     }
 }

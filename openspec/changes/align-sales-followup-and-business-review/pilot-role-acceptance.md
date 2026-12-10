@@ -18,7 +18,7 @@
 | Customer/Listing | 二店经纪 C | 自店本人业务 | 跨店读取 A、变更 A 归属或拿到业务回执 |
 | 经营复盘 | 一店经理 | 已接入且获准的一店复盘；目标销售结论另验 | 过户原件、其他店业务、审批、账号管理 |
 | Listing | 房源真实性审核员 | 在同一启用公司队列审首次上架和重新上架（`listing.application.review`） | 仅靠本专项不得审核签约或过户 |
-| Listing | 签约审核员 | 指定房源的签约读取、批准、退回或待审取消，分别按授权 | 用一个动作权限代替其他动作，或代审过户 |
+| Listing | 签约审核员 | 新单可由同公司队列读取与批准；退回和待审取消仍按现有独立授权 | 用一个动作权限代替其他动作，或代审过户 |
 | Listing | 过户审核员 | 指定房源及签约的材料审阅、确认、退回、办理中终止，分别按授权；可按权回查办结 | 用另一笔批准、旧版材料或过期授权操作；无办结不得返回成功 |
 
 真实性、签约和过户使用独立的测试身份验证权限边界；营销草稿内审、发布确认与这些审核分开。试点经纪人等操作方使用登录账号；买方及业主是客户域档案、无须账号。正式档案必要字段为类型、姓名、手机号，归属从建档经纪人的已签名身份确定。临时买方另核实姓名与电话；正式签约核实双方证件原件。测试只用合成数据，不在聊天或仓库收集证件、手机号或密码。
@@ -26,7 +26,7 @@
 ### 审批联验的真实前置条件
 
 - 新房源真实性队列：两店共用公司审核部，Auth 签名 `COMPANY` 作为组织范围，公司在 `listing.application-review.queue-company-ids` 启用，审核员最少只要真实性动作。提交缺公司时不纳入队列，旧记录不补猜；逐房委派仅是兼容路径。签约和过户按各自规则，尚未切至专项队列。
-- 签约审核权限与范围独立。读取需 `listing.signing.review.read`，批准还需 `listing.signing.review.approve` 与隔离环境的 `listing.signing-review.approval-enabled`。范围为 reviewerUserId、listingId 加确切当前归属。
+- 新签约登记的队列冻结 Auth 签名公司，须配置 `listing.signing-review.queue-company-ids`，当前主位进入 `GET /listings/signing-review/queue`。签约审核权限与范围独立。读取需 `listing.signing.review.read`，批准还需 `listing.signing.review.approve` 与隔离环境的 `listing.signing-review.approval-enabled`。队列路径按同一启用公司与当前负责人绑定；兼容路径仍是 reviewerUserId、listingId 加确切当前归属。
 - 过户读取需 `listing.transfer.evidence.review.read`；确认、退回、终止分别需要 `listing.transfer.complete`、`listing.transfer.evidence.return`、`listing.transfer.terminate`，且各自开关启用。配置前缀为 `listing.transfer-review`，范围比签约多一个确切 `signingId`。两种范围都以 `expectedOwnerUserId` 或旧记录适用的 `expectedLegacyBrokerId` 二选一；批准旧材料或归属改变必须拒绝。回执 GET 不要求确认开关保持开启；未办结为 404，无权为 403。
 - **当前机制阻塞**：以上审核还要求签名上下文的 `businessAdmin`。在 role-only 模式，一个普通专项角色能拿到精确动作权限，却拿不到该标识；普通 `ADMIN` 或 `MANAGER` 也不会凭名称获得。现行配置只能先用**已有获准管理员**在隔离环境做正例，不给新测试户临时升平台管理员，也不切回旧模式。若必须建独立专项审核员，先补专项权限机制再验，而不是靠角色名或配置绕过（KI-354）。
 

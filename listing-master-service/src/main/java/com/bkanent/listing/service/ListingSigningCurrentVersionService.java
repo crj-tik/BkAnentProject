@@ -4,6 +4,8 @@ import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzContract;
+import java.util.List;
 import com.bkanent.listing.config.ListingSigningReviewScopeProperties;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -34,7 +36,7 @@ public class ListingSigningCurrentVersionService {
         AuthzRequestScope.requireCurrent();
         if (listingId <= 0 || signingId == null) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         if (!(AuthzRequestScope.hasOperation(ListingSigningRegistrationService.WRITE)
-                || AuthzRequestScope.businessAdmin() && AuthzRequestScope.hasOperation(REVIEW_READ))) throw denied();
+                || AuthzRequestScope.businessAdmin() && AuthzRequestScope.hasOperation(REVIEW_READ) || queueCompany() != null)) throw denied();
         return Objects.requireNonNull(transaction.execute(tx -> currentUnderListingLock(listingId, signingId)));
     }
 
@@ -52,13 +54,68 @@ public class ListingSigningCurrentVersionService {
         return rows.get(0);
     }
 
-    boolean canReview(long listingId, LockedListing owner) {
+    private boolean canReviewLegacy(long listingId, LockedListing owner) {
         long actor = AuthzRequestScope.actorId();
         return AuthzRequestScope.businessAdmin() && AuthzRequestScope.hasOperation(REVIEW_READ)
                 && scope.getGrants().stream().anyMatch(g -> g.reviewerUserId() == actor && g.listingId() == listingId
                 && (owner.user() != null ? owner.user().equals(g.expectedOwnerUserId())
                 : owner.broker() != null && owner.broker().equals(g.expectedLegacyBrokerId())));
     }
+
+    // 进入专项队列需要精确读权限和已启用的签名公司，不能由请求传公司号。
+    Long queueCompany() {
+        if (!AuthzRequestScope.hasOperation(REVIEW_READ)) return null;
+        Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+        return company != null && scope.getQueueCompanyIds().contains(company) ? company : null;
+    }
+
+    private static final String QUEUE_SCOPE = """
+            FROM listing_signing_registration r
+            JOIN listing_signing_draft d ON d.draft_id=r.draft_id
+            JOIN listing_info l ON l.id=d.listing_id AND l.owner_user_id=r.actor_user_id
+                AND l.owner_customer_id=d.seller_profile_id AND l.deleted=0
+            WHERE r.registered_company_id=? AND r.actor_user_id<>? AND d.actor_user_id=r.actor_user_id
+            """;
+
+    boolean canReview(long listing, UUID signing, LockedListing owner) {
+        if (canReviewLegacy(listing, owner)) return true;
+        Long company = queueCompany();
+        return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + QUEUE_SCOPE
+                + " AND l.id=? AND r.signing_id=?)", Boolean.class, company, AuthzRequestScope.actorId(), listing, signing.toString()));
+    }
+
+    public QueuePage reviewQueue(UUID after, int limit) {
+        Long company = queueCompany();
+        if (company == null) throw denied();
+        if (limit < 1 || limit > 50) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        long actor = AuthzRequestScope.actorId();
+        return transaction.execute(tx -> {
+            var args = new java.util.ArrayList<Object>(List.of(company, actor));
+            String seek = "";
+            if (after != null) {
+                var anchor = jdbc.query("SELECT r.registered_ms " + QUEUE_SCOPE + " AND r.signing_id=?",
+                        (r, n) -> r.getLong(1), company, actor, after.toString());
+                if (anchor.size() != 1) throw denied();
+                seek = " AND (r.registered_ms>? OR (r.registered_ms=? AND r.signing_id>?))";
+                args.addAll(List.of(anchor.get(0), anchor.get(0), after.toString()));
+            }
+            args.add(limit + 1);
+            // 只列当前主位的待审登记；材料、证件与金额由既有受权详情另查。
+            var rows = jdbc.query("SELECT l.id,r.signing_id,r.registration_revision,r.registered_ms " + QUEUE_SCOPE
+                    + """
+                        AND r.status='PENDING_REVIEW' AND l.status='ON_SALE' AND EXISTS (
+                            SELECT 1 FROM listing_signing_primary_hold h WHERE h.listing_id=l.id
+                              AND h.signing_id=r.signing_id AND h.hold_id=r.initial_hold_id)
+                        """ + seek + " ORDER BY r.registered_ms,r.signing_id LIMIT ?", (r, n) -> new QueueItem(
+                    r.getLong(1), r.getString(2), r.getLong(3), Instant.ofEpochMilli(r.getLong(4))), args.toArray());
+            var items = List.copyOf(rows.subList(0, Math.min(rows.size(), limit)));
+            if (!company.equals(queueCompany())) throw denied();
+            return new QueuePage(items, rows.size() > limit ? items.get(items.size()-1).signingId() : null);
+        });
+    }
+
+    public record QueueItem(long listingId, String signingId, long registrationRevision, Instant registeredAt) { }
+    public record QueuePage(List<QueueItem> items, String nextAfter) { }
 
     Projection readLocked(long listingId, UUID signingId, LockedListing owner) {
         long actor = AuthzRequestScope.actorId();
@@ -74,7 +131,7 @@ public class ListingSigningCurrentVersionService {
         boolean own = AuthzRequestScope.hasOperation(ListingSigningRegistrationService.WRITE) && actor == row.actor()
                 && Objects.equals(broker, row.broker())
                 && (owner.user() != null ? owner.user().equals(actor) : Objects.equals(owner.broker(), broker));
-        if (!own && !canReview(listingId, owner)) throw denied();
+        if (!own && !canReview(listingId, signingId, owner)) throw denied();
 
         // Select effective submitted facts, not the most recent event (return/cancel are not submissions).
         var versions = jdbc.query("""

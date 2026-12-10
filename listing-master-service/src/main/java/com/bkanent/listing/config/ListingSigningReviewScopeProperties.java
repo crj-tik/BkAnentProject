@@ -5,6 +5,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 服务端显式待审签约审核范围，默认空。只承接部署配置，不接受 HTTP 或模型自报范围。
@@ -15,6 +16,17 @@ import java.util.List;
 public class ListingSigningReviewScopeProperties {
     private volatile boolean approvalEnabled;
     private volatile List<ScopeGrant> grants = List.of();
+
+    private volatile Set<Long> queueCompanyIds = Set.of();
+
+    public Set<Long> getQueueCompanyIds() { return queueCompanyIds; }
+
+    public void setQueueCompanyIds(Set<Long> ids) {
+        queueCompanyIds = Set.of();
+        if (ids == null) return;
+        if (ids.stream().anyMatch(id -> id == null || id <= 0)) throw new IllegalArgumentException("Invalid signing queue company");
+        queueCompanyIds = Set.copyOf(ids);
+    }
 
     public boolean isApprovalEnabled() { return approvalEnabled; }
 
