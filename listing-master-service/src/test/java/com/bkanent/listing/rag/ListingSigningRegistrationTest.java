@@ -1815,16 +1815,41 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         return submit("trade-marketing-jvm", 9);
     }
 
+    JsonNode startViewingTradeRehearsal(long buyer, long listing, Instant viewedAt) throws Exception {
+        assertEquals(11, listing, "The signing fixture must refer to the listing actually viewed");
+        assertEquals(0, count("registration"));
+        assertEquals(0, count("primary_hold"));
+        Instant signedAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        assertTrue(signedAt.isAfter(viewedAt));
+        String draft = draft("viewing-trade-draft", buyer);
+        var registration = accepted(signing.perform(signedSubmission(draft,
+                declaration("viewing-trade-submit", "320.25", signedAt)))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(listing, registration.path("listingId").asLong());
+        assertEquals("PENDING_REVIEW", registration.path("originalStatus").asText());
+        assertEquals(buyer, jdbc.queryForObject("""
+                SELECT d.buyer_profile_id FROM listing_signing_registration r
+                JOIN listing_signing_draft d ON r.draft_id=d.draft_id
+                WHERE r.signing_id=? AND d.listing_id=?
+                """, Long.class, registration.path("signingId").asText(), listing));
+        assertEquals(1, count("primary_hold"));
+        return registration;
+    }
+
     JsonNode approveTradeRehearsal(JsonNode registration) throws Exception {
         return confirmSigning(registration, "trade-marketing-jvm-approve");
     }
 
     JsonNode completeTradeRehearsal(JsonNode registration, JsonNode approval) throws Exception {
+        return completeTradeRehearsal(registration, approval, "2026-12-02T09:00:00Z");
+    }
+
+    JsonNode completeTradeRehearsal(JsonNode registration, JsonNode approval, String transferredAt) throws Exception {
         authorizeTransferReviewer(registration);
         transferScope.setCompletionEnabled(true);
         transferScope.setReturnEnabled(true);
         signing.perform(transfer(registration, approval, "trade-marketing-jvm-evidence", 0, "synthetic private transfer text",
-                "", "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+                "", transferredAt, "123", TRANSFER)).andExpect(status().isOk());
         var first = transferReview(registration);
         signing.perform(returnTransfer(registration, first, "trade-marketing-jvm-return", "supplement reference", "774", true,
                 TRANSFER_RETURN)).andExpect(status().isOk());
@@ -1832,11 +1857,21 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         signing.perform(completeTransfer(registration, first, "trade-marketing-jvm-stale", "old version", "774", true,
                 TRANSFER_CONFIRM)).andExpect(status().isConflict());
         signing.perform(transfer(registration, approval, "trade-marketing-jvm-evidence-v2", 1, "synthetic private transfer text; corrected",
-                "synthetic supplement", "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
-        var result = accepted(signing.perform(completeTransfer(registration, transferReview(registration),
+                "synthetic supplement", transferredAt, "123", TRANSFER)).andExpect(status().isOk());
+        var current = transferReview(registration);
+        var result = accepted(signing.perform(completeTransfer(registration, current,
                 "trade-marketing-jvm-confirm", "synthetic verification", "774", true, TRANSFER_CONFIRM))
                 .andExpect(status().isOk()).andReturn());
         assertEquals(1, completionCount());
+        assertEquals(registration.path("listingId"), result.path("listingId"));
+        assertEquals(registration.path("signingId"), result.path("signingId"));
+        assertEquals(current.path("submissionId"), result.path("submissionId"));
+        assertEquals(2, result.path("evidenceRevision").asLong());
+        assertEquals("TRANSFER_COMPLETED", result.path("originalStatus").asText());
+        assertEquals("CONFIRMED", transferReview(registration).path("status").asText());
+        assertEquals(result.path("completionId").asText(), jdbc.queryForObject(
+                "SELECT completion_id FROM listing_transfer_completion WHERE signing_id=?", String.class,
+                registration.path("signingId").asText()));
         assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
         return result;
     }
@@ -1904,7 +1939,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     private static String declaration(String requestId, String price) {
-        return "{\"requestId\":\"" + requestId + "\",\"signedConfirmed\":true,\"signedAt\":\"2026-12-01T09:00:00Z\","
+        return declaration(requestId, price, Instant.parse("2026-12-01T09:00:00Z"));
+    }
+
+    private static String declaration(String requestId, String price, Instant signedAt) {
+        return "{\"requestId\":\"" + requestId + "\",\"signedConfirmed\":true,\"signedAt\":\"" + signedAt + "\","
                 + "\"declaredPriceYuan\":" + price + ",\"evidenceNote\":\"synthetic evidence\"}";
     }
 

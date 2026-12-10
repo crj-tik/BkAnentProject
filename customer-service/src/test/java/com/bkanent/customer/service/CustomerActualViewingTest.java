@@ -431,15 +431,27 @@ class CustomerActualViewingTest {
             listingSource = authority.rpc();
             Instant earlier = Instant.now().minusSeconds(30).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
             String first = timed("before-approval", earlier, "111");
-            String firstId = id(mvc.perform(signed("POST", PATH, first, 21, 41, WRITE))
-                    .andExpect(status().isOk()).andReturn());
+            var actual = mvc.perform(signed("POST", PATH, first, 21, 41, WRITE))
+                    .andExpect(status().isOk()).andReturn();
+            String firstId = id(actual);
+            var facts = data(actual);
+            assertThat(data(mvc.perform(signed("GET", PATH + "/" + firstId, "", 21, 41, READ))
+                    .andExpect(status().isOk()).andReturn())).isEqualTo(facts);
+            long listing = facts.at("/items/0/listingId").asLong();
+            long occurredMs = jdbc.queryForObject(
+                    "SELECT occurred_ms FROM customer_actual_viewing_item WHERE trip_id=? AND listing_id=?",
+                    Long.class, firstId, listing);
+            assertThat(occurredMs).isEqualTo(earlier.toEpochMilli());
+            String signingStart = "start-signing:" + facts.path("buyerId").asLong() + ":" + listing + ":" + occurredMs;
+            var signingId = authority.receipt(signingStart, "started");
             Instant approved = Instant.ofEpochMilli(authority.step("approve", "approved"));
             assertThat(approved).isAfter(earlier);
             mvc.perform(signed("POST", PATH, timed("at-approval", approved, "112,111"), 21, 41, WRITE))
                     .andExpect(status().isConflict());
             assertThat(count("trip")).isOne();
             assertThat(count("item")).isOne();
-            assertThat(authority.step("transfer", "transferred")).isOne();
+            var completionId = authority.receipt("transfer", "transferred");
+            assertThat(completionId).isNotEqualTo(signingId).isNotEqualTo(java.util.UUID.fromString(firstId));
 
             String historical = timed("historical", earlier.minusSeconds(5), "111,112");
             var saved = mvc.perform(signed("POST", PATH, historical, 21, 41, WRITE)).andExpect(status().isOk())

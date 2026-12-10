@@ -84,9 +84,9 @@ bash scripts/verification/run-trade-marketing-rehearsal.sh -s .mvn-settings.xml
 该用例默认不启动子进程。测试 JVM 动态端口仅绑定 127.0.0.1，结束销毁子进程，使用合成数据和测试签名。不以本结果代替实际登录、真实 Dubbo／网关连线、目标环境迁移回退或渠道发布。
 
 
-## 实际带看→签约批准→过户（两 JVM 原生 Dubbo）
+## 同一买方与房源：实看 → 签约发起及批准 → 过户退回、补件并办结
 
-正式买方的 Customer 签名入口将本人已核验咨询交给实际 Listing 客户端。两个 JVM 各用独立 H2，走 Dubbo TCP 及 `fastjson2ctor`，不改造业务答复。合成签约待审时可登记；批准的准确毫秒及以后返回 409，整单不新增；过户后可补录早前同房源的实际带看，同时保留另套房源。停止 Listing 进程后，按同一请求和 GET 仍读原行程和逐套数据，新登记返回 503 且不落库。
+正式买方的 Customer 签名入口将本人已核验咨询交给实际 Listing 客户端。两个 JVM 各用独立 H2，走 Dubbo TCP 及 `fastjson2ctor`，不改造业务答复。签约不预建：先写入并回读逐套实看，取得买方、房源与实际时间，再用获授权的签名入口为该买方与房源发起签约并审批。批准的准确毫秒及以后返回 409，整单不新增。对同一签约提交过户材料 v1、退回、拒绝用 v1 办结，再补交 v2 并确认，核对唯一办结回执关联原签约和当前材料。过户后可补录早前同房源的实际带看，同时保留另套房源。停止 Listing 进程后，按同一请求和 GET 仍读原行程和逐套数据，新登记返回 503 且不落库。
 
 ```bash
 bash scripts/verification/run-actual-viewing-dubbo-rehearsal.sh -s .mvn-settings.xml

@@ -93,18 +93,31 @@ final class ActualViewingDubboRehearsal<T> implements AutoCloseable {
     T rpc() { return reference.get(); }
 
     long step(String command, String expected) throws Exception {
-        console.println(command);
-        if (console.checkError()) throw new IOException("Listing rehearsal command was not received");
+        send(command);
         return await(expected, 15);
     }
 
+    UUID receipt(String command, String expected) throws Exception {
+        send(command);
+        return UUID.fromString(awaitValue(expected, 15, "[0-9a-f-]{36}"));
+    }
+
+    private void send(String command) throws IOException {
+        console.println(command);
+        if (console.checkError()) throw new IOException("Listing rehearsal command was not received");
+    }
+
     private long await(String event, long seconds) throws Exception {
-        var pattern = Pattern.compile("^" + Pattern.quote(fence + ":" + event + ":") + "([0-9]+)$", Pattern.MULTILINE);
+        return Long.parseLong(awaitValue(event, seconds, "[0-9]+"));
+    }
+
+    private String awaitValue(String event, long seconds, String valuePattern) throws Exception {
+        var pattern = Pattern.compile("^" + Pattern.quote(fence + ":" + event + ":") + "(" + valuePattern + ")$", Pattern.MULTILINE);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         while (System.nanoTime() < deadline) {
             if (Files.isRegularFile(log)) {
                 var match = pattern.matcher(new String(Files.readAllBytes(log), StandardCharsets.UTF_8));
-                if (match.find()) return Long.parseLong(match.group(1));
+                if (match.find()) return match.group(1);
             }
             if (!process.isAlive()) break;
             Thread.sleep(50);

@@ -40,7 +40,8 @@ public final class LocalActualViewingDubboAuthority {
             fixture.setupSigning();
             fixture.insert(12);
             boolean appointment = "appointment".equals(args[3]);
-            var registration = appointment ? null : fixture.startTradeRehearsal();
+            boolean startedAfterViewing = "inquiry".equals(args[3]);
+            JsonNode registration = appointment || startedAfterViewing ? null : fixture.startTradeRehearsal();
             var authorization = new ListingAuthorizationProperties();
             authorization.setAuthorityPublicKeys(Map.of("f", args[0]));
             var caller = new ListingRagProperties.TrustedCaller();
@@ -87,6 +88,15 @@ public final class LocalActualViewingDubboAuthority {
                         signal(args[2], "seeded", 1);
                         continue;
                     }
+                    if (startedAfterViewing && command.startsWith("start-signing:")) {
+                        if (registration != null) throw new IllegalStateException("Signing already registered");
+                        String[] viewing = command.split(":", -1);
+                        if (viewing.length != 4) throw new IllegalArgumentException("Missing actual-viewing facts");
+                        registration = fixture.startViewingTradeRehearsal(Long.parseLong(viewing[1]),
+                                Long.parseLong(viewing[2]), java.time.Instant.ofEpochMilli(Long.parseLong(viewing[3])));
+                        signal(args[2], "started", registration.path("signingId").asText());
+                        continue;
+                    }
                     switch (command) {
                         case "revoke" -> {
                             if (!appointment) throw new IllegalStateException("Not an appointment fixture");
@@ -94,14 +104,23 @@ public final class LocalActualViewingDubboAuthority {
                             signal(args[2], "revoked", 1);
                         }
                         case "approve" -> {
-                            if (approved != null) throw new IllegalStateException("Fixture already approved");
+                            if (registration == null || approved != null) {
+                                throw new IllegalStateException("Approval requires one pending signing");
+                            }
                             approved = fixture.approveTradeRehearsal(registration);
                             signal(args[2], "approved", fixture.jdbc.queryForObject(
                                     "SELECT approved_ms FROM listing_signing_approval WHERE listing_id=11", Long.class));
                         }
                         case "transfer" -> {
-                            fixture.completeTradeRehearsal(registration, approved);
-                            signal(args[2], "transferred", 1);
+                            if (approved == null) throw new IllegalStateException("Transfer requires approval");
+                            if (startedAfterViewing) {
+                                var transferredAt = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+                                var completed = fixture.completeTradeRehearsal(registration, approved, transferredAt.toString());
+                                signal(args[2], "transferred", completed.path("completionId").asText());
+                            } else {
+                                fixture.completeTradeRehearsal(registration, approved);
+                                signal(args[2], "transferred", 1);
+                            }
                         }
                         case "stop" -> { return; }
                         default -> throw new IllegalArgumentException("Unknown fixture operation");
@@ -136,7 +155,11 @@ public final class LocalActualViewingDubboAuthority {
     }
 
     private static void signal(String fence, String event, long value) {
-        System.out.printf("%s:%s:%d%n", fence, event, value);
+        signal(fence, event, Long.toString(value));
+    }
+
+    private static void signal(String fence, String event, String value) {
+        System.out.printf("%s:%s:%s%n", fence, event, value);
         System.out.flush();
     }
 }
