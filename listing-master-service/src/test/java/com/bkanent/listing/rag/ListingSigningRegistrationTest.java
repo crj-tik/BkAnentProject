@@ -75,6 +75,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private static final List<String> REVIEW = List.of(ListingSigningCurrentVersionService.REVIEW_READ);
     private final ListingTransferReviewScopeProperties transferScope = new ListingTransferReviewScopeProperties();
     private static final List<String> TRANSFER_REVIEW = List.of(ListingTransferCompletionService.READ);
+    private static final List<String> TERMINATE = List.of(ListingTransferCompletionService.READ, ListingTransferCompletionService.TERMINATE);
     private static final List<String> TRANSFER_RETURN = List.of(ListingTransferCompletionService.READ, ListingTransferCompletionService.RETURN);
     private static final List<String> TRANSFER_CONFIRM = List.of(ListingTransferCompletionService.READ, ListingTransferCompletionService.CONFIRM);
     private static final List<String> TRANSFER = List.of(ListingTransferEvidenceService.OPERATION);
@@ -87,8 +88,8 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     @BeforeEach
     void setupSigning() {
         insert(11);
-        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "temporary_appointment", "appointment_cancellation", "signing_approval", "transfer_submission", "transfer_completion", "transfer_return")) {
-            var date = "transfer_return".equals(name) ? "20261210" : "20261209";
+        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "temporary_appointment", "appointment_cancellation", "signing_approval", "transfer_submission", "transfer_completion", "transfer_return", "transfer_termination")) {
+            var date = name.equals("transfer_return") || name.equals("transfer_termination") ? "20261210" : "20261209";
             var migration = Path.of("sql/migrations/" + date + "_listing_" + name + ".sql");
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
@@ -1365,6 +1366,104 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void terminationReleasesOnlyItsHoldAndPreservesApprovalIntervalAndEvidence() throws Exception {
+        var registration = submit("terminate-first", 9);
+        var approval = confirmSigning(registration, "terminate-first-approve");
+        authorizeTransferReviewer(registration);
+        signing.perform(transfer(registration, approval, "termination-proof", 0, "synthetic private material", "",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var current = transferReview(registration);
+        signing.perform(terminateTransfer(registration, approval, "terminate", "withdrawn", "774", true, TERMINATE))
+                .andExpect(status().isForbidden());
+        transferScope.setTerminationEnabled(true);
+        transferScope.setCompletionEnabled(true);
+        signing.perform(terminateTransfer(registration, approval, "terminate", "withdrawn", "775", true, TERMINATE))
+                .andExpect(status().isForbidden());
+        signing.perform(terminateTransfer(registration, approval, "terminate", "   ", "774", true, TERMINATE))
+                .andExpect(status().isBadRequest());
+        var wrong = (com.fasterxml.jackson.databind.node.ObjectNode) approval.deepCopy();
+        wrong.put("holdId", WRONG);
+        signing.perform(terminateTransfer(registration, wrong, "wrong-slot", "withdrawn", "774", true, TERMINATE))
+                .andExpect(status().isConflict());
+        long approvedMs = jdbc.queryForObject("SELECT approved_ms FROM listing_signing_approval", Long.class);
+        var receipt = accepted(signing.perform(terminateTransfer(registration, approval, "terminate", "withdrawn", "774", true, TERMINATE))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals("TERMINATED_BEFORE_COMPLETION", receipt.path("originalStatus").asText());
+        assertEquals(approval.path("holdId"), receipt.path("releasedHoldId"));
+        var projection = current(registration, OPS, false, "123");
+        assertEquals(receipt.path("terminationId"), projection.at("/termination/terminationId"));
+        assertEquals("withdrawn", projection.at("/termination/reason").asText());
+        assertFalse(projection.path("primaryHoldActive").asBoolean());
+        signing.perform(currentRequest(registration, OPS, false, "444", 11L, 41L)).andExpect(status().isForbidden());
+        assertEquals("CANCELLED", jdbc.queryForObject("SELECT status FROM listing_signing_registration", String.class));
+        assertEquals(0, count("primary_hold"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_approval"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        assertEquals(0, completionCount());
+        signing.perform(completeTransfer(registration, current, "stale-complete", "checked", "774", true, TRANSFER_CONFIRM))
+                .andExpect(status().isConflict());
+        var eligibility = new com.bkanent.listing.service.ListingActualViewingEligibility(jdbc);
+        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
+                assertThrows(com.bkanent.common.rag.RagException.class, () -> eligibility.check(11, approvedMs)).code());
+        assertEquals("ON_SALE_AT_CHECK", eligibility.check(11, approvedMs - 1).disposition().name());
+        long terminatedMs = jdbc.queryForObject("SELECT terminated_ms FROM listing_transfer_termination", Long.class);
+        assertEquals("ON_SALE_AT_CHECK", eligibility.check(11, terminatedMs).disposition().name());
+        assertEquals(List.of(11L), buyerIds()); // Listing still satisfies its independent ON_SALE qualification.
+        var next = submit("terminate-next", 10);
+        assertNotEquals(registration.path("holdId"), next.path("holdId"));
+        assertEquals(receipt, accepted(signing.perform(terminateTransfer(registration, approval, "terminate", "withdrawn",
+                "774", true, TERMINATE)).andExpect(status().isOk()).andReturn()));
+        signing.perform(terminateTransfer(registration, approval, "terminate", "different", "774", true, TERMINATE))
+                .andExpect(status().isConflict());
+        assertEquals(next.path("holdId").asText(), jdbc.queryForObject(
+                "SELECT hold_id FROM listing_signing_primary_hold WHERE listing_id=11", String.class));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_termination"));
+        transferScope.setGrants(List.of());
+        signing.perform(terminateTransfer(registration, approval, "terminate", "withdrawn", "774", true, TERMINATE))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void approvedTransferAndTerminationCompeteUnderOneListingLock() throws Exception {
+        var registration = submit("terminate-race", 9);
+        var approval = confirmSigning(registration, "terminate-race-approval");
+        authorizeTransferReviewer(registration);
+        transferScope.setTerminationEnabled(true);
+        transferScope.setCompletionEnabled(true);
+        signing.perform(transfer(registration, approval, "terminate-race-proof", 0, "synthetic proof", "",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var current = transferReview(registration);
+        var gate = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var terminate = pool.submit(() -> {
+                gate.await(5, TimeUnit.SECONDS);
+                return signing.perform(terminateTransfer(registration, approval, "racing-terminal", "withdrawn", "774", true,
+                        TERMINATE)).andReturn().getResponse().getStatus();
+            });
+            var approve = pool.submit(() -> {
+                gate.await(5, TimeUnit.SECONDS);
+                return signing.perform(completeTransfer(registration, current, "racing-complete", "approved", "774", true,
+                        TRANSFER_CONFIRM)).andReturn().getResponse().getStatus();
+            });
+            assertEquals(java.util.Set.of(200, 409), java.util.Set.of(terminate.get(10, TimeUnit.SECONDS), approve.get(10, TimeUnit.SECONDS)));
+            assertEquals(1, completionCount() + value("SELECT COUNT(*) FROM listing_transfer_termination"));
+            assertEquals(completionCount(), count("primary_hold"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder terminateTransfer(JsonNode registration,
+            JsonNode approval, String request, String reason, String actor, boolean admin, List<String> operations) throws Exception {
+        var body = json.writeValueAsBytes(Map.of("requestId", request, "approvalId", approval.path("approvalId").asText(),
+                "holdId", approval.path("holdId").asText(), "registrationRevision", approval.path("registrationRevision").asLong(),
+                "reason", reason));
+        return signedAs(body, operations, Map.of("BROKER", 41L), decisionPath(registration, "transfer-review/terminate"),
+                admin, actor, HttpMethod.POST);
     }
 
     private void authorizeTransferReviewer(JsonNode registration) {

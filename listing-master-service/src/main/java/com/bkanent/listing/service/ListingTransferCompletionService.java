@@ -23,6 +23,7 @@ public class ListingTransferCompletionService {
     public static final String READ = "listing.transfer.evidence.review.read";
     public static final String CONFIRM = "listing.transfer.complete";
     public static final String RETURN = "listing.transfer.evidence.return";
+    public static final String TERMINATE = "listing.transfer.terminate";
     private static final String COMPLETED = "TRANSFER_COMPLETED";
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
@@ -135,6 +136,64 @@ public class ListingTransferCompletionService {
         }));
     }
 
+    public TerminationReceipt terminate(long listing, UUID signing, Termination in) {
+        authorizeTermination();
+        if (listing <= 0 || signing == null || in == null || in.approvalId() == null || in.holdId() == null
+                || in.registrationRevision() == null || in.registrationRevision() <= 0
+                || in.registrationRevision() == Long.MAX_VALUE || in.requestId() == null
+                || !in.requestId().matches("[A-Za-z0-9._:-]{1,96}")
+                || in.reason() == null || in.reason().isBlank() || in.reason().length() > 600) throw invalid();
+        String id = signing.toString();
+        String approval = in.approvalId().toString();
+        String hold = in.holdId().toString();
+        String reason = in.reason().strip();
+        long revision = in.registrationRevision();
+        byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n", "listing-transfer-terminate:v1",
+                Long.toString(listing), id, approval, hold, Long.toString(revision), reason).getBytes(StandardCharsets.UTF_8)));
+        return Objects.requireNonNull(transaction.execute(tx -> {
+            long actor = lockAndAuthorize(listing, signing);
+            authorizeTermination();
+            var receipts = jdbc.query("""
+                    SELECT termination_id,listing_id,signing_id,approval_id,released_hold_id,revision_after,
+                           actor_user_id,reason,terminated_ms,request_hash
+                    FROM listing_transfer_termination WHERE actor_user_id=? AND request_id=?
+                    """, (r, n) -> {
+                        if (!MessageDigest.isEqual(hash, r.getBytes(10))) throw conflict();
+                        return new TerminationReceipt(r.getString(1), r.getLong(2), r.getString(3), r.getString(4),
+                                r.getString(5), r.getLong(6), r.getLong(7), r.getString(8), Instant.ofEpochMilli(r.getLong(9)),
+                                "TERMINATED_BEFORE_COMPLETION");
+                    }, actor, in.requestId());
+            if (!receipts.isEmpty()) return receipts.get(0);
+
+            var active = evidence.currentUnderListingLock(listing, id);
+            if ("CONFIRMED".equals(active.status()) || !approval.equals(active.approvalId())
+                    || !hold.equals(active.holdId()) || revision != active.registrationRevision()) throw conflict();
+
+            int changed = jdbc.update("""
+                    UPDATE listing_signing_registration SET status='CANCELLED', registration_revision=?
+                    WHERE signing_id=? AND initial_hold_id=? AND registration_revision=? AND status='APPROVED'
+                    """, revision + 1, id, hold, revision);
+            if (changed != 1) throw conflict();
+            int released = jdbc.update("""
+                    DELETE FROM listing_signing_primary_hold WHERE listing_id=? AND signing_id=? AND hold_id=?
+                    """, listing, id, hold);
+            if (released != 1) throw conflict();
+            String key = UUID.randomUUID().toString();
+            long now = System.currentTimeMillis();
+            try {
+                jdbc.update("""
+                        INSERT INTO listing_transfer_termination(termination_id,listing_id,signing_id,approval_id,
+                            released_hold_id,revision_before,revision_after,actor_user_id,request_id,request_hash,reason,terminated_ms)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                        """, key, listing, id, approval, hold, revision, revision + 1, actor, in.requestId(), hash, reason, now);
+            } catch (DuplicateKeyException race) {
+                throw conflict();
+            }
+            return new TerminationReceipt(key, listing, id, approval, hold, revision + 1, actor, reason,
+                    Instant.ofEpochMilli(now), "TERMINATED_BEFORE_COMPLETION");
+        }));
+    }
+
     private static void validate(long listing, UUID signing, Decision in) {
         if (listing <= 0 || signing == null || in == null || in.approvalId() == null || in.holdId() == null
                 || in.submissionId() == null || in.evidenceRevision() == null || in.evidenceRevision() < 1
@@ -174,6 +233,12 @@ public class ListingTransferCompletionService {
         if (!scope.isReturnEnabled()) throw denied();
     }
 
+    private void authorizeTermination() {
+        reviewer();
+        AuthzRequestScope.requireOperation(TERMINATE);
+        if (!scope.isTerminationEnabled()) throw denied();
+    }
+
     private static long reviewer() {
         AuthzRequestScope.requireOperation(READ);
         if (!AuthzRequestScope.businessAdmin()) throw denied();
@@ -185,6 +250,10 @@ public class ListingTransferCompletionService {
 
     public record Decision(String requestId, UUID approvalId, UUID holdId, Long registrationRevision, UUID submissionId,
                            Long evidenceRevision, String contentDigest, String reason) { }
+    public record Termination(String requestId, UUID approvalId, UUID holdId, Long registrationRevision, String reason) { }
+    public record TerminationReceipt(String terminationId, long listingId, String signingId, String approvalId,
+                                     String releasedHoldId, long registrationRevision, long terminatedByUserId,
+                                     String reason, Instant terminatedAt, String originalStatus) { }
     public record ReturnReceipt(String returnId, long listingId, String signingId, String submissionId, long evidenceRevision,
                                 long returnedByUserId, String reason, Instant returnedAt, String originalStatus) { }
     public record Receipt(String completionId, long listingId, String signingId, String submissionId, long evidenceRevision,

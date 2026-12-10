@@ -181,6 +181,10 @@ if [ -n "$baseline" ] && grep -Fxq 'listing-primary-signing-20261209-v1' <<<"$ex
     if $completion_probe && grep -Fxq 'listing-transfer-return-authorization-20261210-v1' <<<"$expected"; then
         return_probe=true
     fi
+    termination_probe=false
+    if $approval_probe && grep -Fxq 'listing-transfer-termination-authorization-20261210-v1' <<<"$expected"; then
+        termination_probe=true
+    fi
     primary_slot="$(
     {
         cat <<'SQL'
@@ -325,6 +329,28 @@ JOIN bk_listing.listing_signing_primary_hold h ON h.listing_id=a.listing_id AND 
 WHERE a.listing_id=@slot_listing AND a.facts_revision=3 AND r.status='APPROVED';
 SQL
         fi
+        if $termination_probe; then
+            cat <<'SQL'
+SAVEPOINT before_termination;
+INSERT INTO bk_listing.listing_transfer_termination(termination_id,listing_id,signing_id,approval_id,released_hold_id,
+    revision_before,revision_after,actor_user_id,request_id,request_hash,reason,terminated_ms)
+SELECT UUID(),a.listing_id,a.signing_id,a.approval_id,a.hold_id,a.revision_after,a.revision_after+1,
+    774,UUID(),UNHEX(SHA2('synthetic termination',256)),'synthetic termination',14
+FROM bk_listing.listing_signing_approval a WHERE a.listing_id=@slot_listing;
+UPDATE bk_listing.listing_signing_registration SET status='CANCELLED', registration_revision=5
+WHERE signing_id=@revised_signing AND initial_hold_id=@revised_hold AND registration_revision=4 AND status='APPROVED';
+DELETE FROM bk_listing.listing_signing_primary_hold
+WHERE listing_id=@slot_listing AND signing_id=@revised_signing AND hold_id=@revised_hold;
+SET @termination_check=(
+    SELECT COUNT(*) FROM bk_listing.listing_transfer_termination t
+    JOIN bk_listing.listing_signing_registration r ON r.signing_id=t.signing_id AND r.registration_revision=t.revision_after
+    JOIN bk_listing.listing_signing_approval a ON a.approval_id=t.approval_id AND a.hold_id=t.released_hold_id
+    WHERE t.listing_id=@slot_listing AND r.status='CANCELLED'
+    AND NOT EXISTS (SELECT 1 FROM bk_listing.listing_signing_primary_hold h WHERE h.listing_id=t.listing_id)
+);
+ROLLBACK TO SAVEPOINT before_termination;
+SQL
+        fi
         if $transfer_probe; then
             cat <<'SQL'
 INSERT INTO bk_listing.listing_transfer_submission(submission_id,listing_id,signing_id,approval_id,hold_id,signing_revision,
@@ -415,6 +441,13 @@ SELECT COUNT(*) FROM bk_listing.listing_transfer_return WHERE listing_id=@slot_l
 SELECT COUNT(*) FROM bk_auth.auth_role_permission WHERE permission_code='listing.transfer.evidence.return';
 SQL
         fi
+        if $termination_probe; then
+            cat <<'SQL'
+SELECT @termination_check;
+SELECT COUNT(*) FROM bk_listing.listing_transfer_termination WHERE listing_id=@slot_listing;
+SELECT COUNT(*) FROM bk_auth.auth_role_permission WHERE permission_code='listing.transfer.terminate';
+SQL
+        fi
     } | isolated_mysql
 )"
     expected_primary_slot="$(printf '0\n1\n0')"
@@ -442,12 +475,18 @@ SQL
     if $return_probe; then
         expected_primary_slot="$expected_primary_slot"$(printf '\n1\n0\n0')
     fi
+    if $termination_probe; then
+        expected_primary_slot="$expected_primary_slot"$(printf '\n1\n0\n0')
+    fi
     if [ "$primary_slot" != "$expected_primary_slot" ]; then
         echo 'MySQL primary signing guard, exact cancellation, or rollback did not hold' >&2
         exit 1
     fi
     if $return_probe; then
         printf '%s\n' 'Verified transfer evidence return, later-version completion, unchanged hold and no default grant.'
+    fi
+    if $termination_probe; then
+        printf '%s\n' 'Verified pre-completion termination keeps approval history, releases the exact hold and grants nothing by default.'
     fi
     printf '%s\n' 'Verified MySQL one primary signing slot across buyers and synthetic rollback.'
     if $cancel_probe; then

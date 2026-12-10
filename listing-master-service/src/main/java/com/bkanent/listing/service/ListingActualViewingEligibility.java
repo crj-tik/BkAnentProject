@@ -20,13 +20,14 @@ public final class ListingActualViewingEligibility {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT);
         }
         // In one read, bind the active approved registration and its exact approval to this property and hold.
-        var rows = read(listingId);
+        var rows = read(listingId, occurredMs);
         if (rows.isEmpty()) throw new RagException(RagErrorCode.FORBIDDEN);
         var row = rows.get(0);
         if (rows.size() != 1 || row.listingVersion() == null || row.listingVersion() < 0
                 || row.hasHold() && row.signingStatus() == null) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
+        if (row.inTerminatedApproval()) throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
         Disposition disposition;
         if ("APPROVED".equals(row.signingStatus())) {
             if (row.approvedMs() == null || row.approvedMs() <= 0) {
@@ -49,14 +50,31 @@ public final class ListingActualViewingEligibility {
         return new Result(listingId, row.listingVersion(), occurredMs, disposition);
     }
 
-    private java.util.List<Reading> read(long listingId) {
+    private java.util.List<Reading> read(long listingId, long occurredMs) {
         try {
             return jdbc.query("""
                     SELECT l.status,l.version,h.hold_id,
                         CASE WHEN d.draft_id IS NOT NULL THEN r.status END, a.approved_ms,
-                        CASE WHEN EXISTS (SELECT 1 FROM listing_signing_approval previous_approval WHERE previous_approval.listing_id=l.id)
-                                  OR EXISTS (SELECT 1 FROM listing_transfer_completion closed WHERE closed.listing_id=l.id)
-                             THEN 1 ELSE 0 END AS has_history
+                        CASE WHEN EXISTS (
+                            SELECT 1 FROM listing_signing_approval previous_approval WHERE previous_approval.listing_id=l.id
+                            AND NOT EXISTS (
+                                SELECT 1 FROM listing_transfer_termination t
+                                JOIN listing_signing_registration ended
+                                    ON ended.signing_id=t.signing_id AND ended.initial_hold_id=t.released_hold_id
+                                    AND ended.status='CANCELLED' AND ended.registration_revision=t.revision_after
+                                WHERE t.approval_id=previous_approval.approval_id AND t.listing_id=l.id
+                                    AND t.signing_id=previous_approval.signing_id AND t.released_hold_id=previous_approval.hold_id
+                                    AND t.revision_before=previous_approval.revision_after
+                                    AND t.terminated_ms>=previous_approval.approved_ms))
+                            OR EXISTS (SELECT 1 FROM listing_transfer_completion closed WHERE closed.listing_id=l.id)
+                            THEN 1 ELSE 0 END AS has_history,
+                        CASE WHEN EXISTS (
+                            SELECT 1 FROM listing_transfer_termination t
+                            JOIN listing_signing_approval past ON past.approval_id=t.approval_id AND past.listing_id=t.listing_id
+                                AND past.signing_id=t.signing_id AND past.hold_id=t.released_hold_id
+                                AND past.revision_after=t.revision_before
+                            WHERE t.listing_id=l.id AND ?>=past.approved_ms AND ?<t.terminated_ms)
+                            THEN 1 ELSE 0 END AS in_terminated_approval
                     FROM listing_info l
                     LEFT JOIN listing_signing_primary_hold h ON h.listing_id=l.id
                     LEFT JOIN listing_signing_registration r ON r.signing_id=h.signing_id AND r.initial_hold_id=h.hold_id
@@ -65,7 +83,8 @@ public final class ListingActualViewingEligibility {
                         AND a.hold_id=h.hold_id AND a.revision_after=r.registration_revision
                     WHERE l.id=? AND l.deleted=0
                     """, (r, n) -> new Reading(r.getString(1), r.getObject(2, Long.class), r.getString(3) != null,
-                    r.getString(4), r.getObject(5, Long.class), r.getInt(6) != 0), listingId);
+                    r.getString(4), r.getObject(5, Long.class), r.getInt(6) != 0, r.getInt(7) != 0),
+                    occurredMs, occurredMs, listingId);
         } catch (DataAccessException unavailable) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
@@ -74,5 +93,5 @@ public final class ListingActualViewingEligibility {
     public enum Disposition { ON_SALE_AT_CHECK, BEFORE_SIGNING_APPROVAL }
     public record Result(long listingId, long listingVersion, long occurredMs, Disposition disposition) { }
     private record Reading(String listingStatus, Long listingVersion, boolean hasHold, String signingStatus,
-                           Long approvedMs, boolean hasHistory) { }
+                           Long approvedMs, boolean hasHistory, boolean inTerminatedApproval) { }
 }

@@ -22,6 +22,14 @@ public class ListingTransferCompletionController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.review(listing, signing)));
     }
 
+    @PostMapping("/terminate")
+    public ResponseEntity<ApiResponse<ListingTransferCompletionService.TerminationReceipt>> terminate(
+            @PathVariable(name = "id") long listing, @PathVariable(name = "signingId") UUID signing,
+            @RequestBody ListingTransferCompletionService.Termination command) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(service.terminate(listing, signing, command)));
+    }
+
     @PostMapping("/return")
     public ResponseEntity<ApiResponse<ListingTransferCompletionService.ReturnReceipt>> returnEvidence(
             @PathVariable(name = "id") long listing, @PathVariable(name = "signingId") UUID signing,

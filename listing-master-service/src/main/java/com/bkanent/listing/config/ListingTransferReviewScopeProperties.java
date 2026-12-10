@@ -12,12 +12,15 @@ import java.util.UUID;
 public class ListingTransferReviewScopeProperties {
     private volatile boolean completionEnabled;
     private volatile boolean returnEnabled;
+    private volatile boolean terminationEnabled;
     private volatile List<Grant> grants = List.of();
 
     public boolean isCompletionEnabled() { return completionEnabled; }
     public void setCompletionEnabled(boolean enabled) { completionEnabled = enabled; }
     public boolean isReturnEnabled() { return returnEnabled; }
     public void setReturnEnabled(boolean enabled) { returnEnabled = enabled; }
+    public boolean isTerminationEnabled() { return terminationEnabled; }
+    public void setTerminationEnabled(boolean enabled) { terminationEnabled = enabled; }
     public List<Grant> getGrants() { return grants; }
 
     public void setGrants(List<Grant> values) {
