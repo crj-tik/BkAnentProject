@@ -78,7 +78,11 @@ public class ListingSigningCurrentVersionService {
             """;
 
     boolean canReview(long listing, UUID signing, LockedListing owner) {
-        if (canReviewLegacy(listing, owner)) return true;
+        return canReviewLegacy(listing, owner) || canReviewCompany(listing, signing);
+    }
+
+    // 专项写操作先各自校验动作权限，再按冻结公司和当前归属核对确切签约。
+    boolean canReviewCompany(long listing, UUID signing) {
         Long company = queueCompany();
         return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + QUEUE_SCOPE
                 + " AND l.id=? AND r.signing_id=?)", Boolean.class, company, AuthzRequestScope.actorId(), listing, signing.toString()));

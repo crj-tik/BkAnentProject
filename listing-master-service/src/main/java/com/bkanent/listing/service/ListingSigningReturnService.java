@@ -18,50 +18,57 @@ import static com.bkanent.listing.service.ListingSigningRevisionJournal.*;
 @Service
 public class ListingSigningReturnService {
     public static final String OPERATION = "listing.signing.return";
-    private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final ListingSigningReturnScopeProperties scope;
+    private final ListingSigningCurrentVersionService versions;
     private final ListingSigningRevisionJournal journal;
 
-    public ListingSigningReturnService(JdbcTemplate jdbc, PlatformTransactionManager tx, ListingSigningReturnScopeProperties scope) {
-        this.jdbc = jdbc;
+    public ListingSigningReturnService(JdbcTemplate jdbc, PlatformTransactionManager tx,
+                                       ListingSigningReturnScopeProperties scope, ListingSigningCurrentVersionService versions) {
         this.transaction = new TransactionTemplate(tx);
         this.scope = scope;
+        this.versions = versions;
         this.journal = new ListingSigningRevisionJournal(jdbc);
     }
 
     public RevisionReceipt sendBack(long listing, UUID signing, Decision in) {
-        requireAdmin();
+        requireAction();
         if (in == null) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         String reason = reason(listing, signing, in.holdId(), in.expectedRegistrationRevision(), in.requestId(), in.reason());
         long expected = in.expectedRegistrationRevision();
         byte[] hash = hash(RETURN, listing, signing, in.holdId(), expected, null, reason);
         return Objects.requireNonNull(transaction.execute(tx -> {
-            var rows = jdbc.query("SELECT owner_user_id,broker_id FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE",
-                    (r, n) -> new Ownership(r.getObject(1, Long.class), r.getObject(2, Long.class)), listing);
-            long actor = requireAdmin();
-            if (rows.size() != 1) throw denied();
-            var owner = rows.get(0);
-            boolean authorized = scope.getGrants().stream().anyMatch(g -> g.reviewerUserId() == actor && g.listingId() == listing
-                    && (owner.user() != null ? owner.user().equals(g.expectedOwnerUserId())
-                    : owner.broker() != null && owner.broker().equals(g.expectedLegacyBrokerId())));
-            if (!authorized) throw denied();
+            var owner = versions.lockListing(listing);
+            long actor = authorizeLocked(listing, signing, owner);
+            // 重试也要先核权限；首次退回只接受当前待审版本，保留原主位给经纪人补正。
             var previous = journal.replay(actor, RETURN, in.requestId(), hash);
             if (previous != null) return previous;
             String id = signing.toString();
             String hold = in.holdId().toString();
             journal.advance(listing, id, hold, expected, PENDING, CORRECTION);
-            return journal.append(listing, id, hold, actor, RETURN, in.requestId(), hash, reason, expected, Facts.none());
+            var result = journal.append(listing, id, hold, actor, RETURN, in.requestId(), hash, reason, expected, Facts.none());
+            authorizeLocked(listing, signing, owner);
+            return result;
         }));
     }
 
-    private static long requireAdmin() {
+    private long authorizeLocked(long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
+        requireAction();
+        long actor = AuthzRequestScope.actorId();
+        if (versions.canReviewCompany(listing, signing)) return actor;
+        // 旧管理员仍需本动作的逐房授权，不能借用批准权限或其他专项的范围。
+        if (AuthzRequestScope.businessAdmin() && scope.getGrants().stream().anyMatch(g ->
+                g.reviewerUserId() == actor && g.listingId() == listing
+                && (owner.user() != null ? owner.user().equals(g.expectedOwnerUserId())
+                : owner.broker() != null && owner.broker().equals(g.expectedLegacyBrokerId())))) return actor;
+        throw denied();
+    }
+
+    private void requireAction() {
         AuthzRequestScope.requireOperation(OPERATION);
-        if (!AuthzRequestScope.businessAdmin()) throw denied();
-        return AuthzRequestScope.actorId();
+        if (!AuthzRequestScope.businessAdmin() && versions.queueCompany() == null) throw denied();
     }
 
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
     public record Decision(String requestId, UUID holdId, Long expectedRegistrationRevision, String reason) { }
-    private record Ownership(Long user, Long broker) { }
 }

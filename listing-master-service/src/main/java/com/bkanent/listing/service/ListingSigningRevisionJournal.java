@@ -58,7 +58,7 @@ final class ListingSigningRevisionJournal {
     }
 
     void advance(long listing, String signing, String hold, long expected, String before, String after) {
-        // Listing row already locked. Check both original and active slot before accepting any new decision.
+        // 已锁房源；原主位和当前主位都必须匹配，才允许推进版本。
         int updated = jdbc.update("""
                 UPDATE listing_signing_registration SET status=?, registration_revision=?
                 WHERE signing_id=? AND initial_hold_id=? AND registration_revision=? AND status=?

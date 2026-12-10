@@ -103,12 +103,12 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var registration = new ListingSigningRegistrationService(jdbc, tx.getTransactionManager(), precheck);
         var controller = new ListingSigningRegistrationController(registration);
         returnScope.setGrants(List.of(new ListingSigningReturnScopeProperties.ScopeGrant(776, 11, 123L, null)));
-        var cancellation = new ListingSigningCancellationController(
-                new ListingSigningCancellationService(jdbc, tx.getTransactionManager(), cancelScope));
-        var revisions = new ListingSigningRevisionController(
-                new ListingSigningReturnService(jdbc, tx.getTransactionManager(), returnScope), registration);
-        reviewScope.setGrants(List.of(new ListingSigningReviewScopeProperties.ScopeGrant(775, 11, 123L, null)));
         var versions = new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope);
+        var cancellation = new ListingSigningCancellationController(
+                new ListingSigningCancellationService(jdbc, tx.getTransactionManager(), cancelScope, versions));
+        var revisions = new ListingSigningRevisionController(
+                new ListingSigningReturnService(jdbc, tx.getTransactionManager(), returnScope, versions), registration);
+        reviewScope.setGrants(List.of(new ListingSigningReviewScopeProperties.ScopeGrant(775, 11, 123L, null)));
         var currentVersion = new ListingSigningCurrentVersionController(versions);
         var approval = new ListingSigningApprovalController(
                 new ListingSigningApprovalService(jdbc, tx.getTransactionManager(), reviewScope, versions));
@@ -1203,6 +1203,91 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         reviewScope.setQueueCompanyIds(java.util.Set.of(102L));
         signing.perform(signedAs(body, APPROVE, reviewer, approve, false, "775", HttpMethod.POST)).andExpect(status().isForbidden());
         assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_approval"));
+    }
+
+    @Test
+    void companySigningReturnKeepsHoldAndOnlyCorrectedVersionReentersQueue() throws Exception {
+        var original = submitForCompany("company-return");
+        var reviewer = Map.of("COMPANY", 101L, "STORE", 82L);
+        var ops = List.of(REVIEW.get(0), RETURN.get(0));
+        returnScope.setGrants(List.of());
+        signing.perform(companyDecision(original, "return", "blocked", 1, ops, reviewer, "775"))
+                .andExpect(status().isForbidden());
+        reviewScope.setQueueCompanyIds(java.util.Set.of(101L, 102L));
+        signing.perform(companyDecision(original, "return", "wrong-company", 1, ops, Map.of("COMPANY", 102L), "775"))
+                .andExpect(status().isForbidden());
+        signing.perform(companyDecision(original, "return", "self", 1, ops, reviewer, "123"))
+                .andExpect(status().isForbidden());
+        signing.perform(companyDecision(original, "return", "missing-read", 1, RETURN, reviewer, "775"))
+                .andExpect(status().isForbidden());
+        signing.perform(companyDecision(original, "return", "wrong-action", 1, APPROVE, reviewer, "775"))
+                .andExpect(status().isForbidden());
+        var result = accepted(signing.perform(companyDecision(original, "return", "original-return", 1, ops, reviewer, "775"))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(2, result.path("registrationRevision").asInt());
+        assertEquals(original.path("holdId").asText(), jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold", String.class));
+        assertEquals(0, companySigningQueue(reviewer).size());
+        signing.perform(resubmitRequest(original, "corrected", 2, "330.25", "123")).andExpect(status().isOk());
+        assertEquals(3, companySigningQueue(reviewer).get(0).path("registrationRevision").asInt());
+        signing.perform(companyDecision(original, "return", "stale", 1, ops, reviewer, "775")).andExpect(status().isConflict());
+        assertEquals(result, accepted(signing.perform(companyDecision(original, "return", "original-return", 1, ops, reviewer, "775"))
+                .andExpect(status().isOk()).andReturn()));
+        reviewScope.setQueueCompanyIds(java.util.Set.of(102L));
+        signing.perform(companyDecision(original, "return", "original-return", 1, ops, reviewer, "775"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void companySigningCancellationReleasesOnlyItsOwnHoldAndChecksReplayScope() throws Exception {
+        var original = submitForCompany("company-cancel");
+        var reviewer = Map.of("COMPANY", 101L, "STORE", 82L);
+        var ops = List.of(REVIEW.get(0), CANCEL.get(0));
+        reviewScope.setQueueCompanyIds(java.util.Set.of(101L, 102L));
+        cancelScope.setGrants(List.of());
+        signing.perform(companyDecision(original, "cancel", "other-company", 1, ops, Map.of("COMPANY", 102L), "775"))
+                .andExpect(status().isForbidden());
+        signing.perform(companyDecision(original, "cancel", "self", 1, ops, reviewer, "123"))
+                .andExpect(status().isForbidden());
+        signing.perform(companyDecision(original, "cancel", "no-cancel", 1, APPROVE, reviewer, "775"))
+                .andExpect(status().isForbidden());
+        signing.perform(companyDecision(original, "cancel", "stale", 2, ops, reviewer, "775"))
+                .andExpect(status().isConflict());
+        var receipt = accepted(signing.perform(companyDecision(original, "cancel", "original-cancel", 1, ops, reviewer, "775"))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(original.path("holdId"), receipt.path("releasedHoldId"));
+        assertEquals(0, count("primary_hold"));
+        assertEquals(0, companySigningQueue(reviewer).size());
+        var next = submitForCompany("company-next");
+        assertEquals(next.path("signingId"), companySigningQueue(reviewer).get(0).path("signingId"));
+        assertEquals(receipt, accepted(signing.perform(companyDecision(original, "cancel", "original-cancel", 1, ops, reviewer, "775"))
+                .andExpect(status().isOk()).andReturn()));
+        signing.perform(companyDecision(original, "cancel", "original-cancel", 1, REVIEW, reviewer, "775"))
+                .andExpect(status().isForbidden());
+        jdbc.update("UPDATE listing_info SET owner_customer_id=10001 WHERE id=11");
+        signing.perform(companyDecision(original, "cancel", "original-cancel", 1, ops, reviewer, "775"))
+                .andExpect(status().isForbidden());
+        assertEquals(next.path("holdId").asText(), jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold", String.class));
+        assertEquals(1, count("cancellation"));
+    }
+
+    private JsonNode submitForCompany(String seed) throws Exception {
+        String id = draft(seed + "-draft", 9);
+        var identity = Map.of("BROKER", 41L, "STORE", 81L, "COMPANY", 101L);
+        return accepted(signing.perform(signedAs(declaration(seed, "320.25").getBytes(StandardCharsets.UTF_8),
+                OPS, identity, DRAFT + "/" + id + "/submit", false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn());
+    }
+
+    private JsonNode companySigningQueue(Map<String, Long> reviewer) throws Exception {
+        return accepted(signing.perform(signedAs(new byte[0], REVIEW, reviewer, "/listings/signing-review/queue",
+                false, "775", HttpMethod.GET)).andExpect(status().isOk()).andReturn()).path("items");
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder companyDecision(JsonNode registration,
+            String action, String key, long revision, List<String> ops, Map<String, Long> identity, String actor) throws Exception {
+        byte[] body = json.writeValueAsBytes(Map.of("requestId", key, "holdId", registration.path("holdId").asText(),
+                "expectedRegistrationRevision", revision, "reason", "synthetic decision"));
+        return signedAs(body, ops, identity, decisionPath(registration, action), false, actor, HttpMethod.POST);
     }
 
     @Test

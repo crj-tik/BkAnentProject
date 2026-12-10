@@ -2875,4 +2875,12 @@
 
 **根因**：岗位能处理同公司申请，但不能仅凭一张历史凭据写当前主位。签约批准不是过户完成；既有逐房管理员路径只保留兼容，不扩大其他动作授权。
 
-**位置**：`ListingSigningRegistrationService`、`ListingSigningCurrentVersionService`、`ListingSigningApprovalService`、迁移 1750。关联 LR-255、LR-304、KI-354。退回、取消、过户另验。
+**位置**：`ListingSigningRegistrationService`、`ListingSigningCurrentVersionService`、`ListingSigningApprovalService`、迁移 1750。关联 LR-255、LR-304、KI-354。退回、取消见 LR-306；过户另验。
+
+## LR-306 签约退回保留本笔主位，取消只释放本笔主位
+
+**结论**：两个动作复用冻结公司、经纪人和房源当前业主绑定，不复用批准动作或逐房范围。队列路径仍须有签约读取权，并分别持 `listing.signing.return` 或 `listing.signing.cancel`。退回只推进当前待审版本，补正沿原主位重新入队；取消只作用于未批准版本，使用房源、签约及主位三者精确删除。重放在锁内先查当前权限，即使有旧回执也不得影响后来签约。
+
+**根因**：专项分派不等于整域管理员；退回是更正，不是让出房源。已批准后的终止属于另一流程，不能由未批准取消入口处理。
+
+**位置**：`ListingSigningCurrentVersionService`、`ListingSigningReturnService`、`ListingSigningCancellationService`；关联 LR-305、KI-354。不新增数据库迁移。

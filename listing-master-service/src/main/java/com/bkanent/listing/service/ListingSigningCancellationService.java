@@ -24,16 +24,19 @@ public class ListingSigningCancellationService {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final ListingSigningCancellationScopeProperties scope;
+    private final ListingSigningCurrentVersionService versions;
 
     public ListingSigningCancellationService(JdbcTemplate jdbc, PlatformTransactionManager tx,
-                                             ListingSigningCancellationScopeProperties scope) {
+                                             ListingSigningCancellationScopeProperties scope,
+                                             ListingSigningCurrentVersionService versions) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(tx);
         this.scope = scope;
+        this.versions = versions;
     }
 
     public Receipt cancel(long listingId, UUID signingId, Decision input) {
-        requireAdmin();
+        requireAction();
         if (listingId <= 0 || signingId == null || input == null || input.holdId() == null
                 || input.expectedRegistrationRevision() == null || input.expectedRegistrationRevision() <= 0
                 || input.expectedRegistrationRevision() == Long.MAX_VALUE
@@ -49,18 +52,20 @@ public class ListingSigningCancellationService {
                 ("listing-signing-cancel:v1\n" + listingId + "\n" + signing + "\n" + hold + "\n" + expected + "\n" + reason)
                         .getBytes(StandardCharsets.UTF_8)));
         return Objects.requireNonNull(transaction.execute(tx -> {
-            long actor = lockAndAuthorize(listingId);
+            var owner = versions.lockListing(listingId);
+            long actor = authorizeLocked(listingId, signingId, owner);
             var previous = jdbc.query("""
                     SELECT cancellation_id,listing_id,signing_id,released_hold_id,revision_after,cancelled_ms,request_hash
                     FROM listing_signing_cancellation WHERE actor_user_id=? AND request_id=?
                     """, (r, n) -> new Stored(new Receipt(r.getString(1), r.getLong(2), r.getString(3), r.getString(4),
                     r.getLong(5), Instant.ofEpochMilli(r.getLong(6)), "CANCELLED"), r.getBytes(7)), actor, input.requestId());
-            // Replay returns only the old decision. In particular it must not read or release a new active slot.
+            // 重试只返回旧回执，不读取或释放下一笔签约的主位。
             if (!previous.isEmpty()) {
                 var stored = previous.get(0);
                 if (stored.receipt().listingId() != listingId || !MessageDigest.isEqual(stored.hash(), hash)) throw conflict();
                 return stored.receipt();
             }
+            // 只有精确版本的未批准签约可取消，且只释放与签约号和主位号同时相符的记录。
             int updated = jdbc.update("""
                     UPDATE listing_signing_registration SET status='CANCELLED', registration_revision=?
                     WHERE signing_id=? AND initial_hold_id=? AND registration_revision=? AND status IN ('PENDING_REVIEW','CORRECTION_REQUIRED')
@@ -80,33 +85,29 @@ public class ListingSigningCancellationService {
                         VALUES (?,?,?,?,?,?,?,?,?,?,?)
                         """, id, listingId, signing, hold, actor, input.requestId(), hash, reason, expected, expected + 1, cancelledMs);
             } catch (DuplicateKeyException race) {
-                // This key can also race across different listing locks; revert the whole decision if it loses.
+                // 不同房源也可能撞到同一请求号，此时整个取消回滚。
                 throw conflict();
             }
+            authorizeLocked(listingId, signingId, owner);
             return new Receipt(id, listingId, signing, hold, expected + 1, Instant.ofEpochMilli(cancelledMs), "CANCELLED");
         }));
     }
 
-    private long lockAndAuthorize(long listingId) {
-        var rows = jdbc.query("""
-                SELECT owner_user_id, broker_id FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE
-                """, (r, n) -> new Ownership(r.getObject(1, Long.class), r.getObject(2, Long.class)), listingId);
-        long actor = requireAdmin();
-        if (!rows.isEmpty()) {
-            var current = rows.get(0);
-            for (var grant : scope.getGrants()) {
-                if (grant.reviewerUserId() != actor || grant.listingId() != listingId) continue;
-                if (current.owner() != null ? current.owner().equals(grant.expectedOwnerUserId())
-                        : current.broker() != null && current.broker().equals(grant.expectedLegacyBrokerId())) return actor;
-            }
-        }
+    private long authorizeLocked(long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
+        requireAction();
+        long actor = AuthzRequestScope.actorId();
+        if (versions.canReviewCompany(listing, signing)) return actor;
+        // 旧管理员仍需本动作的逐房授权，不能借用批准权限或其他专项的范围。
+        if (AuthzRequestScope.businessAdmin() && scope.getGrants().stream().anyMatch(g ->
+                g.reviewerUserId() == actor && g.listingId() == listing
+                && (owner.user() != null ? owner.user().equals(g.expectedOwnerUserId())
+                : owner.broker() != null && owner.broker().equals(g.expectedLegacyBrokerId())))) return actor;
         throw denied();
     }
 
-    private static long requireAdmin() {
+    private void requireAction() {
         AuthzRequestScope.requireOperation(OPERATION);
-        if (!AuthzRequestScope.businessAdmin()) throw denied();
-        return AuthzRequestScope.actorId();
+        if (!AuthzRequestScope.businessAdmin() && versions.queueCompany() == null) throw denied();
     }
 
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
@@ -115,6 +116,5 @@ public class ListingSigningCancellationService {
     public record Decision(String requestId, UUID holdId, Long expectedRegistrationRevision, String reason) { }
     public record Receipt(String cancellationId, long listingId, String signingId, String releasedHoldId,
                           long registrationRevision, Instant cancelledAt, String status) { }
-    private record Ownership(Long owner, Long broker) { }
     private record Stored(Receipt receipt, byte[] hash) { }
 }
