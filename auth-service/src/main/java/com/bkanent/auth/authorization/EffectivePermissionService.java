@@ -19,7 +19,8 @@ public final class EffectivePermissionService {
     private static final Set<String> EXPLICIT_GRANT_OPERATIONS = Set.of(
             "marketing.campaign.publish.manage", "marketing.campaign.channel.bind", "marketing.campaign.rights.review",
             SigningBrokerPair.INVITE, SigningBrokerPair.RECEIVE, ListingSigningBuyerRequest.OPERATION,
-            ListingSigningSellerRequest.OPERATION, SigningRegistrationQualification.OPERATION);
+            ListingSigningSellerRequest.OPERATION, SigningRegistrationQualification.OPERATION,
+            SigningRegistrationQualification.REGISTER);
 
     public static boolean requiresExplicitGrant(String operation) {
         return operation != null && EXPLICIT_GRANT_OPERATIONS.contains(operation);

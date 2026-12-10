@@ -6,7 +6,7 @@ SELECT lock_id FROM auth_authorization_writer_lock WHERE lock_id = 1 FOR UPDATE;
 
 SET @listing_signing_registration_qualification_migration = NOT EXISTS (
     SELECT 1 FROM auth_authorization_migration
-    WHERE migration_id = '20261210_listing_signing_registration_qualification_authorization'
+    WHERE migration_id = '20261210_signing_registration_qual_auth'
 );
 
 INSERT INTO auth_permission (permission_code, domain, operation, active, version)
@@ -21,7 +21,7 @@ SET permission_revision = permission_revision + 1,
 WHERE @listing_signing_registration_qualification_migration;
 
 INSERT INTO auth_authorization_outbox (event_id, affected_users, revisions, reason)
-SELECT CONCAT('listing-signing-registration-qualification-auth-', s.user_id),
+SELECT CONCAT('listing-sign-qual-auth-', s.user_id),
        CONCAT('[', s.user_id, ']'),
        JSON_ARRAY(JSON_OBJECT('userId', s.user_id,
                               'permissionRevision', s.permission_revision,
@@ -32,5 +32,5 @@ FROM auth_user_authorization_state s
 WHERE @listing_signing_registration_qualification_migration;
 
 INSERT INTO auth_authorization_migration (migration_id)
-SELECT '20261210_listing_signing_registration_qualification_authorization' WHERE @listing_signing_registration_qualification_migration;
+SELECT '20261210_signing_registration_qual_auth' WHERE @listing_signing_registration_qualification_migration;
 COMMIT;

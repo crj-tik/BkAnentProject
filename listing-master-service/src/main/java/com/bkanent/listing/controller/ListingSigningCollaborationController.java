@@ -66,4 +66,12 @@ public class ListingSigningCollaborationController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
                 service.recheckRegistration(id, collaborationId, expectedCollaborationVersion)));
     }
+
+    @PostMapping("/{collaborationId}/registration")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationService.FormalReceipt>> register(
+            @PathVariable(name = "id") long id, @PathVariable(name = "collaborationId") UUID collaborationId,
+            @RequestBody ListingSigningCollaborationService.RegistrationInput input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
+                service.register(id, collaborationId, input)));
+    }
 }

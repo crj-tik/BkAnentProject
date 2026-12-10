@@ -90,8 +90,9 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     @BeforeEach
     void setupSigning() {
         insert(11);
-        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "temporary_appointment", "appointment_cancellation", "signing_approval", "transfer_submission", "transfer_completion", "transfer_return", "transfer_termination")) {
-            var date = name.equals("transfer_return") || name.equals("transfer_termination") ? "20261210" : "20261209";
+        for (String name : List.of("primary_signing", "signing_cancellation", "signing_revision", "viewing_appointment", "temporary_appointment", "appointment_cancellation", "signing_approval", "transfer_submission", "transfer_completion", "transfer_return", "transfer_termination", "signing_collaboration", "signing_collaboration_registration")) {
+            var date = name.equals("transfer_return") || name.equals("transfer_termination") || name.startsWith("signing_collaboration")
+                    ? "20261210" : "20261209";
             var migration = Path.of("sql/migrations/" + date + "_listing_" + name + ".sql");
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());

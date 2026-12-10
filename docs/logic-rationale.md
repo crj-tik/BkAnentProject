@@ -2948,3 +2948,11 @@
 **根因**：已有单侧回执可能在撤权、换绑、资料更正后留下；服务器既不能将它们当作现时真值，也不能为复查把对方登录凭据、档案或广域浏览权限交给卖方。当前读取不创造跨域原子能力，正式登记仍须重新执行复核，锁内写本笔与唯一主位。
 
 **位置与关联**：`SigningRegistrationQualification`、`AuthAuthorizationRpcServiceImpl#checkSigningRegistrationPair`、`ListingSigningIdentityRpcServiceImpl#checkRegistrationQualification`、`ListingSigningCollaborationService#recheckRegistration`、迁移 1820；销售 2.1、LR-311~313、KI-357。
+
+## LR-315 协作登记和挂牌主位必须同一次原子写入
+
+**结论**：双侧证据在当前写请求内独立复核，签名卖方填报双方已经签署的事实。持挂牌锁后重核协作和同版本证据，依序写入审核兼容技术草稿、登记、主位与协作消费关联，同事务回滚。跨协作复用挂牌主位唯一约束；旧请求仅在精确绑定和内容一致时回原收据，不触碰后来主位。
+
+**根因**：单侧身份确认不能当作双方同意条款、预检不能当作登记票据、创建草稿不能占主位。独立审核与取消须继续对着既有签约号与精确主位工作；老单经办补正不可借权改双经纪登记。
+
+**位置与关联**：`ListingSigningCollaborationService#register`、`ListingSigningRegistrationService#persistPrimary`、迁移 1830／1840；销售 2.1、LR-311~314、KI-357。

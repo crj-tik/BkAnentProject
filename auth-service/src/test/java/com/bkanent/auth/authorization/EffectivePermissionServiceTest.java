@@ -82,7 +82,8 @@ class EffectivePermissionServiceTest {
         String confirm = com.bkanent.common.rag.ListingSigningBuyerRequest.OPERATION;
         String seller = com.bkanent.common.rag.ListingSigningSellerRequest.OPERATION;
         String qualification = com.bkanent.common.authz.SigningRegistrationQualification.OPERATION;
-        var registered = List.of(invite, receive, confirm, seller, qualification).stream().map(code ->
+        String registration = com.bkanent.common.authz.SigningRegistrationQualification.REGISTER;
+        var registered = List.of(invite, receive, confirm, seller, qualification, registration).stream().map(code ->
                 new AuthorizationFacts.Permission(code, "listing", code.substring("listing.".length()), true, 1)).toList();
         var noRoles = service.calculate(new AuthorizationFacts(user(true), registered, List.of()), now);
         assertFalse(noRoles.hasPermission(invite, now));
@@ -90,6 +91,7 @@ class EffectivePermissionServiceTest {
         assertFalse(noRoles.hasPermission(confirm, now));
         assertFalse(noRoles.hasPermission(seller, now));
         assertFalse(noRoles.hasPermission(qualification, now));
+        assertFalse(noRoles.hasPermission(registration, now));
         var granted = service.calculate(new AuthorizationFacts(user(true), registered,
                 List.of(grant(1, true, false, true, null, null, Set.of(invite)))), now);
         assertTrue(granted.hasPermission(invite, now));
@@ -97,6 +99,7 @@ class EffectivePermissionServiceTest {
         assertFalse(granted.hasPermission(confirm, now));
         assertFalse(granted.hasPermission(seller, now));
         assertFalse(granted.hasPermission(qualification, now));
+        assertFalse(granted.hasPermission(registration, now));
     }
 
     @Test

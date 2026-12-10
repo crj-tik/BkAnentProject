@@ -13,6 +13,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.math.BigDecimal;
+import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -135,8 +137,64 @@ public class ListingSigningCollaborationService {
     }
 
     public RegistrationQualification recheckRegistration(long listingId, UUID id, long expectedVersion) {
+        var check = prepareRegistration(listingId, id, expectedVersion, false);
+        return Objects.requireNonNull(tx.execute(status -> {
+            lockRegistration(check, false);
+            // 此结果不带凭据，不登记、不占主位；正式写入须重做当前复核。
+            return new RegistrationQualification(id, listingId, expectedVersion, "QUALIFICATIONS_RECHECKED");
+        }));
+    }
+
+    public FormalReceipt register(long listingId, UUID id, RegistrationInput input) {
+        if (listingId <= 0 || id == null || input == null || input.expectedCollaborationVersion() == null
+                || input.expectedCollaborationVersion() <= 0) throw invalid();
+        requireRegistrationCheck(true);
+        var facts = ListingSigningRegistrationService.declarationFor(new ListingSigningRegistrationService.Submission(
+                input.requestId(), input.signedConfirmed(), input.signedAt(), input.declaredPriceYuan(), input.evidenceNote()),
+                "listing-signing-collaboration:v1", id + "\n" + input.expectedCollaborationVersion());
+        // 复核必须发生在本次写请求；另一次 GET 的成功状态不构成登记凭据。
+        var check = prepareRegistration(listingId, id, input.expectedCollaborationVersion(), true);
+        return Objects.requireNonNull(tx.execute(status -> {
+            lockRegistration(check, true);
+            var old = registrationFor(check.row());
+            if (old != null) {
+                // 本笔已消费；只允许同请求同内容回原回执，不恢复已释放的主位。
+                if (!old.request().equals(input.requestId()) || !MessageDigest.isEqual(old.hash(), facts.hash())) throw conflict();
+                return new FormalReceipt(id, listingId, old.signing(), old.hold(), 1, Instant.ofEpochMilli(old.at()), "PENDING_REVIEW");
+            }
+            if (Boolean.TRUE.equals(jdbc.queryForObject(
+                    "SELECT EXISTS(SELECT 1 FROM listing_signing_primary_hold WHERE listing_id=?)", Boolean.class, listingId))) throw conflict();
+            var row = check.row();
+            String draft = UUID.randomUUID().toString();
+            try {
+                // 内部草稿仅兼容既有审核和签约读模型，在本事务里与登记、主位同时出现。
+                jdbc.update("""
+                        INSERT INTO listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,
+                            actor_user_id,broker_id,request_id,created_ms) VALUES (?,?,?,?,?,?,?,?,?)
+                        """, draft, listingId, row.listingVersion(), check.buyer().profile(), check.seller().profile(),
+                        row.seller(), row.sellerBroker(), "@collab:" + draft, clock.millis());
+                var signing = ListingSigningRegistrationService.persistPrimary(jdbc, listingId, draft, row.seller(),
+                        input.requestId(), facts, check.buyer().attestation(), check.buyer().revision(), check.seller().attestation(),
+                        check.seller().revision(), check.grant().receipt().companyId());
+                jdbc.update("""
+                        INSERT INTO listing_signing_collaboration_registration(collaboration_id,signing_id,collaboration_version)
+                        VALUES (?,?,?)
+                        """, id.toString(), signing.id(), INVITATION_VERSION);
+                // 写入耗时过长时回滚，不留下内部草稿、登记或主位中的任一部分。
+                requireRegistrationCheck(true);
+                checkPair(check.grant().receipt(), check.actor(), true);
+                if (clock.millis() >= row.expires() || Instant.now().getEpochSecond() >= check.verifiedUntil()) throw expired();
+                return new FormalReceipt(id, listingId, signing.id(), signing.hold(), 1,
+                        Instant.ofEpochMilli(signing.registered()), "PENDING_REVIEW");
+            } catch (DuplicateKeyException race) {
+                throw conflict();
+            }
+        }));
+    }
+
+    private RegistrationCheck prepareRegistration(long listingId, UUID id, long expectedVersion, boolean write) {
         var actor = actor();
-        requireRegistrationCheck();
+        requireRegistrationCheck(write);
         if (listingId <= 0 || id == null || expectedVersion <= 0) throw invalid();
         var row = sideCollaboration(listingId, id, actor, Side.SELLER, false);
         if (clock.millis() >= row.expires()) throw expired();
@@ -155,24 +213,41 @@ public class ListingSigningCollaborationService {
         checkPair(grant.receipt(), actor, true);
         requireCurrent(row, before, grant.receipt());
         long verifiedUntil = identities.verifyRegistrationQualification(request, grant);
-        return Objects.requireNonNull(tx.execute(status -> {
-            var current = listing(listingId, true);
-            var locked = sideCollaboration(listingId, id, actor, Side.SELLER, true);
-            if (!locked.equals(row)) throw conflict();
-            requireRegistrationCheck();
-            checkPair(grant.receipt(), actor, true);
-            requireCurrent(locked, current, grant.receipt());
-            if (!seller.equals(confirmationFor(row, Side.SELLER)) || !buyer.equals(confirmationFor(row, Side.BUYER))) {
-                throw conflict();
-            }
-            if (Instant.now().getEpochSecond() >= verifiedUntil) throw expired();
-            // 此结果不带凭据，不登记、不占主位；正式写入须重做当前复核。
-            return new RegistrationQualification(id, listingId, expectedVersion, "QUALIFICATIONS_RECHECKED");
-        }));
+        return new RegistrationCheck(actor, row, buyer, seller, grant, verifiedUntil);
     }
 
-    private static void requireRegistrationCheck() {
+    private void lockRegistration(RegistrationCheck check, boolean write) {
+        var row = check.row();
+        var current = listing(row.listing(), true);
+        var locked = sideCollaboration(row.listing(), row.id(), check.actor(), Side.SELLER, true);
+        if (!locked.equals(row)) throw conflict();
+        requireRegistrationCheck(write);
+        checkPair(check.grant().receipt(), check.actor(), true);
+        requireCurrent(locked, current, check.grant().receipt());
+        if (!check.seller().equals(confirmationFor(row, Side.SELLER)) || !check.buyer().equals(confirmationFor(row, Side.BUYER))) {
+            throw conflict();
+        }
+        if (Instant.now().getEpochSecond() >= check.verifiedUntil()) throw expired();
+    }
+
+    private StoredRegistration registrationFor(Collaboration row) {
+        var rows = jdbc.query("""
+                SELECT r.actor_user_id,d.listing_id,d.broker_id,c.collaboration_version,r.signing_id,r.initial_hold_id,
+                       r.request_id,r.request_hash,r.registered_ms
+                FROM listing_signing_collaboration_registration c JOIN listing_signing_registration r ON r.signing_id=c.signing_id
+                JOIN listing_signing_draft d ON d.draft_id=r.draft_id WHERE c.collaboration_id=?
+                """, (r, n) -> {
+                    if (r.getLong(1) != row.seller() || r.getLong(2) != row.listing() || r.getLong(3) != row.sellerBroker()
+                            || r.getLong(4) != INVITATION_VERSION) throw conflict();
+                    return new StoredRegistration(r.getString(5), r.getString(6), r.getString(7), r.getBytes(8), r.getLong(9));
+                }, row.id().toString());
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private static void requireRegistrationCheck(boolean write) {
         SigningRegistrationQualification.SELLER_OPERATIONS.forEach(AuthzRequestScope::requireOperation);
+        // Auth 随后核当前卖方权限版本等同于本次签名版本；撤回写权限的旧请求不得通过。
+        if (write) AuthzRequestScope.requireOperation(SigningRegistrationQualification.REGISTER);
     }
 
     private static SigningRegistrationQualification.PartyFact fact(Confirmed confirmed) {
@@ -377,6 +452,19 @@ public class ListingSigningCollaborationService {
     public record BuyerConfirmation(UUID collaborationId, long listingId, long collaborationVersion,
                                     Instant confirmedAt, String status) {}
     public record RegistrationQualification(UUID collaborationId, long listingId, long collaborationVersion, String status) {}
+    public record RegistrationInput(Long expectedCollaborationVersion, String requestId, Boolean signedConfirmed,
+                                    Instant signedAt, BigDecimal declaredPriceYuan, String evidenceNote) {
+        @com.fasterxml.jackson.annotation.JsonAnySetter
+        public void rejectExtra(String name, Object value) {
+            // 不接受档案编号、组织、主位或其他预检回执。
+            throw new IllegalArgumentException("Unexpected signing registration field");
+        }
+    }
+    public record FormalReceipt(UUID collaborationId, long listingId, String signingId, String holdId,
+                                long registrationRevision, Instant registeredAt, String originalStatus) {}
+    private record StoredRegistration(String signing, String hold, String request, byte[] hash, long at) {}
+    private record RegistrationCheck(Actor actor, Collaboration row, Confirmed buyer, Confirmed seller,
+                                     SigningRegistrationQualification.Grant grant, long verifiedUntil) {}
     public record SellerInput(Long expectedCollaborationVersion, String requestId) {
         @com.fasterxml.jackson.annotation.JsonAnySetter
         public void rejectExtra(String name, Object value) {

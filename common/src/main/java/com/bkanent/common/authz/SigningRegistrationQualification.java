@@ -13,6 +13,7 @@ import java.util.Map;
 /** 仅允许以同一协作为目的对照已冻结的两侧事实，不能用于通用查档或签约。 */
 public final class SigningRegistrationQualification {
     public static final String OPERATION = "listing.signing.collaboration.registration.check.own";
+    public static final String REGISTER = "listing.signing.collaboration.registration.write.own";
     public static final String IDENTITY = ListingSigningBuyerRequest.CUSTOMER_OPERATION;
     public static final List<String> SELLER_OPERATIONS = List.of(SigningBrokerPair.INVITE,
             ListingSigningSellerRequest.OPERATION, IDENTITY, OPERATION);

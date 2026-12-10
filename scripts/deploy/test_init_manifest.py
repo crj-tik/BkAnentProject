@@ -183,6 +183,15 @@ def main() -> None:
     migration_paths = {row[4] for row in rows}
     for relative in migration_paths:
         migration = (ROOT / relative).read_text(encoding="utf-8")
+        # 身份迁移标记及事件列均为 ASCII VARCHAR(64)；事件必须给完整 BIGINT 用户号留出宽度。
+        markers = re.findall(r"(?is)INSERT\s+INTO\s+auth_authorization_migration\s*\(migration_id\)\s+SELECT\s+'([^']+)'",
+                             migration)
+        if any(len(marker.encode("ascii")) > 64 for marker in markers):
+            fail(f"authorization migration marker exceeds 64 bytes: {relative}")
+        prefixes = re.findall(r"(?is)INSERT\s+INTO\s+auth_authorization_outbox\s*\(event_id[^)]*\)\s+SELECT\s+CONCAT\(\s*'([^']+)'\s*,\s*\w+\.user_id\b",
+                              migration)
+        if any(len(prefix.encode("ascii")) + 20 > 64 for prefix in prefixes):
+            fail(f"authorization outbox event ID may exceed 64 bytes: {relative}")
         if re.search(r"(?im)^\s*(DROP TABLE|TRUNCATE)\b", migration):
             fail(f"migration must not drop or truncate data: {relative}")
         if re.search(r"(?im)^\s*DROP DATABASE\b", migration):

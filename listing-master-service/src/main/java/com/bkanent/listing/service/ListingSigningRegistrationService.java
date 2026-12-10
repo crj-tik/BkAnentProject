@@ -86,33 +86,41 @@ public class ListingSigningRegistrationService {
                     SELECT EXISTS(SELECT 1 FROM listing_signing_primary_hold WHERE listing_id=?)
                        OR EXISTS(SELECT 1 FROM listing_signing_registration WHERE draft_id=?)
                     """, Boolean.class, listing, draft.id()))) throw conflict();
-            var row = new Signing(UUID.randomUUID().toString(), draft.id(), UUID.randomUUID().toString(),
-                    facts.hash(), System.currentTimeMillis());
             var pair = proof.receipt();
             // 只冻结正式发起时的签名公司；旧经纪号归属不自动进入公司队列。
             Long company = Boolean.TRUE.equals(jdbc.queryForObject("""
                     SELECT EXISTS(SELECT 1 FROM listing_info WHERE id=? AND owner_user_id=?)
                     """, Boolean.class, listing, actor.user()))
                     ? AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY) : null;
-            try {
-                jdbc.update("""
-                        INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,request_hash,
-                          signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
-                          seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision,registered_company_id)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)
-                        """, row.id(), draft.id(), row.hold(), actor.user(), in.requestId(), row.hash(),
-                        facts.signedMs(), facts.price(), facts.evidence(), pair.buyer().attestationId(),
-                        pair.buyer().identityRevision(), pair.seller().attestationId(), pair.seller().identityRevision(),
-                        row.registered(), PENDING, company);
-                jdbc.update("""
-                        INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES (?,?,?,?)
-                        """, listing, row.hold(), row.id(), row.registered());
-            } catch (DuplicateKeyException race) {
-                // Covers global request-key races across different listing locks as well as the primary-slot guard.
-                throw conflict();
-            }
+            var row = persistPrimary(jdbc, listing, draft.id(), actor.user(), in.requestId(), facts,
+                    pair.buyer().attestationId(), pair.buyer().identityRevision(), pair.seller().attestationId(),
+                    pair.seller().identityRevision(), company);
             return signingReceipt(row, draft);
         }));
+    }
+
+    static Signing persistPrimary(JdbcTemplate jdbc, long listing, String draft, long actor, String requestId,
+                                  Facts facts, String buyerAttestation, long buyerRevision, String sellerAttestation,
+                                  long sellerRevision, Long company) {
+        // 调用方必须持挂牌锁；数据库唯一约束仍是跨请求占主位的兜底。
+        var row = new Signing(UUID.randomUUID().toString(), draft, UUID.randomUUID().toString(),
+                facts.hash(), System.currentTimeMillis());
+        try {
+            jdbc.update("""
+                    INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,request_hash,
+                      signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
+                      seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision,registered_company_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)
+                    """, row.id(), draft, row.hold(), actor, requestId, row.hash(), facts.signedMs(), facts.price(),
+                    facts.evidence(), buyerAttestation, buyerRevision, sellerAttestation, sellerRevision,
+                    row.registered(), PENDING, company);
+            jdbc.update("""
+                    INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES (?,?,?,?)
+                    """, listing, row.hold(), row.id(), row.registered());
+        } catch (DuplicateKeyException race) {
+            throw conflict();
+        }
+        return row;
     }
 
     /** A correction is an append-only version for the same parties and slot, not a new declaration. */
@@ -156,6 +164,7 @@ public class ListingSigningRegistrationService {
                 SELECT d.buyer_profile_id,d.seller_profile_id
                 FROM listing_signing_registration r JOIN listing_signing_draft d ON d.draft_id=r.draft_id
                 WHERE r.signing_id=? AND r.actor_user_id=? AND d.listing_id=? AND d.actor_user_id=? AND d.broker_id=?
+                  AND NOT EXISTS (SELECT 1 FROM listing_signing_collaboration_registration c WHERE c.signing_id=r.signing_id)
                 """, (r, n) -> new CorrectionDraft(r.getLong(1), r.getLong(2)),
                 signing.toString(), actor.user(), listing, actor.user(), actor.broker());
         if (rows.isEmpty()) throw denied();
@@ -163,6 +172,10 @@ public class ListingSigningRegistrationService {
     }
 
     private static Facts declaration(Submission input, UUID draftId) {
+        return declarationFor(input, "listing-signing:v1", draftId.toString());
+    }
+
+    static Facts declarationFor(Submission input, String domain, String reference) {
         if (input == null || !requestId(input.requestId()) || !Boolean.TRUE.equals(input.signedConfirmed())
                 || input.signedAt() == null || input.signedAt().isBefore(Instant.EPOCH) || input.signedAt().isAfter(Instant.now())
                 || input.signedAt().getNano() % 1_000_000 != 0 || input.declaredPriceYuan() == null
@@ -174,7 +187,7 @@ public class ListingSigningRegistrationService {
         var price = input.declaredPriceYuan().setScale(2, RoundingMode.UNNECESSARY);
         String evidence = input.evidenceNote().strip();
         byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(
-                ("listing-signing:v1\n" + draftId + "\n" + signedMs + "\n" + price.toPlainString() + "\n" + evidence)
+                (domain + "\n" + reference + "\n" + signedMs + "\n" + price.toPlainString() + "\n" + evidence)
                         .getBytes(StandardCharsets.UTF_8)));
         return new Facts(signedMs, price, evidence, hash);
     }
@@ -269,7 +282,7 @@ public class ListingSigningRegistrationService {
                                  Instant registeredAt, String originalStatus) {}
     private record Actor(long user, long broker) {}
     private record Draft(String id, long listing, long version, long buyer, long seller, long actor, long created) {}
-    private record Signing(String id, String draft, String hold, byte[] hash, long registered) {}
+    record Signing(String id, String draft, String hold, byte[] hash, long registered) {}
     private record ListingRow(Long version, Long seller, Long owner, Long broker, String status, int deleted) {}
-    private record Facts(long signedMs, BigDecimal price, String evidence, byte[] hash) {}
+    record Facts(long signedMs, BigDecimal price, String evidence, byte[] hash) {}
 }
