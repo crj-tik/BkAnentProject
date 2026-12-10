@@ -1,0 +1,38 @@
+# 首版试点：账号与审批权限验收
+
+只用于隔离测试环境。仓库能核对路由、权限来源和受限业务入口，但这不是目标环境的账户或配置清单。没有真实测试用户名单和授权环境前，不创建账号、不启用开关。账号名单只收用户名、显示名、租户、门店、经纪业务 ID（适用时）、预期权限及有效期，不收密码。
+
+## 准备顺序
+
+1. 用已有获准的平台管理员进入 `POST /auth/users`。按批准名单填写 `username`、`displayName`、`roleCode`、`tenantCode`，由执行者在环境中安全生成接口要求的初始 `password`，不进仓库、聊天或日志。保存返回的 `userId`，通过 `GET /auth/users` 按用户名核对状态和租户，不把业务 ID 与登录 ID 混用。
+2. 核对 `GET /auth/authorization/catalog`、`GET /auth/authorization/roles`。用 `GET/PUT /auth/authorization/users/{userId}/roles` 核对或设定有期限的角色，PUT 整组替换，不能当成加一条。经纪人用 `PUT /auth/authorization/users/{userId}/broker-identity` 绑定实际获准的 `brokerId`，不要以用户 ID 代填。
+3. 门店优先用已有组织：`GET /auth/authorization/organizations` 找门店，确认组织 `orgId` 与业务 `storeBusinessId`；若确需配置门店映射，核准后使用 `PUT /auth/authorization/organizations/{orgId}/store-business-id`。经批准以 `POST /auth/authorization/organizations/{orgId}/members` 增加有效主归属。已由有效主组织决定门店时不另设冲突的 `store-identity`。更改后各账号重新登录，核对 Auth 产生的当前身份与业务读写，不能信任页面自己填的店号。
+4. 目标网关要启用版本化签名，确认与 Customer/Listing 的验签配置匹配。仓库中的 Listing 路由已覆盖 `/listings/**`，签名受众是 `listing-master-service`。过户回执 GET 不要另加公开白名单或新路由；由 Listing 检查资源及权限，不能用 API 网关 200 代替审批验收。
+
+## 测试账号与必须拒绝项
+
+| 层级 | 合成角色 | 必须允许 | 必须拒绝 |
+| --- | --- | --- | --- |
+| Customer/Listing | 一店经纪 A | 本人正式/临时买方实看、签约申报、同笔材料提交 | 自批、他人实看/回执、写别人材料 |
+| Customer/Listing | 一店经纪 B | 本人同类型动作 | 同店不代表身份相同，仍不得读写 A 的记录 |
+| Customer/Listing | 二店经纪 C | 自店本人业务 | 跨店读取 A、变更 A 归属或拿到业务回执 |
+| 经营复盘 | 一店经理 | 已接入且获准的一店复盘；目标销售结论另验 | 过户原件、其他店业务、审批、账号管理 |
+| Listing | 本笔审核员 | 在权限、范围、必要开关都成立时审相应动作；获权可回读原办结回执 | 以通用 ADMIN 角色名称代替业务管理员标识；用另一笔批准或过期授权操作；无办结时不得返回成功 |
+
+### 审批联验的真实前置条件
+
+- 签约审核权限与范围独立。读取需 `listing.signing.review.read`，批准还需 `listing.signing.review.approve` 与隔离环境的 `listing.signing-review.approval-enabled`。范围为 reviewerUserId、listingId 加确切当前归属。
+- 过户读取需 `listing.transfer.evidence.review.read`；确认、退回、终止分别需要 `listing.transfer.complete`、`listing.transfer.evidence.return`、`listing.transfer.terminate`，且各自开关启用。配置前缀为 `listing.transfer-review`，范围比签约多一个确切 `signingId`。两种范围都以 `expectedOwnerUserId` 或旧记录适用的 `expectedLegacyBrokerId` 二选一；批准旧材料或归属改变必须拒绝。回执 GET 不要求确认开关保持开启；未办结为 404，无权为 403。
+- **当前机制阻塞**：以上审核还要求签名上下文的 `businessAdmin`。在 role-only 模式，一个普通专项角色能拿到精确动作权限，却拿不到该标识；普通 `ADMIN` 或 `MANAGER` 也不会凭名称获得。现行配置只能先用**已有获准管理员**在隔离环境做正例，不给新测试户临时升平台管理员，也不切回旧模式。若必须建独立专项审核员，先补专项权限机制再验，而不是靠角色名或配置绕过（KI-354）。
+
+撤场时按名单收回临时角色、签约/过户试点范围与开关，复测旧登录与新登录都无法操作已收回权限；保留合成业务回执和验收证据，不删历史记录。
+
+## 可复验的仓库检查
+
+```bash
+mvn -pl gateway,auth-service,listing-master-service -am test \
+  -Dtest=GatewayAuthorizationFilterTest,PlatformOperationsRoutingConfigurationTest,EffectivePermissionServiceTest,ListingSigningRegistrationTest \
+  -Dsurefire.failIfNoSpecifiedTests=false
+```
+
+这组验证覆盖仓库配置、合成签名、角色权限计算和 Listing 正反例，并不创建真实用户或替代目标网关、Nacos、数据库和 Studio 的验收。

@@ -111,6 +111,24 @@ class EffectivePermissionServiceTest {
     }
 
     @Test
+    void roleOnlyListingReviewerHasExactActionsButIsNotAPlatformAdministrator() {
+        String read = "listing.transfer.evidence.review.read";
+        String complete = "listing.transfer.complete";
+        var registry = List.of(new AuthorizationFacts.Permission(read, "listing", "transfer.evidence.review.read", true, 1),
+                new AuthorizationFacts.Permission(complete, "listing", "transfer.complete", true, 1),
+                new AuthorizationFacts.Permission("auth.users.manage", "auth", "users.manage", true, 1));
+        var scopedRole = new AuthorizationFacts.RoleGrant(1, "PILOT_TRANSFER_REVIEWER", true,
+                false, true, null, now.plusSeconds(60), Set.of(read, complete));
+        var result = service.calculate(new AuthorizationFacts(user(false), registry, List.of(scopedRole),
+                java.util.Map.of(), true), now);
+        assertTrue(result.hasPermission(read, now));
+        assertTrue(result.hasPermission(complete, now));
+        assertFalse(result.hasPermission("auth.users.manage", now));
+        assertFalse(result.businessAdmin(), "Listing's current admin gate is not conferred by a scoped reviewer role");
+        assertFalse(result.hasPermission(complete, now.plusSeconds(60)));
+    }
+
+    @Test
     void inactiveDeletedOrUnverifiedStateUsersHaveNoPermissionEvenAsAdmin() {
         for (var user : List.of(new AuthorizationFacts.User(7, false, false, true, 1, 1, "DISABLED"),
                 new AuthorizationFacts.User(7, true, true, true, 1, 1, "ACTIVE"),
