@@ -836,6 +836,37 @@ SQL
     [ "$restricted_archive" = "$(printf '1\n0\n0')" ] || { echo 'Restricted buyer archive isolation probe failed' >&2; exit 1; }
     printf '%s\n' 'Verified restricted buyer archive preserves owners and original trip.'
 fi
+if grep -Fxq 'customer-actual-viewing-feedback-auth-20261210-v1' <<<"$expected"; then
+    viewing_feedback="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+SET @trip = UUID();
+SET @rev = UUID();
+SET @cmd = UUID();
+INSERT INTO bk_customer.customer_profile(profile_type,name,mobile,owner_user_id)
+    VALUES ('CUSTOMER','Synthetic viewing feedback','000',21);
+SET @buyer = LAST_INSERT_ID();
+INSERT INTO bk_customer.customer_actual_viewing_trip VALUES
+    (@trip,@buyer,21,41,@trip,UNHEX(SHA2(@trip,256)),200);
+INSERT INTO bk_customer.customer_actual_viewing_item VALUES (@trip,1,71,111,'3',100,'original',NULL,NULL,NULL);
+INSERT INTO bk_customer.customer_actual_viewing_feedback VALUES
+    (@rev,@trip,71,1,21,41,300,@cmd,NULL,'confirmed',NULL,NULL);
+INSERT INTO bk_customer.customer_actual_viewing_feedback VALUES
+    (UUID(),@trip,71,2,21,41,400,@cmd,NULL,'duplicate should not modify original',NULL,NULL)
+ON DUPLICATE KEY UPDATE revision_id=revision_id;
+INSERT INTO bk_customer.customer_actual_viewing_feedback VALUES
+    (UUID(),@trip,71,2,21,41,400,UUID(),NULL,NULL,NULL,NULL);
+SELECT COUNT(*) FROM bk_customer.customer_actual_viewing_feedback WHERE trip_id=@trip;
+SELECT COUNT(*) FROM bk_customer.customer_actual_viewing_feedback f
+JOIN bk_customer.customer_actual_viewing_item i USING (trip_id,listing_id)
+WHERE f.revision_id=@rev AND f.feedback_version=1 AND f.liked='confirmed' AND i.occurred_ms=100 AND i.intention='original';
+SELECT COUNT(*) FROM bk_auth.auth_role_permission WHERE permission_code='customer.viewing.feedback.confirm.own';
+ROLLBACK;
+SELECT COUNT(*) FROM bk_customer.customer_actual_viewing_feedback WHERE trip_id=@trip;
+SQL
+)"
+    [ "$viewing_feedback" = "$(printf '2\n1\n0\n0')" ] || { echo 'Viewing feedback isolation probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified viewing feedback revisions preserve the original item and have no default grant.'
+fi
 if grep -Fxq 'listing-temporary-appointment-auth-20261209-v1' <<<"$expected"; then
     temporary_appointments="$(isolated_mysql <<'SQL'
 START TRANSACTION;

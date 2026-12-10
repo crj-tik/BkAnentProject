@@ -5,6 +5,7 @@ import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.common.rag.*;
 import com.bkanent.common.rpc.ListingActualViewingRpcService;
 import com.bkanent.customer.controller.CustomerActualViewingController;
+import com.bkanent.customer.controller.CustomerActualViewingFeedbackController;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -34,6 +35,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import static com.bkanent.customer.service.CustomerActualViewingFeedbackService.CONFIRM;
 import static com.bkanent.customer.service.CustomerActualViewingService.READ;
 import static com.bkanent.customer.service.CustomerActualViewingService.WRITE;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -62,9 +64,11 @@ class CustomerActualViewingTest {
                 CREATE TABLE customer_listing_inquiry(id BIGINT PRIMARY KEY, customer_id BIGINT, listing_id BIGINT, owner_user_id BIGINT,
                     broker_id BIGINT, deleted INT, validation_state VARCHAR(24), checked_at TIMESTAMP, checked_listing_version VARCHAR(255))
                 """);
-        Path migration = Path.of("sql/migrations/20261209_customer_actual_viewing.sql");
-        if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
-        new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
+        for (String file : List.of("20261209_customer_actual_viewing.sql", "20261210_customer_actual_viewing_feedback.sql")) {
+            Path migration = Path.of("sql/migrations", file);
+            if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+            new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
+        }
         jdbc.update("INSERT INTO customer_profile VALUES (9,'CUSTOMER',21,41,0),(10,'CUSTOMER',21,41,0)");
         jdbc.update("""
                 INSERT INTO customer_listing_inquiry VALUES
@@ -94,10 +98,13 @@ class CustomerActualViewingTest {
         var manager = new JdbcTransactionManager(database);
         var proxy = new ProxyFactory(new CustomerActualViewingService(jdbc, client, manager));
         proxy.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
+        var feedback = new ProxyFactory(new CustomerActualViewingFeedbackService(jdbc));
+        feedback.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
         keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var filter = new AuthzIngressFilter("/customers", SERVICE, AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
-        mvc = MockMvcBuilders.standaloneSetup(new CustomerActualViewingController((CustomerActualViewingService) proxy.getProxy()))
+        mvc = MockMvcBuilders.standaloneSetup(new CustomerActualViewingController((CustomerActualViewingService) proxy.getProxy()),
+                        new CustomerActualViewingFeedbackController((CustomerActualViewingFeedbackService) feedback.getProxy()))
                 .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
     }
 
@@ -266,6 +273,112 @@ class CustomerActualViewingTest {
         assertThat(count("item")).isZero();
     }
 
+    @Test
+    void confirmedFeedbackReadsLatestButOriginalAndExactReplayNeverChange() throws Exception {
+        String registered = payload("feedback-trip", "111,112");
+        var initial = data(mvc.perform(signed("POST", PATH, registered, 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn());
+        String trip = initial.path("tripId").asText();
+        String item = feedbackPath(trip, 77);
+        mvc.perform(signed("GET", item, "", 21, 41, READ))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(0))
+                .andExpect(jsonPath("$.data.values.intention").value("considering"))
+                .andExpect(jsonPath("$.data.confirmedByUserId").doesNotExist());
+        String command = feedback("first", 0, "likes the light");
+        int checkCalls = calls.get();
+        var first = data(mvc.perform(signed("POST", item, command, 21, 41, CONFIRM))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.version").value(1))
+                .andExpect(jsonPath("$.data.confirmedByUserId").value(21))
+                .andExpect(jsonPath("$.data.values.liked").value("likes the light"))
+                .andExpect(jsonPath("$.data.values.nextStep").doesNotExist())
+                .andExpect(jsonPath("$.data.values.intention").doesNotExist()).andReturn());
+        assertThat(first.path("occurredAt")).isEqualTo(initial.at("/items/0/occurredAt"));
+        var second = data(mvc.perform(signed("POST", item, feedback("second", 1, "  "), 21, 41, CONFIRM))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(2))
+                .andExpect(jsonPath("$.data.values.liked").doesNotExist()).andReturn());
+        assertThat(first.path("revisionId").asText()).isNotEqualTo(second.path("revisionId").asText());
+        assertThat(data(mvc.perform(signed("GET", item, "", 21, 41, READ))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(second);
+        assertThat(data(mvc.perform(signed("POST", item, command, 21, 41, CONFIRM))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(first);
+        assertThat(data(mvc.perform(signed("POST", PATH, registered, 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(initial);
+        mvc.perform(signed("POST", item, feedback("first", 0, "changed"), 21, 41, CONFIRM))
+                .andExpect(status().isConflict());
+        mvc.perform(signed("POST", feedbackPath(trip, 88), command, 21, 41, CONFIRM))
+                .andExpect(status().isConflict());
+        assertThat(calls.get()).isEqualTo(checkCalls);
+        assertThat(count("trip")).isOne();
+        assertThat(count("item")).isEqualTo(2);
+        assertThat(count("feedback")).isEqualTo(2);
+    }
+
+    @Test
+    void feedbackNeedsExplicitConfirmationExactOwnershipAndDedicatedGrant() throws Exception {
+        String trip = id(mvc.perform(signed("POST", PATH, payload("ownership-trip", "111"), 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn());
+        String item = feedbackPath(trip, 77);
+        String command = feedback("ownership", 0, "one");
+        for (var grant : List.of(READ, WRITE)) {
+            mvc.perform(signed("POST", item, command, 21, 41, grant)).andExpect(status().isForbidden());
+        }
+        mvc.perform(signed("GET", item, "", 21, 41, CONFIRM)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", item, command, 22, 41, CONFIRM)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", item, command, 21, 42, CONFIRM)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", item.replace("/customers/9/", "/customers/10/"), command, 21, 41, CONFIRM))
+                .andExpect(status().isForbidden());
+        mvc.perform(signed("POST", feedbackPath(trip, 99), command, 21, 41, CONFIRM)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", item, command.replace("true", "false"), 21, 41, CONFIRM)).andExpect(status().isBadRequest());
+        mvc.perform(signed("POST", item, command.replace("\"expectedVersion\":0,", ""), 21, 41, CONFIRM))
+                .andExpect(status().isBadRequest());
+        assertThat(count("feedback")).isZero();
+        mvc.perform(signed("POST", item, command, 21, 41, CONFIRM)).andExpect(status().isOk());
+        jdbc.update("UPDATE customer_profile SET owner_user_id=22 WHERE id=9");
+        mvc.perform(signed("POST", item, command, 21, 41, CONFIRM)).andExpect(status().isForbidden());
+        mvc.perform(signed("GET", item, "", 21, 41, READ)).andExpect(status().isForbidden());
+        mvc.perform(signed("GET", item, "", 22, 41, READ)).andExpect(status().isForbidden());
+        assertThat(count("feedback")).isOne();
+    }
+
+    @Test
+    void competingFeedbackVersionsHaveOneWinner() throws Exception {
+        String trip = id(mvc.perform(signed("POST", PATH, payload("competing-trip", "111"), 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn());
+        String item = feedbackPath(trip, 77);
+        var pool = Executors.newFixedThreadPool(2);
+        var barrier = new CyclicBarrier(2);
+        try {
+            var attempts = new java.util.ArrayList<java.util.concurrent.Future<MvcResult>>();
+            for (String request : List.of("candidate-a", "candidate-b")) {
+                attempts.add(pool.submit(() -> {
+                    var http = signed("POST", item, feedback(request, 0, request), 21, 41, CONFIRM);
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return mvc.perform(http).andReturn();
+                }));
+            }
+            var a = attempts.get(0).get(10, TimeUnit.SECONDS);
+            var b = attempts.get(1).get(10, TimeUnit.SECONDS);
+            assertThat(List.of(a.getResponse().getStatus(), b.getResponse().getStatus())).containsExactlyInAnyOrder(200, 409);
+            var winner = a.getResponse().getStatus() == 200 ? a : b;
+            assertThat(data(mvc.perform(signed("GET", item, "", 21, 41, READ))
+                    .andExpect(status().isOk()).andReturn())).isEqualTo(data(winner));
+            assertThat(count("feedback")).isOne();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static String feedbackPath(String tripId, long listingId) {
+        return PATH + "/" + tripId + "/items/" + listingId + "/feedback/v1";
+    }
+
+    private static String feedback(String request, long version, String liked) {
+        return """
+                {"requestId":"%s","expectedVersion":%d,"confirmed":true,"liked":"%s"}
+                """.formatted(request, version, liked);
+    }
+
     private static ListingActualViewingRpcService.Result result(ListingActualViewingCheckRequest request, long id) {
         return new ListingActualViewingRpcService.Result(1, request.requestId(), id, 99, request.occurredMs(),
                 ListingActualViewingRpcService.Disposition.BEFORE_SIGNING_APPROVAL);
@@ -309,6 +422,14 @@ class CustomerActualViewingTest {
             var reloaded = mvc.perform(signed("GET", PATH + "/" + historicalId, "", 21, 41, READ))
                     .andExpect(status().isOk()).andReturn();
             assertThat(data(reloaded)).isEqualTo(data(saved));
+            String item = feedbackPath(historicalId, 11);
+            var corrected = data(mvc.perform(signed("POST", item, feedback("historical-feedback", 0, "same viewing"),
+                    21, 41, CONFIRM)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.version").value(1)).andReturn());
+            assertThat(corrected.path("occurredAt")).isEqualTo(data(saved).at("/items/0/occurredAt"));
+            assertThat(data(mvc.perform(signed("GET", item, "", 21, 41, READ))
+                    .andExpect(status().isOk()).andReturn())).isEqualTo(corrected);
+            assertThat(count("feedback")).isOne();
             mvc.perform(signed("POST", PATH, timed("not-written-on-outage", earlier, "111"), 21, 41, WRITE))
                     .andExpect(status().isServiceUnavailable());
             assertThat(count("trip")).isEqualTo(2);
