@@ -69,23 +69,40 @@ public class ListingSigningCurrentVersionService {
         return company != null && scope.getQueueCompanyIds().contains(company) ? company : null;
     }
 
+    private static final String COLLABORATION_PARTICIPANT = """
+            SELECT 1 FROM listing_signing_collaboration_registration interest
+            JOIN listing_signing_collaboration c ON c.collaboration_id=interest.collaboration_id
+            """;
+
+    boolean isCollaborationParticipant(long listing, UUID signing) {
+        long actor = AuthzRequestScope.actorId();
+        return Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(" + COLLABORATION_PARTICIPANT + """
+                WHERE interest.signing_id=? AND c.listing_id=? AND (c.seller_user_id=? OR c.buyer_user_id=?))
+                """, Boolean.class, signing.toString(), listing, actor, actor));
+    }
+
     private static final String QUEUE_SCOPE = """
             FROM listing_signing_registration r
             JOIN listing_signing_draft d ON d.draft_id=r.draft_id
             JOIN listing_info l ON l.id=d.listing_id AND l.owner_user_id=r.actor_user_id
                 AND l.owner_customer_id=d.seller_profile_id AND l.deleted=0
             WHERE r.registered_company_id=? AND r.actor_user_id<>? AND d.actor_user_id=r.actor_user_id
+                AND NOT EXISTS (
+            """ + COLLABORATION_PARTICIPANT + """
+                     WHERE interest.signing_id=r.signing_id AND c.listing_id=l.id AND c.buyer_user_id=?)
             """;
 
     boolean canReview(long listing, UUID signing, LockedListing owner) {
-        return canReviewLegacy(listing, owner) || canReviewCompany(listing, signing);
+        // 本人办理入口仍可读本笔；专项路径不因兼任旧管理员而放开双经纪任一侧。
+        return canReviewCompany(listing, signing)
+                || canReviewLegacy(listing, owner) && !isCollaborationParticipant(listing, signing);
     }
 
     // 专项写操作先各自校验动作权限，再按冻结公司和当前归属核对确切签约。
     boolean canReviewCompany(long listing, UUID signing) {
         Long company = queueCompany();
         return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + QUEUE_SCOPE
-                + " AND l.id=? AND r.signing_id=?)", Boolean.class, company, AuthzRequestScope.actorId(), listing, signing.toString()));
+                + " AND l.id=? AND r.signing_id=?)", Boolean.class, company, AuthzRequestScope.actorId(), AuthzRequestScope.actorId(), listing, signing.toString()));
     }
 
     public QueuePage reviewQueue(UUID after, int limit) {
@@ -94,11 +111,11 @@ public class ListingSigningCurrentVersionService {
         if (limit < 1 || limit > 50) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         long actor = AuthzRequestScope.actorId();
         return transaction.execute(tx -> {
-            var args = new java.util.ArrayList<Object>(List.of(company, actor));
+            var args = new java.util.ArrayList<Object>(List.of(company, actor, actor));
             String seek = "";
             if (after != null) {
                 var anchor = jdbc.query("SELECT r.registered_ms " + QUEUE_SCOPE + " AND r.signing_id=?",
-                        (r, n) -> r.getLong(1), company, actor, after.toString());
+                        (r, n) -> r.getLong(1), company, actor, actor, after.toString());
                 if (anchor.size() != 1) throw denied();
                 seek = " AND (r.registered_ms>? OR (r.registered_ms=? AND r.signing_id>?))";
                 args.addAll(List.of(anchor.get(0), anchor.get(0), after.toString()));

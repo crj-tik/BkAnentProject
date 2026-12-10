@@ -2980,3 +2980,11 @@
 **根因**：首次登记凭据不含本笔退回事件、补正快照及补正权限。复用旧声明或只检查两条确认将绕过权限变化和同版约束；重新登记则会扭曲主位与历史。短时跨服务结论与房源锁内数据校验缺一不可，重复只在原待审版本读回，不能恢复已释放主位。
 
 **位置与关联**：`ListingSigningCollaborationCorrectionService#resubmit`、`SigningRegistrationQualification.CorrectionRequest`、`AuthAuthorizationRpcServiceImpl#checkSigningCorrectionPair`、`ListingSigningIdentityRpcServiceImpl#checkCorrectionQualification`、迁移 1890；销售 2.1、LR-315~317、KI-357。
+
+## LR-319 独立签约审核排除双经纪的两个实际参与人
+
+**结论**：公司专项范围仍按登记落库的公司和当前房源归属核验，但同笔两个经纪均不进入其审核队列，也不能借兼任的专项角色或旧逐房管理员授权，读取审核详情、批准、退回或取消本笔。原卖方经纪以本人经办权读登记不受影响。
+
+**根因**：双经纪登记的操作者只记了卖方；把「非登记操作者」当成独立审核人会漏掉买方。协作消费关联保存了两个稳定平台主体，以它排除利益冲突，不按现时门店、角色名或请求中的经纪人字段猜测。
+
+**位置与关联**：`ListingSigningCurrentVersionService#reviewQueue/#canReviewCompany/#canReview`、`ListingSigningReturnService`、`ListingSigningCancellationService`；销售 2.1、LR-315~318、KI-359。保留旧单经办的专项作用域和既有审批开关。

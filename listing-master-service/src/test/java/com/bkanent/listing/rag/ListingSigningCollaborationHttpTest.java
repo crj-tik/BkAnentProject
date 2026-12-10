@@ -16,6 +16,8 @@ import com.bkanent.listing.controller.ListingSigningCollaborationCorrectionContr
 import com.bkanent.listing.config.ListingSigningReturnScopeProperties;
 import com.bkanent.listing.service.ListingSigningCollaborationCorrectionService;
 import com.bkanent.listing.controller.ListingSigningCancellationController;
+import com.bkanent.listing.controller.ListingSigningApprovalController;
+import com.bkanent.listing.service.ListingSigningApprovalService;
 import com.bkanent.listing.controller.ListingSigningCurrentVersionController;
 import com.bkanent.listing.controller.ListingSigningRevisionController;
 import com.bkanent.listing.config.ListingSigningCancellationScopeProperties;
@@ -83,6 +85,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         apply("20261209_listing_primary_signing");
         apply("20261209_listing_signing_cancellation");
         apply("20261209_listing_signing_revision");
+        apply("20261209_listing_signing_approval");
         apply("20261210_listing_signing_collaboration");
         apply("20261210_listing_signing_buyer_confirmation");
         apply("20261210_listing_signing_seller_confirmation");
@@ -760,6 +763,68 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_revision WHERE action='RESUBMIT'"));
     }
 
+    @Test
+    void evenMixedRoleParticipantsCannotReviewTheirOwnCaseAndSpecialistApprovesOnlyCurrentSupplement() throws Exception {
+        var c=registerForCorrection("approval-separation");
+        var reviewOps=List.of(ListingSigningCurrentVersionService.REVIEW_READ, ListingSigningApprovalService.OPERATION,
+                ListingSigningCancellationService.OPERATION, ListingSigningReturnService.OPERATION);
+        String queuePath="/listings/signing-review/queue";
+        var original=accepted(http.perform(read(c.registration(),779,82,101,reviewOps,false)).andReturn());
+        returnBySpecialist(c);
+        enableCorrectionProof();
+        var proposal=newCorrection(c,0,"approval-terms");
+        confirmBoth(proposal,1,"approval-both");
+        enableResubmitProof();
+        accepted(http.perform(submit(proposal,123,41,2,1,"approval-submit",SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS)).andReturn());
+        var updated=accepted(http.perform(read(c.registration(),779,82,101,reviewOps,false)).andReturn());
+        assertEquals(3,updated.path("factsRevision").asInt());
+        assertEquals(322.10,updated.path("declaredPriceYuan").asDouble(),0.001);
+        for (long actor : List.of(123L,456L)) {
+            long broker=actor==123L?41L:42L;
+            for (boolean legacy : List.of(false,true)) {
+                var queue=accepted(http.perform(read(queuePath,actor,broker,101,reviewOps,legacy)).andReturn());
+                assertTrue(queue.path("items").isEmpty());
+                http.perform(read(c.registration(),actor,broker,101,reviewOps,legacy)).andExpect(status().isForbidden());
+                http.perform(specialistDecision(c,"approve",actor,broker,legacy,reviewOps,"no-self-approve",3,3,
+                        updated.path("versionDigest").asText())).andExpect(status().isForbidden());
+                http.perform(specialistDecision(c,"return",actor,broker,legacy,reviewOps,"no-self-return",3,0,""))
+                        .andExpect(status().isForbidden());
+                http.perform(specialistDecision(c,"cancel",actor,broker,legacy,reviewOps,"no-self-cancel",3,0,""))
+                        .andExpect(status().isForbidden());
+            }
+        }
+        http.perform(specialistDecision(c,"approve",779,82,false,reviewOps,"old-number",1,1,original.path("versionDigest").asText()))
+                .andExpect(status().isConflict());
+        http.perform(specialistDecision(c,"approve",779,82,false,reviewOps,"old-digest",3,3,original.path("versionDigest").asText()))
+                .andExpect(status().isConflict());
+        http.perform(specialistDecision(c,"approve",779,82,false,
+                List.of(ListingSigningCurrentVersionService.REVIEW_READ), "read-only",3,3,updated.path("versionDigest").asText()))
+                .andExpect(status().isForbidden());
+        var approval=accepted(http.perform(specialistDecision(c,"approve",779,82,false,reviewOps,"good-approval",3,3,
+                updated.path("versionDigest").asText())).andReturn());
+        assertEquals(4,approval.path("registrationRevision").asInt());
+        assertEquals(3,approval.path("factsRevision").asInt());
+        assertEquals(c.hold(),approval.path("holdId").asText());
+        assertEquals(approval,accepted(http.perform(specialistDecision(c,"approve",779,82,false,reviewOps,"good-approval",3,3,
+                updated.path("versionDigest").asText())).andReturn()));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_approval"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+        assertEquals("ON_SALE",jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11",String.class));
+        assertTrue(accepted(http.perform(read(queuePath,779,82,101,reviewOps,false)).andReturn()).path("items").isEmpty());
+    }
+
+    private MockHttpServletRequestBuilder specialistDecision(CorrectionCase c,String action,long actor,long broker,boolean admin,
+            List<String> ops,String request,long revision,long facts,String digest) throws Exception {
+        Map<String,Object> payload=new java.util.HashMap<>(Map.of("requestId",request,"holdId",c.hold(),
+                "expectedRegistrationRevision",revision,"reason","隔离审核"));
+        if (action.equals("approve")) {
+            payload.put("expectedFactsRevision",facts);
+            payload.put("versionDigest",digest);
+        }
+        return signedAs(json.writeValueAsBytes(payload),ops,ids(broker,101),c.registration()+"/"+action,admin,
+                Long.toString(actor),HttpMethod.POST);
+    }
+
     private String newCorrection(CorrectionCase c, int preceding, String request) throws Exception {
         var proposal=accepted(http.perform(propose(c.path(),123,41,101,2,preceding,request,"322.10",PREPARE_CORRECTION)).andReturn());
         return c.path()+"/"+proposal.path("proposalId").asText();
@@ -927,16 +992,27 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         props.setAuthorityPublicKeys(Map.of(KEY_ID, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
         var reviewScope = new ListingSigningReviewScopeProperties();
         reviewScope.setQueueCompanyIds(java.util.Set.of(101L));
+        reviewScope.setApprovalEnabled(true);
+        // 即使有人误配双身份和旧逐房授权，本笔专项也不能回到参与人手上。
+        reviewScope.setGrants(List.of(new ListingSigningReviewScopeProperties.ScopeGrant(123,11,123L,null),
+                new ListingSigningReviewScopeProperties.ScopeGrant(456,11,123L,null)));
+        var cancelScope=new ListingSigningCancellationScopeProperties();
+        cancelScope.setGrants(List.of(new ListingSigningCancellationScopeProperties.ScopeGrant(123,11,123L,null),
+                new ListingSigningCancellationScopeProperties.ScopeGrant(456,11,123L,null)));
+        var returnScope=new ListingSigningReturnScopeProperties();
+        returnScope.setGrants(List.of(new ListingSigningReturnScopeProperties.ScopeGrant(123,11,123L,null),
+                new ListingSigningReturnScopeProperties.ScopeGrant(456,11,123L,null)));
         var versions = new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope);
         var cancellation = new ListingSigningCancellationService(jdbc, tx.getTransactionManager(),
-                new ListingSigningCancellationScopeProperties(), versions);
+                cancelScope, versions);
         var oldRegistration = new ListingSigningRegistrationService(jdbc, tx.getTransactionManager(),
                 new ListingSigningPrecheckService(domain, identity));
         return MockMvcBuilders.standaloneSetup(new ListingSigningCollaborationController(
                         new ListingSigningCollaborationService(jdbc, tx.getTransactionManager(), pair, identity, enabled)),
                 new ListingSigningCancellationController(cancellation), new ListingSigningCurrentVersionController(versions),
+                new ListingSigningApprovalController(new ListingSigningApprovalService(jdbc,tx.getTransactionManager(),reviewScope,versions)),
                 new ListingSigningRevisionController(new ListingSigningReturnService(jdbc, tx.getTransactionManager(),
-                        new ListingSigningReturnScopeProperties(), versions), oldRegistration),
+                        returnScope, versions), oldRegistration),
                 new ListingSigningCollaborationCorrectionController(new ListingSigningCollaborationCorrectionService(jdbc,
                         tx.getTransactionManager(), versions, pair, identity, enabled)))
                 .setControllerAdvice(new AuthzRestExceptionHandler())

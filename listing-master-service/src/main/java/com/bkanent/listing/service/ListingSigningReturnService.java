@@ -56,11 +56,12 @@ public class ListingSigningReturnService {
         requireAction();
         long actor = AuthzRequestScope.actorId();
         if (versions.canReviewCompany(listing, signing)) return actor;
-        // 旧管理员仍需本动作的逐房授权，不能借用批准权限或其他专项的范围。
+        // 旧管理员仍需本动作的逐房授权，仍不能办理本人参与的双经纪签约。
         if (AuthzRequestScope.businessAdmin() && scope.getGrants().stream().anyMatch(g ->
                 g.reviewerUserId() == actor && g.listingId() == listing
                 && (owner.user() != null ? owner.user().equals(g.expectedOwnerUserId())
-                : owner.broker() != null && owner.broker().equals(g.expectedLegacyBrokerId())))) return actor;
+                : owner.broker() != null && owner.broker().equals(g.expectedLegacyBrokerId())))
+                && !versions.isCollaborationParticipant(listing, signing)) return actor;
         throw denied();
     }
 
