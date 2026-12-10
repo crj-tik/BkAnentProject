@@ -21,8 +21,9 @@ import java.util.function.Supplier;
 @Import(ListingOfficialA2aAgent.class)
 class LocalJourneyListingFixture {
     @Bean
-    LocalListingMarketingJourney localJourney(@Qualifier("rehearsalWork") Path work) throws Exception {
-        var journey = new LocalListingMarketingJourney();
+    LocalListingMarketingJourney localJourney(@Qualifier("rehearsalWork") Path work,
+                                               @Qualifier("rehearsalRoot") Path repositoryRoot) throws Exception {
+        var journey = new LocalListingMarketingJourney(repositoryRoot);
         Files.writeString(work.resolve("listing-id"), Long.toString(journey.id()));
         Files.writeString(work.resolve("candidate-before-save.json"), journey.candidates().toString());
         return journey;

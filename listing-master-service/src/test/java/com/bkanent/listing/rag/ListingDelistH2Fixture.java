@@ -51,7 +51,15 @@ abstract class ListingDelistH2Fixture {
 
     @BeforeEach
     void setUp() {
-        db = new ListingMybatisH2Fixture();
+        setUp(new ListingMybatisH2Fixture());
+    }
+
+    void setUp(java.nio.file.Path repositoryRoot) {
+        setUp(new ListingMybatisH2Fixture(repositoryRoot));
+    }
+
+    private void setUp(ListingMybatisH2Fixture fixture) {
+        db = fixture;
         jdbc = db.jdbc;
         var ds = jdbc.getDataSource();
         var cfg = new MybatisConfiguration();

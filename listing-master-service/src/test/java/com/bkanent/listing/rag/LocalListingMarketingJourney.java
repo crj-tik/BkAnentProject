@@ -19,7 +19,13 @@ public final class LocalListingMarketingJourney extends ListingRegistrationHttpF
     private final long id;
 
     public LocalListingMarketingJourney() throws Exception {
-        setUp();
+        this(null);
+    }
+
+    public LocalListingMarketingJourney(java.nio.file.Path repositoryRoot) throws Exception {
+        // 子进程的工作目录是临时验收目录，迁移只按显式仓库根定位。
+        if (repositoryRoot == null) setUp();
+        else setUp(repositoryRoot);
         createApplications();
         registrationSetup();
         byte[] body = json.writeValueAsBytes(request("journey-register", null));
