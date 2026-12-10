@@ -16,6 +16,7 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -47,6 +48,20 @@ public class ListingTransferCompletionService {
         return Objects.requireNonNull(transaction.execute(tx -> {
             lockAndAuthorize(listing, signing);
             return evidence.currentUnderListingLock(listing, signing.toString());
+        }));
+    }
+
+    public Optional<Receipt> completion(long listing, UUID signing) {
+        reviewer();
+        if (listing <= 0 || signing == null) throw invalid();
+        return Objects.requireNonNull(transaction.execute(tx -> {
+            lockAndAuthorize(listing, signing);
+            return jdbc.query("""
+                    SELECT completion_id,listing_id,signing_id,submission_id,evidence_revision,transferred_ms,confirmed_ms
+                    FROM listing_transfer_completion WHERE listing_id=? AND signing_id=?
+                    """, (r, n) -> new Receipt(r.getString(1), r.getLong(2), r.getString(3), r.getString(4), r.getLong(5),
+                    Instant.ofEpochMilli(r.getLong(6)), Instant.ofEpochMilli(r.getLong(7)), COMPLETED),
+                    listing, signing.toString()).stream().findFirst();
         }));
     }
 

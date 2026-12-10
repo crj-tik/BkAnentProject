@@ -1214,6 +1214,34 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     @Test
+    void completionReadReturnsOnlyTheExactAuthorizedReceiptAndNeedsNoWriteSwitch() throws Exception {
+        var original = submit("read-receipt", 9);
+        var approval = confirmSigning(original, "read-receipt-approval");
+        authorizeTransferReviewer(original);
+        signing.perform(completionRead(original, "774", true, TRANSFER_REVIEW))
+                .andExpect(status().isNotFound()).andExpect(header().string("Cache-Control", "no-store"));
+        signing.perform(transfer(original, approval, "read-receipt-v1", 0, "private evidence", "",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        signing.perform(completionRead(original, "774", true, TRANSFER_REVIEW)).andExpect(status().isNotFound());
+        transferScope.setCompletionEnabled(true);
+        var written = accepted(signing.perform(completeTransfer(original, transferReview(original), "write-receipt",
+                "private verification reason", "774", true, TRANSFER_CONFIRM)).andExpect(status().isOk()).andReturn());
+        transferScope.setCompletionEnabled(false);
+        var read = accepted(signing.perform(completionRead(original, "774", true, TRANSFER_REVIEW))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals(written, read);
+        assertFalse(read.toString().contains("private"));
+        signing.perform(completionRead(original, "775", true, TRANSFER_REVIEW)).andExpect(status().isForbidden());
+        signing.perform(completionRead(original, "774", false, TRANSFER_REVIEW)).andExpect(status().isForbidden());
+        signing.perform(completionRead(original, "774", true, List.of())).andExpect(status().isForbidden());
+        var differentSigning = json.createObjectNode().put("signingId", java.util.UUID.randomUUID().toString());
+        signing.perform(completionRead(differentSigning, "774", true, TRANSFER_REVIEW)).andExpect(status().isForbidden());
+        jdbc.update("UPDATE listing_info SET owner_user_id=444 WHERE id=11");
+        signing.perform(completionRead(original, "774", true, TRANSFER_REVIEW)).andExpect(status().isForbidden());
+        assertEquals(1, completionCount());
+    }
+
+    @Test
     void transferReviewIsScopedToTheExactSigningAndRejectsAnEarlierSubmissionOrDigest() throws Exception {
         var original = submit("complete-stale", 9);
         var approval = confirmSigning(original, "complete-stale-approval");
@@ -1478,6 +1506,12 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private JsonNode transferReview(JsonNode registration) throws Exception {
         return accepted(signing.perform(transferReviewRequest(registration, "774", true, TRANSFER_REVIEW))
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder completionRead(JsonNode registration,
+            String actor, boolean admin, List<String> operations) {
+        return signedAs(new byte[0], operations, Map.of("BROKER", 41L), decisionPath(registration, "transfer-review/completion"),
+                admin, actor, HttpMethod.GET);
     }
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder transferReviewRequest(JsonNode registration,
