@@ -643,7 +643,9 @@ INSERT INTO bk_marketing.marketing_trade_draft_review VALUES
 INSERT INTO bk_marketing.marketing_trade_draft_decision VALUES
     (@old_decision,@old_review,42,'reason-old-decide',@digest,'REQUEST_CHANGES',1,3),
     (@new_decision,@new_review,42,'reason-new-decide',@digest,'REQUEST_CHANGES',1,4);
-SET @note='仅供内部示例';
+-- 将合成中文按固定 UTF-8 字节送入独立探针，不依赖容器客户端的默认字符集。
+SET @note_bytes='E4BB85E4BE9BE58685E983A8E7A4BAE4BE8B';
+SET @note=CONVERT(UNHEX(@note_bytes) USING utf8mb4);
 INSERT INTO bk_marketing.marketing_trade_draft_return_reason VALUES (@new_decision,@note);
 SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_decision d
 LEFT JOIN bk_marketing.marketing_trade_draft_return_reason n ON n.decision_id=d.decision_id
@@ -651,13 +653,16 @@ WHERE d.decision_id=@old_decision AND n.reason IS NULL;
 SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_decision d
 JOIN bk_marketing.marketing_trade_draft_review r ON r.review_id=d.review_id AND r.actor_user_id=d.actor_user_id
 JOIN bk_marketing.marketing_trade_draft_return_reason n ON n.decision_id=d.decision_id
-WHERE d.actor_user_id=42 AND r.draft_id=@draft AND r.revision=2 AND BINARY n.reason=BINARY @note;
+WHERE d.actor_user_id=42 AND r.draft_id=@draft AND r.revision=2 AND HEX(n.reason)=@note_bytes;
 SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_return_reason WHERE decision_id=@old_decision;
 ROLLBACK;
 SELECT COUNT(*) FROM bk_marketing.marketing_trade_draft_return_reason WHERE decision_id=@new_decision;
 SQL
 )"
-    [ "$reason_probe" = "$(printf '1\n1\n0\n0')" ] || { echo 'Trade draft return reasons did not preserve exact old and new receipts' >&2; exit 1; }
+    if [ "$reason_probe" != "$(printf '1\n1\n0\n0')" ]; then
+        printf 'Trade draft return reason probe expected counts 1,1,0,0; got %q\n' "$reason_probe" >&2
+        exit 1
+    fi
     printf '%s\n' 'Verified exact private return reason and compatible reasonless historical decision.'
 fi
 if [ -n "$baseline" ] && grep -Fxq 'marketing-trade-image-candidate-20261209-v1' <<<"$expected"; then
