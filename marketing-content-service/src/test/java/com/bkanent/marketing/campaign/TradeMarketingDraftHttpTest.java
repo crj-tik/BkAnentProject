@@ -824,24 +824,28 @@ class TradeMarketingDraftHttpTest {
     }
 
     private String admitWorkerImage(long listingId, String imageHash) throws Exception {
+        return admitWorkerImage(listingId, imageHash, "42");
+    }
+
+    private String admitWorkerImage(long listingId, String imageHash, String actor) throws Exception {
         String base = "/marketing/draft-images";
         String batch = saved(signed(HttpMethod.POST, base + "/batches",
-                json.createObjectNode().put("listingId", listingId).toString(), "42", OPS)).path("batchId").asText();
+                json.createObjectNode().put("listingId", listingId).toString(), actor, OPS)).path("batchId").asText();
         String uuid = UUID.randomUUID().toString();
         var fact = new MediaImageFact(UUID.randomUUID().toString(), uuid, 1, imageHash);
-        var evidence = new MediaImageEvidence(batch, "42", listingId, Instant.now().toEpochMilli(), fact, "test-worker", null)
+        var evidence = new MediaImageEvidence(batch, actor, listingId, Instant.now().toEpochMilli(), fact, "test-worker", null)
                 .sign(mediaAuthority.getPrivate());
-        var changed = new MediaImageEvidence(batch, "42", listingId + 1, evidence.admittedAtMillis(), fact,
+        var changed = new MediaImageEvidence(batch, actor, listingId + 1, evidence.admittedAtMillis(), fact,
                 "test-worker", evidence.signature());
         var rejected = assertThrows(jakarta.servlet.ServletException.class,
-                () -> mvc.perform(signed(HttpMethod.POST, base + "/evidence", json.writeValueAsString(changed), "42", OPS)));
+                () -> mvc.perform(signed(HttpMethod.POST, base + "/evidence", json.writeValueAsString(changed), actor, OPS)));
         assertEquals(AuthzErrorCode.PERMISSION_DENIED, assertInstanceOf(AuthzException.class, rejected.getCause()).code());
-        assertEquals(uuid, saved(signed(HttpMethod.POST, base + "/evidence", json.writeValueAsString(evidence), "42", OPS))
+        assertEquals(uuid, saved(signed(HttpMethod.POST, base + "/evidence", json.writeValueAsString(evidence), actor, OPS))
                 .path("imageUuid").asText());
         var ref = json.createObjectNode().put("imageUuid", uuid).put("version", 1).put("contentHash", imageHash);
         var publication = json.createObjectNode().put("version", 1).put("contentHash", imageHash);
         assertEquals(ref, saved(signed(HttpMethod.POST, base + "/library/" + uuid + "/publish",
-                publication.toString(), "42", OPS)));
+                publication.toString(), actor, OPS)));
         return uuid;
     }
 
@@ -1371,11 +1375,17 @@ class TradeMarketingDraftHttpTest {
     }
 
     private JsonNode freezeForFinding(JsonNode draft, String key) throws Exception {
+        return freezeForFinding(draft, key, "42");
+    }
+
+    private JsonNode freezeForFinding(JsonNode draft, String key, String actor) throws Exception {
         String id = draft.path("draftId").asText();
-        var candidate = candidateWithValidPng(draft, key + "-candidate");
-        var shown = mvc.perform(signed(HttpMethod.GET, previewPath(id, candidate), "", "42", OPS))
+        var image = admitWorkerImage(draft.at("/listingRef/sourceId").asLong(), previewFixture.hash(), actor);
+        var candidate = saved(nominate(id, nomination(key + "-candidate", draft, image, draft.path("marketingUse").asText())
+                .replace("a".repeat(64), previewFixture.hash()), actor));
+        var shown = mvc.perform(signed(HttpMethod.GET, previewPath(id, candidate), "", actor, OPS))
                 .andExpect(status().isOk()).andReturn().getResponse();
-        return saved(packet(id, packetBody(key + "-packet", candidate, shown.getHeader("X-Marketing-Preview-SHA256")), "42"));
+        return saved(packet(id, packetBody(key + "-packet", candidate, shown.getHeader("X-Marketing-Preview-SHA256")), actor));
     }
 
     private String findingInput(String id, JsonNode receipt, String reason) {
@@ -1466,7 +1476,8 @@ class TradeMarketingDraftHttpTest {
         var old = freezeForFinding(draft, "correct-parallel");
         var finding = recordFinding(old, "correct-parallel-finding");
         String path = findingPath(old) + "/revisions";
-        var input = correctionBody("correct-same", finding.path("findingId").asText());
+        var latest = exactJson(draft).put("expectedListingVersion", "listing-v6");
+        var input = correctionBody("correct-same", finding.path("findingId").asText(), latest);
         var barrier = new CyclicBarrier(2);
         var pool = Executors.newFixedThreadPool(2);
         try {
@@ -1480,6 +1491,7 @@ class TradeMarketingDraftHttpTest {
             assertEquals(revised, b.get(12, TimeUnit.SECONDS));
             assertEquals(2, count("marketing_trade_draft_revision"));
             assertEquals(1, count("marketing_trade_draft_correction"));
+            assertEquals("listing-v6", revised.path("listingVersion").asText());
             var pending = queued(revised, "correct-submit-text", "42");
             assertEquals("PENDING_REVIEW", pending.path("status").asText());
             assertEquals(2, pending.path("revision").asInt());
@@ -1496,6 +1508,11 @@ class TradeMarketingDraftHttpTest {
 
     private String correctionBody(String requestId, String findingId) {
         return json.createObjectNode().put("requestId", requestId).put("findingId", findingId).toString();
+    }
+
+    private String correctionBody(String requestId, String findingId, JsonNode candidate) {
+        return json.createObjectNode().put("requestId", requestId).put("findingId", findingId)
+                .set("candidate", candidate).toString();
     }
 
     private JsonNode candidateWithValidPng(JsonNode draft, String request) throws Exception {
@@ -1744,6 +1761,12 @@ class TradeMarketingDraftHttpTest {
             assertCandidateStatusMatrix("SHOWCASE", showcase);
             String original = newTradeRequest("live-showcase", null, 0, showcase);
             var draft = saved(post(original, "123", OPS));
+            var returnedPacket = freezeForFinding(draft, "live-returned-showcase", "123");
+            String returnedPath = findingPath(returnedPacket);
+            var returned = saved(signed(HttpMethod.POST, returnedPath + "/findings",
+                    findingInput("live-showcase-image-finding", returnedPacket, "USAGE_EVIDENCE_MISSING"), "123", REVIEW_OPS));
+            String findingId = returned.path("findingId").asText();
+            String correctionPath = returnedPath + "/revisions";
 
             String id = draft.path("draftId").asText();
             String originalSubmission = submitBody("live-showcase-review", draft);
@@ -1781,6 +1804,9 @@ class TradeMarketingDraftHttpTest {
             guessedCase.put("expectedBasisRef", "transfer-completion:" + "a".repeat(64));
             mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
                     guessedCase.toString(), "123", OPS)).andExpect(status().isForbidden());
+            mvc.perform(signed(HttpMethod.POST, correctionPath,
+                    correctionBody("live-early-case", findingId, guessedCase), "123", OPS)).andExpect(status().isForbidden());
+            assertEquals(0, count("marketing_trade_draft_correction"));
 
             var completion = loopback(client, fixture, "/transfer", fence, Map.of(), JsonNode.class);
             assertEquals(approvedSigning.path("signingId"), completion.path("signingId"));
@@ -1822,13 +1848,33 @@ class TradeMarketingDraftHttpTest {
             assertEquals(exactJson(completed), recovery.path("candidate"));
             assertEquals(2, count("marketing_trade_draft_revision"));
             assertTradeReviewWrites(1, 0);
-            String update = json.createObjectNode().put("requestId", "live-completed").put("draftId", id)
-                    .put("expectedRevision", 1).set("candidate", recovery.path("candidate")).toString();
-            var current = gateway == null ? saved(post(update, "123", OPS)) : gateway.ok("POST", PATH, update, "owner");
-            if (gateway != null) assertEquals(current, gateway.ok("POST", PATH, update, "owner"));
+            // 历史退回与当前可用的办结依据分别校验；不得靠原样板用途另存。
+            mvc.perform(signed(HttpMethod.POST, correctionPath, correctionBody("live-stale-correction", findingId),
+                    "123", OPS)).andExpect(status().isForbidden());
+            var wrongHouse = exactJson(completed);
+            wrongHouse.set("listingRef", json.createObjectNode().put("sourceSystem", "legacy-local").put("sourceId", "999"));
+            mvc.perform(signed(HttpMethod.POST, correctionPath, correctionBody("live-wrong-house", findingId, wrongHouse),
+                    "123", OPS)).andExpect(status().isConflict());
+            String update = correctionBody("live-completed", findingId, recovery.path("candidate"));
+            var current = gateway == null ? saved(signed(HttpMethod.POST, correctionPath, update, "123", OPS))
+                    : gateway.ok("POST", correctionPath, update, "owner");
+            if (gateway != null) {
+                assertEquals(current, gateway.ok("POST", correctionPath, update, "owner"));
+                gateway.expect("POST", correctionPath, update, "other-broker", 403);
+                gateway.expect("POST", correctionPath, correctionBody("live-completed", findingId, guessedCase), "owner", 409);
+            }
             assertEquals("COMPLETED_CASE", current.path("marketingUse").asText());
+            assertEquals(returnedPacket.path("packetId"), current.at("/correctionOrigin/packetId"));
+            assertEquals(returned.path("findingId"), current.at("/correctionOrigin/findingId"));
             assertFalse(current.path("publishable").asBoolean(true));
-            assertEquals(current, saved(post(update, "123", OPS)));
+            assertFalse(current.has("imageUuid"));
+            assertEquals(current, saved(signed(HttpMethod.POST, correctionPath, update, "123", OPS)));
+            assertEquals(returnedPacket, saved(signed(HttpMethod.GET, returnedPath, "", "123", OPS)));
+            var oldUse = saved(signed(HttpMethod.GET, returnedPath + "/use-status", "", "123", OPS));
+            assertEquals(returned, oldUse.path("finding"));
+            assertEquals(current, saved(signed(HttpMethod.GET, oldUse.at("/correction/draftPath").asText(), "", "123", OPS)));
+            assertEquals(1, count("marketing_trade_draft_correction"));
+            assertEquals(1, count("marketing_trade_image_review_packet"));
             assertEquals(draft, saved(post(original, "123", OPS)));
             assertEquals(draft, saved(signed(HttpMethod.GET, PATH + "/" + id + "/revisions/1", "", "123", OPS)));
             assertEquals(current, saved(signed(HttpMethod.GET, PATH + "/" + id, "", "123", OPS)));

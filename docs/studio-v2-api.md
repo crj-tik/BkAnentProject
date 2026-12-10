@@ -176,4 +176,6 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 `GET .../image-review-packets/{packetId}/use-status` 返回原包的准确图版和审核状态，并明确 `NO_APPLICABLE_PUBLICATION_RIGHT`：图库、衍生许可、旧在售授权均不能用于该包。发起人有独立审核权限、检查实际图文后，可以 `POST .../image-review-packets/{packetId}/findings` 提交 `{requestId,previewSha256,reason}`：地址定位、人脸或联系方式、原件、组合定位、缺少用权、可售或预约误导，见 API 的 `FindingReason` 固定枚举。不填具体身份或地址，服务端按类别给整改建议。成功回执为 `CHANGES_REQUESTED`，不会生成通过或发布权；改稿后从新包重新开始，不改写历史。
 
-从准确打回开始整改：`POST .../image-review-packets/{packetId}/revisions`，提交 `{requestId,findingId}`。仅本人、原包确有此打回且仍是当前版本时，另存一个只含固定文案的新修订；不传原图、权限声明或自报房源。原包 `use-status` 的 `correction.draftPath` 可找回这次新修订，新稿标记 `correctionOrigin` 并可重新选图送复核或仅提纯文案。打回历史及旧版带标图不改写，复核和发布权限不继承。
+从准确打回开始整改：`POST .../image-review-packets/{packetId}/revisions`，提交 `{requestId,findingId}`；当挂牌换版或样板所属交易已办结时，可附同一当前草稿 `GET .../continuation?revision=...&contentDigest=...` 返回的完整 `candidate`，例如 `{requestId,findingId,candidate}`。省略时继续使用原稿依据；若原依据过期，不另存、不自动改用途。带候选时服务端独立点核 Listing 当前的同房用途、挂牌版本和事实引用；不得换房，也不得把成交案例降回签约样板。依赖不可用要稍后重查，不能沿用缓存。
+
+仅本人、原包确有此打回且仍是当前版本时，另存一个只含固定文案的新修订；不接受原图、价格、权限声明或正文。原包 `use-status` 的 `correction.draftPath` 可找回确切新修订，新稿标记 `correctionOrigin`，可重新选图送复核或仅提纯文案。原退回、旧版带标图与审核都保留，但新版本不继承任何审核或发布权限。相同请求号和输入只读回一次保存；已被别的改稿推进的旧版本返回冲突。

@@ -91,8 +91,14 @@ public class TradeMarketingDraftService {
                 || input.findingId() == null || !input.findingId().matches("mtf-" + UUID_PATTERN)) throw invalid();
         var source = correctionSource(id, packetId, input.findingId(), actor);
         var original = read(id, source.origin().revision());
-        var exact = reviewCandidate(original, new SubmitRequest(input.requestId(), source.origin().revision(), source.digest()));
-        return save(new SaveRequest(input.requestId(), id, source.origin().revision(), exact), null, source);
+        var originalEvidence = reviewCandidate(original,
+                new SubmitRequest(input.requestId(), source.origin().revision(), source.digest()));
+        var exact = input.candidate() == null ? originalEvidence : input.candidate();
+        // 原退回只证明来路；新稿必须同房，成交案例也不能降回签约样板。
+        if (!originalEvidence.listingRef().equals(exact.listingRef())
+                || CASE.equals(originalEvidence.marketingUse()) && !CASE.equals(exact.marketingUse())) throw conflict();
+        return save(new SaveRequest(input.requestId(), id, source.origin().revision(), exact), null,
+                new CorrectionContext(source, originalEvidence));
     }
 
     private CorrectionSource correctionSource(String id, String packet, String finding, long actor) {
@@ -116,7 +122,8 @@ public class TradeMarketingDraftService {
                 && origin.contentHash() != null && origin.contentHash().matches("[a-f0-9]{64}");
     }
 
-    private DraftView save(SaveRequest input, SaleOrigin origin, CorrectionSource correction) {
+    private DraftView save(SaveRequest input, SaleOrigin origin, CorrectionContext remediation) {
+        var correction = remediation == null ? null : remediation.source();
         long actor = actor();
         if (input == null || input.candidate() == null || !validRequestId(input.requestId()) || input.expectedRevision() == null
                 || input.expectedRevision() == Long.MAX_VALUE
@@ -166,8 +173,10 @@ public class TradeMarketingDraftService {
                 if (correction != null) {
                     var current = correctionSource(input.draftId(), correction.origin().packetId(),
                             correction.origin().findingId(), actor);
-                    if (!correction.equals(current) || !exact.equals(reviewCandidate(read(input.draftId(), null),
-                            new SubmitRequest(input.requestId(), correction.origin().revision(), correction.digest())))) throw conflict();
+                    // 锁内核的是原退回与草稿头；新用途、新挂牌版本已由 Listing 单独核实。
+                    if (!correction.equals(current) || !remediation.originalEvidence().equals(
+                            reviewCandidate(read(input.draftId(), null), new SubmitRequest(input.requestId(),
+                                    correction.origin().revision(), correction.digest())))) throw conflict();
                 }
                 String id = head == null ? PREFIX + UUID.randomUUID() : input.draftId();
                 long revision = input.expectedRevision() + 1;
@@ -635,9 +644,10 @@ public class TradeMarketingDraftService {
 
     public record SaveRequest(String requestId, String draftId, Long expectedRevision, ListingMarketingCandidateCheckInput candidate) { }
     public record ConvertRequest(String requestId, SaleOrigin origin, ListingMarketingCandidateCheckInput candidate) { }
-    public record CorrectionRequest(String requestId, String findingId) { }
+    public record CorrectionRequest(String requestId, String findingId, ListingMarketingCandidateCheckInput candidate) { }
     public record CorrectionOrigin(String packetId, String findingId, long revision) { }
     private record CorrectionSource(CorrectionOrigin origin, String digest) { }
+    private record CorrectionContext(CorrectionSource source, ListingMarketingCandidateCheckInput originalEvidence) { }
     public record SaleOrigin(String contentId, Long revision, String contentHash) { }
     public record DraftView(String draftId, long revision, ListingRef listingRef, String marketingUse, String listingVersion,
                             String basisRef, String title, String body, String contentDigest, Instant savedAt, String status,
