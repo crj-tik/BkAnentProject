@@ -3,6 +3,7 @@ package com.bkanent.listing.service;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.listing.config.ListingApplicationReviewScopeProperties;
 import org.springframework.stereotype.Component;
 
@@ -26,9 +27,21 @@ public class ListingApplicationReviewAuthorization {
                 && g.reviewerUserId() == actor && g.listingId() == listingId);
     }
 
+    Long queueCompany() {
+        if (!AuthzRequestScope.hasOperation(OPERATION)) return null;
+        Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+        return company != null && properties.getQueueCompanyIds().contains(company) ? company : null;
+    }
+
+    long requireQueueCompany() {
+        Long company = queueCompany();
+        if (company == null) throw denied();
+        return company;
+    }
+
     void requireAttempt(long listingId) {
         AuthzRequestScope.requireOperation(OPERATION);
-        if (!mayAttempt(listingId)) throw denied();
+        if (!mayAttempt(listingId) && queueCompany() == null) throw denied();
     }
 
     public void require(long listingId, Long ownerUserId, Long brokerId) {

@@ -2860,3 +2860,11 @@
 **根因**：Auth 的操作权限不能替代资源范围；管理员标识也不应授给只做真实性审核的人。明确逐项委派可以兼容现有范围和事故回退。
 
 **位置**：`ListingApplicationReviewAuthorization`、`ListingApplicationService`；关联 LR-197、KI-354。
+
+## LR-304 真实性审核按专项队列与签名公司分派，不逐房授权
+
+**结论**：新申请冻结 Auth 签名的 `COMPANY`（仅已绑定当前负责人的房源）。真实性审核员有精确 `listing.application.review`、签名同一公司且该公司的队列显式启用时，可从 `GET /listings/application-review/queue` 按受权范围找回待审申请，无需逐房配置；公司直属门店可共享公司审核部。审核员自己申请/经办的房源、归属已变、其他公司和动作不匹配一律不进入队列。读取、决定、重放均复核；决定仍绑定当前房源、确切申请及送审版本。
+
+**根因**：权限分给业务岗位，不应手工跟单；但客户或房源 ID 本身不是组织归属。旧申请没有提交时的可信公司，不用今日组织或默认租户补猜，也不改写已批准记录。逐房范围仅兼容现有历史/试点合同，不是新队列前置条件。公司身份由可信主归属导出，不接受 HTTP 自填。
+
+**位置**：`ListingApplicationStore`、`ListingApplicationService`、`ListingApplicationQueueController`；受管迁移 1740；关联 LR-303、KI-354。此路径只覆盖房源真实性，签约、过户不互授。

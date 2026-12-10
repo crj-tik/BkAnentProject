@@ -137,6 +137,65 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
         assertEquals(1, value("SELECT COUNT(*) FROM listing_application_review"));
     }
 
+    @Test void companyQueueUsesSubmittedAuthorityAcrossListingsAndRejectsCrossCompanyAndSelf() throws Exception {
+        reviewScopes.setGrants(List.of());
+        reviewScopes.setQueueCompanyIds(java.util.Set.of(100L, 200L));
+        firstDraft();
+        insert(12); insert(13); insert(14);
+        jdbc.update("UPDATE listing_info SET status='PENDING_REVIEW' WHERE id IN (12,13,14)");
+        String route="/listings/application-review/queue";
+        String first=queuedApplication(11, "queue-first", 100L, 8L);
+        String second=queuedApplication(12, "queue-second", 100L, 9L);
+        String foreign=queuedApplication(13, "queue-foreign", 200L, 10L);
+        String legacy=queuedApplication(14, "queue-legacy", null, 8L);
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_application WHERE submitted_company_id IS NULL"));
+        try (var ignored = companyScope(REVIEWER, List.of(REVIEW), 100L, 8L)) {
+            var page=call(get(route).param("limit","1")).accepted();
+            assertEquals(first,page.at("/items/0/applicationId").asText());
+            assertEquals(first,page.path("nextAfter").asText());
+            assertEquals(second,call(get(route).param("after",first).param("limit","1")).accepted().at("/items/0/applicationId").asText());
+            call(get(route).param("after",foreign)).rejected(403,"PERMISSION_DENIED");
+            call(get(path(13,foreign))).rejected(403,"PERMISSION_DENIED");
+            call(get(path(14,legacy))).rejected(403,"PERMISSION_DENIED");
+            var body="{\"requestId\":\"company-review\",\"expectedSubmittedVersion\":5,\"decision\":\"APPROVE\"}";
+            call(post(path(13,foreign)+"/review").contentType(MediaType.APPLICATION_JSON).content(body))
+                    .rejected(403,"PERMISSION_DENIED");
+            var approve=call(post(path(11,first)+"/review").contentType(MediaType.APPLICATION_JSON).content(body)).accepted();
+            assertEquals("ON_SALE", approve.path("listingStatus").asText());
+            assertEquals(second,call(get(route)).accepted().at("/items/0/applicationId").asText());
+            reviewScopes.setQueueCompanyIds(java.util.Set.of(200L));
+            call(post(path(11,first)+"/review").contentType(MediaType.APPLICATION_JSON).content(body))
+                    .rejected(403,"PERMISSION_DENIED");
+        }
+        try (var ignored = companyScope(123L, List.of(REVIEW), 200L, 10L)) {
+            assertEquals(0,call(get(route)).accepted().path("items").size());
+        }
+        try (var ignored = companyScope(REVIEWER, List.of("listing.signing.review.approve"), 200L, 10L)) {
+            call(get(route)).rejected(403,"PERMISSION_DENIED");
+        }
+        try (var ignored = companyScope(REVIEWER, List.of(REVIEW), 200L, 10L)) {
+            jdbc.update("UPDATE listing_info SET owner_user_id=777 WHERE id=13");
+            assertEquals(0,call(get(route)).accepted().path("items").size());
+            call(get(path(13,foreign))).rejected(403,"PERMISSION_DENIED");
+        }
+    }
+
+    private String queuedApplication(long id, String key, Long company, long store) throws Exception {
+        try (var ignored = companyScope(123L, List.of(OWN, READ, "customer.read"), company, store)) {
+            return call(submit(id,key,5)).accepted().path("applicationId").asText();
+        }
+    }
+
+    private static AuthzRequestScope.Scope companyScope(long actor, List<String> operations, Long company, long store) throws Exception {
+        var ids = new java.util.HashMap<>(Map.of("BROKER",41L,"STORE",store));
+        if (company != null) ids.put("COMPANY",company);
+        var pair=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String route="/listings/testing";
+        var signed=sign(pair,actor,false,operations,"GET",route,new byte[0],ids);
+        return AuthzRequestScope.verifyAndOpen(signed.response(),signed.binding(),TOKEN,
+                "listing-master-service","GET",route,null,new byte[0],Map.of(KEY,pair.getPublic()),Instant.now());
+    }
+
     @Test void unchangedRelistStillNeedsNewApprovalAndKeepsDelistSnapshot() throws Exception {
         long cycle = delist();
         var accepted = application("relist", 6, cycle);
@@ -463,6 +522,11 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
 
     private static SignedRequest sign(KeyPair pair, long actor, boolean admin, List<String> operations,
                                       String method, String path, byte[] body) {
+        return sign(pair, actor, admin, operations, method, path, body, Map.of("BROKER", 41L, "STORE", 8L));
+    }
+
+    private static SignedRequest sign(KeyPair pair, long actor, boolean admin, List<String> operations,
+                                      String method, String path, byte[] body, Map<String, Long> identities) {
         String actorId = Long.toString(actor);
         long now = Instant.now().getEpochSecond();
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
@@ -470,7 +534,7 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
         var binding = new RequestBinding("gateway", "listing-master-service", method, path, path, List.of(),
                 UUID.randomUUID().toString(), null, null, bodyHash, bodyHash, nonce, now, now + 60);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actorId, 1, 1, admin, operations, null,
-                Map.of("BROKER", 41L, "STORE", 8L), AuthzContract.ALGORITHM, KEY, null), pair.getPrivate());
+                identities, AuthzContract.ALGORITHM, KEY, null), pair.getPrivate());
         String permissionsHash = AuthzCanonicalHash.snapshotHash(snapshot);
         var context = AuthzSignature.sign(new AuthorizationContext(actorId, 1, 0, permissionsHash, operations,
                 "listing-master-service", binding.requestId(), null, null, bodyHash,

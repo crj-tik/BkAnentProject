@@ -48,7 +48,7 @@ abstract class ListingApplicationH2Fixture extends ListingDelistH2Fixture {
                   owner_customer_id BIGINT NOT NULL, title VARCHAR(128) NOT NULL, address VARCHAR(255) NOT NULL,
                   layout VARCHAR(32) NOT NULL, area DECIMAL(10,2) NOT NULL, asking_price_yuan DECIMAL(16,2) NOT NULL,
                   submitted_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP, status VARCHAR(24) NOT NULL,
-                  submitted_owner_user_id BIGINT,submitted_broker_id BIGINT,binding_recorded BOOLEAN NOT NULL DEFAULT FALSE,
+                  submitted_owner_user_id BIGINT,submitted_broker_id BIGINT,submitted_company_id BIGINT,binding_recorded BOOLEAN NOT NULL DEFAULT FALSE,
                   active_listing_id BIGINT GENERATED ALWAYS AS (CASE WHEN status='PENDING' THEN listing_id ELSE NULL END),
                   UNIQUE(actor_user_id, request_id), UNIQUE(active_listing_id),
                   FOREIGN KEY (listing_id) REFERENCES listing_info(id),
@@ -69,7 +69,8 @@ abstract class ListingApplicationH2Fixture extends ListingDelistH2Fixture {
                 """);
         applications = transactional(new ListingApplicationService(jdbc, tx.getTransactionManager(),
                 service, outbox, receipts, customer, new ListingApplicationReviewAuthorization(reviewScopes), history));
-        mvc = MockMvcBuilders.standaloneSetup(new ListingApplicationController(applications))
+        mvc = MockMvcBuilders.standaloneSetup(new ListingApplicationController(applications),
+                new com.bkanent.listing.controller.ListingApplicationQueueController(applications))
                 .setControllerAdvice(new ListingRagExceptionHandler(), new AuthzRestExceptionHandler()).build();
         when(customer.verifyForListingSubmission(anyLong(), anyLong(), anyLong(), anyString()))
                 .thenAnswer(call -> {

@@ -104,7 +104,8 @@ public class ListingApplicationService {
                 if (!current.equals(prepared.row())) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
                 Instant now = Instant.now();
                 requireLive(actor, proofExpiry, now);
-                var accepted = store.insert(id, actor, request, prepared.hash(), type, current, now);
+                var accepted = store.insert(id, actor, request, prepared.hash(), type, current, now,
+                        current.ownerUserId() == null ? null : AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY));
                 // The unique-key insert itself can wait. Never commit after that wait with an expired proof.
                 requireLive(actor, proofExpiry, Instant.now());
                 return accepted;
@@ -125,7 +126,7 @@ public class ListingApplicationService {
     public ListingApplicationResponse get(long id, String applicationId) {
         validateTarget(id, applicationId);
         return read.execute(tx -> {
-            authorizeApplicationRead(id);
+            authorizeApplicationRead(id, applicationId);
             return store.get(id, applicationId, false);
         });
     }
@@ -133,7 +134,7 @@ public class ListingApplicationService {
     public ListingApplicationReviewResponse getReview(long id, String applicationId) {
         validateTarget(id, applicationId);
         return read.execute(tx -> {
-            authorizeApplicationRead(id);
+            authorizeApplicationRead(id, applicationId);
             return reviews.get(id, applicationId);
         });
     }
@@ -145,10 +146,10 @@ public class ListingApplicationService {
         }
     }
 
-    private void authorizeApplicationRead(long id) {
-        if (reviewAuthorization.mayAttempt(id)) {
+    private void authorizeApplicationRead(long id, String applicationId) {
+        if (reviewAuthorization.mayAttempt(id) || reviewAuthorization.queueCompany() != null) {
             try {
-                authorizeReview(id, false);
+                authorizeReview(id, applicationId, false);
                 return;
             } catch (AuthzException denied) {
                 if (denied.code() != AuthzErrorCode.PERMISSION_DENIED) throw denied;
@@ -177,7 +178,7 @@ public class ListingApplicationService {
         try {
             return write.execute(tx -> {
                 outbox.lock(id);
-                authorizeReview(id, true);
+                authorizeReview(id, applicationId, true);
                 byte[] hash = receipts.requestHash(requestIdentity);
                 var previous = reviews.replay(id, applicationId, actor, request.requestId(), hash);
                 if (previous != null) return previous;
@@ -186,7 +187,7 @@ public class ListingApplicationService {
                 if (!request.expectedSubmittedVersion().toString().equals(application.submittedVersion())) {
                     throw new ListingApplicationConflict("APPLICATION_VERSION_CONFLICT");
                 }
-                var row = delists.readDraftFacts(id, (owner, broker) -> reviewAuthorization.require(id, owner, broker));
+                var row = delists.readDraftFacts(id, (owner, broker) -> requireReviewScope(id, applicationId, owner, broker));
                 String reviewId = UUID.randomUUID().toString();
                 Long statusRecordId = null;
                 String eventId = null;
@@ -217,12 +218,12 @@ public class ListingApplicationService {
                 }
                 var result = reviews.save(id, applicationId, reviewId, actor, request, hash, status, version,
                         statusRecordId, eventId);
-                reviewAuthorization.require(id, row.ownerUserId(), row.brokerId());
+                requireReviewScope(id, applicationId, row.ownerUserId(), row.brokerId());
                 return result;
             });
         } catch (DuplicateKeyException conflict) {
             return read.execute(tx -> {
-                authorizeReview(id, false);
+                authorizeReview(id, applicationId, false);
                 var prior = reviews.replay(id, applicationId, actor, request.requestId(), receipts.requestHash(requestIdentity));
                 if (prior != null) return prior;
                 throw conflict;
@@ -230,12 +231,31 @@ public class ListingApplicationService {
         }
     }
 
-    private void authorizeReview(long id, boolean lock) {
+    private void authorizeReview(long id, String applicationId, boolean lock) {
         jdbc.query("SELECT owner_user_id,broker_id FROM listing_info WHERE id=? AND deleted=0" + (lock ? " FOR UPDATE" : ""), rs -> {
             if (!rs.next()) throw new RagException(RagErrorCode.NOT_FOUND);
-            reviewAuthorization.require(id, rs.getObject(1, Long.class), rs.getObject(2, Long.class));
+            requireReviewScope(id, applicationId, rs.getObject(1, Long.class), rs.getObject(2, Long.class));
             return null;
         }, id);
+    }
+
+    private void requireReviewScope(long id, String applicationId, Long owner, Long broker) {
+        Long company = reviewAuthorization.queueCompany();
+        if (company != null && store.queueOwns(id, applicationId, company, AuthzRequestScope.actorId())) return;
+        reviewAuthorization.require(id, owner, broker);
+    }
+
+    public com.bkanent.listing.model.ListingApplicationQueuePage reviewQueue(String after, int limit) {
+        long company = reviewAuthorization.requireQueueCompany();
+        long actor = AuthzRequestScope.actorId();
+        if (limit < 1 || limit > 50 || after != null && !APPLICATION_ID.matcher(after).matches()) {
+            throw new RagException(RagErrorCode.INVALID_ARGUMENT, "queue");
+        }
+        return read.execute(tx -> {
+            var page = store.queue(company, actor, after, limit);
+            if (reviewAuthorization.requireQueueCompany() != company) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            return page;
+        });
     }
 
     private void requireCurrentSubmission(long id, ListingApplicationResponse application, ManagedDraft row) {
