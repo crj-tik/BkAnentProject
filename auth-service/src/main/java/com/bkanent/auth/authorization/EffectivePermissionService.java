@@ -20,7 +20,8 @@ public final class EffectivePermissionService {
             "marketing.campaign.publish.manage", "marketing.campaign.channel.bind", "marketing.campaign.rights.review",
             SigningBrokerPair.INVITE, SigningBrokerPair.RECEIVE, ListingSigningBuyerRequest.OPERATION,
             ListingSigningSellerRequest.OPERATION, SigningRegistrationQualification.OPERATION,
-            SigningRegistrationQualification.REGISTER);
+            SigningRegistrationQualification.REGISTER, SigningRegistrationQualification.PREPARE_CORRECTION,
+            SigningRegistrationQualification.READ_CORRECTION);
 
     public static boolean requiresExplicitGrant(String operation) {
         return operation != null && EXPLICIT_GRANT_OPERATIONS.contains(operation);

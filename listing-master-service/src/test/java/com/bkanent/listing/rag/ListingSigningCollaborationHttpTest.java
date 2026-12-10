@@ -11,6 +11,9 @@ import com.bkanent.common.rpc.ListingSigningBuyerReceipt;
 import com.bkanent.common.rpc.ListingSigningSellerReceipt;
 import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
 import com.bkanent.listing.controller.ListingSigningCollaborationController;
+import com.bkanent.listing.controller.ListingSigningCollaborationCorrectionController;
+import com.bkanent.listing.config.ListingSigningReturnScopeProperties;
+import com.bkanent.listing.service.ListingSigningCollaborationCorrectionService;
 import com.bkanent.listing.controller.ListingSigningCancellationController;
 import com.bkanent.listing.controller.ListingSigningCurrentVersionController;
 import com.bkanent.listing.controller.ListingSigningRevisionController;
@@ -58,6 +61,9 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     private static final List<String> REGISTER = java.util.stream.Stream.concat(
             SigningRegistrationQualification.SELLER_OPERATIONS.stream(),
             java.util.stream.Stream.of(SigningRegistrationQualification.REGISTER)).toList();
+    private static final List<String> PREPARE_CORRECTION = List.of(SigningBrokerPair.INVITE, SigningRegistrationQualification.PREPARE_CORRECTION);
+    private static final List<String> BUYER_CORRECTION_READ = List.of(SigningBrokerPair.RECEIVE, SigningRegistrationQualification.READ_CORRECTION);
+    private static final List<String> SELLER_CORRECTION_READ = List.of(SigningBrokerPair.INVITE, SigningRegistrationQualification.READ_CORRECTION);
     private final String signedAt = Instant.now().minusSeconds(30).truncatedTo(java.time.temporal.ChronoUnit.MILLIS).toString();
     private static final String PROOF = "11111111-1111-4111-8111-111111111111";
     private static final String SELLER_PROOF = "22222222-2222-4222-8222-222222222222";
@@ -71,10 +77,12 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         insert(12);
         apply("20261209_listing_primary_signing");
         apply("20261209_listing_signing_cancellation");
+        apply("20261209_listing_signing_revision");
         apply("20261210_listing_signing_collaboration");
         apply("20261210_listing_signing_buyer_confirmation");
         apply("20261210_listing_signing_seller_confirmation");
         apply("20261210_listing_signing_collaboration_registration");
+        apply("20261210_listing_signing_collaboration_correction");
         jdbc.execute("ALTER TABLE listing_signing_registration ADD COLUMN registered_company_id BIGINT");
         http = endpoint(true);
         when(pair.check(any())).thenAnswer(call -> {
@@ -492,6 +500,121 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
     }
 
+    @Test
+    void returnedDualRegistrationFreezesSharedTermsWithoutChangingOriginalHoldOrRevision() throws Exception {
+        var context = registerForCorrection("first-correction");
+        http.perform(propose(context.path(), 123, 41, 101, 1, 0, "before-return", "311.60", PREPARE_CORRECTION))
+                .andExpect(status().isConflict());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_collaboration_correction"));
+        returnBySpecialist(context);
+        var created = accepted(http.perform(propose(context.path(), 123, 41, 101, 2, 0, "proposal-first", "311.60", PREPARE_CORRECTION))
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertKeys(created, "proposalId", "listingId", "signingId", "holdId", "baseRegistrationRevision", "proposalVersion",
+                "signedAt", "declaredPriceYuan", "proposedAt", "status");
+        assertEquals("AWAITING_SIDE_CONFIRMATIONS", created.path("status").asText());
+        assertEquals(context.hold(), created.path("holdId").asText());
+        assertEquals(1, created.path("proposalVersion").asInt());
+        assertEquals(created, accepted(http.perform(propose(context.path(), 123, 41, 101, 2, 0, "proposal-first", "311.60",
+                PREPARE_CORRECTION)).andReturn()));
+        assertEquals(created, accepted(http.perform(readCorrection(context.path()+"/current", 456, 42, 101, 2,
+                BUYER_CORRECTION_READ)).andReturn()));
+        assertEquals(created, accepted(http.perform(readCorrection(context.path()+"/"+created.path("proposalId").asText(),
+                123, 41, 101, 2, SELLER_CORRECTION_READ)).andReturn()));
+        http.perform(readCorrection(context.path()+"/current", 777, 77, 101, 2, BUYER_CORRECTION_READ)).andExpect(status().isForbidden());
+        http.perform(readCorrection(context.path()+"/current", 456, 42, 102, 2, BUYER_CORRECTION_READ)).andExpect(status().isForbidden());
+        http.perform(readCorrection(context.path()+"/current", 456, 42, 101, 2, CONFIRM)).andExpect(status().isForbidden());
+        http.perform(propose(context.path(), 456, 42, 101, 2, 1, "buyer-writes", "312.20", PREPARE_CORRECTION))
+                .andExpect(status().isForbidden());
+        http.perform(propose(context.path(), 123, 41, 101, 1, 1, "old-registration", "312.20", PREPARE_CORRECTION))
+                .andExpect(status().isConflict());
+        assertEquals(2, value("SELECT registration_revision FROM listing_signing_registration"));
+        assertEquals("CORRECTION_REQUIRED", jdbc.queryForObject("SELECT status FROM listing_signing_registration", String.class));
+        assertEquals(new java.math.BigDecimal("310.60"),
+                jdbc.queryForObject("SELECT declared_price_yuan FROM listing_signing_registration", java.math.BigDecimal.class));
+        assertEquals(context.hold(), jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold", String.class));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_revision"));
+    }
+
+    @Test
+    void correctionReplacementRejectsOldVersionAndTwoConcurrentUpdatesCannotBothReplace() throws Exception {
+        var context = registerForCorrection("replace");
+        returnBySpecialist(context);
+        var old = accepted(http.perform(propose(context.path(), 123, 41, 101, 2, 0, "old", "310.61", PREPARE_CORRECTION)).andReturn());
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var a=pool.submit(() -> http.perform(propose(context.path(), 123, 41, 101, 2, 1, "new-a", "310.62", PREPARE_CORRECTION))
+                    .andReturn().getResponse().getStatus());
+            var b=pool.submit(() -> http.perform(propose(context.path(), 123, 41, 101, 2, 1, "new-b", "310.63", PREPARE_CORRECTION))
+                    .andReturn().getResponse().getStatus());
+            assertEquals(List.of(200,409), java.util.stream.Stream.of(a.get(15, TimeUnit.SECONDS),b.get(15, TimeUnit.SECONDS)).sorted().toList());
+        } finally {
+            pool.shutdownNow();
+        }
+        http.perform(propose(context.path(), 123, 41, 101, 2, 0, "old", "310.61", PREPARE_CORRECTION)).andExpect(status().isConflict());
+        http.perform(readCorrection(context.path()+"/"+old.path("proposalId").asText(), 456, 42, 101, 2, BUYER_CORRECTION_READ))
+                .andExpect(status().isConflict());
+        var current = accepted(http.perform(readCorrection(context.path()+"/current", 456, 42, 101, 2, BUYER_CORRECTION_READ)).andReturn());
+        assertEquals(2, current.path("proposalVersion").asInt());
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_signing_collaboration_correction"));
+        assertEquals(context.hold(),jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold",String.class));
+    }
+
+    @Test
+    void revokedReboundOrCancelledCorrectionCannotAddOrResurrectProposal() throws Exception {
+        var context = registerForCorrection("closed");
+        returnBySpecialist(context);
+        accepted(http.perform(propose(context.path(), 123, 41, 101, 2, 0, "initial", "310.61", PREPARE_CORRECTION)).andReturn());
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(pair).check(any());
+        http.perform(readCorrection(context.path()+"/current", 456, 42, 101, 2, BUYER_CORRECTION_READ)).andExpect(status().isForbidden());
+        doAnswer(call -> {
+            jdbc.update("UPDATE listing_info SET owner_customer_id=999,version=6 WHERE id=11");
+            return qualificationGrant().receipt();
+        }).when(pair).check(any());
+        http.perform(propose(context.path(), 123, 41, 101, 2, 1, "after-rebind", "310.62", PREPARE_CORRECTION)).andExpect(status().isConflict());
+        jdbc.update("UPDATE listing_info SET owner_customer_id=901,version=5 WHERE id=11");
+        byte[] cancellation = json.writeValueAsBytes(Map.of("requestId", "cancel-correction", "expectedRegistrationRevision", 2,
+                "holdId", context.hold(), "reason", "隔离测试取消补正"));
+        accepted(http.perform(signedAs(cancellation,
+                List.of(ListingSigningCurrentVersionService.REVIEW_READ, ListingSigningCancellationService.OPERATION),
+                ids(82,101), context.registration()+"/cancel", false, "779", HttpMethod.POST)).andReturn());
+        http.perform(propose(context.path(), 123, 41, 101, 2, 0, "initial", "310.61", PREPARE_CORRECTION)).andExpect(status().isConflict());
+        http.perform(readCorrection(context.path()+"/current", 456, 42, 101, 2, BUYER_CORRECTION_READ)).andExpect(status().isConflict());
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_collaboration_correction"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+    }
+
+    private CorrectionCase registerForCorrection(String tag) throws Exception {
+        var path = readyToRegister(11, tag);
+        enableRegistrationProof();
+        var receipt=accepted(http.perform(register(path, 123, 41, 101, tag+"-register", true, "310.60", REGISTER)).andReturn());
+        return new CorrectionCase("/listings/11/signing/registrations/" + receipt.path("signingId").asText(),
+                receipt.path("holdId").asText());
+    }
+
+    private void returnBySpecialist(CorrectionCase context) throws Exception {
+        var body = json.writeValueAsBytes(Map.of("requestId", "return-to-correct", "holdId", context.hold(),
+                "expectedRegistrationRevision", 1, "reason", "合成专项退回"));
+        accepted(http.perform(signedAs(body, List.of(ListingSigningCurrentVersionService.REVIEW_READ, ListingSigningReturnService.OPERATION),
+                ids(82,101), context.registration()+"/return", false, "779", HttpMethod.POST)).andReturn());
+    }
+
+    private MockHttpServletRequestBuilder propose(String path, long user, long broker, long company, int base, int old, String request,
+                                                  String price, List<String> ops) throws Exception {
+        var body=json.writeValueAsBytes(Map.of("expectedRegistrationRevision",base,"expectedProposalVersion",old,"requestId", request,
+                "signedConfirmed",true,"signedAt",signedAt,"declaredPriceYuan",new java.math.BigDecimal(price),
+                "evidenceNote","不对双方公开的合成附注","reason","合成补正原因"));
+        return signedAs(body, ops, ids(broker,company), path, false, Long.toString(user), HttpMethod.POST);
+    }
+
+    private MockHttpServletRequestBuilder readCorrection(String path, long user, long broker, long company, long base, List<String> ops) {
+        return signedFor("listing-master-service", new byte[0], ops, ids(broker,company), path, false, Long.toString(user),
+                HttpMethod.GET, List.of(new RequestBinding.QueryParameter("expectedRegistrationRevision",Long.toString(base))));
+    }
+
+    private record CorrectionCase(String registration, String hold) {
+        String path() {return registration+"/collaboration-corrections";}
+    }
+
     private String readyToRegister(long listing, String prefix) throws Exception {
         var url = "/listings/" + listing + "/signing/collaborations";
         var invitation = signedAs(body(prefix + "-invite", 456, 5), INVITE, ids(41, 101), url, false, "123", HttpMethod.POST);
@@ -568,7 +691,10 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         return MockMvcBuilders.standaloneSetup(new ListingSigningCollaborationController(
                         new ListingSigningCollaborationService(jdbc, tx.getTransactionManager(), pair, identity, enabled)),
                 new ListingSigningCancellationController(cancellation), new ListingSigningCurrentVersionController(versions),
-                new ListingSigningRevisionController(mock(ListingSigningReturnService.class), oldRegistration))
+                new ListingSigningRevisionController(new ListingSigningReturnService(jdbc, tx.getTransactionManager(),
+                        new ListingSigningReturnScopeProperties(), versions), oldRegistration),
+                new ListingSigningCollaborationCorrectionController(new ListingSigningCollaborationCorrectionService(jdbc,
+                        tx.getTransactionManager(), versions, pair, enabled)))
                 .setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
     }

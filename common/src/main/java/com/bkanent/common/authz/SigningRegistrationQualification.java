@@ -14,6 +14,8 @@ import java.util.Map;
 public final class SigningRegistrationQualification {
     public static final String OPERATION = "listing.signing.collaboration.registration.check.own";
     public static final String REGISTER = "listing.signing.collaboration.registration.write.own";
+    public static final String PREPARE_CORRECTION = "listing.signing.collaboration.correction.prepare.own";
+    public static final String READ_CORRECTION = "listing.signing.collaboration.correction.read.own";
     public static final String IDENTITY = ListingSigningBuyerRequest.CUSTOMER_OPERATION;
     public static final List<String> SELLER_OPERATIONS = List.of(SigningBrokerPair.INVITE,
             ListingSigningSellerRequest.OPERATION, IDENTITY, OPERATION);
