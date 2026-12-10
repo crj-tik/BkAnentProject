@@ -1379,7 +1379,7 @@ class TradeMarketingDraftHttpTest {
                 .directory(module.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
         URI base = null;
         var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
-        try {
+        try (var gateway = openTradeGateway(work, rehearsalId)) {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);
             while ((!Files.isRegularFile(portFile) || Files.size(portFile) == 0)
                     && process.isAlive() && System.nanoTime() < deadline) Thread.sleep(50);
@@ -1492,13 +1492,23 @@ class TradeMarketingDraftHttpTest {
             assertFalse(completed.toString().contains("synthetic private transfer text"));
             assertEquals(0, candidatePage("COMPLETED_CASE", "999").path("items").size());
             var recovery = saved(continuation(draft, "123", OPS));
+            if (gateway != null) {
+                String route = continuationPath(draft);
+                assertEquals(recovery, gateway.ok("GET", route, "", "owner"));
+                assertEquals(recovery, gateway.ok("GET", route, "", "owner"));
+                gateway.expect("GET", route, "", "other-broker", 403);
+                gateway.expect("GET", route, "", "owner-read", 403);
+                gateway.expect("GET", route, "", null, 401);
+                gateway.expect("GET", route.replace(draft.path("contentDigest").asText(), "a".repeat(64)), "", "owner", 409);
+            }
             assertEquals("CONVERT_TO_COMPLETED_CASE", recovery.path("status").asText());
             assertEquals(exactJson(completed), recovery.path("candidate"));
             assertEquals(2, count("marketing_trade_draft_revision"));
             assertTradeReviewWrites(1, 0);
             String update = json.createObjectNode().put("requestId", "live-completed").put("draftId", id)
                     .put("expectedRevision", 1).set("candidate", recovery.path("candidate")).toString();
-            var current = saved(post(update, "123", OPS));
+            var current = gateway == null ? saved(post(update, "123", OPS)) : gateway.ok("POST", PATH, update, "owner");
+            if (gateway != null) assertEquals(current, gateway.ok("POST", PATH, update, "owner"));
             assertEquals("COMPLETED_CASE", current.path("marketingUse").asText());
             assertFalse(current.path("publishable").asBoolean(true));
             assertEquals(current, saved(post(update, "123", OPS)));
@@ -1536,15 +1546,26 @@ class TradeMarketingDraftHttpTest {
             // 旧房源提供方没有真实挂牌状态字段，兼容回执仍可在升级后核准。
             legacyCheckProjection.set(true);
             String newSubmission = submitBody("live-case-review", newDraft);
-            var caseReview = saved(submit(id, newSubmission, "123", OPS));
+            String reviewPath = PATH + "/" + id + "/reviews";
+            var caseReview = gateway == null ? saved(submit(id, newSubmission, "123", OPS))
+                    : gateway.ok("POST", reviewPath, newSubmission, "owner");
             legacyCheckProjection.set(false);
+            if (gateway != null) {
+                String receiptPath = PATH + "/" + id + "/revisions/3/review";
+                assertEquals(caseReview, gateway.ok("POST", reviewPath, newSubmission, "owner"));
+                assertEquals(caseReview, gateway.ok("GET", receiptPath, "", "owner"));
+                gateway.expect("GET", receiptPath, "", "other-broker", 403);
+            }
             assertNotEquals(showcaseReview.path("reviewId"), caseReview.path("reviewId"));
             assertEquals(newDraft.path("contentDigest"), caseReview.path("contentDigest"));
             assertEquals("PENDING_REVIEW", caseReview.path("status").asText());
             assertTradeReviewWrites(2, 0);
             assertEquals(caseReview, saved(submit(id, newSubmission, "123", OPS)));
-            var decision = saved(decide(id, decisionBody("live-case-decision", caseReview, "APPROVE_INTERNAL"),
-                    "123", REVIEW_OPS));
+            String decisionInput = decisionBody("live-case-decision", caseReview, "APPROVE_INTERNAL");
+            String decisionPath = reviewPath + "/decision";
+            if (gateway != null) gateway.expect("POST", decisionPath, decisionInput, "owner", 403);
+            var decision = gateway == null ? saved(decide(id, decisionInput, "123", REVIEW_OPS))
+                    : gateway.ok("POST", decisionPath, decisionInput, "owner-review");
             assertEquals(refreshed.path("basisRef"), decision.path("basisRef"));
             assertEquals("APPROVE_INTERNAL", decision.path("decision").asText());
             assertFalse(decision.path("publishable").asBoolean(true));
@@ -1565,6 +1586,7 @@ class TradeMarketingDraftHttpTest {
                     "", "123", REVIEW_OPS)));
             assertEquals(4, count("marketing_trade_draft_revision"));
             assertTradeReviewWrites(2, 1);
+            if (gateway != null) System.out.println("TRADE_GATEWAY_REHEARSAL_OK");
             System.out.println("TRADE_MARKETING_REHEARSAL_OK");
         } finally {
             if (base != null && process.isAlive()) {
@@ -1573,6 +1595,112 @@ class TradeMarketingDraftHttpTest {
             if (!process.waitFor(6, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
                 process.waitFor(6, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private String continuationPath(JsonNode draft) {
+        return PATH + "/" + draft.path("draftId").asText() + "/continuation?revision=" + draft.path("revision").asLong()
+                + "&contentDigest=" + draft.path("contentDigest").asText();
+    }
+
+    private TradeGateway openTradeGateway(Path work, String rehearsalId) throws Exception {
+        if (!Boolean.getBoolean("tradeGatewayRehearsal")) return null;
+        Path module = Path.of("../gateway").toRealPath();
+        String classpath = Files.readString(module.resolve("target/local-draft-" + rehearsalId + ".classpath")).trim();
+        String mockito = java.util.Arrays.stream(classpath.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator)))
+                .filter(entry -> Path.of(entry).getFileName().toString().matches("mockito-core-[^/]+[.]jar"))
+                .findFirst().orElseThrow();
+        Path control = Files.createDirectory(work.resolve("gateway"));
+        Files.write(control.resolve("fixture-authority.pkcs8"), authority.getPrivate().getEncoded());
+        Files.writeString(control.resolve("fixture-authority.public"), ServiceIdentityCrypto.encodePublicKey(authority.getPublic()));
+        var upstream = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        upstream.createContext(PATH, exchange -> {
+            try (exchange) {
+                // 测试适配只转交收到的请求；Marketing 的实际入口自行验证签名与当前身份。
+                byte[] body = exchange.getRequestBody().readNBytes(65537);
+                if (body.length > 65536) { exchange.sendResponseHeaders(413, -1); return; }
+                var input = request(HttpMethod.valueOf(exchange.getRequestMethod()), exchange.getRequestURI().toString()).content(body);
+                for (String header : List.of("Authorization", "Content-Type", AuthzTransportHeaders.REQUEST_BINDING_HEADER,
+                        AuthzTransportHeaders.RESPONSE_HEADER)) {
+                    var value = exchange.getRequestHeaders().getFirst(header);
+                    if (value != null) input.header(header, value);
+                }
+                var result = mvc.perform(input).andReturn().getResponse();
+                for (String header : List.of("Cache-Control", "Content-Type")) {
+                    var value = result.getHeader(header);
+                    if (value != null) exchange.getResponseHeaders().set(header, value);
+                }
+                byte[] output = result.getContentAsByteArray();
+                exchange.sendResponseHeaders(result.getStatus(), output.length == 0 ? -1 : output.length);
+                if (output.length > 0) exchange.getResponseBody().write(output);
+            } catch (Exception failure) {
+                throw new IOException("Marketing MVC fixture could not handle request", failure);
+            }
+        });
+        Files.writeString(control.resolve("marketing.port"), Integer.toString(upstream.getAddress().getPort()));
+        upstream.start();
+        Process gateway = null;
+        boolean ready = false;
+        try {
+            Path log = control.resolve("gateway.log");
+            gateway = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-Dreactor.netty.ioWorkerCount=2", "-javaagent:" + mockito, "-cp", classpath,
+                    "com.bkanent.gateway.filter.LocalTradeGatewayClasspathTest",
+                    control.toString()).directory(module.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            Path port = control.resolve("gateway.port");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while ((!Files.isRegularFile(port) || Files.size(port) == 0)
+                    && gateway.isAlive() && System.nanoTime() < deadline) Thread.sleep(50);
+            assertTrue(Files.isRegularFile(port) && Files.size(port) > 0, () -> "Gateway fixture did not start: " + fixtureLog(log));
+            URI uri = URI.create("http://127.0.0.1:" + Integer.parseInt(Files.readString(port).trim()));
+            ready = true;
+            return new TradeGateway(gateway, upstream, uri, log);
+        } finally {
+            if (!ready) {
+                upstream.stop(0);
+                if (gateway != null) gateway.destroyForcibly();
+            }
+        }
+    }
+
+    private final class TradeGateway implements AutoCloseable {
+        private final Process process;
+        private final com.sun.net.httpserver.HttpServer upstream;
+        private final URI base;
+        private final Path log;
+        private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+
+        private TradeGateway(Process process, com.sun.net.httpserver.HttpServer upstream, URI base, Path log) {
+            this.process = process;
+            this.upstream = upstream;
+            this.base = base;
+            this.log = log;
+        }
+
+        JsonNode ok(String method, String path, String body, String token) throws Exception {
+            var response = expect(method, path, body, token, 200);
+            assertEquals("no-store", response.headers().firstValue("Cache-Control").orElse(""));
+            return json.readTree(response.body()).path("data");
+        }
+
+        HttpResponse<String> expect(String method, String path, String body, String token, int status) throws Exception {
+            var request = HttpRequest.newBuilder(base.resolve(path)).timeout(Duration.ofSeconds(8))
+                    .method(method, body.isEmpty() ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
+            if (token != null) request.header("Authorization", "Bearer " + token);
+            if (!body.isEmpty()) request.header("Content-Type", "application/json");
+            var response = client.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            assertEquals(status, response.statusCode(), () -> "Gateway rehearsal: " + method + " " + path + " " + response.body()
+                    + "\n" + fixtureLog(log));
+            return response;
+        }
+
+        @Override public void close() throws InterruptedException {
+            try {
+                process.destroy();
+                if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+            } finally {
+                upstream.stop(0);
             }
         }
     }

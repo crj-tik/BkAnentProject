@@ -69,3 +69,5 @@
 | `SOURCE_UNAVAILABLE` | 没有可返回的同房候选。不区分权威事实不存在或当前房源不可见，不展示房源详情 |
 
 用当前 `draftId`、`expectedRevision`、新的 `requestId` 和返回的 `candidate` 调用既有 `POST /marketing/drafts/v2/trade`。另存会重新核验权威来源；新修订不继承旧审批，仍走原送审接口。查续作期间草稿换版返回 409，重新读取本人当前稿；依赖不可用返回 503，不提示另一用途。整个续作查询不另存、不送审、不外发。此节是后端接口约定，不代表 Studio 已接通。
+
+隔离联验入口：`scripts/verification/run-trade-marketing-rehearsal.sh`。由网关 HTTP 端口进入，使用仓库营销路由的 Path 和实际网关签名过滤器，经测试授权签发与本地转发，进入 Marketing 正式 HTTP 控制器和独立 Listing 提供方。覆盖读取、显式另存、送审重试及回执回读；未使用目标网关的服务发现、真实用户授权服务或 Studio 页面。
