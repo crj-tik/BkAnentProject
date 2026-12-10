@@ -60,16 +60,19 @@ public class ListingTransferCompletionService {
     }
 
     public Optional<Receipt> completion(long listing, UUID signing) {
-        reviewer();
+        requireReviewAccess();
         if (listing <= 0 || signing == null) throw invalid();
         return Objects.requireNonNull(transaction.execute(tx -> {
-            lockAndAuthorize(listing, signing);
-            return jdbc.query("""
+            var owner = versions.lockListing(listing);
+            boolean companyReview = authorizeApproved(listing, signing, owner);
+            var receipts = jdbc.query("""
                     SELECT completion_id,listing_id,signing_id,submission_id,evidence_revision,transferred_ms,confirmed_ms
                     FROM listing_transfer_completion WHERE listing_id=? AND signing_id=?
                     """, (r, n) -> new Receipt(r.getString(1), r.getLong(2), r.getString(3), r.getString(4), r.getLong(5),
                     Instant.ofEpochMilli(r.getLong(6)), Instant.ofEpochMilli(r.getLong(7)), COMPLETED),
-                    listing, signing.toString()).stream().findFirst();
+                    listing, signing.toString());
+            if (companyReview && !queue.canReviewApproved(listing, signing)) throw denied();
+            return receipts.stream().findFirst();
         }));
     }
 
@@ -85,8 +88,11 @@ public class ListingTransferCompletionService {
                 Long.toString(listing), id, approval, hold, submission, in.registrationRevision().toString(),
                 in.evidenceRevision().toString(), in.contentDigest(), reason).getBytes(StandardCharsets.UTF_8)));
         return Objects.requireNonNull(transaction.execute(tx -> {
-            long actor = lockAndAuthorize(listing, signing);
+            var owner = versions.lockListing(listing);
             authorizeCompletion();
+            boolean companyReview = authorizeApproved(listing, signing, owner);
+            long actor = AuthzRequestScope.actorId();
+            // 先核当前范围再查旧回执；材料出队不影响有权的原请求重试。
             var previous = jdbc.query("""
                     SELECT completion_id,listing_id,signing_id,submission_id,evidence_revision,transferred_ms,confirmed_ms,request_hash
                     FROM listing_transfer_completion WHERE actor_user_id=? AND request_id=?
@@ -95,7 +101,12 @@ public class ListingTransferCompletionService {
                         return new Receipt(r.getString(1), r.getLong(2), r.getString(3), r.getString(4), r.getLong(5),
                                 Instant.ofEpochMilli(r.getLong(6)), Instant.ofEpochMilli(r.getLong(7)), COMPLETED);
                     }, actor, in.requestId());
-            if (!previous.isEmpty()) return previous.get(0);
+            if (!previous.isEmpty()) {
+                if (companyReview && !queue.canReviewApproved(listing, signing)) throw denied();
+                return previous.get(0);
+            }
+            // 新确认必须是同笔待审材料，批准、主位、版本和摘要逐项匹配。
+            if (companyReview && !queue.canReadPending(listing, signing)) throw conflict();
             var current = evidence.currentUnderListingLock(listing, id);
             long now = System.currentTimeMillis();
             requirePending(current, in);
@@ -114,7 +125,9 @@ public class ListingTransferCompletionService {
             } catch (DuplicateKeyException race) {
                 throw conflict();
             }
-            // The completion table is authoritative. Keep the signing approval and primary hold intact.
+            // 办结回执是成交事实，不改变签约批准、主位或挂牌状态。
+            authorizeCompletion();
+            authorizeApproved(listing, signing, owner);
             return receipt;
         }));
     }
@@ -247,8 +260,20 @@ public class ListingTransferCompletionService {
         return actor;
     }
 
+    private boolean authorizeApproved(long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
+        requireReviewAccess();
+        if (queue.canReviewApproved(listing, signing)) return true;
+        authorizeLegacy(listing, signing, owner);
+        return false;
+    }
+
+    private void requireReviewAccess() {
+        AuthzRequestScope.requireOperation(READ);
+        if (!AuthzRequestScope.businessAdmin() && queue.queueCompany() == null) throw denied();
+    }
+
     private void authorizeCompletion() {
-        reviewer();
+        requireReviewAccess();
         AuthzRequestScope.requireOperation(CONFIRM);
         if (!scope.isCompletionEnabled()) throw denied();
     }

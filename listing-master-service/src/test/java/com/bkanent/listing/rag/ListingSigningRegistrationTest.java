@@ -1326,7 +1326,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(first.path("submissionId"), current.path("submissionId"));
         assertEquals("synthetic first", current.path("evidenceNote").asText());
         transferScope.setCompletionEnabled(true);
-        signing.perform(completeTransfer(registration, current, "not-authorized", "synthetic", "774", false, TRANSFER_CONFIRM))
+        signing.perform(companyTransferDecision(registration, current, "not-authorized", reviewer, "774", TRANSFER_REVIEW, "confirm"))
                 .andExpect(status().isForbidden());
         assertEquals(0, completionCount());
         transferScope.setGrants(List.of(new ListingTransferReviewScopeProperties.Grant(
@@ -1351,6 +1351,91 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         transferScope.setQueueCompanyIds(java.util.Set.of(102L));
         signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, reviewer, route, false, "774", HttpMethod.GET))
                 .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void companyTransferConfirmationReturnsOriginalReceiptAndRechecksScope() throws Exception {
+        var registration = submitForCompany("company-transfer-confirmation");
+        var company = Map.of("COMPANY", 101L);
+        var other = Map.of("COMPANY", 102L);
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L, 102L));
+        String detail = decisionPath(registration, "transfer-review/current");
+        String receiptPath = decisionPath(registration, "transfer-review/completion");
+        var approval = confirmSigning(registration, "company-confirm-signing");
+        signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, company, receiptPath, false, "774", HttpMethod.GET))
+                .andExpect(status().isNotFound());
+        signing.perform(transfer(registration, approval, "company-confirm-old", 0, "synthetic original", "",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var old = accepted(signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, company, detail, false, "774", HttpMethod.GET))
+                .andExpect(status().isOk()).andReturn());
+        signing.perform(transfer(registration, approval, "company-confirm-new", 1, "synthetic update", "new material",
+                "2026-12-02T10:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var current = accepted(signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, company, detail, false, "774", HttpMethod.GET))
+                .andExpect(status().isOk()).andReturn());
+        signing.perform(companyTransferDecision(registration, current, "disabled", company, "774", TRANSFER_CONFIRM, "confirm"))
+                .andExpect(status().isForbidden());
+        transferScope.setCompletionEnabled(true);
+        for (var operations : List.of(TRANSFER_REVIEW, APPROVE)) {
+            signing.perform(companyTransferDecision(registration, current, "wrong-action", company, "774", operations, "confirm"))
+                    .andExpect(status().isForbidden());
+        }
+        signing.perform(companyTransferDecision(registration, current, "wrong-company", other, "774", TRANSFER_CONFIRM, "confirm"))
+                .andExpect(status().isForbidden());
+        signing.perform(companyTransferDecision(registration, current, "self", company, "123", TRANSFER_CONFIRM, "confirm"))
+                .andExpect(status().isForbidden());
+        signing.perform(companyTransferDecision(registration, old, "stale", company, "774", TRANSFER_CONFIRM, "confirm"))
+                .andExpect(status().isConflict());
+        var wrongDigest = ((com.fasterxml.jackson.databind.node.ObjectNode) current.deepCopy()).put("contentDigest", "a".repeat(64));
+        signing.perform(companyTransferDecision(registration, wrongDigest, "wrong-digest", company, "774", TRANSFER_CONFIRM, "confirm"))
+                .andExpect(status().isConflict());
+        transferScope.setReturnEnabled(true);
+        signing.perform(companyTransferDecision(registration, current, "not-return", company, "774", TRANSFER_RETURN, "return"))
+                .andExpect(status().isForbidden());
+
+        var barrier = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        JsonNode receipt;
+        try {
+            java.util.concurrent.Callable<JsonNode> confirm = () -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return accepted(signing.perform(companyTransferDecision(registration, current, "finish-once", company, "774",
+                        TRANSFER_CONFIRM, "confirm")).andExpect(status().isOk()).andReturn());
+            };
+            var a = pool.submit(confirm);
+            var b = pool.submit(confirm);
+            receipt = a.get(12, TimeUnit.SECONDS);
+            assertEquals(receipt, b.get(12, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+        assertEquals("TRANSFER_COMPLETED", receipt.path("originalStatus").asText());
+        assertEquals(1, completionCount());
+        assertEquals(1, count("primary_hold"));
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+        assertEquals(0, companyTransferQueue(company, "774").path("items").size());
+        signing.perform(companyTransferDecision(registration, current, "different-request", company, "774", TRANSFER_CONFIRM, "confirm"))
+                .andExpect(status().isConflict());
+        transferScope.setCompletionEnabled(false);
+        assertEquals(receipt, accepted(signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, company, receiptPath, false, "774", HttpMethod.GET))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn()));
+        signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, other, receiptPath, false, "774", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        transferScope.setCompletionEnabled(true);
+        transferScope.setQueueCompanyIds(java.util.Set.of(102L));
+        signing.perform(companyTransferDecision(registration, current, "finish-once", company, "774", TRANSFER_CONFIRM, "confirm"))
+                .andExpect(status().isForbidden());
+        signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, company, receiptPath, false, "774", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        assertEquals(1, completionCount());
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder companyTransferDecision(JsonNode registration,
+            JsonNode proof, String request, Map<String, Long> identity, String actor, List<String> ops, String action) throws Exception {
+        byte[] body = json.writeValueAsBytes(Map.of("requestId", request, "approvalId", proof.path("approvalId").asText(),
+                "holdId", proof.path("holdId").asText(), "registrationRevision", proof.path("registrationRevision").asLong(),
+                "submissionId", proof.path("submissionId").asText(), "evidenceRevision", proof.path("evidenceRevision").asLong(),
+                "contentDigest", proof.path("contentDigest").asText(), "reason", "synthetic decision"));
+        return signedAs(body, ops, identity, decisionPath(registration, "transfer-review/" + action), false, actor, HttpMethod.POST);
     }
 
     @Test

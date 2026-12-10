@@ -16,7 +16,7 @@ import java.util.UUID;
 @Service
 public class ListingTransferReviewQueueService {
     // 只认正式签约冻结的公司和仍匹配的原经办人、业主；不按当前组织关系猜补历史。
-    private static final String PENDING = """
+    private static final String APPROVED_SCOPE = """
             FROM listing_signing_registration r
             JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.actor_user_id=r.actor_user_id
             JOIN listing_info l ON l.id=d.listing_id AND l.owner_user_id=r.actor_user_id
@@ -25,17 +25,22 @@ public class ListingTransferReviewQueueService {
                 AND h.hold_id=r.initial_hold_id
             JOIN listing_signing_approval a ON a.listing_id=l.id AND a.signing_id=r.signing_id
                 AND a.hold_id=h.hold_id AND a.revision_after=r.registration_revision
+            """;
+    private static final String SAME_COMPANY_APPROVED = """
+            WHERE r.registered_company_id=? AND r.actor_user_id<>? AND r.status='APPROVED' AND l.status='ON_SALE'
+                AND NOT EXISTS (SELECT 1 FROM listing_transfer_termination t
+                    WHERE t.listing_id=l.id AND t.signing_id=r.signing_id)
+            """;
+    private static final String PENDING = APPROVED_SCOPE + """
             JOIN listing_transfer_submission s ON s.listing_id=l.id AND s.signing_id=r.signing_id
                 AND s.approval_id=a.approval_id AND s.hold_id=h.hold_id
                 AND s.signing_revision=r.registration_revision AND s.actor_user_id=r.actor_user_id AND s.broker_id=d.broker_id
-            WHERE r.registered_company_id=? AND r.actor_user_id<>? AND r.status='APPROVED' AND l.status='ON_SALE'
+            """ + SAME_COMPANY_APPROVED + """
                 AND NOT EXISTS (SELECT 1 FROM listing_transfer_submission newer
                     WHERE newer.signing_id=r.signing_id AND newer.evidence_revision>s.evidence_revision)
                 AND NOT EXISTS (SELECT 1 FROM listing_transfer_return b WHERE b.submission_id=s.submission_id)
                 AND NOT EXISTS (SELECT 1 FROM listing_transfer_completion c
                     WHERE c.listing_id=l.id AND c.signing_id=r.signing_id)
-                AND NOT EXISTS (SELECT 1 FROM listing_transfer_termination t
-                    WHERE t.listing_id=l.id AND t.signing_id=r.signing_id)
             """;
 
     private final JdbcTemplate jdbc;
@@ -52,9 +57,18 @@ public class ListingTransferReviewQueueService {
         return company != null && scope.getQueueCompanyIds().contains(company) ? company : null;
     }
 
+    // 办结后仍核对原批准范围，不能用已经出队的待审条件拒绝原回执。
+    boolean canReviewApproved(long listing, UUID signing) {
+        return inCompanyScope(APPROVED_SCOPE + SAME_COMPANY_APPROVED, listing, signing);
+    }
+
     boolean canReadPending(long listing, UUID signing) {
+        return inCompanyScope(PENDING, listing, signing);
+    }
+
+    private boolean inCompanyScope(String fromAndWhere, long listing, UUID signing) {
         Long company = queueCompany();
-        return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + PENDING
+        return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + fromAndWhere
                 + " AND l.id=? AND r.signing_id=?)", Boolean.class, company, AuthzRequestScope.actorId(), listing, signing.toString()));
     }
 

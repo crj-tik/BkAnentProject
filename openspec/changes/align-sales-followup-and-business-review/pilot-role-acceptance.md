@@ -19,7 +19,7 @@
 | 经营复盘 | 一店经理 | 已接入且获准的一店复盘；目标销售结论另验 | 过户原件、其他店业务、审批、账号管理 |
 | Listing | 房源真实性审核员 | 在同一启用公司队列审首次上架和重新上架（`listing.application.review`） | 仅靠本专项不得审核签约或过户 |
 | Listing | 签约审核员 | 同公司队列内按独立权限读取、批准、退回和取消未批准登记 | 用一个动作权限代替其他动作，或代审过户 |
-| Listing | 过户审核员 | 按启用公司读取待审队列和当前材料；兼容路径按确切房源及签约分别确认、退回、办理中终止并回查办结 | 用另一笔批准、旧版材料或过期授权操作；无办结不得返回成功 |
+| Listing | 过户审核员 | 按启用公司读取待审队列和当前材料、按权确认与回查办结；退回和办理中终止暂走兼容路径 | 用另一笔批准、旧版材料或过期授权操作；无办结不得返回成功 |
 
 真实性、签约和过户使用独立的测试身份验证权限边界；营销草稿内审、发布确认与这些审核分开。试点经纪人等操作方使用登录账号；买方及业主是客户域档案、无须账号。正式档案必要字段为类型、姓名、手机号，归属从建档经纪人的已签名身份确定。临时买方另核实姓名与电话；正式签约核实双方证件原件。测试只用合成数据，不在聊天或仓库收集证件、手机号或密码。
 
@@ -27,9 +27,9 @@
 
 - 新房源真实性队列：两店共用公司审核部，Auth 签名 `COMPANY` 作为组织范围，公司在 `listing.application-review.queue-company-ids` 启用，审核员最少只要真实性动作。提交缺公司时不纳入队列，旧记录不补猜；逐房委派仅是兼容路径。不授签约或过户权限。
 - 新签约登记的队列冻结 Auth 签名公司，须配置 `listing.signing-review.queue-company-ids`，当前主位进入 `GET /listings/signing-review/queue`。签约审核权限与范围独立。读取需 `listing.signing.review.read`，批准还需 `listing.signing.review.approve` 与隔离环境的 `listing.signing-review.approval-enabled`。队列路径按同一启用公司与当前负责人绑定；兼容路径仍是 reviewerUserId、listingId 加确切当前归属。退回另需 `listing.signing.return`，只接受当前待审版本，保留主位；补正后新版本重新入队。取消另需 `listing.signing.cancel`，只处理未批准的待审或补正登记，只释放本笔主位。撤权后不返回旧回执，已批准签约不走此取消入口。
-- 新过户待审列表：配置 `listing.transfer-review.queue-company-ids`，访问 `GET /listings/transfer-review/queue`。范围使用正式签约冻结的签名公司和当前负责人、业主，必须是同笔签约已批准、主位未失效且有最新待审材料；自审、跨公司、旧版、退回件和已办结件不可见。列表不返回材料正文；专项审核员可点读当前待审材料，但不能凭此确认、退回、终止或回查办结。旧记录不回填公司。
-- 过户读取需 `listing.transfer.evidence.review.read`；确认、退回、终止分别需要 `listing.transfer.complete`、`listing.transfer.evidence.return`、`listing.transfer.terminate`，且各自开关启用。配置前缀为 `listing.transfer-review`，范围比签约多一个确切 `signingId`。两种范围都以 `expectedOwnerUserId` 或旧记录适用的 `expectedLegacyBrokerId` 二选一；批准旧材料或归属改变必须拒绝。回执 GET 不要求确认开关保持开启；未办结为 404，无权为 403。
-- **当前机制阻塞**：过户的确认、退回、终止及办结回执回查仍要求签名上下文的 `businessAdmin`。在 role-only 模式，一个普通专项角色能拿到精确动作权限，却拿不到该标识；普通 `ADMIN` 或 `MANAGER` 也不会凭名称获得。现行配置只能先用**已有获准管理员**在隔离环境做正例，不给新测试户临时升平台管理员，也不切回旧模式。独立过户审核员须等过户专项机制补齐再验，而不是靠角色名或配置绕过（KI-354）。
+- 新过户待审列表：配置 `listing.transfer-review.queue-company-ids`，访问 `GET /listings/transfer-review/queue`。范围使用正式签约冻结的签名公司和当前负责人、业主，必须是同笔签约已批准、主位未失效且有最新待审材料；自审、跨公司、旧版、退回件和已办结件不可见。列表不返回材料正文；专项审核员可点读当前待审材料，但不能凭读权限进行确认、退回或终止。旧记录不回填公司。
+- 过户读取需 `listing.transfer.evidence.review.read`；确认、退回、终止分别需要 `listing.transfer.complete`、`listing.transfer.evidence.return`、`listing.transfer.terminate`，且各自开关启用。按公司确认只接受同笔签约当前主位的待审材料，旧材料与摘要不同均拒绝；授权的重试拿原回执，重复请求不新增记录。配置前缀为 `listing.transfer-review`，范围比签约多一个确切 `signingId`。两种范围都以 `expectedOwnerUserId` 或旧记录适用的 `expectedLegacyBrokerId` 二选一；批准旧材料或归属改变必须拒绝。回执 GET 不要求确认开关保持开启；未办结为 404，无权为 403。
+- **当前机制阻塞**：过户的退回与终止仍要求签名上下文的 `businessAdmin`。在 role-only 模式，一个普通专项角色能拿到精确动作权限，却拿不到该标识；普通 `ADMIN` 或 `MANAGER` 也不会凭名称获得。现行配置只能先用**已有获准管理员**在隔离环境做正例，不给新测试户临时升平台管理员，也不切回旧模式。独立过户审核员须等过户专项机制补齐再验，而不是靠角色名或配置绕过（KI-354）。
 
 撤场时按名单收回临时角色、签约/过户试点范围与开关，复测旧登录与新登录都无法操作已收回权限；保留合成业务回执和验收证据，不删历史记录。
 
