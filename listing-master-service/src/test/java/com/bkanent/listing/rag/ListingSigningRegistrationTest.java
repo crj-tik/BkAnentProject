@@ -1348,6 +1348,21 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals("RETURNED", returned.path("status").asText());
         assertEquals(receipt.path("returnId"), returned.at("/returnDetails/returnId"));
         assertEquals(first.path("submissionId"), returned.path("submissionId"));
+        // A rollout freeze leaves the persisted decision readable, not eligible for confirmation.
+        transferScope.setReturnEnabled(false);
+        transferScope.setCompletionEnabled(false);
+        transferScope.setTerminationEnabled(false);
+        signing.perform(completeTransfer(registration, first, "during-freeze", "checked", "774", true, TRANSFER_CONFIRM))
+                .andExpect(status().isForbidden());
+        signing.perform(returnTransfer(registration, first, "return-one", "missing reference", "774", true, TRANSFER_RETURN))
+                .andExpect(status().isForbidden());
+        signing.perform(terminateTransfer(registration, approval, "frozen-termination", "withdrawn", "774", true, TERMINATE))
+                .andExpect(status().isForbidden());
+        assertEquals(returned, transferReview(registration));
+        assertEquals(0, completionCount());
+        assertEquals(1, count("primary_hold"));
+        transferScope.setReturnEnabled(true);
+        transferScope.setCompletionEnabled(true);
         signing.perform(completeTransfer(registration, first, "too-late", "checked", "774", true, TRANSFER_CONFIRM))
                 .andExpect(status().isConflict());
         signing.perform(appointment(11, 18, 5, "no-reopened-appointment", plannedAt, APPOINTMENT)).andExpect(status().isConflict());

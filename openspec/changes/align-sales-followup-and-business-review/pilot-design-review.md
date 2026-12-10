@@ -1,6 +1,6 @@
 # 五天首版：带看、签约、过户与经营复盘设计评审稿
 
-更新时间：2026-12-10。目标：12 月 15 日上午（UTC+8）交付首版验收结果。本文是**待确认的试点范围和规则建议**，不修改规范、不表示功能已上线；已实现与拟议必须分别解释。长期设计见 [design.md](design.md)，验收范围见 [tasks.md](tasks.md)，回查端点及缺口见[复盘事实来源与验收矩阵](pilot-source-acceptance.md)，试点账号见[权限验收](pilot-role-acceptance.md)。
+更新时间：2026-12-10。目标：12 月 15 日上午（UTC+8）交付首版验收结果。本文是**待确认的试点范围和规则建议**，不修改规范、不表示功能已上线；已实现与拟议必须分别解释。长期设计见 [design.md](design.md)，验收范围见 [tasks.md](tasks.md)，回查端点及缺口见[复盘事实来源与验收矩阵](pilot-source-acceptance.md)，试点账号见[权限验收](pilot-role-acceptance.md)，环境切换见[升级、重启和回退](pilot-cutover-acceptance.md)。
 
 ## 一、试点怎么才算完成
 
