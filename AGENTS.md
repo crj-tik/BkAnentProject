@@ -18,6 +18,7 @@ This repository is a multi-module Maven project for a real-estate middle-platfor
   Produces executable Spring Boot jars for deployable modules.
 
 ## Coding Style & Naming Conventions
+- 新增或修改的代码注释使用简体中文。授权、状态流转、版本校验、幂等和回滚等关键节点，简短写明判定依据或拒绝条件，不复述代码。
 Use Java 17, 4-space indentation, and UTF-8 files. Keep package names lowercase (`com.bkanent.agent...`), class names PascalCase, methods/fields camelCase, and constants UPPER_SNAKE_CASE. Controllers should end with `Controller`, Dubbo providers with `RpcServiceImpl`, MyBatis Plus entities with `Entity`, mappers with `Mapper`, and domain services with `Service` / `ServiceImpl`. Prefer concise methods and explicit DTO mapping over leaking entities across service boundaries.
 
 For Spring MVC endpoints, always specify names on `@RequestParam` and `@PathVariable` (for example, `@RequestParam(name = "page")` and `@PathVariable(name = "id")`). Do not rely on Java compiler parameter metadata for HTTP binding; keep the `parameters=true` compiler option as compatibility support for other reflection-based frameworks.

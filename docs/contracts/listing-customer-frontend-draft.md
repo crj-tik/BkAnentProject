@@ -21,10 +21,9 @@
 | GET `/listings/{id}/relist/precheck` | 路径 id（int64），无 body、无查询参数 | [再次上架预检响应 Schema](listing-relist-precheck.schema.json)；只读，不受理申请或批准上架 |
 | POST `/listings/{id}/listing-applications` | `requestId,expectedVersion,expectedDelistRecordId?` | 申请受理回执，含冻结资料和 `PENDING`，不执行上架 |
 | GET `/listings/{id}/listing-applications/{applicationId}` | 路径房源 ID 与申请 UUID | 本申请的状态及冻结资料；按当前资源归属复核读取 |
-| POST `/listings/{id}/listing-applications/{applicationId}/review` | `requestId,expectedSubmittedVersion,decision,reason?` | 审核决定和上架结果的不可变回执；仅指定房源的获准管理员可办 |
-| GET `/listings/{id}/listing-applications/{applicationId}/review` | 路径房源 ID 与申请 UUID | 已作出的决定和退回理由；有权负责人或审核管理员可读，尚无决定返回 `404` |
-| POST `/listings/{id}/listing-applications/{applicationId}/review` | `requestId,expectedSubmittedVersion,decision,reason?` | 获准管理员的不可变审核回执；批准与实际上架同事务，退回不使房源在售 |
-| GET `/listings/{id}/listing-applications/{applicationId}/review` | 路径房源 ID 与申请 UUID | 当前获准负责人或审核管理员读取已保存决定，尚无决定返回 404 |
+| GET `/listings/application-review/queue` | 可选查询 `after,limit` | 同一启用公司的真实性待审申请，含 `items,nextAfter` |
+| POST `/listings/{id}/listing-applications/{applicationId}/review` | `requestId,expectedSubmittedVersion,decision,reason?` | 获准真实性审核员的不可变回执；批准同事务上架 |
+| GET `/listings/{id}/listing-applications/{applicationId}/review` | 路径房源 ID 与申请 UUID | 有权负责人或真实性审核员读取决定；尚无决定返回 `404` |
 | PUT `/listings/{id}/assets` | [AssetsInput](listing-correction.schema.json#/$defs/AssetsInput)，含 `expectedVersion` 与要替换的素材数组 | `ListingDetail` |
 | POST `/listings/{id}/assets/legacy-register` | 路径 id；无 body | integer |
 | DELETE `/listings/assets/{assetId}` | 路径 assetId，查询参数 `expectedVersion` 为当前房源版本 | null |
@@ -107,7 +106,7 @@ listing:
 | `OWNER_ADJUSTMENT_REQUIRED` | 当前业主关联缺失或与快照不一致，且无法验证本周期换绑；其他基础差异仍列出。 |
 | `OWNER_REBIND_VERIFIED` | 当前业主与下架快照不同，但有本周期可核实的变更记录且本次资料有效。仍展示业主前后差异，`issues` 为空；不是已申请或已批准。 |
 | `CURRENT_FACTS_INVALID` | 当前资料未满足比对要求，查看 `issues`。 |
-| `BASIC_FACTS_CHANGED` / `UNCHANGED` | 仅基础资料变化或本地可比较资料一致。都不代表管理员已批准、业主档案已通过 Customer 核实或房源已在售。 |
+| `BASIC_FACTS_CHANGED` / `UNCHANGED` | 仅基础资料变化或本地可比较资料一致。都不代表真实性审核已批准、业主档案已通过 Customer 核实或房源已在售。 |
 
 例如，若其他资料未变、挂牌价从 320 万元降至 310 万元，可得到：
 
@@ -115,14 +114,14 @@ listing:
 {"success":true,"code":"0","message":"OK","data":{"listingId":"11","listingStatus":"OFFLINE","listingVersion":"7","delistRecordId":"42","snapshotVersion":"5","result":"BASIC_FACTS_CHANGED","differences":[{"field":"askingPriceYuan","before":"3200000","after":"3100000"}],"issues":[]}}
 ```
 
-`listingVersion` 是读取时的业务行版本，`snapshotVersion` 是当次下架前版本；ID 和版本在本接口用十进制字符串。差异仅含业主档案 ID、标题、地址、户型、面积（平方米）和挂牌价（元）；未知为 `null`，不得把差异用于自动改资料。刷新只重新比对，不创建申请、不写状态或索引。旧 `PUT /listings/{id}/status` 不能替代逐次审核；不应将预检响应转为“已提交”。正式提交、查询和管理员决定分别见下节。
+`listingVersion` 是读取时的业务行版本，`snapshotVersion` 是当次下架前版本；ID 和版本在本接口用十进制字符串。差异仅含业主档案 ID、标题、地址、户型、面积（平方米）和挂牌价（元）；未知为 `null`，不得把差异用于自动改资料。刷新只重新比对，不创建申请、不写状态或索引。旧 `PUT /listings/{id}/status` 不能替代逐次审核；不应将预检响应转为“已提交”。正式提交、查询和真实性审核决定分别见下节。
 
 ### 正式提交、查询上架申请
 
-`POST /listings/{id}/listing-applications` 仅接受受权负责人的管理请求，要求 `listing.status.update.own` 和 Customer 对本次业主引用的核验；有 `.all` 或客户端自报角色不能代替两域授权。`GET /listings/{id}/listing-applications/{applicationId}` 返回该房源申请的送审事实：负责人仍按管理读和当前归属授权，审核管理员则须同时满足下节的签名管理员身份、精确审核操作及当前房源范围。两个入口均不开放给普通买方。库表需先经受管清单应用 820 及后续审核补充迁移，不能仅有原申请表就启用新代码。
+`POST /listings/{id}/listing-applications` 仅接受受权负责人的管理请求，要求 `listing.status.update.own` 和 Customer 对本次业主引用的核验；有 `.all` 或客户端自报角色不能代替两域授权。`GET /listings/{id}/listing-applications/{applicationId}` 返回该房源申请的送审事实：负责人仍按管理读和当前归属授权，真实性审核员须通过下节的专项权限与资源范围检查。两个入口均不开放给普通买方。库表需先经受管清单应用 820 及后续审核补充迁移，不能仅有原申请表就启用新代码。
 
 - 首次：`{"requestId":"submit-01","expectedVersion":5}`。重申：`{"requestId":"submit-02","expectedVersion":7,"expectedDelistRecordId":42}`。预检输出 ID、版本是十进制字符串；输入为 int64 整数，不要用有精度损失的数值转换。类型由服务端判定，不能带自报的提交人、审批状态、业主或资料快照。首次基线为空；重申必须绑定最近一次真实下架流水。
-- 受理成功：HTTP 200，`data.applicationId` 是本次申请 UUID，`type` 为 `FIRST` 或 `RELIST`，`status=PENDING`。`submittedVersion` 为申请时草稿版本；`facts` 是当时核过的业主档案引用、标题、地址、户型、面积（平方米）、挂牌价（元），不含产权证、联系方式或私有附件。受理不改房源状态、版本或索引。提交成功不表示已经上架或存在管理员通过决定。
+- 受理成功：HTTP 200，`data.applicationId` 是本次申请 UUID，`type` 为 `FIRST` 或 `RELIST`，`status=PENDING`。`submittedVersion` 为申请时草稿版本；`facts` 是当时核过的业主档案引用、标题、地址、户型、面积（平方米）、挂牌价（元），不含产权证、联系方式或私有附件。受理不改房源状态、版本或索引。提交成功不表示已经上架或存在审核通过决定。
 - 查询当前申请：`GET` 的 `status` 为 `PENDING / APPROVED / RETURNED`，`facts` 仍为本次冻结资料，不换成最新草稿。原提交请求精确重放继续返回原 `PENDING` 受理回执，不能用它替代当前状态查询。
 - 重试须保持房源、请求键及预期版本、周期不变；同一操作者的精确重试可在权限仍有效时取原受理回执。不同操作遇同房源已有待审，返回 `409 LISTING_APPLICATION_PENDING`；同键异参为 `409 REQUEST_ID_CONFLICT`；草稿版本或下架周期过期分别为 `LISTING_VERSION_CONFLICT`、`DELIST_CYCLE_CONFLICT`。预检不适用、资料不全、历史不足、未证换绑或核验凭证在锁内过期，均不生成新申请。Customer 不可用或拒绝引用时不能降级为本地档案有效。
 - [申请及审核 Schema](listing-application.schema.json)：提交输入只用 `#/$defs/SubmitInput`，受理回执用 `#/$defs/SubmitSuccess`，查询成功用 `#/$defs/Success`。不能用根 `oneOf` 放行服务端输出。ID、金额及版本的输出用十进制字符串，时间使用带时区的 ISO-8601；字段结构不是身份、所有权或幂等凭据。
@@ -137,7 +136,7 @@ listing:
 
 PUT 使用 [Schema 的 `BindInput`](listing-owner-change.schema.json)。解除关联使用 `DELETE /listings/11/owner?requestId=owner-clear-01&expectedVersion=8&expectedDelistRecordId=42`。DELETE 的 `UnbindQuery` 描述 MVC 解析后的查询值。版本和数值 ID 输入为 int64，输出为十进制字符串。首次草稿无真实下架周期时省略周期参数。
 
-命令要求 Auth 签名的精确 `listing.update.own` 及当前负责人归属，`.all` 或审核管理员范围不能代替负责人的写授权。PUT 还核实当前目标人员档案是可用于本次操作的有效 `OWNER`，普通 HTTP 不伪造 run/session。第一次对相同目标业主的显式绑定也重新核实并记录，不因 ID 未变而免核验。DELETE 不调用 Customer；当前仍获准的精确重放也不重新调用 Customer，而是返回原不可变回执。
+命令要求 Auth 签名的精确 `listing.update.own` 及当前负责人归属，`.all` 或真实性审核范围不能代替负责人的写授权。PUT 还核实当前目标人员档案是可用于本次操作的有效 `OWNER`，普通 HTTP 不伪造 run/session。第一次对相同目标业主的显式绑定也重新核实并记录，不因 ID 未变而免核验。DELETE 不调用 Customer；当前仍获准的精确重放也不重新调用 Customer，而是返回原不可变回执。
 
 仅允许 `PENDING_REVIEW` 或有可支持历史的 `OFFLINE` 草稿。真正下架后的草稿必须绑定当前可核实下架周期；从未在售、只从待上架撤回的草稿按首次规则处理。状态/周期/归属/版本和新业主事实在写入前复核，变更记录、原草稿更新和所需投影事件可靠提交。成功不自动创建上架申请，不改变房源编号、基础资料或挂牌状态；原下架快照继续保存旧业主。
 
@@ -155,17 +154,21 @@ PUT 使用 [Schema 的 `BindInput`](listing-owner-change.schema.json)。解除�
 | `409 REQUEST_ID_CONFLICT` | 同请求键对应不同参数或目标，不能覆盖原操作。 |
 | `409 OWNER_VERIFICATION_EXPIRED` | PUT 的目标核验证据在写入前过期，本次不生效。 |
 
-同键同参重试须保持原版本和周期，仍重新检查当前负责人的写权限；返回原 `changeId`、前后业主和结果版本，不拼接当前详情。完成本周期换绑后，预检可返回 `OWNER_REBIND_VERIFIED`：业主差异仍列出，不再带 `REBIND_NOT_VERIFIED`；提交及审批仍独立核验当前资料和该周期，旧变更记录不能放行新周期。资料有效时，经纪人还需另行提交新的上架申请，并由管理员审核后才可上架。
+同键同参重试须保持原版本和周期，仍重新检查当前负责人的写权限；返回原 `changeId`、前后业主和结果版本，不拼接当前详情。完成本周期换绑后，预检可返回 `OWNER_REBIND_VERIFIED`：业主差异仍列出，不再带 `REBIND_NOT_VERIFIED`；提交及审批仍独立核验当前资料和该周期，旧变更记录不能放行新周期。资料有效时，经纪人还需另行提交新的上架申请，并由有权的真实性审核员批准后才可上架。
 
-如果再次修改业主时已有待审申请，原申请保留冻结资料，管理员须退回该申请后方可重新送审。换绑拒绝或依赖出错时保留现有草稿。
+如果再次修改业主时已有待审申请，原申请保留冻结资料，有权审核员须退回该申请后方可重新送审。换绑拒绝或依赖出错时保留现有草稿。
 
-### 管理员审核与执行上架
+<a id="管理员审核与执行上架"></a>
 
-`POST /listings/{id}/listing-applications/{applicationId}/review` 对路径中的当次申请作真实性决定，首次与每次重新上架走同一入口。管理员应先用获准的申请 GET 查看该申请的冻结资料，再提交其中的 `submittedVersion`，不能用当前页面房源版本替代送审版本，也不能复用上一申请的批准。
+### 真实性审核与执行上架
 
-负责人刷新页面后可用 `GET /listings/{id}/listing-applications/{applicationId}/review` 读取保存的决定及退回理由，成功响应同 `ReviewSuccess`。当前负责人按管理读及当前归属校验，审核管理员按精确审核操作和该房源范围校验；无已保存决定时返回 `404 NOT_FOUND`，不能把它当作“已批准”或自动重提。
+`GET /listings/application-review/queue` 是新申请的真实性审核入口。服务端校验当前 Auth 签名 `COMPANY` 和精确 `listing.application.review`，公司需在 `listing.application-review.queue-company-ids` 启用（默认空）；不要求管理员身份或逐房分派。跨公司、无可信冻结公司、负责人已变更或经办人自审不进入此队列。禁止从同门店、客户端角色或自填公司号推断授权。
 
-负责人或该房源的获准审核管理员可以用 `GET /listings/{id}/listing-applications/{applicationId}/review` 回看不可变决定及退回理由，响应复用 `ReviewSuccess`。尚无决定时返回 `404 NOT_FOUND`，申请是否待审由申请详情 GET 判断。
+分页 `limit` 默认 20，范围 1–50；`after` 使用上次响应的 `nextAfter`，不得拼接他公司或未知申请。响应 `data.items` 只含 `applicationId,listingId,type,submittedVersion,submittedAt`，`data.nextAfter` 为空时无下一页，不缓存队列或送审事实。
+
+`POST /listings/{id}/listing-applications/{applicationId}/review` 对路径中的当次申请作真实性决定，首次与每次重新上架走同一入口。有权审核员先查询获准申请的冻结资料，再将其 `submittedVersion` 以 `expectedSubmittedVersion` 提交；不得用当前房源版本取代送审版本，也不得复用上一申请的批准。
+
+负责人或有权真实性审核员可用 `GET /listings/{id}/listing-applications/{applicationId}/review` 回看不可变决定和退回理由，响应复用 `ReviewSuccess`。负责人仍按管理读权限和当前归属校验。无决定时返回 `404 NOT_FOUND`，不能当成已批准或自动重提；是否待审由申请详情判断。
 
 ```json
 {"requestId":"review-01","expectedSubmittedVersion":7,"decision":"APPROVE"}
@@ -173,18 +176,7 @@ PUT 使用 [Schema 的 `BindInput`](listing-owner-change.schema.json)。解除�
 
 退回使用 `decision=RETURN` 并填写非空白且最多 255 字符的 `reason`。批准的理由可以省略或为 `null`；若提供字符串也须非空白且不超过 255 字符。`requestId` 格式沿用提交键，`expectedSubmittedVersion` 为非负 int64 整数。禁止自报审核人、角色、资源范围或替换送审事实。审核输入使用 `#/$defs/ReviewInput`，成功回包使用 `#/$defs/ReviewSuccess`；Schema 的日期/UUID 格式断言须启用。
 
-审核须同时满足三个独立条件：Auth 签名的当前平台管理员身份、精确 `listing.application.review` 操作，以及服务端显式配置的该审核人/房源/当前负责人绑定。`.all`、同门店、客户端角色名或数字 ID 相同均不是该范围证明。当前最小范围配置默认空，例如：
-
-```yaml
-listing:
-  application-review:
-    grants:
-      - reviewer-user-id: 456
-        listing-id: 11
-        expected-owner-user-id: 123
-```
-
-这只是服务端受控配置示例，不会创建 Auth 用户、授予审核操作或证明已经部署。只有真实房源没有 `owner_user_id` 时，才可用显式 `expected-legacy-broker-id` 绑定其当前旧经纪人；两个绑定不能同时填写。显式 owner 存在时始终优先，不因旧经纪人数字相同回退。范围移除、当前归属变化或授权过期会阻止读取、审核及回执重放。此切片不表示 Auth 全组织房源范围管理已接通。
+**存量兼容**：未记录可信提交公司的旧申请不按今天归属补猜，仍可按既有逐房范围及精确操作办理。逐房管理员范围仍校验审核人、房源和当前负责人；普通审核员的旧逐房委派须显式启用且不得自审。只有未绑定 `owner_user_id` 的存量记录才允许原管理员逐房范围使用 `expected-legacy-broker-id`，不能与 `expected-owner-user-id` 并填。申请详情、决定和精确重放均复核当前范围。此队列不授予直接下架权限。
 
 | 结果 | 真实业务含义与页面动作 |
 | --- | --- |
@@ -203,7 +195,7 @@ listing:
 | `409 APPLICATION_VERSION_CONFLICT` | 所提版本不等于本申请冻结的送审版本，重新读取该申请。 |
 | `409 LISTING_VERSION_CONFLICT` / `SUBMITTED_FACTS_CHANGED` | 当前业务版本、冻结归属或实际送审事实变化；即使版本数未变，字段不符也不能上架。 |
 | `409 DELIST_CYCLE_CONFLICT` 及预检资格冲突 | 本次申请已不适用于当前周期或业主关联仍未证实，不允许旧决定上架。 |
-| `409 APPLICATION_BINDING_UNAVAILABLE` | 历史待审申请没有可信归属绑定，不能补造当前事实后批准；管理员可退回，再由负责人重新提交。 |
+| `409 APPLICATION_BINDING_UNAVAILABLE` | 历史待审申请没有可信归属绑定，不能补造当前事实后批准；有权审核员可退回，再由负责人重新提交。 |
 | `409 REQUEST_ID_CONFLICT` | 同审核键与原申请或内容不一致，不能替换原决定。 |
 
 授权或事实检查失败不留下批准、上架流水或索引半成品。并发批准/退回最多一项生效，失败整体回滚。当前实现验收以本地 Spring/H2 事务及 HTTP 契约为范围；受管迁移、Auth 操作授予、服务端范围配置、目标环境发布和真实链路均须单独执行并报告，不能由本节接口描述推定已完成。

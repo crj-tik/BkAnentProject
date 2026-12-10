@@ -7,7 +7,7 @@ import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.listing.config.ListingApplicationReviewScopeProperties;
 import org.springframework.stereotype.Component;
 
-/** 精确操作及服务端房源范围分别校验，普通专项审核须按逐房配置显式启用，不能由 .all 或同店推断。 */
+/** 精确操作及服务端房源范围分别校验，新申请按签名公司队列授权，逐房范围仅兼容旧流程，不能由 .all 或同店推断。 */
 @Component
 public class ListingApplicationReviewAuthorization {
     public static final String OPERATION = "listing.application.review";
@@ -18,7 +18,7 @@ public class ListingApplicationReviewAuthorization {
         this.properties = properties;
     }
 
-    /** Preflight before looking up a resource; it does not authorize a decision or a read. */
+    /** 查询资源前只判断旧授权路径能否继续，不代表可读取或作出决定。 */
     boolean mayAttempt(long listingId) {
         if (!AuthzRequestScope.hasOperation(OPERATION)) return false;
         if (AuthzRequestScope.businessAdmin()) return true;
