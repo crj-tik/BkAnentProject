@@ -2932,3 +2932,11 @@
 **根因**：同一签约协作不能被看作双方档案开放。仅有回执不证明当前身份，单侧确认也没有完成交易或取得主位的含义。Customer 和 Auth 调用均在 Listing 锁外；正式登记仍须重新核对两侧有效身份。
 
 **位置与关联**：`ListingSigningIdentityRpcServiceImpl#checkOwnBuyer`、`CustomerIdentityAttestationService#requireOwnBuyerForVerifiedCollaboration`、`ListingSigningCollaborationService#confirmBuyer/#readBuyerConfirmation`、迁移 1780／1790；销售 2.1、LR-311、KI-357。
+
+## LR-313 卖方独立确认必须由挂牌绑定取业主
+
+**结论**：卖方独立确认不接收业主档案号；从挂牌当前绑定上取业主，并验证同一原经办、签名公司、挂牌与协作版本。Customer 只核此人经办的有效 `OWNER` 档案；卖方回执不读买方。两侧复用锁顺序和版本规则但操作、证明与确认记录独立，只有原确认人可回查有效的本侧回执。
+
+**根因**：两位经纪分别确认身份不等于开放互读，也不等于签约、占主位，或者在正式提交时双方身份仍未变化。把旧确认当作现时有效会跳过撤权、改绑或更正后的复核。
+
+**位置与关联**：`ListingSigningCollaborationService#confirmSeller/#readSellerConfirmation`、`ListingSigningIdentityRpcServiceImpl#checkOwnSeller`、`CustomerIdentityAttestationService#requireOwnSellerForVerifiedCollaboration`、迁移 1800／1810；销售 2.1、LR-311/312、KI-357。

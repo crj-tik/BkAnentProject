@@ -80,17 +80,20 @@ class EffectivePermissionServiceTest {
         String invite = com.bkanent.common.authz.SigningBrokerPair.INVITE;
         String receive = com.bkanent.common.authz.SigningBrokerPair.RECEIVE;
         String confirm = com.bkanent.common.rag.ListingSigningBuyerRequest.OPERATION;
-        var registered = List.of(invite, receive, confirm).stream().map(code ->
+        String seller = com.bkanent.common.rag.ListingSigningSellerRequest.OPERATION;
+        var registered = List.of(invite, receive, confirm, seller).stream().map(code ->
                 new AuthorizationFacts.Permission(code, "listing", code.substring("listing.".length()), true, 1)).toList();
         var noRoles = service.calculate(new AuthorizationFacts(user(true), registered, List.of()), now);
         assertFalse(noRoles.hasPermission(invite, now));
         assertFalse(noRoles.hasPermission(receive, now));
         assertFalse(noRoles.hasPermission(confirm, now));
+        assertFalse(noRoles.hasPermission(seller, now));
         var granted = service.calculate(new AuthorizationFacts(user(true), registered,
                 List.of(grant(1, true, false, true, null, null, Set.of(invite)))), now);
         assertTrue(granted.hasPermission(invite, now));
         assertFalse(granted.hasPermission(receive, now));
         assertFalse(granted.hasPermission(confirm, now));
+        assertFalse(granted.hasPermission(seller, now));
     }
 
     @Test

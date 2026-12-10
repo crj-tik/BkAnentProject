@@ -6,7 +6,9 @@ import com.bkanent.listing.authorization.ListingSigningBrokerPairClient;
 import com.bkanent.listing.config.ListingAuthorizationProperties;
 import com.bkanent.listing.customer.ListingSigningIdentityClient;
 import com.bkanent.common.rag.ListingSigningBuyerRequest;
+import com.bkanent.common.rag.ListingSigningSellerRequest;
 import com.bkanent.common.rpc.ListingSigningBuyerReceipt;
+import com.bkanent.common.rpc.ListingSigningSellerReceipt;
 import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
 import com.bkanent.listing.controller.ListingSigningCollaborationController;
 import com.bkanent.listing.service.ListingSigningCollaborationService;
@@ -40,6 +42,8 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     private static final List<String> RECEIVE = List.of(SigningBrokerPair.RECEIVE);
     private static final List<String> CONFIRM = List.of(SigningBrokerPair.RECEIVE, ListingSigningBuyerRequest.OPERATION,
             ListingSigningBuyerRequest.CUSTOMER_OPERATION);
+    private static final List<String> CONFIRM_SELLER = List.of(SigningBrokerPair.INVITE, ListingSigningSellerRequest.OPERATION,
+            ListingSigningSellerRequest.CUSTOMER_OPERATION);
     private static final String PROOF = "11111111-1111-4111-8111-111111111111";
     private final ListingSigningIdentityClient identity = mock(ListingSigningIdentityClient.class);
     private final ListingSigningBrokerPairClient pair = mock(ListingSigningBrokerPairClient.class);
@@ -52,6 +56,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         apply("20261209_listing_primary_signing");
         apply("20261210_listing_signing_collaboration");
         apply("20261210_listing_signing_buyer_confirmation");
+        apply("20261210_listing_signing_seller_confirmation");
         http = endpoint(true);
         when(pair.check(any())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
@@ -71,6 +76,14 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
             assertEquals(1L, call.<Long>getArgument(4));
             if (call.<Long>getArgument(5) != 902) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             return buyerProof(3, 15);
+        });
+        when(identity.verifySeller(anyString(), anyLong(), anyLong(), any(), anyLong(), anyLong())).thenAnswer(call -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            assertEquals(123, AuthzRequestScope.actorId());
+            assertEquals(901L, call.<Long>getArgument(5));
+            assertEquals(5L, call.<Long>getArgument(2));
+            assertEquals(1L, call.<Long>getArgument(4));
+            return sellerProof(4);
         });
     }
 
@@ -208,6 +221,78 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         }).when(identity).verifyBuyer(anyString(), anyLong(), anyLong(), any(), anyLong(), anyLong());
         http.perform(confirm(second, 456, 42, 101, 902, 1, "after-rebind", CONFIRM)).andExpect(status().isConflict());
         assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_buyer_confirmation"));
+    }
+
+    @Test
+    void sellerIndependentlyConfirmsOnlyTheCurrentListingOwnerAndBothSidesReadOnlyTheirOwnReceipt() throws Exception {
+        String buyer = confirmationPath();
+        var path = buyer.replace("buyer-confirmation", "seller-confirmation");
+        assertEquals("SELLER_AWAITING_CONFIRMATION", accepted(http.perform(read(path, 123, 41, 101, CONFIRM_SELLER, false))
+                .andReturn()).path("status").asText());
+        http.perform(sell(path, 456, 42, 101, 1, "buyer-not-seller", CONFIRM_SELLER)).andExpect(status().isForbidden());
+        http.perform(sell(path, 457, 43, 101, 1, "third-not-seller", CONFIRM_SELLER)).andExpect(status().isForbidden());
+        http.perform(sell(path, 123, 41, 102, 1, "wrong-company", CONFIRM_SELLER)).andExpect(status().isForbidden());
+        http.perform(sell(path, 123, 41, 101, 1, "no-write", INVITE)).andExpect(status().isForbidden());
+        http.perform(sell(path, 123, 41, 101, 2, "version-conflict", CONFIRM_SELLER)).andExpect(status().isConflict());
+        http.perform(signedAs(json.writeValueAsBytes(Map.of("expectedCollaborationVersion", 1, "requestId", "injected",
+                "sellerProfileId", 903)), CONFIRM_SELLER, ids(41, 101), path, false, "123", HttpMethod.POST))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(identity);
+        var result = accepted(http.perform(sell(path, 123, 41, 101, 1, "seller-one", CONFIRM_SELLER))
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertKeys(result, "collaborationId", "listingId", "collaborationVersion", "status", "confirmedAt");
+        assertEquals("SELLER_CONFIRMED", result.path("status").asText());
+        assertFalse(result.toString().contains(PROOF));
+        verify(identity).verifySeller(eq("seller-one"), eq(11L), eq(5L), any(), eq(1L), eq(901L));
+        verify(identity, never()).verifyBuyer(anyString(), anyLong(), anyLong(), any(), anyLong(), anyLong());
+        http.perform(read(path, 456, 42, 101, CONFIRM_SELLER, false)).andExpect(status().isForbidden());
+        http.perform(read(buyer, 123, 41, 101, CONFIRM, false)).andExpect(status().isForbidden());
+        assertEquals(result, accepted(http.perform(read(path, 123, 41, 101, CONFIRM_SELLER, false)).andReturn()));
+        assertEquals(result, accepted(http.perform(sell(path, 123, 41, 101, 1, "seller-one", CONFIRM_SELLER)).andReturn()));
+        http.perform(sell(path, 123, 41, 101, 1, "seller-two", CONFIRM_SELLER)).andExpect(status().isConflict());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_buyer_confirmation"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_seller_confirmation"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_registration"));
+    }
+
+    @Test
+    void sellerConfirmationRejectsReassignmentProofChangeAndConcurrentReplayWritesOnce() throws Exception {
+        var path = confirmationPath().replace("buyer-confirmation", "seller-confirmation");
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var left = pool.submit(() -> accepted(http.perform(sell(path, 123, 41, 101, 1, "parallel", CONFIRM_SELLER)).andReturn()));
+            var right = pool.submit(() -> accepted(http.perform(sell(path, 123, 41, 101, 1, "parallel", CONFIRM_SELLER)).andReturn()));
+            assertEquals(left.get(15, TimeUnit.SECONDS), right.get(15, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+        doReturn(sellerProof(5)).when(identity).verifySeller(anyString(), anyLong(), anyLong(), any(), anyLong(), anyLong());
+        http.perform(read(path, 123, 41, 101, CONFIRM_SELLER, false)).andExpect(status().isConflict());
+        http.perform(sell(path, 123, 41, 101, 1, "parallel", CONFIRM_SELLER)).andExpect(status().isConflict());
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(pair).check(any());
+        http.perform(read(path, 123, 41, 101, CONFIRM_SELLER, false)).andExpect(status().isForbidden());
+        doReturn(new SigningBrokerPair.Receipt(101L, 41L, 42L, Instant.now().getEpochSecond() + 60, "unused", "unused"))
+                .when(pair).check(any());
+        var second = pathFor("second-seller-invite").replace("buyer-confirmation", "seller-confirmation");
+        doAnswer(call -> {
+            jdbc.update("UPDATE listing_info SET version=6,owner_customer_id=999 WHERE id=11");
+            return sellerProof(4);
+        }).when(identity).verifySeller(anyString(), anyLong(), anyLong(), any(), anyLong(), anyLong());
+        http.perform(sell(second, 123, 41, 101, 1, "changed", CONFIRM_SELLER)).andExpect(status().isConflict());
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_seller_confirmation"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+    }
+
+    private MockHttpServletRequestBuilder sell(String path, long user, long broker, long company, long version,
+                                               String id, List<String> ops) throws Exception {
+        return signedAs(json.writeValueAsBytes(Map.of("expectedCollaborationVersion", version, "requestId", id)),
+                ops, ids(broker, company), path, false, Long.toString(user), HttpMethod.POST);
+    }
+
+    private static ListingSigningSellerReceipt sellerProof(long revision) {
+        return new ListingSigningSellerReceipt(1, "rpc-seller", "c".repeat(64), Instant.now().plusSeconds(15).getEpochSecond(),
+                new ListingSigningIdentityReceipt.Party(901, PROOF, revision));
     }
 
     private String confirmationPath() throws Exception {

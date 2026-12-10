@@ -121,19 +121,29 @@ public class CustomerIdentityAttestationService {
     /** 双经纪新入口只接受明确归属到当前平台用户的正式买方。 */
     @Transactional(readOnly = true)
     public SigningParty requireOwnBuyerForVerifiedCollaboration(long buyerId, long actor, Long broker) {
-        if (buyerId <= 0 || actor <= 0 || broker == null || broker <= 0) throw denied();
+        return requireOwnCollaborationParty(buyerId, actor, broker, "CUSTOMER");
+    }
+
+    /** 核对当前房源绑定的本人业主；角色由服务端固定。 */
+    @Transactional(readOnly = true)
+    public SigningParty requireOwnSellerForVerifiedCollaboration(long sellerId, long actor, Long broker) {
+        return requireOwnCollaborationParty(sellerId, actor, broker, "OWNER");
+    }
+
+    private SigningParty requireOwnCollaborationParty(long id, long actor, Long broker, String role) {
+        if (id <= 0 || actor <= 0 || broker == null || broker <= 0) throw denied();
         // 不能借管理员读权、同店或旧经纪号认领别人的档案。
         var matches = jdbc.query("""
                 SELECT name,profile_type,identity_revision FROM customer_profile
-                WHERE id=? AND deleted=0 AND owner_user_id=? AND profile_type='CUSTOMER'
-                """, (r, n) -> new Profile(r.getString(1), r.getString(2), r.getLong(3)), buyerId, actor);
+                WHERE id=? AND deleted=0 AND owner_user_id=? AND profile_type=?
+                """, (r, n) -> new Profile(r.getString(1), r.getString(2), r.getLong(3)), id, actor, role);
         if (matches.size() != 1) throw denied();
-        var buyer = matches.get(0);
-        var proof = find(buyerId);
+        var profile = matches.get(0);
+        var proof = find(id);
         if (proof == null) throw denied();
         checkKey(false);
-        if (!MessageDigest.isEqual(proof.profile(), fingerprint(buyerId, buyer))) throw denied();
-        return new SigningParty(buyerId, proof.id(), buyer.revision());
+        if (!MessageDigest.isEqual(proof.profile(), fingerprint(id, profile))) throw denied();
+        return new SigningParty(id, proof.id(), profile.revision());
     }
 
     private SigningPair checkPair(long buyerId, long authoritativeSellerId, long actor, long broker) {

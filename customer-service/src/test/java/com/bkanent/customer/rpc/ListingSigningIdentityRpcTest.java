@@ -134,6 +134,31 @@ class ListingSigningIdentityRpcTest {
                 AuthzCanonicalHash.signedResponseHash(auth));
     }
 
+    @Test
+    void onlyListingSellerPermissionProvesTheExactBoundOwner() {
+        var auth = evidence(List.of(ListingSigningSellerRequest.OPERATION, ListingSigningSellerRequest.CUSTOMER_OPERATION), LISTING);
+        var request = new ListingSigningSellerRequest(1, "rpc-seller-test", "command-seller", 77, 4,
+                "11111111-1111-4111-8111-111111111111", 1, 10, AuthzCanonicalHash.signedResponseHash(auth));
+        var proof = envelope(request.requestId(), request, SECRET);
+        when(identities.requireOwnSellerForVerifiedCollaboration(10, 21, 41L))
+                .thenReturn(new CustomerIdentityAttestationService.SigningParty(10, "owner-only", 8));
+        var checked = rpc.checkOwnSeller(request, proof, auth);
+        assertEquals(10, checked.seller().profileId());
+        assertEquals(8, checked.seller().identityRevision());
+        assertEquals(RagCanonicalHash.requestHash(request), checked.requestHash());
+        var changed = new ListingSigningSellerRequest(1, request.requestId(), request.commandId(), 77, 4,
+                request.collaborationId(), 1, 11, AuthzCanonicalHash.signedResponseHash(auth));
+        assertThrows(RagException.class, () -> rpc.checkOwnSeller(changed, proof, auth));
+        var buyer = evidence(List.of(ListingSigningBuyerRequest.OPERATION, ListingSigningSellerRequest.CUSTOMER_OPERATION,
+                "customer.read.all"), LISTING);
+        var invalid = new ListingSigningSellerRequest(1, request.requestId(), request.commandId(), 77, 4,
+                request.collaborationId(), 1, 10, AuthzCanonicalHash.signedResponseHash(buyer));
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                () -> rpc.checkOwnSeller(invalid, envelope(invalid.requestId(), invalid, SECRET), buyer)).code());
+        verify(identities).requireOwnSellerForVerifiedCollaboration(10, 21, 41L);
+        verifyNoMoreInteractions(identities);
+    }
+
     private AuthzResponse evidence(List<String> grants, String audience) {
         long now = Instant.now().getEpochSecond();
         var identities = Map.of("BROKER", 41L);

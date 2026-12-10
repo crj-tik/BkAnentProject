@@ -43,4 +43,19 @@ public class ListingSigningCollaborationController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
                 service.readBuyerConfirmation(id, collaborationId)));
     }
+
+    @PostMapping("/{collaborationId}/seller-confirmation")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationService.SellerConfirmation>> confirmSeller(
+            @PathVariable(name = "id") long id, @PathVariable(name = "collaborationId") UUID collaborationId,
+            @RequestBody ListingSigningCollaborationService.SellerInput input) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
+                service.confirmSeller(id, collaborationId, input)));
+    }
+
+    @GetMapping("/{collaborationId}/seller-confirmation")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationService.SellerConfirmation>> readSellerConfirmation(
+            @PathVariable(name = "id") long id, @PathVariable(name = "collaborationId") UUID collaborationId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
+                service.readSellerConfirmation(id, collaborationId)));
+    }
 }

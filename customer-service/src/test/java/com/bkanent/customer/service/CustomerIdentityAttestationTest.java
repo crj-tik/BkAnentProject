@@ -217,6 +217,20 @@ class CustomerIdentityAttestationTest {
     }
 
     @Test
+    void sellerCollaborationRequiresCurrentOwnOwnerNotBuyerOrFormerHandler() throws Exception {
+        var customer = service(key);
+        assertThatThrownBy(() -> customer.requireOwnSellerForVerifiedCollaboration(10, 21, 41L)).isInstanceOf(AuthzException.class);
+        mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isOk());
+        mvc.perform(req("POST", P10, form(synthetic(102), true), 21, ATTEST)).andExpect(status().isOk());
+        assertThat(customer.requireOwnSellerForVerifiedCollaboration(10, 21, 41L).profileId()).isEqualTo(10);
+        assertThatThrownBy(() -> customer.requireOwnSellerForVerifiedCollaboration(9, 21, 41L)).isInstanceOf(AuthzException.class);
+        assertThatThrownBy(() -> customer.requireOwnSellerForVerifiedCollaboration(10, 22, 41L)).isInstanceOf(AuthzException.class);
+        jdbc.update("UPDATE customer_profile SET owner_user_id=22,identity_revision=identity_revision+1 WHERE id=10");
+        assertThatThrownBy(() -> customer.requireOwnSellerForVerifiedCollaboration(10, 21, 41L)).isInstanceOf(AuthzException.class);
+        assertThatThrownBy(() -> customer.requireOwnSellerForVerifiedCollaboration(10, 22, 42L)).isInstanceOf(AuthzException.class);
+    }
+
+    @Test
     void twoSeparatelyVerifiedProfilesCannotSupplyASecondHandlerThroughTheExistingSigningProof() throws Exception {
         jdbc.update("UPDATE customer_profile SET owner_user_id=22, broker_id=42 WHERE id=10");
         mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isOk());

@@ -5,12 +5,14 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import com.bkanent.common.rag.ListingSigningBuyerRequest;
+import com.bkanent.common.rag.ListingSigningSellerRequest;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
 import com.bkanent.common.rpc.ListingSigningIdentityReceipt;
 import com.bkanent.common.rpc.ListingSigningBuyerReceipt;
+import com.bkanent.common.rpc.ListingSigningSellerReceipt;
 import com.bkanent.common.rpc.ListingSigningIdentityRpcService;
 import com.bkanent.customer.service.CustomerIdentityAttestationService;
 import org.apache.dubbo.config.annotation.DubboService;
@@ -74,6 +76,31 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         }
         return new ListingSigningBuyerReceipt(ListingSigningBuyerRequest.VERSION, request.requestId(), hash,
                 envelope.expiresAtEpochSecond(), party(buyer));
+    }
+
+    @Override
+    public ListingSigningSellerReceipt checkOwnSeller(ListingSigningSellerRequest request, RagAuthEnvelope envelope,
+                                                    AuthzResponse authorization) {
+        if (request == null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        String hash = RagCanonicalHash.requestHash(request);
+        var caller = identity.verifyListingCommandCaller(request.requestId(), hash, request.authorizationEvidenceHash(),
+                ListingSigningSellerRequest.OPERATION, ListingSigningSellerRequest.CUSTOMER_OPERATION, envelope, authorization);
+        final CustomerIdentityAttestationService.SigningParty seller;
+        try {
+            // 只查当前操作者经办的已核验业主，不返回买方资料。
+            seller = attestations.requireOwnSellerForVerifiedCollaboration(request.sellerProfileId(),
+                    caller.actorUserId(), caller.brokerId());
+        } catch (AuthzException ex) {
+            throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
+                    ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);
+        } catch (RuntimeException ex) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        }
+        return new ListingSigningSellerReceipt(ListingSigningSellerRequest.VERSION, request.requestId(), hash,
+                envelope.expiresAtEpochSecond(), party(seller));
     }
 
     private static ListingSigningIdentityReceipt.Party party(CustomerIdentityAttestationService.SigningParty proof) {
