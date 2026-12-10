@@ -131,6 +131,35 @@ public class ListingTransferEvidenceService {
                 current.contentDigest(), "RETURNED", returns.get(0));
     }
 
+    /** Caller holds the listing lock and has already checked the exact own-transfer authority. */
+    String progressUnderListingLock(long listing, String id) {
+        var binding = approvedInProgress(listing, id);
+        var states = jdbc.query("""
+                SELECT
+                    EXISTS (SELECT 1 FROM listing_transfer_completion c WHERE c.submission_id=s.submission_id
+                        AND c.listing_id=s.listing_id AND c.signing_id=s.signing_id AND c.approval_id=s.approval_id
+                        AND c.hold_id=s.hold_id AND c.signing_revision=s.signing_revision
+                        AND c.evidence_revision=s.evidence_revision AND c.content_digest=s.content_digest
+                        AND c.transferred_ms=s.reported_transfer_ms),
+                    EXISTS (SELECT 1 FROM listing_transfer_return b WHERE b.submission_id=s.submission_id
+                        AND b.listing_id=s.listing_id AND b.signing_id=s.signing_id AND b.evidence_revision=s.evidence_revision)
+                FROM listing_transfer_submission s
+                WHERE s.listing_id=? AND s.signing_id=? AND s.approval_id=? AND s.hold_id=? AND s.signing_revision=?
+                ORDER BY s.evidence_revision DESC LIMIT 1
+                """, (r, n) -> new Progress(r.getBoolean(1), r.getBoolean(2)),
+                listing, id, binding.approval(), binding.hold(), binding.revision());
+        boolean anyCompletion = completed(listing, id);
+        if (states.isEmpty()) {
+            if (anyCompletion) throw conflict();
+            return "NOT_SUBMITTED";
+        }
+        var state = states.get(0);
+        if (anyCompletion != state.confirmed() || state.confirmed() && state.returned()) throw conflict();
+        return state.confirmed() ? "CONFIRMED" : state.returned() ? "RETURNED" : SUBMITTED;
+    }
+
+    private record Progress(boolean confirmed, boolean returned) {}
+
     private boolean completed(long listing, String signing) {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM listing_transfer_completion WHERE listing_id=? AND signing_id=?)

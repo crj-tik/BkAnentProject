@@ -117,8 +117,10 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var transferEvidence = new ListingTransferEvidenceController(transferService);
         var transferCompletion = new ListingTransferCompletionController(new ListingTransferCompletionService(
                 jdbc, tx.getTransactionManager(), versions, transferService, transferScope));
+        var history = new com.bkanent.listing.controller.ListingOwnSigningHistoryController(
+                new com.bkanent.listing.service.ListingOwnSigningHistoryService(jdbc, tx.getTransactionManager(), versions, transferService));
         signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion, appointments,
-                appointmentLifecycle(), approval, transferEvidence, transferCompletion).setControllerAdvice(new AuthzRestExceptionHandler())
+                appointmentLifecycle(), approval, transferEvidence, transferCompletion, history).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
         when(viewingSources.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Customer proof must precede the listing lock");
@@ -429,6 +431,68 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var body = json.writeValueAsBytes(Map.of("holdId", registration.path("holdId").asText(), "reason", "updated declaration",
                 "expectedRegistrationRevision", revision, "declaration", json.readTree(declaration(requestId, price))));
         return signedAs(body, OPS, Map.of("BROKER", 41L), decisionPath(registration, "resubmit"), false, actor, HttpMethod.POST);
+    }
+
+    @Test
+    void signedOwnHistoryFindsCurrentAndOldSigningWithoutExposingTransferMaterial() throws Exception {
+        var operations = java.util.stream.Stream.concat(OPS.stream(), TRANSFER.stream()).distinct().toList();
+        assertEquals(0, signingHistory("123", operations, null).path("items").size());
+        var old = submit("history-old", 9);
+        signing.perform(cancellationRequest(11, old, "history-cancel", 1, "private cancel reason", true, "777", CANCEL))
+                .andExpect(status().isOk());
+        var active = submit("history-active", 10);
+        String activeId = active.path("signingId").asText();
+        // Ensure chronological ordering independently of JVM clock precision.
+        jdbc.update("UPDATE listing_signing_registration SET registered_ms=registered_ms-60000 WHERE signing_id=?",
+                old.path("signingId").asText());
+        assertEquals("PENDING_REVIEW", signingHistory("123", operations, null).at("/items/0/signingStatus").asText());
+        var approval = confirmSigning(active, "history-approve");
+        assertEquals("NOT_SUBMITTED", signingHistory("123", operations, null).at("/items/0/transferProgress").asText());
+        assertTrue(signingHistory("123", OPS, null).at("/items/0/transferProgress").isNull());
+        signing.perform(transfer(active, approval, "history-evidence", 0, "sensitive transfer evidence", "",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        assertEquals("SUBMITTED", signingHistory("123", operations, null).at("/items/0/transferProgress").asText());
+        authorizeTransferReviewer(active);
+        transferScope.setReturnEnabled(true);
+        transferScope.setCompletionEnabled(true);
+        signing.perform(returnTransfer(active, transferReview(active), "history-return", "private return reason", "774", true,
+                TRANSFER_RETURN)).andExpect(status().isOk());
+        assertEquals("RETURNED", signingHistory("123", operations, null).at("/items/0/transferProgress").asText());
+        signing.perform(transfer(active, approval, "history-supplement", 1, "sensitive improved evidence", "private amendment",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        signing.perform(completeTransfer(active, transferReview(active), "history-complete", "private confirmed", "774", true,
+                TRANSFER_CONFIRM)).andExpect(status().isOk());
+        var first = signingHistory("123", operations, null);
+        assertEquals("CONFIRMED", first.at("/items/0/transferProgress").asText());
+        assertEquals(activeId, first.at("/items/0/signingId").asText());
+        assertEquals(activeId, first.path("nextAfter").asText());
+        assertEquals(first, signingHistory("123", operations, null));
+        var second = signingHistory("123", operations, activeId);
+        assertEquals("CANCELLED", second.at("/items/0/signingStatus").asText());
+        assertEquals(old.path("signingId"), second.at("/items/0/signingId"));
+        assertTrue(second.path("nextAfter").isNull());
+        assertFalse((first.toString() + second).matches("(?s).*?(private|evidenceNote|reason|attestation|declaredPriceYuan|holdId|submissionId).*"));
+        signing.perform(historyRequest("999", operations, activeId, 1)).andExpect(status().isForbidden());
+        signing.perform(historyRequest("775", REVIEW, null, 1)).andExpect(status().isForbidden());
+        signing.perform(historyRequest("123", operations, WRONG, 1)).andExpect(status().isForbidden());
+        signing.perform(historyRequest("123", operations, null, 51)).andExpect(status().isBadRequest());
+        jdbc.update("UPDATE listing_info SET owner_user_id=999 WHERE id=11");
+        signing.perform(historyRequest("123", operations, activeId, 1)).andExpect(status().isForbidden());
+        assertEquals(0, signingHistory("999", operations, null).path("items").size());
+    }
+
+    private JsonNode signingHistory(String actor, List<String> ops, String after) throws Exception {
+        return accepted(signing.perform(historyRequest(actor, ops, after, 1))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder historyRequest(
+            String actor, List<String> ops, String after, int limit) {
+        var query = new java.util.ArrayList<com.bkanent.common.authz.RequestBinding.QueryParameter>();
+        if (after != null) query.add(new com.bkanent.common.authz.RequestBinding.QueryParameter("after", after));
+        query.add(new com.bkanent.common.authz.RequestBinding.QueryParameter("limit", Integer.toString(limit)));
+        return signedFor("listing-master-service", new byte[0], ops, Map.of("BROKER", 41L),
+                "/listings/11/signing/registrations", false, actor, HttpMethod.GET, query);
     }
 
     private static String decisionPath(JsonNode registration, String action) {
