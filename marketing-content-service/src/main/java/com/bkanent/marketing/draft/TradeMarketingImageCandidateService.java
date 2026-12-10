@@ -208,6 +208,15 @@ public class TradeMarketingImageCandidateService {
         return new PacketCheck(packet, candidate, exact, listingId);
     }
 
+    void checkStillCurrentForInternalReview(PacketReceipt packet, long actor) {
+        TradeMarketingDraftService.ensureActor(actor);
+        var candidate = read(packet.draftId(), packet.candidateId());
+        var exact = previewCandidate(candidate);
+        if (!packet.equals(readPacket(packet.draftId(), packet.packetId()))) throw conflict();
+        verifyImage(candidate.imageUuid(), candidate.imageVersion(), candidate.imageHash(), actor, exactListingId(exact.listingRef()), false);
+        TradeMarketingDraftService.ensureActor(actor);
+    }
+
     void lockCheckedPacket(PacketCheck check, long actor) {
         var packet = check.packet();
         lockOwnerHead(packet.draftId(), actor);

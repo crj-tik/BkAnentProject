@@ -3030,3 +3030,11 @@
 **根因**：人工去识别确认既不能推导逐图公开许可，也不等同已有纯文案批准。独立可追加表让旧版本继续读旧退回格式；混跑旧写入实例不是互斥保证，切换须先统一退回写入版本。历史有退回时，查询始终优先呈现退回，不对外发消息、不写发布计划。
 
 **位置与关联**：`TradeMarketingImageFindingService#confirmInternal/#useStatus`、`TradeMarketingImageCandidateService#checkPacketForInternalReview/#lockCheckedPacket`、受管迁移 1900，营销 3.3、LR-322。
+
+## LR-325 图文待审先扣除已办和旧版，再分页与点查
+
+**结论**：图文待审按本人、现行修订、确切图库版和未决定条件在同一查询内先过滤。列表只返回定位引用，不载原件、图版坐标、素材授权或发布能力。打开一项时对冻结带标字节和 Listing 当前依据逐条点查。
+
+**根因**：先分页再排除旧记录会漏掉排在它们后面的有效待办；每次列清单逐条调用远端既损害分页一致性，也把读操作误作可提交凭据。另设就绪读取仍不写状态，正式决定独立复核，历史点查保持稳定。
+
+**位置与关联**：`TradeMarketingImageFindingService#pending/#readiness`、`TradeMarketingImageCandidateService#checkPacketForInternalReview`；营销 1.3/3.3、LR-324。

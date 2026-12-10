@@ -162,6 +162,19 @@ public class TradeMarketingDraftController {
         return png(images.readPacketPng(id, packet));
     }
 
+    @GetMapping("/image-review-packets/pending")
+    public ResponseEntity<ApiResponse<TradeMarketingImageFindingService.PendingImagePage>> pendingImagePackets(
+            @RequestParam(name = "page", defaultValue = "1") int page,
+            @RequestParam(name = "pageSize", defaultValue = "20") int pageSize) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(findings.pending(page, pageSize)));
+    }
+
+    @GetMapping("/{draftId}/image-review-packets/{packetId}/readiness")
+    public ResponseEntity<ApiResponse<TradeMarketingImageFindingService.Readiness>> imagePacketReadiness(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "packetId") String packet) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(findings.readiness(id, packet)));
+    }
+
     @GetMapping("/{draftId}/image-review-packets/{packetId}/use-status")
     public ResponseEntity<ApiResponse<TradeMarketingImageFindingService.UseStatus>> packetUseStatus(
             @PathVariable(name = "draftId") String id, @PathVariable(name = "packetId") String packet) {

@@ -1179,6 +1179,94 @@ class TradeMarketingDraftHttpTest {
                 .put("humanReviewedDeidentification", true).toString();
     }
 
+    @Test
+    void onlyOwnCurrentUnresolvedImagePacketsArePagedAndReloadWithoutWrites() throws Exception {
+        var newest = queuePacket("queue-newest");
+        var older = queuePacket("queue-older");
+        var returned = queuePacket("queue-returned");
+        var confirmed = queuePacket("queue-confirmed");
+        var replacedDraft = queuePacket("queue-replaced-draft");
+        var replacedImage = queuePacket("queue-replaced-image");
+        long order = 8;
+        for (var row : List.of(returned, confirmed, replacedDraft, replacedImage, newest, older)) {
+            jdbc.update("UPDATE marketing_trade_image_review_packet SET saved_ms=? WHERE packet_id=?", order--,
+                    row.path("packetId").asText());
+        }
+        recordFinding(returned, "queue-return");
+        saved(signed(HttpMethod.POST, findingPath(confirmed) + "/internal-confirmation", internalInput("queue-confirm", confirmed),
+                "42", REVIEW_OPS));
+        saved(post(body("queue-new-revision", replacedDraft.path("draftId").asText(), 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?",
+                "b".repeat(64), replacedImage.path("imageUuid").asText());
+        mvc.perform(pendingImages("42", OPS, 1, 1)).andExpect(status().isForbidden());
+        mvc.perform(pendingImages("42", REVIEW_OPS, 1, 51)).andExpect(status().isBadRequest());
+        assertTrue(saved(pendingImages("43", REVIEW_OPS, 1, 1)).path("items").isEmpty());
+        var first = saved(pendingImages("42", REVIEW_OPS, 1, 1));
+        var second = saved(pendingImages("42", REVIEW_OPS, 2, 1));
+        assertEquals(1, first.path("items").size());
+        assertTrue(first.path("hasMore").asBoolean());
+        assertEquals(1, second.path("items").size());
+        assertFalse(second.path("hasMore").asBoolean());
+        var row = first.at("/items/0");
+        assertEquals(newest.path("packetId"), row.path("packetId"));
+        assertEquals(older.path("packetId"), second.at("/items/0/packetId"));
+        assertEquals("TRADE_IMAGE_PACKET", row.path("kind").asText());
+        assertFalse(row.has("imageUuid"));
+        assertFalse(row.has("candidateId"));
+        assertFalse(row.has("previewSha256"));
+        assertFalse(row.path("publishable").asBoolean(true));
+        assertEquals(first, saved(pendingImages("42", REVIEW_OPS, 1, 1)));
+
+        var stored = saved(signed(HttpMethod.GET, row.path("packetPath").asText(), "", "42", OPS));
+        assertEquals(newest.path("packetId"), stored.path("packetId"));
+        var preview = mvc.perform(signed(HttpMethod.GET, row.path("previewPath").asText(), "", "42", OPS))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        assertEquals(stored.path("previewSha256").asText(), preview.getHeader("X-Marketing-Preview-SHA256"));
+        assertEquals("READY_FOR_INTERNAL_REVIEW",
+                saved(signed(HttpMethod.GET, row.path("readinessPath").asText(), "", "42", REVIEW_OPS)).path("status").asText());
+        mvc.perform(signed(HttpMethod.GET, row.path("readinessPath").asText(), "", "43", REVIEW_OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.GET, findingPath(confirmed) + "/readiness", "", "42", REVIEW_OPS)).andExpect(status().isConflict());
+        assertEquals("INTERNAL_DEIDENTIFICATION_CONFIRMED",
+                saved(signed(HttpMethod.GET, findingPath(confirmed) + "/use-status", "", "42", OPS)).path("reviewStatus").asText());
+        assertEquals("CHANGES_REQUESTED",
+                saved(signed(HttpMethod.GET, findingPath(returned) + "/use-status", "", "42", OPS)).path("reviewStatus").asText());
+        assertEquals(6, count("marketing_trade_image_review_packet"));
+        assertEquals(1, count("marketing_trade_image_finding"));
+        assertEquals(1, count("marketing_trade_image_internal_confirmation"));
+        assertTradeReviewWrites(0, 0);
+    }
+
+    @Test
+    void openingImageQueueItemRechecksSourceAndRejectsABasisOrImageThatChanges() throws Exception {
+        var packet = queuePacket("queue-stale-live");
+        var readiness = findingPath(packet) + "/readiness";
+        doThrow(new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT)).when(listings).checkMarketingCandidate(any(), any());
+        assertEquals(packet.path("packetId"), saved(pendingImages("42", REVIEW_OPS, 1, 20)).at("/items/0/packetId"));
+        mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS)).andExpect(status().isConflict());
+        doAnswer(call -> {
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?",
+                    "b".repeat(64), packet.path("imageUuid").asText());
+            var exact = ((RagContextAuthorizedMarketingCandidateCheckRequest) call.getArgument(0)).input();
+            return new ListingMarketingCandidatePage.Item(exact.listingRef(), "ON_SALE", exact.marketingUse(),
+                    exact.expectedListingVersion(), Instant.EPOCH.toString(), exact.expectedBasisRef());
+        }).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS)).andExpect(status().isConflict());
+        assertTrue(saved(pendingImages("42", REVIEW_OPS, 1, 20)).path("items").isEmpty());
+        assertEquals(1, count("marketing_trade_image_review_packet"));
+        assertEquals(0, count("marketing_trade_image_finding"));
+        assertEquals(0, count("marketing_trade_image_internal_confirmation"));
+        assertTradeReviewWrites(0, 0);
+    }
+
+    private JsonNode queuePacket(String key) throws Exception {
+        return freezeForFinding(saved(post(body(key + "-draft", null, 0, "SHOWCASE", "listing-v5"), "42", OPS)), key);
+    }
+
+    private MockHttpServletRequestBuilder pendingImages(String actor, List<String> operations, int page, int pageSize) {
+        return signed(HttpMethod.GET, PATH + "/image-review-packets/pending", "", actor,
+                operations, "page=" + page + "&pageSize=" + pageSize);
+    }
+
     private JsonNode freezeForFinding(JsonNode draft, String key) throws Exception {
         String id = draft.path("draftId").asText();
         var candidate = candidateWithValidPng(draft, key + "-candidate");
@@ -1508,6 +1596,11 @@ class TradeMarketingDraftHttpTest {
                         checked.marketingUse(), checked.listingVersion(), checked.observedAt(), checked.basisRef());
             }).when(listings).checkMarketingCandidate(any(), any());
 
+            if (gateway != null) {
+                String route = PATH + "/image-review-packets/pending?page=1&pageSize=20";
+                assertTrue(gateway.ok("GET", route, "", "owner-review").path("items").isEmpty());
+                gateway.expect("GET", route, "", "owner", 403);
+            }
             var sale = candidatePage("FOR_SALE", "123").at("/items/0");
             assertEquals("11", sale.at("/listingRef/sourceId").asText());
             rejectTestSignature.set(true);

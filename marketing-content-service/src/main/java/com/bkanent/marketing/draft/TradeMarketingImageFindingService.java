@@ -6,6 +6,7 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.rag.RagException;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -45,6 +46,72 @@ public class TradeMarketingImageFindingService {
         this.jdbc = jdbc;
         this.images = images;
         this.tx = new TransactionTemplate(manager);
+    }
+
+    public PendingImagePage pending(int page, int pageSize) {
+        long actor = reviewer();
+        if (page < 1 || page > 500 || pageSize < 1 || pageSize > 50) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        List<PendingImage> rows;
+        try {
+            // 本人、当前修订、当前图库版本和未办结先于分页；列表不读取图片字节或跨域逐条取证。
+            rows = jdbc.query("""
+                    SELECT p.packet_id,p.draft_id,p.revision,c.marketing_use,p.saved_ms
+                    FROM marketing_trade_image_review_packet p
+                    JOIN marketing_trade_draft d
+                      ON d.draft_id=p.draft_id AND d.actor_user_id=p.actor_user_id AND d.current_revision=p.revision
+                    JOIN marketing_trade_draft_revision v
+                      ON v.draft_id=p.draft_id AND v.actor_user_id=p.actor_user_id AND v.revision=p.revision
+                    JOIN marketing_trade_image_candidate c
+                      ON c.candidate_id=p.candidate_id AND c.actor_user_id=p.actor_user_id
+                        AND c.draft_id=p.draft_id AND c.revision=p.revision AND c.content_digest=v.content_digest
+                        AND c.marketing_use=v.marketing_use AND c.listing_version=v.listing_version AND c.basis_ref=v.basis_ref
+                    JOIN marketing_draft_image_publication pub
+                      ON pub.image_uuid=c.image_uuid AND pub.owner_user_id=p.actor_user_id
+                        AND pub.image_revision=c.image_revision AND pub.image_hash=c.image_hash
+                    WHERE p.actor_user_id=? AND v.source_system='legacy-local' AND c.image_revision=1
+                      AND EXISTS (
+                        SELECT 1 FROM marketing_draft_image_success s
+                        JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
+                        WHERE s.image_uuid=c.image_uuid AND s.image_revision=c.image_revision AND s.image_hash=c.image_hash
+                          AND b.owner_user_id=p.actor_user_id AND CONCAT('',b.listing_id)=v.source_id
+                          AND b.draft_content_id IS NULL AND b.draft_revision_no IS NULL AND b.draft_content_hash IS NULL)
+                      AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_finding f WHERE f.packet_id=p.packet_id)
+                      AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_internal_confirmation cf WHERE cf.packet_id=p.packet_id)
+                    ORDER BY p.saved_ms DESC,p.packet_id DESC
+                    LIMIT ? OFFSET ?
+                    """, (rs, n) -> pendingRow(rs.getString(1), rs.getString(2), rs.getLong(3),
+                    rs.getString(4), rs.getLong(5)), actor, pageSize + 1, (page - 1) * pageSize);
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        if (reviewer() != actor) throw denied();
+        return new PendingImagePage(List.copyOf(rows.subList(0, Math.min(pageSize, rows.size()))), page, pageSize,
+                rows.size() > pageSize);
+    }
+
+    private static PendingImage pendingRow(String packet, String draft, long revision, String use, long submitted) {
+        String path = "/marketing/drafts/v2/trade/" + draft + "/image-review-packets/" + packet;
+        return new PendingImage("TRADE_IMAGE_PACKET", packet, draft, revision, use, Instant.ofEpochMilli(submitted),
+                "PENDING_DEIDENTIFICATION_REVIEW", path, path + "/preview", path + "/use-status",
+                path + "/readiness", false);
+    }
+
+    public Readiness readiness(String draftId, String packetId) {
+        long actor = reviewer();
+        var packet = images.readPacket(draftId, packetId);
+        ensurePending(actor, draftId, packetId);
+        // 打开待审时点查当前权威来源；不能把列表或历史预览当成现在可审的凭证。
+        images.checkPacketForInternalReview(draftId, packetId, packet.previewSha256(), actor);
+        images.checkStillCurrentForInternalReview(packet, actor);
+        ensurePending(actor, draftId, packetId);
+        if (reviewer() != actor) throw denied();
+        return new Readiness(packetId, draftId, packet.revision(), "READY_FOR_INTERNAL_REVIEW", false);
+    }
+
+    private void ensurePending(long actor, String draft, String packet) {
+        if (findingFor(actor, draft, packet) != null || confirmationFor(actor, draft, packet) != null) throw conflict();
     }
 
     public UseStatus useStatus(String draftId, String packetId) {
@@ -218,6 +285,12 @@ public class TradeMarketingImageFindingService {
         private final String instruction;
         FindingReason(String instruction) { this.instruction = instruction; }
     }
+
+    public record PendingImagePage(List<PendingImage> items, int page, int pageSize, boolean hasMore) { }
+    public record PendingImage(String kind, String packetId, String draftId, long revision, String marketingUse,
+                               Instant submittedAt, String reviewStatus, String packetPath, String previewPath,
+                               String useStatusPath, String readinessPath, boolean publishable) { }
+    public record Readiness(String packetId, String draftId, long revision, String status, boolean publishable) { }
 
     public record FindingRequest(String requestId, String previewSha256, FindingReason reason) { }
     public record Receipt(String findingId, String packetId, String draftId, long revision, String previewSha256,

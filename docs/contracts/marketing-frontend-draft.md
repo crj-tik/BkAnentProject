@@ -77,3 +77,9 @@
 `POST /marketing/drafts/v2/trade/{draftId}/image-review-packets/{packetId}/internal-confirmation` 的请求体为 `{requestId,previewSha256,humanReviewedDeidentification:true}`。仅本人且有内部审核权限，在查看确切的冻结图文后显式提交；校验当前草稿、当前图片、预览字节摘要和房源依据。已退回、过期、错误摘要或另一账号不接受。同号只返回原历史回执；新修订及新图文包必须独立复核。
 
 `GET .../use-status` 对准确图文包返回 `INTERNAL_DEIDENTIFICATION_CONFIRMED` 和私有回执，`publishable` 仍为 `false`。这是人工确认记录，不是算法判定、普通纯文案批准、图片用权或外发许可；不产生发布或渠道计划。历史旧包的状态不能渲染为当前修订的复核。
+
+### 本人图文待审和刷新恢复
+
+`GET /marketing/drafts/v2/trade/image-review-packets/pending?page=1&pageSize=20` 需本人草稿与内部审核权限。独立于纯文案待审：在服务端先过滤当前稿、当前自有图版、未确认且未退回的包，再按提交时间及包 ID 倒序分页。清单不携带图片标识、候选原件、房源依据或预览字节；返回确切包的 `packetPath`、`previewPath`、`useStatusPath`、`readinessPath`。
+
+打开待审条目时先读 `readinessPath`，再进入私有预览和人工复核。就绪检查在线核验房源用途、当前稿和图版、冻结预览字节及尚未办结的状态；失败需刷新或恢复原稿，不发起审批写入。清单本身不把局部待审状态当作跨服务资格；已办或旧版不再出现在待审页，原包、已办状态和原回执仍可按本人确切引用查阅。
