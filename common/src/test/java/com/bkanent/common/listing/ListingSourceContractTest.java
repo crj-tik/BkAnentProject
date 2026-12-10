@@ -1,5 +1,6 @@
 package com.bkanent.common.listing;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -56,4 +57,23 @@ class ListingSourceContractTest {
                 snapshot.listingRef(), snapshot.revision(), "not-a-hash", snapshot.observedAt(),
                 snapshot.dataMode(), snapshot.datasetId(), snapshot.facts()));
     }
+    @Test
+    void tradeCandidateKeepsLegacyProjectionSeparateFromTheActualListingState() throws Exception {
+        var json = new ObjectMapper();
+        var ref = new ListingRef("legacy-local", "101");
+        String at = "2026-12-02T09:00:00Z";
+        String basis = "transfer-completion:" + "a".repeat(64);
+        var old = new ListingMarketingCandidatePage.Item(ref, "SOLD", "COMPLETED_CASE", "listing-v5", at, basis);
+        var historicalPayload = json.valueToTree(old);
+        assertThat(historicalPayload.has("actualListingStatus")).isFalse();
+        assertThat(json.treeToValue(historicalPayload, ListingMarketingCandidatePage.Item.class)).isEqualTo(old);
+
+        var current = new ListingMarketingCandidatePage.Item(ref, "SOLD", "COMPLETED_CASE", "listing-v5", at, basis, "ON_SALE");
+        assertThat(current.listingStatus()).isEqualTo(old.listingStatus());
+        assertThat(current.basisRef()).isEqualTo(old.basisRef());
+        assertThat(json.treeToValue(json.valueToTree(current), ListingMarketingCandidatePage.Item.class)).isEqualTo(current);
+        assertThatIllegalArgumentException().isThrownBy(() -> new ListingMarketingCandidatePage.Item(ref,
+                "SOLD", "COMPLETED_CASE", "listing-v5", at, basis, "OFFLINE"));
+    }
+
 }

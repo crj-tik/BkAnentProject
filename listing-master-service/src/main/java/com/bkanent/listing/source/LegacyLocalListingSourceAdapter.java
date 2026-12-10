@@ -90,8 +90,9 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
         return new ListingSourcePage(items, more ? encodeCursor(rows.get(limit - 1).getId()) : null);
     }
 
-    TradeCandidatePage searchTradeMarketingCandidates(boolean completed, String cursor, int limit, ListingAccessScope scope) {
-        var rows = selectTradeMarketing(completed, decodeCursor(cursor), limit + 1, scope, null);
+    TradeCandidatePage searchTradeMarketingCandidates(boolean completed, String cursor, int limit, ListingAccessScope scope,
+                                                   Set<String> includes, Set<String> excludes) {
+        var rows = selectTradeMarketing(completed, decodeCursor(cursor), limit + 1, scope, null, includes, excludes);
         var items = rows.stream().limit(limit).map(row -> toTradeCandidate(completed, row)).toList();
         return new TradeCandidatePage(items, rows.size() > limit ? encodeCursor(rows.get(limit - 1).listingId()) : null);
     }
@@ -104,17 +105,18 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
             if (item.status() != ListingSourceStatus.CURRENT) return null;
             var snapshot = item.snapshot();
             return new ListingMarketingCandidatePage.Item(ref, "ON_SALE", use, snapshot.revision(),
-                    snapshot.observedAt().toString(), "listing-snapshot:" + snapshot.contentHash());
+                    snapshot.observedAt().toString(), "listing-snapshot:" + snapshot.contentHash(), "ON_SALE");
         }
         boolean completed = "COMPLETED_CASE".equals(use);
-        var rows = selectTradeMarketing(completed, null, 1, scope, id);
+        var rows = selectTradeMarketing(completed, null, 1, scope, id, Set.of(), Set.of());
         return rows.isEmpty() ? null : toTradeCandidate(completed, rows.get(0));
     }
 
     private List<ListingMapper.TradeCandidate> selectTradeMarketing(boolean completed, Long after, int limit,
-                                                                  ListingAccessScope scope, Long exact) {
+                                                                  ListingAccessScope scope, Long exact,
+                                                                  Set<String> includes, Set<String> excludes) {
         try {
-            return mapper.selectTradeMarketingCandidates(completed, after, limit, scope.actorId(), scope.brokerId(), exact);
+            return mapper.selectTradeMarketingCandidates(completed, after, limit, scope.actorId(), scope.brokerId(), exact, includes, excludes);
         } catch (DataAccessException failure) {
             throw new ListingSourceUnavailableException();
         }
@@ -129,7 +131,7 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
                 SOURCE, String.valueOf(row.listingId()), version, use, row.basisId(),
                 String.valueOf(row.observedMs())).getBytes(StandardCharsets.UTF_8));
         return new ListingMarketingCandidatePage.Item(new ListingRef(SOURCE, String.valueOf(row.listingId())),
-                status, use, version, Instant.ofEpochMilli(row.observedMs()).toString(), prefix + digest);
+                status, use, version, Instant.ofEpochMilli(row.observedMs()).toString(), prefix + digest, row.actualListingStatus());
     }
 
     record TradeCandidatePage(List<ListingMarketingCandidatePage.Item> items, String nextCursor) { }

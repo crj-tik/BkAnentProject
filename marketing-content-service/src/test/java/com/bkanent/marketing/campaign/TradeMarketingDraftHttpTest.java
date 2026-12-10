@@ -1282,6 +1282,7 @@ class TradeMarketingDraftHttpTest {
                     Map.of("request", call.getArgument(0), "envelope", call.getArgument(1)), ListingMarketingCandidatePage.class))
                     .when(listings).marketingCandidates(any(), any());
             var rejectTestSignature = new java.util.concurrent.atomic.AtomicBoolean(false);
+            var legacyCheckProjection = new java.util.concurrent.atomic.AtomicBoolean(false);
             doAnswer(call -> {
                 Object envelope = call.getArgument(1);
                 if (rejectTestSignature.getAndSet(false)) {
@@ -1289,8 +1290,11 @@ class TradeMarketingDraftHttpTest {
                     invalid.put("signature", "invalid-synthetic-signature");
                     envelope = invalid;
                 }
-                return loopback(client, fixture, "/check", fence,
+                var checked = loopback(client, fixture, "/check", fence,
                         Map.of("request", call.getArgument(0), "envelope", envelope), ListingMarketingCandidatePage.Item.class);
+                if (!legacyCheckProjection.get()) return checked;
+                return new ListingMarketingCandidatePage.Item(checked.listingRef(), checked.listingStatus(),
+                        checked.marketingUse(), checked.listingVersion(), checked.observedAt(), checked.basisRef());
             }).when(listings).checkMarketingCandidate(any(), any());
 
             var sale = candidatePage("FOR_SALE", "123").at("/items/0");
@@ -1337,6 +1341,10 @@ class TradeMarketingDraftHttpTest {
             mvc.perform(post(newTradeRequest("stale-showcase", null, 0, showcase), "123", OPS)).andExpect(status().isForbidden());
             var completed = candidatePage("COMPLETED_CASE", "123").at("/items/0");
             assertEquals(sale.path("listingRef"), completed.path("listingRef"));
+            assertEquals("ON_SALE", completed.path("actualListingStatus").asText());
+            assertEquals("SOLD", completed.path("listingStatus").asText());
+            assertEquals(completed, candidatePage("COMPLETED_CASE", "123", ",\"includeStatuses\":[\"ON_SALE\"]").at("/items/0"));
+            assertEquals(0, candidatePage("COMPLETED_CASE", "123", ",\"excludeStatuses\":[\"ON_SALE\"]").path("items").size());
             assertEquals("2026-12-02T09:00:00Z", completed.path("observedAt").asText());
             assertReceiptBasis(completed, "transfer-completion:", completion.path("completionId").asText());
             assertFalse(completed.toString().contains("synthetic private transfer text"));
@@ -1350,7 +1358,10 @@ class TradeMarketingDraftHttpTest {
             assertEquals(draft, saved(signed(HttpMethod.GET, PATH + "/" + id + "/revisions/1", "", "123", OPS)));
             assertEquals(current, saved(signed(HttpMethod.GET, PATH + "/" + id, "", "123", OPS)));
             assertEquals(0, count("marketing_trade_draft_decision"));
+            // A pending review frozen from a pre-upgrade provider can still be decided after the change.
+            legacyCheckProjection.set(true);
             var caseReview = saved(submit(id, submitBody("live-case-review", current), "123", OPS));
+            legacyCheckProjection.set(false);
             assertNotEquals(showcaseReview.path("reviewId"), caseReview.path("reviewId"));
             var decision = saved(decide(id, decisionBody("live-case-decision", caseReview, "APPROVE_INTERNAL"),
                     "123", REVIEW_OPS));
@@ -1405,8 +1416,12 @@ class TradeMarketingDraftHttpTest {
     }
 
     private JsonNode candidatePage(String use, String actor) throws Exception {
+        return candidatePage(use, actor, "");
+    }
+
+    private JsonNode candidatePage(String use, String actor, String filters) throws Exception {
         return saved(signed(HttpMethod.POST, "/marketing/draft-listing-candidates",
-                json.createObjectNode().put("marketingUse", use).toString(), actor, OPS));
+                "{\"marketingUse\":\"" + use + "\"" + filters + "}", actor, OPS));
     }
 
     private com.fasterxml.jackson.databind.node.ObjectNode exactJson(JsonNode item) {

@@ -8,6 +8,7 @@ import org.apache.ibatis.annotations.Select;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Set;
 
 public interface ListingMapper extends BaseMapper<ListingEntity> {
     String APPROVED_PRIMARY_SIGNING = """
@@ -28,7 +29,7 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
 
     @Select("""
             <script>
-            SELECT l.id AS listingId, l.version AS listingVersion,
+            SELECT l.id AS listingId, l.version AS listingVersion, l.status AS actualListingStatus,
             <choose>
                 <when test="completed">c.completion_id AS basisId, c.transferred_ms AS observedMs</when>
                 <otherwise>a.approval_id AS basisId, a.approved_ms AS observedMs</otherwise>
@@ -66,6 +67,14 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
                                     WHERE any_completion.signing_id=r.signing_id)
                 </otherwise>
             </choose>
+            <if test="!includes.isEmpty()">
+                AND l.status IN
+                <foreach collection="includes" item="status" open="(" separator="," close=")">#{status}</foreach>
+            </if>
+            <if test="!excludes.isEmpty()">
+                AND l.status NOT IN
+                <foreach collection="excludes" item="status" open="(" separator="," close=")">#{status}</foreach>
+            </if>
             <if test="afterId != null"> AND l.id &gt; #{afterId} </if>
             <if test="exactId != null"> AND l.id = #{exactId} </if>
             ORDER BY l.id ASC LIMIT #{limit}
@@ -73,7 +82,8 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
             """)
     List<TradeCandidate> selectTradeMarketingCandidates(@Param("completed") boolean completed, @Param("afterId") Long afterId,
                                                         @Param("limit") int limit, @Param("actor") long actor, @Param("broker") Long broker,
-                                                        @Param("exactId") Long exactId);
+                                                        @Param("exactId") Long exactId, @Param("includes") Set<String> includes,
+                                                        @Param("excludes") Set<String> excludes);
 
-    record TradeCandidate(long listingId, long listingVersion, String basisId, long observedMs) { }
+    record TradeCandidate(long listingId, long listingVersion, String actualListingStatus, String basisId, long observedMs) { }
 }

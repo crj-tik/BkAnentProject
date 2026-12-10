@@ -15,8 +15,18 @@ public record ListingMarketingCandidatePage(List<Item> items, String nextCursor)
         items = List.copyOf(items);
     }
 
+    /**
+     * listingStatus is the legacy purpose projection used by frozen review receipts.
+     * actualListingStatus is the current Listing row status, absent when an older provider supplied the item.
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Item(ListingRef listingRef, String listingStatus, String marketingUse, String listingVersion,
-                       String observedAt, String basisRef) implements Serializable {
+                       String observedAt, String basisRef, String actualListingStatus) implements Serializable {
+        public Item(ListingRef listingRef, String listingStatus, String marketingUse, String listingVersion,
+                    String observedAt, String basisRef) {
+            this(listingRef, listingStatus, marketingUse, listingVersion, observedAt, basisRef, null);
+        }
+
         public Item {
             String prefix = switch (marketingUse == null ? "" : marketingUse) {
                 case "FOR_SALE" -> "ON_SALE".equals(listingStatus) ? "listing-snapshot:" : null;
@@ -24,7 +34,9 @@ public record ListingMarketingCandidatePage(List<Item> items, String nextCursor)
                 case "COMPLETED_CASE" -> "SOLD".equals(listingStatus) ? "transfer-completion:" : null;
                 default -> null;
             };
-            if (listingRef == null || !"legacy-local".equals(listingRef.sourceSystem()) || prefix == null
+            boolean actualStatusValid = actualListingStatus == null || "ON_SALE".equals(actualListingStatus)
+                    || ("COMPLETED_CASE".equals(marketingUse) && "SOLD".equals(actualListingStatus));
+            if (listingRef == null || !actualStatusValid || !"legacy-local".equals(listingRef.sourceSystem()) || prefix == null
                     || listingVersion == null || listingVersion.isBlank() || observedAt == null || observedAt.isBlank()
                     || basisRef == null || !basisRef.matches(prefix + "[a-f0-9]{64}")) {
                 throw new IllegalArgumentException("Invalid marketing candidate evidence");

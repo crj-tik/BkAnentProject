@@ -1594,10 +1594,12 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         signing.perform(completeTransfer(original, transferReview(original), "case-confirmed", "verified", "774", true, TRANSFER_CONFIRM))
                 .andExpect(status().isOk());
 
-        var claims = "{\"marketingUse\":\"COMPLETED_CASE\",\"includeStatuses\":[\"SOLD\"],\"excludeStatuses\":[\"ON_SALE\"]}";
+        String claims = "{\"marketingUse\":\"COMPLETED_CASE\",\"includeStatuses\":[\"ON_SALE\"],\"excludeStatuses\":[\"SOLD\"],\"pageSize\":1}";
         var cases = marketingCandidates(path, claims, "123", List.of("listing.read"));
         assertEquals(List.of("11"), candidateRefs(cases));
         assertEquals("SOLD", cases.at("/items/0/listingStatus").asText());
+        assertEquals("ON_SALE", cases.at("/items/0/actualListingStatus").asText());
+        assertFalse(cases.has("nextCursor"));
         assertEquals("listing-v5", cases.at("/items/0/listingVersion").asText());
         assertTrue(cases.at("/items/0/basisRef").asText().matches("transfer-completion:[a-f0-9]{64}"));
         assertEquals("2026-12-02T09:00:00Z", cases.at("/items/0/observedAt").asText());
@@ -1610,11 +1612,28 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertFalse(cases.toString().contains("protected transfer material"));
         assertFalse(cases.toString().contains(original.path("signingId").asText()));
         assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"))).isEmpty());
-        assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"COMPLETED_CASE\",\"excludeStatuses\":[\"SOLD\"]}", "123", List.of("listing.read"))).isEmpty());
+        for (String acceptedFilters : List.of("", ",\"includeStatuses\":[\"ON_SALE\"]", ",\"excludeStatuses\":[\"SOLD\"]")) {
+            assertEquals(List.of("11"), candidateRefs(marketingCandidates(path,
+                    "{\"marketingUse\":\"COMPLETED_CASE\"" + acceptedFilters + "}", "123", List.of("listing.read"))));
+        }
+        for (String rejectedFilters : List.of(",\"includeStatuses\":[\"SOLD\"]", ",\"excludeStatuses\":[\"ON_SALE\"]",
+                ",\"includeStatuses\":[\"ON_SALE\",\"SOLD\"],\"excludeStatuses\":[\"ON_SALE\"]")) {
+            assertTrue(candidateRefs(marketingCandidates(path,
+                    "{\"marketingUse\":\"COMPLETED_CASE\"" + rejectedFilters + "}", "123", List.of("listing.read"))).isEmpty());
+        }
         assertTrue(candidateRefs(marketingCandidates(path, claims, "999", List.of("listing.read.all"))).isEmpty());
         assertTrue(buyerIds().isEmpty());
         signing.perform(appointment(11, 18, 5, "case-not-available", plannedAt, APPOINTMENT)).andExpect(status().isConflict());
 
+        jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=11");
+        var actualSold = marketingCandidates(path,
+                "{\"marketingUse\":\"COMPLETED_CASE\",\"includeStatuses\":[\"SOLD\"]}", "123", List.of("listing.read"));
+        assertEquals(List.of("11"), candidateRefs(actualSold)); // listing 12 still lacks a completion.
+        assertEquals("SOLD", actualSold.at("/items/0/actualListingStatus").asText());
+        assertEquals(cases.at("/items/0/basisRef"), actualSold.at("/items/0/basisRef"));
+        assertTrue(candidateRefs(marketingCandidates(path, claims, "123", List.of("listing.read"))).isEmpty());
+
+        jdbc.update("UPDATE listing_info SET status='ON_SALE' WHERE id=11");
         jdbc.update("UPDATE listing_transfer_completion SET content_digest=? WHERE listing_id=11", new byte[32]);
         assertTrue(candidateRefs(marketingCandidates(path, claims, "123", List.of("listing.read"))).isEmpty());
         assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"))).isEmpty());

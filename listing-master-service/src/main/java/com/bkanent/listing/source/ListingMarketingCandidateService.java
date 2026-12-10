@@ -57,23 +57,26 @@ public class ListingMarketingCandidateService {
             if (!size.isIntegralNumber() || !size.canConvertToInt() || size.intValue() < 1 || size.intValue() > 50) throw invalid();
             pageSize = size.intValue();
         }
-        String binding = "candidate-v1|" + scope.actorId() + "|" + scope.brokerId() + "|" + scope.businessWideRead()
+        boolean forSale = "FOR_SALE".equals(use);
+        // Do not resume a trade cursor issued against the former projected-state filter (KI-355).
+        String binding = (forSale ? "candidate-v1|" : "candidate-v2|") + scope.actorId() + "|" + scope.brokerId() + "|" + scope.businessWideRead()
                 + "|" + use + "|" + String.join(",", includes) + "|" + String.join(",", excludes) + "|" + pageSize;
         String cursor = input.has("cursor") ? unwrap(text(input.get("cursor"), 260), binding) : null;
-        String effective = "COMPLETED_CASE".equals(use) ? "SOLD" : "ON_SALE";
-        var result = new ListingMarketingCandidatePage(List.of(), null);
-        // Status filters only narrow the purpose-specific eligible set. Exclusion wins on overlap.
-        if ((includes.isEmpty() || includes.contains(effective)) && !excludes.contains(effective)) {
-            if ("FOR_SALE".equals(use)) {
+        ListingMarketingCandidatePage result;
+        if (forSale) {
+            if ((!includes.isEmpty() && !includes.contains("ON_SALE")) || excludes.contains("ON_SALE")) {
+                result = new ListingMarketingCandidatePage(List.of(), null);
+            } else {
                 var page = source.searchForSaleMarketingCandidates(cursor, pageSize, scope);
                 result = new ListingMarketingCandidatePage(page.items().stream().map(snapshot ->
-                                new ListingMarketingCandidatePage.Item(snapshot.listingRef(), effective, use, snapshot.revision(),
-                                        snapshot.observedAt().toString(), "listing-snapshot:" + snapshot.contentHash())).toList(),
+                                new ListingMarketingCandidatePage.Item(snapshot.listingRef(), "ON_SALE", use, snapshot.revision(),
+                                        snapshot.observedAt().toString(), "listing-snapshot:" + snapshot.contentHash(), "ON_SALE")).toList(),
                         page.nextCursor() == null ? null : wrap(page.nextCursor(), binding));
-            } else {
-                var page = source.searchTradeMarketingCandidates("COMPLETED_CASE".equals(use), cursor, pageSize, scope);
-                result = new ListingMarketingCandidatePage(page.items(), page.nextCursor() == null ? null : wrap(page.nextCursor(), binding));
             }
+        } else {
+            var page = source.searchTradeMarketingCandidates("COMPLETED_CASE".equals(use), cursor, pageSize, scope,
+                    includes, excludes);
+            result = new ListingMarketingCandidatePage(page.items(), page.nextCursor() == null ? null : wrap(page.nextCursor(), binding));
         }
         if (!scope.equals(verifiedScope.get())) throw ListingBusinessApiException.authenticationRequired();
         return result;

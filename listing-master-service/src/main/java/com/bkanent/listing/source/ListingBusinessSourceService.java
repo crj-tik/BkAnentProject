@@ -59,9 +59,10 @@ public class ListingBusinessSourceService {
     }
 
     LegacyLocalListingSourceAdapter.TradeCandidatePage searchTradeMarketingCandidates(
-            boolean completed, String cursor, int limit, ListingAccessScope scope) {
+            boolean completed, String cursor, int limit, ListingAccessScope scope,
+            Set<String> includes, Set<String> excludes) {
         if (!(source instanceof LegacyLocalListingSourceAdapter local)) throw ListingBusinessApiException.dependencyUnavailable();
-        return call(() -> local.searchTradeMarketingCandidates(completed, cursor, limit, scope));
+        return call(() -> local.searchTradeMarketingCandidates(completed, cursor, limit, scope, includes, excludes));
     }
 
     ListingMarketingCandidatePage.Item checkMarketingCandidate(ListingRef ref, String use, ListingAccessScope scope) {
