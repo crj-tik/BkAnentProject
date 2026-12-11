@@ -14,6 +14,11 @@ final class TradeMarketingImageGroupSubmissionLedger {
             SELECT submission_id,group_id,draft_id,revision,group_hash,content_digest,listing_version,basis_ref,submitted_ms
             FROM marketing_trade_image_group_submission WHERE actor_user_id=?
             """;
+    private static final String CONFIRMATION_SELECT = """
+            SELECT confirmation_id, submission_id, group_id, draft_id, revision, group_hash, content_digest,
+                   preview_a_hash, preview_b_hash, confirmed_ms
+            FROM marketing_trade_image_group_confirmation WHERE actor_user_id=?
+            """;
     private final JdbcTemplate jdbc;
 
     TradeMarketingImageGroupSubmissionLedger(JdbcTemplate jdbc) { this.jdbc = jdbc; }
@@ -56,6 +61,8 @@ final class TradeMarketingImageGroupSubmissionLedger {
                    AND pb.image_revision=b.image_revision AND pb.image_hash=b.image_hash
                 WHERE s.actor_user_id=? AND s.draft_id=? AND v.marketing_use='COMPLETED_CASE'
                   AND v.source_system='legacy-local' AND a.image_revision=1 AND b.image_revision=1 AND a.image_uuid<>b.image_uuid
+                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_confirmation c
+                                  WHERE c.submission_id=s.submission_id)
                   AND (SELECT COUNT(*) FROM marketing_draft_image_success img
                        JOIN marketing_draft_image_batch origin ON origin.batch_id=img.batch_id
                        WHERE origin.owner_user_id=s.actor_user_id AND CONCAT('',origin.listing_id)=v.source_id
@@ -80,6 +87,40 @@ final class TradeMarketingImageGroupSubmissionLedger {
         if (rows != 1) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         return receipt(id, group.groupId(), group.draftId(), group.revision(), group.groupHash(), group.contentDigest(),
                 group.listingVersion(), group.basisRef(), now);
+    }
+
+    TradeMarketingImageCandidateService.GroupConfirmationReceipt confirmationByRequest(long actor, String request) {
+        return confirmation(CONFIRMATION_SELECT + " AND request_id=?", actor, request);
+    }
+
+    TradeMarketingImageCandidateService.GroupConfirmationReceipt confirmationBySubmission(long actor, String submission) {
+        return confirmation(CONFIRMATION_SELECT + " AND submission_id=?", actor, submission);
+    }
+
+    TradeMarketingImageCandidateService.GroupConfirmationReceipt insertConfirmation(long actor, String request,
+            TradeMarketingImageCandidateService.GroupSubmissionReceipt submission, java.util.List<String> previews) {
+        String confirmation = "mgc-" + UUID.randomUUID();
+        long millis = System.currentTimeMillis();
+        // 决定仅绑定本次有序带标预览和正文；没有任何授权、审批包或渠道字段。
+        int saved = jdbc.update("""
+                INSERT INTO marketing_trade_image_group_confirmation(confirmation_id,submission_id,group_id,draft_id,
+                    revision,actor_user_id,request_id,group_hash,content_digest,preview_a_hash,preview_b_hash,confirmed_ms)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                """, confirmation, submission.submissionId(), submission.groupId(), submission.draftId(),
+                submission.revision(), actor, request, HEX.parseHex(submission.groupHash()),
+                HEX.parseHex(submission.contentDigest()), HEX.parseHex(previews.get(0)), HEX.parseHex(previews.get(1)), millis);
+        if (saved != 1) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        return new TradeMarketingImageCandidateService.GroupConfirmationReceipt(confirmation, submission.submissionId(),
+                submission.groupId(), submission.draftId(), submission.revision(), submission.groupHash(),
+                submission.contentDigest(), previews, Instant.ofEpochMilli(millis), "INTERNAL_DEIDENTIFICATION_CONFIRMED", false);
+    }
+
+    private TradeMarketingImageCandidateService.GroupConfirmationReceipt confirmation(String query, Object... params) {
+        return jdbc.query(query, (r, n) -> new TradeMarketingImageCandidateService.GroupConfirmationReceipt(
+                r.getString(1), r.getString(2), r.getString(3), r.getString(4), r.getLong(5), HEX.formatHex(r.getBytes(6)),
+                HEX.formatHex(r.getBytes(7)), java.util.List.of(HEX.formatHex(r.getBytes(8)), HEX.formatHex(r.getBytes(9))),
+                Instant.ofEpochMilli(r.getLong(10)), "INTERNAL_DEIDENTIFICATION_CONFIRMED", false), params)
+                .stream().findFirst().orElse(null);
     }
 
     private TradeMarketingImageCandidateService.GroupSubmissionReceipt find(String query, Object... params) {

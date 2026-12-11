@@ -235,10 +235,12 @@ public class TradeMarketingImageCandidateService {
         var group = ownedImageGroup(id, groupId).receipt();
         var receipt = groupSubmissions.byGroup(actor, id, groupId);
         boolean current = drafts.read(id, null).revision() == group.revision();
+        var confirmation = receipt == null ? null : groupSubmissions.confirmationBySubmission(actor, receipt.submissionId());
         TradeMarketingDraftService.ensureActor(actor);
-        // 只描述作者的原提交与当前稿头，不宣称已分派或仍有可发布资格。
-        return new GroupSubmissionView(groupId, current, receipt == null ? "NOT_SUBMITTED"
-                : current ? "AWAITING_REVIEW_ROUTING" : "HISTORICAL_SUBMISSION",
+        // 原提交回执不改变；当前状态可反映内部确认，但永远不是发布资格。
+        String state = receipt == null ? "NOT_SUBMITTED" : !current ? "HISTORICAL_SUBMISSION"
+                : confirmation == null ? "AWAITING_REVIEW_ROUTING" : "INTERNAL_DEIDENTIFICATION_CONFIRMED";
+        return new GroupSubmissionView(groupId, current, state,
                 receipt == null ? null : checkedGroupSubmission(group, receipt), false);
     }
 
@@ -266,19 +268,90 @@ public class TradeMarketingImageCandidateService {
         // 待办列表只作提示。进入确切组时重新核权威成交事实，并在稿头锁内核对两张冻结图。
         return Objects.requireNonNull(tx.execute(status -> {
             lockOwnerHead(id, actor);
-            ensureGroupReviewer(actor);
-            if (!group.equals(ownedImageGroup(id, groupId).receipt())
-                    || !submitted.equals(groupSubmissions.byGroup(actor, id, groupId))) throw conflict();
-            validateCurrentGroupImages(group, source, actor);
-            var current = groupSubmissions.findCurrentReviewTask(actor, id);
-            if (current == null || !submissionId.equals(current.submissionId()) || !groupHash.equals(current.groupHash())) {
-                throw conflict();
-            }
-            ensureGroupReviewer(actor);
-            return new GroupReviewReadiness(current, group.contentDigest(),
-                    group.images().stream().map(GroupImage::previewSha256).toList(), checkedSource.observedAt(),
+            var current = validateCurrentReviewTarget(actor, group, submitted, source);
+            return new GroupReviewReadiness(current, group.contentDigest(), groupPreviewHashes(group), checkedSource.observedAt(),
                     "READY_FOR_OWNER_INTERNAL_REVIEW", false);
         }));
+    }
+
+    public GroupConfirmationReceipt confirmImageGroupInternally(String id, String groupId, GroupConfirmationRequest command) {
+        long actor = TradeMarketingImageFindingService.reviewer();
+        if (command == null || !command.humanReviewedDeidentification() || command.revision() < 1
+                || !matches(command.requestId(), "[A-Za-z0-9._:-]{1,96}")
+                || !matches(command.submissionId(), "mgs-" + UUID_PATTERN)
+                || !matches(command.contentDigest(), "[a-f0-9]{64}") || !matches(command.groupHash(), "[a-f0-9]{64}")
+                || command.previewSha256() == null || command.previewSha256().size() != 2
+                || command.previewSha256().stream().anyMatch(hash -> !matches(hash, "[a-f0-9]{64}"))) throw invalid();
+
+        var group = ownedImageGroup(id, groupId).receipt();
+        var submitted = groupSubmissions.byGroup(actor, id, groupId);
+        if (submitted == null || !submitted.submissionId().equals(command.submissionId())
+                || group.revision() != command.revision() || !group.groupHash().equals(command.groupHash())
+                || !group.contentDigest().equals(command.contentDigest())
+                || !groupPreviewHashes(group).equals(command.previewSha256())) throw conflict();
+        checkedGroupSubmission(group, submitted);
+        var prior = groupSubmissions.confirmationByRequest(actor, command.requestId());
+        if (prior != null) return checkedGroupConfirmation(actor, group, submitted, prior);
+        try {
+            var source = previewCandidate(read(id, group.images().get(0).candidateId()));
+            drafts.checkCandidate(source);
+            return Objects.requireNonNull(tx.execute(status -> {
+                lockOwnerHead(id, actor);
+                var replay = groupSubmissions.confirmationByRequest(actor, command.requestId());
+                if (replay != null) return checkedGroupConfirmation(actor, group, submitted, replay);
+                validateCurrentReviewTarget(actor, group, submitted, source);
+                // 只在明确确认且当次完整证据仍可复核时留回执，不触发终审或外部动作。
+                var result = groupSubmissions.insertConfirmation(actor, command.requestId(), submitted, command.previewSha256());
+                ensureGroupReviewer(actor);
+                return result;
+            }));
+        } catch (AuthzException | RagException | DuplicateKeyException failure) {
+            var committed = groupSubmissions.confirmationByRequest(actor, command.requestId());
+            if (committed != null) return checkedGroupConfirmation(actor, group, submitted, committed);
+            if (failure instanceof DuplicateKeyException) throw conflict();
+            throw failure;
+        }
+    }
+
+    public GroupConfirmationView readImageGroupConfirmation(String id, String groupId) {
+        long actor = TradeMarketingImageFindingService.reviewer();
+        var group = ownedImageGroup(id, groupId).receipt();
+        var submitted = groupSubmissions.byGroup(actor, id, groupId);
+        boolean current = drafts.read(id, null).revision() == group.revision();
+        var saved = submitted == null ? null : groupSubmissions.confirmationBySubmission(actor, submitted.submissionId());
+        ensureGroupReviewer(actor);
+        if (saved == null) return new GroupConfirmationView(groupId, current, "NO_INTERNAL_CONFIRMATION", null, false);
+        return new GroupConfirmationView(groupId, current, current ? saved.status() : "HISTORICAL_INTERNAL_CONFIRMATION",
+                checkedGroupConfirmation(actor, group, submitted, saved), false);
+    }
+
+    private static GroupConfirmationReceipt checkedGroupConfirmation(long actor, GroupReceipt group,
+            GroupSubmissionReceipt submitted, GroupConfirmationReceipt confirmation) {
+        ensureGroupReviewer(actor);
+        checkedGroupSubmission(group, submitted);
+        if (!submitted.submissionId().equals(confirmation.submissionId()) || !group.groupId().equals(confirmation.groupId())
+                || !group.draftId().equals(confirmation.draftId()) || group.revision() != confirmation.revision()
+                || !group.groupHash().equals(confirmation.groupHash())
+                || !group.contentDigest().equals(confirmation.contentDigest())
+                || !groupPreviewHashes(group).equals(confirmation.previewSha256())) throw conflict();
+        return confirmation;
+    }
+
+    private GroupReviewTask validateCurrentReviewTarget(long actor, GroupReceipt group, GroupSubmissionReceipt submitted,
+                                                        ListingMarketingCandidateCheckInput source) {
+        ensureGroupReviewer(actor);
+        if (!group.equals(ownedImageGroup(group.draftId(), group.groupId()).receipt())
+                || !submitted.equals(groupSubmissions.byGroup(actor, group.draftId(), group.groupId()))) throw conflict();
+        validateCurrentGroupImages(group, source, actor);
+        var current = groupSubmissions.findCurrentReviewTask(actor, group.draftId());
+        if (current == null || !submitted.submissionId().equals(current.submissionId())
+                || !group.groupHash().equals(current.groupHash())) throw conflict();
+        ensureGroupReviewer(actor);
+        return current;
+    }
+
+    private static List<String> groupPreviewHashes(GroupReceipt group) {
+        return group.images().stream().map(GroupImage::previewSha256).toList();
     }
 
     private void validateCurrentGroupImages(GroupReceipt group, ListingMarketingCandidateCheckInput source, long actor) {
@@ -772,6 +845,18 @@ public class TradeMarketingImageCandidateService {
     public record GroupSubmissionReceipt(String submissionId, String groupId, String draftId, long revision,
                                          String groupHash, String contentDigest, String listingVersion, String basisRef,
                                          Instant submittedAt, String status, boolean publishable) { }
+    public record GroupConfirmationRequest(String requestId, String submissionId, long revision, String contentDigest,
+                                           String groupHash, List<String> previewSha256, boolean humanReviewedDeidentification) {
+        public GroupConfirmationRequest {
+            if (previewSha256 != null) previewSha256 = java.util.Collections.unmodifiableList(
+                    new java.util.ArrayList<>(previewSha256));
+        }
+    }
+    public record GroupConfirmationReceipt(String confirmationId, String submissionId, String groupId, String draftId,
+                                           long revision, String groupHash, String contentDigest, List<String> previewSha256,
+                                           Instant confirmedAt, String status, boolean publishable) { }
+    public record GroupConfirmationView(String groupId, boolean currentRevision, String state,
+            @JsonInclude(JsonInclude.Include.NON_NULL) GroupConfirmationReceipt receipt, boolean publishable) { }
     public record GroupReviewTask(String submissionId, String groupId, String draftId, long revision,
                                   String groupHash, Instant submittedAt, String state, boolean publishable) { }
     public record GroupReviewReadiness(GroupReviewTask task, String contentDigest, List<String> previewSha256,

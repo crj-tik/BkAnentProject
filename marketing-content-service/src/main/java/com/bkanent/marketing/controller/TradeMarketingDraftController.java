@@ -227,6 +227,31 @@ public class TradeMarketingDraftController {
                         query.getFirst("submissionId"), query.getFirst("groupHash"))));
     }
 
+    @PostMapping(value = "/{draftId}/image-group-evidence/{groupId}/internal-confirmation",
+            consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupConfirmationReceipt>> confirmImageGroupInternally(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group,
+            @RequestBody byte[] raw) {
+        var input = readGroupObject(raw, 7);
+        var confirmation = input.path("humanReviewedDeidentification");
+        var hashes = input.path("previewSha256");
+        // 人工确定的是整个图文组合，而不是任意一张或后端推断的默认决定。
+        if (!confirmation.isBoolean() || !confirmation.booleanValue() || !hashes.isArray() || hashes.size() != 2
+                || !hashes.get(0).isTextual() || !hashes.get(1).isTextual()) throw invalidGroupInput();
+        var command = new TradeMarketingImageCandidateService.GroupConfirmationRequest(groupString(input, "requestId"),
+                groupString(input, "submissionId"), groupLong(input, "revision"), groupString(input, "contentDigest"),
+                groupString(input, "groupHash"), java.util.List.of(hashes.get(0).textValue(), hashes.get(1).textValue()), true);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.confirmImageGroupInternally(id, group, command)));
+    }
+
+    @GetMapping("/{draftId}/image-group-evidence/{groupId}/internal-confirmation")
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupConfirmationView>> readImageGroupConfirmation(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.readImageGroupConfirmation(id, group)));
+    }
+
     private JsonNode readGroupObject(byte[] raw, int fields) {
         // 由原始 JSON 保留重复键判定，不折叠为最后一项。
         if (raw == null || raw.length == 0 || raw.length > 4096) throw invalidGroupInput();

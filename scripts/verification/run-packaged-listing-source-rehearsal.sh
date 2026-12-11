@@ -157,6 +157,7 @@ for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_dra
     20261204_marketing_draft_image_selection 20261204_marketing_draft_image_library \
     20261209_marketing_trade_image_candidate 20261209_marketing_trade_image_review_packet \
     20261212_marketing_trade_image_group_evidence 20261212_marketing_trade_image_group_submission \
+    20261212_marketing_trade_image_group_confirmation \
     20261209_marketing_trade_image_finding 20261209_marketing_trade_draft_correction \
     20261209_marketing_trade_draft_review 20261209_marketing_trade_draft_decision 20261210_marketing_trade_draft_return_reason; do
     sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB[^;]*;/);/' "sql/migrations/$migration.sql" >> "$w/marketing.sql"
@@ -465,11 +466,8 @@ a2a:
 YML
 mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
-review_probe_headers=()
-# 仅隔离双图回归让完整管理员签名到达业务鉴权，不改变营销服务默认接收上限（KI-383）。
-if [[ "$case_double_image" == 1 ]]; then review_probe_headers=(--server.max-http-request-header-size=64KB); fi
 boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" \
-  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}" "${review_probe_headers[@]}"
+  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}"
 agent_audience_yaml=
 agent_route_yaml=
 if "$live_sale"; then

@@ -130,7 +130,7 @@ class TradeMarketingDraftHttpTest {
         jdbc = new JdbcTemplate(database);
         if (nativeGroupProbe) {
             for (String table : List.of("marketing_trade_draft", "marketing_campaign_account",
-                    "marketing_trade_image_group_evidence", "marketing_trade_image_group_submission")) assertEquals(0, count(table));
+                    "marketing_trade_image_group_evidence", "marketing_trade_image_group_submission", "marketing_trade_image_group_confirmation")) assertEquals(0, count(table));
         }
         if (!nativeGroupProbe) for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
@@ -139,7 +139,8 @@ class TradeMarketingDraftHttpTest {
                 "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
                 "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql", "20261209_marketing_trade_image_finding.sql", "20261209_marketing_trade_draft_correction.sql",
                 "20261210_marketing_trade_image_internal_confirmation.sql",
-                "20261212_marketing_trade_image_group_evidence.sql", "20261212_marketing_trade_image_group_submission.sql")) {
+                "20261212_marketing_trade_image_group_evidence.sql", "20261212_marketing_trade_image_group_submission.sql",
+                    "20261212_marketing_trade_image_group_confirmation.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -1421,11 +1422,57 @@ class TradeMarketingDraftHttpTest {
         assertEquals(0, count("marketing_trade_image_review_packet"));
         assertEquals(0, count("marketing_trade_draft_review"));
 
+        String confirmation = read + "/internal-confirmation";
+        assertEquals("NO_INTERNAL_CONFIRMATION", groupResponse(signed(HttpMethod.GET, confirmation, "", "42", REVIEW_OPS))
+                .path("state").asText());
+        var internal = json.createObjectNode().put("requestId", "confirm-full-group")
+                .put("submissionId", receipt.path("submissionId").asText())
+                .put("revision", 1).put("contentDigest", group.path("contentDigest").asText())
+                .put("groupHash", group.path("groupHash").asText()).put("humanReviewedDeidentification", true);
+        internal.set("previewSha256", ready.path("previewSha256"));
+        String confirmedBody = internal.toString();
+        mvc.perform(signed(HttpMethod.POST, confirmation, internal.deepCopy().put("humanReviewedDeidentification", "true").toString(),
+                "42", REVIEW_OPS)).andExpect(status().isBadRequest());
+        mvc.perform(signed(HttpMethod.POST, confirmation, internal.deepCopy().put("humanReviewedDeidentification", false).toString(),
+                "42", REVIEW_OPS)).andExpect(status().isBadRequest());
+        mvc.perform(signed(HttpMethod.POST, confirmation, confirmedBody.replace("\"groupHash\":",
+                "\"groupHash\":\"" + "a".repeat(64) + "\",\"groupHash\":"), "42", REVIEW_OPS)).andExpect(status().isBadRequest());
+        mvc.perform(signed(HttpMethod.POST, confirmation, confirmedBody, "42", OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, confirmation, confirmedBody, "43", REVIEW_OPS)).andExpect(status().isForbidden());
+        var tampered = internal.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ArrayNode) tampered.path("previewSha256"))
+                .set(0, com.fasterxml.jackson.databind.node.TextNode.valueOf("f".repeat(64)));
+        mvc.perform(signed(HttpMethod.POST, confirmation, tampered.toString(), "42", REVIEW_OPS)).andExpect(status().isConflict());
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", selected.get(1).imageUuid());
+        mvc.perform(signed(HttpMethod.POST, confirmation, confirmedBody, "42", REVIEW_OPS)).andExpect(status().isConflict());
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", selected.get(1).imageUuid());
+        assertEquals(0, count("marketing_trade_image_group_confirmation"));
+
+        var internalReceipt = groupResponse(signed(HttpMethod.POST, confirmation, confirmedBody, "42", REVIEW_OPS));
+        assertEquals("INTERNAL_DEIDENTIFICATION_CONFIRMED", internalReceipt.path("status").asText());
+        assertFalse(internalReceipt.path("publishable").asBoolean(true));
+        assertEquals(ready.path("previewSha256"), internalReceipt.path("previewSha256"));
+        assertEquals(receipt.path("submissionId"), internalReceipt.path("submissionId"));
+        assertEquals(internalReceipt, groupResponse(signed(HttpMethod.POST, confirmation, confirmedBody, "42", REVIEW_OPS)));
+        assertEquals(internalReceipt, groupResponse(signed(HttpMethod.GET, confirmation, "", "42", REVIEW_OPS)).path("receipt"));
+        mvc.perform(signed(HttpMethod.GET, confirmation, "", "42", OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, confirmation, internal.deepCopy().put("requestId", "second-internal-decision").toString(),
+                "42", REVIEW_OPS)).andExpect(status().isConflict());
+        assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
+        assertEquals(1, count("marketing_trade_image_group_confirmation"));
+        assertEquals(0, count("marketing_trade_image_internal_confirmation"));
+        assertEquals("INTERNAL_DEIDENTIFICATION_CONFIRMED",
+                groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS)).path("state").asText());
+
         saved(post(body("group-sent-advance", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
         var history = groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS));
         assertEquals("HISTORICAL_SUBMISSION", history.path("state").asText());
         assertFalse(history.path("currentRevision").asBoolean(true));
         assertEquals(receipt, history.path("receipt"));
+        var oldConfirmation = groupResponse(signed(HttpMethod.GET, confirmation, "", "42", REVIEW_OPS));
+        assertEquals("HISTORICAL_INTERNAL_CONFIRMATION", oldConfirmation.path("state").asText());
+        assertEquals(internalReceipt, oldConfirmation.path("receipt"));
+        assertEquals(internalReceipt, groupResponse(signed(HttpMethod.POST, confirmation, confirmedBody, "42", REVIEW_OPS)));
         assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
         mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS, exact)).andExpect(status().isConflict());
         assertEquals(receipt, groupResponse(signed(HttpMethod.POST, submission, explicit, "42", OPS)));

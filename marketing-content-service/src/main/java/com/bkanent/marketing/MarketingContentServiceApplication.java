@@ -20,7 +20,10 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 public class MarketingContentServiceApplication {
 
     public static void main(String[] args) {
-        SpringApplication.run(MarketingContentServiceApplication.class, args);
+        var app = new SpringApplication(MarketingContentServiceApplication.class);
+        // 与 Auth 接收预算对齐；仅调整应用默认值，部署可覆盖，验签与权限规则不变。
+        app.setDefaultProperties(java.util.Map.of("server.max-http-request-header-size", "64KB"));
+        app.run(args);
     }
 }
 

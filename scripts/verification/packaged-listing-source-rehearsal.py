@@ -472,6 +472,7 @@ if len(sys.argv) > 6:
     second_image = None
     group_evidence = None
     group_submission = None
+    group_confirmation = None
     if second_file.is_file():
         second_uuid, second_hash = second_file.read_text().split()
         chosen, first_bytes = nominate_and_preview(image_id, image_hash, "real-source-clean-case")
@@ -607,13 +608,41 @@ if len(sys.argv) > 6:
         assert ready["state"] == "READY_FOR_OWNER_INTERNAL_REVIEW" and ready["publishable"] is False
         assert ready["previewSha256"] == [item["previewSha256"] for item in selected_images]
         for non_owner in (foreign, rights, login("pilot-admin")):
-            request("GET", current_tasks, token=non_owner, expected=403)
-            request("GET", ready_path + expected_query, token=non_owner, expected=403)
+            assert request("GET", current_tasks, token=non_owner, expected=403) == "PERMISSION_DENIED"
+            assert request("GET", ready_path + expected_query, token=non_owner, expected=403) == "PERMISSION_DENIED"
         request("GET", ready_path + expected_query + "&groupHash=" + group_evidence["groupHash"],
                 token=owner, expected=400)
         request("GET", ready_path + expected_query.replace(submitted_group["groupHash"], group_evidence["groupHash"]),
                 token=owner, expected=409)
         print("PACKAGED_CASE_GROUP_OWNER_SCOPED_REVIEW_READINESS_OK", flush=True)
+        # 不传测试启动覆盖，确认应用自身能接收管理员签名，同时仍拒超出有界上限的请求。
+        request("GET", "/marketing/health", port=marketing, expected=400, extra_headers={
+            "X-Rehearsal-Header-Budget": "x" * (64 * 1024)})
+        print("PACKAGED_MARKETING_DEFAULT_ADMIN_HEADER_BOUND_OK", flush=True)
+
+        internal_path = review_base + "/image-group-evidence/" + submitted_group["groupId"] + "/internal-confirmation"
+        assert request("GET", internal_path, token=owner)["state"] == "NO_INTERNAL_CONFIRMATION"
+        internal_command = {"requestId": "human-confirm-full-case-image-group", "submissionId": group_submission["submissionId"],
+                            "revision": group_submission["revision"], "contentDigest": group_submission["contentDigest"],
+                            "groupHash": group_submission["groupHash"], "previewSha256": ready["previewSha256"],
+                            "humanReviewedDeidentification": True}
+        request("POST", internal_path, {**internal_command, "humanReviewedDeidentification": False}, owner, 400)
+        request("POST", internal_path, {**internal_command, "previewSha256": list(reversed(ready["previewSha256"]))}, owner, 409)
+        request("POST", internal_path, internal_command, rights, 403)
+        request("POST", internal_path, internal_command, foreign, 403)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(request, "POST", internal_path, internal_command, owner)
+            two = pool.submit(request, "POST", internal_path, internal_command, owner)
+            group_confirmation = one.result()
+            assert group_confirmation == two.result()
+        assert group_confirmation["status"] == "INTERNAL_DEIDENTIFICATION_CONFIRMED"
+        assert group_confirmation["previewSha256"] == ready["previewSha256"] and group_confirmation["publishable"] is False
+        assert request("GET", internal_path, token=owner)["receipt"] == group_confirmation
+        request("POST", internal_path, {**internal_command, "requestId": "duplicate-human-decision"}, owner, 409)
+        assert not request("GET", current_tasks, token=owner)
+        request("GET", ready_path + expected_query, token=owner, expected=409)
+        assert request("GET", review_path, token=owner)["state"] == "INTERNAL_DEIDENTIFICATION_CONFIRMED"
+        print("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_RECEIPT_OK", flush=True)
     else:
         packet_path, target = freeze(image_id, image_hash, "real-source-clean-case")
     shown_hash = target["previewSha256"]
@@ -636,6 +665,12 @@ if len(sys.argv) > 6:
     assert image["status"] == "RIGHT_RECORDED" and image["publishable"] is False
     final_command = {"expectedBindingVersion": 1, "target": target, "requestId": "final-converted-real-source",
                      "bodyRightId": body["rightId"], "imageRightId": image["rightId"], "confirmDeidentifiedCombination": True}
+    if group_confirmation:
+        # 即使持有另一个真实单图的权利编号，双图内部确认号也不能作为发布终审包。
+        request("POST", rights_path + "final", {**final_command,
+            "target": {"draftId": draft["draftId"], "packetId": group_confirmation["confirmationId"],
+                       "revision": draft["revision"], "previewSha256": group_confirmation["groupHash"]},
+            "requestId": "not-a-publishable-group"}, rights, 400)
     request("POST", rights_path + "final", final_command, owner, 403)
     final = request("POST", rights_path + "final", final_command, rights)
     assert final["status"] == "APPROVED_INTERNAL"
@@ -670,7 +705,8 @@ if len(sys.argv) > 6:
         "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
         "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
-        "groupEvidence": group_evidence, "groupSubmission": group_submission, "queueReceipt": receipt,
+        "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
+        "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

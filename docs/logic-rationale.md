@@ -3438,3 +3438,11 @@
 **原因**：列表需低成本排除旧稿或任一图版失效；列表可见不等于能处理。点查需同时匹配确切组、送审号和有序摘要，重新验证权威成交事实、现行稿和两份冻结预览。不得把只读就绪当成审批、逐图授权或 MQ 凭据。
 
 **位置**：`TradeMarketingImageCandidateService#currentImageGroupReviewTasks`、`#imageGroupReviewReadiness`、`TradeMarketingImageFindingService#reviewer`。关联 LR-373、LR-374、营销 3.3。
+
+## LR-376 整组人工去识别必须绑定正文和两张有序预览，不能当发布批准
+
+**结论**：作者使用现行本人复核权限明确确认整个图文组合才写独立 `mgc-` 回执。就绪查询不写决定；组号、原送审号、正文摘要、当前稿版和两份按位置排序的带标摘要必须相符。
+
+**原因**：两张图分开看合规不等于结合正文后合规，换序也会改变人工审阅对象。写前重新核实事实、图版、身份与冻结字节；同键只返原回执，新键不得再次决定。已确认才退出待办，旧版只作历史；不能跨人分派，不能进入单图发布终审、逐图用权或 MQ。
+
+**位置**：`TradeMarketingImageCandidateService#confirmImageGroupInternally`、`marketing_trade_image_group_confirmation`。关联 LR-375、营销 3.3。

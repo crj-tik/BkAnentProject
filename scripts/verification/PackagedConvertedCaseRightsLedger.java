@@ -103,6 +103,27 @@ class PackagedConvertedCaseRightsLedger {
                 noReleaseFacts(db, submission.path("draftId").asText(), submission.path("revision").asLong());
                 System.out.println("PACKAGED_CASE_GROUP_EXPLICIT_REVIEW_NATIVE_LEDGER_OK");
             }
+            var internal = expected.path("groupConfirmation");
+            if (internal.isObject()) {
+                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_confirmation");
+                var previews = internal.path("previewSha256");
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_image_group_confirmation c
+                        JOIN marketing_trade_image_group_submission s ON s.submission_id=c.submission_id
+                          AND s.group_id=c.group_id AND s.draft_id=c.draft_id AND s.revision=c.revision
+                          AND s.actor_user_id=c.actor_user_id AND s.content_digest=c.content_digest AND s.group_hash=c.group_hash
+                        JOIN marketing_trade_image_group_evidence g ON g.group_id=s.group_id AND g.group_hash=c.group_hash
+                        WHERE c.confirmation_id=? AND c.submission_id=? AND c.group_id=? AND c.actor_user_id=103
+                          AND c.preview_a_hash=? AND c.preview_b_hash=?
+                          AND g.preview_a_hash=c.preview_a_hash AND g.preview_b_hash=c.preview_b_hash
+                          AND SHA2(g.preview_a_png,256)=LOWER(HEX(c.preview_a_hash))
+                          AND SHA2(g.preview_b_png,256)=LOWER(HEX(c.preview_b_hash))
+                        """, internal.path("confirmationId").asText(), internal.path("submissionId").asText(),
+                        internal.path("groupId").asText(), HexFormat.of().parseHex(previews.get(0).asText()),
+                        HexFormat.of().parseHex(previews.get(1).asText()));
+                noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong());
+                System.out.println("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_NATIVE_LEDGER_OK");
+            }
             var queue = expected.path("queueReceipt");
             exact(db, queue.isObject() ? 1 : 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
             if (queue.isObject()) {
