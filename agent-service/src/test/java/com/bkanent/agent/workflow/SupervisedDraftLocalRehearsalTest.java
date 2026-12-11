@@ -103,6 +103,10 @@ public class SupervisedDraftLocalRehearsalTest {
                 assertThat(processes.log("agent")).contains("GENERATED_MARKETING_COPY_EXPLICIT_REVIEW_OK");
                 System.out.println("GENERATED_MARKETING_COPY_EXPLICIT_REVIEW_OK");
             }
+            if (!journey) {
+                assertThat(processes.log("agent")).contains("SIGNED_DRAFT_APPROVAL_GUARDS_OK");
+                System.out.println("SIGNED_DRAFT_APPROVAL_GUARDS_OK");
+            }
             if (mq) {
                 String marker = loseAck ? "LISTING_MARKETING_ROCKETMQ_HTTP_UNKNOWN_OK" : "LISTING_MARKETING_ROCKETMQ_JOURNEY_OK";
                 assertThat(processes.log("agent")).contains(marker);
@@ -172,6 +176,8 @@ public class SupervisedDraftLocalRehearsalTest {
                     rehearsal.saveSubmitRepriceTwiceAndApprove();
                     rehearsal.returnReasonSurvivesPullAndNewRevision();
                     rehearsal.studioReconnectUsesPersistedEvents(Path.of(arguments[3])
+                            .resolveSibling("20261013_mysql_init_bootstrap.sql"));
+                    rehearsal.expiredStudioApprovalCannotRestartTheOriginalTask(Path.of(arguments[3])
                             .resolveSibling("20261013_mysql_init_bootstrap.sql"));
                 }
             } finally {
@@ -1024,11 +1030,66 @@ public class SupervisedDraftLocalRehearsalTest {
                 assertThat(reopened.read(LocalStudioWorkflowHttp.APPROVALS, 200, true).path("items")).isEmpty();
             }
             assertThat(command(reconnect, run, "return-while-disconnected", returned)).isEqualTo(outcome);
+            var recovery = json.createObjectNode().put("type", "RECOVER");
+            var writer = new LocalDraftBoundAuthorization(authority, ACTOR, SESSION,
+                    List.of("marketing.draft.write.own", "listing.read"), Map.of("BROKER", 41L));
+            try (var ignored = writer.open(run, "return-while-disconnected",
+                    draftExecutionHash(run, "return-while-disconnected", recovery))) {
+                // 仍可回看本人结果，但已无审核权时不能恢复原审核命令或读取该命令回执。
+                assertThat(reopened.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true).path("status").asText())
+                        .isEqualTo("FAILED");
+                reopened.expectDraftError(run, "return-while-disconnected", recovery, 403, "PERMISSION_DENIED");
+            }
             assertThat(value(marketing, "verifiedTasks")).isEqualTo(afterDecision);
             assertThat(value(marketing, "approval")).isEqualTo(approvals);
             assertThat(value(marketing, "revision")).isEqualTo(storedRevisions);
             assertThat(jdbc.queryForList("SELECT event_type FROM agent_event_audit WHERE task_id=? ORDER BY id", String.class, run))
                     .containsExactly("supervisor.draft.saved", "supervisor.draft.waiting_human", "supervisor.draft.failed");
+        }
+
+        private void expiredStudioApprovalCannotRestartTheOriginalTask(Path bootstrap) throws Exception {
+            String run = "studio-recovery-expiry";
+            var audit = new LocalStudioEventAudit(jdbc, json, bootstrap);
+            var stream = audit.stream();
+            var coordinator = new SupervisedDraftCoordinator(store, canonical, json, transport, stream);
+            var saved = command(coordinator, run, "save", save());
+            var waiting = command(coordinator, run, "submit", submit(saved.path("draft")));
+            var approval = approval(coordinator, run, waiting);
+            var click = decision(approval, "APPROVE");
+            String request = "late-decision";
+            var draftWriter = new LocalDraftBoundAuthorization(authority, ACTOR, SESSION,
+                    List.of("marketing.draft.write.own", "listing.read"), Map.of("BROKER", 41L));
+            var initialHttp = new LocalStudioWorkflowHttp(json, coordinator, null);
+            int before = value(marketing, "verifiedTasks");
+            try (var ignored = draftWriter.open(run, request, draftExecutionHash(run, request, click))) {
+                assertThat(initialHttp.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true).path("status").asText())
+                        .isEqualTo("WAITING_HUMAN");
+                initialHttp.read(LocalStudioWorkflowHttp.APPROVALS + "/" + approval.path("approvalId").asText(), 403, true);
+                initialHttp.expectDraftError(run, request, click, 403, "PERMISSION_DENIED");
+            }
+
+            // 使用同一个耐久任务，准确走到过期时点；拒绝不能改稿或产生新的终态事件。
+            var expiredClock = Clock.fixed(java.time.Instant.parse(approval.path("expiresAt").asText()), java.time.ZoneOffset.UTC);
+            var restartedStream = audit.stream();
+            var expired = new SupervisedDraftCoordinator(store, canonical, json, transport, restartedStream, expiredClock);
+            var http = new LocalStudioWorkflowHttp(json, expired, null, restartedStream);
+            try (var ignored = authorization.open(run, request, draftExecutionHash(run, request, click))) {
+                assertThat(http.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true).path("status").asText())
+                        .isEqualTo("APPROVAL_EXPIRED");
+                http.read(LocalStudioWorkflowHttp.APPROVALS + "/" + approval.path("approvalId").asText(), 404, true);
+                assertThat(http.read(LocalStudioWorkflowHttp.APPROVALS, 200, true).path("items").valueStream()
+                        .noneMatch(row -> run.equals(row.path("runId").asText()))).isTrue();
+                http.expectDraftConflict(run, request, click, "DRAFT_APPROVAL_NOT_CURRENT");
+            }
+            var recover = json.createObjectNode().put("type", "RECOVER");
+            try (var ignored = authorization.open(run, request, draftExecutionHash(run, request, recover))) {
+                http.expectDraftConflict(run, request, recover, "DRAFT_NOT_IN_FLIGHT");
+            }
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(before);
+            assertThat(store.receipt(run, request)).isNull();
+            assertThat(jdbc.queryForList("SELECT event_type FROM agent_event_audit WHERE task_id=? ORDER BY id", String.class, run))
+                    .containsExactly("supervisor.draft.saved", "supervisor.draft.waiting_human");
+            System.out.println("SIGNED_DRAFT_APPROVAL_GUARDS_OK");
         }
 
         private String auditCursor(String run, String type) {

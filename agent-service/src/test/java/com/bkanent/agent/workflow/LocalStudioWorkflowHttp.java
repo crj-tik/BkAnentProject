@@ -118,10 +118,15 @@ final class LocalStudioWorkflowHttp {
     }
 
     void expectDraftConflict(String run, String request, JsonNode input, String code) throws Exception {
+        expectDraftError(run, request, input, 409, code);
+    }
+
+    void expectDraftError(String run, String request, JsonNode input, int status, String code) throws Exception {
         var body = ((com.fasterxml.jackson.databind.node.ObjectNode) input.deepCopy()).put("sessionId", SESSION).put("requestId", request);
         var result = response(post(DRAFT + "/" + run + "/commands").contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsBytes(body)), true);
-        assertThat(result.http()).as("rejected draft command %s: %s", request, result.message()).isEqualTo(409);
+        assertThat(result.http()).as("rejected draft command %s: %s", request, result.message()).isEqualTo(status);
+        assertThat(result.message().path("success").asBoolean()).isFalse();
         assertThat(result.message().path("code").asText()).isEqualTo(code);
     }
 

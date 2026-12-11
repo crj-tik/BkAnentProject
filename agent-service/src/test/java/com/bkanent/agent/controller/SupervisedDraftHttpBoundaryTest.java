@@ -373,6 +373,29 @@ class SupervisedDraftHttpBoundaryTest {
     }
 
     @Test
+    void reviewRevokedDuringAdmissionStopsBeforeBindingAndLeavesOriginalRunReadable() throws Exception {
+        var f = new Fixture();
+        f.ownsSession();
+        when(f.drafts.get("42", "run-1")).thenReturn(f.json.createObjectNode()
+                .put("runId", "run-1").put("status", "WAITING_HUMAN").put("approvalId", "approval-1"));
+        when(f.drafts.existingSession("42", "run-1")).thenAnswer(call -> {
+            var original = AgentAuthorizationScope.current().session().context();
+            // 当前请求已验签；在执行签发前收到更新通知，旧审核授权不能继续使用。
+            f.monitor.onNotification(new AuthorizationVersionMonitor.VersionNotification(
+                    original.actorId(), original.permissionRevision() + 1, original.credentialEpoch()));
+            return "session-1";
+        });
+        f.command(DECIDE, "42", List.of("listing.read", REVIEW)).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CONTEXT_CONFLICT"));
+        f.read(RUN, "42", List.of("listing.read", WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("WAITING_HUMAN"));
+        f.command(DECIDE, "42", List.of("listing.read", WRITE)).andExpect(status().isForbidden());
+        verify(f.drafts, never()).command(anyString(), anyString(), anyString(), anyString(), any());
+        verifyNoInteractions(f.auth, f.audit);
+        assertThat(f.monitor.registry().sessionCount()).isZero();
+    }
+
+    @Test
     void recoveryInventoryNeedsListingAndDraftScopeAndNeverIncludesExecutionData() throws Exception {
         var f = new Fixture();
         String route = "/agent/studio/v1/marketing-draft-recovery";
@@ -468,6 +491,7 @@ class SupervisedDraftHttpBoundaryTest {
         final AtomicReference<SessionMemoryResponse> session = new AtomicReference<>();
         final InMemorySessionStreamService stream;
         final AgentExecutionBindingCoordinator execution;
+        final AuthorizationVersionMonitor monitor;
         final com.bkanent.agent.service.SupervisorWorkflowQueryService queries =
                 mock(com.bkanent.agent.service.SupervisorWorkflowQueryService.class);
         final MockMvc mvc;
@@ -484,8 +508,9 @@ class SupervisedDraftHttpBoundaryTest {
             var keys = Map.of("auth-key", authKey.getPublic());
             var beans = new DefaultListableBeanFactory();
             beans.registerSingleton("fakeAuth", auth);
+            monitor = new AuthorizationVersionMonitor(ids -> Map.of(), keys, clock);
             var consumer = new AgentAuthorizationConsumer(props, new AuthorizationCache(20, 1_000_000, Duration.ofMinutes(5), 2),
-                    new AuthorizationVersionMonitor(ids -> Map.of(), keys, clock), clock);
+                    monitor, clock);
             beans.registerSingleton("consumer", consumer);
             var leases = new AgentRagCredentialLeaseStore(new AgentRagConsumerProperties(),
                     beans.getBeanProvider(AuthPermissionRpcService.class), clock);
