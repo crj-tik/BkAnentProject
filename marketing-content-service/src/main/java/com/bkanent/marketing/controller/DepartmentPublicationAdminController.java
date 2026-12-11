@@ -21,6 +21,8 @@ import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CasePrepara
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CaseRightReceipt;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GrantRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPartRequest;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupFinalApprovalRequest;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupFinalApprovalReceipt;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreviewHandoffRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreviewHandoffReceipt;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreviewView;
@@ -53,6 +55,7 @@ public class DepartmentPublicationAdminController {
     private final ObjectReader groupPartReader;
     private final ObjectReader groupRevokeReader;
     private final ObjectReader groupPreviewHandoffReader;
+    private final ObjectReader groupFinalApprovalReader;
 
     public DepartmentPublicationAdminController(DepartmentPublicationAuthority authority, ObjectMapper mapper) {
         this.authority = authority;
@@ -71,6 +74,7 @@ public class DepartmentPublicationAdminController {
         this.groupPartReader = exactGroupReader(groupMapper, GroupPartRequest.class);
         this.groupRevokeReader = exactGroupReader(groupMapper, GroupPartRevoke.class);
         this.groupPreviewHandoffReader = exactGroupReader(groupMapper, GroupPreviewHandoffRequest.class);
+        this.groupFinalApprovalReader = exactGroupReader(groupMapper, GroupFinalApprovalRequest.class);
     }
 
     private static ObjectReader strictReader(ObjectMapper mapper, Class<?> type) {
@@ -142,6 +146,15 @@ public class DepartmentPublicationAdminController {
                 .header("Content-Security-Policy", "default-src 'none'; sandbox")
                 .header("X-Marketing-Preview-SHA256", image.sha256())
                 .body(image.png());
+    }
+
+    @PostMapping(path = "/rights/trade-case-group/preview-handoffs/{handoffId}/final-decision",
+            consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<GroupFinalApprovalReceipt>> approveGroupReview(
+            @PathVariable(name = "accountId") long accountId, @PathVariable(name = "handoffId") String handoff,
+            @RequestBody byte[] raw) {
+        GroupFinalApprovalRequest command = groupRequest(groupFinalApprovalReader, raw);
+        return groupResponse(authority.approveGroupReview(accountId, handoff, command));
     }
 
     private static <T> T groupRequest(ObjectReader reader, byte[] raw) {

@@ -284,6 +284,90 @@ public class DepartmentPublicationAuthority {
         return image;
     }
 
+    @Transactional
+    public GroupFinalApprovalReceipt approveGroupReview(long accountId, String handoffId, GroupFinalApprovalRequest request) {
+        if (request == null || !Boolean.TRUE.equals(request.confirmDeidentifiedCombination())
+                || !isSha(request.groupHash()) || !isSha(request.contentDigest()) || request.orderedPreviewSha256() == null
+                || request.orderedPreviewSha256().size() != 2
+                || request.orderedPreviewSha256().stream().anyMatch(h -> !isSha(h))) throw invalid();
+        id(request.requestId(), 96);
+        groupId(request.sourceProofId(), "mgl-");
+        var ids = requireGroupRightIds(request.bodyRightId(), request.firstImageRightId(), request.secondImageRightId());
+        var handoff = requireGroupPreviewReviewer(accountId, handoffId);
+        if (handoff.binding() != request.expectedBindingVersion() || !handoff.target().groupHash().equals(request.groupHash())) {
+            throw stale();
+        }
+        var proof = lockGroupForRights(accountId, handoff.binding(), handoff.target());
+        var subject = proof.group();
+        if (!subject.bodyHash().equals(request.contentDigest()) || !subject.images().stream()
+                .map(com.bkanent.marketing.draft.TradeMarketingImageCandidateService.GroupImage::previewSha256)
+                .toList().equals(request.orderedPreviewSha256())) throw stale();
+
+        // 阅览、明确人工确认、三条当前用权和源回执是不同证据；缺一项都没有终审写入。
+        var rights = verifyLockedGroupFinalEvidence(accountId, proof, ids);
+        Long sourceExpires = jdbc.query("""
+                SELECT expires_ms FROM marketing_trade_image_group_source_proof
+                WHERE proof_id=? AND actor_user_id=? AND confirmation_id=? AND evidence_hash=? FOR UPDATE
+                """, rs -> rs.next() ? rs.getLong(1) : null, request.sourceProofId(), handoff.owner(),
+                handoff.target().confirmationId(), TradeCaseGroupRightSubject.sourceHash(handoff.owner(), handoff.target(), subject));
+        if (sourceExpires == null) throw forbidden();
+        requireFreshGroupApproval(handoff, sourceExpires, rights);
+        byte[] digest = java.util.HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n",
+                "trade-case:group-final-approval:v1", rights.evidenceDigest(), handoffId, request.sourceProofId(),
+                request.contentDigest(), request.orderedPreviewSha256().get(0), request.orderedPreviewSha256().get(1))
+                .getBytes(StandardCharsets.UTF_8)));
+        var prior = jdbc.query("""
+                SELECT decision_id,evidence_hash,approved_ms FROM marketing_trade_image_group_final_approval
+                WHERE account_id=? AND reviewer_user_id=? AND request_id=? FOR UPDATE
+                """, rs -> {
+            if (!rs.next()) return null;
+            if (!java.security.MessageDigest.isEqual(digest, rs.getBytes(2))) throw stale();
+            return groupApprovalReceipt(rs.getString(1), rs.getLong(3));
+        }, accountId, handoff.reviewer(), request.requestId());
+        if (prior != null) {
+            requireFreshGroupApproval(handoff, sourceExpires, rights);
+            return prior;
+        }
+
+        long now = System.currentTimeMillis();
+        String decisionId = "mgd-" + UUID.randomUUID();
+        try {
+            one(jdbc.update("""
+                    INSERT INTO marketing_trade_image_group_final_approval(decision_id,account_id,binding_version,
+                        owner_user_id,reviewer_user_id,confirmation_id,handoff_id,source_proof_id,request_id,
+                        evidence_hash,body_right_id,first_image_right_id,second_image_right_id,approved_ms)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, decisionId, accountId, handoff.binding(), handoff.owner(), handoff.reviewer(),
+                    handoff.target().confirmationId(), handoffId, request.sourceProofId(), request.requestId(),
+                    digest, ids.get(0), ids.get(1), ids.get(2), now));
+        } catch (DuplicateKeyException repeatedCombination) {
+            // 换请求号不等于重新审了另一套合法用权，不能给同一确切组合重复终审。
+            throw stale();
+        }
+        requireFreshGroupApproval(handoff, sourceExpires, rights);
+        return groupApprovalReceipt(decisionId, now);
+    }
+
+    private static void requireFreshGroupApproval(GroupPreviewHandoff handoff, long sourceExpires,
+                                                  LocalGroupFinalEvidence rights) {
+        requirePermission(Operation.RIGHTS_REVIEW);
+        long now = System.currentTimeMillis();
+        if (!handoff.active(now) || sourceExpires <= now || rights.earliestExpiry() <= now / 1000) throw forbidden();
+    }
+
+    private static boolean isSha(String value) {
+        return value != null && value.matches("[a-f0-9]{64}");
+    }
+
+    private static GroupFinalApprovalReceipt groupApprovalReceipt(String decisionId, long approved) {
+        return new GroupFinalApprovalReceipt(decisionId, Instant.ofEpochMilli(approved), "APPROVED_INTERNAL", false);
+    }
+
+    public record GroupFinalApprovalRequest(long expectedBindingVersion, String requestId, String groupHash, String contentDigest,
+            List<String> orderedPreviewSha256, String sourceProofId, String bodyRightId, String firstImageRightId,
+            String secondImageRightId, Boolean confirmDeidentifiedCombination) { }
+    public record GroupFinalApprovalReceipt(String decisionId, Instant approvedAt, String status, boolean publishable) { }
+
     private GroupPreviewHandoff requireGroupPreviewReviewer(long accountId, String handoff) {
         if (!AuthzRequestScope.present()) throw forbidden();
         groupId(handoff, "mgr-");
@@ -348,13 +432,21 @@ public class DepartmentPublicationAuthority {
         // 未来终审调用方应在自己的写事务内持锁校验；内部方法不能依赖自调用的事务代理。
         requireDispatchTransaction();
         if (request == null || !Boolean.TRUE.equals(request.confirmDeidentifiedCombination())) throw invalid();
-        uuid(request.bodyRightId());
-        uuid(request.firstImageRightId());
-        uuid(request.secondImageRightId());
-        var exactIds = List.of(request.bodyRightId(), request.firstImageRightId(), request.secondImageRightId());
-        if (new java.util.HashSet<>(exactIds).size() != 3) throw invalid();
-
+        var exactIds = requireGroupRightIds(request.bodyRightId(), request.firstImageRightId(), request.secondImageRightId());
         var proof = lockGroupForRights(accountId, request.expectedBindingVersion(), request.target());
+        return verifyLockedGroupFinalEvidence(accountId, proof, exactIds);
+    }
+
+    private static List<String> requireGroupRightIds(String bodyRight, String firstRight, String secondRight) {
+        uuid(bodyRight);
+        uuid(firstRight);
+        uuid(secondRight);
+        var exactIds = List.of(bodyRight, firstRight, secondRight);
+        if (new java.util.HashSet<>(exactIds).size() != 3) throw invalid();
+        return exactIds;
+    }
+
+    private LocalGroupFinalEvidence verifyLockedGroupFinalEvidence(long accountId, GroupRightProof proof, List<String> exactIds) {
         long earliestExpiry = Long.MAX_VALUE;
         // 终审候选必须明确绑定三条确切权利。按正文、首图、次图逐项锁定，不从“覆盖齐备”自动补证。
         for (int position = 0; position < exactIds.size(); position++) {

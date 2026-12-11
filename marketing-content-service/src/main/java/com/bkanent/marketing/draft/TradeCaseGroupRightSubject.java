@@ -1,9 +1,11 @@
 package com.bkanent.marketing.draft;
 
 import com.bkanent.common.listing.ListingRef;
+import com.bkanent.common.authz.AuthzCanonicalHash;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
@@ -152,6 +154,13 @@ public final class TradeCaseGroupRightSubject {
     public record ReviewImage(byte[] png, String sha256) {
         public ReviewImage { png = png.clone(); }
         @Override public byte[] png() { return png.clone(); }
+    }
+
+    public static byte[] sourceHash(long actor, Target target, Subject subject) {
+        return HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-source:v1",
+                Long.toString(actor), target.draftId(), Long.toString(target.revision()), target.groupId(),
+                target.groupHash(), target.submissionId(), target.confirmationId(), subject.bodyHash(),
+                Long.toString(subject.listingId()), subject.listingVersion(), subject.basisRef()).getBytes(StandardCharsets.UTF_8)));
     }
 
     public record Target(String draftId, long revision, String groupId, String groupHash,

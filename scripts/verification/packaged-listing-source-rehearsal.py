@@ -475,6 +475,7 @@ if len(sys.argv) > 6:
     group_confirmation = None
     group_source_proof = None
     group_preview_handoffs = None
+    group_final_approval = None
     group_rights = None
     group_finding = None
     if second_file.is_file():
@@ -742,11 +743,43 @@ if len(sys.argv) > 6:
         second_right = request("POST", group_parts, group_commands[2], rights)
         assert request("POST", group_routes + "/inspect", group_query, rights)["coverage"] == {
             "body": True, "firstImage": True, "secondImage": True, "allRecorded": True, "publishable": False}
+        # 阅览与已登记的三项许可均不自动通过；受托人另按原图序和当前来源提交明确决定。
+        final_source = request("POST", group_source_path, {**group_source_command,
+            "requestId": "verify-current-transfer-for-independent-final"}, owner)
+        terminal_path = active_preview_path + "/final-decision"
+        terminal_command = {"expectedBindingVersion": 1, "requestId": "explicit-independent-group-final",
+                            "groupHash": group_confirmation["groupHash"], "contentDigest": shared["contentDigest"],
+                            "orderedPreviewSha256": shared["orderedPreviewSha256"], "sourceProofId": final_source["proofId"],
+                            "bodyRightId": body_right["rightId"], "firstImageRightId": first_right["rightId"],
+                            "secondImageRightId": second_right["rightId"], "confirmDeidentifiedCombination": True}
+        request("POST", terminal_path, terminal_command, owner, 403)
+        request("POST", terminal_path, terminal_command, foreign, 403)
+        request("POST", shared_path + "/final-decision", terminal_command, rights, 403)
+        request("POST", terminal_path, {**terminal_command, "confirmDeidentifiedCombination": "true"}, rights, 400)
+        request("POST", terminal_path, {**terminal_command, "orderedPreviewSha256":
+                list(reversed(shared["orderedPreviewSha256"]))}, rights, 409)
+        request("POST", terminal_path, {**terminal_command, "firstImageRightId": second_right["rightId"],
+                "secondImageRightId": first_right["rightId"]}, rights, 403)
+        request("POST", terminal_path, {**terminal_command, "sourceProofId": "mgl-00000000-0000-4000-8000-000000000001"}, rights, 403)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one_final = pool.submit(request, "POST", terminal_path, terminal_command, rights)
+            two_final = pool.submit(request, "POST", terminal_path, terminal_command, rights)
+            group_decision = one_final.result()
+            assert two_final.result() == group_decision
+        assert group_decision["status"] == "APPROVED_INTERNAL" and group_decision["publishable"] is False
+        assert group_decision["decisionId"].startswith("mgd-")
+        assert request("POST", terminal_path, terminal_command, rights) == group_decision
+        request("POST", terminal_path, {**terminal_command, "requestId": "different-terminal-request"}, rights, 409)
+        group_final_approval = {"decisionId": group_decision["decisionId"], "sourceProofId": final_source["proofId"],
+                                "handoffId": active_handoff["handoffId"]}
+        print("PACKAGED_CASE_GROUP_INDEPENDENT_FINAL_APPROVAL_OK", flush=True)
+
         group_revoke = group_parts + "/" + first_right["rightId"] + "/revoke"
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": False}, rights, 400)
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": True}, owner, 403)
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": True}, rights)
         assert request("POST", group_parts, group_commands[1], rights)["status"] == "RIGHT_REVOKED"
+        request("POST", terminal_path, terminal_command, rights, 403)
         assert request("POST", group_routes + "/inspect", group_query, rights)["coverage"] == {
             "body": True, "firstImage": False, "secondImage": True, "allRecorded": False, "publishable": False}
         group_rights = [{"rightId": right["rightId"], "partHash": command["partHash"],
@@ -874,7 +907,7 @@ if len(sys.argv) > 6:
         "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
         "groupFinding": group_finding, "groupRights": group_rights, "groupSourceProof": group_source_proof,
-        "groupPreviewHandoffs": group_preview_handoffs, "queueReceipt": receipt,
+        "groupPreviewHandoffs": group_preview_handoffs, "groupFinalApproval": group_final_approval, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

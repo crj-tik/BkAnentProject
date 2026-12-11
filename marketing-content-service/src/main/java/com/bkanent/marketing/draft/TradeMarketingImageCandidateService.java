@@ -413,7 +413,7 @@ public class TradeMarketingImageCandidateService {
                 request.submissionId(), request.confirmationId());
         var initial = Objects.requireNonNull(tx.execute(txStatus -> {
             var subject = currentSourceGroup(actor, target);
-            byte[] digest = groupSourceHash(actor, target, subject);
+            byte[] digest = TradeCaseGroupRightSubject.sourceHash(actor, target, subject);
             return new GroupSourceRead(subject, recoverGroupSource(actor, target, request.requestId(), digest));
         }));
         if (initial.replayed() != null) return initial.replayed();
@@ -433,7 +433,7 @@ public class TradeMarketingImageCandidateService {
             // RPC 不持稿件锁；回来后核当前稿、确认决定、两张图版与冻结字节，才允许存确切回执。
             var current = currentSourceGroup(actor, target);
             if (!current.equals(subject) || System.currentTimeMillis() >= expires) throw conflict();
-            byte[] digest = groupSourceHash(actor, target, current);
+            byte[] digest = TradeCaseGroupRightSubject.sourceHash(actor, target, current);
             var replayed = recoverGroupSource(actor, target, request.requestId(), digest);
             if (replayed != null) return replayed;
             String proofId = "mgl-" + UUID.randomUUID();
@@ -475,13 +475,6 @@ public class TradeMarketingImageCandidateService {
                     || expires <= System.currentTimeMillis()) throw conflict();
             return groupSourceReceipt(rs.getString(1), target, rs.getLong(4), expires);
         }, actor, requestId);
-    }
-
-    static byte[] groupSourceHash(long actor, TradeCaseGroupRightSubject.Target target, TradeCaseGroupRightSubject.Subject subject) {
-        return HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-source:v1",
-                Long.toString(actor), target.draftId(), Long.toString(target.revision()), target.groupId(),
-                target.groupHash(), target.submissionId(), target.confirmationId(), subject.bodyHash(),
-                Long.toString(subject.listingId()), subject.listingVersion(), subject.basisRef()).getBytes(StandardCharsets.UTF_8)));
     }
 
     private static GroupSourceReceipt groupSourceReceipt(String proofId, TradeCaseGroupRightSubject.Target target,

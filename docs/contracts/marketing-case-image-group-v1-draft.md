@@ -120,3 +120,17 @@ JSON 成功返回既有 `ApiResponse`；数据含 `groupId`（`mtg-`）、`draft
 | `POST /{handoffId}/revoke` | 原经办人提交 `{expectedBindingVersion,confirmRevoke:true}`，撤回后原号不能继续读或恢复。 |
 
 所有成功响应 `private, no-store`，不返回发布资格。错受托人、跨部门、任一相关账号授予失效、解绑、图版或稿版变化都不允许继续读。同一浏览器已下载的内容无法由撤回远程抹掉。阅览不能代替明确的独立终审决定，也不签发任何写入或发布许可。未来该决定仍须核对终审人实际看过的原组合、三条现行用权及短时权威过户来源；尚未开放终审按钮、决定台账或双图 MQ。
+
+## 明确独立终审：只记审核决定，不入队
+
+指定受托人通过 `POST /marketing/publication/channels/{accountId}/rights/trade-case-group/preview-handoffs/{handoffId}/final-decision`，人工核对预览后提交：
+
+```text
+{expectedBindingVersion,requestId,groupHash,contentDigest,
+ orderedPreviewSha256:[第一图摘要,第二图摘要],sourceProofId,
+ bodyRightId,firstImageRightId,secondImageRightId,confirmDeidentifiedCombination:true}
+```
+
+系统在同一事务内锁定现行签名授权、交接和稿头，再逐条核原确认号、当前稿与两份原带标预览、顺序及正文摘要。三条确切用权须各自有效且对应正确位置；不能从覆盖标志自动挑选其他权利。另按原稿所有者、组、确认号和服务端证据摘要核对当次真实 Listing 短时凭据，管理员不得代用作者身份或录入自报来源。阅览及登记不会自动终审。
+
+`APPROVED_INTERNAL` 回执为 `{decisionId,approvedAt,status,publishable:false}`。相同完整请求且各项条件仍现行才原样回同一回执；同键改源、图序或权利被拒，另换请求号也不能给同一绑定和许可组合重复盖章。失权、旧稿、撤回交接或源证明过期后不再返回可用的当前回执，但原决定历史不改写。不存在旧单图代办、双图发布准备、MQ 投递或外部渠道成功；后续要独立重查终审、用权和确切图文。

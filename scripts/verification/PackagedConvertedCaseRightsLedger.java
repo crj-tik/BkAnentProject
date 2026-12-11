@@ -144,9 +144,10 @@ class PackagedConvertedCaseRightsLedger {
                 }
                 System.out.println("PACKAGED_CASE_GROUP_PREVIEW_HANDOFF_NATIVE_LEDGER_OK");
             }
+            var groupFinal = expected.path("groupFinalApproval");
             var groupSource = expected.path("groupSourceProof");
             if (groupSource.isObject()) {
-                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_source_proof");
+                exact(db, groupFinal.isObject() ? 2 : 1, "SELECT COUNT(*) FROM marketing_trade_image_group_source_proof");
                 // 重启后独立重算站内绑定；历史回执不是新的 Listing 核验，也没有终审事实。
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_trade_image_group_source_proof p
@@ -179,6 +180,27 @@ class PackagedConvertedCaseRightsLedger {
                             position, position);
                 }
                 System.out.println("PACKAGED_CASE_GROUP_RIGHTS_SIGNED_NATIVE_LEDGER_OK");
+            }
+            if (groupFinal.isObject()) {
+                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_final_approval");
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_image_group_final_approval a
+                        JOIN marketing_trade_image_group_preview_handoff h ON h.handoff_id=a.handoff_id
+                           AND h.account_id=a.account_id AND h.binding_version=a.binding_version
+                           AND h.confirmation_id=a.confirmation_id AND h.owner_user_id=a.owner_user_id
+                           AND h.reviewer_user_id=a.reviewer_user_id
+                        JOIN marketing_trade_image_group_source_proof s ON s.proof_id=a.source_proof_id
+                           AND s.confirmation_id=a.confirmation_id AND s.actor_user_id=a.owner_user_id
+                        WHERE a.decision_id=? AND a.handoff_id=? AND a.source_proof_id=? AND a.confirmation_id=?
+                           AND a.account_id=7 AND a.binding_version=1 AND a.owner_user_id=103 AND a.reviewer_user_id=108
+                           AND a.body_right_id=? AND a.first_image_right_id=? AND a.second_image_right_id=?
+                           AND a.approved_ms>=s.checked_ms AND a.approved_ms<s.expires_ms
+                        """, groupFinal.path("decisionId").asText(), groupFinal.path("handoffId").asText(),
+                        groupFinal.path("sourceProofId").asText(), internal.path("confirmationId").asText(),
+                        groupRights.get(0).path("rightId").asText(), groupRights.get(1).path("rightId").asText(),
+                        groupRights.get(2).path("rightId").asText());
+                noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong());
+                System.out.println("PACKAGED_CASE_GROUP_FINAL_APPROVAL_NATIVE_LEDGER_OK");
             }
             if (returnedGroup.isObject()) {
                 exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_image_group_decision");
