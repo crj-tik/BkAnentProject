@@ -15,8 +15,8 @@ import java.util.Optional;
 
 /** 内部登记切片。未注册入口，未签发权限；人员目录只能由未来可信服务接入。 */
 final class MarketingHandoffStation {
-    static final String ASSIGN = "marketing.handoff.assignment.record";
-    static final String VERIFY_DUTY = "marketing.handoff.duty.verify";
+    static final String ASSIGN = com.bkanent.common.authz.MarketingHandoffOperations.ASSIGN;
+    static final String VERIFY_DUTY = com.bkanent.common.authz.MarketingHandoffOperations.VERIFY_DUTY;
     private final MarketingHandoffEvidenceLedger ledger;
     private final IdentityDirectory directory;
 

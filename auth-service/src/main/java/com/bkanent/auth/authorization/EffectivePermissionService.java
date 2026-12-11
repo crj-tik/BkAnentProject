@@ -18,6 +18,8 @@ import java.util.TreeSet;
 public final class EffectivePermissionService {
     private static final Set<String> EXPLICIT_GRANT_OPERATIONS = Set.of(
             "marketing.campaign.publish.manage", "marketing.campaign.channel.bind", "marketing.campaign.rights.review",
+            com.bkanent.common.authz.MarketingHandoffOperations.ASSIGN,
+            com.bkanent.common.authz.MarketingHandoffOperations.VERIFY_DUTY,
             SigningBrokerPair.INVITE, SigningBrokerPair.RECEIVE, ListingSigningBuyerRequest.OPERATION,
             ListingSigningSellerRequest.OPERATION, SigningRegistrationQualification.OPERATION,
             SigningRegistrationQualification.REGISTER, SigningRegistrationQualification.PREPARE_CORRECTION,
