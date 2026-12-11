@@ -28,6 +28,7 @@ public final class WorkflowContractRegistry {
             new Key("marketing-agent", "marketing.draft.submit-with-licensed-images", VERSION);
     private static final Key SNAPSHOT = new Key("listing-agent", "listing.snapshot.read", VERSION);
     private static final Key TRADE_SOURCE = new Key("listing-agent", "listing.marketing.trade-source.check", VERSION);
+    private static final Key CASE_ALTERNATIVES = new Key("listing-agent", "listing.marketing.case-alternatives.read", VERSION);
     private static final Key TRADE_DRAFT_SOURCE = new Key("marketing-agent", "marketing.trade-draft.source.read", VERSION);
     private static final Key TRADE_PENDING_REVIEW = new Key("marketing-agent", "marketing.trade-draft.pending-review.read", VERSION);
     private static final Key TRADE_PENDING_IMAGE = new Key("marketing-agent", "marketing.trade-draft.pending-image-review.read", VERSION);
@@ -156,6 +157,21 @@ public final class WorkflowContractRegistry {
                     match(expected, "expectedBasisRef", source, "basisRef");
                 }
                 var responseKey = new Key(agentId, action, contractVersion);
+                if (CASE_ALTERNATIVES.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())
+                        && "AVAILABLE".equals(result.at("/payload/status").textValue())) {
+                    var requested = sentRequestOrResume.path("payload");
+                    var payload = result.path("payload");
+                    if (!requested.equals(payload.path("case"))) {
+                        throw new IllegalArgumentException("Mismatched case alternative source");
+                    }
+                    var seen = new java.util.HashSet<JsonNode>();
+                    seen.add(requested.path("listingRef"));
+                    for (var candidate : payload.path("items")) {
+                        if (!seen.add(candidate.path("listingRef"))) {
+                            throw new IllegalArgumentException("Original or duplicate case alternative");
+                        }
+                    }
+                }
                 if (SALE_SHOWCASE_CREATE.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())) {
                     var expected = sentRequestOrResume.path("payload");
                     var received = result.path("payload").path("command");

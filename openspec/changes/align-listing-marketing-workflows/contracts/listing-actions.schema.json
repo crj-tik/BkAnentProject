@@ -17,6 +17,11 @@
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/TradeSourceCheckRequest" },
       "result": { "$ref": "#/$defs/TradeSourceCheckResult" }
+    },
+    "listing.marketing.case-alternatives.read": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/CaseAlternativesRequest" },
+      "result": { "$ref": "#/$defs/CaseAlternativesResult" }
     }
   },
   "$defs": {
@@ -208,6 +213,38 @@
       "if": { "properties": { "marketingUse": { "const": "SHOWCASE" } } },
       "then": { "properties": { "basisRef": { "pattern": "^signing-approval:" }, "actualListingStatus": { "const": "ON_SALE" } } },
       "else": { "properties": { "basisRef": { "pattern": "^transfer-completion:" } } }
+    },
+    "CaseAlternativesRequest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["listingRef", "expectedListingVersion", "expectedBasisRef"],
+      "properties": {
+        "listingRef": { "$ref": "#/$defs/ListingRef" },
+        "expectedListingVersion": { "type": "string", "pattern": "^listing-v[0-9]{1,19}$" },
+        "expectedBasisRef": { "type": "string", "pattern": "^transfer-completion:[0-9a-f]{64}$" }
+      }
+    },
+    "CaseAlternative": {
+      "type": "object", "additionalProperties": false, "required": ["listingRef", "expectedRevision"],
+      "properties": {
+        "listingRef": { "$ref": "#/$defs/ListingRef" },
+        "expectedRevision": { "type": "string", "pattern": "^listing-v[0-9]{1,19}$" }
+      }
+    },
+    "CaseAlternativesResult": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["status", "case", "items"],
+          "properties": {
+            "status": { "const": "AVAILABLE" },
+            "case": { "$ref": "#/$defs/CaseAlternativesRequest" },
+            "items": { "type": "array", "maxItems": 10, "uniqueItems": true, "items": { "$ref": "#/$defs/CaseAlternative" } }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["status"],
+          "properties": { "status": { "const": "UNAVAILABLE" } }
+        }
+      ]
     },
     "SnapshotReadResult": {
       "oneOf": [

@@ -29,7 +29,7 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
 
     @Select("""
             <script>
-            SELECT l.id AS listingId, l.version AS listingVersion, l.status AS actualListingStatus,
+            SELECT l.id AS listingId, l.version AS listingVersion, l.status AS actualListingStatus, l.district_code AS districtCode,
             <choose>
                 <when test="completed">c.completion_id AS basisId, c.transferred_ms AS observedMs</when>
                 <otherwise>a.approval_id AS basisId, a.approved_ms AS observedMs</otherwise>
@@ -85,5 +85,5 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
                                                         @Param("exactId") Long exactId, @Param("includes") Set<String> includes,
                                                         @Param("excludes") Set<String> excludes);
 
-    record TradeCandidate(long listingId, long listingVersion, String actualListingStatus, String basisId, long observedMs) { }
+    record TradeCandidate(long listingId, long listingVersion, String actualListingStatus, String districtCode, String basisId, long observedMs) { }
 }

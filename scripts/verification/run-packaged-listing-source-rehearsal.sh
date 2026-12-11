@@ -14,6 +14,8 @@ native_auth=false
 native_internal=false
 case_findings="${BK_CASE_FINDINGS_PROBE:-0}"
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
+case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
+if [[ "$case_alternatives" == 1 && ( "$mode" != --actual-sale-mq-mysql-full || "$appointment_probe" == 1 ) ]]; then exit 64; fi
 if [[ "$appointment_probe" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 if [[ "$case_findings" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 cold_api=false
@@ -39,6 +41,9 @@ if [[ "$mode" == --actual-sale-mq ]]; then
     source "$p/packaged-sale-runtime.sh"
 fi
 w="$(mktemp -d /tmp/bk-listing-source.XXXXXXXX)"
+if [[ "$case_alternatives" == 1 ]]; then
+    printf 'isolated\n' > "$w/case-alternatives-enabled"
+fi
 logs="${BK_LISTING_SOURCE_LOGDIR:-$(mktemp -d /tmp/bk-listing-logs.XXXXXXXX)}"
 mkdir -p "$logs" "$w/lib"
 pids=()
@@ -169,6 +174,12 @@ fi
 seed_java=("${java_local[@]}")
 if "$native_auth"; then seed_java=("${java_env[@]}" BK_SALE_AUTH_APP_PW="$auth_app_pw" "$java_bin"); fi
 "${seed_java[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" "${auth_args[@]}" > "$logs/seed.log" 2>&1
+if [[ "$case_alternatives" == 1 ]]; then
+    sale_mysql_root bk_customer <<'SQL'
+INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted)
+VALUES (70004,'OWNER','隔离另一经纪人的合成业主','00000000004',403,105,0);
+SQL
+fi
 if [[ "$appointment_probe" == 1 ]]; then
     # 只为隔离的经纪角色赋予已登记的预约、来源核验和咨询权限，不授全量读。
     sale_mysql_root bk_auth <<'SQL'

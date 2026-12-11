@@ -1,6 +1,7 @@
 package com.bkanent.agent.memory;
 
 import com.bkanent.agent.config.MemoryServiceProperties;
+import com.bkanent.agent.security.AgentPrincipalException;
 import com.bkanent.common.agent.ArtifactCreateRequest;
 import com.bkanent.common.agent.ArtifactQueryResponse;
 import com.bkanent.common.agent.AgentHandoffPacket;
@@ -61,6 +62,10 @@ public class HttpMemoryStoreClient implements MemoryStoreClient {
                         .build()
                         .toUri())
                 .retrieve()
+                // Memory 已拒绝的他人会话不能变为工作台 500，也不继续读取任何案例。
+                .onStatus(status -> status.value() == 403, (request, rejected) -> {
+                    throw new AgentPrincipalException("supervisor session access denied");
+                })
                 .body(new ParameterizedTypeReference<ApiResponse<SessionMemoryResponse>>() {
                 });
         return response == null ? Optional.empty() : Optional.ofNullable(response.data());

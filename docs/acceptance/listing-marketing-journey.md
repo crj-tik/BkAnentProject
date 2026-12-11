@@ -298,3 +298,9 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 - 同一房仍能形成已成交案例，与出售、买方详情及预约不共用资格。停应用并重启临时数据库后，独立读回原一条咨询、原两条正式预约及两条临时预约，核对原编号、房源版本和无额外写入。
 
 普通咨询在旧制品曾因误要求 Agent 运行绑定而 500，候选以原 Gateway 凭据独立核验（KI-378）。本轮验证的是 Listing 买方现查、咨询和预约的后端，未验证成交案例进入同区替代推荐的专用入口、真实前端或目标环境。
+
+### 3.3：从本人成交案例读取当前的同区替代候选
+
+运行 `BK_CASE_ALTERNATIVES_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full`。实际 Gateway、Supervisor、Marketing、Listing 和 MySQL 的回环环境中，以原 Agent 已保存的在售工作、独立完成过户及同房新案例为起点。专用入口按本人会话和案例修订新签请求；只从当前已核实的原房取区，不接受用户传入地区，旧稿摘要冲突，别人的会话拒绝且不区分是否存在（KI-379）。
+
+原成交房仍在挂牌表标为在售，无其他合格房时接口返回空数组而不回到原房。新增审批通过的异区房、同区他人房及同区待审房时仍为空；再正式上架本人的同区另一套房时只返回这套，调价后重新调用得到新版本。DB 重启后校验对照房的独立状态与归属，查询没有创建咨询、正式或临时预约。原合规案例仍按原路径仅入队一次。此处验的是工作台后端候选，不代表预算或户型排序、自动咨询预约、Studio 页面或目标环境。

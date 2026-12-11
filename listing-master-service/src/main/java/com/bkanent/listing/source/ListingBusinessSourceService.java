@@ -102,6 +102,19 @@ public class ListingBusinessSourceService {
         return item;
     }
 
+    public List<ListingSourceVersionRef> findWorkflowCaseAlternatives(ListingMarketingCandidateCheckInput input) {
+        if (input == null || !"COMPLETED_CASE".equals(input.marketingUse())) {
+            throw ListingBusinessApiException.invalidArgument();
+        }
+        var scope = requireTradeWorkflowScope();
+        if (!(source instanceof LegacyLocalListingSourceAdapter local)) {
+            throw ListingBusinessApiException.dependencyUnavailable();
+        }
+        var result = call(() -> local.caseAlternatives(input, scope));
+        if (!scope.equals(requireTradeWorkflowScope())) throw ListingBusinessApiException.authenticationRequired();
+        return result;
+    }
+
     private static ListingAccessScope requireTradeWorkflowScope() {
         var lease = A2aCredentialContext.required();
         // 只接受本次委派的本人房源读权，且发起人同时持本人营销草稿权；不吃全量或旧经纪号回退。

@@ -14,7 +14,34 @@ class PackagedListingSourceLedger {
                 args[0].startsWith("jdbc:mysql:") ? "bk_sale_listing_reader" : "sa",
                 args[0].startsWith("jdbc:mysql:") ? System.getenv("BK_SALE_LISTING_MYSQL_READ_PW") : "")) {
             db.setReadOnly(true);
-            exact(db, 1, "SELECT COUNT(*) FROM listing_info");
+            var alternatives = report.stream().filter(line -> line.startsWith("PACKAGED_CASE_ALTERNATIVES_CURRENT_SCOPE_OK "))
+                    .findFirst().map(line -> line.split(" ")).orElse(null);
+            exact(db, alternatives == null ? 1 : 5, "SELECT COUNT(*) FROM listing_info");
+            if (alternatives != null) {
+                exact(db, 0, "SELECT COUNT(*) FROM listing_viewing_appointment");
+                exact(db, 0, "SELECT COUNT(*) FROM listing_temporary_viewing_appointment");
+                // 同区候选必须是已核验的新房，异区对照也真实在售，不能靠过滤后的假夹具。
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM listing_info c JOIN listing_info src ON src.id=?
+                        WHERE c.id=? AND c.id<>src.id AND c.status='ON_SALE' AND c.district_code=src.district_code
+                          AND c.version=2 AND c.owner_user_id=103
+                        """, id, Long.parseLong(alternatives[1]));
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM listing_info c JOIN listing_info src ON src.id=?
+                        WHERE c.id=? AND c.status='ON_SALE' AND c.district_code<>src.district_code
+                          AND c.version=1 AND c.owner_user_id=103
+                        """, id, Long.parseLong(alternatives[2]));
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM listing_info c JOIN listing_info src ON src.id=?
+                        WHERE c.id=? AND c.status='ON_SALE' AND c.district_code=src.district_code
+                          AND c.version=1 AND c.owner_user_id=105
+                        """, id, Long.parseLong(alternatives[3]));
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM listing_info c JOIN listing_info src ON src.id=?
+                        WHERE c.id=? AND c.status='PENDING_REVIEW' AND c.district_code=src.district_code
+                          AND c.version=0 AND c.owner_user_id=103
+                        """, id, Long.parseLong(alternatives[4]));
+            }
             // 登记、批准与调价必须指向同一房源，批准回执不能被后续调价改写。
             exact(db, 1, """
                     SELECT COUNT(*) FROM listing_info l

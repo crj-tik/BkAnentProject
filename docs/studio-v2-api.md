@@ -303,3 +303,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 `POST /marketing/publication/channels/{accountId}/trade-cases/enqueue` 接收当前经办人明确确认的 `{requestId,confirmFirstSend:true,expectedBindingVersion,decisionId,target:{draftId,packetId,revision,previewSha256}}`。不传正文、图片、房源、过户材料、许可或渠道结果。准备回执只验证资格，并不发送；在售旧稿批准也不适用。案例使用独立终审和站内独立审核员登记的两份现行许可。服务端按原决定在站内重查，不接受客户端指定许可或伪造证据，不依赖外部用权系统。MQ 未启用或权利台账不可用时不调用队列。
 
 只有 Broker 确认后才返回 HTTP 200、业务 `success:true`、`status:ENQUEUED`、`receiptId`、`queueMessageKey`；`externalPublished` 始终为 `false`。不需要小红书登录或扫码。代理确认不明时返回 HTTP 409、`success:false`、`QUEUE_OUTCOME_UNKNOWN` 与原消息键，界面标「结果待核对」，不得换请求号或触发自动重发。本人原确认可读回同一回执；换请求号不能绕过同一案例/账号的投递占用。目标环境的专项权限、页面和任何实际外部发布另验。
+
+### 本人成交案例的同区替代候选
+
+`POST /agent/supervisor/marketing-trade-drafts/{draftId}/case-alternatives`。请求仅含 `sessionId`、`requestId`、`revision`、`contentDigest`。要求当次用户拥有会话、本人成交稿和相应 Listing 权限。地区从当前可核实的已办结来源取得，不从页面或历史快照提供。
+
+成功结果含 `draftId`、`revision`、`items`（最多十条 `listingRef`、`expectedRevision`），无匹配候选则 `items: []`。只返回引用，不复用案例作原房可售资格。查看新房或发起咨询/预约，仍须调用该房的正常入口实时核验。无页面实现或对外入口。

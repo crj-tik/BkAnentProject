@@ -245,7 +245,8 @@ if len(sys.argv) > 11:
     assert verify_identity(70002, edited["name"], buyer, 2) == new_proof
     pathlib.Path(sys.argv[11]).write_text(json.dumps({
         "collaborationId": inv["collaborationId"], "seller": seller_proof["attestationId"],
-        "expectedProfileCount": 3 if appointment else 2,
+        "expectedProfileCount": 3 if appointment or pathlib.Path(sys.argv[4]).with_name("case-alternatives-enabled").is_file() else 2,
+        "caseAlternativesProbe": pathlib.Path(sys.argv[4]).with_name("case-alternatives-enabled").is_file(),
         "buyerBefore": buyer_proof["attestationId"], "buyerAfter": new_proof["attestationId"]}))
     print("PACKAGED_NATIVE_CUSTOMER_IDENTITY_CHANGED_OK", flush=True)
 request("POST", buyer_path, buyer_cmd, owner, 403)
@@ -355,6 +356,11 @@ history = request("GET", draft_path + "/from-sale/" + origin["contentId"] + "/re
 assert len(history["items"]) == 1 and history["items"][0]["draftId"] == converted["draftId"]
 origin_marker = "PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK" if live_sale else "PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK"
 print(origin_marker, converted["draftId"], origin["contentId"], flush=True)
+
+if pathlib.Path(sys.argv[4]).with_name("case-alternatives-enabled").is_file():
+    from packaged_case_alternatives_probe import verify
+    verify(request, owner, reviewer, foreign, buyer, converted, registration)
+
 
 
 if len(sys.argv) > 6:

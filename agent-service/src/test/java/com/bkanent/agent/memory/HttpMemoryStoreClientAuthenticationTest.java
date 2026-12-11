@@ -1,9 +1,11 @@
 package com.bkanent.agent.memory;
 
 import com.bkanent.agent.config.MemoryServiceProperties;
+import com.bkanent.agent.security.AgentPrincipalException;
 import com.bkanent.agent.security.AgentRagCredentialLeaseStore;
 import com.bkanent.common.rag.*;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
@@ -28,6 +30,26 @@ class HttpMemoryStoreClientAuthenticationTest {
         assertThat(client.getSessionMemory("session")).isEmpty();
         verify(credentials, times(2)).credentials("7"); server.verify();
     }
+    @Test void refusedSessionIsNotTreatedAsMissingDataOrAnUpstreamCrash() {
+        var credentials = mock(AgentRagCredentialLeaseStore.class);
+        when(credentials.currentUserId()).thenReturn("7");
+        when(credentials.credentials("7")).thenReturn(new RagCredentialContext("user-token"));
+        var builder = RestClient.builder().defaultStatusHandler(status -> status.isError(), (request, response) -> {
+            throw new IllegalStateException("upstream error");
+        });
+        var server = MockRestServiceServer.bindTo(builder).build();
+        var properties = new MemoryServiceProperties();
+        properties.setBaseUrl("http://memory.test");
+        var client = new HttpMemoryStoreClient(builder, properties, credentials);
+        server.expect(requestTo(org.hamcrest.Matchers.containsString("sessionId=not-mine")))
+                .andRespond(withStatus(HttpStatus.FORBIDDEN));
+        server.expect(requestTo(org.hamcrest.Matchers.containsString("sessionId=unavailable")))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+        assertThatThrownBy(() -> client.getSessionMemory("not-mine")).isInstanceOf(AgentPrincipalException.class);
+        assertThatThrownBy(() -> client.getSessionMemory("unavailable")).isInstanceOf(IllegalStateException.class);
+        server.verify();
+    }
+
     @Test void exactArtifactLookupSendsAllThreeReferencesWithOwnerAndDistinguishesMissing() {
         var credentials = mock(AgentRagCredentialLeaseStore.class);
         when(credentials.currentUserId()).thenReturn("7");

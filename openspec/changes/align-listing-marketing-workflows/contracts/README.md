@@ -235,3 +235,9 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 `marketing.publish.prepare@1.0` 在 MQ 模式仍需原发布权限和显式确认；`PublicationPlan.deliveryMode=ROCKETMQ` 属于冻结快照，不得改成直接渠道投递。代理确认后返回 `PublicationReceipt.status=ENQUEUED`，`queueMessageKey` 即确切尝试 ID；绝不返回外部帖子 ID。入队结果未知返回 `PUBLICATION_QUEUE_OUTCOME_UNKNOWN` 和相同键供核实，不复用小红书人工纠正操作。
 
 消息发到服务端配置的 RocketMQ 主题（标签 `PUBLICATION_REQUESTED`），键为 `queueMessageKey`。JSON 仅含类型/模式版本、消息键、回执、部门及内部目标账号与绑定、计划及摘要、审核编号、确切稿件引用、图版引用和按同顺序排列的 `reviewedImageSha256s`；其值是审核冻结 PNG 的字节摘要，不是 `images[].contentHash` 所指的源图摘要。入队前须读回并核对所有冻结 PNG，缺失、替换、乱序、源图或冒充实拍不入队。不含私聊、登录凭据、素材字节或可由请求方指定的链接。下游消费者将来须据此重新核验、按消息键去重；Broker 接收不代表下游已处理。成交案例消息使用 `CASE_PUBLICATION_REQUESTED`，`caseRef.previewSha256` 是该确切案例包的带标 PNG 摘要，`image.contentHash` 为不同的源图摘要；案例的独立核权与终审不变。已有入队回执和旧消息不回写，不以本次新字段反推历史消息已经做过字节复核。
+
+### 已成交案例的同区替代候选（内部工作台）
+
+`listing.marketing.case-alternatives.read@1.0` 独立于原 `listing.snapshot.read` 和交易来源点核。Supervisor 仅接本人会话、成交案例稿件 ID、当前修订及正文摘要；通过 Marketing 向当前稿取得确切 Listing 引用和办结依据。Listing 按此项当次授权重新核实办结事实，并只从核实通过的房源行取行政区，不接收上游传入的地区、旧候选或成交价。
+
+结果只返回当前独立候选的 `listingRef` 和 `expectedRevision`，最多十条，排除原房、其他已办结/签约获批、无当前访问权、非在售或无有效报价的房源。无候选返回空数组，不能回退到原案例房；锚点过时或无权失败，不接受历史授权。该动作不排名、不代填预算、不登记咨询或预约，也不开放外部读者入口。

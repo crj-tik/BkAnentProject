@@ -533,6 +533,37 @@ class A2aWorkflowContractTest {
     }
 
     @Test
+    void caseAlternativesRejectOldCaseAndDuplicateCandidateAtAnyRevision() {
+        String action = "listing.marketing.case-alternatives.read";
+        var request = example("listingRequest").put("action", action);
+        var exact = request.putObject("payload").put("expectedListingVersion", "listing-v1")
+                .put("expectedBasisRef", "transfer-completion:" + "a".repeat(64));
+        exact.putObject("listingRef").put("sourceSystem", "legacy-local").put("sourceId", "11");
+        CONTRACTS.validateRequest(LISTING, action, VERSION, request);
+        exact.put("districtCode", "other");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(LISTING, action, VERSION, request));
+        exact.remove("districtCode");
+
+        var reply = example("listingResult").put("action", action).put("inReplyTo", request.path("messageId").textValue())
+                .put("workflowId", request.path("workflowId").textValue());
+        var view = reply.putObject("payload").put("status", "AVAILABLE");
+        view.set("case", exact.deepCopy());
+        var candidates = view.putArray("items");
+        CONTRACTS.validateResponse(LISTING, action, VERSION, request, reply);
+        var candidate = candidates.addObject().put("expectedRevision", "listing-v1");
+        var ref = candidate.putObject("listingRef").put("sourceSystem", "legacy-local").put("sourceId", "12");
+        CONTRACTS.validateResponse(LISTING, action, VERSION, request, reply);
+        ref.put("sourceId", "11");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, action, VERSION, request, reply));
+        ref.put("sourceId", "12");
+        candidates.add(candidate.deepCopy().put("expectedRevision", "listing-v2"));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, action, VERSION, request, reply));
+        candidates.remove(1);
+        ((ObjectNode) view.path("case")).put("expectedBasisRef", "transfer-completion:" + "b".repeat(64));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(LISTING, action, VERSION, request, reply));
+    }
+
+    @Test
     void explicitConversionSubmitCorrelatesBothRevisionsWithoutReturningApproval() {
         String action = "marketing.trade-draft.sale-conversion.submit";
         var request = example("draftRequest").put("action", action);

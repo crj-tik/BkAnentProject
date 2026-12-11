@@ -56,6 +56,7 @@ public class SupervisedWorkflowTransport {
     private static final String TRADE_SALE_PENDING = "marketing.trade-draft.sale-conversions.read-with-pending";
     private static final String TRADE_SALE_CONVERSIONS = "marketing.trade-draft.sale-conversions.read";
     private static final String TRADE_LISTING_CHECK = "listing.marketing.trade-source.check";
+    private static final String CASE_ALTERNATIVES = "listing.marketing.case-alternatives.read";
     public static final String DRAFT_REFRESH_IMAGES = "marketing.draft.refresh-images";
     public static final String DRAFT_REPLACE_IMAGES = "marketing.draft.replace-images";
     public static final String DRAFT_SUBMIT_LICENSED_IMAGES = "marketing.draft.submit-with-licensed-images";
@@ -119,6 +120,14 @@ public class SupervisedWorkflowTransport {
      * 该结果不是可跨请求重用的写入凭据，不能触发送审或批准。
      */
     public JsonNode checkTradeDraftSource(String draftId, long revision, String digest) {
+        return readTradeListing(draftId, revision, digest, false);
+    }
+
+    public JsonNode findCaseAlternatives(String draftId, long revision, String digest) {
+        return readTradeListing(draftId, revision, digest, true);
+    }
+
+    private JsonNode readTradeListing(String draftId, long revision, String digest, boolean alternatives) {
         var entry = AgentAuthorizationScope.current();
         if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         entry.requireRunAssociation();
@@ -129,8 +138,21 @@ public class SupervisedWorkflowTransport {
         String run = session.context().runId();
         String context = session.context().sessionId();
         var prepared = readCurrentTradeDraft(run, context, request);
+        var source = prepared.path("source");
+        JsonNode listingInput = source;
+        if (alternatives) {
+            // 草稿标识只用于核查本人的确切案例，不信客户端的房源、区域或旧成交价。
+            if (!"COMPLETED_CASE".equals(source.path("marketingUse").textValue())) {
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            }
+            var exact = mapper.createObjectNode();
+            for (String field : List.of("listingRef", "expectedListingVersion", "expectedBasisRef")) {
+                exact.set(field, source.path(field));
+            }
+            listingInput = exact;
+        }
         var authority = exchange(LISTING, "listing.read", UUID.randomUUID().toString(), context,
-                tradeRequest(run, LISTING, TRADE_LISTING_CHECK, prepared.path("source")));
+                tradeRequest(run, LISTING, alternatives ? CASE_ALTERNATIVES : TRADE_LISTING_CHECK, listingInput));
         requireTradeSuccess(authority);
         if (!"AVAILABLE".equals(authority.at("/payload/status").textValue())) {
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
@@ -138,7 +160,7 @@ public class SupervisedWorkflowTransport {
         if (!prepared.equals(readCurrentTradeDraft(run, context, request))) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
-        return authority.at("/payload/source").deepCopy();
+        return authority.at(alternatives ? "/payload/items" : "/payload/source").deepCopy();
     }
 
     public JsonNode readTradePendingReview(String draftId, long revision, String digest) {
@@ -383,7 +405,7 @@ public class SupervisedWorkflowTransport {
     }
 
     private Route requireRoute(String target, String action, String kind, String operation) {
-        if (LISTING.equals(target) && ("listing.snapshot.read".equals(action) || TRADE_LISTING_CHECK.equals(action)) && "REQUEST".equals(kind)
+        if (LISTING.equals(target) && ("listing.snapshot.read".equals(action) || TRADE_LISTING_CHECK.equals(action) || CASE_ALTERNATIVES.equals(action)) && "REQUEST".equals(kind)
                 && "listing.read".equals(operation)) {
             return new Route(listingUri, "listing-master-service");
         }

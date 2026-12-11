@@ -16,6 +16,9 @@ class PackagedCustomerIdentityLedger {
             int profiles = evidence.path("expectedProfileCount").asInt(2);
             if (profiles != 2 && profiles != 3) throw new AssertionError("隔离档案数量无效");
             exact(db, profiles, "SELECT COUNT(*) FROM customer_profile");
+            if (evidence.path("caseAlternativesProbe").asBoolean(false)) {
+                exact(db, 0, "SELECT COUNT(*) FROM customer_listing_inquiry");
+            }
             exact(db, 2, "SELECT COUNT(*) FROM customer_identity_attestation");
             exact(db, 1, "SELECT COUNT(*) FROM customer_identity_attestation_history");
             exact(db, 1, """

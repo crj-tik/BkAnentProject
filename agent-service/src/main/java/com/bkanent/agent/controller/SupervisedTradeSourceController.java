@@ -33,7 +33,7 @@ public final class SupervisedTradeSourceController {
     private static final String REVIEW = "marketing.draft.review.own";
     private static final String ID = "^mtd-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$";
     private static final String PACKET = "^mtp-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$";
-    private enum Query { SOURCE, TEXT_REVIEW, IMAGE_REVIEW }
+    private enum Query { SOURCE, CASE_ALTERNATIVES, TEXT_REVIEW, IMAGE_REVIEW }
 
     private final SupervisedWorkflowTransport transport;
     private final AgentExecutionBindingCoordinator execution;
@@ -60,6 +60,12 @@ public final class SupervisedTradeSourceController {
         return query(request, draftId, raw, Query.SOURCE);
     }
 
+    @PostMapping(value = "/{draftId}/case-alternatives", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<Map<String, Object>>> caseAlternatives(HttpServletRequest request,
+            @PathVariable(name = "draftId") String draftId, @RequestBody byte[] raw) throws IOException {
+        return query(request, draftId, raw, Query.CASE_ALTERNATIVES);
+    }
+
     @PostMapping(value = "/{draftId}/pending-review-check", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<ApiResponse<Map<String, Object>>> pendingReview(HttpServletRequest request,
             @PathVariable(name = "draftId") String draftId, @RequestBody byte[] raw) throws IOException {
@@ -74,7 +80,7 @@ public final class SupervisedTradeSourceController {
 
     private ResponseEntity<ApiResponse<Map<String, Object>>> query(HttpServletRequest request, String draftId,
                                                                     byte[] raw, Query kind) throws IOException {
-        boolean pending = kind != Query.SOURCE;
+        boolean pending = kind == Query.TEXT_REVIEW || kind == Query.IMAGE_REVIEW;
         boolean image = kind == Query.IMAGE_REVIEW;
         var entry = AgentAuthorizationScope.fromRequest(request);
         var actor = entry.requireActor(null);
@@ -110,6 +116,7 @@ public final class SupervisedTradeSourceController {
             case IMAGE_REVIEW -> "READ_TRADE_PENDING_IMAGE_REVIEW";
             case TEXT_REVIEW -> "READ_TRADE_PENDING_REVIEW";
             case SOURCE -> "CHECK_TRADE_SOURCE";
+            case CASE_ALTERNATIVES -> "READ_CASE_ALTERNATIVES";
         }).put("draftId", draftId).put("revision", revision).put("contentDigest", digest);
         String run = (pending ? "trade-review-read-" : "trade-source-") + UUID.randomUUID();
         Map<String, Object> result;
@@ -129,8 +136,13 @@ public final class SupervisedTradeSourceController {
             entry.session().requirePermission(REVIEW);
         } else {
             execution.bindSupervisedDraft(actor, run, session, id, bound, WRITE);
-            transport.checkTradeDraftSource(draftId, revision, digest);
-            result = Map.of("draftId", draftId, "revision", revision, "status", "SOURCE_VERIFIED");
+            if (kind == Query.CASE_ALTERNATIVES) {
+                var items = transport.findCaseAlternatives(draftId, revision, digest);
+                result = Map.of("draftId", draftId, "revision", revision, "items", items);
+            } else {
+                transport.checkTradeDraftSource(draftId, revision, digest);
+                result = Map.of("draftId", draftId, "revision", revision, "status", "SOURCE_VERIFIED");
+            }
         }
         entry.session().requirePermission(WRITE);
         entry.session().requirePermission(READ);

@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.listing.ListingBusinessSearchRequest;
 import com.bkanent.common.listing.ListingMarketingCandidatePage;
+import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
 import com.bkanent.common.listing.ListingDataMode;
 import com.bkanent.common.listing.ListingRef;
 import com.bkanent.common.listing.ListingSnapshotBatchReadItem;
@@ -12,6 +13,7 @@ import com.bkanent.common.listing.ListingSnapshotCheckRequest;
 import com.bkanent.common.listing.ListingSnapshotBatchReadRequest;
 import com.bkanent.common.listing.ListingSourceSnapshot;
 import com.bkanent.common.listing.ListingSourceStatus;
+import com.bkanent.common.listing.ListingSourceVersionRef;
 import com.bkanent.common.listing.ListingSnapshotFacts;
 import com.bkanent.listing.converter.ListingConverter;
 import com.bkanent.listing.entity.ListingEntity;
@@ -110,6 +112,39 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
         boolean completed = "COMPLETED_CASE".equals(use);
         var rows = selectTradeMarketing(completed, null, 1, scope, id, Set.of(), Set.of());
         return rows.isEmpty() ? null : toTradeCandidate(completed, rows.get(0));
+    }
+
+    List<ListingSourceVersionRef> caseAlternatives(ListingMarketingCandidateCheckInput input, ListingAccessScope scope) {
+        Long id = localId(input.listingRef());
+        if (id == null) return null;
+        var cases = selectTradeMarketing(true, null, 1, scope, id, Set.of(), Set.of());
+        if (cases.isEmpty()) return null;
+        var row = cases.get(0);
+        var exact = toTradeCandidate(true, row);
+        if (!input.expectedListingVersion().equals(exact.listingVersion()) || !input.expectedBasisRef().equals(exact.basisRef())) {
+            throw ListingBusinessApiException.sourceVersionConflict();
+        }
+        // 同区只从当前已办结房源的权威行取；不向上游返回案例地区、价格或材料。
+        String district = row.districtCode();
+        List<ListingSourceVersionRef> candidates = List.of();
+        if (district != null && district.matches("[A-Za-z0-9_-]{1,32}")) {
+            var query = new LambdaQueryWrapper<ListingEntity>()
+                    .select(ListingEntity::getId, ListingEntity::getVersion)
+                    .eq(ListingEntity::getDeleted, 0).ge(ListingEntity::getVersion, 0)
+                    .eq(ListingEntity::getDistrictCode, district).ne(ListingEntity::getId, id)
+                    .and(price -> price.gt(ListingEntity::getAskingPriceYuan, 0)
+                            .or(legacy -> legacy.isNull(ListingEntity::getAskingPriceYuan)
+                                    .gt(ListingEntity::getTotalPrice, 0)));
+            requireForSaleMarketingScope(query, scope);
+            candidates = select(query.orderByAsc(ListingEntity::getId).last("limit 10")).stream()
+                    .map(candidate -> new ListingSourceVersionRef(new ListingRef(SOURCE, String.valueOf(candidate.getId())),
+                            "listing-v" + candidate.getVersion())).toList();
+        }
+        // 候选查询期间案例换版、改区或失效，只能要求重查，不能沿旧锚点推荐。
+        if (!cases.equals(selectTradeMarketing(true, null, 1, scope, id, Set.of(), Set.of()))) {
+            throw ListingBusinessApiException.sourceVersionConflict();
+        }
+        return candidates;
     }
 
     private List<ListingMapper.TradeCandidate> selectTradeMarketing(boolean completed, Long after, int limit,
