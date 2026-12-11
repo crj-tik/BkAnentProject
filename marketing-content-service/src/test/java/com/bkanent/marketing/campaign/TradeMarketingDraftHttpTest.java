@@ -78,10 +78,12 @@ class TradeMarketingDraftHttpTest {
     private LocalJourneyReviewedImages previewFixture;
     private LocalJourneyReviewedImages.TestObjectSource objectSource;
     private AtomicInteger sourceReads;
-    private JdbcDataSource database;
+    private javax.sql.DataSource database;
+    private boolean nativeGroupProbe;
     private JdbcTemplate jdbc;
     private MockMvc mvc;
     private TradeMarketingDraftService tradeService;
+    private TradeMarketingImageCandidateService groupService;
     private TradeMarketingImageFindingService findingService;
     private static final String CASE_BODY = "/marketing/publication/channels/7/rights/trade-case-body";
     private static final String CASE_MQ = "/marketing/publication/channels/7/trade-cases/enqueue";
@@ -106,17 +108,38 @@ class TradeMarketingDraftHttpTest {
     @BeforeEach
     void setUp() throws Exception {
         authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-        database = new JdbcDataSource();
-        database.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
-        database.setUser("sa");
+        String nativePort = System.getenv("BK_CASE_GROUP_TEST_PORT");
+        nativeGroupProbe = nativePort != null && !nativePort.isBlank();
+        if (nativeGroupProbe) {
+            // 只可连接专用临时实例，不能把默认测试投向现有业务库。
+            int port = Integer.parseInt(nativePort);
+            assertTrue(port > 1024 && port <= 65535);
+            var nativeDataSource = new com.mysql.cj.jdbc.MysqlDataSource();
+            nativeDataSource.setURL("jdbc:mysql://127.0.0.1:" + port
+                    + "/bk_marketing?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC"
+                    + "&forceConnectionTimeZoneToSession=true");
+            nativeDataSource.setUser("bk_case_group_probe");
+            nativeDataSource.setPassword(java.util.Objects.requireNonNull(System.getenv("BK_CASE_GROUP_TEST_SECRET")));
+            database = nativeDataSource;
+        } else {
+            var h2 = new JdbcDataSource();
+            h2.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
+            h2.setUser("sa");
+            database = h2;
+        }
         jdbc = new JdbcTemplate(database);
-        for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
+        if (nativeGroupProbe) {
+            for (String table : List.of("marketing_trade_draft", "marketing_campaign_account",
+                    "marketing_trade_image_group_evidence")) assertEquals(0, count(table));
+        }
+        if (!nativeGroupProbe) for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
                 "20261209_marketing_trade_draft_decision.sql", "20261210_marketing_trade_draft_return_reason.sql",
                 "20261204_marketing_draft_image_candidates.sql",
                 "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
                 "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql", "20261209_marketing_trade_image_finding.sql", "20261209_marketing_trade_draft_correction.sql",
-                "20261210_marketing_trade_image_internal_confirmation.sql")) {
+                "20261210_marketing_trade_image_internal_confirmation.sql",
+                "20261212_marketing_trade_image_group_evidence.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -140,6 +163,7 @@ class TradeMarketingDraftHttpTest {
             return objectSource.read(key);
         });
         var imageService = new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database), renderer);
+        groupService = imageService;
         findingService = new TradeMarketingImageFindingService(jdbc, imageService, new DataSourceTransactionManager(database));
         var manager = new DataSourceTransactionManager(database);
         caseTransactions = new org.springframework.transaction.support.TransactionTemplate(manager);
@@ -180,7 +204,7 @@ class TradeMarketingDraftHttpTest {
     }
 
     @AfterEach
-    void close() { if (jdbc != null) jdbc.execute("SHUTDOWN"); }
+    void close() { if (jdbc != null && !nativeGroupProbe) jdbc.execute("SHUTDOWN"); }
 
     @Test
     void scopedShowcaseAndCompletedCaseArePrivateDraftVersionsWithoutLegacyApproval() throws Exception {
@@ -1132,6 +1156,92 @@ class TradeMarketingDraftHttpTest {
         assertThrows(IllegalArgumentException.class, () -> CaseImageGroupContract.readEvidence(bytes, digest,
                 List.of(shownSecond.labeledPng(), shownFirst.labeledPng()), json));
 
+        var selected = List.of(groupSelection(a), groupSelection(b));
+        var input = new TradeMarketingImageCandidateService.GroupRequest("group-exact", 1, scope.contentDigest(), selected);
+        var reordered = new TradeMarketingImageCandidateService.GroupRequest("group-exact", 1,
+                scope.contentDigest(), List.of(selected.get(1), selected.get(0)));
+        for (var invalid : List.of(List.of(selected.get(0)), List.of(selected.get(0), selected.get(0)))) {
+            assertEquals(AuthzErrorCode.INVALID_ARGUMENT, assertThrows(AuthzException.class, () -> freezeGroup(id,
+                    new TradeMarketingImageCandidateService.GroupRequest("group-invalid-selection", 1,
+                            scope.contentDigest(), invalid))).code());
+        }
+        var wrongPreview = new TradeMarketingImageCandidateService.GroupRequest("group-wrong-preview", 1,
+                scope.contentDigest(), List.of(selected.get(0), groupSelection(versions.get(1))));
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT, assertThrows(AuthzException.class,
+                () -> freezeGroup(id, wrongPreview)).code());
+        var normalSource = objectSource;
+        objectSource = key -> {
+            if (key.endsWith("/" + alternateUuid + "/v1.png")) throw new IOException("second synthetic image unavailable");
+            return normalSource.read(key);
+        };
+        assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, assertThrows(AuthzException.class,
+                () -> freezeGroup(id, input)).code());
+        assertEquals(0, count("marketing_trade_image_group_evidence"));
+
+        objectSource = key -> {
+            if (key.endsWith("/" + alternateUuid + "/v1.png")) {
+                jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?",
+                        a.imageUuid());
+            }
+            return normalSource.read(key);
+        };
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT, assertThrows(AuthzException.class,
+                () -> freezeGroup(id, input)).code());
+        assertEquals(0, count("marketing_trade_image_group_evidence"));
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", a.imageUuid());
+
+        // 两个相同请求都进入实际渲染再同时释放，只能写入一份证据。
+        var bothRendering = new CountDownLatch(2);
+        var releaseRendering = new CountDownLatch(1);
+        objectSource = key -> {
+            if (!key.endsWith("/" + alternateUuid + "/v1.png")) {
+                bothRendering.countDown();
+                try {
+                    if (!releaseRendering.await(5, TimeUnit.SECONDS)) throw new IOException("render wait expired");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(interrupted);
+                }
+            }
+            return normalSource.read(key);
+        };
+        TradeMarketingImageCandidateService.GroupReceipt frozen;
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var one = pool.submit(() -> freezeGroup(id, input));
+            var two = pool.submit(() -> freezeGroup(id, input));
+            assertTrue(bothRendering.await(5, TimeUnit.SECONDS));
+            releaseRendering.countDown();
+            frozen = one.get(10, TimeUnit.SECONDS);
+            assertEquals(frozen, two.get(10, TimeUnit.SECONDS));
+        } finally {
+            releaseRendering.countDown();
+            pool.shutdownNow();
+            objectSource = normalSource;
+        }
+        String group = frozen.groupId();
+        assertEquals(digest, frozen.groupHash());
+        assertEquals(selected, frozen.images());
+        assertEquals("FROZEN_BEFORE_REVIEW", frozen.status());
+        assertFalse(frozen.publishable());
+        assertEquals(1, count("marketing_trade_image_group_evidence"));
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT, assertThrows(AuthzException.class,
+                () -> freezeGroup(id, reordered)).code());
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT, assertThrows(AuthzException.class, () -> freezeGroup(id,
+                new TradeMarketingImageCandidateService.GroupRequest("group-same-contents-new-key", 1,
+                        scope.contentDigest(), selected))).code());
+        var reverse = freezeGroup(id, new TradeMarketingImageCandidateService.GroupRequest("group-distinct-order", 1,
+                scope.contentDigest(), reordered.images()));
+        assertNotEquals(group, reverse.groupId());
+        assertNotEquals(digest, reverse.groupHash());
+        assertEquals(2, count("marketing_trade_image_group_evidence"));
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED, assertThrows(AuthzException.class,
+                () -> readGroup(id, group, "43", OPS)).code());
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED, assertThrows(AuthzException.class, () -> readGroup(
+                otherDraft.path("draftId").asText(), group, "42", OPS)).code());
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED, assertThrows(AuthzException.class,
+                () -> readGroup(id, group, "42", List.of("listing.read"))).code());
+
         var updated = saved(post(body("ordered-new-revision", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
         assertEquals(2, updated.path("revision").asInt());
         mvc.perform(signed(HttpMethod.GET, previewPath(id, first), "", "42", OPS)).andExpect(status().isConflict());
@@ -1142,6 +1252,34 @@ class TradeMarketingDraftHttpTest {
                 CaseImageGroupContract.prepare(newScope, scope, List.of(a, b), trusted));
         assertEquals(proposed, CaseImageGroupContract.readEvidence(bytes, digest,
                 List.of(shownFirst.labeledPng(), shownSecond.labeledPng()), json));
+
+        objectSource = key -> { throw new IOException("no rerender for historical evidence"); };
+        assertEquals(frozen, readGroup(id, group, "42", OPS));
+        assertEquals(frozen, freezeGroup(id, input));
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT, assertThrows(AuthzException.class, () -> freezeGroup(id,
+                new TradeMarketingImageCandidateService.GroupRequest("group-old-as-new", 1,
+                        scope.contentDigest(), selected))).code());
+        try (var signed = groupScope(HttpMethod.GET, "", "42", OPS)) {
+            var refreshedService = new TradeMarketingImageCandidateService(new JdbcTemplate(database), tradeService,
+                    new DataSourceTransactionManager(database), null);
+            TradeMarketingImageCandidateService.GroupReceipt reread =
+                    ReflectionTestUtils.invokeMethod(refreshedService, "readImageGroup", id, group);
+            assertEquals(frozen, reread);
+            TradeMarketingImageCandidateService.Preview readA =
+                    ReflectionTestUtils.invokeMethod(refreshedService, "readImageGroupPreview", id, group, 1);
+            TradeMarketingImageCandidateService.Preview readB =
+                    ReflectionTestUtils.invokeMethod(refreshedService, "readImageGroupPreview", id, group, 2);
+            assertArrayEquals(shownFirst.labeledPng(), readA.png());
+            assertArrayEquals(shownSecond.labeledPng(), readB.png());
+        }
+        jdbc.update("UPDATE marketing_trade_image_group_evidence SET preview_b_png=? WHERE group_id=?",
+                shownFirst.labeledPng(), group);
+        assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, assertThrows(AuthzException.class,
+                () -> readGroup(id, group, "42", OPS)).code());
+        jdbc.update("UPDATE marketing_trade_image_group_evidence SET preview_b_png=? WHERE group_id=?",
+                shownSecond.labeledPng(), group);
+        assertEquals(frozen, readGroup(id, group, "42", OPS));
+        assertEquals(2, count("marketing_trade_image_group_evidence"));
 
         assertEquals(0, count("marketing_trade_image_review_packet"));
         assertEquals(0, count("marketing_trade_image_finding"));
@@ -1162,6 +1300,35 @@ class TradeMarketingDraftHttpTest {
                 "00000000-0000-0000-0001-000000000002", 2, "a".repeat(64), "2".repeat(64));
         assertEquals("dfb2fd38fd9d204ef409931bc396dacc67a9b64d42e3629f58e9c43eb2314582",
                 CaseImageGroupContract.digest(new CaseImageGroupContract.Manifest(scope, List.of(a, b))));
+    }
+
+    private static TradeMarketingImageCandidateService.GroupImage groupSelection(CaseImageGroupContract.Image image) {
+        return new TradeMarketingImageCandidateService.GroupImage(image.candidateId(), image.imageUuid(),
+                image.imageVersion(), image.imageHash(), image.previewSha256());
+    }
+
+    private TradeMarketingImageCandidateService.GroupReceipt freezeGroup(
+            String id, TradeMarketingImageCandidateService.GroupRequest input) throws Exception {
+        try (var signed = groupScope(HttpMethod.POST, json.writeValueAsString(input), "42", OPS)) {
+            return ReflectionTestUtils.invokeMethod(groupService, "freezeImageGroup", id, input);
+        }
+    }
+
+    private TradeMarketingImageCandidateService.GroupReceipt readGroup(String id, String group, String actor,
+                                                                       List<String> ops) {
+        try (var signed = groupScope(HttpMethod.GET, "", actor, ops)) {
+            return ReflectionTestUtils.invokeMethod(groupService, "readImageGroup", id, group);
+        }
+    }
+
+    private AuthzRequestScope.Scope groupScope(HttpMethod method, String body, String actor, List<String> ops) {
+        // 验证真签名上下文，但夹具路径不暴露为 HTTP 接口。
+        String path = "/marketing/_fixture/internal-case-image-group";
+        var request = signed(method, path, body, actor, ops).buildRequest(new org.springframework.mock.web.MockServletContext());
+        var binding = AuthzWireCodec.decodeBinding(request.getHeader(AuthzTransportHeaders.REQUEST_BINDING_HEADER));
+        var response = AuthzWireCodec.decodeResponse(request.getHeader(AuthzTransportHeaders.RESPONSE_HEADER));
+        return AuthzRequestScope.verifyAndOpen(response, binding, TOKEN, "marketing-content-service", method.name(),
+                path, null, body.getBytes(StandardCharsets.UTF_8), Map.of("issuer", authority.getPublic()), Instant.now());
     }
 
     private CaseImageGroupContract.VerifiedImage groupPreview(String id, JsonNode receipt) throws Exception {
@@ -1964,7 +2131,7 @@ class TradeMarketingDraftHttpTest {
     }
 
     private void caseAccounts(String owner) {
-        for (var file : List.of("20261026_marketing_campaign_lifecycle.sql", "20261204_campaign_department_authority.sql",
+        if (!nativeGroupProbe) for (var file : List.of("20261026_marketing_campaign_lifecycle.sql", "20261204_campaign_department_authority.sql",
                 "20261208_marketing_publication_pre_review_right.sql", "20261211_marketing_case_final_approval.sql",
                 "20261211_marketing_case_first_send_simulation.sql", "20261211_marketing_case_sim_login_wait.sql",
                 "20261211_marketing_case_sim_resend.sql", "20261204_marketing_publication_delivery.sql",

@@ -46,6 +46,7 @@ public class TradeMarketingImageCandidateService {
     private final TradeMarketingDraftService drafts;
     private final ReviewedImageArtifacts artifacts;
     private final TransactionTemplate tx;
+    private final TradeMarketingImageGroupLedger imageGroups;
 
     public TradeMarketingImageCandidateService(JdbcTemplate jdbc, TradeMarketingDraftService drafts,
                                                PlatformTransactionManager transactionManager, ReviewedImageArtifacts artifacts) {
@@ -53,6 +54,7 @@ public class TradeMarketingImageCandidateService {
         this.drafts = drafts;
         this.artifacts = artifacts;
         this.tx = new TransactionTemplate(transactionManager);
+        this.imageGroups = new TradeMarketingImageGroupLedger(jdbc);
     }
 
     public Receipt nominate(String id, Nomination input) {
@@ -134,6 +136,104 @@ public class TradeMarketingImageCandidateService {
             validateLocked(prepared, actor);
             return prepared.preview();
         }));
+    }
+
+    // 私有审前证据，不复用单图送审包、审核状态或发布资格。
+    GroupReceipt freezeImageGroup(String id, GroupRequest input) {
+        long actor = TradeMarketingDraftService.actor();
+        if (!matches(id, "mtd-" + UUID_PATTERN) || input == null || input.revision() < 1
+                || !matches(input.requestId(), "[A-Za-z0-9._:-]{1,96}")
+                || !matches(input.contentDigest(), "[a-f0-9]{64}") || input.images() == null
+                || input.images().size() != 2 || input.images().stream().anyMatch(image -> !validGroupImage(image))) {
+            throw invalid();
+        }
+        var a = input.images().get(0);
+        var b = input.images().get(1);
+        if (a.candidateId().equals(b.candidateId()) || a.imageUuid().equals(b.imageUuid())) throw invalid();
+        var prior = imageGroups.byRequest(actor, input.requestId());
+        if (prior != null) return groupReplay(id, input, actor, prior);
+
+        try {
+            var first = prepareGroupImage(id, input, a, actor);
+            var second = prepareGroupImage(id, input, b, actor);
+            if (!first.exact().equals(second.exact())) throw conflict();
+            // 第二张渲染期间成交依据可能失效，写入前复核共有的权威事实。
+            drafts.checkCandidate(first.exact());
+            var scope = new TradeMarketingImageGroupLedger.Scope(actor, id, input.revision(), input.contentDigest(),
+                    first.candidate().listingVersion(), first.candidate().basisRef());
+
+            return Objects.requireNonNull(tx.execute(status -> {
+                lockOwnerHead(id, actor);
+                var repeated = imageGroups.byRequest(actor, input.requestId());
+                if (repeated != null) return groupReplay(id, input, actor, repeated);
+                // 所有外部读取已完成；写锁按图片 UUID 顺序，与用户选图展示顺序无关。
+                for (var prepared : List.of(first, second).stream()
+                        .sorted(java.util.Comparator.comparing(value -> value.candidate().imageUuid())).toList()) {
+                    validateLockedAfterHead(prepared, actor, () -> TradeMarketingDraftService.ensureActor(actor));
+                }
+                var evidence = imageGroups.insert(input.requestId(), scope,
+                        new TradeMarketingImageGroupLedger.Entry(a, first.preview().png()),
+                        new TradeMarketingImageGroupLedger.Entry(b, second.preview().png()));
+                TradeMarketingDraftService.ensureActor(actor);
+                return evidence.receipt();
+            }));
+        } catch (AuthzException | RagException | DuplicateKeyException failure) {
+            var committed = imageGroups.byRequest(actor, input.requestId());
+            if (committed != null) return groupReplay(id, input, actor, committed);
+            if (failure instanceof DuplicateKeyException) throw conflict();
+            throw failure;
+        }
+    }
+
+    GroupReceipt readImageGroup(String id, String groupId) {
+        return ownedImageGroup(id, groupId).receipt();
+    }
+
+    Preview readImageGroupPreview(String id, String groupId, int position) {
+        if (position < 1 || position > 2) throw invalid();
+        var entry = ownedImageGroup(id, groupId).entries().get(position - 1);
+        return new Preview(entry.png(), entry.selection().previewSha256());
+    }
+
+    private TradeMarketingImageGroupLedger.Evidence ownedImageGroup(String id, String groupId) {
+        long actor = TradeMarketingDraftService.actor();
+        if (!matches(id, "mtd-" + UUID_PATTERN) || !matches(groupId, "mtg-" + UUID_PATTERN)) throw invalid();
+        var found = imageGroups.byId(actor, id, groupId);
+        if (found == null) throw denied();
+        TradeMarketingDraftService.ensureActor(actor);
+        return found;
+    }
+
+    private Prepared prepareGroupImage(String id, GroupRequest input, GroupImage selection, long actor) {
+        var candidate = read(id, selection.candidateId(), actor, () -> TradeMarketingDraftService.ensureActor(actor));
+        if (!matchesGroupImage(input, selection, candidate)) throw conflict();
+        var rendered = renderCurrent(id, selection.candidateId(), actor);
+        if (!candidate.equals(rendered.candidate()) || !selection.previewSha256().equals(rendered.preview().sha256())) {
+            throw conflict();
+        }
+        return rendered;
+    }
+
+    private static boolean validGroupImage(GroupImage image) {
+        return image != null && matches(image.candidateId(), "mti-" + UUID_PATTERN)
+                && matches(image.imageUuid(), UUID_PATTERN) && image.imageVersion() > 0
+                && matches(image.imageHash(), "[a-f0-9]{64}") && matches(image.previewSha256(), "[a-f0-9]{64}");
+    }
+
+    private static boolean matchesGroupImage(GroupRequest input, GroupImage selection, Receipt candidate) {
+        return "COMPLETED_CASE".equals(candidate.marketingUse()) && input.revision() == candidate.revision()
+                && input.contentDigest().equals(candidate.contentDigest()) && selection.imageUuid().equals(candidate.imageUuid())
+                && selection.imageVersion() == candidate.imageVersion() && selection.imageHash().equals(candidate.imageHash());
+    }
+
+    private static GroupReceipt groupReplay(String id, GroupRequest input, long actor,
+                                            TradeMarketingImageGroupLedger.Evidence previous) {
+        TradeMarketingDraftService.ensureActor(actor);
+        var receipt = previous.receipt();
+        // 原请求只回历史回执；不将旧组标记为当前版本，也不重新授予任何权限。
+        if (!id.equals(receipt.draftId()) || input.revision() != receipt.revision()
+                || !input.contentDigest().equals(receipt.contentDigest()) || !input.images().equals(receipt.images())) throw conflict();
+        return receipt;
     }
 
     public PacketReceipt submitPacket(String id, PacketRequest input) {
@@ -540,6 +640,16 @@ public class TradeMarketingImageCandidateService {
     }
 
     record SelectedImage(String imageUuid, long imageVersion, String imageHash) { }
+    public record GroupImage(String candidateId, String imageUuid, long imageVersion, String imageHash,
+                             String previewSha256) { }
+    public record GroupRequest(String requestId, long revision, String contentDigest, List<GroupImage> images) {
+        public GroupRequest {
+            if (images != null) images = java.util.Collections.unmodifiableList(new java.util.ArrayList<>(images));
+        }
+    }
+    public record GroupReceipt(String groupId, String draftId, long revision, String contentDigest,
+                               String listingVersion, String basisRef, String groupHash, Instant savedAt,
+                               List<GroupImage> images, String status, boolean publishable) { }
     public record Preview(byte[] png, String sha256) { }
     public record PacketRequest(String requestId, String candidateId, Long revision, String contentDigest, String previewSha256) { }
     public record PacketReceipt(String packetId, String candidateId, String draftId, long revision, String contentDigest,
