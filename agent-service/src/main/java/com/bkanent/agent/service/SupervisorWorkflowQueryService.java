@@ -6,12 +6,16 @@ import com.bkanent.agent.model.distributed.TaskArtifactView;
 import com.bkanent.agent.workflow.GraphCheckpointStore;
 import com.bkanent.agent.workflow.SupervisorWorkflowState;
 import com.bkanent.common.agent.ArtifactQueryResponse;
+import com.bkanent.common.agent.WorkflowStatus;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.Objects;
+import java.util.Set;
 
 @Service
 public class SupervisorWorkflowQueryService {
@@ -55,6 +59,28 @@ public class SupervisorWorkflowQueryService {
                 .flatMap(List::stream)
                 .map(this::toView)
                 .toList();
+    }
+
+    public Optional<String> savedMarketingCopy(String actor, String session, String task, String artifactId, int version) {
+        var state = checkpointStore.load(task).orElse(null);
+        // 只从本人、同一会话、已完成任务的确切产物读取，模型自报的业务稿号或发布状态不是凭证。
+        if (state == null || !actor.equals(state.userId()) || !session.equals(state.sessionId())
+                || !task.equals(state.taskId()) || state.workflowStatus() != WorkflowStatus.COMPLETED
+                || state.artifactIds() == null || !state.artifactIds().contains(artifactId)) return Optional.empty();
+        var artifact = memoryStoreClient.findTaskArtifact(task, session, artifactId).orElse(null);
+        if (artifact == null || artifact.meta() == null) return Optional.empty();
+        var meta = artifact.meta();
+        if (!artifactId.equals(meta.artifactId()) || !task.equals(meta.taskId()) || !session.equals(meta.sessionId())
+                || !Objects.equals(version, meta.version())
+                || !"marketing-agent".equals(meta.agentId()) || meta.artifactType() == null
+                || !Set.of("copy_draft", "copy_draft_body", "marketing_result").contains(meta.artifactType())) return Optional.empty();
+        JsonNode content = objectMapper.valueToTree(artifact.content());
+        if ("marketing_result".equals(meta.artifactType()) && !"generate_copy".equals(content.path("intent").textValue())) {
+            return Optional.empty();
+        }
+        String text = content.path("draftText").textValue();
+        return text == null || text.isBlank() || text.codePointCount(0, text.length()) > 10_000
+                ? Optional.empty() : Optional.of(text);
     }
 
     private SupervisorWorkflowView toView(SupervisorWorkflowState state) {

@@ -3274,3 +3274,11 @@
 **根因**：旧图换版发生在尚未投递的方案，不等于处理已入队消息，也不能授权切换投递模式。MQ 记录不进入旧外发盘点或失权提醒，避免把入队误当展示。
 
 **位置**：`DepartmentPublicationWorkflow`、`PublicationImageUpdateSource`、`PublicationImageUpdates`。关联 LR-355、KI-369、营销 3.9/5.1。
+
+## LR-357 营销产物只是可选正文，不是房源和发布授权
+
+**结论**：经纪人在既有 SAVE 中可明确指定本人同会话已完成任务的准确营销产物，和手填正文互斥。先核任务与会话归属，再定点取该产物，核对作者代理、类型、版本和非空正文。生产接口不信任模型给出的稿号、房源、价格、图片、发布或审核状态。
+
+**根因**：模型生成、经纪人保存、业务送审和发布是不同事实。Supervisor 本地执行签名和请求哈希绑定确切产物及正文；对 Marketing 仍发原保存契约，重新取权威挂牌事实，独立处理选图、送审和审批。无新领域表或流程；依赖失败不推进。
+
+**位置**：`SupervisedDraftController`、`SupervisorWorkflowQueryService`、`SupervisedDraftCoordinator`、`HttpMemoryStoreClient`；关联 KI-370、营销 3.1。Studio 浏览器、正式目标环境和交接另验。

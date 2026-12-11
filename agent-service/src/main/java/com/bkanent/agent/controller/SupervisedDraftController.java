@@ -6,6 +6,7 @@ import com.bkanent.agent.security.AgentPrincipalException;
 import com.bkanent.agent.model.distributed.SupervisorTaskRequest;
 import com.bkanent.agent.service.SupervisorGovernanceService;
 import com.bkanent.agent.service.SupervisorSessionOwnershipService;
+import com.bkanent.agent.service.SupervisorWorkflowQueryService;
 import com.bkanent.agent.workflow.SupervisedDraftCoordinator;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
@@ -46,15 +47,17 @@ public class SupervisedDraftController {
     private final AgentExecutionBindingCoordinator execution;
     private final SupervisorSessionOwnershipService ownership;
     private final SupervisorGovernanceService governance;
+    private final SupervisorWorkflowQueryService queries;
     private final ObjectReader commands;
 
     public SupervisedDraftController(SupervisedDraftCoordinator drafts, AgentExecutionBindingCoordinator execution,
                                      SupervisorSessionOwnershipService ownership, SupervisorGovernanceService governance,
-                                     ObjectMapper json) {
+                                     ObjectMapper json, SupervisorWorkflowQueryService queries) {
         this.drafts = drafts;
         this.execution = execution;
         this.ownership = ownership;
         this.governance = governance;
+        this.queries = queries;
         this.commands = json.readerFor(JsonNode.class).with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY,
                 DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
@@ -75,6 +78,8 @@ public class SupervisedDraftController {
             case RECOVER -> requireDraftPermission(entry);
         };
         require(entry, operation);
+        boolean generated = command.input().has("generatedDraft");
+        if (generated) requireGeneratedRead(entry);
         try {
             governance.assertRateLimit("supervisor.tasks", new SupervisorTaskRequest(command.sessionId(), actor,
                     command.requestId(), null, null, Map.of(), "studio", false));
@@ -92,17 +97,29 @@ public class SupervisedDraftController {
             operation = drafts.recoveryOperation(actor, runId, command.sessionId(), command.requestId());
             if (operation == null) return failure(409, "DRAFT_NOT_IN_FLIGHT");
         }
-        execution.bindSupervisedDraft(actor, runId, command.sessionId(), command.requestId(), command.input(), operation);
+        var input = command.input();
+        if (generated) {
+            ownership.assertOwned(command.sessionId(), actor);
+            var source = input.path("generatedDraft");
+            var copy = queries.savedMarketingCopy(actor, command.sessionId(), source.path("taskId").textValue(),
+                    source.path("artifactId").textValue(), source.path("version").intValue());
+            requireGeneratedRead(entry);
+            if (copy.isEmpty()) return failure(404, "DRAFT_GENERATED_SOURCE_NOT_FOUND");
+            input = input.deepCopy().put("body", copy.get());
+        }
+        execution.bindSupervisedDraft(actor, runId, command.sessionId(), command.requestId(), input, operation);
         entry.requireRunAssociation();
         var bound = entry.session().context();
         if (!runId.equals(bound.runId()) || !command.sessionId().equals(bound.sessionId())) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
-        if (existingSession == null) ownership.claim(command.sessionId(), actor);
+        // 从生成结果保存必须已有来源会话；仅普通新建命令允许认领新会话。
+        if (existingSession == null && !generated) ownership.claim(command.sessionId(), actor);
         else ownership.assertOwned(command.sessionId(), actor);
         require(entry, operation);
         if (needsListing) require(entry, "listing.read");
-        JsonNode result = drafts.command(actor, runId, command.sessionId(), command.requestId(), command.input());
+        if (generated) requireGeneratedRead(entry);
+        JsonNode result = drafts.command(actor, runId, command.sessionId(), command.requestId(), input);
         require(entry, operation);
         return ok(SupervisedDraftHttp.runView(result));
     }
@@ -176,6 +193,11 @@ public class SupervisedDraftController {
         String operation = entry.session().context().allowedOperations().contains(WRITE) ? WRITE : REVIEW;
         require(entry, operation);
         return operation;
+    }
+
+    private static void requireGeneratedRead(AgentAuthorizationScope.Entry entry) {
+        require(entry, "agent.workflow.read");
+        require(entry, "agent.workflow.artifact.read");
     }
 
     private static void require(AgentAuthorizationScope.Entry entry, String operation) {

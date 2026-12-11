@@ -11,6 +11,7 @@ import com.bkanent.agent.controller.SupervisedPublicationController;
 import com.bkanent.agent.memory.MemoryStoreClient;
 import com.bkanent.agent.service.SupervisorGovernanceService;
 import com.bkanent.agent.service.SupervisorSessionOwnershipService;
+import com.bkanent.agent.service.SupervisorWorkflowQueryService;
 import com.bkanent.common.agent.SessionMemoryResponse;
 import com.bkanent.common.agent.SessionStreamEvent;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -48,6 +49,11 @@ final class LocalStudioWorkflowHttp {
 
     LocalStudioWorkflowHttp(ObjectMapper json, SupervisedDraftCoordinator draft, SupervisedPublicationCoordinator publication,
                             SessionStreamService stream) {
+        this(json, draft, publication, stream, null);
+    }
+
+    LocalStudioWorkflowHttp(ObjectMapper json, SupervisedDraftCoordinator draft, SupervisedPublicationCoordinator publication,
+                            SessionStreamService stream, SupervisorWorkflowQueryService queries) {
         this.json = json;
         var memory = mock(MemoryStoreClient.class);
         when(memory.getSessionMemory(SESSION)).thenReturn(Optional.of(new SessionMemoryResponse(
@@ -55,7 +61,7 @@ final class LocalStudioWorkflowHttp {
         var ownership = new SupervisorSessionOwnershipService(memory);
         var governance = mock(SupervisorGovernanceService.class);
         Object controller = draft == null ? new SupervisedPublicationController(publication, binding, ownership, governance, json)
-                : new SupervisedDraftController(draft, binding, ownership, governance, json);
+                : new SupervisedDraftController(draft, binding, ownership, governance, json, queries);
         if (stream == null) {
             mvc = MockMvcBuilders.standaloneSetup(controller).build();
         } else {
@@ -94,11 +100,15 @@ final class LocalStudioWorkflowHttp {
     }
 
     JsonNode draftCommand(String run, String request, JsonNode input) throws Exception {
+        return draftCommand(run, request, input, input);
+    }
+
+    JsonNode draftCommand(String run, String request, JsonNode input, JsonNode expectedBound) throws Exception {
         var body = ((com.fasterxml.jackson.databind.node.ObjectNode) input.deepCopy()).put("sessionId", SESSION).put("requestId", request);
         var result = response(post(DRAFT + "/" + run + "/commands").contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsBytes(body)), true);
         assertThat(result.http()).as("draft command %s: %s", request, result.message()).isEqualTo(200);
-        var decoded = json.readTree(json.writeValueAsBytes(input));
+        var decoded = json.readTree(json.writeValueAsBytes(expectedBound));
         verify(binding).bindSupervisedDraft(eq(ACTOR), eq(run), eq(SESSION), eq(request), eq(decoded), anyString());
         return result.message().path("data");
     }

@@ -117,6 +117,41 @@ class SupervisedDraftHttpBoundaryTest {
     }
 
     @Test
+    void signedGeneratedSaveResolvesOnlyOwnedArtifactTextAndBindsExactSource() throws Exception {
+        var f = new Fixture();
+        f.ownsSession();
+        String body = """
+                {"type":"SAVE","sessionId":"session-1","requestId":"save-1",
+                 "listingRef":{"sourceSystem":"legacy-local","sourceId":"21"},"title":"Draft",
+                 "generatedDraft":{"taskId":"generated-task","artifactId":"generated-id","version":1}}
+                """;
+        when(f.queries.savedMarketingCopy("42", "session-1", "generated-task", "generated-id", 1))
+                .thenReturn(Optional.of("生成正文"));
+        when(f.drafts.command(eq("42"), eq("run-1"), eq("session-1"), eq("save-1"), any(JsonNode.class)))
+                .thenAnswer(c -> {
+                    var input = (JsonNode) c.getArgument(4);
+                    var entry = AgentAuthorizationScope.current();
+                    assertThat(entry.session().context().allowedOperations()).containsExactlyInAnyOrder(
+                            "listing.read", WRITE, "agent.workflow.read", "agent.workflow.artifact.read");
+                    assertThat(entry.executionBinding().executionHash()).isEqualTo(f.execution.supervisedDraftExecutionHash(
+                            "42", "run-1", "session-1", "save-1", input));
+                    assertThat(input.path("body").textValue()).isEqualTo("生成正文");
+                    assertThat(input.at("/generatedDraft/artifactId").textValue()).isEqualTo("generated-id");
+                    assertThat(input.at("/listingRef/sourceId").textValue()).isEqualTo("21");
+                    return f.json.createObjectNode().put("status", "SAVED");
+                });
+        f.command(body, "42", List.of(WRITE)).andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("SAVED"));
+        f.command(body, "43", List.of(WRITE)).andExpect(status().isNotFound());
+        f.command(body, "42", List.of(REVIEW)).andExpect(status().isForbidden());
+        f.command(body.replace("generated-id", "another-id"), "42", List.of(WRITE))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("DRAFT_GENERATED_SOURCE_NOT_FOUND"));
+        f.command(body.replace("\"title\":\"Draft\"", "\"title\":\"Draft\",\"body\":\"假正文\""), "42", List.of(WRITE))
+                .andExpect(status().isBadRequest());
+        verify(f.drafts, times(1)).command(anyString(), anyString(), anyString(), anyString(), any());
+        verify(f.queries, never()).savedMarketingCopy(eq("43"), anyString(), anyString(), anyString(), anyInt());
+    }
+
+    @Test
     void commandsUseSignedActorAndBindNarrowRunSessionAndCommandBeforeUse() throws Exception {
         var f = new Fixture();
         when(f.drafts.existingSession("42", "run-1")).thenReturn(null, "session-1");
@@ -433,6 +468,8 @@ class SupervisedDraftHttpBoundaryTest {
         final AtomicReference<SessionMemoryResponse> session = new AtomicReference<>();
         final InMemorySessionStreamService stream;
         final AgentExecutionBindingCoordinator execution;
+        final com.bkanent.agent.service.SupervisorWorkflowQueryService queries =
+                mock(com.bkanent.agent.service.SupervisorWorkflowQueryService.class);
         final MockMvc mvc;
         final com.bkanent.agent.client.SupervisedWorkflowTransport tradeTransport = mock(com.bkanent.agent.client.SupervisedWorkflowTransport.class);
         SseEmitter emitter;
@@ -484,7 +521,7 @@ class SupervisedDraftHttpBoundaryTest {
             var oldController = new AgentController(null, null, null, null, null, null, null, null, null, null,
                     null, null, null, null, null, null, stream, null, null, null, principal, ownership);
             var draftController = new SupervisedDraftController(drafts, execution, ownership,
-                    mock(com.bkanent.agent.service.SupervisorGovernanceService.class), json);
+                    mock(com.bkanent.agent.service.SupervisorGovernanceService.class), json, queries);
             var tradeController = new SupervisedTradeSourceController(tradeTransport, execution, ownership,
                     mock(com.bkanent.agent.service.SupervisorGovernanceService.class), json);
             mvc = MockMvcBuilders.standaloneSetup(oldController, draftController, tradeController)

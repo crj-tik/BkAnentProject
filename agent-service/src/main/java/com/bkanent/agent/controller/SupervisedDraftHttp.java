@@ -52,7 +52,7 @@ final class SupervisedDraftHttp {
         if (typeValue == null) throw invalid();
         Type type = Type.valueOf(typeValue);
         Set<String> fields = switch (type) {
-            case SAVE -> Set.of("listingRef", "title", "body", "expectedDraft", "clearImages");
+            case SAVE -> Set.of("listingRef", "title", "body", "generatedDraft", "expectedDraft", "clearImages");
             case SUBMIT, SUBMIT_WITH_IMAGES -> Set.of("draft", "selectedAssets");
             case SUBMIT_WITH_LICENSED_IMAGES -> Set.of("draft", "selectedAssets", "publicationTarget");
             case REFRESH_IMAGES -> Set.of("draft", "reopenForReview");
@@ -65,7 +65,18 @@ final class SupervisedDraftHttp {
             case SAVE -> {
                 listing(body.path("listingRef"));
                 text(body.path("title"), 200);
-                text(body.path("body"), 10_000);
+                if (body.has("generatedDraft")) {
+                    // 生成结果只可作为新稿输入；禁止同时传手填正文或借它覆盖已有修订。
+                    if (body.has("body") || body.has("expectedDraft") || body.has("clearImages")) throw invalid();
+                    var source = body.path("generatedDraft");
+                    fieldNames(source, Set.of("taskId", "artifactId", "version"), Set.of());
+                    id(source.path("taskId").textValue());
+                    id(source.path("artifactId").textValue());
+                    var version = source.path("version");
+                    if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue() < 1) throw invalid();
+                } else {
+                    text(body.path("body"), 10_000);
+                }
                 if (body.has("expectedDraft")) ref(body.path("expectedDraft"));
                 if (body.has("clearImages") && (!body.has("expectedDraft")
                         || !body.path("clearImages").isBoolean() || !body.path("clearImages").booleanValue())) throw invalid();

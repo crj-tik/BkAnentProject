@@ -147,6 +147,25 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 回退代码时保留新增 Studio 表及已有用户草稿，恢复原前端/agent/gateway制品；不删除个人工作，不回放命令。新功能关闭后可使用原临时任务入口。KI-110/111已修的事实保持，当前环境状态另行核实。
 
+## 将营销 Agent 的本次产物明确保存为在售草稿
+
+先用 `GET /agent/supervisor/workflows/artifacts?taskId=…` 读取本人已完成任务的产物。由经纪人选中一份营销文案、确认在售房源及标题后，再向 `POST /agent/supervisor/marketing-draft-runs/{runId}/commands` 提交：
+
+```json
+{
+  "type": "SAVE",
+  "sessionId": "source-session",
+  "requestId": "save-this-copy",
+  "listingRef": {"sourceSystem": "legacy-local", "sourceId": "21"},
+  "title": "经纪人确认的标题",
+  "generatedDraft": {"taskId": "source-task", "artifactId": "source-artifact", "version": 1}
+}
+```
+
+`version` 对应产物的 `versionNo`，`sessionId` 必须与来源任务同一会话；不要使用 Studio 的 `seriesId/revisionId` 代替。此方式只用于新草稿，不传 `body`、`expectedDraft` 或 `clearImages`。原手写/改稿请求不变。代理只取同一版本正文；客户端、模型声称的稿号、房源事实、发布状态或图片一概不能成为业务凭据。房源快照由保存流程重新取权威事实。
+
+`SAVED` 只表示已保存，并无素材、待办或发布权。用业务稿件的准确 `draft.ref` 和经纪人选中的当前素材，主动调用原 `SUBMIT_WITH_IMAGES`；只在 `WAITING_HUMAN` 后显示原审核待办。找不到、跨会话或版本错配统一返回 `DRAFT_GENERATED_SOURCE_NOT_FOUND`；依赖故障不宣称保存成功。原始请求和确切产物仍可读取时，同号重放读回原稿；同号换产物报 `DRAFT_REQUEST_CONFLICT`。已保存稿也可直接按运行读取，进行中的请求按现有 `RECOVER` 路径，不重新生成。交接和真实 Studio 前端仍未验收。
+
 ## 从本人原在售运行找回转换稿
 
 `POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions`，提交 `{requestId,page,pageSize,sourceRequestId?}`。默认使用原工作中保存的当前稿；若用户从该工作的一条已保存命令回执进入，给出该条 `sourceRequestId`，可查那版原稿的转换历史。不要传房源号、稿号、摘要或另一会话：这些以 Supervisor 实际保存的本人工作和 Marketing 原稿记录为准。分页上限 500 页，每页最多 50 条。

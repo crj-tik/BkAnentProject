@@ -26,6 +26,8 @@ public interface MemoryStoreClient {
 
     ArtifactQueryResponse getArtifactById(String artifactId);
 
+    Optional<ArtifactQueryResponse> findTaskArtifact(String taskId, String sessionId, String artifactId);
+
     HandoffRelationQueryResponse createHandoffRelation(AgentHandoffPacket packet);
 
     List<HandoffRelationQueryResponse> listHandoffsByTask(String taskId);

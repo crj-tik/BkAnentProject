@@ -28,6 +28,23 @@ class HttpMemoryStoreClientAuthenticationTest {
         assertThat(client.getSessionMemory("session")).isEmpty();
         verify(credentials, times(2)).credentials("7"); server.verify();
     }
+    @Test void exactArtifactLookupSendsAllThreeReferencesWithOwnerAndDistinguishesMissing() {
+        var credentials = mock(AgentRagCredentialLeaseStore.class);
+        when(credentials.currentUserId()).thenReturn("7");
+        when(credentials.credentials("7")).thenReturn(new RagCredentialContext("user-token"));
+        var builder = RestClient.builder();
+        var server = MockRestServiceServer.bindTo(builder).build();
+        var properties = new MemoryServiceProperties();
+        properties.setBaseUrl("http://memory.test");
+        var client = new HttpMemoryStoreClient(builder, properties, credentials);
+        server.expect(requestTo(org.hamcrest.Matchers.endsWith("?artifactId=a&taskId=t&sessionId=s")))
+                .andExpect(header("Authorization", "Bearer user-token"))
+                .andExpect(header("X-Memory-Owner", "7"))
+                .andRespond(withSuccess("{\"success\":true,\"code\":\"0\",\"data\":null}", MediaType.APPLICATION_JSON));
+        assertThat(client.findTaskArtifact("t", "s", "a")).isEmpty();
+        verify(credentials, times(2)).credentials("7");
+        server.verify();
+    }
     @Test void missingOrRevokedUserStopsBeforeMemoryNetworkRequest() {
         var credentials = mock(AgentRagCredentialLeaseStore.class);
         when(credentials.currentUserId()).thenThrow(new RagException(RagErrorCode.AUTHENTICATION_FAILED));

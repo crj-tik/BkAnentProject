@@ -111,6 +111,17 @@ public class HttpMemoryStoreClient implements MemoryStoreClient {
     }
 
     @Override
+    public Optional<ArtifactQueryResponse> findTaskArtifact(String taskId, String sessionId, String artifactId) {
+        var response = restClient.get()
+                .uri(UriComponentsBuilder.fromPath(properties.getArtifactQueryByIdPath())
+                        .queryParam("artifactId", artifactId).queryParam("taskId", taskId)
+                        .queryParam("sessionId", sessionId).build().toUri())
+                .retrieve().body(new ParameterizedTypeReference<ApiResponse<ArtifactQueryResponse>>() { });
+        if (response == null || !response.success()) throw new IllegalStateException("Task artifact lookup failed");
+        return Optional.ofNullable(response.data());
+    }
+
+    @Override
     public HandoffRelationQueryResponse createHandoffRelation(AgentHandoffPacket packet) {
         ApiResponse<HandoffRelationQueryResponse> response = restClient.post()
                 .uri(properties.getHandoffCreatePath())

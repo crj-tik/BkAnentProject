@@ -317,7 +317,8 @@ public final class SupervisedDraftCoordinator {
         };
         var dispatch = envelope(row.run(), MARKETING, action, "REQUEST").put("idempotencyKey", requestId);
         var payload = ((ObjectNode) input).deepCopy();
-        payload.remove("type");
+        // 确切产物输入用于本地签名与幂等，领域仍走原 SAVE 契约并重新从房源取事实。
+        payload.remove(java.util.List.of("type", "generatedDraft"));
         dispatch.set("payload", payload);
         contracts.validateRequest(MARKETING, action, VERSION, dispatch);
         return running(old.draft(), dispatch, contracts.fingerprint(MARKETING, action, VERSION),
@@ -748,7 +749,7 @@ public final class SupervisedDraftCoordinator {
         if (command == null || !command.isObject()) throw new IllegalArgumentException("INVALID_DRAFT_COMMAND");
         String type = command.path("type").asText();
         Set<String> fields = switch (type) {
-            case "SAVE" -> Set.of("type", "listingRef", "title", "body", "expectedDraft", "clearImages");
+            case "SAVE" -> Set.of("type", "listingRef", "title", "body", "generatedDraft", "expectedDraft", "clearImages");
             case "SUBMIT", "SUBMIT_WITH_IMAGES" -> Set.of("type", "draft", "selectedAssets");
             case "SUBMIT_WITH_LICENSED_IMAGES" -> Set.of("type", "draft", "selectedAssets", "publicationTarget");
             case "REFRESH_IMAGES" -> Set.of("type", "draft", "reopenForReview");

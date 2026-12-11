@@ -90,8 +90,13 @@ public final class AgentExecutionBindingCoordinator {
         boolean adjustsImages = "REFRESH_IMAGES".equals(commandType) || "REPLACE_IMAGES".equals(commandType);
         if (adjustsImages && !"marketing.draft.write.own".equals(operation))
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        boolean generated = command.has("generatedDraft");
+        if (generated && (!"SAVE".equals(commandType) || !"marketing.draft.write.own".equals(operation))) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
         bindTuple(actor, runId, sessionId, supervisedDraftExecutionHash(actor, runId, sessionId, requestId, command),
-                adjustsImages ? java.util.List.of(operation) : java.util.List.of("listing.read", operation));
+                generated ? java.util.List.of("listing.read", operation, "agent.workflow.read", "agent.workflow.artifact.read")
+                        : adjustsImages ? java.util.List.of(operation) : java.util.List.of("listing.read", operation));
     }
 
     public void bindSupervisedTradeReviewRead(String actor, String runId, String sessionId, String requestId,

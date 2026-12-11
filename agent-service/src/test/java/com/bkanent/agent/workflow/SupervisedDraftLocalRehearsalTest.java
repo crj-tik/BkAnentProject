@@ -96,6 +96,10 @@ public class SupervisedDraftLocalRehearsalTest {
                     "Fixture failed (%s). Agent:%n%s%nListing:%n%s%nMarketing:%n%s",
                     completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"),
                     processes.log(listing), processes.log(marketing)).isTrue();
+            if (journey) {
+                assertThat(processes.log("agent")).contains("GENERATED_MARKETING_COPY_EXPLICIT_REVIEW_OK");
+                System.out.println("GENERATED_MARKETING_COPY_EXPLICIT_REVIEW_OK");
+            }
             if (mq) {
                 assertThat(processes.log("agent")).contains("LISTING_MARKETING_ROCKETMQ_JOURNEY_OK");
                 System.out.println("LISTING_MARKETING_ROCKETMQ_JOURNEY_OK");
@@ -379,13 +383,90 @@ public class SupervisedDraftLocalRehearsalTest {
             }
         }
 
+        private JsonNode saveGeneratedCopy(SupervisedDraftCoordinator coordinator, String run, String listingId) throws Exception {
+            String sourceTask = "registered-listing-generated-copy";
+            String copy = "本次营销 Agent 生成的在售文案";
+            var records = new ArrayList<com.bkanent.common.agent.ArtifactQueryResponse>();
+            TaskArtifactStore artifacts = (task, session, agent, type, version, content, metadata, trace) -> {
+                String artifact = "generated-artifact-" + (records.size() + 1);
+                records.add(new com.bkanent.common.agent.ArtifactQueryResponse(
+                        new com.bkanent.common.agent.ArtifactMeta(artifact, task, session, agent, type, version, metadata, trace, null),
+                        content));
+                return artifact;
+            };
+            int before = value(marketing, "revision");
+            var node = new com.bkanent.agent.graph.node.PersistArtifactsNode(artifacts,
+                    org.mockito.Mockito.mock(SessionStreamService.class));
+            // 固定模型输出，实际成果持久化投影及后续业务入口照常执行；模型伪报的房号和发布状态不采信。
+            var output = new com.bkanent.common.agent.AgentTaskInvokeResponse(SESSION, sourceTask, "marketing-agent", "COMPLETED",
+                    Map.of("contentType", "copy_draft", "draftText", copy, "listingId", 9999999,
+                            "publishStatus", "PUBLISHED", "contentId", "made-up-content"),
+                    List.of(), List.of(), "生成一份合成营销文案", "fixture-trace");
+            var ids = node.persistSingle(sourceTask, SESSION, "marketing-agent", ACTOR, "fixture-trace", output);
+            var checkpoints = new InMemoryGraphCheckpointStore();
+            var status = com.bkanent.common.agent.WorkflowStatus.COMPLETED;
+            var source = new SupervisorWorkflowState(SESSION, sourceTask, "fixture-trace", ACTOR, "生成文案",
+                    status, "marketing-agent", Map.of(), List.of(), ids, output, null, null, null);
+            checkpoints.save(source);
+            var memory = org.mockito.Mockito.mock(com.bkanent.agent.memory.MemoryStoreClient.class);
+            for (var record : records) {
+                org.mockito.Mockito.when(memory.findTaskArtifact(sourceTask, SESSION, record.meta().artifactId()))
+                        .thenReturn(java.util.Optional.of(record));
+            }
+            var queries = new com.bkanent.agent.service.SupervisorWorkflowQueryService(checkpoints, memory, null, json);
+            assertThat(queries.savedMarketingCopy("43", SESSION, sourceTask, ids.get(0), 1)).isEmpty();
+            assertThat(queries.savedMarketingCopy(ACTOR, "wrong-session", sourceTask, ids.get(0), 1)).isEmpty();
+            assertThat(queries.savedMarketingCopy(ACTOR, SESSION, sourceTask, ids.get(0), 2)).isEmpty();
+            checkpoints.save(source.withWorkflowStatus(com.bkanent.common.agent.WorkflowStatus.RUNNING));
+            assertThat(queries.savedMarketingCopy(ACTOR, SESSION, sourceTask, ids.get(0), 1)).isEmpty();
+            checkpoints.save(source);
+
+            var http = new LocalStudioWorkflowHttp(json, coordinator, null, null, queries);
+            try (var ignored = authorization.open(run, "before-generated-save", canonical.hash(canonical.json("待办只读")))) {
+                assertThat(http.read(LocalStudioWorkflowHttp.APPROVALS, 200, true).path("items")).isEmpty();
+            }
+            assertThat(value(marketing, "revision")).isEqualTo(before);
+            var input = (ObjectNode) save(listingId);
+            input.remove("body");
+            input.putObject("generatedDraft").put("taskId", sourceTask).put("artifactId", ids.get(0)).put("version", 1);
+            var bound = input.deepCopy().put("body", copy);
+            var permissions = List.of("listing.read", "marketing.draft.write.own", "marketing.draft.review.own",
+                    "agent.workflow.read", "agent.workflow.artifact.read");
+            var signed = new LocalDraftBoundAuthorization(authority, ACTOR, SESSION, permissions, Map.of("BROKER", 42L));
+            JsonNode result;
+            String request = "save-current-listing";
+            String hash = draftExecutionHash(run, request, bound);
+            try (var ignored = signed.open(run, request, hash)) {
+                result = http.draftCommand(run, request, input, bound);
+            }
+            // 刷新命中领域同一稿；重放和改用同文案的另一产物都不能写第二个修订。
+            var reopened = new LocalStudioWorkflowHttp(json, coordinator(), null, null, queries);
+            try (var ignored = signed.open(run, request, hash)) {
+                assertThat(reopened.draftCommand(run, request, input, bound)).isEqualTo(result);
+                assertThat(reopened.read(LocalStudioWorkflowHttp.DRAFT + "/" + run, 200, true).path("draft"))
+                        .isEqualTo(result.path("draft"));
+                assertThat(reopened.read(LocalStudioWorkflowHttp.APPROVALS, 200, true).path("items")).isEmpty();
+            }
+            var otherCopy = input.deepCopy();
+            ((ObjectNode) otherCopy.path("generatedDraft")).put("artifactId", ids.get(1));
+            String otherHash = draftExecutionHash(run, request, otherCopy.deepCopy().put("body", copy));
+            try (var ignored = signed.open(run, request, otherHash)) {
+                reopened.expectDraftConflict(run, request, otherCopy, "DRAFT_REQUEST_CONFLICT");
+            }
+            assertThat(value(marketing, "revision")).isEqualTo(before + 1);
+            assertThat(result.at("/draft/body").textValue()).isEqualTo(copy);
+            assertThat(result.at("/draft/ref/contentId").textValue()).isNotEqualTo("made-up-content");
+            assertThat(result.at("/draft/assetRefs")).isEmpty();
+            return result;
+        }
+
         private void publishApprovedImageDraft(Path migration) throws Exception {
             // A text-only approval is not publication evidence. Review the selected labeled image in its own draft,
             // on the very same registered and corrected Listing (no seeded approval or prebuilt plan).
             String listingId = Files.readString(listing.resolve("listing-id"));
             String run = "registered-listing-image-draft";
             var coordinator = coordinator();
-            var saved = command(coordinator, run, "save-current-listing", save(listingId));
+            var saved = saveGeneratedCopy(coordinator, run, listingId);
             assertThat(saved.path("status").asText()).isEqualTo("SAVED");
             var ref = saved.at("/draft/ref");
             var selection = ((ObjectNode) ref.deepCopy()).put("listingId", Long.parseLong(listingId));
@@ -394,7 +475,10 @@ public class SupervisedDraftLocalRehearsalTest {
             submit.set("draft", ref);
             submit.putArray("selectedAssets").add(json.readTree(Files.readString(marketing.resolve("asset-spec.json"))));
             var pending = command(coordinator, run, "submit-current-image", submit);
+            assertThat(command(coordinator, run, "submit-current-image", submit)).isEqualTo(pending);
             var review = approval(coordinator, run, pending);
+            assertStudioReview(coordinator, run, review);
+            System.out.println("GENERATED_MARKETING_COPY_EXPLICIT_REVIEW_OK");
             var approved = command(coordinator, run, "approve-current-image", decision(review, "APPROVE"));
             assertThat(approved.path("status").asText()).isEqualTo("APPROVED");
             var oldDraft = approved.path("draft");
@@ -945,9 +1029,13 @@ public class SupervisedDraftLocalRehearsalTest {
             return command;
         }
 
-        private JsonNode command(SupervisedDraftCoordinator coordinator, String run, String requestId, JsonNode command) throws Exception {
-            String digest = canonical.hash(canonical.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", ACTOR,
+        private String draftExecutionHash(String run, String requestId, JsonNode command) {
+            return canonical.hash(canonical.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", ACTOR,
                     "runId", run, "sessionId", SESSION, "requestId", requestId, "command", command)));
+        }
+
+        private JsonNode command(SupervisedDraftCoordinator coordinator, String run, String requestId, JsonNode command) throws Exception {
+            String digest = draftExecutionHash(run, requestId, command);
             try (var ignored = authorization.open(run, requestId, digest)) {
                 if (run.startsWith("registered-listing-") || run.startsWith("studio-recovery-")) {
                     return new LocalStudioWorkflowHttp(json, coordinator, null).draftCommand(run, requestId, command);
