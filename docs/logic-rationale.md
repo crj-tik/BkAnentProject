@@ -3346,3 +3346,11 @@
 **结论**：Auth 应用的默认接收预算为 64 KiB，Gateway 继续签发和转发原授权与请求绑定；控制器仍核对管理员身份及权限。既不按用户角色跳过签名，也不无界放大接收。
 
 **根因**：全局管理员的签名上下文携带有效权限目录，实际头部约 16 KiB，可能在 Auth 的 HTTP 解析阶段被拒绝，普通角色不一定触发。先确认接收上限和业务拒绝各在哪一层，再验证超限仍拒和旧会话不越权。目标环境可能有独立覆盖及代理限值，须另验。关联 KI-375。
+
+## LR-364 关闭 Agent 异步执行时，启动不复位租约
+
+**结论**：任务和工作流的两个启动恢复入口复用 `agent.distributed.async-runtime.enabled`。关闭时不访问写入 mapper；开启时维持原有的过期及无租约 `RUNNING` 记录恢复，并保留活跃租约、已终结记录和子代理任务。默认不变。
+
+**根因**：启动恢复是异步执行的一部分，不是只读查询的前置条件。只关 dispatcher 不能阻止 `@PostConstruct` UPDATE；旧制品因此无法以数据库只读账号起服。不要通过授写权限绕开。开关并不将全部 API 变成读入口，回退仍须使用单库 SELECT 账号、关闭发布和只走已验证的读取路径。
+
+**位置**：`SupervisorAsyncTaskService.reconcilePendingLocalTasks`、`SupervisorAsyncWorkflowService.reconcilePendingWorkflows`；关联 LR-197、KI-376、营销 5.2。

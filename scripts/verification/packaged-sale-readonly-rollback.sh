@@ -15,8 +15,8 @@ verify_sale_rollback_artifacts() {
     printf 'PACKAGED_ROLLBACK_BASELINE_ARTIFACTS_OK decd95759fc440807716d710626f7c105e17155a\n'
 }
 
-launch_old_sale_app() {
-    local name="$1" archive="$2" file="$w/$1-rollback-db.yaml"; shift 2
+launch_readonly_sale_app() {
+    local name="$1" archive="$2" stage="$3" file="$w/$1-rollback-db.yaml"; shift 3
     local -n original_args="packaged_${name}_argv"
     local -a old_args=()
     local value
@@ -31,7 +31,7 @@ launch_old_sale_app() {
     done
     [[ " ${old_args[*]} " == *" $archive "* && " ${old_args[*]} " == *" --spring.config.additional-location=file:$file "* ]]
     [[ -s "$file" ]]
-    "${old_args[@]}" "$@" > "$logs/$name-rollback.log" 2>&1 &
+    "${old_args[@]}" "$@" > "$logs/$name-$stage.log" 2>&1 &
     app_pids["$name"]=$!
 }
 
@@ -88,7 +88,7 @@ run_sale_readonly_rollback() {
 
     # 先停止新版两进程，旧进程连接各自单库只读账号；其他五个进程保持原 PID。
     stop_packaged_apps agent marketing
-    launch_old_sale_app marketing "$old_marketing" \
+    launch_readonly_sale_app marketing "$old_marketing" rollback \
         --marketing.campaign.dispatch-enabled=false --marketing.campaign.publication-mq.enabled=false \
         --marketing.campaign.publication-mq.namesrv-address=127.0.0.1:1 \
         --marketing.campaign.xiaohongshu.login.enabled=false --marketing.campaign.xiaohongshu.delivery.enabled=false \
@@ -97,21 +97,28 @@ run_sale_readonly_rollback() {
         --marketing.publication-image-update.share-withdrawal-notices-enabled=false \
         --marketing.derivative-withdrawal.notice-preparation-enabled=false \
         --marketing.derivative-withdrawal.notice-dispatch-enabled=false
-    launch_old_sale_app agent "$old_agent" --agent.distributed.async-runtime.enabled=false
+    launch_readonly_sale_app agent "$old_agent" rollback --agent.distributed.async-runtime.enabled=false
     # KI-376：历史 Agent 的启动复位会写库，即使停调度也不能运行；禁止给旧进程补写权限。
     expect_historical_agent_to_refuse_readonly_boot
     sale_rollback_read --read-baseline
     sale_fallback_agent_ledger
     sale_receipt_read during-rollback
 
-    stop_packaged_apps marketing
+    # 保持旧 Marketing 和同一数据库；只让修正后的新 Agent 用原只读账号启动。
+    launch_readonly_sale_app agent "$root/agent-service/target/agent-service-1.0.0-SNAPSHOT.jar" readonly-candidate \
+        --agent.distributed.async-runtime.enabled=false
+    sale_rollback_read --read-candidate-readonly
+    sale_fallback_agent_ledger
+    sale_receipt_read candidate-readonly
+
+    stop_packaged_apps agent marketing
     app_stage=-restored
     launch_packaged_app marketing
     launch_packaged_app agent
     sale_rollback_read --read-restored
     sale_receipt_read after-rollback
     local phase
-    for phase in during-rollback after-rollback; do
+    for phase in during-rollback candidate-readonly after-rollback; do
         diff -u <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-before-rollback.log") \
             <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-$phase.log")
     done

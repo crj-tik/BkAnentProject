@@ -3059,8 +3059,10 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **仍待**：目标环境实际 Auth 生效值及各级转发上限未验。参见 LR-363。
 
-## KI-376 [OPEN·隔离复现·P1] 历史 Agent 关闭异步调度后仍不能以只读库回退
+## KI-376 [FIXED·候选隔离已验·P1] 关闭异步后 Agent 启动仍尝试写库
 
 **证据（2026-12-12）**：从 `decd957` 取得历史制品，在六库同房链路写成并完成真实 RocketMQ 入队后，以只读账号启动旧 Agent。尽管显式设置 `agent.distributed.async-runtime.enabled=false`，`SupervisorAsyncTaskService.reconcilePendingLocalTasks` 仍在初始化尝试更新 `agent_async_task`，MySQL 拒绝，历史 Agent 未对外提供接口。任务复位与调度开关分离；同版 `SupervisorAsyncWorkflowService` 也有启动更新，需同步检查，不能只绕开第一个失败。
 
-**回退约束**：不补写权限、不回迁或清库、不重投。历史 Agent 不可作为只读回退制品；可从原账本读回会话、运行和原稿，在回到候选 Agent 后再从原 Gateway 查同一运行。营销独立验证，不以历史 Agent 无法启动推断旧营销稿或 MQ 丢失。必须在新制品分别验证禁用异步不写、正常启用仍回收过期租约；目标环境未验证。
+**回退约束**：不补写权限、不回迁或清库、不重投。历史 Agent 不可作为只读回退制品；可从原账本读回会话、运行和原稿，在回到候选 Agent 后再从原 Gateway 查同一运行。营销独立验证，不以历史 Agent 无法启动推断旧营销稿或 MQ 丢失。旧历史制品的限制不变，目标环境未验证。
+
+**修复与验证**：候选的任务和工作流启动复位均使用原异步开关，关闭后在 mapper 前返回，默认和租约筛选不变（LR-364）。真实 H2/MyBatis 验证关闭时原行不变、开启时仅恢复已失联记录，14 项定向回归通过。候选以同一个 MySQL 单库只读账号关闭异步后成功启动，并与旧 Marketing 经真实 Gateway 读回原运行和草稿，跨账号查询仍拒绝。历史 Agent 对照仍因写入被拒。

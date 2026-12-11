@@ -86,6 +86,10 @@ public class SupervisorAsyncTaskService {
 
     @PostConstruct
     public void reconcilePendingLocalTasks() {
+        // 关闭异步执行时，启动不得复位任务；只读回退不需要数据库写权限。
+        if (!distributedAgentProperties.getAsyncRuntime().isEnabled()) {
+            return;
+        }
         long now = System.currentTimeMillis();
         agentAsyncTaskMapper.update(
                 null,
