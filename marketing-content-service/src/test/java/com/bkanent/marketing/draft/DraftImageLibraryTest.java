@@ -387,6 +387,41 @@ class DraftImageLibraryTest {
     }
 
     @Test
+    void sameBytesWithoutExactNativeGenerationDoNotCreateDerivativeAuthority() throws Exception {
+        String applications = "/marketing/draft-images/derivative-applications/requests/";
+        String originalPath = BASE + "/" + first.imageUuid();
+        publish(originalPath, first, OWNER).andExpect(status().isOk());
+        scope(originalPath, "STORE", OWNER, STORE).andExpect(status().isOk());
+
+        // 合成非原生 v1 的出版指针：内容摘要和管理人都相同，仍不能凭它补猜源作品。
+        var copy = seed(new ImageRef(UUID.randomUUID(), 2, first.contentHash()), OWNER);
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
+                VALUES (?,?,?,?)
+                """, copy.imageUuid().toString(), copy.version(), copy.contentHash(), OWNER);
+        jdbc.update("INSERT INTO marketing_draft_image_share(image_uuid,share_scope,scope_id) VALUES (?,'STORE',?)",
+                copy.imageUuid().toString(), STORE.get("ORG_STORE"));
+        get(BASE + "/" + copy.imageUuid(), MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.contentHash").value(first.contentHash()));
+        var request = json.createObjectNode().put("requestedUse", "站内合成培训样本");
+        var supplied = request.deepCopy().put("sourceImageUuid", copy.imageUuid().toString());
+        derivativePut(applications + "same-bytes", MEMBER, STORE, supplied).andExpect(status().isForbidden());
+        derivativePut(applications + "assert-original", MEMBER, STORE,
+                supplied.deepCopy().put("originalImageUuid", first.imageUuid().toString())
+                        .put("contentHash", first.contentHash())).andExpect(status().isBadRequest());
+        assertThat(count("marketing_derivative_application")).isZero();
+        assertThat(count("marketing_derivative_decision")).isZero();
+        assertThat(count("marketing_derivative_root_grant")).isZero();
+        assertThat(count("marketing_root_derivative_draft")).isZero();
+
+        // 用原 UUID 的真实平台来源走同一接口，有申请才留台账，申请本身不等于许可。
+        derivativePut(applications + "native-source", MEMBER, STORE,
+                request.put("sourceImageUuid", first.imageUuid().toString())).andExpect(status().isOk());
+        assertThat(count("marketing_derivative_application")).isOne();
+        assertThat(count("marketing_derivative_root_grant")).isZero();
+    }
+
+    @Test
     void derivativeDecisionCannotUseAReplacedSourceOrAChangedManager() throws Exception {
         String base = "/marketing/draft-images/derivative-applications";
         String imagePath = BASE + "/" + first.imageUuid();
