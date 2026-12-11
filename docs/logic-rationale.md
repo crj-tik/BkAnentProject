@@ -3302,3 +3302,11 @@
 **根因**：源图和渲染带标图是不同工件。校验只读冻结记录，防止同清单在审核后指向被替换的原图；不重渲染、不传图片或链接。入队成功仍以 Broker 的真实确认作为终点，不要求消费者或小红书上线。
 
 **位置**：`ReviewedImageArtifacts#verifiedRenderedHashes`、`RocketMqPublicationQueue`、`TradeCaseImageRightSubject`。关联 LR-224/248/355/358、KI-371、营销 3.6。
+
+## LR-360 过期图版决定在启动房源复核前拒绝
+
+**结论**：普通图文沿用“图库发布版是现行事实、待审图版是冻结事实”的边界。受信决定先锁确切待审稿和图版，现行版本或可读范围不匹配则拒绝并终结旧待审。本次拒绝留原命令回执而不是审核决定，也不请求 Listing；仍保留最终回调时的独立复查，以拦截决定之后才发生的变化。
+
+**验证**：同一合成图库经签名接口保存私有新版不改变作者的待审或成员的已审稿选择；显式发布后两份方案各自读取相同新图。作者的迟到决定在发起房源复核前拒绝，成员旧批准保留不可变。重复读、重复发布或重放不能自动写审批，两份方案需分别明确跟版和送审。这里不做前端、外发、目标环境或全量自动跟版声明。
+
+**位置**：`MarketingDraftWorkflowService#decide`、`DraftImageSelectionService#lockCurrentPublications`、`MarketingDraftWorkflowTest`。关联 KI-372、LR-354、LR-356、营销 3.9。

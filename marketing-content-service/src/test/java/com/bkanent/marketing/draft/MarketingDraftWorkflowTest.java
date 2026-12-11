@@ -370,17 +370,26 @@ class MarketingDraftWorkflowTest {
     private static org.springframework.mock.web.MockHttpServletResponse signedPreview(
             org.springframework.test.web.servlet.MockMvc mvc, java.security.KeyPair authority,
             String path, String actor, String operation) throws Exception {
+        return signedDraftCall(mvc, authority, "GET", path, actor, operation,
+                Map.of("BROKER", Long.parseLong(actor)), org.springframework.http.MediaType.APPLICATION_JSON, new byte[0]);
+    }
+
+    private static org.springframework.mock.web.MockHttpServletResponse signedDraftCall(
+            org.springframework.test.web.servlet.MockMvc mvc, java.security.KeyPair authority,
+            String method, String uri, String actor, String operation, Map<String, Long> identities,
+            org.springframework.http.MediaType type, byte[] body) throws Exception {
         String service = "marketing-content-service";
         String key = "fixture-preview";
         String token = "fixture-preview-token";
         var salt = new byte[32];
         new java.security.SecureRandom().nextBytes(salt);
         String nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(salt);
-        String digest = AuthzCanonicalHash.bodyHash(new byte[0]);
+        String digest = AuthzCanonicalHash.bodyHash(body);
         long now = Instant.now().getEpochSecond();
         var permissions = List.of(operation);
-        var identities = Map.of("BROKER", Long.parseLong(actor));
-        var binding = new RequestBinding("gateway", service, "GET", path, path, List.of(),
+        var target = java.net.URI.create(uri);
+        var path = target.getPath();
+        var binding = new RequestBinding("gateway", service, method, path, path, AuthzWireCodec.parseQuery(target.getRawQuery()),
                 UUID.randomUUID().toString(), null, null, digest, digest, nonce, now, now + 60);
         var snap = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, permissions, null, identities,
                 AuthzContract.ALGORITHM, key, null), authority.getPrivate());
@@ -390,7 +399,8 @@ class MarketingDraftWorkflowTest {
                 nonce, now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, key, null), authority.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE, hash,
                 now, now + 30, nonce, AuthzContract.ALGORITHM, key, null), authority.getPrivate());
-        return mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path)
+        return mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .request(org.springframework.http.HttpMethod.valueOf(method), target).contentType(type).content(body)
                 .header("Authorization", "Bearer " + token)
                 .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
                 .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snap, context, freshness))))
@@ -576,6 +586,148 @@ class MarketingDraftWorkflowTest {
         assertThat(send(source(resubmit, recheck, available("21", "v1", "100", "2BR")), REVIEW).path("status").asText())
                 .isEqualTo("SUCCEEDED");
         assertThat(countWhere("approval", "revision_no=4")).isOne();
+    }
+
+    @Test
+    void publishedLibraryUpgradeRejectsALateDecisionAndKeepsTheOtherApprovalHistorical() throws Exception {
+        new ResourceDatabasePopulator(migration("20261204_marketing_draft_image_library.sql"),
+                migration("20261205_marketing_publication_image_update.sql")).execute(jdbc.getDataSource());
+        var library = new DraftImageLibraryService(jdbc);
+        var store = new MarketingDraftJdbcStore(jdbc, json);
+        selection = new DraftImageSelectionService(jdbc, store, library);
+        var beans = new StaticListableBeanFactory(Map.of("library", library));
+        var font = Path.of(getClass().getResource("/imagelabel/MarketingLabelFixture.ttf").toURI());
+        artifacts = new ReviewedImageArtifacts(jdbc, key -> SOURCE_PNG.clone(),
+                new com.bkanent.marketing.imagelabel.AiImageLabelService(font), beans.getBeanProvider(DraftImageLibraryService.class));
+        service = new MarketingDraftWorkflowService(store, selection, json, clock, artifacts);
+        handler = new MarketingDraftWorkflowHandler(service, json);
+        var keypair = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var workflowHttp = transactional(service);
+        var ingress = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                Map.of("fixture-preview", ServiceIdentityCrypto.encodePublicKey(keypair.getPublic())));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                new DraftImageLibraryController(transactional(library)), new DraftReviewImageController(workflowHttp),
+                new DraftImageController(new DraftImageCandidateLedger(jdbc, store, clock), transactional(selection), workflowHttp))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(ingress).build();
+        var scope = Map.of("ORG_STORE", 8L);
+        var image = success(17);
+        String path = "/marketing/draft-images/library/" + image.imageUuid();
+        var jsonType = org.springframework.http.MediaType.APPLICATION_JSON;
+        var head = json.createObjectNode().put("version", 1).put("contentHash", image.contentHash());
+        assertThat(signedDraftCall(mvc, keypair, "POST", path + "/publish", "17", WRITE, scope,
+                jsonType, json.writeValueAsBytes(head)).getStatus()).isEqualTo(200);
+        assertThat(signedDraftCall(mvc, keypair, "PUT", path + "/scope", "17", WRITE, scope,
+                jsonType, json.writeValueAsBytes(json.createObjectNode().put("scope", "STORE"))).getStatus()).isEqualTo(200);
+        var a = save("100").path("ref");
+        var startB = saveRequest(null);
+        var sourceB = send(startB, WRITE, "18", "member-run", "session");
+        var b = send(source(startB, sourceB, available("21", "v1", "100", "2BR")), WRITE, "18", "member-run", "session")
+                .at("/payload/ref");
+        assertThat(a.path("contentId")).isNotEqualTo(b.path("contentId"));
+        for (var ref : List.of(a, b)) {
+            String actor = ref == a ? "17" : "18";
+            var select = new DraftImageController.Selection(new DraftRef(ref.path("contentId").asText(),
+                    ref.path("revision").asLong(), ref.path("contentHash").asText()), image);
+            assertThat(signedDraftCall(mvc, keypair, "POST", "/marketing/draft-images/selections", actor, WRITE, scope,
+                    jsonType, json.writeValueAsBytes(select)).getStatus()).isEqualTo(200);
+        }
+
+        var beginA = imageSubmit(a, image);
+        var startA = send(beginA, WRITE);
+        var lateDecision = human(beginA, startA, "APPROVE", json.createObjectNode());
+        var beginB = imageSubmit(b, image);
+        var startBReview = send(beginB, WRITE, "18", "member-run", "session");
+        var memberDecision = send(human(beginB, startBReview, "APPROVE", json.createObjectNode()),
+                REVIEW, "18", "member-run", "session");
+        var memberSource = source(beginB, memberDecision, available("21", "v1", "100", "2BR"));
+        var accepted = send(memberSource, REVIEW, "18", "member-run", "session");
+        assertThat(accepted.path("status").asText()).isEqualTo("SUCCEEDED");
+        var oldApproval = jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval");
+        var oldRefA = startA.at("/payload/view/draft/ref");
+        var oldRefB = accepted.at("/payload/draft/ref");
+        String review = "/marketing/draft-images/drafts/" + a.path("contentId").asText() + "/reviews/"
+                + oldRefA.path("revision").asLong() + "/" + oldRefA.path("contentHash").asText() + "/images/" + image.imageUuid();
+        var frozen = signedDraftCall(mvc, keypair, "GET", review, "17", REVIEW, scope, jsonType, new byte[0]);
+        assertThat(frozen.getStatus()).isEqualTo(200);
+
+        // 保存私有新版不改变待审内容，也不为已审方案生成新用权或投递。
+        var edit = signedDraftCall(mvc, keypair, "PUT", path + "/draft?expectedVersion=1&expectedHash=" + image.contentHash(),
+                "17", WRITE, scope, org.springframework.http.MediaType.IMAGE_PNG, editedPng());
+        assertThat(edit.getStatus()).isEqualTo(200);
+        var next = json.treeToValue(json.readTree(edit.getContentAsByteArray()).path("data"), ImageRef.class);
+        assertThat(next.imageUuid()).isEqualTo(image.imageUuid());
+        assertThat(next.version()).isEqualTo(2);
+        assertThat(signedDraftCall(mvc, keypair, "GET", review, "17", REVIEW, scope, jsonType, new byte[0])
+                .getContentAsByteArray()).isEqualTo(frozen.getContentAsByteArray());
+        for (var ref : List.of(oldRefA, oldRefB)) {
+            var current = signedSelectionUpdate(mvc, keypair, ref, ref == oldRefA ? "17" : "18", scope);
+            assertThat(current.path("state").asText()).isEqualTo("CURRENT");
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_image_upgrade", Long.class)).isZero();
+        var confirm = json.writeValueAsBytes(new DraftImageLibraryController.Head(next.version(), next.contentHash()));
+        for (int replay = 0; replay < 2; replay++) {
+            assertThat(signedDraftCall(mvc, keypair, "POST", path + "/publish", "17", WRITE, scope, jsonType, confirm)
+                    .getStatus()).isEqualTo(200);
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_image_upgrade", Long.class)).isOne();
+        assertThat(signedDraftCall(mvc, keypair, "GET", review, "17", REVIEW, scope, jsonType, new byte[0]).getStatus()).isEqualTo(404);
+        for (var ref : List.of(oldRefA, oldRefB)) {
+            for (int replay = 0; replay < 2; replay++) {
+                var current = signedSelectionUpdate(mvc, keypair, ref, ref == oldRefA ? "17" : "18", scope);
+                assertThat(current.path("state").asText()).isEqualTo("UPDATE_AVAILABLE");
+                assertThat(json.treeToValue(current.at("/currentAssets/0"), ImageRef.class)).isEqualTo(next);
+            }
+        }
+        assertThat(count("revision")).isEqualTo(4);
+        assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isOne();
+
+        // 旧决定在图库明确升版后才到，不能进入权威房源复核，也不能生成可执行审批。
+        var denied = send(lateDecision, REVIEW);
+        assertThat(denied.path("status").asText()).isEqualTo("FAILED");
+        assertThat(denied.at("/payload/code").asText()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        assertThat(send(lateDecision, REVIEW)).isEqualTo(denied);
+        assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isOne();
+        assertThat(send(memberSource, REVIEW, "18", "member-run", "session")).isEqualTo(accepted);
+        for (var ref : List.of(oldRefA, oldRefB)) {
+            String actor = ref == oldRefA ? "17" : "18";
+            var expected = new DraftRef(ref.path("contentId").asText(), ref.path("revision").asLong(), ref.path("contentHash").asText());
+            byte[] body = json.writeValueAsBytes(new DraftImageController.Refresh(expected));
+            var latest = signedDraftCall(mvc, keypair, "POST", "/marketing/draft-images/selections/refresh",
+                    actor, WRITE, scope, jsonType, body);
+            assertThat(latest.getStatus()).isEqualTo(200);
+            var refreshed = json.readTree(latest.getContentAsByteArray()).path("data");
+            assertThat(json.treeToValue(refreshed.at("/selectedAssets/0"), ImageRef.class)).isEqualTo(next);
+            var replay = signedDraftCall(mvc, keypair, "POST", "/marketing/draft-images/selections/refresh",
+                    actor, WRITE, scope, jsonType, body);
+            assertThat(json.readTree(replay.getContentAsByteArray()).path("data")).isEqualTo(refreshed);
+            var fresh = imageSubmit(refreshed.path("draft"), next);
+            var waiting = actor.equals("17") ? send(fresh, WRITE) : send(fresh, WRITE, "18", "member-run", "session");
+            assertThat(waiting.path("status").asText()).isEqualTo("WAITING_HUMAN");
+            assertThat(waiting.at("/payload/view/draft/assetRefs/0/version").asLong()).isEqualTo(2);
+            assertThat(waiting.at("/payload/view/draft/listingSnapshot")).isEqualTo(accepted.at("/payload/draft/listingSnapshot"));
+        }
+        assertThat(count("revision")).isEqualTo(8);
+        assertThat(jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval")).isEqualTo(oldApproval);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Long.class)).isZero();
+    }
+
+    private JsonNode signedSelectionUpdate(org.springframework.test.web.servlet.MockMvc mvc, java.security.KeyPair keypair,
+                                          JsonNode ref, String actor, Map<String, Long> scope) throws Exception {
+        String path = "/marketing/draft-images/drafts/" + ref.path("contentId").asText() + "/selection-update?revision="
+                + ref.path("revision").asLong() + "&contentHash=" + ref.path("contentHash").asText();
+        var response = signedDraftCall(mvc, keypair, "GET", path, actor, WRITE, scope,
+                org.springframework.http.MediaType.APPLICATION_JSON, new byte[0]);
+        assertThat(response.getStatus()).isEqualTo(200);
+        return json.readTree(response.getContentAsByteArray()).path("data");
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> T transactional(T target) {
+        var proxy = new org.springframework.aop.framework.ProxyFactory(target);
+        proxy.addAdvice(new org.springframework.transaction.interceptor.TransactionInterceptor(
+                new DataSourceTransactionManager(jdbc.getDataSource()),
+                new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()));
+        return (T) proxy.getProxy();
     }
 
     @Test

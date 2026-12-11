@@ -434,6 +434,12 @@ public class MarketingDraftWorkflowService {
         }
         var draft = activeDraft(task);
         if (draft == null) return draftUnavailable(result);
+        if (task.stage() == Stage.REVIEW && SUBMIT_WITH_IMAGES.equals(task.action())
+                && !images.lockCurrentPublications(imageRefs(draft.view().path("assetRefs")), task.owner())) {
+            // 旧图版或共享权限变更后，不能记录旧决定，也不能触发后续房源复核。
+            releaseReview(draft);
+            return imageSelectionChanged(result);
+        }
         ObjectNode state = task.state().deepCopy();
         String decision = payload.path("decision").textValue();
         audit(task, request, "HUMAN_DECISION", payload.path("approvalId").textValue(), payload.path("decisionId").textValue(),
