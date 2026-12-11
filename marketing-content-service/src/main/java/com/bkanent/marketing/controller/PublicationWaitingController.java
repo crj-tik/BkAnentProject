@@ -14,6 +14,15 @@ public class PublicationWaitingController {
 
     public PublicationWaitingController(PublicationWaitingQuery waiting) { this.waiting = waiting; }
 
+    @GetMapping("/marketing/publication/handoff-inventory/waiting-plans")
+    public ResponseEntity<ApiResponse<PublicationWaitingQuery.Inventory>> inventory(
+            @RequestParam(name = "accountId") long accountId,
+            @RequestParam(name = "after", defaultValue = "") String after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(waiting.inventory(accountId, after, limit)));
+    }
+
     @GetMapping("/marketing/publication/waiting-plans")
     public ResponseEntity<ApiResponse<PublicationWaitingQuery.Page>> waiting(
             @RequestParam(name = "accountId") long accountId,

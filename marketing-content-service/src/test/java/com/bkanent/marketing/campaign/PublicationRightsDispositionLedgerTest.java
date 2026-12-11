@@ -477,6 +477,78 @@ class PublicationRightsDispositionLedgerTest {
         mvc.perform(signedRead(path, 21, 8, keys)).andExpect(http.isForbidden());
     }
 
+    @Test
+    void signedHandoffInventoryPaginatesFirstAndResendPlansTogetherWithoutPublishing() throws Exception {
+        String resendRight = waitingFixture();
+        applyMigration("20261205_marketing_publication_verification.sql");
+        long expiry = System.currentTimeMillis() + 600000;
+        String firstRight = scopedRight(EXTERNAL_ACCOUNT, 1, "first-draft", 3, CONTENT_HASH, IMAGE, 7, IMAGE_HASH,
+                PURPOSE, APPROVED, null);
+        seedWaitingPlan("a-confirm", "WAITING_CONFIRM", expiry, firstRight, true);
+        seedWaitingPlan("a-expired", "WAITING_LOGIN", expiry - 700000, firstRight, true);
+        seedWaitingPlan("a-legacy", "WAITING_CONFIRM", expiry, firstRight, false);
+        seedWaitingPlan("b-unknown-first", "WAITING_CONFIRM", expiry, resendRight, true);
+        seedWaitingPlan("c-wrong-binding", "WAITING_CONFIRM", expiry, firstRight, true);
+        seedWaitingPlan("z-scan", "WAITING_LOGIN", expiry, resendRight, true);
+        jdbc.update("UPDATE marketing_publication_plan_image_ref SET content_id='first-draft' WHERE task_id IN ('a-confirm','a-expired','c-wrong-binding')");
+        jdbc.update("UPDATE marketing_publication_plan_image_ref SET binding_version=3 WHERE task_id='c-wrong-binding'");
+        String original = attempt(21, EXTERNAL_ACCOUNT, "prior", 1, "OUTCOME_UNKNOWN");
+        String correction = correct(original);
+        jdbc.update("UPDATE marketing_publication_delivery_correction SET previous_status='OUTCOME_UNKNOWN' WHERE correction_id=?", correction);
+        jdbc.update("INSERT INTO marketing_publication_resend_origin VALUES (?,?)", "z-scan", correction);
+
+        var mapper = new ObjectMapper();
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var mvc = waitingMvc(mapper, keys);
+        var http = org.springframework.test.web.servlet.result.MockMvcResultMatchers.status();
+        var header = org.springframework.test.web.servlet.result.MockMvcResultMatchers.header();
+        var empty = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items").isEmpty();
+        String endpoint = "/marketing/publication/handoff-inventory/waiting-plans?accountId=" + EXTERNAL_ACCOUNT;
+        mvc.perform(signedRead(endpoint, 99, 8, keys)).andExpect(http.isForbidden());
+        mvc.perform(signedRead(endpoint, 21, 9, keys)).andExpect(http.isForbidden());
+        mvc.perform(signedRead(endpoint, 22, 8, keys)).andExpect(http.isOk()).andExpect(empty);
+        mvc.perform(signedRead(endpoint.replace("accountId=" + EXTERNAL_ACCOUNT, "accountId=99999"), 21, 8, keys))
+                .andExpect(http.isForbidden());
+        mvc.perform(signedRead(endpoint + "&limit=51", 21, 8, keys)).andExpect(http.isBadRequest());
+
+        String raw = mvc.perform(signedRead(endpoint + "&limit=1", 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(header.string("Cache-Control", "no-store")).andReturn().getResponse().getContentAsString();
+        assertThat(raw).doesNotContain("sensitive-qr", "private-session", "rightIds", "runId", "correctionId", "snapshotHash");
+        var first = mapper.readTree(raw).path("data");
+        assertThat(first.path("scope").asText()).isEqualTo("OWNED_CURRENT_CHANNEL_WAITING_PLANS");
+        assertThat(first.path("nextAfter").asText()).isEqualTo("a-confirm");
+        assertThat(first.at("/items/0/taskId").asText()).isEqualTo("a-confirm");
+        assertThat(first.at("/items/0/planId").asText()).isEqualTo("plan-a-confirm");
+        assertThat(first.at("/items/0/kind").asText()).isEqualTo("FIRST_PUBLICATION");
+        assertThat(first.at("/items/0/status").asText()).isEqualTo("WAITING_CONFIRM");
+        var second = mapper.readTree(mvc.perform(signedRead(endpoint + "&after=a-confirm&limit=1", 21, 8, keys))
+                .andExpect(http.isOk()).andReturn().getResponse().getContentAsString()).path("data");
+        assertThat(second.path("items").size()).isOne();
+        assertThat(second.has("nextAfter")).isFalse();
+        assertThat(second.at("/items/0/taskId").asText()).isEqualTo("z-scan");
+        assertThat(second.at("/items/0/contentRevision").asLong()).isEqualTo(3);
+        assertThat(second.at("/items/0/kind").asText()).isEqualTo("LINKED_RESEND");
+        assertThat(second.at("/items/0/status").asText()).isEqualTo("WAITING_LOGIN");
+
+        // 新版本出现未知结果，旧未发核对不能将整个目标误列为可重发。
+        String conflict = attempt(21, EXTERNAL_ACCOUNT, "new-result-unknown", 2, "OUTCOME_UNKNOWN");
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET content_revision=4 WHERE attempt_id=?", conflict);
+        mvc.perform(signedRead(endpoint + "&after=a-confirm", 21, 8, keys)).andExpect(http.isOk()).andExpect(empty);
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=8");
+        var status = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].status");
+        mvc.perform(signedRead(endpoint, 21, 8, keys)).andExpect(http.isOk()).andExpect(status.value("RECHECK_REQUIRED"));
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        mvc.perform(signedRead(endpoint, 21, 8, keys)).andExpect(http.isForbidden());
+        jdbc.update("UPDATE marketing_department_channel_grant SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        mvc.perform(signedRead(endpoint, 21, 8, keys)).andExpect(http.isOk()).andExpect(empty);
+
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow_receipt", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_resend", Integer.class)).isZero();
+        assertThat(attemptStatus(original)).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(attemptStatus(conflict)).isEqualTo("OUTCOME_UNKNOWN");
+    }
+
     private void applyMigration(String filename) {
         Path path = Path.of("sql/migrations").resolve(filename);
         if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);

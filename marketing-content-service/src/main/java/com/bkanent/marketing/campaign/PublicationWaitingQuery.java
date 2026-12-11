@@ -6,6 +6,7 @@ import com.bkanent.common.authz.AuthzRequestScope;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -67,15 +68,55 @@ public class PublicationWaitingQuery {
     }
 
     private Page waiting(long account, String after, int limit, boolean resend) {
-        AuthzRequestScope.requireOperation(PLAN_CONFIRM);
-        var context = AuthzRequestScope.requireCurrent().context();
-        if (context.departmentId() == null) throw denied();
-        if (account < 1 || limit < 1 || limit > 50 || after == null
-                || !after.isEmpty() && !after.matches("[A-Za-z0-9._:-]{1,128}")) {
-            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        var scope = scope(account, after, limit);
+        var rows = candidates(scope, after, limit, resend ? Selection.RESEND : Selection.FIRST);
+        var items = rows.stream().limit(limit).filter(row -> row.expiresMs() > System.currentTimeMillis())
+                .map(row -> new Item(row.runId(), row.planId(), row.planVersion(), row.snapshotHash(), row.contentId(),
+                        row.contentRevision(), Instant.ofEpochMilli(row.expiresMs()),
+                        rightsStillMatch(scope.channel(), row) ? row.stage() : "RECHECK_REQUIRED", row.correctionId())).toList();
+        recheck(scope);
+        return new Page(items, rows.size() > limit ? rows.get(limit - 1).taskId() : null);
+    }
+
+    public Inventory inventory(long account, String after, int limit) {
+        var scope = scope(account, after, limit);
+        try {
+            // 首次与重发分支互斥，同一条语句按任务号排序后分页，不合并旧点击或尝试。
+            var rows = candidates(scope, after, limit, Selection.BOTH);
+            var items = rows.stream().limit(limit).filter(row -> row.expiresMs() > System.currentTimeMillis())
+                    .map(row -> new InventoryItem(row.taskId(), row.planId(), row.planVersion(), row.contentId(), row.contentRevision(),
+                            row.correctionId() == null ? "FIRST_PUBLICATION" : "LINKED_RESEND",
+                            rightsStillMatch(scope.channel(), row) ? row.stage() : "RECHECK_REQUIRED")).toList();
+            recheck(scope);
+            return new Inventory("OWNED_CURRENT_CHANNEL_WAITING_PLANS", items,
+                    rows.size() > limit ? rows.get(limit - 1).taskId() : null);
+        } catch (DataAccessException unavailable) {
+            // 台账不可读不是没有待办；不回未经授权筛选或只读到一半的结果。
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
-        var channel = channel(account);
-        var rows = jdbc.query("""
+    }
+
+    private enum Selection { FIRST, RESEND, BOTH }
+
+    private List<Candidate> candidates(InventoryScope scope, String after, int limit, Selection selection) {
+        long now = System.currentTimeMillis();
+        var args = new ArrayList<>();
+        String selected = switch (selection) {
+            case FIRST -> candidateSql(scope, after, now, false, args);
+            case RESEND -> candidateSql(scope, after, now, true, args);
+            case BOTH -> candidateSql(scope, after, now, false, args) + "\nUNION ALL\n"
+                    + candidateSql(scope, after, now, true, args);
+        };
+        args.add(limit + 1);
+        return jdbc.query("SELECT * FROM (" + selected + ") current_plans ORDER BY task_id LIMIT ?",
+                (rs, row) -> new Candidate(rs.getString(1), rs.getString(2), rs.getString(3), rs.getLong(4), rs.getString(5),
+                        rs.getString(6), rs.getLong(7), rs.getString(8), rs.getString(9), rs.getLong(10), rs.getString(11),
+                        rs.getString(12)), args.toArray());
+    }
+
+    private static String candidateSql(InventoryScope scope, String after, long now, boolean resend, List<Object> args) {
+        args.addAll(List.of(scope.actor(), scope.department(), scope.channel().accountId(), scope.channel().version(), now, after));
+        return """
                 SELECT DISTINCT w.task_id,w.run_id,w.stage,w.expires_ms,w.frozen_state_json,
                        r.plan_id,r.plan_version,r.snapshot_hash,r.content_id,r.content_revision,r.content_hash,%s AS correction_id
                 FROM marketing_publication_workflow w
@@ -91,20 +132,34 @@ public class PublicationWaitingQuery {
                         OR x.account_id<>r.account_id OR x.binding_version<>r.binding_version OR x.platform<>r.platform
                         OR x.plan_id<>r.plan_id OR x.plan_version<>r.plan_version OR x.snapshot_hash<>r.snapshot_hash
                         OR x.content_id<>r.content_id OR x.content_revision<>r.content_revision OR x.content_hash<>r.content_hash))
-                ORDER BY w.task_id LIMIT ?
                 """.formatted(resend ? "o.correction_id" : "NULL", resend ? RESEND_JOINS : "",
-                resend ? RESEND_WAITING : FIRST_ATTEMPT), (rs, row) -> new Candidate(rs.getString(1), rs.getString(2), rs.getString(3), rs.getLong(4),
-                rs.getString(5), rs.getString(6), rs.getLong(7), rs.getString(8), rs.getString(9), rs.getLong(10),
-                rs.getString(11), rs.getString(12)), Long.parseLong(context.actorId()), context.departmentId(), account, channel.version(),
-                System.currentTimeMillis(), after, limit + 1);
-        var items = rows.stream().limit(limit).filter(row -> row.expiresMs() > System.currentTimeMillis())
-                .map(row -> new Item(row.runId(), row.planId(), row.planVersion(), row.snapshotHash(), row.contentId(),
-                        row.contentRevision(), Instant.ofEpochMilli(row.expiresMs()),
-                        rightsStillMatch(channel, row) ? row.stage() : "RECHECK_REQUIRED", row.correctionId())).toList();
-        if (!channel.equals(channel(account))) throw denied();
-        AuthzRequestScope.requireOperation(PLAN_CONFIRM);
-        return new Page(items, rows.size() > limit ? rows.get(limit - 1).taskId() : null);
+                        resend ? RESEND_WAITING : FIRST_ATTEMPT);
     }
+
+    private InventoryScope scope(long account, String after, int limit) {
+        AuthzRequestScope.requireOperation(PLAN_CONFIRM);
+        var context = AuthzRequestScope.requireCurrent().context();
+        if (context.departmentId() == null) throw denied();
+        if (account < 1 || limit < 1 || limit > 50 || after == null
+                || !after.isEmpty() && !after.matches("[A-Za-z0-9._:-]{1,128}")) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        return new InventoryScope(Long.parseLong(context.actorId()), context.departmentId(), channel(account));
+    }
+
+    private void recheck(InventoryScope scope) {
+        AuthzRequestScope.requireOperation(PLAN_CONFIRM);
+        var current = AuthzRequestScope.requireCurrent().context();
+        if (!Long.toString(scope.actor()).equals(current.actorId()) || !Long.valueOf(scope.department()).equals(current.departmentId())
+                || !scope.channel().equals(channel(scope.channel().accountId()))) throw denied();
+    }
+
+    private record InventoryScope(long actor, long department, DepartmentPublicationAuthority.Channel channel) { }
+
+    public record InventoryItem(String taskId, String planId, long planVersion, String contentId, long contentRevision,
+                                String kind, String status) { }
+    public record Inventory(String scope, List<InventoryItem> items,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String nextAfter) { }
 
     private boolean rightsStillMatch(DepartmentPublicationAuthority.Channel channel, Candidate row) {
         // Marketing's own frozen right IDs are authoritative; a new covering right does not revive an old confirmation.
