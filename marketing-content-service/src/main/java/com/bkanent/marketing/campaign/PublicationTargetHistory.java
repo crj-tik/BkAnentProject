@@ -56,6 +56,7 @@ class PublicationTargetHistory {
 
     List<UnlinkedCorrection> unlinkedNotPublished(long actor, long department, long account, long binding,
                                                  String after, int limit) {
+        // 与实际投递按同稿、渠道、账号跨版本查历史；其他经办人的结果只用于排除，不对外返回。
         return jdbc.query("""
                 SELECT c.correction_id,a.attempt_id,a.receipt_id,a.attempt_version,a.plan_id,a.plan_version,
                        a.content_id,a.content_revision,c.recorded_at
@@ -68,6 +69,16 @@ class PublicationTargetHistory {
                   AND NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_verification v
                       WHERE v.attempt_id=a.attempt_id AND v.attempt_version=a.attempt_version AND v.previous_status=a.status)
                   AND NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_resend r WHERE r.correction_id=c.correction_id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM marketing_publication_delivery_attempt other
+                      WHERE other.content_id=a.content_id AND other.platform=a.platform AND other.account_id=a.account_id
+                        AND other.attempt_id<>a.attempt_id
+                        AND (NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_correction negative
+                            WHERE negative.attempt_id=other.attempt_id AND negative.attempt_version=other.attempt_version
+                              AND negative.previous_status=other.status AND negative.decision='NOT_PUBLISHED')
+                          OR EXISTS (SELECT 1 FROM marketing_publication_delivery_verification positive
+                            WHERE positive.attempt_id=other.attempt_id AND positive.attempt_version=other.attempt_version
+                              AND positive.previous_status=other.status AND other.status='OUTCOME_UNKNOWN')))
                 ORDER BY c.correction_id LIMIT ?
                 """, (rs, row) -> new UnlinkedCorrection(rs.getString(1), rs.getString(2), rs.getString(3), rs.getLong(4),
                 rs.getString(5), rs.getLong(6), rs.getString(7), rs.getLong(8), rs.getTimestamp(9).toInstant()),

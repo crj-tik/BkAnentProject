@@ -262,7 +262,11 @@ class PublicationRightsDispositionLedgerTest {
         String first = attempt(21, EXTERNAL_ACCOUNT, "first", 1, "OUTCOME_UNKNOWN");
         String second = attempt(21, EXTERNAL_ACCOUNT, "second", 1, "OUTCOME_UNKNOWN");
         String foreign = attempt(22, EXTERNAL_ACCOUNT, "foreign", 1, "OUTCOME_UNKNOWN");
-        attempt(21, EXTERNAL_ACCOUNT, "failed", 1, "FAILED");
+        String genericFailure = attempt(21, EXTERNAL_ACCOUNT, "failed", 1, "FAILED");
+        for (String separate : List.of(first, foreign, genericFailure)) {
+            jdbc.update("UPDATE marketing_publication_delivery_attempt SET content_id=? WHERE attempt_id=?",
+                    separate, separate);
+        }
         attempt(21, INTERNAL_ACCOUNT, "another-platform", 1, "OUTCOME_UNKNOWN");
         jdbc.update("""
                 INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
@@ -296,7 +300,7 @@ class PublicationRightsDispositionLedgerTest {
         mvc.perform(signedRead(list + "&after=" + order.get(0), 21, 8, keys)).andExpect(http.isOk())
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].attemptId").value(order.get(1)));
 
-        // An imported fact for another attempt version cannot resolve the current unknown receipt.
+        // 其他版本的导入证据不能核销这次未知回执。
         String positive = UUID.randomUUID().toString();
         jdbc.update("""
                 INSERT INTO marketing_publication_delivery_verification (verification_id,attempt_id,attempt_version,previous_status,
@@ -325,7 +329,7 @@ class PublicationRightsDispositionLedgerTest {
         mvc.perform(signedRead(correctedPath, 22, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
         mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk())
                 .andExpect(match.value(negative)).andExpect(status.value("NOT_PUBLISHED"));
-        // Even inconsistent imported evidence must not turn an already verified send into a work item.
+        // 导入冲突证据也不能把已经核实已发的尝试重新列为待办。
         String conflicting = UUID.randomUUID().toString();
         jdbc.update("""
                 INSERT INTO marketing_publication_delivery_correction(correction_id,attempt_id,attempt_version,previous_status,
@@ -336,7 +340,44 @@ class PublicationRightsDispositionLedgerTest {
                 .andExpect(match.value(negative)).andReturn().getResponse().getContentAsString()).at("/data/items");
         assertThat(visible.size()).isOne();
 
+        // 同稿同账号跨修订不能用旧未发核对覆盖新未知；别的目标既不阻断，也不能替本次作证。
+        String later = attempt(21, EXTERNAL_ACCOUNT, "later", 2, "OUTCOME_UNKNOWN");
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET content_revision=4 WHERE attempt_id=?", later);
+        mvc.perform(signedRead(list, 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].attemptId").value(later));
+        mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
+        String stale = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_correction(correction_id,attempt_id,attempt_version,previous_status,
+                    decision,operator_user_id,task_id,message_id,reason)
+                VALUES (?,?,2,'OUTCOME_UNKNOWN','NOT_PUBLISHED',21,?,'verify','synthetic stale evidence')
+                """, stale, later, stale);
+        mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
+        String laterPositive = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_verification(verification_id,attempt_id,attempt_version,previous_status,
+                    operator_user_id,task_id,message_id,reason,external_publish_id)
+                VALUES (?,?,3,'OUTCOME_UNKNOWN',21,?,'verify','private synthetic reason','other-synthetic-post')
+                """, laterPositive, later, laterPositive);
+        mvc.perform(signedRead(list, 21, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
+        mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
+        assertThat(attemptStatus(later)).isEqualTo("OUTCOME_UNKNOWN");
+
+        // 只准确绑定本次未发核对；其他目标回执不能覆盖，同目标普通失败仍挡住。
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET content_id='other-target' WHERE attempt_id=?", later);
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET content_id='draft' WHERE attempt_id=?", genericFailure);
+        mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET content_id=? WHERE attempt_id=?", genericFailure, genericFailure);
+        String readBack = mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(match.value(negative)).andReturn().getResponse().getContentAsString();
+        assertThat(readBack).doesNotContain("private synthetic reason", "other-synthetic-post", "synthetic missing");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isEqualTo(6);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_correction", Integer.class)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_verification", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_resend", Integer.class)).isZero();
+
         String linked = attempt(21, EXTERNAL_ACCOUNT, "linked-but-failed", 2, "FAILED");
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET content_id='other-target' WHERE attempt_id=?", linked);
         jdbc.update("INSERT INTO marketing_publication_delivery_resend(correction_id,attempt_id,confirmation_hash) VALUES (?,?,?)",
                 negative, linked, "d".repeat(64));
         mvc.perform(signedRead(correctedPath, 21, 8, keys)).andExpect(http.isOk()).andExpect(values.isEmpty());
