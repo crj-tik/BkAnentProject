@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mode="${1:---source-only}"
-[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
 [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
@@ -9,7 +9,9 @@ root="$PWD"
 p="$root/scripts/verification"
 native_marketing=false
 native_listing=false
-if [[ "$mode" == --actual-sale-mq-mysql-listing-marketing ]]; then native_listing=true; fi
+native_customer=false
+if [[ "$mode" == --actual-sale-mq-mysql-business ]]; then native_customer=true; fi
+if [[ "$mode" == --actual-sale-mq-mysql-listing-marketing ]] || "$native_customer"; then native_listing=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-marketing ]] || "$native_listing"; then
     native_marketing=true
     mode=--actual-sale-mq
@@ -53,7 +55,9 @@ listingdb="jdbc:h2:file:$w/listing;MODE=MySQL;DATABASE_TO_UPPER=false"
 customerdb="jdbc:h2:file:$w/customer;MODE=MySQL;DATABASE_TO_UPPER=false"
 auth_fixture=listing-source
 [[ "$mode" == --source-only ]] || auth_fixture=listing-source-case
-"${java_local[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" > "$logs/seed.log" 2>&1
+auth_args=()
+if "$native_customer"; then auth_args=(customer-identity-updates); fi
+"${java_local[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" "${auth_args[@]}" > "$logs/seed.log" 2>&1
 if "$live_sale"; then prepare_live_sale_schema; fi
 # 受管 DDL 仅投影 H2 集成验收所需的表；不会执行 MySQL 触发器或改线上库。
 cp "$p/packaged-listing-fixtures/listing-h2.sql" "$w/listing.sql"
@@ -68,8 +72,8 @@ CREATE TABLE listing_correction_record (
 );
 SQLDDL
 cp "$p/packaged-listing-fixtures/customer-h2.sql" "$w/customer.sql"
-printf '%s\n' 'ALTER TABLE customer_profile ADD COLUMN identity_revision BIGINT NOT NULL DEFAULT 0;' \
-  "INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted) VALUES (70002,'CUSTOMER','隔离合成买方','00000000001',403,105,0);" >> "$w/customer.sql"
+cat "$p/packaged-listing-fixtures/customer-profiles.sql" >> "$w/customer.sql"
+printf '%s\n' 'ALTER TABLE customer_profile ADD COLUMN identity_revision BIGINT NOT NULL DEFAULT 0;' >> "$w/customer.sql"
 for migration in 20261209_customer_identity_attestation 20261209_customer_identity_revision; do
    sed -n '/^CREATE TABLE IF NOT EXISTS /,/^) ENGINE=/p' "sql/migrations/$migration.sql" | \
       sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB;/);/' >> "$w/customer.sql"
@@ -119,7 +123,8 @@ if [[ "$mode" != --source-only ]]; then
     python3 "$p/packaged-converted-case-fixture.py" seed "$w" >> "$w/marketing.sql"
 fi
 fi
-schemas=(customer)
+schemas=()
+if ! "$native_customer"; then schemas+=(customer); fi
 if ! "$native_listing"; then schemas+=(listing); fi
 if ! "$native_marketing"; then schemas+=(marketing); fi
 if "$live_sale"; then prepare_live_sale_databases; schemas+=(agent memory); fi
@@ -398,6 +403,7 @@ YML
 case_args=()
 [[ "$mode" == --source-only ]] || case_args=("$w/image-ref" "$w/case-result.json" "$mode")
 if "$live_sale"; then case_args+=("$agentport" "$w/save-result.json"); fi
+if "$native_customer"; then case_args+=("$w/customer-result.json"); fi
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
 
 # 停止实际应用后独立重开临时库，读取原房源和同一笔签约、过户凭据。
@@ -408,10 +414,13 @@ ledger_java=("${java_local[@]}")
 if "$native_marketing"; then
     restart_sale_mysql >> "$logs/result.log"
     ledger_java=( "${java_env[@]}" BK_SALE_MYSQL_READ_PW="$marketing_read_pw"
-        BK_SALE_LISTING_MYSQL_READ_PW="${listing_read_pw:-}" "$java_bin" )
+        BK_SALE_LISTING_MYSQL_READ_PW="${listing_read_pw:-}" BK_SALE_CUSTOMER_MYSQL_READ_PW="${customer_read_pw:-}" "$java_bin" )
 fi
 if "$live_sale"; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" | tee -a "$logs/result.log"
+fi
+if "$native_customer"; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedCustomerIdentityLedger.java" "$customerdb" "$listingdb" "$w/customer-result.json" | tee -a "$logs/result.log"
 fi
 "${ledger_java[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" | tee -a "$logs/result.log"
 if [[ "$mode" != --source-only ]]; then

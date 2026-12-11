@@ -268,3 +268,5 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 本模式只把 Marketing 数据源换成新建的回环 MySQL：从受管清单初始化，不导入原在售稿。应用账号只操作营销库；提交和入队后，先停止应用并重启同一个 MySQL 实例，再由独立只读账号核对原稿、原过户转换、图文用权、终审和回执，Broker 仍按原键只读回一条。Auth、Customer、Listing、Agent 和 Memory 测试库仍用 H2。这不代替旧库升级、目标环境或 Studio 验收，也未接小红书。
 
 `--actual-sale-mq-mysql-listing-marketing` 在同一临时 MySQL 实例并行使用两套隔离数据库：房源服务只写 `bk_listing`，营销服务只写 `bk_marketing`，两个回读账号也分库只读。房源库从空表开始，由同一组实际 API 产生登记、审核、调价、双经纪各自确认、签约和过户。停服并重启 MySQL 后按房源、协作、签约、主位、审批和过户原 ID 检查关联，原价版本轨迹不能被后续转换改变。Auth、Customer、Agent 和 Memory 仍用 H2。
+
+`--actual-sale-mq-mysql-business` 在上面的双库模式中增加原生 `bk_customer`，使用独立应用和只读账号。仅准备合成买卖双方的基础档案，实际核验走签名 HTTP。先核验、再改买方档案，旧证据失效，跨账号查询和签约用旧证据均拒绝；重新核验须产生新 ID，原请求重放仍返回新 ID。重启后比对新旧核验、身份版本、双方签约确认及同一笔过户，MQ 仍按原键读回唯一消息。Auth、Agent 和 Memory 仍用 H2。

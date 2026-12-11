@@ -143,14 +143,37 @@ def synthetic_document(seq):
     bare = "999999" + "19900101" + str(seq).zfill(3)
     weights = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
     return bare + "10X98765432"[sum(int(n)*w for n, w in zip(bare, weights)) % 11]
-for profile, name, actor, seq in [(70001, "隔离合成业主", owner, 1), (70002, "隔离合成买方", buyer, 2)]:
+def verify_identity(profile, name, actor, seq):
     attestation = request("POST", f"/customers/{profile}/identity-attestation", {
         "documentName": name, "documentNumber": synthetic_document(seq), "originalChecked": True}, actor)
     assert attestation["status"] == "DOCUMENT_CHECK_RECORDED" and attestation["attestationId"]
+    return attestation
+
+seller_proof = verify_identity(70001, "隔离合成业主", owner, 1)
+buyer_proof = verify_identity(70002, "隔离合成买方", buyer, 2)
 buyer_path = inv_path + "/buyer-confirmation"
 seller_path = inv_path + "/seller-confirmation"
 buyer_cmd = {"buyerProfileId": 70002, "expectedCollaborationVersion": 1, "requestId": "broker-buyer-confirms"}
 seller_cmd = {"expectedCollaborationVersion": 1, "requestId": "broker-seller-confirms"}
+if len(sys.argv) > 11:
+    buyer_identity = "/customers/70002/identity-attestation"
+    request("GET", buyer_identity, token=owner, expected=403)
+    request("GET", "/customers/70001/identity-attestation", token=buyer, expected=403)
+    assert request("GET", buyer_identity, token=buyer) == buyer_proof
+    edited = {"profileType": "CUSTOMER", "name": "隔离合成更名买方", "mobile": "00000000001"}
+    request("PUT", "/customers/70002", edited, owner, 403)
+    request("PUT", "/customers/70002", edited, buyer)
+    changed = request("GET", buyer_identity, token=buyer)
+    assert changed["status"] == "PROFILE_CHANGED" and not changed.get("attestationId")
+    # 旧档案核验已经失效，不能凭它完成签约确认；重核后须使用新证明。
+    request("POST", buyer_path, {**buyer_cmd, "requestId": "buyer-stale-identity"}, buyer, 403)
+    new_proof = verify_identity(70002, edited["name"], buyer, 2)
+    assert new_proof["attestationId"] != buyer_proof["attestationId"]
+    assert verify_identity(70002, edited["name"], buyer, 2) == new_proof
+    pathlib.Path(sys.argv[11]).write_text(json.dumps({
+        "collaborationId": inv["collaborationId"], "seller": seller_proof["attestationId"],
+        "buyerBefore": buyer_proof["attestationId"], "buyerAfter": new_proof["attestationId"]}))
+    print("PACKAGED_NATIVE_CUSTOMER_IDENTITY_CHANGED_OK", flush=True)
 request("POST", buyer_path, buyer_cmd, owner, 403)
 request("POST", seller_path, seller_cmd, buyer, 403)
 b = request("POST", buyer_path, buyer_cmd, buyer)

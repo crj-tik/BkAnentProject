@@ -25,5 +25,3 @@ CREATE TABLE IF NOT EXISTS customer_profile (
     KEY idx_customer_profile_broker_id (broker_id)
 );
 ALTER TABLE customer_profile ADD COLUMN owner_user_id BIGINT;
-INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted)
-VALUES (70001,'OWNER','隔离合成业主','00000000000',401,103,0);

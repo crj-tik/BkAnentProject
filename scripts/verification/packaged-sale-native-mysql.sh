@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 首版主链的营销库和可选房源库使用原生 MySQL，只启动本轮新建回环实例。
+# 首版主链的营销库以及可选房源、客户库使用原生 MySQL，只启动本轮新建回环实例。
 start_sale_mysql() {
     mysql_base="$(realpath "${BK_CUTOVER_MYSQL_BASEDIR:?请提供已验签的 MySQL 目录}")"
     mysql_aio="$(realpath "${BK_CUTOVER_LIBAIO_DIR:?请提供已验签的 libaio 目录}")"
@@ -63,6 +63,22 @@ SQL
         [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_listing.listing_info')" == 0 ]]
         listingdb="jdbc:mysql://127.0.0.1:$mysql_port/bk_listing?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
         printf 'spring:\n  datasource:\n    username: bk_sale_listing_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' "$listing_pw" > "$w/listing-db.yaml"
+    fi
+    if "$native_customer"; then
+        local customer_pw
+        customer_pw="$(openssl rand -hex 32)"
+        customer_read_pw="$(openssl rand -hex 32)"
+        sale_mysql_root <<SQL
+CREATE USER 'bk_sale_customer_app'@'127.0.0.1' IDENTIFIED BY '$customer_pw';
+CREATE USER 'bk_sale_customer_reader'@'127.0.0.1' IDENTIFIED BY '$customer_read_pw';
+GRANT SELECT, INSERT, UPDATE, DELETE ON bk_customer.* TO 'bk_sale_customer_app'@'127.0.0.1';
+GRANT SELECT ON bk_customer.* TO 'bk_sale_customer_reader'@'127.0.0.1';
+SQL
+        # 仅准备档案；核验与档案修订必须走真实签名入口及受管触发器。
+        [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_customer.customer_profile')" == 0 ]]
+        sale_mysql_root bk_customer < "$p/packaged-listing-fixtures/customer-profiles.sql"
+        customerdb="jdbc:mysql://127.0.0.1:$mysql_port/bk_customer?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
+        printf 'spring:\n  datasource:\n    username: bk_sale_customer_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' "$customer_pw" > "$w/customer-db.yaml"
     fi
 }
 
