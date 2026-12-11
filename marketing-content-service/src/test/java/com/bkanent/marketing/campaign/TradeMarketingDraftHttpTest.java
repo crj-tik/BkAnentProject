@@ -83,6 +83,8 @@ class TradeMarketingDraftHttpTest {
     private MockMvc mvc;
     private TradeMarketingDraftService tradeService;
     private TradeMarketingImageFindingService findingService;
+    private static final String CASE_BODY = "/marketing/publication/channels/7/rights/trade-case-body";
+    private static final String CASE_FINAL = "/marketing/publication/channels/7/rights/trade-case-final";
     private static final String CASE_RIGHTS = "/marketing/publication/channels/7/rights/trade-case-image";
     private static final String CASE_ADMISSION = "/marketing/_fixture/case-image-right-admission";
     private static final long DEPARTMENT = 81L;
@@ -1466,7 +1468,7 @@ class TradeMarketingDraftHttpTest {
 
     private void caseAccounts(String owner) {
         for (var file : List.of("20261026_marketing_campaign_lifecycle.sql", "20261204_campaign_department_authority.sql",
-                "20261208_marketing_publication_pre_review_right.sql")) {
+                "20261208_marketing_publication_pre_review_right.sql", "20261211_marketing_case_final_approval.sql")) {
             Path path = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
             new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
@@ -1497,7 +1499,8 @@ class TradeMarketingDraftHttpTest {
         caseAccounts(owner);
         var packet = freezeForFinding(draft, "case-authorization", owner);
         var command = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", "approve-case-exact")
-                .put("evidenceRef", "verified-isolated-authorization");
+                .put("evidenceRef", "verified-isolated-authorization")
+                .put("expiresAtEpochSecond", java.time.Instant.now().plusSeconds(3600).getEpochSecond());
         var target = command.putObject("target").put("draftId", packet.path("draftId").asText())
                 .put("packetId", packet.path("packetId").asText()).put("revision", packet.path("revision").longValue())
                 .put("previewSha256", packet.path("previewSha256").asText());
@@ -1579,18 +1582,95 @@ class TradeMarketingDraftHttpTest {
             jdbc.update("UPDATE marketing_trade_draft_revision SET body=? WHERE draft_id=? AND revision=?",
                     draft.path("body").asText(), target.path("draftId").asText(), target.path("revision").longValue());
         }
+        var body = command.deepCopy().put("requestId", "approve-case-body").put("evidenceRef", "verified-body-licence")
+                .put("expiresAtEpochSecond", java.time.Instant.now().plusSeconds(3600).getEpochSecond());
+        var finalRequest = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", "approve-final")
+                .put("bodyRightId", UUID.randomUUID().toString()).put("imageRightId", id)
+                .put("confirmDeidentifiedCombination", true);
+        finalRequest.set("target", target);
+        rejectCaseFinal(CASE_FINAL, finalRequest, 403);
+        var bodyRight = gateway == null ? saved(caseSigned(HttpMethod.POST, CASE_BODY, body.toString(), "777", RIGHT_REVIEW, DEPARTMENT))
+                : gateway.ok("POST", CASE_BODY, body.toString(), "case-rights-reviewer");
+        assertEquals("RIGHT_RECORDED", bodyRight.path("status").asText());
+        assertFalse(bodyRight.path("publishable").asBoolean(true));
+        assertEquals(bodyRight, saved(caseSigned(HttpMethod.POST, CASE_BODY, body.toString(), "777", RIGHT_REVIEW, DEPARTMENT)));
+        finalRequest.put("bodyRightId", bodyRight.path("rightId").asText());
+        if (extended) {
+            rejectCaseFinal(CASE_FINAL.replace("/7/", "/8/"), finalRequest, 403);
+            rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("confirmDeidentifiedCombination", false), 400);
+            rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("imageRightId", UUID.randomUUID().toString()), 403);
+            var wrongPreview = finalRequest.deepCopy();
+            ((com.fasterxml.jackson.databind.node.ObjectNode) wrongPreview.path("target")).put("previewSha256", "e".repeat(64));
+            rejectCaseFinal(CASE_FINAL, wrongPreview, 403);
+            var wrongVersion = finalRequest.deepCopy();
+            ((com.fasterxml.jackson.databind.node.ObjectNode) wrongVersion.path("target")).put("revision", 2);
+            rejectCaseFinal(CASE_FINAL, wrongVersion, 403);
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_FINAL, finalRequest.toString(), owner, RIGHT_REVIEW, DEPARTMENT))
+                    .andExpect(status().isForbidden());
+            var legacyImageRequest = command.deepCopy().put("requestId", "legacy-without-expiry");
+            legacyImageRequest.remove("expiresAtEpochSecond");
+            var legacyImage = saved(caseSigned(HttpMethod.POST, CASE_RIGHTS, legacyImageRequest.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
+            String legacyId = legacyImage.path("rightId").asText();
+            rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("imageRightId", legacyId), 403);
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_RIGHTS, legacyImageRequest
+                    .put("expiresAtEpochSecond", command.path("expiresAtEpochSecond").asLong()).toString(),
+                    "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isConflict());
+            mvc.perform(caseSigned(HttpMethod.POST, "/marketing/publication/channels/7/rights/" + legacyId + "/revoke",
+                    "", "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isOk());
+            assertEquals(0, count("marketing_case_final_approval"));
+        }
+        if (gateway != null) gateway.expect("POST", CASE_FINAL, finalRequest.toString(), "owner-review", 403);
+        var decision = gateway == null ? saved(caseSigned(HttpMethod.POST, CASE_FINAL, finalRequest.toString(), "777", RIGHT_REVIEW, DEPARTMENT))
+                : gateway.ok("POST", CASE_FINAL, finalRequest.toString(), "case-rights-reviewer");
+        assertEquals("APPROVED_INTERNAL", decision.path("status").asText());
+        assertFalse(decision.path("publishable").asBoolean(true));
+        assertEquals(decision, saved(caseSigned(HttpMethod.POST, CASE_FINAL, finalRequest.toString(), "777", RIGHT_REVIEW, DEPARTMENT)));
+        assertEquals(1, count("marketing_case_final_approval"));
+        rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("requestId", "duplicate-with-new-id"), 409);
+        String bodyId = bodyRight.path("rightId").asText();
+        if (extended) {
+            jdbc.update("UPDATE marketing_case_body_right SET expires_epoch=1 WHERE right_id=?", bodyId);
+            rejectCaseFinal(CASE_FINAL, finalRequest, 403);
+            jdbc.update("UPDATE marketing_case_body_right SET expires_epoch=? WHERE right_id=?", body.path("expiresAtEpochSecond").longValue(), bodyId);
+            jdbc.update("UPDATE marketing_case_image_expiry SET expires_epoch=1 WHERE right_id=?", id);
+            rejectCaseFinal(CASE_FINAL, finalRequest, 403);
+            assertEquals("RIGHT_EXPIRED", saved(caseSigned(HttpMethod.POST, CASE_RIGHTS,
+                    command.deepCopy().put("expiresAtEpochSecond", 1).toString(), "777", RIGHT_REVIEW, DEPARTMENT))
+                    .path("status").asText());
+            jdbc.update("UPDATE marketing_case_image_expiry SET expires_epoch=? WHERE right_id=?", command.path("expiresAtEpochSecond").longValue(), id);
+        }
         String revokePath = "/marketing/publication/channels/7/rights/" + id + "/revoke";
         if (gateway == null) mvc.perform(caseSigned(HttpMethod.POST, revokePath, "",
                 "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isOk());
         else gateway.expect("POST", revokePath, "", "case-rights-reviewer", 200);
         mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.toString(), owner, PUBLISH, DEPARTMENT))
                 .andExpect(status().isForbidden());
+        rejectCaseFinal(CASE_FINAL, finalRequest, 403);
+        // 另授图片后，已撤回正文仍不得依附旧组合。
+        var nextImage = saved(caseSigned(HttpMethod.POST, CASE_RIGHTS, command.deepCopy().put("requestId", "new-image-right").toString(),
+                "777", RIGHT_REVIEW, DEPARTMENT));
+        String newImageId = nextImage.path("rightId").asText();
+        String revokeBody = CASE_BODY + "/" + bodyId + "/revoke";
+        if (gateway == null) mvc.perform(caseSigned(HttpMethod.POST, revokeBody, "", "777", RIGHT_REVIEW, DEPARTMENT))
+                .andExpect(status().isOk());
+        else gateway.expect("POST", revokeBody, "", "case-rights-reviewer", 200);
+        assertEquals("RIGHT_REVOKED", saved(caseSigned(HttpMethod.POST, CASE_BODY, body.toString(), "777", RIGHT_REVIEW, DEPARTMENT))
+                .path("status").asText());
+        rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("requestId", "after-body-revocation").put("imageRightId", newImageId), 403);
+        assertEquals(1, count("marketing_case_final_approval"));
+        mvc.perform(caseSigned(HttpMethod.POST, "/marketing/publication/channels/7/rights/" + newImageId + "/revoke",
+                "", "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isOk());
         var revoked = saved(caseSigned(HttpMethod.POST, CASE_RIGHTS, raw, "777", RIGHT_REVIEW, DEPARTMENT));
         assertEquals("RIGHT_REVOKED", revoked.path("status").asText());
         assertEquals(id, revoked.path("rightId").asText());
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_right WHERE purpose='TRADE_COMPLETED_CASE' AND revoked_at IS NULL", Long.class));
         assertEquals(listingCallsAtReview, mockingDetails(listings).getInvocations().size(),
                 "已冻结案例的渠道素材授权与撤回不再读取房源或过户材料");
+    }
+
+    private void rejectCaseFinal(String endpoint, JsonNode request, int code) throws Exception {
+        mvc.perform(caseSigned(HttpMethod.POST, endpoint, request.toString(), "777", RIGHT_REVIEW, DEPARTMENT))
+                .andExpect(status().is(code));
     }
 
     @org.springframework.web.bind.annotation.RestController

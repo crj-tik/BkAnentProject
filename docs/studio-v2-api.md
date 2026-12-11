@@ -203,6 +203,16 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 ### 成交案例：渠道逐图授权记录（仅后端）
 
-`POST /marketing/publication/channels/{accountId}/rights/trade-case-image`，提交 `{expectedBindingVersion,requestId,target:{draftId,packetId,revision,previewSha256},evidenceRef}`。由该部门渠道当前具有 `marketing.campaign.rights.review` 和 `RIGHTS_REVIEW` 人员核验原许可后填写不含原文的证据引用；审核员不能给自己授权，稿主须仍有同一账号的 `PUBLISH` 授权。该端不接受原图、过户原件、替代正文或旧审核号。
+`POST /marketing/publication/channels/{accountId}/rights/trade-case-image`，提交 `{expectedBindingVersion,requestId,target:{draftId,packetId,revision,previewSha256},evidenceRef,expiresAtEpochSecond}`。由该部门渠道当前具有 `marketing.campaign.rights.review` 和 `RIGHTS_REVIEW` 人员核验原许可后填写不含原文的证据引用；审核员不能给自己授权，稿主须仍有同一账号的 `PUBLISH` 授权。该端不接受原图、过户原件、替代正文或旧审核号。
 
-仅接受现行成交案例中已经人工确认、预览字节完好、素材版本一致的确切图文包。返回 `RIGHT_RECORDED` 和本次 `rightId`，不表示批准发布（`publishable=false`），同请求重试没有第二笔；用原撤回入口后，同请求不恢复权利。原通用 `use-status` 不带目标账号，且仍不允许该私有包外发，不能当作这个账号的用权结论。这里记录的是授权员核验的引用，不自动鉴真外部许可，也不接入真实渠道或完整终稿发布审批。
+仅接受现行成交案例中已经人工确认、预览字节完好、素材版本一致的确切图文包。返回 `RIGHT_RECORDED` 和本次 `rightId`，不表示批准发布（`publishable=false`），同请求重试没有第二笔；用原撤回入口后，同请求不恢复权利。原通用 `use-status` 不带目标账号，且仍不允许该私有包外发，不能当作这个账号的用权结论。这里记录的是授权员核验的引用，不自动鉴真外部许可，也不接入真实渠道。签发时可提供独立到期时间；没有期限的旧逐图回执只可历史留存，不可用于终审，补期限必须新签。
+
+### 成交案例：正文用权与独立图文终审（仅后端）
+
+同一 `/marketing/publication/channels/{accountId}/rights` 下：
+
+- `POST /trade-case-body`：提交 `{expectedBindingVersion,requestId,target,evidenceRef,expiresAtEpochSecond}`，后者为授权人核实的 UTC 到期秒数（最长未来 366 天）。`target` 同逐图入口，正文标的是版本内固定标题和正文的摘要，不使用图片 ID。返回 `RIGHT_RECORDED`、`RIGHT_REVOKED` 或 `RIGHT_EXPIRED` 及 `rightId`。
+- `POST /trade-case-body/{rightId}/revoke`：仅可撤回同账号和现行绑定内的正文许可。
+- `POST /trade-case-final`：提交 `{expectedBindingVersion,requestId,target,bodyRightId,imageRightId,confirmDeidentifiedCombination:true}`。同账号独立授权员看过当前确切组合后显式确认；草稿经办人不能自审。只在当前内部去识别确认、固定正文、精确预览和独立两项用权均有效时落唯一终审记录。合法同请求返回同一 `decisionId`；撤回、正文或图片过期、换版、错账号、编号冲突均不重新批准。不会查当前房价或普通下架状态。
+
+`APPROVED_INTERNAL` 仍是 `publishable=false`。纯文字审批不继承，不允许导入原件或自带正文，证据引用不等于外部许可已由系统鉴真。真实发布入口与接收外部授权变更的渠道尚未接入；没有发布任务，也未调用任何渠道。

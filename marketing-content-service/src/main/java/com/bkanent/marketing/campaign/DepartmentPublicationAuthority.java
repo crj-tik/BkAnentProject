@@ -21,6 +21,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -149,21 +150,13 @@ public class DepartmentPublicationAuthority {
     @Transactional
     public CaseRightReceipt approveCaseImage(long accountId, CaseRightRequest request) {
         if (request == null || request.target() == null) throw invalid();
-        validateCaseTarget(request.target());
-        positive(request.expectedBindingVersion());
-        id(request.requestId(), 96);
         id(request.evidenceRef(), 128);
-        Channel channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
-        if (channel.version() != request.expectedBindingVersion()) throw stale();
-        long reviewer = actor();
-        var target = request.target();
-        Long owner = jdbc.query("SELECT actor_user_id FROM marketing_trade_draft WHERE draft_id=?",
-                rs -> rs.next() ? rs.getLong(1) : null, target.draftId());
-        // 审核员不能给自己的包授予公开用权；稿主也必须在本渠道已有在岗发布权限。
-        if (owner == null || owner == reviewer) throw forbidden();
-        requireGrant(channel, owner, Operation.PUBLISH);
-        var subject = caseSubjects.lock(target.draftId(), target.packetId(), target.revision(), target.previewSha256());
-        if (subject == null || subject.owner() != owner) throw forbidden();
+        Long expires = request.expiresAtEpochSecond();
+        if (expires != null) validateCaseExpiry(expires);
+        var proof = lockCaseForReviewer(accountId, request.expectedBindingVersion(), request.requestId(), request.target());
+        var channel = proof.channel();
+        long reviewer = proof.reviewer();
+        var subject = proof.subject();
         Use use = caseUse(subject);
         // 渠道行锁串行化，同号只回原权利；撤回后按同号重放不能重新生效。
         String id = UUID.nameUUIDFromBytes(String.join("\n", "trade-case-right:v1", Long.toString(accountId),
@@ -180,8 +173,10 @@ public class DepartmentPublicationAuthority {
             if (existing.account() != accountId || existing.bindingVersion() != channel.version()
                     || existing.reviewer() != reviewer || !use.equals(existing.use())
                     || !request.evidenceRef().equals(existing.evidence())) throw stale();
+            if (!java.util.Objects.equals(expires, lockCaseImageExpiry(id))) throw stale();
             requirePermission(Operation.RIGHTS_REVIEW);
-            return new CaseRightReceipt(id, existing.active() ? "RIGHT_RECORDED" : "RIGHT_REVOKED", false);
+            return new CaseRightReceipt(id, !existing.active() ? "RIGHT_REVOKED"
+                    : expires != null && expires <= Instant.now().getEpochSecond() ? "RIGHT_EXPIRED" : "RIGHT_RECORDED", false);
         }
         jdbc.update("""
                 INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,content_hash,
@@ -189,6 +184,10 @@ public class DepartmentPublicationAuthority {
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 """, id, accountId, channel.version(), use.contentId(), use.contentRevision(), use.contentHash(),
                 use.imageUuid(), use.imageVersion(), use.imageHash(), use.purpose(), reviewer, request.evidenceRef());
+        if (expires != null) {
+            if (expires <= Instant.now().getEpochSecond()) throw invalid();
+            jdbc.update("INSERT INTO marketing_case_image_expiry(right_id,expires_epoch) VALUES(?,?)", id, expires);
+        }
         requirePermission(Operation.RIGHTS_REVIEW);
         return new CaseRightReceipt(id, "RIGHT_RECORDED", false);
     }
@@ -203,8 +202,153 @@ public class DepartmentPublicationAuthority {
         if (subject == null || subject.owner() != actor()) throw forbidden();
         // 这里只核精确素材用权；不作发布批准，不因价格或普通下架重查房源。
         findScopedRight(channel, caseUse(subject), rightId);
+        Long expires = lockCaseImageExpiry(rightId);
+        if (expires != null && expires <= Instant.now().getEpochSecond()) throw forbidden();
         requirePermission(Operation.PUBLISH);
     }
+
+    @Transactional
+    public CaseRightReceipt approveCaseBody(long accountId, CaseBodyRightRequest request) {
+        if (request == null) throw invalid();
+        id(request.evidenceRef(), 128);
+        // 记录核验过的外部引用及到期时间，不接收许可原文，也不将引用视为系统鉴真结果。
+        validateCaseExpiry(request.expiresAtEpochSecond());
+        var proof = lockCaseForReviewer(accountId, request.expectedBindingVersion(), request.requestId(), request.target());
+        var subject = proof.subject();
+        String rightId = caseRequestId("body", accountId, proof.reviewer(), request.requestId());
+        var previous = jdbc.query("""
+                SELECT account_id,binding_version,owner_user_id,draft_id,revision,body_hash,reviewer_user_id,
+                       evidence_ref,expires_epoch,revoked_at
+                FROM marketing_case_body_right WHERE right_id=? FOR UPDATE
+                """, (rs, n) -> new BodyRight(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
+                rs.getLong(5), rs.getString(6), rs.getLong(7), rs.getString(8), rs.getLong(9), rs.getTimestamp(10) != null), rightId);
+        if (!previous.isEmpty()) {
+            var old = previous.get(0);
+            if (!old.matches(proof) || old.reviewer() != proof.reviewer()
+                    || !old.evidence().equals(request.evidenceRef()) || old.expires() != request.expiresAtEpochSecond()) throw stale();
+            requirePermission(Operation.RIGHTS_REVIEW);
+            return new CaseRightReceipt(rightId, old.revoked() ? "RIGHT_REVOKED"
+                    : old.expires() <= Instant.now().getEpochSecond() ? "RIGHT_EXPIRED" : "RIGHT_RECORDED", false);
+        }
+        if (request.expiresAtEpochSecond() <= Instant.now().getEpochSecond()) throw invalid();
+        jdbc.update("""
+                INSERT INTO marketing_case_body_right(right_id,account_id,binding_version,owner_user_id,draft_id,revision,
+                    body_hash,reviewer_user_id,evidence_ref,expires_epoch)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                """, rightId, accountId, proof.channel().version(), subject.owner(), subject.draftId(),
+                subject.revision(), subject.bodyHash(), proof.reviewer(), request.evidenceRef(), request.expiresAtEpochSecond());
+        requirePermission(Operation.RIGHTS_REVIEW);
+        return new CaseRightReceipt(rightId, "RIGHT_RECORDED", false);
+    }
+
+    @Transactional
+    public void revokeCaseBody(long accountId, String rightId) {
+        uuid(rightId);
+        Channel channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
+        // 同部门授权员可撤，但不能跨账号或沿用已失效的绑定回执；同号重复撤回不改历史。
+        Integer found = jdbc.query("""
+                SELECT 1 FROM marketing_case_body_right WHERE right_id=? AND account_id=? AND binding_version=? FOR UPDATE
+                """, rs -> rs.next() ? 1 : null, rightId, accountId, channel.version());
+        if (found == null) throw forbidden();
+        jdbc.update("""
+                UPDATE marketing_case_body_right SET revoked_at=CURRENT_TIMESTAMP(6), revoked_by=?
+                WHERE right_id=? AND revoked_at IS NULL
+                """, actor(), rightId);
+        requirePermission(Operation.RIGHTS_REVIEW);
+    }
+
+    @Transactional
+    public CaseFinalReceipt approveCaseFinal(long accountId, CaseFinalRequest request) {
+        if (request == null || !Boolean.TRUE.equals(request.confirmDeidentifiedCombination())) throw invalid();
+        uuid(request.bodyRightId());
+        uuid(request.imageRightId());
+        var proof = lockCaseForReviewer(accountId, request.expectedBindingVersion(), request.requestId(), request.target());
+        var subject = proof.subject();
+        // 审的必须是本次完整图文；既不借用纯文案旧审，也不因重试跳过当前用权。
+        findScopedRight(proof.channel(), caseUse(subject), request.imageRightId());
+        // 老的逐图回执没有独立有效期，不能用于终审，也不能用原申请号补写有效期。
+        Long imageExpires = lockCaseImageExpiry(request.imageRightId());
+        var right = jdbc.query("""
+                SELECT account_id,binding_version,owner_user_id,draft_id,revision,body_hash,reviewer_user_id,evidence_ref,
+                       expires_epoch,revoked_at FROM marketing_case_body_right WHERE right_id=? FOR UPDATE
+                """, (rs, n) -> new BodyRight(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
+                rs.getLong(5), rs.getString(6), rs.getLong(7), rs.getString(8), rs.getLong(9), rs.getTimestamp(10) != null),
+                request.bodyRightId());
+        long now = Instant.now().getEpochSecond();
+        if (imageExpires == null || imageExpires <= now || right.isEmpty() || !right.get(0).matches(proof)
+                || right.get(0).revoked() || right.get(0).expires() <= now) throw forbidden();
+        String decisionId = caseRequestId("final", accountId, proof.reviewer(), request.requestId());
+        var previous = jdbc.query("""
+                SELECT account_id,binding_version,reviewer_user_id,frozen_hash,body_right_id,image_right_id
+                FROM marketing_case_final_approval WHERE decision_id=? FOR UPDATE
+                """, (rs, n) -> new FinalCaseDecision(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
+                rs.getString(5), rs.getString(6)), decisionId);
+        var expected = new FinalCaseDecision(accountId, proof.channel().version(), proof.reviewer(), subject.frozenHash(),
+                request.bodyRightId(), request.imageRightId());
+        if (previous.isEmpty()) {
+            try {
+                jdbc.update("""
+                        INSERT INTO marketing_case_final_approval(decision_id,account_id,binding_version,owner_user_id,
+                            reviewer_user_id,draft_id,packet_id,revision,preview_hash,body_hash,frozen_hash,basis_ref,
+                            body_right_id,image_right_id)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """, decisionId, accountId, proof.channel().version(), subject.owner(), proof.reviewer(),
+                        subject.draftId(), request.target().packetId(), subject.revision(), request.target().previewSha256(),
+                        subject.bodyHash(), subject.frozenHash(), subject.basisRef(), request.bodyRightId(), request.imageRightId());
+            } catch (DuplicateKeyException duplicateCombination) {
+                // 相同渠道、冻结图文及用权只能落一笔；新请求不能重复审批。
+                throw stale();
+            }
+        } else if (!expected.equals(previous.get(0))) throw stale();
+        requirePermission(Operation.RIGHTS_REVIEW);
+        return new CaseFinalReceipt(decisionId, "APPROVED_INTERNAL", false);
+    }
+
+    private CaseReviewProof lockCaseForReviewer(long accountId, long bindingVersion, String requestId, CaseImageTarget target) {
+        validateCaseTarget(target);
+        positive(bindingVersion);
+        id(requestId, 96);
+        Channel channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
+        if (channel.version() != bindingVersion) throw stale();
+        long reviewer = actor();
+        Long owner = jdbc.query("SELECT actor_user_id FROM marketing_trade_draft WHERE draft_id=?",
+                rs -> rs.next() ? rs.getLong(1) : null, target.draftId());
+        if (owner == null || owner == reviewer) throw forbidden();
+        // 顺序与逐图授权一致：渠道、经办人授权、稿头、冻结包、权利；避免换稿或撤回与审批交错。
+        requireGrant(channel, owner, Operation.PUBLISH);
+        var subject = caseSubjects.lock(target.draftId(), target.packetId(), target.revision(), target.previewSha256());
+        if (subject == null || subject.owner() != owner) throw forbidden();
+        return new CaseReviewProof(channel, reviewer, subject);
+    }
+
+    private Long lockCaseImageExpiry(String rightId) {
+        return jdbc.query("SELECT expires_epoch FROM marketing_case_image_expiry WHERE right_id=? FOR UPDATE",
+                rs -> rs.next() ? rs.getLong(1) : null, rightId);
+    }
+
+    private static void validateCaseExpiry(long expires) {
+        if (expires <= 0 || expires > Instant.now().getEpochSecond() + 366L * 24 * 3600) throw invalid();
+    }
+
+    private static String caseRequestId(String type, long account, long reviewer, String requestId) {
+        return UUID.nameUUIDFromBytes(String.join("\n", "trade-case:" + type + ":v1", Long.toString(account),
+                Long.toString(reviewer), requestId).getBytes(StandardCharsets.UTF_8)).toString();
+    }
+
+    private record CaseReviewProof(Channel channel, long reviewer, TradeCaseImageRightSubject.Subject subject) { }
+
+    private record BodyRight(long account, long binding, long owner, String draft, long revision, String bodyHash,
+                             long reviewer, String evidence, long expires, boolean revoked) {
+        boolean matches(CaseReviewProof proof) {
+            var subject = proof.subject();
+            return account == proof.channel().accountId() && binding == proof.channel().version()
+                    && owner == subject.owner() && draft.equals(subject.draftId()) && revision == subject.revision()
+                    && bodyHash.equals(subject.bodyHash());
+        }
+    }
+
+    private record FinalCaseDecision(long account, long binding, long reviewer, String frozenHash,
+                                     String bodyRightId, String imageRightId) { }
 
     private static Use caseUse(TradeCaseImageRightSubject.Subject subject) {
         return new Use(subject.draftId(), subject.revision(), subject.frozenHash(), subject.imageUuid(),
@@ -697,7 +841,13 @@ public class DepartmentPublicationAuthority {
                                String imageUuid, long imageVersion, String imageHash) { }
     public record PreReviewRightRequest(long expectedBindingVersion, PreReviewUse use, String evidenceRef) { }
     public record CaseImageTarget(String draftId, String packetId, long revision, String previewSha256) { }
-    public record CaseRightRequest(long expectedBindingVersion, String requestId, CaseImageTarget target, String evidenceRef) { }
+    public record CaseRightRequest(long expectedBindingVersion, String requestId, CaseImageTarget target,
+                                   String evidenceRef, Long expiresAtEpochSecond) { }
+    public record CaseBodyRightRequest(long expectedBindingVersion, String requestId, CaseImageTarget target,
+                                       String evidenceRef, long expiresAtEpochSecond) { }
+    public record CaseFinalRequest(long expectedBindingVersion, String requestId, CaseImageTarget target,
+                                   String bodyRightId, String imageRightId, Boolean confirmDeidentifiedCombination) { }
+    public record CaseFinalReceipt(String decisionId, String status, boolean publishable) { }
     public record CaseRightReceipt(String rightId, String status, boolean publishable) { }
 
     record LossChannel(Channel channel, String platform) { }

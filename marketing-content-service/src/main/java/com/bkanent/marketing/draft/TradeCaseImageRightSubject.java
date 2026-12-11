@@ -77,11 +77,11 @@ public final class TradeCaseImageRightSubject {
             String frozen = AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case-use:v1", draft, packet,
                     Long.toString(revision), digest, expectedPreview, image, Long.toString(imageVersion), imageHash,
                     basis, confirmation).getBytes(StandardCharsets.UTF_8));
-            return new Subject(rs.getLong(1), draft, revision, frozen, image, imageVersion, imageHash);
+            return new Subject(rs.getLong(1), draft, revision, frozen, image, imageVersion, imageHash, digest, basis);
         }, draft, packet, revision, HexFormat.of().parseHex(expectedPreview));
         return rows.size() == 1 ? rows.get(0) : null;
     }
 
     public record Subject(long owner, String draftId, long revision, String frozenHash, String imageUuid,
-                          long imageVersion, String imageHash) { }
+                          long imageVersion, String imageHash, String bodyHash, String basisRef) { }
 }
