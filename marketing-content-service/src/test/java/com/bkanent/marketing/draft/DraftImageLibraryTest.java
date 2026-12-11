@@ -1120,27 +1120,48 @@ class DraftImageLibraryTest {
 
     @Test
     void signedRefreshFollowsOnePublicationForOwnerAndSharedDraftWithoutLeakingRevokedSelections() throws Exception {
+        jdbc.execute("""
+                CREATE TABLE marketing_workflow_draft_task (task_id VARCHAR(128) PRIMARY KEY, owner_user_id BIGINT,
+                    action_name VARCHAR(128), initial_request_json CLOB, state_json CLOB)
+                """);
         var draftStore = new MarketingDraftJdbcStore(jdbc, json);
         String hash = "a".repeat(64);
         var ownerDraft = new DraftImageCandidateLedger.DraftRef("mwd-" + UUID.randomUUID(), 1, hash);
         var memberDraft = new DraftImageCandidateLedger.DraftRef("mwd-" + UUID.randomUUID(), 1, hash);
         draftStore.newDraft(ownerDraft.contentId(), OWNER);
         draftStore.newDraft(memberDraft.contentId(), MEMBER);
-        for (var draft : List.of(ownerDraft, memberDraft)) {
-            draftStore.revision(draft.contentId(), 1, hash, json.createObjectNode().set("assetRefs", json.createArrayNode()),
-                    json.createObjectNode(), Instant.now());
-        }
+        var listing = json.createObjectNode().put("sourceRevision", "listing-v4").put("status", "ON_SALE");
+        var frozen = json.createObjectNode();
+        frozen.set("listingSnapshot", listing);
+        frozen.putArray("assetRefs").addObject().put("assetId", first.imageUuid().toString())
+                .put("version", 1).put("contentHash", first.contentHash());
+        var reviewPermission = List.of(MarketingDraftWorkflowHandler.REVIEW);
         String path = BASE + "/" + first.imageUuid();
         publish(path, first, OWNER).andExpect(status().isOk());
         scope(path, "STORE", OWNER, STORE).andExpect(status().isOk());
-        selectionUpdate(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.state").value("NO_SELECTION"))
-                .andExpect(jsonPath("$.data.currentAssets").isEmpty());
-        select(OWNER, STORE, ownerDraft.contentId(), hash, first).andExpect(status().isOk());
-        select(MEMBER, STORE, memberDraft.contentId(), hash, first).andExpect(status().isOk());
+        for (var draft : List.of(ownerDraft, memberDraft)) {
+            long owner = draft == ownerDraft ? OWNER : MEMBER;
+            String task = "task-" + draft.contentId();
+            draftStore.revision(draft.contentId(), 1, hash, frozen, listing, Instant.now());
+            select(owner, STORE, draft.contentId(), hash, first).andExpect(status().isOk());
+            jdbc.update("INSERT INTO marketing_workflow_draft_task VALUES (?,?,'marketing.draft.submit-with-images','{}','{}')",
+                    task, owner);
+            draftStore.activeReview(draft.contentId(), task, Instant.now().plusSeconds(600));
+            when(generatedSource.matchesManifest(draft.contentId(), 1, frozen)).thenReturn(true);
+            when(generatedSource.read(draft.contentId(), 1, first)).thenReturn(generatedPng);
+        }
         byte[] edited = png(0x2aaabb);
         var second = new ImageRef(first.imageUuid(), 2, hash(edited));
         save(path, first, edited, OWNER).andExpect(status().isOk());
+        // 保存私版不会改变两条独立待审的旧图、可见性或快照。
+        for (var draft : List.of(ownerDraft, memberDraft)) {
+            long owner = draft == ownerDraft ? OWNER : MEMBER;
+            String review = "/marketing/draft-images/drafts/" + draft.contentId() + "/reviews/1/" + hash;
+            call("GET", review + "/image-state", owner, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("CURRENT"));
+            call("GET", review + "/images/" + first.imageUuid(), owner, STORE, reviewPermission, MediaType.IMAGE_PNG, EMPTY)
+                    .andExpect(status().isOk()).andExpect(content().bytes(generatedPng));
+        }
         selectionUpdate(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.state").value("CURRENT"))
                 .andExpect(jsonPath("$.data.currentAssets").isEmpty());
@@ -1150,6 +1171,14 @@ class DraftImageLibraryTest {
         assertThat(count("marketing_workflow_draft_revision")).isEqualTo(2);
 
         publish(path, second, OWNER).andExpect(status().isOk());
+        for (var draft : List.of(ownerDraft, memberDraft)) {
+            long owner = draft == ownerDraft ? OWNER : MEMBER;
+            String review = "/marketing/draft-images/drafts/" + draft.contentId() + "/reviews/1/" + hash;
+            call("GET", review + "/image-state", owner, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("UPDATE_AVAILABLE"));
+            call("GET", review + "/images/" + first.imageUuid(), owner, STORE, reviewPermission, MediaType.IMAGE_PNG, EMPTY)
+                    .andExpect(status().isNotFound());
+        }
         for (int read = 0; read < 2; read++) {
             for (var draft : List.of(ownerDraft, memberDraft)) {
                 long reader = draft == ownerDraft ? OWNER : MEMBER;
@@ -1189,6 +1218,17 @@ class DraftImageLibraryTest {
                 .andExpect(jsonPath("$.data.state").value("CURRENT"));
         assertThat(count("marketing_workflow_draft_revision")).isEqualTo(4);
         assertThat(count("marketing_workflow_draft_approval")).isZero();
+        for (var draft : List.of(ownerDraft, memberDraft)) {
+            // 跟版只追加自身工作稿；房源事实及旧素材摘要保持原值，不继承待审。
+            var oldReview = "/marketing/draft-images/drafts/" + draft.contentId() + "/reviews/1/" + hash;
+            long owner = draft == ownerDraft ? OWNER : MEMBER;
+            call("GET", oldReview + "/image-state", owner, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
+                    .andExpect(status().isNotFound());
+        }
+        var draftViews = jdbc.queryForList("SELECT draft_json FROM marketing_workflow_draft_revision", String.class);
+        for (var view : draftViews) assertThat(json.readTree(view).path("listingSnapshot")).isEqualTo(listing);
+        assertThat(jdbc.queryForList("SELECT selected_image_revision FROM marketing_draft_image_selection", Long.class))
+                .containsExactlyInAnyOrder(1L, 1L, 2L, 2L);
 
         byte[] next = png(0x2aaaba);
         save(path, second, next, OWNER).andExpect(status().isOk());
