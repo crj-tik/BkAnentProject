@@ -104,13 +104,26 @@ public class PublicationRightsDispositionLedger {
         return readLoss(lossId, false);
     }
 
-    /** The caller supplies a verified publisher and current account binding. Filter all scopes before paging. */
-    List<Loss> listPublisherHistory(long actor, long department, long account, long bindingVersion, String platform, String after, int limit) {
+    /** 调用方已核实原发布人及账户绑定；作用域先于分页。 */
+    List<Loss> listPublisherHistory(long actor, long department, long account, long bindingVersion, String platform,
+                                    String after, int limit) {
+        return listPublisherLosses(actor, department, account, bindingVersion, platform, after, limit, false);
+    }
+
+    List<Loss> listPublisherOpenLosses(long actor, long department, long account, long bindingVersion, String platform,
+                                       String after, int limit) {
+        return listPublisherLosses(actor, department, account, bindingVersion, platform, after, limit, true);
+    }
+
+    private List<Loss> listPublisherLosses(long actor, long department, long account, long bindingVersion, String platform,
+                                          String after, int limit, boolean openOnly) {
         requirePage(after, limit);
+        // 到期不是办结；只按确切已保存的未结状态过滤，不推进现有处置。
+        String state = openOnly ? " AND l.status IN ('PENDING','MANUAL_REQUIRED')" : "";
         return jdbc.query(LOSS_SELECT + """
                 WHERE a.actor_user_id=? AND a.department_id=? AND a.account_id=? AND a.binding_version=?
                     AND a.platform=? AND a.status='SUCCEEDED' AND l.loss_id>? AND NOT EXISTS (SELECT 1
-                """ + NOT_PUBLISHED + ") ORDER BY l.loss_id LIMIT ?", (rs, row) -> readLoss(rs),
+                """ + NOT_PUBLISHED + ")" + state + " ORDER BY l.loss_id LIMIT ?", (rs, row) -> readLoss(rs),
                 actor, department, account, bindingVersion, platform, after, limit);
     }
 

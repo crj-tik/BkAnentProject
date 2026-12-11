@@ -45,8 +45,24 @@ public class PublicationLossQuery {
         });
     }
 
-    /** Lists the caller's publications only; a specific confirmed handoff may still be read by ID. */
+    /** 只列本人历史；已确认的接手人另走逐项核实后的详情。 */
     public Page listMine(long accountId, String after, int limit) {
+        var rows = list(accountId, after, limit, false);
+        return new Page(rows.stream().limit(limit).map(PublicationLossQuery::details).toList(), next(rows, limit));
+    }
+
+    public InventoryPage openInventory(long accountId, String after, int limit) {
+        var rows = list(accountId, after, limit, true);
+        return new InventoryPage(rows.stream().limit(limit).map(item -> {
+            var use = item.use();
+            // 账本状态仅用来安排复核；该读取不重判连续失权或当前展示状态。
+            return new OpenItem(item.lossId(), use.planId(), use.planVersion(), use.contentId(), use.contentRevision(),
+                    use.imageUuid(), use.imageVersion(), use.attemptId(), use.receiptId(), item.lossInstant(), item.deadline(),
+                    item.status().name(), "RECHECK_REQUIRED");
+        }).toList(), next(rows, limit));
+    }
+
+    private List<PublicationRightsDispositionLedger.Loss> list(long accountId, String after, int limit, boolean openOnly) {
         var caller = caller();
         if (accountId < 1 || limit < 1 || limit > 50 || after == null
                 || !after.isEmpty() && !after.matches("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")) {
@@ -56,12 +72,18 @@ public class PublicationLossQuery {
         if (bound == null && caller.canManage()) bound = binding(accountId, caller.department(), Operation.MANAGE);
         if (bound == null) throw denied();
         var channel = bound.scope().channel();
-        var rows = ledger.listPublisherHistory(caller.actor(), caller.department(), channel.accountId(), channel.version(),
-                bound.scope().platform(), after, limit + 1);
+        var rows = openOnly
+                ? ledger.listPublisherOpenLosses(caller.actor(), caller.department(), channel.accountId(), channel.version(),
+                        bound.scope().platform(), after, limit + 1)
+                : ledger.listPublisherHistory(caller.actor(), caller.department(), channel.accountId(), channel.version(),
+                        bound.scope().platform(), after, limit + 1);
         if (!bound.equals(binding(accountId, caller.department(), bound.operation()))) throw denied();
         AuthzRequestScope.requireCurrent();
-        var items = rows.stream().limit(limit).map(PublicationLossQuery::details).toList();
-        return new Page(items, rows.size() > limit ? items.get(items.size() - 1).lossId() : null);
+        return rows;
+    }
+
+    private static String next(List<PublicationRightsDispositionLedger.Loss> rows, int limit) {
+        return rows.size() > limit ? rows.get(limit - 1).lossId() : null;
     }
 
     private BoundChannel binding(long accountId, long departmentId, Operation operation) {
@@ -103,6 +125,11 @@ public class PublicationLossQuery {
     private record Caller(long actor, long department, boolean canManage, boolean canPublish) { }
     private record BoundChannel(LossChannel scope, Operation operation) { }
     public record Page(List<Details> items, String nextAfter) { }
+    public record InventoryPage(List<OpenItem> items, String nextAfter) { }
+    public record OpenItem(String lossId, String planId, long planVersion, String contentId, long contentRevision,
+                           String imageUuid, long imageVersion, String attemptId, String receiptId,
+                           Instant lostAt, Instant deadline, String status, String evidenceStatus) { }
+
 
     public record Details(String lossId, String rightId, String planId, long planVersion, String contentId, long contentRevision,
                           String imageUuid, long imageVersion, String platform, long accountId, String targetId, String attemptId,

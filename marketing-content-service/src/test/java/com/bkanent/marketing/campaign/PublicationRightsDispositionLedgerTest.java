@@ -254,6 +254,85 @@ class PublicationRightsDispositionLedgerTest {
     }
 
     @Test
+    void signedOpenLossInventoryKeepsOverdueOriginalDeadlineAndDoesNotExposeEvidenceOrDispose() throws Exception {
+        var right = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        var open = track(success(21, INTERNAL_ACCOUNT, "site-open", 1, IMAGE, right), IMAGE, LOST);
+        var done = track(success(21, INTERNAL_ACCOUNT, "site-done", 1, IMAGE, right), IMAGE, LOST);
+        track(success(22, INTERNAL_ACCOUNT, "site-other-owner", 1, IMAGE, right), IMAGE, LOST);
+        var display = new OnSiteStub(EXACT_IMAGE);
+        var closed = tx(() -> ledger.disposeDue(done.lossId(), done.deadline(), display)).orElseThrow();
+        var externalRight = right(EXTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        var manual = track(success(21, EXTERNAL_ACCOUNT, "external-open", 1, IMAGE, externalRight), IMAGE, LOST);
+        var corrected = track(success(21, EXTERNAL_ACCOUNT, "external-corrected", 1, IMAGE, externalRight), IMAGE, LOST);
+        correct(corrected.use().attemptId());
+
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (?,21,'PUBLISH',1,1,1),(?,22,'PUBLISH',1,1,1),(?,21,'PUBLISH',1,1,1)
+                """, INTERNAL_ACCOUNT, INTERNAL_ACCOUNT, EXTERNAL_ACCOUNT);
+
+        var mapper = new ObjectMapper();
+        var authority = new DepartmentPublicationAuthority(jdbc, mapper);
+        var beans = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        var query = new PublicationLossQuery(ledger, authority, beans.getBeanProvider(PublicationLossWorker.ConfirmedFollowUp.class));
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var filter = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                java.util.Map.of("fixture-auth", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new PublicationLossController(query))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
+        var http = org.springframework.test.web.servlet.result.MockMvcResultMatchers.status();
+        String base = "/marketing/publication/handoff-inventory/open-losses?accountId=";
+        String sitePath = base + INTERNAL_ACCOUNT + "&limit=1";
+        var itemId = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].lossId");
+        var itemStatus = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items[0].status");
+        var empty = org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.items").isEmpty();
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(sitePath)).andExpect(http.isUnauthorized());
+        mvc.perform(signedRead(sitePath, 21, 9, keys)).andExpect(http.isForbidden());
+        mvc.perform(signedRead(sitePath, 99, 8, keys)).andExpect(http.isForbidden());
+        String raw = mvc.perform(signedRead(sitePath, 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Cache-Control", "no-store"))
+                .andExpect(itemId.value(open.lossId())).andExpect(itemStatus.value("PENDING"))
+                .andReturn().getResponse().getContentAsString();
+        var result = mapper.readTree(raw).path("data");
+        assertThat(result.path("items").size()).isOne();
+        assertThat(result.path("nextAfter").isNull() || result.path("nextAfter").isMissingNode()).isTrue();
+
+        String externalPath = base + EXTERNAL_ACCOUNT;
+        mvc.perform(signedRead(externalPath, 22, 8, keys)).andExpect(http.isForbidden());
+        String manualRaw = mvc.perform(signedRead(externalPath, 21, 8, keys)).andExpect(http.isOk())
+                .andExpect(itemId.value(manual.lossId())).andExpect(itemStatus.value("MANUAL_REQUIRED"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(mapper.readTree(manualRaw).at("/data/items").size()).isOne();
+        assertThat(manualRaw).doesNotContain(POST, externalRight, "targetId", "rightId", "private-session");
+        var manualItem = mapper.readTree(manualRaw).at("/data/items/0");
+        assertThat(manualItem.path("evidenceStatus").asText()).isEqualTo("RECHECK_REQUIRED");
+        assertThat(manualItem.path("receiptId").asText()).isEqualTo(receipt(manual.use().attemptId()));
+        var manualHistory = mvc.perform(signedRead("/marketing/publication/losses/" + manual.lossId(), 21, 8, keys))
+                .andExpect(http.isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(manualItem.path("deadline")).isNotNull().isEqualTo(mapper.readTree(manualHistory).at("/data/deadline"));
+        assertThat(manualItem.path("lostAt")).isNotNull().isEqualTo(mapper.readTree(manualHistory).at("/data/lostAt"));
+        assertThat(manual.deadline()).isEqualTo(LOST.plus(Duration.ofDays(3))).isBefore(Instant.now());
+        String again = mvc.perform(signedRead(externalPath, 21, 8, keys)).andExpect(http.isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(mapper.readTree(again).at("/data/items/0")).isEqualTo(manualItem);
+
+        // 即使原授权证据后来无法复核，原案件仍待处理，不把盘点冒充重新确认或办结。
+        jdbc.update("UPDATE marketing_publication_right SET approved_at=? WHERE right_id=?", Timestamp.from(LOST), externalRight);
+        var unverified = mvc.perform(signedRead(externalPath, 21, 8, keys)).andExpect(http.isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(mapper.readTree(unverified).at("/data/items/0")).isEqualTo(manualItem);
+
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        mvc.perform(signedRead(externalPath, 21, 8, keys)).andExpect(http.isForbidden());
+        jdbc.update("UPDATE marketing_department_channel_grant SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        mvc.perform(signedRead(externalPath, 21, 8, keys)).andExpect(http.isOk()).andExpect(empty);
+        assertThat(ledger.find(open.lossId())).contains(open);
+        assertThat(ledger.find(done.lossId())).contains(closed);
+        assertThat(ledger.find(manual.lossId())).contains(manual);
+        assertThat(ledger.find(corrected.lossId())).contains(corrected);
+        assertThat(display.removals).isEqualTo(1);
+    }
+
+    @Test
     void signedVerificationInventoryIsolatesPublisherAndUsesExactEvidenceWithoutRewritingOriginal() throws Exception {
         Path verificationMigration = Path.of("sql/migrations/20261205_marketing_publication_verification.sql");
         if (!Files.isRegularFile(verificationMigration)) verificationMigration = Path.of("..").resolve(verificationMigration);

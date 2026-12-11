@@ -26,6 +26,15 @@ public class PublicationLossController {
                 .body(ApiResponse.ok(losses.listMine(accountId, after, limit)));
     }
 
+    @GetMapping("/marketing/publication/handoff-inventory/open-losses")
+    public ResponseEntity<ApiResponse<PublicationLossQuery.InventoryPage>> openInventory(
+            @RequestParam(name = "accountId") long accountId,
+            @RequestParam(name = "after", defaultValue = "") String after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(losses.openInventory(accountId, after, limit)));
+    }
+
     @GetMapping("/marketing/publication/losses/{lossId}")
     public ResponseEntity<ApiResponse<PublicationLossQuery.Details>> get(@PathVariable(name = "lossId") String lossId) {
         return losses.find(lossId).map(item -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(item)))
