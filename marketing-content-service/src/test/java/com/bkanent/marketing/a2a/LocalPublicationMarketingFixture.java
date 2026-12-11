@@ -46,6 +46,7 @@ public class LocalPublicationMarketingFixture {
     private static final String TRIAD = "mwd-triad";
     private static final String SHARED_OWNER = "mwd-shared-owner";
     private static final String SHARED_MEMBER = "mwd-shared-member";
+    private static final String SHARED_MEMBER_V3_RIGHT = "70fef8ca-db9f-453e-a478-9309da43b7c6";
     private static final String SHARED_MEMBER_V2_RIGHT = "70fef8ca-db9f-453e-a478-9309da43b7c4";
 
     @Bean
@@ -282,9 +283,22 @@ public class LocalPublicationMarketingFixture {
                             2, NEW_CONTENT_HASH, 4, NEW_IMAGE_HASH);
                     setSharedMemberOwner(jdbc, "-shared-member-v2");
                 }
+                if (Files.deleteIfExists(work.resolve("advance-shared-mq-v3"))) {
+                    String imageHash = "e".repeat(64);
+                    String draftHash = "f".repeat(64);
+                    jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=5,image_hash=? WHERE image_uuid=?",
+                            imageHash, IMAGE);
+                    jdbc.update("INSERT INTO marketing_publication_image_upgrade(image_uuid,image_revision,image_hash) VALUES (?,5,?)",
+                            IMAGE, imageHash);
+                    seedApprovedRevision(jdbc, SHARED_OWNER, "-shared-owner-v3", "70fef8ca-db9f-453e-a478-9309da43b7c5",
+                            3, draftHash, 5, imageHash);
+                    seedApprovedRevision(jdbc, SHARED_MEMBER, "-shared-member-v3", SHARED_MEMBER_V3_RIGHT,
+                            3, draftHash, 5, imageHash);
+                    setSharedMemberOwner(jdbc, "-shared-member-v3");
+                }
                 if (Files.deleteIfExists(work.resolve("revoke-shared-mq-right"))) {
                     jdbc.update("UPDATE marketing_publication_right SET revoked_at=CURRENT_TIMESTAMP,revoked_by=1 WHERE right_id=?",
-                            SHARED_MEMBER_V2_RIGHT);
+                            SHARED_MEMBER_V3_RIGHT);
                 }
                 if (!Files.deleteIfExists(work.resolve("advance-approved-revision"))) return;
             } catch (java.io.IOException failure) {

@@ -45,7 +45,27 @@ public class PublicationImageUpdates {
                   AND w.stage IN ('WAITING_CONFIRM','WAITING_LOGIN') AND w.expires_ms>?
             )
             """;
-    private static final String OPEN = PROJECT + "marketing_publication_plan_image_ref r " + ELIGIBLE;
+    // 在同一经办人、账号、绑定及模式内，只能续较新稿版的冻结计划，旧计划与回执不改写。
+    private static final String LATEST_REVISION = """
+            AND NOT EXISTS (
+                SELECT 1 FROM marketing_publication_plan_image_ref newer
+                WHERE newer.content_id=r.content_id AND newer.platform=r.platform AND newer.account_id=r.account_id
+                  AND newer.actor_user_id=r.actor_user_id AND newer.department_id=r.department_id
+                  AND newer.binding_version=r.binding_version AND newer.content_revision>r.content_revision
+            )
+            """;
+    // 同一已审批稿被重复冻结时固定保留一个任务；按任务而非图片去重，保留该任务的全部升版图片。
+    private static final String ONE_INDEXED_TASK = """
+            AND NOT EXISTS (
+                SELECT 1 FROM marketing_publication_plan_image_ref same
+                WHERE same.content_id=r.content_id AND same.platform=r.platform AND same.account_id=r.account_id
+                  AND same.actor_user_id=r.actor_user_id AND same.department_id=r.department_id
+                  AND same.binding_version=r.binding_version AND same.content_revision=r.content_revision
+                  AND same.content_hash=r.content_hash AND same.task_id<r.task_id
+            )
+            """;
+    private static final String OPEN = PROJECT + "marketing_publication_plan_image_ref r "
+            + ELIGIBLE + LATEST_REVISION + ONE_INDEXED_TASK;
     private static final int LIST_LIMIT = 100;
     private final JdbcTemplate jdbc;
     private final PublicationImageUpdateSource legacy;
@@ -105,7 +125,7 @@ public class PublicationImageUpdates {
                                 CAST(? AS CHAR(36)) AS image_uuid,CAST(? AS SIGNED) AS image_revision
                          FROM marketing_publication_workflow w
                          WHERE w.task_id=? AND w.frozen_state_json=? AND w.expires_ms=? AND
-                        """ + PublicationImageUpdateSource.LEGACY_WORKFLOW + ") r " + ELIGIBLE,
+                        """ + PublicationImageUpdateSource.LEGACY_WORKFLOW + ") r " + ELIGIBLE + LATEST_REVISION,
                         target.contentId(), target.contentRevision(), target.contentHash(), target.accountId(), target.bindingVersion(),
                         image.uuid(), image.revision(), plan.taskId(), plan.state(), plan.expiresMs(), actor, department, now).stream())
                 .toList();

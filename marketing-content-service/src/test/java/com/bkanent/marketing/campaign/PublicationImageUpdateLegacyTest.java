@@ -16,6 +16,7 @@ import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Key;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.RightUse;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -169,6 +170,69 @@ class PublicationImageUpdateLegacyTest {
         denied("legacy", ACTOR, DEPARTMENT, nextDraft());
         assertThat(ledger.find(key)).isPresent();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_plan_image_ref", Integer.class)).isOne();
+    }
+
+    @Test
+    void threeVersionsOnlyOfferTheLatestIndexedPlanWithoutChangingReceipts() throws Exception {
+        var source = new PublicationImageUpdateSource(jdbc);
+        var first = freeze("v1-plan", 1, Long.toString(DEPARTMENT));
+        save("v1-plan", "DONE", first);
+        source.recordFrozenPlan("v1-plan", ACTOR, first);
+        var legacy = freeze("historic", 1, Long.toString(DEPARTMENT));
+        save("historic", "WAITING_LOGIN", legacy);
+        assertThat(listedBy(ACTOR, DEPARTMENT)).containsExactly("v1-plan", "historic");
+
+        var second = freeze("v2-plan", 1, Long.toString(DEPARTMENT));
+        ((ObjectNode) second.at("/view/approvedDraft/draft/ref")).put("revision", 2).put("contentHash", UPDATED);
+        ((ObjectNode) second.at("/view/approvedDraft/draft/assetRefs/0")).put("version", 2).put("contentHash", UPDATED);
+        long liveUntil = System.currentTimeMillis() + 60_000;
+        save("v2-plan", "WAITING_CONFIRM", second, liveUntil);
+        source.recordFrozenPlan("v2-plan", ACTOR, second);
+        assertThat(listedBy(ACTOR, DEPARTMENT)).isEmpty();
+        save("v2-duplicate", "WAITING_CONFIRM", second, liveUntil);
+        source.recordFrozenPlan("v2-duplicate", ACTOR, second);
+        String v3 = "c".repeat(64);
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=3,image_hash=? WHERE image_uuid=?", v3, IMAGE);
+        jdbc.update("INSERT INTO marketing_publication_image_upgrade VALUES (?,3,?)", IMAGE, v3);
+
+        var next = nextDraft().put("revision", 3).put("contentHash", v3);
+        assertThat(listedBy(ACTOR, DEPARTMENT)).containsExactly("v2-duplicate");
+        assertThat(listedBy(ACTOR, DEPARTMENT)).containsExactly("v2-duplicate");
+        denied("historic", ACTOR, DEPARTMENT, next);
+        denied("v1-plan", ACTOR, DEPARTMENT, next);
+        denied("v2-plan", ACTOR, DEPARTMENT, next);
+        assertThat(updates.forPreparation("v2-duplicate", ACTOR, DEPARTMENT, next)).singleElement().satisfies(row -> {
+            assertThat(row.item().contentRevision()).isEqualTo(2);
+            assertThat(row.item().imageVersion()).isEqualTo(2);
+            assertThat(row.item().currentImageVersion()).isEqualTo(3);
+            assertThat(row.currentImageHash()).isEqualTo(v3);
+        });
+        assertThat(jdbc.queryForList("SELECT result_json FROM marketing_publication_workflow_receipt", String.class)).containsExactly("{}", "{}", "{}", "{}");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_plan_image_ref", Integer.class)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+    }
+
+    @Test
+    void canonicalTaskRetainsAllItsChangedImagesAndDoesNotMergeDifferentPublishers() throws Exception {
+        var source = new PublicationImageUpdateSource(jdbc);
+        var other = "3b648e15-ceb1-4d00-a375-14454bcfcc1e";
+        jdbc.update("INSERT INTO marketing_draft_image_publication VALUES (?,2,?)", other, UPDATED);
+        jdbc.update("INSERT INTO marketing_publication_image_upgrade VALUES (?,2,?)", other, UPDATED);
+        var frozen = freeze("multi", 1, Long.toString(DEPARTMENT));
+        ((ArrayNode) frozen.at("/view/approvedDraft/draft/assetRefs"))
+                .addObject().put("assetId", other).put("version", 1).put("contentHash", ORIGINAL);
+        source.recordFrozenPlan("a-multi", ACTOR, frozen);
+        source.recordFrozenPlan("z-multi-duplicate", ACTOR, frozen);
+        source.recordFrozenPlan("member-multi", ACTOR + 1, frozen);
+
+        var author = updates.forPreparation("a-multi", ACTOR, DEPARTMENT, nextDraft());
+        var member = updates.forPreparation("member-multi", ACTOR + 1, DEPARTMENT, nextDraft());
+        assertThat(author).extracting(row -> row.item().imageUuid()).containsExactly(IMAGE, other);
+        assertThat(member).extracting(row -> row.item().imageUuid()).containsExactly(IMAGE, other);
+        assertThat(listedBy(ACTOR, DEPARTMENT)).containsExactly("a-multi", "a-multi");
+        assertThat(listedBy(ACTOR + 1, DEPARTMENT)).containsExactly("member-multi", "member-multi");
+        denied("z-multi-duplicate", ACTOR, DEPARTMENT, nextDraft());
+        denied("member-multi", ACTOR, DEPARTMENT, nextDraft());
     }
 
     @Test

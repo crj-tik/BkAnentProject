@@ -218,6 +218,8 @@ mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecified
 
 复用上节签名 MQ runner。合成作者与成员的两份方案独立建稿，引用同一作品 UUID；先换图库发布版，再分别登记新版审核。两次旧确认并发拒绝，缺新版审核或借用另一人的原任务不生成投递。在新计划确认前撤回成员该稿的独立营销用权（不是撤共用图），成员无消息；作者确认后实际 Broker 只新增一条新版，消息键、确切稿版、图版及计划摘要一致。重放原确认不增消息，之前已入队的方案回执不变，两份方案房源事实不被图版改写，无登录、扫码或外发。图版与审批由合成夹具准备；未验自动跟版、Studio 浏览器或目标环境。回归标记 `SHARED_IMAGE_MQ_FOLLOWUP_OK`。
 
+**同稿连续升版后的冻结计划**：前两版先后冻结，第三版才允许从第二份冻结计划继续准备；第一份入口拒绝且不写投递。不同经办人按各自计划续办，计划准备不发消息。最终只确认仍持独立用权的作者，实际隔离 Broker 只新增一条第三版消息；另一人撤权后不入队，先前已发回执不变。另用签名列表/H2 查同一修订重复冻结只保留一个任务号，旧索引及无索引计划被更高稿版压过，原回执不改。真实 Broker 回归标记为 `SHARED_IMAGE_MQ_CONSECUTIVE_UPGRADE_OK`。
+
 **未送审工作稿的待办**：用 `BK_SHARED_DRAFT_UPGRADE_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --source-only` 在实际 Gateway、Auth 和 Marketing 制品上验收，使用隔离 H2。只预置合成私稿和图生成成功；原图发布、共享、两人各自选图、保存新版和再次发布均走正式 HTTP。只保存不提示；明确发布 v2 后，作者与共享成员分别按自己原稿的版本和摘要读到同一图 UUID 的新版待办。反复发布、并发读取不加修订，撤共享后成员读不到新版且不能跟版；作者明确跟版及重放只新增一条自己的修订。关停应用后只读重开数据库，核对一次升版记录、历史 v1、原稿房源事实不变，无新增审核或发布计划。标记 `PACKAGED_SHARED_DRAFT_UPGRADE_API_OK` 与 `PACKAGED_SHARED_DRAFT_UPGRADE_LEDGER_OK`。这项不启动 Broker，不替代已确认计划／扫码待恢复、全量自动跟版或 Studio 页面验收。
 
 ### 3.3 成交案例终审 → RocketMQ

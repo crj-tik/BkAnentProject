@@ -93,7 +93,8 @@ class SupervisedPublicationLocalRehearsalTest {
                     "MQ 联验未通过 (%s)。Agent:%n%s%nMarketing:%n%s",
                     completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"), processes.log("publication-mq")).isTrue();
             assertThat(processes.directory.resolve("publication-mq/error")).doesNotExist();
-            assertThat(processes.log("agent")).contains("SIGNED_PUBLICATION_ROCKETMQ_OK", "SHARED_IMAGE_MQ_FOLLOWUP_OK");
+            assertThat(processes.log("agent")).contains("SIGNED_PUBLICATION_ROCKETMQ_OK", "SHARED_IMAGE_MQ_FOLLOWUP_OK",
+                    "SHARED_IMAGE_MQ_CONSECUTIVE_UPGRADE_OK");
         }
     }
 
@@ -275,22 +276,49 @@ class SupervisedPublicationLocalRehearsalTest {
                 assertThat(memberNew.at("/plan/approvedDraft/approvalId"))
                         .isNotEqualTo(memberOld.at("/plan/approvedDraft/approvalId"));
 
+                // 第二次升版必须从各自上一份冻结计划续办，不能从第一份过时入口重复接续。
+                String ownerV2Task = storedCommand(newOwnerRun, "prepare").outbound().path("messageId").textValue();
+                String memberV2Task = storedCommand(newMemberRun, "prepare").outbound().path("messageId").textValue();
+                Files.createFile(provider.resolve("advance-shared-mq-v3"));
+                var oldLink = sharedUpgrade("mwd-shared-owner", ownerTask, 3);
+                var retired = commandAs(41, ownerRun + "-retired-link", "prepare", oldLink);
+                assertThat(retired.path("failureCode").asText()).isEqualTo("PERMISSION_DENIED");
+                var v2Receipt = storedCommand(newOwnerRun, "prepare").response();
+                var late = commandAs(41, newOwnerRun, "late-v2-click", decision("PUBLISH", ownerNew));
+                assertThat(late.path("failureCode").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
+                assertStatus(commandAs(41, newOwnerRun, "prepare", ownerUpdate), "COMMAND_RECORDED");
+                assertThat(storedCommand(newOwnerRun, "prepare").response()).isEqualTo(v2Receipt);
+                assertThat(consumer.maxOffset(queue)).isEqualTo(before);
+                assertThat(evidence().path("attempts")).isEqualTo(originalAttempts);
+                var ownerV3 = commandAs(41, ownerRun + "-v3", "prepare",
+                        sharedUpgrade("mwd-shared-owner", ownerV2Task, 3));
+                var memberV3 = commandAs(42, memberRun + "-v3", "prepare",
+                        sharedUpgrade("mwd-shared-member", memberV2Task, 3));
+                assertStatus(ownerV3, "WAITING_CONFIRMATION");
+                assertStatus(memberV3, "WAITING_CONFIRMATION");
+                assertThat(ownerV3.at("/plan/approvedDraft/draft/assetRefs/0/version").asLong()).isEqualTo(5);
+                assertThat(memberV3.at("/plan/approvedDraft/draft/assetRefs")).isEqualTo(ownerV3.at("/plan/approvedDraft/draft/assetRefs"));
+                assertThat(ownerV3.at("/plan/approvedDraft/draft/listingSnapshot"))
+                        .isEqualTo(ownerOld.at("/plan/approvedDraft/draft/listingSnapshot"));
+                String finalOwnerRun = ownerRun + "-v3";
+                String finalMemberRun = memberRun + "-v3";
+
                 // 只撤该成员对这份新方案的独立营销用权，不连带停掉作者的方案。
                 Files.createFile(provider.resolve("revoke-shared-mq-right"));
-                var denied = commandAs(42, newMemberRun, "click", decision("PUBLISH", memberNew));
+                var denied = commandAs(42, finalMemberRun, "click", decision("PUBLISH", memberV3));
                 assertThat(denied.path("failureCode").asText()).isEqualTo("PERMISSION_DENIED");
                 assertThat(consumer.maxOffset(queue)).isEqualTo(before);
-                var confirm = decision("PUBLISH", ownerNew);
-                var accepted = commandAs(41, newOwnerRun, "click", confirm);
+                var confirm = decision("PUBLISH", ownerV3);
+                var accepted = commandAs(41, finalOwnerRun, "click", confirm);
                 assertStatus(accepted, "ENQUEUED");
-                assertThat(commandAs(41, newOwnerRun, "click", confirm)).isEqualTo(accepted);
+                assertThat(commandAs(41, finalOwnerRun, "click", confirm)).isEqualTo(accepted);
                 var messages = consumer.pullBlockIfNotFound(queue, "*", before, 10).getMsgFoundList();
                 assertThat(messages).singleElement().satisfies(message -> {
                     assertThat(message.getKeys()).isEqualTo(accepted.at("/receipt/queueMessageKey").asText());
                     var body = json.readTree(message.getBody());
-                    assertThat(body.path("draft")).isEqualTo(ownerNew.at("/plan/approvedDraft/draft/ref"));
-                    assertThat(body.path("images")).isEqualTo(ownerNew.at("/plan/approvedDraft/draft/assetRefs"));
-                    assertThat(body.path("snapshotHash")).isEqualTo(ownerNew.at("/plan/ref/snapshotHash"));
+                    assertThat(body.path("draft")).isEqualTo(ownerV3.at("/plan/approvedDraft/draft/ref"));
+                    assertThat(body.path("images")).isEqualTo(ownerV3.at("/plan/approvedDraft/draft/assetRefs"));
+                    assertThat(body.path("snapshotHash")).isEqualTo(ownerV3.at("/plan/ref/snapshotHash"));
                 });
                 assertThat(consumer.maxOffset(queue)).isEqualTo(before + 1);
                 var after = evidence();
@@ -304,14 +332,19 @@ class SupervisedPublicationLocalRehearsalTest {
                 assertThat(after.path("qrRequests").asInt()).isZero();
                 assertThat(after.path("sends").asInt()).isZero();
                 System.out.println("SHARED_IMAGE_MQ_FOLLOWUP_OK");
+                System.out.println("SHARED_IMAGE_MQ_CONSECUTIVE_UPGRADE_OK");
             } finally {
                 consumer.shutdown();
             }
         }
 
         private ObjectNode sharedUpgrade(String content, String originalTask) {
+            return sharedUpgrade(content, originalTask, 2);
+        }
+
+        private ObjectNode sharedUpgrade(String content, String originalTask, int revision) {
             var result = prepare(content).put("followUpTaskId", originalTask);
-            result.withObject("/approvedDraft").put("revision", 2).put("contentHash", "d".repeat(64));
+            result.withObject("/approvedDraft").put("revision", revision).put("contentHash", (revision == 2 ? "d" : "f").repeat(64));
             return result;
         }
 
