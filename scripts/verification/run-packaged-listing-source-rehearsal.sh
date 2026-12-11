@@ -16,6 +16,8 @@ case_findings="${BK_CASE_FINDINGS_PROBE:-0}"
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
 case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
 case_selection="${BK_CASE_SELECTION_PROBE:-0}"
+shared_draft="${BK_SHARED_DRAFT_UPGRADE_PROBE:-0}"
+if [[ "$shared_draft" == 1 && "$mode" != --source-only ]]; then exit 64; fi
 if [[ "$case_selection" == 1 ]]; then case_alternatives=1; fi
 if [[ "$case_alternatives" == 1 && ( "$mode" != --actual-sale-mq-mysql-full || "$appointment_probe" == 1 ) ]]; then exit 64; fi
 if [[ "$appointment_probe" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
@@ -156,6 +158,12 @@ for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_dra
     20261209_marketing_trade_draft_review 20261209_marketing_trade_draft_decision 20261210_marketing_trade_draft_return_reason; do
     sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB[^;]*;/);/' "sql/migrations/$migration.sql" >> "$w/marketing.sql"
 done
+if [[ "$shared_draft" == 1 ]]; then
+    for migration in 20261205_marketing_publication_image_update 20261207_marketing_publication_library_share_withdrawal; do
+        sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB[^;]*;/);/' "sql/migrations/$migration.sql" >> "$w/marketing.sql"
+    done
+    cat "$p/packaged-listing-fixtures/shared-draft-upgrade.sql" >> "$w/marketing.sql"
+fi
 if ! "$live_sale"; then
 # 旧稿仅作为可复现历史输入；不把这条夹具称为真实在售保存接口。
 cat >> "$w/marketing.sql" <<'SQL'
@@ -525,6 +533,10 @@ if "$native_customer"; then case_args+=("$w/customer-result.json"); fi
 if "$native_auth"; then case_args+=("$w/auth-result.json" "$authport"); fi
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
 
+if [[ "$shared_draft" == 1 ]]; then
+    python3 "$p/packaged-shared-draft-upgrade.py" "$gwport" "$w/pass" "$w/shared-draft.json" | tee -a "$logs/result.log"
+fi
+
 if "$rollback_api"; then
     run_sale_readonly_rollback > >(tee -a "$logs/result.log")
 fi
@@ -563,6 +575,9 @@ if "$native_customer"; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedCustomerIdentityLedger.java" "$customerdb" "$listingdb" "$w/customer-result.json" | tee -a "$logs/result.log"
 fi
 "${ledger_java[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" | tee -a "$logs/result.log"
+if [[ "$shared_draft" == 1 ]]; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedSharedDraftUpgradeLedger.java" "$marketingdb" "$w/shared-draft.json" | tee -a "$logs/result.log"
+fi
 if [[ "$appointment_probe" == 1 ]]; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedCaseAppointmentLedger.java" "$listingdb" "$customerdb" "$w/appointment-result.json" | tee -a "$logs/result.log"
 fi

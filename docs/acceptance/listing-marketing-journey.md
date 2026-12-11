@@ -218,6 +218,8 @@ mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecified
 
 复用上节签名 MQ runner。合成作者与成员的两份方案独立建稿，引用同一作品 UUID；先换图库发布版，再分别登记新版审核。两次旧确认并发拒绝，缺新版审核或借用另一人的原任务不生成投递。在新计划确认前撤回成员该稿的独立营销用权（不是撤共用图），成员无消息；作者确认后实际 Broker 只新增一条新版，消息键、确切稿版、图版及计划摘要一致。重放原确认不增消息，之前已入队的方案回执不变，两份方案房源事实不被图版改写，无登录、扫码或外发。图版与审批由合成夹具准备；未验自动跟版、Studio 浏览器或目标环境。回归标记 `SHARED_IMAGE_MQ_FOLLOWUP_OK`。
 
+**未送审工作稿的待办**：用 `BK_SHARED_DRAFT_UPGRADE_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --source-only` 在实际 Gateway、Auth 和 Marketing 制品上验收，使用隔离 H2。只预置合成私稿和图生成成功；原图发布、共享、两人各自选图、保存新版和再次发布均走正式 HTTP。只保存不提示；明确发布 v2 后，作者与共享成员分别按自己原稿的版本和摘要读到同一图 UUID 的新版待办。反复发布、并发读取不加修订，撤共享后成员读不到新版且不能跟版；作者明确跟版及重放只新增一条自己的修订。关停应用后只读重开数据库，核对一次升版记录、历史 v1、原稿房源事实不变，无新增审核或发布计划。标记 `PACKAGED_SHARED_DRAFT_UPGRADE_API_OK` 与 `PACKAGED_SHARED_DRAFT_UPGRADE_LEDGER_OK`。这项不启动 Broker，不替代已确认计划／扫码待恢复、全量自动跟版或 Studio 页面验收。
+
 ### 3.3 成交案例终审 → RocketMQ
 
 以前置的同一房源签约、独立过户办结与案例图文工作为来源，复用实际 Gateway 签名、内部去识别、逐项用权、独立终审和明确确认。可设置 `PUBLICATION_CASE_MQ_TEST_TOPIC=bk-marketing-publication-it-your-unique-suffix` 和 `PUBLICATION_CASE_MQ_TEST_NAMESRV=127.0.0.1:19876` 运行 `scripts/verification/run-trade-marketing-rehearsal.sh`；必须是独占的空回环测试主题。成功以 `COMPLETED_CASE_ROCKETMQ_ACK_READBACK_OK` 为准。回读消息必须匹配原消息键、回执、终审 ID、冻结图文包与图版，不含过户材料或客户资料。缺少核验、核验失败、撤权、过期、错账号和错包不发；回执未知使用定向模拟，不换键或重发。首版使用真实站内许可台账核验器，站内用权由独立审核员分别登记、撤回。用权证据、角色与交易资料是隔离合成样本；不是目标环境、Studio 浏览器或小红书验收。
