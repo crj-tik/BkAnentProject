@@ -38,6 +38,35 @@ class GatewayAuthProbe {
             }
             return;
         }
+        if (args[0].equals("ledger")) {
+            var result = new ObjectMapper().readTree(Path.of(args[2]).toFile());
+            try (var c = DriverManager.getConnection(args[1], "sa", "")) {
+                c.setReadOnly(true);
+                // 独立读回相同案例、同部门账号绑定、审核人及图文权利；所有拒绝和重放均不能增写。
+                expect(c, 1, "SELECT COUNT(*) FROM marketing_case_body_right");
+                expect(c, 1, "SELECT COUNT(*) FROM marketing_publication_right");
+                expect(c, 1, "SELECT COUNT(*) FROM marketing_case_final_approval");
+                expect(c, 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
+                expect(c, 1, """
+                        SELECT COUNT(*) FROM marketing_case_final_approval f
+                        JOIN marketing_case_body_right b ON b.right_id=f.body_right_id
+                        JOIN marketing_publication_right p ON p.right_id=f.image_right_id
+                        WHERE f.decision_id=? AND f.draft_id=? AND f.packet_id=? AND f.preview_hash=? AND f.revision=?
+                          AND b.right_id=? AND p.right_id=? AND f.account_id=7 AND f.binding_version=1
+                          AND f.owner_user_id=103 AND f.reviewer_user_id=102
+                          AND b.account_id=f.account_id AND p.account_id=f.account_id
+                          AND b.binding_version=f.binding_version AND p.binding_version=f.binding_version
+                          AND b.draft_id=f.draft_id AND p.content_id=f.draft_id
+                          AND b.revision=f.revision AND p.content_revision=f.revision
+                          AND b.body_hash=f.body_hash AND p.content_hash=f.frozen_hash
+                          AND b.reviewer_user_id=f.reviewer_user_id AND p.approved_by=f.reviewer_user_id
+                        """, result.get("decision").asText(), result.get("draftId").asText(),
+                        result.get("packetId").asText(), result.get("previewSha256").asText(),
+                        result.get("revision").asLong(), result.get("body").asText(), result.get("image").asText());
+            }
+            System.out.println("PACKAGED_MARKETING_CASE_RIGHTS_LEDGER_OK");
+            return;
+        }
         var key = ServiceIdentityCrypto.decodePublicKey(Files.readString(Path.of(args[1])).trim());
         var http = HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
         var json = new ObjectMapper();
@@ -73,4 +102,13 @@ class GatewayAuthProbe {
         http.start();
         Files.writeString(Path.of(args[2]), Integer.toString(http.getAddress().getPort()));
     }
+    private static void expect(Connection c, int wanted, String sql, Object... binds) throws SQLException {
+        try (var stmt = c.prepareStatement(sql)) {
+            for (int i = 0; i < binds.length; i++) stmt.setObject(i + 1, binds[i]);
+            try (var rows = stmt.executeQuery()) {
+                if (!rows.next() || rows.getInt(1) != wanted) throw new AssertionError("营销用权台账与预期不符");
+            }
+        }
+    }
+
 }

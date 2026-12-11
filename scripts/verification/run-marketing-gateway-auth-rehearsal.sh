@@ -1,11 +1,13 @@
 #!/bin/bash
-# 只运行本机回环上的真实 Gateway/Auth 与只读验签探针，不连接已部署的环境。
+# 仅使用本机回环和临时合成数据，不连接已部署的环境。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 umask 077
+mode="${1:-probe}"
+[[ $# -le 1 && ( "$mode" == "probe" || "$mode" == "--case-rights" ) ]] || exit 2
 root="$PWD"
 w="$(mktemp -d)"
-trap 'for pid in ${gw:-} ${auth:-} ${sink:-}; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; rm -rf -- "$w"' EXIT
+trap 'for pid in ${gw:-} ${auth:-} ${sink:-} ${marketing:-}; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; rm -rf -- "$w"' EXIT
 logs="${BK_GATEWAY_AUTH_LOGDIR:-$(mktemp -d)}"
 mkdir -p "$logs" "$w/lib"
 printf '隔离验收日志目录：%s\n' "$logs"
@@ -25,14 +27,54 @@ cp="$w/lib/BOOT-INF/lib/*"
 probe="$root/scripts/verification/GatewayAuthProbe.java"
 db="jdbc:h2:file:$w/auth;MODE=MySQL;DATABASE_TO_UPPER=false"
 "${java_local[@]}" -cp "$cp" "$probe" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" > "$logs/seed.log" 2>&1
-read -r authport gwport rpcport gwmeta < <(python3 - <<'PY'
+read -r authport gwport rpcport gwmeta marketingport marketingmeta < <(python3 - <<'PY'
 import socket
-ss=[socket.socket() for _ in range(4)]
-for socket_ in ss:socket_.bind(('127.0.0.1',0))
+ss=[socket.socket(socket.AF_INET6 if i in {2,3,5} else socket.AF_INET) for i in range(6)]
+for sock in ss:sock.bind(('::1' if sock.family==socket.AF_INET6 else '127.0.0.1',0))
 print(*(s.getsockname()[1] for s in ss))
 PY
 )
-"${java_local[@]}" -cp "$cp" "$probe" sink "$w/auth.pub" "$w/sink.port" > "$logs/sink.log" 2>&1 & sink=$!
+if [[ "$mode" == "--case-rights" ]]; then
+    mkdir "$w/fixture"
+    "${MAVEN_BIN:-mvn}" -B -pl marketing-content-service -am \
+        -Dsurefire.failIfNoSpecifiedTests=false \
+        -Dtest=TradeMarketingDraftHttpTest#exportSyntheticCaseForPackagedGatewayAuthRehearsal \
+        -DpackagedCaseFixtureDir="$w/fixture" test > "$logs/fixture.log" 2>&1
+    marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
+    "${java_local[@]}" -cp "$cp" org.h2.tools.RunScript -url "$marketingdb" -user sa -script "$w/fixture/fixture.sql"
+    printf '%s\n' '{}' > "$w/marketing.yml"
+    h2=( "$w"/lib/BOOT-INF/lib/h2-*.jar )
+    [[ "${#h2[@]}" -eq 1 && -f "${h2[0]}" ]]
+    args=()
+    # 固定所有未参与本次证明的依赖到已关闭的回环端口，防止请求走到真实下游。
+    for rpc in ListingBusinessSourceRpcService ListingMasterRpcService AuthPermissionRpcService A2aBeaconRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService; do
+        name="com.bkanent.common.rpc.$rpc"
+        args+=("-D$name=dubbo://[::1]:1/$name?check=false&lazy=true")
+    done
+    "${java_local[@]}" "${args[@]}" "-Dloader.path=${h2[0]}" \
+        -cp "$root/marketing-content-service/target/marketing-content-service-1.0.0-SNAPSHOT.jar" \
+        org.springframework.boot.loader.launch.PropertiesLauncher \
+        --spring.config.location="file:$w/marketing.yml" --server.address=127.0.0.1 --server.port="$marketingport" \
+        --spring.application.name=marketing-content-service --spring.datasource.url="$marketingdb" \
+        --spring.datasource.username=sa --spring.datasource.password= --spring.sql.init.mode=never \
+        --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false \
+        --spring.cloud.nacos.config.import-check.enabled=false --spring.cloud.service-registry.auto-registration.enabled=false \
+        --spring.autoconfigure.exclude=com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aRegistryAutoConfiguration,com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aDiscoveryAutoConfiguration \
+        --dubbo.application.name=marketing-content-service --dubbo.registry.address=N/A \
+        --dubbo.consumer.check=false --dubbo.consumer.lazy=true --dubbo.application.qos-enable=false --dubbo.protocol.port="$marketingmeta" \
+        --marketing.campaign.dispatch-enabled=false --marketing.campaign.publication-mq.enabled=false \
+        --marketing.campaign.xiaohongshu.login.enabled=false --marketing.campaign.xiaohongshu.delivery.enabled=false \
+        --marketing.publication-loss.worker-enabled=false --marketing.publication-loss.notices-enabled=false \
+        --marketing.authorization.enabled=true --marketing.authorization.audience=marketing-content-service \
+        --marketing.authorization.authority-public-keys.auth-rehearsal="$(cat "$w/auth.pub")" \
+        --spring.ai.deepseek.api-key=synthetic-loopback --spring.ai.deepseek.base-url=http://127.0.0.1:1 \
+        --management.health.elasticsearch.enabled=false \
+        --a2a.memory.key-id=isolated-marketing --a2a.memory.private-key-file="$w/gateway.pem" \
+        > "$logs/marketing.log" 2>&1 & marketing=$!
+    sinkport=$marketingport
+else
+    "${java_local[@]}" -cp "$cp" "$probe" sink "$w/auth.pub" "$w/sink.port" > "$logs/sink.log" 2>&1 & sink=$!
+fi
 cat > "$w/auth.yml" <<YML
 auth:
   authorization:
@@ -52,12 +94,22 @@ YML
   --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$rpcport" --spring.datasource.url="$db" --spring.sql.init.mode=never \
   --spring.config.additional-location="file:$w/auth.yml" > "$logs/auth.log" 2>&1 & auth=$!
-for _ in $(seq 1 60); do
-    [[ -s "$w/sink.port" ]] && break
-    kill -0 "$sink" || exit 1
-    sleep .25
-done
-sinkport=$(cat "$w/sink.port")
+if [[ "$mode" == "--case-rights" ]]; then
+    marketing_ready=false
+    for _ in $(seq 1 60); do
+        if curl --noproxy '*' --max-time 2 -fsS "http://127.0.0.1:$sinkport/marketing/health" > /dev/null 2>&1; then marketing_ready=true; break; fi
+        kill -0 "$marketing" || exit 1
+        sleep 1
+    done
+    "$marketing_ready" || { echo "Marketing HTTP 未就绪" >&2; exit 1; }
+else
+    for _ in $(seq 1 60); do
+        [[ -s "$w/sink.port" ]] && break
+        kill -0 "$sink" || exit 1
+        sleep .25
+    done
+    sinkport=$(cat "$w/sink.port")
+fi
 cat > "$w/gw.yml" <<YML
 gateway:
   authorization:
@@ -111,6 +163,16 @@ for _ in $(seq 1 70); do
     sleep 1
 done
 "$http_ready" || { echo "Gateway HTTP 未就绪" >&2; exit 1; }
+if [[ "$mode" == "--case-rights" ]]; then
+    python3 "$root/scripts/verification/marketing-case-rights-rehearsal.py" \
+        "$gwport" "$marketingport" "$w/pass" "$w/fixture/target.json" "$w/result.json" | tee "$logs/result.log"
+    # 停止应用后独立读回原始持久化记录，不把 HTTP 200 作为写入证明。
+    kill "$marketing"
+    wait "$marketing" || true
+    marketing=
+    "${java_local[@]}" -cp "$cp" "$probe" ledger "$marketingdb" "$w/result.json" | tee -a "$logs/result.log"
+    exit
+fi
 python3 - "$gwport" "$w/pass" <<'PY' | tee "$logs/result.log"
 import json, pathlib, sys, urllib.request, urllib.error
 port=int(sys.argv[1]); pw=pathlib.Path(sys.argv[2]).read_text().strip()

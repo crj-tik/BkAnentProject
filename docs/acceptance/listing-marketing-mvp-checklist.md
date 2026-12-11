@@ -15,7 +15,9 @@
 
 > 补验：`AgentExecutionBindingMvcTest` 使用实际 Studio 发布 Controller、入口验签过滤器和执行绑定器，分别拒绝缺发布操作、无部门和 Auth 返回错运行。正常请求只签入本次 `PUBLISH`、原部门与本次确认命令摘要。Auth 签发与发布业务返回使用合成夹具；发布的 Broker 收件证据沿用独立的同房源联验，不宣称目标 Auth 或真实 Studio 页面已接。
 
-> 本地制品联验：`bash scripts/verification/run-marketing-gateway-auth-rehearsal.sh` 在回环上分别启动本版 Gateway 和 Auth 的 Boot JAR，用真实登录、Auth 合成 H2 台账及原生 Dubbo 签发。独立探针按实际请求字节验证 Auth 的签名：专项审核员只持用权审核而无发布权限，经办人与跨部门审核员被探针拒绝；用 Auth 管理接口撤掉专项角色后，同一旧登录会话的新请求签发了更高的权限版本，但不再带该审核权。此处拒绝由只读探针得出，不是 Marketing 数据权限或终审验收；确切账号分派、真实业务路由和目标环境仍分别验证。
+> 本地制品联验：`bash scripts/verification/run-marketing-gateway-auth-rehearsal.sh` 在回环上分别启动本版 Gateway 和 Auth 的 Boot JAR，用真实登录、Auth 合成 H2 台账及原生 Dubbo 签发。独立探针按实际请求字节验证 Auth 的签名：专项审核员只持用权审核而无发布权限，经办人与跨部门审核员被探针拒绝；用 Auth 管理接口撤掉专项角色后，同一旧登录会话的新请求签发了更高的权限版本，但不再带该审核权。此处拒绝由只读探针得出，不是 Marketing 数据权限或终审验收；该步只验证签发与读路由。
+
+> 三制品继续联验：`bash scripts/verification/run-marketing-gateway-auth-rehearsal.sh --case-rights` 由真实 Gateway/Auth 调用独立 Marketing Boot JAR 的正文明示用权、逐图用权和图文终审接口。按同一合成稿、确切冻结包、账号绑定版本读回两个许可与一份终审记录，重放未多写。无网关验签 401；仅有角色、仅有分派、异部门持有分派、预览版本不符、同会话撤角色后均拒绝。本轮关闭生产者，投递尝试为零；合成冻结包由独立 Listing 事实夹具准备，不是实际目标环境链路。
 
 ### 3.3 用权来源：站内独立审核员登记
 

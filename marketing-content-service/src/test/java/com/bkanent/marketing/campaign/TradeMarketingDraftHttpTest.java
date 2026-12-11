@@ -1739,6 +1739,35 @@ class TradeMarketingDraftHttpTest {
         }
     }
 
+    @Test
+    void exportSyntheticCaseForPackagedGatewayAuthRehearsal() throws Exception {
+        String raw = System.getProperty("packagedCaseFixtureDir", "");
+        org.junit.jupiter.api.Assumptions.assumeFalse(raw.isBlank());
+        var dir = Path.of(raw);
+        assertTrue(dir.isAbsolute() && Files.isDirectory(dir));
+        String owner = "103";
+        caseAccounts(owner);
+        jdbc.update("DELETE FROM marketing_department_channel_grant WHERE actor_user_id=777");
+        // 同部门无分派、异部门有分派、仅有分派无审核角色，分别保留独立反例。
+        for (long reviewer : new long[]{102, 104}) {
+            jdbc.update("INSERT INTO marketing_department_channel_grant"
+                    + "(account_id,actor_user_id,operation,binding_version,active,assigned_by)"
+                    + " VALUES (7,?,'RIGHTS_REVIEW',1,1,1)", reviewer);
+        }
+        var draft = saved(post(body("packaged-case-rights", null, 0, "COMPLETED_CASE", "listing-v6"), owner, OPS));
+        var packet = freezeForFinding(draft, "packaged-case-rights", owner);
+        saved(signed(HttpMethod.POST, findingPath(packet) + "/internal-confirmation",
+                internalInput("packaged-case-deidentified", packet), owner, REVIEW_OPS));
+        assertEquals(0, count("marketing_case_body_right"));
+        assertEquals(0, count("marketing_publication_right"));
+        var target = replacementTarget(packet);
+        // 只导出本测试刚创建的合成台账，不读取已运行的服务或环境数据。
+        Files.writeString(dir.resolve("fixture.sql"), String.join("\n", jdbc.queryForList("SCRIPT", String.class)),
+                java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE);
+        Files.writeString(dir.resolve("target.json"), target.toString(),
+                java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE);
+    }
+
     private CaseApprovalFixture approveReplacementCase(JsonNode packet, String key, CaseApprovalFixture previous) throws Exception {
         saved(signed(HttpMethod.POST, findingPath(packet) + "/internal-confirmation",
                 internalInput(key + "-confirm-deidentification", packet), "42", REVIEW_OPS));

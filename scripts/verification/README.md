@@ -56,3 +56,6 @@ bash scripts/verification/run-marketing-gateway-auth-rehearsal.sh
 ```
 
 需要本机 IPv4/IPv6 回环、Python 3、OpenSSL 和 curl，不读取 `.env` 或外部地址。脚本新建隔离 H2、临时密钥与公司/部门/账号，真实网关走真实 Auth 登录与 Dubbo 签发，独立只读探针核验上下文。不启动 Marketing、MQ 或任何外部渠道。以 `GATEWAY_REAL_AUTH_ISOLATED_REVIEW_SCOPE_OK` 为通过标记，可用 `BK_GATEWAY_AUTH_LOGDIR` 指定本地私有日志目录。角色撤回只改本轮临时 H2；退出清理进程、凭据和数据。网关收到的签发证明不表示实际用权、终审或发布成功。
+
+
+加 `--case-rights` 可进一步启动预先构建的 Marketing Boot JAR。脚本先通过一个显式选择的 Maven 用例生成全新合成案例与 H2 快照，可用 `MAVEN_BIN` 指定 Maven。三个应用独立进程的真实 HTTP/Dubbo 贯通，客户端不伪造签名。核验只有角色、只有账号分派、部门不一致、冻结包不一致或已撤角色时不成立；实际正文许可、图权、独立终审分别写入。停应用后按原 ID 和冻结版本核对台账，以 `PACKAGED_MARKETING_CASE_RIGHTS_LEDGER_OK` 为通过标记。该模式仍关闭 MQ 生产者和所有外发，以零新增投递验收；不代表待上线环境的迁移、端到端发布或回退。
