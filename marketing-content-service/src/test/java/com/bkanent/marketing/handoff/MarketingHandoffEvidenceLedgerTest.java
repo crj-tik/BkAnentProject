@@ -3,12 +3,18 @@ package com.bkanent.marketing.handoff;
 import static com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.*;
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.bkanent.common.authz.*;
 import java.nio.file.Files;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Base64;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -33,11 +39,13 @@ class MarketingHandoffEvidenceLedgerTest {
     private final Key assignment = new Key(Kind.ASSIGNMENT, UUID.randomUUID());
     private final Key duty = new Key(Kind.DUTY, UUID.randomUUID());
     private EmbeddedDatabase database;
+    private KeyPair issuer;
     private JdbcTemplate jdbc;
     private MarketingHandoffEvidenceLedger ledger;
 
     @BeforeEach
-    void setup() {
+    void setup() throws Exception {
+        issuer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         database = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
         jdbc = new JdbcTemplate(database);
         jdbc.execute("SET MODE MySQL");
@@ -137,6 +145,96 @@ class MarketingHandoffEvidenceLedgerTest {
         }
         assertEquals(2, ledger.latest(assignment).orElseThrow().version());
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_evidence", Integer.class));
+    }
+
+    @Test
+    void signedStationRequiresExactOperationCompanyAndTrustedIdentity() {
+        var directory = Map.of(41L, new MarketingHandoffStation.Identity(41, 11, 141, false),
+                42L, new MarketingHandoffStation.Identity(42, 11, 142, true),
+                43L, new MarketingHandoffStation.Identity(43, 12, 143, true));
+        var station = new MarketingHandoffStation(ledger, user -> Optional.ofNullable(directory.get(user)));
+        assertThrows(AuthzException.class, () -> station.assign(41, 42, 0, "no-signature", START, END));
+        try (var ignored = signed(99, Map.of("STORE", 11L), List.of(MarketingHandoffStation.ASSIGN), true)) {
+            assertThrows(AuthzException.class, () -> station.assign(41, 42, 0, "no-company", START, END));
+        }
+        try (var ignored = signed(99, Map.of("COMPANY", 11L), List.of("marketing.handoff.assignment.all"), true)) {
+            assertThrows(AuthzException.class, () -> station.assign(41, 42, 0, "admin-only", START, END));
+        }
+        try (var ignored = signed(42, Map.of("COMPANY", 11L), List.of(MarketingHandoffStation.VERIFY_DUTY), true)) {
+            assertThrows(AuthzException.class, () -> station.verifyDuty(42, 0, "self", START, END));
+        }
+        try (var ignored = signed(99, Map.of("COMPANY", 11L), List.of(MarketingHandoffStation.ASSIGN), false)) {
+            assertThrows(AuthzException.class, () -> station.assign(41, 43, 0, "cross-company", START, END));
+            assertThrows(AuthzException.class, () -> station.assign(41, 71, 0, "unknown", START, END));
+            assertThrows(AuthzException.class, () -> station.verifyDuty(42, 0, "wrong-operation", START, END));
+            assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_evidence", Integer.class));
+            station.assign(41, 42, 0, "assigned", START, END);
+        }
+        assertTrue(ledger.findCanonicalPair(11, 41).isEmpty());
+        var unavailable = new MarketingHandoffStation(ledger, user -> { throw new IllegalStateException(); });
+        try (var ignored = signed(99, Map.of("COMPANY", 11L), List.of(MarketingHandoffStation.VERIFY_DUTY), false)) {
+            assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, assertThrows(AuthzException.class,
+                    () -> unavailable.verifyDuty(42, 0, "dependency-down", START, END)).code());
+            assertThrows(AuthzException.class, () -> station.verifyDuty(41, 0, "disabled", START, END));
+            station.verifyDuty(42, 0, "verified", START, END);
+        }
+        assertEquals(ASSIGNMENT, ledger.findCanonicalPair(11, 41).orElseThrow().subject());
+    }
+
+    @Test
+    void canonicalSlotStopsOldAssigneeAndIgnoresCallerChosenEvidenceReferences() {
+        var directory = Map.of(41L, new MarketingHandoffStation.Identity(41, 11, 141, true),
+                42L, new MarketingHandoffStation.Identity(42, 11, 142, true),
+                43L, new MarketingHandoffStation.Identity(43, 11, 143, true));
+        var station = new MarketingHandoffStation(ledger, user -> Optional.ofNullable(directory.get(user)));
+        // 非正式引用不参与唯一现行指派的选择，即使其内容和有效期看似齐全。
+        put(assignment, ASSIGNMENT);
+        put(duty, DUTY);
+        assertTrue(ledger.findCanonicalPair(11, 41).isEmpty());
+        try (var ignored = signed(99, Map.of("COMPANY", 11L),
+                List.of(MarketingHandoffStation.ASSIGN, MarketingHandoffStation.VERIFY_DUTY).stream().sorted().toList(), false)) {
+            station.verifyDuty(42, 0, "duty-b", START, END);
+            station.verifyDuty(43, 0, "duty-c", START, END);
+            station.assign(41, 42, 0, "assign-b", START, END);
+            var former = ledger.findCanonicalPair(11, 41).orElseThrow();
+            assertThrows(Conflict.class, () -> station.assign(41, 43, 0, "stale-slot", START, END));
+            station.assign(41, 43, 1, "assign-c", START, END);
+            var current = ledger.findCanonicalPair(11, 41).orElseThrow();
+            assertEquals(43, current.subject().receiver());
+            assertEquals(former.assignment().key(), current.assignment().key());
+            assertFalse(ledger.matchesCurrentPair(former.assignment(), former.duty(), former.subject()));
+
+            station.revoke(Kind.DUTY, 43, 1, "left");
+            assertTrue(ledger.findCanonicalPair(11, 41).isEmpty());
+            assertFalse(ledger.matchesCurrentPair(former.assignment(), former.duty(), former.subject()));
+            station.verifyDuty(43, 2, "reverified", START, END);
+            assertEquals(3, ledger.findCanonicalPair(11, 41).orElseThrow().duty().version());
+        }
+    }
+
+    private AuthzRequestScope.Scope signed(long user, Map<String, Long> identities, List<String> permissions, boolean admin) {
+        String token = "synthetic-handoff-token";
+        String audience = "marketing-content-service";
+        String path = "/marketing/test-only-handoff";
+        String kid = "handoff-test-signer";
+        byte[] body = new byte[0];
+        var clockNow = Instant.now();
+        long now = clockNow.getEpochSecond();
+        String actor = Long.toString(user);
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        String digest = AuthzCanonicalHash.bodyHash(body);
+        var binding = new RequestBinding("gateway", audience, "POST", path, path, AuthzWireCodec.parseQuery(null), UUID.randomUUID().toString(),
+                null, null, digest, digest, nonce, now, now + 60);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, admin, permissions, null, identities,
+                AuthzContract.ALGORITHM, kid, null), issuer.getPrivate());
+        String snapshotHash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, snapshotHash, permissions, audience,
+                binding.requestId(), null, null, digest, AuthzCanonicalHash.resolveRequestHash(token, binding), nonce,
+                now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, kid, null), issuer.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE, snapshotHash,
+                now, now + 30, nonce, AuthzContract.ALGORITHM, kid, null), issuer.getPrivate());
+        return AuthzRequestScope.verifyAndOpen(new AuthzResponse(snapshot, context, freshness), binding, token,
+                audience, "POST", path, null, body, Map.of(kid, issuer.getPublic()), clockNow);
     }
 
     private boolean match(MarketingHandoffEvidenceLedger store, long a, long d) {

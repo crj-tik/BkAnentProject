@@ -25,6 +25,18 @@ final class MarketingHandoffEvidenceLedger {
 
     void record(Key key, long previousVersion, Subject subject, long administrator, String code,
                 Instant validFrom, Instant expiresAt) {
+        record(key, previousVersion, subject, administrator, code, validFrom, expiresAt, false);
+    }
+
+    void recordCanonical(Kind kind, long previousVersion, Subject subject, long administrator, String code,
+                         Instant validFrom, Instant expiresAt) {
+        Objects.requireNonNull(subject);
+        record(canonicalKey(kind, subject.company(), kind == Kind.ASSIGNMENT ? subject.outgoing() : subject.receiver()),
+                previousVersion, subject, administrator, code, validFrom, expiresAt, true);
+    }
+
+    private void record(Key key, long previousVersion, Subject subject, long administrator, String code,
+                        Instant validFrom, Instant expiresAt, boolean canonical) {
         validate(key, subject, administrator, code);
         Instant from = time(validFrom);
         Instant until = time(expiresAt);
@@ -34,7 +46,16 @@ final class MarketingHandoffEvidenceLedger {
             throw new IllegalArgumentException("invalid evidence period");
         }
         var old = latest(key).orElse(null);
-        requireCurrent(old, previousVersion, subject, now);
+        if (canonical && old != null) {
+            // 只能在原组织主体槽追加新一版；换接手人不是创建另一份可并行使用的指派。
+            Subject before = old.subject();
+            boolean sameSlot = before.company() == subject.company()
+                    && (key.kind() == Kind.ASSIGNMENT ? before.outgoing() == subject.outgoing()
+                            : before.receiver() == subject.receiver());
+            if (!sameSlot || old.version() != previousVersion || now.isBefore(old.recorded())) throw new Conflict();
+        } else {
+            requireCurrent(old, previousVersion, subject, now);
+        }
         append(key, previousVersion, subject, administrator, code, from, until, now, false);
     }
 
@@ -88,6 +109,26 @@ final class MarketingHandoffEvidenceLedger {
                 duty.key().ref().toString(), duty.version(), expected.company(), expected.outgoing(),
                 expected.receiver(), expected.broker(), now, now, now, now, now, now));
     }
+
+    Optional<EvidencePair> findCanonicalPair(long company, long outgoing) {
+        var assignment = latest(canonicalKey(Kind.ASSIGNMENT, company, outgoing));
+        if (assignment.isEmpty()) return Optional.empty();
+        Evidence a = assignment.orElseThrow();
+        var duty = latest(canonicalKey(Kind.DUTY, company, a.subject().receiver()));
+        if (duty.isEmpty()) return Optional.empty();
+        Evidence d = duty.orElseThrow();
+        var av = new Version(a.key(), a.version());
+        var dv = new Version(d.key(), d.version());
+        return matchesCurrentPair(av, dv, a.subject()) ? Optional.of(new EvidencePair(av, dv, a.subject())) : Optional.empty();
+    }
+
+    static Key canonicalKey(Kind kind, long company, long anchorUser) {
+        if (company < 1 || anchorUser < 1) throw new IllegalArgumentException("invalid evidence slot");
+        // 两个完整正整数分别占 UUID 的两半，证据类型另作主键的一部分，避免拼接歧义。
+        return new Key(kind, new UUID(company, anchorUser));
+    }
+
+    record EvidencePair(Version assignment, Version duty, Subject subject) { }
 
     private void append(Key key, long previous, Subject who, long admin, String code, Instant from, Instant until,
                         Instant now, boolean revoked) {
