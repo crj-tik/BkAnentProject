@@ -15,6 +15,9 @@ batch = "01000000-0000-4000-a000-000000000008"
 uuid = "01000000-0000-4000-a000-000000000009"
 item = "01000000-0000-4000-a000-000000000011"
 object_path = f"/{bucket}/1/{batch}/{uuid}/v1.png"
+second_uuid = "01000000-0000-4000-a000-000000000031"
+second_item = "01000000-0000-4000-b000-000000000031"
+second_path = f"/{bucket}/1/{batch}/{second_uuid}/v1.png"
 # 仅是区分冻结素材的彩色合成标记；退回原因由测试审核人显式提交。
 finding_fixtures = (
     ("ADDRESS_OR_LOCATION", (163, 65, 63)),
@@ -52,6 +55,15 @@ VALUES (7,81,'isolated-rights-7','isolated-rights-endpoint-7',101);
 INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
 VALUES(7,108,'RIGHTS_REVIEW',1,1,101),(7,103,'PUBLISH',1,1,101);
 """)
+    if os.getenv("BK_CASE_DOUBLE_IMAGE_PROBE") == "1":
+        data = png((186, 127, 39))
+        second_digest = hashlib.sha256(data).hexdigest()
+        (root / "second-synthetic.png").write_bytes(data)
+        (root / "second-image-ref").write_text(f"{second_uuid} {second_digest}\n")
+        print(f"""
+INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash) VALUES ('{batch}','{second_item}','{second_uuid}',1,'{second_digest}');
+INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id) VALUES ('{second_uuid}',1,'{second_digest}',103);
+""")
     if os.getenv("BK_CASE_FINDINGS_PROBE") == "1":
         refs = []
         for reason, (image, key, rgb) in finding_images.items():
@@ -73,6 +85,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply("application/xml", b'<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>')
         elif route.path == object_path and not route.query:
             self.reply("image/png", (root / "source.png").read_bytes())
+        elif route.path == second_path and not route.query and (root / "second-synthetic.png").is_file():
+            self.reply("image/png", (root / "second-synthetic.png").read_bytes())
         elif route.path in finding_paths and not route.query and finding_paths[route.path].is_file():
             self.reply("image/png", finding_paths[route.path].read_bytes())
         else:

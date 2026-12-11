@@ -9,6 +9,7 @@ import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingImageCandidateService;
 import com.bkanent.marketing.draft.TradeMarketingImageFindingService;
 import java.io.IOException;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -50,7 +51,8 @@ public class TradeMarketingDraftController {
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .with(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
         this.packetReader = mapper.readerFor(TradeMarketingImageCandidateService.PacketRequest.class)
-                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
         this.imageReader = mapper.readerFor(TradeMarketingImageCandidateService.Nomination.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.inputReader = mapper.readerFor(TradeMarketingDraftService.SaveRequest.class)
@@ -160,11 +162,17 @@ public class TradeMarketingDraftController {
         return png(images.preview(id, candidate));
     }
 
-    @PostMapping("/{draftId}/image-review-packets")
+    @PostMapping(value = "/{draftId}/image-review-packets", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.PacketReceipt>> submitImagePacket(
-            @PathVariable(name = "draftId") String id, @RequestBody JsonNode input) {
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                .body(ApiResponse.ok(images.submitPacket(id, readInput(input, packetReader))));
+            @PathVariable(name = "draftId") String id, @RequestBody byte[] raw) {
+        // 从原始请求验单图合约，避免先读为树时将重复候选号或预览摘要折叠为最后一项。
+        TradeMarketingImageCandidateService.PacketRequest input;
+        try {
+            input = packetReader.readValue(raw);
+        } catch (IOException invalid) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(images.submitPacket(id, input)));
     }
 
     @GetMapping("/{draftId}/image-review-packets/{packetId}")

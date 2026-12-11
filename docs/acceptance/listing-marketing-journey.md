@@ -328,3 +328,9 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 ### 4.10 根许可重授后以新父成品再创作
 
 运行 `DraftImageLibraryTest#ancestorRenewalPermitsOnlyNewParentLineageAndKeepsOldDraftAndNotices`。隔离签名 HTTP 先建旧父成品和两个孙级作品（一个未发私稿、一个已发布），撤回根许可后只为两件旧成品排队。根作者重新批准并不恢复旧父；误把旧发布回执指向新父、用新许可搭旧父、以原私稿原地换父，均拒绝。父作者先发布新的独立成品，再对准确父版本另授同用途；孙级作者才可新建本人稿并显式发布。旧撤回重放返回同一事件，通知扫描回卷仍只保留原两条，原成品回执不变，旧私稿仍仅本人可读。此处复用原有业务入口，不自动恢复、不启动真实通知或外部发布。
+
+### 3.3 成交案例两张候选的单图冻结边界
+
+`BK_CASE_DOUBLE_IMAGE_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full`。通过实际 Gateway、Auth、Supervisor/Marketing、隔离 MySQL 和 Broker，先从本次房源的成交事实建立转换稿，再对两张不同合成图分别预览。两个预览可以存在，但同一修订只有一张能冻结。数组、额外图列表或重复候选号返回 400；冻结第一张后以同一修订再冻结第二张返回 409。第二张的预览摘要不能套用第一张的用权或队列确认。仅选中的单图在独立用权、终审和明确确认后获得 ACK；数据库重启检查只有一包，实际 Broker 只收到该单图的原消息。检查标记：`PACKAGED_CASE_DOUBLE_IMAGE_PACKET_BOUNDARY_OK`、`PACKAGED_CASE_DOUBLE_IMAGE_NEGATIVE_LEDGER_OK`、`PACKAGED_CASE_MQ_RECEIPT_READBACK_OK`。
+
+这是拒绝误入的验收，不是双图成品发布。正向双图能力还需独立有序冻图包、各图审核与逐项许可；本轮不动单图回执和渠道合同，也不接真实渠道。

@@ -1037,6 +1037,29 @@ class TradeMarketingDraftHttpTest {
     }
 
     @Test
+    void packetRejectsTwoCandidatesEvenWhenTwoFieldsCollapseToOne() throws Exception {
+        var draft = saved(post(body("packet-two-choices", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var first = candidateWithValidPng(draft, "packet-choice-one");
+        var other = candidateWithValidPng(draft, "packet-choice-two");
+        assertNotEquals(first.path("imageUuid"), other.path("imageUuid"));
+        var shown = mvc.perform(signed(HttpMethod.GET, previewPath(id, first), "", "42", OPS))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        String clean = packetBody("packet-choice-only", first, shown.getHeader("X-Marketing-Preview-SHA256"));
+        // 正常两图组合不受理，重复图字段也不能在 JSON 解析时悄悄收敛至一张。
+        var two = ((com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(clean)).deepCopy();
+        two.putArray("candidateIds").add(first.path("candidateId").asText()).add(other.path("candidateId").asText());
+        mvc.perform(packet(id, two.toString(), "42")).andExpect(status().isBadRequest());
+        String repeated = clean.replace("\"candidateId\":", "\"candidateId\":\"" + other.path("candidateId").asText()
+                + "\",\"candidateId\":");
+        assertNotEquals(clean, repeated);
+        mvc.perform(packet(id, repeated, "42")).andExpect(status().isBadRequest());
+        assertEquals(0, count("marketing_trade_image_review_packet"));
+        assertEquals(first.path("candidateId"), saved(packet(id, clean, "42")).path("candidateId"));
+        assertEquals(1, count("marketing_trade_image_review_packet"));
+    }
+
+    @Test
     void packetFailsClosedIfListingAccessOrImageEditionChangesAfterPreview() throws Exception {
         var draft = saved(post(body("packet-race", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
         String id = draft.path("draftId").asText();

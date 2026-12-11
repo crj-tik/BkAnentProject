@@ -42,6 +42,27 @@ class PackagedConvertedCaseRightsLedger {
                 verifyRejected(db, expected, rejected, expected.path("unchanged"));
                 System.out.println("PACKAGED_CASE_MANUAL_FINDINGS_LEDGER_OK");
             }
+            var second = expected.path("secondImage");
+            if (second.isObject()) {
+                String draft = expected.path("draftId").asText();
+                long revision = expected.path("revision").asLong();
+                exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_image_candidate WHERE draft_id=? AND revision=?", draft, revision);
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_image_candidate
+                        WHERE candidate_id=? AND draft_id=? AND revision=? AND actor_user_id=103 AND image_uuid=? AND image_revision=?
+                        """, second.path("candidateId").asText(), draft, revision, second.path("assetId").asText(),
+                        second.path("imageVersion").asLong());
+                // 每个修订只有选中的确切图可冻结；第二张只是可预览候选，无用权或投递。
+                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_review_packet WHERE draft_id=? AND revision=?", draft, revision);
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_image_review_packet
+                        WHERE packet_id=? AND candidate_id=? AND draft_id=? AND revision=? AND preview_hash=?
+                        """, expected.path("packetId").asText(), second.path("chosenCandidateId").asText(), draft, revision,
+                        HexFormat.of().parseHex(expected.path("previewSha256").asText()));
+                exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_right WHERE image_uuid=?", second.path("assetId").asText());
+                exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_delivery_use WHERE image_uuid=?", second.path("assetId").asText());
+                System.out.println("PACKAGED_CASE_DOUBLE_IMAGE_NEGATIVE_LEDGER_OK");
+            }
             var queue = expected.path("queueReceipt");
             exact(db, queue.isObject() ? 1 : 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
             if (queue.isObject()) {

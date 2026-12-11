@@ -26,7 +26,7 @@ def request(method, path, data=None, token=None, expected=200, port=gateway, raw
         headers.update(extra_headers)
     if token:
         headers["Authorization"] = "Bearer " + token
-    wire = None if data is None else json.dumps(data, ensure_ascii=False).encode()
+    wire = data if isinstance(data, bytes) else None if data is None else json.dumps(data, ensure_ascii=False).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=wire, headers=headers, method=method)
     try:
         with opener.open(req, timeout=8) as response:
@@ -384,19 +384,26 @@ if len(sys.argv) > 6:
         assert body.startswith(b"\x89PNG") and hashlib.sha256(body).hexdigest() == digest and digest != source_hash
         return body, digest
 
-    def freeze(image, source_hash, key):
+    def nominate_and_preview(image, source_hash, key):
         nomination = request("POST", image_base + "/image-candidates",
                              {"requestId": "nominate-" + key, "revision": converted["revision"],
                               "contentDigest": converted["contentDigest"], "marketingUse": "COMPLETED_CASE",
                               "imageUuid": image, "imageVersion": 1, "imageHash": source_hash}, owner)
         shown, digest = preview(image_base + "/image-candidates/" + nomination["candidateId"] + "/preview", source_hash)
-        packet = request("POST", image_base + "/image-review-packets",
-                         {"requestId": "freeze-" + key, "candidateId": nomination["candidateId"],
-                          "revision": converted["revision"], "contentDigest": converted["contentDigest"],
-                          "previewSha256": digest}, owner)
-        path = image_base + "/image-review-packets/" + packet["packetId"]
+        return ({"requestId": "freeze-" + key, "candidateId": nomination["candidateId"],
+                 "revision": converted["revision"], "contentDigest": converted["contentDigest"], "previewSha256": digest}, shown)
+
+    packets = image_base + "/image-review-packets"
+
+    def freeze_preview(command, shown, source_hash):
+        packet = request("POST", packets, command, owner)
+        path = packets + "/" + packet["packetId"]
+        digest = command["previewSha256"]
         assert preview(path + "/preview", source_hash) == (shown, digest)
         return path, {k: packet[k] for k in ("draftId", "packetId", "revision", "previewSha256")}
+
+    def freeze(image, source_hash, key):
+        return freeze_preview(*nominate_and_preview(image, source_hash, key), source_hash)
 
     def internal_confirmation(key, target):
         return {"requestId": key, "previewSha256": target["previewSha256"], "humanReviewedDeidentification": True}
@@ -459,7 +466,40 @@ if len(sys.argv) > 6:
     else:
         unchanged = None
 
-    packet_path, target = freeze(image_id, image_hash, "real-source-clean-case")
+    second_file = pathlib.Path(sys.argv[6]).with_name("second-image-ref")
+    second_image = None
+    if second_file.is_file():
+        second_uuid, second_hash = second_file.read_text().split()
+        chosen, first_bytes = nominate_and_preview(image_id, image_hash, "real-source-clean-case")
+        other, second_bytes = nominate_and_preview(second_uuid, second_hash, "isolated-second-color")
+        assert chosen["candidateId"] != other["candidateId"] and first_bytes != second_bytes
+        assert chosen["previewSha256"] != other["previewSha256"] and image_hash != second_hash
+        candidates = [chosen["candidateId"], other["candidateId"]]
+        hashes = [chosen["previewSha256"], other["previewSha256"]]
+        request("POST", packets, {**chosen, "candidateIds": candidates}, owner, 400)
+        request("POST", packets, {**chosen, "candidateId": candidates, "previewSha256": hashes}, owner, 400)
+        raw = json.dumps(chosen)
+        repeated = raw.replace('"candidateId":', f'"candidateId":"{candidates[1]}","candidateId":', 1)
+        assert repeated != raw
+        request("POST", packets, repeated.encode(), owner, 400)
+        run = json.loads(pathlib.Path(sys.argv[10]).read_text())["runId"]
+        supervisor = f"/agent/supervisor/marketing-draft-runs/{run}/trade-conversions/submit-image-review"
+        ordered = [{**{k: ref[k] for k in ("candidateId", "previewSha256")}, "imageUuid": asset,
+                    "imageVersion": 1, "imageHash": sha}
+                   for ref, asset, sha in ((chosen, image_id, image_hash), (other, second_uuid, second_hash))]
+        joint = {"requestId": "double-image-original-user-work", "draftId": draft_id, "revision": converted["revision"],
+                 "contentDigest": converted["contentDigest"], "confirmSubmit": True}
+        request("POST", supervisor, {**joint, "image": ordered}, owner, 400)
+        request("POST", supervisor, {**joint, "image": ordered[0], "images": ordered}, owner, 400)
+        packet_path, target = freeze_preview(chosen, first_bytes, image_hash)
+        # 两张图都有可用候选，但一个修订只能冻结一张，不得用第二次单图提交拼成双图。
+        request("POST", packets, other, owner, 409)
+        assert preview(packet_path + "/preview", image_hash) == (first_bytes, hashes[0])
+        second_image = {"assetId": second_uuid, "imageVersion": 1, "imageHash": second_hash,
+                        "candidateId": other["candidateId"], "chosenCandidateId": chosen["candidateId"]}
+        print("PACKAGED_CASE_DOUBLE_IMAGE_PACKET_BOUNDARY_OK", flush=True)
+    else:
+        packet_path, target = freeze(image_id, image_hash, "real-source-clean-case")
     shown_hash = target["previewSha256"]
     body_command = {"expectedBindingVersion": 1, "target": target, "requestId": "body-converted-real-source",
                     "evidenceRef": "isolated-synthetic-authorization", "expiresAtEpochSecond": expiry}
@@ -473,6 +513,9 @@ if len(sys.argv) > 6:
     body = request("POST", rights_path + "body", body_command, rights)
     assert body["status"] == "RIGHT_RECORDED" and body["publishable"] is False
     assert request("POST", rights_path + "body", body_command, rights) == body
+    if second_image:
+        request("POST", rights_path + "image", {**body_command, "requestId": "cannot-authorize-other-photo",
+                "target": {**target, "previewSha256": hashes[1]}}, rights, 403)
     image = request("POST", rights_path + "image", {**body_command, "requestId": "image-converted-real-source"}, rights)
     assert image["status"] == "RIGHT_RECORDED" and image["publishable"] is False
     final_command = {"expectedBindingVersion": 1, "target": target, "requestId": "final-converted-real-source",
@@ -498,6 +541,9 @@ if len(sys.argv) > 6:
         command["confirmFirstSend"] = True
         if rejected:
             request("POST", enqueue, {**command, "transferDocument": "合成原件字段，不应被接收"}, owner, 400)
+        if second_image:
+            request("POST", enqueue, {**command, "target": {**target, "previewSha256": hashes[1]}}, owner, 403)
+            request("POST", enqueue, {**command, "images": ordered}, owner, 400)
         request("POST", enqueue, command, rights, 403)
         receipt = request("POST", enqueue, command, owner)
         assert receipt["status"] == "ENQUEUED" and receipt["externalPublished"] is False
@@ -507,7 +553,7 @@ if len(sys.argv) > 6:
     pathlib.Path(sys.argv[7]).write_text(json.dumps({**target, "body": body["rightId"], "image": image["rightId"],
         "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
-        "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash},
+        "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
         "queueReceipt": receipt, "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

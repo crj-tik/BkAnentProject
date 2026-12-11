@@ -13,6 +13,7 @@ native_customer=false
 native_auth=false
 native_internal=false
 case_findings="${BK_CASE_FINDINGS_PROBE:-0}"
+case_double_image="${BK_CASE_DOUBLE_IMAGE_PROBE:-0}"
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
 case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
 case_selection="${BK_CASE_SELECTION_PROBE:-0}"
@@ -22,6 +23,7 @@ if [[ "$case_selection" == 1 ]]; then case_alternatives=1; fi
 if [[ "$case_alternatives" == 1 && ( "$mode" != --actual-sale-mq-mysql-full || "$appointment_probe" == 1 ) ]]; then exit 64; fi
 if [[ "$appointment_probe" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 if [[ "$case_findings" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
+if [[ "$case_double_image" == 1 && ( "$mode" != --actual-sale-mq-mysql-full || "$case_findings" == 1 ) ]]; then exit 64; fi
 cold_api=false
 rollback_api=false
 if [[ "$mode" == --actual-sale-mq-mysql-rollback ]]; then
@@ -148,7 +150,7 @@ marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
     start_sale_mysql
-    BK_CASE_FINDINGS_PROBE="$case_findings" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
+    BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
 else
 for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_draft \
     20261209_marketing_trade_draft_sale_origin 20261204_marketing_draft_image_candidates \

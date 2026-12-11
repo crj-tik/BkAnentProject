@@ -3390,3 +3390,11 @@
 **原因**：收件资格查询与许可恢复可以并行完成。不在外部 RPC 上持有业务事务；重新复核若发现独立许可已恢复或原发布被更正，则不签、不记已收。通知响应丢失时沿用原事件和收件人的键，只有收到成功应答才确认；保留同一原截止和发布回执。正式逐项接收仍是独立证据，与任命及账号权限不同。
 
 **位置**：`PublicationLossWorker#notifyEligible`、`PublicationRightsDispositionLedger#revalidateActive`；隔离通知替身验证签名与回放。关联 KI-381、营销 4.5/4.7。
+
+## LR-370 成交案例的单图冻结必须看原始请求，候选数不等于审核组数
+
+**结论**：当前成交案例可以分别登记和预览多张候选，也只能明确选一张冻结在同一草稿修订。直接 HTTP 冻结先读原始 JSON 并拒绝重复键；不在已折叠的树上猜哪张最受用户认可。在售多图能力不适用于成交案例。
+
+**原因**：成交包的单候选号、带标预览摘要和每修订唯一记录，被后续逐项用权、终审和 RocketMQ 消息以确切引用消费。若重字段被默默覆盖，会留下用户未明确选择的图文组。成交多图须另建统一顺序、逐件证据及回执语义，不能放宽解析器或拼凑两个旧单图包。
+
+**位置**：`TradeMarketingDraftController#submitImagePacket`、`TradeMarketingImageCandidateService#submitPacket`、`marketing_trade_image_review_packet`、`CasePublicationQueueWorkflow`。关联 KI-382、营销 3.3。
