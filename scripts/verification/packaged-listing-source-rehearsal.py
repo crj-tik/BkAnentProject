@@ -209,3 +209,21 @@ assert evidence(request("POST", market_path + "/check", {"listingRef": case["lis
     owner)) == evidence(case)
 assert not request("POST", market_path, {"marketingUse": "COMPLETED_CASE"}, foreign)["items"]
 print("PACKAGED_REAL_COMPLETED_CASE_OK", complete["completionId"], "listing=" + ident, case["listingVersion"], flush=True)
+
+# 成交草稿直接保存只用真实 Listing 从本案返回的确切依据，不伪造在售稿来路或终审。
+draft_path = "/marketing/drafts/v2/trade"
+draft_input = {"requestId": "write-real-listing-case", "expectedRevision": 0, "candidate": {
+    "listingRef": case["listingRef"], "marketingUse": "COMPLETED_CASE",
+    "expectedListingVersion": case["listingVersion"], "expectedBasisRef": case["basisRef"]}}
+old_input = {"requestId": "stale-case-draft", "expectedRevision": 0,
+    "candidate": {**draft_input["candidate"], "expectedListingVersion": "listing-v1"}}
+assert request("POST", draft_path, old_input, owner, 409) == "SOURCE_VERSION_CONFLICT"
+request("POST", draft_path, draft_input, foreign, 403)
+draft = request("POST", draft_path, draft_input, owner)
+assert draft["listingRef"] == case["listingRef"] and draft["listingVersion"] == "listing-v2"
+assert draft["basisRef"] == case["basisRef"] and draft["marketingUse"] == "COMPLETED_CASE"
+assert draft["revision"] == 1 and draft["publishable"] is False and "saleOrigin" not in draft
+assert request("POST", draft_path, draft_input, owner) == draft
+assert request("GET", draft_path + "/" + draft["draftId"], token=owner) == draft
+request("GET", draft_path + "/" + draft["draftId"], token=foreign, expected=403)
+print("PACKAGED_REAL_COMPLETED_CASE_DRAFT_OK", draft["draftId"], draft["contentDigest"], case["basisRef"], flush=True)

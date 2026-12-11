@@ -76,6 +76,6 @@ bash scripts/verification/run-marketing-gateway-auth-rehearsal.sh
 bash scripts/verification/run-packaged-listing-source-rehearsal.sh
 ```
 
-脚本用临时库与随机凭据，只预置合成组织、账户及买卖双方档案。真实接口完成房源登记、公司专项审核上架和本人调价；旧候选必须返回 409。两位经纪各自确认本方，单次正式登记后由独立签约审核员批准。另一个专项审核员退回并拒绝过期过户材料，随后针对最新补件办结。Marketing 经过原生 Dubbo，在办结前只读到签约样板，在办结后只读到同房成交依据；拒绝跨公司读取。停止应用后独立回读原房源、签约、审核及过户记录。以 `REAL_LISTING_FOR_SALE_SOURCE_OK`、`PACKAGED_REAL_COMPLETED_CASE_OK` 和 `PACKAGED_LISTING_SOURCE_LEDGER_OK` 均出现为通过。
+脚本用临时库与随机凭据，只预置合成组织、账户及买卖双方档案。真实接口完成房源登记、公司专项审核上架和本人调价；旧候选必须返回 409。两位经纪各自确认本方，单次正式登记后由独立签约审核员批准。另一个专项审核员退回并拒绝过期过户材料，随后针对最新补件办结。Marketing 经过原生 Dubbo，在办结前只读到签约样板，在办结后只读到同房成交依据；拒绝跨公司读取。停止应用后独立回读原房源、签约、审核及过户记录。随后以准确的成交依据直接新建本人私稿，重放读回同一稿，拒绝旧房源版本和跨账号保存。以 `REAL_LISTING_FOR_SALE_SOURCE_OK`、`PACKAGED_REAL_COMPLETED_CASE_OK`、`PACKAGED_REAL_COMPLETED_CASE_DRAFT_OK` 和 `PACKAGED_LISTING_SOURCE_LEDGER_OK` 均出现为通过。
 
-可设置 `BK_LISTING_SOURCE_LOGDIR` 保存日志。只验来源，不建成交内容草稿、不入队、不访问外部渠道，不能代替目标 MySQL、页面或部署验收。
+可设置 `BK_LISTING_SOURCE_LOGDIR` 保存日志。只验来源与直接建私稿，不验从在售稿转换、终审或入队，不访问外部渠道，不能代替目标 MySQL、页面或部署验收。

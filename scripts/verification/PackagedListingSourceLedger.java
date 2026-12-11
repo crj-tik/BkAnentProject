@@ -38,6 +38,21 @@ class PackagedListingSourceLedger {
                       AND b.buyer_user_id=105 AND s.seller_user_id=103 AND t.evidence_revision=2
                     """, id, completion);
         }
+        var draft = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_COMPLETED_CASE_DRAFT_OK "))
+                .findFirst().orElseThrow().split(" ");
+        try (var db = DriverManager.getConnection(args[2], "sa", "")) {
+            db.setReadOnly(true);
+            // 错版本和跨账号均不能多写；只有一份原案私稿，未声称在售来路。
+            exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft");
+            exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft_revision");
+            exact(db, 0, "SELECT COUNT(*) FROM marketing_trade_draft_sale_origin");
+            exact(db, 1, """
+                    SELECT COUNT(*) FROM marketing_trade_draft_revision
+                    WHERE draft_id=? AND source_system='legacy-local' AND source_id=?
+                      AND actor_user_id=103 AND revision=1 AND listing_version='listing-v2'
+                      AND marketing_use='COMPLETED_CASE' AND basis_ref=? AND content_digest=?
+                    """, draft[1], Long.toString(id), draft[3], java.util.HexFormat.of().parseHex(draft[2]));
+        }
         System.out.println("PACKAGED_LISTING_SOURCE_LEDGER_OK");
     }
 

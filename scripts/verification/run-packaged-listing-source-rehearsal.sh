@@ -58,7 +58,15 @@ for m in 20261209_listing_signing_revision 20261209_listing_signing_cancellation
       sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB( DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci| DEFAULT CHARSET=utf8mb4)?;/);/' >> "$w/listing.sql"
 done
 openssl rand -base64 32 > "$w/identity-hmac"
-for service in listing customer; do
+marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
+for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_draft \
+    20261209_marketing_trade_draft_sale_origin 20261204_marketing_draft_image_candidates \
+    20261204_marketing_draft_image_selection 20261204_marketing_draft_image_library \
+    20261209_marketing_trade_image_candidate 20261209_marketing_trade_image_review_packet \
+    20261209_marketing_trade_image_finding 20261209_marketing_trade_draft_correction; do
+    sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB[^;]*;/);/' "sql/migrations/$migration.sql" >> "$w/marketing.sql"
+done
+for service in listing customer marketing; do
     target="${service}db"
     "${java_local[@]}" -cp "$cp" org.h2.tools.RunScript -url "${!target}" -user sa -script "$w/$service.sql" >> "$logs/seed.log" 2>&1
 done
@@ -224,7 +232,7 @@ a2a:
 YML
 mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService A2aBeaconRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
-boot marketing-content-service marketing "jdbc:h2:file:$w/marketing;MODE=MySQL" "$marketingport" "$marketingrpc" "${unused[@]}" \
+boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" \
   "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor"
 cat > "$w/gw.yml" <<YML
 gateway:
@@ -277,4 +285,4 @@ python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$cus
 kill "${pids[@]}"
 wait || true
 pids=()
-"${java_local[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" | tee -a "$logs/result.log"
+"${java_local[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" | tee -a "$logs/result.log"
