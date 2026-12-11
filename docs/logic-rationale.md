@@ -3267,6 +3267,8 @@
 
 **根因**：签名命令、数据库占用、消息代理接收及真实帖文是四个不同事实。计划冻结时绑定投递模式；同一发布尝试固定消息键并关闭 SDK 自动重发。丢确认保留原键待核对；下游消费与去重未在本改动实现，不承诺严格一次。账本用独立投递类型和状态，任何入队记录都不能成为真实展示的证据。
 
+**隔离持久性验证（2026-12-11）**：业务确认与丢确认两个测试主题使用实际同步刷盘的 Broker；发布链退出后原数据目录冷启动，只读探针比较原键、回执 ID、位点和正文摘要。读取不提交消费位点、不产生新消息，也不把丢确认原状态改成业务成功。此证据独立于 MySQL 和应用制品回退，未验异常崩溃与目标整栈。
+
 **位置与配置**：`DepartmentPublicationWorkflow`、`RocketMqPublicationQueue` 与迁移 1960。部署时显式设置 `marketing.campaign.publication-mq.enabled=true`、已存在的主题 `marketing.campaign.publication-mq.topic` 及 `marketing.campaign.publication-mq.namesrv-address`（可回退 `ROCKETMQ_NAME_SERVER`）。小红书适配不要同时启用；未配置不是成功。关联营销 4.4、5.1；真实渠道、Studio 和目标环境部署另验。
 
 ## LR-356 MQ 跟版保存原计划引用，不沿用旧确认或变相重发

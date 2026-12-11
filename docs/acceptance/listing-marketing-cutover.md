@@ -52,4 +52,16 @@ HTTP 健康与仓储本人范围是两项证据，不等同于通过目标 Gatew
 
 [隔离 MySQL #63](https://github.com/crj-tik/BkAnentProject/actions/runs/48735100745) 的空库初始化、历史升级与两版应用包只读回退三项均通过；前两项在 MySQL 8.4 验证冷重启，最后一项在 H2 验证实际应用包切换。[全仓 CI #673](https://github.com/crj-tik/BkAnentProject/actions/runs/48735100861) 同一提交通过。未验证目标环境切换或回退时继续写入。
 
+### 隔离 RocketMQ 实际进程冷重启验收
+
+在只有回环网卡的隔离 Linux 环境预热 Maven 依赖。使用 Java 17 及本机解包的 RocketMQ 5.3.1，不接已有 Broker、生产者或业务消费者：
+
+```bash
+ROCKETMQ_HOME=/path/to/rocketmq-5.3.1 bash scripts/verification/run-marketing-mq-broker-restart.sh
+```
+
+从已验同房源 Studio 后端 HTTP 链路分别产生一条正常确认入队及一条已由 Broker 确认、但在测试中丢弃确认的真实消息。先在独占主题核对每条消息的原键、回执 ID、队列位点和正文 SHA-256。发布链进程退出后正常关闭本次 Broker，以**同一数据目录**启动新 Broker 进程；旧主题不重建，无生产者运行。用新的只读探针从同一位置读取；Broker 已启动但主题路由尚未恢复时，只有限等待路由注册，不补建主题。两份前后快照须完全相同，每个主题的最大位点仍是 1，以 `MARKETING_MQ_BROKER_COLD_RESTART_OK` 为准。
+
+测试仅证明隔离 Broker 的同步刷盘和正常冷重启可保留消息。丢确认的应用状态仍是「结果待核对」，读到消息不自动写回账本或补投。未验证非正常宕机、应用随 Broker 一起重启、目标 MySQL、Gateway/Studio 或整栈回退。
+
 **回退只读，禁止让旧代码重新投递。** 回退前关闭发布写入口与两个投递模式；新版队列状态只保留，不降级为旧渠道成功或未知外发，不透给旧版界面当作发帖。回到新制品后才按原键查询/恢复，结果未知不重发；配置恢复前仍须在目标环境验证 Gateway、旧前端、整栈重启及启用顺序。
