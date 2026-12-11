@@ -62,3 +62,8 @@ bash scripts/verification/run-marketing-gateway-auth-rehearsal.sh
 
 
 将该模式改为 `--case-mq` 并设置 `ROCKETMQ_HOME` 为本机已解包的 RocketMQ 5.3.1。仅有回环网卡时才创建本轮专用 Broker、临时数据目录、单队列空主题。确认后读回 HTTP `ENQUEUED`、数据库唯一尝试及 Broker 原消息；完全相同的确认返回原回执，换请求号拒绝。以 `PACKAGED_CASE_MQ_RECEIPT_READBACK_OK` 为通过标记。无小红书调用、渠道凭据或业务消费者，退出停止本次服务。
+
+
+## 营销首版：原生 MySQL 升级与只读制品回退
+
+`run-marketing-native-mysql-cutover.sh` 使用已验签的 MySQL 8.4.11 二进制和本机已核验的兼容库，在仅回环环境新建历史样本。复用正式迁移清单验证基线、升级、重启不重放，额外切换三次实际 Marketing 应用制品并核对同一回执。不接旧库、Broker 或外部下游。运行前提和验证边界见[营销切换与回退验收](../../docs/acceptance/listing-marketing-cutover.md#mysql-8411-原生历史库与制品回退)。

@@ -41,9 +41,10 @@ class PackagedMarketingRollbackTest {
 
         String host = System.getenv("BK_ROLLBACK_MYSQL_HOST");
         String h2Url = null;
+        DriverManagerDataSource fixture;
         if (host == null) {
             h2Url = "jdbc:h2:file:" + work.resolve("history") + ";MODE=MySQL";
-            var fixture = new DriverManagerDataSource(h2Url, "sa", "");
+            fixture = new DriverManagerDataSource(h2Url, "sa", "");
             new ResourceDatabasePopulator(new ClassPathResource("draft/image-selection-fixture.sql")).execute(fixture);
             var jdbc = new JdbcTemplate(fixture);
             jdbc.update("INSERT INTO marketing_workflow_draft(content_id,owner_user_id,current_revision) VALUES(?,?,1)",
@@ -54,13 +55,16 @@ class PackagedMarketingRollbackTest {
                     """, PackagedMarketingRollbackProbe.CONTENT, "a".repeat(64), "{\"body\":\"synthetic legacy sample\"}",
                     "{\"listingId\":\"101\",\"askingPriceYuan\":\"3200000.01\"}");
             if (mq) seedQueueFixtures(fixture, jdbc);
-        } else if (mq) {
-            throw new IllegalArgumentException("Packaged MQ receipt fixtures must use the disposable file database");
+        } else {
+            // MySQL 夹具由外部隔离脚本准备；此处与子进程使用同一个只能读取的探针账号。
+            String url = PackagedMarketingRollbackProbe.mysqlUrl(host, System.getenv("BK_ROLLBACK_MYSQL_LOOPBACK_PORT"));
+            fixture = new DriverManagerDataSource(url, "bk_initcheck_probe", PackagedMarketingRollbackProbe.mysqlPassword());
         }
-        var queueHistory = mq ? queueSnapshot(h2Url) : null;
+        var queueHistory = mq ? queueSnapshot(fixture) : null;
+        if (mq) assertThat(queueHistory).hasSize(3);
         for (String stage : new String[]{"candidate-first", "baseline", "candidate-restored"}) {
             run(probe, "baseline".equals(stage) ? legacy : incumbent, stage, h2Url);
-            if (mq) assertThat(queueSnapshot(h2Url)).isEqualTo(queueHistory);
+            if (mq) assertThat(queueSnapshot(fixture)).isEqualTo(queueHistory);
         }
         if (mq) System.out.println("PACKAGED_MQ_RECEIPTS_ROLLBACK_OK");
     }
@@ -79,6 +83,8 @@ class PackagedMarketingRollbackTest {
         builder.environment().clear();
         if (h2Url == null) {
             builder.environment().put("BK_ROLLBACK_MYSQL_HOST", System.getenv("BK_ROLLBACK_MYSQL_HOST"));
+            String port = System.getenv("BK_ROLLBACK_MYSQL_LOOPBACK_PORT");
+            if (port != null) builder.environment().put("BK_ROLLBACK_MYSQL_LOOPBACK_PORT", port);
             builder.environment().put("BK_ROLLBACK_MYSQL_SECRET", System.getenv("BK_ROLLBACK_MYSQL_SECRET"));
         } else {
             builder.environment().put("BK_ROLLBACK_H2_URL", h2Url);
@@ -93,7 +99,9 @@ class PackagedMarketingRollbackTest {
                         .filter(line -> line.startsWith("Caused by: ") || line.startsWith("Exception in thread "))
                         .map(line -> line.split(": ", 3)).filter(parts -> parts.length >= 2)
                         .map(parts -> parts[1].split(":", 2)[0]).limit(12).toList();
-                throw new AssertionError("Packaged Marketing process failed at " + stage + ": " + diagnostics);
+                var sqlStates = Files.readAllLines(log).stream()
+                        .filter(line -> line.matches("MYSQL_SQL_STATE_CODE:[A-Z0-9]{5}:[0-9]+")).toList();
+                throw new AssertionError("Packaged Marketing process failed at " + stage + ": " + diagnostics + " " + sqlStates);
             }
             assertThat(Files.readAllLines(log)).contains("Verified packaged Marketing: " + stage);
             if (mq) assertThat(Files.readAllLines(log)).contains("Verified MQ read-only rollback receipts: " + stage);
@@ -119,8 +127,8 @@ class PackagedMarketingRollbackTest {
         seedQueueReceipt(jdbc, json, "mq-unknown", "PUBLICATION_MQ", "OUTCOME_UNKNOWN", null);
     }
 
-    private static java.util.List<java.util.List<String>> queueSnapshot(String url) {
-        var jdbc = new JdbcTemplate(new DriverManagerDataSource(url, "sa", ""));
+    private static java.util.List<java.util.List<String>> queueSnapshot(DriverManagerDataSource source) {
+        var jdbc = new JdbcTemplate(source);
         return jdbc.query("""
                 SELECT w.stage, a.attempt_id, a.message_id, a.receipt_id, a.platform, a.status, a.external_id,
                        a.attempt_version, a.recorded_at, r.command_hash, r.result_json

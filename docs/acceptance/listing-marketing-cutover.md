@@ -52,6 +52,12 @@ HTTP 健康与仓储本人范围是两项证据，不等同于通过目标 Gatew
 
 [隔离 MySQL #63](https://github.com/crj-tik/BkAnentProject/actions/runs/48735100745) 的空库初始化、历史升级与两版应用包只读回退三项均通过；前两项在 MySQL 8.4 验证冷重启，最后一项在 H2 验证实际应用包切换。[全仓 CI #673](https://github.com/crj-tik/BkAnentProject/actions/runs/48735100861) 同一提交通过。未验证目标环境切换或回退时继续写入。
 
+### MySQL 8.4.11 原生历史库与制品回退
+
+`scripts/verification/run-marketing-native-mysql-cutover.sh` 可在只有回环网卡的 Linux 中独立演练，不需要 Docker，也不读已运行的数据库。提供从 [MySQL 官方来源并按官方指纹验签](https://dev.mysql.com/doc/refman/8.4/en/checking-gpg-signature.html) 的 8.4.11 解包目录 `BK_CUTOVER_MYSQL_BASEDIR`、对应已验证 `libaio.so.1` 的目录 `BK_CUTOVER_LIBAIO_DIR`、基线 `decd957` 构建的 `BK_CUTOVER_BASELINE_JAR`，并预编译当前 Marketing Boot JAR。需要 Python 3、OpenSSL、Java 17 和 Maven。
+
+它在新建数据库执行 190 条基线迁移并写一条旧稿、旧发布合成台账，再升级验证只有 1960、1970 新增。重启后 192 条台账均仍已应用且不重放。随后以仅能锁定读取的临时账号运行真实制品「当前 → 基线 → 当前」的原回执重放、无权限查询和旧稿读回；已确认入队、结果未知和旧渠道回执逐项保持原键，不新增投递。启动前实际验证该账号的 UPDATE 被拒绝。以 `MYSQL_8_4_NATIVE_MARKETING_READONLY_ROLLBACK_OK` 为完整通过信号。没有启动 Broker 或外部投递；不代表目标环境整栈实际部署或回退。
+
 ### 隔离 RocketMQ 实际进程冷重启验收
 
 在只有回环网卡的隔离 Linux 环境预热 Maven 依赖。使用 Java 17 及本机解包的 RocketMQ 5.3.1，不接已有 Broker、生产者或业务消费者：

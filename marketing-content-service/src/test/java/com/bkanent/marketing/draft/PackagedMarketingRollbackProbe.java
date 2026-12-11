@@ -31,13 +31,9 @@ public final class PackagedMarketingRollbackProbe {
         String user;
         String secret;
         if (host != null) {
-            if (!host.matches("(?:10[.]|172[.](?:1[6-9]|2[0-9]|3[01])[.]|192[.]168[.])[0-9.]+")) {
-                throw new IllegalArgumentException("Require isolated private bridge");
-            }
-            jdbc = "jdbc:mysql://" + host + ":3306/bk_marketing?connectTimeout=5000&socketTimeout=5000&sslMode=DISABLED&allowPublicKeyRetrieval=true";
+            jdbc = mysqlUrl(host, System.getenv("BK_ROLLBACK_MYSQL_LOOPBACK_PORT"));
             user = "bk_initcheck_probe";
-            secret = System.getenv("BK_ROLLBACK_MYSQL_SECRET");
-            if (secret == null || !secret.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Require probe credential");
+            secret = mysqlPassword();
         } else {
             jdbc = System.getenv("BK_ROLLBACK_H2_URL");
             if (jdbc == null || !jdbc.startsWith("jdbc:h2:file:")) throw new IllegalArgumentException("Require disposable H2 history");
@@ -96,11 +92,44 @@ public final class PackagedMarketingRollbackProbe {
             if ("1".equals(System.getenv("BK_ROLLBACK_MQ_RECEIPTS"))) {
                 verifyQueueRollback(app, jdbcTemplate, json, classes, args[1]);
             }
+        } catch (Exception failure) {
+            // 仅记录 SQL 状态和错误号，便于区分环境只读限制与应用回归，不输出连接配置。
+            for (Throwable t = failure; t != null && t.getCause() != t; t = t.getCause()) {
+                if (t instanceof java.sql.SQLException sqlFailure) {
+                    System.err.println("MYSQL_SQL_STATE_CODE:" + sqlFailure.getSQLState() + ":" + sqlFailure.getErrorCode());
+                    break;
+                }
+            }
+            throw failure;
         } finally {
             Files.deleteIfExists(key);
             Files.deleteIfExists(config);
         }
         System.out.println("Verified packaged Marketing: " + args[1]);
+    }
+
+    static String mysqlUrl(String host, String loopbackPort) {
+        int port = 3306;
+        if ("127.0.0.1".equals(host)) {
+            // 本地隔离演练必须显式给本次临时端口；缺端口不回落到机器默认 MySQL。
+            if (loopbackPort == null || !loopbackPort.matches("[0-9]{4,5}")) {
+                throw new IllegalArgumentException("Require explicit disposable MySQL loopback port");
+            }
+            port = Integer.parseInt(loopbackPort);
+            if (port < 1024 || port > 65535 || port == 3306) {
+                throw new IllegalArgumentException("Require non-default disposable MySQL loopback port");
+            }
+        } else if (loopbackPort != null || !host.matches("(?:10[.]|172[.](?:1[6-9]|2[0-9]|3[01])[.]|192[.]168[.])[0-9.]+")) {
+            throw new IllegalArgumentException("Require isolated private bridge");
+        }
+        return "jdbc:mysql://" + host + ":" + port + "/bk_marketing"
+                + "?connectTimeout=5000&socketTimeout=5000&sslMode=DISABLED&allowPublicKeyRetrieval=true";
+    }
+
+    static String mysqlPassword() {
+        String secret = System.getenv("BK_ROLLBACK_MYSQL_SECRET");
+        if (secret == null || !secret.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Require probe credential");
+        return secret;
     }
 
     static com.fasterxml.jackson.databind.node.ObjectNode queueFixtureCommand(ObjectMapper json, String label) {
