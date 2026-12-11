@@ -3290,3 +3290,11 @@
 **根因**：两种业务稿件的来源和终审不同，但投递时序应相同。固定案例及账号目标键，一次确认只允许一个占用；签入原请求和确切权限摘要。外部用权核验不在数据库锁内，发送前复核锁下的同一组合，发送截止取真实许可、核验证据及占用期限的最早者。Broker 回执缺失不算成功，保留原消息键，不补投。消息仅含冻结包/图版/终审引用，不含过户事实明细、图文字节或个人资料。
 
 **位置**：`CasePublicationQueueWorkflow`、`DepartmentPublicationAuthority`、`RocketMqPublicationQueue`、`CaseFirstSendController`。沿用迁移 1960，无新增表或外部渠道。关联 LR-334～339、LR-355、KI-366、营销 3.3。
+
+## LR-359 MQ 引用的带标 PNG 与审核预览是同一版本
+
+**结论**：在售稿不只检查图 UUID、版号和清单，还读取每张冻结 PNG 校验结构、字节摘要和审核顺序。Broker 事件按同序列出审核图的摘要，原图摘要只作图版标识；不同、缺失或臆称实拍都不入队。案例用精确终审批注的带标预览摘要并核实际字节，不能让它等于原图摘要。
+
+**根因**：源图和渲染带标图是不同工件。校验只读冻结记录，防止同清单在审核后指向被替换的原图；不重渲染、不传图片或链接。入队成功仍以 Broker 的真实确认作为终点，不要求消费者或小红书上线。
+
+**位置**：`ReviewedImageArtifacts#verifiedRenderedHashes`、`RocketMqPublicationQueue`、`TradeCaseImageRightSubject`。关联 LR-224/248/355/358、KI-371、营销 3.6。

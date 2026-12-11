@@ -2001,6 +2001,17 @@ class TradeMarketingDraftHttpTest {
             jdbc.update("UPDATE marketing_case_body_right SET expires_epoch=1 WHERE draft_id=?", draft);
             casePreparation(CASE_MQ, command, owner, 403);
             jdbc.update("UPDATE marketing_case_body_right SET expires_epoch=? WHERE draft_id=?", expires, draft);
+            String packet = command.at("/target/packetId").asText();
+            var signedPreview = mvc.perform(signed(HttpMethod.GET, PATH + "/" + draft + "/image-review-packets/" + packet + "/preview",
+                    "", owner, OPS)).andExpect(status().isOk()).andReturn().getResponse();
+            byte[] reviewedPng = signedPreview.getContentAsByteArray();
+            String reviewedHash = AuthzCanonicalHash.bodyHash(reviewedPng);
+            assertEquals(reviewedHash, signedPreview.getHeader("X-Marketing-Preview-SHA256"));
+            assertFalse(java.util.Arrays.equals(reviewedPng, previewFixture.original()));
+            String patchPreview = "UPDATE marketing_trade_image_review_packet SET preview_png=? WHERE packet_id=?";
+            jdbc.update(patchPreview, previewFixture.original(), packet);
+            casePreparation(CASE_MQ, command, owner, 403);
+            jdbc.update(patchPreview, reviewedPng, packet);
             assertEquals(0, calls.get());
             assertEquals(0L, consumer.maxOffset(queue));
 
@@ -2023,6 +2034,8 @@ class TradeMarketingDraftHttpTest {
             assertEquals(command.at("/target/draftId"), payload.at("/caseRef/draftId"));
             assertEquals(command.at("/target/packetId"), payload.at("/caseRef/packetId"));
             assertEquals(command.at("/target/previewSha256"), payload.at("/caseRef/previewSha256"));
+            assertEquals(reviewedHash, payload.at("/caseRef/previewSha256").asText());
+            assertNotEquals(reviewedHash, payload.at("/image/contentHash").asText());
             assertEquals(5, payload.path("caseRef").size());
             assertEquals(3, payload.path("image").size());
             assertEquals(11, payload.size());

@@ -289,6 +289,82 @@ class MarketingDraftWorkflowTest {
         assertThat(actual.images().get(0)).isEqualTo(previewSecond);
         assertThat(actual.images().get(1)).isEqualTo(previewFirst);
         assertThat(staging.toFile().list()).isEmpty();
+        checkSameOrderedImagesAtMq(content, historical, testArtifacts, previewFirst, previewSecond, first, second);
+    }
+
+    private void checkSameOrderedImagesAtMq(VerifiedPublicationPort.PreparedContent content,
+            VerifiedPublicationPort.PreparedContent historical, ReviewedImageArtifacts artifacts,
+            byte[] previewFirst, byte[] previewSecond, ImageRef first, ImageRef second) throws Exception {
+        if (!Boolean.getBoolean("publicationMqLabelRehearsal")) return;
+        String namesrv = System.getProperty("publicationMqTestNamesrv", "");
+        String topic = System.getProperty("publicationMqLabelTopic", "");
+        assertThat(namesrv).matches("127[.]0[.]0[.]1:[0-9]{4,5}");
+        assertThat(topic).matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}");
+        var producer = new org.apache.rocketmq.client.producer.DefaultMQProducer("label-mq-" + java.util.UUID.randomUUID());
+        producer.setNamesrvAddr(namesrv);
+        producer.setVipChannelEnabled(false);
+        producer.setRetryTimesWhenSendFailed(0);
+        producer.setRetryAnotherBrokerWhenNotStoreOK(false);
+        var puller = new org.apache.rocketmq.client.consumer.DefaultMQPullConsumer("label-read-" + java.util.UUID.randomUUID());
+        puller.setNamesrvAddr(namesrv);
+        puller.setVipChannelEnabled(false);
+        puller.setBrokerSuspendMaxTimeMillis(1000);
+        puller.setConsumerTimeoutMillisWhenSuspend(3000);
+        producer.start();
+        try {
+            puller.start();
+            var queues = puller.fetchSubscribeMessageQueues(topic);
+            assertThat(queues).hasSize(1);
+            var queue = queues.iterator().next();
+            assertThat(puller.maxOffset(queue)).isZero();
+            var port = com.bkanent.marketing.campaign.LocalPublicationMqFixture.queueForLabelTest(producer,
+                    new ApprovedPublicationContent(jdbc, json), artifacts, json, topic);
+            var original = content.approvedDraft().path("draft");
+            var ref = original.path("ref");
+            // 本探针只验证 MQ 适配器的出站字节证据，实际持久占用与权限由独立跨进程工作流验证。
+            var types = List.of(new com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.RightUse(
+                            "proof-first", first.imageUuid().toString(), first.version(), first.contentHash(), "SALES_PROMOTION"),
+                    new com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.RightUse(
+                            "proof-second", second.imageUuid().toString(), second.version(), second.contentHash(), "SALES_PROMOTION"));
+            var facts = new com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Facts(17, 24, 7, 1,
+                    VerifiedPublicationPort.Queue.LEDGER_PLATFORM, "label-plan", 1, "a".repeat(64),
+                    ref.path("contentId").asText(), ref.path("revision").asLong(), ref.path("contentHash").asText(), types);
+            var key = new com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Key("label-proof", "confirm");
+            var attempt = new com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Attempt(
+                    "label-attempt", "label-receipt", 2,
+                    com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Status.CLAIMED, null, null,
+                    Instant.now().plusSeconds(10), key, facts);
+
+            assertThat(port.enqueue(attempt, historical, Instant.now().plusSeconds(5)))
+                    .isEqualTo(VerifiedPublicationPort.DeliveryStatus.FAILED);
+            var reversed = (ObjectNode) content.approvedDraft().deepCopy();
+            ((ObjectNode) reversed.path("draft")).putArray("assetRefs")
+                    .add(original.at("/assetRefs/1")).add(original.at("/assetRefs/0"));
+            assertThat(port.enqueue(attempt, new VerifiedPublicationPort.PreparedContent(reversed, content.uses()),
+                    Instant.now().plusSeconds(5))).isEqualTo(VerifiedPublicationPort.DeliveryStatus.FAILED);
+            String replace = "UPDATE marketing_reviewed_image_artifact SET png_bytes=? WHERE content_id=? AND draft_revision=? AND image_uuid=?";
+            jdbc.update(replace, SOURCE_PNG, facts.contentId(), facts.contentRevision(), first.imageUuid().toString());
+            assertThat(port.enqueue(attempt, content, Instant.now().plusSeconds(5)))
+                    .isEqualTo(VerifiedPublicationPort.DeliveryStatus.FAILED);
+            assertThat(puller.maxOffset(queue)).isZero();
+            jdbc.update(replace, previewFirst, facts.contentId(), facts.contentRevision(), first.imageUuid().toString());
+            assertThat(port.enqueue(attempt, content, Instant.now().plusSeconds(5)))
+                    .isEqualTo(VerifiedPublicationPort.DeliveryStatus.ENQUEUED);
+            var actual = puller.pullBlockIfNotFound(queue, "*", 0, 10);
+            assertThat(actual.getMsgFoundList()).singleElement().satisfies(message -> {
+                assertThat(message.getKeys()).isEqualTo(attempt.attemptId());
+                JsonNode body = json.readTree(message.getBody());
+                assertThat(body.path("images")).isEqualTo(original.path("assetRefs"));
+                assertThat(body.path("reviewedImageSha256s")).isEqualTo(json.valueToTree(
+                        List.of(sha256Bytes(previewSecond), sha256Bytes(previewFirst))));
+                assertThat(body.path("images").valueStream().toList()).allSatisfy(image -> assertThat(image.size()).isEqualTo(3));
+            });
+            assertThat(puller.maxOffset(queue)).isEqualTo(1);
+            System.out.println("ORDERED_REVIEWED_AI_PNGS_ROCKETMQ_OK");
+        } finally {
+            puller.shutdown();
+            producer.shutdown();
+        }
     }
 
     private static org.springframework.mock.web.MockHttpServletResponse signedPreview(

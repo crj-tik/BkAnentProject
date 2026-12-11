@@ -700,6 +700,8 @@ public class SupervisedDraftLocalRehearsalTest {
                 assertThat(publicationCommand(publisher, reopened, run, "click", click)).isEqualTo(result);
                 assertThatThrownBy(() -> publicationCommand(publisher, reopened, run, "extra-click", click))
                         .hasMessage("PUBLICATION_APPROVAL_NOT_CURRENT");
+                var approvedBytes = evidence(marketing).path("fixtureAssetHash");
+                assertThat(approvedBytes.textValue()).matches("[a-f0-9]{64}");
                 var pulled = consumer.pullBlockIfNotFound(queue, "*", 0, 10);
                 assertThat(pulled.getMsgFoundList()).singleElement().satisfies(message -> {
                     assertThat(message.getKeys()).isEqualTo(key);
@@ -709,6 +711,8 @@ public class SupervisedDraftLocalRehearsalTest {
                     assertThat(body.path("receiptId")).isEqualTo(result.at("/receipt/receiptId"));
                     assertThat(body.path("draft")).isEqualTo(draft.path("ref"));
                     assertThat(body.path("images")).isEqualTo(draft.path("assetRefs"));
+                    assertThat(body.path("reviewedImageSha256s")).isEqualTo(json.createArrayNode().add(approvedBytes));
+                    assertThat(body.at("/reviewedImageSha256s/0")).isNotEqualTo(body.at("/images/0/contentHash"));
                     assertThat(body.path("approvalId")).isEqualTo(plan.at("/plan/approvedDraft/approvalId"));
                     assertThat(body.path("snapshotHash")).isEqualTo(plan.at("/plan/ref/snapshotHash"));
                 });

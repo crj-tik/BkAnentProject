@@ -70,6 +70,7 @@ public final class TradeCaseImageRightSubject {
             // 当前只接受经独立生成、完整标记并确认的图文；旧稿原件和不符的固定案例文案均不接。
             if (!basis.matches("transfer-completion:[a-f0-9]{64}") || preview == null || preview.length < 45
                     || preview.length > AiImageLabelService.MAX_PNG_BYTES
+                    || expectedPreview.equals(imageHash)
                     || !expectedPreview.equals(AuthzCanonicalHash.bodyHash(preview))
                     || !TradeMarketingDraftService.matchesFixedCaseDraft(listing, version, basis,
                             rs.getString(6), rs.getString(7), digest)) return null;

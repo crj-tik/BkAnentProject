@@ -139,6 +139,32 @@ public class ReviewedImageArtifacts {
         return manifestHash(assets, hashes).equals(draft.path("assetHash").textValue());
     }
 
+    public List<String> verifiedRenderedHashes(String draftId, long revision, com.fasterxml.jackson.databind.JsonNode draft) {
+        var assets = draft.path("assetRefs");
+        if (!assets.isArray() || assets.isEmpty() || assets.size() > 9) return List.of();
+        var hashes = new ArrayList<String>();
+        long total = 0;
+        for (var ref : assets) {
+            String image = ref.path("assetId").textValue();
+            String source = ref.path("contentHash").textValue();
+            long version = ref.path("version").longValue();
+            if (image == null || source == null || version < 1) return List.of();
+            ImageRef exact;
+            try {
+                exact = new ImageRef(UUID.fromString(image), version, source);
+            } catch (IllegalArgumentException invalid) {
+                return List.of();
+            }
+            // 摘要列与清单一致仍不够：必须按审核顺序读取并核对冻结 PNG，不能退回未带标原图。
+            var bytes = read(draftId, revision, exact);
+            if (bytes == null || (total += bytes.length) > 24L * 1024 * 1024) return List.of();
+            var rendered = com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(bytes);
+            if (rendered.equals(source)) return List.of();
+            hashes.add(rendered);
+        }
+        return manifestHash(assets, hashes).equals(draft.path("assetHash").textValue()) ? List.copyOf(hashes) : List.of();
+    }
+
     static String manifestHash(com.fasterxml.jackson.databind.JsonNode assets, List<String> hashes) {
         var manifest = new java.util.TreeMap<String, Object>();
         var mapper = new com.fasterxml.jackson.databind.ObjectMapper();

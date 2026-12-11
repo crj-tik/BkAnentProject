@@ -213,3 +213,9 @@ mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecified
 ### 3.3 成交案例终审 → RocketMQ
 
 以前置的同一房源签约、独立过户办结与案例图文工作为来源，复用实际 Gateway 签名、内部去识别、逐项用权、独立终审和明确确认。可设置 `PUBLICATION_CASE_MQ_TEST_TOPIC=bk-marketing-publication-it-your-unique-suffix` 和 `PUBLICATION_CASE_MQ_TEST_NAMESRV=127.0.0.1:19876` 运行 `scripts/verification/run-trade-marketing-rehearsal.sh`；必须是独占的空回环测试主题。成功以 `COMPLETED_CASE_ROCKETMQ_ACK_READBACK_OK` 为准。回读消息必须匹配原消息键、回执、终审 ID、冻结图文包与图版，不含过户材料或客户资料。缺少核验、核验失败、撤权、过期、错账号和错包不发；回执未知使用定向模拟，不换键或重发。核验提供方使用测试证据，实际 Broker 与后端业务流程已分开验证；不是生产用权适配器、Studio 浏览器或小红书验收。
+
+### 3.6 带标图审核预览 → RocketMQ 引用
+
+- **在售稿**：两张不同的合成原图经实际渲染和签名预览接口，记录每张带「AI示意图」字节摘要。隔离 Broker 中的 `images` 与审核选择顺序相同，`reviewedImageSha256s` 逐项等于预览 PNG 实际字节的摘要；原图摘要另存，不能替代。把某张带标图替换为未标原图、反转已审顺序、旧批复的文案冒充房况证据，均不增加队列。跨进程同房源流程另测旧图版拒绝和重审后一次入队。
+- **成交案例**：签名 HTTP 读取已人工确认的冻结包预览，以实际 PNG 字节核对 MQ 的 `caseRef.previewSha256`。使用新包替代原包、用未标源图替换冻结 PNG，真实代理不收件；当前终审和用权下才确认入队。消息无原图链接和 PNG 字节。
+- 使用同一隔离 Broker 下两个互不重复的空主题，向 `scripts/verification/run-marketing-publication-mq-rehearsal.sh` 同时指定 `PUBLICATION_MQ_TEST_TOPIC` 与 `PUBLICATION_MQ_LABEL_TEST_TOPIC` 可跑在售逐图回归；案例沿用上节入口，使用另一个空主题。首版验收到 Broker 确认及消息引用为止，未接外部消费、真实图片混排、小红书或 Studio 浏览器。

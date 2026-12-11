@@ -44,7 +44,17 @@ public class LocalPublicationMqFixture {
         var artifacts = mock(ReviewedImageArtifacts.class);
         when(artifacts.matchesManifest(anyString(), anyLong(), any())).thenReturn(true);
         when(artifacts.isCurrent(any())).thenReturn(true);
+        when(artifacts.verifiedRenderedHashes(anyString(), anyLong(), any())).thenAnswer(invocation -> {
+            com.fasterxml.jackson.databind.JsonNode draft = invocation.getArgument(2);
+            return java.util.Collections.nCopies(draft.path("assetRefs").size(), "c".repeat(64));
+        });
         return queue(rehearsalProducer, jdbc, approved, artifacts, json, work, root);
+    }
+
+    public static VerifiedPublicationPort.Queue queueForLabelTest(DefaultMQProducer producer, ApprovedPublicationContent approved,
+            ReviewedImageArtifacts artifacts, ObjectMapper json, String topic) {
+        if (!topic.matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) throw new IllegalArgumentException("需使用隔离测试主题");
+        return new RocketMqPublicationQueue(approved, artifacts, json, Clock.systemUTC(), topic, producer::send);
     }
 
     public static VerifiedPublicationPort.Queue queue(DefaultMQProducer producer, JdbcTemplate jdbc,

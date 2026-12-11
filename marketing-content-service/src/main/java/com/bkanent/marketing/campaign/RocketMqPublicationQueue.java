@@ -63,14 +63,26 @@ final class RocketMqPublicationQueue implements VerifiedPublicationPort.Queue {
         if (!LEDGER_PLATFORM.equals(facts.platform()) || attempt.status() != DepartmentPublicationDeliveryLedger.Status.CLAIMED) {
             return VerifiedPublicationPort.DeliveryStatus.FAILED;
         }
+        var draft = content.approvedDraft().path("draft");
+        var ref = draft.path("ref");
+        if (!facts.contentId().equals(ref.path("contentId").asText())
+                || facts.contentRevision() != ref.path("revision").asLong()
+                || !facts.contentHash().equals(ref.path("contentHash").asText())
+                || AiImageClaims.misrepresents(draft)) return VerifiedPublicationPort.DeliveryStatus.FAILED;
+        // 发布前证明 MQ 所指的是审核冻结字节，不只是同 UUID 或同一条摘要记录。
+        var rendered = artifacts.verifiedRenderedHashes(facts.contentId(), facts.contentRevision(), draft);
+        if (rendered.isEmpty() || rendered.size() != draft.path("assetRefs").size()) {
+            return VerifiedPublicationPort.DeliveryStatus.FAILED;
+        }
         var request = json.createObjectNode().put("schemaVersion", 1).put("type", "MARKETING_PUBLICATION_REQUESTED")
                 .put("messageKey", attempt.attemptId()).put("receiptId", attempt.receiptId())
                 .put("departmentId", Long.toString(facts.departmentId())).put("accountId", Long.toString(facts.accountId()))
                 .put("bindingVersion", facts.bindingVersion())
                 .put("planId", facts.planId()).put("planVersion", facts.planVersion()).put("snapshotHash", facts.snapshotHash())
                 .put("approvalId", content.approvedDraft().path("approvalId").textValue());
-        request.set("draft", content.approvedDraft().at("/draft/ref"));
-        request.set("images", content.approvedDraft().at("/draft/assetRefs"));
+        request.set("draft", ref);
+        request.set("images", draft.path("assetRefs"));
+        request.set("reviewedImageSha256s", json.valueToTree(rendered));
         return send(request, "PUBLICATION_REQUESTED", attempt.attemptId(), deadline);
     }
 

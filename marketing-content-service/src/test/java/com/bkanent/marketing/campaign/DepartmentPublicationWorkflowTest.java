@@ -432,6 +432,7 @@ class DepartmentPublicationWorkflowTest {
             var artifacts = mock(com.bkanent.marketing.draft.ReviewedImageArtifacts.class);
             when(artifacts.matchesManifest(anyString(), anyLong(), any())).thenReturn(true);
             when(artifacts.isCurrent(any())).thenReturn(true);
+            when(artifacts.verifiedRenderedHashes(anyString(), anyLong(), any())).thenReturn(java.util.List.of("b".repeat(64)));
             var port = new RocketMqPublicationQueue(reader, artifacts, json, clock, topic, producer::send);
             configureQueue(port);
 
@@ -453,6 +454,7 @@ class DepartmentPublicationWorkflowTest {
                 assertThat(body.at("/images/0/version").asInt()).isEqualTo(1);
                 assertThat(body.at("/images/0/contentHash").asText()).isEqualTo(HASH);
                 assertThat(body.path("externalPublishId").isMissingNode()).isTrue();
+                assertThat(body.at("/reviewedImageSha256s/0").asText()).isEqualTo("b".repeat(64));
             });
             assertThat(consumer.maxOffset(queue)).isEqualTo(before + 1);
             System.out.println("PUBLICATION_ROCKETMQ_ACK_READBACK_OK");
