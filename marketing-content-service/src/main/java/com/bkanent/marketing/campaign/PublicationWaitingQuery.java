@@ -20,11 +20,13 @@ import static com.bkanent.marketing.campaign.DepartmentPublicationAuthority.Oper
 /** Inventory only: it does not invoke the publication port or extend a confirmation. */
 @Service
 public class PublicationWaitingQuery {
-    private static final String FIRST_ATTEMPT = """
-            AND NOT EXISTS (SELECT 1 FROM marketing_publication_resend_origin o WHERE o.task_id=w.task_id)
+    private static final String NO_PRIOR_ATTEMPT = """
             AND NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_attempt a
                 WHERE a.content_id=r.content_id AND a.platform=r.platform AND a.account_id=r.account_id)
             """;
+    private static final String FIRST_ATTEMPT = """
+            AND NOT EXISTS (SELECT 1 FROM marketing_publication_resend_origin o WHERE o.task_id=w.task_id)
+            """ + NO_PRIOR_ATTEMPT;
     private static final String RESEND_JOINS = """
             JOIN marketing_publication_resend_origin o ON o.task_id=w.task_id
             JOIN marketing_publication_delivery_correction c ON c.correction_id=o.correction_id
@@ -96,16 +98,61 @@ public class PublicationWaitingQuery {
         }
     }
 
-    private enum Selection { FIRST, RESEND, BOTH }
+    QueueInventory queueInventory(long account, String after, int limit) {
+        var scope = scope(account, after, limit);
+        try {
+            // MQ 只有待本人确认；任何已占用的同目标记录均不回到清单，包括结果未知和失败。
+            var rows = candidates(scope, after, limit, Selection.QUEUE_FIRST);
+            var items = rows.stream().limit(limit).filter(row -> row.expiresMs() > System.currentTimeMillis())
+                    .map(row -> new QueueItem(row.taskId(), row.planId(), row.planVersion(), row.snapshotHash(),
+                            row.contentId(), row.contentRevision(), Instant.ofEpochMilli(row.expiresMs()),
+                            queuePlanMatches(scope, row) && rightsStillMatch(scope.channel(), row)
+                                    ? "WAITING_CONFIRM" : "RECHECK_REQUIRED")).toList();
+            recheck(scope);
+            return new QueueInventory(items, rows.size() > limit ? rows.get(limit - 1).taskId() : null);
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private boolean queuePlanMatches(InventoryScope scope, Candidate row) {
+        if (row.frozen() == null) return false;
+        try {
+            var stored = json.readTree(row.frozen());
+            var plan = stored.at("/view/ref");
+            var draft = stored.at("/view/approvedDraft/draft/ref");
+            var target = stored.at("/view/target");
+            // 不用索引替代原计划：标记队列、账号、内容和确切计划版本须来自同一份冻结记录。
+            return "ROCKETMQ".equals(stored.at("/view/deliveryMode").textValue()) && !stored.has("correction")
+                    && stored.path("bindingVersion").asLong(0) == scope.channel().version()
+                    && Long.toString(scope.channel().accountId()).equals(target.path("accountId").textValue())
+                    && Long.toString(scope.department()).equals(target.path("departmentId").textValue())
+                    && row.planId().equals(plan.path("planId").textValue())
+                    && row.planVersion() == plan.path("planVersion").asLong(0)
+                    && row.snapshotHash().equals(plan.path("snapshotHash").textValue())
+                    && row.contentId().equals(draft.path("contentId").textValue())
+                    && row.contentRevision() == draft.path("revision").asLong(0)
+                    && row.contentHash().equals(draft.path("contentHash").textValue());
+        } catch (JsonProcessingException malformed) {
+            return false;
+        }
+    }
+
+    record QueueInventory(List<QueueItem> items, String nextAfter) { }
+    record QueueItem(String taskId, String planId, long planVersion, String snapshotHash, String contentId,
+                     long contentRevision, Instant expiresAt, String status) { }
+
+    private enum Selection { FIRST, RESEND, BOTH, QUEUE_FIRST }
 
     private List<Candidate> candidates(InventoryScope scope, String after, int limit, Selection selection) {
         long now = System.currentTimeMillis();
         var args = new ArrayList<>();
         String selected = switch (selection) {
-            case FIRST -> candidateSql(scope, after, now, false, args);
-            case RESEND -> candidateSql(scope, after, now, true, args);
-            case BOTH -> candidateSql(scope, after, now, false, args) + "\nUNION ALL\n"
-                    + candidateSql(scope, after, now, true, args);
+            case FIRST -> candidateSql(scope, after, now, false, false, args);
+            case QUEUE_FIRST -> candidateSql(scope, after, now, false, true, args);
+            case RESEND -> candidateSql(scope, after, now, true, false, args);
+            case BOTH -> candidateSql(scope, after, now, false, false, args) + "\nUNION ALL\n"
+                    + candidateSql(scope, after, now, true, false, args);
         };
         args.add(limit + 1);
         return jdbc.query("SELECT * FROM (" + selected + ") current_plans ORDER BY task_id LIMIT ?",
@@ -114,8 +161,10 @@ public class PublicationWaitingQuery {
                         rs.getString(12)), args.toArray());
     }
 
-    private static String candidateSql(InventoryScope scope, String after, long now, boolean resend, List<Object> args) {
-        args.addAll(List.of(scope.actor(), scope.department(), scope.channel().accountId(), scope.channel().version(), now, after));
+    private static String candidateSql(InventoryScope scope, String after, long now, boolean resend, boolean queue, List<Object> args) {
+        String platform = queue ? VerifiedPublicationPort.Queue.LEDGER_PLATFORM : "XIAOHONGSHU";
+        args.addAll(List.of(scope.actor(), scope.department(), scope.channel().accountId(), scope.channel().version(),
+                platform, now, after));
         return """
                 SELECT DISTINCT w.task_id,w.run_id,w.stage,w.expires_ms,w.frozen_state_json,
                        r.plan_id,r.plan_version,r.snapshot_hash,r.content_id,r.content_revision,r.content_hash,%s AS correction_id
@@ -124,7 +173,7 @@ public class PublicationWaitingQuery {
                     AND r.department_id=w.department_id
                 %s
                 WHERE w.actor_user_id=? AND w.department_id=? AND r.account_id=? AND r.binding_version=?
-                  AND r.platform='XIAOHONGSHU' AND w.stage IN ('WAITING_CONFIRM','WAITING_LOGIN')
+                  AND r.platform=? AND %s
                   AND w.expires_ms>? AND w.task_id>?
                   %s
                   AND NOT EXISTS (SELECT 1 FROM marketing_publication_plan_image_ref x
@@ -133,7 +182,8 @@ public class PublicationWaitingQuery {
                         OR x.plan_id<>r.plan_id OR x.plan_version<>r.plan_version OR x.snapshot_hash<>r.snapshot_hash
                         OR x.content_id<>r.content_id OR x.content_revision<>r.content_revision OR x.content_hash<>r.content_hash))
                 """.formatted(resend ? "o.correction_id" : "NULL", resend ? RESEND_JOINS : "",
-                        resend ? RESEND_WAITING : FIRST_ATTEMPT);
+                        queue ? "w.stage='WAITING_CONFIRM'" : "w.stage IN ('WAITING_CONFIRM','WAITING_LOGIN')",
+                        resend ? RESEND_WAITING : (queue ? NO_PRIOR_ATTEMPT : FIRST_ATTEMPT));
     }
 
     private InventoryScope scope(long account, String after, int limit) {

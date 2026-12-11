@@ -367,6 +367,58 @@ class DepartmentPublicationWorkflowTest {
     }
 
     @Test
+    void queueInventoryReadsTheFrozenWaitingPlanWithoutLoginSendOrExtendingIt() throws Exception {
+        applyMqMigration();
+        when(clock.instant()).thenReturn(Instant.now());
+        var producer = mock(VerifiedPublicationPort.Queue.class);
+        configureApprovedContent(producer);
+        configureQueue(producer);
+        var plan = prepare().at("/payload/view");
+        var inventory = new PublicationWaitingQuery(jdbc, authority, json);
+        var untouched = jdbc.queryForMap("SELECT * FROM marketing_publication_workflow WHERE task_id='request-1'");
+        try (var scope = queueInventoryScope()) {
+            var page = inventory.queueInventory(7, "", 1);
+            assertThat(page.items()).hasSize(1);
+            var item = page.items().get(0);
+            assertThat(item.taskId()).isEqualTo("request-1");
+            assertThat(item.planId()).isEqualTo(plan.at("/ref/planId").asText());
+            assertThat(item.planVersion()).isEqualTo(plan.at("/ref/planVersion").asLong());
+            assertThat(item.snapshotHash()).isEqualTo(plan.at("/ref/snapshotHash").asText());
+            assertThat(item.contentId()).isEqualTo("mwd-1");
+            assertThat(item.contentRevision()).isEqualTo(1);
+            assertThat(item.expiresAt().toEpochMilli()).isEqualTo(untouched.get("EXPIRES_MS"));
+            assertThat(item.status()).isEqualTo("WAITING_CONFIRM");
+            assertThat(inventory.queueInventory(7, item.taskId(), 1).items()).isEmpty();
+            assertThat(jdbc.queryForMap("SELECT * FROM marketing_publication_workflow WHERE task_id='request-1'"))
+                    .isEqualTo(untouched);
+
+            var use = new DepartmentPublicationAuthority.Use("mwd-1", 1, HASH, IMAGE, 1, HASH, "SALES_PROMOTION");
+            when(authority.requireRight(channel, use)).thenReturn("new-right");
+            assertThat(inventory.queueInventory(7, "", 1).items().get(0).status()).isEqualTo("RECHECK_REQUIRED");
+            when(authority.requireRight(channel, use)).thenReturn("use-1");
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", IMAGE);
+            assertThat(inventory.queueInventory(7, "", 1).items().get(0).status()).isEqualTo("RECHECK_REQUIRED");
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", IMAGE);
+            jdbc.update("UPDATE marketing_publication_plan_image_ref SET plan_version=2 WHERE task_id='request-1'");
+            assertThat(inventory.queueInventory(7, "", 1).items().get(0).status()).isEqualTo("RECHECK_REQUIRED");
+            jdbc.update("UPDATE marketing_publication_plan_image_ref SET plan_version=1 WHERE task_id='request-1'");
+
+            jdbc.update("UPDATE marketing_publication_workflow SET stage='DISPATCHING' WHERE task_id='request-1'");
+            assertThat(inventory.queueInventory(7, "", 1).items()).isEmpty();
+            jdbc.update("UPDATE marketing_publication_workflow SET stage='WAITING_CONFIRM',expires_ms=? WHERE task_id='request-1'",
+                    Instant.now().minusSeconds(60).toEpochMilli());
+            assertThat(inventory.queueInventory(7, "", 1).items()).isEmpty();
+            jdbc.execute("ALTER TABLE marketing_publication_plan_image_ref RENAME TO fixture_unavailable_plan_ref");
+            assertThatThrownBy(() -> inventory.queueInventory(7, "", 1))
+                    .isInstanceOfSatisfying(AuthzException.class,
+                            error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE));
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+        verify(producer, never()).enqueue(any(), any(), any());
+        verify(producer, never()).login(any());
+    }
+
+    @Test
     void mqAckCompletesTheOriginalConfirmationWithoutCallingLoginOrPretendingExternalPublication() throws Exception {
         applyMqMigration();
         var producer = mock(VerifiedPublicationPort.Queue.class);
@@ -374,7 +426,9 @@ class DepartmentPublicationWorkflowTest {
         configureQueue(producer);
         when(producer.enqueue(any(), any(), any())).thenReturn(VerifiedPublicationPort.DeliveryStatus.ENQUEUED);
 
+        when(clock.instant()).thenReturn(Instant.now());
         var plan = prepare();
+        prepare("same-target-pending");
         assertThat(plan.at("/payload/view/deliveryMode").asText()).isEqualTo("ROCKETMQ");
         var command = decision("queue-once", plan, "PUBLISH");
         var result = send(command);
@@ -392,6 +446,7 @@ class DepartmentPublicationWorkflowTest {
         try (var scope = queueInventoryScope()) {
             assertThat(new PublicationVerificationQuery(new PublicationTargetHistory(jdbc), authority)
                     .unresolvedQueue(7, "", 10).items()).isEmpty();
+            assertThat(new PublicationWaitingQuery(jdbc, authority, json).queueInventory(7, "", 10).items()).isEmpty();
         }
         verify(producer, times(1)).enqueue(any(), any(), any());
         verify(producer, never()).login(any());
@@ -406,7 +461,10 @@ class DepartmentPublicationWorkflowTest {
         configureQueue(producer);
         when(producer.enqueue(any(), any(), any())).thenReturn(VerifiedPublicationPort.DeliveryStatus.OUTCOME_UNKNOWN);
 
-        var command = decision("queue-no-ack", prepare(), "PUBLISH");
+        when(clock.instant()).thenReturn(Instant.now());
+        var plan = prepare();
+        prepare("same-target-pending");
+        var command = decision("queue-no-ack", plan, "PUBLISH");
         var failed = send(command);
         assertThat(failed.path("status").asText()).isEqualTo("FAILED");
         assertThat(failed.at("/payload/code").asText()).isEqualTo("PUBLICATION_QUEUE_OUTCOME_UNKNOWN");
@@ -417,6 +475,7 @@ class DepartmentPublicationWorkflowTest {
         var inventory = new PublicationVerificationQuery(new PublicationTargetHistory(jdbc), authority);
         var stored = jdbc.queryForMap("SELECT * FROM marketing_publication_delivery_attempt");
         try (var scope = queueInventoryScope()) {
+            assertThat(new PublicationWaitingQuery(jdbc, authority, json).queueInventory(7, "", 10).items()).isEmpty();
             var page = inventory.unresolvedQueue(7, "", 1);
             assertThat(page.items()).hasSize(1);
             var item = page.items().get(0);

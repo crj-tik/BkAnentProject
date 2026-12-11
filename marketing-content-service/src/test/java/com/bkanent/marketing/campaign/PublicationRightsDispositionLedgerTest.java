@@ -40,6 +40,7 @@ import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.
 import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.Status.NOT_PUBLISHED;
 import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.Status.VERSION_RETAINED_HIDDEN;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class PublicationRightsDispositionLedgerTest {
@@ -667,6 +668,49 @@ class PublicationRightsDispositionLedgerTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_resend", Integer.class)).isZero();
         assertThat(attemptStatus(original)).isEqualTo("OUTCOME_UNKNOWN");
         assertThat(attemptStatus(conflict)).isEqualTo("OUTCOME_UNKNOWN");
+    }
+
+    @Test
+    void queueWaitingInventoryKeepsRealOwnerDepartmentAndCurrentBindingScope() throws Exception {
+        String right = waitingFixture();
+        applyMigration("20261205_marketing_publication_verification.sql");
+        long expires = Instant.now().plusSeconds(60).toEpochMilli();
+        seedWaitingPlan("original-queue", "WAITING_CONFIRM", expires, right, true);
+        seedWaitingPlan("legacy-channel", "WAITING_CONFIRM", expires, right, true);
+        jdbc.update("UPDATE marketing_publication_plan_image_ref SET platform='PUBLICATION_MQ' WHERE task_id='original-queue'");
+        var mapper = new ObjectMapper();
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var query = new PublicationWaitingQuery(jdbc, new DepartmentPublicationAuthority(jdbc, mapper), mapper);
+        try (var scope = waitingScope(21, 8, keys)) {
+            assertThat(query.queueInventory(EXTERNAL_ACCOUNT, "", 10).items())
+                    .extracting(PublicationWaitingQuery.QueueItem::taskId).containsExactly("original-queue");
+            assertThat(query.inventory(EXTERNAL_ACCOUNT, "", 10).items())
+                    .extracting(PublicationWaitingQuery.InventoryItem::taskId).containsExactly("legacy-channel");
+        }
+        try (var scope = waitingScope(22, 8, keys)) {
+            assertThat(query.queueInventory(EXTERNAL_ACCOUNT, "", 10).items()).isEmpty();
+        }
+        try (var scope = waitingScope(21, 9, keys)) {
+            assertThatThrownBy(() -> query.queueInventory(EXTERNAL_ACCOUNT, "", 10))
+                    .isInstanceOf(AuthzException.class);
+        }
+        // 绑定变更前的计划仍保留原账，但不返回给新绑定的读者。
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        jdbc.update("UPDATE marketing_department_channel_grant SET binding_version=2 WHERE account_id=?", EXTERNAL_ACCOUNT);
+        try (var scope = waitingScope(21, 8, keys)) {
+            assertThat(query.queueInventory(EXTERNAL_ACCOUNT, "", 10).items()).isEmpty();
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+    }
+
+    private static AuthzRequestScope.Scope waitingScope(long actor, long department, java.security.KeyPair keys) {
+        String path = "/marketing/_fixture/waiting-queue-inventory";
+        var request = signedRead(path, actor, department, keys).buildRequest(new org.springframework.mock.web.MockServletContext());
+        var binding = AuthzWireCodec.decodeBinding(request.getHeader(AuthzTransportHeaders.REQUEST_BINDING_HEADER));
+        var response = AuthzWireCodec.decodeResponse(request.getHeader(AuthzTransportHeaders.RESPONSE_HEADER));
+        return AuthzRequestScope.verifyAndOpen(response, binding, "fixture-read", "marketing-content-service",
+                "GET", path, null, new byte[0], java.util.Map.of("fixture-auth", keys.getPublic()), Instant.now());
     }
 
     private void applyMigration(String filename) {
