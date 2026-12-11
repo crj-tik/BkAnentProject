@@ -227,3 +227,18 @@ mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecified
 - **在售稿**：两张不同的合成原图经实际渲染和签名预览接口，记录每张带「AI示意图」字节摘要。隔离 Broker 中的 `images` 与审核选择顺序相同，`reviewedImageSha256s` 逐项等于预览 PNG 实际字节的摘要；原图摘要另存，不能替代。把某张带标图替换为未标原图、反转已审顺序、旧批复的文案冒充房况证据，均不增加队列。跨进程同房源流程另测旧图版拒绝和重审后一次入队。
 - **成交案例**：签名 HTTP 读取已人工确认的冻结包预览，以实际 PNG 字节核对 MQ 的 `caseRef.previewSha256`。使用新包替代原包、用未标源图替换冻结 PNG，真实代理不收件；当前终审和用权下才确认入队。消息无原图链接和 PNG 字节。
 - 使用同一隔离 Broker 下两个互不重复的空主题，向 `scripts/verification/run-marketing-publication-mq-rehearsal.sh` 同时指定 `PUBLICATION_MQ_TEST_TOPIC` 与 `PUBLICATION_MQ_LABEL_TEST_TOPIC` 可跑在售逐图回归；案例沿用上节入口，使用另一个空主题。首版验收到 Broker 确认及消息引用为止，未接外部消费、真实图片混排、小红书或 Studio 浏览器。
+
+### 3.3 同一成交案例换图后的正式 MQ 确认
+
+在签名 Marketing HTTP 与合成同一过户依据下，先为原稿的确切冻结图文登记两份独立许可、终审和预检。保存同稿新修订，选取另一张独立生成并登记的本人图片，冻结新预览。以旧包点原确认，以及把旧终审套进新包，均拒绝且投递尝试、Broker 位点仍为零。对新包另作去识别、正文与图片用权登记及终审，不能混用任一旧许可；经办人明确确认后才得到 `ENQUEUED`，精确重放读取原回执，新请求号不能重复投递。Broker 的同一键回读一条，包含新版稿、图版、预览摘要和新终审；原终审留历史。该验收不接外部渠道、目标 Gateway/Auth 或 Studio 页面；房源办结依据为合成签发，与另行跨进程 Listing 验收独立。
+
+从根目录使用已启动的本机隔离 Broker 与独占空主题复跑（命令参数中的主题每次更换）：
+
+```bash
+mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dtest=TradeMarketingDraftHttpTest#replacementCaseRequiresNewFrozenImageAndFinalReviewBeforeSingleBrokerAck \
+  -DreplacementCaseMqRehearsal=true -DpublicationMqTestNamesrv=127.0.0.1:19876 \
+  -DpublicationMqTestTopic=bk-marketing-publication-it-replacement-your-unique-suffix test
+```
+
+看到 `REPLACEMENT_CASE_ROCKETMQ_ACK_READBACK_OK` 才算运行了真实 Broker 专项；未启用专用参数时，此测试跳过。

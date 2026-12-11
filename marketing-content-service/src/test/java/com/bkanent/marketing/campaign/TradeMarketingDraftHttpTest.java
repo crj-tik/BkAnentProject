@@ -1638,6 +1638,143 @@ class TradeMarketingDraftHttpTest {
     }
 
     @Test
+    void replacementCaseRequiresNewFrozenImageAndFinalReviewBeforeSingleBrokerAck() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(Boolean.getBoolean("replacementCaseMqRehearsal"));
+        String namesrv = System.getProperty("publicationMqTestNamesrv", "");
+        String topic = System.getProperty("publicationMqTestTopic", "");
+        assertTrue(namesrv.matches("127[.]0[.]0[.]1:[0-9]{4,5}"));
+        assertTrue(topic.matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}"));
+        var count = new AtomicInteger();
+        var producer = new RocketMqPublicationConfiguration().publicationMqProducer(namesrv, "test-case-replace-" + UUID.randomUUID());
+        var consumer = new org.apache.rocketmq.client.consumer.DefaultMQPullConsumer("test-case-replace-read-" + UUID.randomUUID());
+        consumer.setNamesrvAddr(namesrv);
+        consumer.setVipChannelEnabled(false);
+        consumer.setBrokerSuspendMaxTimeMillis(1000);
+        consumer.setConsumerTimeoutMillisWhenSuspend(3000);
+        producer.start();
+        try {
+            consumer.start();
+            var queues = consumer.fetchSubscribeMessageQueues(topic);
+            assertEquals(1, queues.size());
+            var queue = queues.iterator().next();
+            assertEquals(0L, consumer.maxOffset(queue));
+            caseAccounts("42");
+            caseProbes.addBean("replacementRealQueue", new RocketMqPublicationQueue(null, null, json,
+                    java.time.Clock.systemUTC(), topic, (message, timeout) -> {
+                        count.incrementAndGet();
+                        return producer.send(message, timeout);
+                    }));
+            caseProbes.addBean("registeredCaseRightsVerifier", registeredCaseRights);
+            var draft = saved(post(body("replace-send-original", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+            String id = draft.path("draftId").asText();
+            var old = freezeForFinding(draft, "replace-send-old");
+            var original = approveReplacementCase(old, "replace-old", null);
+            casePreparation(CASE_PREP, original.send().deepCopy().remove(List.of("requestId", "confirmFirstSend")), "42", 200);
+
+            // 从同一已办结依据显式保存新修订，然后独立选择一张不同字节、不同 UUID 的本人图。
+            var next = saved(post(body("replace-send-revise", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+            assertEquals(2, next.path("revision").asInt());
+            assertEquals(draft.path("basisRef"), next.path("basisRef"));
+            var pixels = new java.awt.image.BufferedImage(600, 400, java.awt.image.BufferedImage.TYPE_INT_RGB);
+            var painter = pixels.createGraphics();
+            try {
+                painter.setColor(java.awt.Color.CYAN);
+                painter.fillRect(15, 20, 280, 220);
+            } finally {
+                painter.dispose();
+            }
+            var bytes = new java.io.ByteArrayOutputStream();
+            assertTrue(javax.imageio.ImageIO.write(pixels, "png", bytes));
+            byte[] replacement = bytes.toByteArray();
+            String hash = AuthzCanonicalHash.bodyHash(replacement);
+            String image = admitWorkerImage(next.at("/listingRef/sourceId").asLong(), hash, "42");
+            objectSource = key -> key.contains("/" + image + "/") ? replacement : previewFixture.original();
+            var candidate = saved(nominate(id, nomination("replace-send-new-pick", next, image, "COMPLETED_CASE")
+                    .replace("a".repeat(64), hash), "42"));
+            var preview = mvc.perform(signed(HttpMethod.GET, previewPath(id, candidate), "", "42", OPS))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            var current = saved(packet(id, packetBody("replace-send-new-package", candidate,
+                    preview.getHeader("X-Marketing-Preview-SHA256")), "42"));
+            assertNotEquals(old.path("imageUuid"), current.path("imageUuid"));
+            assertNotEquals(old.path("previewSha256"), current.path("previewSha256"));
+
+            // 用旧确认点原包或把旧终审套给新包，均不写尝试，也不触碰队列。
+            casePreparation(CASE_MQ, original.send(), "42", 403);
+            var switched = original.send().deepCopy();
+            switched.set("target", replacementTarget(current));
+            casePreparation(CASE_MQ, switched, "42", 403);
+            var approved = approveReplacementCase(current, "replace-new", original);
+            casePreparation(CASE_MQ, approved.send().deepCopy().put("confirmFirstSend", false), "42", 400);
+            assertEquals(0, count.get());
+            assertEquals(0, count("marketing_publication_delivery_attempt"));
+            assertEquals(0L, consumer.maxOffset(queue));
+
+            var receipt = saved(caseSigned(HttpMethod.POST, CASE_MQ, approved.send().toString(), "42", PUBLISH, DEPARTMENT));
+            assertEquals("ENQUEUED", receipt.path("status").asText());
+            assertFalse(receipt.path("externalPublished").asBoolean(true));
+            assertEquals(receipt, saved(caseSigned(HttpMethod.POST, CASE_MQ, approved.send().toString(), "42", PUBLISH, DEPARTMENT)));
+            casePreparation(CASE_MQ, approved.send().deepCopy().put("requestId", "replace-confirm-repeat-new-key"), "42", 409);
+            assertEquals(1, count.get());
+            assertEquals(1, count("marketing_publication_delivery_attempt"));
+            assertEquals(1L, consumer.maxOffset(queue));
+            var messages = consumer.pullBlockIfNotFound(queue, "*", 0, 10).getMsgFoundList();
+            assertEquals(1, messages.size());
+            var message = messages.get(0);
+            assertEquals(receipt.path("queueMessageKey").asText(), message.getKeys());
+            var event = json.readTree(message.getBody());
+            assertEquals(approved.send().path("decisionId"), event.path("approvalId"));
+            assertEquals(current.path("packetId"), event.at("/caseRef/packetId"));
+            assertEquals(current.path("previewSha256"), event.at("/caseRef/previewSha256"));
+            assertEquals(2, event.at("/caseRef/revision").asInt());
+            assertEquals(image, event.at("/image/assetId").asText());
+            assertEquals(hash, event.at("/image/contentHash").asText());
+            assertEquals(2, count("marketing_case_final_approval"));
+            assertEquals(old.path("previewSha256").asText(), jdbc.queryForObject(
+                    "SELECT preview_hash FROM marketing_case_final_approval WHERE decision_id=?", String.class,
+                    original.send().path("decisionId").asText()));
+            System.out.println("REPLACEMENT_CASE_ROCKETMQ_ACK_READBACK_OK");
+        } finally {
+            consumer.shutdown();
+            producer.shutdown();
+        }
+    }
+
+    private CaseApprovalFixture approveReplacementCase(JsonNode packet, String key, CaseApprovalFixture previous) throws Exception {
+        saved(signed(HttpMethod.POST, findingPath(packet) + "/internal-confirmation",
+                internalInput(key + "-confirm-deidentification", packet), "42", REVIEW_OPS));
+        var target = replacementTarget(packet);
+        var grant = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", key + "-image")
+                .put("evidenceRef", "synthetic-isolated-" + key)
+                .put("expiresAtEpochSecond", Instant.now().plusSeconds(600).getEpochSecond());
+        grant.set("target", target);
+        var image = saved(caseSigned(HttpMethod.POST, CASE_RIGHTS, grant.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
+        var bodyGrant = grant.deepCopy().put("requestId", key + "-body");
+        var body = saved(caseSigned(HttpMethod.POST, CASE_BODY, bodyGrant.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
+        String imageRight = image.path("rightId").asText();
+        String bodyRight = body.path("rightId").asText();
+        var finalRequest = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", key + "-final")
+                .put("imageRightId", imageRight).put("bodyRightId", bodyRight).put("confirmDeidentifiedCombination", true);
+        finalRequest.set("target", target);
+        if (previous != null) {
+            rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("imageRightId", previous.imageRight()), 403);
+            rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("bodyRightId", previous.bodyRight()), 403);
+        }
+        var approved = saved(caseSigned(HttpMethod.POST, CASE_FINAL, finalRequest.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
+        var send = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", key + "-send")
+                .put("decisionId", approved.path("decisionId").asText()).put("confirmFirstSend", true);
+        send.set("target", target);
+        return new CaseApprovalFixture(send, imageRight, bodyRight);
+    }
+
+    private com.fasterxml.jackson.databind.node.ObjectNode replacementTarget(JsonNode packet) {
+        return json.createObjectNode().put("draftId", packet.path("draftId").asText())
+                .put("packetId", packet.path("packetId").asText()).put("revision", packet.path("revision").asLong())
+                .put("previewSha256", packet.path("previewSha256").asText());
+    }
+
+    private record CaseApprovalFixture(com.fasterxml.jackson.databind.node.ObjectNode send, String imageRight, String bodyRight) { }
+
+    @Test
     void caseRightsBindIndependentlyApprovedFrozenPreviewAndStopWhenRevoked() throws Exception {
         var draft = saved(post(body("case-right-draft", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
         checkCaseRights(draft, "42", true, null, false, false);
