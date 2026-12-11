@@ -86,3 +86,7 @@ bash scripts/verification/run-packaged-listing-source-rehearsal.sh
 - `run-packaged-listing-source-rehearsal.sh --case-mq`：设置本机 `ROCKETMQ_HOME` 指向 RocketMQ 5.3.1。仅新建独占空主题，原经办人明确确认后才得到 `ENQUEUED`；原请求重放不增写，换号和审核员代确认被拒。停服务回读原在售稿、真实过户依据、冻结图文包、两权、终审及唯一入队回执，再以真实 Broker 原键复核。通过标记为 `PACKAGED_CONVERTED_CASE_RIGHTS_LEDGER_OK` 与 `PACKAGED_CASE_MQ_RECEIPT_READBACK_OK`。
 
 两种模式都需要支持“AI示意图”的本地中文字体（可用 `BK_REHEARSAL_CJK_FONT` 指定）。原在售稿、图片和授权材料是合成输入；不接真实渠道、账号、线上 MQ 或目标部署。无参模式仍只验来源与草稿。
+
+`run-packaged-listing-source-rehearsal.sh --actual-sale-mq` 在上述入队模式复用同案流程，但不导入历史在售稿。额外启动 Agent、Memory、隔离 Redis 以及固定回环 A2A 的 HTTPS 转接；需要 `BK_SALE_REDIS_SERVER` 指向已核验的本机 `redis-server`（原生库额外目录可用 `BK_SALE_REDIS_LIBRARY_PATH` 提供）。服务空库启动，使用真实登录、执行绑定和服务信标，主动调用在售稿 SAVE 并回读。后续转换必须使用本次返回的原稿 ID、修订与摘要，确认 MQ 后再独立读回会话归属、原命令、原稿、过户事实、两份用权、终审及唯一回执。通过标记包括 `PACKAGED_REAL_AGENT_SAVE_LEDGER_OK`、`PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK` 和 `PACKAGED_CASE_MQ_RECEIPT_READBACK_OK`。
+
+仅证明隔离后端流程。回环 Redis、测试图及合成用权材料不证明目标 Redis 7.4/TLS/ACL、MySQL 或真实运营授权。没有真实图片服务、小红书、浏览器 UI 或生产部署。

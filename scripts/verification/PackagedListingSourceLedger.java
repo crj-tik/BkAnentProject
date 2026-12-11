@@ -45,7 +45,8 @@ class PackagedListingSourceLedger {
             // 错版本和跨账号均不能多写；只有一份原案私稿，未声称在售来路。
             exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_draft");
             exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_draft_revision");
-            var origin = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK "))
+            var origin = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK ")
+                    || line.startsWith("PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK "))
                     .findFirst().orElseThrow().split(" ");
             exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft_sale_origin");
             exact(db, 1, """

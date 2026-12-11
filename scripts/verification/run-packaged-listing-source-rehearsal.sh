@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mode="${1:---source-only}"
-[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
 [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
 root="$PWD"
 p="$root/scripts/verification"
+live_sale=false
+if [[ "$mode" == --actual-sale-mq ]]; then
+    live_sale=true
+    source "$p/packaged-sale-runtime.sh"
+fi
 w="$(mktemp -d /tmp/bk-listing-source.XXXXXXXX)"
 logs="${BK_LISTING_SOURCE_LOGDIR:-$(mktemp -d /tmp/bk-listing-logs.XXXXXXXX)}"
 mkdir -p "$logs" "$w/lib"
@@ -28,7 +33,9 @@ h2=( "$w"/lib/BOOT-INF/lib/h2-*.jar )
 openssl rand -hex 25 > "$w/pass"
 openssl rand -hex 32 > "$w/customer-shared"
 openssl rand -hex 32 > "$w/marketing-shared"
-for type in auth gateway listing customer; do
+key_types=(auth gateway listing customer)
+if "$live_sale"; then key_types+=(agent marketing); fi
+for type in "${key_types[@]}"; do
     openssl genpkey -algorithm ED25519 -out "$w/$type.pem"
     openssl pkey -in "$w/$type.pem" -pubout -outform DER | base64 -w0 > "$w/$type.pub"
 done
@@ -38,6 +45,7 @@ customerdb="jdbc:h2:file:$w/customer;MODE=MySQL;DATABASE_TO_UPPER=false"
 auth_fixture=listing-source
 [[ "$mode" == --source-only ]] || auth_fixture=listing-source-case
 "${java_local[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" > "$logs/seed.log" 2>&1
+if "$live_sale"; then prepare_live_sale_schema; fi
 # 受管 DDL 仅投影 H2 集成验收所需的表；不会执行 MySQL 触发器或改线上库。
 cp "$p/packaged-listing-fixtures/listing-h2.sql" "$w/listing.sql"
 sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;/);/'   sql/migrations/20261210_listing_signing_collaboration.sql >> "$w/listing.sql"
@@ -77,6 +85,7 @@ for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_dra
     20261209_marketing_trade_draft_review 20261209_marketing_trade_draft_decision 20261210_marketing_trade_draft_return_reason; do
     sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB[^;]*;/);/' "sql/migrations/$migration.sql" >> "$w/marketing.sql"
 done
+if ! "$live_sale"; then
 # 旧稿仅作为可复现历史输入；不把这条夹具称为真实在售保存接口。
 cat >> "$w/marketing.sql" <<'SQL'
 INSERT INTO marketing_workflow_draft(content_id,owner_user_id,current_revision)
@@ -86,6 +95,7 @@ VALUES ('mwd-11111111-0000-4000-a000-000000000001',1,REPEAT('a',64),
 '{"body":"合成旧在售私稿","listingSnapshot":{"status":"ON_SALE","listingRef":{"sourceSystem":"legacy-local","sourceId":"1"}}}',
 '{"listingId":"1","listingStatus":"ON_SALE","askingPriceYuan":"9600000.01"}',CURRENT_TIMESTAMP);
 SQL
+fi
 if [[ "$mode" != --source-only ]]; then
     for migration in 20261210_marketing_trade_image_internal_confirmation 20261026_marketing_campaign_lifecycle \
         20261204_campaign_department_authority 20261208_marketing_publication_pre_review_right \
@@ -94,17 +104,23 @@ if [[ "$mode" != --source-only ]]; then
     done
     python3 "$p/packaged-converted-case-fixture.py" seed "$w" >> "$w/marketing.sql"
 fi
-for service in listing customer marketing; do
+schemas=(listing customer marketing)
+if "$live_sale"; then prepare_live_sale_databases; schemas+=(agent memory); fi
+for service in "${schemas[@]}"; do
     target="${service}db"
     "${java_local[@]}" -cp "$cp" org.h2.tools.RunScript -url "${!target}" -user sa -script "$w/$service.sql" >> "$logs/seed.log" 2>&1
 done
-read -r authport authrpc gwport gwrpc listingport listingrpc customerport customerrpc marketingport marketingrpc < <(python3 - <<'PY'
-import socket
-ss=[socket.socket(socket.AF_INET6 if i%2 else socket.AF_INET) for i in range(10)]
+read -r authport authrpc gwport gwrpc listingport listingrpc customerport customerrpc marketingport marketingrpc agentport agentrpc memoryport memoryrpc redisport spare < <(python3 - "$live_sale" <<'PY'
+import socket, sys
+ss=[socket.socket(socket.AF_INET6 if i%2 else socket.AF_INET) for i in range(16 if sys.argv[1] == "true" else 10)]
 for sock in ss:sock.bind(('::1' if sock.family==socket.AF_INET6 else '127.0.0.1',0))
 print(*(s.getsockname()[1] for s in ss))
 PY
 )
+for fragment in auth-redis auth-agent-trust auth-a2a listing-a2a marketing-a2a; do : > "$w/$fragment.yaml"; done
+if "$live_sale"; then start_live_sale_dependencies; prepare_live_sale_yaml; fi
+agent_audience=
+if "$live_sale"; then agent_audience=", agent-service"; fi
 cat > "$w/auth.yml" <<YML
 auth:
   authorization:
@@ -113,17 +129,20 @@ auth:
     response-key-id: auth-rehearsal
     private-key-file: $w/auth.pem
     response-public-key: $(cat "$w/auth.pub")
+$(cat "$w/auth-redis.yaml")
     trusted-callers:
+$(cat "$w/auth-agent-trust.yaml")
       gateway-rehearsal:
         service: gateway
         public-key: $(cat "$w/gateway.pub")
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
-        audiences: [listing-master-service, marketing-content-service, customer-service, auth-service]
+        audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience]
       listing-signing-rehearsal:
         service: listing-master-service
         public-key: $(cat "$w/listing.pub")
         operations: [CHECK_SIGNING_BROKER_PAIR, CHECK_SIGNING_REGISTRATION_PAIR]
         audiences: [listing-master-service]
+$(cat "$w/auth-a2a.yaml")
 YML
 "${java_local[@]}" -jar "$authjar" --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
@@ -171,6 +190,7 @@ a2a:
     private-key-file: $w/customer.pem
 YML
 cat > "$w/listing.yml" <<YML
+$(cat "$w/listing-a2a.yaml")
 listing:
   signing-review:
     approval-enabled: true
@@ -225,9 +245,13 @@ names(){
 }
 mapfile -t unused < <(names A2aBeaconRpcService AuthPermissionRpcService NotificationRpcService ListingMasterRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingComparisonReportVerifyRpcService ListingDirectActualViewingRpcService ListingInquiryVerifyRpcService)
 boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}"
-mapfile -t unused < <(names A2aBeaconRpcService RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService)
+beacon_override=()
+beacon_port=1
+if "$live_sale"; then beacon_port="$authrpc"; fi
+beacon_override=("-Dcom.bkanent.common.rpc.A2aBeaconRpcService=dubbo://[::1]:$beacon_port/com.bkanent.common.rpc.A2aBeaconRpcService?serialization=fastjson2ctor")
+mapfile -t unused < <(names RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService)
 name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
-boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" \
+boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" "${beacon_override[@]}" \
   "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.rpc.ListingSigningIdentityRpcService=dubbo://[::1]:$customerrpc/com.bkanent.common.rpc.ListingSigningIdentityRpcService?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
@@ -254,13 +278,14 @@ fi
 case_mq=false
 namesrv=
 topic=
-if [[ "$mode" == --case-mq ]]; then
+if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
     # 仅显式模式连接本轮新建的回环 Broker；默认用权模式无队列写入。
     source "$p/marketing-case-loopback-broker.sh"
     start_case_loopback_broker
     case_mq=true
 fi
 cat > "$w/marketing.yml" <<YML
+$(cat "$w/marketing-a2a.yaml")
 marketing:
   listing-read:
     key-id: marketing-rehearsal
@@ -290,10 +315,19 @@ a2a:
     key-id: marketing-rehearsal
     private-key-file: $w/gateway.pem
 YML
-mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService A2aBeaconRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
+mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
-boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" \
+boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" \
   "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}"
+agent_audience_yaml=
+agent_route_yaml=
+if "$live_sale"; then
+    boot_live_sale_agent_and_memory
+    agent_audience_yaml='      agent-service: agent-service'
+    agent_route_yaml="            - id: agent-service
+              uri: http://127.0.0.1:$agentport
+              predicates: [Path=/agent/**]"
+fi
 cat > "$w/gw.yml" <<YML
 gateway:
   authorization:
@@ -306,6 +340,7 @@ gateway:
       listing-master-service: listing-master-service
       customer-service: customer-service
       marketing-content-service: marketing-content-service
+$agent_audience_yaml
       auth-service: auth-service
   rate-limit:
     enabled: false
@@ -324,6 +359,7 @@ spring:
             - id: customer-service
               uri: http://127.0.0.1:$customerport
               predicates: [Path=/customers/**]
+$agent_route_yaml
             - id: auth-service
               uri: http://127.0.0.1:$authport
               predicates: [Path=/auth/**]
@@ -341,17 +377,21 @@ YML
    > "$logs/gateway.log" 2>&1 & pids+=($!)
 case_args=()
 [[ "$mode" == --source-only ]] || case_args=("$w/image-ref" "$w/case-result.json" "$mode")
+if "$live_sale"; then case_args+=("$agentport" "$w/save-result.json"); fi
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
 
 # 停止实际应用后独立重开临时库，读取原房源和同一笔签约、过户凭据。
 kill "${pids[@]}"
 for pid in "${pids[@]}"; do wait "$pid" || true; done
 pids=()
+if "$live_sale"; then
+    "${java_local[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" | tee -a "$logs/result.log"
+fi
 "${java_local[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" | tee -a "$logs/result.log"
 if [[ "$mode" != --source-only ]]; then
     "${java_local[@]}" -cp "$cp" "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" | tee -a "$logs/result.log"
 fi
-if [[ "$mode" == --case-mq ]]; then
+if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/case-result.json" > "$logs/mq-readback.log" 2>&1
     grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
 fi

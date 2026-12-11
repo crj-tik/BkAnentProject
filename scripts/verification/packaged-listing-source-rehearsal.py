@@ -10,8 +10,11 @@ import time
 import urllib.error
 import urllib.request
 
+from packaged_live_sale_probe import save
+
 gateway, listing, customer_rpc = map(int, sys.argv[1:4])
 marketing = int(sys.argv[5])
+live_sale = len(sys.argv) > 9
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -39,6 +42,8 @@ for _ in range(70):
         request("GET", "/listings/health", port=listing)
         request("GET", "/auth/health")
         request("GET", "/marketing/health", port=marketing)
+        if live_sale:
+            request("GET", "/agent/health", port=int(sys.argv[9]))
         break
     except (OSError, AssertionError):
         time.sleep(1)
@@ -113,6 +118,8 @@ assert new["listingVersion"] == "listing-v2"
 assert not request("POST", candidates, {"marketingUse": "COMPLETED_CASE"}, owner)["items"]
 print("REAL_LISTING_FOR_SALE_SOURCE_OK", ident, "row_versions=0/1/2", "old=" + old["listingVersion"],
       "current=" + new["listingVersion"], "price=9600000.01", flush=True)
+
+sale_origin = save(request, owner, foreign, new["listingRef"], sys.argv[10]) if live_sale else None
 
 # 只验证本人房源 v2 的协作邀请和当前参与人，不把邀请回执当成双方确认。
 buyer = login("pilot-buyer")
@@ -229,19 +236,20 @@ assert request("GET", draft_path + "/" + draft["draftId"], token=owner) == draft
 request("GET", draft_path + "/" + draft["draftId"], token=foreign, expected=403)
 print("PACKAGED_REAL_COMPLETED_CASE_DRAFT_OK", draft["draftId"], draft["contentDigest"], case["basisRef"], flush=True)
 
-origin = {"contentId": "mwd-11111111-0000-4000-a000-000000000001", "revision": 1, "contentHash": "a" * 64}
+origin = sale_origin or {"contentId": "mwd-11111111-0000-4000-a000-000000000001", "revision": 1, "contentHash": "a" * 64}
 conversion = {"requestId": "convert-original-sale-to-real-case", "origin": origin, "candidate": draft_input["candidate"]}
 request("POST", draft_path + "/from-sale", conversion, foreign, 403)
 request("POST", draft_path + "/from-sale", {**conversion, "origin": {**origin, "contentHash": "b" * 64}}, owner, 409)
 converted = request("POST", draft_path + "/from-sale", conversion, owner)
 assert converted["saleOrigin"] == origin and converted["draftId"] != draft["draftId"]
 assert converted["basisRef"] == case["basisRef"] and converted["publishable"] is False
-assert "合成旧在售私稿" not in converted["body"]
+assert "合成旧在售私稿" not in converted["body"] and "仅用于隔离测试的在售稿" not in converted["body"]
 assert request("POST", draft_path + "/from-sale", conversion, owner) == converted
 assert request("GET", draft_path + "/" + converted["draftId"], token=owner) == converted
 history = request("GET", draft_path + "/from-sale/" + origin["contentId"] + "/revisions/1/conversions?contentHash=" + origin["contentHash"], token=owner)
 assert len(history["items"]) == 1 and history["items"][0]["draftId"] == converted["draftId"]
-print("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK", converted["draftId"], origin["contentId"], flush=True)
+origin_marker = "PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK" if live_sale else "PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK"
+print(origin_marker, converted["draftId"], origin["contentId"], flush=True)
 
 
 if len(sys.argv) > 6:
@@ -293,7 +301,7 @@ if len(sys.argv) > 6:
           image["rightId"], final["decisionId"], flush=True)
 
     receipt = None
-    if sys.argv[8] == "--case-mq":
+    if sys.argv[8] in ("--case-mq", "--actual-sale-mq"):
         enqueue = "/marketing/publication/channels/7/trade-cases/enqueue"
         command = {"expectedBindingVersion": 1, "target": target, "requestId": "case-real-owner-explicit-confirm",
                    "decisionId": final["decisionId"]}

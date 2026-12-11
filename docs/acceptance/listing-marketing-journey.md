@@ -254,3 +254,9 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 `run-packaged-listing-source-rehearsal.sh --case-mq` 在同一条 Listing v2、合成历史在售稿与 Marketing 转换稿上联验。合成图片从回环 HTTPS 提供，实际 Marketing 生成“AI示意图”并冻结预览；去识别复核不足以发布，另由有该账号分派且不是作者的专项人逐项登记正文、图片许可和终审。错预览、未复核、无分派或本人终审失败。原经办人明确确认才接收 RocketMQ ACK 并返回 `ENQUEUED`；原请求重放同回执，换号或审核员发送均被拒。停服后查原稿、过户依据、冻结图文、两权、终审与原回执，并以独占测试 Broker 的唯一消息核对原键及最小载荷。
 
 这条链没有模拟 Listing 过户或使用占位终审代替业务接口，但原在售稿仍为历史夹具，图片原件与授权证明是合成材料；未验证从真实在售保存入口到入队的整条链，也未接 Studio 页面、目标 MySQL、小红书或真实渠道消费者。
+
+### 实际在售 SAVE 到同房成交入队
+
+`--actual-sale-mq` 模式移除历史原稿夹具：同一房源调价到 v2 后，通过实际 Gateway/Auth/Agent 的 `POST /agent/supervisor/marketing-draft-runs/{runId}/commands` 新建原在售私稿。真实 Auth 执行绑定和 Memory 会话归属通过后，由 Agent 经固定 HTTPS 调用实际 Listing 与 Marketing 的 A2A。重放同号返回同稿、他人读不到、同号换正文冲突。尝试读原结果不送审，停服后独立回读原会话、命令和唯一在售稿，并核对原稿引用及 9600000.01 元的同房快照。
+
+后续同一房源实际过户，实际转换引用上一步原在售稿 ID、修订及摘要，不导入历史稿；后续原经办人明确确认，数据库和实际隔离 RocketMQ 仅有一条原键投递。只在回环服务、H2、Redis 和合成权利材料验收，无 Studio 浏览器、真实图片服务、目标 MySQL 或外部实发。
