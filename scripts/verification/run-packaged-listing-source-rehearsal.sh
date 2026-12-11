@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mode="${1:---source-only}"
-[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
 [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
 root="$PWD"
 p="$root/scripts/verification"
+native_marketing=false
+if [[ "$mode" == --actual-sale-mq-mysql-marketing ]]; then
+    native_marketing=true
+    mode=--actual-sale-mq
+    source "$p/packaged-sale-native-mysql.sh"
+fi
 live_sale=false
 if [[ "$mode" == --actual-sale-mq ]]; then
     live_sale=true
@@ -18,14 +24,15 @@ mkdir -p "$logs" "$w/lib"
 pids=()
 stop() {
     local pid
-    for pid in "${pids[@]}" ${broker:-} ${ns:-}; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}" ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"
 }
 trap stop EXIT
 java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
-java_local=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1 "$java_bin")
+java_env=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1)
+java_local=("${java_env[@]}" "$java_bin")
 authjar="$root/auth-service/target/auth-service-1.0.0-SNAPSHOT.jar"
 (cd "$w/lib"; "$jar_bin" xf "$authjar" BOOT-INF/lib)
 cp="$w/lib/BOOT-INF/lib/*"
@@ -77,6 +84,11 @@ for m in 20261209_listing_signing_revision 20261209_listing_signing_cancellation
 done
 openssl rand -base64 32 > "$w/identity-hmac"
 marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
+: > "$w/marketing-db.yaml"
+if "$native_marketing"; then
+    start_sale_mysql
+    python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
+else
 for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_draft \
     20261209_marketing_trade_draft_sale_origin 20261204_marketing_draft_image_candidates \
     20261204_marketing_draft_image_selection 20261204_marketing_draft_image_library \
@@ -104,7 +116,9 @@ if [[ "$mode" != --source-only ]]; then
     done
     python3 "$p/packaged-converted-case-fixture.py" seed "$w" >> "$w/marketing.sql"
 fi
-schemas=(listing customer marketing)
+fi
+schemas=(listing customer)
+if ! "$native_marketing"; then schemas+=(marketing); fi
 if "$live_sale"; then prepare_live_sale_databases; schemas+=(agent memory); fi
 for service in "${schemas[@]}"; do
     target="${service}db"
@@ -147,7 +161,7 @@ YML
 "${java_local[@]}" -jar "$authjar" --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
   --spring.config.additional-location="file:$w/auth.yml" > "$logs/auth.log" 2>&1 & pids+=($!)
-base=(--server.address=127.0.0.1 --spring.sql.init.mode=never --spring.datasource.username=sa --spring.datasource.password=
+base=(--server.address=127.0.0.1 --spring.sql.init.mode=never
     --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false
     --spring.cloud.nacos.config.import-check.enabled=false --spring.cloud.service-registry.auto-registration.enabled=false
     --spring.autoconfigure.exclude=com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aRegistryAutoConfiguration,com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aDiscoveryAutoConfiguration
@@ -157,10 +171,12 @@ base=(--server.address=127.0.0.1 --spring.sql.init.mode=never --spring.datasourc
 boot(){
     local mod="$1" config="$2" envdb="$3" http="$4" rpc="$5"; shift 5
     local args=()
+    local defaults=(--spring.datasource.username=sa --spring.datasource.password=)
+    if "$native_marketing" && [[ "$config" == marketing ]]; then defaults=(--spring.config.additional-location="file:$w/marketing-db.yaml"); fi
     while [[ "${1:-}" == -D* ]]; do args+=("$1"); shift; done
     "${java_local[@]}" "${args[@]}" "-Dloader.path=${h2[0]}" \
       -cp "$root/$mod/target/$mod-1.0.0-SNAPSHOT.jar" org.springframework.boot.loader.launch.PropertiesLauncher \
-      "${base[@]}" --spring.config.location="file:$w/$config.yml" --spring.application.name="$mod" \
+      "${base[@]}" "${defaults[@]}" --spring.config.location="file:$w/$config.yml" --spring.application.name="$mod" \
       --server.port="$http" --dubbo.application.name="$mod" --dubbo.protocol.port="$rpc" --spring.datasource.url="$envdb" "$@" \
       > "$logs/$config.log" 2>&1 & pids+=($!)
 }
@@ -384,12 +400,17 @@ python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$cus
 kill "${pids[@]}"
 for pid in "${pids[@]}"; do wait "$pid" || true; done
 pids=()
-if "$live_sale"; then
-    "${java_local[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" | tee -a "$logs/result.log"
+ledger_java=("${java_local[@]}")
+if "$native_marketing"; then
+    restart_sale_mysql >> "$logs/result.log"
+    ledger_java=( "${java_env[@]}" BK_SALE_MYSQL_READ_PW="$marketing_read_pw" "$java_bin" )
 fi
-"${java_local[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" | tee -a "$logs/result.log"
+if "$live_sale"; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" | tee -a "$logs/result.log"
+fi
+"${ledger_java[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" | tee -a "$logs/result.log"
 if [[ "$mode" != --source-only ]]; then
-    "${java_local[@]}" -cp "$cp" "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" | tee -a "$logs/result.log"
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" | tee -a "$logs/result.log"
 fi
 if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/case-result.json" > "$logs/mq-readback.log" 2>&1

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# 仅首版主链的营销库使用原生 MySQL，其余业务库继续用 H2；只启动本轮新建回环实例。
+start_sale_mysql() {
+    mysql_base="$(realpath "${BK_CUTOVER_MYSQL_BASEDIR:?请提供已验签的 MySQL 目录}")"
+    mysql_aio="$(realpath "${BK_CUTOVER_LIBAIO_DIR:?请提供已验签的 libaio 目录}")"
+    [[ -r "$mysql_aio/libaio.so.1" ]]
+    mkdir -p "$w/mysql-home" "$w/mysql-data" "$w/mysql-bin"
+    mysql_env=(env -i PATH=/usr/bin:/bin HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio")
+    mysql_port="$(python3 - <<'PY'
+import socket
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
+)"
+    "${mysql_env[@]}" "$mysql_base/bin/mysqld" --no-defaults --version | grep -F 'Ver 8.4.11'
+    "${mysql_env[@]}" "$mysql_base/bin/mysqld" --no-defaults --initialize-insecure --basedir="$mysql_base" \
+        --datadir="$w/mysql-data" --innodb-use-native-aio=OFF --log-error="$logs/mysql-init.log"
+    mysql_root_pw="$(openssl rand -hex 32)"
+    marketing_pw="$(openssl rand -hex 32)"
+    marketing_read_pw="$(openssl rand -hex 32)"
+    cat > "$w/mysql-bootstrap.sql" <<SQL
+ALTER USER 'root'@'localhost' IDENTIFIED BY '$mysql_root_pw';
+CREATE USER 'root'@'127.0.0.1' IDENTIFIED BY '$mysql_root_pw';
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
+SQL
+    start_sale_mysql_daemon initial "--init-file=$w/mysql-bootstrap.sql"
+    rm -- "$w/mysql-bootstrap.sql"
+    cat > "$w/mysql-bin/mysql" <<'SH'
+#!/bin/bash
+set -euo pipefail
+exec "$BK_LOCAL_MYSQL_BIN" --no-defaults --protocol=TCP --host=127.0.0.1 --port="$BK_LOCAL_MYSQL_PORT" "$@"
+SH
+    chmod u+x "$w/mysql-bin/mysql"
+    # 先走真实受管清单（包含约束及触发器），不从 H2 改写 DDL。
+    env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio" \
+        BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$root" \
+        MYSQL_ROOT_PASSWORD="$mysql_root_pw" PLATFORM_OPERATIONS_DB_PASSWORD="$(openssl rand -hex 32)" \
+        PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD="$(openssl rand -hex 32)" \
+        bash "$root/scripts/deploy/run-init-manifest.sh" --mode fresh > "$logs/mysql-migrations.log" 2>&1
+    diff -u <(awk -F '\t' '$1 ~ /^[0-9]+$/ {print $3}' "$root/docker/mysql/init-manifest.tsv" | LC_ALL=C sort) \
+      <(sed -nE 's/^Verified (retired migration |previously applied )?([a-z0-9-]+)$/\2/p' "$logs/mysql-migrations.log" | LC_ALL=C sort)
+    echo "PACKAGED_SALE_MYSQL_MANIFEST_OK $(awk -F '\t' '$1 ~ /^[0-9]+$/ {n++} END{print n}' "$root/docker/mysql/init-manifest.tsv")"
+    sale_mysql_root <<SQL
+CREATE USER 'bk_sale_app'@'127.0.0.1' IDENTIFIED BY '$marketing_pw';
+CREATE USER 'bk_sale_reader'@'127.0.0.1' IDENTIFIED BY '$marketing_read_pw';
+GRANT SELECT, INSERT, UPDATE, DELETE ON bk_marketing.* TO 'bk_sale_app'@'127.0.0.1';
+GRANT SELECT ON bk_marketing.* TO 'bk_sale_reader'@'127.0.0.1';
+SQL
+    marketingdb="jdbc:mysql://127.0.0.1:$mysql_port/bk_marketing?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
+    printf 'spring:\n  datasource:\n    username: bk_sale_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' "$marketing_pw" > "$w/marketing-db.yaml"
+}
+
+sale_mysql_root() {
+    "${mysql_env[@]}" MYSQL_PWD="$mysql_root_pw" "$mysql_base/bin/mysql" --no-defaults --protocol=TCP \
+        --host=127.0.0.1 --port="$mysql_port" -uroot --batch --skip-column-names --default-character-set=utf8mb4 "$@"
+}
+
+start_sale_mysql_daemon() {
+    local phase="$1" i
+    shift
+    "${mysql_env[@]}" "$mysql_base/bin/mysqld" --no-defaults --basedir="$mysql_base" --datadir="$w/mysql-data" --socket= \
+        --pid-file="$w/sale-mysql.pid" --port="$mysql_port" --bind-address=127.0.0.1 --skip-name-resolve --mysqlx=OFF \
+        --local-infile=OFF --innodb-use-native-aio=OFF --innodb-flush-log-at-trx-commit=1 --skip-log-bin \
+        --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --default-time-zone='+00:00' \
+        --log-error="$logs/mysql-$phase.log" "$@" > "$logs/mysql-console-$phase.log" 2>&1 & sale_mysql_pid=$!
+    for ((i=0; i<60; i++)); do
+        kill -0 "$sale_mysql_pid" || return 1
+        if [[ -s "$w/sale-mysql.pid" && "$(cat "$w/sale-mysql.pid")" == "$sale_mysql_pid" ]] \
+            && [[ "$(sale_mysql_root -e 'SELECT @@port' 2>/dev/null)" == "$mysql_port" ]]; then
+            return 0
+        fi
+        sleep .5
+    done
+    return 1
+}
+
+restart_sale_mysql() {
+    "${mysql_env[@]}" MYSQL_PWD="$mysql_root_pw" "$mysql_base/bin/mysqladmin" --no-defaults --protocol=TCP \
+        --host=127.0.0.1 --port="$mysql_port" -uroot shutdown
+    wait "$sale_mysql_pid"
+    sale_mysql_pid=
+    start_sale_mysql_daemon restarted
+    echo "PACKAGED_SALE_MYSQL_RESTARTED"
+}

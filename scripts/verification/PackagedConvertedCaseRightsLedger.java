@@ -6,7 +6,9 @@ import java.sql.DriverManager;
 class PackagedConvertedCaseRightsLedger {
     public static void main(String[] args) throws Exception {
         var expected = new ObjectMapper().readTree(Path.of(args[1]).toFile());
-        try (var db = DriverManager.getConnection(args[0], "sa", "")) {
+        try (var db = DriverManager.getConnection(args[0],
+                args[0].startsWith("jdbc:mysql:") ? "bk_sale_reader" : "sa",
+                args[0].startsWith("jdbc:mysql:") ? System.getenv("BK_SALE_MYSQL_READ_PW") : "")) {
             db.setReadOnly(true);
             exact(db, 1, "SELECT COUNT(*) FROM marketing_case_body_right");
             exact(db, 1, "SELECT COUNT(*) FROM marketing_publication_right");

@@ -54,7 +54,9 @@ class PackagedSavedSaleLedger {
     }
 
     private static Connection open(String url) throws SQLException {
-        var db = DriverManager.getConnection(url, "sa", "");
+        var db = DriverManager.getConnection(url,
+                url.startsWith("jdbc:mysql:") ? "bk_sale_reader" : "sa",
+                url.startsWith("jdbc:mysql:") ? System.getenv("BK_SALE_MYSQL_READ_PW") : "");
         db.setReadOnly(true);
         return db;
     }

@@ -40,7 +40,9 @@ class PackagedListingSourceLedger {
         }
         var draft = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_COMPLETED_CASE_DRAFT_OK "))
                 .findFirst().orElseThrow().split(" ");
-        try (var db = DriverManager.getConnection(args[2], "sa", "")) {
+        try (var db = DriverManager.getConnection(args[2],
+                args[2].startsWith("jdbc:mysql:") ? "bk_sale_reader" : "sa",
+                args[2].startsWith("jdbc:mysql:") ? System.getenv("BK_SALE_MYSQL_READ_PW") : "")) {
             db.setReadOnly(true);
             // 错版本和跨账号均不能多写；只有一份原案私稿，未声称在售来路。
             exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_draft");

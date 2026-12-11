@@ -260,3 +260,9 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 `--actual-sale-mq` 模式移除历史原稿夹具：同一房源调价到 v2 后，通过实际 Gateway/Auth/Agent 的 `POST /agent/supervisor/marketing-draft-runs/{runId}/commands` 新建原在售私稿。真实 Auth 执行绑定和 Memory 会话归属通过后，由 Agent 经固定 HTTPS 调用实际 Listing 与 Marketing 的 A2A。重放同号返回同稿、他人读不到、同号换正文冲突。尝试读原结果不送审，停服后独立回读原会话、命令和唯一在售稿，并核对原稿引用及 9600000.01 元的同房快照。
 
 后续同一房源实际过户，实际转换引用上一步原在售稿 ID、修订及摘要，不导入历史稿；后续原经办人明确确认，数据库和实际隔离 RocketMQ 仅有一条原键投递。只在回环服务、H2、Redis 和合成权利材料验收，无 Studio 浏览器、真实图片服务、目标 MySQL 或外部实发。
+
+#### 同一主链切换到原生营销库
+
+`bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-marketing` 复用实际在售 SAVE 至成交入队的入口、服务和断言。沿用 Redis、RocketMQ、JDK 与中文字体要求，另提供已验签的 MySQL 8.4.11 解包目录 `BK_CUTOVER_MYSQL_BASEDIR` 和 `BK_CUTOVER_LIBAIO_DIR`，参见[原生 MySQL 切换演练](listing-marketing-cutover.md#mysql-8411-原生历史库与制品回退)。
+
+本模式只把 Marketing 数据源换成新建的回环 MySQL：从受管清单初始化，不导入原在售稿。应用账号只操作营销库；提交和入队后，先停止应用并重启同一个 MySQL 实例，再由独立只读账号核对原稿、原过户转换、图文用权、终审和回执，Broker 仍按原键只读回一条。Auth、Customer、Listing、Agent 和 Memory 测试库仍用 H2。这不代替旧库升级、目标环境或 Studio 验收，也未接小红书。
