@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mode="${1:---source-only}"
-[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business || "$mode" == --actual-sale-mq-mysql-auth ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
 [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
@@ -10,7 +10,9 @@ p="$root/scripts/verification"
 native_marketing=false
 native_listing=false
 native_customer=false
-if [[ "$mode" == --actual-sale-mq-mysql-business ]]; then native_customer=true; fi
+native_auth=false
+if [[ "$mode" == --actual-sale-mq-mysql-auth ]]; then native_auth=true; fi
+if [[ "$mode" == --actual-sale-mq-mysql-business ]] || "$native_auth"; then native_customer=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-listing-marketing ]] || "$native_customer"; then native_listing=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-marketing ]] || "$native_listing"; then
     native_marketing=true
@@ -57,7 +59,6 @@ auth_fixture=listing-source
 [[ "$mode" == --source-only ]] || auth_fixture=listing-source-case
 auth_args=()
 if "$native_customer"; then auth_args=(customer-identity-updates); fi
-"${java_local[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" "${auth_args[@]}" > "$logs/seed.log" 2>&1
 if "$live_sale"; then prepare_live_sale_schema; fi
 # 受管 DDL 仅投影 H2 集成验收所需的表；不会执行 MySQL 触发器或改线上库。
 cp "$p/packaged-listing-fixtures/listing-h2.sql" "$w/listing.sql"
@@ -123,6 +124,9 @@ if [[ "$mode" != --source-only ]]; then
     python3 "$p/packaged-converted-case-fixture.py" seed "$w" >> "$w/marketing.sql"
 fi
 fi
+seed_java=("${java_local[@]}")
+if "$native_auth"; then seed_java=("${java_env[@]}" BK_SALE_AUTH_APP_PW="$auth_app_pw" "$java_bin"); fi
+"${seed_java[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" "${auth_args[@]}" > "$logs/seed.log" 2>&1
 schemas=()
 if ! "$native_customer"; then schemas+=(customer); fi
 if ! "$native_listing"; then schemas+=(listing); fi
@@ -166,9 +170,11 @@ $(cat "$w/auth-agent-trust.yaml")
         audiences: [listing-master-service]
 $(cat "$w/auth-a2a.yaml")
 YML
+auth_configs="file:$w/auth.yml"
+if "$native_auth"; then auth_configs+=",file:$w/auth-db.yaml"; fi
 "${java_local[@]}" -jar "$authjar" --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
-  --spring.config.additional-location="file:$w/auth.yml" > "$logs/auth.log" 2>&1 & pids+=($!)
+  --spring.config.additional-location="$auth_configs" > "$logs/auth.log" 2>&1 & pids+=($!)
 base=(--server.address=127.0.0.1 --spring.sql.init.mode=never
     --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false
     --spring.cloud.nacos.config.import-check.enabled=false --spring.cloud.service-registry.auto-registration.enabled=false
@@ -404,6 +410,7 @@ case_args=()
 [[ "$mode" == --source-only ]] || case_args=("$w/image-ref" "$w/case-result.json" "$mode")
 if "$live_sale"; then case_args+=("$agentport" "$w/save-result.json"); fi
 if "$native_customer"; then case_args+=("$w/customer-result.json"); fi
+if "$native_auth"; then case_args+=("$w/auth-result.json" "$authport"); fi
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
 
 # 停止实际应用后独立重开临时库，读取原房源和同一笔签约、过户凭据。
@@ -414,10 +421,14 @@ ledger_java=("${java_local[@]}")
 if "$native_marketing"; then
     restart_sale_mysql >> "$logs/result.log"
     ledger_java=( "${java_env[@]}" BK_SALE_MYSQL_READ_PW="$marketing_read_pw"
-        BK_SALE_LISTING_MYSQL_READ_PW="${listing_read_pw:-}" BK_SALE_CUSTOMER_MYSQL_READ_PW="${customer_read_pw:-}" "$java_bin" )
+        BK_SALE_LISTING_MYSQL_READ_PW="${listing_read_pw:-}" BK_SALE_CUSTOMER_MYSQL_READ_PW="${customer_read_pw:-}"
+        BK_SALE_AUTH_MYSQL_READ_PW="${auth_read_pw:-}" "$java_bin" )
 fi
 if "$live_sale"; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" | tee -a "$logs/result.log"
+fi
+if "$native_auth"; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedNativeAuthLedger.java" "$db" "$w/auth-result.json" | tee -a "$logs/result.log"
 fi
 if "$native_customer"; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedCustomerIdentityLedger.java" "$customerdb" "$listingdb" "$w/customer-result.json" | tee -a "$logs/result.log"

@@ -18,7 +18,7 @@ live_sale = len(sys.argv) > 9
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-def request(method, path, data=None, token=None, expected=200, port=gateway):
+def request(method, path, data=None, token=None, expected=200, port=gateway, raw=False):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -28,10 +28,16 @@ def request(method, path, data=None, token=None, expected=200, port=gateway):
         with opener.open(req, timeout=8) as response:
             status, reply = response.status, json.load(response)
     except urllib.error.HTTPError as error:
-        status, reply = error.code, json.load(error)
+        status = error.code
+        try:
+            reply = json.load(error)
+        except (json.JSONDecodeError, UnicodeError):
+            reply = {"code": "NON_JSON_HTTP_ERROR"}
     assert status == expected, (path, method, status, reply.get("code"), reply.get("message"))
     if expected != 200:
         return reply.get("code")
+    if raw:
+        return reply
     assert reply.get("success") is True, (path, method, reply.get("code"), reply.get("message"))
     return reply.get("data")
 
@@ -339,3 +345,22 @@ if len(sys.argv) > 6:
     pathlib.Path(sys.argv[7]).write_text(json.dumps({**target, "body": body["rightId"], "image": image["rightId"],
         "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
         "queueReceipt": receipt}))
+
+    if len(sys.argv) > 12:
+        # Auth 管理入口自行验证管理员会话。隔离直连避开已知的网关宽授权头问题，
+        # 旧会话的实际营销请求仍必须经同一 Gateway 签发并被拒绝。
+        admin = login("pilot-admin")
+        before = request("GET", "/auth/me", token=rights)
+        grants = "/auth/authorization/users/108/roles"
+        admin_port = int(sys.argv[13])
+        request("PUT", grants, {"grants": []}, owner, 403, port=admin_port, raw=True)
+        mutation = request("PUT", grants, {"grants": []}, admin, port=admin_port, raw=True)
+        assert mutation["eventId"]
+        after = request("GET", "/auth/me", token=rights)
+        assert after["permissionRevision"] > before["permissionRevision"]
+        assert after["credentialEpoch"] == before["credentialEpoch"]
+        request("POST", rights_path + "final", final_command, rights, 403)
+        pathlib.Path(sys.argv[12]).write_text(json.dumps({
+            "eventId": mutation["eventId"], "permissionRevision": after["permissionRevision"],
+            "credentialEpoch": after["credentialEpoch"]}))
+        print("PACKAGED_NATIVE_AUTH_REVOKED_EXISTING_SESSION_OK", flush=True)

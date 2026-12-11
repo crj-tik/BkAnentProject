@@ -80,6 +80,18 @@ SQL
         customerdb="jdbc:mysql://127.0.0.1:$mysql_port/bk_customer?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
         printf 'spring:\n  datasource:\n    username: bk_sale_customer_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' "$customer_pw" > "$w/customer-db.yaml"
     fi
+    if "$native_auth"; then
+        auth_app_pw="$(openssl rand -hex 32)"
+        auth_read_pw="$(openssl rand -hex 32)"
+        sale_mysql_root <<SQL
+CREATE USER 'bk_sale_auth_app'@'127.0.0.1' IDENTIFIED BY '$auth_app_pw';
+CREATE USER 'bk_sale_auth_reader'@'127.0.0.1' IDENTIFIED BY '$auth_read_pw';
+GRANT SELECT, INSERT, UPDATE, DELETE ON bk_auth.* TO 'bk_sale_auth_app'@'127.0.0.1';
+GRANT SELECT ON bk_auth.* TO 'bk_sale_auth_reader'@'127.0.0.1';
+SQL
+        db="jdbc:mysql://127.0.0.1:$mysql_port/bk_auth?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
+        printf 'spring:\n  datasource:\n    username: bk_sale_auth_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' "$auth_app_pw" > "$w/auth-db.yaml"
+    fi
 }
 
 sale_mysql_root() {
