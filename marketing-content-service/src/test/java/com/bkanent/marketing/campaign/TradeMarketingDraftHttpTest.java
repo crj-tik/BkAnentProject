@@ -1825,11 +1825,19 @@ class TradeMarketingDraftHttpTest {
         assertEquals(1, count("marketing_case_final_approval"));
         rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("requestId", "duplicate-with-new-id"), 409);
         preparation.put("decisionId", decision.path("decisionId").asText());
+        boolean checkInventory = gateway == null && extended && !useLogin && !useResend;
+        var originalInventory = checkInventory ? checkUnconfirmedCaseInventory(owner, packet, decision) : null;
         var prepared = gateway == null ? saved(caseSigned(HttpMethod.POST, CASE_PREP, preparation.toString(), owner, PUBLISH, DEPARTMENT))
                 : gateway.ok("POST", CASE_PREP, preparation.toString(), "case-owner-publish");
         assertEquals("PREPARATION_VERIFIED", prepared.path("status").asText());
         assertEquals(decision.path("decisionId"), prepared.path("decisionId"));
         assertFalse(prepared.path("publishable").asBoolean(true));
+        if (checkInventory) {
+            try (var scope = caseInventoryScope(owner, DEPARTMENT)) {
+                assertEquals(originalInventory, publicationInventory.unconfirmedCases(7, "", 10));
+            }
+            assertEquals(0, count("marketing_publication_delivery_attempt"));
+        }
         String bodyId = bodyRight.path("rightId").asText();
         var first = preparation.deepCopy().put("requestId", "first-case-send").put("confirmFirstSend", true);
         var firstDeliveries = checkCaseFirstSend(first, owner, extended, gateway, useLogin, useResend);
@@ -1928,6 +1936,32 @@ class TradeMarketingDraftHttpTest {
                 "已冻结案例的渠道素材授权与撤回不再读取房源或过户材料");
     }
 
+    private PublicationVerificationQuery.CasePage checkUnconfirmedCaseInventory(String owner, JsonNode packet,
+            JsonNode decision) {
+        try (var scope = caseInventoryScope(owner, DEPARTMENT)) {
+            var page = publicationInventory.unconfirmedCases(7, "", 10);
+            assertEquals(1, page.items().size());
+            var item = page.items().get(0);
+            assertEquals(decision.path("decisionId").asText(), item.decisionId());
+            assertEquals(packet.path("draftId").asText(), item.draftId());
+            assertEquals(packet.path("packetId").asText(), item.packetId());
+            assertEquals(packet.path("revision").asLong(), item.revision());
+            assertEquals(packet.path("previewSha256").asText(), item.previewHash());
+            assertEquals("FINAL_APPROVAL_RECHECK_REQUIRED", item.status());
+            assertTrue(publicationInventory.unconfirmedCases(8, "", 10).items().isEmpty());
+            assertTrue(publicationInventory.unconfirmedCases(7, item.decisionId(), 10).items().isEmpty());
+            // 台账摘要损坏必须显式阻断盘点，不能静默漏掉这份案例。
+            jdbc.update("UPDATE marketing_case_final_approval SET preview_hash=? WHERE decision_id=?",
+                    "a".repeat(64), item.decisionId());
+            assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
+                    assertThrows(AuthzException.class, () -> publicationInventory.unconfirmedCases(7, "", 10)).code());
+            jdbc.update("UPDATE marketing_case_final_approval SET preview_hash=? WHERE decision_id=?",
+                    item.previewHash(), item.decisionId());
+            assertEquals(page, publicationInventory.unconfirmedCases(7, "", 10));
+            return page;
+        }
+    }
+
     private void checkCaseMqUnknown(com.fasterxml.jackson.databind.node.ObjectNode first, String owner) throws Exception {
         var invocations = new AtomicInteger();
         caseProbes.addBean("unknownCaseMq", new RocketMqPublicationQueue(null, null, json, java.time.Clock.systemUTC(),
@@ -1951,6 +1985,7 @@ class TradeMarketingDraftHttpTest {
         casePreparation(CASE_MQ, command.deepCopy().put("requestId", "attempt-to-bypass"), owner, 409);
         var rowsBefore = jdbc.queryForList("SELECT * FROM marketing_publication_delivery_attempt");
         try (var scope = caseInventoryScope(owner, DEPARTMENT)) {
+            assertTrue(publicationInventory.unconfirmedCases(7, "", 10).items().isEmpty());
             var page = publicationInventory.unresolvedQueue(7, "", 10);
             assertEquals(1, page.items().size());
             var item = page.items().get(0);

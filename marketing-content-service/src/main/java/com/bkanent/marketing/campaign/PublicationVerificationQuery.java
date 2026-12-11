@@ -7,6 +7,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.List;
 
 import static com.bkanent.marketing.campaign.CampaignAuthorizationService.PLAN_CONFIRM;
@@ -66,6 +67,37 @@ public class PublicationVerificationQuery {
     record QueueItem(String queueMessageKey, String receiptId, long attemptVersion, String planId,
                      long planVersion, String contentId, long contentRevision, String status) { }
     record QueuePage(List<QueueItem> items, String nextAfter) { }
+
+    // 案例的预检不建计划；此读面给终审与原稿头的引用，不会把终审当成有效用权或明确确认。
+    CasePage unconfirmedCases(long accountId, String after, int limit) {
+        var scope = scope(accountId, after, limit);
+        try {
+            var channel = scope.channel();
+            var rows = history.unconfirmedCases(scope.actor(), scope.department(), channel.accountId(),
+                    channel.version(), after, limit + 1);
+            var items = rows.stream().limit(limit).map(row -> {
+                if (!matchesHash(row.previewHash(), row.packetHash()) || !matchesHash(row.bodyHash(), row.revisionHash())
+                        || row.frozenHash() == null || !row.frozenHash().matches("[a-f0-9]{64}")) {
+                    // 终审与冻结稿不一致不是「没有未结项」；明确阻断这一页，避免悄悄漏项。
+                    throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                }
+                return new CaseItem(row.decisionId(), row.draftId(), row.revision(), row.packetId(), row.previewHash(),
+                        row.frozenHash(), "FINAL_APPROVAL_RECHECK_REQUIRED");
+            }).toList();
+            if (!scope.equals(scope(accountId, after, limit))) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            return new CasePage(items, rows.size() > limit ? rows.get(limit - 1).decisionId() : null);
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private static boolean matchesHash(String expected, byte[] digest) {
+        return digest != null && digest.length == 32 && HexFormat.of().formatHex(digest).equals(expected);
+    }
+
+    record CaseItem(String decisionId, String draftId, long revision, String packetId, String previewHash,
+                    String frozenHash, String status) { }
+    record CasePage(List<CaseItem> items, String nextAfter) { }
 
     private ReadScope scope(long accountId, String after, int limit) {
         AuthzRequestScope.requireOperation(PLAN_CONFIRM);

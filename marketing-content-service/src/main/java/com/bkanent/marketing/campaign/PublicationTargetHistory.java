@@ -72,6 +72,39 @@ class PublicationTargetHistory {
     record QueueUnresolved(String attemptId, String receiptId, long attemptVersion, String planId,
                            long planVersion, String contentId, long contentRevision) { }
 
+    List<UnconfirmedCase> unconfirmedCases(long actor, long department, long account, long binding, String after, int limit) {
+        // 只读当前稿头对应的终审元数据：近期再次终审不另计一份案例，旧稿仍保留历史。
+        // 队列按同账号和稿件持久占用；包括未知在内的已有尝试不能回到「未确认」。
+        return jdbc.query("""
+                SELECT f.decision_id,f.draft_id,f.revision,f.packet_id,f.preview_hash,f.body_hash,f.frozen_hash,
+                       p.preview_hash,v.content_digest
+                FROM marketing_case_final_approval f
+                JOIN marketing_department_channel c ON c.account_id=f.account_id AND c.binding_version=f.binding_version
+                JOIN marketing_trade_draft d ON d.draft_id=f.draft_id AND d.actor_user_id=f.owner_user_id
+                    AND d.current_revision=f.revision AND d.marketing_use='COMPLETED_CASE'
+                JOIN marketing_trade_draft_revision v ON v.draft_id=d.draft_id AND v.actor_user_id=f.owner_user_id
+                    AND v.revision=f.revision AND v.marketing_use='COMPLETED_CASE' AND v.basis_ref=f.basis_ref
+                JOIN marketing_trade_image_review_packet p ON p.packet_id=f.packet_id AND p.draft_id=f.draft_id
+                    AND p.actor_user_id=f.owner_user_id AND p.revision=f.revision
+                WHERE f.owner_user_id=? AND c.department_id=? AND c.active=1 AND f.account_id=? AND f.binding_version=?
+                  AND f.reviewer_user_id<>f.owner_user_id AND f.decision_id>?
+                  AND NOT EXISTS (SELECT 1 FROM marketing_case_final_approval newer
+                      WHERE newer.draft_id=f.draft_id AND newer.packet_id=f.packet_id AND newer.revision=f.revision
+                         AND newer.owner_user_id=f.owner_user_id AND newer.account_id=f.account_id
+                         AND newer.binding_version=f.binding_version AND newer.reviewer_user_id<>f.owner_user_id
+                         AND (newer.approved_at>f.approved_at OR newer.approved_at=f.approved_at
+                              AND newer.decision_id>f.decision_id))
+                  AND NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_attempt a
+                      WHERE a.platform=? AND a.account_id=f.account_id AND a.content_id=f.draft_id)
+                ORDER BY f.decision_id LIMIT ?
+                """, (rs, row) -> new UnconfirmedCase(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getString(4),
+                rs.getString(5), rs.getString(6), rs.getString(7), rs.getBytes(8), rs.getBytes(9)),
+                actor, department, account, binding, after, VerifiedPublicationPort.Queue.LEDGER_PLATFORM, limit);
+    }
+
+    record UnconfirmedCase(String decisionId, String draftId, long revision, String packetId, String previewHash,
+                           String bodyHash, String frozenHash, byte[] packetHash, byte[] revisionHash) { }
+
     List<UnlinkedCorrection> unlinkedNotPublished(long actor, long department, long account, long binding,
                                                  String after, int limit) {
         // 与实际投递按同稿、渠道、账号跨版本查历史；其他经办人的结果只用于排除，不对外返回。
