@@ -3028,3 +3028,11 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 **现象**：图库已明确发布新版，旧审核预览已不可读，但旧审批按钮仍会在写入人工决定后返回 `WAITING_DOMAIN` 请求房源复核。房源回调最终不会生成审批，却不应让已经失效的决定进入续办。
 
 **处理**：锁住待审稿后，在写审核决定前核验整组图的当前发布版和现行可读权。旧版或不可读时退出现待审，返回 `DRAFT_IMAGE_SELECTION_CHANGED`，不记审核决定、不请求房源复核；精确重放保持同一拒绝。决定早于升版的在途回调仍受原最终校验保护。只影响普通图文待审；历史审批和独立用权路径不改。关联 LR-360、LR-354、营销 3.9。
+
+## KI-373 [OPEN·后端·P1] 营销交接当前渠道盘点漏掉 MQ 未结发布
+
+**发现日期与依据**：2026-12-11。对照 `PublicationWaitingQuery#candidateSql` 与 `PublicationTargetHistory#unverified/unlinkedNotPublished` 的固定旧渠道过滤，以及 `VerifiedPublicationPort.Queue.LEDGER_PLATFORM`、`DepartmentPublicationWorkflow`、`CasePublicationQueueWorkflow` 的 MQ 持久记录与回执语义。两者并非同一渠道标识；旧通道视图不能覆盖首版 MQ。
+
+**影响**：现有待发布、待核实页即使为空，也不能证明该经办人没有待确认的 MQ 计划或 Broker 回执未知的尝试。未改投递保护、不影响显式确认成功的既有 MQ 发送链，仅阻挡将此读面作为完整交接来源。
+
+**待处理**：以确切计划、图版和队列尝试版本建立独立只读盘点，保留原键与原状态，区分已入队、待确认及结果未知。分别验证在售与案例、跨账号拒绝、未知不消失及已入队不列为待办；与旧通道分明，不触发投递、不补投、不将入队当成外部发布。之后再接全库快照、逐项签收和办结复核。关联营销 4.7、LR-355/358/361。
