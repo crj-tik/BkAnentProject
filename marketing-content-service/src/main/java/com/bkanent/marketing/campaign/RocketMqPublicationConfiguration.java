@@ -28,6 +28,11 @@ class RocketMqPublicationConfiguration {
     }
 
     @Bean
+    CasePublicationQueueWorkflow.RightsVerifier registeredCaseRightsVerifier(DepartmentPublicationAuthority authority) {
+        return authority::verifyRegisteredCaseRights;
+    }
+
+    @Bean
     RocketMqPublicationQueue rocketMqPublicationQueue(DefaultMQProducer publicationMqProducer,
             ApprovedPublicationContent approved, ReviewedImageArtifacts artifacts, ObjectMapper json,
             @Value("${marketing.campaign.publication-mq.topic:bk-marketing-publication-request}") String topic) {

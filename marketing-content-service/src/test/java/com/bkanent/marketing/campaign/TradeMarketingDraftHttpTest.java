@@ -96,6 +96,7 @@ class TradeMarketingDraftHttpTest {
     private static final List<String> RIGHT_REVIEW = List.of("marketing.campaign.rights.review");
     private static final List<String> PUBLISH = List.of(CampaignAuthorizationService.PLAN_CONFIRM);
     private org.springframework.transaction.support.TransactionTemplate caseTransactions;
+    private CasePublicationQueueWorkflow.RightsVerifier registeredCaseRights;
 
 
     private final org.springframework.beans.factory.support.StaticListableBeanFactory caseProbes =
@@ -146,6 +147,7 @@ class TradeMarketingDraftHttpTest {
         rightsProxy.addAdvice(new org.springframework.transaction.interceptor.TransactionInterceptor(manager,
                 new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()));
         var publication = (DepartmentPublicationAuthority) rightsProxy.getProxy();
+        registeredCaseRights = new RocketMqPublicationConfiguration().registeredCaseRightsVerifier(publication);
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
                 imageService, findingService, json),
                 new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)),
@@ -1780,6 +1782,8 @@ class TradeMarketingDraftHttpTest {
         preparation.set("target", target);
         casePreparation(CASE_PREP, preparation, owner, 403);
         rejectCaseFinal(CASE_FINAL, finalRequest, 403);
+        mvc.perform(caseSigned(HttpMethod.POST, CASE_BODY, body.toString(), owner, RIGHT_REVIEW, DEPARTMENT))
+                .andExpect(status().isForbidden());
         var bodyRight = gateway == null ? saved(caseSigned(HttpMethod.POST, CASE_BODY, body.toString(), "777", RIGHT_REVIEW, DEPARTMENT))
                 : gateway.ok("POST", CASE_BODY, body.toString(), "case-rights-reviewer");
         assertEquals("RIGHT_RECORDED", bodyRight.path("status").asText());
@@ -1895,6 +1899,10 @@ class TradeMarketingDraftHttpTest {
                 .put("decisionId", nextDecision.path("decisionId").asText());
         if (gateway == null) casePreparation(CASE_FIRST, nextFirst, owner, 403);
         else gateway.expect("POST", CASE_FIRST, nextFirst.toString(), "case-owner-publish", 403);
+        if (gateway != null && Boolean.getBoolean("tradeCaseMqRehearsal")) {
+            gateway.expect("POST", CASE_MQ, nextFirst.toString(), "case-owner-publish", 403);
+            assertEquals(1, count("marketing_publication_delivery_attempt"));
+        }
         if (useResend) {
             String originalAttempt = jdbc.queryForObject("SELECT attempt_id FROM marketing_case_first_send_simulation",
                     String.class);
@@ -1925,10 +1933,7 @@ class TradeMarketingDraftHttpTest {
                     invocations.incrementAndGet();
                     return null;
                 }));
-        caseProbes.addBean("unknownCaseTrustedVerifier", (CasePublicationQueueWorkflow.RightsVerifier) identity -> {
-            long now = Instant.now().getEpochSecond();
-            return new CaseFirstSendWorkflow.Verification(identity, true, true, now, now + 20);
-        });
+        caseProbes.addBean("registeredCaseRightsVerifier", registeredCaseRights);
         var command = first.deepCopy().put("requestId", "case-mq-lost-ack");
         JsonNode previous = null;
         for (int n = 0; n < 2; n++) {
@@ -1971,17 +1976,16 @@ class TradeMarketingDraftHttpTest {
                 return producer.send(message, timeout);
             }));
             var command = first.deepCopy().put("requestId", "case-mq-confirm");
-            // 有终审而无可信核验来源，仍不得入队。
+            // 无核验器或关闭配置时仍禁止入队，不沿用隔离首发探针。
             casePreparation(CASE_MQ, command, owner, 503);
-            caseProbes.addBean("trustedCaseMqTestVerifier", (CasePublicationQueueWorkflow.RightsVerifier) identity -> {
+            caseProbes.addBean("registeredCaseRightsVerifier", (CasePublicationQueueWorkflow.RightsVerifier) identity -> {
                 assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
                 if ("DENY".equals(mode.get())) throw new IllegalStateException("test-only provider unavailable");
                 if ("REVOKE".equals(mode.get())) {
                     jdbc.update("UPDATE marketing_case_body_right SET revoked_at=CURRENT_TIMESTAMP(6),revoked_by=777 WHERE right_id=?",
                             identity.bodyRightId());
                 }
-                long now = Instant.now().getEpochSecond();
-                return new CaseFirstSendWorkflow.Verification(identity, true, true, now, now + 20);
+                return registeredCaseRights.verify(identity);
             });
             casePreparation(CASE_MQ, command.deepCopy().put("confirmFirstSend", false), owner, 400);
             casePreparation(CASE_MQ.replace("/7/", "/8/"), command, owner, 403);

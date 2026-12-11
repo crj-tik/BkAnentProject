@@ -299,6 +299,23 @@ public class DepartmentPublicationAuthority {
         return new CasePreparationReceipt(request.decisionId(), "PREPARATION_VERIFIED", false);
     }
 
+    @Transactional
+    public CaseFirstSendWorkflow.Verification verifyRegisteredCaseRights(CaseDispatchIdentity candidate) {
+        if (candidate == null) throw forbidden();
+        uuid(candidate.decisionId());
+        var frozen = readCasePreparationProof(candidate.decisionId(), false);
+        if (frozen == null) throw forbidden();
+        // 站内独立审核员登记的两份现行许可才是核验依据；引用本身不授予发布权。
+        var target = new CaseImageTarget(frozen.draft(), frozen.packet(), frozen.revision(), frozen.previewHash());
+        var current = lockApprovedCaseQueueTarget(candidate.accountId(),
+                new CasePreparationRequest(candidate.bindingVersion(), candidate.decisionId(), target));
+        if (!candidate.equals(current.identity())) throw forbidden();
+        long now = Instant.now().getEpochSecond();
+        long expires = Math.min(now + 15, current.rightsExpire());
+        if (expires <= now) throw forbidden();
+        return new CaseFirstSendWorkflow.Verification(candidate, true, true, now, expires);
+    }
+
     CaseDispatchIdentity lockApprovedCase(long accountId, CasePreparationRequest request) {
         return lockApprovedCaseQueueTarget(accountId, request).identity();
     }

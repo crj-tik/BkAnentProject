@@ -289,6 +289,6 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 ## 成交案例终审后的首版发布入队
 
-`POST /marketing/publication/channels/{accountId}/trade-cases/enqueue` 接收当前经办人明确确认的 `{requestId,confirmFirstSend:true,expectedBindingVersion,decisionId,target:{draftId,packetId,revision,previewSha256}}`。不传正文、图片、房源、过户材料、许可或渠道结果。准备回执只验证资格，并不发送；在售旧稿批准也不适用。案例使用其独立终审和两份现行许可；缺可信核验适配器时返回 503，不调用队列。
+`POST /marketing/publication/channels/{accountId}/trade-cases/enqueue` 接收当前经办人明确确认的 `{requestId,confirmFirstSend:true,expectedBindingVersion,decisionId,target:{draftId,packetId,revision,previewSha256}}`。不传正文、图片、房源、过户材料、许可或渠道结果。准备回执只验证资格，并不发送；在售旧稿批准也不适用。案例使用独立终审和站内独立审核员登记的两份现行许可。服务端按原决定在站内重查，不接受客户端指定许可或伪造证据，不依赖外部用权系统。MQ 未启用或权利台账不可用时不调用队列。
 
-只有 Broker 确认后才返回 HTTP 200、业务 `success:true`、`status:ENQUEUED`、`receiptId`、`queueMessageKey`；`externalPublished` 始终为 `false`。不需要小红书登录或扫码。代理确认不明时返回 HTTP 409、`success:false`、`QUEUE_OUTCOME_UNKNOWN` 与原消息键，界面标「结果待核对」，不得换请求号或触发自动重发。本人原确认可读回同一回执；换请求号不能绕过同一案例/账号的投递占用。目标环境的可信核验适配器、页面和任何实际外部发布另验。
+只有 Broker 确认后才返回 HTTP 200、业务 `success:true`、`status:ENQUEUED`、`receiptId`、`queueMessageKey`；`externalPublished` 始终为 `false`。不需要小红书登录或扫码。代理确认不明时返回 HTTP 409、`success:false`、`QUEUE_OUTCOME_UNKNOWN` 与原消息键，界面标「结果待核对」，不得换请求号或触发自动重发。本人原确认可读回同一回执；换请求号不能绕过同一案例/账号的投递占用。目标环境的专项权限、页面和任何实际外部发布另验。

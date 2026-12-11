@@ -61,14 +61,16 @@ public class CasePublicationQueueWorkflow {
         CaseFirstSendWorkflow.Verification evidence;
         try {
             evidence = verifier.verify(original.identity());
+        } catch (CampaignDomainException | com.bkanent.common.authz.AuthzException denied) {
+            throw denied;
         } catch (RuntimeException unavailable) {
             throw CampaignDomainException.unavailable(CampaignErrorCode.DEPENDENCY_UNAVAILABLE,
-                    "case external rights cannot be verified");
+                    "case registered rights cannot be verified");
         }
         CaseFirstSendWorkflow.requireCurrentVerification(original.identity(), evidence);
 
         var dispatch = tx.execute(status -> {
-            // 外部核验时不持锁；下单前再次比较终审、账号、稿头、冻结图文和两份原用权。
+            // 站内核验事务已结束；领取投递前再比较终审、账号、稿头、冻结图文和两份原用权。
             var current = authority.lockApprovedCaseQueueTarget(account, request);
             if (!original.equals(current)) throw forbidden();
             CaseFirstSendWorkflow.requireCurrentVerification(current.identity(), evidence);
@@ -142,7 +144,7 @@ public class CasePublicationQueueWorkflow {
 
     public record Receipt(String receiptId, String queueMessageKey, String status, boolean externalPublished) { }
 
-    /** 必须由可信用权核验适配器提供；隔离首发探针不满足此接口。 */
+    /** 首版由站内独立审核员登记的权利台账提供；隔离首发探针不能充当凭据。 */
     @FunctionalInterface
     public interface RightsVerifier {
         CaseFirstSendWorkflow.Verification verify(CaseDispatchIdentity identity);
