@@ -1,5 +1,6 @@
-"""以实际 Gateway 签发，联验源头登记和 Marketing 候选，不发消息。"""
+"""实际 Gateway/Listing 联验在售、双经纪签约和过户来源；不发消息。"""
 import decimal
+from datetime import datetime, timezone
 import json
 import pathlib
 import socket
@@ -111,3 +112,100 @@ assert new["listingVersion"] == "listing-v2"
 assert not request("POST", candidates, {"marketingUse": "COMPLETED_CASE"}, owner)["items"]
 print("REAL_LISTING_FOR_SALE_SOURCE_OK", ident, "row_versions=0/1/2", "old=" + old["listingVersion"],
       "current=" + new["listingVersion"], "price=9600000.01", flush=True)
+
+# 只验证本人房源 v2 的协作邀请和当前参与人，不把邀请回执当成双方确认。
+buyer = login("pilot-buyer")
+invite_path = path + "/signing/collaborations"
+def invitation(buyer_id, version, key):
+    return {"buyerUserId": buyer_id, "expectedListingVersion": version, "requestId": key}
+request("POST", invite_path, invitation(104, 2, "foreign-invite"), owner, 403)
+request("POST", invite_path, invitation(105, 1, "stale-invite"), owner, 409)
+war = invitation(105, 2, "current-invite")
+inv = request("POST", invite_path, war, owner)
+assert inv["status"] == "AWAITING_CONFIRMATIONS" and str(inv["listingVersion"]) == "2"
+assert request("POST", invite_path, war, owner) == inv
+inv_path = invite_path + "/" + inv["collaborationId"]
+assert request("GET", inv_path, token=buyer) == inv
+assert request("GET", inv_path, token=owner) == inv
+request("GET", inv_path, token=foreign, expected=403)
+print("PACKAGED_REAL_SIGNING_INVITE_OK", inv["collaborationId"], "listing=" + ident, inv["status"], flush=True)
+
+# 使用不存在的行政区划前缀生成仅用于本次测试的校验值，不落明文、不写日志。
+def synthetic_document(seq):
+    bare = "999999" + "19900101" + str(seq).zfill(3)
+    weights = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+    return bare + "10X98765432"[sum(int(n)*w for n, w in zip(bare, weights)) % 11]
+for profile, name, actor, seq in [(70001, "隔离合成业主", owner, 1), (70002, "隔离合成买方", buyer, 2)]:
+    attestation = request("POST", f"/customers/{profile}/identity-attestation", {
+        "documentName": name, "documentNumber": synthetic_document(seq), "originalChecked": True}, actor)
+    assert attestation["status"] == "DOCUMENT_CHECK_RECORDED" and attestation["attestationId"]
+buyer_path = inv_path + "/buyer-confirmation"
+seller_path = inv_path + "/seller-confirmation"
+buyer_cmd = {"buyerProfileId": 70002, "expectedCollaborationVersion": 1, "requestId": "broker-buyer-confirms"}
+seller_cmd = {"expectedCollaborationVersion": 1, "requestId": "broker-seller-confirms"}
+request("POST", buyer_path, buyer_cmd, owner, 403)
+request("POST", seller_path, seller_cmd, buyer, 403)
+b = request("POST", buyer_path, buyer_cmd, buyer)
+s = request("POST", seller_path, seller_cmd, owner)
+assert b["confirmedAt"] and s["confirmedAt"]
+assert request("POST", buyer_path, buyer_cmd, buyer) == b
+assert request("POST", seller_path, seller_cmd, owner) == s
+print("PACKAGED_REAL_DUAL_CONFIRMATIONS_OK", inv["collaborationId"], b["status"], s["status"], flush=True)
+qualification = request("GET", inv_path + "/registration-qualification?expectedCollaborationVersion=1", token=owner)
+assert qualification["status"] == "QUALIFICATIONS_RECHECKED"
+declaration = {"expectedCollaborationVersion": 1, "requestId": "pilot-formal-signing", "signedConfirmed": True,
+               "signedAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+               "declaredPriceYuan": 9500000.01, "evidenceNote": "隔离测试签约声明"}
+confirmed = request("POST", inv_path + "/registration", declaration, owner)
+assert confirmed["originalStatus"] == "PENDING_REVIEW"
+assert request("POST", inv_path + "/registration", declaration, owner) == confirmed
+print("PACKAGED_REAL_DUAL_REGISTRATION_OK", confirmed["signingId"], confirmed["holdId"], flush=True)
+
+sign_reviewer, transfer_reviewer = map(login, ("pilot-sign-review", "pilot-transfer-review"))
+reg = path + "/signing/registrations/" + confirmed["signingId"]
+sign_state = request("GET", reg, token=sign_reviewer)
+approval_cmd = {"requestId": "approve-synthetic-signing", "holdId": confirmed["holdId"],
+    "expectedRegistrationRevision": sign_state["registrationRevision"], "expectedFactsRevision": sign_state["factsRevision"],
+    "versionDigest": sign_state["versionDigest"], "reason": "隔离签约证据已核对"}
+request("POST", reg + "/approve", approval_cmd, transfer_reviewer, 403)
+approval = request("POST", reg + "/approve", approval_cmd, sign_reviewer)
+assert approval["approvalId"] and approval["holdId"] == confirmed["holdId"]
+assert not request("POST", market_path, {}, owner)["items"]
+show, = request("POST", market_path, {"marketingUse": "SHOWCASE"}, owner)["items"]
+assert show["listingRef"] == new["listingRef"] and show["basisRef"].startswith("signing-approval:")
+assert not request("POST", market_path, {"marketingUse": "COMPLETED_CASE"}, owner)["items"]
+print("PACKAGED_REAL_SIGNING_APPROVAL_OK", approval["approvalId"], flush=True)
+def submit_evidence(rev, key, reason):
+    return request("POST", reg + "/transfer-submissions", {"requestId": key, "approvalId": approval["approvalId"],
+        "holdId": approval["holdId"], "expectedRegistrationRevision": approval["registrationRevision"],
+        "expectedEvidenceRevision": rev, "reportedTransferredAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        "evidenceNote": "隔离过户凭据原始说明，严禁外发", "revisionReason": reason}, owner)
+first_evidence = submit_evidence(0, "transfer-initial", "")
+def review_evidence():
+    return request("GET", reg + "/transfer-review/current", token=transfer_reviewer)
+def decision(evidence, key):
+    fields = ("approvalId", "holdId", "registrationRevision", "submissionId", "evidenceRevision", "contentDigest")
+    return {**{k: evidence[k] for k in fields}, "requestId": key, "reason": "隔离凭据核对"}
+original_evidence = review_evidence()
+assert original_evidence["submissionId"] == first_evidence["submissionId"]
+request("POST", reg + "/transfer-review/return", decision(original_evidence, "return-old"), transfer_reviewer)
+request("POST", reg + "/transfer-review/confirm", decision(original_evidence, "reject-old"), transfer_reviewer, 409)
+assert not request("POST", market_path, {"marketingUse": "COMPLETED_CASE"}, owner)["items"]
+new_evidence = submit_evidence(1, "transfer-supplement", "补充隔离凭据")
+review = review_evidence()
+assert review["submissionId"] == new_evidence["submissionId"] and review["evidenceRevision"] == 2
+command = decision(review, "complete-transfer")
+request("POST", reg + "/transfer-review/confirm", command, sign_reviewer, 403)
+complete = request("POST", reg + "/transfer-review/confirm", command, transfer_reviewer)
+assert complete["originalStatus"] == "TRANSFER_COMPLETED" and complete["evidenceRevision"] == 2
+assert request("POST", reg + "/transfer-review/confirm", command, transfer_reviewer) == complete
+assert request("GET", reg + "/transfer-review/completion", token=transfer_reviewer) == complete
+case, = request("POST", market_path, {"marketingUse": "COMPLETED_CASE"}, owner)["items"]
+assert case["listingRef"] == new["listingRef"] and case["basisRef"].startswith("transfer-completion:")
+assert case["listingVersion"] == "listing-v2" and "隔离过户凭据" not in json.dumps(case, ensure_ascii=False)
+assert not request("POST", market_path, {"marketingUse": "SHOWCASE"}, owner)["items"]
+assert evidence(request("POST", market_path + "/check", {"listingRef": case["listingRef"],
+    "marketingUse": case["marketingUse"], "expectedListingVersion": case["listingVersion"], "expectedBasisRef": case["basisRef"]},
+    owner)) == evidence(case)
+assert not request("POST", market_path, {"marketingUse": "COMPLETED_CASE"}, foreign)["items"]
+print("PACKAGED_REAL_COMPLETED_CASE_OK", complete["completionId"], "listing=" + ident, case["listingVersion"], flush=True)

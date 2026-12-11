@@ -28,7 +28,9 @@ db="jdbc:h2:file:$w/auth;MODE=MySQL;DATABASE_TO_UPPER=false"
 listingdb="jdbc:h2:file:$w/listing;MODE=MySQL;DATABASE_TO_UPPER=false"
 customerdb="jdbc:h2:file:$w/customer;MODE=MySQL;DATABASE_TO_UPPER=false"
 "${java_local[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" listing-source > "$logs/seed.log" 2>&1
+# 受管 DDL 仅投影 H2 集成验收所需的表；不会执行 MySQL 触发器或改线上库。
 cp "$p/packaged-listing-fixtures/listing-h2.sql" "$w/listing.sql"
+sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;/);/'   sql/migrations/20261210_listing_signing_collaboration.sql >> "$w/listing.sql"
 cat >> "$w/listing.sql" <<'SQLDDL'
 ALTER TABLE listing_info ALTER COLUMN total_price DECIMAL(16,6) NOT NULL;
 CREATE TABLE listing_correction_record (
@@ -39,6 +41,23 @@ CREATE TABLE listing_correction_record (
 );
 SQLDDL
 cp "$p/packaged-listing-fixtures/customer-h2.sql" "$w/customer.sql"
+printf '%s\n' 'ALTER TABLE customer_profile ADD COLUMN identity_revision BIGINT NOT NULL DEFAULT 0;' \
+  "INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted) VALUES (70002,'CUSTOMER','隔离合成买方','00000000001',403,105,0);" >> "$w/customer.sql"
+for migration in 20261209_customer_identity_attestation 20261209_customer_identity_revision; do
+   sed -n '/^CREATE TABLE IF NOT EXISTS /,/^) ENGINE=/p' "sql/migrations/$migration.sql" | \
+      sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB;/);/' >> "$w/customer.sql"
+done
+printf '%s\n' 'INSERT INTO customer_identity_key_guard(guard_id,key_fingerprint) VALUES (1,NULL);' >> "$w/customer.sql"
+for m in buyer_confirmation seller_confirmation collaboration_registration; do
+   sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB( DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci| DEFAULT CHARSET=utf8mb4)?;/);/' \
+       "sql/migrations/20261210_listing_signing_$m.sql" >> "$w/listing.sql"
+done
+printf '%s\n' 'ALTER TABLE listing_signing_registration ADD COLUMN registered_company_id BIGINT;' >> "$w/listing.sql"
+for m in 20261209_listing_signing_revision 20261209_listing_signing_cancellation 20261210_listing_transfer_return 20261210_listing_transfer_termination; do
+   sed -n '/^CREATE TABLE IF NOT EXISTS /,/^) ENGINE=/p' "sql/migrations/$m.sql" | \
+      sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB( DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci| DEFAULT CHARSET=utf8mb4)?;/);/' >> "$w/listing.sql"
+done
+openssl rand -base64 32 > "$w/identity-hmac"
 for service in listing customer; do
     target="${service}db"
     "${java_local[@]}" -cp "$cp" org.h2.tools.RunScript -url "${!target}" -user sa -script "$w/$service.sql" >> "$logs/seed.log" 2>&1
@@ -63,7 +82,12 @@ auth:
         service: gateway
         public-key: $(cat "$w/gateway.pub")
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
-        audiences: [listing-master-service, marketing-content-service, auth-service]
+        audiences: [listing-master-service, marketing-content-service, customer-service, auth-service]
+      listing-signing-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing.pub")
+        operations: [CHECK_SIGNING_BROKER_PAIR, CHECK_SIGNING_REGISTRATION_PAIR]
+        audiences: [listing-master-service]
 YML
 "${java_local[@]}" -jar "$authjar" --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
@@ -87,6 +111,8 @@ boot(){
 }
 cat > "$w/customer.yml" <<YML
 customer:
+  identity:
+    lookup-key-base64: $(cat "$w/identity-hmac")
   profile-verify:
     trusted-callers:
       listing-rehearsal:
@@ -110,6 +136,17 @@ a2a:
 YML
 cat > "$w/listing.yml" <<YML
 listing:
+  signing-review:
+    approval-enabled: true
+    queue-company-ids: [50]
+  transfer-review:
+    completion-enabled: true
+    return-enabled: true
+    queue-company-ids: [50]
+  signing-collaboration:
+    enabled: true
+    auth-key-id: listing-signing-rehearsal
+    auth-private-key-file: $w/listing.pem
   authorization:
     enabled: true
     authority-public-keys:
@@ -152,10 +189,12 @@ names(){
 }
 mapfile -t unused < <(names A2aBeaconRpcService AuthPermissionRpcService NotificationRpcService ListingMasterRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingComparisonReportVerifyRpcService ListingDirectActualViewingRpcService ListingInquiryVerifyRpcService)
 boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}"
-mapfile -t unused < <(names A2aBeaconRpcService RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService ListingSigningIdentityRpcService ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService com.bkanent.common.authz.AuthAuthorizationRpcService)
+mapfile -t unused < <(names A2aBeaconRpcService RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService)
 name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
 boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" \
-  "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor"
+  "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor" \
+  "-Dcom.bkanent.common.rpc.ListingSigningIdentityRpcService=dubbo://[::1]:$customerrpc/com.bkanent.common.rpc.ListingSigningIdentityRpcService?serialization=fastjson2ctor" \
+  "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
 cat > "$w/marketing.yml" <<YML
 marketing:
   listing-read:
@@ -197,6 +236,7 @@ gateway:
       auth-rehearsal: $(cat "$w/auth.pub")
     route-audiences:
       listing-master-service: listing-master-service
+      customer-service: customer-service
       marketing-content-service: marketing-content-service
       auth-service: auth-service
   rate-limit:
@@ -213,6 +253,9 @@ spring:
             - id: marketing-content-service
               uri: http://127.0.0.1:$marketingport
               predicates: [Path=/marketing/**]
+            - id: customer-service
+              uri: http://127.0.0.1:$customerport
+              predicates: [Path=/customers/**]
             - id: auth-service
               uri: http://127.0.0.1:$authport
               predicates: [Path=/auth/**]
@@ -230,7 +273,7 @@ YML
    > "$logs/gateway.log" 2>&1 & pids+=($!)
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" | tee "$logs/result.log"
 
-# 关闭应用后独立重开临时数据库，回读原房源、批准、调价和索引事件。
+# 停止实际应用后独立重开临时库，读取原房源和同一笔签约、过户凭据。
 kill "${pids[@]}"
 wait || true
 pids=()

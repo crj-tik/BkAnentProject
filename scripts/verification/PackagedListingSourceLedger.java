@@ -23,7 +23,20 @@ class PackagedListingSourceLedger {
                       AND r.reviewer_user_id=102 AND r.resulting_version=1 AND r.decision='APPROVE'
                       AND c.operator_user_id=103 AND c.previous_version=1 AND c.resulting_version=2
                     """, id, reviewId, new BigDecimal("9600000.01"));
-            exact(db, 0, "SELECT COUNT(*) FROM listing_transfer_completion");
+            var transfer = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_COMPLETED_CASE_OK ")).findFirst().orElseThrow().split(" ");
+            String completion = transfer[1];
+            exact(db, 1, "SELECT COUNT(*) FROM listing_transfer_completion");
+            exact(db, 1, """
+                    SELECT COUNT(*) FROM listing_transfer_completion t
+                    JOIN listing_transfer_submission e ON t.submission_id=e.submission_id
+                    JOIN listing_signing_approval a ON t.approval_id=a.approval_id
+                    JOIN listing_signing_collaboration_registration r ON t.signing_id=r.signing_id
+                    JOIN listing_signing_buyer_confirmation b ON r.collaboration_id=b.collaboration_id
+                    JOIN listing_signing_seller_confirmation s ON r.collaboration_id=s.collaboration_id
+                    WHERE t.listing_id=? AND t.completion_id=? AND e.signing_id=t.signing_id
+                      AND e.actor_user_id=103 AND t.actor_user_id=107 AND a.actor_user_id=106
+                      AND b.buyer_user_id=105 AND s.seller_user_id=103 AND t.evidence_revision=2
+                    """, id, completion);
         }
         System.out.println("PACKAGED_LISTING_SOURCE_LEDGER_OK");
     }

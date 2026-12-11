@@ -45,6 +45,25 @@ class GatewayAuthProbe {
                     s.execute("UPDATE auth_user_role SET role_id=14 WHERE user_id=104");
                     s.execute("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES(51,'FOREIGN','其他测试公司','COMPANY',NULL),(83,'FOREIGN_DEPT','其他公司测试部门','DEPARTMENT',51)");
                     s.execute("UPDATE auth_org_membership SET org_id=83 WHERE user_id=104");
+                    // 同公司独立买方经纪，不能借管理身份代表另一侧确认。
+                    s.execute("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) SELECT 105,'pilot-buyer',password_hash,'合成买方经纪','BROKER',tenant_code,0 FROM user_account WHERE id=103");
+                    s.execute("INSERT INTO auth_user_authorization_state(user_id,status) VALUES(105,'ACTIVE')");
+                    s.execute("INSERT INTO auth_user_role(user_id,role_id) VALUES(105,13)");
+                    s.execute("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES(105,81,1)");
+                    s.execute("INSERT INTO auth_user_business_identity VALUES(105,'BROKER',403)");
+                    s.execute("INSERT INTO auth_role(id,role_code,role_name) VALUES(15,'SIGN_REVIEW','合成签约审核'),(16,'TRANSFER_REVIEW','合成过户审核')");
+                    s.execute("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) SELECT 106,'pilot-sign-review',password_hash,'合成签约审核','SIGN_REVIEW',tenant_code,0 FROM user_account WHERE id=103");
+                    s.execute("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) SELECT 107,'pilot-transfer-review',password_hash,'合成过户审核','TRANSFER_REVIEW',tenant_code,0 FROM user_account WHERE id=103");
+                    s.execute("INSERT INTO auth_user_authorization_state(user_id,status) VALUES(106,'ACTIVE'),(107,'ACTIVE')");
+                    s.execute("INSERT INTO auth_user_role(user_id,role_id) VALUES(106,15),(107,16)");
+                    s.execute("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES(106,81,1),(107,81,1)");
+                    s.execute("INSERT INTO auth_permission(permission_code,domain,operation) VALUES ('listing.transfer.evidence.write.own','listing','transfer.evidence.write.own'),('listing.signing.review.read','listing','signing.review.read'),('listing.signing.review.approve','listing','signing.review.approve'),('listing.transfer.evidence.review.read','listing','transfer.evidence.review.read'),('listing.transfer.evidence.return','listing','transfer.evidence.return'),('listing.transfer.complete','listing','transfer.complete')");
+                    s.execute("INSERT INTO auth_role_permission VALUES (13,'listing.transfer.evidence.write.own'),(15,'listing.signing.review.read'),(15,'listing.signing.review.approve'),(16,'listing.transfer.evidence.review.read'),(16,'listing.transfer.evidence.return'),(16,'listing.transfer.complete')");
+                    s.execute("INSERT INTO auth_permission(permission_code,domain,operation) VALUES ('listing.signing.collaboration.invite.own','listing','signing.collaboration.invite.own'),('listing.signing.collaboration.receive.own','listing','signing.collaboration.receive.own')");
+                    s.execute("INSERT INTO auth_role_permission VALUES (13,'listing.signing.collaboration.invite.own'),(13,'listing.signing.collaboration.receive.own'),(14,'listing.signing.collaboration.receive.own')");
+                    s.execute("INSERT INTO auth_permission(permission_code,domain,operation) VALUES ('listing.signing.collaboration.buyer.confirm.own','listing','signing.collaboration.buyer.confirm.own'),('listing.signing.collaboration.seller.confirm.own','listing','signing.collaboration.seller.confirm.own'),('customer.identity.attest.own','customer','identity.attest.own'),('customer.signing.identity.own','customer','signing.identity.own'),('listing.signing.collaboration.registration.check.own','listing','signing.collaboration.registration.check.own'),('listing.signing.collaboration.registration.write.own','listing','signing.collaboration.registration.write.own'),('listing.signing.register.own','listing','signing.register.own')");
+                    s.execute("INSERT INTO auth_role_permission VALUES (13,'listing.signing.collaboration.buyer.confirm.own'),(13,'listing.signing.collaboration.seller.confirm.own'),(13,'customer.identity.attest.own'),(13,'customer.signing.identity.own'),(13,'listing.signing.collaboration.registration.check.own'),(13,'listing.signing.collaboration.registration.write.own'),(13,'listing.signing.register.own')");
+
                 }
             }
             return;
