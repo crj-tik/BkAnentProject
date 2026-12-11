@@ -1,5 +1,6 @@
 """实际 Gateway/Listing 联验在售、双经纪签约和过户来源；不发消息。"""
 import decimal
+import hashlib
 from datetime import datetime, timezone
 import json
 import pathlib
@@ -241,3 +242,69 @@ assert request("GET", draft_path + "/" + converted["draftId"], token=owner) == c
 history = request("GET", draft_path + "/from-sale/" + origin["contentId"] + "/revisions/1/conversions?contentHash=" + origin["contentHash"], token=owner)
 assert len(history["items"]) == 1 and history["items"][0]["draftId"] == converted["draftId"]
 print("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK", converted["draftId"], origin["contentId"], flush=True)
+
+
+if len(sys.argv) > 6:
+    # 图像是合成输入；冻结、用权、终审、确认完全走实际应用。
+    rights = login("pilot-case-rights")
+    image_id, image_hash = pathlib.Path(sys.argv[6]).read_text().split()
+    draft_id = converted["draftId"]
+    image_command = {"requestId": "nominate-real-source-synthetic-image", "revision": converted["revision"],
+                     "contentDigest": converted["contentDigest"], "marketingUse": "COMPLETED_CASE",
+                     "imageUuid": image_id, "imageVersion": 1, "imageHash": image_hash}
+    image_base = draft_path + "/" + draft_id
+    nomination = request("POST", image_base + "/image-candidates", image_command, owner)
+    preview_path = image_base + "/image-candidates/" + nomination["candidateId"] + "/preview"
+    def preview(path):
+        q = urllib.request.Request(f"http://127.0.0.1:{gateway}{path}", headers={"Authorization": "Bearer " + owner})
+        with opener.open(q, timeout=8) as response:
+            body, digest = response.read(), response.headers["X-Marketing-Preview-SHA256"]
+        assert body.startswith(b"\x89PNG") and hashlib.sha256(body).hexdigest() == digest and digest != image_hash
+        return body, digest
+    shown, shown_hash = preview(preview_path)
+    pack_command = {"requestId": "freeze-real-source-case", "candidateId": nomination["candidateId"],
+                    "revision": converted["revision"], "contentDigest": converted["contentDigest"], "previewSha256": shown_hash}
+    packet = request("POST", image_base + "/image-review-packets", pack_command, owner)
+    packet_path = image_base + "/image-review-packets/" + packet["packetId"]
+    assert preview(packet_path + "/preview") == (shown, shown_hash)
+    target = {k: packet[k] for k in ("draftId", "packetId", "revision", "previewSha256")}
+    rights_path = "/marketing/publication/channels/7/rights/trade-case-"
+    body_command = {"expectedBindingVersion": 1, "target": target, "requestId": "body-converted-real-source",
+                    "evidenceRef": "isolated-synthetic-authorization", "expiresAtEpochSecond": int(time.time()) + 900}
+    request("POST", rights_path + "body", body_command, rights, 403)
+    request("POST", packet_path + "/internal-confirmation",
+            {"requestId": "real-converted-deidentify", "previewSha256": shown_hash, "humanReviewedDeidentification": True}, owner)
+    request("POST", rights_path + "body", body_command, owner, 403)
+    request("POST", rights_path + "body", body_command, reviewer, 403)
+    wrong = {**body_command, "target": {**target, "previewSha256": "f" * 64}}
+    request("POST", rights_path + "body", wrong, rights, 403)
+    body = request("POST", rights_path + "body", body_command, rights)
+    assert body["status"] == "RIGHT_RECORDED" and body["publishable"] is False
+    assert request("POST", rights_path + "body", body_command, rights) == body
+    image = request("POST", rights_path + "image", {**body_command, "requestId": "image-converted-real-source"}, rights)
+    assert image["status"] == "RIGHT_RECORDED" and image["publishable"] is False
+    final_command = {"expectedBindingVersion": 1, "target": target, "requestId": "final-converted-real-source",
+                     "bodyRightId": body["rightId"], "imageRightId": image["rightId"], "confirmDeidentifiedCombination": True}
+    request("POST", rights_path + "final", final_command, owner, 403)
+    final = request("POST", rights_path + "final", final_command, rights)
+    assert final["status"] == "APPROVED_INTERNAL"
+    assert request("POST", rights_path + "final", final_command, rights) == final
+    print("PACKAGED_CONVERTED_CASE_RIGHTS_FINAL_OK", draft_id, packet["packetId"], shown_hash, body["rightId"],
+          image["rightId"], final["decisionId"], flush=True)
+
+    receipt = None
+    if sys.argv[8] == "--case-mq":
+        enqueue = "/marketing/publication/channels/7/trade-cases/enqueue"
+        command = {"expectedBindingVersion": 1, "target": target, "requestId": "case-real-owner-explicit-confirm",
+                   "decisionId": final["decisionId"]}
+        request("POST", enqueue, command, owner, 400)
+        command["confirmFirstSend"] = True
+        request("POST", enqueue, command, rights, 403)
+        receipt = request("POST", enqueue, command, owner)
+        assert receipt["status"] == "ENQUEUED" and receipt["externalPublished"] is False
+        assert request("POST", enqueue, command, owner) == receipt
+        request("POST", enqueue, {**command, "requestId": "case-do-not-enqueue-again"}, owner, 409)
+        print("PACKAGED_CONVERTED_CASE_ENQUEUE_ACK", receipt["queueMessageKey"], receipt["receiptId"], flush=True)
+    pathlib.Path(sys.argv[7]).write_text(json.dumps({**target, "body": body["rightId"], "image": image["rightId"],
+        "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
+        "queueReceipt": receipt}))

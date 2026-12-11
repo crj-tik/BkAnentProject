@@ -79,3 +79,10 @@ bash scripts/verification/run-packaged-listing-source-rehearsal.sh
 脚本用临时库与随机凭据，只预置合成组织、账户及买卖双方档案。真实接口完成房源登记、公司专项审核上架和本人调价；旧候选必须返回 409。两位经纪各自确认本方，单次正式登记后由独立签约审核员批准。另一个专项审核员退回并拒绝过期过户材料，随后针对最新补件办结。Marketing 经过原生 Dubbo，在办结前只读到签约样板，在办结后只读到同房成交依据；拒绝跨公司读取。停止应用后独立回读原房源、签约、审核及过户记录。随后以准确的成交依据直接新建本人私稿，重放读回同一稿，拒绝旧房源版本和跨账号保存。以 `REAL_LISTING_FOR_SALE_SOURCE_OK`、`PACKAGED_REAL_COMPLETED_CASE_OK`、`PACKAGED_REAL_COMPLETED_CASE_DRAFT_OK` 、`PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK` 和 `PACKAGED_LISTING_SOURCE_LEDGER_OK` 均出现为通过。
 
 可设置 `BK_LISTING_SOURCE_LOGDIR` 保存日志。另以精确的合成历史在售稿为输入，验证实际转换、原稿反查和错摘要拒绝；这不是在售稿保存链路。不验终审或入队，不访问外部渠道，不能代替目标 MySQL、页面或部署验收。
+
+同一成交转换可选两级扩展：
+
+- `run-packaged-listing-source-rehearsal.sh --case-rights`：用回环 HTTPS 提供一张合成图，实际 Marketing 渲染带标预览、冻结、同版去识别复核。专门授权的另一账号逐项登记正文和图片许可并独立终审。检查错预览、未复核、无分派或本人终审均被拒，确认后仍无投递。
+- `run-packaged-listing-source-rehearsal.sh --case-mq`：设置本机 `ROCKETMQ_HOME` 指向 RocketMQ 5.3.1。仅新建独占空主题，原经办人明确确认后才得到 `ENQUEUED`；原请求重放不增写，换号和审核员代确认被拒。停服务回读原在售稿、真实过户依据、冻结图文包、两权、终审及唯一入队回执，再以真实 Broker 原键复核。通过标记为 `PACKAGED_CONVERTED_CASE_RIGHTS_LEDGER_OK` 与 `PACKAGED_CASE_MQ_RECEIPT_READBACK_OK`。
+
+两种模式都需要支持“AI示意图”的本地中文字体（可用 `BK_REHEARSAL_CJK_FONT` 指定）。原在售稿、图片和授权材料是合成输入；不接真实渠道、账号、线上 MQ 或目标部署。无参模式仍只验来源与草稿。

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+mode="${1:---source-only}"
+[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
 [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
@@ -9,7 +11,13 @@ w="$(mktemp -d /tmp/bk-listing-source.XXXXXXXX)"
 logs="${BK_LISTING_SOURCE_LOGDIR:-$(mktemp -d /tmp/bk-listing-logs.XXXXXXXX)}"
 mkdir -p "$logs" "$w/lib"
 pids=()
-trap 'if (( ${#pids[@]} )); then kill "${pids[@]}" 2>/dev/null || true; fi; wait 2>/dev/null || true; rm -rf -- "$w"' EXIT
+stop() {
+    local pid
+    for pid in "${pids[@]}" ${broker:-} ${ns:-}; do kill "$pid" 2>/dev/null || true; done
+    wait 2>/dev/null || true
+    rm -rf -- "$w"
+}
+trap stop EXIT
 java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 java_local=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1 "$java_bin")
@@ -27,7 +35,9 @@ done
 db="jdbc:h2:file:$w/auth;MODE=MySQL;DATABASE_TO_UPPER=false"
 listingdb="jdbc:h2:file:$w/listing;MODE=MySQL;DATABASE_TO_UPPER=false"
 customerdb="jdbc:h2:file:$w/customer;MODE=MySQL;DATABASE_TO_UPPER=false"
-"${java_local[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" listing-source > "$logs/seed.log" 2>&1
+auth_fixture=listing-source
+[[ "$mode" == --source-only ]] || auth_fixture=listing-source-case
+"${java_local[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" > "$logs/seed.log" 2>&1
 # 受管 DDL 仅投影 H2 集成验收所需的表；不会执行 MySQL 触发器或改线上库。
 cp "$p/packaged-listing-fixtures/listing-h2.sql" "$w/listing.sql"
 sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;/);/'   sql/migrations/20261210_listing_signing_collaboration.sql >> "$w/listing.sql"
@@ -76,6 +86,14 @@ VALUES ('mwd-11111111-0000-4000-a000-000000000001',1,REPEAT('a',64),
 '{"body":"合成旧在售私稿","listingSnapshot":{"status":"ON_SALE","listingRef":{"sourceSystem":"legacy-local","sourceId":"1"}}}',
 '{"listingId":"1","listingStatus":"ON_SALE","askingPriceYuan":"9600000.01"}',CURRENT_TIMESTAMP);
 SQL
+if [[ "$mode" != --source-only ]]; then
+    for migration in 20261210_marketing_trade_image_internal_confirmation 20261026_marketing_campaign_lifecycle \
+        20261204_campaign_department_authority 20261208_marketing_publication_pre_review_right \
+        20261211_marketing_case_final_approval 20261204_marketing_publication_delivery 20261211_marketing_publication_mq; do
+        sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB[^;]*;/);/' "sql/migrations/$migration.sql" >> "$w/marketing.sql"
+    done
+    python3 "$p/packaged-converted-case-fixture.py" seed "$w" >> "$w/marketing.sql"
+fi
 for service in listing customer marketing; do
     target="${service}db"
     "${java_local[@]}" -cp "$cp" org.h2.tools.RunScript -url "${!target}" -user sa -script "$w/$service.sql" >> "$logs/seed.log" 2>&1
@@ -213,6 +231,35 @@ boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "$
   "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.rpc.ListingSigningIdentityRpcService=dubbo://[::1]:$customerrpc/com.bkanent.common.rpc.ListingSigningIdentityRpcService?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
+image_props=()
+image_java=()
+if [[ "$mode" != --source-only ]]; then
+    font="$(realpath "${BK_REHEARSAL_CJK_FONT:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}")"
+    [[ -r "$font" && "$font" =~ ^/[A-Za-z0-9/_.-]+$ ]]
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/image.key" -out "$w/image.pem" -days 1 \
+      -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 > "$logs/image-cert.log" 2>&1
+    keytool_bin="${JAVA_HOME:+$JAVA_HOME/bin/}keytool"
+    "$keytool_bin" -importcert -storetype PKCS12 -keystore "$w/fixture-trust.p12" -storepass changeit \
+      -alias fixture-loopback -noprompt -file "$w/image.pem" >> "$logs/image-cert.log" 2>&1
+    python3 "$p/packaged-converted-case-fixture.py" serve "$w" > "$logs/image-http.log" 2>&1 & pids+=($!)
+    for attempt in $(seq 1 40); do [[ ! -s "$w/image-port" ]] || break; sleep .1; done
+    image_port="$(cat "$w/image-port")"
+    image_java=("-Djavax.net.ssl.trustStore=$w/fixture-trust.p12" "-Djavax.net.ssl.trustStorePassword=changeit" "-Djava.awt.headless=true")
+    image_props=( "--marketing.reviewed-images.endpoint=https://127.0.0.1:$image_port"
+                  --marketing.reviewed-images.bucket=case-fixtures
+                  "--marketing.reviewed-images.access-key=$(openssl rand -hex 12)"
+                  "--marketing.reviewed-images.secret-key=$(openssl rand -hex 32)"
+                  "--marketing.reviewed-images.font-file=$font" )
+fi
+case_mq=false
+namesrv=
+topic=
+if [[ "$mode" == --case-mq ]]; then
+    # 仅显式模式连接本轮新建的回环 Broker；默认用权模式无队列写入。
+    source "$p/marketing-case-loopback-broker.sh"
+    start_case_loopback_broker
+    case_mq=true
+fi
 cat > "$w/marketing.yml" <<YML
 marketing:
   listing-read:
@@ -226,7 +273,10 @@ marketing:
   campaign:
     dispatch-enabled: false
     publication-mq:
-      enabled: false
+      enabled: $case_mq
+      namesrv-address: "$namesrv"
+      topic: "$topic"
+      producer-group: "$topic"
     xiaohongshu:
       login:
         enabled: false
@@ -243,7 +293,7 @@ YML
 mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService A2aBeaconRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
 boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" \
-  "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor"
+  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}"
 cat > "$w/gw.yml" <<YML
 gateway:
   authorization:
@@ -289,10 +339,19 @@ YML
   --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false --dubbo.application.name=gateway \
   --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwrpc" \
    > "$logs/gateway.log" 2>&1 & pids+=($!)
-python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" | tee "$logs/result.log"
+case_args=()
+[[ "$mode" == --source-only ]] || case_args=("$w/image-ref" "$w/case-result.json" "$mode")
+python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
 
 # 停止实际应用后独立重开临时库，读取原房源和同一笔签约、过户凭据。
 kill "${pids[@]}"
-wait || true
+for pid in "${pids[@]}"; do wait "$pid" || true; done
 pids=()
 "${java_local[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" | tee -a "$logs/result.log"
+if [[ "$mode" != --source-only ]]; then
+    "${java_local[@]}" -cp "$cp" "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" | tee -a "$logs/result.log"
+fi
+if [[ "$mode" == --case-mq ]]; then
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/case-result.json" > "$logs/mq-readback.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
+fi

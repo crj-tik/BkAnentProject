@@ -35,7 +35,7 @@ class GatewayAuthProbe {
                 s.execute("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES(50,'PILOT','测试公司','COMPANY',NULL),(81,'MKT','营销一部','DEPARTMENT',50),(82,'ADV','营销二部','DEPARTMENT',50)");
                 s.execute("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES(101,50,1),(102,81,1),(103,81,1),(104,82,1)");
                 s.execute("INSERT INTO auth_user_business_identity VALUES(103,'BROKER',401)");
-                if (args.length == 5 && args[4].equals("listing-source")) {
+                if (args.length == 5 && Set.of("listing-source", "listing-source-case").contains(args[4])) {
                     // 只扩展本轮合成角色，不影响原营销授权探针。
                     s.execute("INSERT INTO auth_user_business_identity VALUES(104,'BROKER',402)");
                     s.execute("INSERT INTO auth_permission(permission_code,domain,operation) VALUES ('customer.read','customer','read'),('listing.read','listing','read'),('listing.create','listing','create'),('listing.update.own','listing','update.own'),('listing.status.update.own','listing','status.update.own'),('listing.application.review','listing','application.review')");
@@ -51,6 +51,15 @@ class GatewayAuthProbe {
                     s.execute("INSERT INTO auth_user_role(user_id,role_id) VALUES(105,13)");
                     s.execute("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES(105,81,1)");
                     s.execute("INSERT INTO auth_user_business_identity VALUES(105,'BROKER',403)");
+                    if (args[4].equals("listing-source-case")) {
+                        s.execute("INSERT INTO auth_role(id,role_code,role_name) VALUES(17,'EXACT_CASE_RIGHTS_REVIEW','合成成交用权审核')");
+                        s.execute("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) SELECT 108,'pilot-case-rights',password_hash,'合成成交用权审核','EXACT_CASE_RIGHTS_REVIEW',tenant_code,0 FROM user_account WHERE id=103");
+                        s.execute("INSERT INTO auth_user_authorization_state(user_id,status) VALUES(108,'ACTIVE')");
+                        s.execute("INSERT INTO auth_user_role(user_id,role_id) VALUES(108,17)");
+                        s.execute("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES(108,81,1)");
+                        s.execute("INSERT INTO auth_permission(permission_code,domain,operation) VALUES ('marketing.draft.review.own','marketing','draft.review.own')");
+                        s.execute("INSERT INTO auth_role_permission VALUES (17,'marketing.campaign.rights.review'),(13,'marketing.draft.review.own')");
+                    }
                     s.execute("INSERT INTO auth_role(id,role_code,role_name) VALUES(15,'SIGN_REVIEW','合成签约审核'),(16,'TRANSFER_REVIEW','合成过户审核')");
                     s.execute("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) SELECT 106,'pilot-sign-review',password_hash,'合成签约审核','SIGN_REVIEW',tenant_code,0 FROM user_account WHERE id=103");
                     s.execute("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) SELECT 107,'pilot-transfer-review',password_hash,'合成过户审核','TRANSFER_REVIEW',tenant_code,0 FROM user_account WHERE id=103");
