@@ -18,8 +18,10 @@ live_sale = len(sys.argv) > 9
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-def request(method, path, data=None, token=None, expected=200, port=gateway, raw=False):
+def request(method, path, data=None, token=None, expected=200, port=gateway, raw=False, extra_headers=None):
     headers = {"Content-Type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
     if token:
         headers["Authorization"] = "Bearer " + token
     wire = None if data is None else json.dumps(data, ensure_ascii=False).encode()
@@ -347,14 +349,15 @@ if len(sys.argv) > 6:
         "queueReceipt": receipt}))
 
     if len(sys.argv) > 12:
-        # Auth 管理入口自行验证管理员会话。隔离直连避开已知的网关宽授权头问题，
-        # 旧会话的实际营销请求仍必须经同一 Gateway 签发并被拒绝。
+        # 管理员撤权、伪造头拒绝和旧审核会话重放全部经过同一个真实 Gateway。
         admin = login("pilot-admin")
         before = request("GET", "/auth/me", token=rights)
         grants = "/auth/authorization/users/108/roles"
-        admin_port = int(sys.argv[13])
-        request("PUT", grants, {"grants": []}, owner, 403, port=admin_port, raw=True)
-        mutation = request("PUT", grants, {"grants": []}, admin, port=admin_port, raw=True)
+        request("PUT", grants, {"grants": []}, owner, 403, raw=True)
+        request("PUT", grants, {"grants": []}, owner, 403, raw=True, extra_headers={
+            "X-Actor-Id": "101", "X-Bkanent-Authz-Response": "synthetic-invalid-envelope",
+            "X-Bkanent-Authz-Request-Binding": "synthetic-invalid-binding"})
+        mutation = request("PUT", grants, {"grants": []}, admin, raw=True)
         assert mutation["eventId"]
         after = request("GET", "/auth/me", token=rights)
         assert after["permissionRevision"] > before["permissionRevision"]
@@ -363,4 +366,8 @@ if len(sys.argv) > 6:
         pathlib.Path(sys.argv[12]).write_text(json.dumps({
             "eventId": mutation["eventId"], "permissionRevision": after["permissionRevision"],
             "credentialEpoch": after["credentialEpoch"]}))
-        print("PACKAGED_NATIVE_AUTH_REVOKED_EXISTING_SESSION_OK", flush=True)
+        print("PACKAGED_NATIVE_AUTH_GATEWAY_REVOKED_EXISTING_SESSION_OK", flush=True)
+        # 直测 Auth 上限，避免只测到外层 Gateway 或代理的拒绝。
+        request("GET", "/auth/health", port=int(sys.argv[13]), expected=400, extra_headers={
+            "X-Rehearsal-Header-Budget": "x" * (64 * 1024)})
+        print("PACKAGED_NATIVE_AUTH_HEADER_BOUND_OK", flush=True)

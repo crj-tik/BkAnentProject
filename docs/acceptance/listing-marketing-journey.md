@@ -271,4 +271,6 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 
 `--actual-sale-mq-mysql-business` 在上面的双库模式中增加原生 `bk_customer`，使用独立应用和只读账号。仅准备合成买卖双方的基础档案，实际核验走签名 HTTP。先核验、再改买方档案，旧证据失效，跨账号查询和签约用旧证据均拒绝；重新核验须产生新 ID，原请求重放仍返回新 ID。重启后比对新旧核验、身份版本、双方签约确认及同一笔过户，MQ 仍按原键读回唯一消息。Auth、Agent 和 Memory 仍用 H2。
 
-`--actual-sale-mq-mysql-auth` 在业务三库之外也让 Auth 使用受管 `bk_auth`。新增的是隔离用合成用户及其专用角色，既有角色或已退休的通用动作不重写、不重新授权。实际 Gateway 登录后，专项审核员先完成终审；以回环连接实际 Auth 管理接口验证管理员并撤销该用户角色（经过网关的全局管理员请求头上限单列 KI-375），原登录会话仍有效但权限版本更新，重放原终审命令也被拒绝。停止应用并重启 MySQL 后，以只读账号核对撤权状态、原事件及审计记录，同房营销仍按队列原键读回。Agent 与 Memory 仍用 H2。
+`--actual-sale-mq-mysql-auth` 在业务三库之外也让 Auth 使用受管 `bk_auth`。新增的是隔离用合成用户及其专用角色，既有角色或已退休的通用动作不重写、不重新授权。实际 Gateway 登录后，专项审核员先完成终审；全局管理员通过同一个 Gateway 访问 Auth 管理接口并撤销该用户角色（KI-375），原登录会话仍有效但权限版本更新，重放原终审命令也被拒绝。停止应用并重启 MySQL 后，以只读账号核对撤权状态、原事件及审计记录，同房营销仍按队列原键读回。Agent 与 Memory 仍用 H2。
+
+设置 `BK_SALE_MEASURE_AUTH_HEADERS=1` 可用回环转发探针记录管理员和普通经纪撤权请求的头部字节数。探针只保留长度，不保留令牌、签名或正文；默认不开启，默认直连实际 Gateway 到 Auth 的路径不变。Auth 仍拒绝超过 64 KiB 的请求头。

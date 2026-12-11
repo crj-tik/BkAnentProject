@@ -359,6 +359,13 @@ if "$live_sale"; then
               uri: http://127.0.0.1:$agentport
               predicates: [Path=/agent/**]"
 fi
+gateway_auth_port="$authport"
+if "$native_auth" && [[ "${BK_SALE_MEASURE_AUTH_HEADERS:-0}" == 1 ]]; then
+    python3 "$p/packaged-auth-header-meter.py" "$authport" "$w/auth-meter-port" > "$logs/auth-header-size.log" 2>&1 & pids+=($!)
+    for attempt in $(seq 1 40); do [[ ! -s "$w/auth-meter-port" ]] || break; sleep .1; done
+    gateway_auth_port="$(cat "$w/auth-meter-port")"
+    [[ "$gateway_auth_port" =~ ^[0-9]{1,5}$ ]]
+fi
 cat > "$w/gw.yml" <<YML
 gateway:
   authorization:
@@ -392,7 +399,7 @@ spring:
               predicates: [Path=/customers/**]
 $agent_route_yaml
             - id: auth-service
-              uri: http://127.0.0.1:$authport
+              uri: http://127.0.0.1:$gateway_auth_port
               predicates: [Path=/auth/**]
 dubbo:
   reference:

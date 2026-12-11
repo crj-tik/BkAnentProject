@@ -1,5 +1,7 @@
 server:
   port: 9101
+  # 保留 Gateway 完整签名请求；只增大 Auth 接收预算，超限仍拒绝。
+  max-http-request-header-size: 64KB
 
 bk:
   nacos:
