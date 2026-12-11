@@ -13,6 +13,9 @@ import com.bkanent.common.authz.AuthzTransportHeaders;
 import com.bkanent.common.authz.AuthzWireCodec;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger;
+import com.bkanent.marketing.campaign.PublicationOnSiteDisplay;
+import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -33,6 +36,7 @@ import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
@@ -47,12 +51,15 @@ import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -697,6 +704,7 @@ class DraftImageLibraryTest {
         String cPublication = responseText(derivativePut(publications + "/" + c, next, STORE, publishC)
                 .andExpect(jsonPath("$.data.sourceImage.imageUuid").value(b)), "/data/publishedPreviewRef");
         var cImage = new ImageRef(UUID.fromString(c), 1, hash(cBytes));
+        var comparisons = seedIndependentSiteTargets(cImage, next);
         long fourth = 15L;
         var dInput = json.createObjectNode().put("sourceImageUuid", c).put("sourcePublicationRef", cPublication)
                 .put("requestedUse", use);
@@ -837,7 +845,109 @@ class DraftImageLibraryTest {
         assertThat(count("marketing_derivative_notice_checkpoint")).isEqualTo(2);
         assertThat(count("marketing_derivative_notice_pending")).isEqualTo(3);
         assertWithdrawalDeliveryFencesAndPersistsReceipts();
+        assertIndependentSiteCoverage(cImage, middleReceipt, comparisons);
     }
+
+    private List<SiteTarget> seedIndependentSiteTargets(ImageRef image, long publisher) {
+        jdbc.execute("""
+                CREATE TABLE marketing_campaign_account (
+                    id BIGINT PRIMARY KEY, platform VARCHAR(32) NOT NULL, external_account_ref VARCHAR(128) NOT NULL,
+                    data_mode VARCHAR(16) NOT NULL, active TINYINT NOT NULL)
+                """);
+        Path migrations = Path.of("sql/migrations");
+        if (!Files.isDirectory(migrations)) migrations = Path.of("..").resolve(migrations);
+        var ddl = new ResourceDatabasePopulator();
+        for (String name : List.of("campaign_department_authority", "marketing_publication_delivery", "marketing_publication_review",
+                "marketing_publication_disposition", "marketing_publication_on_site_display")) {
+            ddl.addScript(new FileSystemResource(migrations.resolve("20261204_" + name + ".sql")));
+        }
+        ddl.execute(source);
+
+        var delivery = new DepartmentPublicationDeliveryLedger(jdbc);
+        var site = new PublicationOnSiteDisplay(jdbc, delivery);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(source));
+        String content = "mwd-" + UUID.randomUUID();
+        String contentHash = "a".repeat(64);
+        var targets = new java.util.ArrayList<SiteTarget>();
+        for (long account : List.of(71L, 72L)) {
+            String target = "isolated-derivative-target-" + account;
+            String channel = "isolated-derivative-account-" + account;
+            String right = UUID.randomUUID().toString();
+            jdbc.update("INSERT INTO marketing_campaign_account VALUES (?,'ON_SITE',?,'REAL',1)", account, channel);
+            jdbc.update("""
+                    INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                    VALUES (?,17,?,?,1)
+                    """, account, channel, "endpoint-" + account);
+            // 合成的独立营销许可与已发回执：不把衍生创作批准当成选图、发布或外发入口。
+            jdbc.update("""
+                    INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,
+                        content_hash,image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref)
+                    VALUES (?,?,1,?,1,?,?,?,?,'SALES_PROMOTION',1,'isolated-publication-evidence')
+                    """, right, account, content, contentHash, image.imageUuid().toString(), image.version(), image.contentHash());
+            var key = new DepartmentPublicationDeliveryLedger.Key("isolated-plan-" + account, "confirm");
+            var use = new DepartmentPublicationDeliveryLedger.RightUse(right, image.imageUuid().toString(),
+                    image.version(), image.contentHash(), "SALES_PROMOTION");
+            var facts = new DepartmentPublicationDeliveryLedger.Facts(publisher, 17, account, 1, "ON_SITE",
+                    key.taskId(), 1, contentHash, content, 1, contentHash, List.of(use));
+            tx.executeWithoutResult(ignored -> {
+                delivery.createOrRead(key, facts);
+                var claim = delivery.claim(key, Duration.ofSeconds(30)).orElseThrow();
+                assertThat(delivery.finalizeClaim(claim, DepartmentPublicationDeliveryLedger.Outcome.SUCCEEDED, target)).isTrue();
+                var receipt = delivery.find(key).orElseThrow();
+                var registration = new PublicationOnSiteDisplay.Registration(account, target, receipt.attemptId(),
+                        receipt.receiptId(), PublicationOnSiteDisplay.Mode.INDIVISIBLE_VERSION);
+                assertThat(site.register(registration, Optional.empty())).isPresent();
+                targets.add(new SiteTarget(account, target, right, receipt));
+            });
+        }
+        return List.copyOf(targets);
+    }
+
+    private void assertIndependentSiteCoverage(ImageRef image, String creationRevocation, List<SiteTarget> targets) {
+        var delivery = new DepartmentPublicationDeliveryLedger(jdbc);
+        var site = new PublicationOnSiteDisplay(jdbc, delivery);
+        var losses = new PublicationRightsDispositionLedger(jdbc);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(source));
+        var revokedAt = jdbc.queryForObject("SELECT revoked_at FROM marketing_derivative_root_revocation WHERE revocation_id=?",
+                (rs, row) -> rs.getTimestamp(1).toInstant(), creationRevocation);
+        var pastCreationDeadline = revokedAt.plus(Duration.ofDays(3)).plusSeconds(1);
+        var imageId = image.imageUuid().toString();
+        // 已登记成品收到创作撤权提醒，不等于两份独立展示许可失效。
+        for (var destination : targets) {
+            var noLoss = tx.execute(ignored -> losses.trackFromHistory(destination.receipt().attemptId(), imageId, pastCreationDeadline));
+            assertThat(noLoss).isEmpty();
+            assertThat(site.readCurrent(destination.account(), destination.target())).hasValueSatisfying(view ->
+                    assertThat(view.images()).containsExactly(new PublicationOnSiteDisplay.VisibleImage(imageId, 1, image.contentHash())));
+        }
+        var unaffected = targets.get(0);
+        var affected = targets.get(1);
+        var initial = site.readCurrent(unaffected.account(), unaffected.target());
+        var actualLossAt = revokedAt.plus(Duration.ofDays(1));
+        jdbc.update("UPDATE marketing_publication_right SET revoked_at=?,revoked_by=1 WHERE right_id=?",
+                Timestamp.from(actualLossAt), affected.right());
+        var loss = tx.execute(ignored -> losses.trackFromHistory(affected.receipt().attemptId(), imageId, pastCreationDeadline))
+                .orElseThrow();
+        assertThat(loss.lossInstant()).isEqualTo(actualLossAt);
+        assertThat(loss.deadline()).isEqualTo(actualLossAt.plus(Duration.ofDays(3)));
+        assertThat(loss.use().accountId()).isEqualTo(affected.account());
+        var notYet = tx.execute(ignored -> losses.disposeDue(loss.lossId(), pastCreationDeadline, site));
+        assertThat(notYet).contains(loss);
+        assertThat(site.readCurrent(affected.account(), affected.target())).isPresent();
+        var hidden = tx.execute(ignored -> losses.disposeDue(loss.lossId(), loss.deadline(), site));
+        assertThat(hidden).hasValueSatisfying(disposition ->
+                assertThat(disposition.status()).isEqualTo(PublicationRightsDispositionLedger.Status.VERSION_RETAINED_HIDDEN));
+        var replay = tx.execute(ignored -> losses.disposeDue(loss.lossId(), loss.deadline().plusSeconds(1), site));
+        assertThat(replay).isEmpty();
+        assertThat(site.readCurrent(affected.account(), affected.target())).isEmpty();
+        assertThat(site.readCurrent(unaffected.account(), unaffected.target())).isEqualTo(initial);
+        assertThat(count("marketing_publication_right_loss")).isOne();
+        assertThat(count("marketing_derivative_notice_pending")).isEqualTo(3);
+        for (var destination : targets) {
+            assertThat(delivery.find(destination.receipt().key())).contains(destination.receipt());
+        }
+    }
+
+    private record SiteTarget(long account, String target, String right, DepartmentPublicationDeliveryLedger.Attempt receipt) { }
 
     @Test
     void depthLimitRejectsNewApplicationWithoutChangingBoundaryWorks() throws Exception {
