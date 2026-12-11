@@ -466,22 +466,26 @@ public class TradeMarketingDraftService {
         return review.receipt();
     }
 
+    static final String PENDING_TEXT = """
+            FROM marketing_trade_draft_review r
+            JOIN marketing_trade_draft d ON d.draft_id=r.draft_id AND d.actor_user_id=r.actor_user_id
+                                        AND d.current_revision=r.revision
+            JOIN marketing_trade_draft_revision v ON v.draft_id=r.draft_id AND v.revision=r.revision
+                                                 AND v.actor_user_id=r.actor_user_id AND v.content_digest=r.content_digest
+            WHERE r.actor_user_id=? AND NOT EXISTS (
+                SELECT 1 FROM marketing_trade_draft_decision x WHERE x.review_id=r.review_id
+            )
+            """;
+
     public PendingReviewPage pendingReviews(int page, int pageSize) {
         long actor = reviewer();
         if (page < 1 || page > 500 || pageSize < 1 || pageSize > 50) throw invalid();
         List<PendingReview> rows;
         try {
-            // Filter ownership, current version and completed reviews before applying pagination.
+            // 先排除其他经纪人、旧修订与已办结审核，再分页。
             rows = jdbc.query("""
                     SELECT r.review_id,r.draft_id,r.revision,r.content_digest,r.marketing_use,r.submitted_ms,v.title
-                    FROM marketing_trade_draft_review r
-                    JOIN marketing_trade_draft d ON d.draft_id=r.draft_id AND d.actor_user_id=r.actor_user_id
-                                                AND d.current_revision=r.revision
-                    JOIN marketing_trade_draft_revision v ON v.draft_id=r.draft_id AND v.revision=r.revision
-                                                         AND v.actor_user_id=r.actor_user_id AND v.content_digest=r.content_digest
-                    WHERE r.actor_user_id=? AND NOT EXISTS (
-                        SELECT 1 FROM marketing_trade_draft_decision x WHERE x.review_id=r.review_id
-                    )
+                    """ + PENDING_TEXT + """
                     ORDER BY r.submitted_ms DESC, r.review_id DESC
                     LIMIT ? OFFSET ?
                     """, (row, n) -> pendingRow(row), actor, pageSize + 1, (long) (page - 1) * pageSize);

@@ -24,6 +24,49 @@ public class TradeMarketingDraftRecoveryService {
         this.jdbc = jdbc;
     }
 
+    public PendingInventoryPage pendingInventory(String after, int limit) {
+        long actor = requireInventoryActor();
+        if (limit < 1 || limit > 50
+                || after != null && !after.matches("mt[pr]-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        try {
+            // 同一条语句复用两类待审条件；翻页只看稳定回执号，不因之前的任务关闭而跳过下一条。
+            var rows = jdbc.query("""
+                    SELECT work_ref,draft_id,revision,work_kind FROM (
+                      SELECT r.review_id AS work_ref,r.draft_id,r.revision,'TRADE_DRAFT_TEXT_REVIEW' AS work_kind
+                    """ + TradeMarketingDraftService.PENDING_TEXT + """
+                      UNION ALL
+                      SELECT p.packet_id AS work_ref,p.draft_id,p.revision,'TRADE_IMAGE_PACKET' AS work_kind
+                    """ + TradeMarketingImageFindingService.PENDING_IMAGE + """
+                    ) work
+                    WHERE work_ref>?
+                    ORDER BY work_ref
+                    LIMIT ?
+                    """, (row, n) -> {
+                        String kind = row.getString(4);
+                        return new PendingInventoryItem(row.getString(1), row.getString(2), row.getLong(3), kind,
+                                "TRADE_IMAGE_PACKET".equals(kind) ? "PENDING_DEIDENTIFICATION_REVIEW" : "PENDING_REVIEW");
+                    }, actor, actor, after == null ? "" : after, limit + 1);
+            if (requireInventoryActor() != actor) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            boolean hasMore = rows.size() > limit;
+            // 盘点不证明房源仍可办理，也不授予接手；打开或决定仍要走原有领域权限和房源复查。
+            return new PendingInventoryPage(List.copyOf(rows.subList(0, Math.min(limit, rows.size()))),
+                    hasMore ? rows.get(limit - 1).workRef() : null, hasMore);
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private static long requireInventoryActor() {
+        AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
+        return TradeMarketingDraftService.actor();
+    }
+
+    public record PendingInventoryItem(String workRef, String draftId, long revision, String kind, String state) { }
+    public record PendingInventoryPage(List<PendingInventoryItem> items,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String nextAfter, boolean hasMore) { }
+
     public ConversionPage read(SaleOrigin origin, int page, int pageSize) {
         long actor = TradeMarketingDraftService.actor();
         return readScoped(origin, page, pageSize, actor, AuthzRequestScope.hasOperation(MarketingDraftWorkflowHandler.REVIEW),

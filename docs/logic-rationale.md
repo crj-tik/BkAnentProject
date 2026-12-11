@@ -3190,3 +3190,11 @@
 **根因**：读取待审或内部确认不能推导可发布；退回与内部确认共用同一稿头锁，先完成的决定封闭该包。原请求重放只回历史确认，不新增决定、发布计划或权限。
 
 **位置与关联**：`SupervisedTradeConversionsController#confirmImageReview`、`marketing.trade-draft.sale-conversion.confirm-image@1.0`、`TradeMarketingImageFindingService#confirmWorkflowInternal`、LR-344、营销 3.1。合格交接、Studio 和 SSE 尚未由此验收。
+
+## LR-346 交接盘点是本人未结引用，不是接任凭据
+
+**结论**：当前交易营销纯文案和图文待审可一次只读盘点。复用现行待审筛选，在同一查询内按不可变回执号翻页；只返回回执、稿件引用、修订及任务类别和状态。不查询正文、图片或会话，不开放代办。
+
+**根因**：原待恢复命令清单只覆盖中断的旧命令，单个原任务列表也不覆盖本人其他在审。区分当前库内待审与经办资格；打开或决定仍须复核实际房源和权限。分页不是冻结交接快照，不能凭空补猜漏项或已接收。已通过的身份、店内角色和 Auth 的 ACTIVE 只能说明实时账户或权限，不能证明组织指派、生效的在岗经纪关系，或对每个确切版本的已接收回执。仓库未看到能提供该三项事实的业务入口或落账；现有权属查询、Agent 会话交接包和发布历史均不能用来代替。
+
+**位置与关联**：`TradeMarketingDraftRecoveryService#pendingInventory`、`GET /marketing/drafts/v2/trade/handoff-inventory/pending-reviews`、营销 3.1/4.7、LR-342/345。没有迁移；未授权接手、未冻结整库移交、不影响紧急停权和原处置截止时间。

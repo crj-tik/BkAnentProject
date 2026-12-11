@@ -1323,6 +1323,78 @@ class TradeMarketingDraftHttpTest {
     }
 
     @Test
+    void handoffInventoryCombinesOnlyOwnCurrentPendingReviewsWithoutSkippingOnClose() throws Exception {
+        var activeText = saved(post(body("inventory-active-text", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var activeReview = queued(activeText, "inventory-review-active", "42");
+        var activeImage = queuePacket("inventory-active-image");
+        var obsoleteText = saved(post(body("inventory-old-text", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        queued(obsoleteText, "inventory-review-obsolete", "42");
+        saved(post(body("inventory-update-text", obsoleteText.path("draftId").asText(), 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var closedText = saved(post(body("inventory-closed-text", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var closedReview = queued(closedText, "inventory-review-closed", "42");
+        saved(decide(closedText.path("draftId").asText(), decisionBody("inventory-decision", closedReview,
+                "REQUEST_CHANGES"), "42", REVIEW_OPS));
+        var staleImage = queuePacket("inventory-stale-image");
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?",
+                staleImage.path("imageUuid").asText());
+        var closedImage = queuePacket("inventory-closed-image");
+        saved(signed(HttpMethod.POST, findingPath(closedImage) + "/internal-confirmation",
+                internalInput("inventory-confirmed", closedImage), "42", REVIEW_OPS));
+        var foreign = saved(post(body("inventory-other-owner", null, 0, "SHOWCASE", "listing-v5"), "43", OPS));
+        var foreignReview = queued(foreign, "inventory-other-owner-review", "43");
+
+        clearInvocations(listings);
+        var first = saved(pendingInventory("42", REVIEW_OPS, null, 1));
+        var row = first.at("/items/0");
+        assertEquals(activeImage.path("packetId"), row.path("workRef"));
+        assertEquals(activeImage.path("draftId"), row.path("draftId"));
+        assertEquals("TRADE_IMAGE_PACKET", row.path("kind").asText());
+        assertEquals("PENDING_DEIDENTIFICATION_REVIEW", row.path("state").asText());
+        assertEquals(1, row.path("revision").asInt());
+        var actualFields = new java.util.HashSet<String>();
+        row.fieldNames().forEachRemaining(actualFields::add);
+        assertEquals(Set.of("workRef", "draftId", "kind", "state", "revision"), actualFields);
+        assertTrue(first.path("hasMore").asBoolean());
+        String cursor = first.path("nextAfter").asText();
+        assertEquals(row.path("workRef").asText(), cursor);
+        assertEquals(first, saved(pendingInventory("42", REVIEW_OPS, null, 1)));
+        var second = saved(pendingInventory("42", REVIEW_OPS, cursor, 1));
+        assertEquals(activeReview.path("reviewId"), second.at("/items/0/workRef"));
+        assertEquals("PENDING_REVIEW", second.at("/items/0/state").asText());
+        assertFalse(second.path("hasMore").asBoolean(true));
+        assertFalse(second.has("nextAfter"));
+        assertEquals(0, saved(pendingInventory("42", REVIEW_OPS, activeReview.path("reviewId").asText(), 1)).path("items").size());
+        assertEquals(foreignReview.path("reviewId"), saved(pendingInventory("43", REVIEW_OPS, null, 50)).at("/items/0/workRef"));
+        mvc.perform(pendingInventory("42", OPS, null, 1)).andExpect(status().isForbidden());
+        mvc.perform(pendingInventory("42", List.of("marketing.draft.write.own", "marketing.draft.review.own"), null, 1))
+                .andExpect(status().isForbidden());
+        mvc.perform(pendingInventory("42", REVIEW_OPS, "wrong", 1)).andExpect(status().isBadRequest());
+        mvc.perform(pendingInventory("42", REVIEW_OPS, null, 51)).andExpect(status().isBadRequest());
+        assertEquals(4, count("marketing_trade_draft_review"));
+        assertEquals(1, count("marketing_trade_draft_decision"));
+        assertEquals(3, count("marketing_trade_image_review_packet"));
+        assertEquals(0, count("marketing_trade_image_finding"));
+        verify(listings, never()).checkMarketingCandidate(any(), any());
+
+        recordFinding(activeImage, "inventory-close-before-next-page");
+        assertEquals(second, saved(pendingInventory("42", REVIEW_OPS, cursor, 1)));
+        assertEquals(second, saved(pendingInventory("42", REVIEW_OPS, null, 1)));
+    }
+
+    @Test
+    void unavailableInventoryCannotLookLikeNoOpenWork() throws Exception {
+        jdbc.execute("ALTER TABLE marketing_trade_image_finding RENAME TO unavailable_trade_image_findings");
+        mvc.perform(pendingInventory("42", REVIEW_OPS, null, 20)).andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items").doesNotExist());
+    }
+
+    private MockHttpServletRequestBuilder pendingInventory(String actor, List<String> operations, String after, int limit) {
+        return signed(HttpMethod.GET, PATH + "/handoff-inventory/pending-reviews", "", actor, operations,
+                "limit=" + limit + (after == null ? "" : "&after=" + after));
+    }
+
+    @Test
     void openingImageQueueItemRechecksSourceAndRejectsABasisOrImageThatChanges() throws Exception {
         var packet = queuePacket("queue-stale-live");
         var readiness = findingPath(packet) + "/readiness";
@@ -2531,6 +2603,17 @@ class TradeMarketingDraftHttpTest {
             var convertedReview = queued(converted, "live-sale-to-showcase-resubmit", "123");
             assertEquals("PENDING_REVIEW", convertedReview.path("status").asText());
             assertNotEquals("legacy-review", convertedReview.path("reviewId").asText());
+            if (gateway != null) {
+                String inventory = PATH + "/handoff-inventory/pending-reviews?limit=1";
+                var ownInventory = gateway.ok("GET", inventory, "", "owner-review");
+                assertEquals(convertedReview.path("reviewId"), ownInventory.at("/items/0/workRef"));
+                assertFalse(ownInventory.path("hasMore").asBoolean(true));
+                assertFalse(ownInventory.at("/items/0").has("title"));
+                gateway.expect("GET", inventory, "", "owner", 403);
+                gateway.expect("GET", inventory, "", "other-broker", 403);
+                gateway.expect("GET", inventory, "", null, 401);
+                System.out.println("TRADE_HANDOFF_INVENTORY_GATEWAY_OK");
+            }
             assertEquals(converted.path("contentDigest"), convertedReview.path("contentDigest"));
             mvc.perform(decision(converted.path("draftId").asText(), 1, "123")).andExpect(status().isForbidden());
 
