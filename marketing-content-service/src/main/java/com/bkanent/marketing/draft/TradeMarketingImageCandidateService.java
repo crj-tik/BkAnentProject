@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.RagException;
 import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
+import com.bkanent.common.listing.ListingRef;
 import com.bkanent.marketing.imagelabel.AiImageLabelService;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import org.springframework.dao.DataAccessException;
@@ -13,6 +14,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -48,6 +50,7 @@ public class TradeMarketingImageCandidateService {
     private final TransactionTemplate tx;
     private final TradeMarketingImageGroupLedger imageGroups;
     private final TradeMarketingImageGroupSubmissionLedger groupSubmissions;
+    private final TradeCaseGroupRightSubject groupRightsSubject;
 
     public TradeMarketingImageCandidateService(JdbcTemplate jdbc, TradeMarketingDraftService drafts,
                                                PlatformTransactionManager transactionManager, ReviewedImageArtifacts artifacts) {
@@ -57,6 +60,7 @@ public class TradeMarketingImageCandidateService {
         this.tx = new TransactionTemplate(transactionManager);
         this.imageGroups = new TradeMarketingImageGroupLedger(jdbc);
         this.groupSubmissions = new TradeMarketingImageGroupSubmissionLedger(jdbc);
+        this.groupRightsSubject = new TradeCaseGroupRightSubject(jdbc);
     }
 
     public Receipt nominate(String id, Nomination input) {
@@ -393,6 +397,104 @@ public class TradeMarketingImageCandidateService {
                 || !group.contentDigest().equals(contentDigest) || !groupPreviewHashes(group).equals(previewHashes)) throw conflict();
         checkedGroupSubmission(group, submitted);
     }
+
+    public GroupSourceReceipt verifyImageGroupSource(String id, String groupId, GroupSourceRequest request) {
+        long actor = TradeMarketingDraftService.actor();
+        if (request == null || !request.confirmRefresh()
+                || !matches(id, "mtd-" + UUID_PATTERN) || !matches(groupId, "mtg-" + UUID_PATTERN)
+                || !matches(request.requestId(), "[A-Za-z0-9._:-]{1,96}") || request.revision() < 1
+                || !matches(request.groupHash(), "[a-f0-9]{64}")
+                || !matches(request.submissionId(), "mgs-" + UUID_PATTERN)
+                || !matches(request.confirmationId(), "mgc-" + UUID_PATTERN)) throw invalid();
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Group verification must not call Listing in a transaction");
+        }
+        var target = new TradeCaseGroupRightSubject.Target(id, request.revision(), groupId, request.groupHash(),
+                request.submissionId(), request.confirmationId());
+        var initial = Objects.requireNonNull(tx.execute(txStatus -> {
+            var subject = currentSourceGroup(actor, target);
+            byte[] digest = groupSourceHash(actor, target, subject);
+            return new GroupSourceRead(subject, recoverGroupSource(actor, target, request.requestId(), digest));
+        }));
+        if (initial.replayed() != null) return initial.replayed();
+
+        var subject = initial.subject();
+        var exact = new ListingMarketingCandidateCheckInput(new ListingRef("legacy-local", Long.toString(subject.listingId())),
+                "COMPLETED_CASE", subject.listingVersion(), subject.basisRef());
+        // 以本次服务端 RPC 开始计时。Listing 的 observedAt 是过户业务发生时间，不是本次核验时点。
+        long started = System.currentTimeMillis();
+        var result = drafts.checkCandidate(exact);
+        if (!"SOLD".equals(result.listingStatus())) throw conflict();
+        long checked = System.currentTimeMillis();
+        long expires = started + 30_000L;
+        if (checked < started || checked >= expires) throw conflict();
+
+        return Objects.requireNonNull(tx.execute(txStatus -> {
+            // RPC 不持稿件锁；回来后核当前稿、确认决定、两张图版与冻结字节，才允许存确切回执。
+            var current = currentSourceGroup(actor, target);
+            if (!current.equals(subject) || System.currentTimeMillis() >= expires) throw conflict();
+            byte[] digest = groupSourceHash(actor, target, current);
+            var replayed = recoverGroupSource(actor, target, request.requestId(), digest);
+            if (replayed != null) return replayed;
+            String proofId = "mgl-" + UUID.randomUUID();
+            try {
+                if (jdbc.update("""
+                        INSERT INTO marketing_trade_image_group_source_proof(proof_id,confirmation_id,actor_user_id,
+                            request_id,evidence_hash,checked_ms,expires_ms) VALUES(?,?,?,?,?,?,?)
+                        """, proofId, target.confirmationId(), actor, request.requestId(), digest, checked, expires) != 1) {
+                    throw conflict();
+                }
+            } catch (DuplicateKeyException reusedKey) {
+                // 同一作者把键用于另一组所产生的竞争不能覆盖原凭据。
+                throw conflict();
+            }
+            TradeMarketingDraftService.ensureActor(actor);
+            if (System.currentTimeMillis() >= expires) throw conflict();
+            return groupSourceReceipt(proofId, target, checked, expires);
+        }));
+    }
+
+    private TradeCaseGroupRightSubject.Subject currentSourceGroup(long actor, TradeCaseGroupRightSubject.Target target) {
+        TradeMarketingDraftService.ensureActor(actor);
+        var subject = groupRightsSubject.lock(actor, target);
+        // 非作者、退回、旧稿、错图版均不给出权威核验；没有通用角色代查能力。
+        if (subject == null) throw denied();
+        return subject;
+    }
+
+    private GroupSourceReceipt recoverGroupSource(long actor, TradeCaseGroupRightSubject.Target target, String requestId,
+                                                  byte[] digest) {
+        return jdbc.query("""
+                SELECT proof_id,confirmation_id,evidence_hash,checked_ms,expires_ms
+                FROM marketing_trade_image_group_source_proof WHERE actor_user_id=? AND request_id=?
+                """, rs -> {
+            if (!rs.next()) return null;
+            long expires = rs.getLong(5);
+            // 重放只恢复原回执；过期后须换请求号做一次真的 Listing 核验。
+            if (!target.confirmationId().equals(rs.getString(2)) || !MessageDigest.isEqual(digest, rs.getBytes(3))
+                    || expires <= System.currentTimeMillis()) throw conflict();
+            return groupSourceReceipt(rs.getString(1), target, rs.getLong(4), expires);
+        }, actor, requestId);
+    }
+
+    static byte[] groupSourceHash(long actor, TradeCaseGroupRightSubject.Target target, TradeCaseGroupRightSubject.Subject subject) {
+        return HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-source:v1",
+                Long.toString(actor), target.draftId(), Long.toString(target.revision()), target.groupId(),
+                target.groupHash(), target.submissionId(), target.confirmationId(), subject.bodyHash(),
+                Long.toString(subject.listingId()), subject.listingVersion(), subject.basisRef()).getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static GroupSourceReceipt groupSourceReceipt(String proofId, TradeCaseGroupRightSubject.Target target,
+                                                          long checked, long expires) {
+        return new GroupSourceReceipt(proofId, target.groupId(), target.confirmationId(), Instant.ofEpochMilli(checked),
+                Instant.ofEpochMilli(expires), "LISTING_TRANSFER_VERIFIED", false);
+    }
+
+    private record GroupSourceRead(TradeCaseGroupRightSubject.Subject subject, GroupSourceReceipt replayed) { }
+    public record GroupSourceRequest(String requestId, long revision, String groupHash, String submissionId,
+                                     String confirmationId, boolean confirmRefresh) { }
+    public record GroupSourceReceipt(String proofId, String groupId, String confirmationId, Instant checkedAt,
+                                     Instant expiresAt, String status, boolean publishable) { }
 
     public GroupConfirmationView readImageGroupConfirmation(String id, String groupId) {
         long actor = TradeMarketingImageFindingService.reviewer();

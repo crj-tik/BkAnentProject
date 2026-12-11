@@ -473,6 +473,7 @@ if len(sys.argv) > 6:
     group_evidence = None
     group_submission = None
     group_confirmation = None
+    group_source_proof = None
     group_rights = None
     group_finding = None
     if second_file.is_file():
@@ -646,6 +647,26 @@ if len(sys.argv) > 6:
         assert request("GET", review_path, token=owner)["state"] == "INTERNAL_DEIDENTIFICATION_CONFIRMED"
         print("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_RECEIPT_OK", flush=True)
 
+        # 真实 Listing 由原经办人权限当次重查；用权人不取得房源身份或原始办结材料。
+        group_source_path = internal_path.replace("/internal-confirmation", "/source-proof")
+        group_source_command = {"requestId": "packaged-confirmed-group-live-listing", "revision": group_confirmation["revision"],
+                                "groupHash": group_confirmation["groupHash"], "submissionId": group_confirmation["submissionId"],
+                                "confirmationId": group_confirmation["confirmationId"], "confirmRefresh": True}
+        request("POST", group_source_path, group_source_command, rights, 403)
+        request("POST", group_source_path, group_source_command, foreign, 403)
+        request("POST", group_source_path, {**group_source_command, "sourceVerified": True}, owner, 400)
+        request("POST", group_source_path, {**group_source_command, "groupHash": group_evidence["groupHash"]}, owner, 403)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first_source_check = pool.submit(request, "POST", group_source_path, group_source_command, owner)
+            second_source_check = pool.submit(request, "POST", group_source_path, group_source_command, owner)
+            group_source_proof = first_source_check.result()
+            assert second_source_check.result() == group_source_proof
+        assert set(group_source_proof) == {"proofId", "groupId", "confirmationId", "checkedAt", "expiresAt", "status", "publishable"}
+        assert group_source_proof["status"] == "LISTING_TRANSFER_VERIFIED" and group_source_proof["publishable"] is False
+        assert group_source_proof["confirmationId"] == group_confirmation["confirmationId"]
+        assert request("POST", group_source_path, group_source_command, owner) == group_source_proof
+        print("PACKAGED_CASE_GROUP_LIVE_LISTING_SOURCE_PROOF_OK", flush=True)
+
         # 交接只传原确认引用；用权角色可核对三项摘要，仍不能读取作者的原稿或两张预览。
         group_routes = rights_path + "group"
         group_target = {key: group_confirmation[key] for key in (
@@ -699,6 +720,7 @@ if len(sys.argv) > 6:
         correction = request("POST", draft_path, {**draft_input, "draftId": draft["draftId"],
             "requestId": "case-return-new-review-revision", "expectedRevision": draft["revision"]}, owner)
         assert correction["revision"] == 2
+        request("POST", group_source_path, group_source_command, owner, 403)
         request("POST", group_routes + "/inspect", group_query, rights, 403)
         request("POST", group_parts, group_commands[0], rights, 403)
         picked = [nominate_and_preview(asset, sha, key, correction)[0] for asset, sha, key in (
@@ -808,7 +830,7 @@ if len(sys.argv) > 6:
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
         "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
-        "groupFinding": group_finding, "groupRights": group_rights, "queueReceipt": receipt,
+        "groupFinding": group_finding, "groupRights": group_rights, "groupSourceProof": group_source_proof, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

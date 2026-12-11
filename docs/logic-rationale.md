@@ -3479,3 +3479,11 @@
 **原因**：管理接口的覆盖状态不能回答“这次终审究竟用了哪三条许可”；其中一条撤回之后，就算另有有效申请，也不能让原证据继续生效。另一个边界是 `MarketingCandidateReadClient#check` 与 `ListingRagIdentity#verifyMarketingCandidateCheckContext` 只接受自身签名及适用的房源读权、本人草稿写权；管理端的分项授权不赋予这些权限。保持两者独立，不伪造委托或跳过实时成交事实。
 
 **位置**：`DepartmentPublicationAuthority#verifyLocalGroupFinalEvidence`、`TradeCaseGroupRightSubject`。关联 LR-378/379、营销 3.3；下一步才接独立终审的权威成交核验和正式回执。
+
+## LR-381 双图过户来源由原经办人实时重查，短时回执不转授房源权限
+
+**结论**：据原经办人真实签名核对当前已确认图组。先取本地快照，释放写事务，再从 Listing 查同一房源版及过户办结依据；回复后重锁并验证快照仍一致才留来源回执。回执最久 30 秒，同请求只回原号、不续期，不能替代独立终审和实际入队。过户事件时间与本次查询时间分开。
+
+**原因**：管理员的用权权限不是用户签名的房源读取权限，而且 RPC 等待期间仍可能换图、换稿。不能把旧人工确认、旧回执或请求自报信息当作实时成交依据。后续终审还须让有权者只看本次拟发布的已脱敏正文和两张带标预览（原顺序、精确摘要），并核对该来源证明与三条有效用权，不开放私稿或原始材料。
+
+**位置**：`TradeMarketingImageCandidateService#verifyImageGroupSource`、`TradeMarketingDraftController` 的 `source-proof`，关联 LR-380、营销 3.3。

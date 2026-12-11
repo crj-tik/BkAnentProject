@@ -144,7 +144,7 @@ class TradeMarketingDraftHttpTest {
                 "20261210_marketing_trade_image_internal_confirmation.sql",
                 "20261212_marketing_trade_image_group_evidence.sql", "20261212_marketing_trade_image_group_submission.sql",
                     "20261212_marketing_trade_image_group_confirmation.sql",
-                    "20261212_marketing_trade_image_group_decision.sql", "20261212_marketing_trade_image_group_right.sql")) {
+                    "20261212_marketing_trade_image_group_decision.sql", "20261212_marketing_trade_image_group_right.sql", "20261212_marketing_trade_image_group_source_proof.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -194,19 +194,21 @@ class TradeMarketingDraftHttpTest {
                 .setControllerAdvice(new com.bkanent.marketing.controller.CampaignExceptionHandler(), new CaseAuthorizationErrors())
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
                         Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
-        when(listings.checkMarketingCandidate(any(), any())).thenAnswer(call -> {
-            RagContextAuthorizedMarketingCandidateCheckRequest request = call.getArgument(0);
-            RagAuthEnvelope envelope = call.getArgument(1);
-            assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
-            RagRequestSigner.verify(envelope, RagCanonicalHash.requestHash(request), "listing-master-service", RagOperation.READ,
-                    request.requestId(), null, new RagSigningKey("trade-key", "marketing-content-service", null,
-                            Set.of(RagOperation.READ), SECRET.getBytes(StandardCharsets.UTF_8)), Instant.now());
-            assertEquals(request.authorizationContext().actorId(), envelope.actorId());
-            var input = request.input();
-            return new ListingMarketingCandidatePage.Item(input.listingRef(),
-                    "SHOWCASE".equals(input.marketingUse()) ? "ON_SALE" : "SOLD", input.marketingUse(),
-                    input.expectedListingVersion(), Instant.EPOCH.toString(), input.expectedBasisRef());
-        });
+        when(listings.checkMarketingCandidate(any(), any())).thenAnswer(this::currentListingEvidence);
+    }
+
+    private ListingMarketingCandidatePage.Item currentListingEvidence(org.mockito.invocation.InvocationOnMock call) {
+        RagContextAuthorizedMarketingCandidateCheckRequest request = call.getArgument(0);
+        RagAuthEnvelope envelope = call.getArgument(1);
+        assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+        RagRequestSigner.verify(envelope, RagCanonicalHash.requestHash(request), "listing-master-service", RagOperation.READ,
+                request.requestId(), null, new RagSigningKey("trade-key", "marketing-content-service", null,
+                        Set.of(RagOperation.READ), SECRET.getBytes(StandardCharsets.UTF_8)), Instant.now());
+        assertEquals(request.authorizationContext().actorId(), envelope.actorId());
+        var input = request.input();
+        return new ListingMarketingCandidatePage.Item(input.listingRef(),
+                "SHOWCASE".equals(input.marketingUse()) ? "ON_SALE" : "SOLD", input.marketingUse(),
+                input.expectedListingVersion(), Instant.EPOCH.toString(), input.expectedBasisRef());
     }
 
     @AfterEach
@@ -1490,9 +1492,13 @@ class TradeMarketingDraftHttpTest {
 
         var useTarget = new TradeCaseGroupRightSubject.Target(id, 1, group.path("groupId").asText(),
                 group.path("groupHash").asText(), receipt.path("submissionId").asText(), internalReceipt.path("confirmationId").asText());
+        var proofCommand = verifySignedGroupSource(read, useTarget, selected);
         var oldFinalCandidate = verifyCaseGroupRights(useTarget, group.path("contentDigest").asText(), selected);
 
         var next = saved(post(body("group-sent-advance", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        clearInvocations(listings);
+        mvc.perform(signed(HttpMethod.POST, read + "/source-proof", proofCommand, "42", OPS)).andExpect(status().isForbidden());
+        verifyNoInteractions(listings);
         var history = groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS));
         assertEquals("HISTORICAL_SUBMISSION", history.path("state").asText());
         assertFalse(history.path("currentRevision").asBoolean(true));
@@ -1633,6 +1639,61 @@ class TradeMarketingDraftHttpTest {
         try (var signed = caseRightsScope("777", DEPARTMENT)) {
             assertThrows(CampaignDomainException.class, () -> groupRights.inspectCaseGroupParts(7, 1, unchangedTarget));
         }
+    }
+
+    private String verifySignedGroupSource(String groupPath, TradeCaseGroupRightSubject.Target target,
+                                           List<TradeMarketingImageCandidateService.GroupImage> images) throws Exception {
+        String path = groupPath + "/source-proof";
+        var payload = json.createObjectNode().put("requestId", "exact-group-source").put("revision", target.revision())
+                .put("groupHash", target.groupHash()).put("submissionId", target.submissionId())
+                .put("confirmationId", target.confirmationId()).put("confirmRefresh", true);
+        String verified = payload.toString();
+        clearInvocations(listings);
+        for (var invalid : List.of(payload.deepCopy().put("confirmRefresh", false), payload.deepCopy().put("confirmRefresh", "true"),
+                payload.deepCopy().put("sourceVerified", true))) {
+            mvc.perform(signed(HttpMethod.POST, path, invalid.toString(), "42", OPS)).andExpect(status().isBadRequest());
+        }
+        mvc.perform(signed(HttpMethod.POST, path, verified, "43", REVIEW_OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, path, verified, "777", RIGHT_REVIEW)).andExpect(status().isForbidden());
+        var wrongGroup = payload.deepCopy().put("groupHash", "f".repeat(64));
+        mvc.perform(signed(HttpMethod.POST, path, wrongGroup.toString(), "42", OPS)).andExpect(status().isForbidden());
+        verifyNoInteractions(listings);
+
+        var item = groupResponse(signed(HttpMethod.POST, path, verified, "42", OPS));
+        verify(listings, times(1)).checkMarketingCandidate(any(), any());
+        assertEquals(7, item.size());
+        assertEquals(target.confirmationId(), item.path("confirmationId").asText());
+        assertEquals("LISTING_TRANSFER_VERIFIED", item.path("status").asText());
+        assertFalse(item.path("publishable").asBoolean(true));
+        assertEquals(item, groupResponse(signed(HttpMethod.POST, path, verified, "42", OPS)));
+        verify(listings, times(1)).checkMarketingCandidate(any(), any());
+        assertEquals(1, count("marketing_trade_image_group_source_proof"));
+
+        // Listing 拒绝与 RPC 返回前的图版变化都不能写来源回执。
+        String retry = payload.deepCopy().put("requestId", "group-source-refresh-after-transfer").toString();
+        doThrow(new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT)).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(signed(HttpMethod.POST, path, retry, "42", OPS)).andExpect(status().isConflict());
+        assertEquals(1, count("marketing_trade_image_group_source_proof"));
+        doAnswer(call -> {
+            var evidence = currentListingEvidence(call);
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", images.get(1).imageUuid());
+            return evidence;
+        }).when(listings).checkMarketingCandidate(any(), any());
+        mvc.perform(signed(HttpMethod.POST, path, retry, "42", OPS)).andExpect(status().isForbidden());
+        assertEquals(1, count("marketing_trade_image_group_source_proof"));
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", images.get(1).imageUuid());
+        doAnswer(this::currentListingEvidence).when(listings).checkMarketingCandidate(any(), any());
+
+        jdbc.update("UPDATE marketing_trade_image_group_source_proof SET checked_ms=1,expires_ms=2 WHERE proof_id=?",
+                item.path("proofId").asText());
+        clearInvocations(listings);
+        mvc.perform(signed(HttpMethod.POST, path, verified, "42", OPS)).andExpect(status().isConflict());
+        verifyNoInteractions(listings);
+        var fresh = groupResponse(signed(HttpMethod.POST, path, retry, "42", OPS));
+        assertNotEquals(item.path("proofId"), fresh.path("proofId"));
+        assertEquals(2, count("marketing_trade_image_group_source_proof"));
+        verify(listings, times(1)).checkMarketingCandidate(any(), any());
+        return retry;
     }
 
     private void verifySignedGroupRightsWire(TradeCaseGroupRightSubject.Target target,

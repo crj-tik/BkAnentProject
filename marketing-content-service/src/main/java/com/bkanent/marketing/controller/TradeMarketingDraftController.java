@@ -250,6 +250,22 @@ public class TradeMarketingDraftController {
                 .body(ApiResponse.ok(images.readImageGroupConfirmation(id, group)));
     }
 
+    @PostMapping(value = "/{draftId}/image-group-evidence/{groupId}/source-proof",
+            consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupSourceReceipt>> verifyImageGroupSource(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group,
+            @RequestBody byte[] raw) {
+        var input = readGroupObject(raw, 6);
+        var confirm = input.path("confirmRefresh");
+        // 只接收精确引用及明确重查，不接收客户端提供的核验结论或有效期。
+        if (!confirm.isBoolean() || !confirm.booleanValue()) throw invalidGroupInput();
+        var command = new TradeMarketingImageCandidateService.GroupSourceRequest(groupString(input, "requestId"),
+                groupLong(input, "revision"), groupString(input, "groupHash"), groupString(input, "submissionId"),
+                groupString(input, "confirmationId"), true);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.verifyImageGroupSource(id, group, command)));
+    }
+
     @PostMapping(value = "/{draftId}/image-group-evidence/{groupId}/findings", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupFindingReceipt>> returnImageGroupInternally(
             @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group,

@@ -126,6 +126,23 @@ class PackagedConvertedCaseRightsLedger {
                 noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong());
                 System.out.println("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_NATIVE_LEDGER_OK");
             }
+            var groupSource = expected.path("groupSourceProof");
+            if (groupSource.isObject()) {
+                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_source_proof");
+                // 重启后独立重算站内绑定；历史回执不是新的 Listing 核验，也没有终审事实。
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_image_group_source_proof p
+                        JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=p.confirmation_id
+                        JOIN marketing_trade_draft_revision r ON r.draft_id=c.draft_id AND r.revision=c.revision
+                        WHERE p.proof_id=? AND p.actor_user_id=c.actor_user_id AND c.actor_user_id=103 AND c.confirmation_id=?
+                          AND c.group_id=? AND p.checked_ms>0 AND p.expires_ms-p.checked_ms BETWEEN 1 AND 30000
+                          AND HEX(p.evidence_hash)=UPPER(SHA2(CONCAT_WS(CHAR(10),'trade-case:group-source:v1',
+                              p.actor_user_id,c.draft_id,c.revision,c.group_id,LOWER(HEX(c.group_hash)),c.submission_id,
+                              c.confirmation_id,LOWER(HEX(c.content_digest)),r.source_id,r.listing_version,r.basis_ref),256))
+                        """, groupSource.path("proofId").asText(), groupSource.path("confirmationId").asText(),
+                        groupSource.path("groupId").asText());
+                System.out.println("PACKAGED_CASE_GROUP_LISTING_SOURCE_PROOF_NATIVE_LEDGER_OK");
+            }
             var groupRights = expected.path("groupRights");
             if (groupRights.isArray()) {
                 exact(db, 3, "SELECT COUNT(*) FROM marketing_trade_image_group_right");
