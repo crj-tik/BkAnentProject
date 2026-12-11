@@ -111,12 +111,23 @@ public class MarketingCandidateReadClient {
         return check(input, lease.authorizationContext(), lease.freshness(), () -> authorizeWorkflow(lease));
     }
 
+    public ListingMarketingCandidatePage.Item checkWorkflowTradeDecision(ListingMarketingCandidateCheckInput input,
+                                                                          A2aCredentialContext.Lease lease) {
+        return check(input, lease.authorizationContext(), lease.freshness(),
+                () -> authorizeWorkflow(lease, "marketing.draft.review.own"));
+    }
+
     private static void authorizeWorkflow(A2aCredentialContext.Lease lease) {
+        authorizeWorkflow(lease, WRITE);
+    }
+
+    private static void authorizeWorkflow(A2aCredentialContext.Lease lease, String delegated) {
         // 直接沿用已验证的 A2A 委派及其签名；不能把父令牌当成 HTTP 用户，也不能用全量房源读权。
-        if (!WRITE.equals(lease.requireDelegatedOperation())
+        if (!delegated.equals(lease.requireDelegatedOperation())
                 || lease.authorizationContext().allowedOperations().contains("listing.read.all")) {
             throw new RagException(RagErrorCode.FORBIDDEN);
         }
+        lease.requireOperation(WRITE);
         lease.requireOperation("listing.read");
     }
 

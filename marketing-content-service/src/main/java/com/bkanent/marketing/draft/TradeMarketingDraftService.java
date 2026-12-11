@@ -507,6 +507,32 @@ public class TradeMarketingDraftService {
 
     public DecisionReceipt decideReview(String id, DecisionRequest input) {
         long actor = reviewer();
+        return decideReview(id, input, actor, () -> ensureReviewer(actor), this::checkCandidate, null, null);
+    }
+
+    DecisionReceipt decideWorkflowConversion(String id, DecisionRequest input, String originalRun, SaleOrigin origin,
+                                            com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {
+        if (!validSaleOrigin(origin) || input.requestId() == null || originalRun == null
+                || !input.requestId().matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+                || !originalRun.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) throw invalid();
+        long actor = Long.parseLong(lease.authorizationContext().actorId());
+        String key = "supervised-decision:" + digest(input.requestId());
+        return decideReview(id, new DecisionRequest(key, input.reviewId(), input.revision(), input.contentDigest(),
+                        input.decision(), input.reason()), actor, () -> authorizeWorkflowDecision(lease),
+                exact -> requireCheckedCandidate(exact, candidates.checkWorkflowTradeDecision(exact, lease)), origin, originalRun);
+    }
+
+    static void authorizeWorkflowDecision(com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {
+        if (!MarketingDraftWorkflowHandler.REVIEW.equals(lease.requireDelegatedOperation())
+                || lease.authorizationContext().allowedOperations().contains("listing.read.all")) throw denied();
+        lease.requireOperation(WRITE);
+        lease.requireOperation("listing.read");
+    }
+
+    private DecisionReceipt decideReview(String id, DecisionRequest input, long actor, Runnable authorize,
+            java.util.function.Function<ListingMarketingCandidateCheckInput, ListingMarketingCandidatePage.Item> check,
+            SaleOrigin origin, String originalRun) {
+        authorize.run();
         if (id == null || !id.matches(ID_PATTERN) || input == null || !validRequestId(input.requestId())
                 || input.reviewId() == null || !input.reviewId().matches("mtr-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
                 || input.revision() == null || input.revision() < 1 || input.contentDigest() == null
@@ -519,20 +545,27 @@ public class TradeMarketingDraftService {
                 || reason.codePoints().anyMatch(Character::isISOControl))) throw invalid();
         String material = String.join("\n", "trade-marketing-decision:v2", id, input.reviewId(),
                 input.revision().toString(), input.contentDigest(), input.decision().name());
+        // 同一房源的不同原任务不能复用决定；工作流与直连请求各自保持原有幂等空间。
+        if (origin != null) {
+            requireConversionOrigin(id, actor, origin);
+            material = String.join("\n", "supervised-trade-decision:v1", originalRun, origin.contentId(),
+                    origin.revision().toString(), origin.contentHash(), material);
+        }
         // 旧版无理由的请求仅可精确重放；新退回将原文与原审核一起绑定到请求号。
         byte[] hash = bytes(digest(reason == null ? material : String.join("\n", material, "return-reason", reason)));
         var prior = decisionByRequest(actor, input.requestId());
-        if (prior != null) return decisionReplay(prior, hash, actor);
+        if (prior != null) return decisionReplay(prior, hash, authorize);
         if (input.decision() == DecisionOutcome.REQUEST_CHANGES && reason == null) throw invalid();
 
         ReviewReceipt target;
         ListingMarketingCandidateCheckInput exact;
         long observedMs;
         try {
-            target = readReview(id, input.revision());
-            exact = decisionCandidate(target, read(id, null), input);
+            target = exactReview(id, actor, input.revision());
+            exact = decisionCandidate(target, readOwn(id, null, actor, authorize), input);
             if (decisionByReview(actor, id, input.revision()) != null) throw conflict();
-            var checked = checkCandidate(exact);
+            // 先查房源权威事实，拿到稿头锁后只做本地版本与来源复核。
+            var checked = check.apply(exact);
             observedMs = observationMillis(checked);
             if (!checked.listingStatus().equals(target.listingStatus())
                     || observedMs != target.sourceObservedAt().toEpochMilli()) {
@@ -540,20 +573,21 @@ public class TradeMarketingDraftService {
             }
         } catch (AuthzException | RagException failure) {
             var committed = decisionByRequest(actor, input.requestId());
-            if (committed != null) return decisionReplay(committed, hash, actor);
+            if (committed != null) return decisionReplay(committed, hash, authorize);
             throw failure;
         }
         try {
             return Objects.requireNonNull(transaction.execute(tx -> {
-                ensureReviewer(actor);
+                authorize.run();
                 var head = readHead(id, actor, true);
                 var repeated = decisionByRequest(actor, input.requestId());
-                if (repeated != null) return decisionReplay(repeated, hash, actor);
+                if (repeated != null) return decisionReplay(repeated, hash, authorize);
+                if (origin != null) requireConversionOrigin(id, actor, origin);
                 if (head.revision() != input.revision() || !head.ref().equals(exact.listingRef())
                         || !head.use().equals(exact.marketingUse())) throw conflict();
-                var lockedTarget = readReview(id, input.revision());
+                var lockedTarget = exactReview(id, actor, input.revision());
                 if (!target.equals(lockedTarget)
-                        || !exact.equals(decisionCandidate(lockedTarget, read(id, null), input))) throw conflict();
+                        || !exact.equals(decisionCandidate(lockedTarget, readOwn(id, null, actor, authorize), input))) throw conflict();
 
                 String decisionId = "mrc-" + UUID.randomUUID();
                 long now = System.currentTimeMillis();
@@ -567,14 +601,14 @@ public class TradeMarketingDraftService {
                 if (reason != null) jdbc.update("""
                         INSERT INTO marketing_trade_draft_return_reason(decision_id,reason) VALUES (?,?)
                         """, decisionId, reason);
-                ensureReviewer(actor);
+                authorize.run();
                 return new DecisionReceipt(decisionId, target.reviewId(), id, target.revision(), target.contentDigest(),
                         target.marketingUse(), target.listingVersion(), target.basisRef(), input.decision(),
                         Instant.ofEpochMilli(observedMs), Instant.ofEpochMilli(now), false, reason);
             }));
         } catch (DuplicateKeyException race) {
             var committed = decisionByRequest(actor, input.requestId());
-            if (committed != null) return decisionReplay(committed, hash, actor);
+            if (committed != null) return decisionReplay(committed, hash, authorize);
             throw conflict();
         }
     }
@@ -615,8 +649,14 @@ public class TradeMarketingDraftService {
                 Instant.ofEpochMilli(row.getLong(11)), false, row.getString(13)), row.getBytes(12));
     }
 
-    private static DecisionReceipt decisionReplay(StoredDecision stored, byte[] hash, long actor) {
-        ensureReviewer(actor);
+    private ReviewReceipt exactReview(String id, long actor, long revision) {
+        var stored = reviewByRevision(actor, id, revision);
+        if (stored == null) throw denied();
+        return stored.receipt();
+    }
+
+    private static DecisionReceipt decisionReplay(StoredDecision stored, byte[] hash, Runnable authorize) {
+        authorize.run();
         if (!MessageDigest.isEqual(stored.requestHash(), hash)) throw conflict();
         return stored.receipt();
     }

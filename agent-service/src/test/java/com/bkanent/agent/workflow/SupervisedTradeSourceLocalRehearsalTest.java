@@ -52,6 +52,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
             assertThat(processes.log("agent")).contains("TRADE_PREFLIGHT_SIGNED_TWO_PROVIDERS_OK",
                     "TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK", "TRADE_PENDING_IMAGE_SIGNED_READ_ONLY_OK",
                     "TRADE_CONVERSION_SIGNED_ORIGINAL_RUN_OK", "TRADE_SHOWCASE_WRITE_FROM_ORIGINAL_RUN_OK",
+                    "TRADE_ORIGINAL_RUN_TEXT_DECISION_OK",
                     "TRADE_SUBMIT_SELECTED_CONVERSION_IMAGE_FROM_ORIGINAL_RUN_OK",
                     "TRADE_ORIGINAL_RUN_UNIFIED_PENDING_REVIEW_OK");
         }
@@ -282,10 +283,13 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 String firstBody;
                 String firstReview;
                 String firstPacket;
+                String firstDecision;
+                com.fasterxml.jackson.databind.node.ObjectNode returnCommand;
                 com.fasterxml.jackson.databind.node.ObjectNode submit;
                 com.fasterxml.jackson.databind.node.ObjectNode submitImage;
                 String submitRoute = route.replace("/showcase", "/submit-review");
                 String imageRoute = route.replace("/showcase", "/submit-image-review");
+                String decisionRoute = route.replace("/showcase", "/decide-review");
                 String conversions = route.substring(0, route.length() - "/showcase".length());
                 var currentQueue = json.createObjectNode().put("requestId", "read-combined-queue").put("sourceRequestId", sourceRequest)
                         .put("page", 1).put("pageSize", 20).put("includePendingReviews", true);
@@ -330,6 +334,11 @@ class SupervisedTradeSourceLocalRehearsalTest {
                     assertThat(submittedView.path("reviewId").asText()).startsWith("mtr-");
                     assertThat(firstReview).doesNotContain("approvalId", "listingRef", "basisRef");
                     assertThat(readConversion(mvc, submitRoute, submit.toString()).getContentAsString()).isEqualTo(firstReview);
+                    returnCommand = ((com.fasterxml.jackson.databind.node.ObjectNode) submittedView.path("draft")).deepCopy()
+                            .put("requestId", "return-text-from-original").put("sourceRequestId", sourceRequest)
+                            .put("reviewId", submittedView.path("reviewId").asText()).put("confirmDecision", true)
+                            .put("decision", "REQUEST_CHANGES").put("reason", "请删除可定位信息");
+                    assertThat(readConversion(mvc, decisionRoute, returnCommand.toString()).getStatus()).isEqualTo(403);
                     var afterSubmit = readConversion(mvc, route.substring(0, route.length() - "/showcase".length()),
                             json.createObjectNode().put("requestId", "read-submitted-showcase").put("sourceRequestId", sourceRequest)
                                     .put("page", 1).put("pageSize", 20).toString());
@@ -409,7 +418,42 @@ class SupervisedTradeSourceLocalRehearsalTest {
                             assertThat(matchingConversion(reviewQueue(mvc, json, conversions, currentQueue),
                                     imageDraft.path("draftId").asText()).path("pendingReviews").size()).isEqualTo(1);
                         }
-                        Files.writeString(work.resolve("trade-pending-read-transition"), "TEXT_RETURN_IMAGE_CONFIRM");
+                        var missingReason = returnCommand.deepCopy();
+                        missingReason.remove("reason");
+                        assertThat(readConversion(mvc, decisionRoute, missingReason.toString()).getStatus()).isEqualTo(400);
+                        assertThat(readConversion(mvc, decisionRoute, returnCommand.deepCopy().put("reason", "　").toString())
+                                .getStatus()).isEqualTo(400);
+                        assertThat(readConversion(mvc, decisionRoute, returnCommand.deepCopy().put("confirmDecision", false).toString())
+                                .getStatus()).isEqualTo(400);
+                        assertThat(readConversion(mvc, decisionRoute.replace("signed-sale", "same-house-other-copy"),
+                                returnCommand.toString()).getStatus()).isEqualTo(403);
+                        assertThat(readConversion(mvc, decisionRoute,
+                                returnCommand.deepCopy().put("contentDigest", "d".repeat(64)).toString()).getStatus()).isEqualTo(409);
+                        assertThat(readConversion(mvc, decisionRoute, returnCommand.deepCopy()
+                                .put("reviewId", "mtr-33333333-3333-4333-8333-333333333333").toString()).getStatus()).isEqualTo(409);
+                        Files.writeString(work.resolve("trade-selected-test-text"), data.at("/draft/draftId").asText());
+                        Files.writeString(work.resolve("trade-pending-read-transition"), "NEW_TEXT_DRAFT_REVISION");
+                        reviewQueue(mvc, json, conversions, currentQueue);
+                        assertThat(readConversion(mvc, decisionRoute, returnCommand.toString()).getStatus()).isEqualTo(409);
+                        Files.writeString(work.resolve("trade-pending-read-transition"), "RESTORE_TEXT_DRAFT_REVISION");
+                        reviewQueue(mvc, json, conversions, currentQueue);
+                        var returned = readConversion(mvc, decisionRoute, returnCommand.toString());
+                        assertThat(returned.getStatus()).as("decision: %s", returned.getContentAsString()).isEqualTo(200);
+                        firstDecision = returned.getContentAsString();
+                        var decision = json.readTree(firstDecision).path("data");
+                        assertThat(decision.path("decision").asText()).isEqualTo("REQUEST_CHANGES");
+                        assertThat(decision.path("decisionId").asText()).startsWith("mrc-");
+                        assertThat(decision.path("reviewId")).isEqualTo(submittedView.path("reviewId"));
+                        assertThat(decision.path("publishable").asBoolean()).isFalse();
+                        assertThat(firstDecision).doesNotContain("reason", "listingRef", "approvalId");
+                        assertThat(readConversion(mvc, decisionRoute, returnCommand.toString()).getContentAsString())
+                                .isEqualTo(firstDecision);
+                        assertThat(readConversion(mvc, decisionRoute,
+                                returnCommand.deepCopy().put("reason", "不能覆盖原退回原因").toString()).getStatus()).isEqualTo(409);
+                        var approveReturned = returnCommand.deepCopy().put("decision", "APPROVE_INTERNAL").put("requestId", "approve-closed");
+                        approveReturned.remove("reason");
+                        assertThat(readConversion(mvc, decisionRoute, approveReturned.toString()).getStatus()).isEqualTo(409);
+                        Files.writeString(work.resolve("trade-pending-read-transition"), "IMAGE_CONFIRM");
                         reviewQueue(mvc, json, conversions, currentQueue);
                         var closed = reviewQueue(mvc, json, conversions, currentQueue);
                         assertThat(matchingConversion(closed, data.at("/draft/draftId").asText()).path("status").asText())
@@ -417,7 +461,28 @@ class SupervisedTradeSourceLocalRehearsalTest {
                         assertThat(matchingConversion(closed, data.at("/draft/draftId").asText()).path("pendingReviews").isEmpty()).isTrue();
                         assertThat(matchingConversion(closed, imageDraft.path("draftId").asText()).path("pendingReviews").isEmpty()).isTrue();
                         assertThat(closed.toString()).doesNotContain(packetReceipt.path("packetId").asText(), "reason", "confirmation");
-
+                        var approvalDraftResponse = readConversion(mvc, route, explicit.deepCopy().put("requestId", "save-to-approve").toString());
+                        assertThat(approvalDraftResponse.getStatus()).isEqualTo(200);
+                        var approvalDraft = (com.fasterxml.jackson.databind.node.ObjectNode)
+                                json.readTree(approvalDraftResponse.getContentAsString()).at("/data/draft");
+                        var unsubmitted = approvalDraft.deepCopy().put("sourceRequestId", sourceRequest).put("confirmDecision", true)
+                                .put("requestId", "try-before-submit").put("decision", "APPROVE_INTERNAL")
+                                .put("reviewId", submittedView.path("reviewId").asText());
+                        assertThat(readConversion(mvc, decisionRoute, unsubmitted.toString()).getStatus()).isEqualTo(403);
+                        var approvalReview = readConversion(mvc, submitRoute, approvalDraft.deepCopy().put("sourceRequestId", sourceRequest)
+                                .put("requestId", "submit-to-approve").put("confirmSubmit", true).toString());
+                        assertThat(approvalReview.getStatus()).isEqualTo(200);
+                        var approvalCommand = unsubmitted.deepCopy().put("requestId", "approve-own-text")
+                                .put("reviewId", json.readTree(approvalReview.getContentAsString()).at("/data/reviewId").asText());
+                        var approved = readConversion(mvc, decisionRoute, approvalCommand.toString());
+                        assertThat(approved.getStatus()).as("approve: %s", approved.getContentAsString()).isEqualTo(200);
+                        assertThat(json.readTree(approved.getContentAsString()).at("/data/decision").asText()).isEqualTo("APPROVE_INTERNAL");
+                        assertThat(readConversion(mvc, decisionRoute, approvalCommand.toString()).getContentAsString())
+                                .isEqualTo(approved.getContentAsString());
+                        var afterApprove = matchingConversion(reviewQueue(mvc, json, conversions, currentQueue),
+                                approvalDraft.path("draftId").asText());
+                        assertThat(afterApprove.path("status").asText()).isEqualTo("APPROVE_INTERNAL");
+                        assertThat(afterApprove.path("pendingReviews").isEmpty()).isTrue();
                     }
                     org.mockito.Mockito.verify(ownership, org.mockito.Mockito.atLeastOnce()).assertOwned(session, "123");
                 }
@@ -433,6 +498,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                         List.of("listing.read", "marketing.draft.write.own", "marketing.draft.review.own"), Map.of("BROKER", 41L));
                 try (var ignored = foreignReviewer.open("read-foreign-queue", "foreign-queue", "e".repeat(64))) {
                     assertThat(readConversion(mvc, conversions, currentQueue.toString()).getStatus()).isEqualTo(404);
+                    assertThat(readConversion(mvc, decisionRoute, returnCommand.toString()).getStatus()).isEqualTo(404);
                 }
                 var readOnly = new LocalDraftBoundAuthorization(keys, "123", session, List.of("listing.read"), Map.of("BROKER", 41L));
                 try (var ignored = readOnly.open("showcase-read-only", "denied", "e".repeat(64))) {
@@ -447,11 +513,17 @@ class SupervisedTradeSourceLocalRehearsalTest {
                     assertThat(failure.getStatus()).isEqualTo(503);
                     assertThat(failure.getContentAsString()).doesNotContain("SHOWCASE_DRAFT_SAVED", "NO_SHOWCASE");
                 }
+                var replayReviewer = new LocalDraftBoundAuthorization(keys, "123", session,
+                        List.of("listing.read", "marketing.draft.write.own", "marketing.draft.review.own"), Map.of("BROKER", 41L));
+                try (var ignored = replayReviewer.open("replay-closed-text", "replay-closed-text", "c".repeat(64))) {
+                    assertThat(readConversion(mvc, decisionRoute, returnCommand.toString()).getContentAsString()).isEqualTo(firstDecision);
+                }
                 var evidence = json.readTree(Files.readString(work.resolve("marketing/evidence.json")));
-                assertThat(evidence.path("showcaseWrites").intValue()).isEqualTo(2);
+                assertThat(evidence.path("showcaseWrites").intValue()).isEqualTo(3);
+                assertThat(evidence.path("showcaseReturnReasons").toString()).isEqualTo("[\"请删除可定位信息\"]");
                 assertThat(evidence.path("selectedPackets").asInt()).isEqualTo(1);
-                assertThat(evidence.path("showcaseApprovals").intValue()).isEqualTo(1);
-                assertThat(evidence.path("showcaseDecisions").intValue()).isEqualTo(1);
+                assertThat(evidence.path("showcaseApprovals").intValue()).isEqualTo(2);
+                assertThat(evidence.path("showcaseDecisions").intValue()).isEqualTo(2);
                 assertThat(evidence.at("/showcases/0/body").asText()).contains("不作为在售房对外宣传")
                         .doesNotContain("这套房还在出售");
                 assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_supervised_draft_command", Long.class)).isEqualTo(4L);
@@ -461,6 +533,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 System.out.println("TRADE_SUBMIT_SELECTED_CONVERSION_FROM_ORIGINAL_RUN_OK");
                 System.out.println("TRADE_SUBMIT_SELECTED_CONVERSION_IMAGE_FROM_ORIGINAL_RUN_OK");
                 System.out.println("TRADE_ORIGINAL_RUN_UNIFIED_PENDING_REVIEW_OK");
+                System.out.println("TRADE_ORIGINAL_RUN_TEXT_DECISION_OK");
             } finally {
                 db.shutdown();
             }

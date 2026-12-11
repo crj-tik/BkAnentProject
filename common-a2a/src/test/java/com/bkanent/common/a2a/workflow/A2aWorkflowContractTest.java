@@ -511,12 +511,14 @@ class A2aWorkflowContractTest {
                 "marketing.trade-draft.pending-review.read", "marketing.trade-draft.pending-image-review.read",
                 "marketing.trade-draft.sale-conversions.read", "marketing.trade-draft.sale-showcase.create",
                 "marketing.trade-draft.sale-conversion.submit", "marketing.trade-draft.sale-conversion.submit-image",
+                "marketing.trade-draft.sale-conversion.decide",
                 "marketing.trade-draft.sale-conversions.read-with-pending"));
         ((ObjectNode) marketing.path("$defs")).remove(List.of("TradeDraftSourceReadInput", "TradeDraftSourceReadResult",
                 "TradeDraftPendingReviewReadResult", "TradeDraftPendingImageReadInput", "TradeDraftPendingImageReadResult",
                 "TradeDraftReviewPacketId", "TradeSaleOrigin", "TradeSaleConversionsInput", "TradeSaleConversion",
                 "TradeSaleConversionsResult", "SaleShowcaseCommandId", "SaleShowcaseCommand", "SaleShowcaseResult",
                 "TradeConversionSubmitCommand", "TradeConversionSubmitResult", "TradeConversionImageSubmitCommand",
+                "TradeConversionDecisionCommand", "TradeConversionDecisionResult",
                 "TradeConversionImageSubmitResult", "TradeConversionSelectedImage", "TradeConversionPendingReference",
                 "TradeSaleConversionsPendingItem", "TradeSaleConversionsPendingResult"));
         var legacy = registry(previous, marketing);
@@ -550,6 +552,35 @@ class A2aWorkflowContractTest {
         ((ObjectNode) payload.at("/command/draft")).put("revision", 1);
         payload.put("approvalId", "not-from-submit");
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+    }
+
+    @Test
+    void conversionDecisionReceiptMustMatchReviewOutcomeAndReturnReason() {
+        String action = "marketing.trade-draft.sale-conversion.decide";
+        var request = example("draftRequest").put("action", action);
+        var command = request.putObject("payload").put("originalRunId", "original-work").put("requestId", "return-selected")
+                .put("reviewId", "mtr-33333333-3333-4333-8333-333333333333")
+                .put("decision", "REQUEST_CHANGES").put("reason", "请删除可定位信息");
+        command.putObject("origin").put("contentId", "mwd-11111111-1111-4111-8111-111111111111")
+                .put("revision", 2L).put("contentHash", "a".repeat(64));
+        command.putObject("draft").put("draftId", "mtd-22222222-2222-4222-8222-222222222222")
+                .put("revision", 1L).put("contentDigest", "b".repeat(64));
+        CONTRACTS.validateRequest(MARKETING, action, VERSION, request);
+        var result = example("draftWait").put("action", action).put("status", "SUCCEEDED")
+                .put("inReplyTo", request.path("messageId").textValue());
+        var payload = result.putObject("payload").put("decisionId", "mrc-44444444-4444-4444-8444-444444444444");
+        var echo = command.deepCopy();
+        ((ObjectNode) echo.path("draft")).put("revision", 1);
+        payload.set("command", echo);
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result);
+        echo.put("reason", "不同意见");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+        echo.put("reason", command.path("reason").textValue()).put("reviewId", "mtr-55555555-5555-4555-8555-555555555555");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+        echo.put("reviewId", command.path("reviewId").textValue()).put("decision", "APPROVE_INTERNAL").remove("reason");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+        command.remove("reason");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, action, VERSION, request));
     }
 
     @Test

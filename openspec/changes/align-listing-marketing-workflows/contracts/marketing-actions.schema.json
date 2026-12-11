@@ -29,6 +29,11 @@
       "request": { "$ref": "#/$defs/TradeConversionImageSubmitCommand" },
       "result": { "$ref": "#/$defs/TradeConversionImageSubmitResult" }
     },
+    "marketing.trade-draft.sale-conversion.decide": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeConversionDecisionCommand" },
+      "result": { "$ref": "#/$defs/TradeConversionDecisionResult" }
+    },
     "marketing.trade-draft.sale-conversion.submit": {
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/TradeConversionSubmitCommand" },
@@ -270,6 +275,29 @@
       "if": { "properties": { "state": { "const": "PENDING_DEIDENTIFICATION_REVIEW" } } },
       "then": { "required": ["packetId"] },
       "else": { "not": { "required": ["packetId"] } }
+    },
+    "TradeConversionDecisionCommand": {
+      "type": "object", "additionalProperties": false,
+      "required": ["originalRunId", "requestId", "origin", "draft", "reviewId", "decision"],
+      "properties": {
+        "originalRunId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "requestId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "origin": { "$ref": "#/$defs/TradeSaleOrigin" },
+        "draft": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+        "reviewId": { "$ref": "#/$defs/TradeDraftPendingReviewReadResult/properties/reviewId" },
+        "decision": { "enum": ["APPROVE_INTERNAL", "REQUEST_CHANGES"] },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 500 }
+      },
+      "if": { "properties": { "decision": { "const": "REQUEST_CHANGES" } } },
+      "then": { "required": ["reason"] },
+      "else": { "not": { "required": ["reason"] } }
+    },
+    "TradeConversionDecisionResult": {
+      "type": "object", "additionalProperties": false, "required": ["command", "decisionId"],
+      "properties": {
+        "command": { "$ref": "#/$defs/TradeConversionDecisionCommand" },
+        "decisionId": { "type": "string", "pattern": "^mrc-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" }
+      }
     },
     "TradeConversionSubmitCommand": {
       "type": "object", "additionalProperties": false, "required": ["originalRunId", "requestId", "origin", "draft"],

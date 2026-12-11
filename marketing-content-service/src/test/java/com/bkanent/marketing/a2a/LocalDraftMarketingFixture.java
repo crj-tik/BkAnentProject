@@ -247,15 +247,16 @@ class LocalDraftMarketingFixture {
         Path marker = work.getParent().resolve("trade-pending-read-transition");
         if (!java.nio.file.Files.isRegularFile(marker)) return;
         try {
-            String draftId = java.nio.file.Files.readString(work.getParent().resolve("trade-selected-test-image"));
             String transition = java.nio.file.Files.readString(marker);
+            String draftId = java.nio.file.Files.readString(work.getParent().resolve(transition.contains("TEXT")
+                    ? "trade-selected-test-text" : "trade-selected-test-image"));
             java.nio.file.Files.delete(marker);
             String imageId = "11223344-1122-4122-8122-112233445566";
             // 明确的合成持久状态变化只用于确认列表投影，不作为真实审批操作的证明。
             switch (transition) {
                 case "STALE_IMAGE" -> jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", imageId);
                 case "RESTORE_IMAGE" -> jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", imageId);
-                case "NEW_DRAFT_REVISION" -> {
+                case "NEW_DRAFT_REVISION", "NEW_TEXT_DRAFT_REVISION" -> {
                     jdbc.update("""
                             INSERT INTO marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,
                                 source_system,source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
@@ -265,7 +266,7 @@ class LocalDraftMarketingFixture {
                             """, draftId);
                     jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", draftId);
                 }
-                case "RESTORE_DRAFT_REVISION" -> {
+                case "RESTORE_DRAFT_REVISION", "RESTORE_TEXT_DRAFT_REVISION" -> {
                     jdbc.update("UPDATE marketing_trade_draft SET current_revision=1 WHERE draft_id=?", draftId);
                     jdbc.update("DELETE FROM marketing_trade_draft_revision WHERE draft_id=? AND revision=2", draftId);
                 }
@@ -276,13 +277,7 @@ class LocalDraftMarketingFixture {
                         FROM marketing_trade_image_review_packet WHERE draft_id=? AND revision=1
                         """, "mtf-" + UUID.randomUUID(), new byte[32], draftId);
                 case "CLEAR_FIXTURE_IMAGE_RETURN" -> jdbc.update("DELETE FROM marketing_trade_image_finding WHERE request_id='fixture-image-return'");
-                case "TEXT_RETURN_IMAGE_CONFIRM" -> {
-                    jdbc.update("""
-                            INSERT INTO marketing_trade_draft_decision(decision_id,review_id,actor_user_id,request_id,
-                                request_hash,outcome,observed_ms,decided_ms)
-                            SELECT ?, review_id,actor_user_id,'fixture-text-return',?,'REQUEST_CHANGES',5000,5001
-                            FROM marketing_trade_draft_review WHERE actor_user_id=123
-                            """, "mte-" + UUID.randomUUID(), new byte[32]);
+                case "IMAGE_CONFIRM" -> {
                     jdbc.update("""
                             INSERT INTO marketing_trade_image_internal_confirmation(confirmation_id,packet_id,actor_user_id,
                                 request_id,request_hash,preview_hash,recorded_ms)
@@ -350,6 +345,11 @@ class LocalDraftMarketingFixture {
                         "SELECT COUNT(*) FROM marketing_trade_draft_review WHERE actor_user_id=123", Integer.class));
                 evidence.put("showcaseDecisions", jdbc.queryForObject(
                         "SELECT COUNT(*) FROM marketing_trade_draft_decision WHERE actor_user_id=123", Integer.class));
+                var reasons = evidence.putArray("showcaseReturnReasons");
+                jdbc.query("""
+                        SELECT n.reason FROM marketing_trade_draft_return_reason n JOIN marketing_trade_draft_decision d
+                        ON d.decision_id=n.decision_id WHERE d.actor_user_id=123 ORDER BY n.decision_id
+                        """, row -> { reasons.add(row.getString(1)); });
                 var saved = evidence.putArray("showcases");
                 jdbc.query("SELECT draft_id,title,body FROM marketing_trade_draft_revision WHERE actor_user_id=123 ORDER BY draft_id",
                         row -> { saved.addObject().put("draftId", row.getString(1)).put("title", row.getString(2)).put("body", row.getString(3)); });

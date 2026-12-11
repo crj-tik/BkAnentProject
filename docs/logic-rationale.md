@@ -3166,3 +3166,11 @@
 **根因**：提交回执或旧图包存在并不代表现在仍可办理。区分原列表字段、历史回执与当前待审；原 v1 兼容动作的请求、结果 schema graph 和指纹不变，扩展投影按实质权限要求另签。任何审批动作仍须独立重验。
 
 **位置与关联**：`TradeMarketingDraftRecoveryService`、`marketing.trade-draft.sale-conversions.read-with-pending@1.0`、原工作 `/trade-conversions`、LR-340/341、营销 3.1、1.3。未连接 Studio/交接/统一 SSE。
+
+## LR-343 原营销任务的纯文案办理仍由唯一审核账本落决定
+
+**结论**：原工作只允许显式批准内部纯文案或要求修改；审核权、原任务同源、稿件当前修订、正文摘要和审核号同时成立才可首次落账。批准不授予发布权限，退回意见与决定同事务保存。
+
+**根因**：原工作里的待审只是现态投影，不是可执行的授权凭据。同房其他稿件、已关闭旧审核、退回后的新稿都不能继承决定。首次写入前在锁外核验权威房源，锁内复验原工作来源和准确版本；重复请求只回原决定，不改写意见，也不因房源服务暂时不可用而重新落账。
+
+**位置与关联**：`SupervisedTradeConversionsController#decideReview`、`marketing.trade-draft.sale-conversion.decide@1.0`、`TradeMarketingDraftService#decideWorkflowConversion`、LR-340/342、营销 3.1。图文办理、交接、Studio 均未由此验收。
