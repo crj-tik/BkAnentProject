@@ -34,6 +34,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String TRADE_IMAGE_REVIEW_READ = "marketing.trade-draft.pending-image-review.read";
     static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
     static final String TRADE_CONVERSION_IMAGE_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image";
+    static final String TRADE_IMAGE_CONFIRM = "marketing.trade-draft.sale-conversion.confirm-image";
     static final String TRADE_IMAGE_RETURN = "marketing.trade-draft.sale-conversion.return-image";
     static final String TRADE_CONVERSION_DECIDE = "marketing.trade-draft.sale-conversion.decide";
     static final String TRADE_CONVERSION_SUBMIT = "marketing.trade-draft.sale-conversion.submit";
@@ -116,7 +117,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             String action = request.path("action").textValue();
             if (SALE_SHOWCASE_CREATE.equals(action)) return createShowcase(request);
             if (TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
-                    || TRADE_CONVERSION_DECIDE.equals(action) || TRADE_IMAGE_RETURN.equals(action)) {
+                    || TRADE_CONVERSION_DECIDE.equals(action) || TRADE_IMAGE_RETURN.equals(action) || TRADE_IMAGE_CONFIRM.equals(action)) {
                 return conversionCommand(request, action);
             }
             return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) || TRADE_IMAGE_REVIEW_READ.equals(action) || TRADE_CONVERSION_READ.equals(action) || TRADE_CONVERSION_PENDING.equals(action)
@@ -194,7 +195,14 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             String requestId = command.path("requestId").textValue();
             String originalRunId = command.path("originalRunId").textValue();
             var payload = result.putObject("payload");
-            if (TRADE_IMAGE_RETURN.equals(action)) {
+            if (TRADE_IMAGE_CONFIRM.equals(action)) {
+                if (tradeImages == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                var input = new TradeMarketingImageFindingService.InternalRequest(requestId, command.path("previewSha256").textValue(),
+                        command.path("humanReviewedDeidentification").booleanValue());
+                var confirmation = tradeImages.confirmWorkflowInternal(draftId, command.path("packetId").textValue(),
+                        revision, digest, input, originalRunId, exact, lease);
+                payload.put("confirmationId", confirmation.confirmationId());
+            } else if (TRADE_IMAGE_RETURN.equals(action)) {
                 if (tradeImages == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
                 var input = new TradeMarketingImageFindingService.FindingRequest(requestId, command.path("previewSha256").textValue(),
                         TradeMarketingImageFindingService.FindingReason.valueOf(command.path("reason").textValue()));

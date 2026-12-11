@@ -29,6 +29,11 @@
       "request": { "$ref": "#/$defs/TradeConversionImageSubmitCommand" },
       "result": { "$ref": "#/$defs/TradeConversionImageSubmitResult" }
     },
+    "marketing.trade-draft.sale-conversion.confirm-image": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeConversionImageConfirmCommand" },
+      "result": { "$ref": "#/$defs/TradeConversionImageConfirmResult" }
+    },
     "marketing.trade-draft.sale-conversion.return-image": {
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/TradeConversionImageReturnCommand" },
@@ -280,6 +285,26 @@
       "if": { "properties": { "state": { "const": "PENDING_DEIDENTIFICATION_REVIEW" } } },
       "then": { "required": ["packetId"] },
       "else": { "not": { "required": ["packetId"] } }
+    },
+    "TradeConversionImageConfirmCommand": {
+      "type": "object", "additionalProperties": false,
+      "required": ["originalRunId", "requestId", "origin", "draft", "packetId", "previewSha256", "humanReviewedDeidentification"],
+      "properties": {
+        "originalRunId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "requestId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "origin": { "$ref": "#/$defs/TradeSaleOrigin" },
+        "draft": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+        "packetId": { "$ref": "#/$defs/TradeDraftReviewPacketId" },
+        "previewSha256": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/contentDigest" },
+        "humanReviewedDeidentification": { "const": true }
+      }
+    },
+    "TradeConversionImageConfirmResult": {
+      "type": "object", "additionalProperties": false, "required": ["command", "confirmationId"],
+      "properties": {
+        "command": { "$ref": "#/$defs/TradeConversionImageConfirmCommand" },
+        "confirmationId": { "type": "string", "pattern": "^mtv-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" }
+      }
     },
     "TradeConversionImageReturnCommand": {
       "type": "object", "additionalProperties": false,

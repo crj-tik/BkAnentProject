@@ -237,26 +237,58 @@ public class TradeMarketingImageFindingService {
 
     public InternalConfirmation confirmInternal(String draftId, String packetId, InternalRequest input) {
         long actor = reviewer();
+        return confirmInternal(draftId, packetId, input, actor, () -> {
+            if (reviewer() != actor) throw denied();
+        }, () -> images.checkPacketForInternalReview(draftId, packetId, input.previewSha256(), actor), null, null);
+    }
+
+    InternalConfirmation confirmWorkflowInternal(String draftId, String packetId, long revision, String digest,
+            InternalRequest input, String originalRun, TradeMarketingDraftService.SaleOrigin origin,
+            A2aCredentialContext.Lease lease) {
+        if (input == null || !TradeMarketingDraftService.validSaleOrigin(origin) || revision < 1
+                || !matches(digest, "[a-f0-9]{64}") || !matches(input.previewSha256(), "[a-f0-9]{64}")
+                || !Boolean.TRUE.equals(input.humanReviewedDeidentification())
+                || !matches(input.requestId(), "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+                || !matches(originalRun, "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        long actor = Long.parseLong(lease.authorizationContext().actorId());
+        Runnable authorize = () -> TradeMarketingDraftService.authorizeWorkflowDecision(lease);
+        String key = "supervised-image-confirm:" + AuthzCanonicalHash.bodyHash(input.requestId().getBytes(StandardCharsets.UTF_8));
+        byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n", "supervised-trade-image-confirm:v1",
+                originalRun, origin.contentId(), origin.revision().toString(), origin.contentHash(), draftId, Long.toString(revision),
+                digest, packetId, input.previewSha256()).getBytes(StandardCharsets.UTF_8)));
+        return confirmInternal(draftId, packetId, new InternalRequest(key, input.previewSha256(), true), actor, authorize,
+                () -> images.checkWorkflowPacket(draftId, packetId, input.previewSha256(), revision, digest, actor, authorize, lease),
+                origin, hash);
+    }
+
+    private InternalConfirmation confirmInternal(String draftId, String packetId, InternalRequest input,
+            long actor, Runnable authorize, java.util.function.Supplier<TradeMarketingImageCandidateService.PacketCheck> check,
+            TradeMarketingDraftService.SaleOrigin origin, byte[] scopedHash) {
+        authorize.run();
         if (!matches(draftId, "mtd-" + UUID_PATTERN) || !matches(packetId, "mtp-" + UUID_PATTERN)
                 || input == null || !matches(input.requestId(), "[A-Za-z0-9._:-]{1,96}")
                 || !matches(input.previewSha256(), "[a-f0-9]{64}") || !Boolean.TRUE.equals(input.humanReviewedDeidentification())) {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         }
-        var hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n",
+        if (origin != null) images.requireWorkflowReviewOrigin(draftId, actor, origin);
+        var hash = scopedHash != null ? scopedHash : HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n",
                 "trade-image-internal-deidentification:v1", draftId, packetId, input.previewSha256())
                 .getBytes(StandardCharsets.UTF_8)));
         var prior = confirmationByRequest(actor, input.requestId());
-        if (prior != null) return replayConfirmation(prior, hash, actor);
+        if (prior != null) return replayConfirmation(prior, hash, authorize);
         try {
-            var checked = images.checkPacketForInternalReview(draftId, packetId, input.previewSha256(), actor);
+            var checked = check.get();
             return Objects.requireNonNull(tx.execute(status -> {
-                if (reviewer() != actor) throw denied();
+                authorize.run();
                 // 内部确认和退回共享草稿头锁；旧修订、被替换的素材或历史退回不能被覆盖。
-                images.lockCheckedPacket(checked, actor);
+                images.lockCheckedPacket(checked, actor, authorize);
+                if (origin != null) images.requireWorkflowReviewOrigin(draftId, actor, origin);
                 var repeated = confirmationByRequest(actor, input.requestId());
-                if (repeated != null) return replayConfirmation(repeated, hash, actor);
-                if (findingFor(actor, draftId, packetId) != null || confirmationFor(actor, draftId, packetId) != null) throw conflict();
-                images.readPacketPng(draftId, packetId);
+                if (repeated != null) return replayConfirmation(repeated, hash, authorize);
+                ensurePending(actor, draftId, packetId);
+                images.readPacketPng(draftId, packetId, actor, authorize);
                 String id = "mtv-" + UUID.randomUUID();
                 long now = System.currentTimeMillis();
                 jdbc.update("""
@@ -264,12 +296,12 @@ public class TradeMarketingImageFindingService {
                           (confirmation_id,packet_id,actor_user_id,request_id,request_hash,preview_hash,recorded_ms)
                         VALUES (?,?,?,?,?,?,?)
                         """, id, packetId, actor, input.requestId(), hash, HexFormat.of().parseHex(input.previewSha256()), now);
-                if (reviewer() != actor) throw denied();
+                authorize.run();
                 return internalReceipt(id, packetId, draftId, checked.packet().revision(), input.previewSha256(), now);
             }));
         } catch (RagException | AuthzException | DuplicateKeyException failure) {
             var committed = confirmationByRequest(actor, input.requestId());
-            if (committed != null) return replayConfirmation(committed, hash, actor);
+            if (committed != null) return replayConfirmation(committed, hash, authorize);
             if (failure instanceof DuplicateKeyException) throw conflict();
             throw failure;
         }
@@ -301,8 +333,8 @@ public class TradeMarketingImageFindingService {
         return new InternalConfirmation(id, packet, draft, revision, digest, Instant.ofEpochMilli(now), INTERNAL_CONFIRMED, false);
     }
 
-    private static InternalConfirmation replayConfirmation(StoredConfirmation stored, byte[] hash, long actor) {
-        if (reviewer() != actor) throw denied();
+    private static InternalConfirmation replayConfirmation(StoredConfirmation stored, byte[] hash, Runnable authorize) {
+        authorize.run();
         if (!MessageDigest.isEqual(stored.requestHash(), hash)) throw conflict();
         return stored.receipt();
     }

@@ -270,7 +270,7 @@ public class TradeMarketingImageCandidateService {
         return readPacketPng(id, packetId, actor, () -> TradeMarketingDraftService.ensureActor(actor));
     }
 
-    private Preview readPacketPng(String id, String packetId, long actor, Runnable authorize) {
+    Preview readPacketPng(String id, String packetId, long actor, Runnable authorize) {
         var stored = ownedPacket(id, packetId, actor);
         var png = jdbc.query("""
                 SELECT preview_png FROM marketing_trade_image_review_packet

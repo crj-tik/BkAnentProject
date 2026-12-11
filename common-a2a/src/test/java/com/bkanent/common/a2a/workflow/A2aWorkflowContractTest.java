@@ -512,6 +512,7 @@ class A2aWorkflowContractTest {
                 "marketing.trade-draft.sale-conversions.read", "marketing.trade-draft.sale-showcase.create",
                 "marketing.trade-draft.sale-conversion.submit", "marketing.trade-draft.sale-conversion.submit-image",
                 "marketing.trade-draft.sale-conversion.decide", "marketing.trade-draft.sale-conversion.return-image",
+                "marketing.trade-draft.sale-conversion.confirm-image",
                 "marketing.trade-draft.sale-conversions.read-with-pending"));
         ((ObjectNode) marketing.path("$defs")).remove(List.of("TradeDraftSourceReadInput", "TradeDraftSourceReadResult",
                 "TradeDraftPendingReviewReadResult", "TradeDraftPendingImageReadInput", "TradeDraftPendingImageReadResult",
@@ -520,6 +521,7 @@ class A2aWorkflowContractTest {
                 "TradeConversionSubmitCommand", "TradeConversionSubmitResult", "TradeConversionImageSubmitCommand",
                 "TradeConversionDecisionCommand", "TradeConversionDecisionResult",
                 "TradeConversionImageReturnCommand", "TradeConversionImageReturnResult",
+                "TradeConversionImageConfirmCommand", "TradeConversionImageConfirmResult",
                 "TradeConversionImageSubmitResult", "TradeConversionSelectedImage", "TradeConversionPendingReference",
                 "TradeSaleConversionsPendingItem", "TradeSaleConversionsPendingResult"));
         var legacy = registry(previous, marketing);
@@ -553,6 +555,33 @@ class A2aWorkflowContractTest {
         ((ObjectNode) payload.at("/command/draft")).put("revision", 1);
         payload.put("approvalId", "not-from-submit");
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+    }
+
+    @Test
+    void imageInternalConfirmationRequiresHumanFlagAndExactFrozenPreview() {
+        String action = "marketing.trade-draft.sale-conversion.confirm-image";
+        var request = example("draftRequest").put("action", action);
+        var command = request.putObject("payload").put("originalRunId", "original-work").put("requestId", "confirm-graphic")
+                .put("packetId", "mtp-33333333-3333-4333-8333-333333333333")
+                .put("previewSha256", "c".repeat(64)).put("humanReviewedDeidentification", true);
+        command.putObject("origin").put("contentId", "mwd-11111111-1111-4111-8111-111111111111")
+                .put("revision", 2L).put("contentHash", "a".repeat(64));
+        command.putObject("draft").put("draftId", "mtd-22222222-2222-4222-8222-222222222222")
+                .put("revision", 1L).put("contentDigest", "b".repeat(64));
+        CONTRACTS.validateRequest(MARKETING, action, VERSION, request);
+        var result = example("draftWait").put("action", action).put("status", "SUCCEEDED")
+                .put("inReplyTo", request.path("messageId").textValue());
+        var payload = result.putObject("payload").put("confirmationId", "mtv-44444444-4444-4444-8444-444444444444");
+        var echo = command.deepCopy();
+        payload.set("command", echo);
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result);
+        echo.put("previewSha256", "d".repeat(64));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+        echo.put("previewSha256", "c".repeat(64));
+        payload.put("publicationPlan", "not-a-publish-confirmation");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+        command.put("humanReviewedDeidentification", false);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, action, VERSION, request));
     }
 
     @Test

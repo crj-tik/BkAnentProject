@@ -208,29 +208,31 @@ class LocalDraftMarketingFixture {
             String draftId = java.nio.file.Files.readString(marker);
             String image = "11223344-1122-4122-8122-112233445566";
             String batch = "11223344-1122-4122-8122-112233445567";
-            String candidate = "mti-11223344-1122-4122-8122-112233445568";
+            String candidate = "mti-" + draftId.substring(4);
             var source = new com.bkanent.marketing.draft.LocalJourneyReviewedImages();
             var font = Path.of(getClass().getResource("/imagelabel/MarketingLabelFixture.ttf").toURI());
             var labeled = new com.bkanent.marketing.imagelabel.AiImageLabelService(font).label(source.original(), source.hash());
             if (jdbc.queryForObject("SELECT COUNT(*) FROM marketing_trade_image_candidate WHERE candidate_id=?", Long.class,
                     candidate) == 0) {
                 // 只预置合成候选；选图、带标重算、来源复查与冻结由真实写入口完成。
-                jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (?,123,11)", batch);
-                jdbc.update("""
-                        INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
-                        VALUES (?,?,?,1,?)
-                        """, batch, UUID.randomUUID().toString(), image, source.hash());
-                jdbc.update("""
-                        INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
-                        VALUES (?,1,?,123)
-                        """, image, source.hash());
+                if (jdbc.queryForObject("SELECT COUNT(*) FROM marketing_draft_image_batch WHERE batch_id=?", Long.class, batch) == 0) {
+                    jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (?,123,11)", batch);
+                    jdbc.update("""
+                            INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
+                            VALUES (?,?,?,1,?)
+                            """, batch, UUID.randomUUID().toString(), image, source.hash());
+                    jdbc.update("""
+                            INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
+                            VALUES (?,1,?,123)
+                            """, image, source.hash());
+                }
                 int staged = jdbc.update("""
                         INSERT INTO marketing_trade_image_candidate(candidate_id,draft_id,revision,actor_user_id,request_id,
                             request_hash,content_digest,image_uuid,image_revision,image_hash,marketing_use,listing_version,basis_ref,saved_ms)
-                        SELECT ?,draft_id,revision,123,'selected-graphic-fixture',?,content_digest,?,1,?,
+                        SELECT ?,draft_id,revision,123,?,?,content_digest,?,1,?,
                             marketing_use,listing_version,basis_ref,saved_ms
                         FROM marketing_trade_draft_revision WHERE draft_id=? AND revision=1 AND actor_user_id=123
-                        """, candidate, new byte[32], image, source.hash(), draftId);
+                        """, candidate, "selected-graphic:" + draftId, new byte[32], image, source.hash(), draftId);
                 if (staged != 1) throw new IllegalStateException("Unexpected fixture image draft");
             }
             ((com.fasterxml.jackson.databind.node.ObjectNode) evidence).putObject("selectedImage")
@@ -269,16 +271,6 @@ class LocalDraftMarketingFixture {
                 case "RESTORE_DRAFT_REVISION", "RESTORE_TEXT_DRAFT_REVISION" -> {
                     jdbc.update("UPDATE marketing_trade_draft SET current_revision=1 WHERE draft_id=?", draftId);
                     jdbc.update("DELETE FROM marketing_trade_draft_revision WHERE draft_id=? AND revision=2", draftId);
-                }
-                case "CLEAR_FIXTURE_IMAGE_CONFIRM" -> jdbc.update(
-                        "DELETE FROM marketing_trade_image_internal_confirmation WHERE request_id='fixture-image-confirm'");
-                case "IMAGE_CONFIRM" -> {
-                    jdbc.update("""
-                            INSERT INTO marketing_trade_image_internal_confirmation(confirmation_id,packet_id,actor_user_id,
-                                request_id,request_hash,preview_hash,recorded_ms)
-                            SELECT ?, packet_id,actor_user_id,'fixture-image-confirm',?,preview_hash,5001
-                            FROM marketing_trade_image_review_packet WHERE draft_id=? AND revision=1
-                            """, "mtc-" + UUID.randomUUID(), new byte[32], draftId);
                 }
                 default -> throw new IllegalArgumentException("Unknown pending read fixture");
             }
@@ -349,6 +341,11 @@ class LocalDraftMarketingFixture {
                 jdbc.query("""
                         SELECT finding_id,reason_code FROM marketing_trade_image_finding WHERE actor_user_id=123 ORDER BY finding_id
                         """, row -> { imageFindings.addObject().put("findingId", row.getString(1)).put("reason", row.getString(2)); });
+                var imageConfirmations = evidence.putArray("showcaseImageConfirmations");
+                jdbc.query("""
+                        SELECT confirmation_id,packet_id FROM marketing_trade_image_internal_confirmation WHERE actor_user_id=123
+                        ORDER BY confirmation_id
+                        """, row -> { imageConfirmations.addObject().put("confirmationId", row.getString(1)).put("packetId", row.getString(2)); });
                 var saved = evidence.putArray("showcases");
                 jdbc.query("SELECT draft_id,title,body FROM marketing_trade_draft_revision WHERE actor_user_id=123 ORDER BY draft_id",
                         row -> { saved.addObject().put("draftId", row.getString(1)).put("title", row.getString(2)).put("body", row.getString(3)); });

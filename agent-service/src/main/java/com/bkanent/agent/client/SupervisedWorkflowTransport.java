@@ -49,6 +49,7 @@ public class SupervisedWorkflowTransport {
     private static final String TRADE_PENDING_IMAGE = "marketing.trade-draft.pending-image-review.read";
     private static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
     private static final String TRADE_CONVERSION_IMAGE_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image";
+    private static final String TRADE_IMAGE_CONFIRM = "marketing.trade-draft.sale-conversion.confirm-image";
     private static final String TRADE_IMAGE_RETURN = "marketing.trade-draft.sale-conversion.return-image";
     private static final String TRADE_CONVERSION_DECIDE = "marketing.trade-draft.sale-conversion.decide";
     private static final String TRADE_CONVERSION_SUBMIT = "marketing.trade-draft.sale-conversion.submit";
@@ -208,6 +209,10 @@ public class SupervisedWorkflowTransport {
 
     public JsonNode returnTradeConversionImage(JsonNode command) {
         return exchangeTradeReview(TRADE_IMAGE_RETURN, command);
+    }
+
+    public JsonNode confirmTradeConversionImage(JsonNode command) {
+        return exchangeTradeReview(TRADE_IMAGE_CONFIRM, command);
     }
 
     private JsonNode exchangeTradeReview(String action, JsonNode request) {
@@ -399,7 +404,7 @@ public class SupervisedWorkflowTransport {
     }
 
     private static boolean isTradeReviewDecision(String action) {
-        return TRADE_CONVERSION_DECIDE.equals(action) || TRADE_IMAGE_RETURN.equals(action);
+        return TRADE_CONVERSION_DECIDE.equals(action) || TRADE_IMAGE_RETURN.equals(action) || TRADE_IMAGE_CONFIRM.equals(action);
     }
 
     private static boolean isTradeReviewRead(String action) {

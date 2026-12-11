@@ -53,6 +53,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                     "TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK", "TRADE_PENDING_IMAGE_SIGNED_READ_ONLY_OK",
                     "TRADE_CONVERSION_SIGNED_ORIGINAL_RUN_OK", "TRADE_SHOWCASE_WRITE_FROM_ORIGINAL_RUN_OK",
                     "TRADE_ORIGINAL_RUN_TEXT_DECISION_OK", "TRADE_ORIGINAL_RUN_IMAGE_RETURN_OK",
+                    "TRADE_ORIGINAL_RUN_IMAGE_CONFIRM_OK",
                     "TRADE_SUBMIT_SELECTED_CONVERSION_IMAGE_FROM_ORIGINAL_RUN_OK",
                     "TRADE_ORIGINAL_RUN_UNIFIED_PENDING_REVIEW_OK");
         }
@@ -285,6 +286,8 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 String firstPacket;
                 String firstDecision;
                 String firstImageFinding;
+                String firstImageConfirmation;
+                com.fasterxml.jackson.databind.node.ObjectNode imageConfirmCommand;
                 com.fasterxml.jackson.databind.node.ObjectNode imageReturnCommand;
                 com.fasterxml.jackson.databind.node.ObjectNode returnCommand;
                 com.fasterxml.jackson.databind.node.ObjectNode submit;
@@ -293,6 +296,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 String imageRoute = route.replace("/showcase", "/submit-image-review");
                 String decisionRoute = route.replace("/showcase", "/decide-review");
                 String imageReturnRoute = route.replace("/showcase", "/return-image-review");
+                String imageConfirmRoute = route.replace("/showcase", "/confirm-image-review");
                 String conversions = route.substring(0, route.length() - "/showcase".length());
                 var currentQueue = json.createObjectNode().put("requestId", "read-combined-queue").put("sourceRequestId", sourceRequest)
                         .put("page", 1).put("pageSize", 20).put("includePendingReviews", true);
@@ -410,7 +414,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                         var anotherRun = reviewQueue(mvc, json, conversions.replace("signed-sale", "same-house-other-copy"),
                                 currentQueue);
                         assertThat(anotherRun.path("items").isEmpty()).isTrue();
-                        for (var transition : List.of("STALE_IMAGE", "NEW_DRAFT_REVISION", "IMAGE_CONFIRM")) {
+                        for (var transition : List.of("STALE_IMAGE", "NEW_DRAFT_REVISION")) {
                             Files.writeString(work.resolve("trade-pending-read-transition"), transition);
                             reviewQueue(mvc, json, conversions, currentQueue);
                             var after = reviewQueue(mvc, json, conversions, currentQueue);
@@ -418,11 +422,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                             assertThat(matchingConversion(after, data.at("/draft/draftId").asText()).path("pendingReviews").size()).isEqualTo(1);
                             var refused = readConversion(mvc, imageReturnRoute, imageReturnCommand.toString());
                             assertThat(refused.getStatus()).as("%s: %s", transition, refused.getContentAsString()).isEqualTo(409);
-                            String reset = switch (transition) {
-                                case "STALE_IMAGE" -> "RESTORE_IMAGE";
-                                case "NEW_DRAFT_REVISION" -> "RESTORE_DRAFT_REVISION";
-                                default -> "CLEAR_FIXTURE_IMAGE_CONFIRM";
-                            };
+                            String reset = "STALE_IMAGE".equals(transition) ? "RESTORE_IMAGE" : "RESTORE_DRAFT_REVISION";
                             Files.writeString(work.resolve("trade-pending-read-transition"), reset);
                             reviewQueue(mvc, json, conversions, currentQueue);
                             assertThat(matchingConversion(reviewQueue(mvc, json, conversions, currentQueue),
@@ -491,6 +491,10 @@ class SupervisedTradeSourceLocalRehearsalTest {
                                 imageReturnCommand.deepCopy().put("reason", "FACE_OR_CONTACT").toString()).getStatus()).isEqualTo(409);
                         assertThat(readConversion(mvc, imageReturnRoute,
                                 imageReturnCommand.deepCopy().put("requestId", "cannot-return-twice").toString()).getStatus()).isEqualTo(409);
+                        var confirmReturned = imageReturnCommand.deepCopy().put("requestId", "cannot-confirm-returned")
+                                .put("humanReviewedDeidentification", true);
+                        confirmReturned.remove("reason");
+                        assertThat(readConversion(mvc, imageConfirmRoute, confirmReturned.toString()).getStatus()).isEqualTo(409);
                         var closed = reviewQueue(mvc, json, conversions, currentQueue);
                         assertThat(matchingConversion(closed, data.at("/draft/draftId").asText()).path("status").asText())
                                 .isEqualTo("REQUEST_CHANGES");
@@ -519,7 +523,61 @@ class SupervisedTradeSourceLocalRehearsalTest {
                                 approvalDraft.path("draftId").asText());
                         assertThat(afterApprove.path("status").asText()).isEqualTo("APPROVE_INTERNAL");
                         assertThat(afterApprove.path("pendingReviews").isEmpty()).isTrue();
+
+                        var confirmDraftResponse = readConversion(mvc, route, explicit.deepCopy().put("requestId", "save-graphic-to-confirm").toString());
+                        assertThat(confirmDraftResponse.getStatus()).isEqualTo(200);
+                        var confirmDraft = (com.fasterxml.jackson.databind.node.ObjectNode)
+                                json.readTree(confirmDraftResponse.getContentAsString()).at("/data/draft");
+                        Files.writeString(work.resolve("trade-selected-test-image"), confirmDraft.path("draftId").asText());
+                        reviewQueue(mvc, json, conversions, currentQueue);
+                        var confirmSeed = json.readTree(Files.readString(work.resolve("marketing/evidence.json"))).path("selectedImage");
+                        var confirmSubmission = confirmDraft.deepCopy().put("requestId", "submit-graphic-to-confirm")
+                                .put("sourceRequestId", sourceRequest).put("confirmSubmit", true);
+                        confirmSubmission.set("image", confirmSeed);
+                        var confirmPacketResponse = readConversion(mvc, imageRoute, confirmSubmission.toString());
+                        assertThat(confirmPacketResponse.getStatus()).as("submit to confirm: %s", confirmPacketResponse.getContentAsString())
+                                .isEqualTo(200);
+                        var confirmPacket = json.readTree(confirmPacketResponse.getContentAsString()).at("/data/packetId").asText();
+                        imageConfirmCommand = confirmDraft.deepCopy().put("requestId", "confirm-image-from-original")
+                                .put("sourceRequestId", sourceRequest).put("confirmDecision", true).put("humanReviewedDeidentification", true)
+                                .put("packetId", confirmPacket).put("previewSha256", confirmSeed.path("previewSha256").asText());
+                        assertThat(matchingConversion(reviewQueue(mvc, json, conversions, currentQueue),
+                                confirmDraft.path("draftId").asText()).at("/pendingReviews/0/packetId").asText()).isEqualTo(confirmPacket);
+                        var noHuman = imageConfirmCommand.deepCopy();
+                        noHuman.remove("humanReviewedDeidentification");
+                        assertThat(readConversion(mvc, imageConfirmRoute, noHuman.toString()).getStatus()).isEqualTo(400);
+                        assertThat(readConversion(mvc, imageConfirmRoute, imageConfirmCommand.deepCopy()
+                                .put("humanReviewedDeidentification", false).toString()).getStatus()).isEqualTo(400);
+                        assertThat(readConversion(mvc, imageConfirmRoute.replace("signed-sale", "same-house-other-copy"),
+                                imageConfirmCommand.toString()).getStatus()).isEqualTo(403);
+                        assertThat(readConversion(mvc, imageConfirmRoute, imageConfirmCommand.deepCopy()
+                                .put("previewSha256", "c".repeat(64)).toString()).getStatus()).isEqualTo(409);
+                        Files.writeString(work.resolve("trade-pending-read-transition"), "STALE_IMAGE");
+                        reviewQueue(mvc, json, conversions, currentQueue);
+                        assertThat(readConversion(mvc, imageConfirmRoute, imageConfirmCommand.toString()).getStatus()).isEqualTo(409);
+                        Files.writeString(work.resolve("trade-pending-read-transition"), "RESTORE_IMAGE");
+                        reviewQueue(mvc, json, conversions, currentQueue);
+                        var confirmed = readConversion(mvc, imageConfirmRoute, imageConfirmCommand.toString());
+                        assertThat(confirmed.getStatus()).as("image confirmation: %s", confirmed.getContentAsString()).isEqualTo(200);
+                        firstImageConfirmation = confirmed.getContentAsString();
+                        var confirmation = json.readTree(firstImageConfirmation).path("data");
+                        assertThat(confirmation.path("packetId").asText()).isEqualTo(confirmPacket);
+                        assertThat(confirmation.path("confirmationId").asText()).startsWith("mtv-");
+                        assertThat(confirmation.path("state").asText()).isEqualTo("INTERNAL_DEIDENTIFICATION_CONFIRMED");
+                        assertThat(confirmation.path("publishable").asBoolean()).isFalse();
+                        assertThat(firstImageConfirmation).doesNotContain("approvalId", "publicationPlan", "previewSha256", "imageHash");
+                        assertThat(readConversion(mvc, imageConfirmRoute, imageConfirmCommand.toString()).getContentAsString())
+                                .isEqualTo(firstImageConfirmation);
+                        assertThat(readConversion(mvc, imageConfirmRoute, imageConfirmCommand.deepCopy()
+                                .put("requestId", "cannot-reconfirm").toString()).getStatus()).isEqualTo(409);
+                        var returnConfirmed = imageConfirmCommand.deepCopy().put("requestId", "cannot-return-confirmed")
+                                .put("reason", "ADDRESS_OR_LOCATION");
+                        returnConfirmed.remove("humanReviewedDeidentification");
+                        assertThat(readConversion(mvc, imageReturnRoute, returnConfirmed.toString()).getStatus()).isEqualTo(409);
+                        assertThat(matchingConversion(reviewQueue(mvc, json, conversions, currentQueue),
+                                confirmDraft.path("draftId").asText()).path("pendingReviews").isEmpty()).isTrue();
                     }
+                    assertThat(readConversion(mvc, imageConfirmRoute, imageConfirmCommand.toString()).getStatus()).isEqualTo(403);
                     org.mockito.Mockito.verify(ownership, org.mockito.Mockito.atLeastOnce()).assertOwned(session, "123");
                 }
                 try (var ignored = other.open("showcase-other", "other", "c".repeat(64))) {
@@ -536,6 +594,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                     assertThat(readConversion(mvc, conversions, currentQueue.toString()).getStatus()).isEqualTo(404);
                     assertThat(readConversion(mvc, decisionRoute, returnCommand.toString()).getStatus()).isEqualTo(404);
                     assertThat(readConversion(mvc, imageReturnRoute, imageReturnCommand.toString()).getStatus()).isEqualTo(404);
+                    assertThat(readConversion(mvc, imageConfirmRoute, imageConfirmCommand.toString()).getStatus()).isEqualTo(404);
                 }
                 var readOnly = new LocalDraftBoundAuthorization(keys, "123", session, List.of("listing.read"), Map.of("BROKER", 41L));
                 try (var ignored = readOnly.open("showcase-read-only", "denied", "e".repeat(64))) {
@@ -555,15 +614,22 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 try (var ignored = replayReviewer.open("replay-closed-text", "replay-closed-text", "c".repeat(64))) {
                     assertThat(readConversion(mvc, decisionRoute, returnCommand.toString()).getContentAsString()).isEqualTo(firstDecision);
                     assertThat(readConversion(mvc, imageReturnRoute, imageReturnCommand.toString()).getContentAsString()).isEqualTo(firstImageFinding);
+                    assertThat(readConversion(mvc, imageConfirmRoute, imageConfirmCommand.toString()).getContentAsString())
+                            .isEqualTo(firstImageConfirmation);
                 }
                 var evidence = json.readTree(Files.readString(work.resolve("marketing/evidence.json")));
-                assertThat(evidence.path("showcaseWrites").intValue()).isEqualTo(3);
+                assertThat(evidence.path("showcaseWrites").intValue()).isEqualTo(4);
                 assertThat(evidence.path("showcaseReturnReasons").toString()).isEqualTo("[\"请删除可定位信息\"]");
                 assertThat(evidence.path("selectedPackets").asInt()).isEqualTo(1);
                 var durableFindings = evidence.path("showcaseImageFindings");
                 assertThat(durableFindings.size()).isEqualTo(1);
                 assertThat(durableFindings.get(0).path("findingId")).isEqualTo(json.readTree(firstImageFinding).at("/data/findingId"));
                 assertThat(durableFindings.get(0).path("reason").asText()).isEqualTo("ADDRESS_OR_LOCATION");
+                var durableConfirmations = evidence.path("showcaseImageConfirmations");
+                assertThat(durableConfirmations.size()).isEqualTo(1);
+                assertThat(durableConfirmations.get(0).path("confirmationId"))
+                        .isEqualTo(json.readTree(firstImageConfirmation).at("/data/confirmationId"));
+                assertThat(durableConfirmations.get(0).path("packetId")).isNotEqualTo(json.readTree(firstImageFinding).at("/data/packetId"));
                 assertThat(evidence.path("showcaseApprovals").intValue()).isEqualTo(2);
                 assertThat(evidence.path("showcaseDecisions").intValue()).isEqualTo(2);
                 assertThat(evidence.at("/showcases/0/body").asText()).contains("不作为在售房对外宣传")
@@ -577,6 +643,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 System.out.println("TRADE_ORIGINAL_RUN_UNIFIED_PENDING_REVIEW_OK");
                 System.out.println("TRADE_ORIGINAL_RUN_TEXT_DECISION_OK");
                 System.out.println("TRADE_ORIGINAL_RUN_IMAGE_RETURN_OK");
+                System.out.println("TRADE_ORIGINAL_RUN_IMAGE_CONFIRM_OK");
             } finally {
                 db.shutdown();
             }

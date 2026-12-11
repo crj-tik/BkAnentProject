@@ -43,6 +43,7 @@
   - 2026-12-11 原工作已可显式选中同源转换稿及已保存单图候选发起图文送审，签名重算带标预览并核对确切稿件及图版，落既有去识别待审包；同号不重复，也不自动批准。原工作列表可显式按审核权限同页回看现行纯文案和图文待审；旧版、退回或已办结只保留历史，合格交接和 Studio 页面仍待验。
   - 2026-12-11 原在售任务可经 `POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/decide-review` 显式办理准确纯文案待审：`confirmDecision:true`，提交具体审核号和修订，仅内部批准或退回；复用 v2 审核账本，退回必填理由，已办结不留在待审，同号回原决定，不授予发布权。须同时具备当前审核、草稿和房源权限；图文办理、交接和 Studio 仍待验。
   - 2026-12-11 原在售任务可经 `POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/return-image-review` 对现行同源图文包显式退回，核对修订、正文及冻结预览摘要、包号和固定原因；返回原退回回执，不重复、不外发。图文内部确认、交接和 Studio 仍待验。
+  - 2026-12-11 原在售任务可经 `POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/confirm-image-review` 显式声明已人工核对去识别，再对确切冻结图文包记内部确认；不允许覆盖已退回包、重放仅回原账本记录、不授予发布权。合格交接、Studio 和 SSE 未验。
   - v2 本人显式提交纯文案：`POST /marketing/drafts/v2/trade/{draftId}/reviews` 绑定当前修订和摘要，以服务端已存事实再次向房源核验后冻结；`GET /marketing/drafts/v2/trade/{draftId}/revisions/{revision}/review` 回读原回执。提交只标待审核，不自动决定；发起人可再通过独立审核权限作一次内部批准或要求修改。新修订无旧回执，不含图、原件或外发。
   - 在售纯文案已有独立保存、版本及显式送审入口；当前仅允许明确选择空素材，不包含自动生成、图片选用或交接。
   - 2026-12-11 Supervisor 可点查本人准确图文包的待审状态；同源条件与 Marketing 待审共用，另验冻结预览摘要。更换图版、退回或内部确认后即不再待审；确认前仍须独立查 Listing。未接页面和交接，不合并纯文案或伪造旧任务。

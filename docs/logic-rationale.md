@@ -3182,3 +3182,11 @@
 **根因**：待审列表不是批准或退回凭据。即使同房，其他原任务、旧稿或替换图片也不能使用旧包。原请求重放只找回同一退回原因和回执，已关闭记录保留历史，不恢复待审、不授予发布权。
 
 **位置与关联**：`SupervisedTradeConversionsController#returnImageReview`、`marketing.trade-draft.sale-conversion.return-image@1.0`、`TradeMarketingImageFindingService#requestWorkflowChanges`、LR-341/342/343、营销 3.1。原任务图文内部确认、交接及 Studio 尚待验收。
+
+## LR-345 原任务的图文内部确认不授予发布权
+
+**结论**：只在经授权的人明确确认已检查去识别后，才从原任务办理确切冻结图文包的内部确认。锁外核对当前房源和预览，锁内再次核对同源、当前稿和图版、预览字节与是否已退回或确认，使用既有确认账本。
+
+**根因**：读取待审或内部确认不能推导可发布；退回与内部确认共用同一稿头锁，先完成的决定封闭该包。原请求重放只回历史确认，不新增决定、发布计划或权限。
+
+**位置与关联**：`SupervisedTradeConversionsController#confirmImageReview`、`marketing.trade-draft.sale-conversion.confirm-image@1.0`、`TradeMarketingImageFindingService#confirmWorkflowInternal`、LR-344、营销 3.1。合格交接、Studio 和 SSE 尚未由此验收。
