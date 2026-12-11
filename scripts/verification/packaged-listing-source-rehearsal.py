@@ -377,8 +377,8 @@ if len(sys.argv) > 6:
     rights_path = "/marketing/publication/channels/7/rights/trade-case-"
     enqueue = "/marketing/publication/channels/7/trade-cases/enqueue"
 
-    def preview(path, source_hash):
-        q = urllib.request.Request(f"http://127.0.0.1:{gateway}{path}", headers={"Authorization": "Bearer " + owner})
+    def preview(path, source_hash, token=owner):
+        q = urllib.request.Request(f"http://127.0.0.1:{gateway}{path}", headers={"Authorization": "Bearer " + token})
         with opener.open(q, timeout=8) as response:
             body, digest = response.read(), response.headers["X-Marketing-Preview-SHA256"]
         assert body.startswith(b"\x89PNG") and hashlib.sha256(body).hexdigest() == digest and digest != source_hash
@@ -474,6 +474,7 @@ if len(sys.argv) > 6:
     group_submission = None
     group_confirmation = None
     group_source_proof = None
+    group_preview_handoffs = None
     group_rights = None
     group_finding = None
     if second_file.is_file():
@@ -679,6 +680,46 @@ if len(sys.argv) > 6:
         request("POST", group_routes + "/inspect", {**group_query, "expectedBindingVersion": 2}, rights, 409)
         request("POST", group_routes + "/inspect", {**group_query, "target": {
             **group_target, "groupHash": group_evidence["groupHash"]}}, rights, 403)
+        # 受托终审人逐次验签，只能看这一次冻结的脱敏组合；不能进入作者私稿或取原图。
+        handoffs_path = group_routes + "/preview-handoffs"
+        handoff_command = {**group_query, "requestId": "share-exact-reviewed-combination", "reviewerUserId": 108,
+                           "confirmShareReviewedCombination": True}
+        request("POST", handoffs_path, handoff_command, rights, 403)
+        request("POST", handoffs_path, {**handoff_command, "reviewerUserId": 103}, owner, 403)
+        request("POST", handoffs_path, {**handoff_command, "confirmShareReviewedCombination": "true"}, owner, 400)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first_share = pool.submit(request, "POST", handoffs_path, handoff_command, owner)
+            second_share = pool.submit(request, "POST", handoffs_path, handoff_command, owner)
+            first_handoff = first_share.result()
+            assert second_share.result() == first_handoff
+        assert first_handoff["status"] == "REVIEW_PREVIEW_SHARED" and first_handoff["publishable"] is False
+        shared_path = handoffs_path + "/" + first_handoff["handoffId"]
+        for non_reviewer in (owner, foreign, reviewer, login("pilot-admin")):
+            request("GET", shared_path, token=non_reviewer, expected=403)
+            request("GET", shared_path + "/images/1", token=non_reviewer, expected=403)
+        request("GET", review_base, token=rights, expected=403)
+        request("GET", internal_path.replace("/internal-confirmation", "/previews/1"), token=rights, expected=403)
+        shared = request("GET", shared_path, token=rights)
+        assert set(shared) == {"handoffId", "groupHash", "title", "body", "contentDigest", "orderedPreviewSha256", "publishable"}
+        assert shared["groupHash"] == group_confirmation["groupHash"] and shared["publishable"] is False
+        assert shared["title"] == draft["title"] and shared["body"] == draft["body"]
+        assert shared["orderedPreviewSha256"] == group_confirmation["previewSha256"]
+        for i, source_sha in enumerate((image_hash, second_hash), start=1):
+            reviewer_png = preview(shared_path + "/images/" + str(i), source_sha, token=rights)
+            original_preview = internal_path.replace("/internal-confirmation", "/previews/" + str(i))
+            assert reviewer_png == preview(original_preview, source_sha)
+            assert reviewer_png[1] == shared["orderedPreviewSha256"][i - 1]
+        share_revoke = {"expectedBindingVersion": 1, "confirmRevoke": True}
+        request("POST", shared_path + "/revoke", share_revoke, rights, 403)
+        request("POST", shared_path + "/revoke", share_revoke, owner)
+        request("GET", shared_path + "/images/1", token=rights, expected=403)
+        request("POST", handoffs_path, handoff_command, owner, 409)
+        active_handoff = request("POST", handoffs_path, {**handoff_command, "requestId": "explicit-reshare"}, owner)
+        active_preview_path = handoffs_path + "/" + active_handoff["handoffId"]
+        assert request("GET", active_preview_path, token=rights)["body"] == draft["body"]
+        group_preview_handoffs = {"revoked": first_handoff["handoffId"], "active": active_handoff["handoffId"]}
+        print("PACKAGED_CASE_GROUP_DESIGNATED_REVIEW_COPY_AND_PNG_OK", flush=True)
+
         group_view = request("POST", group_routes + "/inspect", group_query, rights)
         assert set(group_view) == {"purpose", "partHashes", "coverage"}
         assert group_view["purpose"] == "TRADE_COMPLETED_CASE"
@@ -720,6 +761,8 @@ if len(sys.argv) > 6:
         correction = request("POST", draft_path, {**draft_input, "draftId": draft["draftId"],
             "requestId": "case-return-new-review-revision", "expectedRevision": draft["revision"]}, owner)
         assert correction["revision"] == 2
+        request("GET", active_preview_path, token=rights, expected=403)
+        request("GET", active_preview_path + "/images/2", token=rights, expected=403)
         request("POST", group_source_path, group_source_command, owner, 403)
         request("POST", group_routes + "/inspect", group_query, rights, 403)
         request("POST", group_parts, group_commands[0], rights, 403)
@@ -830,7 +873,8 @@ if len(sys.argv) > 6:
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
         "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
-        "groupFinding": group_finding, "groupRights": group_rights, "groupSourceProof": group_source_proof, "queueReceipt": receipt,
+        "groupFinding": group_finding, "groupRights": group_rights, "groupSourceProof": group_source_proof,
+        "groupPreviewHandoffs": group_preview_handoffs, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

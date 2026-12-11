@@ -21,6 +21,27 @@ public final class TradeCaseGroupRightSubject {
     }
 
     public Subject lock(long owner, Target target) {
+        var checked = check(owner, target);
+        return checked == null ? null : checked.subject();
+    }
+
+    /** 调用方先验证渠道和本次阅览交接；只投影脱敏后的冻结文本或有序带标预览。 */
+    public ReviewCopy lockReviewCopy(long owner, Target target) {
+        var checked = check(owner, target);
+        if (checked == null) return null;
+        return new ReviewCopy(checked.copy().title(), checked.copy().body(), checked.subject().bodyHash(),
+                checked.subject().images().stream().map(TradeMarketingImageCandidateService.GroupImage::previewSha256).toList());
+    }
+
+    public ReviewImage lockReviewImage(long owner, Target target, int position) {
+        if (position < 1 || position > 2) return null;
+        var checked = check(owner, target);
+        if (checked == null) return null;
+        var entry = checked.evidence().entries().get(position - 1);
+        return new ReviewImage(entry.png(), entry.selection().previewSha256());
+    }
+
+    private CheckedGroup check(long owner, Target target) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Group rights require a transaction");
         }
@@ -52,18 +73,19 @@ public final class TradeCaseGroupRightSubject {
             return null;
         }
 
-        var listing = currentListing(owner, group);
-        if (listing == null || previouslyReturnedUnchanged(owner, group)) return null;
+        var copy = currentCopy(owner, group);
+        if (copy == null || previouslyReturnedUnchanged(owner, group)) return null;
         for (var image : group.images().stream().sorted(Comparator.comparing(
                 TradeMarketingImageCandidateService.GroupImage::imageUuid)).toList()) {
-            if (image.imageVersion() != 1 || image.imageHash().equals(image.previewSha256()) || !currentImage(owner, listing, image)) {
+            if (image.imageVersion() != 1 || image.imageHash().equals(image.previewSha256()) || !currentImage(owner, copy.listingId(), image)) {
                 return null;
             }
         }
-        return new Subject(group.contentDigest(), group.images(), listing, group.listingVersion(), group.basisRef());
+        var subject = new Subject(group.contentDigest(), group.images(), copy.listingId(), group.listingVersion(), group.basisRef());
+        return new CheckedGroup(subject, copy, evidence);
     }
 
-    private Long currentListing(long owner, TradeMarketingImageCandidateService.GroupReceipt group) {
+    private CaseCopy currentCopy(long owner, TradeMarketingImageCandidateService.GroupReceipt group) {
         return jdbc.query("""
                 SELECT source_id,title,body FROM marketing_trade_draft_revision
                 WHERE draft_id=? AND actor_user_id=? AND revision=? AND marketing_use='COMPLETED_CASE'
@@ -73,8 +95,10 @@ public final class TradeCaseGroupRightSubject {
             try {
                 String sourceId = rs.getString(1);
                 var ref = new ListingRef("legacy-local", sourceId);
+                String title = rs.getString(2);
+                String body = rs.getString(3);
                 return TradeMarketingDraftService.matchesFixedCaseDraft(ref, group.listingVersion(), group.basisRef(),
-                        rs.getString(2), rs.getString(3), group.contentDigest()) ? Long.parseLong(sourceId) : null;
+                        title, body, group.contentDigest()) ? new CaseCopy(Long.parseLong(sourceId), title, body) : null;
             } catch (IllegalArgumentException invalidStoredSource) {
                 return null;
             }
@@ -118,6 +142,16 @@ public final class TradeCaseGroupRightSubject {
 
     private static byte[] preview(TradeMarketingImageCandidateService.GroupImage image) {
         return HexFormat.of().parseHex(image.previewSha256());
+    }
+
+    private record CaseCopy(long listingId, String title, String body) { }
+    private record CheckedGroup(Subject subject, CaseCopy copy, TradeMarketingImageGroupLedger.Evidence evidence) { }
+    public record ReviewCopy(String title, String body, String contentDigest, List<String> orderedPreviewSha256) {
+        public ReviewCopy { orderedPreviewSha256 = List.copyOf(orderedPreviewSha256); }
+    }
+    public record ReviewImage(byte[] png, String sha256) {
+        public ReviewImage { png = png.clone(); }
+        @Override public byte[] png() { return png.clone(); }
     }
 
     public record Target(String draftId, long revision, String groupId, String groupHash,

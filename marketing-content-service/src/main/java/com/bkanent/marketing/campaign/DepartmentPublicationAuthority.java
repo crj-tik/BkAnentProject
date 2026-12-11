@@ -206,6 +206,130 @@ public class DepartmentPublicationAuthority {
     }
 
     @Transactional
+    public GroupPreviewHandoffReceipt createGroupPreviewHandoff(long accountId, GroupPreviewHandoffRequest request) {
+        if (request == null || !Boolean.TRUE.equals(request.confirmShareReviewedCombination())) throw invalid();
+        requireGroupPreviewOwner();
+        validateGroupTarget(request.expectedBindingVersion(), request.target());
+        id(request.requestId(), 96);
+        positive(request.reviewerUserId());
+        long owner = actor();
+        if (owner == request.reviewerUserId()) throw forbidden();
+        var channel = requireLockedGrant(accountId, Operation.PUBLISH);
+        if (channel.version() != request.expectedBindingVersion()) throw stale();
+        requireGrant(channel, request.reviewerUserId(), Operation.RIGHTS_REVIEW);
+        var target = request.target();
+        if (groupSubjects.lock(owner, target) == null) throw forbidden();
+
+        var prior = findGroupPreview("h.account_id=? AND h.owner_user_id=? AND h.request_id=?",
+                accountId, owner, request.requestId());
+        long now = System.currentTimeMillis();
+        if (prior != null) {
+            if (!prior.target().equals(target) || prior.binding() != channel.version()
+                    || prior.reviewer() != request.reviewerUserId() || !prior.active(now)) throw stale();
+            requireGroupPreviewOwner();
+            return prior.receipt();
+        }
+        // 同一账号绑定和确认号同时只有一份可用交接；换人需先撤回或等旧交接失效。
+        if (Boolean.TRUE.equals(jdbc.query("""
+                SELECT 1 FROM marketing_trade_image_group_preview_handoff WHERE account_id=? AND binding_version=?
+                  AND confirmation_id=? AND revoked_ms IS NULL AND expires_ms>? LIMIT 1 FOR UPDATE
+                """, rs -> { return rs.next(); }, accountId, channel.version(), target.confirmationId(), now))) throw stale();
+        String handoff = "mgr-" + UUID.randomUUID();
+        long expires = now + 30 * 60_000L;
+        one(jdbc.update("""
+                INSERT INTO marketing_trade_image_group_preview_handoff(handoff_id,account_id,binding_version,
+                    owner_user_id,reviewer_user_id,request_id,confirmation_id,group_hash,created_ms,expires_ms)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                """, handoff, accountId, channel.version(), owner, request.reviewerUserId(), request.requestId(),
+                target.confirmationId(), java.util.HexFormat.of().parseHex(target.groupHash()), now, expires));
+        requireGroupPreviewOwner();
+        return new GroupPreviewHandoffReceipt(handoff, Instant.ofEpochMilli(expires), "REVIEW_PREVIEW_SHARED", false);
+    }
+
+    @Transactional
+    public void revokeGroupPreviewHandoff(long accountId, String handoff, long bindingVersion) {
+        requireGroupPreviewOwner();
+        groupId(handoff, "mgr-");
+        positive(bindingVersion);
+        var channel = requireLockedGrant(accountId, Operation.PUBLISH);
+        var row = findGroupPreview("h.account_id=? AND h.handoff_id=?", accountId, handoff);
+        if (row == null || row.owner() != actor() || channel.version() != bindingVersion || row.binding() != bindingVersion) {
+            throw forbidden();
+        }
+        jdbc.update("""
+                UPDATE marketing_trade_image_group_preview_handoff SET revoked_ms=? WHERE handoff_id=? AND revoked_ms IS NULL
+                """, System.currentTimeMillis(), handoff);
+        requireGroupPreviewOwner();
+    }
+
+    @Transactional
+    public GroupPreviewView readGroupReviewPreview(long accountId, String handoff) {
+        var row = requireGroupPreviewReviewer(accountId, handoff);
+        var copy = groupSubjects.lockReviewCopy(row.owner(), row.target());
+        if (copy == null) throw forbidden();
+        requirePermission(Operation.RIGHTS_REVIEW);
+        if (!row.active(System.currentTimeMillis())) throw forbidden();
+        return new GroupPreviewView(handoff, row.target().groupHash(), copy.title(), copy.body(), copy.contentDigest(),
+                copy.orderedPreviewSha256(), false);
+    }
+
+    @Transactional
+    public TradeCaseGroupRightSubject.ReviewImage readGroupReviewImage(long accountId, String handoff, int position) {
+        if (position != 1 && position != 2) throw invalid();
+        var row = requireGroupPreviewReviewer(accountId, handoff);
+        var image = groupSubjects.lockReviewImage(row.owner(), row.target(), position);
+        if (image == null) throw forbidden();
+        requirePermission(Operation.RIGHTS_REVIEW);
+        if (!row.active(System.currentTimeMillis())) throw forbidden();
+        return image;
+    }
+
+    private GroupPreviewHandoff requireGroupPreviewReviewer(long accountId, String handoff) {
+        if (!AuthzRequestScope.present()) throw forbidden();
+        groupId(handoff, "mgr-");
+        var channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
+        var row = findGroupPreview("h.account_id=? AND h.handoff_id=?", accountId, handoff);
+        // 每次读图都重验明确受托人及同部门当前绑定，拿到链接或具备用权角色不代表能读。
+        if (row == null || row.reviewer() != actor() || row.owner() == row.reviewer()
+                || row.binding() != channel.version() || !row.active(System.currentTimeMillis())) throw forbidden();
+        requireGrant(channel, row.owner(), Operation.PUBLISH);
+        return row;
+    }
+
+    private GroupPreviewHandoff findGroupPreview(String criteria, Object... params) {
+        return jdbc.query("""
+                SELECT h.handoff_id,h.binding_version,h.owner_user_id,h.reviewer_user_id,h.expires_ms,
+                       h.revoked_ms,h.group_hash,c.draft_id,c.revision,c.group_id,c.submission_id,c.confirmation_id
+                FROM marketing_trade_image_group_preview_handoff h
+                JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=h.confirmation_id
+                   AND c.actor_user_id=h.owner_user_id AND c.group_hash=h.group_hash
+                WHERE
+                """ + criteria, rs -> rs.next() ? new GroupPreviewHandoff(rs.getString(1), rs.getLong(2),
+                rs.getLong(3), rs.getLong(4), rs.getLong(5), rs.getObject(6) != null,
+                new TradeCaseGroupRightSubject.Target(rs.getString(8), rs.getLong(9), rs.getString(10),
+                        java.util.HexFormat.of().formatHex(rs.getBytes(7)), rs.getString(11), rs.getString(12))) : null, params);
+    }
+
+    private static void requireGroupPreviewOwner() {
+        if (!AuthzRequestScope.present()) throw forbidden();
+        requirePublicationPermission(DRAFT_WRITE);
+    }
+
+    private record GroupPreviewHandoff(String id, long binding, long owner, long reviewer, long expires, boolean revoked,
+                                       TradeCaseGroupRightSubject.Target target) {
+        boolean active(long now) { return !revoked && expires > now; }
+        GroupPreviewHandoffReceipt receipt() {
+            return new GroupPreviewHandoffReceipt(id, Instant.ofEpochMilli(expires), "REVIEW_PREVIEW_SHARED", false);
+        }
+    }
+
+    public record GroupPreviewHandoffRequest(long expectedBindingVersion, TradeCaseGroupRightSubject.Target target,
+            String requestId, long reviewerUserId, Boolean confirmShareReviewedCombination) { }
+    public record GroupPreviewHandoffReceipt(String handoffId, Instant expiresAt, String status, boolean publishable) { }
+    public record GroupPreviewView(String handoffId, String groupHash, String title, String body, String contentDigest,
+                                   List<String> orderedPreviewSha256, boolean publishable) { }
+
+    @Transactional
     public GroupRightsCoverage inspectCaseGroupParts(long accountId, long expectedBindingVersion,
             TradeCaseGroupRightSubject.Target target) {
         return groupRightsCoverage(lockGroupForRights(accountId, expectedBindingVersion, target));
@@ -286,13 +410,7 @@ public class DepartmentPublicationAuthority {
 
     private GroupRightProof lockGroupForRights(long accountId, long bindingVersion, TradeCaseGroupRightSubject.Target target) {
         if (!AuthzRequestScope.present()) throw forbidden();
-        positive(bindingVersion);
-        if (target == null || target.groupHash() == null || !target.groupHash().matches("[a-f0-9]{64}")) throw invalid();
-        groupId(target.draftId(), "mtd-");
-        groupId(target.groupId(), "mtg-");
-        groupId(target.submissionId(), "mgs-");
-        groupId(target.confirmationId(), "mgc-");
-        positive(target.revision());
+        validateGroupTarget(bindingVersion, target);
         var channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
         if (channel.version() != bindingVersion) throw stale();
         long reviewer = actor();
@@ -303,6 +421,16 @@ public class DepartmentPublicationAuthority {
         var group = groupSubjects.lock(owner, target);
         if (group == null) throw forbidden();
         return new GroupRightProof(channel, reviewer, target, group);
+    }
+
+    private static void validateGroupTarget(long bindingVersion, TradeCaseGroupRightSubject.Target target) {
+        positive(bindingVersion);
+        if (target == null || target.groupHash() == null || !target.groupHash().matches("[a-f0-9]{64}")) throw invalid();
+        groupId(target.draftId(), "mtd-");
+        groupId(target.groupId(), "mtg-");
+        groupId(target.submissionId(), "mgs-");
+        groupId(target.confirmationId(), "mgc-");
+        positive(target.revision());
     }
 
     private static void groupId(String value, String prefix) {

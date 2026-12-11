@@ -21,6 +21,9 @@ import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CasePrepara
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CaseRightReceipt;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GrantRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPartRequest;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreviewHandoffRequest;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreviewHandoffReceipt;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreviewView;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupRightsInspection;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupRightsReviewView;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.PreReviewRightRequest;
@@ -28,6 +31,7 @@ import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.RightReques
 import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -48,6 +52,7 @@ public class DepartmentPublicationAdminController {
     private final ObjectReader groupInspectionReader;
     private final ObjectReader groupPartReader;
     private final ObjectReader groupRevokeReader;
+    private final ObjectReader groupPreviewHandoffReader;
 
     public DepartmentPublicationAdminController(DepartmentPublicationAuthority authority, ObjectMapper mapper) {
         this.authority = authority;
@@ -65,6 +70,7 @@ public class DepartmentPublicationAdminController {
         this.groupInspectionReader = exactGroupReader(groupMapper, GroupRightsInspection.class);
         this.groupPartReader = exactGroupReader(groupMapper, GroupPartRequest.class);
         this.groupRevokeReader = exactGroupReader(groupMapper, GroupPartRevoke.class);
+        this.groupPreviewHandoffReader = exactGroupReader(groupMapper, GroupPreviewHandoffRequest.class);
     }
 
     private static ObjectReader strictReader(ObjectMapper mapper, Class<?> type) {
@@ -100,6 +106,42 @@ public class DepartmentPublicationAdminController {
         if (!Boolean.TRUE.equals(input.confirmRevoke())) throw invalidGroup();
         authority.revokeCaseGroupPart(accountId, input.expectedBindingVersion(), rightId);
         return groupResponse(null);
+    }
+
+    @PostMapping(path = "/rights/trade-case-group/preview-handoffs", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<GroupPreviewHandoffReceipt>> createGroupPreviewHandoff(
+            @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
+        GroupPreviewHandoffRequest input = groupRequest(groupPreviewHandoffReader, raw);
+        return groupResponse(authority.createGroupPreviewHandoff(accountId, input));
+    }
+
+    @PostMapping(path = "/rights/trade-case-group/preview-handoffs/{handoffId}/revoke",
+            consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<Void>> revokeGroupPreviewHandoff(@PathVariable(name = "accountId") long accountId,
+            @PathVariable(name = "handoffId") String handoff, @RequestBody byte[] raw) {
+        GroupPartRevoke input = groupRequest(groupRevokeReader, raw);
+        if (!Boolean.TRUE.equals(input.confirmRevoke())) throw invalidGroup();
+        authority.revokeGroupPreviewHandoff(accountId, handoff, input.expectedBindingVersion());
+        return groupResponse(null);
+    }
+
+    @GetMapping("/rights/trade-case-group/preview-handoffs/{handoffId}")
+    public ResponseEntity<ApiResponse<GroupPreviewView>> readGroupReviewPreview(
+            @PathVariable(name = "accountId") long accountId, @PathVariable(name = "handoffId") String handoff) {
+        return groupResponse(authority.readGroupReviewPreview(accountId, handoff));
+    }
+
+    @GetMapping("/rights/trade-case-group/preview-handoffs/{handoffId}/images/{position}")
+    public ResponseEntity<byte[]> readGroupReviewImage(@PathVariable(name = "accountId") long accountId,
+            @PathVariable(name = "handoffId") String handoff, @PathVariable(name = "position") int position) {
+        var image = authority.readGroupReviewImage(accountId, handoff, position);
+        // 只送原冻结带标 PNG；不返回素材地址，也不让审核组合进入浏览器共享缓存。
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate()).contentType(MediaType.IMAGE_PNG)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Content-Disposition", "inline; filename=case-review-preview.png")
+                .header("Content-Security-Policy", "default-src 'none'; sandbox")
+                .header("X-Marketing-Preview-SHA256", image.sha256())
+                .body(image.png());
     }
 
     private static <T> T groupRequest(ObjectReader reader, byte[] raw) {

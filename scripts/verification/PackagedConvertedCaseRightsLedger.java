@@ -126,6 +126,24 @@ class PackagedConvertedCaseRightsLedger {
                 noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong());
                 System.out.println("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_NATIVE_LEDGER_OK");
             }
+            var previewHandoffs = expected.path("groupPreviewHandoffs");
+            if (previewHandoffs.isObject()) {
+                exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_image_group_preview_handoff");
+                for (var state : java.util.List.of("revoked", "active")) {
+                    // 重启回读交接关系及原组摘要，不重新开放历史稿的阅览。
+                    exact(db, 1, """
+                            SELECT COUNT(*) FROM marketing_trade_image_group_preview_handoff h
+                            JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=h.confirmation_id
+                              AND c.actor_user_id=h.owner_user_id AND c.group_hash=h.group_hash
+                            WHERE h.handoff_id=? AND h.account_id=7 AND h.binding_version=1
+                              AND h.owner_user_id=103 AND h.reviewer_user_id=108 AND h.confirmation_id=?
+                              AND h.expires_ms-h.created_ms=1800000
+                              AND ((?='revoked' AND h.revoked_ms IS NOT NULL)
+                                 OR (?='active' AND h.revoked_ms IS NULL))
+                            """, previewHandoffs.path(state).asText(), internal.path("confirmationId").asText(), state, state);
+                }
+                System.out.println("PACKAGED_CASE_GROUP_PREVIEW_HANDOFF_NATIVE_LEDGER_OK");
+            }
             var groupSource = expected.path("groupSourceProof");
             if (groupSource.isObject()) {
                 exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_source_proof");

@@ -107,3 +107,16 @@ JSON 成功返回既有 `ApiResponse`；数据含 `groupId`（`mtg-`）、`draft
 最小响应为 `{proofId,groupId,confirmationId,checkedAt,expiresAt,status,publishable:false}`，状态 `LISTING_TRANSFER_VERIFIED`、`private, no-store`。它不是账号发布权或终审决定，不返回经纪人、客户、地址、实际过户原件、正文或图片。当前没有跨角色消费路由；终审以后必须独立核用权、绑定、角色和该回执的当前性，不能以旧回执或历史台账续任。
 
 独立终审实际应看到准备发布的去识别标题/正文和两张按原顺序排列的带标预览，逐一核对确切冻结摘要并明确点击决定；仅见摘要不是人工已复核。届时待审人只能在同部门确切任务中读该脱敏组合，不可浏览私稿、原图、附件或其他历史素材。本阶段未开放该阅览或终审。
+
+## 独立终审人阅览当次已脱敏组合
+
+路径均在 `/marketing/publication/channels/{accountId}/rights/trade-case-group/preview-handoffs` 下，只走站内签名，不设列表、公开链接或自动通知。当前账号的原经办人须具有本人草稿写权、当前 `PUBLISH` 授予，且明确指定该绑定下已有 `RIGHTS_REVIEW` 授予的非本人身份。接收方每次请求时才最终核对其本人签名、同部门、专项操作和现行账号授予；链接或账号管理员头衔都不授予访问权。
+
+| 方法及后缀 | 契约 |
+| --- | --- |
+| `POST`（无后缀） | `{expectedBindingVersion,target:{draftId,revision,groupId,groupHash,submissionId,confirmationId},requestId,reviewerUserId,confirmShareReviewedCombination:true}`。仅交接已人工确认且当前的确切组，签发 30 分钟阅览号。相同原请求恢复原号，不能续期或换人；同账号绑定及组同时只有一份有效阅览交接。第二人须由原经办人先撤回或待旧号失效，再用新请求明确交接。 |
+| `GET /{handoffId}` | 仅被指定的终审人可读目标的已脱敏标题/正文、组与正文摘要、按原顺序的两张带标预览摘要。没有编辑页入口、来源对象地址、原图、图片候选详情或签约过户资料。 |
+| `GET /{handoffId}/images/{position}` | `1` 或 `2`。每次重检权限与整组当前性，再返回该位置的原冻结带标 PNG 和 `X-Marketing-Preview-SHA256`；不现场渲染、不返回原图，不能混用另一个组的图。 |
+| `POST /{handoffId}/revoke` | 原经办人提交 `{expectedBindingVersion,confirmRevoke:true}`，撤回后原号不能继续读或恢复。 |
+
+所有成功响应 `private, no-store`，不返回发布资格。错受托人、跨部门、任一相关账号授予失效、解绑、图版或稿版变化都不允许继续读。同一浏览器已下载的内容无法由撤回远程抹掉。阅览不能代替明确的独立终审决定，也不签发任何写入或发布许可。未来该决定仍须核对终审人实际看过的原组合、三条现行用权及短时权威过户来源；尚未开放终审按钮、决定台账或双图 MQ。
