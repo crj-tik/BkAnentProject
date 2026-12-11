@@ -10,6 +10,7 @@ import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.marketing.controller.TradeMarketingDraftController;
 import com.bkanent.marketing.controller.MarketingCandidateController;
 import com.bkanent.marketing.draft.TradeMarketingDraftService;
+import com.bkanent.marketing.draft.TradeCaseGroupRightSubject;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingImageCandidateService;
 import com.bkanent.marketing.draft.TradeMarketingImageFindingService;
@@ -100,6 +101,7 @@ class TradeMarketingDraftHttpTest {
     private org.springframework.transaction.support.TransactionTemplate caseTransactions;
     private CasePublicationQueueWorkflow.RightsVerifier registeredCaseRights;
     private PublicationVerificationQuery publicationInventory;
+    private DepartmentPublicationAuthority groupRights;
 
 
     private final org.springframework.beans.factory.support.StaticListableBeanFactory caseProbes =
@@ -142,7 +144,7 @@ class TradeMarketingDraftHttpTest {
                 "20261210_marketing_trade_image_internal_confirmation.sql",
                 "20261212_marketing_trade_image_group_evidence.sql", "20261212_marketing_trade_image_group_submission.sql",
                     "20261212_marketing_trade_image_group_confirmation.sql",
-                    "20261212_marketing_trade_image_group_decision.sql")) {
+                    "20261212_marketing_trade_image_group_decision.sql", "20261212_marketing_trade_image_group_right.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -175,6 +177,7 @@ class TradeMarketingDraftHttpTest {
         rightsProxy.addAdvice(new org.springframework.transaction.interceptor.TransactionInterceptor(manager,
                 new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()));
         var publication = (DepartmentPublicationAuthority) rightsProxy.getProxy();
+        groupRights = publication;
         publicationInventory = new PublicationVerificationQuery(new PublicationTargetHistory(jdbc), publication);
         registeredCaseRights = new RocketMqPublicationConfiguration().registeredCaseRightsVerifier(publication);
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
@@ -1485,6 +1488,10 @@ class TradeMarketingDraftHttpTest {
         assertEquals(internalReceipt.path("confirmationId").asText(), jdbc.queryForObject(
                 "SELECT decision_id FROM marketing_trade_image_group_decision WHERE decision_kind='CONFIRM'", String.class));
 
+        var useTarget = new TradeCaseGroupRightSubject.Target(id, 1, group.path("groupId").asText(),
+                group.path("groupHash").asText(), receipt.path("submissionId").asText(), internalReceipt.path("confirmationId").asText());
+        verifyCaseGroupRights(useTarget, group.path("contentDigest").asText(), selected);
+
         var next = saved(post(body("group-sent-advance", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
         var history = groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS));
         assertEquals("HISTORICAL_SUBMISSION", history.path("state").asText());
@@ -1497,6 +1504,9 @@ class TradeMarketingDraftHttpTest {
         assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
         mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS, exact)).andExpect(status().isConflict());
         assertEquals(receipt, groupResponse(signed(HttpMethod.POST, submission, explicit, "42", OPS)));
+        try (var signed = caseRightsScope("777", DEPARTMENT)) {
+            assertThrows(CampaignDomainException.class, () -> groupRights.inspectCaseGroupParts(7, 1, useTarget));
+        }
 
         var nextFirst = groupSelection(groupPreview(id, candidateWithValidPng(next, "return-v2-a")).image());
         var nextSecond = groupSelection(groupPreview(id, candidateWithValidPng(next, "return-v2-b")).image());
@@ -1595,6 +1605,122 @@ class TradeMarketingDraftHttpTest {
         }
         assertEquals(1L, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_trade_image_group_decision WHERE submission_id=?",
                 Long.class, raceSubmission));
+
+        // 审核号、稿版、候选号都换了，甚至重新选序，原样退回的两份图文仍不能进入用权。
+        var unchanged = saved(post(body("unchanged-v4", id, 3, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var sameOne = groupSelection(groupPreview(id, candidateWithValidPng(unchanged, "same-content-a")).image());
+        var sameTwo = groupSelection(groupPreview(id, candidateWithValidPng(unchanged, "same-content-b")).image());
+        assertEquals(nextFirst.imageHash(), sameTwo.imageHash());
+        assertEquals(nextSecond.imageHash(), sameOne.imageHash());
+        var repeatGroup = groupResponse(signed(HttpMethod.POST, path, json.writeValueAsString(
+                new TradeMarketingImageCandidateService.GroupRequest("unchanged-v4-group", 4,
+                    unchanged.path("contentDigest").asText(), List.of(sameTwo, sameOne))), "42", OPS));
+        String repeatBase = path + "/" + repeatGroup.path("groupId").asText();
+        String repeatHash = repeatGroup.path("groupHash").asText();
+        var repeatSend = nextSubmit.deepCopy().put("requestId", "unchanged-v4-send").put("revision", 4)
+                .put("contentDigest", unchanged.path("contentDigest").asText()).put("groupHash", repeatHash);
+        var repeatSubmission = groupResponse(signed(HttpMethod.POST, repeatBase + "/review-submission",
+                repeatSend.toString(), "42", OPS)).path("submissionId").asText();
+        var repeatConfirm = raceConfirm.deepCopy().put("requestId", "unchanged-v4-confirm").put("revision", 4)
+                .put("submissionId", repeatSubmission).put("contentDigest", unchanged.path("contentDigest").asText())
+                .put("groupHash", repeatHash);
+        repeatConfirm.putArray("previewSha256").add(sameTwo.previewSha256()).add(sameOne.previewSha256());
+        var repeatDecision = groupResponse(signed(HttpMethod.POST, repeatBase + "/internal-confirmation",
+                repeatConfirm.toString(), "42", REVIEW_OPS)).path("confirmationId").asText();
+        var unchangedTarget = new TradeCaseGroupRightSubject.Target(id, 4, repeatGroup.path("groupId").asText(),
+                repeatHash, repeatSubmission, repeatDecision);
+        try (var signed = caseRightsScope("777", DEPARTMENT)) {
+            assertThrows(CampaignDomainException.class, () -> groupRights.inspectCaseGroupParts(7, 1, unchangedTarget));
+        }
+    }
+
+    private void verifyCaseGroupRights(TradeCaseGroupRightSubject.Target target, String bodyHash,
+                                       List<TradeMarketingImageCandidateService.GroupImage> images) throws Exception {
+        caseAccounts("42");
+        var empty = new DepartmentPublicationAuthority.GroupRightsCoverage(false, false, false, false, false);
+        long expiry = Instant.now().plusSeconds(1200).getEpochSecond();
+        String purpose = "TRADE_COMPLETED_CASE";
+        var body = new DepartmentPublicationAuthority.GroupPartRequest(1, target, "group-right-body", 0, bodyHash, purpose,
+                "fixture-verified-body", expiry, true);
+        var first = new DepartmentPublicationAuthority.GroupPartRequest(1, target, "group-right-image-one", 1,
+                groupPartHash(target.groupHash(), 1, images.get(0)), purpose, "fixture-verified-first", expiry, true);
+        var second = new DepartmentPublicationAuthority.GroupPartRequest(1, target, "group-right-image-two", 2,
+                groupPartHash(target.groupHash(), 2, images.get(1)), purpose, "fixture-verified-second", expiry, true);
+        assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7, body));
+        for (var identity : List.of("42", "778")) {
+            try (var signed = caseRightsScope(identity, DEPARTMENT)) {
+                assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7, body));
+            }
+        }
+        try (var signed = caseRightsScope("777", DEPARTMENT + 1)) {
+            assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7, body));
+        }
+        try (var signed = caseRightsScope("777", DEPARTMENT)) {
+            assertEquals(empty, groupRights.inspectCaseGroupParts(7, 1, target));
+            assertThrows(CampaignDomainException.class, () -> groupRights.inspectCaseGroupParts(7, 2, target));
+            var wrongGroup = new TradeCaseGroupRightSubject.Target(target.draftId(), 1, target.groupId(),
+                    "a".repeat(64), target.submissionId(), target.confirmationId());
+            assertThrows(CampaignDomainException.class, () -> groupRights.inspectCaseGroupParts(7, 1, wrongGroup));
+            assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7,
+                    new DepartmentPublicationAuthority.GroupPartRequest(1, target, "no-verification", 0, bodyHash, purpose,
+                            "fixture-not-verified", expiry, false)));
+            assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7,
+                    new DepartmentPublicationAuthority.GroupPartRequest(1, target, "wrong-placement", 2, first.partHash(),
+                            purpose, "fixture-verified-first", expiry, true)));
+
+            var recorded = groupRights.registerCaseGroupPart(7, body);
+            assertFalse(recorded.publishable());
+            assertEquals(recorded, groupRights.registerCaseGroupPart(7, body));
+            assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7,
+                    new DepartmentPublicationAuthority.GroupPartRequest(1, target, body.requestId(), 0, bodyHash, purpose,
+                            "different-evidence", expiry, true)));
+            var imageRight = groupRights.registerCaseGroupPart(7, first);
+            assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, true, false, false, false),
+                    groupRights.inspectCaseGroupParts(7, 1, target));
+            assertEquals(empty, groupRights.inspectCaseGroupParts(8, 1, target));
+            assertThrows(CampaignDomainException.class, () -> groupRights.revokeCaseGroupPart(8, 1, imageRight.rightId()));
+            assertEquals(2, count("marketing_trade_image_group_right"));
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", images.get(1).imageUuid());
+            assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7, second));
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", images.get(1).imageUuid());
+
+            groupRights.registerCaseGroupPart(7, second);
+            assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, true, true, true, false),
+                    groupRights.inspectCaseGroupParts(7, 1, target));
+            groupRights.revokeCaseGroupPart(7, 1, imageRight.rightId());
+            groupRights.revokeCaseGroupPart(7, 1, imageRight.rightId());
+            assertEquals("RIGHT_REVOKED", groupRights.registerCaseGroupPart(7, first).status());
+            assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, false, true, false, false),
+                    groupRights.inspectCaseGroupParts(7, 1, target));
+            jdbc.update("UPDATE marketing_trade_image_group_right SET expires_epoch=0 WHERE right_id=?", recorded.rightId());
+            assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(false, false, true, false, false),
+                    groupRights.inspectCaseGroupParts(7, 1, target));
+
+            jdbc.update("UPDATE marketing_department_channel_grant SET active=0 WHERE account_id=7 AND actor_user_id=777");
+            assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7, body));
+            jdbc.update("UPDATE marketing_department_channel_grant SET active=1 WHERE account_id=7 AND actor_user_id=777");
+        }
+        assertEquals(3, count("marketing_trade_image_group_right"));
+        assertEquals(0, count("marketing_case_body_right"));
+        assertEquals(0, count("marketing_publication_right"));
+        assertEquals(0, count("marketing_case_final_approval"));
+        assertEquals(0, count("marketing_publication_delivery_attempt"));
+    }
+
+    private static String groupPartHash(String groupHash, int position, TradeMarketingImageCandidateService.GroupImage image) {
+        return AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-image-right:v1", groupHash,
+                Integer.toString(position), image.candidateId(), image.imageUuid(), Long.toString(image.imageVersion()),
+                image.imageHash(), image.previewSha256()).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private AuthzRequestScope.Scope caseRightsScope(String actor, long department) {
+        final String path = "/marketing/_fixture/group-rights";
+        var request = caseSigned(HttpMethod.POST, path, "", actor, RIGHT_REVIEW, department)
+                .buildRequest(new org.springframework.mock.web.MockServletContext());
+        var binding = AuthzWireCodec.decodeBinding(request.getHeader(AuthzTransportHeaders.REQUEST_BINDING_HEADER));
+        var response = AuthzWireCodec.decodeResponse(request.getHeader(AuthzTransportHeaders.RESPONSE_HEADER));
+        return AuthzRequestScope.verifyAndOpen(response, binding, TOKEN, "marketing-content-service", "POST",
+                path, null, new byte[0], Map.of("issuer", authority.getPublic()), Instant.now());
     }
 
     private JsonNode groupResponse(MockHttpServletRequestBuilder request) throws Exception {

@@ -3454,3 +3454,11 @@
 **原因**：若两条入口分别去重，可能同时给同一组留批准及退回，或一个请求键恢复错误结果。先复核来源、授权、正文及两份带标图，再在本地事务内占确切决定槽；已决从待办移除。退回只留结构化事实和更正提示，另存走原草稿入口，旧组和决定历史不可用来发布。
 
 **位置**：`TradeMarketingImageCandidateService#returnImageGroupInternally`、`TradeMarketingImageGroupSubmissionLedger`、`marketing_trade_image_group_decision`；关联 LR-376、营销 3.3。
+
+## LR-378 双图用权逐项核验，不由角色、组确认或单图权利推成整组授权
+
+**结论**：同部门持明确当前账号授予且非作者的有权管理员，在站内对同一期稿件已人工确认的图组逐件核验。正文和图位 1、2 分开登记；同账号绑定、用途、确认号及逐项摘要全部匹配，且有效、未撤回，才报分项齐备。即使齐备也不能发布。未修正的历史退回组合换修订、候选号或顺序仍不能登记。只存确切引用、核验人及到期；不分享原图、正文或权利原件。
+
+**原因**：组确认只证明人工看过特定冻结版本，不证明三项都有使用许可。撤回、过期、新旧稿交错、错位置或账号复用均可能把非当前许可误算进整组，故沿用渠道及稿头的事务锁，独立台账和命名空间，不使用单图准备或发布接口。当前仅内部服务，实时成交事实、独立终审和组入队还没有连接。
+
+**位置**：`DepartmentPublicationAuthority#registerCaseGroupPart`、`TradeCaseGroupRightSubject`、`marketing_trade_image_group_right`；关联 KI-377、LR-377、营销 3.3。

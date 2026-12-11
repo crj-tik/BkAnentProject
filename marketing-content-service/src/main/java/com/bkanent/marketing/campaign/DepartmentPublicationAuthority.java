@@ -3,10 +3,12 @@ package com.bkanent.marketing.campaign;
 import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.mcp.authz.McpAuthorizationScope;
 import com.bkanent.common.marketing.campaign.CampaignErrorCode;
 import com.bkanent.marketing.draft.DraftSelectionLineage;
 import com.bkanent.marketing.draft.TradeCaseImageRightSubject;
+import com.bkanent.marketing.draft.TradeCaseGroupRightSubject;
 import java.nio.charset.StandardCharsets;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -40,11 +42,13 @@ public class DepartmentPublicationAuthority {
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
     private final TradeCaseImageRightSubject caseSubjects;
+    private final TradeCaseGroupRightSubject groupSubjects;
 
     public DepartmentPublicationAuthority(JdbcTemplate jdbc, ObjectMapper json) {
         this.jdbc = jdbc;
         this.json = json;
         this.caseSubjects = new TradeCaseImageRightSubject(jdbc);
+        this.groupSubjects = new TradeCaseGroupRightSubject(jdbc);
     }
 
     private boolean containsApprovedImage(String draft, Use use) {
@@ -146,6 +150,132 @@ public class DepartmentPublicationAuthority {
         requirePermission(Operation.RIGHTS_REVIEW);
         return id;
     }
+
+    @Transactional
+    public CaseRightReceipt registerCaseGroupPart(long accountId, GroupPartRequest request) {
+        if (request == null || request.position() < 0 || request.position() > 2 || !TRADE_CASE.equals(request.purpose())
+                || !Boolean.TRUE.equals(request.evidenceVerified())) throw invalid();
+        id(request.requestId(), 96);
+        id(request.evidenceRef(), 128);
+        validateCaseExpiry(request.expiresAtEpochSecond());
+        var proof = lockGroupForRights(accountId, request.expectedBindingVersion(), request.target());
+        var specific = proof.part(request.position());
+        if (!specific.equals(request.partHash())) throw forbidden();
+
+        // 同一管理员、账号与请求键只恢复同一项；废止或到期后重放不得重新生效。
+        String rightId = caseRequestId("group-part", accountId, proof.reviewer(), request.requestId());
+        var old = jdbc.query("""
+                SELECT confirmation_id,part_position,part_hash,purpose,binding_version,evidence_ref,expires_epoch,revoked_epoch
+                FROM marketing_trade_image_group_right WHERE right_id=? AND account_id=? AND reviewer_user_id=? FOR UPDATE
+                """, (rs, n) -> new GroupRightFact(rs.getString(1), rs.getInt(2), rs.getString(3), rs.getString(4),
+                rs.getLong(5), rs.getString(6), rs.getLong(7), rs.getObject(8) != null), rightId, accountId, proof.reviewer());
+        long now = Instant.now().getEpochSecond();
+        if (!old.isEmpty()) {
+            var entry = old.get(0);
+            if (!entry.matches(proof, request)) throw stale();
+            requirePermission(Operation.RIGHTS_REVIEW);
+            return new CaseRightReceipt(rightId, entry.revoked() ? "RIGHT_REVOKED"
+                    : entry.expires() <= now ? "RIGHT_EXPIRED" : "RIGHT_RECORDED", false);
+        }
+        if (request.expiresAtEpochSecond() <= now) throw invalid();
+        one(jdbc.update("""
+                INSERT INTO marketing_trade_image_group_right(right_id,account_id,binding_version,confirmation_id,
+                    part_position,purpose,part_hash,reviewer_user_id,evidence_ref,expires_epoch)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                """, rightId, accountId, proof.channel().version(), request.target().confirmationId(), request.position(),
+                TRADE_CASE, specific, proof.reviewer(), request.evidenceRef(), request.expiresAtEpochSecond()));
+        requirePermission(Operation.RIGHTS_REVIEW);
+        return new CaseRightReceipt(rightId, "RIGHT_RECORDED", false);
+    }
+
+    @Transactional
+    public void revokeCaseGroupPart(long accountId, long expectedBindingVersion, String rightId) {
+        if (!AuthzRequestScope.present()) throw forbidden();
+        uuid(rightId);
+        var channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
+        if (channel.version() != expectedBindingVersion) throw stale();
+        if (!Boolean.TRUE.equals(jdbc.query("""
+                SELECT 1 FROM marketing_trade_image_group_right
+                WHERE right_id=? AND account_id=? AND binding_version=? FOR UPDATE
+                """, rs -> { return rs.next(); }, rightId, accountId, expectedBindingVersion))) throw forbidden();
+        jdbc.update("""
+                UPDATE marketing_trade_image_group_right SET revoked_epoch=?,revoked_by=?
+                WHERE right_id=? AND revoked_epoch IS NULL
+                """, Instant.now().getEpochSecond(), actor(), rightId);
+        requirePermission(Operation.RIGHTS_REVIEW);
+    }
+
+    @Transactional
+    public GroupRightsCoverage inspectCaseGroupParts(long accountId, long expectedBindingVersion,
+            TradeCaseGroupRightSubject.Target target) {
+        var proof = lockGroupForRights(accountId, expectedBindingVersion, target);
+        long now = Instant.now().getEpochSecond();
+        boolean[] active = new boolean[3];
+        // 用权必须逐项覆盖同账号当前绑定、同决定和同版本；缺一项不报齐，齐全也不是终审。
+        jdbc.query("""
+                SELECT part_position,part_hash FROM marketing_trade_image_group_right
+                WHERE account_id=? AND binding_version=? AND confirmation_id=? AND purpose=?
+                  AND expires_epoch>? AND revoked_epoch IS NULL FOR UPDATE
+                """, rs -> {
+            int position = rs.getInt(1);
+            if (position >= 0 && position <= 2 && proof.part(position).equals(rs.getString(2))) active[position] = true;
+        }, accountId, expectedBindingVersion, target.confirmationId(), TRADE_CASE, now);
+        requirePermission(Operation.RIGHTS_REVIEW);
+        return new GroupRightsCoverage(active[0], active[1], active[2], active[0] && active[1] && active[2], false);
+    }
+
+    private GroupRightProof lockGroupForRights(long accountId, long bindingVersion, TradeCaseGroupRightSubject.Target target) {
+        if (!AuthzRequestScope.present()) throw forbidden();
+        positive(bindingVersion);
+        if (target == null || target.groupHash() == null || !target.groupHash().matches("[a-f0-9]{64}")) throw invalid();
+        groupId(target.draftId(), "mtd-");
+        groupId(target.groupId(), "mtg-");
+        groupId(target.submissionId(), "mgs-");
+        groupId(target.confirmationId(), "mgc-");
+        positive(target.revision());
+        var channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
+        if (channel.version() != bindingVersion) throw stale();
+        long reviewer = actor();
+        Long owner = jdbc.query("SELECT actor_user_id FROM marketing_trade_draft WHERE draft_id=? FOR UPDATE",
+                rs -> rs.next() ? rs.getLong(1) : null, target.draftId());
+        if (owner == null || owner == reviewer) throw forbidden();
+        requireGrant(channel, owner, Operation.PUBLISH);
+        var group = groupSubjects.lock(owner, target);
+        if (group == null) throw forbidden();
+        return new GroupRightProof(channel, reviewer, target, group);
+    }
+
+    private static void groupId(String value, String prefix) {
+        if (value == null || !value.startsWith(prefix)) throw invalid();
+        uuid(value.substring(prefix.length()));
+    }
+
+    private record GroupRightProof(Channel channel, long reviewer, TradeCaseGroupRightSubject.Target target,
+                                   TradeCaseGroupRightSubject.Subject group) {
+        String part(int position) {
+            if (position == 0) return group.bodyHash();
+            var image = group.images().get(position - 1);
+            return AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-image-right:v1", target.groupHash(),
+                    Integer.toString(position), image.candidateId(), image.imageUuid(), Long.toString(image.imageVersion()),
+                    image.imageHash(), image.previewSha256()).getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private record GroupRightFact(String confirmation, int position, String partHash, String purpose, long binding,
+                                  String evidence, long expires, boolean revoked) {
+        boolean matches(GroupRightProof proof, GroupPartRequest request) {
+            return confirmation.equals(proof.target().confirmationId()) && position == request.position()
+                    && partHash.equals(request.partHash()) && purpose.equals(request.purpose())
+                    && binding == proof.channel().version() && evidence.equals(request.evidenceRef())
+                    && expires == request.expiresAtEpochSecond();
+        }
+    }
+
+    public record GroupPartRequest(long expectedBindingVersion, TradeCaseGroupRightSubject.Target target, String requestId,
+                                   int position, String partHash, String purpose, String evidenceRef, long expiresAtEpochSecond,
+                                   Boolean evidenceVerified) { }
+    public record GroupRightsCoverage(boolean body, boolean firstImage, boolean secondImage, boolean allRecorded,
+                                      boolean publishable) { }
 
     @Transactional
     public CaseRightReceipt approveCaseImage(long accountId, CaseRightRequest request) {
