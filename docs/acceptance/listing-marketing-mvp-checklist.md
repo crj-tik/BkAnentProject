@@ -19,6 +19,28 @@
 
 首版分别登记正文与确切图片许可，经纪人不能自批，许可可撤回。不依赖外部用权系统，也不需要真实证件、凭据或原文件完成隔离接口验收。登记绑定去识别包、确切稿与图版摘要、目标部门/账号绑定、用途和有效期。证据引用用于留痕，单独提供编号不能当作权利。核验后仍须独立终审、经办人明确确认和 Broker 真正收到；素材共享和衍生许可不是发布授权。
 
+### 目标环境：首版最小权限与接口验收
+
+只在隔离目标环境执行。沿用[已有试点账号清单](../../openspec/changes/align-sales-followup-and-business-review/pilot-role-acceptance.md)的两店三经纪和三个交易专项；本轮另需一名独立案例用权审核员。住户资料、图片和许可凭据都用合成样本。Auth 的公司范围、登录经办人、业务经纪号、门店、职能部门及渠道账号是不同字段，不能互相代填。营销职能部门来自 Auth 有效直属主 `DEPARTMENT`；不从房源或门店反推。
+
+| 测试身份 | 最小权限与绑定 | 允许和必须拒绝 |
+| --- | --- | --- |
+| 原经办人 A | 基础本人房源和草稿动作（`marketing.draft.write.own`、`marketing.draft.review.own` 按对应入口使用）；发布需要 `marketing.campaign.publish` 和本部门确切账号的有效 `PUBLISH` 分派；在售计划准备另需 `marketing.campaign.prepare`。 | 本人保存、送审、确认与原回执读回。拒绝替其他经纪确认、登记自己的案例用权、跨稿/跨账号复用决定。Studio 确认只绑定原人、部门、运行、会话及本次命令，不能拿旧确认恢复。 |
+| 同店他人 B、跨店经纪 C | 各自登录和业务经纪号；不得为验证负例而给管理员权限。 | 对 A 的本人待办/回执拒绝或按契约不显示；另取具有发布操作但无对应账号分派的身份，确认“有操作权限”不等于“有目标账号权限”。 |
+| 房源真实性审核员 | `listing.application.review` + Auth 签名 `COMPANY` + 该公司开启队列；不逐房授予，不加管理员或营销用权。 | `GET /listings/application-review/queue` 读取同公司待审，`POST /listings/{id}/listing-applications/{applicationId}/review` 决定当前申请；拒绝自审、跨公司、签约/过户及营销用权接口。签约、过户分别沿用原专项人员及其业务队列。 |
+| 独立案例用权审核员 | 显式 Auth 操作 `marketing.campaign.rights.review` + 同一签名部门、同一当前账号绑定版本下的 `RIGHTS_REVIEW`。Auth 迁移 940 注册操作，不默认授角色；Marketing 迁移 950 管渠道分派。 | 站内分别登记正文/图片、可撤回，对同一包作独立终审；不得是此稿经办人，不授 `PUBLISH` 或绑定权限。只有 Auth 角色、只有账号分派、跨部门、旧绑定或原作者本人均不得登记；不能用审核身份触发入队。 |
+| 渠道配置员 / 切换运维 | 绑定需要既有平台管理员身份与显式 `marketing.campaign.channel.bind`；仅在隔离环境给已有获准管理员。切换运维持目标服务、迁移和只读回验所需权限，不因此获得业务审核/发布权。 | 绑定账号及精确分派，或按切换清单停写、迁移、重启、只读回退。`marketing.campaign.publish.manage` / `MANAGE` 不是绑定、用权或发布权限，首版这条入队路径不要求开发布后处置。 |
+
+**按顺序执行并留证：**
+
+1. 用受管清单核对 Auth 940、Marketing 950 和案例/队列迁移。经授权在目标配置 `PUT /marketing/publication/channels/{accountId}/department`，再用 `PUT .../operators/{userId}` 分派当前绑定版本；绑定参数为 `departmentId,externalUserId,endpointKey,expectedVersion`，首次 `expectedVersion=0`；分派参数为 `operation,expectedBindingVersion,active`，版本取自绑定回执。接口不创建底层渠道账号：当前绑定代码要求一条已登记、启用且标记 `XIAOHONGSHU/REAL` 的本地账号记录和匹配引用。隔离环境用批准的合成记录（仓库联验也是如此），不使用外部登录凭据，不把 `REAL` 枚举当作已接小红书；不把占位记录写入生产。
+2. 用现有合成样本的一套房及买卖双方经纪走两段：先上架、改价、在售稿确认与原回执读回；随后双经纪各自确认、独立签约审核、独立过户办结，再为**同一房源**准备一张带标识图和一份正文。送去识别复核并冻结包，记录 `draftId,packetId,revision,previewSha256`。成交通道不得用普通下架、仅签约或补件代替办结。在售和成交分用独占空主题或按隔离运行分别清点，不连任何渠道消费者。
+3. 独立审核员在同一账号下依次请求 `POST .../rights/trade-case-image`、`POST .../rights/trade-case-body`，记录两个 `RIGHT_RECORDED`、各自 `rightId` 和明确 UTC 到期时间。固定 `expectedBindingVersion`、确切包和各动作 `requestId`，使用合成 `evidenceRef`，不塞客户资料或真实原件。再请求 `POST .../rights/trade-case-final`，凭两项权利及明确人工确认取得 `APPROVED_INTERNAL`、`decisionId`；上述 2xx 都不表示入队成功。具体请求见[接口契约](../studio-v2-api.md#成交案例终审后的首版发布入队)。
+4. 原经办人以相同包和终审在 `POST .../trade-cases/enqueue` 明确确认；可先跑 `.../preparation` 复查但不以之替代确认。记录 HTTP 200、业务 `success:true`、`data.status=ENQUEUED`、`data.queueMessageKey`、`data.receiptId` 和 `data.externalPublished=false`；只读对账原键和确切包，精确重放不增消息。Broker 确认不明时验 HTTP 409、`QUEUE_OUTCOME_UNKNOWN` 和原键；不得换号补投。Studio 在售任务 HTTP 200 只说明读取到状态，仍须检查 `data.status` 与业务回执。
+5. 用独立的未发合成案例或重置隔离样本验证拒绝，避免已入队的幂等结果遮住核权。按上表交换身份，验缺操作或分派、撤角色、跨部门、跨账号、自审为 403（未认证按入口契约，列表可不显示）；换绑定/稿版、过期、撤许可按入口给出的 403/409 处理；台账不可用按 503 处理。每条负例都核对无新增业务成功回执、无新增 Broker 消息。重新登录与保留旧会话各验一次，不能把旧会话拿到 HTTP 状态误认为仍可确认。
+
+**已具备**：合成身份与一套房的后端联验、Gateway 入口与签名夹具、真实站内许可核验器、独立 Broker 接收/读回。**目标执行前待落实**：隔离 Gateway/Auth 地址及获准访问方式，合成角色及主管部门/公司映射，独立审核员和预置合成渠道账号；隔离 RocketMQ 独占主题（仅限受控生产者/只读探针），以及 5.2 的隔离数据库克隆、服务制品和停写/回退窗口。小红书账号、扫码、前端页面和真实客户资料都不是首版 API 验收前置。未取得这些环境证据，不勾 3.3/5.1/5.2。
+
 ## 二、依赖目标环境的交付验收
 
 | 编号 | 已验证 | 首版还要什么 |
