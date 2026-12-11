@@ -276,3 +276,9 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 设置 `BK_SALE_MEASURE_AUTH_HEADERS=1` 可用回环转发探针记录管理员和普通经纪撤权请求的头部字节数。探针只保留长度，不保留令牌、签名或正文；默认不开启，默认直连实际 Gateway 到 Auth 的路径不变。Auth 仍拒绝超过 64 KiB 的请求头。
 
 `--actual-sale-mq-mysql-full` 也让 Agent 和 Memory 使用 `bk_agent`、`bk_memory`。与 Auth、Customer、Listing、Marketing 一起，这条链上的六个服务库均来自同一新建回环 MySQL 8.4.11 的受管迁移，各应用单独授权。Agent 流程和 Memory 会话起始为空，原会话与在售稿必须由实际 SAVE 写出；同号重放保持原稿，跨账号读取与同号换正文拒绝。停服并重启 MySQL 后，以分库只读账号核对原 run、session、命令、所有人、房源、原稿及入队回执，Broker 按原键只读回一条。此模式验证持久化和原生会话归属，不代替应用重启后的 HTTP 续接、Studio、目标环境或 RAG 检索质量验收。
+
+#### 应用冷启后的真实 API 续接
+
+`--actual-sale-mq-mysql-cold-api` 先完成上面的六库同房联验，记住原业务会话、Agent run、SAVE 请求、原稿版本和 MQ 回执；再停止并重新启动 Gateway、Auth、Customer、Listing、Marketing、Agent、Memory。MySQL 使用原数据目录冷启，Redis 在本轮不落盘，重启不保留旧缓存。Broker、TLS 转发和合成图夹具保留原实例；没有外发通道。
+
+新进程中重新通过真实 Gateway 登录，但业务会话、run、请求号与正文保持原值。经纪人先读回原稿，再重放原 SAVE 及原发布命令，必须返回同一稿和同一回执；他人不可读，撤权审核员仍不能终审，换内容重放继续拒绝。停下重启后的应用，再独立以只读权限逐库核原记录及 Broker 原键唯一。此步骤是应用正常停启后的续接，不是异常断电、旧版应用回退或目标环境验证。

@@ -15,6 +15,7 @@ from packaged_live_sale_probe import save
 gateway, listing, customer_rpc = map(int, sys.argv[1:4])
 marketing = int(sys.argv[5])
 live_sale = len(sys.argv) > 9
+cold_api = sys.argv[-1] == "--replay-cold"
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -52,6 +53,9 @@ for _ in range(70):
         request("GET", "/marketing/health", port=marketing)
         if live_sale:
             request("GET", "/agent/health", port=int(sys.argv[9]))
+        if cold_api:
+            with socket.create_connection(("127.0.0.1", int(sys.argv[-2])), 1):
+                pass
         break
     except (OSError, AssertionError):
         time.sleep(1)
@@ -60,6 +64,32 @@ else:
 
 def login(name):
     return request("POST", "/auth/login", {"username": name, "password": password})["accessToken"]
+
+if cold_api:
+    original = json.loads(pathlib.Path(sys.argv[10]).read_text())
+    publication = json.loads(pathlib.Path(sys.argv[7]).read_text())
+    saved_auth = json.loads(pathlib.Path(sys.argv[12]).read_text())
+    owner, foreign, revoked = map(login, ("pilot-agent", "pilot-other", "pilot-case-rights"))
+    route = "/agent/supervisor/marketing-draft-runs/" + original["runId"]
+    reference = {field: original[field] for field in ("contentId", "revision", "contentHash")}
+    # 新进程重登不换业务会话、run 或请求号；先读，再精确重放原命令。
+    read = request("GET", route, token=owner)
+    assert read["draft"]["ref"] == reference
+    request("GET", route, token=foreign, expected=404)
+    original_command = original["operation"]
+    assert original_command["sessionId"] == original["sessionId"]
+    assert request("POST", route + "/commands", original_command, owner)["draft"]["ref"] == reference
+    request("POST", route + "/commands", {**original_command, "body": "重启后同号仍不得替换内容"}, owner, 409)
+    print("PACKAGED_COLD_AGENT_ORIGINAL_API_OK", flush=True)
+
+    receipt_command = publication["queueCommand"]
+    endpoint = "/marketing/publication/channels/7/trade-cases/enqueue"
+    request("POST", endpoint, receipt_command, foreign, 403)
+    assert request("POST", endpoint, receipt_command, owner) == publication["queueReceipt"]
+    assert request("GET", "/auth/me", token=revoked)["permissionRevision"] == saved_auth["permissionRevision"]
+    request("POST", "/marketing/publication/channels/7/rights/trade-case-final", publication["finalCommand"], revoked, 403)
+    print("PACKAGED_COLD_PUBLICATION_ORIGINAL_API_OK", flush=True)
+    raise SystemExit(0)
 
 owner, reviewer, foreign = map(login, ("pilot-agent", "pilot-review", "pilot-other"))
 base = "/listings/business/v1"
@@ -346,7 +376,7 @@ if len(sys.argv) > 6:
         print("PACKAGED_CONVERTED_CASE_ENQUEUE_ACK", receipt["queueMessageKey"], receipt["receiptId"], flush=True)
     pathlib.Path(sys.argv[7]).write_text(json.dumps({**target, "body": body["rightId"], "image": image["rightId"],
         "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
-        "queueReceipt": receipt}))
+        "queueReceipt": receipt, "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:
         # 管理员撤权、伪造头拒绝和旧审核会话重放全部经过同一个真实 Gateway。

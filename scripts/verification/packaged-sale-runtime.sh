@@ -42,14 +42,7 @@ start_live_sale_dependencies() {
     user authz-writer on >$redis_writer ~authz:*:head ~authz:*:snapshot:* ~authz:*:fence ~authz:{active}:actors &authz:versions +eval +evalsha +time +hmget +get +exists +set +expireat +hset +zremrangebyscore +zscore +zcard +zadd +expire +zrange +publish +ping +hello +client|setname
     user agent-authz-reader on >$redis_reader ~authz:*:head &authz:versions +get +mget +subscribe +unsubscribe +ping +hello +client|setname
 REDIS
-    env -i PATH="$PATH" LD_LIBRARY_PATH="${BK_SALE_REDIS_LIBRARY_PATH:-}" "$redis_bin" "$w/redis.conf" >"$logs/redis.log" 2>&1 & pids+=($!)
-    local attempt
-    for attempt in $(seq 1 40); do
-        kill -0 "${pids[-1]}" 2>/dev/null || return 1
-        grep -Fq 'Ready to accept connections' "$logs/redis.log" && break
-        sleep .1
-    done
-    grep -Fq 'Ready to accept connections' "$logs/redis.log"
+    start_sale_redis warm
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/proxy.key" -out "$w/proxy.pem" -days 1 \
       -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 >"$logs/proxy-cert.log" 2>&1
     "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -importcert -storetype PKCS12 -keystore "$w/agent-trust.p12" -storepass changeit \
@@ -58,6 +51,19 @@ REDIS
     for x in $(seq 1 60); do [[ ! -s "$w/marketing-tls-port" ]] || break; sleep .1; done
     listing_tls="$(cat "$w/listing-tls-port")"
     marketing_tls="$(cat "$w/marketing-tls-port")"
+}
+
+start_sale_redis() {
+    local stage="$1" attempt
+    local log="$logs/redis.log"
+    if [[ "$stage" == cold ]]; then log="$logs/redis-cold.log"; fi
+    env -i PATH="$PATH" LD_LIBRARY_PATH="${BK_SALE_REDIS_LIBRARY_PATH:-}" "$redis_bin" "$w/redis.conf" >"$log" 2>&1 & redis_pid=$!
+    for attempt in $(seq 1 40); do
+        kill -0 "$redis_pid" 2>/dev/null || return 1
+        grep -Fq 'Ready to accept connections' "$log" && return 0
+        sleep .1
+    done
+    return 1
 }
 
 boot_live_sale_agent_and_memory() {

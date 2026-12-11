@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mode="${1:---source-only}"
-[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business || "$mode" == --actual-sale-mq-mysql-auth || "$mode" == --actual-sale-mq-mysql-full ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business || "$mode" == --actual-sale-mq-mysql-auth || "$mode" == --actual-sale-mq-mysql-full || "$mode" == --actual-sale-mq-mysql-cold-api ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
 [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
@@ -12,7 +12,9 @@ native_listing=false
 native_customer=false
 native_auth=false
 native_internal=false
-if [[ "$mode" == --actual-sale-mq-mysql-full ]]; then native_internal=true; fi
+cold_api=false
+if [[ "$mode" == --actual-sale-mq-mysql-cold-api ]]; then cold_api=true; fi
+if [[ "$mode" == --actual-sale-mq-mysql-full ]] || "$cold_api"; then native_internal=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-auth ]] || "$native_internal"; then native_auth=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-business ]] || "$native_auth"; then native_customer=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-listing-marketing ]] || "$native_customer"; then native_listing=true; fi
@@ -30,9 +32,32 @@ w="$(mktemp -d /tmp/bk-listing-source.XXXXXXXX)"
 logs="${BK_LISTING_SOURCE_LOGDIR:-$(mktemp -d /tmp/bk-listing-logs.XXXXXXXX)}"
 mkdir -p "$logs" "$w/lib"
 pids=()
+app_names=()
+app_pids=()
+app_stage=
+launch_packaged_app() {
+    local name="$1"
+    local -n stored="packaged_${name}_argv"
+    "${stored[@]}" > "$logs/$name$app_stage.log" 2>&1 & app_pids+=($!)
+}
+register_packaged_app() {
+    local name="$1"; shift
+    [[ "$name" =~ ^[a-z]+$ ]]
+    declare -ga "packaged_${name}_argv"
+    local -n stored="packaged_${name}_argv"
+    stored=("$@")
+    app_names+=("$name")
+    launch_packaged_app "$name"
+}
+stop_packaged_apps() {
+    local pid
+    for pid in "${app_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${app_pids[@]}"; do wait "$pid" || true; done
+    app_pids=()
+}
 stop() {
     local pid
-    for pid in "${pids[@]}" ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"
 }
@@ -177,9 +202,9 @@ $(cat "$w/auth-a2a.yaml")
 YML
 auth_configs="file:$w/auth.yml"
 if "$native_auth"; then auth_configs+=",file:$w/auth-db.yaml"; fi
-"${java_local[@]}" -jar "$authjar" --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
+register_packaged_app auth "${java_local[@]}" -jar "$authjar" --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
-  --spring.config.additional-location="$auth_configs" > "$logs/auth.log" 2>&1 & pids+=($!)
+  --spring.config.additional-location="$auth_configs"
 base=(--server.address=127.0.0.1 --spring.sql.init.mode=never
     --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false
     --spring.cloud.nacos.config.import-check.enabled=false --spring.cloud.service-registry.auto-registration.enabled=false
@@ -194,11 +219,10 @@ boot(){
     # MySQL 配置只由本次临时实例生成，不允许沿用 H2 凭据或现有部署配置。
     if [[ -s "$w/$config-db.yaml" ]]; then defaults=(--spring.config.additional-location="file:$w/$config-db.yaml"); fi
     while [[ "${1:-}" == -D* ]]; do args+=("$1"); shift; done
-    "${java_local[@]}" "${args[@]}" "-Dloader.path=${h2[0]}" \
+    register_packaged_app "$config" "${java_local[@]}" "${args[@]}" "-Dloader.path=${h2[0]}" \
       -cp "$root/$mod/target/$mod-1.0.0-SNAPSHOT.jar" org.springframework.boot.loader.launch.PropertiesLauncher \
       "${base[@]}" "${defaults[@]}" --spring.config.location="file:$w/$config.yml" --spring.application.name="$mod" \
-      --server.port="$http" --dubbo.application.name="$mod" --dubbo.protocol.port="$rpc" --spring.datasource.url="$envdb" "$@" \
-      > "$logs/$config.log" 2>&1 & pids+=($!)
+      --server.port="$http" --dubbo.application.name="$mod" --dubbo.protocol.port="$rpc" --spring.datasource.url="$envdb" "$@"
 }
 cat > "$w/customer.yml" <<YML
 customer:
@@ -413,11 +437,10 @@ dubbo:
     com.bkanent.common.authz.AuthAuthorizationRpcService:
       url: "dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
 YML
-"${java_local[@]}" "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" \
+register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" \
   -jar "$root/gateway/target/gateway-1.0.0-SNAPSHOT.jar" --server.address=127.0.0.1 --server.port="$gwport" --spring.config.location="file:$w/gw.yml" \
   --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false --dubbo.application.name=gateway \
-  --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwrpc" \
-   > "$logs/gateway.log" 2>&1 & pids+=($!)
+  --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwrpc"
 case_args=()
 [[ "$mode" == --source-only ]] || case_args=("$w/image-ref" "$w/case-result.json" "$mode")
 if "$live_sale"; then case_args+=("$agentport" "$w/save-result.json"); fi
@@ -426,9 +449,7 @@ if "$native_auth"; then case_args+=("$w/auth-result.json" "$authport"); fi
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
 
 # 停止实际应用后独立重开临时库，读取原房源和同一笔签约、过户凭据。
-kill "${pids[@]}"
-for pid in "${pids[@]}"; do wait "$pid" || true; done
-pids=()
+stop_packaged_apps
 ledger_java=("${java_local[@]}")
 if "$native_marketing"; then
     restart_sale_mysql >> "$logs/result.log"
@@ -436,6 +457,20 @@ if "$native_marketing"; then
         BK_SALE_LISTING_MYSQL_READ_PW="${listing_read_pw:-}" BK_SALE_CUSTOMER_MYSQL_READ_PW="${customer_read_pw:-}"
         BK_SALE_AUTH_MYSQL_READ_PW="${auth_read_pw:-}"
         BK_SALE_AGENT_MYSQL_READ_PW="${agent_read_pw:-}" BK_SALE_MEMORY_MYSQL_READ_PW="${memory_read_pw:-}" "$java_bin" )
+fi
+if "$cold_api"; then
+    # 不保留任何业务 JVM 或 Redis 缓存；Broker 和回环传输夹具保持原实例，仅查原回执。
+    kill "$redis_pid"
+    wait "$redis_pid" || true
+    redis_pid=
+    [[ ! -e "$w/dump.rdb" && ! -e "$w/appendonlydir" ]]
+    start_sale_redis cold
+    app_stage=-cold
+    for name in "${app_names[@]}"; do launch_packaged_app "$name"; done
+    printf 'PACKAGED_COLD_RESTARTED_APPS %s\n' "${#app_names[@]}" | tee -a "$logs/result.log"
+    python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" \
+        "${case_args[@]}" "$memoryport" --replay-cold | tee -a "$logs/result.log"
+    stop_packaged_apps
 fi
 if "$live_sale"; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" | tee -a "$logs/result.log"

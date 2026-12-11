@@ -16,6 +16,6 @@ def save(request, owner, foreign, listing_ref, result_file):
     request("GET", route, token=foreign, expected=404)
     request("POST", route + "/commands", {**command, "body":"同号不得替换文案"}, owner, 409)
     pathlib.Path(result_file).write_text(json.dumps({**ref,"listingId":listing_ref["sourceId"],
-        "runId":"packaged-original-sale","sessionId":command["sessionId"]}))
+        "runId":"packaged-original-sale","sessionId":command["sessionId"],"operation":command}))
     print("PACKAGED_REAL_AGENT_SAVE_OK", listing_ref["sourceId"], ref["contentId"], ref["revision"], ref["contentHash"], flush=True)
     return ref
