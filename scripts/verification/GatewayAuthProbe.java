@@ -1,0 +1,76 @@
+import com.bkanent.common.authz.*;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
+import java.net.*;
+import java.nio.file.*;
+import java.time.Instant;
+import java.sql.*;
+import java.util.*;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+
+class GatewayAuthProbe {
+    static final String RIGHTS = "marketing.campaign.rights.review";
+    static final String PUBLISH = "marketing.campaign.publish";
+    public static void main(String[] args) throws Exception {
+        if (args[0].equals("seed")) {
+            var pass = Files.readString(Path.of(args[3])).trim();
+            try (var c = DriverManager.getConnection(args[1], "sa", ""); var s = c.createStatement()) {
+                for (String sql : Files.readString(Path.of(args[2])).split(";"))
+                    if (!sql.isBlank()) s.execute(sql);
+                s.execute("INSERT INTO auth_role(id,role_code,role_name) VALUES (11,'ADMIN','测试管理员'),(12,'CASE_REVIEW','案例专项审核'),(13,'BROKER','测试经纪')");
+                s.execute("INSERT INTO auth_permission(permission_code,domain,operation) VALUES ('auth.users.manage','auth','users.manage'),('auth.roles.manage','auth','roles.manage'),('"+RIGHTS+"','marketing','campaign.rights.review'),('"+PUBLISH+"','marketing','campaign.publish'),('marketing.draft.write.own','marketing','draft.write.own')");
+                s.execute("INSERT INTO auth_role_permission VALUES (11,'auth.users.manage'),(11,'auth.roles.manage'),(12,'"+RIGHTS+"'),(13,'"+PUBLISH+"'),(13,'marketing.draft.write.own')");
+                try (var a = c.prepareStatement("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) VALUES (?,?,?,?,?,'rehearsal',?)")) {
+                    var hash = new BCryptPasswordEncoder().encode(pass);
+                    String[] users = {"pilot-admin","pilot-review","pilot-agent","pilot-other"};
+                    String[] roles = {"ADMIN","CASE_REVIEW","BROKER","CASE_REVIEW"};
+                    for(int i=0;i<users.length;i++){
+                        a.setInt(1,101+i);a.setString(2,users[i]);a.setString(3,hash);
+                        a.setString(4,users[i]);a.setString(5,roles[i]);a.setInt(6,i==0?1:0);a.executeUpdate();
+                    }
+                }
+                s.execute("INSERT INTO auth_user_authorization_state(user_id,status) SELECT id,'ACTIVE' FROM user_account");
+                s.execute("INSERT INTO auth_user_role(user_id,role_id) VALUES(101,11),(102,12),(103,13),(104,12)");
+                s.execute("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES(50,'PILOT','测试公司','COMPANY',NULL),(81,'MKT','营销一部','DEPARTMENT',50),(82,'ADV','营销二部','DEPARTMENT',50)");
+                s.execute("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES(101,50,1),(102,81,1),(103,81,1),(104,82,1)");
+                s.execute("INSERT INTO auth_user_business_identity VALUES(103,'BROKER',401)");
+            }
+            return;
+        }
+        var key = ServiceIdentityCrypto.decodePublicKey(Files.readString(Path.of(args[1])).trim());
+        var http = HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        var json = new ObjectMapper();
+        http.createContext("/marketing/", exchange -> {
+            int status = 500;
+            byte[] bytes = "{}".getBytes();
+            try {
+                var headers = exchange.getRequestHeaders();
+                var token = headers.getFirst("Authorization").substring("Bearer ".length());
+                var binding = AuthzWireCodec.decodeBinding(headers.getFirst(AuthzTransportHeaders.REQUEST_BINDING_HEADER));
+                var response = AuthzWireCodec.decodeResponse(headers.getFirst(AuthzTransportHeaders.RESPONSE_HEADER));
+                // 探针独立验签实际转发的请求字节，只返回签发事实，不执行营销写操作。
+                var uri = exchange.getRequestURI();
+                AuthzWireCodec.verifyIngress(response,binding,token,"marketing-content-service",
+                    exchange.getRequestMethod(),uri.getRawPath(),AuthzWireCodec.parseQuery(uri.getRawQuery()),
+                    exchange.getRequestBody().readAllBytes(),Map.of("auth-rehearsal",key),Instant.now());
+                var ctx = response.context();
+                var dept = ctx.businessIdentities().getOrDefault("DEPARTMENT",0L);
+                boolean rights = ctx.allowedOperations().contains(RIGHTS);
+                boolean publish = ctx.allowedOperations().contains(PUBLISH);
+                status = rights && dept == 81 ? 200 : 403;
+                bytes = json.writeValueAsBytes(Map.of("actor",ctx.actorId(),"department",dept,
+                    "broker",ctx.businessIdentities().getOrDefault("BROKER",0L),
+                    "rights",rights,"publish",publish,"revision",ctx.permissionRevision(),
+                    "spoofRemoved",headers.getFirst("X-Actor-Id")==null));
+            } catch(Exception e) {
+                System.err.println("PROBE_FAILED "+e.getClass().getName());
+            }
+            exchange.getResponseHeaders().set("Content-Type","application/json");
+            exchange.sendResponseHeaders(status,bytes.length);
+            try(var output = exchange.getResponseBody()){ output.write(bytes); }
+        });
+        http.start();
+        Files.writeString(Path.of(args[2]), Integer.toString(http.getAddress().getPort()));
+    }
+}

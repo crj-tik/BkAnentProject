@@ -45,3 +45,14 @@
 退出码 0 表示本次调用通过本工具检查；1 为结构化失败，124 为 deadline/远端结果未确认。有限样本不是完整角色撤销矩阵、真实模型质量、两索引水位或跨进程恢复验收证明。
 
 - `run-trade-source-preflight.sh`：在独立 HTTPS 进程里运行实际 A2A 签名，验证 Supervisor 从本人当前交易草稿取准确快照、房源复核及营销回查，并拒绝其他经纪人与过时来源；本脚本不做送审、批准或发布。
+
+
+## 营销首版：Gateway/Auth 实际制品签发
+
+先用 Java 17 构建本版 `gateway` 与 `auth-service` 可执行包，再运行：
+
+```bash
+bash scripts/verification/run-marketing-gateway-auth-rehearsal.sh
+```
+
+需要本机 IPv4/IPv6 回环、Python 3、OpenSSL 和 curl，不读取 `.env` 或外部地址。脚本新建隔离 H2、临时密钥与公司/部门/账号，真实网关走真实 Auth 登录与 Dubbo 签发，独立只读探针核验上下文。不启动 Marketing、MQ 或任何外部渠道。以 `GATEWAY_REAL_AUTH_ISOLATED_REVIEW_SCOPE_OK` 为通过标记，可用 `BK_GATEWAY_AUTH_LOGDIR` 指定本地私有日志目录。角色撤回只改本轮临时 H2；退出清理进程、凭据和数据。网关收到的签发证明不表示实际用权、终审或发布成功。
