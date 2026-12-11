@@ -43,9 +43,17 @@ class PackagedListingSourceLedger {
         try (var db = DriverManager.getConnection(args[2], "sa", "")) {
             db.setReadOnly(true);
             // 错版本和跨账号均不能多写；只有一份原案私稿，未声称在售来路。
-            exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft");
-            exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft_revision");
-            exact(db, 0, "SELECT COUNT(*) FROM marketing_trade_draft_sale_origin");
+            exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_draft");
+            exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_draft_revision");
+            var origin = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK "))
+                    .findFirst().orElseThrow().split(" ");
+            exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft_sale_origin");
+            exact(db, 1, """
+                    SELECT COUNT(*) FROM marketing_trade_draft_sale_origin o
+                    JOIN marketing_trade_draft_revision c ON o.draft_id=c.draft_id
+                    WHERE o.draft_id=? AND o.legacy_content_id=? AND o.legacy_revision=1
+                      AND o.actor_user_id=103 AND c.listing_version='listing-v2' AND c.basis_ref=?
+                    """, origin[1], origin[2], draft[3]);
             exact(db, 1, """
                     SELECT COUNT(*) FROM marketing_trade_draft_revision
                     WHERE draft_id=? AND source_system='legacy-local' AND source_id=?

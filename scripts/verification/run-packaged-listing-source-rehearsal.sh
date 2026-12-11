@@ -63,9 +63,19 @@ for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_dra
     20261209_marketing_trade_draft_sale_origin 20261204_marketing_draft_image_candidates \
     20261204_marketing_draft_image_selection 20261204_marketing_draft_image_library \
     20261209_marketing_trade_image_candidate 20261209_marketing_trade_image_review_packet \
-    20261209_marketing_trade_image_finding 20261209_marketing_trade_draft_correction; do
+    20261209_marketing_trade_image_finding 20261209_marketing_trade_draft_correction \
+    20261209_marketing_trade_draft_review 20261209_marketing_trade_draft_decision 20261210_marketing_trade_draft_return_reason; do
     sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB[^;]*;/);/' "sql/migrations/$migration.sql" >> "$w/marketing.sql"
 done
+# 旧稿仅作为可复现历史输入；不把这条夹具称为真实在售保存接口。
+cat >> "$w/marketing.sql" <<'SQL'
+INSERT INTO marketing_workflow_draft(content_id,owner_user_id,current_revision)
+VALUES ('mwd-11111111-0000-4000-a000-000000000001',103,1);
+INSERT INTO marketing_workflow_draft_revision(content_id,revision_no,content_hash,draft_json,listing_snapshot_json,created_at)
+VALUES ('mwd-11111111-0000-4000-a000-000000000001',1,REPEAT('a',64),
+'{"body":"合成旧在售私稿","listingSnapshot":{"status":"ON_SALE","listingRef":{"sourceSystem":"legacy-local","sourceId":"1"}}}',
+'{"listingId":"1","listingStatus":"ON_SALE","askingPriceYuan":"9600000.01"}',CURRENT_TIMESTAMP);
+SQL
 for service in listing customer marketing; do
     target="${service}db"
     "${java_local[@]}" -cp "$cp" org.h2.tools.RunScript -url "${!target}" -user sa -script "$w/$service.sql" >> "$logs/seed.log" 2>&1

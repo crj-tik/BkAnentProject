@@ -227,3 +227,17 @@ assert request("POST", draft_path, draft_input, owner) == draft
 assert request("GET", draft_path + "/" + draft["draftId"], token=owner) == draft
 request("GET", draft_path + "/" + draft["draftId"], token=foreign, expected=403)
 print("PACKAGED_REAL_COMPLETED_CASE_DRAFT_OK", draft["draftId"], draft["contentDigest"], case["basisRef"], flush=True)
+
+origin = {"contentId": "mwd-11111111-0000-4000-a000-000000000001", "revision": 1, "contentHash": "a" * 64}
+conversion = {"requestId": "convert-original-sale-to-real-case", "origin": origin, "candidate": draft_input["candidate"]}
+request("POST", draft_path + "/from-sale", conversion, foreign, 403)
+request("POST", draft_path + "/from-sale", {**conversion, "origin": {**origin, "contentHash": "b" * 64}}, owner, 409)
+converted = request("POST", draft_path + "/from-sale", conversion, owner)
+assert converted["saleOrigin"] == origin and converted["draftId"] != draft["draftId"]
+assert converted["basisRef"] == case["basisRef"] and converted["publishable"] is False
+assert "合成旧在售私稿" not in converted["body"]
+assert request("POST", draft_path + "/from-sale", conversion, owner) == converted
+assert request("GET", draft_path + "/" + converted["draftId"], token=owner) == converted
+history = request("GET", draft_path + "/from-sale/" + origin["contentId"] + "/revisions/1/conversions?contentHash=" + origin["contentHash"], token=owner)
+assert len(history["items"]) == 1 and history["items"][0]["draftId"] == converted["draftId"]
+print("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK", converted["draftId"], origin["contentId"], flush=True)
