@@ -242,6 +242,8 @@ class LocalDraftMarketingFixture {
                         "SELECT COUNT(*) FROM marketing_trade_draft_revision WHERE actor_user_id=123", Integer.class));
                 evidence.put("showcaseApprovals", jdbc.queryForObject(
                         "SELECT COUNT(*) FROM marketing_trade_draft_review WHERE actor_user_id=123", Integer.class));
+                evidence.put("showcaseDecisions", jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM marketing_trade_draft_decision WHERE actor_user_id=123", Integer.class));
                 var saved = evidence.putArray("showcases");
                 jdbc.query("SELECT draft_id,title,body FROM marketing_trade_draft_revision WHERE actor_user_id=123 ORDER BY draft_id",
                         row -> { saved.addObject().put("draftId", row.getString(1)).put("title", row.getString(2)).put("body", row.getString(3)); });

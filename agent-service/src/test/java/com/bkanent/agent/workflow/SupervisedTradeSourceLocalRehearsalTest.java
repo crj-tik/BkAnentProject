@@ -277,6 +277,9 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 }
                 control(work, "/approve");
                 String firstBody;
+                String firstReview;
+                com.fasterxml.jackson.databind.node.ObjectNode submit;
+                String submitRoute = route.replace("/showcase", "/submit-review");
                 try (var ignored = owner.open("showcase-after", "after", "b".repeat(64))) {
                     var saved = readConversion(mvc, route, explicit.toString());
                     assertThat(saved.getStatus()).as("save: %s", saved.getContentAsString()).isEqualTo(200);
@@ -298,10 +301,39 @@ class SupervisedTradeSourceLocalRehearsalTest {
                     assertThat(found.path("status").asText()).isEqualTo("DRAFT");
                     assertThat(found.has("tradeReviewId")).isFalse();
                     assertThat(readConversion(mvc, showcaseRoute("same-house-other-copy"), explicit.toString()).getStatus()).isEqualTo(409);
+                    submit = ((com.fasterxml.jackson.databind.node.ObjectNode) data.path("draft")).deepCopy()
+                            .put("requestId", "submit-selected-showcase").put("sourceRequestId", sourceRequest)
+                            .put("confirmSubmit", true);
+                    assertThat(readConversion(mvc, submitRoute, submit.deepCopy().put("confirmSubmit", false).toString())
+                            .getStatus()).isEqualTo(400);
+                    assertThat(readConversion(mvc, submitRoute.replace("signed-sale", "same-house-other-copy"), submit.toString())
+                            .getStatus()).isEqualTo(403);
+                    assertThat(readConversion(mvc, submitRoute, submit.deepCopy().put("revision", 2).toString())
+                            .getStatus()).isEqualTo(409);
+                    assertThat(readConversion(mvc, submitRoute, submit.deepCopy().put("contentDigest", "f".repeat(64)).toString())
+                            .getStatus()).isEqualTo(409);
+                    var submitted = readConversion(mvc, submitRoute, submit.toString());
+                    assertThat(submitted.getStatus()).as("submit: %s", submitted.getContentAsString()).isEqualTo(200);
+                    firstReview = submitted.getContentAsString();
+                    var submittedView = json.readTree(firstReview).path("data");
+                    assertThat(submittedView.path("state").asText()).isEqualTo("REVIEW_SUBMITTED");
+                    assertThat(submittedView.path("originalRunId").asText()).isEqualTo("signed-sale");
+                    assertThat(submittedView.path("reviewId").asText()).startsWith("mtr-");
+                    assertThat(firstReview).doesNotContain("approvalId", "listingRef", "basisRef");
+                    assertThat(readConversion(mvc, submitRoute, submit.toString()).getContentAsString()).isEqualTo(firstReview);
+                    var afterSubmit = readConversion(mvc, route.substring(0, route.length() - "/showcase".length()),
+                            json.createObjectNode().put("requestId", "read-submitted-showcase").put("sourceRequestId", sourceRequest)
+                                    .put("page", 1).put("pageSize", 20).toString());
+                    assertThat(afterSubmit.getStatus()).isEqualTo(200);
+                    assertThat(json.readTree(afterSubmit.getContentAsString()).at("/data/items/0/status").asText())
+                            .isEqualTo("PENDING_REVIEW");
+                    assertThat(json.readTree(afterSubmit.getContentAsString()).at("/data/items/0/tradeReviewId"))
+                            .isEqualTo(submittedView.path("reviewId"));
                     org.mockito.Mockito.verify(ownership, org.mockito.Mockito.atLeastOnce()).assertOwned(session, "123");
                 }
                 try (var ignored = other.open("showcase-other", "other", "c".repeat(64))) {
                     assertThat(readConversion(mvc, route, explicit.toString()).getStatus()).isEqualTo(404);
+                    assertThat(readConversion(mvc, submitRoute, submit.toString()).getStatus()).isEqualTo(404);
                     assertThatThrownBy(() -> transport.createSaleShowcase("signed-sale", "choose-showcase",
                             "mwd-33333333-3333-4333-8333-333333333333", 1, "c".repeat(64)))
                             .isInstanceOfSatisfying(AuthzException.class, ex -> assertThat(ex.code()).isEqualTo(AuthzErrorCode.PERMISSION_DENIED));
@@ -312,6 +344,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 }
                 control(work, "/stop");
                 try (var ignored = owner.open("showcase-replay", "replay", "d".repeat(64))) {
+                    assertThat(readConversion(mvc, submitRoute, submit.toString()).getContentAsString()).isEqualTo(firstReview);
                     assertThat(readConversion(mvc, route, explicit.toString()).getContentAsString()).isEqualTo(firstBody);
                     var failure = readConversion(mvc, route, explicit.deepCopy().put("requestId", "fresh-write-source-down").toString());
                     assertThat(failure.getStatus()).isEqualTo(503);
@@ -319,13 +352,15 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 }
                 var evidence = json.readTree(Files.readString(work.resolve("marketing/evidence.json")));
                 assertThat(evidence.path("showcaseWrites").intValue()).isEqualTo(1);
-                assertThat(evidence.path("showcaseApprovals").intValue()).isZero();
+                assertThat(evidence.path("showcaseApprovals").intValue()).isEqualTo(1);
+                assertThat(evidence.path("showcaseDecisions").intValue()).isZero();
                 assertThat(evidence.at("/showcases/0/body").asText()).contains("不作为在售房对外宣传")
                         .doesNotContain("这套房还在出售");
                 assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_supervised_draft_command", Long.class)).isEqualTo(4L);
                 assertThat(store.find("123", "signed-sale", false).state().failure().path("code").asText())
                         .isEqualTo("DRAFT_LISTING_UNAVAILABLE");
                 System.out.println("TRADE_SHOWCASE_WRITE_FROM_ORIGINAL_RUN_OK");
+                System.out.println("TRADE_SUBMIT_SELECTED_CONVERSION_FROM_ORIGINAL_RUN_OK");
             } finally {
                 db.shutdown();
             }

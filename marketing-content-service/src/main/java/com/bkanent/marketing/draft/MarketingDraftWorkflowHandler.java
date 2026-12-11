@@ -33,6 +33,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String TRADE_REVIEW_READ = "marketing.trade-draft.pending-review.read";
     static final String TRADE_IMAGE_REVIEW_READ = "marketing.trade-draft.pending-image-review.read";
     static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
+    static final String TRADE_CONVERSION_SUBMIT = "marketing.trade-draft.sale-conversion.submit";
     static final String TRADE_CONVERSION_READ = "marketing.trade-draft.sale-conversions.read";
     static final String WRITE = "marketing.draft.write.own";
     static final String REVIEW = "marketing.draft.review.own";
@@ -96,6 +97,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         try {
             String action = request.path("action").textValue();
             if (SALE_SHOWCASE_CREATE.equals(action)) return createShowcase(request);
+            if (TRADE_CONVERSION_SUBMIT.equals(action)) return submitConversion(request);
             return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) || TRADE_IMAGE_REVIEW_READ.equals(action) || TRADE_CONVERSION_READ.equals(action)
                     ? readTrade(request, action) : dispatch(request);
         } catch (AuthzException failure) {
@@ -143,6 +145,47 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         }
         contracts.validateResponse(AGENT, action, VERSION, request, result);
         return result;
+    }
+
+    private JsonNode submitConversion(JsonNode request) {
+        String action = TRADE_CONVERSION_SUBMIT;
+        contracts.validateRequest(AGENT, action, VERSION, request);
+        var result = mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "RESULT")
+                .put("messageId", java.util.UUID.randomUUID().toString()).put("workflowId", request.path("workflowId").textValue())
+                .put("inReplyTo", request.path("messageId").textValue()).put("sourceAgent", AGENT)
+                .put("targetAgent", "supervisor").put("action", action).put("contractVersion", VERSION)
+                .put("sentAt", java.time.Instant.now().toString()).put("status", "SUCCEEDED");
+        try {
+            if (trade == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            var lease = A2aCredentialContext.required();
+            if (!request.path("workflowId").textValue().equals(lease.authorizationContext().runId())) {
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            }
+            var command = request.path("payload");
+            var origin = command.path("origin");
+            var draft = command.path("draft");
+            var exact = new TradeMarketingDraftService.SaleOrigin(origin.path("contentId").textValue(),
+                    origin.path("revision").longValue(), origin.path("contentHash").textValue());
+            var receipt = trade.submitWorkflowConversion(draft.path("draftId").textValue(), draft.path("revision").longValue(),
+                    draft.path("contentDigest").textValue(), command.path("requestId").textValue(),
+                    command.path("originalRunId").textValue(), exact, lease);
+            // 仅回提交回执，历史重放不声称仍待审，也不自动批准。
+            result.putObject("payload").put("state", "REVIEW_SUBMITTED").put("reviewId", receipt.reviewId())
+                    .set("command", command.deepCopy());
+        } catch (AuthzException failure) {
+            submitFailure(result, failure.code().name());
+        } catch (com.bkanent.common.rag.RagException failure) {
+            submitFailure(result, failure.code().name());
+        } catch (org.springframework.dao.DataAccessException failure) {
+            submitFailure(result, "DEPENDENCY_UNAVAILABLE");
+        }
+        contracts.validateResponse(AGENT, action, VERSION, request, result);
+        return result;
+    }
+
+    private static void submitFailure(com.fasterxml.jackson.databind.node.ObjectNode result, String code) {
+        result.put("status", "FAILED").putObject("payload").put("code", code)
+                .put("message", "Trade conversion review could not be submitted").put("recovery", "NONE");
     }
 
     private static void showcaseFailure(com.fasterxml.jackson.databind.node.ObjectNode result, String code) {

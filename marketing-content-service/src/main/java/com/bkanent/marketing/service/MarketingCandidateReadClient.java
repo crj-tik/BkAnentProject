@@ -106,6 +106,11 @@ public class MarketingCandidateReadClient {
         return check(input, lease.authorizationContext(), lease.freshness(), () -> authorizeWorkflow(lease));
     }
 
+    public ListingMarketingCandidatePage.Item checkWorkflowTradeReview(ListingMarketingCandidateCheckInput input,
+                                                                        A2aCredentialContext.Lease lease) {
+        return check(input, lease.authorizationContext(), lease.freshness(), () -> authorizeWorkflow(lease));
+    }
+
     private static void authorizeWorkflow(A2aCredentialContext.Lease lease) {
         // 直接沿用已验证的 A2A 委派及其签名；不能把父令牌当成 HTTP 用户，也不能用全量房源读权。
         if (!WRITE.equals(lease.requireDelegatedOperation())

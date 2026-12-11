@@ -32,6 +32,7 @@ public final class WorkflowContractRegistry {
     private static final Key TRADE_PENDING_REVIEW = new Key("marketing-agent", "marketing.trade-draft.pending-review.read", VERSION);
     private static final Key TRADE_PENDING_IMAGE = new Key("marketing-agent", "marketing.trade-draft.pending-image-review.read", VERSION);
     private static final Key SALE_SHOWCASE_CREATE = new Key("marketing-agent", "marketing.trade-draft.sale-showcase.create", VERSION);
+    private static final Key TRADE_CONVERSION_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit", VERSION);
     private static final Key TRADE_SALE_CONVERSIONS = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
@@ -172,6 +173,21 @@ public final class WorkflowContractRegistry {
                             || expected.path("pageSize").intValue() != page.path("pageSize").intValue()
                             || page.path("items").size() > expected.path("pageSize").intValue()) {
                         throw new IllegalArgumentException("Mismatched sale conversion page");
+                    }
+                }
+                if (TRADE_CONVERSION_SUBMIT.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())) {
+                    var expected = sentRequestOrResume.path("payload");
+                    var received = result.at("/payload/command");
+                    match(expected, "originalRunId", received, "originalRunId");
+                    match(expected, "requestId", received, "requestId");
+                    match(expected.path("origin"), "contentId", received.path("origin"), "contentId");
+                    match(expected.path("origin"), "contentHash", received.path("origin"), "contentHash");
+                    match(expected.path("draft"), "draftId", received.path("draft"), "draftId");
+                    match(expected.path("draft"), "contentDigest", received.path("draft"), "contentDigest");
+                    // 同一修订经 JSON 往返可能从 LongNode 转为 IntNode，按已校验的整数值匹配。
+                    if (expected.at("/origin/revision").longValue() != received.at("/origin/revision").longValue()
+                            || expected.at("/draft/revision").longValue() != received.at("/draft/revision").longValue()) {
+                        throw new IllegalArgumentException("Mismatched trade conversion submit revision");
                     }
                 }
                 if ((TRADE_DRAFT_SOURCE.equals(responseKey) || TRADE_PENDING_REVIEW.equals(responseKey)

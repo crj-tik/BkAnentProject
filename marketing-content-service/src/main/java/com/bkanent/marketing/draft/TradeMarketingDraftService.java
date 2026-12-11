@@ -355,40 +355,70 @@ public class TradeMarketingDraftService {
 
     public ReviewReceipt submitReview(String id, SubmitRequest input) {
         long actor = actor();
+        return submitReview(id, input, actor, () -> ensureActor(actor), this::checkCandidate, null, null);
+    }
+
+    ReviewReceipt submitWorkflowConversion(String id, long revision, String digest, String requestId, String originalRun,
+                                           SaleOrigin origin, com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {
+        if (!validSaleOrigin(origin) || requestId == null || originalRun == null
+                || !requestId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+                || !originalRun.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) throw invalid();
+        long actor = Long.parseLong(lease.authorizationContext().actorId());
+        Runnable authorize = () -> {
+            if (!WRITE.equals(lease.requireDelegatedOperation())
+                    || lease.authorizationContext().allowedOperations().contains("listing.read.all")) throw denied();
+            lease.requireOperation("listing.read");
+        };
+        String key = "supervised-review:" + digest(requestId);
+        byte[] hash = bytes(digest(String.join("\n", "supervised-trade-review:v1", originalRun,
+                origin.contentId(), origin.revision().toString(), origin.contentHash(), id, Long.toString(revision), digest)));
+        return submitReview(id, new SubmitRequest(key, revision, digest), actor, authorize,
+                exact -> requireCheckedCandidate(exact, candidates.checkWorkflowTradeReview(exact, lease)), origin, hash);
+    }
+
+    private ReviewReceipt submitReview(String id, SubmitRequest input, long actor, Runnable authorize,
+            java.util.function.Function<ListingMarketingCandidateCheckInput, ListingMarketingCandidatePage.Item> check,
+            SaleOrigin origin, byte[] scopedHash) {
+        authorize.run();
         if (id == null || !id.matches(ID_PATTERN) || input == null || !validRequestId(input.requestId())
                 || input.revision() == null || input.revision() < 1
                 || input.contentDigest() == null || !input.contentDigest().matches("[a-f0-9]{64}")) throw invalid();
 
-        byte[] hash = bytes(digest(String.join("\n", "trade-marketing-review:v2", id, input.revision().toString(),
+        if (origin != null) requireConversionOrigin(id, actor, origin);
+        byte[] hash = scopedHash != null ? scopedHash : bytes(digest(String.join("\n", "trade-marketing-review:v2", id, input.revision().toString(),
                 input.contentDigest())));
         var previous = reviewByRequest(actor, input.requestId());
-        if (previous != null) return reviewReplay(previous, hash, actor);
+        if (previous != null) return reviewReplay(previous, hash, authorize);
 
         ListingMarketingCandidateCheckInput exact;
         ListingMarketingCandidatePage.Item checked;
         long observedMs;
         try {
-            exact = reviewCandidate(read(id, null), input);
+            exact = reviewCandidate(readOwn(id, null, actor, authorize), input);
             if (reviewByRevision(actor, id, input.revision()) != null) throw conflict();
-            checked = checkCandidate(exact);
+            checked = check.apply(exact);
             observedMs = observationMillis(checked);
         } catch (AuthzException | RagException unavailable) {
             // An identical concurrent submit may have committed while we validated or rechecked facts.
             var committed = reviewByRequest(actor, input.requestId());
-            if (committed != null) return reviewReplay(committed, hash, actor);
+            if (committed != null) return reviewReplay(committed, hash, authorize);
             throw unavailable;
         }
 
         try {
             return Objects.requireNonNull(transaction.execute(tx -> {
-                ensureActor(actor);
+                authorize.run();
                 var head = readHead(id, actor, true);
                 var repeated = reviewByRequest(actor, input.requestId());
-                if (repeated != null) return reviewReplay(repeated, hash, actor);
-                // Save and submit serialize on the same root. A changed head never inherits a pending review.
+                if (repeated != null) return reviewReplay(repeated, hash, authorize);
+                // 并发换稿和图文送审共用稿头锁，旧版本和已冻结的图文不再另写纯文案审核。
+                if (origin != null) requireConversionOrigin(id, actor, origin);
+                if (jdbc.queryForObject("""
+                        SELECT COUNT(*) FROM marketing_trade_image_review_packet WHERE draft_id=? AND actor_user_id=? AND revision=?
+                        """, Long.class, id, actor, input.revision()) != 0) throw conflict();
                 if (head.revision() != input.revision() || !head.ref().equals(exact.listingRef())
                         || !head.use().equals(exact.marketingUse())
-                        || !exact.equals(reviewCandidate(read(id, null), input))) throw conflict();
+                        || !exact.equals(reviewCandidate(readOwn(id, null, actor, authorize), input))) throw conflict();
                 String reviewId = "mtr-" + UUID.randomUUID();
                 long now = System.currentTimeMillis();
                 jdbc.update("""
@@ -399,16 +429,25 @@ public class TradeMarketingDraftService {
                         """, reviewId, id, input.revision(), actor, input.requestId(), hash, bytes(input.contentDigest()),
                         checked.listingRef().sourceSystem(), checked.listingRef().sourceId(), checked.marketingUse(),
                         checked.listingVersion(), checked.basisRef(), checked.listingStatus(), observedMs, now);
-                ensureActor(actor);
+                authorize.run();
                 return new ReviewReceipt(reviewId, id, input.revision(), input.contentDigest(), checked.listingRef(),
                         checked.marketingUse(), checked.listingVersion(), checked.basisRef(), checked.listingStatus(),
                         Instant.ofEpochMilli(observedMs), Instant.ofEpochMilli(now), "PENDING_REVIEW", false);
             }));
         } catch (DuplicateKeyException race) {
             var committed = reviewByRequest(actor, input.requestId());
-            if (committed != null) return reviewReplay(committed, hash, actor);
+            if (committed != null) return reviewReplay(committed, hash, authorize);
             throw conflict();
         }
+    }
+
+    private void requireConversionOrigin(String id, long actor, SaleOrigin origin) {
+        var exact = jdbc.query("""
+                SELECT legacy_content_id,legacy_revision,legacy_hash FROM marketing_trade_draft_sale_origin
+                WHERE draft_id=? AND actor_user_id=?
+                """, (row, n) -> new SaleOrigin(row.getString(1), row.getLong(2), row.getString(3)), id, actor);
+        // 绑定原工作已落账的确切来源，不能把同一经纪人别的稿件带进本任务。
+        if (!exact.equals(java.util.List.of(origin))) throw denied();
     }
 
     public ReviewReceipt readReview(String id, long revision) {
@@ -599,7 +638,11 @@ public class TradeMarketingDraftService {
     }
 
     ListingMarketingCandidatePage.Item checkCandidate(ListingMarketingCandidateCheckInput exact) {
-        var checked = candidates.check(exact);
+        return requireCheckedCandidate(exact, candidates.check(exact));
+    }
+
+    private static ListingMarketingCandidatePage.Item requireCheckedCandidate(ListingMarketingCandidateCheckInput exact,
+                                                                               ListingMarketingCandidatePage.Item checked) {
         if (checked == null || !checked.listingRef().equals(exact.listingRef()) || !checked.marketingUse().equals(exact.marketingUse())
                 || !checked.listingVersion().equals(exact.expectedListingVersion()) || !checked.basisRef().equals(exact.expectedBasisRef())) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
@@ -643,8 +686,8 @@ public class TradeMarketingDraftService {
                 row.getBytes(13));
     }
 
-    private static ReviewReceipt reviewReplay(StoredReview stored, byte[] hash, long actor) {
-        ensureActor(actor);
+    private static ReviewReceipt reviewReplay(StoredReview stored, byte[] hash, Runnable authorize) {
+        authorize.run();
         if (!MessageDigest.isEqual(stored.requestHash(), hash)) throw conflict();
         return stored.receipt();
     }

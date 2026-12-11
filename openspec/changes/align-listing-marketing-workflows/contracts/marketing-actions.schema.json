@@ -24,6 +24,11 @@
       "request": { "$ref": "#/$defs/SaleShowcaseCommand" },
       "result": { "$ref": "#/$defs/SaleShowcaseResult" }
     },
+    "marketing.trade-draft.sale-conversion.submit": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeConversionSubmitCommand" },
+      "result": { "$ref": "#/$defs/TradeConversionSubmitResult" }
+    },
     "marketing.trade-draft.sale-conversions.read": {
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/TradeSaleConversionsInput" },
@@ -255,6 +260,23 @@
       "if": { "properties": { "state": { "const": "PENDING_DEIDENTIFICATION_REVIEW" } } },
       "then": { "required": ["packetId"] },
       "else": { "not": { "required": ["packetId"] } }
+    },
+    "TradeConversionSubmitCommand": {
+      "type": "object", "additionalProperties": false, "required": ["originalRunId", "requestId", "origin", "draft"],
+      "properties": {
+        "originalRunId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "requestId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "origin": { "$ref": "#/$defs/TradeSaleOrigin" },
+        "draft": { "$ref": "#/$defs/TradeDraftSourceReadInput" }
+      }
+    },
+    "TradeConversionSubmitResult": {
+      "type": "object", "additionalProperties": false, "required": ["command", "state", "reviewId"],
+      "properties": {
+        "command": { "$ref": "#/$defs/TradeConversionSubmitCommand" },
+        "state": { "const": "REVIEW_SUBMITTED" },
+        "reviewId": { "$ref": "#/$defs/TradeDraftPendingReviewReadResult/properties/reviewId" }
+      }
     },
     "SaleShowcaseCommandId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
     "SaleShowcaseCommand": {

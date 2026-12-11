@@ -238,3 +238,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 `POST /marketing/publication/channels/{accountId}/trade-cases/resend` 提交 `{expectedBindingVersion,decisionId,target,originalRequestId,originalAttemptId,requestId,confirmResend:true}`。只有同账号、原经办人和确切终审的原尝试，且可信探针独立确认其未发，才进入模拟重发。登录还没完成、明确已发送、结果未知、无法核实、用权失效均不发送。客户端不能提供未发标记；新请求号不等于新的权限。
 
 原尝试保留，重发另记尝试和未发核验引用。每个原尝试最多一笔重发，同请求回读不再调用；生产没有可信核验和渠道适配器，`published=false`。
+
+### 从原在售工作明确提交转换纯文案审核
+
+`POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/submit-review` 接受 `{requestId,sourceRequestId?,draftId,revision,contentDigest,confirmSubmit:true}`。源在售稿由原工作现行记录或本人指定的已落账历史回执解析，调用方不能提供源稿、房源、审核结果或正文。仅同源、本人、当前准确修订的已保存转换稿可提交；同版已冻结图文包则不能另走纯文案送审。
+
+返回 `REVIEW_SUBMITTED`、原工作 ID、选中稿和审核回执。不是批准，也不总表示回执当前仍待审；刷新可从原工作的转换清单核对现行待审状态。重试同一请求不多写一笔，改版、错摘要、跨原工作、越权均不放行。尚未接入转换稿带图送审、交接或 Studio 页面。

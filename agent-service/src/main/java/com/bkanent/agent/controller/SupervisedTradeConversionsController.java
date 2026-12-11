@@ -150,6 +150,57 @@ public final class SupervisedTradeConversionsController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(view));
     }
 
+    @PostMapping(value = "/agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/submit-review",
+            consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<JsonNode>> submitReview(HttpServletRequest request,
+            @PathVariable(name = "runId") String runId, @RequestBody byte[] raw) throws IOException {
+        var entry = AgentAuthorizationScope.fromRequest(request);
+        String actor = entry.requireActor(null);
+        SupervisedDraftHttp.id(runId);
+        var input = reader.<JsonNode>readValue(raw);
+        if (input == null || !input.isObject() || input.size() != (input.has("sourceRequestId") ? 6 : 5)
+                || !input.path("requestId").isTextual() || !input.path("draftId").isTextual()
+                || !input.path("draftId").textValue().matches("mtd-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+                || !input.path("revision").isIntegralNumber() || !input.path("revision").canConvertToLong()
+                || input.path("revision").longValue() <= 0
+                || !input.path("contentDigest").isTextual() || !input.path("contentDigest").textValue().matches("[a-f0-9]{64}")
+                || !input.path("confirmSubmit").isBoolean() || !input.path("confirmSubmit").booleanValue()
+                || input.has("sourceRequestId") && !input.path("sourceRequestId").isTextual()) {
+            throw new IllegalArgumentException("Invalid trade review submission");
+        }
+        String requestId = SupervisedDraftHttp.id(input.path("requestId").textValue());
+        String source = input.has("sourceRequestId") ? SupervisedDraftHttp.id(input.path("sourceRequestId").textValue()) : null;
+        entry.session().requirePermission(WRITE);
+        entry.session().requirePermission(LISTING);
+        var origin = drafts.tradeConversionOrigin(actor, runId, source);
+        if (origin == null) return failure(404, "DRAFT_WORKFLOW_NOT_FOUND");
+        ownership.assertOwned(origin.sessionId(), actor);
+        try {
+            governance.assertRateLimit("supervisor.tasks", new SupervisorTaskRequest(origin.sessionId(), actor,
+                    requestId, null, null, Map.of(), "studio", false));
+        } catch (IllegalStateException failure) {
+            if (!"rate limit exceeded for supervisor.tasks".equals(failure.getMessage())) throw failure;
+            return failure(429, "DRAFT_RATE_LIMITED");
+        }
+
+        // 原任务的在售来源由台账签发。客户端仅选择确切已保存的转换稿，不能写入来源、标题或批准。
+        var command = mapper.createObjectNode().put("originalRunId", runId).put("requestId", requestId);
+        command.putObject("origin").put("contentId", origin.contentId()).put("revision", origin.revision())
+                .put("contentHash", origin.contentHash());
+        command.putObject("draft").put("draftId", input.path("draftId").textValue())
+                .put("revision", input.path("revision").longValue()).put("contentDigest", input.path("contentDigest").textValue());
+        var binding = command.deepCopy().put("type", "SUBMIT_TRADE_CONVERSION_REVIEW");
+        execution.bindSupervisedDraft(actor, "trade-submit-" + UUID.randomUUID(), origin.sessionId(), requestId, binding, WRITE);
+        var result = transport.submitTradeConversion(command);
+        ownership.assertOwned(origin.sessionId(), actor);
+        entry.session().requirePermission(WRITE);
+        entry.session().requirePermission(LISTING);
+        var view = mapper.createObjectNode().put("originalRunId", runId).put("state", "REVIEW_SUBMITTED")
+                .put("reviewId", result.path("reviewId").textValue());
+        view.set("draft", command.path("draft"));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(view));
+    }
+
     private static int bounded(JsonNode value, int max) {
         if (!value.isIntegralNumber() || !value.canConvertToInt() || value.intValue() < 1 || value.intValue() > max) {
             throw new IllegalArgumentException("Invalid trade conversion page");
