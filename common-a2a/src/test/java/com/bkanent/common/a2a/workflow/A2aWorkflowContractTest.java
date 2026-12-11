@@ -510,13 +510,15 @@ class A2aWorkflowContractTest {
         ((ObjectNode) marketing.path("x-actions")).remove(List.of("marketing.trade-draft.source.read",
                 "marketing.trade-draft.pending-review.read", "marketing.trade-draft.pending-image-review.read",
                 "marketing.trade-draft.sale-conversions.read", "marketing.trade-draft.sale-showcase.create",
-                "marketing.trade-draft.sale-conversion.submit", "marketing.trade-draft.sale-conversion.submit-image"));
+                "marketing.trade-draft.sale-conversion.submit", "marketing.trade-draft.sale-conversion.submit-image",
+                "marketing.trade-draft.sale-conversions.read-with-pending"));
         ((ObjectNode) marketing.path("$defs")).remove(List.of("TradeDraftSourceReadInput", "TradeDraftSourceReadResult",
                 "TradeDraftPendingReviewReadResult", "TradeDraftPendingImageReadInput", "TradeDraftPendingImageReadResult",
                 "TradeDraftReviewPacketId", "TradeSaleOrigin", "TradeSaleConversionsInput", "TradeSaleConversion",
                 "TradeSaleConversionsResult", "SaleShowcaseCommandId", "SaleShowcaseCommand", "SaleShowcaseResult",
                 "TradeConversionSubmitCommand", "TradeConversionSubmitResult", "TradeConversionImageSubmitCommand",
-                "TradeConversionImageSubmitResult", "TradeConversionSelectedImage"));
+                "TradeConversionImageSubmitResult", "TradeConversionSelectedImage", "TradeConversionPendingReference",
+                "TradeSaleConversionsPendingItem", "TradeSaleConversionsPendingResult"));
         var legacy = registry(previous, marketing);
         assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
         marketing.path("x-actions").fieldNames().forEachRemaining(action ->
@@ -574,6 +576,33 @@ class A2aWorkflowContractTest {
         image.put("imageVersion", 2);
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
         image.put("imageVersion", 1).put("previewSha256", "e".repeat(64));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+    }
+
+    @Test
+    void unifiedPendingProjectionCannotPromoteClosedTextReviewOrDuplicateImages() {
+        String action = "marketing.trade-draft.sale-conversions.read-with-pending";
+        var request = example("draftRequest").put("action", action);
+        var input = request.putObject("payload").put("page", 1).put("pageSize", 2);
+        input.putObject("origin").put("contentId", "mwd-11111111-1111-4111-8111-111111111111")
+                .put("revision", 1L).put("contentHash", "a".repeat(64));
+        var result = example("draftWait").put("action", action).put("status", "SUCCEEDED")
+                .put("inReplyTo", request.path("messageId").textValue());
+        var payload = result.putObject("payload").put("page", 1).put("pageSize", 2)
+                .put("hasMore", false).put("sourceCurrent", true);
+        payload.set("origin", input.path("origin").deepCopy());
+        var item = payload.putArray("items").addObject();
+        var conversion = item.putObject("conversion").put("draftId", "mtd-22222222-2222-4222-8222-222222222222")
+                .put("revision", 1).put("contentDigest", "b".repeat(64)).put("marketingUse", "SHOWCASE")
+                .put("status", "PENDING_REVIEW").put("tradeReviewId", "mtr-33333333-3333-4333-8333-333333333333");
+        var queue = item.putArray("pendingReviews");
+        queue.addObject().put("kind", "TEXT_REVIEW").set("reviewId", conversion.path("tradeReviewId"));
+        queue.addObject().put("kind", "IMAGE_DEIDENTIFICATION_REVIEW").put("packetId", "mtp-44444444-4444-4444-8444-444444444444");
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result);
+        conversion.put("status", "REQUEST_CHANGES");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+        queue.remove(0);
+        queue.addObject().put("kind", "IMAGE_DEIDENTIFICATION_REVIEW").put("packetId", "mtp-55555555-5555-4555-8555-555555555555");
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
     }
 

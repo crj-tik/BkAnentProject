@@ -34,6 +34,7 @@ import java.util.UUID;
 @RestController
 public final class SupervisedTradeConversionsController {
     private static final String WRITE = "marketing.draft.write.own";
+    private static final String REVIEW = "marketing.draft.review.own";
     private static final String LISTING = "listing.read";
     private final SupervisedDraftCoordinator drafts;
     private final AgentExecutionBindingCoordinator execution;
@@ -64,12 +65,15 @@ public final class SupervisedTradeConversionsController {
         String actor = entry.requireActor(null);
         SupervisedDraftHttp.id(runId);
         var input = reader.<JsonNode>readValue(raw);
-        if (input == null || !input.isObject() || input.size() != (input.has("sourceRequestId") ? 4 : 3)
+        if (input == null || !input.isObject() || input.size() != 3 + (input.has("sourceRequestId") ? 1 : 0) + (input.has("includePendingReviews") ? 1 : 0)
+                || input.has("includePendingReviews") && !input.path("includePendingReviews").isBoolean()
                 || !input.path("requestId").isTextual() || input.has("sourceRequestId") && !input.path("sourceRequestId").isTextual()) {
             throw new IllegalArgumentException("Invalid trade conversion query");
         }
         String requestId = SupervisedDraftHttp.id(input.path("requestId").textValue());
         String historical = input.has("sourceRequestId") ? SupervisedDraftHttp.id(input.path("sourceRequestId").textValue()) : null;
+        boolean includePending = input.path("includePendingReviews").booleanValue();
+        if (includePending) entry.session().requirePermission(REVIEW);
         int page = bounded(input.path("page"), 500);
         int pageSize = bounded(input.path("pageSize"), 50);
         entry.session().requirePermission(WRITE);
@@ -85,12 +89,19 @@ public final class SupervisedTradeConversionsController {
             return failure(429, "DRAFT_RATE_LIMITED");
         }
         // 签名只用于本次查询；返回的运行 ID 仍是已保存的本人原工作，不是查询绑定 ID。
-        var command = mapper.createObjectNode().put("type", "READ_TRADE_SALE_CONVERSIONS").put("originalRunId", runId)
+        var command = mapper.createObjectNode().put("type", includePending ? "READ_TRADE_SALE_CONVERSIONS_WITH_PENDING"
+                : "READ_TRADE_SALE_CONVERSIONS").put("originalRunId", runId)
                 .put("contentId", origin.contentId()).put("revision", origin.revision()).put("contentHash", origin.contentHash())
                 .put("page", page).put("pageSize", pageSize);
         if (historical != null) command.put("sourceRequestId", historical);
-        execution.bindSupervisedDraft(actor, "trade-sale-read-" + UUID.randomUUID(), origin.sessionId(), requestId, command, WRITE);
-        var pageResult = transport.readTradeSaleConversions(origin.contentId(), origin.revision(), origin.contentHash(), page, pageSize);
+        if (includePending) {
+            execution.bindSupervisedTradeReviewRead(actor, "trade-sale-pending-" + UUID.randomUUID(), origin.sessionId(),
+                    requestId, command);
+        } else {
+            execution.bindSupervisedDraft(actor, "trade-sale-read-" + UUID.randomUUID(), origin.sessionId(), requestId, command, WRITE);
+        }
+        var pageResult = transport.readTradeSaleConversions(origin.contentId(), origin.revision(), origin.contentHash(),
+                page, pageSize, includePending);
         if (!origin.equals(drafts.tradeConversionOrigin(actor, runId, historical))) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
@@ -100,7 +111,18 @@ public final class SupervisedTradeConversionsController {
         var view = mapper.createObjectNode().put("originalRunId", runId).put("originalRevision", origin.revision())
                 .put("page", page).put("pageSize", pageSize).put("sourceCurrent", pageResult.path("sourceCurrent").booleanValue())
                 .put("hasMore", pageResult.path("hasMore").booleanValue());
-        view.set("items", pageResult.path("items"));
+        if (includePending) {
+            entry.session().requirePermission(REVIEW);
+            var items = view.putArray("items");
+            for (var item : pageResult.path("items")) {
+                // 保留旧列表字段，独立数组才表示当前待审，不把旧审核号当作待办。
+                var current = ((com.fasterxml.jackson.databind.node.ObjectNode) item.path("conversion")).deepCopy();
+                current.set("pendingReviews", item.path("pendingReviews"));
+                items.add(current);
+            }
+        } else {
+            view.set("items", pageResult.path("items"));
+        }
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(view));
     }
 

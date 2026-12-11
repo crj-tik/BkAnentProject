@@ -35,6 +35,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
     static final String TRADE_CONVERSION_IMAGE_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image";
     static final String TRADE_CONVERSION_SUBMIT = "marketing.trade-draft.sale-conversion.submit";
+    static final String TRADE_CONVERSION_PENDING = "marketing.trade-draft.sale-conversions.read-with-pending";
     static final String TRADE_CONVERSION_READ = "marketing.trade-draft.sale-conversions.read";
     static final String WRITE = "marketing.draft.write.own";
     static final String REVIEW = "marketing.draft.review.own";
@@ -115,7 +116,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             if (TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)) {
                 return submitConversion(request, action);
             }
-            return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) || TRADE_IMAGE_REVIEW_READ.equals(action) || TRADE_CONVERSION_READ.equals(action)
+            return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) || TRADE_IMAGE_REVIEW_READ.equals(action) || TRADE_CONVERSION_READ.equals(action) || TRADE_CONVERSION_PENDING.equals(action)
                     ? readTrade(request, action) : dispatch(request);
         } catch (AuthzException failure) {
             throw new A2aInputException(failure.code().name(), "Marketing workflow is not authorized");
@@ -227,7 +228,9 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
 
     private JsonNode readTrade(JsonNode request, String action) {
         boolean image = TRADE_IMAGE_REVIEW_READ.equals(action);
-        boolean pending = image || TRADE_REVIEW_READ.equals(action);
+        boolean aggregate = TRADE_CONVERSION_PENDING.equals(action);
+        boolean conversion = aggregate || TRADE_CONVERSION_READ.equals(action);
+        boolean pending = image || TRADE_REVIEW_READ.equals(action) || aggregate;
         contracts.validateRequest(AGENT, action, VERSION, request);
         var result = mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "RESULT")
                 .put("messageId", java.util.UUID.randomUUID().toString()).put("workflowId", request.path("workflowId").textValue())
@@ -235,7 +238,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
                 .put("targetAgent", "supervisor").put("action", action).put("contractVersion", VERSION)
                 .put("sentAt", java.time.Instant.now().toString()).put("status", "SUCCEEDED");
         try {
-            if (TRADE_CONVERSION_READ.equals(action) ? tradeRecovery == null : trade == null) {
+            if (conversion ? tradeRecovery == null : trade == null) {
                 throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             }
             var lease = A2aCredentialContext.required();
@@ -257,21 +260,32 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             String digest = draft.path("contentDigest").textValue();
             long actor = Long.parseLong(signed.actorId());
             var payload = result.putObject("payload");
-            if (TRADE_CONVERSION_READ.equals(action)) {
+            if (conversion) {
                 var origin = draft.path("origin");
                 var exact = new TradeMarketingDraftService.SaleOrigin(origin.path("contentId").textValue(),
                         origin.path("revision").longValue(), origin.path("contentHash").textValue());
                 var page = tradeRecovery.readForWorkflow(exact, draft.path("page").intValue(),
-                        draft.path("pageSize").intValue(), actor, reauthorize);
+                        draft.path("pageSize").intValue(), actor, aggregate, reauthorize);
                 payload.set("origin", origin.deepCopy());
                 payload.put("page", page.page()).put("pageSize", page.pageSize()).put("hasMore", page.hasMore())
                         .put("sourceCurrent", page.sourceCurrent());
                 var items = payload.putArray("items");
                 // 只给换稿定位和状态，不搬运旧流程的动作链接、退回信息或审批凭证。
                 for (var item : page.items()) {
-                    var view = items.addObject().put("draftId", item.draftId()).put("revision", item.revision())
+                    var root = items.addObject();
+                    var view = aggregate ? root.putObject("conversion") : root;
+                    view.put("draftId", item.draftId()).put("revision", item.revision())
                             .put("contentDigest", item.contentDigest()).put("marketingUse", item.marketingUse())
                             .put("status", item.status());
+                    if (aggregate) {
+                        var queue = root.putArray("pendingReviews");
+                        if ("PENDING_REVIEW".equals(item.status())) {
+                            queue.addObject().put("kind", "TEXT_REVIEW").put("reviewId", item.reviewId());
+                        }
+                        if (item.pendingImagePacketId() != null) {
+                            queue.addObject().put("kind", "IMAGE_DEIDENTIFICATION_REVIEW").put("packetId", item.pendingImagePacketId());
+                        }
+                    }
                     if (item.reviewId() != null) view.put("tradeReviewId", item.reviewId());
                     if (item.previousReview() != null) {
                         view.putObject("previousReview").put("revision", item.previousReview().revision())

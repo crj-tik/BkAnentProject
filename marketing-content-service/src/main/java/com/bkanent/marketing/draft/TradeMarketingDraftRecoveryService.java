@@ -27,14 +27,16 @@ public class TradeMarketingDraftRecoveryService {
     public ConversionPage read(SaleOrigin origin, int page, int pageSize) {
         long actor = TradeMarketingDraftService.actor();
         return readScoped(origin, page, pageSize, actor, AuthzRequestScope.hasOperation(MarketingDraftWorkflowHandler.REVIEW),
-                () -> TradeMarketingDraftService.ensureActor(actor));
+                false, () -> TradeMarketingDraftService.ensureActor(actor));
     }
 
-    ConversionPage readForWorkflow(SaleOrigin origin, int page, int pageSize, long actor, Runnable reauthorize) {
-        return readScoped(origin, page, pageSize, actor, false, reauthorize);
+    ConversionPage readForWorkflow(SaleOrigin origin, int page, int pageSize, long actor, boolean includePending,
+                                   Runnable reauthorize) {
+        return readScoped(origin, page, pageSize, actor, false, includePending, reauthorize);
     }
 
-    private ConversionPage readScoped(SaleOrigin origin, int page, int pageSize, long actor, boolean reviewer, Runnable reauthorize) {
+    private ConversionPage readScoped(SaleOrigin origin, int page, int pageSize, long actor, boolean reviewer,
+                                      boolean includePending, Runnable reauthorize) {
         reauthorize.run();
         if (!TradeMarketingDraftService.validSaleOrigin(origin) || page < 1 || page > 500 || pageSize < 1 || pageSize > 50) {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
@@ -51,14 +53,30 @@ public class TradeMarketingDraftRecoveryService {
             if (!origin.contentHash().equals(source.hash()) || origin.revision() > source.current()) {
                 throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
             }
+            // 复用待审队列的同一条件，在同一快照中关联当前有效图版；不读取 PNG 或逐条跨域请求。
+            String imageProjection = includePending ? ", pending_image.packet_id " : "";
+            String exactText = includePending ? " AND r.content_digest=v.content_digest " : "";
+            String imageJoin = includePending ? """
+                    LEFT JOIN (
+                        SELECT p.packet_id,p.draft_id,p.revision,p.actor_user_id
+                    """ + TradeMarketingImageFindingService.PENDING_IMAGE + """
+                    ) pending_image ON pending_image.draft_id=d.draft_id AND pending_image.revision=v.revision
+                                   AND pending_image.actor_user_id=d.actor_user_id
+                    """ : "";
+            var arguments = new java.util.ArrayList<>();
+            if (includePending) arguments.add(actor);
+            arguments.addAll(List.of(actor, origin.contentId(), origin.revision(), origin.contentHash(), pageSize + 1,
+                    (long) (page - 1) * pageSize));
             var rows = jdbc.query("""
                     SELECT d.draft_id,v.revision,v.marketing_use,v.content_digest,v.saved_ms,r.review_id,x.outcome,
                            prev.revision AS previous_revision,previous_decision.outcome AS previous_outcome
+                    """ + imageProjection + """
                     FROM marketing_trade_draft_sale_origin o
                     JOIN marketing_workflow_draft legacy ON legacy.content_id=o.legacy_content_id AND legacy.owner_user_id=o.actor_user_id
                     JOIN marketing_trade_draft d ON d.draft_id=o.draft_id AND d.actor_user_id=o.actor_user_id
                     JOIN marketing_trade_draft_revision v ON v.draft_id=d.draft_id AND v.revision=d.current_revision AND v.actor_user_id=d.actor_user_id
                     LEFT JOIN marketing_trade_draft_review r ON r.draft_id=d.draft_id AND r.revision=v.revision AND r.actor_user_id=d.actor_user_id
+                    """ + exactText + """
                     LEFT JOIN marketing_trade_draft_decision x ON x.review_id=r.review_id AND x.actor_user_id=d.actor_user_id
                     LEFT JOIN marketing_trade_draft_review prev ON prev.draft_id=d.draft_id
                       AND prev.actor_user_id=d.actor_user_id AND prev.revision=(
@@ -67,11 +85,11 @@ public class TradeMarketingDraftRecoveryService {
                       )
                     LEFT JOIN marketing_trade_draft_decision previous_decision
                       ON previous_decision.review_id=prev.review_id AND previous_decision.actor_user_id=d.actor_user_id
+                    """ + imageJoin + """
                     WHERE o.actor_user_id=? AND o.legacy_content_id=? AND o.legacy_revision=? AND o.legacy_hash=?
                     ORDER BY d.draft_id
                     LIMIT ? OFFSET ?
-                    """, (row, n) -> row(row, reviewer), actor, origin.contentId(), origin.revision(), origin.contentHash(),
-                    pageSize + 1, (long) (page - 1) * pageSize);
+                    """, (row, n) -> row(row, reviewer, includePending), arguments.toArray());
             reauthorize.run();
             return new ConversionPage(origin.contentId(), origin.revision(), origin.revision() == source.current(),
                     rows.stream().limit(pageSize).toList(), page, pageSize, page < 500 && rows.size() > pageSize);
@@ -80,7 +98,7 @@ public class TradeMarketingDraftRecoveryService {
         }
     }
 
-    private static Conversion row(ResultSet row, boolean reviewer) throws SQLException {
+    private static Conversion row(ResultSet row, boolean reviewer, boolean includePending) throws SQLException {
         String draftId = row.getString(1);
         long revision = row.getLong(2);
         String draftPath = BASE + "/" + draftId;
@@ -110,7 +128,8 @@ public class TradeMarketingDraftRecoveryService {
                 previousDecision == null ? null : previousPath + "/decision");
         return new Conversion("TRADE_DRAFT_FROM_SALE", draftId, revision, row.getString(3),
                 HexFormat.of().formatHex(row.getBytes(4)), Instant.ofEpochMilli(row.getLong(5)), revisionPath, currentStatus,
-                nextAction, actionPath, reviewId, reviewId == null ? null : revisionPath + "/review", history, false);
+                nextAction, actionPath, reviewId, reviewId == null ? null : revisionPath + "/review", history,
+                includePending ? row.getString(10) : null, false);
     }
 
     public record ConversionPage(String contentId, long sourceRevision, boolean sourceCurrent, List<Conversion> items,
@@ -119,7 +138,8 @@ public class TradeMarketingDraftRecoveryService {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Conversion(String kind, String draftId, long revision, String marketingUse, String contentDigest,
                              Instant savedAt, String draftPath, String status, String nextAction, String actionPath,
-                             String reviewId, String reviewPath, PreviousReview previousReview, boolean publishable) { }
+                             String reviewId, String reviewPath, PreviousReview previousReview, String pendingImagePacketId,
+                             boolean publishable) { }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PreviousReview(long revision, String status, String reviewPath, String decisionReceiptPath) { }

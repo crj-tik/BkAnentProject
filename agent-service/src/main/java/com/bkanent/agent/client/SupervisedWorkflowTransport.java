@@ -50,6 +50,7 @@ public class SupervisedWorkflowTransport {
     private static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
     private static final String TRADE_CONVERSION_IMAGE_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image";
     private static final String TRADE_CONVERSION_SUBMIT = "marketing.trade-draft.sale-conversion.submit";
+    private static final String TRADE_SALE_PENDING = "marketing.trade-draft.sale-conversions.read-with-pending";
     private static final String TRADE_SALE_CONVERSIONS = "marketing.trade-draft.sale-conversions.read";
     private static final String TRADE_LISTING_CHECK = "listing.marketing.trade-source.check";
     public static final String DRAFT_REFRESH_IMAGES = "marketing.draft.refresh-images";
@@ -148,18 +149,25 @@ public class SupervisedWorkflowTransport {
     }
 
     public JsonNode readTradeSaleConversions(String contentId, long revision, String contentHash, int page, int pageSize) {
+        return readTradeSaleConversions(contentId, revision, contentHash, page, pageSize, false);
+    }
+
+    public JsonNode readTradeSaleConversions(String contentId, long revision, String contentHash, int page, int pageSize,
+                                             boolean includePending) {
         var entry = AgentAuthorizationScope.current();
         if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         entry.requireRunAssociation();
         var session = entry.session();
         session.requirePermission(WRITE);
         session.requirePermission("listing.read");
+        if (includePending) session.requirePermission(REVIEW);
         var request = mapper.createObjectNode().put("page", page).put("pageSize", pageSize);
         request.putObject("origin").put("contentId", contentId).put("revision", revision).put("contentHash", contentHash);
-        var result = exchange(MARKETING, WRITE, UUID.randomUUID().toString(), session.context().sessionId(),
-                tradeRequest(session.context().runId(), MARKETING, TRADE_SALE_CONVERSIONS, request));
+        var result = exchange(MARKETING, includePending ? REVIEW : WRITE, UUID.randomUUID().toString(), session.context().sessionId(),
+                tradeRequest(session.context().runId(), MARKETING, includePending ? TRADE_SALE_PENDING : TRADE_SALE_CONVERSIONS, request));
         requireTradeSuccess(result);
         session.requirePermission("listing.read");
+        if (includePending) session.requirePermission(REVIEW);
         return result.path("payload").deepCopy();
     }
 
@@ -379,7 +387,7 @@ public class SupervisedWorkflowTransport {
     }
 
     private static boolean isTradeReviewRead(String action) {
-        return TRADE_PENDING_REVIEW.equals(action) || TRADE_PENDING_IMAGE.equals(action);
+        return TRADE_PENDING_REVIEW.equals(action) || TRADE_PENDING_IMAGE.equals(action) || TRADE_SALE_PENDING.equals(action);
     }
 
     public static boolean isDraftImageAdjustment(String action) {

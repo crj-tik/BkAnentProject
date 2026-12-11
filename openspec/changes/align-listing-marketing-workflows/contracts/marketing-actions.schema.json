@@ -34,6 +34,11 @@
       "request": { "$ref": "#/$defs/TradeConversionSubmitCommand" },
       "result": { "$ref": "#/$defs/TradeConversionSubmitResult" }
     },
+    "marketing.trade-draft.sale-conversions.read-with-pending": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeSaleConversionsInput" },
+      "result": { "$ref": "#/$defs/TradeSaleConversionsPendingResult" }
+    },
     "marketing.trade-draft.sale-conversions.read": {
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/TradeSaleConversionsInput" },
@@ -380,6 +385,47 @@
         "hasMore": { "type": "boolean" },
         "sourceCurrent": { "type": "boolean" },
         "items": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/TradeSaleConversion" } }
+      }
+    },
+    "TradeConversionPendingReference": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "reviewId"],
+          "properties": {
+            "kind": { "const": "TEXT_REVIEW" },
+            "reviewId": { "$ref": "#/$defs/TradeDraftPendingReviewReadResult/properties/reviewId" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "packetId"],
+          "properties": {
+            "kind": { "const": "IMAGE_DEIDENTIFICATION_REVIEW" },
+            "packetId": { "$ref": "#/$defs/TradeDraftReviewPacketId" }
+          }
+        }
+      ]
+    },
+    "TradeSaleConversionsPendingItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["conversion", "pendingReviews"],
+      "properties": {
+        "conversion": { "$ref": "#/$defs/TradeSaleConversion" },
+        "pendingReviews": {
+          "type": "array", "maxItems": 2, "uniqueItems": true,
+          "items": { "$ref": "#/$defs/TradeConversionPendingReference" }
+        }
+      }
+    },
+    "TradeSaleConversionsPendingResult": {
+      "type": "object", "additionalProperties": false,
+      "required": ["origin", "page", "pageSize", "hasMore", "sourceCurrent", "items"],
+      "properties": {
+        "origin": { "$ref": "#/$defs/TradeSaleOrigin" },
+        "page": { "$ref": "#/$defs/TradeSaleConversionsInput/properties/page" },
+        "pageSize": { "$ref": "#/$defs/TradeSaleConversionsInput/properties/pageSize" },
+        "hasMore": { "type": "boolean" },
+        "sourceCurrent": { "type": "boolean" },
+        "items": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/TradeSaleConversionsPendingItem" } }
       }
     },
     "DraftCandidateSearchInput": {

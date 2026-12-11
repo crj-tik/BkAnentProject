@@ -243,6 +243,60 @@ class LocalDraftMarketingFixture {
         }
     }
 
+    private static void applyPendingReadFixture(JdbcTemplate jdbc, Path work) {
+        Path marker = work.getParent().resolve("trade-pending-read-transition");
+        if (!java.nio.file.Files.isRegularFile(marker)) return;
+        try {
+            String draftId = java.nio.file.Files.readString(work.getParent().resolve("trade-selected-test-image"));
+            String transition = java.nio.file.Files.readString(marker);
+            java.nio.file.Files.delete(marker);
+            String imageId = "11223344-1122-4122-8122-112233445566";
+            // 明确的合成持久状态变化只用于确认列表投影，不作为真实审批操作的证明。
+            switch (transition) {
+                case "STALE_IMAGE" -> jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", imageId);
+                case "RESTORE_IMAGE" -> jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", imageId);
+                case "NEW_DRAFT_REVISION" -> {
+                    jdbc.update("""
+                            INSERT INTO marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,
+                                source_system,source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
+                            SELECT draft_id,2,actor_user_id,'fixture-new-head',request_hash,source_system,source_id,marketing_use,
+                                listing_version,basis_ref,title,body,content_digest,saved_ms+1
+                            FROM marketing_trade_draft_revision WHERE draft_id=? AND revision=1
+                            """, draftId);
+                    jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", draftId);
+                }
+                case "RESTORE_DRAFT_REVISION" -> {
+                    jdbc.update("UPDATE marketing_trade_draft SET current_revision=1 WHERE draft_id=?", draftId);
+                    jdbc.update("DELETE FROM marketing_trade_draft_revision WHERE draft_id=? AND revision=2", draftId);
+                }
+                case "IMAGE_RETURN" -> jdbc.update("""
+                        INSERT INTO marketing_trade_image_finding(finding_id,packet_id,actor_user_id,request_id,
+                            request_hash,reason_code,recorded_ms)
+                        SELECT ?,packet_id,actor_user_id,'fixture-image-return',?,'ADDRESS_OR_LOCATION',5000
+                        FROM marketing_trade_image_review_packet WHERE draft_id=? AND revision=1
+                        """, "mtf-" + UUID.randomUUID(), new byte[32], draftId);
+                case "CLEAR_FIXTURE_IMAGE_RETURN" -> jdbc.update("DELETE FROM marketing_trade_image_finding WHERE request_id='fixture-image-return'");
+                case "TEXT_RETURN_IMAGE_CONFIRM" -> {
+                    jdbc.update("""
+                            INSERT INTO marketing_trade_draft_decision(decision_id,review_id,actor_user_id,request_id,
+                                request_hash,outcome,observed_ms,decided_ms)
+                            SELECT ?, review_id,actor_user_id,'fixture-text-return',?,'REQUEST_CHANGES',5000,5001
+                            FROM marketing_trade_draft_review WHERE actor_user_id=123
+                            """, "mte-" + UUID.randomUUID(), new byte[32]);
+                    jdbc.update("""
+                            INSERT INTO marketing_trade_image_internal_confirmation(confirmation_id,packet_id,actor_user_id,
+                                request_id,request_hash,preview_hash,recorded_ms)
+                            SELECT ?, packet_id,actor_user_id,'fixture-image-confirm',?,preview_hash,5001
+                            FROM marketing_trade_image_review_packet WHERE draft_id=? AND revision=1
+                            """, "mtc-" + UUID.randomUUID(), new byte[32], draftId);
+                }
+                default -> throw new IllegalArgumentException("Unknown pending read fixture");
+            }
+        } catch (java.io.IOException unavailable) {
+            throw new IllegalStateException("Pending read fixture is unavailable", unavailable);
+        }
+    }
+
     @Bean
     DataSourceTransactionManager transactionManager(JdbcTemplate jdbc) {
         return new DataSourceTransactionManager(jdbc.getDataSource());
@@ -301,6 +355,7 @@ class LocalDraftMarketingFixture {
                         row -> { saved.addObject().put("draftId", row.getString(1)).put("title", row.getString(2)).put("body", row.getString(3)); });
             }
             seedSelectedTradeImage(jdbc, json, work, evidence);
+            applyPendingReadFixture(jdbc, work);
             return evidence;
         };
     }

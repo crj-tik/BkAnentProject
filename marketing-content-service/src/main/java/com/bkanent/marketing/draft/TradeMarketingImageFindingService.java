@@ -37,7 +37,7 @@ public class TradeMarketingImageFindingService {
               ON p.packet_id=c.packet_id AND p.actor_user_id=c.actor_user_id AND p.preview_hash=c.preview_hash
             WHERE c.actor_user_id=?
             """;
-    private static final String PENDING_IMAGE = """
+    static final String PENDING_IMAGE = """
             FROM marketing_trade_image_review_packet p
             JOIN marketing_trade_draft d
               ON d.draft_id=p.draft_id AND d.actor_user_id=p.actor_user_id AND d.current_revision=p.revision

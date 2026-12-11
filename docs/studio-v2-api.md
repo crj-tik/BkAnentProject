@@ -250,3 +250,7 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 `POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/submit-image-review` 复用纯文案路径中的工作、稿件和明确确认字段，并要求 `image:{candidateId,imageUuid,imageVersion,imageHash,previewSha256}`。选中的候选必须属于本人同一份已保存草稿和当前修订；营销重算带标预览、复查权威来源和当前图版，在既有只读预览后的冻结账本写一次。不同预览、换图版、另一个同房稿及旧稿不放行。
 
 返回 `IMAGE_REVIEW_SUBMITTED`、`packetId`、原工作和确切稿件；同请求只回原包，不隐含批准。拥有审核权限时以确切包回查当前待去识别状态。不开放真实发布，没有多图、交接或 Studio 页面承诺。
+
+### 原在售任务同页回看纯文案和图文待审
+
+在原 `POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions` 请求加 `includePendingReviews:true`，额外要求原经办人具备审核权限。默认省略或传 `false` 保持原返回。开启后，每个已保存转换稿条目增加 `pendingReviews` 数组，仅包含当前有效的 `{kind:"TEXT_REVIEW",reviewId}` 或 `{kind:"IMAGE_DEIDENTIFICATION_REVIEW",packetId}`。已有的 `status` 和 `tradeReviewId` 仍是纯文案的兼容字段，不表示当前图文待审。退回、内部确认、换稿或当前图版变动后，从新读取的当前待审数组退出；图文包和历史回执不改。响应不含图片、历史退回原因、许可或可批准凭据。

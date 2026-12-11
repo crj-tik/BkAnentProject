@@ -3158,3 +3158,11 @@
 **根因**：候选号不等于当前图版，预览摘要也不能由客户端代签。外部读取结束后重新对比锁内状态，既避免过时预览入审，也保留先前幂等回执；不能用送审回执猜测当前是否待审。
 
 **位置与关联**：`SupervisedTradeConversionsController#submitImageReview`、`marketing.trade-draft.sale-conversion.submit-image@1.0`、`TradeMarketingImageCandidateService#submitWorkflowConversionPacket`、LR-340、KI-367、营销 3.1；无迁移、无真实发布。
+
+## LR-342 原工作同页待审只投影本次仍开放的账本记录
+
+**结论**：显式打开待审数组时，原工作解析确切已保存来源，再以独立审核委派一次查询营销账本；图文复用现行待审队列的图库版、当前修订和未办结条件，不逐条查房或读取原图。纯文案另列当前开放的审核号，不把纯文案历史审核号当待办。
+
+**根因**：提交回执或旧图包存在并不代表现在仍可办理。区分原列表字段、历史回执与当前待审；原 v1 兼容动作的请求、结果 schema graph 和指纹不变，扩展投影按实质权限要求另签。任何审批动作仍须独立重验。
+
+**位置与关联**：`TradeMarketingDraftRecoveryService`、`marketing.trade-draft.sale-conversions.read-with-pending@1.0`、原工作 `/trade-conversions`、LR-340/341、营销 3.1、1.3。未连接 Studio/交接/统一 SSE。

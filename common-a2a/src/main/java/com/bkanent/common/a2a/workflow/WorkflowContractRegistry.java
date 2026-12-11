@@ -34,6 +34,7 @@ public final class WorkflowContractRegistry {
     private static final Key SALE_SHOWCASE_CREATE = new Key("marketing-agent", "marketing.trade-draft.sale-showcase.create", VERSION);
     private static final Key TRADE_CONVERSION_IMAGE_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit-image", VERSION);
     private static final Key TRADE_CONVERSION_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit", VERSION);
+    private static final Key TRADE_SALE_PENDING = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read-with-pending", VERSION);
     private static final Key TRADE_SALE_CONVERSIONS = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
@@ -164,7 +165,8 @@ public final class WorkflowContractRegistry {
                         throw new IllegalArgumentException("Mismatched sale showcase revision");
                     }
                 }
-                if (TRADE_SALE_CONVERSIONS.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())) {
+                if ((TRADE_SALE_CONVERSIONS.equals(responseKey) || TRADE_SALE_PENDING.equals(responseKey))
+                        && "SUCCEEDED".equals(result.path("status").textValue())) {
                     var expected = sentRequestOrResume.path("payload");
                     var page = result.path("payload");
                     match(expected.path("origin"), "contentId", page.path("origin"), "contentId");
@@ -174,6 +176,21 @@ public final class WorkflowContractRegistry {
                             || expected.path("pageSize").intValue() != page.path("pageSize").intValue()
                             || page.path("items").size() > expected.path("pageSize").intValue()) {
                         throw new IllegalArgumentException("Mismatched sale conversion page");
+                    }
+                    if (TRADE_SALE_PENDING.equals(responseKey)) {
+                        for (JsonNode item : page.path("items")) {
+                            var conversion = item.path("conversion");
+                            long textCount = 0;
+                            long imageCount = 0;
+                            for (JsonNode pending : item.path("pendingReviews")) {
+                                if ("TEXT_REVIEW".equals(pending.path("kind").textValue())) {
+                                    match(conversion, "tradeReviewId", pending, "reviewId");
+                                    textCount++;
+                                } else imageCount++;
+                            }
+                            if (textCount != ("PENDING_REVIEW".equals(conversion.path("status").textValue()) ? 1 : 0)
+                                    || imageCount > 1) throw new IllegalArgumentException("Mismatched current review projection");
+                        }
                     }
                 }
                 if ((TRADE_CONVERSION_SUBMIT.equals(responseKey) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(responseKey))
