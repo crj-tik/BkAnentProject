@@ -60,7 +60,7 @@ public final class TradeCaseGroupRightSubject {
                 return null;
             }
         }
-        return new Subject(group.contentDigest(), group.images());
+        return new Subject(group.contentDigest(), group.images(), listing, group.listingVersion(), group.basisRef());
     }
 
     private Long currentListing(long owner, TradeMarketingImageCandidateService.GroupReceipt group) {
@@ -122,7 +122,8 @@ public final class TradeCaseGroupRightSubject {
 
     public record Target(String draftId, long revision, String groupId, String groupHash,
                          String submissionId, String confirmationId) { }
-    public record Subject(String bodyHash, List<TradeMarketingImageCandidateService.GroupImage> images) {
+    public record Subject(String bodyHash, List<TradeMarketingImageCandidateService.GroupImage> images,
+                          long listingId, String listingVersion, String basisRef) {
         public Subject { images = List.copyOf(images); }
     }
 }

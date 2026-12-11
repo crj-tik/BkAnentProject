@@ -1490,7 +1490,7 @@ class TradeMarketingDraftHttpTest {
 
         var useTarget = new TradeCaseGroupRightSubject.Target(id, 1, group.path("groupId").asText(),
                 group.path("groupHash").asText(), receipt.path("submissionId").asText(), internalReceipt.path("confirmationId").asText());
-        verifyCaseGroupRights(useTarget, group.path("contentDigest").asText(), selected);
+        var oldFinalCandidate = verifyCaseGroupRights(useTarget, group.path("contentDigest").asText(), selected);
 
         var next = saved(post(body("group-sent-advance", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
         var history = groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS));
@@ -1506,6 +1506,7 @@ class TradeMarketingDraftHttpTest {
         assertEquals(receipt, groupResponse(signed(HttpMethod.POST, submission, explicit, "42", OPS)));
         try (var signed = caseRightsScope("777", DEPARTMENT)) {
             assertThrows(CampaignDomainException.class, () -> groupRights.inspectCaseGroupParts(7, 1, useTarget));
+            assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, oldFinalCandidate));
         }
 
         var nextFirst = groupSelection(groupPreview(id, candidateWithValidPng(next, "return-v2-a")).image());
@@ -1694,8 +1695,9 @@ class TradeMarketingDraftHttpTest {
         // 此处保留同一登记供台账回归断言；撤回成功由下方第二项请求独立覆盖。
     }
 
-    private void verifyCaseGroupRights(TradeCaseGroupRightSubject.Target target, String bodyHash,
-                                       List<TradeMarketingImageCandidateService.GroupImage> images) throws Exception {
+    private DepartmentPublicationAuthority.LocalGroupFinalCheck verifyCaseGroupRights(
+            TradeCaseGroupRightSubject.Target target, String bodyHash,
+            List<TradeMarketingImageCandidateService.GroupImage> images) throws Exception {
         caseAccounts("42");
         var empty = new DepartmentPublicationAuthority.GroupRightsCoverage(false, false, false, false, false);
         long expiry = Instant.now().plusSeconds(1200).getEpochSecond();
@@ -1716,6 +1718,7 @@ class TradeMarketingDraftHttpTest {
         try (var signed = caseRightsScope("777", DEPARTMENT + 1)) {
             assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7, body));
         }
+        DepartmentPublicationAuthority.LocalGroupFinalCheck exact;
         try (var signed = caseRightsScope("777", DEPARTMENT)) {
             assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, false, false, false, false),
                     groupRights.inspectCaseGroupParts(7, 1, target));
@@ -1746,7 +1749,30 @@ class TradeMarketingDraftHttpTest {
             assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7, second));
             jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", images.get(1).imageUuid());
 
-            groupRights.registerCaseGroupPart(7, second);
+            var missing = new DepartmentPublicationAuthority.LocalGroupFinalCheck(1, target, recorded.rightId(),
+                    imageRight.rightId(), UUID.randomUUID().toString(), true);
+            assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, missing));
+            var secondRight = groupRights.registerCaseGroupPart(7, second);
+            exact = new DepartmentPublicationAuthority.LocalGroupFinalCheck(1, target, recorded.rightId(),
+                    imageRight.rightId(), secondRight.rightId(), true);
+            var localEvidence = lockedGroupFinalEvidence(7, exact);
+            assertEquals("LOCAL_EVIDENCE_VERIFIED", localEvidence.status());
+            assertEquals(expiry, localEvidence.earliestExpiry());
+            assertFalse(localEvidence.publishable());
+            assertEquals(localEvidence, lockedGroupFinalEvidence(7, exact));
+            var swapped = new DepartmentPublicationAuthority.LocalGroupFinalCheck(1, target, recorded.rightId(),
+                    secondRight.rightId(), imageRight.rightId(), true);
+            var reused = new DepartmentPublicationAuthority.LocalGroupFinalCheck(1, target, recorded.rightId(),
+                    imageRight.rightId(), imageRight.rightId(), true);
+            var unconfirmed = new DepartmentPublicationAuthority.LocalGroupFinalCheck(1, target, recorded.rightId(),
+                    imageRight.rightId(), secondRight.rightId(), false);
+            for (var invalid : List.of(swapped, reused, unconfirmed)) {
+                assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, invalid));
+            }
+            assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(8, exact));
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", images.get(1).imageUuid());
+            assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, exact));
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", images.get(1).imageUuid());
             assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, true, true, true, false),
                     groupRights.inspectCaseGroupParts(7, 1, target));
             // HTTP 入口与服务共用相同权利，不新增第二次撤回事实。
@@ -1760,7 +1786,29 @@ class TradeMarketingDraftHttpTest {
             assertEquals("RIGHT_REVOKED", groupRights.registerCaseGroupPart(7, first).status());
             assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, false, true, false, false),
                     groupRights.inspectCaseGroupParts(7, 1, target));
+            assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, exact));
+            var replacedFirst = new DepartmentPublicationAuthority.GroupPartRequest(1, target, "group-right-image-one-new",
+                    1, first.partHash(), purpose, "fixture-new-verification", expiry, true);
+            var newerRight = groupRights.registerCaseGroupPart(7, replacedFirst);
+            var refreshed = new DepartmentPublicationAuthority.LocalGroupFinalCheck(1, target, recorded.rightId(),
+                    newerRight.rightId(), secondRight.rightId(), true);
+            assertTrue(groupRights.inspectCaseGroupParts(7, 1, target).allRecorded());
+            assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, exact));
+            assertNotEquals(localEvidence.evidenceDigest(), lockedGroupFinalEvidence(7, refreshed).evidenceDigest());
+            for (var identity : List.of("42", "778")) {
+                try (var blocked = caseRightsScope(identity, DEPARTMENT)) {
+                    assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, refreshed));
+                }
+            }
+            try (var blocked = caseRightsScope("777", DEPARTMENT + 1)) {
+                assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, refreshed));
+            }
+            jdbc.update("UPDATE marketing_department_channel_grant SET active=0 WHERE account_id=7 AND actor_user_id=777");
+            assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, refreshed));
+            jdbc.update("UPDATE marketing_department_channel_grant SET active=1 WHERE account_id=7 AND actor_user_id=777");
             jdbc.update("UPDATE marketing_trade_image_group_right SET expires_epoch=0 WHERE right_id=?", recorded.rightId());
+            assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, refreshed));
+            groupRights.revokeCaseGroupPart(7, 1, newerRight.rightId());
             assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(false, false, true, false, false),
                     groupRights.inspectCaseGroupParts(7, 1, target));
 
@@ -1768,11 +1816,20 @@ class TradeMarketingDraftHttpTest {
             assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7, body));
             jdbc.update("UPDATE marketing_department_channel_grant SET active=1 WHERE account_id=7 AND actor_user_id=777");
         }
-        assertEquals(3, count("marketing_trade_image_group_right"));
+        assertThrows(org.springframework.transaction.IllegalTransactionStateException.class,
+                () -> groupRights.verifyLocalGroupFinalEvidence(7, exact));
+        assertEquals(4, count("marketing_trade_image_group_right"));
         assertEquals(0, count("marketing_case_body_right"));
         assertEquals(0, count("marketing_publication_right"));
         assertEquals(0, count("marketing_case_final_approval"));
         assertEquals(0, count("marketing_publication_delivery_attempt"));
+        return exact;
+    }
+
+    private DepartmentPublicationAuthority.LocalGroupFinalEvidence lockedGroupFinalEvidence(
+            long accountId, DepartmentPublicationAuthority.LocalGroupFinalCheck candidate) {
+        return java.util.Objects.requireNonNull(caseTransactions.execute(
+                status -> groupRights.verifyLocalGroupFinalEvidence(accountId, candidate)));
     }
 
     private static String groupPartHash(String groupHash, int position, TradeMarketingImageCandidateService.GroupImage image) {

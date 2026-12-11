@@ -3471,3 +3471,11 @@
 **原因**：只凭组号或同门店身份做通用回查，会把原作者私有证据暴露给无关人员。以明确站内签名、账号绑定、复核回执和有序摘要收敛读写；严格 JSON 避免缺少位置默认为正文，或字符串 `"true"` 被当成人工确认。不把用权事实等同于终审及队列消息。
 
 **位置**：`DepartmentPublicationAdminController` 的 `/rights/trade-case-group`、`DepartmentPublicationAuthority#inspectCaseGroupForRegistration`。关联 LR-378、营销 3.3。
+
+## LR-380 双图终审候选逐条绑定许可编号，分项齐全不是终审结论
+
+**结论**：内部本地核验要求非经办人的现行账号用权角色、当前确切的图组与人工确认、明确复核意图，以及正文和两张按冻结顺序排列的三条在用许可。结果摘要绑定每个许可编号与标的摘要、当前账号绑定、复核人、稿件和已冻结的过户事实；不选择替代权利，不签发终审、发送或外部发布依据。
+
+**原因**：管理接口的覆盖状态不能回答“这次终审究竟用了哪三条许可”；其中一条撤回之后，就算另有有效申请，也不能让原证据继续生效。另一个边界是 `MarketingCandidateReadClient#check` 与 `ListingRagIdentity#verifyMarketingCandidateCheckContext` 只接受自身签名及适用的房源读权、本人草稿写权；管理端的分项授权不赋予这些权限。保持两者独立，不伪造委托或跳过实时成交事实。
+
+**位置**：`DepartmentPublicationAuthority#verifyLocalGroupFinalEvidence`、`TradeCaseGroupRightSubject`。关联 LR-378/379、营销 3.3；下一步才接独立终审的权威成交核验和正式回执。

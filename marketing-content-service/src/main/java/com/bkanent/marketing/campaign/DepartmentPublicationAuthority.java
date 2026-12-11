@@ -220,6 +220,54 @@ public class DepartmentPublicationAuthority {
                 groupRightsCoverage(proof));
     }
 
+    LocalGroupFinalEvidence verifyLocalGroupFinalEvidence(long accountId, LocalGroupFinalCheck request) {
+        // 未来终审调用方应在自己的写事务内持锁校验；内部方法不能依赖自调用的事务代理。
+        requireDispatchTransaction();
+        if (request == null || !Boolean.TRUE.equals(request.confirmDeidentifiedCombination())) throw invalid();
+        uuid(request.bodyRightId());
+        uuid(request.firstImageRightId());
+        uuid(request.secondImageRightId());
+        var exactIds = List.of(request.bodyRightId(), request.firstImageRightId(), request.secondImageRightId());
+        if (new java.util.HashSet<>(exactIds).size() != 3) throw invalid();
+
+        var proof = lockGroupForRights(accountId, request.expectedBindingVersion(), request.target());
+        long earliestExpiry = Long.MAX_VALUE;
+        // 终审候选必须明确绑定三条确切权利。按正文、首图、次图逐项锁定，不从“覆盖齐备”自动补证。
+        for (int position = 0; position < exactIds.size(); position++) {
+            var expiration = lockExactGroupPart(proof, position, exactIds.get(position));
+            if (expiration == null) throw forbidden();
+            earliestExpiry = Math.min(earliestExpiry, expiration);
+        }
+        requirePermission(Operation.RIGHTS_REVIEW);
+        if (earliestExpiry <= Instant.now().getEpochSecond()) throw forbidden();
+
+        var group = proof.group();
+        var target = proof.target();
+        String digest = AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-final-local:v1",
+                Long.toString(accountId), Long.toString(proof.channel().departmentId()),
+                Long.toString(proof.channel().version()), Long.toString(proof.reviewer()), TRADE_CASE,
+                target.draftId(), Long.toString(target.revision()), target.groupId(), target.groupHash(),
+                target.submissionId(), target.confirmationId(), Long.toString(group.listingId()),
+                group.listingVersion(), group.basisRef(), proof.part(0), exactIds.get(0),
+                proof.part(1), exactIds.get(1), proof.part(2), exactIds.get(2)).getBytes(StandardCharsets.UTF_8));
+        // 仅验证本地冻结证据和现行权利，不代替 Listing 实时核验，也不产生终审号或发布许可。
+        return new LocalGroupFinalEvidence(digest, earliestExpiry, "LOCAL_EVIDENCE_VERIFIED", false);
+    }
+
+    private Long lockExactGroupPart(GroupRightProof proof, int position, String rightId) {
+        return jdbc.query("""
+                SELECT part_hash,expires_epoch FROM marketing_trade_image_group_right
+                WHERE right_id=? AND account_id=? AND binding_version=? AND confirmation_id=?
+                  AND part_position=? AND purpose=? AND revoked_epoch IS NULL FOR UPDATE
+                """, rs -> rs.next() && proof.part(position).equals(rs.getString(1)) ? rs.getLong(2) : null,
+                rightId, proof.channel().accountId(), proof.channel().version(), proof.target().confirmationId(),
+                position, TRADE_CASE);
+    }
+
+    record LocalGroupFinalCheck(long expectedBindingVersion, TradeCaseGroupRightSubject.Target target, String bodyRightId,
+                                String firstImageRightId, String secondImageRightId, Boolean confirmDeidentifiedCombination) { }
+    record LocalGroupFinalEvidence(String evidenceDigest, long earliestExpiry, String status, boolean publishable) { }
+
     private GroupRightsCoverage groupRightsCoverage(GroupRightProof proof) {
         long now = Instant.now().getEpochSecond();
         boolean[] active = new boolean[3];
