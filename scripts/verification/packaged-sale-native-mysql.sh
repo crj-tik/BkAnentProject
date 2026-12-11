@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 仅首版主链的营销库使用原生 MySQL，其余业务库继续用 H2；只启动本轮新建回环实例。
+# 首版主链的营销库和可选房源库使用原生 MySQL，只启动本轮新建回环实例。
 start_sale_mysql() {
     mysql_base="$(realpath "${BK_CUTOVER_MYSQL_BASEDIR:?请提供已验签的 MySQL 目录}")"
     mysql_aio="$(realpath "${BK_CUTOVER_LIBAIO_DIR:?请提供已验签的 libaio 目录}")"
@@ -49,6 +49,21 @@ GRANT SELECT ON bk_marketing.* TO 'bk_sale_reader'@'127.0.0.1';
 SQL
     marketingdb="jdbc:mysql://127.0.0.1:$mysql_port/bk_marketing?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
     printf 'spring:\n  datasource:\n    username: bk_sale_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' "$marketing_pw" > "$w/marketing-db.yaml"
+    if "$native_listing"; then
+        local listing_pw
+        listing_pw="$(openssl rand -hex 32)"
+        listing_read_pw="$(openssl rand -hex 32)"
+        sale_mysql_root <<SQL
+CREATE USER 'bk_sale_listing_app'@'127.0.0.1' IDENTIFIED BY '$listing_pw';
+CREATE USER 'bk_sale_listing_reader'@'127.0.0.1' IDENTIFIED BY '$listing_read_pw';
+GRANT SELECT, INSERT, UPDATE, DELETE ON bk_listing.* TO 'bk_sale_listing_app'@'127.0.0.1';
+GRANT SELECT ON bk_listing.* TO 'bk_sale_listing_reader'@'127.0.0.1';
+SQL
+        # 房源事实须由 API 产生，不允许以预置房源或跨库账号代替。
+        [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_listing.listing_info')" == 0 ]]
+        listingdb="jdbc:mysql://127.0.0.1:$mysql_port/bk_listing?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
+        printf 'spring:\n  datasource:\n    username: bk_sale_listing_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' "$listing_pw" > "$w/listing-db.yaml"
+    fi
 }
 
 sale_mysql_root() {

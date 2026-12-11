@@ -266,3 +266,5 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 `bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-marketing` 复用实际在售 SAVE 至成交入队的入口、服务和断言。沿用 Redis、RocketMQ、JDK 与中文字体要求，另提供已验签的 MySQL 8.4.11 解包目录 `BK_CUTOVER_MYSQL_BASEDIR` 和 `BK_CUTOVER_LIBAIO_DIR`，参见[原生 MySQL 切换演练](listing-marketing-cutover.md#mysql-8411-原生历史库与制品回退)。
 
 本模式只把 Marketing 数据源换成新建的回环 MySQL：从受管清单初始化，不导入原在售稿。应用账号只操作营销库；提交和入队后，先停止应用并重启同一个 MySQL 实例，再由独立只读账号核对原稿、原过户转换、图文用权、终审和回执，Broker 仍按原键只读回一条。Auth、Customer、Listing、Agent 和 Memory 测试库仍用 H2。这不代替旧库升级、目标环境或 Studio 验收，也未接小红书。
+
+`--actual-sale-mq-mysql-listing-marketing` 在同一临时 MySQL 实例并行使用两套隔离数据库：房源服务只写 `bk_listing`，营销服务只写 `bk_marketing`，两个回读账号也分库只读。房源库从空表开始，由同一组实际 API 产生登记、审核、调价、双经纪各自确认、签约和过户。停服并重启 MySQL 后按房源、协作、签约、主位、审批和过户原 ID 检查关联，原价版本轨迹不能被后续转换改变。Auth、Customer、Agent 和 Memory 仍用 H2。

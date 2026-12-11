@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mode="${1:---source-only}"
-[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
 [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
 root="$PWD"
 p="$root/scripts/verification"
 native_marketing=false
-if [[ "$mode" == --actual-sale-mq-mysql-marketing ]]; then
+native_listing=false
+if [[ "$mode" == --actual-sale-mq-mysql-listing-marketing ]]; then native_listing=true; fi
+if [[ "$mode" == --actual-sale-mq-mysql-marketing ]] || "$native_listing"; then
     native_marketing=true
     mode=--actual-sale-mq
     source "$p/packaged-sale-native-mysql.sh"
@@ -117,7 +119,8 @@ if [[ "$mode" != --source-only ]]; then
     python3 "$p/packaged-converted-case-fixture.py" seed "$w" >> "$w/marketing.sql"
 fi
 fi
-schemas=(listing customer)
+schemas=(customer)
+if ! "$native_listing"; then schemas+=(listing); fi
 if ! "$native_marketing"; then schemas+=(marketing); fi
 if "$live_sale"; then prepare_live_sale_databases; schemas+=(agent memory); fi
 for service in "${schemas[@]}"; do
@@ -172,7 +175,8 @@ boot(){
     local mod="$1" config="$2" envdb="$3" http="$4" rpc="$5"; shift 5
     local args=()
     local defaults=(--spring.datasource.username=sa --spring.datasource.password=)
-    if "$native_marketing" && [[ "$config" == marketing ]]; then defaults=(--spring.config.additional-location="file:$w/marketing-db.yaml"); fi
+    # MySQL 配置只由本次临时实例生成，不允许沿用 H2 凭据或现有部署配置。
+    if [[ -s "$w/$config-db.yaml" ]]; then defaults=(--spring.config.additional-location="file:$w/$config-db.yaml"); fi
     while [[ "${1:-}" == -D* ]]; do args+=("$1"); shift; done
     "${java_local[@]}" "${args[@]}" "-Dloader.path=${h2[0]}" \
       -cp "$root/$mod/target/$mod-1.0.0-SNAPSHOT.jar" org.springframework.boot.loader.launch.PropertiesLauncher \
@@ -403,7 +407,8 @@ pids=()
 ledger_java=("${java_local[@]}")
 if "$native_marketing"; then
     restart_sale_mysql >> "$logs/result.log"
-    ledger_java=( "${java_env[@]}" BK_SALE_MYSQL_READ_PW="$marketing_read_pw" "$java_bin" )
+    ledger_java=( "${java_env[@]}" BK_SALE_MYSQL_READ_PW="$marketing_read_pw"
+        BK_SALE_LISTING_MYSQL_READ_PW="${listing_read_pw:-}" "$java_bin" )
 fi
 if "$live_sale"; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" | tee -a "$logs/result.log"

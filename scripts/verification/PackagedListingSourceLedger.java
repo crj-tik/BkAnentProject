@@ -10,7 +10,9 @@ class PackagedListingSourceLedger {
         var approved = report.stream().filter(line -> line.startsWith("LISTING_APPROVED ")).findFirst().orElseThrow().split(" ");
         long id = Long.parseLong(approved[1]);
         String reviewId = approved[3].substring("review=".length());
-        try (var db = DriverManager.getConnection(args[0], "sa", "")) {
+        try (var db = DriverManager.getConnection(args[0],
+                args[0].startsWith("jdbc:mysql:") ? "bk_sale_listing_reader" : "sa",
+                args[0].startsWith("jdbc:mysql:") ? System.getenv("BK_SALE_LISTING_MYSQL_READ_PW") : "")) {
             db.setReadOnly(true);
             exact(db, 1, "SELECT COUNT(*) FROM listing_info");
             // 登记、批准与调价必须指向同一房源，批准回执不能被后续调价改写。
@@ -23,20 +25,29 @@ class PackagedListingSourceLedger {
                       AND r.reviewer_user_id=102 AND r.resulting_version=1 AND r.decision='APPROVE'
                       AND c.operator_user_id=103 AND c.previous_version=1 AND c.resulting_version=2
                     """, id, reviewId, new BigDecimal("9600000.01"));
+            exact(db, 1, """
+                    SELECT COUNT(*) FROM listing_price_record
+                    WHERE listing_id=? AND operator_user_id=103 AND old_price_yuan=? AND new_price_yuan=?
+                    """, id, new BigDecimal("9500000.00"), new BigDecimal("9600000.01"));
             var transfer = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_COMPLETED_CASE_OK ")).findFirst().orElseThrow().split(" ");
             String completion = transfer[1];
+            var confirmed = record(report, "PACKAGED_REAL_DUAL_CONFIRMATIONS_OK ");
+            var signing = record(report, "PACKAGED_REAL_DUAL_REGISTRATION_OK ");
+            var approval = record(report, "PACKAGED_REAL_SIGNING_APPROVAL_OK ");
             exact(db, 1, "SELECT COUNT(*) FROM listing_transfer_completion");
             exact(db, 1, """
                     SELECT COUNT(*) FROM listing_transfer_completion t
                     JOIN listing_transfer_submission e ON t.submission_id=e.submission_id
                     JOIN listing_signing_approval a ON t.approval_id=a.approval_id
+                    JOIN listing_signing_registration q ON t.signing_id=q.signing_id
                     JOIN listing_signing_collaboration_registration r ON t.signing_id=r.signing_id
                     JOIN listing_signing_buyer_confirmation b ON r.collaboration_id=b.collaboration_id
                     JOIN listing_signing_seller_confirmation s ON r.collaboration_id=s.collaboration_id
                     WHERE t.listing_id=? AND t.completion_id=? AND e.signing_id=t.signing_id
+                      AND t.signing_id=? AND q.initial_hold_id=? AND a.approval_id=? AND r.collaboration_id=?
                       AND e.actor_user_id=103 AND t.actor_user_id=107 AND a.actor_user_id=106
                       AND b.buyer_user_id=105 AND s.seller_user_id=103 AND t.evidence_revision=2
-                    """, id, completion);
+                    """, id, completion, signing[1], signing[2], approval[1], confirmed[1]);
         }
         var draft = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_COMPLETED_CASE_DRAFT_OK "))
                 .findFirst().orElseThrow().split(" ");
@@ -65,6 +76,10 @@ class PackagedListingSourceLedger {
                     """, draft[1], Long.toString(id), draft[3], java.util.HexFormat.of().parseHex(draft[2]));
         }
         System.out.println("PACKAGED_LISTING_SOURCE_LEDGER_OK");
+    }
+
+    private static String[] record(java.util.List<String> report, String prefix) {
+        return report.stream().filter(line -> line.startsWith(prefix)).findFirst().orElseThrow().split(" ");
     }
 
     private static void exact(Connection db, int expected, String sql, Object... values) throws Exception {
