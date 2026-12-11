@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mode="${1:---source-only}"
-[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business || "$mode" == --actual-sale-mq-mysql-auth || "$mode" == --actual-sale-mq-mysql-full || "$mode" == --actual-sale-mq-mysql-cold-api ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business || "$mode" == --actual-sale-mq-mysql-auth || "$mode" == --actual-sale-mq-mysql-full || "$mode" == --actual-sale-mq-mysql-cold-api || "$mode" == --actual-sale-mq-mysql-rollback ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
 [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
@@ -13,8 +13,14 @@ native_customer=false
 native_auth=false
 native_internal=false
 cold_api=false
+rollback_api=false
+if [[ "$mode" == --actual-sale-mq-mysql-rollback ]]; then
+    rollback_api=true
+    source "$p/packaged-sale-readonly-rollback.sh"
+    verify_sale_rollback_artifacts
+fi
 if [[ "$mode" == --actual-sale-mq-mysql-cold-api ]]; then cold_api=true; fi
-if [[ "$mode" == --actual-sale-mq-mysql-full ]] || "$cold_api"; then native_internal=true; fi
+if [[ "$mode" == --actual-sale-mq-mysql-full ]] || "$cold_api" || "$rollback_api"; then native_internal=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-auth ]] || "$native_internal"; then native_auth=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-business ]] || "$native_auth"; then native_customer=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-listing-marketing ]] || "$native_customer"; then native_listing=true; fi
@@ -33,12 +39,12 @@ logs="${BK_LISTING_SOURCE_LOGDIR:-$(mktemp -d /tmp/bk-listing-logs.XXXXXXXX)}"
 mkdir -p "$logs" "$w/lib"
 pids=()
 app_names=()
-app_pids=()
+declare -A app_pids=()
 app_stage=
 launch_packaged_app() {
     local name="$1"
     local -n stored="packaged_${name}_argv"
-    "${stored[@]}" > "$logs/$name$app_stage.log" 2>&1 & app_pids+=($!)
+    "${stored[@]}" > "$logs/$name$app_stage.log" 2>&1 & app_pids["$name"]=$!
 }
 register_packaged_app() {
     local name="$1"; shift
@@ -50,10 +56,14 @@ register_packaged_app() {
     launch_packaged_app "$name"
 }
 stop_packaged_apps() {
-    local pid
-    for pid in "${app_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
-    for pid in "${app_pids[@]}"; do wait "$pid" || true; done
-    app_pids=()
+    local name
+    local selected=("$@")
+    if [[ ${#selected[@]} -eq 0 ]]; then selected=("${!app_pids[@]}"); fi
+    for name in "${selected[@]}"; do kill "${app_pids[$name]}" 2>/dev/null || true; done
+    for name in "${selected[@]}"; do
+        wait "${app_pids[$name]}" || true
+        unset 'app_pids[$name]'
+    done
 }
 stop() {
     local pid
@@ -447,6 +457,10 @@ if "$live_sale"; then case_args+=("$agentport" "$w/save-result.json"); fi
 if "$native_customer"; then case_args+=("$w/customer-result.json"); fi
 if "$native_auth"; then case_args+=("$w/auth-result.json" "$authport"); fi
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
+
+if "$rollback_api"; then
+    run_sale_readonly_rollback > >(tee -a "$logs/result.log")
+fi
 
 # 停止实际应用后独立重开临时库，读取原房源和同一笔签约、过户凭据。
 stop_packaged_apps

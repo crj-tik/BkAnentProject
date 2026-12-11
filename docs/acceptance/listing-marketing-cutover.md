@@ -71,3 +71,17 @@ ROCKETMQ_HOME=/path/to/rocketmq-5.3.1 bash scripts/verification/run-marketing-mq
 测试仅证明隔离 Broker 的同步刷盘和正常冷重启可保留消息。丢确认的应用状态仍是「结果待核对」，读到消息不自动写回账本或补投。未验证非正常宕机、应用随 Broker 一起重启、目标 MySQL、Gateway/Studio 或整栈回退。
 
 **回退只读，禁止让旧代码重新投递。** 回退前关闭发布写入口与两个投递模式；新版队列状态只保留，不降级为旧渠道成功或未知外发，不透给旧版界面当作发帖。回到新制品后才按原键查询/恢复，结果未知不重发；配置恢复前仍须在目标环境验证 Gateway、旧前端、整栈重启及启用顺序。
+
+### 同一在售稿到成交稿链路：历史 Marketing 只读回退
+
+准备 `decd95759fc440807716d710626f7c105e17155a` 构建的 Agent 和 Marketing Boot JAR，目录结构保留各模块的 `target/`。使用 `BK_SALE_ROLLBACK_BASELINE` 指向该目录，沿用六库联验的候选包和隔离依赖，运行：
+
+```bash
+bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-rollback
+```
+
+脚本默认校验本次构建记录的两个制品 SHA-256；重新从同一提交构建时，可显式传入本次可信构建记录的 `BK_SALE_ROLLBACK_AGENT_SHA256` 和 `BK_SALE_ROLLBACK_MARKETING_SHA256`。候选包与历史制品不能相同。
+
+同一主链先产生真实入队回执，再仅切换 Agent 和 Marketing，保留另外五个服务进程及相同的 MySQL、Redis、Broker。旧制品账号实际授予且仅授予各自单库的 SELECT；禁用投递和业务调度。**历史 Agent 无法启动**：关闭异步仍会更新任务表，MySQL 在启动时拒绝（KI-376）。这时只从独立只读账本查原 Agent run、会话和在售稿，不向旧版授写权限。历史 Marketing 用真实网关读取原成交稿版本和摘要，校验他人不可读；回切后用候选接口读取原 run 和同一稿。入队回执以原 SQL 台账和 Broker 原键核对，逐阶段对比位点与消息字节摘要；回退或回切期间不调用发布命令。旧 Campaign 的回执查询只读其独立回执表，不是本轮成交 MQ 的回执查询入口。
+
+`PACKAGED_SALE_MARKETING_READONLY_ROLLBACK_AND_AGENT_RESTORED_OK` 仅表示旧 Marketing 和候选回切成功，不表示历史 Agent、目标环境、旧前端或整栈回退通过。

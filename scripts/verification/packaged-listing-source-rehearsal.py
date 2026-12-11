@@ -16,6 +16,7 @@ gateway, listing, customer_rpc = map(int, sys.argv[1:4])
 marketing = int(sys.argv[5])
 live_sale = len(sys.argv) > 9
 cold_api = sys.argv[-1] == "--replay-cold"
+rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-baseline", "--read-restored") else None
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -51,7 +52,7 @@ for _ in range(70):
         request("GET", "/listings/health", port=listing)
         request("GET", "/auth/health")
         request("GET", "/marketing/health", port=marketing)
-        if live_sale:
+        if live_sale and rollback_phase != "--read-baseline":
             request("GET", "/agent/health", port=int(sys.argv[9]))
         if cold_api:
             with socket.create_connection(("127.0.0.1", int(sys.argv[-2])), 1):
@@ -64,6 +65,25 @@ else:
 
 def login(name):
     return request("POST", "/auth/login", {"username": name, "password": password})["accessToken"]
+
+if rollback_phase:
+    original = json.loads(pathlib.Path(sys.argv[10]).read_text())
+    publication = json.loads(pathlib.Path(sys.argv[7]).read_text())
+    owner, foreign = map(login, ("pilot-agent", "pilot-other"))
+    if rollback_phase == "--read-restored":
+        run_path = "/agent/supervisor/marketing-draft-runs/" + original["runId"]
+        reference = {field: original[field] for field in ("contentId", "revision", "contentHash")}
+        assert request("GET", run_path, token=owner)["draft"]["ref"] == reference
+        request("GET", run_path, token=foreign, expected=404)
+    # 回退不重放发布命令：历史 Marketing 用实际 GET 查稿，原入队凭据靠原键和只读台账核验。
+    draft_path = "/marketing/drafts/v2/trade/" + publication["draftId"]
+    trade = request("GET", draft_path + "/revisions/" + str(publication["revision"]), token=owner)
+    assert trade["draftId"] == publication["draftId"] and trade["revision"] == publication["revision"]
+    assert trade["contentDigest"] == publication["tradeDigest"] and trade["saleOrigin"]["contentId"] == original["contentId"]
+    request("GET", draft_path, token=foreign, expected=403)
+    print("PACKAGED_ROLLBACK_BASELINE_MARKETING_API_OK" if rollback_phase == "--read-baseline"
+          else "PACKAGED_ROLLBACK_RESTORED_API_OK", flush=True)
+    raise SystemExit(0)
 
 if cold_api:
     original = json.loads(pathlib.Path(sys.argv[10]).read_text())
@@ -376,6 +396,7 @@ if len(sys.argv) > 6:
         print("PACKAGED_CONVERTED_CASE_ENQUEUE_ACK", receipt["queueMessageKey"], receipt["receiptId"], flush=True)
     pathlib.Path(sys.argv[7]).write_text(json.dumps({**target, "body": body["rightId"], "image": image["rightId"],
         "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
+        "tradeDigest": converted["contentDigest"],
         "queueReceipt": receipt, "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:
