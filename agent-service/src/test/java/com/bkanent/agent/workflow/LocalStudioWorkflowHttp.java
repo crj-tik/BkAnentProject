@@ -91,8 +91,12 @@ final class LocalStudioWorkflowHttp {
                 .content(json.writeValueAsBytes(body)), true);
         if (result.http() != 200) {
             assertThat(result.http()).isEqualTo(409);
+            assertThat(result.message().path("success").asBoolean()).isFalse();
             throw new IllegalStateException(result.message().path("code").textValue());
         }
+        // HTTP 信封只说明命令视图可读取；是否发布必须另查 data.status 和回执。
+        assertThat(result.message().path("success").asBoolean()).isTrue();
+        assertThat(result.cacheControl()).isEqualTo("no-store");
         // Jackson can choose a smaller Java integer type on HTTP decoding; compare the exact JSON command.
         var decoded = json.readTree(json.writeValueAsBytes(input));
         verify(binding).bindSupervisedPublication(ACTOR, 24L, run, SESSION, request, decoded, operation);

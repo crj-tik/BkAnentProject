@@ -14,7 +14,7 @@
 | `RESUME_HUMAN` | Supervisor 校验登录人决策后回转原领域 | 双方检查业务版本、权限、待办、决策名和 `x-humanActions.answersByDecision`，重复提交复用既有结果 |
 | `RESULT / FAILED` | 请求或执行未能产生可用的结构化结果 | 接收端按错误码与恢复方式处理。错误描述只给出允许被当前调用人查看的信息 |
 
-`SUCCEEDED` 表示动作产出了契约要求的记录。房源动作仍需判断数据的 `AVAILABLE` / `UNAVAILABLE`。发布动作仍需判断回执的 `SUCCEEDED` / `FAILED` / `OUTCOME_UNKNOWN`。只有渠道明确成功才显示发布办结。结果未知显示待人工核对。等待领域或人工时不发送工作成功结束事件。服务端保存消息和原任务的关联后，才允许消费回执或恢复。
+`SUCCEEDED` 表示动作产出了契约要求的记录。房源动作仍需判断数据的 `AVAILABLE` / `UNAVAILABLE`。发布动作必须区分冻结计划的模式。首版 MQ 模式只在 Broker 确认并返回 `ENQUEUED` 时显示「发布请求已入队」，不表示小红书已发帖；`PUBLICATION_QUEUE_OUTCOME_UNKNOWN` 仅用原键核对，不能重投。旧直发模式以渠道明确成功作为该目标的外发证据，`OUTCOME_UNKNOWN` 仍须人工核对。等待领域或人工时不发送工作成功结束事件。服务端保存消息和原任务的关联后，才允许消费回执或恢复。
 
 ## 一期动作
 
@@ -23,7 +23,7 @@
 | `listing.snapshot.read` | Listing Agent | 1.0 的 `AVAILABLE` 仅能承载真实在售快照；记录不存在、无权读取或非在售返回 `UNAVAILABLE`，来源不可达走信封 `FAILED`。该结果不是签约审核通过后禁止样板起草的业务决定，见下文字段边界 |
 | `listing.marketing.trade-source.check` | Listing Agent | 独立只读动作，按确切房源、用途、版本和签约／过户依据复核；没有素材、公开用权或发布结果。 |
 | `marketing.draft.create` | 营销 Agent | 保存草稿后发起草稿待办。同任务可能经过改稿、调价选择和换房源。最终结果是已审核 revision |
-| `marketing.publish.prepare` | 营销 Agent | 根据已审内容准备计划并等待人工确认，必要时处理登录。可附 `followUpTaskId`：它只定位原办理人仍有权且尚无投递尝试的升版待办，由营销域锁定原渠道账号和绑定；仍须传同方案较高的确切审核修订，验证新版图和用权。完成实际调用后才返回尝试回执。 |
+| `marketing.publish.prepare` | 营销 Agent | 根据已审内容准备计划并等待人工确认。首版 MQ 不处理登录，旧直发模式必要时才恢复登录。可附 `followUpTaskId`：它只定位原办理人仍有权且尚无投递尝试的升版待办，由营销域锁定原渠道账号和绑定；仍须传同方案较高的确切审核修订，验证新版图和用权。完成实际调用后才返回尝试回执。 |
 | `marketing.publish.mark-not-published` | 营销 Agent | 原确认人或本部门发布管理员提交未刊登结论，返回人工纠正记录 |
 | `marketing.publish.mark-published` | 营销 Agent | 原确认人（`MARK_PUBLISHED`）或有账号范围的本部门发布管理员（`MANAGER_MARK_PUBLISHED`）在新运行提交确切未知尝试的版本、理由和外部发布 ID。Supervisor 返回 `PUBLISHED_VERIFIED` 与 `verification`；不改原运行及未知回执，不授权重发。 |
 | `marketing.publish.republish` | 营销 Agent | 由 `correctionId` 进入重发确认；可显式附同一方案更高、已独立审核的 `approvedDraft`（`contentId/revision/contentHash`），刷新计划不延长旧计划。缺省仍只走有效的原计划。成功产出新尝试回执，`previousAttemptId` 指向原尝试。 |

@@ -75,6 +75,8 @@ public class SupervisedDraftLocalRehearsalTest {
             boolean journey = Boolean.getBoolean("localListingJourney");
             String listing = journey ? "listing-journey" : "listing";
             boolean mq = Boolean.getBoolean("localListingJourneyMq");
+            boolean loseAck = Boolean.getBoolean("localListingJourneyMqLostAck");
+            if (loseAck && !mq) throw new IllegalArgumentException("丢回执联验必须使用隔离 MQ");
             if (mq && !journey) throw new IllegalArgumentException("MQ 联验必须使用同一房源链路");
             String marketing = mq ? "marketing-journey-mq" : journey ? "marketing-journey" : "marketing";
             if (mq) {
@@ -86,6 +88,7 @@ public class SupervisedDraftLocalRehearsalTest {
                 }
                 Files.writeString(processes.directory.resolve("mq-namesrv"), namesrv);
                 Files.writeString(processes.directory.resolve("mq-topic"), topic);
+                if (loseAck) Files.createFile(processes.directory.resolve("mq-drop-ack"));
             }
             processes.provider(listing, "listing-master-service", id);
             processes.provider(marketing, "marketing-content-service", id);
@@ -101,8 +104,9 @@ public class SupervisedDraftLocalRehearsalTest {
                 System.out.println("GENERATED_MARKETING_COPY_EXPLICIT_REVIEW_OK");
             }
             if (mq) {
-                assertThat(processes.log("agent")).contains("LISTING_MARKETING_ROCKETMQ_JOURNEY_OK");
-                System.out.println("LISTING_MARKETING_ROCKETMQ_JOURNEY_OK");
+                String marker = loseAck ? "LISTING_MARKETING_ROCKETMQ_HTTP_UNKNOWN_OK" : "LISTING_MARKETING_ROCKETMQ_JOURNEY_OK";
+                assertThat(processes.log("agent")).contains(marker);
+                System.out.println(marker);
             }
             for (String provider : List.of(listing, marketing)) {
                 assertThat(processes.directory.resolve(provider).resolve("error")).doesNotExist();
@@ -677,6 +681,7 @@ public class SupervisedDraftLocalRehearsalTest {
                                          SupervisedPublicationCoordinator publication, String run, JsonNode plan,
                                          JsonNode draft, ObjectNode click) throws Exception {
             var work = marketing.getParent();
+            boolean loseAck = Files.isRegularFile(work.resolve("mq-drop-ack"));
             var consumer = new DefaultMQPullConsumer("test-listing-mkt-" + java.util.UUID.randomUUID());
             consumer.setNamesrvAddr(Files.readString(work.resolve("mq-namesrv")));
             consumer.setVipChannelEnabled(false);
@@ -690,11 +695,22 @@ public class SupervisedDraftLocalRehearsalTest {
                 // 本轮独占新主题，旧图版确认被拒后、当前计划明确确认前都不能有消息。
                 assertThat(consumer.maxOffset(queue)).isZero();
                 assertThat(plan.at("/plan/deliveryMode").asText()).isEqualTo("ROCKETMQ");
+                assertThat(readPublication(publisher, publication, run)).isEqualTo(plan);
                 var result = publicationCommand(publisher, publication, run, "click", click);
-                assertThat(result.path("status").asText()).isEqualTo("ENQUEUED");
-                assertThat(result.at("/receipt/externalPublishId").isMissingNode()).isTrue();
-                String key = result.at("/receipt/queueMessageKey").asText();
-                assertThat(key).isNotBlank().isEqualTo(result.at("/receipt/attemptId").asText());
+                String key;
+                if (loseAck) {
+                    assertThat(result.path("status").asText()).isEqualTo("QUEUE_OUTCOME_UNKNOWN");
+                    assertThat(result.path("failureCode").asText()).isEqualTo("PUBLICATION_QUEUE_OUTCOME_UNKNOWN");
+                    assertThat(result.has("receipt")).isFalse();
+                    key = result.path("queueMessageKey").asText();
+                } else {
+                    assertThat(result.path("status").asText()).isEqualTo("ENQUEUED");
+                    assertThat(result.at("/receipt/externalPublishId").isMissingNode()).isTrue();
+                    key = result.at("/receipt/queueMessageKey").asText();
+                    assertThat(key).isEqualTo(result.at("/receipt/attemptId").asText());
+                }
+                assertThat(key).isNotBlank();
+                if (loseAck) assertThat(Files.readString(marketing.resolve("discarded-broker-ack-key"))).isEqualTo(key);
                 var reopened = new SupervisedPublicationCoordinator(publishStore, canonical, json, transport, Clock.systemUTC());
                 assertThat(readPublication(publisher, reopened, run)).isEqualTo(result);
                 assertThat(publicationCommand(publisher, reopened, run, "click", click)).isEqualTo(result);
@@ -708,7 +724,8 @@ public class SupervisedDraftLocalRehearsalTest {
                     var body = json.readTree(message.getBody());
                     assertThat(body.path("type").asText()).isEqualTo("MARKETING_PUBLICATION_REQUESTED");
                     assertThat(body.path("messageKey").asText()).isEqualTo(key);
-                    assertThat(body.path("receiptId")).isEqualTo(result.at("/receipt/receiptId"));
+                    assertThat(body.path("receiptId").asText()).isNotBlank();
+                    if (!loseAck) assertThat(body.path("receiptId")).isEqualTo(result.at("/receipt/receiptId"));
                     assertThat(body.path("draft")).isEqualTo(draft.path("ref"));
                     assertThat(body.path("images")).isEqualTo(draft.path("assetRefs"));
                     assertThat(body.path("reviewedImageSha256s")).isEqualTo(json.createArrayNode().add(approvedBytes));
@@ -724,11 +741,11 @@ public class SupervisedDraftLocalRehearsalTest {
                 assertThat(proof.path("attempts").valueStream().toList()).singleElement().satisfies(attempt -> {
                     assertThat(attempt.path("runId").asText()).isEqualTo(run);
                     assertThat(attempt.path("attemptId").asText()).isEqualTo(key);
-                    assertThat(attempt.path("receiptId")).isEqualTo(result.at("/receipt/receiptId"));
-                    assertThat(attempt.path("status").asText()).isEqualTo("ENQUEUED");
+                    assertThat(attempt.path("receiptId")).isEqualTo(json.readTree(pulled.getMsgFoundList().get(0).getBody()).path("receiptId"));
+                    assertThat(attempt.path("status").asText()).isEqualTo(loseAck ? "OUTCOME_UNKNOWN" : "ENQUEUED");
                     assertThat(attempt.path("contentHash")).isEqualTo(draft.at("/ref/contentHash"));
                 });
-                System.out.println("LISTING_MARKETING_ROCKETMQ_JOURNEY_OK");
+                System.out.println(loseAck ? "LISTING_MARKETING_ROCKETMQ_HTTP_UNKNOWN_OK" : "LISTING_MARKETING_ROCKETMQ_JOURNEY_OK");
             } finally {
                 consumer.shutdown();
             }

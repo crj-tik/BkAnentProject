@@ -64,6 +64,16 @@ public class LocalPublicationMqFixture {
                 .execute(jdbc.getDataSource());
         String topic = Files.readString(work.getParent().resolve("mq-topic"));
         if (!topic.matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) throw new IllegalArgumentException("需使用隔离测试主题");
-        return new RocketMqPublicationQueue(approved, artifacts, json, Clock.systemUTC(), topic, producer::send);
+        boolean loseAck = Files.isRegularFile(work.getParent().resolve("mq-drop-ack"));
+        return new RocketMqPublicationQueue(approved, artifacts, json, Clock.systemUTC(), topic, (message, timeout) -> {
+            var accepted = producer.send(message, timeout);
+            // 仅隔离联验：真实 Broker 已收件，在适配器拿到成功回执前模拟响应丢失。
+            if (loseAck && accepted != null && accepted.getSendStatus() == org.apache.rocketmq.client.producer.SendStatus.SEND_OK) {
+                Files.writeString(work.resolve("discarded-broker-ack-key"), message.getKeys(),
+                        java.nio.file.StandardOpenOption.CREATE_NEW);
+                throw new java.net.SocketTimeoutException("隔离联验丢失 Broker 回执");
+            }
+            return accepted;
+        });
     }
 }

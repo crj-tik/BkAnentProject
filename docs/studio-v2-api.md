@@ -274,6 +274,19 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 在原 `POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions` 请求加 `includePendingReviews:true`，额外要求原经办人具备审核权限。默认省略或传 `false` 保持原返回。开启后，每个已保存转换稿条目增加 `pendingReviews` 数组，仅包含当前有效的 `{kind:"TEXT_REVIEW",reviewId}` 或 `{kind:"IMAGE_DEIDENTIFICATION_REVIEW",packetId}`。已有的 `status` 和 `tradeReviewId` 仍是纯文案的兼容字段，不表示当前图文待审。退回、内部确认、换稿或当前图版变动后，从新读取的当前待审数组退出；图文包和历史回执不改。响应不含图片、历史退回原因、许可或可批准凭据。
 
+## Studio 在售营销发布：首版 MQ 响应
+
+`POST /agent/supervisor/marketing-publication-runs/{runId}/commands` 确认、`GET /agent/supervisor/marketing-publication-runs/{runId}` 查询同一任务。外层 HTTP 200 / `success:true` 表示任务视图读取成功，不能直接当作入队。前端按 `data.status` 判定：
+
+| 状态 | 含义与行为 |
+| --- | --- |
+| `WAITING_CONFIRMATION` | 尚未发送；显示人工确认，不展示发布成功。 |
+| `ENQUEUED` | Broker 已确认；显示「发布请求已入队」，可保存 `data.receipt.receiptId` 和 `data.receipt.queueMessageKey`。没有外部帖子 ID。 |
+| `QUEUE_OUTCOME_UNKNOWN` | 不能认定入队成功或未入队；显示「结果待核对」，按 `data.queueMessageKey` 查原尝试，不能换号或自动重发。 |
+| `FAILED` | 未达到发布成功条件；按 `data.failureCode` 解释，不显示成功。 |
+
+成交案例直接发布接口使用下节所列 HTTP 语义，不与 Studio 任务视图混用。
+
 ## 成交案例终审后的首版发布入队
 
 `POST /marketing/publication/channels/{accountId}/trade-cases/enqueue` 接收当前经办人明确确认的 `{requestId,confirmFirstSend:true,expectedBindingVersion,decisionId,target:{draftId,packetId,revision,previewSha256}}`。不传正文、图片、房源、过户材料、许可或渠道结果。准备回执只验证资格，并不发送；在售旧稿批准也不适用。案例使用其独立终审和两份现行许可；缺可信核验适配器时返回 503，不调用队列。

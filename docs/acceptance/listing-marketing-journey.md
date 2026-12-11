@@ -51,6 +51,8 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test \
 
 旧图计划被拒、正式确认前主题仍为空；新计划确认返回 `ENQUEUED`，随后用原键从代理读回一条消息。核对发布回执、营销尝试、消息键、计划摘要、确切已审稿及图版一致，原请求重放和另外请求键的重复点击不新增消息。Studio 后端通过 HTTP 读回原回执；未向小红书发送、登录或扫码。旧模拟渠道流程只做兼容回归，不是首版发布条件。
 
+同一联验可使用另一个全新、空的测试主题，加 `-DlocalListingJourneyMqLostAck=true` 验证 Broker 确认已被测试夹具丢弃：POST 与 GET 只能返回 `QUEUE_OUTCOME_UNKNOWN`，保留原消息键，不返回成功回执。按同一键在代理读回一条消息；精确重放保持未知，换请求键的旧点击也不产生新消息。测试标记 `LISTING_MARKETING_ROCKETMQ_HTTP_UNKNOWN_OK`。HTTP 200 只能说明收到任务视图。
+
 以上联验不覆盖 Studio 浏览器、实际网关及目标部署；5.1 仍待前端和目标环境核验。Studio 文案应把 `ENQUEUED` 显示为「发布请求已入队」，不显示为「小红书已发帖」。
 
 ## Studio 待补验：原目标跟版
