@@ -1,6 +1,7 @@
 package com.bkanent.marketing.campaign;
 
 import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
+import com.bkanent.common.authz.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -366,7 +367,7 @@ class DepartmentPublicationWorkflowTest {
     }
 
     @Test
-    void mqAckCompletesTheOriginalConfirmationWithoutCallingLoginOrPretendingExternalPublication() {
+    void mqAckCompletesTheOriginalConfirmationWithoutCallingLoginOrPretendingExternalPublication() throws Exception {
         applyMqMigration();
         var producer = mock(VerifiedPublicationPort.Queue.class);
         configureApprovedContent(producer);
@@ -387,13 +388,18 @@ class DepartmentPublicationWorkflowTest {
         assertThat(jdbc.queryForList("SELECT platform FROM marketing_publication_delivery_attempt", String.class))
                 .containsExactly(VerifiedPublicationPort.Queue.LEDGER_PLATFORM);
         assertThat(new PublicationRightsDispositionLedger(jdbc).findExactUse(result.at("/payload/attemptId").asText(), IMAGE)).isEmpty();
+        when(authority.require(7, DepartmentPublicationAuthority.Operation.PUBLISH)).thenReturn(channel);
+        try (var scope = queueInventoryScope()) {
+            assertThat(new PublicationVerificationQuery(new PublicationTargetHistory(jdbc), authority)
+                    .unresolvedQueue(7, "", 10).items()).isEmpty();
+        }
         verify(producer, times(1)).enqueue(any(), any(), any());
         verify(producer, never()).login(any());
         verify(producer, never()).loginReference(any(), anyLong(), anyLong());
     }
 
     @Test
-    void mqUnknownRejectsSuccessAndReplaysOriginalFailureWithoutSendingAgain() {
+    void mqUnknownRejectsSuccessAndReplaysOriginalFailureWithoutSendingAgain() throws Exception {
         applyMqMigration();
         var producer = mock(VerifiedPublicationPort.Queue.class);
         configureApprovedContent(producer);
@@ -407,6 +413,36 @@ class DepartmentPublicationWorkflowTest {
         assertThat(send(command)).isEqualTo(failed);
         assertThat(jdbc.queryForList("SELECT status FROM marketing_publication_delivery_attempt", String.class))
                 .containsExactly("OUTCOME_UNKNOWN");
+        when(authority.require(7, DepartmentPublicationAuthority.Operation.PUBLISH)).thenReturn(channel);
+        var inventory = new PublicationVerificationQuery(new PublicationTargetHistory(jdbc), authority);
+        var stored = jdbc.queryForMap("SELECT * FROM marketing_publication_delivery_attempt");
+        try (var scope = queueInventoryScope()) {
+            var page = inventory.unresolvedQueue(7, "", 1);
+            assertThat(page.items()).hasSize(1);
+            var item = page.items().get(0);
+            assertThat(item.queueMessageKey()).isEqualTo(stored.get("ATTEMPT_ID"));
+            assertThat(item.receiptId()).isEqualTo(stored.get("RECEIPT_ID"));
+            assertThat(item.planId()).isEqualTo(stored.get("PLAN_ID"));
+            assertThat(item.attemptVersion()).isEqualTo(3);
+            assertThat(item.status()).isEqualTo("QUEUE_OUTCOME_UNKNOWN");
+            assertThat(inventory.unresolvedQueue(7, "", 1)).isEqualTo(page);
+            assertThat(jdbc.queryForMap("SELECT * FROM marketing_publication_delivery_attempt")).isEqualTo(stored);
+
+            // 合成崩溃后遗留占用；只读接口不能调用清理器将同一尝试写成新版本。
+            jdbc.update("""
+                    UPDATE marketing_publication_delivery_attempt SET status='CLAIMED',attempt_version=2,
+                      lease_token='fixture-expired',lease_expires_at=?,recorded_at=NULL
+                    """, java.sql.Timestamp.from(Instant.now().minusSeconds(60)));
+            var expired = inventory.unresolvedQueue(7, "", 1).items().get(0);
+            assertThat(expired.queueMessageKey()).isEqualTo(item.queueMessageKey());
+            assertThat(expired.attemptVersion()).isEqualTo(2);
+            assertThat(expired.status()).isEqualTo("QUEUE_OUTCOME_UNKNOWN");
+            assertThat(jdbc.queryForObject("SELECT status FROM marketing_publication_delivery_attempt", String.class))
+                    .isEqualTo("CLAIMED");
+            jdbc.update("UPDATE marketing_publication_delivery_attempt SET lease_expires_at=?",
+                    java.sql.Timestamp.from(Instant.now().plusSeconds(60)));
+            assertThat(inventory.unresolvedQueue(7, "", 1).items()).isEmpty();
+        }
         verify(producer, times(1)).enqueue(any(), any(), any());
     }
 
@@ -462,6 +498,28 @@ class DepartmentPublicationWorkflowTest {
             consumer.shutdown();
             producer.shutdown();
         }
+    }
+
+    private static AuthzRequestScope.Scope queueInventoryScope() throws Exception {
+        var key = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        long now = Instant.now().getEpochSecond();
+        String audience = "marketing-content-service";
+        String keyId = "queue-inventory-test";
+        String actor = "42";
+        String nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        var operations = List.of(CampaignAuthorizationService.PLAN_CONFIRM);
+        var identities = Map.of(AuthzContract.DEPARTMENT_IDENTITY, 8L);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false,
+                AuthzOperationPolicy.requiredPermissions(operations), null, identities, AuthzContract.ALGORITHM, keyId, null),
+                key.getPrivate());
+        var hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, hash,
+                AuthzOperationPolicy.contextOperations(operations), audience, "fixture-read", null, null, HASH, HASH,
+                nonce, now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, keyId, null), key.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE, hash,
+                now, now + 30, nonce, AuthzContract.ALGORITHM, keyId, null), key.getPrivate());
+        return AuthzRequestScope.verifyAndOpenForwarded(new AuthzResponse(snapshot, context, freshness),
+                audience, Map.of(keyId, key.getPublic()), Instant.now());
     }
 
     private void configureQueue(VerifiedPublicationPort.Queue producer) {

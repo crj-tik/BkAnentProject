@@ -54,6 +54,24 @@ class PublicationTargetHistory {
                 actor, department, account, binding, after, limit);
     }
 
+    List<QueueUnresolved> unresolvedQueue(long actor, long department, long account, long binding, String after, int limit) {
+        // Broker 键是持久尝试号。占用过期只在盘点中标未知，不补写状态并且不借旧渠道核对结果推断未发。
+        return jdbc.query("""
+                SELECT a.attempt_id,a.receipt_id,a.attempt_version,a.plan_id,a.plan_version,a.content_id,a.content_revision
+                FROM marketing_publication_delivery_attempt a
+                WHERE a.actor_user_id=? AND a.department_id=? AND a.account_id=? AND a.binding_version=?
+                  AND a.platform=? AND a.attempt_id>?
+                  AND (a.status='OUTCOME_UNKNOWN' AND a.recorded_at IS NOT NULL
+                       OR a.status='CLAIMED' AND a.lease_expires_at<=CURRENT_TIMESTAMP(6))
+                ORDER BY a.attempt_id LIMIT ?
+                """, (rs, row) -> new QueueUnresolved(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getString(4),
+                rs.getLong(5), rs.getString(6), rs.getLong(7)), actor, department, account, binding,
+                VerifiedPublicationPort.Queue.LEDGER_PLATFORM, after, limit);
+    }
+
+    record QueueUnresolved(String attemptId, String receiptId, long attemptVersion, String planId,
+                           long planVersion, String contentId, long contentRevision) { }
+
     List<UnlinkedCorrection> unlinkedNotPublished(long actor, long department, long account, long binding,
                                                  String after, int limit) {
         // 与实际投递按同稿、渠道、账号跨版本查历史；其他经办人的结果只用于排除，不对外返回。

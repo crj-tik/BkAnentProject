@@ -3,6 +3,7 @@ package com.bkanent.marketing.campaign;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -43,6 +44,28 @@ public class PublicationVerificationQuery {
                 row.contentRevision(), row.correctedAt(), "NOT_PUBLISHED")).toList();
         return new CorrectedPage(page, rows.size() > limit ? page.get(page.size() - 1).correctionId() : null);
     }
+
+    // 仅内部盘点；不能充当正式交接清单、准许补投或签发核实结论。
+    QueuePage unresolvedQueue(long accountId, String after, int limit) {
+        var scope = scope(accountId, after, limit);
+        try {
+            var channel = scope.channel();
+            var rows = history.unresolvedQueue(scope.actor(), scope.department(), channel.accountId(),
+                    channel.version(), after, limit + 1);
+            if (!scope.equals(scope(accountId, after, limit))) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            var items = rows.stream().limit(limit).map(row -> new QueueItem(row.attemptId(), row.receiptId(),
+                    row.attemptVersion(), row.planId(), row.planVersion(), row.contentId(), row.contentRevision(),
+                    "QUEUE_OUTCOME_UNKNOWN")).toList();
+            return new QueuePage(items, rows.size() > limit ? rows.get(limit - 1).attemptId() : null);
+        } catch (DataAccessException unavailable) {
+            // 台账获取失败必须显式失败，不能被上游当作没有未结项。
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    record QueueItem(String queueMessageKey, String receiptId, long attemptVersion, String planId,
+                     long planVersion, String contentId, long contentRevision, String status) { }
+    record QueuePage(List<QueueItem> items, String nextAfter) { }
 
     private ReadScope scope(long accountId, String after, int limit) {
         AuthzRequestScope.requireOperation(PLAN_CONFIRM);

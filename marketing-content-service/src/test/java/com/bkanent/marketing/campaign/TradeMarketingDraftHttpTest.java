@@ -97,6 +97,7 @@ class TradeMarketingDraftHttpTest {
     private static final List<String> PUBLISH = List.of(CampaignAuthorizationService.PLAN_CONFIRM);
     private org.springframework.transaction.support.TransactionTemplate caseTransactions;
     private CasePublicationQueueWorkflow.RightsVerifier registeredCaseRights;
+    private PublicationVerificationQuery publicationInventory;
 
 
     private final org.springframework.beans.factory.support.StaticListableBeanFactory caseProbes =
@@ -147,6 +148,7 @@ class TradeMarketingDraftHttpTest {
         rightsProxy.addAdvice(new org.springframework.transaction.interceptor.TransactionInterceptor(manager,
                 new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()));
         var publication = (DepartmentPublicationAuthority) rightsProxy.getProxy();
+        publicationInventory = new PublicationVerificationQuery(new PublicationTargetHistory(jdbc), publication);
         registeredCaseRights = new RocketMqPublicationConfiguration().registeredCaseRightsVerifier(publication);
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
                 imageService, findingService, json),
@@ -1947,8 +1949,56 @@ class TradeMarketingDraftHttpTest {
             previous = view;
         }
         casePreparation(CASE_MQ, command.deepCopy().put("requestId", "attempt-to-bypass"), owner, 409);
+        var rowsBefore = jdbc.queryForList("SELECT * FROM marketing_publication_delivery_attempt");
+        try (var scope = caseInventoryScope(owner, DEPARTMENT)) {
+            var page = publicationInventory.unresolvedQueue(7, "", 10);
+            assertEquals(1, page.items().size());
+            var item = page.items().get(0);
+            assertEquals(previous.at("/data/queueMessageKey").asText(), item.queueMessageKey());
+            assertEquals(previous.at("/data/receiptId").asText(), item.receiptId());
+            assertEquals(command.path("decisionId").asText(), item.planId());
+            assertEquals(command.at("/target/draftId").asText(), item.contentId());
+            assertEquals("QUEUE_OUTCOME_UNKNOWN", item.status());
+            assertTrue(publicationInventory.unresolvedQueue(7, item.queueMessageKey(), 10).items().isEmpty());
+            assertTrue(publicationInventory.unresolvedQueue(8, "", 10).items().isEmpty());
+        }
+        try (var scope = caseInventoryScope(owner, DEPARTMENT + 1)) {
+            assertThrows(AuthzException.class, () -> publicationInventory.unresolvedQueue(7, "", 10));
+        }
+        // 同部门有独立发布权限，也不能读他人的未知尝试。
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (7,777,'PUBLISH',1,1,1)
+                """);
+        try (var scope = caseInventoryScope("777", DEPARTMENT)) {
+            assertTrue(publicationInventory.unresolvedQueue(7, "", 10).items().isEmpty());
+        }
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=7");
+        jdbc.update("""
+                UPDATE marketing_department_channel_grant SET binding_version=2
+                WHERE account_id=7 AND actor_user_id=? AND operation='PUBLISH'
+                """, Long.parseLong(owner));
+        try (var scope = caseInventoryScope(owner, DEPARTMENT)) {
+            assertTrue(publicationInventory.unresolvedQueue(7, "", 10).items().isEmpty());
+        }
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=1 WHERE account_id=7");
+        jdbc.update("""
+                UPDATE marketing_department_channel_grant SET binding_version=1
+                WHERE account_id=7 AND actor_user_id=? AND operation='PUBLISH'
+                """, Long.parseLong(owner));
+        assertEquals(rowsBefore, jdbc.queryForList("SELECT * FROM marketing_publication_delivery_attempt"));
         assertEquals(1, invocations.get());
         assertEquals("OUTCOME_UNKNOWN", jdbc.queryForObject("SELECT status FROM marketing_publication_delivery_attempt", String.class));
+    }
+
+    private AuthzRequestScope.Scope caseInventoryScope(String actor, long department) {
+        final String path = "/marketing/_fixture/internal-queue-inventory";
+        var request = caseSigned(HttpMethod.GET, path, "", actor, PUBLISH, department)
+                .buildRequest(new org.springframework.mock.web.MockServletContext());
+        var binding = AuthzWireCodec.decodeBinding(request.getHeader(AuthzTransportHeaders.REQUEST_BINDING_HEADER));
+        var response = AuthzWireCodec.decodeResponse(request.getHeader(AuthzTransportHeaders.RESPONSE_HEADER));
+        return AuthzRequestScope.verifyAndOpen(response, binding, TOKEN, "marketing-content-service", "GET",
+                path, null, new byte[0], Map.of("issuer", authority.getPublic()), Instant.now());
     }
 
     private void checkCaseMq(com.fasterxml.jackson.databind.node.ObjectNode first, String owner, TradeGateway gateway) throws Exception {
