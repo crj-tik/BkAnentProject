@@ -324,3 +324,7 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 `DraftImageLibraryTest#publishedLineageTraversesEachParentAndOnlyItsActualDescendantsLoseUse` 走签名 HTTP 创作、发布和撤回，复用同根两条授权链。对依赖链中的孙级成品使用同一 UUID、版和摘要，以合成的独立用权与成功回执，在真实站内展示台账登记两个目标。创作许可撤回后原通知只按其成品和实际创作者进入待发，不代替营销失权：超过创作许可撤回三天，两个展示仍可读。另撤其中一个目标的最后一份营销许可，其三天期限才起算；未满时仍展示，到期只隐藏该目标且保留历史。重复处置无改写，另一目标的确切图与两份原发布回执不变。
 
 本项验证隔离 H2 的站内台账与真实展示查询方法，通知沿用隔离签名回归。营销用权与发布回执为合成输入，不代表已接入衍生图营销选材、生产展示或外部渠道。
+
+### 4.10 根许可重授后以新父成品再创作
+
+运行 `DraftImageLibraryTest#ancestorRenewalPermitsOnlyNewParentLineageAndKeepsOldDraftAndNotices`。隔离签名 HTTP 先建旧父成品和两个孙级作品（一个未发私稿、一个已发布），撤回根许可后只为两件旧成品排队。根作者重新批准并不恢复旧父；误把旧发布回执指向新父、用新许可搭旧父、以原私稿原地换父，均拒绝。父作者先发布新的独立成品，再对准确父版本另授同用途；孙级作者才可新建本人稿并显式发布。旧撤回重放返回同一事件，通知扫描回卷仍只保留原两条，原成品回执不变，旧私稿仍仅本人可读。此处复用原有业务入口，不自动恢复、不启动真实通知或外部发布。

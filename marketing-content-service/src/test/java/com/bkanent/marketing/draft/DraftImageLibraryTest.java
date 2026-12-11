@@ -1169,6 +1169,112 @@ class DraftImageLibraryTest {
         assertThat(count("marketing_root_derivative_publication")).isOne();
     }
 
+    @Test
+    void ancestorRenewalPermitsOnlyNewParentLineageAndKeepsOldDraftAndNotices() throws Exception {
+        String applications = "/marketing/draft-images/derivative-applications";
+        String drafts = "/marketing/draft-images/derivative-drafts";
+        String publications = "/marketing/draft-images/derivative-publications";
+        long grandchildAuthor = 9L;
+        String use = "门店培训";
+        String rootId = first.imageUuid().toString();
+        publish(BASE + "/" + rootId, first, OWNER).andExpect(status().isOk());
+        scope(BASE + "/" + rootId, "STORE", OWNER, STORE).andExpect(status().isOk());
+        var rootSource = json.createObjectNode().put("sourceImageUuid", rootId).put("requestedUse", use);
+        var approve = json.createObjectNode().put("decision", "APPROVE");
+        String originalRootGrant = directGrant(applications, "ancestor-original", MEMBER, rootSource, approve);
+        byte[] oldParentBytes = png(0x114488);
+        String oldParentId = responseText(derivativeCreate(drafts, "original-parent", MEMBER, first,
+                originalRootGrant, use, oldParentBytes), "/data/image/imageUuid");
+        var oldParent = new ImageRef(UUID.fromString(oldParentId), 1, hash(oldParentBytes));
+        String oldParentReceipt = publishDerivative(publications, MEMBER, oldParent, "旧父成品");
+        var oldSource = json.createObjectNode().put("sourceImageUuid", oldParentId).put("sourcePublicationRef", oldParentReceipt)
+                .put("requestedUse", use);
+        String oldApplication = responseText(derivativePut(applications + "/requests/original-child", grandchildAuthor,
+                STORE, oldSource), "/data/applicationId");
+        String oldGrant = responseText(derivativePut(applications + "/" + oldApplication + "/decision", MEMBER,
+                STORE, approve).andExpect(jsonPath("$.data.grant.upstreamGrants[0].grantId").value(originalRootGrant)),
+                "/data/grant/grantId");
+        byte[] oldCopy = png(0x003399);
+        String oldPrivate = responseText(derivativeCreate(drafts, "old-private", grandchildAuthor, oldParent, oldGrant, use, oldCopy),
+                "/data/image/imageUuid");
+        String oldChildId = responseText(derivativeCreate(drafts, "old-published", grandchildAuthor, oldParent, oldGrant, use, oldCopy),
+                "/data/image/imageUuid");
+        var oldChild = new ImageRef(UUID.fromString(oldChildId), 1, hash(oldCopy));
+        String oldChildReceipt = publishDerivative(publications, grandchildAuthor, oldChild, "旧孙级成品");
+
+        String revoke = applications + "/grants/" + originalRootGrant + "/revocation";
+        String event = responseText(call("PUT", revoke, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY),
+                "/data/revocationRef");
+        drainNoticeQueue(noticeQueue());
+        assertThat(jdbc.queryForList("SELECT publication_id FROM marketing_derivative_notice_pending WHERE revocation_id=?",
+                String.class, event)).containsExactlyInAnyOrder(oldParentReceipt, oldChildReceipt);
+
+        String newRootGrant = directGrant(applications, "ancestor-renewed", MEMBER, rootSource, approve);
+        assertThat(newRootGrant).isNotEqualTo(originalRootGrant);
+        derivativeCreate(drafts, "old-edge-still-revoked", grandchildAuthor, oldParent, oldGrant, use, oldCopy)
+                .andExpect(status().isForbidden());
+        derivativePut(applications + "/requests/old-parent-still-revoked", grandchildAuthor, STORE, oldSource)
+                .andExpect(status().isForbidden());
+        get(applications + "/" + oldApplication, grandchildAuthor, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.effective").value(false));
+
+        // 重授仅开启新的明确创作链；新父成品必须先由父作者实际发布。
+        byte[] newParentBytes = png(0x665599);
+        String newParentId = responseText(derivativeCreate(drafts, "renewed-parent", MEMBER, first,
+                newRootGrant, use, newParentBytes), "/data/image/imageUuid");
+        var newParent = new ImageRef(UUID.fromString(newParentId), 1, hash(newParentBytes));
+        var newSource = json.createObjectNode().put("sourceImageUuid", newParentId).put("sourcePublicationRef", oldParentReceipt)
+                .put("requestedUse", use);
+        derivativePut(applications + "/requests/old-receipt-new-parent", grandchildAuthor, STORE, newSource)
+                .andExpect(status().isForbidden());
+        String newParentReceipt = publishDerivative(publications, MEMBER, newParent, "新父成品");
+        newSource.put("sourcePublicationRef", newParentReceipt);
+        String newApplication = responseText(derivativePut(applications + "/requests/renewed-child", grandchildAuthor, STORE, newSource),
+                "/data/applicationId");
+        derivativePut(applications + "/" + newApplication + "/decision", OWNER, STORE, approve).andExpect(status().isForbidden());
+        String newGrant = responseText(derivativePut(applications + "/" + newApplication + "/decision", MEMBER, STORE, approve)
+                .andExpect(jsonPath("$.data.grant.upstreamGrants[0].grantId").value(newRootGrant)), "/data/grant/grantId");
+        assertThat(newGrant).isNotEqualTo(oldGrant);
+        restoreDraft(drafts, oldPrivate, "no-reparenting-in-place", grandchildAuthor, newGrant).andExpect(status().isForbidden());
+        derivativeCreate(drafts, "old-grant-new-parent", grandchildAuthor, newParent, oldGrant, use, oldCopy)
+                .andExpect(status().isForbidden());
+        derivativeCreate(drafts, "new-grant-old-parent", grandchildAuthor, oldParent, newGrant, use, oldCopy)
+                .andExpect(status().isForbidden());
+        assertThat(count("marketing_root_derivative_publication")).isEqualTo(3);
+
+        byte[] newCopy = png(0x779944);
+        String newChildId = responseText(derivativeCreate(drafts, "renewed-child", grandchildAuthor, newParent, newGrant, use, newCopy)
+                .andExpect(jsonPath("$.data.sourceImage.imageUuid").value(newParentId))
+                .andExpect(jsonPath("$.data.sourceImage.contentHash").value(newParent.contentHash())), "/data/image/imageUuid");
+        assertThat(newChildId).isNotIn(oldPrivate, oldChildId);
+        assertThat(responseText(call("PUT", revoke, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY),
+                "/data/revocationRef")).isEqualTo(event);
+        assertThat(responseText(derivativeCreate(drafts, "renewed-child", grandchildAuthor, newParent, newGrant, use, newCopy),
+                "/data/image/imageUuid")).isEqualTo(newChildId);
+        get(applications + "/" + newApplication, grandchildAuthor, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.effective").value(true));
+        var newChild = new ImageRef(UUID.fromString(newChildId), 1, hash(newCopy));
+        assertThat(publishDerivative(publications, grandchildAuthor, newChild, "新孙级成品")).isNotEqualTo(oldChildReceipt);
+        call("GET", drafts + "/" + oldPrivate + "/image", grandchildAuthor,
+                STORE, List.of(WRITE), MediaType.IMAGE_PNG, EMPTY).andExpect(status().isOk()).andExpect(content().bytes(oldCopy));
+        get(drafts + "/" + oldPrivate, OWNER, STORE).andExpect(status().isNotFound());
+        get(publications + "/sources/" + oldParentId, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].publishedPreviewRef").value(oldChildReceipt));
+        jdbc.update("UPDATE marketing_derivative_notice_checkpoint SET after_image_uuid=NULL,completed=FALSE WHERE revocation_id=?", event);
+        drainNoticeQueue(noticeQueue());
+        assertThat(jdbc.queryForList("SELECT publication_id FROM marketing_derivative_notice_pending", String.class))
+                .containsExactlyInAnyOrder(oldParentReceipt, oldChildReceipt);
+        assertThat(count("marketing_derivative_root_revocation")).isOne();
+        assertThat(count("marketing_derivative_draft_restoration")).isZero();
+        assertThat(count("marketing_root_derivative_draft")).isEqualTo(5);
+        assertThat(count("marketing_root_derivative_publication")).isEqualTo(4);
+    }
+
+    private String publishDerivative(String path, long owner, ImageRef image, String title) throws Exception {
+        return responseText(derivativePut(path + "/" + image.imageUuid(), owner, STORE, json.createObjectNode()
+                .put("version", image.version()).put("contentHash", image.contentHash()).put("title", title)), "/data/publishedPreviewRef");
+    }
+
     private String directGrant(String base, String name, long requester, com.fasterxml.jackson.databind.JsonNode application,
                                com.fasterxml.jackson.databind.JsonNode approval) throws Exception {
         String id = responseText(derivativePut(base + "/requests/" + name, requester, STORE, application), "/data/applicationId");
