@@ -295,7 +295,7 @@ public class CaseFirstSendWorkflow {
         }
     }
 
-    private static void requireCurrentVerification(CaseDispatchIdentity candidate, Verification verdict) {
+    static void requireCurrentVerification(CaseDispatchIdentity candidate, Verification verdict) {
         if (verdict == null || !candidate.equals(verdict.candidate()) || !verdict.bodyAllowed() || !verdict.imageAllowed()
                 || !currentEvidence(verdict.checkedAtEpochSecond(), verdict.expiresAtEpochSecond())) throw forbidden();
     }

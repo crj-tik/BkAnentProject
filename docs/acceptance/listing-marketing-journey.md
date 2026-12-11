@@ -209,3 +209,7 @@ mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecified
 启动隔离 RocketMQ 5.3.1，并预建读写各一队列的 `bk-marketing-publication-it-*` 测试主题，再以回环地址与测试主题运行 `PUBLICATION_MQ_TEST_TOPIC=… PUBLICATION_MQ_TEST_NAMESRV=127.0.0.1:19876 bash scripts/verification/run-marketing-publication-mq-rehearsal.sh`。受控环境之外不得运行。
 
 联验使用跨进程真实签名 HTTPS/A2A、实际部门授权与批准账本、合成图文审核产物和实际 RocketMQ。确认前读不到消息；确认后返回 `ENQUEUED`，从代理读取同一键、计划摘要和确切审核引用，精确重放和刷新不再次投递。另验结果不明不得返回业务成功，不触发旧渠道登录、扫码或发送。现有 Studio HTTP 保持返回任务视图，调用者要读取业务状态，不把 HTTP 200 解释为入队。此项不是同一房源全链路、真实外发、Studio 浏览器或目标环境验收。
+
+### 3.3 成交案例终审 → RocketMQ
+
+以前置的同一房源签约、独立过户办结与案例图文工作为来源，复用实际 Gateway 签名、内部去识别、逐项用权、独立终审和明确确认。可设置 `PUBLICATION_CASE_MQ_TEST_TOPIC=bk-marketing-publication-it-your-unique-suffix` 和 `PUBLICATION_CASE_MQ_TEST_NAMESRV=127.0.0.1:19876` 运行 `scripts/verification/run-trade-marketing-rehearsal.sh`；必须是独占的空回环测试主题。成功以 `COMPLETED_CASE_ROCKETMQ_ACK_READBACK_OK` 为准。回读消息必须匹配原消息键、回执、终审 ID、冻结图文包与图版，不含过户材料或客户资料。缺少核验、核验失败、撤权、过期、错账号和错包不发；回执未知使用定向模拟，不换键或重发。核验提供方使用测试证据，实际 Broker 与后端业务流程已分开验证；不是生产用权适配器、Studio 浏览器或小红书验收。

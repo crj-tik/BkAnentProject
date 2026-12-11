@@ -71,7 +71,36 @@ final class RocketMqPublicationQueue implements VerifiedPublicationPort.Queue {
                 .put("approvalId", content.approvedDraft().path("approvalId").textValue());
         request.set("draft", content.approvedDraft().at("/draft/ref"));
         request.set("images", content.approvedDraft().at("/draft/assetRefs"));
-        var message = new Message(topic, "PUBLICATION_REQUESTED", attempt.attemptId(), request.toString().getBytes(StandardCharsets.UTF_8));
+        return send(request, "PUBLICATION_REQUESTED", attempt.attemptId(), deadline);
+    }
+
+    VerifiedPublicationPort.DeliveryStatus enqueueCase(DepartmentPublicationDeliveryLedger.Attempt attempt,
+            DepartmentPublicationAuthority.CaseQueueTarget target, Instant deadline) {
+        var facts = attempt.facts();
+        var identity = target.identity();
+        if (!LEDGER_PLATFORM.equals(facts.platform()) || attempt.status() != DepartmentPublicationDeliveryLedger.Status.CLAIMED
+                || !identity.decisionId().equals(facts.planId()) || !identity.frozenHash().equals(facts.contentHash())
+                || !identity.draftId().equals(facts.contentId()) || facts.contentRevision() != target.revision()
+                || facts.accountId() != identity.accountId() || facts.bindingVersion() != identity.bindingVersion()
+                || facts.departmentId() != target.department() || facts.actorUserId() != identity.owner()) {
+            return VerifiedPublicationPort.DeliveryStatus.FAILED;
+        }
+        // 仅给后续消费者确切终审和冻结产物引用，不包含客户、过户依据、地址、文案、图字节或凭据。
+        var request = json.createObjectNode().put("schemaVersion", 1).put("type", "MARKETING_CASE_PUBLICATION_REQUESTED")
+                .put("messageKey", attempt.attemptId()).put("receiptId", attempt.receiptId())
+                .put("departmentId", Long.toString(facts.departmentId())).put("accountId", Long.toString(facts.accountId()))
+                .put("bindingVersion", facts.bindingVersion()).put("approvalId", identity.decisionId())
+                .put("snapshotHash", facts.snapshotHash());
+        request.putObject("caseRef").put("draftId", identity.draftId()).put("revision", target.revision())
+                .put("packetId", target.packetId()).put("frozenHash", identity.frozenHash())
+                .put("previewSha256", target.previewSha256());
+        request.putObject("image").put("assetId", target.imageUuid()).put("version", target.imageVersion())
+                .put("contentHash", target.imageHash());
+        return send(request, "CASE_PUBLICATION_REQUESTED", attempt.attemptId(), deadline);
+    }
+
+    private VerifiedPublicationPort.DeliveryStatus send(JsonNode request, String tag, String key, Instant deadline) {
+        var message = new Message(topic, tag, key, request.toString().getBytes(StandardCharsets.UTF_8));
         long budget = Math.min(3000, Duration.between(clock.instant(), deadline).toMillis());
         if (budget < 1) return VerifiedPublicationPort.DeliveryStatus.FAILED;
         try {

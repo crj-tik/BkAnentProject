@@ -3282,3 +3282,11 @@
 **根因**：模型生成、经纪人保存、业务送审和发布是不同事实。Supervisor 本地执行签名和请求哈希绑定确切产物及正文；对 Marketing 仍发原保存契约，重新取权威挂牌事实，独立处理选图、送审和审批。无新领域表或流程；依赖失败不推进。
 
 **位置**：`SupervisedDraftController`、`SupervisorWorkflowQueryService`、`SupervisedDraftCoordinator`、`HttpMemoryStoreClient`；关联 KI-370、营销 3.1。Studio 浏览器、正式目标环境和交接另验。
+
+## LR-358 成交案例独立终审后才可进入首版队列
+
+**结论**：案例显式确认仍核对已办结来源、本人准确的去识别图文包、独立终审、部门账号和当前图文用权。复用正式发布账本的持久占用和 RocketMQ 确认，不使用模拟登录或旧在售审批。未注册可信用权核验器时，真实队列入口默认拒绝，即使 Broker 已配置。
+
+**根因**：两种业务稿件的来源和终审不同，但投递时序应相同。固定案例及账号目标键，一次确认只允许一个占用；签入原请求和确切权限摘要。外部用权核验不在数据库锁内，发送前复核锁下的同一组合，发送截止取真实许可、核验证据及占用期限的最早者。Broker 回执缺失不算成功，保留原消息键，不补投。消息仅含冻结包/图版/终审引用，不含过户事实明细、图文字节或个人资料。
+
+**位置**：`CasePublicationQueueWorkflow`、`DepartmentPublicationAuthority`、`RocketMqPublicationQueue`、`CaseFirstSendController`。沿用迁移 1960，无新增表或外部渠道。关联 LR-334～339、LR-355、KI-366、营销 3.3。

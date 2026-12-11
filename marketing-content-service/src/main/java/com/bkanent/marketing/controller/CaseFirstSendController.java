@@ -3,6 +3,7 @@ package com.bkanent.marketing.controller;
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.marketing.campaign.CampaignDomainException;
 import com.bkanent.marketing.campaign.CaseFirstSendWorkflow;
+import com.bkanent.marketing.campaign.CasePublicationQueueWorkflow;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -17,12 +18,14 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 public class CaseFirstSendController {
     private final CaseFirstSendWorkflow workflow;
+    private final CasePublicationQueueWorkflow queue;
     private final ObjectReader reader;
     private final ObjectReader resumeReader;
     private final ObjectReader resendReader;
 
-    public CaseFirstSendController(CaseFirstSendWorkflow workflow, ObjectMapper json) {
+    public CaseFirstSendController(CaseFirstSendWorkflow workflow, CasePublicationQueueWorkflow queue, ObjectMapper json) {
         this.workflow = workflow;
+        this.queue = queue;
         this.reader = strictReader(json, CaseFirstSendWorkflow.Command.class);
         this.resumeReader = strictReader(json, CaseFirstSendWorkflow.ResumeCommand.class);
         this.resendReader = strictReader(json, CaseFirstSendWorkflow.ResendCommand.class);
@@ -31,6 +34,21 @@ public class CaseFirstSendController {
     private static ObjectReader strictReader(ObjectMapper json, Class<?> type) {
         return json.readerFor(type).with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    }
+
+    @PostMapping("/marketing/publication/channels/{accountId}/trade-cases/enqueue")
+    public ResponseEntity<ApiResponse<CasePublicationQueueWorkflow.Receipt>> enqueue(
+            @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
+        try {
+            var receipt = queue.enqueue(accountId, reader.readValue(raw));
+            if ("ENQUEUED".equals(receipt.status())) {
+                return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(receipt));
+            }
+            return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(
+                    new ApiResponse<>(false, receipt.status(), "Case queue delivery was not confirmed", receipt));
+        } catch (java.io.IOException malformed) {
+            throw CampaignDomainException.invalid("invalid case queue confirmation");
+        }
     }
 
     @PostMapping("/marketing/publication/channels/{accountId}/trade-cases/first-send")

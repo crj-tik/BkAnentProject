@@ -300,6 +300,10 @@ public class DepartmentPublicationAuthority {
     }
 
     CaseDispatchIdentity lockApprovedCase(long accountId, CasePreparationRequest request) {
+        return lockApprovedCaseQueueTarget(accountId, request).identity();
+    }
+
+    CaseQueueTarget lockApprovedCaseQueueTarget(long accountId, CasePreparationRequest request) {
         requireDispatchTransaction();
         if (request == null) throw invalid();
         validateCaseTarget(request.target());
@@ -314,13 +318,18 @@ public class DepartmentPublicationAuthority {
         // 用权编号只从旧终审读取；客户端不能借别稿回执或换入其他权利。
         var stored = readCasePreparationProof(request.decisionId(), false);
         if (stored == null || !stored.matches(channel, subject, target)) throw forbidden();
-        requireCurrentCaseRights(channel, subject, stored.bodyRightId(), stored.imageRightId());
+        long rightsExpire = requireCurrentCaseRights(channel, subject, stored.bodyRightId(), stored.imageRightId());
         // 先锁用权再锁终审行，与批准时锁顺序一致；准备结果不是可复用的发送许可。
         if (!stored.equals(readCasePreparationProof(request.decisionId(), true))) throw forbidden();
         requirePermission(Operation.PUBLISH);
-        return new CaseDispatchIdentity(channel.accountId(), channel.version(), subject.owner(),
+        var identity = new CaseDispatchIdentity(channel.accountId(), channel.version(), subject.owner(),
                 subject.draftId(), request.decisionId(), subject.frozenHash(), stored.bodyRightId(), stored.imageRightId());
+        return new CaseQueueTarget(identity, channel.departmentId(), subject.revision(), target.packetId(),
+                target.previewSha256(), subject.imageUuid(), subject.imageVersion(), subject.imageHash(), rightsExpire);
     }
+
+    record CaseQueueTarget(CaseDispatchIdentity identity, long department, long revision, String packetId,
+                           String previewSha256, String imageUuid, long imageVersion, String imageHash, long rightsExpire) { }
 
     public record CaseDispatchIdentity(long accountId, long bindingVersion, long owner, String draftId, String decisionId,
                                        String frozenHash, String bodyRightId, String imageRightId) { }
@@ -337,7 +346,7 @@ public class DepartmentPublicationAuthority {
                 : null, decisionId);
     }
 
-    private void requireCurrentCaseRights(Channel channel, TradeCaseImageRightSubject.Subject subject,
+    private long requireCurrentCaseRights(Channel channel, TradeCaseImageRightSubject.Subject subject,
                                           String bodyRightId, String imageRightId) {
         findScopedRight(channel, caseUse(subject), imageRightId);
         // 老的逐图回执没有独立有效期，不能用于终审，也不能用原申请号补写有效期。
@@ -351,6 +360,7 @@ public class DepartmentPublicationAuthority {
         long now = Instant.now().getEpochSecond();
         if (imageExpires == null || imageExpires <= now || right.isEmpty() || !right.get(0).matches(channel, subject)
                 || right.get(0).revoked() || right.get(0).expires() <= now) throw forbidden();
+        return Math.min(imageExpires, right.get(0).expires());
     }
 
     private record CasePreparationProof(long accountId, long binding, long owner, long reviewer, String draft,

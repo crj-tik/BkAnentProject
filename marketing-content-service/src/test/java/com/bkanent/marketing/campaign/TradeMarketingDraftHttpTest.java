@@ -84,6 +84,7 @@ class TradeMarketingDraftHttpTest {
     private TradeMarketingDraftService tradeService;
     private TradeMarketingImageFindingService findingService;
     private static final String CASE_BODY = "/marketing/publication/channels/7/rights/trade-case-body";
+    private static final String CASE_MQ = "/marketing/publication/channels/7/trade-cases/enqueue";
     private static final String CASE_FIRST = "/marketing/publication/channels/7/trade-cases/first-send";
     private static final String CASE_RESEND = "/marketing/publication/channels/7/trade-cases/resend";
     private static final String CASE_RESUME = CASE_FIRST + "/resume";
@@ -151,7 +152,10 @@ class TradeMarketingDraftHttpTest {
                 new MarketingCandidateController(client),
                 new com.bkanent.marketing.controller.DepartmentPublicationAdminController(publication, json),
                 new com.bkanent.marketing.controller.CaseFirstSendController(new CaseFirstSendWorkflow(jdbc, publication,
-                        manager, caseProbes.getBeanProvider(CaseFirstSendWorkflow.IsolatedProbe.class)), json),
+                        manager, caseProbes.getBeanProvider(CaseFirstSendWorkflow.IsolatedProbe.class)),
+                        new CasePublicationQueueWorkflow(publication, new DepartmentPublicationDeliveryLedger(jdbc), manager,
+                                caseProbes.getBeanProvider(RocketMqPublicationQueue.class),
+                                caseProbes.getBeanProvider(CasePublicationQueueWorkflow.RightsVerifier.class)), json),
                 new CaseAdmissionProbe(publication, caseTransactions))
                 .setControllerAdvice(new com.bkanent.marketing.controller.CampaignExceptionHandler(), new CaseAuthorizationErrors())
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
@@ -1651,7 +1655,8 @@ class TradeMarketingDraftHttpTest {
         for (var file : List.of("20261026_marketing_campaign_lifecycle.sql", "20261204_campaign_department_authority.sql",
                 "20261208_marketing_publication_pre_review_right.sql", "20261211_marketing_case_final_approval.sql",
                 "20261211_marketing_case_first_send_simulation.sql", "20261211_marketing_case_sim_login_wait.sql",
-                "20261211_marketing_case_sim_resend.sql")) {
+                "20261211_marketing_case_sim_resend.sql", "20261204_marketing_publication_delivery.sql",
+                "20261211_marketing_publication_mq.sql")) {
             Path path = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
             new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
@@ -1822,6 +1827,12 @@ class TradeMarketingDraftHttpTest {
         String bodyId = bodyRight.path("rightId").asText();
         var first = preparation.deepCopy().put("requestId", "first-case-send").put("confirmFirstSend", true);
         var firstDeliveries = checkCaseFirstSend(first, owner, extended, gateway, useLogin, useResend);
+        if (Boolean.getBoolean("tradeCaseMqRehearsal") && "123".equals(owner)) {
+            checkCaseMq(first, owner, gateway);
+        }
+        if (extended && !useLogin && !useResend) {
+            checkCaseMqUnknown(first, owner);
+        }
         if (extended) {
             casePreparation(CASE_PREP.replace("/7/", "/8/"), preparation, owner, 403);
             casePreparation(CASE_PREP, preparation.deepCopy().put("expectedBindingVersion", 2), owner, 409);
@@ -1905,6 +1916,123 @@ class TradeMarketingDraftHttpTest {
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_right WHERE purpose='TRADE_COMPLETED_CASE' AND revoked_at IS NULL", Long.class));
         assertEquals(listingCallsAtReview, mockingDetails(listings).getInvocations().size(),
                 "已冻结案例的渠道素材授权与撤回不再读取房源或过户材料");
+    }
+
+    private void checkCaseMqUnknown(com.fasterxml.jackson.databind.node.ObjectNode first, String owner) throws Exception {
+        var invocations = new AtomicInteger();
+        caseProbes.addBean("unknownCaseMq", new RocketMqPublicationQueue(null, null, json, java.time.Clock.systemUTC(),
+                "bk-marketing-publication-it-case-unknown", (message, timeout) -> {
+                    invocations.incrementAndGet();
+                    return null;
+                }));
+        caseProbes.addBean("unknownCaseTrustedVerifier", (CasePublicationQueueWorkflow.RightsVerifier) identity -> {
+            long now = Instant.now().getEpochSecond();
+            return new CaseFirstSendWorkflow.Verification(identity, true, true, now, now + 20);
+        });
+        var command = first.deepCopy().put("requestId", "case-mq-lost-ack");
+        JsonNode previous = null;
+        for (int n = 0; n < 2; n++) {
+            var response = mvc.perform(caseSigned(HttpMethod.POST, CASE_MQ, command.toString(), owner, PUBLISH, DEPARTMENT))
+                    .andExpect(status().isConflict()).andReturn().getResponse();
+            var view = json.readTree(response.getContentAsByteArray());
+            assertFalse(view.path("success").asBoolean(true));
+            assertEquals("QUEUE_OUTCOME_UNKNOWN", view.path("code").asText());
+            assertFalse(view.at("/data/queueMessageKey").asText().isBlank());
+            if (previous != null) assertEquals(previous, view);
+            previous = view;
+        }
+        casePreparation(CASE_MQ, command.deepCopy().put("requestId", "attempt-to-bypass"), owner, 409);
+        assertEquals(1, invocations.get());
+        assertEquals("OUTCOME_UNKNOWN", jdbc.queryForObject("SELECT status FROM marketing_publication_delivery_attempt", String.class));
+    }
+
+    private void checkCaseMq(com.fasterxml.jackson.databind.node.ObjectNode first, String owner, TradeGateway gateway) throws Exception {
+        String namesrv = System.getProperty("publicationMqTestNamesrv", "");
+        String topic = System.getProperty("publicationMqTestTopic", "");
+        assertTrue(namesrv.matches("127[.]0[.]0[.]1:[0-9]{4,5}"));
+        assertTrue(topic.matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}"));
+        var producer = new RocketMqPublicationConfiguration().publicationMqProducer(namesrv, "test-case-mq-" + UUID.randomUUID());
+        var consumer = new org.apache.rocketmq.client.consumer.DefaultMQPullConsumer("test-case-read-" + UUID.randomUUID());
+        consumer.setNamesrvAddr(namesrv);
+        consumer.setVipChannelEnabled(false);
+        consumer.setBrokerSuspendMaxTimeMillis(1000);
+        consumer.setConsumerTimeoutMillisWhenSuspend(3000);
+        producer.start();
+        try {
+            consumer.start();
+            var queues = consumer.fetchSubscribeMessageQueues(topic);
+            assertEquals(1, queues.size());
+            var queue = queues.iterator().next();
+            assertEquals(0L, consumer.maxOffset(queue));
+            var calls = new AtomicInteger();
+            var mode = new java.util.concurrent.atomic.AtomicReference<>("ALLOW");
+            caseProbes.addBean("realCaseMq", new RocketMqPublicationQueue(null, null, json, java.time.Clock.systemUTC(), topic, (message, timeout) -> {
+                calls.incrementAndGet();
+                return producer.send(message, timeout);
+            }));
+            var command = first.deepCopy().put("requestId", "case-mq-confirm");
+            // 有终审而无可信核验来源，仍不得入队。
+            casePreparation(CASE_MQ, command, owner, 503);
+            caseProbes.addBean("trustedCaseMqTestVerifier", (CasePublicationQueueWorkflow.RightsVerifier) identity -> {
+                assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                if ("DENY".equals(mode.get())) throw new IllegalStateException("test-only provider unavailable");
+                if ("REVOKE".equals(mode.get())) {
+                    jdbc.update("UPDATE marketing_case_body_right SET revoked_at=CURRENT_TIMESTAMP(6),revoked_by=777 WHERE right_id=?",
+                            identity.bodyRightId());
+                }
+                long now = Instant.now().getEpochSecond();
+                return new CaseFirstSendWorkflow.Verification(identity, true, true, now, now + 20);
+            });
+            casePreparation(CASE_MQ, command.deepCopy().put("confirmFirstSend", false), owner, 400);
+            casePreparation(CASE_MQ.replace("/7/", "/8/"), command, owner, 403);
+            var wrong = command.deepCopy();
+            ((com.fasterxml.jackson.databind.node.ObjectNode) wrong.path("target")).put("packetId", "mtp-" + UUID.randomUUID());
+            casePreparation(CASE_MQ, wrong, owner, 403);
+            casePreparation(CASE_MQ, command.deepCopy().put("transferDocument", "不得接收原件"), owner, 400);
+            mode.set("DENY");
+            casePreparation(CASE_MQ, command, owner, 503);
+            mode.set("REVOKE");
+            casePreparation(CASE_MQ, command, owner, 403);
+            jdbc.update("UPDATE marketing_case_body_right SET revoked_at=NULL,revoked_by=NULL WHERE draft_id=?",
+                    command.at("/target/draftId").asText());
+            mode.set("ALLOW");
+            String draft = command.at("/target/draftId").asText();
+            Long expires = jdbc.queryForObject("SELECT expires_epoch FROM marketing_case_body_right WHERE draft_id=?", Long.class, draft);
+            jdbc.update("UPDATE marketing_case_body_right SET expires_epoch=1 WHERE draft_id=?", draft);
+            casePreparation(CASE_MQ, command, owner, 403);
+            jdbc.update("UPDATE marketing_case_body_right SET expires_epoch=? WHERE draft_id=?", expires, draft);
+            assertEquals(0, calls.get());
+            assertEquals(0L, consumer.maxOffset(queue));
+
+            var receipt = gateway == null ? saved(caseSigned(HttpMethod.POST, CASE_MQ, command.toString(), owner, PUBLISH, DEPARTMENT))
+                    : gateway.ok("POST", CASE_MQ, command.toString(), "case-owner-publish");
+            assertEquals("ENQUEUED", receipt.path("status").asText());
+            assertFalse(receipt.path("externalPublished").asBoolean(true));
+            assertEquals(receipt, saved(caseSigned(HttpMethod.POST, CASE_MQ, command.toString(), owner, PUBLISH, DEPARTMENT)));
+            casePreparation(CASE_MQ, command.deepCopy().put("requestId", "case-mq-second-confirm"), owner, 409);
+            assertEquals(1, calls.get());
+            var found = consumer.pullBlockIfNotFound(queue, "*", 0, 10).getMsgFoundList();
+            assertEquals(1, found.size());
+            var message = found.get(0);
+            assertEquals("CASE_PUBLICATION_REQUESTED", message.getTags());
+            assertEquals(receipt.path("queueMessageKey").asText(), message.getKeys());
+            var payload = json.readTree(message.getBody());
+            assertEquals("MARKETING_CASE_PUBLICATION_REQUESTED", payload.path("type").asText());
+            assertEquals(receipt.path("receiptId"), payload.path("receiptId"));
+            assertEquals(command.path("decisionId"), payload.path("approvalId"));
+            assertEquals(command.at("/target/draftId"), payload.at("/caseRef/draftId"));
+            assertEquals(command.at("/target/packetId"), payload.at("/caseRef/packetId"));
+            assertEquals(command.at("/target/previewSha256"), payload.at("/caseRef/previewSha256"));
+            assertEquals(5, payload.path("caseRef").size());
+            assertEquals(3, payload.path("image").size());
+            assertEquals(11, payload.size());
+            assertEquals(1L, consumer.maxOffset(queue));
+            assertEquals(1, count("marketing_publication_delivery_attempt"));
+            System.out.println("COMPLETED_CASE_ROCKETMQ_ACK_READBACK_OK");
+        } finally {
+            consumer.shutdown();
+            producer.shutdown();
+        }
     }
 
     private AtomicInteger checkCaseFirstSend(com.fasterxml.jackson.databind.node.ObjectNode first, String owner,
