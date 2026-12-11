@@ -71,7 +71,7 @@ class PublicationLossWorkerTest {
         scope(21);
         when(sender.eligible(21, 42, CampaignAuthorizationService.PLAN_CONFIRM)).thenReturn(true);
         when(nextOwner.currentRecipient(USE)).thenReturn(OptionalLong.empty());
-        when(ledger.revalidateActive(eq("loss"), any())).thenReturn(Optional.of(ITEM), Optional.empty());
+        when(ledger.revalidateActive(eq("loss"), any())).thenReturn(Optional.of(ITEM), Optional.of(ITEM), Optional.empty());
         doThrow(new IllegalStateException("lost result")).when(sender).send(eq(ITEM), eq(21L), any());
         worker.scanNotices();
         worker.scanNotices();

@@ -93,8 +93,11 @@ class PublicationLossWorker {
             var handoff = followUp.getIfUnique();
             if (handoff == null || handoff.currentRecipient(current.get().use()).orElse(0) != recipient) return;
         }
-        // Notification itself deduplicates the stable episode+recipient ID and checks the active inbox.
-        sender.send(current.get(), recipient, Instant.now());
+        // 权限和交接查询期间可能恢复授权。签名前复核原失权事件，不跨 RPC 持有事务锁。
+        var forNotice = loss.revalidateActive(candidate.lossId(), Instant.now());
+        if (forNotice.isEmpty()) return;
+        // 通知服务按原事件与收件人去重，成功应答后才推进本地确认。
+        sender.send(forNotice.get(), recipient, Instant.now());
         positions.acknowledge(candidate.lossId(), recipient);
     }
 

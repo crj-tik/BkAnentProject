@@ -1,12 +1,20 @@
 package com.bkanent.marketing.campaign;
 
 import com.bkanent.common.authz.*;
+import com.bkanent.common.rpc.AuthPermissionRpcService;
+import com.bkanent.common.rpc.AuthorizedNotificationPermit;
+import com.bkanent.common.rpc.AuthorizedNotificationPermitSignature;
+import com.bkanent.common.rpc.NotificationRpcService;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.marketing.controller.PublicationLossController;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
@@ -14,13 +22,19 @@ import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPairGenerator;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -42,6 +56,8 @@ import static com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
 
 class PublicationRightsDispositionLedgerTest {
     private static final String EXTERNAL = "XIAOHONGSHU";
@@ -213,6 +229,120 @@ class PublicationRightsDispositionLedgerTest {
         assertThat(imageA.use().originalPublisherId()).isEqualTo(21);
         assertThat(other.use().originalPublisherId()).isEqualTo(51);
         assertThat(ledger.listActiveAfter("", 100)).containsExactlyInAnyOrder(imageA, imageB, other);
+    }
+
+    @Test
+    void scansRealLossAndResignsOneNoticeForTheActualPublisherAfterAReplyIsLost(@TempDir Path temp) throws Exception {
+        String revoked = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String covered = right(INTERNAL_ACCOUNT, OTHER_IMAGE, APPROVED, LOST);
+        right(INTERNAL_ACCOUNT, OTHER_IMAGE, PUBLISHED, null);
+        String original = success(31, INTERNAL_ACCOUNT, "station-plan", 5, IMAGE, revoked);
+        addUse(original, OTHER_IMAGE, covered);
+        String receiptId = receipt(original);
+        var auth = mock(AuthPermissionRpcService.class);
+        when(auth.mayReceiveMarketingRightsLoss(any(), any(), any())).thenReturn(true);
+        var notices = mock(NotificationRpcService.class);
+        var out = new ArrayList<AuthorizedNotificationPermit>();
+        var inbox = new LinkedHashMap<String, AuthorizedNotificationPermit>();
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        doAnswer(invocation -> {
+            var permit = invocation.getArgument(0, AuthorizedNotificationPermit.class);
+            AuthorizedNotificationPermitSignature.verify(permit, keys.getPublic());
+            assertThat(permit.matchesMarketingRightsLossScope()).isTrue();
+            assertThat(permit.expiresAtEpochSecond() - permit.issuedAtEpochSecond()).isEqualTo(30);
+            out.add(permit);
+            var existing = inbox.putIfAbsent(permit.idempotencyKey(), permit);
+            if (existing == null) throw new IllegalStateException("测试：站内已收件，响应丢失");
+            assertThat(permit.recipientUserId()).isEqualTo(existing.recipientUserId());
+            assertThat(permit.payloadHash()).isEqualTo(existing.payloadHash());
+            return null;
+        }).when(notices).sendAuthorizedReminder(any());
+        var worker = noticeWorker(temp, auth, notices, keys.getPrivate());
+        // 模拟同部门另有发布权的经纪人，但现有业务尚无已逐项接手的可信台账。
+        noticeGrant(31);
+        noticeGrant(32);
+        for (int i = 0; i < 7; i++) worker.scanRights(LOST.plusSeconds(1));
+        var losses = ledger.listActiveAfter("", 5);
+        assertThat(losses).singleElement().satisfies(row -> {
+            assertThat(row.use().imageUuid()).isEqualTo(IMAGE);
+            assertThat(row.use().originalPublisherId()).isEqualTo(31);
+            assertThat(row.deadline()).isEqualTo(LOST.plus(Duration.ofDays(3)));
+        });
+        var event = losses.get(0);
+        var positions = new PublicationLossScanStore(jdbc);
+        worker.scanNotices();
+        assertThat(inbox).hasSize(1);
+        assertThat(positions.acknowledged(event.lossId(), 31)).isFalse();
+        worker.scanNotices(); // 游标完成一轮，再回到同一事件。
+        worker.scanNotices();
+        worker.scanNotices();
+        worker.scanNotices();
+        assertThat(out).hasSize(2);
+        assertThat(inbox).containsOnlyKeys("marketing-rights-loss:" + event.lossId() + ":31");
+        assertThat(out.get(0).content()).contains("方案 station-plan v5", "稿件 draft r3", "图片 " + IMAGE + " v7",
+                "ON_SITE/" + INTERNAL_ACCOUNT, event.deadline().toString()).doesNotContain(OTHER_IMAGE);
+        assertThat(positions.acknowledged(event.lossId(), 31)).isTrue();
+        assertThat(positions.acknowledged(event.lossId(), 32)).isFalse();
+        verify(auth, times(2)).mayReceiveMarketingRightsLoss(31L, 8L, CampaignAuthorizationService.PLAN_CONFIRM);
+        verifyNoMoreInteractions(auth);
+        assertThat(receipt(original)).isEqualTo(receiptId);
+        assertThat(attemptStatus(original)).isEqualTo("SUCCEEDED");
+        assertThat(ledger.listActiveAfter("", 5)).containsExactly(event);
+    }
+
+    @Test
+    void independentCoverageRestoredWhileAuthAnswersCancelsTheSigningStep(@TempDir Path temp) throws Exception {
+        String right = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
+        String original = success(31, INTERNAL_ACCOUNT, "station-plan", 5, IMAGE, right);
+        String receiptId = receipt(original);
+        var event = track(original, IMAGE, LOST);
+        var auth = mock(AuthPermissionRpcService.class);
+        when(auth.mayReceiveMarketingRightsLoss(31L, 8L, CampaignAuthorizationService.PLAN_CONFIRM)).thenAnswer(call -> {
+            // 在权限查询进行期间提交独立许可，模拟扫描完成后、签名前恢复覆盖。
+            right(INTERNAL_ACCOUNT, IMAGE, Instant.now().minusSeconds(1), null);
+            return true;
+        });
+        var notices = mock(NotificationRpcService.class);
+        var worker = noticeWorker(temp, auth, notices, KeyPairGenerator.getInstance("Ed25519").generateKeyPair().getPrivate());
+        noticeGrant(31);
+        worker.scanNotices();
+
+        verify(auth).mayReceiveMarketingRightsLoss(31L, 8L, CampaignAuthorizationService.PLAN_CONFIRM);
+        verifyNoInteractions(notices);
+        assertThat(ledger.find(event.lossId()).orElseThrow().status()).isEqualTo(COVERAGE_RESTORED);
+        assertThat(new PublicationLossScanStore(jdbc).acknowledged(event.lossId(), 31)).isFalse();
+        assertThat(receipt(original)).isEqualTo(receiptId);
+    }
+
+    private PublicationLossWorker noticeWorker(Path temp, AuthPermissionRpcService auth, NotificationRpcService notices,
+                                               java.security.PrivateKey key) throws Exception {
+        Path migration = Path.of("sql/migrations/20261204_marketing_publication_loss_notice.sql");
+        if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+        // H2 只投影扫描台账结构，字符列的实际 MySQL 排序规则不改。
+        var ddl = Files.readString(migration).replace(" CHARACTER SET ascii COLLATE ascii_bin", "");
+        new ResourceDatabasePopulator(new ByteArrayResource(ddl.getBytes(java.nio.charset.StandardCharsets.UTF_8))).execute(database);
+        String label = "PRIVATE KEY";
+        var signingKey = Files.writeString(temp.resolve("isolated-ed25519"), "-----BEGIN " + label + "-----\n"
+                + Base64.getEncoder().encodeToString(key.getEncoded()) + "\n-----END " + label + "-----\n");
+        var sender = new PublicationLossNoticeSender("loss-test", signingKey.toString());
+        org.springframework.test.util.ReflectionTestUtils.setField(sender, "permissions", auth);
+        org.springframework.test.util.ReflectionTestUtils.setField(sender, "notifications", notices);
+        var beans = new StaticListableBeanFactory();
+        beans.addBean("publicationLossNoticeSender", sender);
+        var proxy = new ProxyFactory(ledger);
+        proxy.setProxyTargetClass(true);
+        proxy.addAdvice(new TransactionInterceptor(new JdbcTransactionManager(database), new AnnotationTransactionAttributeSource()));
+        return new PublicationLossWorker(new PublicationLossScanStore(jdbc), new PublicationRightsReviewLedger(jdbc),
+                (PublicationRightsDispositionLedger) proxy.getProxy(), beans.getBeanProvider(PublicationLossNoticeSender.class),
+                beans.getBeanProvider(PublicationRightsDispositionLedger.OnSiteDisplay.class),
+                beans.getBeanProvider(PublicationLossWorker.ConfirmedFollowUp.class), jdbc);
+    }
+
+    private void noticeGrant(long userId) {
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,assigned_by)
+                VALUES (?,?,'PUBLISH',1,1)
+                """, INTERNAL_ACCOUNT, userId);
     }
 
     @Test
