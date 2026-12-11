@@ -141,14 +141,20 @@ public class LocalTradeGatewayClasspathTest {
         AuthzSignature.verifyCallerProof(proof, "gateway", "auth-service",
                 AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION, binding.requestId(), requestHash, binding.nonce(),
                 Set.of(AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION), Map.of("gateway-key", gateway.getPublic()), Instant.ofEpochSecond(now));
-        String actor = "other-broker".equals(token) ? "999" : "123";
+        String actor = switch (token) {
+            case "other-broker" -> "999";
+            case "case-rights-reviewer" -> "777";
+            default -> "123";
+        };
         var ops = switch (token) {
             case "owner", "other-broker" -> OWNER;
             case "owner-review" -> REVIEWER;
             case "owner-read" -> List.of("listing.read");
+            case "case-rights-reviewer" -> List.of("marketing.campaign.rights.review");
             default -> throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
         };
-        var ids = Map.of("BROKER", 41L);
+        var ids = "case-rights-reviewer".equals(token)
+                ? Map.of(AuthzContract.DEPARTMENT_IDENTITY, 81L) : Map.of("BROKER", 41L);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, ops, null, ids,
                 AuthzContract.ALGORITHM, "issuer", null), authority);
         String hash = AuthzCanonicalHash.snapshotHash(snapshot);

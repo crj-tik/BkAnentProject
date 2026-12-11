@@ -607,6 +607,18 @@ public class TradeMarketingDraftService {
         return checked;
     }
 
+    static boolean matchesFixedCaseDraft(ListingRef listing, String version, String basis, String title, String body,
+                                         String expectedDigest) {
+        try {
+            var exact = new ListingMarketingCandidateCheckInput(listing, CASE, version, basis);
+            var template = template(CASE);
+            return template.title().equals(title) && template.body().equals(body)
+                    && contentDigest(exact, template).equals(expectedDigest);
+        } catch (IllegalArgumentException invalidStoredFacts) {
+            return false;
+        }
+    }
+
     private static String contentDigest(ListingMarketingCandidateCheckInput exact, Template template) {
         return digest(String.join("\n", "trade-marketing-content:v2", exact.listingRef().sourceSystem(),
                 exact.listingRef().sourceId(), exact.marketingUse(), exact.expectedListingVersion(), exact.expectedBasisRef(),

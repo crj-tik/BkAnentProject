@@ -200,3 +200,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 从准确打回开始整改：`POST .../image-review-packets/{packetId}/revisions`，提交 `{requestId,findingId}`；当挂牌换版或样板所属交易已办结时，可附同一当前草稿 `GET .../continuation?revision=...&contentDigest=...` 返回的完整 `candidate`，例如 `{requestId,findingId,candidate}`。省略时继续使用原稿依据；若原依据过期，不另存、不自动改用途。带候选时服务端独立点核 Listing 当前的同房用途、挂牌版本和事实引用；不得换房，也不得把成交案例降回签约样板。依赖不可用要稍后重查，不能沿用缓存。
 
 仅本人、原包确有此打回且仍是当前版本时，另存一个只含固定文案的新修订；不接受原图、价格、权限声明或正文。原包 `use-status` 的 `correction.draftPath` 可找回确切新修订，新稿标记 `correctionOrigin`，可重新选图送复核或仅提纯文案。原退回、旧版带标图与审核都保留，但新版本不继承任何审核或发布权限。相同请求号和输入只读回一次保存；已被别的改稿推进的旧版本返回冲突。
+
+### 成交案例：渠道逐图授权记录（仅后端）
+
+`POST /marketing/publication/channels/{accountId}/rights/trade-case-image`，提交 `{expectedBindingVersion,requestId,target:{draftId,packetId,revision,previewSha256},evidenceRef}`。由该部门渠道当前具有 `marketing.campaign.rights.review` 和 `RIGHTS_REVIEW` 人员核验原许可后填写不含原文的证据引用；审核员不能给自己授权，稿主须仍有同一账号的 `PUBLISH` 授权。该端不接受原图、过户原件、替代正文或旧审核号。
+
+仅接受现行成交案例中已经人工确认、预览字节完好、素材版本一致的确切图文包。返回 `RIGHT_RECORDED` 和本次 `rightId`，不表示批准发布（`publishable=false`），同请求重试没有第二笔；用原撤回入口后，同请求不恢复权利。原通用 `use-status` 不带目标账号，且仍不允许该私有包外发，不能当作这个账号的用权结论。这里记录的是授权员核验的引用，不自动鉴真外部许可，也不接入真实渠道或完整终稿发布审批。

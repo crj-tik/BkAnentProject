@@ -6,6 +6,8 @@ import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.mcp.authz.McpAuthorizationScope;
 import com.bkanent.common.marketing.campaign.CampaignErrorCode;
 import com.bkanent.marketing.draft.DraftSelectionLineage;
+import com.bkanent.marketing.draft.TradeCaseImageRightSubject;
+import java.nio.charset.StandardCharsets;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -32,13 +34,16 @@ public class DepartmentPublicationAuthority {
     private static final String DRAFT_REVIEW = "marketing.draft.review.own";
     static final String MANAGE = "marketing.campaign.publish.manage";
     private static final String SALES = "SALES_PROMOTION";
+    private static final String TRADE_CASE = "TRADE_COMPLETED_CASE";
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
+    private final TradeCaseImageRightSubject caseSubjects;
 
     public DepartmentPublicationAuthority(JdbcTemplate jdbc, ObjectMapper json) {
         this.jdbc = jdbc;
         this.json = json;
+        this.caseSubjects = new TradeCaseImageRightSubject(jdbc);
     }
 
     private boolean containsApprovedImage(String draft, Use use) {
@@ -140,6 +145,83 @@ public class DepartmentPublicationAuthority {
         requirePermission(Operation.RIGHTS_REVIEW);
         return id;
     }
+
+    @Transactional
+    public CaseRightReceipt approveCaseImage(long accountId, CaseRightRequest request) {
+        if (request == null || request.target() == null) throw invalid();
+        validateCaseTarget(request.target());
+        positive(request.expectedBindingVersion());
+        id(request.requestId(), 96);
+        id(request.evidenceRef(), 128);
+        Channel channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
+        if (channel.version() != request.expectedBindingVersion()) throw stale();
+        long reviewer = actor();
+        var target = request.target();
+        Long owner = jdbc.query("SELECT actor_user_id FROM marketing_trade_draft WHERE draft_id=?",
+                rs -> rs.next() ? rs.getLong(1) : null, target.draftId());
+        // 审核员不能给自己的包授予公开用权；稿主也必须在本渠道已有在岗发布权限。
+        if (owner == null || owner == reviewer) throw forbidden();
+        requireGrant(channel, owner, Operation.PUBLISH);
+        var subject = caseSubjects.lock(target.draftId(), target.packetId(), target.revision(), target.previewSha256());
+        if (subject == null || subject.owner() != owner) throw forbidden();
+        Use use = caseUse(subject);
+        // 渠道行锁串行化，同号只回原权利；撤回后按同号重放不能重新生效。
+        String id = UUID.nameUUIDFromBytes(String.join("\n", "trade-case-right:v1", Long.toString(accountId),
+                Long.toString(reviewer), request.requestId()).getBytes(StandardCharsets.UTF_8)).toString();
+        var prior = jdbc.query("""
+                SELECT account_id,binding_version,content_id,content_revision,content_hash,image_uuid,image_version,image_hash,
+                       purpose,approved_by,evidence_ref,revoked_at
+                FROM marketing_publication_right WHERE right_id=? FOR UPDATE
+                """, (rs, n) -> new ExistingCaseRight(rs.getLong(1), rs.getLong(2), new Use(rs.getString(3),
+                rs.getLong(4), rs.getString(5), rs.getString(6), rs.getLong(7), rs.getString(8), rs.getString(9)),
+                rs.getLong(10), rs.getString(11), rs.getTimestamp(12) == null), id);
+        if (!prior.isEmpty()) {
+            var existing = prior.get(0);
+            if (existing.account() != accountId || existing.bindingVersion() != channel.version()
+                    || existing.reviewer() != reviewer || !use.equals(existing.use())
+                    || !request.evidenceRef().equals(existing.evidence())) throw stale();
+            requirePermission(Operation.RIGHTS_REVIEW);
+            return new CaseRightReceipt(id, existing.active() ? "RIGHT_RECORDED" : "RIGHT_REVOKED", false);
+        }
+        jdbc.update("""
+                INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,content_hash,
+                    image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """, id, accountId, channel.version(), use.contentId(), use.contentRevision(), use.contentHash(),
+                use.imageUuid(), use.imageVersion(), use.imageHash(), use.purpose(), reviewer, request.evidenceRef());
+        requirePermission(Operation.RIGHTS_REVIEW);
+        return new CaseRightReceipt(id, "RIGHT_RECORDED", false);
+    }
+
+    void requireCaseImageRight(long accountId, long bindingVersion, CaseImageTarget target, String rightId) {
+        requireDispatchTransaction();
+        validateCaseTarget(target);
+        uuid(rightId);
+        Channel channel = requireLockedGrant(accountId, Operation.PUBLISH);
+        if (channel.version() != bindingVersion) throw stale();
+        var subject = caseSubjects.lock(target.draftId(), target.packetId(), target.revision(), target.previewSha256());
+        if (subject == null || subject.owner() != actor()) throw forbidden();
+        // 这里只核精确素材用权；不作发布批准，不因价格或普通下架重查房源。
+        findScopedRight(channel, caseUse(subject), rightId);
+        requirePermission(Operation.PUBLISH);
+    }
+
+    private static Use caseUse(TradeCaseImageRightSubject.Subject subject) {
+        return new Use(subject.draftId(), subject.revision(), subject.frozenHash(), subject.imageUuid(),
+                subject.imageVersion(), subject.imageHash(), TRADE_CASE);
+    }
+
+    private static void validateCaseTarget(CaseImageTarget target) {
+        if (target == null || target.draftId() == null || !target.draftId().startsWith("mtd-")
+                || target.packetId() == null || !target.packetId().startsWith("mtp-") || target.previewSha256() == null
+                || !target.previewSha256().matches("[a-f0-9]{64}")) throw invalid();
+        uuid(target.draftId().substring(4));
+        uuid(target.packetId().substring(4));
+        positive(target.revision());
+    }
+
+    private record ExistingCaseRight(long account, long bindingVersion, Use use, long reviewer,
+                                     String evidence, boolean active) { }
 
     @Transactional
     public String approvePreReview(long accountId, PreReviewRightRequest request) {
@@ -416,6 +498,10 @@ public class DepartmentPublicationAuthority {
     private String findRight(Channel expected, Use use, String rightId) {
         validate(use);
         if (!SALES.equals(use.purpose())) throw forbidden();
+        return findScopedRight(expected, use, rightId);
+    }
+
+    private String findScopedRight(Channel expected, Use use, String rightId) {
         var parameters = new ArrayList<>(List.of(expected.accountId(), expected.version(), use.contentId(),
                 use.contentRevision(), use.contentHash(), use.imageUuid(), use.imageVersion(), use.imageHash(), use.purpose()));
         if (rightId != null) parameters.add(rightId);
@@ -610,6 +696,10 @@ public class DepartmentPublicationAuthority {
     public record PreReviewUse(String contentId, long workingRevision, String workingHash, long ownerUserId,
                                String imageUuid, long imageVersion, String imageHash) { }
     public record PreReviewRightRequest(long expectedBindingVersion, PreReviewUse use, String evidenceRef) { }
+    public record CaseImageTarget(String draftId, String packetId, long revision, String previewSha256) { }
+    public record CaseRightRequest(long expectedBindingVersion, String requestId, CaseImageTarget target, String evidenceRef) { }
+    public record CaseRightReceipt(String rightId, String status, boolean publishable) { }
+
     record LossChannel(Channel channel, String platform) { }
 
     public record Channel(long accountId, long departmentId, String externalUserId, String endpointKey, long version, boolean active) { }

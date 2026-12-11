@@ -3094,3 +3094,11 @@
 **原因**：通用「不可选」可能是普通下架、签约获批、已成交或归属变化；只有当前 Listing 权威事实可以分出样板。Marketing RPC 使用原 A2A 委派已签名的本人身份和新鲜度，不伪造 HTTP 身份。成功幂等键绑定原运行与原修订，不随挂牌变化重算，已落账后可重取原回执；不恢复旧审批，不触发送审或外发。未落稿的否定不重试为写操作。
 
 **位置与关联**：`SupervisedDraftCoordinator#tradeShowcaseOrigin`、`SupervisedTradeConversionsController#createShowcase`、`TradeMarketingDraftService#fromSaleShowcaseWorkflow`、`MarketingCandidateReadClient`；营销 3.2、LR-332、KI-365。
+
+## LR-334 成交案例逐图用权独立于去识别确认和在售许可
+
+**结论**：固定部门渠道的独立授权员核对证据引用后，才可为当前成交案例的准确冻结包记一项图权。记录绑定原稿版本、预览字节、准确图版与去识别回执，以及目标账号绑定；图片须是可核的独立生成图，原件和过户材料没有入口。本人作者不能自授。使用独立 `TRADE_COMPLETED_CASE` 用途及冻结包摘要，旧在售、图库共享和衍生权不能代替。
+
+**原因**：有权管理原资料、已去识别、用途或同一间房均不等于对某渠道的公开权。复用部门账号授予和撤回账本，不改既有在售的判定；锁顺序为账号、渠道、专项及稿主授权、草稿头、素材及权利。同号重试只读回原决定；撤回或错账、错图、错绑定拒绝，不能用另一项权利覆盖固定选择。冻结后的逐图权限检查不再向房源取报价或原件。授权记录不自动鉴真外部证据、不生成最终发布批准或执行渠道投递。
+
+**位置与关联**：`TradeCaseImageRightSubject`、`DepartmentPublicationAuthority#approveCaseImage/#requireCaseImageRight`、渠道授权 HTTP、KI-366、营销 3.3。

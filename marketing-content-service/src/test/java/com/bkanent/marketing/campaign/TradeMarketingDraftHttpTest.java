@@ -83,6 +83,13 @@ class TradeMarketingDraftHttpTest {
     private MockMvc mvc;
     private TradeMarketingDraftService tradeService;
     private TradeMarketingImageFindingService findingService;
+    private static final String CASE_RIGHTS = "/marketing/publication/channels/7/rights/trade-case-image";
+    private static final String CASE_ADMISSION = "/marketing/_fixture/case-image-right-admission";
+    private static final long DEPARTMENT = 81L;
+    private static final List<String> RIGHT_REVIEW = List.of("marketing.campaign.rights.review");
+    private static final List<String> PUBLISH = List.of(CampaignAuthorizationService.PLAN_CONFIRM);
+    private org.springframework.transaction.support.TransactionTemplate caseTransactions;
+
 
     @BeforeEach
     void setUp() throws Exception {
@@ -122,10 +129,20 @@ class TradeMarketingDraftHttpTest {
         });
         var imageService = new TradeMarketingImageCandidateService(jdbc, service, new DataSourceTransactionManager(database), renderer);
         findingService = new TradeMarketingImageFindingService(jdbc, imageService, new DataSourceTransactionManager(database));
+        var manager = new DataSourceTransactionManager(database);
+        caseTransactions = new org.springframework.transaction.support.TransactionTemplate(manager);
+        var rightsProxy = new org.springframework.aop.framework.ProxyFactory(new DepartmentPublicationAuthority(jdbc, json));
+        rightsProxy.setProxyTargetClass(true);
+        rightsProxy.addAdvice(new org.springframework.transaction.interceptor.TransactionInterceptor(manager,
+                new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()));
+        var publication = (DepartmentPublicationAuthority) rightsProxy.getProxy();
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
                 imageService, findingService, json),
                 new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)),
-                new MarketingCandidateController(client))
+                new MarketingCandidateController(client),
+                new com.bkanent.marketing.controller.DepartmentPublicationAdminController(publication, json),
+                new CaseAdmissionProbe(publication, caseTransactions))
+                .setControllerAdvice(new com.bkanent.marketing.controller.CampaignExceptionHandler(), new CaseAuthorizationErrors())
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
                         Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
         when(listings.checkMarketingCandidate(any(), any())).thenAnswer(call -> {
@@ -1441,6 +1458,177 @@ class TradeMarketingDraftHttpTest {
         return saved(packet(id, packetBody(key + "-packet", candidate, shown.getHeader("X-Marketing-Preview-SHA256")), actor));
     }
 
+    @Test
+    void caseRightsBindIndependentlyApprovedFrozenPreviewAndStopWhenRevoked() throws Exception {
+        var draft = saved(post(body("case-right-draft", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        checkCaseRights(draft, "42", true, null);
+    }
+
+    private void caseAccounts(String owner) {
+        for (var file : List.of("20261026_marketing_campaign_lifecycle.sql", "20261204_campaign_department_authority.sql",
+                "20261208_marketing_publication_pre_review_right.sql")) {
+            Path path = Path.of("sql/migrations", file);
+            if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
+            new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
+        }
+        for (long account : new long[] {7, 8}) {
+            jdbc.update("""
+                    INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                    VALUES (?,'XIAOHONGSHU',?,'test-case-channel','REAL',1)
+                    """, account, "isolated-case-" + account);
+            jdbc.update("""
+                    INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                    VALUES (?,?,?,?,1)
+                    """, account, DEPARTMENT, "isolated-case-" + account, "isolated-case-endpoint-" + account);
+            for (var user : List.of(owner, "777")) {
+                jdbc.update("""
+                        INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                        VALUES (?,?,?,1,1,1)
+                        """, account, Long.parseLong(user), "RIGHTS_REVIEW");
+            }
+            jdbc.update("""
+                    INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                    VALUES (?,?,'PUBLISH',1,1,1)
+                    """, account, Long.parseLong(owner));
+        }
+    }
+
+    private void checkCaseRights(JsonNode draft, String owner, boolean extended, TradeGateway gateway) throws Exception {
+        caseAccounts(owner);
+        var packet = freezeForFinding(draft, "case-authorization", owner);
+        var command = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", "approve-case-exact")
+                .put("evidenceRef", "verified-isolated-authorization");
+        var target = command.putObject("target").put("draftId", packet.path("draftId").asText())
+                .put("packetId", packet.path("packetId").asText()).put("revision", packet.path("revision").longValue())
+                .put("previewSha256", packet.path("previewSha256").asText());
+        String raw = command.toString();
+        // 内部去识别与公开用权是两笔独立授权，不能跳过任何一个。
+        mvc.perform(caseSigned(HttpMethod.POST, CASE_RIGHTS, raw, "777", RIGHT_REVIEW, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        var review = saved(signed(HttpMethod.POST, findingPath(packet) + "/internal-confirmation",
+                internalInput("case-needs-human-confirmation", packet), owner, REVIEW_OPS));
+        assertFalse(review.path("publishable").asBoolean(true));
+        int listingCallsAtReview = mockingDetails(listings).getInvocations().size();
+        if (extended) {
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_RIGHTS, raw, owner, RIGHT_REVIEW, DEPARTMENT))
+                    .andExpect(status().isForbidden());
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_RIGHTS, raw, "777", RIGHT_REVIEW, 82))
+                    .andExpect(status().isForbidden());
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_RIGHTS, raw, "777", PUBLISH, DEPARTMENT))
+                    .andExpect(status().isForbidden());
+            var wrongPreview = command.deepCopy();
+            ((com.fasterxml.jackson.databind.node.ObjectNode) wrongPreview.path("target")).put("previewSha256", "f".repeat(64));
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_RIGHTS, wrongPreview.toString(), "777", RIGHT_REVIEW, DEPARTMENT))
+                    .andExpect(status().isForbidden());
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_RIGHTS, command.deepCopy().put("transferOriginal", "untrusted").toString(),
+                    "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isBadRequest());
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_RIGHTS, raw.replace("\"requestId\":", "\"requestId\":\"dup\",\"requestId\":"),
+                    "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isBadRequest());
+        }
+        if (gateway != null) gateway.expect("POST", CASE_RIGHTS, raw, "owner-review", 403);
+        var right = gateway == null ? saved(caseSigned(HttpMethod.POST, CASE_RIGHTS, raw, "777", RIGHT_REVIEW, DEPARTMENT))
+                : gateway.ok("POST", CASE_RIGHTS, raw, "case-rights-reviewer");
+        assertEquals("RIGHT_RECORDED", right.path("status").asText());
+        assertFalse(right.path("publishable").asBoolean(true));
+        assertEquals(right, saved(caseSigned(HttpMethod.POST, CASE_RIGHTS, raw, "777", RIGHT_REVIEW, DEPARTMENT)));
+        assertEquals(1, count("marketing_publication_right"));
+        String id = right.path("rightId").asText();
+        assertEquals("TRADE_COMPLETED_CASE", jdbc.queryForObject("SELECT purpose FROM marketing_publication_right WHERE right_id=?",
+                String.class, id));
+        assertEquals("verified-isolated-authorization", jdbc.queryForObject(
+                "SELECT evidence_ref FROM marketing_publication_right WHERE right_id=?", String.class, id));
+        var admission = json.createObjectNode().put("accountId", 7).put("bindingVersion", 1).put("rightId", id);
+        admission.set("target", target);
+        mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.toString(), owner, PUBLISH, DEPARTMENT))
+                .andExpect(status().isOk());
+        mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.deepCopy().put("accountId", 8).toString(),
+                owner, PUBLISH, DEPARTMENT)).andExpect(status().isForbidden());
+        if (extended) {
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_RIGHTS, command.deepCopy().put("evidenceRef", "different-evidence").toString(),
+                    "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isConflict());
+            String saleRight = UUID.randomUUID().toString();
+            jdbc.update("""
+                    INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,
+                        content_hash,image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref)
+                    SELECT ?,account_id,binding_version,content_id,content_revision,content_hash,image_uuid,image_version,
+                        image_hash,'SALES_PROMOTION',approved_by,evidence_ref FROM marketing_publication_right WHERE right_id=?
+                    """, saleRight, id);
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.deepCopy().put("rightId", saleRight).toString(),
+                    owner, PUBLISH, DEPARTMENT)).andExpect(status().isForbidden());
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.deepCopy().put("bindingVersion", 2).toString(),
+                    owner, PUBLISH, DEPARTMENT)).andExpect(status().isConflict());
+            jdbc.update("UPDATE marketing_department_channel_grant SET active=0 WHERE account_id=7 AND actor_user_id=? AND operation='PUBLISH'",
+                    Long.parseLong(owner));
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.toString(), owner, PUBLISH, DEPARTMENT))
+                    .andExpect(status().isForbidden());
+            jdbc.update("UPDATE marketing_department_channel_grant SET active=1 WHERE account_id=7 AND actor_user_id=? AND operation='PUBLISH'",
+                    Long.parseLong(owner));
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", packet.path("imageUuid").asText());
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.toString(), owner, PUBLISH, DEPARTMENT))
+                    .andExpect(status().isForbidden());
+            jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", packet.path("imageUuid").asText());
+            // 相同图版或同房也不能借用另一个冻结包的权利。
+            var changed = admission.deepCopy();
+            ((com.fasterxml.jackson.databind.node.ObjectNode) changed.path("target")).put("packetId", "mtp-" + UUID.randomUUID());
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, changed.toString(), owner, PUBLISH, DEPARTMENT))
+                    .andExpect(status().isForbidden());
+            jdbc.update("UPDATE marketing_trade_draft_revision SET body='该房仍可售可约' WHERE draft_id=? AND revision=?",
+                    target.path("draftId").asText(), target.path("revision").longValue());
+            mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.toString(), owner, PUBLISH, DEPARTMENT))
+                    .andExpect(status().isForbidden());
+            jdbc.update("UPDATE marketing_trade_draft_revision SET body=? WHERE draft_id=? AND revision=?",
+                    draft.path("body").asText(), target.path("draftId").asText(), target.path("revision").longValue());
+        }
+        String revokePath = "/marketing/publication/channels/7/rights/" + id + "/revoke";
+        if (gateway == null) mvc.perform(caseSigned(HttpMethod.POST, revokePath, "",
+                "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isOk());
+        else gateway.expect("POST", revokePath, "", "case-rights-reviewer", 200);
+        mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.toString(), owner, PUBLISH, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        var revoked = saved(caseSigned(HttpMethod.POST, CASE_RIGHTS, raw, "777", RIGHT_REVIEW, DEPARTMENT));
+        assertEquals("RIGHT_REVOKED", revoked.path("status").asText());
+        assertEquals(id, revoked.path("rightId").asText());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_right WHERE purpose='TRADE_COMPLETED_CASE' AND revoked_at IS NULL", Long.class));
+        assertEquals(listingCallsAtReview, mockingDetails(listings).getInvocations().size(),
+                "已冻结案例的渠道素材授权与撤回不再读取房源或过户材料");
+    }
+
+    @org.springframework.web.bind.annotation.RestController
+    static class CaseAdmissionProbe {
+        private final DepartmentPublicationAuthority authority;
+        private final org.springframework.transaction.support.TransactionTemplate tx;
+
+        CaseAdmissionProbe(DepartmentPublicationAuthority authority, org.springframework.transaction.support.TransactionTemplate tx) {
+            this.authority = authority;
+            this.tx = tx;
+        }
+
+        @org.springframework.web.bind.annotation.PostMapping(CASE_ADMISSION)
+        public com.bkanent.common.model.ApiResponse<Void> verify(
+                @org.springframework.web.bind.annotation.RequestBody ProbeRequest request) {
+            // 测试入口只调用事务内的授权闸门，不创建发布计划、不调用渠道。
+            tx.executeWithoutResult(status -> authority.requireCaseImageRight(request.accountId(), request.bindingVersion(),
+                    request.target(), request.rightId()));
+            return com.bkanent.common.model.ApiResponse.ok(null);
+        }
+    }
+
+    record ProbeRequest(long accountId, long bindingVersion, DepartmentPublicationAuthority.CaseImageTarget target, String rightId) { }
+
+    @org.springframework.web.bind.annotation.RestControllerAdvice(assignableTypes = {
+            com.bkanent.marketing.controller.DepartmentPublicationAdminController.class, CaseAdmissionProbe.class})
+    static class CaseAuthorizationErrors {
+        @org.springframework.web.bind.annotation.ExceptionHandler(AuthzException.class)
+        public org.springframework.http.ResponseEntity<com.bkanent.common.model.ApiResponse<Void>> authorization(AuthzException failure) {
+            return new AuthzRestExceptionHandler().handle(failure);
+        }
+
+        @org.springframework.web.bind.annotation.ExceptionHandler(CampaignDomainException.class)
+        public org.springframework.http.ResponseEntity<com.bkanent.common.model.ApiResponse<Void>> domain(CampaignDomainException failure) {
+            return new com.bkanent.marketing.controller.CampaignExceptionHandler().campaignFailure(failure);
+        }
+    }
+
     private String findingInput(String id, JsonNode receipt, String reason) {
         return json.createObjectNode().put("requestId", id).put("previewSha256", receipt.path("previewSha256").asText())
                 .put("reason", reason).toString();
@@ -2189,6 +2377,11 @@ class TradeMarketingDraftHttpTest {
             mvc.perform(decision(waitingId, 3, "123")).andExpect(status().isForbidden());
             assertEquals(textReturn, saved(decision(waitingId, 2, "123")));
             assertEquals(1, count("marketing_trade_draft_return_reason"));
+            // 已提交纯文案的旧版不能加图；同一办结来源为图文另开一份待确认的草稿。
+            var caseImageDraft = saved(post(newTradeRequest("live-case-image-rights", null, 0, refreshed), "123", OPS));
+            assertNotEquals(newDraft.path("draftId"), caseImageDraft.path("draftId"));
+            assertEquals(newDraft.path("basisRef"), caseImageDraft.path("basisRef"));
+            checkCaseRights(caseImageDraft, "123", false, gateway);
             // 转交给另一个合成账号，确认旧草稿历史仍可读，但不可重取当前房源依据。
             try {
                 loopback(client, fixture, "/remove-current-owner", fence, Map.of(), JsonNode.class);
@@ -2200,7 +2393,7 @@ class TradeMarketingDraftHttpTest {
             assertFalse(noLongerOwned.has("candidate"));
             assertEquals(decision, saved(signed(HttpMethod.GET, PATH + "/" + id + "/revisions/3/review/decision",
                     "", "123", REVIEW_OPS)));
-            assertEquals(7, count("marketing_trade_draft_revision"));
+            assertEquals(8, count("marketing_trade_draft_revision"));
             assertTradeReviewWrites(5, 2);
             if (gateway != null) System.out.println("TRADE_GATEWAY_REHEARSAL_OK");
             System.out.println("TRADE_MARKETING_REHEARSAL_OK");
@@ -2231,7 +2424,7 @@ class TradeMarketingDraftHttpTest {
         Files.write(control.resolve("fixture-authority.pkcs8"), authority.getPrivate().getEncoded());
         Files.writeString(control.resolve("fixture-authority.public"), ServiceIdentityCrypto.encodePublicKey(authority.getPublic()));
         var upstream = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
-        upstream.createContext(PATH, exchange -> {
+        com.sun.net.httpserver.HttpHandler isolatedMarketing = exchange -> {
             try (exchange) {
                 // 测试适配只转交收到的请求；Marketing 的实际入口自行验证签名与当前身份。
                 byte[] body = exchange.getRequestBody().readNBytes(65537);
@@ -2253,7 +2446,9 @@ class TradeMarketingDraftHttpTest {
             } catch (Exception failure) {
                 throw new IOException("Marketing MVC fixture could not handle request", failure);
             }
-        });
+        };
+        upstream.createContext(PATH, isolatedMarketing);
+        upstream.createContext("/marketing/publication/channels/", isolatedMarketing);
         Files.writeString(control.resolve("marketing.port"), Integer.toString(upstream.getAddress().getPort()));
         upstream.start();
         Process gateway = null;
@@ -2423,6 +2618,17 @@ class TradeMarketingDraftHttpTest {
 
     private MockHttpServletRequestBuilder signed(HttpMethod method, String path, String body, String actor, List<String> ops,
                                                  String query) {
+        return makeSigned(method, path, body, actor, ops, query, null);
+    }
+
+    private MockHttpServletRequestBuilder caseSigned(HttpMethod method, String path, String body, String actor,
+                                                     List<String> ops, long department) {
+        return makeSigned(method, path, body, actor, ops, null, department);
+    }
+
+    private MockHttpServletRequestBuilder makeSigned(HttpMethod method, String path, String body, String actor, List<String> ops,
+                                                      String query, Long department) {
+
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         long now = Instant.now().getEpochSecond();
         byte[] random = new byte[32];
@@ -2431,11 +2637,14 @@ class TradeMarketingDraftHttpTest {
         String digest = AuthzCanonicalHash.bodyHash(bytes);
         var binding = new RequestBinding("gateway", "marketing-content-service", method.name(), path, path,
                 AuthzWireCodec.parseQuery(query), UUID.randomUUID().toString(), null, null, digest, digest, nonce, now, now + 60);
-        var ids = Map.of("BROKER", 41L);
-        var snap = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, ops, null, ids,
+        var ids = department == null ? Map.of("BROKER", 41L) : Map.of("BROKER", 41L,
+                AuthzContract.DEPARTMENT_IDENTITY, department);
+        var permissions = department == null ? ops : AuthzOperationPolicy.requiredPermissions(ops);
+        var operations = department == null ? ops : AuthzOperationPolicy.contextOperations(ops);
+        var snap = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, permissions, null, ids,
                 AuthzContract.ALGORITHM, "issuer", null), authority.getPrivate());
         String hash = AuthzCanonicalHash.snapshotHash(snap);
-        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, hash, ops, "marketing-content-service",
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, hash, operations, "marketing-content-service",
                 binding.requestId(), null, null, digest, AuthzCanonicalHash.resolveRequestHash(TOKEN, binding),
                 nonce, now, now + 60, now + 300, ids, AuthzContract.ALGORITHM, "issuer", null), authority.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE, hash,
