@@ -21,7 +21,13 @@ public class MemoryRagRpcConfiguration {
     @Bean(destroyMethod = "destroy")
     public ReferenceConfig<AuthPermissionRpcService> memoryAuthPermissionReference() { return reference(AuthPermissionRpcService.class); }
     @Bean(destroyMethod = "destroy")
-    public ReferenceConfig<RagPrincipalRpcService> memoryPrincipalReference() { return reference(RagPrincipalRpcService.class); }
+    public ReferenceConfig<RagPrincipalRpcService> memoryPrincipalReference() {
+        var reference = reference(RagPrincipalRpcService.class);
+        // 临时凭据必须从其唯一有效变体反序列化；Hessian 会先用两个空值调用构造器。
+        // 与 Auth 提供方的构造器协议单独对齐，不改变其他 RPC 的协议。
+        reference.setParameters(java.util.Map.of("serialization", "fastjson2ctor"));
+        return reference;
+    }
     @Bean(destroyMethod = "destroy")
     public ReferenceConfig<RagRetrievalRpcService> memoryRetrievalReference() { return reference(RagRetrievalRpcService.class); }
     @Bean(destroyMethod = "destroy")
