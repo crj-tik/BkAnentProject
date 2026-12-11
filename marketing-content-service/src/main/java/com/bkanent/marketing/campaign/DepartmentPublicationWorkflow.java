@@ -197,7 +197,7 @@ public class DepartmentPublicationWorkflow {
             return new Admission(null, next.dispatch());
         }
         contracts.validateResponse(AGENT, action, VERSION, request, result);
-        if (initial && "WAITING_CONFIRM".equals(next.stage()) && !(port instanceof VerifiedPublicationPort.Queue)) {
+        if (initial && "WAITING_CONFIRM".equals(next.stage())) {
             imageUpdates.recordFrozenPlan(taskId, actor, next.plan());
             if (resend) recordResendOrigin(taskId, next.plan().path("correction"));
         }
@@ -372,9 +372,11 @@ public class DepartmentPublicationWorkflow {
         Long originalAccount = first == null ? null : Long.parseLong(first.item().accountId());
         var channel = originalAccount == null ? authority.selectForPublication() : authority.selectForPublication(originalAccount);
         if (channel.departmentId() != department) throw invalid();
+        boolean queue = port instanceof VerifiedPublicationPort.Queue;
+        // 跟版只继承原目标及投递模式，不继承旧确认；切换配置不能跨模式接续计划。
         if (first != null && (originalAccount != channel.accountId() || sources.stream().anyMatch(source ->
                 source.bindingVersion() != channel.version() || !source.item().accountId().equals(first.item().accountId())
-                        || !"XIAOHONGSHU".equals(source.item().platform())))) return fail(result, "PLAN_VERSION_CONFLICT");
+                        || source.mq() != queue))) return fail(result, "PLAN_VERSION_CONFLICT");
         var content = port.resolveApprovedContent(requested, channel);
         if (!matchesApprovedRef(content, requested)) return fail(result, "CONTENT_NOT_APPROVED");
         if (!lockCurrentImages(content)) return fail(result, "PLAN_VERSION_CONFLICT");
@@ -389,8 +391,7 @@ public class DepartmentPublicationWorkflow {
             return fail(result, "PLAN_VERSION_CONFLICT");
         }
         long expires = clock.instant().plusSeconds(900).toEpochMilli();
-        return confirmWait(result, freeze(channel, content, rights, expires, null,
-                port instanceof VerifiedPublicationPort.Queue), expires);
+        return confirmWait(result, freeze(channel, content, rights, expires, null, queue), expires);
     }
 
     private ObjectNode freeze(DepartmentPublicationAuthority.Channel channel, VerifiedPublicationPort.PreparedContent content,

@@ -28,11 +28,13 @@ public class PublicationImageUpdates {
                 AND g.binding_version=r.binding_version AND g.operation='PUBLISH' AND g.active=1
             JOIN marketing_department_channel c ON c.account_id=r.account_id AND c.binding_version=r.binding_version
                 AND c.department_id=r.department_id AND c.active=1
-            JOIN marketing_campaign_account a ON a.id=r.account_id AND a.platform=r.platform
+            JOIN marketing_campaign_account a ON a.id=r.account_id AND a.platform='XIAOHONGSHU'
+                AND r.platform IN ('XIAOHONGSHU','PUBLICATION_MQ')
                 AND a.external_account_ref=c.external_user_id AND a.active=1 AND a.data_mode='REAL'
             WHERE r.actor_user_id=? AND r.department_id=? AND NOT EXISTS (
                 SELECT 1 FROM marketing_publication_delivery_attempt t
-                WHERE t.content_id=r.content_id AND t.platform=r.platform AND t.account_id=r.account_id
+                WHERE t.content_id=r.content_id AND t.platform IN ('XIAOHONGSHU','PUBLICATION_MQ')
+                  AND t.account_id=r.account_id
             ) AND NOT EXISTS (
                 SELECT 1 FROM marketing_publication_plan_image_ref newer
                 JOIN marketing_publication_workflow w ON w.task_id=newer.task_id
@@ -110,12 +112,14 @@ public class PublicationImageUpdates {
     }
 
     private List<Source> rows(String statement, Object... params) {
+        // 对外仍使用同一部门账号目标；内部区分入队和直发，任一模式已有尝试都不能从这里补投。
         return jdbc.query(statement, (rs, row) -> new Source(new Item(rs.getString(1), rs.getString(2),
-                rs.getLong(3), rs.getString(4), rs.getString(5), Long.toString(rs.getLong(6)), rs.getString(7),
-                rs.getLong(8), rs.getLong(9)), rs.getLong(10), rs.getString(11)), params);
+                rs.getLong(3), rs.getString(4), "XIAOHONGSHU", Long.toString(rs.getLong(6)), rs.getString(7),
+                rs.getLong(8), rs.getLong(9)), rs.getLong(10), rs.getString(11),
+                VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(rs.getString(5))), params);
     }
 
-    record Source(Item item, long bindingVersion, String currentImageHash) { }
+    record Source(Item item, long bindingVersion, String currentImageHash, boolean mq) { }
     public record Item(String taskId, String contentId, long contentRevision, String contentHash, String platform,
                        String accountId, String imageUuid, long imageVersion, long currentImageVersion) { }
 }

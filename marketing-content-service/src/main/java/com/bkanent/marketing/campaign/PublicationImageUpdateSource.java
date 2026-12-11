@@ -39,11 +39,14 @@ final class PublicationImageUpdateSource {
         var content = draft.path("ref");
         var target = view.path("target");
         var plan = view.path("ref");
+        // 入队计划保留跟版所需图版引用，但不能被旧外发待办识别为渠道计划。
+        String platform = "ROCKETMQ".equals(view.path("deliveryMode").textValue())
+                ? VerifiedPublicationPort.Queue.LEDGER_PLATFORM : target.path("platform").textValue();
         var rows = draft.path("assetRefs").valueStream().map(image -> new Object[]{
                 taskId, image.path("assetId").textValue(), image.path("version").longValue(),
                 image.path("contentHash").textValue(), content.path("contentId").textValue(),
                 content.path("revision").longValue(), content.path("contentHash").textValue(), actor,
-                Long.parseLong(target.path("departmentId").textValue()), target.path("platform").textValue(),
+                Long.parseLong(target.path("departmentId").textValue()), platform,
                 Long.parseLong(target.path("accountId").textValue()), frozen.path("bindingVersion").longValue(),
                 plan.path("planId").textValue(), plan.path("planVersion").longValue(), plan.path("snapshotHash").textValue()
         }).toList();
@@ -73,6 +76,7 @@ final class PublicationImageUpdateSource {
             // An initial prepare has only these fields; never turn a resend or dispatch into an unserved target.
             if (!frozen.isObject() || frozen.size() != 3) return null;
             var view = frozen.path("view");
+            if (view.has("deliveryMode")) return null;
             var plan = view.path("ref");
             var target = view.path("target");
             var approved = view.path("approvedDraft");

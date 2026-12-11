@@ -72,6 +72,11 @@ public final class LocalDraftProviderFixture {
                 configuration = "com.bkanent.marketing.a2a.LocalJourneyMarketingFixture";
                 agent = "marketing";
             }
+            case "marketing-journey-mq" -> {
+                audience = "marketing-content-service";
+                configuration = "com.bkanent.marketing.a2a.LocalJourneyMarketingMqFixture";
+                agent = "marketing";
+            }
             case "publication" -> {
                 audience = "marketing-content-service";
                 configuration = "com.bkanent.marketing.a2a.LocalPublicationMarketingFixture";
@@ -93,7 +98,7 @@ public final class LocalDraftProviderFixture {
                     if (context.getStartupFailure() != null) throw new IllegalStateException(context.getStartupFailure());
                     String evidenceBean = switch (provider) {
                         case "publication", "publication-mq" -> "publicationEvidence";
-                        case "marketing-journey" -> "journeyMarketingEvidence";
+                        case "marketing-journey", "marketing-journey-mq" -> "journeyMarketingEvidence";
                         default -> "rehearsalEvidence";
                     };
                     var evidence = context.getBean(evidenceBean, Supplier.class);

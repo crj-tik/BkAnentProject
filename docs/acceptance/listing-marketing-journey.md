@@ -35,6 +35,20 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test \
   -DlocalDraftRehearsalId=local-listing-journey -DlocalListingJourney=true
 ```
 
+## 首版 MQ 联验（不接小红书）
+
+使用同一套 Listing 和图文审核夹具，保留签名登记、首次上架、负责人调价、旧文案确认、同房图文重审及旧图版拒绝等断言。图文稿冻结的是同一个房源和 **3,302,500.23 元**的新挂牌价；入队消息以已审稿件和图版的精确引用关联该快照，不复制房源或客户资料。
+
+启动独立回环 RocketMQ 5.3.1，使用同步刷盘，并建一个**全新、空、只含一条读写队列**的 `bk-marketing-publication-it-<唯一后缀>` 主题（不得配置实际消费者）。复用上方第一条 Maven 命令准备新的 rehearsal ID；第二条命令在相同 ID 下，额外传：
+
+```bash
+-DlocalListingJourneyMq=true -DpublicationMqTestNamesrv=127.0.0.1:19876 -DlocalPublicationMqTestTopic=bk-marketing-publication-it-your-unique-suffix
+```
+
+旧图计划被拒、正式确认前主题仍为空；新计划确认返回 `ENQUEUED`，随后用原键从代理读回一条消息。核对发布回执、营销尝试、消息键、计划摘要、确切已审稿及图版一致，原请求重放和另外请求键的重复点击不新增消息。Studio 后端通过 HTTP 读回原回执；未向小红书发送、登录或扫码。旧模拟渠道流程只做兼容回归，不是首版发布条件。
+
+以上联验不覆盖 Studio 浏览器、实际网关及目标部署；5.1 仍待前端和目标环境核验。Studio 文案应把 `ENQUEUED` 显示为「发布请求已入队」，不显示为「小红书已发帖」。
+
 ## Studio 待补验：原目标跟版
 
 - 通过 Gateway 读取 `GET /marketing/publication/image-updates`。这不是自动授权：只展示当前发布人有权且仍可跟版的目标。以返回的 `taskId` 关联原目标，不以房源 ID 或图 UUID 猜账号。

@@ -98,6 +98,39 @@ class PublicationImageUpdateTest {
     }
 
     @Test
+    void queuePlanKeepsItsExactTargetButBothModesStopFollowingAfterAnyAttempt() {
+        target(7, 42, "old-queue-plan");
+        jdbc.update("UPDATE marketing_publication_plan_image_ref SET platform='PUBLICATION_MQ' WHERE task_id='old-queue-plan'");
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2,image_hash=? WHERE image_uuid=?", NEW_HASH, IMAGE);
+        jdbc.update("INSERT INTO marketing_publication_image_upgrade(image_uuid,image_revision,image_hash) VALUES (?,2,?)", IMAGE, NEW_HASH);
+        var next = new ObjectMapper().createObjectNode().put("contentId", "mwd-1").put("revision", 2).put("contentHash", NEW_HASH);
+        var updates = new PublicationImageUpdates(jdbc);
+        assertThat(updates.forPreparation("old-queue-plan", 42, 17, next)).singleElement().satisfies(source -> {
+            assertThat(source.mq()).isTrue();
+            assertThat(source.item().platform()).isEqualTo("XIAOHONGSHU");
+            assertThat(source.item().accountId()).isEqualTo("7");
+            assertThat(source.currentImageHash()).isEqualTo(NEW_HASH);
+        });
+        assertThatThrownBy(() -> updates.forPreparation("old-queue-plan", 43, 17, next))
+                .isInstanceOf(CampaignDomainException.class);
+        var key = new DepartmentPublicationDeliveryLedger.Key("possibly-queued", "confirm");
+        var use = new DepartmentPublicationDeliveryLedger.RightUse("fixture-right", IMAGE, 1, HASH, "SALES_PROMOTION");
+        var facts = new DepartmentPublicationDeliveryLedger.Facts(42, 17, 7, 1, VerifiedPublicationPort.Queue.LEDGER_PLATFORM,
+                "plan-possibly-queued", 1, HASH, "mwd-1", 1, HASH, List.of(use));
+        transactions.executeWithoutResult(status -> {
+            delivery.createOrRead(key, facts);
+            var claim = delivery.claim(key, Duration.ofSeconds(30)).orElseThrow();
+            assertThat(delivery.finalizeClaim(claim, DepartmentPublicationDeliveryLedger.Outcome.OUTCOME_UNKNOWN, null)).isTrue();
+        });
+        assertThatThrownBy(() -> updates.forPreparation("old-queue-plan", 42, 17, next))
+                .isInstanceOf(CampaignDomainException.class);
+        jdbc.update("UPDATE marketing_publication_plan_image_ref SET platform='XIAOHONGSHU' WHERE task_id='old-queue-plan'");
+        assertThatThrownBy(() -> updates.forPreparation("old-queue-plan", 42, 17, next))
+                .isInstanceOf(CampaignDomainException.class);
+        assertThat(new PublicationImageNoticeScan(jdbc).after(new PublicationImageNoticeScan.Cursor("", ""), 20)).isEmpty();
+    }
+
+    @Test
     void lostNoticeResponseReusesTheSameIdAndLossOfGrantStopsFutureReminders() {
         target(7, 41, "sent");
         terminal("sent", 7, 41, DepartmentPublicationDeliveryLedger.Outcome.SUCCEEDED);

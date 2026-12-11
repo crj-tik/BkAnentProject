@@ -22,6 +22,7 @@ import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.rocketmq.client.consumer.DefaultMQPullConsumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -73,7 +74,19 @@ public class SupervisedDraftLocalRehearsalTest {
             processes.keys(keygen.generateKeyPair(), keygen.generateKeyPair());
             boolean journey = Boolean.getBoolean("localListingJourney");
             String listing = journey ? "listing-journey" : "listing";
-            String marketing = journey ? "marketing-journey" : "marketing";
+            boolean mq = Boolean.getBoolean("localListingJourneyMq");
+            if (mq && !journey) throw new IllegalArgumentException("MQ 联验必须使用同一房源链路");
+            String marketing = mq ? "marketing-journey-mq" : journey ? "marketing-journey" : "marketing";
+            if (mq) {
+                String namesrv = System.getProperty("publicationMqTestNamesrv", "");
+                String topic = System.getProperty("localPublicationMqTestTopic", "");
+                if (!namesrv.matches("127[.]0[.]0[.]1:[0-9]{4,5}")
+                        || !topic.matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) {
+                    throw new IllegalArgumentException("需使用隔离回环 MQ 及独占测试主题");
+                }
+                Files.writeString(processes.directory.resolve("mq-namesrv"), namesrv);
+                Files.writeString(processes.directory.resolve("mq-topic"), topic);
+            }
             processes.provider(listing, "listing-master-service", id);
             processes.provider(marketing, "marketing-content-service", id);
             var agent = processes.runAgent(Rehearsal.class.getName(), listing, marketing,
@@ -83,6 +96,10 @@ public class SupervisedDraftLocalRehearsalTest {
                     "Fixture failed (%s). Agent:%n%s%nListing:%n%s%nMarketing:%n%s",
                     completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"),
                     processes.log(listing), processes.log(marketing)).isTrue();
+            if (mq) {
+                assertThat(processes.log("agent")).contains("LISTING_MARKETING_ROCKETMQ_JOURNEY_OK");
+                System.out.println("LISTING_MARKETING_ROCKETMQ_JOURNEY_OK");
+            }
             for (String provider : List.of(listing, marketing)) {
                 assertThat(processes.directory.resolve(provider).resolve("error")).doesNotExist();
             }
@@ -455,7 +472,7 @@ public class SupervisedDraftLocalRehearsalTest {
             prepare.put("followUpTaskId", afterUpgrade.path("stalePlanTaskId").textValue());
             String publishRun = "registered-listing-publication";
             var planned = publicationCommand(publisher, publication, publishRun, "prepare", prepare);
-            assertThat(planned.path("status").asText()).isEqualTo("WAITING_CONFIRMATION");
+            assertThat(planned.path("status").asText()).as("新版计划：%s", planned).isEqualTo("WAITING_CONFIRMATION");
             assertThat(planned.at("/plan/approvedDraft/draft")).isEqualTo(draft);
             assertThat(planned.at("/plan/target")).isEqualTo(stale.at("/plan/target"));
             assertThat(planned.at("/approval/approvalId")).isNotEqualTo(stale.at("/approval/approvalId"));
@@ -463,6 +480,10 @@ public class SupervisedDraftLocalRehearsalTest {
 
             var click = json.createObjectNode().put("type", "PUBLISH").put("approvalId", planned.at("/approval/approvalId").asText());
             click.set("subject", planned.at("/approval/subject"));
+            if (Files.isRegularFile(marketing.getParent().resolve("mq-topic"))) {
+                confirmAndReadQueue(publisher, publishStore, publication, publishRun, planned, draft, click);
+                return;
+            }
             Files.createFile(marketing.resolve("channel-timeout"));
             var unknown = publicationCommand(publisher, publication, publishRun, "click", click);
             assertThat(unknown.path("status").asText()).isEqualTo("OUTCOME_UNKNOWN");
@@ -566,6 +587,63 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(proof.at("/payloads/1/body")).isEqualTo(draft.path("body"));
             assertThat(proof.at("/payloads/1/imageHashes/0")).isEqualTo(proof.path("fixtureAssetHash"));
             assertThat(proof.path("fixtureAssetHash")).isNotEqualTo(draft.at("/assetRefs/0/contentHash"));
+        }
+
+        private void confirmAndReadQueue(LocalDraftBoundAuthorization publisher, SupervisedPublicationStore publishStore,
+                                         SupervisedPublicationCoordinator publication, String run, JsonNode plan,
+                                         JsonNode draft, ObjectNode click) throws Exception {
+            var work = marketing.getParent();
+            var consumer = new DefaultMQPullConsumer("test-listing-mkt-" + java.util.UUID.randomUUID());
+            consumer.setNamesrvAddr(Files.readString(work.resolve("mq-namesrv")));
+            consumer.setVipChannelEnabled(false);
+            consumer.setBrokerSuspendMaxTimeMillis(1000);
+            consumer.setConsumerTimeoutMillisWhenSuspend(3000);
+            consumer.start();
+            try {
+                var queues = consumer.fetchSubscribeMessageQueues(Files.readString(work.resolve("mq-topic")));
+                assertThat(queues).hasSize(1);
+                var queue = queues.iterator().next();
+                // 本轮独占新主题，旧图版确认被拒后、当前计划明确确认前都不能有消息。
+                assertThat(consumer.maxOffset(queue)).isZero();
+                assertThat(plan.at("/plan/deliveryMode").asText()).isEqualTo("ROCKETMQ");
+                var result = publicationCommand(publisher, publication, run, "click", click);
+                assertThat(result.path("status").asText()).isEqualTo("ENQUEUED");
+                assertThat(result.at("/receipt/externalPublishId").isMissingNode()).isTrue();
+                String key = result.at("/receipt/queueMessageKey").asText();
+                assertThat(key).isNotBlank().isEqualTo(result.at("/receipt/attemptId").asText());
+                var reopened = new SupervisedPublicationCoordinator(publishStore, canonical, json, transport, Clock.systemUTC());
+                assertThat(readPublication(publisher, reopened, run)).isEqualTo(result);
+                assertThat(publicationCommand(publisher, reopened, run, "click", click)).isEqualTo(result);
+                assertThatThrownBy(() -> publicationCommand(publisher, reopened, run, "extra-click", click))
+                        .hasMessage("PUBLICATION_APPROVAL_NOT_CURRENT");
+                var pulled = consumer.pullBlockIfNotFound(queue, "*", 0, 10);
+                assertThat(pulled.getMsgFoundList()).singleElement().satisfies(message -> {
+                    assertThat(message.getKeys()).isEqualTo(key);
+                    var body = json.readTree(message.getBody());
+                    assertThat(body.path("type").asText()).isEqualTo("MARKETING_PUBLICATION_REQUESTED");
+                    assertThat(body.path("messageKey").asText()).isEqualTo(key);
+                    assertThat(body.path("receiptId")).isEqualTo(result.at("/receipt/receiptId"));
+                    assertThat(body.path("draft")).isEqualTo(draft.path("ref"));
+                    assertThat(body.path("images")).isEqualTo(draft.path("assetRefs"));
+                    assertThat(body.path("approvalId")).isEqualTo(plan.at("/plan/approvedDraft/approvalId"));
+                    assertThat(body.path("snapshotHash")).isEqualTo(plan.at("/plan/ref/snapshotHash"));
+                });
+                assertThat(consumer.maxOffset(queue)).isEqualTo(1);
+                var proof = evidence(marketing);
+                assertThat(proof.path("payloads")).isEmpty();
+                assertThat(proof.path("corrections")).isEmpty();
+                assertThat(proof.path("deliveredArtifacts").asInt()).isEqualTo(1);
+                assertThat(proof.path("attempts").valueStream().toList()).singleElement().satisfies(attempt -> {
+                    assertThat(attempt.path("runId").asText()).isEqualTo(run);
+                    assertThat(attempt.path("attemptId").asText()).isEqualTo(key);
+                    assertThat(attempt.path("receiptId")).isEqualTo(result.at("/receipt/receiptId"));
+                    assertThat(attempt.path("status").asText()).isEqualTo("ENQUEUED");
+                    assertThat(attempt.path("contentHash")).isEqualTo(draft.at("/ref/contentHash"));
+                });
+                System.out.println("LISTING_MARKETING_ROCKETMQ_JOURNEY_OK");
+            } finally {
+                consumer.shutdown();
+            }
         }
 
         private JsonNode readPublication(LocalDraftBoundAuthorization publisher, SupervisedPublicationCoordinator coordinator,

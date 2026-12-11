@@ -3266,3 +3266,11 @@
 **根因**：签名命令、数据库占用、消息代理接收及真实帖文是四个不同事实。计划冻结时绑定投递模式；同一发布尝试固定消息键并关闭 SDK 自动重发。丢确认保留原键待核对；下游消费与去重未在本改动实现，不承诺严格一次。账本用独立投递类型和状态，任何入队记录都不能成为真实展示的证据。
 
 **位置与配置**：`DepartmentPublicationWorkflow`、`RocketMqPublicationQueue` 与迁移 1960。部署时显式设置 `marketing.campaign.publication-mq.enabled=true`、已存在的主题 `marketing.campaign.publication-mq.topic` 及 `marketing.campaign.publication-mq.namesrv-address`（可回退 `ROCKETMQ_NAME_SERVER`）。小红书适配不要同时启用；未配置不是成功。关联营销 4.4、5.1；真实渠道、Studio 和目标环境部署另验。
+
+## LR-356 MQ 跟版保存原计划引用，不沿用旧确认或变相重发
+
+**结论**：沿用已有图版跟版索引，MQ 计划的内部类型为 `PUBLICATION_MQ`，公开仍指原部门账号。图版更新后旧确认不放行；新计划须同模式、同账号、同绑定并重新审稿、确认。入队、未知或其他已存在投递尝试都不能借跟版另投。
+
+**根因**：旧图换版发生在尚未投递的方案，不等于处理已入队消息，也不能授权切换投递模式。MQ 记录不进入旧外发盘点或失权提醒，避免把入队误当展示。
+
+**位置**：`DepartmentPublicationWorkflow`、`PublicationImageUpdateSource`、`PublicationImageUpdates`。关联 LR-355、KI-369、营销 3.9/5.1。
