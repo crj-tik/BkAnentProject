@@ -34,6 +34,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String TRADE_IMAGE_REVIEW_READ = "marketing.trade-draft.pending-image-review.read";
     static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
     static final String TRADE_CONVERSION_IMAGE_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image";
+    static final String TRADE_IMAGE_RETURN = "marketing.trade-draft.sale-conversion.return-image";
     static final String TRADE_CONVERSION_DECIDE = "marketing.trade-draft.sale-conversion.decide";
     static final String TRADE_CONVERSION_SUBMIT = "marketing.trade-draft.sale-conversion.submit";
     static final String TRADE_CONVERSION_PENDING = "marketing.trade-draft.sale-conversions.read-with-pending";
@@ -115,8 +116,8 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             String action = request.path("action").textValue();
             if (SALE_SHOWCASE_CREATE.equals(action)) return createShowcase(request);
             if (TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
-                    || TRADE_CONVERSION_DECIDE.equals(action)) {
-                return submitConversion(request, action);
+                    || TRADE_CONVERSION_DECIDE.equals(action) || TRADE_IMAGE_RETURN.equals(action)) {
+                return conversionCommand(request, action);
             }
             return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) || TRADE_IMAGE_REVIEW_READ.equals(action) || TRADE_CONVERSION_READ.equals(action) || TRADE_CONVERSION_PENDING.equals(action)
                     ? readTrade(request, action) : dispatch(request);
@@ -167,7 +168,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         return result;
     }
 
-    private JsonNode submitConversion(JsonNode request, String action) {
+    private JsonNode conversionCommand(JsonNode request, String action) {
         boolean image = TRADE_CONVERSION_IMAGE_SUBMIT.equals(action);
         boolean decide = TRADE_CONVERSION_DECIDE.equals(action);
         contracts.validateRequest(AGENT, action, VERSION, request);
@@ -193,7 +194,14 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             String requestId = command.path("requestId").textValue();
             String originalRunId = command.path("originalRunId").textValue();
             var payload = result.putObject("payload");
-            if (decide) {
+            if (TRADE_IMAGE_RETURN.equals(action)) {
+                if (tradeImages == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                var input = new TradeMarketingImageFindingService.FindingRequest(requestId, command.path("previewSha256").textValue(),
+                        TradeMarketingImageFindingService.FindingReason.valueOf(command.path("reason").textValue()));
+                var finding = tradeImages.requestWorkflowChanges(draftId, command.path("packetId").textValue(),
+                        revision, digest, input, originalRunId, exact, lease);
+                payload.put("findingId", finding.findingId());
+            } else if (decide) {
                 var input = new TradeMarketingDraftService.DecisionRequest(requestId, command.path("reviewId").textValue(),
                         revision, digest, TradeMarketingDraftService.DecisionOutcome.valueOf(command.path("decision").textValue()),
                         command.path("reason").textValue());

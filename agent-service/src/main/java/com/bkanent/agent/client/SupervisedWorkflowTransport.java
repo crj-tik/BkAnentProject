@@ -49,6 +49,7 @@ public class SupervisedWorkflowTransport {
     private static final String TRADE_PENDING_IMAGE = "marketing.trade-draft.pending-image-review.read";
     private static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
     private static final String TRADE_CONVERSION_IMAGE_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image";
+    private static final String TRADE_IMAGE_RETURN = "marketing.trade-draft.sale-conversion.return-image";
     private static final String TRADE_CONVERSION_DECIDE = "marketing.trade-draft.sale-conversion.decide";
     private static final String TRADE_CONVERSION_SUBMIT = "marketing.trade-draft.sale-conversion.submit";
     private static final String TRADE_SALE_PENDING = "marketing.trade-draft.sale-conversions.read-with-pending";
@@ -205,6 +206,10 @@ public class SupervisedWorkflowTransport {
         return exchangeTradeReview(TRADE_CONVERSION_DECIDE, command);
     }
 
+    public JsonNode returnTradeConversionImage(JsonNode command) {
+        return exchangeTradeReview(TRADE_IMAGE_RETURN, command);
+    }
+
     private JsonNode exchangeTradeReview(String action, JsonNode request) {
         var entry = AgentAuthorizationScope.current();
         if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
@@ -270,7 +275,7 @@ public class SupervisedWorkflowTransport {
         Route route = publication ? requirePublicationRoute(action, kind, operation, outbound)
                 : requireRoute(targetAgent, action, kind, operation);
         contracts.validateOutbound(targetAgent, action, VERSION, outbound);
-        if (!(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || TRADE_CONVERSION_DECIDE.equals(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
+        if (!(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || isTradeReviewDecision(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
                 ? marketingConfigured() : configured())) {
             throw new TransportException();
         }
@@ -387,10 +392,14 @@ public class SupervisedWorkflowTransport {
             boolean refresh = isDraftImageAdjustment(action) && "REQUEST".equals(kind) && WRITE.equals(operation);
             boolean showcase = "REQUEST".equals(kind) && (SALE_SHOWCASE_CREATE.equals(action)
                     || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)) && WRITE.equals(operation);
-            boolean decide = "REQUEST".equals(kind) && TRADE_CONVERSION_DECIDE.equals(action) && REVIEW.equals(operation);
+            boolean decide = "REQUEST".equals(kind) && isTradeReviewDecision(action) && REVIEW.equals(operation);
             if (save || submit || refresh || tradeRead || showcase || decide) return new Route(marketingUri, "marketing-content-service");
         }
         throw new IllegalArgumentException("Unsupported supervised workflow operation");
+    }
+
+    private static boolean isTradeReviewDecision(String action) {
+        return TRADE_CONVERSION_DECIDE.equals(action) || TRADE_IMAGE_RETURN.equals(action);
     }
 
     private static boolean isTradeReviewRead(String action) {

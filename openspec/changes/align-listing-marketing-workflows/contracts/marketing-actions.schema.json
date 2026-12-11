@@ -29,6 +29,11 @@
       "request": { "$ref": "#/$defs/TradeConversionImageSubmitCommand" },
       "result": { "$ref": "#/$defs/TradeConversionImageSubmitResult" }
     },
+    "marketing.trade-draft.sale-conversion.return-image": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeConversionImageReturnCommand" },
+      "result": { "$ref": "#/$defs/TradeConversionImageReturnResult" }
+    },
     "marketing.trade-draft.sale-conversion.decide": {
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/TradeConversionDecisionCommand" },
@@ -275,6 +280,27 @@
       "if": { "properties": { "state": { "const": "PENDING_DEIDENTIFICATION_REVIEW" } } },
       "then": { "required": ["packetId"] },
       "else": { "not": { "required": ["packetId"] } }
+    },
+    "TradeConversionImageReturnCommand": {
+      "type": "object", "additionalProperties": false,
+      "required": ["originalRunId", "requestId", "origin", "draft", "packetId", "previewSha256", "reason"],
+      "properties": {
+        "originalRunId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "requestId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "origin": { "$ref": "#/$defs/TradeSaleOrigin" },
+        "draft": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+        "packetId": { "$ref": "#/$defs/TradeDraftReviewPacketId" },
+        "previewSha256": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/contentDigest" },
+        "reason": { "enum": ["ADDRESS_OR_LOCATION", "FACE_OR_CONTACT", "DOCUMENT_OR_TRANSACTION_DETAIL",
+          "COMBINED_IDENTIFICATION_RISK", "USAGE_EVIDENCE_MISSING", "SALE_OR_APPOINTMENT_CLAIM"] }
+      }
+    },
+    "TradeConversionImageReturnResult": {
+      "type": "object", "additionalProperties": false, "required": ["command", "findingId"],
+      "properties": {
+        "command": { "$ref": "#/$defs/TradeConversionImageReturnCommand" },
+        "findingId": { "type": "string", "pattern": "^mtf-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" }
+      }
     },
     "TradeConversionDecisionCommand": {
       "type": "object", "additionalProperties": false,

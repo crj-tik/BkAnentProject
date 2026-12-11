@@ -108,7 +108,8 @@ public final class AgentExecutionBindingCoordinator {
 
     public void bindSupervisedTradeDecision(String actor, String runId, String sessionId, String requestId, JsonNode command) {
         if (!properties.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
-        if (!"DECIDE_TRADE_CONVERSION_REVIEW".equals(command.path("type").textValue())) {
+        String type = command.path("type").textValue();
+        if (!"DECIDE_TRADE_CONVERSION_REVIEW".equals(type) && !"RETURN_TRADE_CONVERSION_IMAGE_REVIEW".equals(type)) {
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         }
         // 仅显式办理入口签发本次决定，不把待审查询当作批准授权。

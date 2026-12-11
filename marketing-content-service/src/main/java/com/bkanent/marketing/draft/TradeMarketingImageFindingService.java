@@ -1,5 +1,6 @@
 package com.bkanent.marketing.draft;
 
+import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
@@ -167,24 +168,55 @@ public class TradeMarketingImageFindingService {
 
     public Receipt requestChanges(String draftId, String packetId, FindingRequest input) {
         long actor = reviewer();
+        return requestChanges(draftId, packetId, input, actor, () -> {
+            if (reviewer() != actor) throw denied();
+        }, () -> images.checkPacketForInternalReview(draftId, packetId, input.previewSha256(), actor), null, null);
+    }
+
+    Receipt requestWorkflowChanges(String draftId, String packetId, long revision, String digest, FindingRequest input,
+            String originalRun, TradeMarketingDraftService.SaleOrigin origin, A2aCredentialContext.Lease lease) {
+        if (input == null || !TradeMarketingDraftService.validSaleOrigin(origin) || revision < 1
+                || !matches(digest, "[a-f0-9]{64}") || !matches(input.previewSha256(), "[a-f0-9]{64}") || input.reason() == null
+                || !matches(input.requestId(), "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+                || !matches(originalRun, "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        long actor = Long.parseLong(lease.authorizationContext().actorId());
+        Runnable authorize = () -> TradeMarketingDraftService.authorizeWorkflowDecision(lease);
+        String key = "supervised-image-return:" + AuthzCanonicalHash.bodyHash(input.requestId().getBytes(StandardCharsets.UTF_8));
+        byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n", "supervised-trade-image-return:v1",
+                originalRun, origin.contentId(), origin.revision().toString(), origin.contentHash(), draftId, Long.toString(revision),
+                digest, packetId, input.previewSha256(), input.reason().name()).getBytes(StandardCharsets.UTF_8)));
+        return requestChanges(draftId, packetId, new FindingRequest(key, input.previewSha256(), input.reason()), actor, authorize,
+                () -> images.checkWorkflowPacket(draftId, packetId, input.previewSha256(), revision, digest, actor, authorize, lease),
+                origin, hash);
+    }
+
+    private Receipt requestChanges(String draftId, String packetId, FindingRequest input, long actor, Runnable authorize,
+            java.util.function.Supplier<TradeMarketingImageCandidateService.PacketCheck> check,
+            TradeMarketingDraftService.SaleOrigin origin, byte[] scopedHash) {
+        authorize.run();
         if (!matches(draftId, "mtd-" + UUID_PATTERN) || !matches(packetId, "mtp-" + UUID_PATTERN)
                 || input == null || !matches(input.requestId(), "[A-Za-z0-9._:-]{1,96}")
                 || !matches(input.previewSha256(), "[a-f0-9]{64}") || input.reason() == null) {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         }
-        byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n",
+        if (origin != null) images.requireWorkflowReviewOrigin(draftId, actor, origin);
+        byte[] hash = scopedHash != null ? scopedHash : HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n",
                 "trade-image-finding:v1", draftId, packetId, input.previewSha256(), input.reason().name())
                 .getBytes(StandardCharsets.UTF_8)));
         var prior = byRequest(actor, input.requestId());
-        if (prior != null) return replay(prior, hash, actor);
+        if (prior != null) return replay(prior, hash, authorize);
         try {
-            var checked = images.checkPacketForInternalReview(draftId, packetId, input.previewSha256(), actor);
+            var checked = check.get();
             return Objects.requireNonNull(tx.execute(status -> {
-                if (reviewer() != actor) throw denied();
-                images.lockCheckedPacket(checked, actor);
+                authorize.run();
+                // 和内部确认共用稿头锁；仅当前图片和确切冻结包可首次退回。
+                images.lockCheckedPacket(checked, actor, authorize);
+                if (origin != null) images.requireWorkflowReviewOrigin(draftId, actor, origin);
                 var repeated = byRequest(actor, input.requestId());
-                if (repeated != null) return replay(repeated, hash, actor);
-                if (confirmationFor(actor, draftId, packetId) != null) throw conflict();
+                if (repeated != null) return replay(repeated, hash, authorize);
+                ensurePending(actor, draftId, packetId);
                 String id = "mtf-" + UUID.randomUUID();
                 long now = System.currentTimeMillis();
                 jdbc.update("""
@@ -192,12 +224,12 @@ public class TradeMarketingImageFindingService {
                           (finding_id,packet_id,actor_user_id,request_id,request_hash,reason_code,recorded_ms)
                         VALUES (?,?,?,?,?,?,?)
                         """, id, packetId, actor, input.requestId(), hash, input.reason().name(), now);
-                if (reviewer() != actor) throw denied();
+                authorize.run();
                 return receipt(id, packetId, draftId, checked.packet().revision(), input.previewSha256(), input.reason(), now);
             }));
         } catch (RagException | AuthzException | DuplicateKeyException failure) {
             var committed = byRequest(actor, input.requestId());
-            if (committed != null) return replay(committed, hash, actor);
+            if (committed != null) return replay(committed, hash, authorize);
             if (failure instanceof DuplicateKeyException) throw conflict();
             throw failure;
         }
@@ -291,8 +323,8 @@ public class TradeMarketingImageFindingService {
                 "CHANGES_REQUESTED", false);
     }
 
-    private static Receipt replay(Stored prior, byte[] hash, long actor) {
-        if (reviewer() != actor) throw denied();
+    private static Receipt replay(Stored prior, byte[] hash, Runnable authorize) {
+        authorize.run();
         if (!MessageDigest.isEqual(prior.requestHash(), hash)) throw conflict();
         return prior.receipt();
     }

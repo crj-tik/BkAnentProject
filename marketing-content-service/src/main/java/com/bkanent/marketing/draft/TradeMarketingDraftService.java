@@ -519,7 +519,12 @@ public class TradeMarketingDraftService {
         String key = "supervised-decision:" + digest(input.requestId());
         return decideReview(id, new DecisionRequest(key, input.reviewId(), input.revision(), input.contentDigest(),
                         input.decision(), input.reason()), actor, () -> authorizeWorkflowDecision(lease),
-                exact -> requireCheckedCandidate(exact, candidates.checkWorkflowTradeDecision(exact, lease)), origin, originalRun);
+                exact -> checkWorkflowTradeDecision(exact, lease), origin, originalRun);
+    }
+
+    ListingMarketingCandidatePage.Item checkWorkflowTradeDecision(ListingMarketingCandidateCheckInput exact,
+                                                                 com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {
+        return requireCheckedCandidate(exact, candidates.checkWorkflowTradeDecision(exact, lease));
     }
 
     static void authorizeWorkflowDecision(com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {

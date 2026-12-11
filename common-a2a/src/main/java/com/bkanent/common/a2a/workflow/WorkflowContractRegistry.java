@@ -33,6 +33,7 @@ public final class WorkflowContractRegistry {
     private static final Key TRADE_PENDING_IMAGE = new Key("marketing-agent", "marketing.trade-draft.pending-image-review.read", VERSION);
     private static final Key SALE_SHOWCASE_CREATE = new Key("marketing-agent", "marketing.trade-draft.sale-showcase.create", VERSION);
     private static final Key TRADE_CONVERSION_IMAGE_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit-image", VERSION);
+    private static final Key TRADE_IMAGE_RETURN = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.return-image", VERSION);
     private static final Key TRADE_CONVERSION_DECIDE = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.decide", VERSION);
     private static final Key TRADE_CONVERSION_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit", VERSION);
     private static final Key TRADE_SALE_PENDING = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read-with-pending", VERSION);
@@ -195,7 +196,7 @@ public final class WorkflowContractRegistry {
                     }
                 }
                 if ((TRADE_CONVERSION_SUBMIT.equals(responseKey) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(responseKey)
-                        || TRADE_CONVERSION_DECIDE.equals(responseKey))
+                        || TRADE_CONVERSION_DECIDE.equals(responseKey) || TRADE_IMAGE_RETURN.equals(responseKey))
                         && "SUCCEEDED".equals(result.path("status").textValue())) {
                     var expected = sentRequestOrResume.path("payload");
                     var received = result.at("/payload/command");
@@ -209,6 +210,11 @@ public final class WorkflowContractRegistry {
                     if (expected.at("/origin/revision").longValue() != received.at("/origin/revision").longValue()
                             || expected.at("/draft/revision").longValue() != received.at("/draft/revision").longValue()) {
                         throw new IllegalArgumentException("Mismatched trade conversion submit revision");
+                    }
+                    if (TRADE_IMAGE_RETURN.equals(responseKey)) {
+                        for (String field : List.of("packetId", "previewSha256", "reason")) {
+                            match(expected, field, received, field);
+                        }
                     }
                     if (TRADE_CONVERSION_DECIDE.equals(responseKey)) {
                         match(expected, "reviewId", received, "reviewId");

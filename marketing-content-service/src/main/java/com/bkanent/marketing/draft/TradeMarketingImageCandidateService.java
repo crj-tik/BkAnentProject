@@ -267,6 +267,10 @@ public class TradeMarketingImageCandidateService {
 
     public Preview readPacketPng(String id, String packetId) {
         long actor = TradeMarketingDraftService.actor();
+        return readPacketPng(id, packetId, actor, () -> TradeMarketingDraftService.ensureActor(actor));
+    }
+
+    private Preview readPacketPng(String id, String packetId, long actor, Runnable authorize) {
         var stored = ownedPacket(id, packetId, actor);
         var png = jdbc.query("""
                 SELECT preview_png FROM marketing_trade_image_review_packet
@@ -276,20 +280,39 @@ public class TradeMarketingImageCandidateService {
                 || !stored.receipt().previewSha256().equals(previewHash(png))) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
-        TradeMarketingDraftService.ensureActor(actor);
+        authorize.run();
         return new Preview(png, stored.receipt().previewSha256());
     }
 
     PacketCheck checkPacketForInternalReview(String id, String packetId, String expectedHash, long actor) {
-        TradeMarketingDraftService.ensureActor(actor);
-        var packet = readPacket(id, packetId);
-        if (!packet.previewSha256().equals(expectedHash)) throw conflict();
-        var candidate = read(id, packet.candidateId());
-        var exact = previewCandidate(candidate);
+        return checkPacketForInternalReview(id, packetId, expectedHash, actor,
+                () -> TradeMarketingDraftService.ensureActor(actor), drafts::checkCandidate, null, null);
+    }
+
+    void requireWorkflowReviewOrigin(String id, long actor, TradeMarketingDraftService.SaleOrigin origin) {
+        drafts.requireConversionOrigin(id, actor, origin);
+    }
+
+    PacketCheck checkWorkflowPacket(String id, String packetId, String expectedHash, long revision, String digest,
+                                    long actor, Runnable authorize, com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {
+        return checkPacketForInternalReview(id, packetId, expectedHash, actor, authorize,
+                exact -> drafts.checkWorkflowTradeDecision(exact, lease), revision, digest);
+    }
+
+    private PacketCheck checkPacketForInternalReview(String id, String packetId, String expectedHash, long actor,
+            Runnable authorize, java.util.function.Consumer<ListingMarketingCandidateCheckInput> check,
+            Long revision, String digest) {
+        authorize.run();
+        var packet = ownedPacket(id, packetId, actor).receipt();
+        if (!packet.previewSha256().equals(expectedHash) || revision != null
+                && (packet.revision() != revision || !packet.contentDigest().equals(digest))) throw conflict();
+        var candidate = read(id, packet.candidateId(), actor, authorize);
+        var exact = previewCandidate(candidate, actor, authorize);
         long listingId = exactListingId(exact.listingRef());
         verifyImage(candidate.imageUuid(), candidate.imageVersion(), candidate.imageHash(), actor, listingId, false);
-        readPacketPng(id, packetId); // 预览缺失或损坏时，不能记录任何人工判断。
-        drafts.checkCandidate(exact);
+        // 冻结预览缺失、被替换或当前权威房源失效时，不能办理人工判断。
+        readPacketPng(id, packetId, actor, authorize);
+        check.accept(exact);
         return new PacketCheck(packet, candidate, exact, listingId);
     }
 
@@ -303,13 +326,17 @@ public class TradeMarketingImageCandidateService {
     }
 
     void lockCheckedPacket(PacketCheck check, long actor) {
+        lockCheckedPacket(check, actor, () -> TradeMarketingDraftService.ensureActor(actor));
+    }
+
+    void lockCheckedPacket(PacketCheck check, long actor, Runnable authorize) {
         var packet = check.packet();
-        lockOwnerHead(packet.draftId(), actor);
-        var candidate = read(packet.draftId(), packet.candidateId());
-        if (!packet.equals(readPacket(packet.draftId(), packet.packetId())) || !check.candidate().equals(candidate)
-                || !check.exact().equals(previewCandidate(candidate))) throw conflict();
+        lockOwnerHead(packet.draftId(), actor, authorize);
+        var candidate = read(packet.draftId(), packet.candidateId(), actor, authorize);
+        if (!packet.equals(ownedPacket(packet.draftId(), packet.packetId(), actor).receipt()) || !check.candidate().equals(candidate)
+                || !check.exact().equals(previewCandidate(candidate, actor, authorize))) throw conflict();
         verifyImage(candidate.imageUuid(), candidate.imageVersion(), candidate.imageHash(), actor, check.listingId(), true);
-        TradeMarketingDraftService.ensureActor(actor);
+        authorize.run();
     }
 
     private Prepared renderCurrent(String id, String candidateId, long actor) {

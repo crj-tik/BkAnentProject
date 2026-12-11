@@ -270,13 +270,8 @@ class LocalDraftMarketingFixture {
                     jdbc.update("UPDATE marketing_trade_draft SET current_revision=1 WHERE draft_id=?", draftId);
                     jdbc.update("DELETE FROM marketing_trade_draft_revision WHERE draft_id=? AND revision=2", draftId);
                 }
-                case "IMAGE_RETURN" -> jdbc.update("""
-                        INSERT INTO marketing_trade_image_finding(finding_id,packet_id,actor_user_id,request_id,
-                            request_hash,reason_code,recorded_ms)
-                        SELECT ?,packet_id,actor_user_id,'fixture-image-return',?,'ADDRESS_OR_LOCATION',5000
-                        FROM marketing_trade_image_review_packet WHERE draft_id=? AND revision=1
-                        """, "mtf-" + UUID.randomUUID(), new byte[32], draftId);
-                case "CLEAR_FIXTURE_IMAGE_RETURN" -> jdbc.update("DELETE FROM marketing_trade_image_finding WHERE request_id='fixture-image-return'");
+                case "CLEAR_FIXTURE_IMAGE_CONFIRM" -> jdbc.update(
+                        "DELETE FROM marketing_trade_image_internal_confirmation WHERE request_id='fixture-image-confirm'");
                 case "IMAGE_CONFIRM" -> {
                     jdbc.update("""
                             INSERT INTO marketing_trade_image_internal_confirmation(confirmation_id,packet_id,actor_user_id,
@@ -350,6 +345,10 @@ class LocalDraftMarketingFixture {
                         SELECT n.reason FROM marketing_trade_draft_return_reason n JOIN marketing_trade_draft_decision d
                         ON d.decision_id=n.decision_id WHERE d.actor_user_id=123 ORDER BY n.decision_id
                         """, row -> { reasons.add(row.getString(1)); });
+                var imageFindings = evidence.putArray("showcaseImageFindings");
+                jdbc.query("""
+                        SELECT finding_id,reason_code FROM marketing_trade_image_finding WHERE actor_user_id=123 ORDER BY finding_id
+                        """, row -> { imageFindings.addObject().put("findingId", row.getString(1)).put("reason", row.getString(2)); });
                 var saved = evidence.putArray("showcases");
                 jdbc.query("SELECT draft_id,title,body FROM marketing_trade_draft_revision WHERE actor_user_id=123 ORDER BY draft_id",
                         row -> { saved.addObject().put("draftId", row.getString(1)).put("title", row.getString(2)).put("body", row.getString(3)); });

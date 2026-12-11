@@ -3174,3 +3174,11 @@
 **根因**：原工作里的待审只是现态投影，不是可执行的授权凭据。同房其他稿件、已关闭旧审核、退回后的新稿都不能继承决定。首次写入前在锁外核验权威房源，锁内复验原工作来源和准确版本；重复请求只回原决定，不改写意见，也不因房源服务暂时不可用而重新落账。
 
 **位置与关联**：`SupervisedTradeConversionsController#decideReview`、`marketing.trade-draft.sale-conversion.decide@1.0`、`TradeMarketingDraftService#decideWorkflowConversion`、LR-340/342、营销 3.1。图文办理、交接、Studio 均未由此验收。
+
+## LR-344 原营销任务只退回确切现行图文包
+
+**结论**：本人从原任务显式退回时，复用图文退回账本。锁外核验冻结预览及权威房源，锁内校验同源、当前稿、图版和待审状态；新请求不能覆盖已退回或已内部确认的包。
+
+**根因**：待审列表不是批准或退回凭据。即使同房，其他原任务、旧稿或替换图片也不能使用旧包。原请求重放只找回同一退回原因和回执，已关闭记录保留历史，不恢复待审、不授予发布权。
+
+**位置与关联**：`SupervisedTradeConversionsController#returnImageReview`、`marketing.trade-draft.sale-conversion.return-image@1.0`、`TradeMarketingImageFindingService#requestWorkflowChanges`、LR-341/342/343、营销 3.1。原任务图文内部确认、交接及 Studio 尚待验收。
