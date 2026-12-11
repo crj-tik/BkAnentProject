@@ -65,9 +65,18 @@ public final class AuthzCanonicalHash {
 
     /** Binds a service proof to token possession without exposing the token in the proof. */
     public static String resolveRequestHash(String token, RequestBinding binding) {
+        return resolveRequestHashFromDigest(credentialDigest(token), binding);
+    }
+
+    /** 只在受信服务内证明原请求，不把原始令牌带到下游。摘要不能登录。 */
+    public static String credentialDigest(String token) {
         AuthzContract.text(token, 16384);
+        return digest(encode("credential", List.of(token)));
+    }
+
+    public static String resolveRequestHashFromDigest(String credentialDigest, RequestBinding binding) {
+        AuthzContract.hash(credentialDigest);
         AuthzContract.require(binding != null);
-        String credentialDigest = digest(encode("credential", List.of(token)));
         return digest(encode("resolve-request", List.of(credentialDigest, requestFields(binding))));
     }
 

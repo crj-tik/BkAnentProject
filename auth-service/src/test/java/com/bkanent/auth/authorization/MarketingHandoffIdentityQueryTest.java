@@ -12,6 +12,7 @@ import java.time.ZoneOffset;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -104,6 +105,105 @@ class MarketingHandoffIdentityQueryTest {
             assertThrows(AuthzException.class, () -> query.forAssignment(2, 1));
         }
     }
+
+    @Test
+    void marketingCallerAndOriginalCommandMustBothMatchAndNonceCannotReplay() throws Exception {
+        var marketing = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var other = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var admission = admission(marketing, Set.of(AuthzRpcOperation.CHECK_MARKETING_HANDOFF_IDENTITY), now);
+        var command = new MarketingHandoffIdentityCommand(MarketingHandoffIdentityCommand.Action.ASSIGN,
+                1, 2, 0, "fixture-reference", now, now.plusSeconds(300));
+        var original = ingress(command);
+        var foreign = service(command, original, other, "marketing-content-service", 20);
+        assertThrows(AuthzException.class, () -> admission.check(command, original.binding(), original.digest(), original.auth(), foreign));
+        var wrongService = service(command, original, marketing, "listing-master-service", 20);
+        assertThrows(AuthzException.class, () -> admission.check(command, original.binding(), original.digest(), original.auth(), wrongService));
+        var allowed = service(command, original, marketing, "marketing-content-service", 20);
+        var noAcl = admission(marketing, Set.of(), now);
+        assertThrows(AuthzException.class, () -> noAcl.check(command, original.binding(), original.digest(), original.auth(), allowed));
+
+        var changed = new MarketingHandoffIdentityCommand(command.action(), 1, 3, command.expectedVersion(),
+                command.evidenceCode(), command.validFrom(), command.expiresAt());
+        var changedProof = service(changed, original, marketing, "marketing-content-service", 20);
+        // 即使由正确营销服务为改过的人重新签名，仍不能改变 Auth 已签的原命令。
+        assertThrows(AuthzException.class, () -> admission.check(changed, original.binding(), original.digest(), original.auth(), changedProof));
+        var wrongAction = new MarketingHandoffIdentityCommand(MarketingHandoffIdentityCommand.Action.VERIFY_DUTY,
+                0, 2, 0, "fixture-reference", now, now.plusSeconds(300));
+        var wrongProof = service(wrongAction, original, marketing, "marketing-content-service", 20);
+        assertThrows(AuthzException.class, () -> admission.check(wrongAction, original.binding(), original.digest(), original.auth(), wrongProof));
+        assertThrows(AuthzException.class, () -> admission.check(command, original.binding(), "0".repeat(64), original.auth(), allowed));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_nonce", Integer.class));
+
+        var result = admission.check(command, original.binding(), original.digest(), original.auth(), allowed);
+        assertEquals(101, result.outgoing().broker());
+        assertEquals(102, result.receiver().broker());
+        assertEquals(AuthzErrorCode.REPLAY_DETECTED, assertThrows(AuthzException.class,
+                () -> admission.check(command, original.binding(), original.digest(), original.auth(), allowed)).code());
+    }
+
+    @Test
+    void proofCannotExtendOriginalDeadlineAndExpiredProofConsumesNothing() throws Exception {
+        var marketing = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var command = new MarketingHandoffIdentityCommand(MarketingHandoffIdentityCommand.Action.VERIFY_DUTY,
+                0, 2, 0, "fixture-reference", now, now.plusSeconds(300));
+        var original = ingress(command);
+        var acl = Set.of(AuthzRpcOperation.CHECK_MARKETING_HANDOFF_IDENTITY);
+        var longProof = service(command, original, marketing, "marketing-content-service", 31);
+        var admission = admission(marketing, acl, now);
+        assertThrows(AuthzException.class, () -> admission.check(command, original.binding(), original.digest(), original.auth(), longProof));
+        var shortProof = service(command, original, marketing, "marketing-content-service", 10);
+        var late = admission(marketing, acl, now.plusSeconds(10));
+        assertThrows(AuthzException.class, () -> late.check(command, original.binding(), original.digest(), original.auth(), shortProof));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_nonce", Integer.class));
+        var result = admission.check(command, original.binding(), original.digest(), original.auth(), shortProof);
+        assertNull(result.outgoing());
+        assertEquals(102, result.receiver().broker());
+    }
+
+    private MarketingHandoffIdentityAdmission admission(KeyPair marketing, Set<AuthzRpcOperation> acl, Instant time) {
+        return new MarketingHandoffIdentityAdmission(repository, Map.of("test-handoff-signer", issuer.getPublic()),
+                Map.of("test-marketing-service", marketing.getPublic()), acl, Clock.fixed(time, ZoneOffset.UTC));
+    }
+
+    private CallerProof service(MarketingHandoffIdentityCommand command, Original original, KeyPair marketing,
+                                String caller, long duration) {
+        long sec = now.getEpochSecond();
+        return AuthzSignature.sign(new CallerProof(caller, "auth-service", AuthzRpcOperation.CHECK_MARKETING_HANDOFF_IDENTITY,
+                UUID.randomUUID().toString(), command.callerRequestHash(original.auth()), nonce(),
+                sec, sec + duration, AuthzContract.ALGORITHM, "test-marketing-service", null), marketing.getPrivate());
+    }
+
+    private Original ingress(MarketingHandoffIdentityCommand command) {
+        var current = repository.snapshot(3, now).orElseThrow();
+        long sec = now.getEpochSecond();
+        var audience = "marketing-content-service";
+        var operation = command.action().operation();
+        String path = command.action().registrationPath();
+        var company = Map.of("COMPANY", 100L);
+        var policy = "f".repeat(64);
+        String kid = "test-handoff-signer";
+        var digest = AuthzCanonicalHash.credentialDigest("synthetic-handoff-ingress-token");
+        var binding = new RequestBinding("gateway", audience, "POST", path, path, List.of(), UUID.randomUUID().toString(),
+                null, null, AuthzCanonicalHash.bodyHash(command.ingressBody()), policy, nonce(), sec, sec + 60);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("3", current.permissionRevision(), 5, true,
+                List.of(operation), null, company, AuthzContract.ALGORITHM, kid, null), issuer.getPrivate());
+        String hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext("3", current.permissionRevision(), current.credentialEpoch(),
+                hash, List.of(operation), audience, binding.requestId(), null, null, policy,
+                AuthzCanonicalHash.resolveRequestHashFromDigest(digest, binding), binding.nonce(), sec, sec + 60, sec + 300,
+                company, AuthzContract.ALGORITHM, kid, null), issuer.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness("3", current.permissionRevision(), current.credentialEpoch(),
+                AuthorizationStatus.ACTIVE, hash, sec, sec + 30, binding.nonce(), AuthzContract.ALGORITHM, kid, null), issuer.getPrivate());
+        return new Original(binding, digest, new AuthzResponse(snapshot, context, freshness));
+    }
+
+    private static String nonce() {
+        byte[] bytes = new byte[32];
+        new java.security.SecureRandom().nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    private record Original(RequestBinding binding, String digest, AuthzResponse auth) { }
 
     private AuthzRequestScope.Scope signed(String operation, long company, String audience, KeyPair keys) {
         String token = "synthetic-auth-handoff-token";
