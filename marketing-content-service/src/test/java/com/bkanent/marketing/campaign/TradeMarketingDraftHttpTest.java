@@ -85,6 +85,7 @@ class TradeMarketingDraftHttpTest {
     private TradeMarketingImageFindingService findingService;
     private static final String CASE_BODY = "/marketing/publication/channels/7/rights/trade-case-body";
     private static final String CASE_FIRST = "/marketing/publication/channels/7/trade-cases/first-send";
+    private static final String CASE_RESUME = CASE_FIRST + "/resume";
     private static final String CASE_PREP = "/marketing/publication/channels/7/trade-cases/preparation";
     private static final String CASE_FINAL = "/marketing/publication/channels/7/rights/trade-case-final";
     private static final String CASE_RIGHTS = "/marketing/publication/channels/7/rights/trade-case-image";
@@ -1470,13 +1471,19 @@ class TradeMarketingDraftHttpTest {
     @Test
     void caseRightsBindIndependentlyApprovedFrozenPreviewAndStopWhenRevoked() throws Exception {
         var draft = saved(post(body("case-right-draft", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
-        checkCaseRights(draft, "42", true, null);
+        checkCaseRights(draft, "42", true, null, false);
+    }
+
+    @Test
+    void caseLoginResumeRequiresFreshRightsAndTheOriginalLoginWait() throws Exception {
+        var draft = saved(post(body("case-login-draft", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        checkCaseRights(draft, "42", true, null, true);
     }
 
     private void caseAccounts(String owner) {
         for (var file : List.of("20261026_marketing_campaign_lifecycle.sql", "20261204_campaign_department_authority.sql",
                 "20261208_marketing_publication_pre_review_right.sql", "20261211_marketing_case_final_approval.sql",
-                "20261211_marketing_case_first_send_simulation.sql")) {
+                "20261211_marketing_case_first_send_simulation.sql", "20261211_marketing_case_sim_login_wait.sql")) {
             Path path = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
             new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
@@ -1503,7 +1510,7 @@ class TradeMarketingDraftHttpTest {
         }
     }
 
-    private void checkCaseRights(JsonNode draft, String owner, boolean extended, TradeGateway gateway) throws Exception {
+    private void checkCaseRights(JsonNode draft, String owner, boolean extended, TradeGateway gateway, boolean useLogin) throws Exception {
         caseAccounts(owner);
         var packet = freezeForFinding(draft, "case-authorization", owner);
         var command = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", "approve-case-exact")
@@ -1646,7 +1653,7 @@ class TradeMarketingDraftHttpTest {
         assertFalse(prepared.path("publishable").asBoolean(true));
         String bodyId = bodyRight.path("rightId").asText();
         var first = preparation.deepCopy().put("requestId", "first-case-send").put("confirmFirstSend", true);
-        var firstDeliveries = checkCaseFirstSend(first, owner, extended, gateway);
+        var firstDeliveries = checkCaseFirstSend(first, owner, extended, gateway, useLogin);
         if (extended) {
             casePreparation(CASE_PREP.replace("/7/", "/8/"), preparation, owner, 403);
             casePreparation(CASE_PREP, preparation.deepCopy().put("expectedBindingVersion", 2), owner, 409);
@@ -1725,7 +1732,7 @@ class TradeMarketingDraftHttpTest {
     }
 
     private AtomicInteger checkCaseFirstSend(com.fasterxml.jackson.databind.node.ObjectNode first, String owner,
-                                             boolean extended, TradeGateway gateway) throws Exception {
+                                             boolean extended, TradeGateway gateway, boolean useLogin) throws Exception {
         // 默认没有生产探针：即使真实终审和两份本地权利都存在，也仍禁止外发。
         if (gateway == null) casePreparation(CASE_FIRST, first, owner, 503);
         else gateway.expect("POST", CASE_FIRST, first.toString(), "case-owner-publish", 503);
@@ -1747,6 +1754,22 @@ class TradeMarketingDraftHttpTest {
                 }
                 return new CaseFirstSendWorkflow.Verification(candidate, !"DENY_BODY".equals(mode.get()),
                         !"DENY_IMAGE".equals(mode.get()), now, now + 20);
+            }
+            @Override
+            public boolean requiresIsolatedLogin(DepartmentPublicationAuthority.CaseDispatchIdentity candidate, String attemptId) {
+                return useLogin;
+            }
+            @Override
+            public CaseFirstSendWorkflow.LoginVerification verifyIsolatedLogin(
+                    DepartmentPublicationAuthority.CaseDispatchIdentity candidate, String attemptId) {
+                assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                long now = Instant.now().getEpochSecond();
+                if ("REVOKE_DURING_LOGIN".equals(mode.get())) jdbc.update(
+                        "UPDATE marketing_case_body_right SET revoked_at=CURRENT_TIMESTAMP(6),revoked_by=777 WHERE right_id=?",
+                        candidate.bodyRightId());
+                String targetAttempt = "OTHER_LOGIN".equals(mode.get()) ? UUID.randomUUID().toString() : attemptId;
+                return new CaseFirstSendWorkflow.LoginVerification(candidate, targetAttempt, !"NOT_LOGGED_IN".equals(mode.get()),
+                        now, now + 20);
             }
             @Override
             public void recordIsolatedDelivery(DepartmentPublicationAuthority.CaseDispatchIdentity candidate, String attemptId) {
@@ -1773,10 +1796,51 @@ class TradeMarketingDraftHttpTest {
         mode.set("ALLOW");
         var receipt = gateway == null ? saved(caseSigned(HttpMethod.POST, CASE_FIRST, first.toString(), owner, PUBLISH, DEPARTMENT))
                 : gateway.ok("POST", CASE_FIRST, first.toString(), "case-owner-publish");
-        assertEquals("SIMULATED", receipt.path("status").asText());
+        assertEquals(useLogin ? "LOGIN_REQUIRED" : "SIMULATED", receipt.path("status").asText());
         assertFalse(receipt.path("published").asBoolean(true));
         assertEquals(receipt, saved(caseSigned(HttpMethod.POST, CASE_FIRST, first.toString(), owner, PUBLISH, DEPARTMENT)));
         casePreparation(CASE_FIRST, first.deepCopy().put("requestId", "another-first-send"), owner, 409);
+        if (useLogin) {
+            assertEquals(0, deliveries.get());
+            String attemptId = receipt.path("attemptId").asText();
+            var resume = first.deepCopy().put("originalRequestId", first.path("requestId").asText())
+                    .put("attemptId", attemptId).put("confirmResume", true);
+            resume.remove(List.of("requestId", "confirmFirstSend"));
+            casePreparation(CASE_RESUME.replace("/7/", "/8/"), resume, owner, 403);
+            casePreparation(CASE_RESUME, resume.deepCopy().put("originalRequestId", "different-first-send"), owner, 409);
+            casePreparation(CASE_RESUME, resume.deepCopy().put("attemptId", UUID.randomUUID().toString()), owner, 403);
+            casePreparation(CASE_RESUME, resume.deepCopy().put("loggedIn", true), owner, 400);
+            mode.set("NOT_LOGGED_IN");
+            casePreparation(CASE_RESUME, resume, owner, 403);
+            mode.set("DENY_IMAGE");
+            casePreparation(CASE_RESUME, resume, owner, 403);
+            if (extended) {
+                mode.set("OTHER_LOGIN");
+                casePreparation(CASE_RESUME, resume, owner, 403);
+                mode.set("REVOKE_DURING_LOGIN");
+                casePreparation(CASE_RESUME, resume, owner, 403);
+                // 合成夹具复位，继续检验该次等待到期和合法恢复；生产不存在该复位写法。
+                jdbc.update("UPDATE marketing_case_body_right SET revoked_at=NULL,revoked_by=NULL");
+                Long expiry = jdbc.queryForObject("SELECT expires_epoch FROM marketing_case_sim_login_wait WHERE attempt_id=?",
+                        Long.class, attemptId);
+                jdbc.update("UPDATE marketing_case_sim_login_wait SET expires_epoch=1 WHERE attempt_id=?", attemptId);
+                mode.set("ALLOW");
+                casePreparation(CASE_RESUME, resume, owner, 403);
+                jdbc.update("UPDATE marketing_case_sim_login_wait SET expires_epoch=? WHERE attempt_id=?", expiry, attemptId);
+            }
+            assertEquals(0, deliveries.get());
+            assertEquals(0L, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_case_sim_login_wait WHERE consumed_at IS NOT NULL",
+                    Long.class));
+            mode.set("ALLOW");
+            var restored = gateway == null ? saved(caseSigned(HttpMethod.POST, CASE_RESUME, resume.toString(), owner, PUBLISH, DEPARTMENT))
+                    : gateway.ok("POST", CASE_RESUME, resume.toString(), "case-owner-publish");
+            assertEquals("SIMULATED", restored.path("status").asText());
+            assertFalse(restored.path("published").asBoolean(true));
+            assertEquals(attemptId, restored.path("attemptId").asText());
+            assertEquals(restored, saved(caseSigned(HttpMethod.POST, CASE_RESUME, resume.toString(), owner, PUBLISH, DEPARTMENT)));
+            assertEquals(1L, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_case_sim_login_wait WHERE consumed_at IS NOT NULL",
+                    Long.class));
+        }
         assertEquals(1, deliveries.get());
         return deliveries;
     }
@@ -2580,7 +2644,7 @@ class TradeMarketingDraftHttpTest {
             var caseImageDraft = saved(post(newTradeRequest("live-case-image-rights", null, 0, refreshed), "123", OPS));
             assertNotEquals(newDraft.path("draftId"), caseImageDraft.path("draftId"));
             assertEquals(newDraft.path("basisRef"), caseImageDraft.path("basisRef"));
-            checkCaseRights(caseImageDraft, "123", false, gateway);
+            checkCaseRights(caseImageDraft, "123", false, gateway, true);
             // 转交给另一个合成账号，确认旧草稿历史仍可读，但不可重取当前房源依据。
             try {
                 loopback(client, fixture, "/remove-current-owner", fence, Map.of(), JsonNode.class);

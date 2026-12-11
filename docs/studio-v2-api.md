@@ -228,3 +228,7 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 `POST /marketing/publication/channels/{accountId}/trade-cases/first-send` 接收准备请求的三个字段，加 `requestId` 和 `confirmFirstSend:true`。仅接受原经办人明确确认，不把“发布准备通过”当成发送凭证。核验结果须对应确切账号、绑定、终审、稿件摘要及两份授权，在 30 秒内有效；核验后在事务内重查当前稿与用权。无法核实或核验期间撤回会阻断。
 
 当前生产无启用的许可核验及案例渠道适配器，未开放首发；满足本地条件也返回关闭状态。隔离联验以记录探针代替外部调用，仅返回 `SIMULATED` 或 `SIMULATION_UNKNOWN`，始终 `published=false`，与真实发送台账隔离。相同请求不增加探针调用，不自动补发；扫码恢复、重发尚未接入。
+
+### 成交案例：在隔离环境恢复待登录的首发
+
+首发探针可返回 `LOGIN_REQUIRED`，仅留下两分钟有效的独立等待记录，不返回二维码或渠道凭证，也不调用发送。原经办人通过 `POST /marketing/publication/channels/{accountId}/trade-cases/first-send/resume` 提交 `{expectedBindingVersion,decisionId,target,originalRequestId,attemptId,confirmResume:true}`。服务端独立检查同一渠道的登录结果，不接收客户端成功标记，并重新核正文、图片和终审。恢复消费原尝试的等待记录，合法重放不新增发送。过期、失权、旧稿、错账号和未知投递均不恢复。生产没有接入真实扫码和渠道；每条返回仍为 `published=false`。

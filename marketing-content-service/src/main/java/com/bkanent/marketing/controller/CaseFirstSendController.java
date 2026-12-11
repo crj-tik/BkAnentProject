@@ -18,11 +18,16 @@ import org.springframework.web.bind.annotation.RestController;
 public class CaseFirstSendController {
     private final CaseFirstSendWorkflow workflow;
     private final ObjectReader reader;
+    private final ObjectReader resumeReader;
 
     public CaseFirstSendController(CaseFirstSendWorkflow workflow, ObjectMapper json) {
         this.workflow = workflow;
-        this.reader = json.readerFor(CaseFirstSendWorkflow.Command.class)
-                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+        this.reader = strictReader(json, CaseFirstSendWorkflow.Command.class);
+        this.resumeReader = strictReader(json, CaseFirstSendWorkflow.ResumeCommand.class);
+    }
+
+    private static ObjectReader strictReader(ObjectMapper json, Class<?> type) {
+        return json.readerFor(type).with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     }
 
@@ -34,6 +39,17 @@ public class CaseFirstSendController {
                     .body(ApiResponse.ok(workflow.confirmFirstSend(accountId, reader.readValue(raw))));
         } catch (java.io.IOException malformed) {
             throw CampaignDomainException.invalid("invalid case first send confirmation");
+        }
+    }
+
+    @PostMapping("/marketing/publication/channels/{accountId}/trade-cases/first-send/resume")
+    public ResponseEntity<ApiResponse<CaseFirstSendWorkflow.Receipt>> resume(
+            @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
+        try {
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                    .body(ApiResponse.ok(workflow.resumeAfterLogin(accountId, resumeReader.readValue(raw))));
+        } catch (java.io.IOException malformed) {
+            throw CampaignDomainException.invalid("invalid case login resume confirmation");
         }
     }
 }
