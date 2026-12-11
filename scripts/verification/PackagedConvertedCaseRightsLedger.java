@@ -63,10 +63,11 @@ class PackagedConvertedCaseRightsLedger {
                 exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_delivery_use WHERE image_uuid=?", second.path("assetId").asText());
                 System.out.println("PACKAGED_CASE_DOUBLE_IMAGE_NEGATIVE_LEDGER_OK");
             }
+            var submission = expected.path("groupSubmission");
             var group = expected.path("groupEvidence");
             if (group.isObject()) {
                 var items = group.path("images");
-                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_evidence");
+                exact(db, submission.isObject() ? 2 : 1, "SELECT COUNT(*) FROM marketing_trade_image_group_evidence");
                 // 独立的冷读只使用原组选图和原字节，单图发布回执不参与证明双图组。
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_trade_image_group_evidence g
@@ -81,6 +82,26 @@ class PackagedConvertedCaseRightsLedger {
                         HexFormat.of().parseHex(items.get(0).path("previewSha256").asText()),
                         HexFormat.of().parseHex(items.get(1).path("previewSha256").asText()));
                 System.out.println("PACKAGED_CASE_GROUP_FROZEN_NATIVE_LEDGER_OK");
+            }
+            if (submission.isObject()) {
+                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_submission");
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_image_group_submission s
+                        JOIN marketing_trade_image_group_evidence g ON g.group_id=s.group_id
+                          AND g.group_hash=s.group_hash AND g.draft_id=s.draft_id AND g.revision=s.revision
+                        JOIN marketing_trade_draft_revision r ON r.draft_id=s.draft_id AND r.revision=s.revision
+                        WHERE s.actor_user_id=103 AND g.actor_user_id=103 AND s.submission_id=? AND s.group_id=?
+                          AND s.draft_id=? AND s.revision=? AND s.group_hash=? AND s.basis_ref=? AND s.listing_version=?
+                          AND s.basis_ref=r.basis_ref AND s.listing_version=r.listing_version
+                          AND r.content_digest=s.content_digest
+                          AND SHA2(g.preview_a_png,256)=LOWER(HEX(g.preview_a_hash))
+                          AND SHA2(g.preview_b_png,256)=LOWER(HEX(g.preview_b_hash))
+                        """, submission.path("submissionId").asText(), submission.path("groupId").asText(),
+                        submission.path("draftId").asText(), submission.path("revision").asLong(),
+                        HexFormat.of().parseHex(submission.path("groupHash").asText()),
+                        submission.path("basisRef").asText(), submission.path("listingVersion").asText());
+                noReleaseFacts(db, submission.path("draftId").asText(), submission.path("revision").asLong());
+                System.out.println("PACKAGED_CASE_GROUP_EXPLICIT_REVIEW_NATIVE_LEDGER_OK");
             }
             var queue = expected.path("queueReceipt");
             exact(db, queue.isObject() ? 1 : 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");

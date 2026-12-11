@@ -422,7 +422,8 @@ public class TradeMarketingDraftService {
                 if (origin != null) requireConversionOrigin(id, actor, origin);
                 if (jdbc.queryForObject("""
                         SELECT COUNT(*) FROM marketing_trade_image_review_packet WHERE draft_id=? AND actor_user_id=? AND revision=?
-                        """, Long.class, id, actor, input.revision()) != 0) throw conflict();
+                        """, Long.class, id, actor, input.revision()) != 0
+                        || TradeMarketingImageGroupSubmissionLedger.exists(jdbc, id, actor, input.revision())) throw conflict();
                 if (head.revision() != input.revision() || !head.ref().equals(exact.listingRef())
                         || !head.use().equals(exact.marketingUse())
                         || !exact.equals(reviewCandidate(readOwn(id, null, actor, authorize), input))) throw conflict();

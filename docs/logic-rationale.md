@@ -3422,3 +3422,11 @@
 **原因**：客户端明确冻结不代表提交审核，也不能替代现有 `mtp-` 单图包或逐图许可；同键调序不能覆写原选择。以原编号及位置读取同批带标字节，权限和完整性由服务复核，而不由调用者提供作者、状态或独立凭据。
 
 **位置**：`TradeMarketingDraftController#freezeImageGroup` 及按组读取入口；关联 LR-372、营销 3.3。
+
+## LR-374 同一稿件修订只能有一种送审形态，双图待分派不是审核通过
+
+**结论**：双图按原组号与摘要由作者明确提交，写独立回执。纯文案、单图、双图共用稿头锁，只允许该修订中的一种送审形态。只冻结双图而未提交不占审核位置。
+
+**原因**：若同一版可以从双图待办悄悄跳到已获许可的单图路径，摘要与审阅范围会不同。必须先复核真实成交依据及两个图版，再在锁内查三种送审记录；同键只返回原回执。作者可查历史提交，但没有审核员分派、用权或投递权限。
+
+**位置**：`TradeMarketingImageCandidateService#submitImageGroup`、`TradeMarketingDraftService#submitReview`、`marketing_trade_image_group_submission`。关联 LR-372、LR-373、营销 3.3。

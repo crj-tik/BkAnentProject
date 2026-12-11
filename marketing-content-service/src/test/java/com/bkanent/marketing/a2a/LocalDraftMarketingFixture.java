@@ -56,7 +56,8 @@ class LocalDraftMarketingFixture {
                     "20261204_marketing_draft_image_library.sql",
                     "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql",
                     "20261209_marketing_trade_image_finding.sql", "20261209_marketing_trade_draft_correction.sql",
-                    "20261210_marketing_trade_image_internal_confirmation.sql"}) {
+                    "20261210_marketing_trade_image_internal_confirmation.sql", "20261212_marketing_trade_image_group_evidence.sql",
+                    "20261212_marketing_trade_image_group_submission.sql"}) {
                 new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/" + file))).execute(db);
             }
             String id = "mtd-55555555-5555-4555-8555-555555555555";

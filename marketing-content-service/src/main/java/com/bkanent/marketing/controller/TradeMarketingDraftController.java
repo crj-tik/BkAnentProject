@@ -186,8 +186,30 @@ public class TradeMarketingDraftController {
         return png(images.readImageGroupPreview(id, group, position));
     }
 
-    private TradeMarketingImageCandidateService.GroupRequest readGroupInput(byte[] raw) {
-        // 双图选择必须来自完整的原始 JSON；不猜测布尔确认、不折叠重复键或转换字符串版本。
+    @PostMapping(value = "/{draftId}/image-group-evidence/{groupId}/review-submission",
+            consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupSubmissionReceipt>> submitImageGroup(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group,
+            @RequestBody byte[] raw) {
+        var input = readGroupObject(raw, 5);
+        var confirmation = input.path("confirmSubmit");
+        // 只在收到显式 JSON true 时登记作者待审回执；字符串或数字不能代替确认。
+        if (!confirmation.isBoolean() || !confirmation.booleanValue()) throw invalidGroupInput();
+        var command = new TradeMarketingImageCandidateService.GroupSubmissionRequest(groupString(input, "requestId"),
+                groupLong(input, "revision"), groupString(input, "contentDigest"), groupString(input, "groupHash"), true);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.submitImageGroup(id, group, command)));
+    }
+
+    @GetMapping("/{draftId}/image-group-evidence/{groupId}/review-submission")
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupSubmissionView>> readImageGroupSubmission(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.readImageGroupSubmission(id, group)));
+    }
+
+    private JsonNode readGroupObject(byte[] raw, int fields) {
+        // 由原始 JSON 保留重复键判定，不折叠为最后一项。
         if (raw == null || raw.length == 0 || raw.length > 4096) throw invalidGroupInput();
         JsonNode input;
         try {
@@ -195,7 +217,12 @@ public class TradeMarketingDraftController {
         } catch (IOException invalid) {
             throw invalidGroupInput();
         }
-        if (input == null || !input.isObject() || input.size() != 4) throw invalidGroupInput();
+        if (input == null || !input.isObject() || input.size() != fields) throw invalidGroupInput();
+        return input;
+    }
+
+    private TradeMarketingImageCandidateService.GroupRequest readGroupInput(byte[] raw) {
+        var input = readGroupObject(raw, 4);
         var selected = input.path("images");
         if (!selected.isArray() || selected.size() != 2) throw invalidGroupInput();
         var ordered = new java.util.ArrayList<TradeMarketingImageCandidateService.GroupImage>(2);

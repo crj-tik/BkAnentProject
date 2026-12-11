@@ -384,14 +384,16 @@ if len(sys.argv) > 6:
         assert body.startswith(b"\x89PNG") and hashlib.sha256(body).hexdigest() == digest and digest != source_hash
         return body, digest
 
-    def nominate_and_preview(image, source_hash, key):
-        nomination = request("POST", image_base + "/image-candidates",
-                             {"requestId": "nominate-" + key, "revision": converted["revision"],
-                              "contentDigest": converted["contentDigest"], "marketingUse": "COMPLETED_CASE",
+    def nominate_and_preview(image, source_hash, key, case_draft=None):
+        view = converted if case_draft is None else case_draft
+        base = draft_path + "/" + view["draftId"]
+        nomination = request("POST", base + "/image-candidates",
+                             {"requestId": "nominate-" + key, "revision": view["revision"],
+                              "contentDigest": view["contentDigest"], "marketingUse": "COMPLETED_CASE",
                               "imageUuid": image, "imageVersion": 1, "imageHash": source_hash}, owner)
-        shown, digest = preview(image_base + "/image-candidates/" + nomination["candidateId"] + "/preview", source_hash)
+        shown, digest = preview(base + "/image-candidates/" + nomination["candidateId"] + "/preview", source_hash)
         return ({"requestId": "freeze-" + key, "candidateId": nomination["candidateId"],
-                 "revision": converted["revision"], "contentDigest": converted["contentDigest"], "previewSha256": digest}, shown)
+                 "revision": view["revision"], "contentDigest": view["contentDigest"], "previewSha256": digest}, shown)
 
     packets = image_base + "/image-review-packets"
 
@@ -469,6 +471,7 @@ if len(sys.argv) > 6:
     second_file = pathlib.Path(sys.argv[6]).with_name("second-image-ref")
     second_image = None
     group_evidence = None
+    group_submission = None
     if second_file.is_file():
         second_uuid, second_hash = second_file.read_text().split()
         chosen, first_bytes = nominate_and_preview(image_id, image_hash, "real-source-clean-case")
@@ -548,6 +551,49 @@ if len(sys.argv) > 6:
         second_image = {"assetId": second_uuid, "imageVersion": 1, "imageHash": second_hash,
                         "candidateId": other["candidateId"], "chosenCandidateId": chosen["candidateId"]}
         print("PACKAGED_CASE_DOUBLE_IMAGE_PACKET_BOUNDARY_OK", flush=True)
+
+        # 单图已送审时，原稿上仅冻结的双图不能另开审核；另一个原生案例草稿独立联验双图送审。
+        review_command = {"requestId": "blocked-by-existing-single", "revision": group_evidence["revision"],
+                          "contentDigest": group_evidence["contentDigest"], "groupHash": group_evidence["groupHash"],
+                          "confirmSubmit": True}
+        request("POST", group_path + "/review-submission", review_command, owner, 409)
+        review_base = draft_path + "/" + draft["draftId"]
+        selected = [nominate_and_preview(asset, sha, key, draft)[0] for asset, sha, key in (
+            (image_id, image_hash, "direct-case-group-a"), (second_uuid, second_hash, "direct-case-group-b"))]
+        selected_images = [{**{k: ref[k] for k in ("candidateId", "previewSha256")}, "imageUuid": asset,
+                            "imageVersion": 1, "imageHash": sha}
+                           for ref, asset, sha in zip(selected, (image_id, second_uuid), (image_hash, second_hash))]
+        submitted_group = request("POST", review_base + "/image-group-evidence", {
+            "requestId": "direct-case-explicit-freeze-for-review", "revision": draft["revision"],
+            "contentDigest": draft["contentDigest"], "images": selected_images}, owner)
+        review_path = review_base + "/image-group-evidence/" + submitted_group["groupId"] + "/review-submission"
+        assert request("GET", review_path, token=owner)["state"] == "NOT_SUBMITTED"
+        review_command = {"requestId": "owner-explicit-dual-review", "revision": draft["revision"],
+                          "contentDigest": draft["contentDigest"], "groupHash": submitted_group["groupHash"],
+                          "confirmSubmit": True}
+        request("POST", review_path, {**review_command, "confirmSubmit": "true"}, owner, 400)
+        request("POST", review_path, {**review_command, "groupHash": group_evidence["groupHash"]}, owner, 409)
+        request("POST", review_path, review_command, foreign, 403)
+        request("POST", review_path, review_command, rights, 403)
+        request("GET", review_path, token=rights, expected=403)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(request, "POST", review_path, review_command, owner)
+            two = pool.submit(request, "POST", review_path, review_command, owner)
+            group_submission = one.result()
+            assert group_submission == two.result()
+        assert group_submission["groupId"] == submitted_group["groupId"]
+        assert group_submission["groupHash"] == submitted_group["groupHash"]
+        assert group_submission["status"] == "SUBMITTED_AWAITING_REVIEW_ROUTING"
+        assert group_submission["publishable"] is False
+        waiting = request("GET", review_path, token=owner)
+        assert waiting["state"] == "AWAITING_REVIEW_ROUTING" and waiting["receipt"] == group_submission
+        request("POST", review_path, {**review_command, "requestId": "new-key-already-submitted"}, owner, 409)
+        request("POST", review_base + "/image-review-packets", selected[0], owner, 409)
+        request("POST", review_base + "/reviews", {
+            "requestId": "text-after-image-group", "revision": draft["revision"],
+            "contentDigest": draft["contentDigest"]}, owner, 409)
+        print("PACKAGED_CASE_GROUP_EXPLICIT_REVIEW_AUTHOR_RECEIPT_OK", flush=True)
     else:
         packet_path, target = freeze(image_id, image_hash, "real-source-clean-case")
     shown_hash = target["previewSha256"]
@@ -604,7 +650,7 @@ if len(sys.argv) > 6:
         "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
         "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
-        "groupEvidence": group_evidence, "queueReceipt": receipt,
+        "groupEvidence": group_evidence, "groupSubmission": group_submission, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

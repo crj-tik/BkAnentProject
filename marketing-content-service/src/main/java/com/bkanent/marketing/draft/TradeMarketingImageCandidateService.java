@@ -47,6 +47,7 @@ public class TradeMarketingImageCandidateService {
     private final ReviewedImageArtifacts artifacts;
     private final TransactionTemplate tx;
     private final TradeMarketingImageGroupLedger imageGroups;
+    private final TradeMarketingImageGroupSubmissionLedger groupSubmissions;
 
     public TradeMarketingImageCandidateService(JdbcTemplate jdbc, TradeMarketingDraftService drafts,
                                                PlatformTransactionManager transactionManager, ReviewedImageArtifacts artifacts) {
@@ -55,6 +56,7 @@ public class TradeMarketingImageCandidateService {
         this.artifacts = artifacts;
         this.tx = new TransactionTemplate(transactionManager);
         this.imageGroups = new TradeMarketingImageGroupLedger(jdbc);
+        this.groupSubmissions = new TradeMarketingImageGroupSubmissionLedger(jdbc);
     }
 
     public Receipt nominate(String id, Nomination input) {
@@ -185,6 +187,76 @@ public class TradeMarketingImageCandidateService {
         }
     }
 
+    public GroupSubmissionReceipt submitImageGroup(String id, String groupId, GroupSubmissionRequest input) {
+        long actor = TradeMarketingDraftService.actor();
+        if (!matches(id, "mtd-" + UUID_PATTERN) || !matches(groupId, "mtg-" + UUID_PATTERN) || input == null
+                || !input.confirmSubmit() || !matches(input.requestId(), "[A-Za-z0-9._:-]{1,96}")
+                || input.revision() < 1 || !matches(input.contentDigest(), "[a-f0-9]{64}")
+                || !matches(input.groupHash(), "[a-f0-9]{64}")) throw invalid();
+
+        var group = ownedImageGroup(id, groupId).receipt();
+        if (input.revision() != group.revision() || !input.contentDigest().equals(group.contentDigest())
+                || !input.groupHash().equals(group.groupHash())) throw conflict();
+        var prior = groupSubmissions.byRequest(actor, input.requestId());
+        if (prior != null) return checkedGroupSubmission(group, prior);
+
+        try {
+            var candidate = read(id, group.images().get(0).candidateId());
+            var source = previewCandidate(candidate);
+            // 先核验真实成交依据；再持本地稿头锁复核两张图，绝不重新渲染或在事务里调用 Listing。
+            drafts.checkCandidate(source);
+            return Objects.requireNonNull(tx.execute(status -> {
+                lockOwnerHead(id, actor);
+                var repeated = groupSubmissions.byRequest(actor, input.requestId());
+                if (repeated != null) return checkedGroupSubmission(group, repeated);
+                if (!group.equals(ownedImageGroup(id, groupId).receipt())) throw conflict();
+                ensureOpen(id, group.revision(), actor);
+                if (TradeMarketingImageGroupSubmissionLedger.exists(jdbc, id, actor, group.revision())
+                        || jdbc.queryForObject("""
+                        SELECT COUNT(*) FROM marketing_trade_image_review_packet
+                        WHERE draft_id=? AND actor_user_id=? AND revision=?
+                        """, Long.class, id, actor, group.revision()) != 0) throw conflict();
+                // 与单图及文案共用稿头锁；既不能把半份图组送审，也不能并行创建另一审核形态。
+                for (var image : group.images().stream().sorted(
+                        java.util.Comparator.comparing(GroupImage::imageUuid)).toList()) {
+                    var current = read(id, image.candidateId());
+                    if (!source.equals(previewCandidate(current))) throw conflict();
+                    verifyImage(image.imageUuid(), image.imageVersion(), image.imageHash(), actor,
+                            exactListingId(source.listingRef()), true);
+                }
+                var receipt = groupSubmissions.insert(actor, input.requestId(), group);
+                TradeMarketingDraftService.ensureActor(actor);
+                return receipt;
+            }));
+        } catch (AuthzException | RagException | DuplicateKeyException failure) {
+            var committed = groupSubmissions.byRequest(actor, input.requestId());
+            if (committed != null) return checkedGroupSubmission(group, committed);
+            if (failure instanceof DuplicateKeyException) throw conflict();
+            throw failure;
+        }
+    }
+
+    public GroupSubmissionView readImageGroupSubmission(String id, String groupId) {
+        long actor = TradeMarketingDraftService.actor();
+        var group = ownedImageGroup(id, groupId).receipt();
+        var receipt = groupSubmissions.byGroup(actor, id, groupId);
+        boolean current = drafts.read(id, null).revision() == group.revision();
+        TradeMarketingDraftService.ensureActor(actor);
+        // 只描述作者的原提交与当前稿头，不宣称已分派或仍有可发布资格。
+        return new GroupSubmissionView(groupId, current, receipt == null ? "NOT_SUBMITTED"
+                : current ? "AWAITING_REVIEW_ROUTING" : "HISTORICAL_SUBMISSION",
+                receipt == null ? null : checkedGroupSubmission(group, receipt), false);
+    }
+
+    private static GroupSubmissionReceipt checkedGroupSubmission(GroupReceipt group, GroupSubmissionReceipt saved) {
+        TradeMarketingDraftService.actor();
+        if (!group.groupId().equals(saved.groupId()) || !group.draftId().equals(saved.draftId())
+                || group.revision() != saved.revision() || !group.groupHash().equals(saved.groupHash())
+                || !group.contentDigest().equals(saved.contentDigest()) || !group.listingVersion().equals(saved.listingVersion())
+                || !group.basisRef().equals(saved.basisRef())) throw conflict();
+        return saved;
+    }
+
     public GroupReceipt readImageGroup(String id, String groupId) {
         return ownedImageGroup(id, groupId).receipt();
     }
@@ -290,6 +362,7 @@ public class TradeMarketingImageCandidateService {
                 if (repeated != null) return packetReplay(repeated, hash, authorize);
                 if (origin != null) drafts.requireConversionOrigin(id, actor, origin);
                 validateLockedAfterHead(prepared, actor, authorize);
+                if (TradeMarketingImageGroupSubmissionLedger.exists(jdbc, id, actor, candidate.revision())) throw conflict();
                 String packetId = "mtp-" + UUID.randomUUID();
                 long now = System.currentTimeMillis();
                 int saved = jdbc.update("""
@@ -647,6 +720,13 @@ public class TradeMarketingImageCandidateService {
             if (images != null) images = java.util.Collections.unmodifiableList(new java.util.ArrayList<>(images));
         }
     }
+    public record GroupSubmissionRequest(String requestId, long revision, String contentDigest, String groupHash,
+                                         boolean confirmSubmit) { }
+    public record GroupSubmissionReceipt(String submissionId, String groupId, String draftId, long revision,
+                                         String groupHash, String contentDigest, String listingVersion, String basisRef,
+                                         Instant submittedAt, String status, boolean publishable) { }
+    public record GroupSubmissionView(String groupId, boolean currentRevision, String state,
+            @JsonInclude(JsonInclude.Include.NON_NULL) GroupSubmissionReceipt receipt, boolean publishable) { }
     public record GroupReceipt(String groupId, String draftId, long revision, String contentDigest,
                                String listingVersion, String basisRef, String groupHash, Instant savedAt,
                                List<GroupImage> images, String status, boolean publishable) { }

@@ -130,7 +130,7 @@ class TradeMarketingDraftHttpTest {
         jdbc = new JdbcTemplate(database);
         if (nativeGroupProbe) {
             for (String table : List.of("marketing_trade_draft", "marketing_campaign_account",
-                    "marketing_trade_image_group_evidence")) assertEquals(0, count(table));
+                    "marketing_trade_image_group_evidence", "marketing_trade_image_group_submission")) assertEquals(0, count(table));
         }
         if (!nativeGroupProbe) for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
@@ -139,7 +139,7 @@ class TradeMarketingDraftHttpTest {
                 "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
                 "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql", "20261209_marketing_trade_image_finding.sql", "20261209_marketing_trade_draft_correction.sql",
                 "20261210_marketing_trade_image_internal_confirmation.sql",
-                "20261212_marketing_trade_image_group_evidence.sql")) {
+                "20261212_marketing_trade_image_group_evidence.sql", "20261212_marketing_trade_image_group_submission.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -1334,6 +1334,68 @@ class TradeMarketingDraftHttpTest {
                 .andExpect(content().bytes(secondPreview.labeledPng()));
         assertEquals(1, count("marketing_trade_image_group_evidence"));
         assertEquals(0, count("marketing_trade_image_review_packet"));
+
+        String submission = read + "/review-submission";
+        assertEquals("NOT_SUBMITTED", groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS))
+                .path("state").asText());
+        assertEquals(0, count("marketing_trade_image_group_submission"));
+        var command = json.createObjectNode().put("requestId", "group-http-send")
+                .put("revision", 1).put("contentDigest", group.path("contentDigest").asText())
+                .put("groupHash", group.path("groupHash").asText()).put("confirmSubmit", true);
+        String explicit = command.toString();
+        var malformed = List.of(command.deepCopy().put("confirmSubmit", false).toString(),
+                command.deepCopy().put("confirmSubmit", "true").toString(),
+                command.deepCopy().put("confirmSubmit", 1).toString(),
+                command.deepCopy().put("reviewerId", 42).toString(),
+                explicit.replace("\"confirmSubmit\":", "\"confirmSubmit\":false,\"confirmSubmit\":"));
+        for (var invalid : malformed) {
+            mvc.perform(signed(HttpMethod.POST, submission, invalid, "42", OPS)).andExpect(status().isBadRequest());
+        }
+        mvc.perform(signed(HttpMethod.POST, submission, explicit, "43", REVIEW_OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.GET, submission, "", "43", REVIEW_OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, submission, command.deepCopy().put("groupHash", "b".repeat(64)).toString(),
+                "42", OPS)).andExpect(status().isConflict());
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?",
+                selected.get(1).imageUuid());
+        mvc.perform(signed(HttpMethod.POST, submission, explicit, "42", OPS)).andExpect(status().isConflict());
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?",
+                selected.get(1).imageUuid());
+        assertEquals(0, count("marketing_trade_image_group_submission"));
+
+        var receipt = groupResponse(signed(HttpMethod.POST, submission, explicit, "42", OPS));
+        assertEquals(group.path("groupId"), receipt.path("groupId"));
+        assertEquals(group.path("groupHash"), receipt.path("groupHash"));
+        assertEquals("SUBMITTED_AWAITING_REVIEW_ROUTING", receipt.path("status").asText());
+        assertTrue(receipt.path("submissionId").asText().startsWith("mgs-"));
+        assertFalse(receipt.path("publishable").asBoolean(true));
+        assertEquals(receipt, groupResponse(signed(HttpMethod.POST, submission, explicit, "42", OPS)));
+        var waiting = groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS));
+        assertEquals("AWAITING_REVIEW_ROUTING", waiting.path("state").asText());
+        assertEquals(receipt, waiting.path("receipt"));
+        mvc.perform(signed(HttpMethod.POST, submission, command.deepCopy().put("requestId", "group-http-new-key").toString(),
+                "42", OPS)).andExpect(status().isConflict());
+        mvc.perform(packet(id, packetBody("single-after-dual-submission", first, selected.get(0).previewSha256()), "42"))
+                .andExpect(status().isConflict());
+        var text = json.createObjectNode().put("requestId", "text-after-dual-submission").put("revision", 1)
+                .put("contentDigest", input.contentDigest());
+        mvc.perform(signed(HttpMethod.POST, PATH + "/" + id + "/reviews", text.toString(), "42", OPS))
+                .andExpect(status().isConflict());
+        assertEquals(1, count("marketing_trade_image_group_submission"));
+        assertEquals(0, count("marketing_trade_image_review_packet"));
+        assertEquals(0, count("marketing_trade_draft_review"));
+
+        saved(post(body("group-sent-advance", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var history = groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS));
+        assertEquals("HISTORICAL_SUBMISSION", history.path("state").asText());
+        assertFalse(history.path("currentRevision").asBoolean(true));
+        assertEquals(receipt, history.path("receipt"));
+        assertEquals(receipt, groupResponse(signed(HttpMethod.POST, submission, explicit, "42", OPS)));
+    }
+
+    private JsonNode groupResponse(MockHttpServletRequestBuilder request) throws Exception {
+        return json.readTree(mvc.perform(request).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store, private"))
+                .andReturn().getResponse().getContentAsString()).path("data");
     }
 
     @Test
