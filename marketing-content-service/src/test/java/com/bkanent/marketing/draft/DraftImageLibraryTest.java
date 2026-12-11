@@ -1275,6 +1275,88 @@ class DraftImageLibraryTest {
         assertThat(originalInventoryCounts()).isEqualTo(counts);
     }
 
+    @Test
+    void combinedHandoffInventoryCountsUnusedPrivateAssetsOnceAndRetainsSeparateVersions() throws Exception {
+        String source = BASE + "/" + first.imageUuid();
+        publish(source, first, OWNER).andExpect(status().isOk());
+        scope(source, "STORE", OWNER, STORE).andExpect(status().isOk());
+        var privateOriginal = seed(new ImageRef(UUID.randomUUID(), 1, hash(png(0x123141))), MEMBER);
+        jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (?,?,?)",
+                UUID.randomUUID().toString(), MEMBER, 21);
+        String applications = "/marketing/draft-images/derivative-applications";
+        String drafts = "/marketing/draft-images/derivative-drafts";
+        String use = "本店培训";
+        String grant = directGrant(applications, "handoff-material-grant", MEMBER,
+                json.createObjectNode().put("sourceImageUuid", first.imageUuid().toString()).put("requestedUse", use),
+                json.createObjectNode().put("decision", "APPROVE"));
+        byte[] original = png(0x123556);
+        var firstDerivative = responseText(derivativeCreate(drafts, "inventory-derivative-one", MEMBER, first, grant, use, original),
+                "/data/image/imageUuid");
+        var secondDerivative = responseText(derivativeCreate(drafts, "inventory-derivative-two", MEMBER, first, grant, use, original),
+                "/data/image/imageUuid");
+
+        String endpoint = BASE + "/handoff-inventory";
+        var page = ownedMaterials(endpoint + "?limit=1", MEMBER);
+        assertThat(page.path("scope").asText()).isEqualTo("OWNED_IMAGE_REGISTRIES_CURRENT_VIEW");
+        assertThat(page.path("hasMore").asBoolean()).isTrue();
+        assertThat(page.path("items").size()).isEqualTo(1);
+        var firstRow = page.at("/items/0");
+        String item = firstRow.path("imageUuid").asText();
+        String cursor = page.path("nextAfter").asText();
+        assertThat(firstRow.path("kind").asText()).isEqualTo("DERIVATIVE");
+        assertThat(cursor).isEqualTo("DERIVATIVE:" + item);
+        assertThat(firstRow.has("published")).isFalse();
+
+        // 上页的衍生图变为已发布并编辑，原游标身份不变，续页仍不重复。
+        var confirm = json.createObjectNode().put("version", 1).put("contentHash", hash(original)).put("title", "内部培训");
+        derivativePut("/marketing/draft-images/derivative-publications/" + item, MEMBER, STORE, confirm)
+                .andExpect(status().isOk());
+        byte[] edition = png(0x6632c1);
+        call("PUT", drafts + "/" + item + "/edit-requests/correct?expectedVersion=1&expectedHash=" + hash(original),
+                MEMBER, STORE, List.of(WRITE), MediaType.IMAGE_PNG, edition).andExpect(status().isOk());
+        String state = originalInventoryCounts() + ":" + count("marketing_root_derivative_publication")
+                + ":" + count("marketing_root_derivative_edit") + ":" + count("marketing_draft_image_share");
+        var tail = ownedMaterials(endpoint + "?after=" + cursor + "&limit=2", MEMBER);
+        assertThat(tail.path("items").size()).isEqualTo(2);
+        assertThat(tail.path("hasMore").asBoolean()).isFalse();
+        assertThat(tail.has("nextAfter")).isFalse();
+        assertThat(tail.path("items").valueStream().map(row -> row.path("imageUuid").asText()).toList())
+                .containsExactly(item.equals(firstDerivative) ? secondDerivative : firstDerivative, privateOriginal.imageUuid().toString());
+        assertThat(tail.at("/items/1/authoringHead/version").asInt()).isEqualTo(1);
+        assertThat(tail.at("/items/1").has("published")).isFalse();
+
+        var refreshed = ownedMaterials(endpoint + "?limit=1", MEMBER);
+        assertThat(refreshed.path("nextAfter").asText()).isEqualTo(cursor);
+        assertThat(refreshed.at("/items/0/authoringHead/version").asInt()).isEqualTo(2);
+        assertThat(refreshed.at("/items/0/authoringHead/contentHash").asText()).isEqualTo(hash(edition));
+        assertThat(refreshed.at("/items/0/published/version").asInt()).isEqualTo(1);
+        assertThat(refreshed.at("/items/0/published/contentHash").asText()).isEqualTo(hash(original));
+        assertThat(refreshed.at("/items/0").size()).isEqualTo(5);
+        assertThat(refreshed.toString()).doesNotContain("creator", "owner", "sourceUuid", "preview", "grant");
+        assertThat(ownedMaterials(endpoint, OWNER).path("items").size()).isEqualTo(1);
+        assertThat(ownedMaterials(endpoint, OWNER).at("/items/0/imageUuid").asText()).isEqualTo(first.imageUuid().toString());
+        assertThat(ownedMaterials(endpoint, 9).path("items").isEmpty()).isTrue();
+        assertThat(ownedMaterials(endpoint + "?after=" + tail.at("/items/1/inventoryRef").asText(), MEMBER).path("items").isEmpty()).isTrue();
+        call("GET", endpoint, MEMBER, STORE, List.of(), MediaType.APPLICATION_JSON, EMPTY).andExpect(status().isForbidden());
+        get(endpoint + "?after=" + item, MEMBER, STORE).andExpect(status().isBadRequest());
+        get(endpoint + "?limit=51", MEMBER, STORE).andExpect(status().isBadRequest());
+        assertThat(state).isEqualTo(originalInventoryCounts() + ":" + count("marketing_root_derivative_publication")
+                + ":" + count("marketing_root_derivative_edit") + ":" + count("marketing_draft_image_share"));
+    }
+
+    @Test
+    void combinedInventoryFailsClosedWhenDerivativeRegistryIsUnavailable() throws Exception {
+        jdbc.execute("ALTER TABLE marketing_root_derivative_edit RENAME TO unavailable_root_derivative_edit");
+        get(BASE + "/handoff-inventory", OWNER, STORE).andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Cache-Control", "no-store")).andExpect(jsonPath("$.data.items").doesNotExist());
+        get(BASE + "/owned-originals", OWNER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(1));
+    }
+
+    private com.fasterxml.jackson.databind.JsonNode ownedMaterials(String path, long actor) throws Exception {
+        return json.readTree(get(path, actor, STORE).andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andReturn().getResponse().getContentAsString()).path("data");
+    }
+
     private String originalInventoryCounts() {
         return count("marketing_draft_image_success") + ":" + count("marketing_draft_image_edit") + ":"
                 + count("marketing_draft_image_publication") + ":" + count("marketing_draft_image_selection");

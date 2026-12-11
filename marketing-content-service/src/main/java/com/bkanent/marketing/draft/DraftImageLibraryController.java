@@ -36,6 +36,13 @@ public class DraftImageLibraryController {
         return ok(library.list(after, limit));
     }
 
+    @GetMapping("/handoff-inventory")
+    public ResponseEntity<ApiResponse<DraftImageLibraryService.OwnedImageInventory>> ownedImageInventory(
+            @RequestParam(name = "after", required = false) String after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ok(library.ownedImageInventory(after, limit));
+    }
+
     @GetMapping("/owned-originals")
     public ResponseEntity<ApiResponse<DraftImageLibraryService.OwnedOriginalPage>> ownedOriginals(
             @RequestParam(name = "after", required = false) UUID after,

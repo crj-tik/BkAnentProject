@@ -5,8 +5,10 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.marketing.imagelabel.AiImageLabelService;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -40,6 +42,17 @@ public class DraftImageLibraryService {
     private static final int ACTL = 0x6163544c;
     private static final int FCTL = 0x6663544c;
     private static final int FDAT = 0x66644154;
+
+    private static final String OWNED_ORIGINALS = """
+            FROM marketing_draft_image_success s
+            JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
+            LEFT JOIN marketing_draft_image_edit e ON e.image_uuid=s.image_uuid AND e.image_revision=(
+                SELECT MAX(x.image_revision) FROM marketing_draft_image_edit x WHERE x.image_uuid=s.image_uuid
+            )
+            LEFT JOIN marketing_draft_image_publication p ON p.image_uuid=s.image_uuid
+            WHERE b.owner_user_id=? AND s.image_revision=1
+              AND (p.owner_user_id IS NULL OR p.owner_user_id=b.owner_user_id)
+            """;
 
     private final JdbcTemplate jdbc;
     private final ObjectProvider<ReviewedImageArtifacts> generatedSource;
@@ -185,14 +198,8 @@ public class DraftImageLibraryService {
                        COALESCE(e.image_revision,s.image_revision) AS authoring_revision,
                        COALESCE(e.image_hash,s.image_hash) AS authoring_hash,
                        p.image_revision AS published_revision,p.image_hash AS published_hash
-                FROM marketing_draft_image_success s
-                JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
-                LEFT JOIN marketing_draft_image_edit e ON e.image_uuid=s.image_uuid AND e.image_revision=(
-                    SELECT MAX(x.image_revision) FROM marketing_draft_image_edit x WHERE x.image_uuid=s.image_uuid
-                )
-                LEFT JOIN marketing_draft_image_publication p ON p.image_uuid=s.image_uuid
-                WHERE b.owner_user_id=? AND s.image_revision=1 AND s.image_uuid>?
-                  AND (p.owner_user_id IS NULL OR p.owner_user_id=b.owner_user_id)
+                """ + OWNED_ORIGINALS + """
+                  AND s.image_uuid>?
                 ORDER BY s.image_uuid LIMIT ?
                 """, (rs, row) -> {
             var image = UUID.fromString(rs.getString("image_uuid"));
@@ -206,6 +213,54 @@ public class DraftImageLibraryService {
         var page = List.copyOf(entries.subList(0, Math.min(limit, entries.size())));
         return new OwnedOriginalPage(page, entries.size() > limit ? page.get(page.size() - 1).authoringHead().imageUuid() : null);
     }
+
+    @Transactional(readOnly = true)
+    public OwnedImageInventory ownedImageInventory(String after, int limit) {
+        long owner = reader().actor();
+        if (limit < 1 || limit > 50 || after != null && !after.matches(
+                "(?:DERIVATIVE|ORIGINAL):[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) throw invalid();
+        try {
+            // 从生成成功和衍生创作台账查本人素材，不依赖分享、选用、待办或站内是否已发布。
+            var rows = jdbc.query("""
+                    SELECT inventory_ref,image_uuid,asset_kind,head_version,head_hash,published_version,published_hash
+                    FROM (
+                        SELECT CONCAT('ORIGINAL:',s.image_uuid) AS inventory_ref,s.image_uuid,'ORIGINAL' AS asset_kind,
+                               COALESCE(e.image_revision,s.image_revision) AS head_version,
+                               COALESCE(e.image_hash,s.image_hash) AS head_hash,
+                               p.image_revision AS published_version,p.image_hash AS published_hash
+                    """ + OWNED_ORIGINALS + """
+                        UNION ALL
+                        SELECT CONCAT('DERIVATIVE:',d.image_uuid),d.image_uuid,'DERIVATIVE',
+                               COALESCE(e.image_revision,1),COALESCE(e.content_hash,d.content_hash),
+                               CASE WHEN p.content_hash=d.content_hash THEN 1 END,
+                               CASE WHEN p.content_hash=d.content_hash THEN p.content_hash END
+                    """ + RootDerivativeDraftService.OWNED_DERIVATIVES + """
+                    ) owned
+                    WHERE inventory_ref>?
+                    ORDER BY inventory_ref
+                    LIMIT ?
+                    """, (rs, n) -> {
+                        var head = new InventoryVersion(rs.getLong(4), rs.getString(5));
+                        var publishedVersion = rs.getObject(6, Long.class);
+                        var published = publishedVersion == null ? null : new InventoryVersion(publishedVersion, rs.getString(7));
+                        return new OwnedImageInventoryItem(rs.getString(1), UUID.fromString(rs.getString(2)),
+                                rs.getString(3), head, published);
+                    }, owner, owner, after == null ? "" : after, limit + 1);
+            if (reader().actor() != owner) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            // 作品是唯一盘点项；编辑和发布只更新其版本引用，不改变游标所属类别。
+            var page = List.copyOf(rows.subList(0, Math.min(limit, rows.size())));
+            return new OwnedImageInventory("OWNED_IMAGE_REGISTRIES_CURRENT_VIEW", page,
+                    rows.size() > limit ? page.get(page.size() - 1).inventoryRef() : null, rows.size() > limit);
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    public record InventoryVersion(long version, String contentHash) { }
+    public record OwnedImageInventoryItem(String inventoryRef, UUID imageUuid, String kind, InventoryVersion authoringHead,
+            @JsonInclude(JsonInclude.Include.NON_NULL) InventoryVersion published) { }
+    public record OwnedImageInventory(String scope, List<OwnedImageInventoryItem> items,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String nextAfter, boolean hasMore) { }
 
     @Transactional
     public byte[] currentPng(ImageRef exact) {

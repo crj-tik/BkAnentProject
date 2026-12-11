@@ -22,6 +22,14 @@ import static com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef;
 @Service
 public class RootDerivativeDraftService {
     private static final String WRITE = MarketingDraftWorkflowHandler.WRITE;
+    static final String OWNED_DERIVATIVES = """
+            FROM marketing_root_derivative_draft d
+            LEFT JOIN marketing_root_derivative_publication p ON p.image_uuid=d.image_uuid
+            LEFT JOIN marketing_root_derivative_edit e ON e.image_uuid=d.image_uuid AND e.image_revision=(
+                SELECT MAX(x.image_revision) FROM marketing_root_derivative_edit x WHERE x.image_uuid=d.image_uuid
+            )
+            WHERE d.creator_id=?
+            """;
     private static final String COLUMNS = "image_uuid,creator_id,source_uuid,source_revision,source_hash,direct_grant_id,requested_use,content_hash";
     private static final RowMapper<Draft> DRAFT = (rs, row) -> new Draft(
             new ImageRef(UUID.fromString(rs.getString(1)), 1, rs.getString(8)),
@@ -139,13 +147,8 @@ public class RootDerivativeDraftService {
         var items = jdbc.query("""
                 SELECT d.image_uuid,d.creator_id,COALESCE(e.image_revision,1) AS current_revision,
                        COALESCE(e.content_hash,d.content_hash) AS current_hash
-                FROM marketing_root_derivative_draft d
-                LEFT JOIN marketing_root_derivative_edit e ON e.image_uuid=d.image_uuid AND e.image_revision=(
-                    SELECT MAX(x.image_revision) FROM marketing_root_derivative_edit x WHERE x.image_uuid=d.image_uuid
-                )
-                WHERE d.creator_id=? AND d.image_uuid>? AND NOT EXISTS (
-                    SELECT 1 FROM marketing_root_derivative_publication p WHERE p.image_uuid=d.image_uuid
-                )
+                """ + OWNED_DERIVATIVES + """
+                  AND d.image_uuid>? AND p.image_uuid IS NULL
                 ORDER BY d.image_uuid LIMIT ?
                 """, (rs, row) -> new PrivateDraftEntry(new ImageRef(UUID.fromString(rs.getString(1)),
                         rs.getLong(3), rs.getString(4)), Long.toString(rs.getLong(2))),
@@ -164,12 +167,8 @@ public class RootDerivativeDraftService {
                 SELECT d.image_uuid,d.creator_id,p.publication_id,p.content_hash AS published_hash,
                        COALESCE(e.image_revision,1) AS current_revision,
                        COALESCE(e.content_hash,d.content_hash) AS current_hash
-                FROM marketing_root_derivative_draft d
-                JOIN marketing_root_derivative_publication p ON p.image_uuid=d.image_uuid AND p.content_hash=d.content_hash
-                LEFT JOIN marketing_root_derivative_edit e ON e.image_uuid=d.image_uuid AND e.image_revision=(
-                    SELECT MAX(x.image_revision) FROM marketing_root_derivative_edit x WHERE x.image_uuid=d.image_uuid
-                )
-                WHERE d.creator_id=? AND d.image_uuid>?
+                """ + OWNED_DERIVATIVES + """
+                  AND d.image_uuid>? AND p.content_hash=d.content_hash
                 ORDER BY d.image_uuid LIMIT ?
                 """, (rs, row) -> {
             UUID id = UUID.fromString(rs.getString("image_uuid"));
