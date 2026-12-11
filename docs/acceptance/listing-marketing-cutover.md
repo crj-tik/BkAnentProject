@@ -5,7 +5,7 @@
 ## 迁移前
 
 - 记录目标环境、基线提交、待上线提交、五个服务（Auth、Gateway、Agent、Listing、Marketing） 的实际镜像版本、有效配置及数据库版本。用隔离克隆和验证过可还原的备份演练，比例未知的历史数据不得直接填为已审批。
-- 先关实际渠道登录和投递（`marketing.campaign.xiaohongshu.login.enabled` / `marketing.campaign.xiaohongshu.delivery.enabled`），隔离期间关闭失权处置与通知（`marketing.publication-loss.worker-enabled` / `marketing.publication-loss.notices-enabled`）；目标环境配置以实际启动值为准。
+- 先停止发布写入口，关闭 MQ 生产者（`marketing.campaign.publication-mq.enabled`）及旧渠道登录和投递（`marketing.campaign.xiaohongshu.login.enabled` / `marketing.campaign.xiaohongshu.delivery.enabled`），隔离期间关闭失权处置与通知（`marketing.publication-loss.worker-enabled` / `marketing.publication-loss.notices-enabled`）；目标环境配置以实际启动值为准。
 - 转记合成样本的房源 ID、旧价流水、送审申请及结果、营销内容 ID/修订/摘要、计划引用及各投递尝试 ID。样本包含旧在售房源、已完成和待审的旧记录、缺确切修订的历史发布资料及一条结果未知尝试；不能用“没有历史数据”的空库替代兼容验收。
 
 ## 迁移与重新读取
@@ -43,3 +43,11 @@ HTTP 健康与仓储本人范围是两项证据，不等同于通过目标 Gatew
 [隔离 MySQL 升级及应用包回退 CI](https://github.com/crj-tik/BkAnentProject/actions/runs/48288266804/job/148248627935) 已在基线之上验证 28 项增量迁移、精确历史读回，以及回退前后两版 Marketing 实际应用包的健康及读范围。该结果仅针对隔离验证，不代替目标环境的发布或全栈回退。
 
 [隔离 MySQL #57](https://github.com/crj-tik/BkAnentProject/actions/runs/48601095069) 对迁移 1910 重跑通过：空库、历史升级、重启及合成中文理由逐字节读回均通过；旧无理由回执保持原格式。#56 失败的是新增读回探针，不是受管迁移的应用；修复 `4f64534` 未更改原迁移文件或校验。未部署目标环境。
+
+### 首版 MQ 回执的冷启动与兼容回退
+
+`bash scripts/verification/run-marketing-mq-cutover.sh` 固定以首个 MQ 改动前的 `decd957` 为旧制品，在一个临时 H2 文件库先保留旧渠道已发回执，再应用原迁移 1960，并写入隔离的 `ENQUEUED` 和 `OUTCOME_UNKNOWN` 样本。启动实际 Marketing Spring Boot 应用包完成「候选 → 旧版 → 候选」三个独立 JVM；核对健康、原请求重放、错误操作者或更改请求拒绝、历史渠道投影、消息键及回执逐字段不变，投递尝试与业务回执都不增加。期间 MQ、外发、处置和通知全部关闭。这里使用合成台账和隔离制品，不是目标 Gateway、Supervisor/Studio 或真实 Broker 重启。
+
+隔离 MySQL 的空库及旧库升级任务也写三种合成回执，对比重启前后的尝试、消息键、回执、状态、外部 ID 及回执 JSON 摘要；仍由原清单校验迁移未重放。MySQL 探针与 H2 制品回退是两份独立证据，不把一个代替另一个。
+
+**回退只读，禁止让旧代码重新投递。** 回退前关闭发布写入口与两个投递模式；新版队列状态只保留，不降级为旧渠道成功或未知外发，不透给旧版界面当作发帖。回到新制品后才按原键查询/恢复，结果未知不重发；配置恢复前仍须在目标环境验证 Gateway、旧前端、整栈重启及启用顺序。

@@ -67,7 +67,10 @@ public final class PackagedMarketingRollbackProbe {
                                 + "com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aDiscoveryAutoConfiguration",
                         "--dubbo.registry.address=N/A", "--dubbo.consumer.check=false", "--dubbo.consumer.lazy=true",
                         "--dubbo.application.qos-enable=false", "--dubbo.protocol.host=127.0.0.1", "--dubbo.protocol.port=-1",
-                        "--marketing.campaign.dispatch-enabled=false", "--spring.ai.deepseek.api-key=local-read-probe",
+                        "--marketing.campaign.dispatch-enabled=false", "--marketing.campaign.publication-mq.enabled=false",
+                        "--marketing.campaign.xiaohongshu.login.enabled=false", "--marketing.campaign.xiaohongshu.delivery.enabled=false",
+                        "--marketing.publication-loss.worker-enabled=false", "--marketing.publication-loss.notices-enabled=false",
+                        "--spring.ai.deepseek.api-key=local-read-probe",
                         "--a2a.memory.key-id=isolated-rollback", "--a2a.memory.private-key-file=" + key,
                         "--spring.ai.deepseek.base-url=http://127.0.0.1:1",
                         "--management.health.elasticsearch.enabled=false", "--logging.level.root=WARN")) {
@@ -90,11 +93,88 @@ public final class PackagedMarketingRollbackProbe {
                     || !json.readTree(health.body()).path("success").asBoolean() || store.lockDraft(CONTENT, 78L) != null) {
                 throw new AssertionError("Packaged historical read or actor boundary failed");
             }
+            if ("1".equals(System.getenv("BK_ROLLBACK_MQ_RECEIPTS"))) {
+                verifyQueueRollback(app, jdbcTemplate, json, classes, args[1]);
+            }
         } finally {
             Files.deleteIfExists(key);
             Files.deleteIfExists(config);
         }
         System.out.println("Verified packaged Marketing: " + args[1]);
+    }
+
+    static com.fasterxml.jackson.databind.node.ObjectNode queueFixtureCommand(ObjectMapper json, String label) {
+        var command = json.createObjectNode().put("schemaVersion", "1.0").put("contractVersion", "1.0")
+                .put("sourceAgent", "supervisor").put("targetAgent", "marketing-agent")
+                .put("sentAt", "2026-12-11T06:00:00Z").put("action", "marketing.publish.prepare").put("kind", "RESUME_HUMAN")
+                .put("messageId", "mq-cutover-command-" + label).put("workflowId", "mq-cutover-run-" + label)
+                .put("inReplyTo", "mq-cutover-wait-" + label);
+        var payload = command.putObject("payload").put("agentTaskId", "mq-cutover-task-" + label)
+                .put("challengeId", "mq-cutover-challenge-" + label).put("approvalId", "mq-cutover-approval-" + label)
+                .put("decisionId", "mq-cutover-decision-" + label).put("decision", "PUBLISH")
+                .put("humanAction", "marketing.confirm-publish");
+        payload.putObject("subject").put("resourceType", "marketing-publication")
+                .put("resourceId", "mq-cutover-plan").put("revision", "1");
+        payload.putObject("answers");
+        return command;
+    }
+
+    private static void verifyQueueRollback(org.springframework.context.ConfigurableApplicationContext app, JdbcTemplate jdbc,
+            ObjectMapper json, Path classes, String stage) throws Exception {
+        String pkg = "com.bkanent.marketing.campaign.";
+        var workflow = Class.forName(pkg + "DepartmentPublicationWorkflow");
+        var port = Class.forName(pkg + "VerifiedPublicationPort");
+        var history = Class.forName(pkg + "PublicationTargetHistory");
+        origin(workflow, classes);
+        origin(history, classes);
+        // 回退只读，旧版与恢复版都不加载任何实际渠道或 MQ 生产者。
+        if (!app.getBeansOfType(port).isEmpty()) throw new AssertionError("Publish adapters must remain off throughout rollback");
+        var apply = workflow.getMethod("apply", com.fasterxml.jackson.databind.JsonNode.class, long.class, long.class,
+                String.class, String.class, Runnable.class);
+        var service = app.getBean(workflow);
+        var target = Class.forName(pkg + "PublicationTargetHistory$Target");
+        var construct = target.getDeclaredConstructor(String.class, long.class, String.class, String.class, long.class, long.class);
+        construct.setAccessible(true);
+        var inspect = history.getDeclaredMethod("inspect", target);
+        inspect.setAccessible(true);
+        var projection = app.getBean(history);
+        for (String label : new String[]{"old-post", "mq-acked", "mq-unknown"}) {
+            var command = queueFixtureCommand(json, label);
+            String task = command.at("/payload/agentTaskId").asText();
+            String run = command.path("workflowId").asText();
+            var before = json.readTree(jdbc.queryForObject(
+                    "SELECT result_json FROM marketing_publication_workflow_receipt WHERE task_id=?", String.class, task));
+            for (int repeat = 0; repeat < 2; repeat++) {
+                var result = apply.invoke(service, command, 77L, 8L, run, "mq-cutover-session", (Runnable) () -> { });
+                if (!before.equals(result)) throw new AssertionError("Original receipt changed: " + label);
+            }
+            rejectFixtureReplay(apply, service, command.deepCopy().put("messageId", "mq-cutover-new-click-" + label), 77L, run);
+            rejectFixtureReplay(apply, service, command.deepCopy().put("inReplyTo", "changed-same-command"), 77L, run);
+            rejectFixtureReplay(apply, service, command, 78L, run);
+            final var directView = inspect.invoke(projection,
+                    construct.newInstance("mwd-cutover-" + label, 1L, "a".repeat(64), "XIAOHONGSHU", 7L, 1L));
+            var published = directView.getClass().getDeclaredMethod("published");
+            published.setAccessible(true);
+            int expected = "old-post".equals(label) ? 1 : 0;
+            if (((java.util.List<?>) published.invoke(directView)).size() != expected) {
+                throw new AssertionError("Queue state leaked into direct publication history");
+            }
+        }
+        if (!Objects.equals(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class), 3)
+                || !Objects.equals(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow_receipt", Integer.class), 3)) {
+            throw new AssertionError("Replay modified the attempts or receipts");
+        }
+        System.out.println("Verified MQ read-only rollback receipts: " + stage);
+    }
+
+    private static void rejectFixtureReplay(java.lang.reflect.Method apply, Object service, com.fasterxml.jackson.databind.JsonNode command,
+            long actor, String run) throws Exception {
+        try {
+            apply.invoke(service, command, actor, 8L, run, "mq-cutover-session", (Runnable) () -> { });
+            throw new AssertionError("An unrelated publication command was accepted");
+        } catch (java.lang.reflect.InvocationTargetException rejected) {
+            if (!(rejected.getCause() instanceof IllegalArgumentException)) throw rejected;
+        }
     }
 
     private static void origin(Class<?> type, Path classes) throws Exception {

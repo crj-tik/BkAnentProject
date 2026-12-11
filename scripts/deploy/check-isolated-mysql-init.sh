@@ -109,6 +109,58 @@ SQL
     printf 'Verified upgrade from %s: %s new migrations and exact historical readback.\n' "${baseline:0:12}" "$(wc -l <<<"$delta" | tr -d ' ')"
     expected="$candidate"
 fi
+# 只在临时卷中写入代表旧外发、新入队和未知结果的合成账本；Broker 和发布执行入口不参与此 SQL 探针。
+read_mq_cutover() {
+    isolated_mysql <<'SQL'
+SELECT a.task_id,a.attempt_id,a.message_id,a.receipt_id,a.platform,a.status,COALESCE(a.external_id,'-'),
+       a.attempt_version,a.recorded_at,r.command_hash,SHA2(CAST(r.result_json AS CHAR),256)
+FROM bk_marketing.marketing_publication_delivery_attempt a
+JOIN bk_marketing.marketing_publication_workflow_receipt r ON r.task_id=a.task_id AND r.message_id=a.message_id
+WHERE a.task_id IN ('mq-cutover-old','mq-cutover-acked','mq-cutover-unknown')
+ORDER BY a.task_id;
+SQL
+}
+
+mq_cutover=''
+if grep -Fxq 'marketing-publication-mq-20261211-v1' <<<"$expected"; then
+    isolated_mysql <<'SQL'
+USE bk_marketing;
+START TRANSACTION;
+INSERT INTO marketing_publication_workflow (task_id,actor_user_id,department_id,run_id,session_id,stage)
+VALUES ('mq-cutover-old',77,8,'mq-cutover-run-old','mq-cutover-session','DONE'),
+       ('mq-cutover-acked',77,8,'mq-cutover-run-acked','mq-cutover-session','DONE'),
+       ('mq-cutover-unknown',77,8,'mq-cutover-run-unknown','mq-cutover-session','DONE');
+INSERT INTO marketing_publication_delivery_attempt
+    (attempt_id,receipt_id,task_id,message_id,actor_user_id,department_id,account_id,binding_version,
+     platform,plan_id,plan_version,snapshot_hash,content_id,content_revision,content_hash,
+     status,attempt_version,lease_expires_at,external_id,recorded_at)
+VALUES ('00000000-1111-4000-8000-000000000001','00000000-2222-4000-8000-000000000001','mq-cutover-old','mq-cutover-confirm-old',
+     77,8,7,1,'XIAOHONGSHU','mq-cutover-plan-old',1,REPEAT('a',64),'mwd-cutover-old',1,REPEAT('b',64),
+     'SUCCEEDED',3,CURRENT_TIMESTAMP(6),'fixture-cutover-post',CURRENT_TIMESTAMP(6)),
+    ('00000000-1111-4000-8000-000000000002','00000000-2222-4000-8000-000000000002','mq-cutover-acked','mq-cutover-confirm-acked',
+     77,8,7,1,'PUBLICATION_MQ','mq-cutover-plan-acked',1,REPEAT('a',64),'mwd-cutover-acked',1,REPEAT('b',64),
+     'ENQUEUED',3,CURRENT_TIMESTAMP(6),NULL,CURRENT_TIMESTAMP(6)),
+    ('00000000-1111-4000-8000-000000000003','00000000-2222-4000-8000-000000000003','mq-cutover-unknown','mq-cutover-confirm-unknown',
+     77,8,7,1,'PUBLICATION_MQ','mq-cutover-plan-unknown',1,REPEAT('a',64),'mwd-cutover-unknown',1,REPEAT('b',64),
+     'OUTCOME_UNKNOWN',3,CURRENT_TIMESTAMP(6),NULL,CURRENT_TIMESTAMP(6));
+INSERT INTO marketing_publication_workflow_receipt (task_id,message_id,command_hash,result_json)
+SELECT task_id,message_id,REPEAT('c',64),
+  CASE WHEN status='OUTCOME_UNKNOWN' THEN JSON_OBJECT('code','PUBLICATION_QUEUE_OUTCOME_UNKNOWN','diagnosticId',attempt_id)
+       WHEN platform='PUBLICATION_MQ' THEN JSON_OBJECT('receiptId',receipt_id,'queueMessageKey',attempt_id,'status',status)
+       ELSE JSON_OBJECT('receiptId',receipt_id,'externalPublishId',external_id,'status',status) END
+FROM marketing_publication_delivery_attempt
+WHERE task_id IN ('mq-cutover-old','mq-cutover-acked','mq-cutover-unknown');
+COMMIT;
+SQL
+    mq_cutover="$(read_mq_cutover)"
+    if [ "$(wc -l <<<"$mq_cutover" | tr -d ' ')" != 3 ] \
+        || ! grep -Fq $'PUBLICATION_MQ\tENQUEUED\t-\t3' <<<"$mq_cutover" \
+        || ! grep -Fq $'PUBLICATION_MQ\tOUTCOME_UNKNOWN\t-\t3' <<<"$mq_cutover" \
+        || ! grep -Fq $'XIAOHONGSHU\tSUCCEEDED\tfixture-cutover-post\t3' <<<"$mq_cutover"; then
+        echo 'MQ cutover fixtures must include distinct broker and legacy statuses' >&2
+        exit 1
+    fi
+fi
 "${compose[@]}" restart mysql >/dev/null
 "${compose[@]}" up --wait --wait-timeout 120 >/dev/null
 # Do not use --container here: the managed runner reserves that route for the dev project.
@@ -119,6 +171,13 @@ if [ "$persisted" != "$expected" ]; then
     echo 'MySQL restart did not retain the complete migration ledger' >&2
     diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$persisted") >&2 || true
     exit 1
+fi
+if [ -n "$mq_cutover" ]; then
+    if [ "$(read_mq_cutover)" != "$mq_cutover" ]; then
+        echo 'MySQL restart changed an original MQ or legacy attempt, message key, or receipt' >&2
+        exit 1
+    fi
+    printf '%s\n' 'Verified exact historical publication, enqueued and unknown receipts after MySQL restart.'
 fi
 if [ -n "$baseline" ] && [ "$(read_history)" != "$before" ]; then
     echo 'MySQL restart changed the migrated historical records' >&2

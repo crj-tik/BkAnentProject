@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @EnabledIfSystemProperty(named = "rollbackLegacyMarketingJar", matches = ".+")
 class PackagedMarketingRollbackTest {
     @TempDir Path work;
+    private final boolean mq = Boolean.getBoolean("rollbackMqReceiptsProbe");
 
     @Test
     void isolatedUpgradeDatabaseSurvivesBootedCandidateBaselineCandidate() throws Exception {
@@ -52,10 +53,16 @@ class PackagedMarketingRollbackTest {
                     VALUES(?,1,?,?,?)
                     """, PackagedMarketingRollbackProbe.CONTENT, "a".repeat(64), "{\"body\":\"synthetic legacy sample\"}",
                     "{\"listingId\":\"101\",\"askingPriceYuan\":\"3200000.01\"}");
+            if (mq) seedQueueFixtures(fixture, jdbc);
+        } else if (mq) {
+            throw new IllegalArgumentException("Packaged MQ receipt fixtures must use the disposable file database");
         }
-        run(probe, incumbent, "candidate-first", h2Url);
-        run(probe, legacy, "baseline", h2Url);
-        run(probe, incumbent, "candidate-restored", h2Url);
+        var queueHistory = mq ? queueSnapshot(h2Url) : null;
+        for (String stage : new String[]{"candidate-first", "baseline", "candidate-restored"}) {
+            run(probe, "baseline".equals(stage) ? legacy : incumbent, stage, h2Url);
+            if (mq) assertThat(queueSnapshot(h2Url)).isEqualTo(queueHistory);
+        }
+        if (mq) System.out.println("PACKAGED_MQ_RECEIPTS_ROLLBACK_OK");
     }
 
     private void run(Path probe, Path artifact, String stage, String h2Url) throws Exception {
@@ -76,6 +83,7 @@ class PackagedMarketingRollbackTest {
         } else {
             builder.environment().put("BK_ROLLBACK_H2_URL", h2Url);
         }
+        if (mq) builder.environment().put("BK_ROLLBACK_MQ_RECEIPTS", "1");
         var process = builder.start();
         try {
             if (!process.waitFor(90, TimeUnit.SECONDS)) throw new AssertionError("Packaged Marketing process did not finish: " + stage);
@@ -88,12 +96,95 @@ class PackagedMarketingRollbackTest {
                 throw new AssertionError("Packaged Marketing process failed at " + stage + ": " + diagnostics);
             }
             assertThat(Files.readAllLines(log)).contains("Verified packaged Marketing: " + stage);
+            if (mq) assertThat(Files.readAllLines(log)).contains("Verified MQ read-only rollback receipts: " + stage);
         } finally {
             if (process.isAlive()) {
                 process.destroyForcibly();
                 process.waitFor(10, TimeUnit.SECONDS);
             }
         }
+    }
+
+    private static void seedQueueFixtures(DriverManagerDataSource db, JdbcTemplate jdbc) throws Exception {
+        migration("20261204_marketing_publication_workflow.sql", db);
+        migration("20261204_marketing_publication_delivery.sql", db);
+        migration("20261204_marketing_publication_review.sql", db);
+        migration("20261205_marketing_publication_verification.sql", db);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        seedQueueReceipt(jdbc, json, "old-post", "XIAOHONGSHU", "SUCCEEDED", "fixture-external-id");
+        migration("20261211_marketing_publication_mq.sql", db);
+        assertThat(jdbc.queryForList("SELECT external_id FROM marketing_publication_delivery_attempt", String.class))
+                .containsExactly("fixture-external-id");
+        seedQueueReceipt(jdbc, json, "mq-acked", "PUBLICATION_MQ", "ENQUEUED", null);
+        seedQueueReceipt(jdbc, json, "mq-unknown", "PUBLICATION_MQ", "OUTCOME_UNKNOWN", null);
+    }
+
+    private static java.util.List<java.util.List<String>> queueSnapshot(String url) {
+        var jdbc = new JdbcTemplate(new DriverManagerDataSource(url, "sa", ""));
+        return jdbc.query("""
+                SELECT w.stage, a.attempt_id, a.message_id, a.receipt_id, a.platform, a.status, a.external_id,
+                       a.attempt_version, a.recorded_at, r.command_hash, r.result_json
+                FROM marketing_publication_delivery_attempt a
+                JOIN marketing_publication_workflow w ON w.task_id=a.task_id
+                JOIN marketing_publication_workflow_receipt r ON r.task_id=a.task_id AND r.message_id=a.message_id
+                ORDER BY a.task_id
+                """, (row, n) -> {
+            var values = new java.util.ArrayList<String>();
+            for (int i = 1; i <= 11; i++) values.add(row.getString(i));
+            return values;
+        });
+    }
+
+    private static void migration(String name, DriverManagerDataSource db) {
+        Path path = Path.of("sql/migrations", name);
+        if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
+        new ResourceDatabasePopulator(new org.springframework.core.io.FileSystemResource(path)).execute(db);
+    }
+
+    private static void seedQueueReceipt(JdbcTemplate jdbc, com.fasterxml.jackson.databind.ObjectMapper json,
+            String label, String platform, String status, String external) {
+        var command = PackagedMarketingRollbackProbe.queueFixtureCommand(json, label);
+        String task = command.at("/payload/agentTaskId").asText();
+        String msg = command.path("messageId").asText();
+        String run = command.path("workflowId").asText();
+        var attempt = java.util.UUID.randomUUID().toString();
+        var receipt = java.util.UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_workflow(task_id,actor_user_id,department_id,run_id,session_id,stage)
+                VALUES(?,77,8,?,'mq-cutover-session','DONE')
+                """, task, run);
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_attempt(attempt_id,receipt_id,task_id,message_id,actor_user_id,
+                    department_id,account_id,binding_version,platform,plan_id,plan_version,snapshot_hash,
+                    content_id,content_revision,content_hash,status,attempt_version,lease_expires_at,external_id,recorded_at)
+                VALUES(?,?,?,?,77,8,7,1,?,'mq-cutover-plan',1,? ,?,1,?,?,3,CURRENT_TIMESTAMP,?,CURRENT_TIMESTAMP)
+                """, attempt, receipt, task, msg, platform, "b".repeat(64), "mwd-cutover-" + label,
+                "a".repeat(64), status, external);
+        String hash = com.bkanent.marketing.campaign.CampaignHash.sha256(
+                com.bkanent.marketing.campaign.CampaignHash.canonicalJson(json.convertValue(command, Object.class), json));
+        boolean unknown = "OUTCOME_UNKNOWN".equals(status);
+        var result = json.createObjectNode().put("schemaVersion", "1.0").put("contractVersion", "1.0")
+                .put("sourceAgent", "marketing-agent").put("targetAgent", "supervisor").put("kind", "RESULT")
+                .put("sentAt", "2026-12-11T06:00:01Z").put("action", "marketing.publish.prepare")
+                .put("messageId", "mq-cutover-result-" + label).put("inReplyTo", msg).put("workflowId", run)
+                .put("status", unknown ? "FAILED" : "SUCCEEDED");
+        var payload = result.putObject("payload");
+        if (unknown) {
+            payload.put("code", "PUBLICATION_QUEUE_OUTCOME_UNKNOWN").put("message", "Publication is not available for this request")
+                    .put("recovery", "HUMAN_RECONCILIATION").put("diagnosticId", attempt);
+        } else {
+            payload.put("status", status).put("attemptId", attempt).put("receiptId", receipt).put("attemptVersion", 3)
+                    .put("recordedAt", "2026-12-11T06:00:01Z");
+            payload.putObject("plan").put("planId", "mq-cutover-plan").put("planVersion", 1).put("snapshotHash", "b".repeat(64));
+            if (external != null) payload.put("externalPublishId", external);
+            else payload.put("queueMessageKey", attempt);
+        }
+        new com.bkanent.common.a2a.workflow.WorkflowContractRegistry()
+                .validateResponse("marketing-agent", "marketing.publish.prepare", "1.0", command, result);
+        jdbc.update("""
+                INSERT INTO marketing_publication_workflow_receipt(task_id,message_id,command_hash,result_json)
+                VALUES(?,?,?,?)
+                """, task, msg, hash, result.toString());
     }
 
     private static Path unpack(Path jar, Path out) throws Exception {

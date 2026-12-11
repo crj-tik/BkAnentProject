@@ -9,6 +9,7 @@ on:
       - 'sql/**'
       - 'scripts/deploy/run-init-manifest.sh'
       - 'scripts/deploy/check-isolated-mysql-init.sh'
+      - 'scripts/verification/run-marketing-mq-cutover.sh'
       - 'marketing-content-service/src/main/java/com/bkanent/marketing/campaign/PublicationOnSiteDisplay.java'
       - 'marketing-content-service/src/test/java/com/bkanent/marketing/campaign/PublicationOnSiteDisplayTest.java'
       - 'marketing-content-service/src/test/java/com/bkanent/marketing/draft/LegacyDraftStoreCompatibilityTest.java'
@@ -44,3 +45,18 @@ jobs:
           BK_INITCHECK_PACKAGED_PROBE: '1'
           BK_INITCHECK_SITE_PROBE: '1'
         run: bash scripts/deploy/check-isolated-mysql-init.sh 21c57086e1ad7dca02f6a3786604b886fbbc5274
+
+  mq-packaged-cutover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Boot both Marketing binaries and replay read-only MQ receipts
+        run: bash scripts/verification/run-marketing-mq-cutover.sh
