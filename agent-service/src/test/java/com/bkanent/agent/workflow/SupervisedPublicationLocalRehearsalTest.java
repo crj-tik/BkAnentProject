@@ -56,6 +56,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class SupervisedPublicationLocalRehearsalTest {
     @Test
     @Timeout(value = 150, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    @org.junit.jupiter.api.condition.DisabledIfSystemProperty(named = "localPublicationMqTestTopic", matches = ".+")
     void officialSignedPublicationRequiresFreshClickAndRecoversOnlyTheExactAttempt() throws Exception {
         try (var processes = new LocalDraftProcesses()) {
             processes.createTls();
@@ -69,6 +70,30 @@ class SupervisedPublicationLocalRehearsalTest {
                     "Publication fixture failed (%s). Agent:%n%s%nMarketing:%n%s",
                     completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"), processes.log("publication")).isTrue();
             assertThat(processes.directory.resolve("publication/error")).doesNotExist();
+        }
+    }
+
+    @Test
+    @Timeout(value = 150, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    @EnabledIfSystemProperty(named = "localPublicationMqTestTopic", matches = "bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")
+    void signedPublicationCompletesAtTheRealMqAcknowledgment() throws Exception {
+        try (var processes = new LocalDraftProcesses()) {
+            processes.createTls();
+            var keygen = KeyPairGenerator.getInstance("Ed25519");
+            processes.keys(keygen.generateKeyPair(), keygen.generateKeyPair());
+            String namesrv = System.getProperty("publicationMqTestNamesrv", "127.0.0.1:19876");
+            if (!namesrv.matches("127[.]0[.]0[.]1:[0-9]{4,5}")) throw new IllegalArgumentException("需使用隔离回环 MQ");
+            Files.writeString(processes.directory.resolve("mq-namesrv"), namesrv);
+            Files.writeString(processes.directory.resolve("mq-topic"), System.getProperty("localPublicationMqTestTopic"));
+            processes.provider("publication-mq", "marketing-content-service", System.getProperty("localPublicationRehearsalId"));
+            var agent = processes.runAgent(Rehearsal.class.getName(),
+                    processes.migration("20261204_supervised_publication_workflow.sql").toString());
+            boolean completed = agent.waitFor(80, TimeUnit.SECONDS);
+            assertThat(completed && agent.exitValue() == 0).withFailMessage(
+                    "MQ 联验未通过 (%s)。Agent:%n%s%nMarketing:%n%s",
+                    completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"), processes.log("publication-mq")).isTrue();
+            assertThat(processes.directory.resolve("publication-mq/error")).doesNotExist();
+            assertThat(processes.log("agent")).contains("SIGNED_PUBLICATION_ROCKETMQ_OK");
         }
     }
 
@@ -94,7 +119,7 @@ class SupervisedPublicationLocalRehearsalTest {
         private SupervisedPublicationCoordinator lane;
 
         private Rehearsal(Path work, JdbcTemplate jdbc) throws Exception {
-            provider = work.resolve("publication");
+            provider = work.resolve(Files.isRegularFile(work.resolve("mq-topic")) ? "publication-mq" : "publication");
             String endpoint = LocalDraftProcesses.endpoint(provider);
             System.setProperty("javax.net.ssl.trustStore", work.resolve("trust.p12").toString());
             System.setProperty("javax.net.ssl.trustStorePassword", Objects.requireNonNull(System.getenv("LOCAL_DRAFT_TLS_SECRET")));
@@ -128,7 +153,12 @@ class SupervisedPublicationLocalRehearsalTest {
                 var jdbc = new JdbcTemplate(database);
                 jdbc.execute("SET MODE MySQL");
                 new ResourceDatabasePopulator(new FileSystemResource(args[1])).execute(database);
-                var rehearsal = new Rehearsal(Path.of(args[0]), jdbc);
+                var work = Path.of(args[0]);
+                var rehearsal = new Rehearsal(work, jdbc);
+                if (Files.isRegularFile(work.resolve("mq-topic"))) {
+                    rehearsal.publishToQueue(work);
+                    return;
+                }
                 rehearsal.publishAfterScanAndRecoverLostResponse();
                 rehearsal.channelTimeoutRequiresManualReviewAndNewConfirmation();
                 rehearsal.aSeparateRunCannotRepublishAnAlreadySentTarget();
@@ -141,6 +171,47 @@ class SupervisedPublicationLocalRehearsalTest {
                 rehearsal.licensedReviewCannotPrepareForADifferentAccount();
             } finally {
                 database.shutdown();
+            }
+        }
+
+        private void publishToQueue(Path work) throws Exception {
+            String namesrv = Files.readString(work.resolve("mq-namesrv"));
+            String topic = Files.readString(work.resolve("mq-topic"));
+            var consumer = new org.apache.rocketmq.client.consumer.DefaultMQPullConsumer("test-signed-mkt-" + java.util.UUID.randomUUID());
+            consumer.setNamesrvAddr(namesrv);
+            consumer.setVipChannelEnabled(false);
+            consumer.start();
+            try {
+                var queue = consumer.fetchSubscribeMessageQueues(topic).iterator().next();
+                long before = consumer.maxOffset(queue);
+                var prepared = command(RUN, "prepare", prepare());
+                assertStatus(prepared, "WAITING_CONFIRMATION");
+                assertThat(prepared.at("/plan/deliveryMode").asText()).isEqualTo("ROCKETMQ");
+                assertThat(consumer.maxOffset(queue)).isEqualTo(before);
+                var input = decision("PUBLISH", prepared);
+                var result = command(RUN, "mq-click", input);
+                assertStatus(result, "ENQUEUED");
+                assertThat(result.at("/receipt/externalPublishId").isMissingNode()).isTrue();
+                assertThat(result.at("/receipt/queueMessageKey")).isEqualTo(result.at("/receipt/attemptId"));
+                assertThat(command(RUN, "mq-click", input)).isEqualTo(result);
+                assertThat(read(RUN)).isEqualTo(result);
+                var pull = consumer.pullBlockIfNotFound(queue, "*", before, 10);
+                assertThat(pull.getMsgFoundList()).singleElement().satisfies(message -> {
+                    assertThat(message.getKeys()).isEqualTo(result.at("/receipt/queueMessageKey").asText());
+                    var body = json.readTree(message.getBody());
+                    assertThat(body.path("draft")).isEqualTo(prepared.at("/plan/approvedDraft/draft/ref"));
+                    assertThat(body.path("images")).isEqualTo(prepared.at("/plan/approvedDraft/draft/assetRefs"));
+                    assertThat(body.path("snapshotHash")).isEqualTo(prepared.at("/plan/ref/snapshotHash"));
+                });
+                assertThat(consumer.maxOffset(queue)).isEqualTo(before + 1);
+                var ledger = evidence();
+                assertThat(ledger.path("loginChecks").asInt()).isZero();
+                assertThat(ledger.path("qrRequests").asInt()).isZero();
+                assertThat(ledger.path("sends").asInt()).isZero();
+                assertThat(ledger.at("/attempts/0/status").asText()).isEqualTo("ENQUEUED");
+                System.out.println("SIGNED_PUBLICATION_ROCKETMQ_OK");
+            } finally {
+                consumer.shutdown();
             }
         }
 

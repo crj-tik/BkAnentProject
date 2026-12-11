@@ -1,0 +1,97 @@
+package com.bkanent.marketing.campaign;
+
+import com.bkanent.marketing.draft.AiImageClaims;
+import com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef;
+import com.bkanent.marketing.draft.ReviewedImageArtifacts;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.rocketmq.client.producer.SendResult;
+import org.apache.rocketmq.client.producer.SendStatus;
+import org.apache.rocketmq.common.message.Message;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.UUID;
+
+final class RocketMqPublicationQueue implements VerifiedPublicationPort.Queue {
+    private final ApprovedPublicationContent approved;
+    private final ReviewedImageArtifacts artifacts;
+    private final ObjectMapper json;
+    private final Clock clock;
+    private final String topic;
+    private final Sender sender;
+
+    RocketMqPublicationQueue(ApprovedPublicationContent approved, ReviewedImageArtifacts artifacts, ObjectMapper json,
+                             Clock clock, String topic, Sender sender) {
+        if (topic == null || !topic.matches("[a-zA-Z0-9_-]{1,100}")) throw new IllegalArgumentException("Invalid publication topic");
+        this.approved = approved;
+        this.artifacts = artifacts;
+        this.json = json;
+        this.clock = clock;
+        this.topic = topic;
+        this.sender = sender;
+    }
+
+    @Override
+    public VerifiedPublicationPort.PreparedContent resolveApprovedContent(JsonNode ref, DepartmentPublicationAuthority.Channel channel) {
+        if (channel == null || !channel.active()) return null;
+        var result = approved.find(ref, channel);
+        if (result == null || result.uses().isEmpty() || result.uses().size() > 9) return null;
+        var draft = result.approvedDraft().path("draft");
+        // 只读既有审核成品，不接受请求自带图片、链接或未冻结版本。
+        return !AiImageClaims.misrepresents(draft)
+                && artifacts.matchesManifest(ref.path("contentId").textValue(), ref.path("revision").longValue(), draft)
+                && result.uses().stream().allMatch(use -> artifacts.isCurrent(imageRef(use))) ? result : null;
+    }
+
+    @Override
+    public byte[] preview(DepartmentPublicationAuthority.Channel channel, DepartmentPublicationAuthority.Use use) {
+        return channel.active() && artifacts.isCurrent(imageRef(use))
+                ? artifacts.read(use.contentId(), use.contentRevision(), imageRef(use)) : null;
+    }
+
+    private static ImageRef imageRef(DepartmentPublicationAuthority.Use use) {
+        return new ImageRef(UUID.fromString(use.imageUuid()), use.imageVersion(), use.imageHash());
+    }
+
+    @Override
+    public VerifiedPublicationPort.DeliveryStatus enqueue(DepartmentPublicationDeliveryLedger.Attempt attempt,
+                                                          VerifiedPublicationPort.PreparedContent content, Instant deadline) {
+        var facts = attempt.facts();
+        if (!LEDGER_PLATFORM.equals(facts.platform()) || attempt.status() != DepartmentPublicationDeliveryLedger.Status.CLAIMED) {
+            return VerifiedPublicationPort.DeliveryStatus.FAILED;
+        }
+        var request = json.createObjectNode().put("schemaVersion", 1).put("type", "MARKETING_PUBLICATION_REQUESTED")
+                .put("messageKey", attempt.attemptId()).put("receiptId", attempt.receiptId())
+                .put("departmentId", Long.toString(facts.departmentId())).put("accountId", Long.toString(facts.accountId()))
+                .put("bindingVersion", facts.bindingVersion())
+                .put("planId", facts.planId()).put("planVersion", facts.planVersion()).put("snapshotHash", facts.snapshotHash())
+                .put("approvalId", content.approvedDraft().path("approvalId").textValue());
+        request.set("draft", content.approvedDraft().at("/draft/ref"));
+        request.set("images", content.approvedDraft().at("/draft/assetRefs"));
+        var message = new Message(topic, "PUBLICATION_REQUESTED", attempt.attemptId(), request.toString().getBytes(StandardCharsets.UTF_8));
+        long budget = Math.min(3000, Duration.between(clock.instant(), deadline).toMillis());
+        if (budget < 1) return VerifiedPublicationPort.DeliveryStatus.FAILED;
+        try {
+            var result = sender.send(message, budget);
+            // 只有确切主题的 SEND_OK 才是入队；刷盘或同步超时不能当作未入队或成功。
+            if (result != null && result.getSendStatus() == SendStatus.SEND_OK && result.getMessageQueue() != null
+                    && topic.equals(result.getMessageQueue().getTopic()) && result.getMsgId() != null && !result.getMsgId().isBlank()
+                    && clock.instant().isBefore(deadline)) {
+                return VerifiedPublicationPort.DeliveryStatus.ENQUEUED;
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (Exception unavailable) {
+            // 已开始调用而没有充分证据，留原消息键待核实，不在生产者层重发。
+        }
+        return VerifiedPublicationPort.DeliveryStatus.OUTCOME_UNKNOWN;
+    }
+
+    @FunctionalInterface
+    interface Sender {
+        SendResult send(Message message, long timeoutMs) throws Exception;
+    }
+}

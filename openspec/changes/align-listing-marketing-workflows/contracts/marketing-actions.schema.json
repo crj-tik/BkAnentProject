@@ -1208,7 +1208,8 @@
         },
         "target": {
           "$ref": "#/$defs/SharedChannelAccount"
-        }
+        },
+        "deliveryMode": { "const": "ROCKETMQ" }
       },
       "additionalProperties": false
     },
@@ -1238,7 +1239,7 @@
       "additionalProperties": false
     },
     "PublicationReceipt": {
-      "description": "status 表示渠道执行结论。结果待核对时此引用指向原发布尝试。明确成功即可取得回执，外部发布标识由渠道可用结果提供。",
+      "description": "ENQUEUED 仅表示 MQ 确认收件，不能作为渠道已发布证明；历史直接投递回执保持原义。",
       "type": "object",
       "required": [
         "receiptId",
@@ -1264,6 +1265,7 @@
         "status": {
           "enum": [
             "SUCCEEDED",
+            "ENQUEUED",
             "OUTCOME_UNKNOWN",
             "FAILED"
           ]
@@ -1274,6 +1276,7 @@
         "externalPublishId": {
           "$ref": "#/$defs/Id"
         },
+        "queueMessageKey": { "$ref": "#/$defs/Id" },
         "previousAttemptId": {
           "$ref": "#/$defs/Id"
         }
@@ -1285,6 +1288,7 @@
             "properties": {
               "status": {
                 "enum": [
+                  "ENQUEUED",
                   "OUTCOME_UNKNOWN",
                   "FAILED"
                 ]
@@ -1298,6 +1302,11 @@
               ]
             }
           }
+        },
+        {
+          "if": { "properties": { "status": { "const": "ENQUEUED" } } },
+          "then": { "required": ["queueMessageKey"], "not": { "required": ["previousAttemptId"] } },
+          "else": { "not": { "required": ["queueMessageKey"] } }
         }
       ]
     },

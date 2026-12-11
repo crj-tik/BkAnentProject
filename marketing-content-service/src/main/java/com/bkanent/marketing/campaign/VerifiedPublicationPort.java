@@ -22,7 +22,22 @@ public interface VerifiedPublicationPort {
         DeliveryResult publish(DepartmentPublicationAuthority.Channel channel, PreparedContent content, java.time.Instant deadline);
     }
 
-    enum DeliveryStatus { SUCCEEDED, FAILED, OUTCOME_UNKNOWN }
+    interface Queue extends VerifiedPublicationPort {
+        String LEDGER_PLATFORM = "PUBLICATION_MQ";
+
+        /** 唯一业务消息键在占用已提交后取得；仅确认入队，不授予实际发帖凭据。 */
+        DeliveryStatus enqueue(DepartmentPublicationDeliveryLedger.Attempt attempt, PreparedContent content, java.time.Instant deadline);
+
+        @Override
+        default LoginState login(DepartmentPublicationAuthority.Channel channel) { return LoginState.UNVERIFIED; }
+
+        @Override
+        default LoginReference loginReference(DepartmentPublicationAuthority.Channel channel, long actorId, long expiresMs) {
+            return null;
+        }
+    }
+
+    enum DeliveryStatus { SUCCEEDED, FAILED, OUTCOME_UNKNOWN, ENQUEUED }
 
     record DeliveryResult(DeliveryStatus status, String externalId) { }
 

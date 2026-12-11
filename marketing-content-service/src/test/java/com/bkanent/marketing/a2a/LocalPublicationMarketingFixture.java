@@ -33,7 +33,7 @@ import java.util.function.Supplier;
 @Import({LocalDraftMarketingFixture.class, ApprovedPublicationContent.class, DepartmentPublicationAuthority.class,
         DepartmentPublicationDeliveryLedger.class, DepartmentPublicationHandler.class, DepartmentPublicationWorkflow.class,
         DepartmentPublicationReviewService.class})
-class LocalPublicationMarketingFixture {
+public class LocalPublicationMarketingFixture {
     private static final String CONTENT_HASH = "a".repeat(64);
     private static final String IMAGE_HASH = "b".repeat(64);
     private static final String NEW_IMAGE_HASH = "c".repeat(64);

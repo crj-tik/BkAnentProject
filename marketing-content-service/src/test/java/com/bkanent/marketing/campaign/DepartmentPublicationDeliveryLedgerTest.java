@@ -166,7 +166,7 @@ class DepartmentPublicationDeliveryLedgerTest {
 
     @Test
     void recordsDefiniteAndUnknownResultsWithoutInventingOrLeakingProviderIds() {
-        for (Outcome outcome : Outcome.values()) {
+        for (Outcome outcome : List.of(Outcome.SUCCEEDED, Outcome.FAILED, Outcome.OUTCOME_UNKNOWN)) {
             Key key = new Key(KEY.taskId(), outcome.name());
             Claim claim = createAndClaim(key);
             String externalId = outcome == Outcome.SUCCEEDED ? null : "not-proof-of-a-post";

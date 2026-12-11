@@ -77,6 +77,11 @@ public final class LocalDraftProviderFixture {
                 configuration = "com.bkanent.marketing.a2a.LocalPublicationMarketingFixture";
                 agent = "marketing";
             }
+            case "publication-mq" -> {
+                audience = "marketing-content-service";
+                configuration = "com.bkanent.marketing.campaign.LocalPublicationMqFixture";
+                agent = "marketing";
+            }
             default -> throw new IllegalArgumentException("Unknown rehearsal provider");
         }
         var mapper = new ObjectMapper();
@@ -87,7 +92,7 @@ public final class LocalDraftProviderFixture {
                 .run(context -> {
                     if (context.getStartupFailure() != null) throw new IllegalStateException(context.getStartupFailure());
                     String evidenceBean = switch (provider) {
-                        case "publication" -> "publicationEvidence";
+                        case "publication", "publication-mq" -> "publicationEvidence";
                         case "marketing-journey" -> "journeyMarketingEvidence";
                         default -> "rehearsalEvidence";
                     };
@@ -250,7 +255,7 @@ public final class LocalDraftProviderFixture {
         return switch (provider) {
             case "marketing" -> "marketing.draft.save".equals(action)
                     && Files.deleteIfExists(work.resolve("drop-save-response"));
-            case "publication" -> "marketing.publish.prepare".equals(action)
+            case "publication", "publication-mq" -> "marketing.publish.prepare".equals(action)
                     && result.path("payload").hasNonNull("attemptId")
                     && Files.deleteIfExists(work.resolve("drop-delivery-response"));
             default -> false;

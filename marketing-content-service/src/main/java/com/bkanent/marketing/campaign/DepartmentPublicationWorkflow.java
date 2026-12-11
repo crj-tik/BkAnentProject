@@ -197,7 +197,7 @@ public class DepartmentPublicationWorkflow {
             return new Admission(null, next.dispatch());
         }
         contracts.validateResponse(AGENT, action, VERSION, request, result);
-        if (initial && "WAITING_CONFIRM".equals(next.stage())) {
+        if (initial && "WAITING_CONFIRM".equals(next.stage()) && !(port instanceof VerifiedPublicationPort.Queue)) {
             imageUpdates.recordFrozenPlan(taskId, actor, next.plan());
             if (resend) recordResendOrigin(taskId, next.plan().path("correction"));
         }
@@ -299,6 +299,7 @@ public class DepartmentPublicationWorkflow {
     }
 
     private Next startResend(VerifiedPublicationPort port, JsonNode request, ObjectNode result, long department) {
+        if (port instanceof VerifiedPublicationPort.Queue) return fail(result, "CHANNEL_REPUBLISH_NOT_AVAILABLE");
         var correction = review().requireCorrection(request.at("/payload/correctionId").textValue());
         var original = correction.original();
         var facts = original.facts();
@@ -345,7 +346,7 @@ public class DepartmentPublicationWorkflow {
             var rights = requireRights(channel, content, replacement);
             authority.requireCurrent(channel, DepartmentPublicationAuthority.Operation.PUBLISH);
             long expires = clock.instant().plusSeconds(900).toEpochMilli();
-            var successor = freeze(channel, content, rights, expires, correctionView(correction)).put("replacement", true);
+            var successor = freeze(channel, content, rights, expires, correctionView(correction), false).put("replacement", true);
             return confirmWait(result, successor, expires);
         }
         if (clock.millis() >= originalPlan.expiresMs()) return fail(result, "CONFIRMATION_EXPIRED");
@@ -388,17 +389,22 @@ public class DepartmentPublicationWorkflow {
             return fail(result, "PLAN_VERSION_CONFLICT");
         }
         long expires = clock.instant().plusSeconds(900).toEpochMilli();
-        return confirmWait(result, freeze(channel, content, rights, expires, null), expires);
+        return confirmWait(result, freeze(channel, content, rights, expires, null,
+                port instanceof VerifiedPublicationPort.Queue), expires);
     }
 
     private ObjectNode freeze(DepartmentPublicationAuthority.Channel channel, VerifiedPublicationPort.PreparedContent content,
-                              List<String> rights, long expires, JsonNode correction) {
+                              List<String> rights, long expires, JsonNode correction, boolean queue) {
         var plan = json.createObjectNode();
         plan.set("approvedDraft", content.approvedDraft());
         plan.putObject("target").put("platform", "XIAOHONGSHU").put("accountId", Long.toString(channel.accountId()))
                 .put("departmentId", Long.toString(channel.departmentId())).put("accountDisplayName", "XIAOHONGSHU " + channel.accountId());
         var ref = plan.putObject("ref").put("planId", UUID.randomUUID().toString()).put("planVersion", 1);
         var snapshot = json.createObjectNode().put("bindingVersion", channel.version()).put("expiresMs", expires);
+        if (queue) {
+            plan.put("deliveryMode", "ROCKETMQ");
+            snapshot.put("deliveryMode", "ROCKETMQ");
+        }
         snapshot.set("plan", plan.deepCopy());
         snapshot.set("rights", json.valueToTree(rights));
         if (correction != null) snapshot.set("correction", correction);
@@ -426,6 +432,10 @@ public class DepartmentPublicationWorkflow {
 
     private Next resume(VerifiedPublicationPort port, Task task, ObjectNode result, long actor, Runnable reauthorize,
                         DepartmentPublicationDeliveryLedger.Key key, String hash) {
+        boolean queue = port instanceof VerifiedPublicationPort.Queue;
+        // 已冻结的意图不能随配置切换到另一个投递通道。
+        if (queue != task.plan().at("/view/deliveryMode").asText().equals("ROCKETMQ")
+                || queue && !"WAITING_CONFIRM".equals(task.stage())) return fail(result, "PLAN_VERSION_CONFLICT");
         var waitExpires = Instant.parse(task.waitResult().at("/payload/expiresAt").textValue());
         if (task.expiresMs() == null || expired(task.expiresMs(), waitExpires)) {
             return fail(result, "CONFIRMATION_EXPIRED");
@@ -452,29 +462,31 @@ public class DepartmentPublicationWorkflow {
         if (expired(task.expiresMs(), waitExpires)) return fail(result, "CONFIRMATION_EXPIRED");
         reauthorize.run();
         authority.requireCurrent(channel, DepartmentPublicationAuthority.Operation.PUBLISH);
-        var login = port.login(channel);
-        if (expired(task.expiresMs(), waitExpires)) return fail(result, "CONFIRMATION_EXPIRED");
-        if (login == VerifiedPublicationPort.LoginState.UNVERIFIED || login == null) return fail(result, "CHANNEL_IDENTITY_UNVERIFIED");
-        if (login == VerifiedPublicationPort.LoginState.SIGNED_OUT) {
-            reauthorize.run();
-            authority.requireCurrent(channel, DepartmentPublicationAuthority.Operation.PUBLISH);
-            var qr = port.loginReference(channel, actor, task.expiresMs());
+        if (!queue) {
+            var login = port.login(channel);
             if (expired(task.expiresMs(), waitExpires)) return fail(result, "CONFIRMATION_EXPIRED");
-            if (qr == null || qr.reference() == null || !qr.reference().matches("[A-Za-z0-9_-]{1,128}")) {
-                return fail(result, "CHANNEL_LOGIN_UNAVAILABLE");
+            if (login == VerifiedPublicationPort.LoginState.UNVERIFIED || login == null) return fail(result, "CHANNEL_IDENTITY_UNVERIFIED");
+            if (login == VerifiedPublicationPort.LoginState.SIGNED_OUT) {
+                reauthorize.run();
+                authority.requireCurrent(channel, DepartmentPublicationAuthority.Operation.PUBLISH);
+                var qr = port.loginReference(channel, actor, task.expiresMs());
+                if (expired(task.expiresMs(), waitExpires)) return fail(result, "CONFIRMATION_EXPIRED");
+                if (qr == null || qr.reference() == null || !qr.reference().matches("[A-Za-z0-9_-]{1,128}")) {
+                    return fail(result, "CHANNEL_LOGIN_UNAVAILABLE");
+                }
+                long expires = Math.min(qr.expiresMs(), task.expiresMs());
+                if (expires <= clock.instant().toEpochMilli()) return fail(result, "CHANNEL_LOGIN_EXPIRED");
+                var view = json.createObjectNode().put("qrRef", qr.reference()).put("expiresAt", Instant.ofEpochMilli(expires).toString());
+                view.set("plan", plan.path("ref"));
+                view.set("target", plan.path("target"));
+                wait(result, plan, view, LOGIN, "CHECK_LOGIN", expires);
+                return new Next("WAITING_LOGIN", task.plan(), task.expiresMs());
             }
-            long expires = Math.min(qr.expiresMs(), task.expiresMs());
-            if (expires <= clock.instant().toEpochMilli()) return fail(result, "CHANNEL_LOGIN_EXPIRED");
-            var view = json.createObjectNode().put("qrRef", qr.reference()).put("expiresAt", Instant.ofEpochMilli(expires).toString());
-            view.set("plan", plan.path("ref"));
-            view.set("target", plan.path("target"));
-            wait(result, plan, view, LOGIN, "CHECK_LOGIN", expires);
-            return new Next("WAITING_LOGIN", task.plan(), task.expiresMs());
+            if ("WAITING_LOGIN".equals(task.stage())) {
+                return confirmWait(result, task.plan(), task.expiresMs());
+            }
         }
-        if ("WAITING_LOGIN".equals(task.stage())) {
-            return confirmWait(result, task.plan(), task.expiresMs());
-        }
-        if (!(port instanceof VerifiedPublicationPort.Delivery sender)) return fail(result, "PUBLICATION_DELIVERY_NOT_CONFIGURED");
+        if (!queue && !(port instanceof VerifiedPublicationPort.Delivery)) return fail(result, "PUBLICATION_DELIVERY_NOT_CONFIGURED");
         var uses = content.uses().stream().map(use -> new DepartmentPublicationDeliveryLedger.RightUse(
                 authority.requireRight(channel, use), use.imageUuid(), use.imageVersion(), use.imageHash(), use.purpose()))
                 .sorted(Comparator.comparing(DepartmentPublicationDeliveryLedger.RightUse::rightId)).toList();
@@ -484,7 +496,7 @@ public class DepartmentPublicationWorkflow {
         }
         var reference = plan.path("ref");
         var facts = new DepartmentPublicationDeliveryLedger.Facts(actor, channel.departmentId(), accountId, channel.version(),
-                "XIAOHONGSHU", reference.path("planId").textValue(), reference.path("planVersion").longValue(),
+                queue ? VerifiedPublicationPort.Queue.LEDGER_PLATFORM : "XIAOHONGSHU", reference.path("planId").textValue(), reference.path("planVersion").longValue(),
                 reference.path("snapshotHash").textValue(), draftRef.path("contentId").textValue(),
                 draftRef.path("revision").longValue(), draftRef.path("contentHash").textValue(), uses);
         reauthorize.run();
@@ -513,6 +525,9 @@ public class DepartmentPublicationWorkflow {
             // Serialize claims across workflow runs on this account before reading history or locking images.
             if (!channel.equals(authority.requireForDispatch(accountId))) return fail(result, "PLAN_VERSION_CONFLICT");
             requireSchemeUndelivered(facts, false);
+            // 两个投递模式共用业务意图；旧外发或待消费的消息不能靠切换配置绕过。
+            history.requireSchemeUndelivered(facts.contentId(), queue ? "XIAOHONGSHU" : VerifiedPublicationPort.Queue.LEDGER_PLATFORM,
+                    accountId, false);
             if (!lockCurrentImages(content)) return fail(result, "PLAN_VERSION_CONFLICT");
             if (expired(task.expiresMs(), waitExpires)) return fail(result, "CONFIRMATION_EXPIRED");
             reauthorize.run();
@@ -520,7 +535,7 @@ public class DepartmentPublicationWorkflow {
         }
         var claim = delivery.claim(key, Duration.ofSeconds(15)).orElseThrow(DepartmentPublicationWorkflow::invalid);
         var stored = ((ObjectNode) task.plan()).deepCopy().put("deliveryMessage", key.messageId()).put("deliveryCommandHash", hash);
-        return new Next("DISPATCHING", stored, task.expiresMs(), new Dispatch(sender, channel, content, facts, claim, hash));
+        return new Next("DISPATCHING", stored, task.expiresMs(), new Dispatch(port, channel, content, facts, claim, hash));
     }
 
     private boolean hasNewerFrozenImage(JsonNode plan) {
@@ -583,8 +598,16 @@ public class DepartmentPublicationWorkflow {
         }
         try {
             // The claim was committed before this transaction. Any failure after invoking the sender is ambiguous.
-            var response = dispatch.sender().publish(channel, dispatch.content(), deadline);
-            if (response != null && response.status() != null) {
+            if (dispatch.sender() instanceof VerifiedPublicationPort.Queue producer) {
+                var attempt = delivery.find(claim.key()).orElseThrow(DepartmentPublicationWorkflow::invalid);
+                return switch (producer.enqueue(attempt, dispatch.content(), deadline)) {
+                    case ENQUEUED -> new DispatchResult(DepartmentPublicationDeliveryLedger.Outcome.ENQUEUED, null);
+                    case FAILED -> blockedDelivery();
+                    default -> new DispatchResult(DepartmentPublicationDeliveryLedger.Outcome.OUTCOME_UNKNOWN, null);
+                };
+            }
+            var response = ((VerifiedPublicationPort.Delivery) dispatch.sender()).publish(channel, dispatch.content(), deadline);
+            if (response != null && response.status() != null && response.status() != VerifiedPublicationPort.DeliveryStatus.ENQUEUED) {
                 return new DispatchResult(DepartmentPublicationDeliveryLedger.Outcome.valueOf(response.status().name()), response.externalId());
             }
         } catch (RuntimeException uncertain) {
@@ -601,14 +624,24 @@ public class DepartmentPublicationWorkflow {
         delivery.expireClaim(key);
         var attempt = delivery.find(key).orElseThrow(DepartmentPublicationWorkflow::invalid);
         if (attempt.recordedAt() == null) throw new IllegalStateException("PUBLICATION_ATTEMPT_PENDING");
-        var result = resultEnvelope(request, run).put("status", "SUCCEEDED");
-        var receipt = result.putObject("payload").put("receiptId", attempt.receiptId())
-                .put("attemptId", attempt.attemptId()).put("attemptVersion", attempt.attemptVersion())
-                .put("status", attempt.status().name()).put("recordedAt", attempt.recordedAt().toString());
-        receipt.set("plan", planRef(attempt.facts()));
-        if (attempt.externalId() != null) receipt.put("externalPublishId", attempt.externalId());
-        if (task.plan().has("correction")) {
-            receipt.put("previousAttemptId", task.plan().at("/correction/attemptId").textValue());
+        boolean queue = VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(attempt.facts().platform());
+        var result = resultEnvelope(request, run);
+        if (queue && attempt.status() != DepartmentPublicationDeliveryLedger.Status.ENQUEUED) {
+            boolean unknown = attempt.status() == DepartmentPublicationDeliveryLedger.Status.OUTCOME_UNKNOWN;
+            fail(result, unknown ? "PUBLICATION_QUEUE_OUTCOME_UNKNOWN" : "PUBLICATION_QUEUE_NOT_ACCEPTED");
+            if (unknown) ((ObjectNode) result.path("payload")).put("diagnosticId", attempt.attemptId())
+                    .put("recovery", "HUMAN_RECONCILIATION");
+        } else {
+            result.put("status", "SUCCEEDED");
+            var receipt = result.putObject("payload").put("receiptId", attempt.receiptId())
+                    .put("attemptId", attempt.attemptId()).put("attemptVersion", attempt.attemptVersion())
+                    .put("status", attempt.status().name()).put("recordedAt", attempt.recordedAt().toString());
+            receipt.set("plan", planRef(attempt.facts()));
+            if (attempt.externalId() != null) receipt.put("externalPublishId", attempt.externalId());
+            if (task.plan().has("correction")) {
+                receipt.put("previousAttemptId", task.plan().at("/correction/attemptId").textValue());
+            }
+            if (queue) receipt.put("queueMessageKey", attempt.attemptId());
         }
         contracts.validateResponse(AGENT, request.path("action").textValue(), VERSION, request, result);
         saveStage(key.taskId(), new Next("DONE", task.plan(), task.expiresMs()), null);
@@ -688,7 +721,7 @@ public class DepartmentPublicationWorkflow {
     }
     private record Receipt(String hash, JsonNode result) { }
     private record Admission(JsonNode response, Dispatch dispatch) { }
-    private record Dispatch(VerifiedPublicationPort.Delivery sender, DepartmentPublicationAuthority.Channel channel,
+    private record Dispatch(VerifiedPublicationPort sender, DepartmentPublicationAuthority.Channel channel,
                             VerifiedPublicationPort.PreparedContent content, DepartmentPublicationDeliveryLedger.Facts facts,
                             DepartmentPublicationDeliveryLedger.Claim claim, String commandHash) { }
     private record DispatchResult(DepartmentPublicationDeliveryLedger.Outcome status, String externalId) { }

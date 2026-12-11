@@ -228,9 +228,9 @@ public class DepartmentPublicationDeliveryLedger {
         return value != null && value.matches("[a-f0-9]{64}");
     }
 
-    public enum Status { PENDING, CLAIMED, SUCCEEDED, FAILED, OUTCOME_UNKNOWN }
+    public enum Status { PENDING, CLAIMED, SUCCEEDED, FAILED, OUTCOME_UNKNOWN, ENQUEUED }
 
-    public enum Outcome { SUCCEEDED, FAILED, OUTCOME_UNKNOWN }
+    public enum Outcome { SUCCEEDED, FAILED, OUTCOME_UNKNOWN, ENQUEUED }
 
     public record Key(String taskId, String messageId) {
         public Key {

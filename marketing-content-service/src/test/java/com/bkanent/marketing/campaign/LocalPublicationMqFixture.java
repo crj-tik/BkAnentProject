@@ -1,0 +1,49 @@
+package com.bkanent.marketing.campaign;
+
+import com.bkanent.marketing.a2a.LocalPublicationMarketingFixture;
+import com.bkanent.marketing.draft.ReviewedImageArtifacts;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.rocketmq.client.producer.DefaultMQProducer;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.util.UUID;
+
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+@Configuration(proxyBeanMethods = false)
+@Import(LocalPublicationMarketingFixture.class)
+public class LocalPublicationMqFixture {
+    @Bean(initMethod = "start", destroyMethod = "shutdown")
+    DefaultMQProducer rehearsalProducer(@Qualifier("rehearsalWork") Path work) throws Exception {
+        String namesrv = Files.readString(work.getParent().resolve("mq-namesrv"));
+        if (!namesrv.matches("127[.]0[.]0[.]1:[0-9]{4,5}")) throw new IllegalArgumentException("需使用隔离回环 MQ");
+        return new RocketMqPublicationConfiguration().publicationMqProducer(namesrv, "local-mkt-" + UUID.randomUUID());
+    }
+
+    @Bean
+    @Primary
+    VerifiedPublicationPort.Queue rehearsalQueue(DefaultMQProducer rehearsalProducer, JdbcTemplate jdbc,
+            ApprovedPublicationContent approved, ObjectMapper json, @Qualifier("rehearsalWork") Path work,
+            @Qualifier("rehearsalRoot") Path root, @Qualifier("fixturePublicationChannel") VerifiedPublicationPort.Delivery prepared) throws Exception {
+        new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/20261211_marketing_publication_mq.sql")))
+                .execute(jdbc.getDataSource());
+        String topic = Files.readString(work.getParent().resolve("mq-topic"));
+        if (!topic.matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) throw new IllegalArgumentException("需使用隔离测试主题");
+        // 合成审核产物替代对象存储；签名入口、批准表、权限检查、MQ 客户端及代理均为实跑。
+        var artifacts = mock(ReviewedImageArtifacts.class);
+        when(artifacts.matchesManifest(anyString(), anyLong(), any())).thenReturn(true);
+        when(artifacts.isCurrent(any())).thenReturn(true);
+        return new RocketMqPublicationQueue(approved, artifacts, json, Clock.systemUTC(), topic, rehearsalProducer::send);
+    }
+}

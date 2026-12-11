@@ -229,3 +229,9 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 - `marketing.trade-draft.pending-image-review.read@1.0` 与纯文案动作独立：另要求确切 `packetId` 和冻结预览摘要，检查当前稿、当前图版、原包未作决定以及实际 PNG 摘要。只投影同一草稿引用、状态和待审包 ID，不返回预览、意见或权限。房源实时可审性仍以原图文 `readiness` 为准。
 
 - `marketing.trade-draft.sale-conversions.read@1.0` 读取精确原在售稿已经发生的交易用途转换。原工作的引用由 Supervisor 本人工作或该工作已落账命令回执确定，业务域再核原稿归属、原修订和摘要。回包相关性精确绑定原稿和页，当前审核号与历史状态独立；不携原批准、决定链接、退回理由或发布能力。
+
+### 首版 MQ 发布回执
+
+`marketing.publish.prepare@1.0` 在 MQ 模式仍需原发布权限和显式确认；`PublicationPlan.deliveryMode=ROCKETMQ` 属于冻结快照，不得改成直接渠道投递。代理确认后返回 `PublicationReceipt.status=ENQUEUED`，`queueMessageKey` 即确切尝试 ID；绝不返回外部帖子 ID。入队结果未知返回 `PUBLICATION_QUEUE_OUTCOME_UNKNOWN` 和相同键供核实，不复用小红书人工纠正操作。
+
+消息发到服务端配置的 RocketMQ 主题（标签 `PUBLICATION_REQUESTED`），键为 `queueMessageKey`。JSON 仅含类型/模式版本、消息键、回执、部门及内部目标账号与绑定、计划及摘要、审核编号、确切稿件引用和图版引用；不含私聊、登录凭据、素材字节或可由请求方指定的链接。下游消费者将来须据此重新核验、按消息键去重；Broker 接收不代表下游已处理。

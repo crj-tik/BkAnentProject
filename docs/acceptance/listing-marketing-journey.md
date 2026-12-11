@@ -185,3 +185,9 @@ mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecified
 
 - 同一原工作既有纯文案，也有独立选图的单图案。原经办且具审核权者经签名入口同页读取两种仅当前待审的引用；无审核权不可查扩展，同房另一原稿以及其他经纪人不能看。
 - 隔离账本模拟图片升版、草稿换版、图文退回与内部确认以及纯文案退回后，旧待审退出数组，纯文案普通状态及历史保留。测试未将夹具写入冒充真实审批；列表不返回素材、退回原因或批准凭据。无 Studio 页面与合格交接验收。
+
+### 首版发布切换到 MQ（4.4）
+
+启动隔离 RocketMQ 5.3.1，并预建读写各一队列的 `bk-marketing-publication-it-*` 测试主题，再以回环地址与测试主题运行 `PUBLICATION_MQ_TEST_TOPIC=… PUBLICATION_MQ_TEST_NAMESRV=127.0.0.1:19876 bash scripts/verification/run-marketing-publication-mq-rehearsal.sh`。受控环境之外不得运行。
+
+联验使用跨进程真实签名 HTTPS/A2A、实际部门授权与批准账本、合成图文审核产物和实际 RocketMQ。确认前读不到消息；确认后返回 `ENQUEUED`，从代理读取同一键、计划摘要和确切审核引用，精确重放和刷新不再次投递。另验结果不明不得返回业务成功，不触发旧渠道登录、扫码或发送。现有 Studio HTTP 保持返回任务视图，调用者要读取业务状态，不把 HTTP 200 解释为入队。此项不是同一房源全链路、真实外发、Studio 浏览器或目标环境验收。

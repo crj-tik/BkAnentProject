@@ -365,6 +365,115 @@ class DepartmentPublicationWorkflowTest {
         verify(sender, never()).publish(any(), any(), any());
     }
 
+    @Test
+    void mqAckCompletesTheOriginalConfirmationWithoutCallingLoginOrPretendingExternalPublication() {
+        applyMqMigration();
+        var producer = mock(VerifiedPublicationPort.Queue.class);
+        configureApprovedContent(producer);
+        configureQueue(producer);
+        when(producer.enqueue(any(), any(), any())).thenReturn(VerifiedPublicationPort.DeliveryStatus.ENQUEUED);
+
+        var plan = prepare();
+        assertThat(plan.at("/payload/view/deliveryMode").asText()).isEqualTo("ROCKETMQ");
+        var command = decision("queue-once", plan, "PUBLISH");
+        var result = send(command);
+        assertThat(result.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(result.at("/payload/status").asText()).isEqualTo("ENQUEUED");
+        assertThat(result.at("/payload/queueMessageKey")).isEqualTo(result.at("/payload/attemptId"));
+        assertThat(result.at("/payload/externalPublishId").isMissingNode()).isTrue();
+        assertThat(send(command)).isEqualTo(result);
+        assertThat(jdbc.queryForList("SELECT status FROM marketing_publication_delivery_attempt", String.class))
+                .containsExactly("ENQUEUED");
+        assertThat(jdbc.queryForList("SELECT platform FROM marketing_publication_delivery_attempt", String.class))
+                .containsExactly(VerifiedPublicationPort.Queue.LEDGER_PLATFORM);
+        assertThat(new PublicationRightsDispositionLedger(jdbc).findExactUse(result.at("/payload/attemptId").asText(), IMAGE)).isEmpty();
+        verify(producer, times(1)).enqueue(any(), any(), any());
+        verify(producer, never()).login(any());
+        verify(producer, never()).loginReference(any(), anyLong(), anyLong());
+    }
+
+    @Test
+    void mqUnknownRejectsSuccessAndReplaysOriginalFailureWithoutSendingAgain() {
+        applyMqMigration();
+        var producer = mock(VerifiedPublicationPort.Queue.class);
+        configureApprovedContent(producer);
+        configureQueue(producer);
+        when(producer.enqueue(any(), any(), any())).thenReturn(VerifiedPublicationPort.DeliveryStatus.OUTCOME_UNKNOWN);
+
+        var command = decision("queue-no-ack", prepare(), "PUBLISH");
+        var failed = send(command);
+        assertThat(failed.path("status").asText()).isEqualTo("FAILED");
+        assertThat(failed.at("/payload/code").asText()).isEqualTo("PUBLICATION_QUEUE_OUTCOME_UNKNOWN");
+        assertThat(send(command)).isEqualTo(failed);
+        assertThat(jdbc.queryForList("SELECT status FROM marketing_publication_delivery_attempt", String.class))
+                .containsExactly("OUTCOME_UNKNOWN");
+        verify(producer, times(1)).enqueue(any(), any(), any());
+    }
+
+    @Test
+    void realMqReadsTheSingleAcknowledgedMessageFromItsTopic() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(Boolean.getBoolean("publicationMqRehearsal"));
+        applyMqMigration();
+        String namesrv = System.getProperty("publicationMqTestNamesrv", "127.0.0.1:19876");
+        String topic = System.getProperty("publicationMqTestTopic", "bk-marketing-publication-integration");
+        var producer = new RocketMqPublicationConfiguration().publicationMqProducer(namesrv, "test-mkt-" + java.util.UUID.randomUUID());
+        var consumer = new org.apache.rocketmq.client.consumer.DefaultMQPullConsumer("test-mkt-read-" + java.util.UUID.randomUUID());
+        consumer.setNamesrvAddr(namesrv);
+        consumer.setVipChannelEnabled(false);
+        producer.start();
+        try {
+            consumer.start();
+            var queue = consumer.fetchSubscribeMessageQueues(topic).iterator().next();
+            long before = consumer.maxOffset(queue);
+            configureApprovedContent();
+            var reader = mock(ApprovedPublicationContent.class);
+            var prepared = channelPort.resolveApprovedContent(ref(), channel);
+            when(reader.find(any(), eq(channel))).thenReturn(prepared);
+            var artifacts = mock(com.bkanent.marketing.draft.ReviewedImageArtifacts.class);
+            when(artifacts.matchesManifest(anyString(), anyLong(), any())).thenReturn(true);
+            when(artifacts.isCurrent(any())).thenReturn(true);
+            var port = new RocketMqPublicationQueue(reader, artifacts, json, clock, topic, producer::send);
+            configureQueue(port);
+
+            var command = decision("queue-broker", prepare(), "PUBLISH");
+            var result = send(command);
+            assertThat(result.path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(result.at("/payload/status").asText()).isEqualTo("ENQUEUED");
+            assertThat(send(command)).isEqualTo(result);
+            var key = result.at("/payload/queueMessageKey").asText();
+            var pulled = consumer.pullBlockIfNotFound(queue, "*", before, 10);
+            assertThat(pulled.getMsgFoundList()).singleElement().satisfies(message -> {
+                assertThat(message.getKeys()).isEqualTo(key);
+                assertThat(message.getTopic()).isEqualTo(topic);
+                var body = json.readTree(message.getBody());
+                assertThat(body.path("messageKey").asText()).isEqualTo(key);
+                assertThat(body.path("receiptId")).isEqualTo(result.at("/payload/receiptId"));
+                assertThat(body.path("draft")).isEqualTo(ref());
+                assertThat(body.at("/images/0/assetId").asText()).isEqualTo(IMAGE);
+                assertThat(body.at("/images/0/version").asInt()).isEqualTo(1);
+                assertThat(body.at("/images/0/contentHash").asText()).isEqualTo(HASH);
+                assertThat(body.path("externalPublishId").isMissingNode()).isTrue();
+            });
+            assertThat(consumer.maxOffset(queue)).isEqualTo(before + 1);
+            System.out.println("PUBLICATION_ROCKETMQ_ACK_READBACK_OK");
+        } finally {
+            consumer.shutdown();
+            producer.shutdown();
+        }
+    }
+
+    private void configureQueue(VerifiedPublicationPort.Queue producer) {
+        var beans = new StaticListableBeanFactory(Map.of("publicationQueue", producer));
+        workflow = workflow(beans.getBeanProvider(VerifiedPublicationPort.class));
+    }
+
+    private void applyMqMigration() {
+        var migration = java.nio.file.Path.of("sql/migrations/20261211_marketing_publication_mq.sql");
+        if (!java.nio.file.Files.isRegularFile(migration)) migration = java.nio.file.Path.of("..").resolve(migration);
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.FileSystemResource(migration)).execute(database);
+    }
+
     private VerifiedPublicationPort.Delivery configureSender() {
         var sender = mock(VerifiedPublicationPort.Delivery.class);
         configureApprovedContent(sender);

@@ -197,7 +197,13 @@ public final class SupervisedPublicationCoordinator {
         }
         var payload = response.path("payload");
         return switch (response.path("status").asText()) {
-            case "FAILED" -> complete(state, response);
+            case "FAILED" -> {
+                if ("PUBLICATION_QUEUE_OUTCOME_UNKNOWN".equals(payload.path("code").asText())
+                        && (!mqPlan(state.plan()) || action != Action.PUBLISH || !payload.path("diagnosticId").isTextual())) {
+                    throw conflict("PUBLICATION_RESULT_INVALID");
+                }
+                yield complete(state, response);
+            }
             case "SUCCEEDED" -> {
                 if (action.marks()) {
                     JsonNode requested = outbound.path("payload");
@@ -212,6 +218,8 @@ public final class SupervisedPublicationCoordinator {
                     }
                 } else if ((action != Action.PUBLISH && action != Action.REPUBLISH) || state.plan() == null
                         || !samePlanRef(state.plan().path("ref"), payload.path("plan"))
+                        || mqPlan(state.plan()) != "ENQUEUED".equals(payload.path("status").asText())
+                        || (mqPlan(state.plan()) && !payload.path("attemptId").equals(payload.path("queueMessageKey")))
                         || (action == Action.REPUBLISH ? !state.approvedDraft().path("previousAttemptId").equals(payload.path("previousAttemptId"))
                         : payload.has("previousAttemptId"))) {
                     throw conflict("PUBLICATION_RESULT_INVALID");
@@ -315,7 +323,14 @@ public final class SupervisedPublicationCoordinator {
                 case PUBLICATION_MARK -> view.put("status", "NOT_PUBLISHED").set("correction", payload);
                 default -> view.put("status", payload.path("status").textValue()).set("receipt", payload);
             };
-            case "FAILED" -> view.put("status", "FAILED").put("failureCode", payload.path("code").textValue());
+            case "FAILED" -> {
+                String code = payload.path("code").textValue();
+                if ("PUBLICATION_QUEUE_OUTCOME_UNKNOWN".equals(code) && payload.path("diagnosticId").isTextual()) {
+                    yield view.put("status", "QUEUE_OUTCOME_UNKNOWN").put("failureCode", code)
+                            .put("queueMessageKey", payload.path("diagnosticId").textValue());
+                }
+                yield view.put("status", "FAILED").put("failureCode", code);
+            }
             default -> throw conflict("PUBLICATION_STATE_INVALID");
         };
     }
@@ -359,6 +374,11 @@ public final class SupervisedPublicationCoordinator {
     private void requireFingerprint(State state, String action) {
         if (state.fingerprint() == null || action == null) throw conflict("PUBLICATION_APPROVAL_NOT_CURRENT");
         if (!state.fingerprint().equals(fingerprint(action))) throw conflict("CAPABILITY_VERSION_CHANGED");
+    }
+
+    private static boolean mqPlan(JsonNode plan) {
+        // 入队回执只匹配已确认的 MQ 计划，不接受旧渠道成功或另一消息键。
+        return plan != null && "ROCKETMQ".equals(plan.path("deliveryMode").asText());
     }
 
     private static boolean samePlanRef(JsonNode expected, JsonNode actual) {
