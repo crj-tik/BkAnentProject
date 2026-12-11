@@ -10,9 +10,11 @@ import com.bkanent.common.authz.AuthzRpcOperation;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.CallerProof;
 import com.bkanent.common.authz.MarketingHandoffIdentityCommand;
+import com.bkanent.common.authz.MarketingHandoffIdentityReceipt;
 import com.bkanent.common.authz.RequestBinding;
 import java.time.Clock;
 import java.time.Instant;
+import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.util.Map;
 import java.util.Objects;
@@ -39,6 +41,19 @@ final class MarketingHandoffIdentityAdmission {
         this.query = new MarketingHandoffIdentityQuery(repository, clock);
     }
 
+    MarketingHandoffIdentityReceipt checkAndIssue(MarketingHandoffIdentityCommand command, RequestBinding original,
+            String credentialDigest, AuthzResponse ingress, CallerProof proof, String receiptKeyId, PrivateKey receiptKey) {
+        // 查询被拒或目录失败时不签回执；签回执时重新取时，慢查询不能延长原授权。
+        var result = check(command, original, credentialDigest, ingress, proof);
+        return MarketingHandoffIdentityReceipt.issue(command, ingress, proof, toReceiptIdentity(result.outgoing()),
+                toReceiptIdentity(result.receiver()), receiptKeyId, receiptKey, clock.instant());
+    }
+
+    private static MarketingHandoffIdentityReceipt.Identity toReceiptIdentity(MarketingHandoffIdentityQuery.Identity value) {
+        return value == null ? null : new MarketingHandoffIdentityReceipt.Identity(
+                value.user(), value.company(), value.broker(), value.accountActive());
+    }
+
     Result check(MarketingHandoffIdentityCommand command, RequestBinding original, String credentialDigest,
                  AuthzResponse ingress, CallerProof proof) {
         if (command == null || original == null || ingress == null || proof == null) throw denied();
@@ -48,20 +63,11 @@ final class MarketingHandoffIdentityAdmission {
         var context = ingress.context();
         try (var ignored = AuthzRequestScope.verifyAndOpenForwarded(ingress, CALLER, authorityKeys, now)) {
             AuthzRequestScope.requireOperation(command.action().operation());
-            String path = command.action().registrationPath();
+            command.requireOriginal(original, credentialDigest, ingress, now);
             long deadline = AuthzDeadlines.effectiveDeadline(context, ingress.snapshot(), ingress.freshness());
-            // 下游只接受真实 Gateway 原命令的定序字节；营销签名本身不能换人、换动作或扩展期限。
-            if (!"gateway".equals(original.callerService()) || !CALLER.equals(original.audience()) || !"POST".equals(original.method())
-                    || !path.equals(original.originalPath()) || !path.equals(original.targetPath()) || !original.query().isEmpty()
-                    || original.runId() != null || original.sessionId() != null || context.runId() != null || context.sessionId() != null
-                    || !original.requestId().equals(context.requestId()) || !original.nonce().equals(context.nonce())
-                    || !original.policyDigest().equals(context.policyDigest())
-                    || !original.bodyHash().equals(AuthzCanonicalHash.bodyHash(command.ingressBody()))
-                    || !context.requestHash().equals(AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest, original))
-                    || proof.requestId().equals(original.requestId()) || proof.nonce().equals(original.nonce())
+            if (proof.requestId().equals(original.requestId()) || proof.nonce().equals(original.nonce())
                     || proof.issuedAtEpochSecond() < context.issuedAtEpochSecond()
-                    || proof.expiresAtEpochSecond() > Math.min(deadline, original.expiresAtEpochSecond())
-                    || now.getEpochSecond() >= original.expiresAtEpochSecond()) throw denied();
+                    || proof.expiresAtEpochSecond() > Math.min(deadline, original.expiresAtEpochSecond())) throw denied();
 
             // 验签以及原命令匹配后才消耗 nonce；目录不可用也不能再次使用同一服务证明。
             if (!repository.consumeNonce(CALLER, proof.keyId(),

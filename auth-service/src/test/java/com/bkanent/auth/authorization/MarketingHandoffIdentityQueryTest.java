@@ -203,7 +203,16 @@ class MarketingHandoffIdentityQueryTest {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
-    private record Original(RequestBinding binding, String digest, AuthzResponse auth) { }
+    record Original(RequestBinding binding, String digest, AuthzResponse auth) { }
+
+    AuthorizationRepository rehearsalRepository() { return repository; }
+
+    KeyPair rehearsalIssuer() { return issuer; }
+
+    Original rehearsalIngress(MarketingHandoffIdentityCommand command) {
+        now = Instant.now();
+        return ingress(command);
+    }
 
     private AuthzRequestScope.Scope signed(String operation, long company, String audience, KeyPair keys) {
         String token = "synthetic-auth-handoff-token";

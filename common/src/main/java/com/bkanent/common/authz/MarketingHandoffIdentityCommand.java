@@ -27,6 +27,23 @@ public record MarketingHandoffIdentityCommand(Action action, long outgoing, long
         return AuthzCanonicalHash.bodyHash(bound.getBytes(StandardCharsets.US_ASCII));
     }
 
+    public void requireOriginal(RequestBinding original, String credentialDigest, AuthzResponse ingress, Instant now) {
+        var context = ingress.context();
+        String path = action.registrationPath();
+        // Auth 和 Marketing 共用原命令的精确绑定规则；服务签名不能扩大原授权的作用域。
+        AuthzContract.check(original != null && "gateway".equals(original.callerService())
+                && "marketing-content-service".equals(original.audience())
+                && original.audience().equals(context.audience()) && "POST".equals(original.method())
+                && path.equals(original.originalPath()) && path.equals(original.targetPath()) && original.query().isEmpty()
+                && original.runId() == null && original.sessionId() == null
+                && context.runId() == null && context.sessionId() == null
+                && original.requestId().equals(context.requestId()) && original.nonce().equals(context.nonce())
+                && original.policyDigest().equals(context.policyDigest())
+                && original.bodyHash().equals(AuthzCanonicalHash.bodyHash(ingressBody()))
+                && context.requestHash().equals(AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest, original))
+                && now.getEpochSecond() < original.expiresAtEpochSecond(), AuthzErrorCode.PERMISSION_DENIED);
+    }
+
     public enum Action {
         ASSIGN(MarketingHandoffOperations.ASSIGN, "/marketing/handoff/assignments"),
         VERIFY_DUTY(MarketingHandoffOperations.VERIFY_DUTY, "/marketing/handoff/duty-verifications");

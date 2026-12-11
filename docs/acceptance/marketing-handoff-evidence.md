@@ -27,3 +27,23 @@ Auth 区分当前授权和业务事实；Memory 的 Agent 间交接是会话协�
 3. 回读原作品作者、共享范围、历史决定、发布人及原处置期限，必须原样保留。B 用本人身份重新取得现行权限后才可办理，不能消费 A 的旧确认。安全停权可立即执行，即使交接未办结也不得延后；该状态不标作正常离职办结。
 
 在正式指派、独立在岗来源及接收回执接入前，只允许已有本人盘点，不开放代办、不升权、不转移业务或私图。首版 MQ 接收不依赖交接，相关 OpenSpec 条目不因此勾选。
+
+## 内部登记链的隔离复验
+
+两套临时 H2 分别接真实 Auth 授权仓库与 Marketing 台账，测试进程经标准输入输出传递定型请求和签名回执。服务证明、原授权和回执的合成签名各用独立密钥。正例分别写入指派、在岗核实；只写指派时不能读到生效组合。原证据版本不符、目录无人员、原操作撤权或回执丢失时不增加记录。独立单测覆盖回执身份映射被替换、过期、跨命令或跨服务证明重放。不存在开启目标入口或验证现网 ACL 的结论；短时回执不代表 Auth 写锁跨域持有，不能替代正式办结复核。
+
+从仓库根目录运行（使用项目既有 Java 17/Maven 设置）：
+
+```bash
+mvn -pl auth-service -am -Dsurefire.failIfNoSpecifiedTests=false -Dtest=MarketingHandoffIdentityQueryTest test
+export HANDOFF_AUTH_TEST_CLASSPATH="$(python3 - <<'PY'
+import xml.etree.ElementTree as ET
+report = 'auth-service/target/surefire-reports/TEST-com.bkanent.auth.authorization.MarketingHandoffIdentityQueryTest.xml'
+print(ET.parse(report).find("./properties/property[@name='java.class.path']").attrib['value'])
+PY
+)"
+mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false -Dtest=MarketingHandoffEvidenceLedgerTest test
+unset HANDOFF_AUTH_TEST_CLASSPATH
+```
+
+未设置该测试专用环境变量时，常规单测不启动独立 Auth 进程。
