@@ -1,0 +1,88 @@
+# 由三制品验收脚本加载，所有变量和进程仅属于当前临时目录。
+start_case_loopback_broker() {
+    local rocket component port nsport bkport haport
+    # Broker 存在额外的 HA 监听；有任何非回环网卡就拒绝启动。
+    if [[ ! -r /proc/net/dev ]] || ! awk 'NR>2 {split($1,a,":"); if(a[1]=="lo") seen=1; else other=1} END {exit !(seen && !other)}' /proc/net/dev; then
+        echo 'MQ 用权验收要求仅有回环网卡的 Linux 环境。' >&2
+        return 64
+    fi
+    rocket="$(cd "${ROCKETMQ_HOME:?请指定已解包的本机 RocketMQ 5.3.1}" && pwd)"
+    for component in namesrv broker client; do
+        [[ -f "$rocket/lib/rocketmq-$component-5.3.1.jar" ]] || return 64
+    done
+    read -r nsport bkport haport < <(python3 - <<'PY'
+import random
+import socket
+for _ in range(120):
+    base = random.SystemRandom().randrange(30000, 55000, 5)
+    held = []
+    try:
+        for port in range(base, base + 5):
+            listener = socket.socket()
+            held.append(listener)
+            listener.bind(("127.0.0.1", port))
+        print(base, base + 3, base + 4)
+        break
+    except OSError:
+        continue
+    finally:
+        for listener in held:
+            listener.close()
+else:
+    raise SystemExit("无法获取隔离任意端口")
+PY
+)
+    for port in "$nsport" "$bkport" "$haport"; do [[ "$port" =~ ^[0-9]{5}$ ]] || return 64; done
+    mkdir "$w/mq"
+    namesrv="127.0.0.1:$nsport"
+    local broker_addr="127.0.0.1:$bkport"
+    topic="bk-marketing-publication-it-case-$(basename "$w" | tr -cd 'A-Za-z0-9_-')"
+    mq_java=(env -i PATH="$PATH" HOME="$w/mq" ROCKETMQ_HOME="$rocket" LANG=C.UTF-8 "$java_bin" "-Duser.home=$w/mq" -cp "$rocket/conf:$rocket/lib/*")
+    cat > "$w/mq/namesrv.conf" <<CONFIG
+listenPort=$nsport
+bindAddress=127.0.0.1
+kvConfigPath=$w/mq/namesrv-kv.json
+CONFIG
+    cat > "$w/mq/broker.conf" <<CONFIG
+brokerClusterName=LocalPackagedCase
+brokerName=packaged-case
+brokerId=0
+listenPort=$bkport
+bindAddress=127.0.0.1
+brokerIP1=127.0.0.1
+brokerIP2=127.0.0.1
+haListenPort=$haport
+namesrvAddr=$namesrv
+storePathRootDir=$w/mq/store
+storePathCommitLog=$w/mq/store/commitlog
+mapedFileSizeCommitLog=16777216
+mapedFileSizeConsumeQueue=600000
+flushDiskType=SYNC_FLUSH
+autoCreateTopicEnable=false
+enableControllerMode=false
+CONFIG
+    "${mq_java[@]}" -Xms96m -Xmx256m org.apache.rocketmq.namesrv.NamesrvStartup \
+        -c "$w/mq/namesrv.conf" > "$logs/namesrv.log" 2>&1 & ns=$!
+    wait_case_broker "$ns" "$logs/namesrv.log" "Name Server boot success. serializeType=JSON, address $namesrv"
+    "${mq_java[@]}" -Xms192m -Xmx512m --add-opens=java.base/java.nio=ALL-UNNAMED \
+        --add-exports=java.base/sun.nio.ch=ALL-UNNAMED org.apache.rocketmq.broker.BrokerStartup \
+        -c "$w/mq/broker.conf" > "$logs/broker.log" 2>&1 & broker=$!
+    wait_case_broker "$broker" "$logs/broker.log" "The broker[packaged-case, $broker_addr] boot success."
+    "${mq_java[@]}" -Xms64m -Xmx256m org.apache.rocketmq.tools.command.MQAdminStartup \
+        updateTopic -n "$namesrv" -b "$broker_addr" -t "$topic" -r 1 -w 1 > "$logs/topic.log" 2>&1
+    grep -Fq "create topic to $broker_addr success" "$logs/topic.log"
+    # 创建专用主题成功后还要检查它确实是空的，才允许营销进程启动生产者。
+    "${mq_java[@]}" "$root/scripts/verification/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty \
+        > "$logs/mq-empty.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/mq-empty.log"
+}
+
+wait_case_broker() {
+    local pid="$1" file="$2" pattern="$3" i
+    for ((i=0; i<35; i++)); do
+        kill -0 "$pid" 2>/dev/null || return 1
+        grep -Fq "$pattern" "$file" && return 0
+        sleep 1
+    done
+    return 1
+}

@@ -46,7 +46,22 @@ class GatewayAuthProbe {
                 expect(c, 1, "SELECT COUNT(*) FROM marketing_case_body_right");
                 expect(c, 1, "SELECT COUNT(*) FROM marketing_publication_right");
                 expect(c, 1, "SELECT COUNT(*) FROM marketing_case_final_approval");
-                expect(c, 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
+                var queue = result.path("queueReceipt");
+                boolean enqueued = !queue.isMissingNode() && !queue.isNull();
+                expect(c, enqueued ? 1 : 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
+                if (enqueued) {
+                    expect(c, 1, """
+                            SELECT COUNT(*) FROM marketing_publication_delivery_attempt a
+                            JOIN marketing_publication_delivery_use u ON u.attempt_id=a.attempt_id
+                            JOIN marketing_case_final_approval f ON a.plan_id=f.decision_id
+                            WHERE a.attempt_id=? AND a.receipt_id=? AND a.platform='PUBLICATION_MQ'
+                              AND a.status='ENQUEUED' AND a.external_id IS NULL
+                              AND a.actor_user_id=103 AND a.department_id=81 AND a.account_id=7 AND a.binding_version=1
+                              AND a.content_id=f.draft_id AND a.content_revision=f.revision AND a.content_hash=f.frozen_hash
+                              AND f.decision_id=? AND u.right_id=f.image_right_id
+                            """, queue.path("queueMessageKey").asText(), queue.path("receiptId").asText(),
+                            result.get("decision").asText());
+                }
                 expect(c, 1, """
                         SELECT COUNT(*) FROM marketing_case_final_approval f
                         JOIN marketing_case_body_right b ON b.right_id=f.body_right_id

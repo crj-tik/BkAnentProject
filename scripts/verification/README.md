@@ -59,3 +59,6 @@ bash scripts/verification/run-marketing-gateway-auth-rehearsal.sh
 
 
 加 `--case-rights` 可进一步启动预先构建的 Marketing Boot JAR。脚本先通过一个显式选择的 Maven 用例生成全新合成案例与 H2 快照，可用 `MAVEN_BIN` 指定 Maven。三个应用独立进程的真实 HTTP/Dubbo 贯通，客户端不伪造签名。核验只有角色、只有账号分派、部门不一致、冻结包不一致或已撤角色时不成立；实际正文许可、图权、独立终审分别写入。停应用后按原 ID 和冻结版本核对台账，以 `PACKAGED_MARKETING_CASE_RIGHTS_LEDGER_OK` 为通过标记。该模式仍关闭 MQ 生产者和所有外发，以零新增投递验收；不代表待上线环境的迁移、端到端发布或回退。
+
+
+将该模式改为 `--case-mq` 并设置 `ROCKETMQ_HOME` 为本机已解包的 RocketMQ 5.3.1。仅有回环网卡时才创建本轮专用 Broker、临时数据目录、单队列空主题。确认后读回 HTTP `ENQUEUED`、数据库唯一尝试及 Broker 原消息；完全相同的确认返回原回执，换请求号拒绝。以 `PACKAGED_CASE_MQ_RECEIPT_READBACK_OK` 为通过标记。无小红书调用、渠道凭据或业务消费者，退出停止本次服务。

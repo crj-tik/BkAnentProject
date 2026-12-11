@@ -4,10 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 umask 077
 mode="${1:-probe}"
-[[ $# -le 1 && ( "$mode" == "probe" || "$mode" == "--case-rights" ) ]] || exit 2
+[[ $# -le 1 && ( "$mode" == "probe" || "$mode" == "--case-rights" || "$mode" == "--case-mq" ) ]] || exit 2
 root="$PWD"
 w="$(mktemp -d)"
-trap 'for pid in ${gw:-} ${auth:-} ${sink:-} ${marketing:-}; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; rm -rf -- "$w"' EXIT
+trap 'for pid in ${gw:-} ${auth:-} ${sink:-} ${marketing:-} ${broker:-} ${ns:-}; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; rm -rf -- "$w"' EXIT
 logs="${BK_GATEWAY_AUTH_LOGDIR:-$(mktemp -d)}"
 mkdir -p "$logs" "$w/lib"
 printf '隔离验收日志目录：%s\n' "$logs"
@@ -34,7 +34,7 @@ for sock in ss:sock.bind(('::1' if sock.family==socket.AF_INET6 else '127.0.0.1'
 print(*(s.getsockname()[1] for s in ss))
 PY
 )
-if [[ "$mode" == "--case-rights" ]]; then
+if [[ "$mode" != "probe" ]]; then
     mkdir "$w/fixture"
     "${MAVEN_BIN:-mvn}" -B -pl marketing-content-service -am \
         -Dsurefire.failIfNoSpecifiedTests=false \
@@ -45,6 +45,15 @@ if [[ "$mode" == "--case-rights" ]]; then
     printf '%s\n' '{}' > "$w/marketing.yml"
     h2=( "$w"/lib/BOOT-INF/lib/h2-*.jar )
     [[ "${#h2[@]}" -eq 1 && -f "${h2[0]}" ]]
+    mq_flags=(--marketing.campaign.publication-mq.enabled=false)
+    if [[ "$mode" == "--case-mq" ]]; then
+        source "$root/scripts/verification/marketing-case-loopback-broker.sh"
+        start_case_loopback_broker
+        mq_flags=(--marketing.campaign.publication-mq.enabled=true
+            "--marketing.campaign.publication-mq.namesrv-address=$namesrv"
+            "--marketing.campaign.publication-mq.topic=$topic"
+            "--marketing.campaign.publication-mq.producer-group=$topic")
+    fi
     args=()
     # 固定所有未参与本次证明的依赖到已关闭的回环端口，防止请求走到真实下游。
     for rpc in ListingBusinessSourceRpcService ListingMasterRpcService AuthPermissionRpcService A2aBeaconRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService; do
@@ -62,7 +71,7 @@ if [[ "$mode" == "--case-rights" ]]; then
         --spring.autoconfigure.exclude=com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aRegistryAutoConfiguration,com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aDiscoveryAutoConfiguration \
         --dubbo.application.name=marketing-content-service --dubbo.registry.address=N/A \
         --dubbo.consumer.check=false --dubbo.consumer.lazy=true --dubbo.application.qos-enable=false --dubbo.protocol.port="$marketingmeta" \
-        --marketing.campaign.dispatch-enabled=false --marketing.campaign.publication-mq.enabled=false \
+        --marketing.campaign.dispatch-enabled=false "${mq_flags[@]}" \
         --marketing.campaign.xiaohongshu.login.enabled=false --marketing.campaign.xiaohongshu.delivery.enabled=false \
         --marketing.publication-loss.worker-enabled=false --marketing.publication-loss.notices-enabled=false \
         --marketing.authorization.enabled=true --marketing.authorization.audience=marketing-content-service \
@@ -94,7 +103,7 @@ YML
   --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$rpcport" --spring.datasource.url="$db" --spring.sql.init.mode=never \
   --spring.config.additional-location="file:$w/auth.yml" > "$logs/auth.log" 2>&1 & auth=$!
-if [[ "$mode" == "--case-rights" ]]; then
+if [[ "$mode" != "probe" ]]; then
     marketing_ready=false
     for _ in $(seq 1 60); do
         if curl --noproxy '*' --max-time 2 -fsS "http://127.0.0.1:$sinkport/marketing/health" > /dev/null 2>&1; then marketing_ready=true; break; fi
@@ -163,14 +172,19 @@ for _ in $(seq 1 70); do
     sleep 1
 done
 "$http_ready" || { echo "Gateway HTTP 未就绪" >&2; exit 1; }
-if [[ "$mode" == "--case-rights" ]]; then
+if [[ "$mode" != "probe" ]]; then
     python3 "$root/scripts/verification/marketing-case-rights-rehearsal.py" \
-        "$gwport" "$marketingport" "$w/pass" "$w/fixture/target.json" "$w/result.json" | tee "$logs/result.log"
+        "$gwport" "$marketingport" "$w/pass" "$w/fixture/target.json" "$w/result.json" "$mode" | tee "$logs/result.log"
     # 停止应用后独立读回原始持久化记录，不把 HTTP 200 作为写入证明。
     kill "$marketing"
     wait "$marketing" || true
     marketing=
     "${java_local[@]}" -cp "$cp" "$probe" ledger "$marketingdb" "$w/result.json" | tee -a "$logs/result.log"
+    if [[ "$mode" == "--case-mq" ]]; then
+        "${mq_java[@]}" "$root/scripts/verification/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/result.json" \
+            > "$logs/mq-readback.log" 2>&1
+        grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
+    fi
     exit
 fi
 python3 - "$gwport" "$w/pass" <<'PY' | tee "$logs/result.log"

@@ -68,6 +68,23 @@ final_command = {k: command[k] for k in ["expectedBindingVersion", "target"]}
 final_command.update(requestId="case-final-real-auth", bodyRightId=body["rightId"], imageRightId=image["rightId"],
                      confirmDeidentifiedCombination=True)
 final = approve("独立终审", "final", final_command, reviewer, "APPROVED_INTERNAL")
+receipt = None
+if sys.argv[6] == "--case-mq":
+    enqueue = "/marketing/publication/channels/7/trade-cases/enqueue"
+    confirmation = {k: command[k] for k in ["expectedBindingVersion", "target"]}
+    confirmation.update(decisionId=final["decisionId"], requestId="real-auth-confirm-original")
+    reject("未明确确认不可入队", 400, ("POST", enqueue, confirmation, agent))
+    confirmation["confirmFirstSend"] = True
+    reject("审核员不得以本人运营权限入队", 403, ("POST", enqueue, confirmation, reviewer))
+    http, ack = call("POST", enqueue, confirmation, agent)
+    assert http == 200 and ack.get("success") is True, (http, ack.get("code"), ack.get("data", {}).get("status"))
+    receipt = ack["data"]
+    assert receipt["status"] == "ENQUEUED" and receipt["externalPublished"] is False
+    assert receipt["queueMessageKey"] and receipt["receiptId"]
+    assert call("POST", enqueue, confirmation, agent) == (200, ack)
+    reject("换请求号不得重新入队", 409,
+           ("POST", enqueue, {**confirmation, "requestId": "real-auth-confirm-new"}, agent))
+    print("原经办人确认", receipt["status"], flush=True)
 http, status = call("PUT", "/auth/authorization/users/102/roles", {"grants": []}, admin)
 assert http == 200, (http, status.get("code"))
 reject("撤掉专项后原会话不能新登记", 403,
@@ -75,4 +92,5 @@ reject("撤掉专项后原会话不能新登记", 403,
 pathlib.Path(sys.argv[5]).write_text(json.dumps({
     "draftId": target["draftId"], "packetId": target["packetId"], "previewSha256": target["previewSha256"],
     "revision": target["revision"], "body": body["rightId"], "image": image["rightId"], "decision": final["decisionId"],
+    "queueReceipt": receipt,
 }))
