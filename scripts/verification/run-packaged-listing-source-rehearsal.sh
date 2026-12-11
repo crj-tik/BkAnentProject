@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+umask 077
+[[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
+root="$PWD"
+p="$root/scripts/verification"
+w="$(mktemp -d /tmp/bk-listing-source.XXXXXXXX)"
+logs="${BK_LISTING_SOURCE_LOGDIR:-$(mktemp -d /tmp/bk-listing-logs.XXXXXXXX)}"
+mkdir -p "$logs" "$w/lib"
+pids=()
+trap 'if (( ${#pids[@]} )); then kill "${pids[@]}" 2>/dev/null || true; fi; wait 2>/dev/null || true; rm -rf -- "$w"' EXIT
+java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
+java_local=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1 "$java_bin")
+authjar="$root/auth-service/target/auth-service-1.0.0-SNAPSHOT.jar"
+(cd "$w/lib"; "$jar_bin" xf "$authjar" BOOT-INF/lib)
+cp="$w/lib/BOOT-INF/lib/*"
+h2=( "$w"/lib/BOOT-INF/lib/h2-*.jar )
+openssl rand -hex 25 > "$w/pass"
+openssl rand -hex 32 > "$w/customer-shared"
+openssl rand -hex 32 > "$w/marketing-shared"
+for type in auth gateway listing customer; do
+    openssl genpkey -algorithm ED25519 -out "$w/$type.pem"
+    openssl pkey -in "$w/$type.pem" -pubout -outform DER | base64 -w0 > "$w/$type.pub"
+done
+db="jdbc:h2:file:$w/auth;MODE=MySQL;DATABASE_TO_UPPER=false"
+listingdb="jdbc:h2:file:$w/listing;MODE=MySQL;DATABASE_TO_UPPER=false"
+customerdb="jdbc:h2:file:$w/customer;MODE=MySQL;DATABASE_TO_UPPER=false"
+"${java_local[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" listing-source > "$logs/seed.log" 2>&1
+cp "$p/packaged-listing-fixtures/listing-h2.sql" "$w/listing.sql"
+cat >> "$w/listing.sql" <<'SQLDDL'
+ALTER TABLE listing_info ALTER COLUMN total_price DECIMAL(16,6) NOT NULL;
+CREATE TABLE listing_correction_record (
+ id CHAR(36) PRIMARY KEY, listing_id BIGINT NOT NULL, operator_user_id BIGINT NOT NULL,
+ previous_version BIGINT NOT NULL, resulting_version BIGINT NOT NULL,
+ changed_fields JSON NOT NULL, occurred_at TIMESTAMP(6) NOT NULL, index_event_id VARCHAR(64) NOT NULL,
+ UNIQUE(listing_id,resulting_version), FOREIGN KEY (listing_id) REFERENCES listing_info(id)
+);
+SQLDDL
+cp "$p/packaged-listing-fixtures/customer-h2.sql" "$w/customer.sql"
+for service in listing customer; do
+    target="${service}db"
+    "${java_local[@]}" -cp "$cp" org.h2.tools.RunScript -url "${!target}" -user sa -script "$w/$service.sql" >> "$logs/seed.log" 2>&1
+done
+read -r authport authrpc gwport gwrpc listingport listingrpc customerport customerrpc marketingport marketingrpc < <(python3 - <<'PY'
+import socket
+ss=[socket.socket(socket.AF_INET6 if i%2 else socket.AF_INET) for i in range(10)]
+for sock in ss:sock.bind(('::1' if sock.family==socket.AF_INET6 else '127.0.0.1',0))
+print(*(s.getsockname()[1] for s in ss))
+PY
+)
+cat > "$w/auth.yml" <<YML
+auth:
+  authorization:
+    enabled: true
+    library-org-identities-enabled: true
+    response-key-id: auth-rehearsal
+    private-key-file: $w/auth.pem
+    response-public-key: $(cat "$w/auth.pub")
+    trusted-callers:
+      gateway-rehearsal:
+        service: gateway
+        public-key: $(cat "$w/gateway.pub")
+        operations: [RESOLVE_REQUEST_AUTHORIZATION]
+        audiences: [listing-master-service, marketing-content-service, auth-service]
+YML
+"${java_local[@]}" -jar "$authjar" --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
+  --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
+  --spring.config.additional-location="file:$w/auth.yml" > "$logs/auth.log" 2>&1 & pids+=($!)
+base=(--server.address=127.0.0.1 --spring.sql.init.mode=never --spring.datasource.username=sa --spring.datasource.password=
+    --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false
+    --spring.cloud.nacos.config.import-check.enabled=false --spring.cloud.service-registry.auto-registration.enabled=false
+    --spring.autoconfigure.exclude=com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aRegistryAutoConfiguration,com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aDiscoveryAutoConfiguration
+    --dubbo.registry.address=N/A --dubbo.consumer.check=false --dubbo.consumer.lazy=true --dubbo.application.qos-enable=false
+    --spring.ai.deepseek.api-key=synthetic-loopback --spring.ai.deepseek.base-url=http://127.0.0.1:1
+    --management.health.elasticsearch.enabled=false)
+boot(){
+    local mod="$1" config="$2" envdb="$3" http="$4" rpc="$5"; shift 5
+    local args=()
+    while [[ "${1:-}" == -D* ]]; do args+=("$1"); shift; done
+    "${java_local[@]}" "${args[@]}" "-Dloader.path=${h2[0]}" \
+      -cp "$root/$mod/target/$mod-1.0.0-SNAPSHOT.jar" org.springframework.boot.loader.launch.PropertiesLauncher \
+      "${base[@]}" --spring.config.location="file:$w/$config.yml" --spring.application.name="$mod" \
+      --server.port="$http" --dubbo.application.name="$mod" --dubbo.protocol.port="$rpc" --spring.datasource.url="$envdb" "$@" \
+      > "$logs/$config.log" 2>&1 & pids+=($!)
+}
+cat > "$w/customer.yml" <<YML
+customer:
+  profile-verify:
+    trusted-callers:
+      listing-rehearsal:
+        caller-service: listing-master-service
+        secret: $(cat "$w/customer-shared")
+  authorization:
+    enabled: true
+    authority-public-keys:
+      auth-rehearsal: $(cat "$w/auth.pub")
+service:
+  identity:
+    key-id: customer-rehearsal
+    private-key-file: $w/customer.pem
+a2a:
+  auth:
+    response-key-id: auth-rehearsal
+    response-public-key: $(cat "$w/auth.pub")
+  memory:
+    key-id: customer-rehearsal
+    private-key-file: $w/customer.pem
+YML
+cat > "$w/listing.yml" <<YML
+listing:
+  authorization:
+    enabled: true
+    authority-public-keys:
+      auth-rehearsal: $(cat "$w/auth.pub")
+  source:
+    provider: legacy-local
+    dataset-id: legacy-local
+  customer-verify:
+    key-id: listing-rehearsal
+    signing-secret: $(cat "$w/customer-shared")
+  application-review:
+    queue-company-ids: [50]
+  rag:
+    dispatcher-enabled: false
+    trusted-callers:
+      marketing-rehearsal:
+        caller-service: marketing-content-service
+        secret: $(cat "$w/marketing-shared")
+  comparison:
+    report:
+      storage-dir: $w/reports
+a2a:
+  auth:
+    response-key-id: auth-rehearsal
+    response-public-key: $(cat "$w/auth.pub")
+  memory:
+    key-id: listing-rehearsal
+    private-key-file: $w/listing.pem
+service:
+  identity:
+    key-id: listing-rehearsal
+    private-key-file: $w/listing.pem
+YML
+names(){
+    local name
+    for name in "$@"; do
+        [[ "$name" == com.bkanent.* ]] || name="com.bkanent.common.rpc.$name"
+        printf '%s\n' "-D$name=dubbo://[::1]:1/$name?check=false&lazy=true"
+    done
+}
+mapfile -t unused < <(names A2aBeaconRpcService AuthPermissionRpcService NotificationRpcService ListingMasterRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingComparisonReportVerifyRpcService ListingDirectActualViewingRpcService ListingInquiryVerifyRpcService)
+boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}"
+mapfile -t unused < <(names A2aBeaconRpcService RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService ListingSigningIdentityRpcService ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService com.bkanent.common.authz.AuthAuthorizationRpcService)
+name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
+boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" \
+  "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor"
+cat > "$w/marketing.yml" <<YML
+marketing:
+  listing-read:
+    key-id: marketing-rehearsal
+    signing-secret: $(cat "$w/marketing-shared")
+  authorization:
+    enabled: true
+    audience: marketing-content-service
+    authority-public-keys:
+      auth-rehearsal: $(cat "$w/auth.pub")
+  campaign:
+    dispatch-enabled: false
+    publication-mq:
+      enabled: false
+    xiaohongshu:
+      login:
+        enabled: false
+      delivery:
+        enabled: false
+  publication-loss:
+    worker-enabled: false
+    notices-enabled: false
+a2a:
+  memory:
+    key-id: marketing-rehearsal
+    private-key-file: $w/gateway.pem
+YML
+mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService A2aBeaconRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
+name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
+boot marketing-content-service marketing "jdbc:h2:file:$w/marketing;MODE=MySQL" "$marketingport" "$marketingrpc" "${unused[@]}" \
+  "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor"
+cat > "$w/gw.yml" <<YML
+gateway:
+  authorization:
+    enabled: true
+    key-id: gateway-rehearsal
+    private-key-path: $w/gateway.pem
+    authority-public-keys:
+      auth-rehearsal: $(cat "$w/auth.pub")
+    route-audiences:
+      listing-master-service: listing-master-service
+      marketing-content-service: marketing-content-service
+      auth-service: auth-service
+  rate-limit:
+    enabled: false
+spring:
+  cloud:
+    gateway:
+      server:
+        webflux:
+          routes:
+            - id: listing-master-service
+              uri: http://127.0.0.1:$listingport
+              predicates: [Path=/listings/**]
+            - id: marketing-content-service
+              uri: http://127.0.0.1:$marketingport
+              predicates: [Path=/marketing/**]
+            - id: auth-service
+              uri: http://127.0.0.1:$authport
+              predicates: [Path=/auth/**]
+dubbo:
+  reference:
+    com.bkanent.common.rpc.AuthPermissionRpcService:
+      url: "dubbo://[::1]:$authrpc/com.bkanent.common.rpc.AuthPermissionRpcService"
+    com.bkanent.common.authz.AuthAuthorizationRpcService:
+      url: "dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
+YML
+"${java_local[@]}" "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" \
+  -jar "$root/gateway/target/gateway-1.0.0-SNAPSHOT.jar" --server.address=127.0.0.1 --server.port="$gwport" --spring.config.location="file:$w/gw.yml" \
+  --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false --dubbo.application.name=gateway \
+  --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwrpc" \
+   > "$logs/gateway.log" 2>&1 & pids+=($!)
+python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" | tee "$logs/result.log"
+
+# 关闭应用后独立重开临时数据库，回读原房源、批准、调价和索引事件。
+kill "${pids[@]}"
+wait || true
+pids=()
+"${java_local[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" | tee -a "$logs/result.log"

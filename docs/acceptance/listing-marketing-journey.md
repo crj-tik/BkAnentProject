@@ -242,3 +242,7 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 ```
 
 看到 `REPLACEMENT_CASE_ROCKETMQ_ACK_READBACK_OK` 才算运行了真实 Broker 专项；未启用专用参数时，此测试跳过。
+
+### 真实制品核验在售来源
+
+用 `scripts/verification/run-packaged-listing-source-rehearsal.sh` 启动独立的 Gateway、Auth、Customer、Listing、Marketing 真实制品。只播种虚构用户和业主档案，房源由实际登记接口产生，之后在专项公司队列由非管理员审核上架。房源登记重放不重复，原审核回执对后续调价保持不可变。本人把第 1 版调至第 2 版后，从 Marketing 经原生 Dubbo 取得同一房源的新依据；原版本回查冲突，不会自动采用新事实。跨公司访问被拒，停服后库里只有一套房源、原审核、一次调价、零过户办结。这里只证明 5.1 的在售来源段，不代表真实签约、过户同链，不涉及 Studio、MQ 或目标环境。

@@ -35,6 +35,17 @@ class GatewayAuthProbe {
                 s.execute("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES(50,'PILOT','测试公司','COMPANY',NULL),(81,'MKT','营销一部','DEPARTMENT',50),(82,'ADV','营销二部','DEPARTMENT',50)");
                 s.execute("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES(101,50,1),(102,81,1),(103,81,1),(104,82,1)");
                 s.execute("INSERT INTO auth_user_business_identity VALUES(103,'BROKER',401)");
+                if (args.length == 5 && args[4].equals("listing-source")) {
+                    // 只扩展本轮合成角色，不影响原营销授权探针。
+                    s.execute("INSERT INTO auth_user_business_identity VALUES(104,'BROKER',402)");
+                    s.execute("INSERT INTO auth_permission(permission_code,domain,operation) VALUES ('customer.read','customer','read'),('listing.read','listing','read'),('listing.create','listing','create'),('listing.update.own','listing','update.own'),('listing.status.update.own','listing','status.update.own'),('listing.application.review','listing','application.review')");
+                    s.execute("INSERT INTO auth_role_permission VALUES (13,'customer.read'),(13,'listing.read'),(13,'listing.create'),(13,'listing.update.own'),(13,'listing.status.update.own'),(12,'listing.application.review')");
+                    s.execute("INSERT INTO auth_role(id,role_code,role_name) VALUES(14,'FOREIGN_PILOT','其他公司测试')");
+                    s.execute("INSERT INTO auth_role_permission VALUES(14,'listing.read'),(14,'marketing.draft.write.own'),(14,'listing.application.review')");
+                    s.execute("UPDATE auth_user_role SET role_id=14 WHERE user_id=104");
+                    s.execute("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES(51,'FOREIGN','其他测试公司','COMPANY',NULL),(83,'FOREIGN_DEPT','其他公司测试部门','DEPARTMENT',51)");
+                    s.execute("UPDATE auth_org_membership SET org_id=83 WHERE user_id=104");
+                }
             }
             return;
         }

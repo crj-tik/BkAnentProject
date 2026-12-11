@@ -67,3 +67,13 @@ bash scripts/verification/run-marketing-gateway-auth-rehearsal.sh
 ## 营销首版：原生 MySQL 升级与只读制品回退
 
 `run-marketing-native-mysql-cutover.sh` 使用已验签的 MySQL 8.4.11 二进制和本机已核验的兼容库，在仅回环环境新建历史样本。复用正式迁移清单验证基线、升级、重启不重放，额外切换三次实际 Marketing 应用制品并核对同一回执。不接旧库、Broker 或外部下游。运行前提和验证边界见[营销切换与回退验收](../../docs/acceptance/listing-marketing-cutover.md#mysql-8411-原生历史库与制品回退)。
+
+## 营销候选：真实房源制品与原生 Dubbo
+
+构建本版 Gateway、Auth、Customer、Listing 和 Marketing 可执行 Java 17 JAR 后，在仅有回环网卡的 Linux 环境执行：
+
+```bash
+bash scripts/verification/run-packaged-listing-source-rehearsal.sh
+```
+
+脚本用临时库与随机凭据，只预置合成身份和一个业主档案。真实业务接口完成登记、公司队列审核上架和本人调价；Marketing 用真实签发身份经 Dubbo 复核同一房源和版本。旧候选须返回 409，跨公司不得读写，停止应用后独立回读批准与调价记录。以 `REAL_LISTING_FOR_SALE_SOURCE_OK` 和 `PACKAGED_LISTING_SOURCE_LEDGER_OK` 均出现为通过。可设置 `BK_LISTING_SOURCE_LOGDIR` 保存日志。没有模拟签约或过户结果，不启用 MQ 或外部渠道，不替代目标环境验收。
