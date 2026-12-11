@@ -473,6 +473,7 @@ if len(sys.argv) > 6:
     group_evidence = None
     group_submission = None
     group_confirmation = None
+    group_finding = None
     if second_file.is_file():
         second_uuid, second_hash = second_file.read_text().split()
         chosen, first_bytes = nominate_and_preview(image_id, image_hash, "real-source-clean-case")
@@ -643,6 +644,58 @@ if len(sys.argv) > 6:
         request("GET", ready_path + expected_query, token=owner, expected=409)
         assert request("GET", review_path, token=owner)["state"] == "INTERNAL_DEIDENTIFICATION_CONFIRMED"
         print("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_RECEIPT_OK", flush=True)
+
+        old_finding = {**{k: v for k, v in internal_command.items() if k != "humanReviewedDeidentification"},
+                       "requestId": "cannot-return-confirmed-group", "confirmReturn": True, "reason": "FACE_OR_CONTACT"}
+        request("POST", internal_path.replace("/internal-confirmation", "/findings"), old_finding, owner, 409)
+        # 原确认保持历史；另存一个明确的新修订，用独立图组验退回。
+        correction = request("POST", draft_path, {**draft_input, "draftId": draft["draftId"],
+            "requestId": "case-return-new-review-revision", "expectedRevision": draft["revision"]}, owner)
+        assert correction["revision"] == 2
+        picked = [nominate_and_preview(asset, sha, key, correction)[0] for asset, sha, key in (
+            (image_id, image_hash, "returned-case-a"), (second_uuid, second_hash, "returned-case-b"))]
+        ordered_return = [{**{k: ref[k] for k in ("candidateId", "previewSha256")}, "imageUuid": asset,
+                           "imageVersion": 1, "imageHash": sha}
+                          for ref, asset, sha in zip(picked, (image_id, second_uuid), (image_hash, second_hash))]
+        return_group = request("POST", review_base + "/image-group-evidence", {
+            "requestId": "return-specific-case-group", "revision": correction["revision"],
+            "contentDigest": correction["contentDigest"], "images": ordered_return}, owner)
+        return_base = review_base + "/image-group-evidence/" + return_group["groupId"]
+        return_submission = request("POST", return_base + "/review-submission", {
+            "requestId": "return-specific-group-submission", "revision": correction["revision"],
+            "contentDigest": correction["contentDigest"], "groupHash": return_group["groupHash"], "confirmSubmit": True}, owner)
+        return_hashes = [item["previewSha256"] for item in ordered_return]
+        finding = {"requestId": "human-return-whole-group", "submissionId": return_submission["submissionId"],
+                   "revision": return_submission["revision"], "contentDigest": return_submission["contentDigest"],
+                   "groupHash": return_submission["groupHash"], "previewSha256": return_hashes,
+                   "confirmReturn": True, "reason": "COMBINED_IDENTIFICATION_RISK"}
+        findings_path = return_base + "/findings"
+        request("POST", findings_path, {**finding, "confirmReturn": "true"}, owner, 400)
+        request("POST", findings_path, {**finding, "previewSha256": list(reversed(return_hashes))}, owner, 409)
+        request("POST", findings_path, {**finding, "requestId": internal_command["requestId"]}, owner, 409)
+        request("POST", findings_path, finding, foreign, 403)
+        request("POST", findings_path, finding, rights, 403)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(request, "POST", findings_path, finding, owner)
+            two = pool.submit(request, "POST", findings_path, finding, owner)
+            group_finding = one.result()
+            assert group_finding == two.result()
+        assert group_finding["status"] == "INTERNAL_DEIDENTIFICATION_CHANGES_REQUESTED"
+        assert group_finding["previewSha256"] == return_hashes and group_finding["publishable"] is False
+        assert request("GET", findings_path, token=owner)["receipt"] == group_finding
+        request("POST", findings_path, {**finding, "reason": "FACE_OR_CONTACT"}, owner, 409)
+        confirm_after_return = {**{k: v for k, v in finding.items() if k not in ("confirmReturn", "reason")},
+                                "requestId": "cannot-confirm-returned-group", "humanReviewedDeidentification": True}
+        request("POST", return_base + "/internal-confirmation", confirm_after_return, owner, 409)
+        assert not request("GET", current_tasks, token=owner)
+        after_return = request("POST", draft_path, {**draft_input, "draftId": draft["draftId"],
+            "requestId": "save-new-revision-after-return", "expectedRevision": correction["revision"]}, owner)
+        assert after_return["revision"] == 3
+        history = request("GET", findings_path, token=owner)
+        assert history["state"] == "HISTORICAL_INTERNAL_FINDING" and history["receipt"] == group_finding
+        assert request("POST", findings_path, finding, owner) == group_finding
+        assert not request("GET", current_tasks, token=owner)
+        print("PACKAGED_CASE_GROUP_MANUAL_RETURN_RECEIPT_OK", flush=True)
     else:
         packet_path, target = freeze(image_id, image_hash, "real-source-clean-case")
     shown_hash = target["previewSha256"]
@@ -706,7 +759,7 @@ if len(sys.argv) > 6:
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
         "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
-        "queueReceipt": receipt,
+        "groupFinding": group_finding, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

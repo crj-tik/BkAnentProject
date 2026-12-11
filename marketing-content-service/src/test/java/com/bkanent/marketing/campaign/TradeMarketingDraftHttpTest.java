@@ -130,7 +130,8 @@ class TradeMarketingDraftHttpTest {
         jdbc = new JdbcTemplate(database);
         if (nativeGroupProbe) {
             for (String table : List.of("marketing_trade_draft", "marketing_campaign_account",
-                    "marketing_trade_image_group_evidence", "marketing_trade_image_group_submission", "marketing_trade_image_group_confirmation")) assertEquals(0, count(table));
+                    "marketing_trade_image_group_evidence", "marketing_trade_image_group_submission", "marketing_trade_image_group_confirmation",
+                    "marketing_trade_image_group_decision")) assertEquals(0, count(table));
         }
         if (!nativeGroupProbe) for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
@@ -140,7 +141,8 @@ class TradeMarketingDraftHttpTest {
                 "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql", "20261209_marketing_trade_image_finding.sql", "20261209_marketing_trade_draft_correction.sql",
                 "20261210_marketing_trade_image_internal_confirmation.sql",
                 "20261212_marketing_trade_image_group_evidence.sql", "20261212_marketing_trade_image_group_submission.sql",
-                    "20261212_marketing_trade_image_group_confirmation.sql")) {
+                    "20261212_marketing_trade_image_group_confirmation.sql",
+                    "20261212_marketing_trade_image_group_decision.sql")) {
             var migration = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
@@ -1464,7 +1466,26 @@ class TradeMarketingDraftHttpTest {
         assertEquals("INTERNAL_DEIDENTIFICATION_CONFIRMED",
                 groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS)).path("state").asText());
 
-        saved(post(body("group-sent-advance", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var deniedReturn = internal.deepCopy().put("confirmReturn", true).put("reason", "FACE_OR_CONTACT");
+        deniedReturn.remove("humanReviewedDeidentification");
+        String oldFindings = read + "/findings";
+        mvc.perform(signed(HttpMethod.POST, oldFindings, deniedReturn.toString(), "42", REVIEW_OPS)).andExpect(status().isConflict());
+        mvc.perform(signed(HttpMethod.POST, oldFindings, deniedReturn.put("requestId", "return-after-confirm").toString(),
+                "42", REVIEW_OPS)).andExpect(status().isConflict());
+
+        // 模拟升级前只有既有确认回执；应用受管迁移两次，原决定号及请求键需保持唯一。
+        if (!nativeGroupProbe) {
+            jdbc.update("DELETE FROM marketing_trade_image_group_decision WHERE submission_id=?", receipt.path("submissionId").asText());
+            Path pathToMigration = Path.of("sql/migrations/20261212_marketing_trade_image_group_decision.sql");
+            if (!Files.isRegularFile(pathToMigration)) pathToMigration = Path.of("..").resolve(pathToMigration);
+            var migrate = new ResourceDatabasePopulator(new FileSystemResource(pathToMigration));
+            migrate.execute(database);
+            migrate.execute(database);
+        }
+        assertEquals(internalReceipt.path("confirmationId").asText(), jdbc.queryForObject(
+                "SELECT decision_id FROM marketing_trade_image_group_decision WHERE decision_kind='CONFIRM'", String.class));
+
+        var next = saved(post(body("group-sent-advance", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
         var history = groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS));
         assertEquals("HISTORICAL_SUBMISSION", history.path("state").asText());
         assertFalse(history.path("currentRevision").asBoolean(true));
@@ -1476,6 +1497,104 @@ class TradeMarketingDraftHttpTest {
         assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
         mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS, exact)).andExpect(status().isConflict());
         assertEquals(receipt, groupResponse(signed(HttpMethod.POST, submission, explicit, "42", OPS)));
+
+        var nextFirst = groupSelection(groupPreview(id, candidateWithValidPng(next, "return-v2-a")).image());
+        var nextSecond = groupSelection(groupPreview(id, candidateWithValidPng(next, "return-v2-b")).image());
+        String selection = json.writeValueAsString(new TradeMarketingImageCandidateService.GroupRequest(
+                "return-v2-group", 2, next.path("contentDigest").asText(), List.of(nextFirst, nextSecond)));
+        var nextGroup = groupResponse(signed(HttpMethod.POST, path, selection, "42", OPS));
+        String nextBase = path + "/" + nextGroup.path("groupId").asText();
+        var nextSubmit = json.createObjectNode().put("requestId", "return-v2-submit").put("revision", 2)
+                .put("contentDigest", next.path("contentDigest").asText()).put("groupHash", nextGroup.path("groupHash").asText())
+                .put("confirmSubmit", true);
+        var nextReceipt = groupResponse(signed(HttpMethod.POST, nextBase + "/review-submission", nextSubmit.toString(), "42", OPS));
+        assertEquals(1, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
+        String findings = nextBase + "/findings";
+        var finding = json.createObjectNode().put("requestId", "finding-v2").put("revision", 2)
+                .put("contentDigest", next.path("contentDigest").asText()).put("groupHash", nextGroup.path("groupHash").asText())
+                .put("submissionId", nextReceipt.path("submissionId").asText()).put("confirmReturn", true)
+                .put("reason", "COMBINED_IDENTIFICATION_RISK");
+        finding.putArray("previewSha256").add(nextFirst.previewSha256()).add(nextSecond.previewSha256());
+        String exactFinding = finding.toString();
+        assertEquals("NO_INTERNAL_FINDING", groupResponse(signed(HttpMethod.GET, findings, "", "42", REVIEW_OPS))
+                .path("state").asText());
+        for (var malformedFinding : List.of(finding.deepCopy().put("confirmReturn", false),
+                finding.deepCopy().put("reason", "UNRECOGNIZED"), finding.deepCopy().put("text", "不接收原件说明"))) {
+            mvc.perform(signed(HttpMethod.POST, findings, malformedFinding.toString(), "42", REVIEW_OPS))
+                    .andExpect(status().isBadRequest());
+        }
+        mvc.perform(signed(HttpMethod.POST, findings, exactFinding, "42", OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, findings, exactFinding, "43", REVIEW_OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, findings, finding.deepCopy().put("requestId", "confirm-full-group").toString(),
+                "42", REVIEW_OPS)).andExpect(status().isConflict());
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", nextSecond.imageUuid());
+        mvc.perform(signed(HttpMethod.POST, findings, exactFinding, "42", REVIEW_OPS)).andExpect(status().isConflict());
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", nextSecond.imageUuid());
+
+        var returned = groupResponse(signed(HttpMethod.POST, findings, exactFinding, "42", REVIEW_OPS));
+        assertEquals("INTERNAL_DEIDENTIFICATION_CHANGES_REQUESTED", returned.path("status").asText());
+        assertEquals("COMBINED_IDENTIFICATION_RISK", returned.path("reason").asText());
+        assertFalse(returned.path("publishable").asBoolean(true));
+        assertEquals(returned, groupResponse(signed(HttpMethod.GET, findings, "", "42", REVIEW_OPS)).path("receipt"));
+        assertEquals(returned, groupResponse(signed(HttpMethod.POST, findings, exactFinding, "42", REVIEW_OPS)));
+        mvc.perform(signed(HttpMethod.POST, findings, finding.deepCopy().put("reason", "FACE_OR_CONTACT").toString(),
+                "42", REVIEW_OPS)).andExpect(status().isConflict());
+        var confirmReturned = finding.deepCopy().put("requestId", "approve-after-return").put("humanReviewedDeidentification", true);
+        confirmReturned.remove(List.of("confirmReturn", "reason"));
+        mvc.perform(signed(HttpMethod.POST, nextBase + "/internal-confirmation", confirmReturned.toString(),
+                "42", REVIEW_OPS)).andExpect(status().isConflict());
+        assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
+        assertEquals("INTERNAL_DEIDENTIFICATION_CHANGES_REQUESTED",
+                groupResponse(signed(HttpMethod.GET, nextBase + "/review-submission", "", "42", OPS)).path("state").asText());
+        assertEquals(2, count("marketing_trade_image_group_decision"));
+        assertEquals(1, count("marketing_trade_image_group_confirmation"));
+        assertEquals(0, count("marketing_trade_image_finding"));
+
+        var corrected = saved(post(body("return-v2-corrected", id, 2, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        assertEquals("HISTORICAL_INTERNAL_FINDING", groupResponse(signed(HttpMethod.GET, findings, "", "42", REVIEW_OPS))
+                .path("state").asText());
+        assertEquals(returned, groupResponse(signed(HttpMethod.POST, findings, exactFinding, "42", REVIEW_OPS)));
+        mvc.perform(signed(HttpMethod.POST, findings, finding.deepCopy().put("requestId", "stale-new-finding").toString(),
+                "42", REVIEW_OPS)).andExpect(status().isConflict());
+        assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
+
+        var correctedFirst = groupSelection(groupPreview(id, candidateWithValidPng(corrected, "race-v3-a")).image());
+        var correctedSecond = groupSelection(groupPreview(id, candidateWithValidPng(corrected, "race-v3-b")).image());
+        String correctedSelection = json.writeValueAsString(new TradeMarketingImageCandidateService.GroupRequest(
+                "race-v3-group", 3, corrected.path("contentDigest").asText(), List.of(correctedFirst, correctedSecond)));
+        var correctedGroup = groupResponse(signed(HttpMethod.POST, path, correctedSelection, "42", OPS));
+        String correctedBase = path + "/" + correctedGroup.path("groupId").asText();
+        var correctedSend = nextSubmit.deepCopy().put("requestId", "race-v3-send").put("revision", 3)
+                .put("contentDigest", corrected.path("contentDigest").asText())
+                .put("groupHash", correctedGroup.path("groupHash").asText());
+        var correctedReceipt = groupResponse(signed(HttpMethod.POST, correctedBase + "/review-submission",
+                correctedSend.toString(), "42", OPS));
+        String raceSubmission = correctedReceipt.path("submissionId").asText();
+        var raceReturn = finding.deepCopy().put("requestId", "race-return").put("revision", 3).put("submissionId", raceSubmission)
+                .put("contentDigest", corrected.path("contentDigest").asText()).put("groupHash", correctedGroup.path("groupHash").asText());
+        raceReturn.putArray("previewSha256").add(correctedFirst.previewSha256()).add(correctedSecond.previewSha256());
+        var raceConfirm = raceReturn.deepCopy().put("requestId", "race-confirm").put("humanReviewedDeidentification", true);
+        raceConfirm.remove(List.of("confirmReturn", "reason"));
+        // 不用休眠猜先后；两条真实签名请求同时竞争同一送审号。
+        var barrier = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var returns = pool.submit(() -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return mvc.perform(signed(HttpMethod.POST, correctedBase + "/findings", raceReturn.toString(), "42", REVIEW_OPS))
+                        .andReturn().getResponse().getStatus();
+            });
+            var confirms = pool.submit(() -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                return mvc.perform(signed(HttpMethod.POST, correctedBase + "/internal-confirmation", raceConfirm.toString(), "42", REVIEW_OPS))
+                        .andReturn().getResponse().getStatus();
+            });
+            assertEquals(Set.of(200, 409), Set.of(returns.get(10, TimeUnit.SECONDS), confirms.get(10, TimeUnit.SECONDS)));
+        } finally {
+            pool.shutdownNow();
+        }
+        assertEquals(1L, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_trade_image_group_decision WHERE submission_id=?",
+                Long.class, raceSubmission));
     }
 
     private JsonNode groupResponse(MockHttpServletRequestBuilder request) throws Exception {

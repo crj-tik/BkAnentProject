@@ -234,13 +234,11 @@ public class TradeMarketingDraftController {
             @RequestBody byte[] raw) {
         var input = readGroupObject(raw, 7);
         var confirmation = input.path("humanReviewedDeidentification");
-        var hashes = input.path("previewSha256");
         // 人工确定的是整个图文组合，而不是任意一张或后端推断的默认决定。
-        if (!confirmation.isBoolean() || !confirmation.booleanValue() || !hashes.isArray() || hashes.size() != 2
-                || !hashes.get(0).isTextual() || !hashes.get(1).isTextual()) throw invalidGroupInput();
+        if (!confirmation.isBoolean() || !confirmation.booleanValue()) throw invalidGroupInput();
         var command = new TradeMarketingImageCandidateService.GroupConfirmationRequest(groupString(input, "requestId"),
                 groupString(input, "submissionId"), groupLong(input, "revision"), groupString(input, "contentDigest"),
-                groupString(input, "groupHash"), java.util.List.of(hashes.get(0).textValue(), hashes.get(1).textValue()), true);
+                groupString(input, "groupHash"), groupPreviewInput(input), true);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
                 .body(ApiResponse.ok(images.confirmImageGroupInternally(id, group, command)));
     }
@@ -250,6 +248,42 @@ public class TradeMarketingDraftController {
             @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
                 .body(ApiResponse.ok(images.readImageGroupConfirmation(id, group)));
+    }
+
+    @PostMapping(value = "/{draftId}/image-group-evidence/{groupId}/findings", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupFindingReceipt>> returnImageGroupInternally(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group,
+            @RequestBody byte[] raw) {
+        var input = readGroupObject(raw, 8);
+        var confirmed = input.path("confirmReturn");
+        // 退回须人工明确提交已登记的原因；不收原件、自由文本或缺省决定。
+        if (!confirmed.isBoolean() || !confirmed.booleanValue()) throw invalidGroupInput();
+        TradeMarketingImageFindingService.FindingReason reason;
+        try {
+            reason = TradeMarketingImageFindingService.FindingReason.valueOf(groupString(input, "reason"));
+        } catch (IllegalArgumentException invalid) {
+            throw invalidGroupInput();
+        }
+        var command = new TradeMarketingImageCandidateService.GroupFindingRequest(groupString(input, "requestId"),
+                groupString(input, "submissionId"), groupLong(input, "revision"), groupString(input, "contentDigest"),
+                groupString(input, "groupHash"), groupPreviewInput(input), true, reason);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.returnImageGroupInternally(id, group, command)));
+    }
+
+    @GetMapping("/{draftId}/image-group-evidence/{groupId}/findings")
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupFindingView>> readImageGroupFinding(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.readImageGroupFinding(id, group)));
+    }
+
+    private static java.util.List<String> groupPreviewInput(JsonNode input) {
+        var hashes = input.path("previewSha256");
+        if (!hashes.isArray() || hashes.size() != 2 || !hashes.get(0).isTextual() || !hashes.get(1).isTextual()) {
+            throw invalidGroupInput();
+        }
+        return java.util.List.of(hashes.get(0).textValue(), hashes.get(1).textValue());
     }
 
     private JsonNode readGroupObject(byte[] raw, int fields) {

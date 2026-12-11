@@ -236,9 +236,11 @@ public class TradeMarketingImageCandidateService {
         var receipt = groupSubmissions.byGroup(actor, id, groupId);
         boolean current = drafts.read(id, null).revision() == group.revision();
         var confirmation = receipt == null ? null : groupSubmissions.confirmationBySubmission(actor, receipt.submissionId());
+        var decision = receipt == null ? null : groupSubmissions.decisionBySubmission(actor, receipt.submissionId());
         TradeMarketingDraftService.ensureActor(actor);
-        // 原提交回执不改变；当前状态可反映内部确认，但永远不是发布资格。
+        // 原提交回执不改变；只显示当前内部处理状态，不当作发布资格。
         String state = receipt == null ? "NOT_SUBMITTED" : !current ? "HISTORICAL_SUBMISSION"
+                : decision != null && decision.returned() ? "INTERNAL_DEIDENTIFICATION_CHANGES_REQUESTED"
                 : confirmation == null ? "AWAITING_REVIEW_ROUTING" : "INTERNAL_DEIDENTIFICATION_CONFIRMED";
         return new GroupSubmissionView(groupId, current, state,
                 receipt == null ? null : checkedGroupSubmission(group, receipt), false);
@@ -285,13 +287,11 @@ public class TradeMarketingImageCandidateService {
 
         var group = ownedImageGroup(id, groupId).receipt();
         var submitted = groupSubmissions.byGroup(actor, id, groupId);
-        if (submitted == null || !submitted.submissionId().equals(command.submissionId())
-                || group.revision() != command.revision() || !group.groupHash().equals(command.groupHash())
-                || !group.contentDigest().equals(command.contentDigest())
-                || !groupPreviewHashes(group).equals(command.previewSha256())) throw conflict();
-        checkedGroupSubmission(group, submitted);
+        checkGroupDecisionEvidence(group, submitted, command.submissionId(), command.revision(),
+                command.contentDigest(), command.groupHash(), command.previewSha256());
         var prior = groupSubmissions.confirmationByRequest(actor, command.requestId());
         if (prior != null) return checkedGroupConfirmation(actor, group, submitted, prior);
+        if (groupSubmissions.decisionByRequest(actor, command.requestId()) != null) throw conflict();
         try {
             var source = previewCandidate(read(id, group.images().get(0).candidateId()));
             drafts.checkCandidate(source);
@@ -311,6 +311,87 @@ public class TradeMarketingImageCandidateService {
             if (failure instanceof DuplicateKeyException) throw conflict();
             throw failure;
         }
+    }
+
+    public GroupFindingReceipt returnImageGroupInternally(String id, String groupId, GroupFindingRequest command) {
+        long actor = TradeMarketingImageFindingService.reviewer();
+        if (command == null || !command.confirmReturn() || command.reason() == null || command.revision() < 1
+                || !matches(command.requestId(), "[A-Za-z0-9._:-]{1,96}")
+                || !matches(command.submissionId(), "mgs-" + UUID_PATTERN)
+                || !matches(command.contentDigest(), "[a-f0-9]{64}") || !matches(command.groupHash(), "[a-f0-9]{64}")
+                || command.previewSha256() == null || command.previewSha256().size() != 2
+                || command.previewSha256().stream().anyMatch(hash -> !matches(hash, "[a-f0-9]{64}"))) throw invalid();
+
+        var group = ownedImageGroup(id, groupId).receipt();
+        var submitted = groupSubmissions.byGroup(actor, id, groupId);
+        checkGroupDecisionEvidence(group, submitted, command.submissionId(), command.revision(),
+                command.contentDigest(), command.groupHash(), command.previewSha256());
+        var prior = groupSubmissions.decisionByRequest(actor, command.requestId());
+        if (prior != null) return groupFindingReplay(actor, group, submitted, command.reason(), prior);
+        if (groupSubmissions.confirmationByRequest(actor, command.requestId()) != null) throw conflict();
+
+        try {
+            var source = previewCandidate(read(id, group.images().get(0).candidateId()));
+            drafts.checkCandidate(source);
+            return Objects.requireNonNull(tx.execute(status -> {
+                lockOwnerHead(id, actor);
+                var replay = groupSubmissions.decisionByRequest(actor, command.requestId());
+                if (replay != null) return groupFindingReplay(actor, group, submitted, command.reason(), replay);
+                if (groupSubmissions.confirmationByRequest(actor, command.requestId()) != null) throw conflict();
+                validateCurrentReviewTarget(actor, group, submitted, source);
+                // 人工决定占位后不改原组、稿件或授权；更正只能另存并重新送审。
+                var saved = groupSubmissions.insertReturn(actor, command.requestId(), submitted.submissionId(),
+                        command.reason().name());
+                return groupFindingReplay(actor, group, submitted, command.reason(), saved);
+            }));
+        } catch (AuthzException | RagException | DuplicateKeyException failure) {
+            var committed = groupSubmissions.decisionByRequest(actor, command.requestId());
+            if (committed != null) return groupFindingReplay(actor, group, submitted, command.reason(), committed);
+            if (failure instanceof DuplicateKeyException) throw conflict();
+            throw failure;
+        }
+    }
+
+    public GroupFindingView readImageGroupFinding(String id, String groupId) {
+        long actor = TradeMarketingImageFindingService.reviewer();
+        var group = ownedImageGroup(id, groupId).receipt();
+        var submitted = groupSubmissions.byGroup(actor, id, groupId);
+        var saved = submitted == null ? null : groupSubmissions.decisionBySubmission(actor, submitted.submissionId());
+        boolean current = drafts.read(id, null).revision() == group.revision();
+        ensureGroupReviewer(actor);
+        if (saved == null || !saved.returned()) return new GroupFindingView(groupId, current, "NO_INTERNAL_FINDING", null, false);
+        checkedGroupSubmission(group, submitted);
+        var receipt = groupFindingReceipt(group, submitted, saved);
+        return new GroupFindingView(groupId, current, current ? receipt.status() : "HISTORICAL_INTERNAL_FINDING",
+                receipt, false);
+    }
+
+    private static GroupFindingReceipt groupFindingReplay(long actor, GroupReceipt group, GroupSubmissionReceipt submitted,
+            TradeMarketingImageFindingService.FindingReason reason, TradeMarketingImageGroupSubmissionLedger.DecisionSlot saved) {
+        ensureGroupReviewer(actor);
+        // 同键恢复的是原退回原因及原组，不能替换原因或改成确认。
+        if (!saved.returned() || !submitted.submissionId().equals(saved.submissionId())
+                || !reason.name().equals(saved.reason())) throw conflict();
+        return groupFindingReceipt(group, submitted, saved);
+    }
+
+    private static GroupFindingReceipt groupFindingReceipt(GroupReceipt group, GroupSubmissionReceipt submitted,
+                                             TradeMarketingImageGroupSubmissionLedger.DecisionSlot saved) {
+        var reason = TradeMarketingImageFindingService.FindingReason.valueOf(saved.reason());
+        String advice = reason == TradeMarketingImageFindingService.FindingReason.COMBINED_IDENTIFICATION_RISK
+                ? "按整组照片及正文移除可组合定位的线索，另存新修订后重新确认两张预览并送审。"
+                : reason.instruction();
+        return new GroupFindingReceipt(saved.id(), submitted.submissionId(), group.groupId(), group.draftId(),
+                group.revision(), group.groupHash(), group.contentDigest(), groupPreviewHashes(group), reason,
+                advice, saved.decidedAt(), "INTERNAL_DEIDENTIFICATION_CHANGES_REQUESTED", false);
+    }
+
+    private static void checkGroupDecisionEvidence(GroupReceipt group, GroupSubmissionReceipt submitted,
+            String submissionId, long revision, String contentDigest, String groupHash, List<String> previewHashes) {
+        if (submitted == null || !submitted.submissionId().equals(submissionId)
+                || group.revision() != revision || !group.groupHash().equals(groupHash)
+                || !group.contentDigest().equals(contentDigest) || !groupPreviewHashes(group).equals(previewHashes)) throw conflict();
+        checkedGroupSubmission(group, submitted);
     }
 
     public GroupConfirmationView readImageGroupConfirmation(String id, String groupId) {
@@ -845,6 +926,20 @@ public class TradeMarketingImageCandidateService {
     public record GroupSubmissionReceipt(String submissionId, String groupId, String draftId, long revision,
                                          String groupHash, String contentDigest, String listingVersion, String basisRef,
                                          Instant submittedAt, String status, boolean publishable) { }
+    public record GroupFindingRequest(String requestId, String submissionId, long revision, String contentDigest,
+                                      String groupHash, List<String> previewSha256, boolean confirmReturn,
+                                      TradeMarketingImageFindingService.FindingReason reason) {
+        public GroupFindingRequest {
+            if (previewSha256 != null) previewSha256 = java.util.Collections.unmodifiableList(
+                    new java.util.ArrayList<>(previewSha256));
+        }
+    }
+    public record GroupFindingReceipt(String findingId, String submissionId, String groupId, String draftId, long revision,
+                                      String groupHash, String contentDigest, List<String> previewSha256,
+                                      TradeMarketingImageFindingService.FindingReason reason, String remediation,
+                                      Instant recordedAt, String status, boolean publishable) { }
+    public record GroupFindingView(String groupId, boolean currentRevision, String state,
+            @JsonInclude(JsonInclude.Include.NON_NULL) GroupFindingReceipt receipt, boolean publishable) { }
     public record GroupConfirmationRequest(String requestId, String submissionId, long revision, String contentDigest,
                                            String groupHash, List<String> previewSha256, boolean humanReviewedDeidentification) {
         public GroupConfirmationRequest {

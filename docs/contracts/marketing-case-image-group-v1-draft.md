@@ -45,7 +45,15 @@ JSON 成功返回既有 `ApiResponse`；数据含 `groupId`（`mtg-`）、`draft
 
 在原组号下调用 `POST /marketing/drafts/v2/trade/{draftId}/image-group-evidence/{groupId}/internal-confirmation`。沿用本人专项复核资格，调用方先人工查看确切正文和两张带标图。请求仅接受 `{requestId,submissionId,revision,contentDigest,groupHash,previewSha256:[第一张,第二张],humanReviewedDeidentification:true}`。不接受默认确认、字符串布尔值、漏图、调序或由读取就绪自动确认。
 
-写入前重查成交依据、现行稿、图版以及原冻结字节摘要；并发同键只返回一份 `mgc-` 回执，不同键重做返回 409。回执记录原提交身份、当前精确证据与次序，状态 `INTERNAL_DEIDENTIFICATION_CONFIRMED`、`publishable=false`。同路径 `GET` 只允许本人复核角色读取原回执；升版后显示 `HISTORICAL_INTERNAL_CONFIRMATION`，不再作为当前稿的复核结论。同号只恢复原历史回执，不能传播到新稿。已确认项目退出待办；回执不是独立终审、逐图用权或 MQ。退回决定走后续独立切片。
+写入前重查成交依据、现行稿、图版以及原冻结字节摘要；并发同键只返回一份 `mgc-` 回执，不同键重做返回 409。回执记录原提交身份、当前精确证据与次序，状态 `INTERNAL_DEIDENTIFICATION_CONFIRMED`、`publishable=false`。同路径 `GET` 只允许本人复核角色读取原回执；升版后显示 `HISTORICAL_INTERNAL_CONFIRMATION`，不再作为当前稿的复核结论。同号只恢复原历史回执，不能传播到新稿。已确认项目退出待办；回执不是独立终审、逐图用权或 MQ。该送审号不能再被退回。
+
+## 本人明确退回及历史回查
+
+原组号下的 `POST /marketing/drafts/v2/trade/{draftId}/image-group-evidence/{groupId}/findings` 复用本人去识别复核身份。请求仅接受 `{requestId,submissionId,revision,contentDigest,groupHash,previewSha256:[第一张,第二张],confirmReturn:true,reason}`。布尔值必须明确为真；`reason` 为既有结构化原因之一（地址定位、人脸或联系方式、证件交易资料、组合可识别、缺用权证据、仍宣称可售/可约）。不接收自由文本或原件。仍查验现行过户依据、稿件和两张带标图；不是无人自动打回。
+
+确认与退回共用一条决定记录和请求键空间。相同请求、组、内容和原因只恢复 `mgf-` 原回执；换原因、用同键做相反决定、或已决后另换键均返回 409。决定保留角色、原送审号、冻结图文以及具体更正提示，`publishable=false`；退回从待办移除。既有 `mgc-` 确认回执及编号通过加法迁移补齐互斥位置，不改旧表和回执。 目标环境开放写入前须确认所有复核写入口已切到同版；旧制品与新决定台账混跑、回退未验。
+
+同路径 `GET` 仅对有本人复核权的原作者回查；旧版显示 `HISTORICAL_INTERNAL_FINDING`。另存在现有草稿接口明确生成新修订，然后独立选图、预览和送审；不会替换旧组或复用旧决定。后续用权仍需独立核验，不会因另存或退回记录存在而授予。
 
 ## 摘要测试向量格式
 

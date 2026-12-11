@@ -19,6 +19,10 @@ final class TradeMarketingImageGroupSubmissionLedger {
                    preview_a_hash, preview_b_hash, confirmed_ms
             FROM marketing_trade_image_group_confirmation WHERE actor_user_id=?
             """;
+    private static final String DECISION_SELECT = """
+            SELECT decision_id,submission_id,decision_kind,reason_code,decided_ms
+            FROM marketing_trade_image_group_decision WHERE actor_user_id=?
+            """;
     private final JdbcTemplate jdbc;
 
     TradeMarketingImageGroupSubmissionLedger(JdbcTemplate jdbc) { this.jdbc = jdbc; }
@@ -62,6 +66,8 @@ final class TradeMarketingImageGroupSubmissionLedger {
                 WHERE s.actor_user_id=? AND s.draft_id=? AND v.marketing_use='COMPLETED_CASE'
                   AND v.source_system='legacy-local' AND a.image_revision=1 AND b.image_revision=1 AND a.image_uuid<>b.image_uuid
                   AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_confirmation c
+                                  WHERE c.submission_id=s.submission_id)
+                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_decision c
                                   WHERE c.submission_id=s.submission_id)
                   AND (SELECT COUNT(*) FROM marketing_draft_image_success img
                        JOIN marketing_draft_image_batch origin ON origin.batch_id=img.batch_id
@@ -110,9 +116,43 @@ final class TradeMarketingImageGroupSubmissionLedger {
                 submission.revision(), actor, request, HEX.parseHex(submission.groupHash()),
                 HEX.parseHex(submission.contentDigest()), HEX.parseHex(previews.get(0)), HEX.parseHex(previews.get(1)), millis);
         if (saved != 1) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        // 决定占位和原确认回执属于同一事务；不同路由不能在同一送审号留下两种决定。
+        saveDecision(actor, request, submission.submissionId(), confirmation, "CONFIRM", null, millis);
         return new TradeMarketingImageCandidateService.GroupConfirmationReceipt(confirmation, submission.submissionId(),
                 submission.groupId(), submission.draftId(), submission.revision(), submission.groupHash(),
                 submission.contentDigest(), previews, Instant.ofEpochMilli(millis), "INTERNAL_DEIDENTIFICATION_CONFIRMED", false);
+    }
+
+    DecisionSlot decisionByRequest(long actor, String request) {
+        return decision(DECISION_SELECT + " AND request_id=?", actor, request);
+    }
+
+    DecisionSlot decisionBySubmission(long actor, String submission) {
+        return decision(DECISION_SELECT + " AND submission_id=?", actor, submission);
+    }
+
+    DecisionSlot insertReturn(long actor, String request, String submissionId, String reason) {
+        return saveDecision(actor, request, submissionId, "mgf-" + UUID.randomUUID(), "RETURN", reason,
+                System.currentTimeMillis());
+    }
+
+    private DecisionSlot saveDecision(long actor, String request, String submissionId, String id,
+                                      String kind, String reason, long millis) {
+        int n = jdbc.update("""
+                INSERT INTO marketing_trade_image_group_decision(submission_id,decision_id,actor_user_id,
+                    request_id,decision_kind,reason_code,decided_ms) VALUES (?,?,?,?,?,?,?)
+                """, submissionId, id, actor, request, kind, reason, millis);
+        if (n != 1) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        return new DecisionSlot(id, submissionId, kind, reason, Instant.ofEpochMilli(millis));
+    }
+
+    private DecisionSlot decision(String query, Object... params) {
+        return jdbc.query(query, (r, n) -> new DecisionSlot(r.getString(1), r.getString(2), r.getString(3),
+                r.getString(4), Instant.ofEpochMilli(r.getLong(5))), params).stream().findFirst().orElse(null);
+    }
+
+    record DecisionSlot(String id, String submissionId, String kind, String reason, Instant decidedAt) {
+        boolean returned() { return "RETURN".equals(kind); }
     }
 
     private TradeMarketingImageCandidateService.GroupConfirmationReceipt confirmation(String query, Object... params) {

@@ -92,7 +92,10 @@ class PackagedListingSourceLedger {
             boolean testedCorrection = report.contains("PACKAGED_CASE_MANUAL_FINDINGS_REVISIONS_OK 3")
                     && report.contains("PACKAGED_CASE_UNCHANGED_RETURNED_COMBINATION_BLOCKED");
             int conversionRevisions = testedCorrection ? 5 : 1;
-            exact(db, 1 + conversionRevisions, "SELECT COUNT(*) FROM marketing_trade_draft_revision");
+            int standaloneRevisions = report.contains("PACKAGED_CASE_GROUP_MANUAL_RETURN_RECEIPT_OK") ? 3 : 1;
+            exact(db, standaloneRevisions + conversionRevisions, "SELECT COUNT(*) FROM marketing_trade_draft_revision");
+            exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft WHERE draft_id=? AND current_revision=?",
+                    draft[1], standaloneRevisions);
             var origin = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK ")
                     || line.startsWith("PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK "))
                     .findFirst().orElseThrow().split(" ");

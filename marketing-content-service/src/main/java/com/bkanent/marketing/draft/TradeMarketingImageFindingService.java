@@ -381,6 +381,7 @@ public class TradeMarketingImageFindingService {
 
         private final String instruction;
         FindingReason(String instruction) { this.instruction = instruction; }
+        String instruction() { return instruction; }
     }
 
     public record PendingImagePage(List<PendingImage> items, int page, int pageSize, boolean hasMore) { }

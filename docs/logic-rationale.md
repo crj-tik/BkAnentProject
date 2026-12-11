@@ -3446,3 +3446,11 @@
 **原因**：两张图分开看合规不等于结合正文后合规，换序也会改变人工审阅对象。写前重新核实事实、图版、身份与冻结字节；同键只返原回执，新键不得再次决定。已确认才退出待办，旧版只作历史；不能跨人分派，不能进入单图发布终审、逐图用权或 MQ。
 
 **位置**：`TradeMarketingImageCandidateService#confirmImageGroupInternally`、`marketing_trade_image_group_confirmation`。关联 LR-375、营销 3.3。
+
+## LR-377 双图确认与退回共用唯一决定槽，不覆盖原组或回执
+
+**结论**：确认及退回都在同一已送审号、当前稿头和整组有序证据下写入唯一决定。受管迁移给既有确认补齐决定槽，确认编号、原输入与原回执不变。请求键按作者唯一并跨决定类型；回放必须匹配原决定和原因。
+
+**原因**：若两条入口分别去重，可能同时给同一组留批准及退回，或一个请求键恢复错误结果。先复核来源、授权、正文及两份带标图，再在本地事务内占确切决定槽；已决从待办移除。退回只留结构化事实和更正提示，另存走原草稿入口，旧组和决定历史不可用来发布。
+
+**位置**：`TradeMarketingImageCandidateService#returnImageGroupInternally`、`TradeMarketingImageGroupSubmissionLedger`、`marketing_trade_image_group_decision`；关联 LR-376、营销 3.3。

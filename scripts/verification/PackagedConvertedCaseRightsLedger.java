@@ -63,11 +63,13 @@ class PackagedConvertedCaseRightsLedger {
                 exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_delivery_use WHERE image_uuid=?", second.path("assetId").asText());
                 System.out.println("PACKAGED_CASE_DOUBLE_IMAGE_NEGATIVE_LEDGER_OK");
             }
+            var returnedGroup = expected.path("groupFinding");
             var submission = expected.path("groupSubmission");
             var group = expected.path("groupEvidence");
             if (group.isObject()) {
                 var items = group.path("images");
-                exact(db, submission.isObject() ? 2 : 1, "SELECT COUNT(*) FROM marketing_trade_image_group_evidence");
+                exact(db, returnedGroup.isObject() ? 3 : submission.isObject() ? 2 : 1,
+                        "SELECT COUNT(*) FROM marketing_trade_image_group_evidence");
                 // 独立的冷读只使用原组选图和原字节，单图发布回执不参与证明双图组。
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_trade_image_group_evidence g
@@ -84,7 +86,7 @@ class PackagedConvertedCaseRightsLedger {
                 System.out.println("PACKAGED_CASE_GROUP_FROZEN_NATIVE_LEDGER_OK");
             }
             if (submission.isObject()) {
-                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_submission");
+                exact(db, returnedGroup.isObject() ? 2 : 1, "SELECT COUNT(*) FROM marketing_trade_image_group_submission");
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_trade_image_group_submission s
                         JOIN marketing_trade_image_group_evidence g ON g.group_id=s.group_id
@@ -123,6 +125,29 @@ class PackagedConvertedCaseRightsLedger {
                         HexFormat.of().parseHex(previews.get(1).asText()));
                 noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong());
                 System.out.println("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_NATIVE_LEDGER_OK");
+            }
+            if (returnedGroup.isObject()) {
+                exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_image_group_decision");
+                var previews = returnedGroup.path("previewSha256");
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_image_group_decision f
+                        JOIN marketing_trade_image_group_submission s ON s.submission_id=f.submission_id
+                          AND s.actor_user_id=f.actor_user_id
+                        JOIN marketing_trade_image_group_evidence g ON g.group_id=s.group_id AND g.group_hash=s.group_hash
+                          AND g.actor_user_id=s.actor_user_id AND g.draft_id=s.draft_id AND g.revision=s.revision
+                        WHERE f.decision_kind='RETURN' AND f.decision_id=? AND f.submission_id=? AND f.reason_code=?
+                          AND f.actor_user_id=103 AND g.group_id=? AND g.preview_a_hash=? AND g.preview_b_hash=?
+                          AND SHA2(g.preview_a_png,256)=LOWER(HEX(g.preview_a_hash))
+                          AND SHA2(g.preview_b_png,256)=LOWER(HEX(g.preview_b_hash))
+                        """, returnedGroup.path("findingId").asText(), returnedGroup.path("submissionId").asText(),
+                        returnedGroup.path("reason").asText(), returnedGroup.path("groupId").asText(),
+                        HexFormat.of().parseHex(previews.get(0).asText()), HexFormat.of().parseHex(previews.get(1).asText()));
+                exact(db, 0, "SELECT COUNT(*) FROM marketing_trade_image_group_confirmation WHERE submission_id=?",
+                        returnedGroup.path("submissionId").asText());
+                int old = returnedGroup.path("revision").asInt();
+                noReleaseFacts(db, returnedGroup.path("draftId").asText(), old);
+                noReleaseFacts(db, returnedGroup.path("draftId").asText(), old + 1);
+                System.out.println("PACKAGED_CASE_GROUP_MANUAL_RETURN_NATIVE_LEDGER_OK");
             }
             var queue = expected.path("queueReceipt");
             exact(db, queue.isObject() ? 1 : 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
