@@ -10,12 +10,16 @@ class PackagedCaseAppointmentLedger {
         long inquiry = result.path("inquiry").asLong();
         long version = result.path("version").asLong();
         String temporary = result.path("temporaryBuyerRef").asText();
+        boolean selected = "SELECTED_CASE_ALTERNATIVE".equals(result.path("scenario").asText());
+        if (selected && (listing == result.path("originalListing").asLong() || result.path("accepted").size() != 2)) {
+            throw new AssertionError("选房预约必须指向另一套房的两次明示预约");
+        }
         try (var db = DriverManager.getConnection(args[0], "bk_sale_listing_reader",
                 System.getenv("BK_SALE_LISTING_MYSQL_READ_PW"))) {
             db.setReadOnly(true);
-            exact(db, 2, "SELECT COUNT(*) FROM listing_viewing_appointment");
-            exact(db, 2, "SELECT COUNT(*) FROM listing_temporary_viewing_appointment");
-            // 两个表都只保留在售与待审时的合法预约；获批后重放不能新增或改写事实。
+            exact(db, selected ? 1 : 2, "SELECT COUNT(*) FROM listing_viewing_appointment");
+            exact(db, selected ? 1 : 2, "SELECT COUNT(*) FROM listing_temporary_viewing_appointment");
+            // 仅保留明确且有效的实际预约；拒绝和同号重放都不能另记一条。
             for (var row : result.path("accepted")) {
                 String table;
                 String key;
@@ -43,8 +47,17 @@ class PackagedCaseAppointmentLedger {
                       AND owner_user_id=103 AND broker_id=401 AND validation_state='CONFIRMED'
                     """, inquiry, listing);
             exact(db, 1, "SELECT COUNT(*) FROM customer_temporary_buyer_owner WHERE buyer_ref=? AND owner_user_id=103 AND broker_id=401", temporary);
+            if (selected) {
+                exact(db, 1, "SELECT COUNT(*) FROM customer_inquiry_command_receipt");
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM customer_inquiry_command_receipt
+                        WHERE actor_user_id=103 AND request_id='selected-case-alternative-inquiry'
+                          AND inquiry_id=? AND status='COMPLETED'
+                        """, inquiry);
+            }
         }
-        System.out.println("PACKAGED_CASE_APPOINTMENT_AND_INQUIRY_LEDGER_OK");
+        System.out.println(selected ? "PACKAGED_CASE_SELECTION_INQUIRY_AND_APPOINTMENTS_LEDGER_OK"
+                : "PACKAGED_CASE_APPOINTMENT_AND_INQUIRY_LEDGER_OK");
     }
 
     private static void exact(Connection db, int count, String sql, Object... values) throws Exception {

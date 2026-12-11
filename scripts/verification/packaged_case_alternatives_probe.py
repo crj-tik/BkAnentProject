@@ -1,7 +1,7 @@
 """实际 Supervisor→Marketing→Listing：从成交稿找其它当前在售房，不写咨询预约。"""
 
 
-def verify(request, owner, reviewer, foreign, other_broker, converted, registration):
+def verify(request, owner, reviewer, foreign, other_broker, converted, registration, selection_result=None):
     path = "/agent/supervisor/marketing-trade-drafts/" + converted["draftId"] + "/case-alternatives"
     command = {"sessionId": "sale-save-isolated-session", "revision": converted["revision"],
                "contentDigest": converted["contentDigest"]}
@@ -37,7 +37,12 @@ def verify(request, owner, reviewer, foreign, other_broker, converted, registrat
     assert alternatives("three-ineligible-are-not-fallbacks") == []
     match = listed("inside", registration["districtCode"])
     expected = {"listingRef": {"sourceSystem": "legacy-local", "sourceId": match}, "expectedRevision": "listing-v1"}
-    assert alternatives("same-district-new-target") == [expected]
+    stale, = alternatives("same-district-new-target")
+    assert stale == expected
     request("PUT", "/listings/" + match, {"expectedVersion": 1, "askingPriceYuan": 9400000.32}, owner)
-    assert alternatives("same-district-current-version") == [{**expected, "expectedRevision": "listing-v2"}]
+    current, = alternatives("same-district-current-version")
+    assert current == {**expected, "expectedRevision": "listing-v2"}
     print("PACKAGED_CASE_ALTERNATIVES_CURRENT_SCOPE_OK", match, other, not_owned, pending, flush=True)
+    if selection_result is not None:
+        from packaged_case_selection_probe import select_and_book
+        select_and_book(request, owner, converted["listingRef"], other, stale, current, selection_result)

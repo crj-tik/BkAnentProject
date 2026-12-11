@@ -14,10 +14,14 @@ class PackagedCustomerIdentityLedger {
             db.setReadOnly(true);
             // 新版本只能凭重新核验产生，历史行单列，不能改写成当前凭据。
             int profiles = evidence.path("expectedProfileCount").asInt(2);
-            if (profiles != 2 && profiles != 3) throw new AssertionError("隔离档案数量无效");
+            boolean selection = evidence.path("caseSelectionProbe").asBoolean(false);
+            boolean alternatives = evidence.path("caseAlternativesProbe").asBoolean(false);
+            if ((selection && (profiles != 4 || !alternatives)) || (!selection && profiles != 2 && profiles != 3)) {
+                throw new AssertionError("隔离档案数量无效");
+            }
             exact(db, profiles, "SELECT COUNT(*) FROM customer_profile");
-            if (evidence.path("caseAlternativesProbe").asBoolean(false)) {
-                exact(db, 0, "SELECT COUNT(*) FROM customer_listing_inquiry");
+            if (alternatives) {
+                exact(db, selection ? 1 : 0, "SELECT COUNT(*) FROM customer_listing_inquiry");
             }
             exact(db, 2, "SELECT COUNT(*) FROM customer_identity_attestation");
             exact(db, 1, "SELECT COUNT(*) FROM customer_identity_attestation_history");

@@ -183,7 +183,10 @@ print("REAL_LISTING_FOR_SALE_SOURCE_OK", ident, "row_versions=0/1/2", "old=" + o
 
 sale_origin = save(request, owner, foreign, new["listingRef"], sys.argv[10]) if live_sale else None
 
-appointment_flag = pathlib.Path(sys.argv[4]).with_name("appointment-enabled")
+fixture_dir = pathlib.Path(sys.argv[4]).parent
+case_alternatives = (fixture_dir / "case-alternatives-enabled").is_file()
+case_selection = (fixture_dir / "case-selection-enabled").is_file()
+appointment_flag = fixture_dir / "appointment-enabled"
 if appointment_flag.is_file():
     from packaged_case_appointment_probe import CaseAppointmentProbe
     appointment = CaseAppointmentProbe(request, owner, ident, new["listingVersion"],
@@ -245,8 +248,9 @@ if len(sys.argv) > 11:
     assert verify_identity(70002, edited["name"], buyer, 2) == new_proof
     pathlib.Path(sys.argv[11]).write_text(json.dumps({
         "collaborationId": inv["collaborationId"], "seller": seller_proof["attestationId"],
-        "expectedProfileCount": 3 if appointment or pathlib.Path(sys.argv[4]).with_name("case-alternatives-enabled").is_file() else 2,
-        "caseAlternativesProbe": pathlib.Path(sys.argv[4]).with_name("case-alternatives-enabled").is_file(),
+        "expectedProfileCount": 4 if case_selection else 3 if appointment or case_alternatives else 2,
+        "caseAlternativesProbe": case_alternatives,
+        "caseSelectionProbe": case_selection,
         "buyerBefore": buyer_proof["attestationId"], "buyerAfter": new_proof["attestationId"]}))
     print("PACKAGED_NATIVE_CUSTOMER_IDENTITY_CHANGED_OK", flush=True)
 request("POST", buyer_path, buyer_cmd, owner, 403)
@@ -357,9 +361,10 @@ assert len(history["items"]) == 1 and history["items"][0]["draftId"] == converte
 origin_marker = "PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK" if live_sale else "PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK"
 print(origin_marker, converted["draftId"], origin["contentId"], flush=True)
 
-if pathlib.Path(sys.argv[4]).with_name("case-alternatives-enabled").is_file():
+if case_alternatives:
     from packaged_case_alternatives_probe import verify
-    verify(request, owner, reviewer, foreign, buyer, converted, registration)
+    verify(request, owner, reviewer, foreign, buyer, converted, registration,
+           fixture_dir / "selection-result.json" if case_selection else None)
 
 
 

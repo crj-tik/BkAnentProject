@@ -18,8 +18,13 @@ class PackagedListingSourceLedger {
                     .findFirst().map(line -> line.split(" ")).orElse(null);
             exact(db, alternatives == null ? 1 : 5, "SELECT COUNT(*) FROM listing_info");
             if (alternatives != null) {
-                exact(db, 0, "SELECT COUNT(*) FROM listing_viewing_appointment");
-                exact(db, 0, "SELECT COUNT(*) FROM listing_temporary_viewing_appointment");
+                var selection = report.stream().filter(line -> line.startsWith("PACKAGED_CASE_SELECTION_CURRENT_APPOINTMENTS_OK "))
+                        .findFirst().map(line -> line.split(" ")).orElse(null);
+                if (selection != null && (!selection[1].equals(alternatives[1]) || !"2".equals(selection[2]))) {
+                    throw new AssertionError("预约必须指向本次实际推荐的新房与最新版本");
+                }
+                exact(db, selection == null ? 0 : 1, "SELECT COUNT(*) FROM listing_viewing_appointment");
+                exact(db, selection == null ? 0 : 1, "SELECT COUNT(*) FROM listing_temporary_viewing_appointment");
                 // 同区候选必须是已核验的新房，异区对照也真实在售，不能靠过滤后的假夹具。
                 exact(db, 1, """
                         SELECT COUNT(*) FROM listing_info c JOIN listing_info src ON src.id=?

@@ -304,3 +304,9 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 运行 `BK_CASE_ALTERNATIVES_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full`。实际 Gateway、Supervisor、Marketing、Listing 和 MySQL 的回环环境中，以原 Agent 已保存的在售工作、独立完成过户及同房新案例为起点。专用入口按本人会话和案例修订新签请求；只从当前已核实的原房取区，不接受用户传入地区，旧稿摘要冲突，别人的会话拒绝且不区分是否存在（KI-379）。
 
 原成交房仍在挂牌表标为在售，无其他合格房时接口返回空数组而不回到原房。新增审批通过的异区房、同区他人房及同区待审房时仍为空；再正式上架本人的同区另一套房时只返回这套，调价后重新调用得到新版本。DB 重启后校验对照房的独立状态与归属，查询没有创建咨询、正式或临时预约。原合规案例仍按原路径仅入队一次。此处验的是工作台后端候选，不代表预算或户型排序、自动咨询预约、Studio 页面或目标环境。
+
+### 3.3：选中同区在售新房后，咨询和预约绑定新房
+
+运行 `BK_CASE_SELECTION_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full`。用同一套合成已过户房的 Supervisor 候选接口取另一套在售房，保留旧版本；实际调价后再读，取得同一新房的新版。到此查询仍未创建咨询。经纪人明确选中新房后调用既有接口：创建本人正式买方咨询，且重复同号只回原记录；正式、临时预约用旧挂牌版本均冲突，用刚查得的新版本各产生一条有效预约，同号重放不增加。不能把新咨询借给另一套在售房，也不能把正式或临时预约回挂原成交房。
+
+停止应用及重启临时 MySQL 后，独立核对只存在一条主动咨询、对应原请求回执和两条分别为正式、临时的预约。预约编号、主体、目标及 Listing 新版号一致，旧案例房及拒绝路径不产生记录。此为实际网关的隔离后端验收，不增加产品入口，不代表 Studio 页面、真实目标环境或多图发布验收。
