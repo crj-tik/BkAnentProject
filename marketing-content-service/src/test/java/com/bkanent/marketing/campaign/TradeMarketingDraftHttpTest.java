@@ -84,6 +84,7 @@ class TradeMarketingDraftHttpTest {
     private TradeMarketingDraftService tradeService;
     private TradeMarketingImageFindingService findingService;
     private static final String CASE_BODY = "/marketing/publication/channels/7/rights/trade-case-body";
+    private static final String CASE_FIRST = "/marketing/publication/channels/7/trade-cases/first-send";
     private static final String CASE_PREP = "/marketing/publication/channels/7/trade-cases/preparation";
     private static final String CASE_FINAL = "/marketing/publication/channels/7/rights/trade-case-final";
     private static final String CASE_RIGHTS = "/marketing/publication/channels/7/rights/trade-case-image";
@@ -93,6 +94,9 @@ class TradeMarketingDraftHttpTest {
     private static final List<String> PUBLISH = List.of(CampaignAuthorizationService.PLAN_CONFIRM);
     private org.springframework.transaction.support.TransactionTemplate caseTransactions;
 
+
+    private final org.springframework.beans.factory.support.StaticListableBeanFactory caseProbes =
+            new org.springframework.beans.factory.support.StaticListableBeanFactory();
 
     @BeforeEach
     void setUp() throws Exception {
@@ -144,6 +148,8 @@ class TradeMarketingDraftHttpTest {
                 new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)),
                 new MarketingCandidateController(client),
                 new com.bkanent.marketing.controller.DepartmentPublicationAdminController(publication, json),
+                new com.bkanent.marketing.controller.CaseFirstSendController(new CaseFirstSendWorkflow(jdbc, publication,
+                        manager, caseProbes.getBeanProvider(CaseFirstSendWorkflow.IsolatedProbe.class)), json),
                 new CaseAdmissionProbe(publication, caseTransactions))
                 .setControllerAdvice(new com.bkanent.marketing.controller.CampaignExceptionHandler(), new CaseAuthorizationErrors())
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
@@ -1469,7 +1475,8 @@ class TradeMarketingDraftHttpTest {
 
     private void caseAccounts(String owner) {
         for (var file : List.of("20261026_marketing_campaign_lifecycle.sql", "20261204_campaign_department_authority.sql",
-                "20261208_marketing_publication_pre_review_right.sql", "20261211_marketing_case_final_approval.sql")) {
+                "20261208_marketing_publication_pre_review_right.sql", "20261211_marketing_case_final_approval.sql",
+                "20261211_marketing_case_first_send_simulation.sql")) {
             Path path = Path.of("sql/migrations", file);
             if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
             new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
@@ -1638,6 +1645,8 @@ class TradeMarketingDraftHttpTest {
         assertEquals(decision.path("decisionId"), prepared.path("decisionId"));
         assertFalse(prepared.path("publishable").asBoolean(true));
         String bodyId = bodyRight.path("rightId").asText();
+        var first = preparation.deepCopy().put("requestId", "first-case-send").put("confirmFirstSend", true);
+        var firstDeliveries = checkCaseFirstSend(first, owner, extended, gateway);
         if (extended) {
             casePreparation(CASE_PREP.replace("/7/", "/8/"), preparation, owner, 403);
             casePreparation(CASE_PREP, preparation.deepCopy().put("expectedBindingVersion", 2), owner, 409);
@@ -1669,8 +1678,13 @@ class TradeMarketingDraftHttpTest {
         mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.toString(), owner, PUBLISH, DEPARTMENT))
                 .andExpect(status().isForbidden());
         rejectCaseFinal(CASE_FINAL, finalRequest, 403);
-        if (gateway == null) casePreparation(CASE_PREP, preparation, owner, 403);
-        else gateway.expect("POST", CASE_PREP, preparation.toString(), "case-owner-publish", 403);
+        if (gateway == null) {
+            casePreparation(CASE_PREP, preparation, owner, 403);
+            casePreparation(CASE_FIRST, first, owner, 403);
+        } else {
+            gateway.expect("POST", CASE_PREP, preparation.toString(), "case-owner-publish", 403);
+            gateway.expect("POST", CASE_FIRST, first.toString(), "case-owner-publish", 403);
+        }
         // 另授图片后，已撤回正文仍不得依附旧组合。
         var nextImage = saved(caseSigned(HttpMethod.POST, CASE_RIGHTS, command.deepCopy().put("requestId", "new-image-right").toString(),
                 "777", RIGHT_REVIEW, DEPARTMENT));
@@ -1691,6 +1705,12 @@ class TradeMarketingDraftHttpTest {
         rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("requestId", "after-body-revocation").put("imageRightId", newImageId), 403);
         if (gateway == null) casePreparation(CASE_PREP, preparation, owner, 403);
         else gateway.expect("POST", CASE_PREP, preparation.toString(), "case-owner-publish", 403);
+        var nextFirst = first.deepCopy().put("requestId", "after-case-right-revoked")
+                .put("decisionId", nextDecision.path("decisionId").asText());
+        if (gateway == null) casePreparation(CASE_FIRST, nextFirst, owner, 403);
+        else gateway.expect("POST", CASE_FIRST, nextFirst.toString(), "case-owner-publish", 403);
+        assertEquals(1, firstDeliveries.get());
+        assertEquals(1, count("marketing_case_first_send_simulation"));
         assertEquals(2, count("marketing_case_final_approval"));
         for (String table : List.of("marketing_campaign_plan", "marketing_campaign_publish_request",
                 "marketing_campaign_publish_attempt", "marketing_campaign_outbox")) assertEquals(0, count(table));
@@ -1702,6 +1722,63 @@ class TradeMarketingDraftHttpTest {
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_right WHERE purpose='TRADE_COMPLETED_CASE' AND revoked_at IS NULL", Long.class));
         assertEquals(listingCallsAtReview, mockingDetails(listings).getInvocations().size(),
                 "已冻结案例的渠道素材授权与撤回不再读取房源或过户材料");
+    }
+
+    private AtomicInteger checkCaseFirstSend(com.fasterxml.jackson.databind.node.ObjectNode first, String owner,
+                                             boolean extended, TradeGateway gateway) throws Exception {
+        // 默认没有生产探针：即使真实终审和两份本地权利都存在，也仍禁止外发。
+        if (gateway == null) casePreparation(CASE_FIRST, first, owner, 503);
+        else gateway.expect("POST", CASE_FIRST, first.toString(), "case-owner-publish", 503);
+        assertEquals(0, count("marketing_case_first_send_simulation"));
+        var deliveries = new AtomicInteger();
+        var mode = new java.util.concurrent.atomic.AtomicReference<>("ALLOW");
+        caseProbes.addBean("isolatedCaseFirstSendProbe", new CaseFirstSendWorkflow.IsolatedProbe() {
+            @Override
+            public CaseFirstSendWorkflow.Verification verify(DepartmentPublicationAuthority.CaseDispatchIdentity candidate) {
+                assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                long now = Instant.now().getEpochSecond();
+                switch (mode.get()) {
+                    case "UNREACHABLE" -> throw new IllegalStateException("synthetic rights verifier unavailable");
+                    case "REVOKE_DURING_VERIFY" -> jdbc.update(
+                            "UPDATE marketing_case_body_right SET revoked_at=CURRENT_TIMESTAMP(6),revoked_by=777 WHERE right_id=?",
+                            candidate.bodyRightId());
+                    case "STALE" -> now -= 90;
+                    default -> { }
+                }
+                return new CaseFirstSendWorkflow.Verification(candidate, !"DENY_BODY".equals(mode.get()),
+                        !"DENY_IMAGE".equals(mode.get()), now, now + 20);
+            }
+            @Override
+            public void recordIsolatedDelivery(DepartmentPublicationAuthority.CaseDispatchIdentity candidate, String attemptId) {
+                assertTrue(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                assertNotNull(UUID.fromString(attemptId));
+                deliveries.incrementAndGet();
+            }
+        });
+        if (extended) {
+            casePreparation(CASE_FIRST, first.deepCopy().put("confirmFirstSend", false), owner, 400);
+            casePreparation(CASE_FIRST, first.deepCopy().put("decisionId", UUID.randomUUID().toString()), owner, 403);
+            casePreparation(CASE_FIRST.replace("/7/", "/8/"), first, owner, 403);
+            mode.set("UNREACHABLE");
+            casePreparation(CASE_FIRST, first, owner, 503);
+            for (String invalid : List.of("DENY_BODY", "DENY_IMAGE", "STALE", "REVOKE_DURING_VERIFY")) {
+                mode.set(invalid);
+                casePreparation(CASE_FIRST, first, owner, 403);
+            }
+            // 只在隔离夹具复位，用以继续覆盖随后有效的请求。
+            jdbc.update("UPDATE marketing_case_body_right SET revoked_at=NULL,revoked_by=NULL");
+        }
+        assertEquals(0, deliveries.get());
+        assertEquals(0, count("marketing_case_first_send_simulation"));
+        mode.set("ALLOW");
+        var receipt = gateway == null ? saved(caseSigned(HttpMethod.POST, CASE_FIRST, first.toString(), owner, PUBLISH, DEPARTMENT))
+                : gateway.ok("POST", CASE_FIRST, first.toString(), "case-owner-publish");
+        assertEquals("SIMULATED", receipt.path("status").asText());
+        assertFalse(receipt.path("published").asBoolean(true));
+        assertEquals(receipt, saved(caseSigned(HttpMethod.POST, CASE_FIRST, first.toString(), owner, PUBLISH, DEPARTMENT)));
+        casePreparation(CASE_FIRST, first.deepCopy().put("requestId", "another-first-send"), owner, 409);
+        assertEquals(1, deliveries.get());
+        return deliveries;
     }
 
     private void casePreparation(String path, JsonNode request, String owner, int statusCode) throws Exception {
@@ -1737,7 +1814,8 @@ class TradeMarketingDraftHttpTest {
     record ProbeRequest(long accountId, long bindingVersion, DepartmentPublicationAuthority.CaseImageTarget target, String rightId) { }
 
     @org.springframework.web.bind.annotation.RestControllerAdvice(assignableTypes = {
-            com.bkanent.marketing.controller.DepartmentPublicationAdminController.class, CaseAdmissionProbe.class})
+            com.bkanent.marketing.controller.DepartmentPublicationAdminController.class,
+            com.bkanent.marketing.controller.CaseFirstSendController.class, CaseAdmissionProbe.class})
     static class CaseAuthorizationErrors {
         @org.springframework.web.bind.annotation.ExceptionHandler(AuthzException.class)
         public org.springframework.http.ResponseEntity<com.bkanent.common.model.ApiResponse<Void>> authorization(AuthzException failure) {

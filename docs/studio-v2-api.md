@@ -222,3 +222,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 `POST /marketing/publication/channels/{accountId}/trade-cases/preparation` 提交 `{expectedBindingVersion,decisionId,target:{draftId,packetId,revision,previewSha256}}`。只允许持有当前渠道发布资格的原经办人；终审必须绑定同一账号、现行绑定和确切图文、同一成交事实。两份权利 ID 只从终审记录读取，申请方不能替换。
 
 `PREPARATION_VERIFIED` 只是本次事务内复查回执，始终 `publishable=false`，不创建计划、发布任务或发帖请求。缺审批、旧版、错账号、权限撤回或正文/逐图许可到期均不放行；补新权利必须重新终审。首发、扫码恢复和重发仍未接入案例。
+
+### 成交案例：首发前复查接口（真实渠道默认关闭）
+
+`POST /marketing/publication/channels/{accountId}/trade-cases/first-send` 接收准备请求的三个字段，加 `requestId` 和 `confirmFirstSend:true`。仅接受原经办人明确确认，不把“发布准备通过”当成发送凭证。核验结果须对应确切账号、绑定、终审、稿件摘要及两份授权，在 30 秒内有效；核验后在事务内重查当前稿与用权。无法核实或核验期间撤回会阻断。
+
+当前生产无启用的许可核验及案例渠道适配器，未开放首发；满足本地条件也返回关闭状态。隔离联验以记录探针代替外部调用，仅返回 `SIMULATED` 或 `SIMULATION_UNKNOWN`，始终 `published=false`，与真实发送台账隔离。相同请求不增加探针调用，不自动补发；扫码恢复、重发尚未接入。

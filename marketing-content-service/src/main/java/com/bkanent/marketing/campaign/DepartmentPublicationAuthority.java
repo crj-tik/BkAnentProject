@@ -295,6 +295,12 @@ public class DepartmentPublicationAuthority {
 
     @Transactional
     public CasePreparationReceipt prepareCasePublication(long accountId, CasePreparationRequest request) {
+        lockApprovedCase(accountId, request);
+        return new CasePreparationReceipt(request.decisionId(), "PREPARATION_VERIFIED", false);
+    }
+
+    CaseDispatchIdentity lockApprovedCase(long accountId, CasePreparationRequest request) {
+        requireDispatchTransaction();
         if (request == null) throw invalid();
         validateCaseTarget(request.target());
         positive(request.expectedBindingVersion());
@@ -312,8 +318,12 @@ public class DepartmentPublicationAuthority {
         // 先锁用权再锁终审行，与批准时锁顺序一致；准备结果不是可复用的发送许可。
         if (!stored.equals(readCasePreparationProof(request.decisionId(), true))) throw forbidden();
         requirePermission(Operation.PUBLISH);
-        return new CasePreparationReceipt(request.decisionId(), "PREPARATION_VERIFIED", false);
+        return new CaseDispatchIdentity(channel.accountId(), channel.version(), subject.owner(),
+                subject.draftId(), request.decisionId(), subject.frozenHash(), stored.bodyRightId(), stored.imageRightId());
     }
+
+    public record CaseDispatchIdentity(long accountId, long bindingVersion, long owner, String draftId, String decisionId,
+                                       String frozenHash, String bodyRightId, String imageRightId) { }
 
     private CasePreparationProof readCasePreparationProof(String decisionId, boolean lock) {
         return jdbc.query("""

@@ -1,0 +1,39 @@
+package com.bkanent.marketing.controller;
+
+import com.bkanent.common.model.ApiResponse;
+import com.bkanent.marketing.campaign.CampaignDomainException;
+import com.bkanent.marketing.campaign.CaseFirstSendWorkflow;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class CaseFirstSendController {
+    private final CaseFirstSendWorkflow workflow;
+    private final ObjectReader reader;
+
+    public CaseFirstSendController(CaseFirstSendWorkflow workflow, ObjectMapper json) {
+        this.workflow = workflow;
+        this.reader = json.readerFor(CaseFirstSendWorkflow.Command.class)
+                .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    }
+
+    @PostMapping("/marketing/publication/channels/{accountId}/trade-cases/first-send")
+    public ResponseEntity<ApiResponse<CaseFirstSendWorkflow.Receipt>> confirm(
+            @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
+        try {
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                    .body(ApiResponse.ok(workflow.confirmFirstSend(accountId, reader.readValue(raw))));
+        } catch (java.io.IOException malformed) {
+            throw CampaignDomainException.invalid("invalid case first send confirmation");
+        }
+    }
+}
