@@ -151,9 +151,10 @@ public class LocalTradeGatewayClasspathTest {
             case "owner-review" -> REVIEWER;
             case "owner-read" -> List.of("listing.read");
             case "case-rights-reviewer" -> List.of("marketing.campaign.rights.review");
+            case "case-owner-publish" -> List.of("marketing.campaign.publish");
             default -> throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
         };
-        var ids = "case-rights-reviewer".equals(token)
+        var ids = token.equals("case-rights-reviewer") || token.equals("case-owner-publish")
                 ? Map.of(AuthzContract.DEPARTMENT_IDENTITY, 81L) : Map.of("BROKER", 41L);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, ops, null, ids,
                 AuthzContract.ALGORITHM, "issuer", null), authority);

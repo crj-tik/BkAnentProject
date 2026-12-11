@@ -11,6 +11,8 @@ import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CaseRightRe
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CaseBodyRightRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CaseFinalRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CaseFinalReceipt;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CasePreparationRequest;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CasePreparationReceipt;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CaseRightReceipt;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GrantRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.PreReviewRightRequest;
@@ -33,12 +35,14 @@ public class DepartmentPublicationAdminController {
     private final ObjectReader caseRightReader;
     private final ObjectReader caseBodyReader;
     private final ObjectReader caseFinalReader;
+    private final ObjectReader casePreparationReader;
 
     public DepartmentPublicationAdminController(DepartmentPublicationAuthority authority, ObjectMapper mapper) {
         this.authority = authority;
         this.caseRightReader = strictReader(mapper, CaseRightRequest.class);
         this.caseBodyReader = strictReader(mapper, CaseBodyRightRequest.class);
         this.caseFinalReader = strictReader(mapper, CaseFinalRequest.class);
+        this.casePreparationReader = strictReader(mapper, CasePreparationRequest.class);
     }
 
     private static ObjectReader strictReader(ObjectMapper mapper, Class<?> type) {
@@ -111,6 +115,17 @@ public class DepartmentPublicationAdminController {
                     .body(ApiResponse.ok(authority.approveCaseFinal(accountId, caseFinalReader.readValue(raw))));
         } catch (java.io.IOException malformed) {
             throw CampaignDomainException.invalid("invalid trade case final review request");
+        }
+    }
+
+    @PostMapping("/trade-cases/preparation")
+    public ResponseEntity<ApiResponse<CasePreparationReceipt>> prepareTradeCase(
+            @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
+        try {
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                    .body(ApiResponse.ok(authority.prepareCasePublication(accountId, casePreparationReader.readValue(raw))));
+        } catch (java.io.IOException malformed) {
+            throw CampaignDomainException.invalid("invalid trade case preparation request");
         }
     }
 

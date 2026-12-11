@@ -216,3 +216,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 - `POST /trade-case-final`：提交 `{expectedBindingVersion,requestId,target,bodyRightId,imageRightId,confirmDeidentifiedCombination:true}`。同账号独立授权员看过当前确切组合后显式确认；草稿经办人不能自审。只在当前内部去识别确认、固定正文、精确预览和独立两项用权均有效时落唯一终审记录。合法同请求返回同一 `decisionId`；撤回、正文或图片过期、换版、错账号、编号冲突均不重新批准。不会查当前房价或普通下架状态。
 
 `APPROVED_INTERNAL` 仍是 `publishable=false`。纯文字审批不继承，不允许导入原件或自带正文，证据引用不等于外部许可已由系统鉴真。真实发布入口与接收外部授权变更的渠道尚未接入；没有发布任务，也未调用任何渠道。
+
+### 成交案例：发布准备复查（仅校验，不派发）
+
+`POST /marketing/publication/channels/{accountId}/trade-cases/preparation` 提交 `{expectedBindingVersion,decisionId,target:{draftId,packetId,revision,previewSha256}}`。只允许持有当前渠道发布资格的原经办人；终审必须绑定同一账号、现行绑定和确切图文、同一成交事实。两份权利 ID 只从终审记录读取，申请方不能替换。
+
+`PREPARATION_VERIFIED` 只是本次事务内复查回执，始终 `publishable=false`，不创建计划、发布任务或发帖请求。缺审批、旧版、错账号、权限撤回或正文/逐图许可到期均不放行；补新权利必须重新终审。首发、扫码恢复和重发仍未接入案例。

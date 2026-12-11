@@ -224,7 +224,7 @@ public class DepartmentPublicationAuthority {
                 rs.getLong(5), rs.getString(6), rs.getLong(7), rs.getString(8), rs.getLong(9), rs.getTimestamp(10) != null), rightId);
         if (!previous.isEmpty()) {
             var old = previous.get(0);
-            if (!old.matches(proof) || old.reviewer() != proof.reviewer()
+            if (!old.matches(proof.channel(), subject) || old.reviewer() != proof.reviewer()
                     || !old.evidence().equals(request.evidenceRef()) || old.expires() != request.expiresAtEpochSecond()) throw stale();
             requirePermission(Operation.RIGHTS_REVIEW);
             return new CaseRightReceipt(rightId, old.revoked() ? "RIGHT_REVOKED"
@@ -265,18 +265,7 @@ public class DepartmentPublicationAuthority {
         var proof = lockCaseForReviewer(accountId, request.expectedBindingVersion(), request.requestId(), request.target());
         var subject = proof.subject();
         // 审的必须是本次完整图文；既不借用纯文案旧审，也不因重试跳过当前用权。
-        findScopedRight(proof.channel(), caseUse(subject), request.imageRightId());
-        // 老的逐图回执没有独立有效期，不能用于终审，也不能用原申请号补写有效期。
-        Long imageExpires = lockCaseImageExpiry(request.imageRightId());
-        var right = jdbc.query("""
-                SELECT account_id,binding_version,owner_user_id,draft_id,revision,body_hash,reviewer_user_id,evidence_ref,
-                       expires_epoch,revoked_at FROM marketing_case_body_right WHERE right_id=? FOR UPDATE
-                """, (rs, n) -> new BodyRight(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
-                rs.getLong(5), rs.getString(6), rs.getLong(7), rs.getString(8), rs.getLong(9), rs.getTimestamp(10) != null),
-                request.bodyRightId());
-        long now = Instant.now().getEpochSecond();
-        if (imageExpires == null || imageExpires <= now || right.isEmpty() || !right.get(0).matches(proof)
-                || right.get(0).revoked() || right.get(0).expires() <= now) throw forbidden();
+        requireCurrentCaseRights(proof.channel(), subject, request.bodyRightId(), request.imageRightId());
         String decisionId = caseRequestId("final", accountId, proof.reviewer(), request.requestId());
         var previous = jdbc.query("""
                 SELECT account_id,binding_version,reviewer_user_id,frozen_hash,body_right_id,image_right_id
@@ -302,6 +291,68 @@ public class DepartmentPublicationAuthority {
         } else if (!expected.equals(previous.get(0))) throw stale();
         requirePermission(Operation.RIGHTS_REVIEW);
         return new CaseFinalReceipt(decisionId, "APPROVED_INTERNAL", false);
+    }
+
+    @Transactional
+    public CasePreparationReceipt prepareCasePublication(long accountId, CasePreparationRequest request) {
+        if (request == null) throw invalid();
+        validateCaseTarget(request.target());
+        positive(request.expectedBindingVersion());
+        uuid(request.decisionId());
+        Channel channel = requireLockedGrant(accountId, Operation.PUBLISH);
+        if (channel.version() != request.expectedBindingVersion()) throw stale();
+        var target = request.target();
+        var subject = caseSubjects.lock(target.draftId(), target.packetId(), target.revision(), target.previewSha256());
+        if (subject == null || subject.owner() != actor()) throw forbidden();
+
+        // 用权编号只从旧终审读取；客户端不能借别稿回执或换入其他权利。
+        var stored = readCasePreparationProof(request.decisionId(), false);
+        if (stored == null || !stored.matches(channel, subject, target)) throw forbidden();
+        requireCurrentCaseRights(channel, subject, stored.bodyRightId(), stored.imageRightId());
+        // 先锁用权再锁终审行，与批准时锁顺序一致；准备结果不是可复用的发送许可。
+        if (!stored.equals(readCasePreparationProof(request.decisionId(), true))) throw forbidden();
+        requirePermission(Operation.PUBLISH);
+        return new CasePreparationReceipt(request.decisionId(), "PREPARATION_VERIFIED", false);
+    }
+
+    private CasePreparationProof readCasePreparationProof(String decisionId, boolean lock) {
+        return jdbc.query("""
+                SELECT account_id,binding_version,owner_user_id,reviewer_user_id,draft_id,packet_id,revision,
+                       preview_hash,body_hash,frozen_hash,basis_ref,body_right_id,image_right_id
+                FROM marketing_case_final_approval WHERE decision_id=?
+                """ + (lock ? " FOR UPDATE" : ""), rs -> rs.next()
+                ? new CasePreparationProof(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4),
+                        rs.getString(5), rs.getString(6), rs.getLong(7), rs.getString(8), rs.getString(9),
+                        rs.getString(10), rs.getString(11), rs.getString(12), rs.getString(13))
+                : null, decisionId);
+    }
+
+    private void requireCurrentCaseRights(Channel channel, TradeCaseImageRightSubject.Subject subject,
+                                          String bodyRightId, String imageRightId) {
+        findScopedRight(channel, caseUse(subject), imageRightId);
+        // 老的逐图回执没有独立有效期，不能用于终审，也不能用原申请号补写有效期。
+        Long imageExpires = lockCaseImageExpiry(imageRightId);
+        var right = jdbc.query("""
+                SELECT account_id,binding_version,owner_user_id,draft_id,revision,body_hash,reviewer_user_id,evidence_ref,
+                       expires_epoch,revoked_at FROM marketing_case_body_right WHERE right_id=? FOR UPDATE
+                """, (rs, n) -> new BodyRight(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
+                rs.getLong(5), rs.getString(6), rs.getLong(7), rs.getString(8), rs.getLong(9), rs.getTimestamp(10) != null),
+                bodyRightId);
+        long now = Instant.now().getEpochSecond();
+        if (imageExpires == null || imageExpires <= now || right.isEmpty() || !right.get(0).matches(channel, subject)
+                || right.get(0).revoked() || right.get(0).expires() <= now) throw forbidden();
+    }
+
+    private record CasePreparationProof(long accountId, long binding, long owner, long reviewer, String draft,
+                                        String packet, long revision, String previewHash, String bodyHash,
+                                        String frozenHash, String basis, String bodyRightId, String imageRightId) {
+        boolean matches(Channel channel, TradeCaseImageRightSubject.Subject subject, CaseImageTarget target) {
+            return accountId == channel.accountId() && binding == channel.version() && owner == subject.owner()
+                    && reviewer > 0 && reviewer != owner && draft.equals(subject.draftId()) && packet.equals(target.packetId())
+                    && revision == subject.revision() && previewHash.equals(target.previewSha256())
+                    && bodyHash.equals(subject.bodyHash()) && frozenHash.equals(subject.frozenHash())
+                    && basis.equals(subject.basisRef());
+        }
     }
 
     private CaseReviewProof lockCaseForReviewer(long accountId, long bindingVersion, String requestId, CaseImageTarget target) {
@@ -339,9 +390,8 @@ public class DepartmentPublicationAuthority {
 
     private record BodyRight(long account, long binding, long owner, String draft, long revision, String bodyHash,
                              long reviewer, String evidence, long expires, boolean revoked) {
-        boolean matches(CaseReviewProof proof) {
-            var subject = proof.subject();
-            return account == proof.channel().accountId() && binding == proof.channel().version()
+        boolean matches(Channel channel, TradeCaseImageRightSubject.Subject subject) {
+            return account == channel.accountId() && binding == channel.version()
                     && owner == subject.owner() && draft.equals(subject.draftId()) && revision == subject.revision()
                     && bodyHash.equals(subject.bodyHash());
         }
@@ -848,6 +898,8 @@ public class DepartmentPublicationAuthority {
     public record CaseFinalRequest(long expectedBindingVersion, String requestId, CaseImageTarget target,
                                    String bodyRightId, String imageRightId, Boolean confirmDeidentifiedCombination) { }
     public record CaseFinalReceipt(String decisionId, String status, boolean publishable) { }
+    public record CasePreparationRequest(long expectedBindingVersion, String decisionId, CaseImageTarget target) { }
+    public record CasePreparationReceipt(String decisionId, String status, boolean publishable) { }
     public record CaseRightReceipt(String rightId, String status, boolean publishable) { }
 
     record LossChannel(Channel channel, String platform) { }
