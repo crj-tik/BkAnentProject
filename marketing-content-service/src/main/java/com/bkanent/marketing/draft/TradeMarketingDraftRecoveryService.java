@@ -58,6 +58,69 @@ public class TradeMarketingDraftRecoveryService {
         }
     }
 
+    public OpenDraftInventory openDraftInventory(String after, int limit) {
+        long actor = requireInventoryActor();
+        if (limit < 1 || limit > 50 || after != null && !after.matches("mtd-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        try {
+            // 只按稿头盘点，每稿一行。旧审核和旧退回保留历史，不成为新修订的待办。
+            var rows = jdbc.query("""
+                    SELECT draft_id,revision,draft_state FROM (
+                      SELECT d.draft_id,v.revision,
+                        CASE
+                          WHEN r.review_id IS NULL AND p.packet_id IS NULL THEN 'UNSUBMITTED'
+                          WHEN r.review_id IS NOT NULL AND p.packet_id IS NOT NULL THEN 'SOURCE_RECHECK_REQUIRED'
+                          WHEN r.review_id IS NOT NULL AND (r.content_digest<>v.content_digest
+                              OR r.source_system<>v.source_system OR r.source_id<>v.source_id
+                              OR r.marketing_use<>v.marketing_use OR r.listing_version<>v.listing_version
+                              OR r.basis_ref<>v.basis_ref) THEN 'SOURCE_RECHECK_REQUIRED'
+                          WHEN p.packet_id IS NOT NULL AND (current_image.packet_id IS NULL OR
+                              (f.finding_id IS NOT NULL AND cf.confirmation_id IS NOT NULL) OR (cf.confirmation_id IS NOT NULL
+                                AND cf.preview_hash<>p.preview_hash))
+                              THEN 'SOURCE_RECHECK_REQUIRED'
+                          WHEN f.finding_id IS NOT NULL OR x.outcome='REQUEST_CHANGES' THEN 'CHANGES_REQUESTED'
+                          WHEN cf.confirmation_id IS NOT NULL OR x.outcome='APPROVE_INTERNAL' THEN 'INTERNALLY_CLOSED'
+                          ELSE 'PENDING_REVIEW'
+                        END AS draft_state
+                      FROM marketing_trade_draft d
+                      JOIN marketing_trade_draft_revision v ON v.draft_id=d.draft_id AND v.actor_user_id=d.actor_user_id
+                                                            AND v.revision=d.current_revision
+                      LEFT JOIN marketing_trade_draft_review r ON r.draft_id=d.draft_id AND r.actor_user_id=d.actor_user_id
+                                                               AND r.revision=v.revision
+                      LEFT JOIN marketing_trade_draft_decision x ON x.review_id=r.review_id AND x.actor_user_id=d.actor_user_id
+                      LEFT JOIN marketing_trade_image_review_packet p ON p.draft_id=d.draft_id AND p.actor_user_id=d.actor_user_id
+                                                                      AND p.revision=v.revision
+                      LEFT JOIN marketing_trade_image_finding f ON f.packet_id=p.packet_id AND f.actor_user_id=d.actor_user_id
+                      LEFT JOIN marketing_trade_image_internal_confirmation cf ON cf.packet_id=p.packet_id
+                            AND cf.actor_user_id=d.actor_user_id
+                      LEFT JOIN (
+                        SELECT p.packet_id
+                    """ + TradeMarketingImageFindingService.CURRENT_IMAGE + """
+                      ) current_image ON current_image.packet_id=p.packet_id
+                      WHERE d.actor_user_id=? AND d.draft_id>?
+                    ) draft_inventory
+                    WHERE draft_state<>'INTERNALLY_CLOSED'
+                    ORDER BY draft_id
+                    LIMIT ?
+                    """, (row, n) -> new OpenDraftItem(row.getString(1), row.getLong(2), "TRADE_MARKETING_DRAFT",
+                    row.getString(3)), actor, actor, after == null ? "" : after, limit + 1);
+            if (requireInventoryActor() != actor) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            // 版本不一致仍保留待核对项。盘点不判定放行资格，不接替逐条查房或审批。
+            boolean hasMore = rows.size() > limit;
+            return new OpenDraftInventory("OWNED_TRADE_DRAFTS_CURRENT_VIEW",
+                    List.copyOf(rows.subList(0, Math.min(limit, rows.size()))),
+                    hasMore ? rows.get(limit - 1).draftId() : null, hasMore);
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    public record OpenDraftItem(String draftId, long revision, String kind, String state) { }
+
+    public record OpenDraftInventory(String scope, List<OpenDraftItem> items,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String nextAfter, boolean hasMore) { }
+
     private static long requireInventoryActor() {
         AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
         return TradeMarketingDraftService.actor();

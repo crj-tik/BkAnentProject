@@ -38,7 +38,7 @@ public class TradeMarketingImageFindingService {
               ON p.packet_id=c.packet_id AND p.actor_user_id=c.actor_user_id AND p.preview_hash=c.preview_hash
             WHERE c.actor_user_id=?
             """;
-    static final String PENDING_IMAGE = """
+    static final String CURRENT_IMAGE = """
             FROM marketing_trade_image_review_packet p
             JOIN marketing_trade_draft d
               ON d.draft_id=p.draft_id AND d.actor_user_id=p.actor_user_id AND d.current_revision=p.revision
@@ -58,6 +58,8 @@ public class TradeMarketingImageFindingService {
                 WHERE s.image_uuid=c.image_uuid AND s.image_revision=c.image_revision AND s.image_hash=c.image_hash
                   AND b.owner_user_id=p.actor_user_id AND CONCAT('',b.listing_id)=v.source_id
                   AND b.draft_content_id IS NULL AND b.draft_revision_no IS NULL AND b.draft_content_hash IS NULL)
+            """;
+    static final String PENDING_IMAGE = CURRENT_IMAGE + """
               AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_finding f WHERE f.packet_id=p.packet_id)
               AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_internal_confirmation cf WHERE cf.packet_id=p.packet_id)
             """;

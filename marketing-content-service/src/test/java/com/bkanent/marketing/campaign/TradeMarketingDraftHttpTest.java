@@ -1382,9 +1382,96 @@ class TradeMarketingDraftHttpTest {
     }
 
     @Test
+    void openDraftInventoryKeepsAuthoringAndReturnsWithoutRecountingSupersededRevisions() throws Exception {
+        var unsent = saved(post(body("open-unsent", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var reviewing = saved(post(body("open-reviewing", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        queued(reviewing, "open-submit", "42");
+        var textReturned = saved(post(body("open-text-returned", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var returnedText = queued(textReturned, "open-text-submit", "42");
+        saved(decide(textReturned.path("draftId").asText(), decisionBody("open-text-return", returnedText,
+                "REQUEST_CHANGES"), "42", REVIEW_OPS));
+        var closed = saved(post(body("open-approved", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var approved = queued(closed, "open-submit-approved", "42");
+        saved(decide(closed.path("draftId").asText(), decisionBody("open-approve", approved,
+                "APPROVE_INTERNAL"), "42", REVIEW_OPS));
+        var graphicPending = queuePacket("open-image-pending");
+        var graphicReturned = queuePacket("open-image-returned");
+        var finding = recordFinding(graphicReturned, "open-image-finding");
+        var graphicConfirmed = queuePacket("open-image-confirmed");
+        saved(signed(HttpMethod.POST, findingPath(graphicConfirmed) + "/internal-confirmation",
+                internalInput("open-internal", graphicConfirmed), "42", REVIEW_OPS));
+        var staleImage = queuePacket("open-image-stale");
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?",
+                staleImage.path("imageUuid").asText());
+        var foreign = saved(post(body("open-foreign", null, 0, "SHOWCASE", "listing-v5"), "43", OPS));
+
+        clearInvocations(listings);
+        var first = saved(openDrafts("42", REVIEW_OPS, null, 2));
+        assertEquals("OWNED_TRADE_DRAFTS_CURRENT_VIEW", first.path("scope").asText());
+        assertTrue(first.path("hasMore").asBoolean());
+        var all = new java.util.ArrayList<JsonNode>();
+        JsonNode page = first;
+        for (int pages = 0; pages < 6; pages++) {
+            page.path("items").forEach(all::add);
+            if (!page.path("hasMore").asBoolean()) break;
+            page = saved(openDrafts("42", REVIEW_OPS, page.path("nextAfter").asText(), 2));
+        }
+        assertFalse(page.path("hasMore").asBoolean());
+        assertFalse(page.has("nextAfter"));
+        assertEquals(6, all.size());
+        var states = new java.util.HashMap<String, String>();
+        for (var row : all) {
+            var fields = new java.util.HashSet<String>();
+            row.fieldNames().forEachRemaining(fields::add);
+            assertEquals(Set.of("draftId", "revision", "kind", "state"), fields);
+            assertEquals(1, row.path("revision").intValue());
+            assertEquals("TRADE_MARKETING_DRAFT", row.path("kind").asText());
+            assertNull(states.put(row.path("draftId").asText(), row.path("state").asText()));
+        }
+        assertEquals(Map.of(unsent.path("draftId").asText(), "UNSUBMITTED",
+                reviewing.path("draftId").asText(), "PENDING_REVIEW",
+                textReturned.path("draftId").asText(), "CHANGES_REQUESTED",
+                graphicPending.path("draftId").asText(), "PENDING_REVIEW",
+                graphicReturned.path("draftId").asText(), "CHANGES_REQUESTED",
+                staleImage.path("draftId").asText(), "SOURCE_RECHECK_REQUIRED"), states);
+        assertEquals(first, saved(openDrafts("42", REVIEW_OPS, null, 2)));
+        assertEquals(foreign.path("draftId"), saved(openDrafts("43", REVIEW_OPS, null, 50)).at("/items/0/draftId"));
+        mvc.perform(openDrafts("42", OPS, null, 1)).andExpect(status().isForbidden());
+        mvc.perform(openDrafts("42", REVIEW_OPS, "mtr-123", 1)).andExpect(status().isBadRequest());
+        mvc.perform(openDrafts("42", REVIEW_OPS, null, 51)).andExpect(status().isBadRequest());
+        assertEquals(3, count("marketing_trade_draft_review"));
+        assertEquals(2, count("marketing_trade_draft_decision"));
+        assertEquals(4, count("marketing_trade_image_review_packet"));
+        assertEquals(1, count("marketing_trade_image_finding"));
+        assertEquals(1, count("marketing_trade_image_internal_confirmation"));
+        verify(listings, never()).checkMarketingCandidate(any(), any());
+
+        var corrected = saved(signed(HttpMethod.POST, findingPath(graphicReturned) + "/revisions",
+                correctionBody("open-correct-image", finding.path("findingId").asText()), "42", OPS));
+        var textCorrected = saved(post(body("open-correct-text", textReturned.path("draftId").asText(), 1,
+                "SHOWCASE", "listing-v5"), "42", OPS));
+        var after = saved(openDrafts("42", REVIEW_OPS, null, 50)).path("items");
+        assertEquals(6, after.size());
+        for (var active : List.of(corrected, textCorrected)) {
+            var matches = after.valueStream().filter(row -> row.path("draftId").equals(active.path("draftId"))).toList();
+            assertEquals(1, matches.size());
+            assertEquals(2, matches.get(0).path("revision").intValue());
+            assertEquals("UNSUBMITTED", matches.get(0).path("state").asText());
+        }
+    }
+
+    private MockHttpServletRequestBuilder openDrafts(String actor, List<String> operations, String after, int limit) {
+        return signed(HttpMethod.GET, PATH + "/handoff-inventory/open-drafts", "", actor, operations,
+                "limit=" + limit + (after == null ? "" : "&after=" + after));
+    }
+
+    @Test
     void unavailableInventoryCannotLookLikeNoOpenWork() throws Exception {
         jdbc.execute("ALTER TABLE marketing_trade_image_finding RENAME TO unavailable_trade_image_findings");
         mvc.perform(pendingInventory("42", REVIEW_OPS, null, 20)).andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items").doesNotExist());
+        mvc.perform(openDrafts("42", REVIEW_OPS, null, 20)).andExpect(status().isServiceUnavailable())
                 .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.data.items").doesNotExist());
     }
@@ -2635,6 +2722,15 @@ class TradeMarketingDraftHttpTest {
             var showcaseReview = convertedReview;
             var waitingDraft = saved(post(newTradeRequest("live-unsubmitted-showcase", null, 0, showcase), "123", OPS));
             String waitingId = waitingDraft.path("draftId").asText();
+            if (gateway != null) {
+                var inventory = gateway.ok("GET", PATH + "/handoff-inventory/open-drafts?limit=20", "", "owner-review");
+                var rows = inventory.path("items").valueStream().collect(java.util.stream.Collectors.toMap(
+                        row -> row.path("draftId").asText(), row -> row.path("state").asText()));
+                assertEquals(Map.of(waitingId, "UNSUBMITTED", showcaseTextId, "PENDING_REVIEW", id, "CHANGES_REQUESTED"), rows);
+                gateway.expect("GET", PATH + "/handoff-inventory/open-drafts", "", "owner", 403);
+                gateway.expect("GET", PATH + "/handoff-inventory/open-drafts", "", "other-broker", 403);
+                System.out.println("TRADE_OPEN_DRAFT_INVENTORY_GATEWAY_OK");
+            }
             var checkedShowcase = saved(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
                     exactJson(showcase).toString(), "123", OPS));
             assertEquals(exactJson(showcase), exactJson(checkedShowcase));

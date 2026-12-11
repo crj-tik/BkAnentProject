@@ -104,6 +104,13 @@ public class TradeMarketingDraftController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(drafts.readReview(id, revision)));
     }
 
+    @GetMapping("/handoff-inventory/open-drafts")
+    public ResponseEntity<ApiResponse<TradeMarketingDraftRecoveryService.OpenDraftInventory>> openDraftInventory(
+            @RequestParam(name = "after", required = false) String after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(recovery.openDraftInventory(after, limit)));
+    }
+
     @GetMapping("/handoff-inventory/pending-reviews")
     public ResponseEntity<ApiResponse<TradeMarketingDraftRecoveryService.PendingInventoryPage>> pendingInventory(
             @RequestParam(name = "after", required = false) String after,
