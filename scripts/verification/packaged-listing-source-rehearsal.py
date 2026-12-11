@@ -183,6 +183,15 @@ print("REAL_LISTING_FOR_SALE_SOURCE_OK", ident, "row_versions=0/1/2", "old=" + o
 
 sale_origin = save(request, owner, foreign, new["listingRef"], sys.argv[10]) if live_sale else None
 
+appointment_flag = pathlib.Path(sys.argv[4]).with_name("appointment-enabled")
+if appointment_flag.is_file():
+    from packaged_case_appointment_probe import CaseAppointmentProbe
+    appointment = CaseAppointmentProbe(request, owner, ident, new["listingVersion"],
+                                       pathlib.Path(sys.argv[4]).with_name("appointment-result.json"))
+    appointment.open_appointments()
+else:
+    appointment = None
+
 # 只验证本人房源 v2 的协作邀请和当前参与人，不把邀请回执当成双方确认。
 buyer = login("pilot-buyer")
 invite_path = path + "/signing/collaborations"
@@ -196,6 +205,8 @@ assert inv["status"] == "AWAITING_CONFIRMATIONS" and str(inv["listingVersion"]) 
 assert request("POST", invite_path, war, owner) == inv
 inv_path = invite_path + "/" + inv["collaborationId"]
 assert request("GET", inv_path, token=buyer) == inv
+if appointment:
+    appointment.reject_other_party(buyer)
 assert request("GET", inv_path, token=owner) == inv
 request("GET", inv_path, token=foreign, expected=403)
 print("PACKAGED_REAL_SIGNING_INVITE_OK", inv["collaborationId"], "listing=" + ident, inv["status"], flush=True)
@@ -234,6 +245,7 @@ if len(sys.argv) > 11:
     assert verify_identity(70002, edited["name"], buyer, 2) == new_proof
     pathlib.Path(sys.argv[11]).write_text(json.dumps({
         "collaborationId": inv["collaborationId"], "seller": seller_proof["attestationId"],
+        "expectedProfileCount": 3 if appointment else 2,
         "buyerBefore": buyer_proof["attestationId"], "buyerAfter": new_proof["attestationId"]}))
     print("PACKAGED_NATIVE_CUSTOMER_IDENTITY_CHANGED_OK", flush=True)
 request("POST", buyer_path, buyer_cmd, owner, 403)
@@ -253,6 +265,8 @@ confirmed = request("POST", inv_path + "/registration", declaration, owner)
 assert confirmed["originalStatus"] == "PENDING_REVIEW"
 assert request("POST", inv_path + "/registration", declaration, owner) == confirmed
 print("PACKAGED_REAL_DUAL_REGISTRATION_OK", confirmed["signingId"], confirmed["holdId"], flush=True)
+if appointment:
+    appointment.pending()
 
 sign_reviewer, transfer_reviewer = map(login, ("pilot-sign-review", "pilot-transfer-review"))
 reg = path + "/signing/registrations/" + confirmed["signingId"]
@@ -268,6 +282,8 @@ show, = request("POST", market_path, {"marketingUse": "SHOWCASE"}, owner)["items
 assert show["listingRef"] == new["listingRef"] and show["basisRef"].startswith("signing-approval:")
 assert not request("POST", market_path, {"marketingUse": "COMPLETED_CASE"}, owner)["items"]
 print("PACKAGED_REAL_SIGNING_APPROVAL_OK", approval["approvalId"], flush=True)
+if appointment:
+    appointment.blocked("approved")
 def submit_evidence(rev, key, reason):
     return request("POST", reg + "/transfer-submissions", {"requestId": key, "approvalId": approval["approvalId"],
         "holdId": approval["holdId"], "expectedRegistrationRevision": approval["registrationRevision"],
@@ -302,6 +318,10 @@ assert evidence(request("POST", market_path + "/check", {"listingRef": case["lis
     owner)) == evidence(case)
 assert not request("POST", market_path, {"marketingUse": "COMPLETED_CASE"}, foreign)["items"]
 print("PACKAGED_REAL_COMPLETED_CASE_OK", complete["completionId"], "listing=" + ident, case["listingVersion"], flush=True)
+if appointment:
+    appointment.blocked("completed")
+    appointment.record()
+
 
 # 成交草稿直接保存只用真实 Listing 从本案返回的确切依据，不伪造在售稿来路或终审。
 draft_path = "/marketing/drafts/v2/trade"

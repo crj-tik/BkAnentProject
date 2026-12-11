@@ -1,6 +1,13 @@
 package com.bkanent.customer.service;
 
 import com.bkanent.common.a2a.VerifiedDomainAuthorization;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzDeadlines;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.rag.ListingDirectInquiryVerifyRequest;
+import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagContextAuthorizedListingInquiryVerifyRequest;
@@ -70,6 +77,9 @@ public class ListingInquiryVerifyClient {
         String operation = verified.context().allowedOperations().contains("listing.read.all")
                 ? "listing.read.all" : "listing.read";
         VerifiedDomainAuthorization.requirePermission(operation);
+        if (verified.context().runId() == null && verified.context().sessionId() == null) {
+            return verifyDirect(listingId);
+        }
         String requestId = UUID.randomUUID().toString();
         RagContextAuthorizedListingInquiryVerifyRequest request = new RagContextAuthorizedListingInquiryVerifyRequest(
                 1, new RagListingInquiryVerifyRequest(1, requestId, listingId),
@@ -98,4 +108,43 @@ public class ListingInquiryVerifyClient {
         }
         return response;
     }
+    private ListingInquiryVerifyResponse verifyDirect(long listingId) {
+        var auth = AuthzRequestScope.requireCurrent();
+        var context = auth.context();
+        if (!CALLER_SERVICE.equals(context.audience()) || context.runId() != null || context.sessionId() != null) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("customer.inquiry.write.all")
+                ? "customer.inquiry.write.all" : "customer.inquiry.write.own");
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all") ? "listing.read.all" : "listing.read");
+        // 普通 HTTP 只转发实际入口凭据及精确房源；保留旧 Agent 运行合约原样。
+        var input = new ListingDirectInquiryVerifyRequest(ListingDirectInquiryVerifyRequest.VERSION,
+                UUID.randomUUID().toString(), listingId, AuthzCanonicalHash.signedResponseHash(auth));
+        long now = Instant.now().getEpochSecond();
+        long expires = Math.min(now + 15, AuthzDeadlines.effectiveDeadline(context, auth.snapshot(), auth.freshness()) - 1);
+        if (expires <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, LISTING_SERVICE, CALLER_SERVICE,
+                RagOperation.READ, input.requestId(), RagCanonicalHash.requestHash(input), RagActorMode.USER,
+                context.actorId(), now, expires, null, null), secret.getBytes(StandardCharsets.UTF_8));
+        try {
+            var response = listings.verifyDirectInquiry(input, envelope, auth);
+            if (response == null || !input.requestId().equals(response.requestId())
+                    || (ListingInquiryVerifyResponse.ACCESSIBLE.equals(response.result())
+                        && !Long.valueOf(listingId).equals(response.listingId()))) {
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
+            return response;
+        } catch (RagException failure) {
+            throw new AuthzException(switch (failure.code()) {
+                case FORBIDDEN -> AuthzErrorCode.PERMISSION_DENIED;
+                case AUTHENTICATION_EXPIRED -> AuthzErrorCode.EXPIRED;
+                default -> AuthzErrorCode.AUTHORIZATION_UNAVAILABLE;
+            });
+        } catch (AuthzException failure) {
+            throw failure;
+        } catch (RuntimeException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
 }

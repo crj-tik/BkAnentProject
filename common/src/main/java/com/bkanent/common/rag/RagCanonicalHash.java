@@ -37,7 +37,7 @@ public final class RagCanonicalHash {
             RagListingIndexRequest.class, MemoryRagSearchRequest.class,
             RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
             ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
-            ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class);
+            ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
             RagFusionOptions.class, RagFilter.class, RagValue.class, RagDocument.class, RagIndexEvent.class,
             RagStatusRequest.class, RagInspectRequest.class, RagProvisionRequest.class, RagReplayRequest.class,
@@ -60,6 +60,10 @@ public final class RagCanonicalHash {
     public static String requestHash(Object request) {
         RagContract.require(request != null && REQUESTS.contains(request.getClass()), "request");
         if (request instanceof RagSearchRequest search) request = search.normalized();
+        if (request instanceof ListingDirectInquiryVerifyRequest inquiry) {
+            return hash(encode("rag.listing-direct-inquiry-verify.v1", List.of(inquiry.contractVersion(),
+                    inquiry.requestId(), inquiry.listingId(), inquiry.authorizationEvidenceHash()), false));
+        }
         if (request instanceof ListingSubmissionOwnerVerifyRequest submission) {
             return hash(encode("rag.listing-submission-owner-verify.v2", List.of(submission.contractVersion(),
                     submission.purpose(), submission.requestId(), submission.submissionRequestId(), submission.listingId(),

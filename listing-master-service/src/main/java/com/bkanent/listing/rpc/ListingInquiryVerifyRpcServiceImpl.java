@@ -1,5 +1,8 @@
 package com.bkanent.listing.rpc;
 
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.rag.ListingDirectInquiryVerifyRequest;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagContextAuthorizedListingInquiryVerifyRequest;
 import com.bkanent.common.rag.RagErrorCode;
@@ -59,7 +62,7 @@ public class ListingInquiryVerifyRpcServiceImpl implements ListingInquiryVerifyR
         var principal = identity.verifyAuthorizedInquiryVerifyContext(request, authentication,
                 authorizationProperties.decodedAuthorityPublicKeys());
         String requestId = request.request().requestId();
-        ListingEntity listing = domain.getById(request.request().listingId());
+        ListingEntity listing = domain.findProspectListing(request.request().listingId());
         if (listing == null || !Integer.valueOf(0).equals(listing.getDeleted())
                 || !"ON_SALE".equals(listing.getStatus())
                 || !ListingRagIdentity.canRead(principal, listing)) {
@@ -70,4 +73,23 @@ public class ListingInquiryVerifyRpcServiceImpl implements ListingInquiryVerifyR
         return new ListingInquiryVerifyResponse(requestId, ListingInquiryVerifyResponse.ACCESSIBLE,
                 listing.getId(), listing.getStatus(), String.valueOf(version));
     }
+    @Override
+    public ListingInquiryVerifyResponse verifyDirectInquiry(ListingDirectInquiryVerifyRequest request,
+            RagAuthEnvelope envelope, AuthzResponse authorization) {
+        if (!authorizationProperties.isEnabled()) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        try (var scope = identity.openDirectInquiryScope(request, envelope, authorization,
+                authorizationProperties.decodedAuthorityPublicKeys())) {
+            // 咨询沿用买方在售资格；挂牌历史仍可读，不代表可以新增咨询。
+            var listing = domain.findProspectListing(request.listingId());
+            AuthzRequestScope.requireCurrent();
+            if (listing == null) {
+                return new ListingInquiryVerifyResponse(request.requestId(), ListingInquiryVerifyResponse.NOT_ACCESSIBLE,
+                        null, null, null);
+            }
+            Long version = listing.getVersion();
+            return new ListingInquiryVerifyResponse(request.requestId(), ListingInquiryVerifyResponse.ACCESSIBLE,
+                    listing.getId(), listing.getStatus(), String.valueOf(version == null ? 0L : version));
+        }
+    }
+
 }

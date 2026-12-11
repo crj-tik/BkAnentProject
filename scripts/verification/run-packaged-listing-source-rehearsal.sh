@@ -13,6 +13,8 @@ native_customer=false
 native_auth=false
 native_internal=false
 case_findings="${BK_CASE_FINDINGS_PROBE:-0}"
+appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
+if [[ "$appointment_probe" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 if [[ "$case_findings" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 cold_api=false
 rollback_api=false
@@ -129,6 +131,7 @@ for m in 20261209_listing_signing_revision 20261209_listing_signing_cancellation
       sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB( DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci| DEFAULT CHARSET=utf8mb4)?;/);/' >> "$w/listing.sql"
 done
 openssl rand -base64 32 > "$w/identity-hmac"
+openssl rand -hex 32 > "$w/inquiry-shared"
 marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
@@ -166,6 +169,21 @@ fi
 seed_java=("${java_local[@]}")
 if "$native_auth"; then seed_java=("${java_env[@]}" BK_SALE_AUTH_APP_PW="$auth_app_pw" "$java_bin"); fi
 "${seed_java[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" "${auth_args[@]}" > "$logs/seed.log" 2>&1
+if [[ "$appointment_probe" == 1 ]]; then
+    # 只为隔离的经纪角色赋予已登记的预约、来源核验和咨询权限，不授全量读。
+    sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_role_permission(role_id,permission_code)
+SELECT 13,permission_code FROM auth_permission WHERE permission_code IN
+ ('listing.viewing.appointment.write.own','customer.viewing.appointment.source.own',
+  'customer.temporary-buyer.appointment.source.own','customer.temporary-buyer.verify.own',
+  'customer.inquiry.write.own');
+SQL
+    sale_mysql_root bk_customer <<'SQL'
+INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted)
+VALUES (70003,'CUSTOMER','隔离预约正式买方','00000000003',401,103,0);
+SQL
+fi
+
 schemas=()
 if ! "$native_customer"; then schemas+=(customer); fi
 if ! "$native_listing"; then schemas+=(listing); fi
@@ -238,6 +256,9 @@ boot(){
 }
 cat > "$w/customer.yml" <<YML
 customer:
+  listing-inquiry-verify:
+    key-id: inquiry-rehearsal
+    signing-secret: $(cat "$w/inquiry-shared")
   identity:
     lookup-key-base64: $(cat "$w/identity-hmac")
   profile-verify:
@@ -290,6 +311,9 @@ listing:
   rag:
     dispatcher-enabled: false
     trusted-callers:
+      inquiry-rehearsal:
+        caller-service: customer-service
+        secret: $(cat "$w/inquiry-shared")
       marketing-rehearsal:
         caller-service: marketing-content-service
         secret: $(cat "$w/marketing-shared")
@@ -315,13 +339,30 @@ names(){
         printf '%s\n' "-D$name=dubbo://[::1]:1/$name?check=false&lazy=true"
     done
 }
-mapfile -t unused < <(names A2aBeaconRpcService AuthPermissionRpcService NotificationRpcService ListingMasterRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingComparisonReportVerifyRpcService ListingDirectActualViewingRpcService ListingInquiryVerifyRpcService)
+mapfile -t unused < <(names A2aBeaconRpcService AuthPermissionRpcService NotificationRpcService ListingMasterRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingComparisonReportVerifyRpcService ListingDirectActualViewingRpcService)
+case_appointment_rpcs=()
+inquiry_rpc=com.bkanent.common.rpc.ListingInquiryVerifyRpcService
+if [[ "$appointment_probe" == 1 ]]; then
+    unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor")
+    for service in ListingViewingAppointmentRpcService ListingTemporaryAppointmentRpcService; do
+        endpoint="com.bkanent.common.rpc.$service"
+        case_appointment_rpcs+=("-D$endpoint=dubbo://[::1]:$customerrpc/$endpoint?serialization=fastjson2ctor")
+    done
+    printf 'isolated\n' > "$w/appointment-enabled"
+else
+    unused+=("$(names ListingInquiryVerifyRpcService)")
+fi
 boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}"
 beacon_override=()
 beacon_port=1
 if "$live_sale"; then beacon_port="$authrpc"; fi
 beacon_override=("-Dcom.bkanent.common.rpc.A2aBeaconRpcService=dubbo://[::1]:$beacon_port/com.bkanent.common.rpc.A2aBeaconRpcService?serialization=fastjson2ctor")
-mapfile -t unused < <(names RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService)
+mapfile -t unused < <(names RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService)
+if [[ "$appointment_probe" == 1 ]]; then
+    unused+=("${case_appointment_rpcs[@]}")
+else
+    mapfile -O "${#unused[@]}" -t unused < <(names ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService)
+fi
 name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
 boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" "${beacon_override[@]}" \
   "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor" \
@@ -498,6 +539,9 @@ if "$native_customer"; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedCustomerIdentityLedger.java" "$customerdb" "$listingdb" "$w/customer-result.json" | tee -a "$logs/result.log"
 fi
 "${ledger_java[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" | tee -a "$logs/result.log"
+if [[ "$appointment_probe" == 1 ]]; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedCaseAppointmentLedger.java" "$listingdb" "$customerdb" "$w/appointment-result.json" | tee -a "$logs/result.log"
+fi
 if [[ "$mode" != --source-only ]]; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" | tee -a "$logs/result.log"
 fi

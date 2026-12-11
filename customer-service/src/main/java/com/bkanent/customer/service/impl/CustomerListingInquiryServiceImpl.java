@@ -110,7 +110,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         }
         ListingInquiryVerifyResponse verified = listingInquiryVerifyClient.verify(request.listingId());
         if (verified == null || !ListingInquiryVerifyResponse.ACCESSIBLE.equals(verified.result())) {
-            throw new IllegalArgumentException("房源当前不可咨询: " + request.listingId());
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
         CustomerListingInquiryEntity entity = new CustomerListingInquiryEntity();
         entity.setCustomerId(customerId);

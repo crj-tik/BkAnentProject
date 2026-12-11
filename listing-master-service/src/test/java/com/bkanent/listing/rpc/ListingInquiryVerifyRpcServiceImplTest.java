@@ -1,12 +1,18 @@
 package com.bkanent.listing.rpc;
 
+import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.AuthorizationSnapshot;
 import com.bkanent.common.authz.AuthzFreshness;
 import com.bkanent.common.authz.AuthorizationContext;
 import com.bkanent.common.authz.AuthorizationStatus;
 import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.rag.ListingDirectInquiryVerifyRequest;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
+import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagContextAuthorizedListingInquiryVerifyRequest;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
@@ -102,6 +108,57 @@ class ListingInquiryVerifyRpcServiceImplTest {
     }
 
     @Test
+    void directInquiryUsesProspectReadAndRejectsSwappedOrIncompleteAuthorization() throws Exception {
+        var authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var readWrite = directAuthorization(authority, List.of("customer.inquiry.write.own", "listing.read"));
+        var justRead = directAuthorization(authority, List.of("listing.read"));
+        var domain = mock(ListingDomainService.class);
+        var service = rpc(authority, domain, true);
+        var request = new ListingDirectInquiryVerifyRequest(1, "direct-inquiry-ok", 11L,
+                AuthzCanonicalHash.signedResponseHash(readWrite));
+        var readOnlyRequest = new ListingDirectInquiryVerifyRequest(1, "direct-inquiry-no-write", 11L,
+                AuthzCanonicalHash.signedResponseHash(justRead));
+        assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                () -> service.verifyDirectInquiry(request, directSign(request), justRead)).code());
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                () -> service.verifyDirectInquiry(readOnlyRequest, directSign(readOnlyRequest), justRead)).code());
+        assertFalse(AuthzRequestScope.present());
+        verifyNoInteractions(domain);
+
+        when(domain.findProspectListing(11L)).thenReturn(listing("ON_SALE", 7L), (ListingEntity) null);
+        var available = service.verifyDirectInquiry(request, directSign(request), readWrite);
+        assertEquals(ListingInquiryVerifyResponse.ACCESSIBLE, available.result());
+        assertEquals("7", available.listingVersion());
+        var blocked = service.verifyDirectInquiry(request, directSign(request), readWrite);
+        assertEquals(ListingInquiryVerifyResponse.NOT_ACCESSIBLE, blocked.result());
+        assertNull(blocked.listingId());
+        verify(domain, never()).getById(11L);
+        assertFalse(AuthzRequestScope.present());
+    }
+
+    private AuthzResponse directAuthorization(KeyPair authority, List<String> operations) {
+        long now = Instant.now().getEpochSecond();
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        var identities = Map.of("BROKER", 84L);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("42", 10, 1, false,
+                operations, null, identities, AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
+        String hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext("42", 10, 1, hash, operations,
+                "customer-service", "http-inquiry", null, null, "e".repeat(64), "f".repeat(64), nonce,
+                now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness("42", 10, 1, AuthorizationStatus.ACTIVE,
+                hash, now, now + 30, nonce, AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
+        return new AuthzResponse(snapshot, context, freshness);
+    }
+
+    private RagAuthEnvelope directSign(ListingDirectInquiryVerifyRequest request) {
+        long now = Instant.now().getEpochSecond();
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY_ID, ListingRagIdentity.SERVICE,
+                "customer-service", RagOperation.READ, request.requestId(), RagCanonicalHash.requestHash(request),
+                RagActorMode.USER, "42", now, now + 10, null, null), SECRET.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
     void onSaleListingIsAccessibleWithStatusAndVersion() throws Exception {
         var authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var execution = execution(authority, List.of("listing.read"));
@@ -109,7 +166,7 @@ class ListingInquiryVerifyRpcServiceImplTest {
                 new RagListingInquiryVerifyRequest(1, "inquiry-verify-11", 11L),
                 execution.context(), execution.freshness());
         var domain = mock(ListingDomainService.class);
-        when(domain.getById(11L)).thenReturn(listing("ON_SALE", 7L));
+        when(domain.findProspectListing(11L)).thenReturn(listing("ON_SALE", 7L));
         var response = rpc(authority, domain, true)
                 .verifyInquiryListingContext(request, sign(request, "42"));
         assertEquals(ListingInquiryVerifyResponse.ACCESSIBLE, response.result());
@@ -127,7 +184,7 @@ class ListingInquiryVerifyRpcServiceImplTest {
                 new RagListingInquiryVerifyRequest(1, "inquiry-verify-11", 11L),
                 execution.context(), execution.freshness());
         var domain = mock(ListingDomainService.class);
-        when(domain.getById(11L)).thenReturn(listing("ON_SALE", null));
+        when(domain.findProspectListing(11L)).thenReturn(listing("ON_SALE", null));
         var response = rpc(authority, domain, true)
                 .verifyInquiryListingContext(request, sign(request, "42"));
         assertEquals(ListingInquiryVerifyResponse.ACCESSIBLE, response.result());
@@ -144,20 +201,20 @@ class ListingInquiryVerifyRpcServiceImplTest {
         var domain = mock(ListingDomainService.class);
         var service = rpc(authority, domain, true);
         var offline = listing("OFFLINE", 3L);
-        when(domain.getById(11L)).thenReturn(offline);
+        when(domain.findProspectListing(11L)).thenReturn(offline);
         var offlineResponse = service.verifyInquiryListingContext(request, sign(request, "42"));
         assertEquals(ListingInquiryVerifyResponse.NOT_ACCESSIBLE, offlineResponse.result());
         assertNull(offlineResponse.listingId());
         assertNull(offlineResponse.status());
         assertNull(offlineResponse.listingVersion());
 
-        when(domain.getById(11L)).thenReturn(null);
+        when(domain.findProspectListing(11L)).thenReturn(null);
         assertEquals(ListingInquiryVerifyResponse.NOT_ACCESSIBLE,
                 service.verifyInquiryListingContext(request, sign(request, "42")).result());
 
         var deleted = listing("ON_SALE", 3L);
         deleted.setDeleted(1);
-        when(domain.getById(11L)).thenReturn(deleted);
+        when(domain.findProspectListing(11L)).thenReturn(deleted);
         assertEquals(ListingInquiryVerifyResponse.NOT_ACCESSIBLE,
                 service.verifyInquiryListingContext(request, sign(request, "42")).result());
     }
@@ -193,7 +250,7 @@ class ListingInquiryVerifyRpcServiceImplTest {
                 new RagListingInquiryVerifyRequest(1, "inquiry-verify-11", 11L),
                 execution.context(), execution.freshness());
         var domain = mock(ListingDomainService.class);
-        when(domain.getById(11L)).thenReturn(listing("ON_SALE", 5L));
+        when(domain.findProspectListing(11L)).thenReturn(listing("ON_SALE", 5L));
         var response = rpc(authority, domain, true)
                 .verifyInquiryListingContext(request, sign(request, "42"));
         assertEquals(ListingInquiryVerifyResponse.ACCESSIBLE, response.result());

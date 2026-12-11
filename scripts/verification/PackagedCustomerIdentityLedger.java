@@ -13,7 +13,9 @@ class PackagedCustomerIdentityLedger {
         try (var db = DriverManager.getConnection(args[0], "bk_sale_customer_reader", System.getenv("BK_SALE_CUSTOMER_MYSQL_READ_PW"))) {
             db.setReadOnly(true);
             // 新版本只能凭重新核验产生，历史行单列，不能改写成当前凭据。
-            exact(db, 2, "SELECT COUNT(*) FROM customer_profile");
+            int profiles = evidence.path("expectedProfileCount").asInt(2);
+            if (profiles != 2 && profiles != 3) throw new AssertionError("隔离档案数量无效");
+            exact(db, profiles, "SELECT COUNT(*) FROM customer_profile");
             exact(db, 2, "SELECT COUNT(*) FROM customer_identity_attestation");
             exact(db, 1, "SELECT COUNT(*) FROM customer_identity_attestation_history");
             exact(db, 1, """

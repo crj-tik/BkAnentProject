@@ -388,6 +388,35 @@ public class ListingRagIdentity {
                 "listing.read", "listing.read.all");
     }
 
+    /** 校验普通咨询的原入口签名及两种用途权限，不把它降级为 Agent 或通用房源读取。 */
+    public com.bkanent.common.authz.AuthzRequestScope.Scope openDirectInquiryScope(
+            com.bkanent.common.rag.ListingDirectInquiryVerifyRequest request, RagAuthEnvelope envelope,
+            com.bkanent.common.authz.AuthzResponse authorization, java.util.Map<String, java.security.PublicKey> authorityKeys) {
+        if (request == null || envelope == null || authorization == null || !"customer-service".equals(envelope.callerService())
+                || authorization.context().runId() != null || authorization.context().sessionId() != null) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        }
+        var scope = openAuthorizedOperationScope(request, request.requestId(), request.authorizationEvidenceHash(),
+                envelope, authorization, authorityKeys, "listing.read", "listing.read.all");
+        try {
+            com.bkanent.common.authz.AuthzRequestScope.requireOperation(
+                    com.bkanent.common.authz.AuthzRequestScope.hasOperation("customer.inquiry.write.all")
+                            ? "customer.inquiry.write.all" : "customer.inquiry.write.own");
+            com.bkanent.common.authz.AuthzRequestScope.requireBrokerIdentity();
+            if (envelope.expiresAtEpochSecond() > com.bkanent.common.authz.AuthzDeadlines.effectiveDeadline(
+                    authorization.context(), authorization.snapshot(), authorization.freshness())) {
+                throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+            }
+            return scope;
+        } catch (com.bkanent.common.authz.AuthzException failure) {
+            scope.close();
+            throw toRagException(failure);
+        } catch (RuntimeException failure) {
+            scope.close();
+            throw failure;
+        }
+    }
+
     /** Verifies a Customer inquiry-verify caller bound to an Auth-signed execution context (listing.read range). */
     public AuthRagPrincipal verifyAuthorizedInquiryVerifyContext(
             com.bkanent.common.rag.RagContextAuthorizedListingInquiryVerifyRequest request,

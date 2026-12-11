@@ -140,8 +140,9 @@ class CustomerListingInquiryServiceTest {
 
         try (var ignored = CustomerAuthzScopeFixture.open(false,
                 List.of("customer.inquiry.write.own"), Map.of("BROKER", BROKER_ID))) {
-            assertThrows(IllegalArgumentException.class,
+            var error = assertThrows(com.bkanent.common.authz.AuthzException.class,
                     () -> service().createInquiry(CUSTOMER_ID, request()));
+            assertEquals(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT, error.code());
         }
         verify(inquiries, never()).save(any());
         verify(receipts, never()).insert(anyLong(), any(), any(), any(), any(), any());
