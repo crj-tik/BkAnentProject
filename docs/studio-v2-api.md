@@ -147,6 +147,17 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 回退代码时保留新增 Studio 表及已有用户草稿，恢复原前端/agent/gateway制品；不删除个人工作，不回放命令。新功能关闭后可使用原临时任务入口。KI-110/111已修的事实保持，当前环境状态另行核实。
 
+## 手工在售草稿：保存、刷新、另行送审
+
+走 Gateway 的已认证会话，无须模型产物、Studio 页面或渠道登录。手填的工作稿不是 `/agent/studio/v2/artifact-series` 产物保存，也不是成交案例稿。以下相对路径均以 `/agent/supervisor/marketing-draft-runs` 为前缀：
+
+1. `POST /{runId}/commands`，提交 `{type:"SAVE",sessionId,requestId,listingRef:{sourceSystem:"legacy-local",sourceId},title,body}`。房源取本人当前可用的候选。首次不传 `expectedDraft`；改稿带上已读取的完整 `draft.ref` 作为 `expectedDraft`，继续使用原运行和会话，换一个本次保存的请求号。业务 `data.status=SAVED`、`data.draft.ref={contentId,revision,contentHash}` 才表示保存完成；不产生待办。
+2. 前缀本身加 `?page=1&pageSize=20` 后发 GET在本人工作中找运行；`GET /{runId}` 读当前完整引用。同店也不共享本人稿；读列表、详情和刷新都不送审。断线时同号同请求读原结果，若提示恢复则按原号显式 `RECOVER`，不要另起重复稿。
+3. 确认后另行 `POST /{runId}/commands`，纯文案用 `{type:"SUBMIT",sessionId,requestId,draft:<本次读取的 draft.ref>,selectedAssets:[]}`。这里明确调用 `SUBMIT` 本身就是送审动作，不另外传 `confirmSubmit`。需要图文时显式提交 `SUBMIT_WITH_IMAGES` 和用户实际选定的当前 `selectedAssets:[{assetId,version,contentHash}]`，不能传素材 URL。旧修订或错误摘要会冲突，刷新后让用户重选，不自动重送新版。
+4. 以 `data.status=WAITING_HUMAN` 和 `data.approvalId` 为待办事实。具有审核权限的原经办人从 `GET /agent/studio/v1/marketing-draft-approvals` 查同一待办。重放原送审返回同一回执；HTTP 200 或待办本身不表示批准或发布。
+
+保存和送审需要 `marketing.draft.write.own` 与 `listing.read`，读取审核待办需要 `marketing.draft.review.own`。服务端使用签名本人身份与原会话和版本，不代填代理身份。浏览器如接入，只调用以上 HTTP 接口，不代替用户确认。
+
 ## 将营销 Agent 的本次产物明确保存为在售草稿
 
 先用 `GET /agent/supervisor/workflows/artifacts?taskId=…` 读取本人已完成任务的产物。由经纪人选中一份营销文案、确认在售房源及标题后，再向 `POST /agent/supervisor/marketing-draft-runs/{runId}/commands` 提交：

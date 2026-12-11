@@ -104,7 +104,9 @@ public class SupervisedDraftLocalRehearsalTest {
                 System.out.println("GENERATED_MARKETING_COPY_EXPLICIT_REVIEW_OK");
             }
             if (!journey) {
-                assertThat(processes.log("agent")).contains("SIGNED_DRAFT_APPROVAL_GUARDS_OK");
+                assertThat(processes.log("agent")).contains("SIGNED_DRAFT_APPROVAL_GUARDS_OK",
+                        "SIGNED_MANUAL_DRAFT_REFRESH_AND_SUBMIT_OK");
+                System.out.println("SIGNED_MANUAL_DRAFT_REFRESH_AND_SUBMIT_OK");
                 System.out.println("SIGNED_DRAFT_APPROVAL_GUARDS_OK");
             }
             if (mq) {
@@ -179,6 +181,8 @@ public class SupervisedDraftLocalRehearsalTest {
                             .resolveSibling("20261013_mysql_init_bootstrap.sql"));
                     rehearsal.expiredStudioApprovalCannotRestartTheOriginalTask(Path.of(arguments[3])
                             .resolveSibling("20261013_mysql_init_bootstrap.sql"));
+                    // 该用例保留一个待办用于回读，放在要求待办列表清空的用例之后。
+                    rehearsal.manualStudioSaveRefreshAndSubmitCurrentRevision();
                 }
             } finally {
                 db.shutdown();
@@ -903,6 +907,83 @@ public class SupervisedDraftLocalRehearsalTest {
             assertThat(continued.has("failure")).isFalse();
             assertThat(command(restarted, run, "return", decision)).isEqualTo(returned);
             assertThat(events.stream().noneMatch(event -> event.toString().contains(reason))).isTrue();
+        }
+
+        private void manualStudioSaveRefreshAndSubmitCurrentRevision() throws Exception {
+            String run = "studio-manual-draft";
+            String runPath = LocalStudioWorkflowHttp.DRAFT + "/" + run;
+            String approvals = LocalStudioWorkflowHttp.APPROVALS;
+            var http = new LocalStudioWorkflowHttp(json, coordinator(), null);
+            var input = (ObjectNode) save();
+            input.put("title", "合成手工稿").put("body", "经纪人手填的首版文案");
+            JsonNode first;
+            try (var ignored = authorization.open(run, "manual-save-v1", draftExecutionHash(run, "manual-save-v1", input))) {
+                first = http.draftCommand(run, "manual-save-v1", input);
+            }
+            assertThat(first.path("status").asText()).isEqualTo("SAVED");
+            assertThat(first.at("/draft/ref/revision").asLong()).isEqualTo(1);
+            assertThat(first.has("approvalId")).isFalse();
+
+            // 重开同一耐久任务只能读回保存结果；不带明确送审动作，不产生领域任务或待办。
+            var reopened = new LocalStudioWorkflowHttp(json, coordinator(), null);
+            int afterSave = value(marketing, "verifiedTasks");
+            try (var ignored = authorization.open(run, "manual-refresh", draftExecutionHash(run, "manual-refresh", input))) {
+                assertThat(reopened.read(runPath, 200, true)).isEqualTo(first);
+                assertThat(reopened.read(LocalStudioWorkflowHttp.DRAFT, 200, true).path("items").valueStream()
+                        .filter(row -> run.equals(row.path("runId").asText())).findFirst().orElseThrow()
+                        .path("revision").asLong()).isEqualTo(1);
+                assertThat(reopened.read(approvals, 200, true).path("items").valueStream()
+                        .noneMatch(row -> run.equals(row.path("runId").asText()))).isTrue();
+            }
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(afterSave);
+
+            var edit = input.deepCopy().put("body", "经纪人手填的修订文案");
+            edit.set("expectedDraft", first.at("/draft/ref"));
+            JsonNode second;
+            try (var ignored = authorization.open(run, "manual-save-v2", draftExecutionHash(run, "manual-save-v2", edit))) {
+                second = reopened.draftCommand(run, "manual-save-v2", edit);
+            }
+            assertThat(second.path("status").asText()).isEqualTo("SAVED");
+            assertThat(second.at("/draft/ref/contentId")).isEqualTo(first.at("/draft/ref/contentId"));
+            assertThat(second.at("/draft/ref/revision").asLong()).isEqualTo(2);
+            var foreign = new LocalDraftBoundAuthorization(authority, "43", SESSION,
+                    List.of("marketing.draft.write.own", "marketing.draft.review.own", "listing.read"), Map.of("BROKER", 43L));
+            try (var ignored = foreign.open(run, "manual-foreign-read", draftExecutionHash(run, "manual-foreign-read", edit))) {
+                reopened.read(runPath, 404, true);
+            }
+
+            var oldSubmit = submit(first.path("draft"));
+            int beforeSubmit = value(marketing, "verifiedTasks");
+            try (var ignored = authorization.open(run, "manual-submit-old", draftExecutionHash(run, "manual-submit-old", oldSubmit))) {
+                reopened.expectDraftConflict(run, "manual-submit-old", oldSubmit, "DRAFT_REVISION_CHANGED");
+                assertThat(reopened.read(runPath, 200, true)).isEqualTo(second);
+            }
+            assertThat(store.receipt(run, "manual-submit-old")).isNull();
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(beforeSubmit);
+
+            var submitCurrent = submit(second.path("draft"));
+            String request = "manual-submit-current";
+            String digest = draftExecutionHash(run, request, submitCurrent);
+            JsonNode waiting;
+            try (var ignored = authorization.open(run, request, digest)) {
+                waiting = reopened.draftCommand(run, request, submitCurrent);
+            }
+            assertThat(waiting.path("status").asText()).isEqualTo("WAITING_HUMAN");
+            assertThat(waiting.at("/draft/ref")).isEqualTo(second.at("/draft/ref"));
+            String id = waiting.path("approvalId").textValue();
+            assertThat(id).isNotBlank();
+            var replay = new LocalStudioWorkflowHttp(json, coordinator(), null);
+            int afterSubmit = value(marketing, "verifiedTasks");
+            assertThat(afterSubmit).isGreaterThan(beforeSubmit);
+            try (var ignored = authorization.open(run, request, digest)) {
+                assertThat(replay.read(runPath, 200, true)).isEqualTo(waiting);
+                assertThat(replay.read(approvals, 200, true).path("items").valueStream()
+                        .filter(row -> run.equals(row.path("runId").asText()))
+                        .map(row -> row.path("approvalId").asText()).toList()).containsExactly(id);
+                assertThat(replay.draftCommand(run, request, submitCurrent)).isEqualTo(waiting);
+            }
+            assertThat(value(marketing, "verifiedTasks")).isEqualTo(afterSubmit);
+            System.out.println("SIGNED_MANUAL_DRAFT_REFRESH_AND_SUBMIT_OK");
         }
 
         private JsonNode save() {
