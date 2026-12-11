@@ -423,8 +423,15 @@ class DraftImageLibraryTest {
         var submitted = derivativePut(base + "/requests/source", MEMBER, STORE, application).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString();
         String applicationId = json.readTree(submitted).at("/data/applicationId").textValue();
+        var approve = json.createObjectNode().put("decision", "APPROVE");
+        derivativePut(base + "/" + applicationId + "/decision", OWNER, STORE,
+                approve.deepCopy().putNull("expiresAt")).andExpect(status().isBadRequest());
+        derivativePut(base + "/" + applicationId + "/decision", OWNER, STORE,
+                approve.deepCopy().put("expiresAt", "2090-01-02T00:00:00Z")).andExpect(status().isBadRequest());
+        assertThat(count("marketing_derivative_decision")).isZero();
+        assertThat(count("marketing_derivative_root_grant")).isZero();
         var reply = derivativePut(base + "/" + applicationId + "/decision", OWNER, STORE,
-                json.createObjectNode().put("decision", "APPROVE")).andExpect(status().isOk())
+                approve).andExpect(status().isOk()).andExpect(jsonPath("$.data.grant.expiresAt").doesNotExist())
                 .andReturn().getResponse().getContentAsString();
         String grant = json.readTree(reply).at("/data/grant/grantId").textValue();
 
@@ -448,11 +455,30 @@ class DraftImageLibraryTest {
         save(imagePath, first, edited, OWNER).andExpect(status().isOk());
         publish(imagePath, second, OWNER).andExpect(status().isOk());
         derivativeCreate(drafts, "stale", MEMBER, first, grant, use, one).andExpect(status().isConflict());
+        // 用已持久化的旧时间模拟多年后读取同一许可，授权仍以是否撤回为准。
+        var old = java.sql.Timestamp.from(Instant.parse("2001-01-02T00:00:00Z"));
+        jdbc.update("UPDATE marketing_derivative_application SET requested_at=? WHERE application_id=?", old, applicationId);
+        jdbc.update("UPDATE marketing_derivative_decision SET decided_at=? WHERE application_id=?", old, applicationId);
+        get(base + "/" + applicationId, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.effective").value(true))
+                .andExpect(jsonPath("$.data.outcome.grant.grantId").value(grant));
         byte[] two = png(0x89abcd);
         var v2 = derivativeCreate(drafts, "two", MEMBER, second, grant, use, two).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.sourceImage.version").value(2)).andReturn().getResponse().getContentAsString();
         String id2 = json.readTree(v2).at("/data/image/imageUuid").textValue();
         assertThat(id2).isNotIn(id1, first.imageUuid().toString());
+        assertThat(count("marketing_derivative_application")).isOne();
+        assertThat(count("marketing_derivative_root_grant")).isOne();
+
+        var marketingDrafts = new MarketingDraftJdbcStore(jdbc, json);
+        String marketingDraft = "mwd-" + UUID.randomUUID();
+        String draftHash = "a".repeat(64);
+        marketingDrafts.newDraft(marketingDraft, MEMBER);
+        marketingDrafts.revision(marketingDraft, 1, draftHash, json.createObjectNode(), json.createObjectNode(), Instant.now());
+        // 衍生许可只供创作，未发布私稿不得借共用的选图接口进入营销稿。
+        select(MEMBER, STORE, marketingDraft, draftHash, new ImageRef(UUID.fromString(id2), 1, hash(two)))
+                .andExpect(status().isForbidden());
+        assertThat(count("marketing_draft_image_selection")).isZero();
 
         get(drafts + "/" + id1, MEMBER, STORE).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.sourceImage.version").value(1)).andExpect(header().string("Cache-Control", "no-store"));
@@ -473,7 +499,7 @@ class DraftImageLibraryTest {
         derivativePut(publications + "/" + id1, OWNER, STORE, confirm).andExpect(status().isForbidden());
         derivativePut(publications + "/" + id1, MEMBER, STORE, confirm.deepCopy().put("contentHash", hash(two)))
                 .andExpect(status().isConflict());
-        // The parent has already moved to v2; the immutable v1 source fact still supports this first publication.
+        // 根图已经升为 v2，首次成品仍核对实际采用的历史 v1。
         String publication = derivativePut(publications + "/" + id1, MEMBER, STORE, confirm).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.sourceImage.version").value(1)).andExpect(jsonPath("$.data.status").value("PUBLISHED"))
                 .andReturn().getResponse().getContentAsString();
@@ -494,6 +520,12 @@ class DraftImageLibraryTest {
                 List.of(WRITE), MediaType.IMAGE_PNG, EMPTY).andExpect(status().isNotFound());
         get(drafts + "/" + id1, OWNER, STORE).andExpect(status().isNotFound());
         get(BASE + "/" + id1, MEMBER, STORE).andExpect(status().isNotFound());
+        // 本人仍可选有权读取的原图；衍生站内成品及源作者只读货架不是同一营销授权。
+        select(MEMBER, STORE, marketingDraft, draftHash, second).andExpect(status().isOk());
+        select(MEMBER, STORE, marketingDraft, draftHash, new ImageRef(UUID.fromString(id1), 1, hash(one)))
+                .andExpect(status().isForbidden());
+        assertThat(jdbc.queryForList("SELECT image_uuid FROM marketing_draft_image_selection", String.class))
+                .containsExactly(first.imageUuid().toString());
 
         byte[] privateEdit = png(0x6e3853);
         String editBase = drafts + "/" + id1 + "/edit-requests/";
