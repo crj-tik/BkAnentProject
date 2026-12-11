@@ -15,7 +15,9 @@ class PackagedSavedSaleLedger {
         String listing = target.path("listingId").asText();
         String run = target.path("runId").asText();
         String session = target.path("sessionId").asText();
-        try (var marketing = open(args[1]); var agent = open(args[2]); var memory = open(args[3])) {
+        try (var marketing = open(args[1], "bk_sale_reader", "BK_SALE_MYSQL_READ_PW");
+                var agent = open(args[2], "bk_sale_agent_reader", "BK_SALE_AGENT_MYSQL_READ_PW");
+                var memory = open(args[3], "bk_sale_memory_reader", "BK_SALE_MEMORY_MYSQL_READ_PW")) {
             // 审查真实 SAVE 写出的业务唯一值，不能用 HTTP 200 或预置稿件代替。
             expect(marketing, 1, "SELECT COUNT(*) FROM marketing_workflow_draft");
             expect(marketing, 1, "SELECT COUNT(*) FROM marketing_workflow_draft_revision");
@@ -39,6 +41,7 @@ class PackagedSavedSaleLedger {
                         throw new AssertionError("持久草稿没有绑定同房源的本次真实调价事实");
                 }
             }
+            expect(agent, 1, "SELECT COUNT(*) FROM agent_supervised_draft_workflow");
             expect(agent, 1, """
                     SELECT COUNT(*) FROM agent_supervised_draft_workflow
                     WHERE run_id=? AND actor_id='103' AND session_id=?
@@ -48,15 +51,16 @@ class PackagedSavedSaleLedger {
                     SELECT COUNT(*) FROM agent_supervised_draft_command WHERE run_id=?
                      AND request_id='actual-first-save' AND result_json LIKE ? AND result_json LIKE ?
                     """, run, "%" + draft + "%", "%" + hash + "%");
-            expect(memory, 1, "SELECT COUNT(*) FROM session_shared_memory WHERE session_id=? AND user_id='103'", session);
+            expect(memory, 1, "SELECT COUNT(*) FROM session_shared_memory");
+            expect(memory, 1, "SELECT COUNT(*) FROM session_shared_memory WHERE session_id=? AND user_id='103' AND deleted=0", session);
         }
         System.out.println("PACKAGED_REAL_AGENT_SAVE_LEDGER_OK");
     }
 
-    private static Connection open(String url) throws SQLException {
-        var db = DriverManager.getConnection(url,
-                url.startsWith("jdbc:mysql:") ? "bk_sale_reader" : "sa",
-                url.startsWith("jdbc:mysql:") ? System.getenv("BK_SALE_MYSQL_READ_PW") : "");
+    private static Connection open(String url, String reader, String secretName) throws SQLException {
+        var nativeMysql = url.startsWith("jdbc:mysql:");
+        var db = DriverManager.getConnection(url, nativeMysql ? reader : "sa",
+                nativeMysql ? System.getenv(secretName) : "");
         db.setReadOnly(true);
         return db;
     }

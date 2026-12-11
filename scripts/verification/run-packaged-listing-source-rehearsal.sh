@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mode="${1:---source-only}"
-[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business || "$mode" == --actual-sale-mq-mysql-auth ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business || "$mode" == --actual-sale-mq-mysql-auth || "$mode" == --actual-sale-mq-mysql-full ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
 [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
@@ -11,7 +11,9 @@ native_marketing=false
 native_listing=false
 native_customer=false
 native_auth=false
-if [[ "$mode" == --actual-sale-mq-mysql-auth ]]; then native_auth=true; fi
+native_internal=false
+if [[ "$mode" == --actual-sale-mq-mysql-full ]]; then native_internal=true; fi
+if [[ "$mode" == --actual-sale-mq-mysql-auth ]] || "$native_internal"; then native_auth=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-business ]] || "$native_auth"; then native_customer=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-listing-marketing ]] || "$native_customer"; then native_listing=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-marketing ]] || "$native_listing"; then
@@ -131,7 +133,10 @@ schemas=()
 if ! "$native_customer"; then schemas+=(customer); fi
 if ! "$native_listing"; then schemas+=(listing); fi
 if ! "$native_marketing"; then schemas+=(marketing); fi
-if "$live_sale"; then prepare_live_sale_databases; schemas+=(agent memory); fi
+if "$live_sale" && ! "$native_internal"; then
+    prepare_live_sale_databases
+    schemas+=(agent memory)
+fi
 for service in "${schemas[@]}"; do
     target="${service}db"
     "${java_local[@]}" -cp "$cp" org.h2.tools.RunScript -url "${!target}" -user sa -script "$w/$service.sql" >> "$logs/seed.log" 2>&1
@@ -429,7 +434,8 @@ if "$native_marketing"; then
     restart_sale_mysql >> "$logs/result.log"
     ledger_java=( "${java_env[@]}" BK_SALE_MYSQL_READ_PW="$marketing_read_pw"
         BK_SALE_LISTING_MYSQL_READ_PW="${listing_read_pw:-}" BK_SALE_CUSTOMER_MYSQL_READ_PW="${customer_read_pw:-}"
-        BK_SALE_AUTH_MYSQL_READ_PW="${auth_read_pw:-}" "$java_bin" )
+        BK_SALE_AUTH_MYSQL_READ_PW="${auth_read_pw:-}"
+        BK_SALE_AGENT_MYSQL_READ_PW="${agent_read_pw:-}" BK_SALE_MEMORY_MYSQL_READ_PW="${memory_read_pw:-}" "$java_bin" )
 fi
 if "$live_sale"; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" | tee -a "$logs/result.log"

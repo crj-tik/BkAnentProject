@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 首版主链的营销库以及可选房源、客户库使用原生 MySQL，只启动本轮新建回环实例。
+# 首版主链可按范围使用原生 MySQL，只启动本轮新建回环实例。
 start_sale_mysql() {
     mysql_base="$(realpath "${BK_CUTOVER_MYSQL_BASEDIR:?请提供已验签的 MySQL 目录}")"
     mysql_aio="$(realpath "${BK_CUTOVER_LIBAIO_DIR:?请提供已验签的 libaio 目录}")"
@@ -91,6 +91,28 @@ GRANT SELECT ON bk_auth.* TO 'bk_sale_auth_reader'@'127.0.0.1';
 SQL
         db="jdbc:mysql://127.0.0.1:$mysql_port/bk_auth?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
         printf 'spring:\n  datasource:\n    username: bk_sale_auth_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' "$auth_app_pw" > "$w/auth-db.yaml"
+    fi
+    if "$native_internal"; then
+        local service app_pw read_pw
+        for service in agent memory; do
+            app_pw="$(openssl rand -hex 32)"
+            read_pw="$(openssl rand -hex 32)"
+            # 两个应用和两个读回账号各自只访问本服务库，不借用营销库账号。
+            sale_mysql_root <<SQL
+CREATE USER 'bk_sale_${service}_app'@'127.0.0.1' IDENTIFIED BY '$app_pw';
+CREATE USER 'bk_sale_${service}_reader'@'127.0.0.1' IDENTIFIED BY '$read_pw';
+GRANT SELECT, INSERT, UPDATE, DELETE ON bk_$service.* TO 'bk_sale_${service}_app'@'127.0.0.1';
+GRANT SELECT ON bk_$service.* TO 'bk_sale_${service}_reader'@'127.0.0.1';
+SQL
+            printf -v "${service}_read_pw" '%s' "$read_pw"
+            printf -v "${service}db" 'jdbc:mysql://127.0.0.1:%s/bk_%s?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true' \
+                "$mysql_port" "$service"
+            printf 'spring:\n  datasource:\n    username: bk_sale_%s_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' \
+                "$service" "$app_pw" > "$w/$service-db.yaml"
+        done
+        # 不从测试夹具预建 run、会话或在售稿，均由本次实际调用产生。
+        [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_workflow')" == 0 ]]
+        [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_memory.session_shared_memory')" == 0 ]]
     fi
 }
 

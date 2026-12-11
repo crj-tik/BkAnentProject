@@ -274,3 +274,5 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 `--actual-sale-mq-mysql-auth` 在业务三库之外也让 Auth 使用受管 `bk_auth`。新增的是隔离用合成用户及其专用角色，既有角色或已退休的通用动作不重写、不重新授权。实际 Gateway 登录后，专项审核员先完成终审；全局管理员通过同一个 Gateway 访问 Auth 管理接口并撤销该用户角色（KI-375），原登录会话仍有效但权限版本更新，重放原终审命令也被拒绝。停止应用并重启 MySQL 后，以只读账号核对撤权状态、原事件及审计记录，同房营销仍按队列原键读回。Agent 与 Memory 仍用 H2。
 
 设置 `BK_SALE_MEASURE_AUTH_HEADERS=1` 可用回环转发探针记录管理员和普通经纪撤权请求的头部字节数。探针只保留长度，不保留令牌、签名或正文；默认不开启，默认直连实际 Gateway 到 Auth 的路径不变。Auth 仍拒绝超过 64 KiB 的请求头。
+
+`--actual-sale-mq-mysql-full` 也让 Agent 和 Memory 使用 `bk_agent`、`bk_memory`。与 Auth、Customer、Listing、Marketing 一起，这条链上的六个服务库均来自同一新建回环 MySQL 8.4.11 的受管迁移，各应用单独授权。Agent 流程和 Memory 会话起始为空，原会话与在售稿必须由实际 SAVE 写出；同号重放保持原稿，跨账号读取与同号换正文拒绝。停服并重启 MySQL 后，以分库只读账号核对原 run、session、命令、所有人、房源、原稿及入队回执，Broker 按原键只读回一条。此模式验证持久化和原生会话归属，不代替应用重启后的 HTTP 续接、Studio、目标环境或 RAG 检索质量验收。
