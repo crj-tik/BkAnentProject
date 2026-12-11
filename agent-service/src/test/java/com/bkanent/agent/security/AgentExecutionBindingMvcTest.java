@@ -4,10 +4,12 @@ import com.bkanent.agent.authorization.*;
 import com.bkanent.agent.config.*;
 import com.bkanent.agent.controller.AgentController;
 import com.bkanent.agent.controller.AgentPrincipalExceptionHandler;
+import com.bkanent.agent.controller.SupervisedPublicationController;
 import com.bkanent.agent.memory.MemoryStoreClient;
 import com.bkanent.agent.model.distributed.SupervisorTaskRequest;
 import com.bkanent.agent.orchestration.*;
 import com.bkanent.agent.service.*;
+import com.bkanent.agent.workflow.SupervisedPublicationCoordinator;
 import com.bkanent.common.agent.SessionMemoryResponse;
 import com.bkanent.common.authz.*;
 import com.bkanent.common.rpc.AuthPermissionRpcService;
@@ -34,10 +36,14 @@ import java.util.*;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.*;
+import static com.bkanent.agent.client.SupervisedWorkflowTransport.PUBLICATION_PREPARE;
+import static com.bkanent.agent.client.SupervisedWorkflowTransport.PUBLICATION_PUBLISH;
+import static com.bkanent.agent.client.SupervisedWorkflowTransport.PUBLICATION_READ;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 
 /** Actual MVC/parser/request scope/filter, correlated signed Auth stub and durable H2 ownership. */
 class AgentExecutionBindingMvcTest {
@@ -147,6 +153,60 @@ class AgentExecutionBindingMvcTest {
         }
     }
 
+    @Test void studioPublishNarrowsTheSignedExecutionToTheExactCommandAndDepartment() throws Exception {
+        try (var f = new Fixture()) {
+            String path = "/agent/supervisor/marketing-publication-runs/release-run/commands";
+            var command = f.mapper.createObjectNode().put("type", "PUBLISH").put("approvalId", "approval-1");
+            command.putObject("subject").put("resourceType", "marketing-publication")
+                    .put("resourceId", "plan-1").put("revision", "1");
+            String body = command.deepCopy().put("sessionId", "session-1").put("requestId", "click-1").toString();
+            Map<String, Long> department = Map.of(AuthzContract.DEPARTMENT_IDENTITY, 17L);
+            when(f.publication.existingSession("42", 17, "release-run", SupervisedPublicationCoordinator.Action.PUBLISH))
+                    .thenReturn("session-1");
+            f.sessions.put("session-1", new SessionMemoryResponse("session-1", "42", Map.of(), null, null, 1));
+            when(f.publication.command("42", 17, "release-run", "session-1", "click-1", command)).thenAnswer(call -> {
+                var bound = AgentAuthorizationScope.current();
+                bound.requireRunAssociation();
+                // 发布只能获得本次确认权限；准备与查询不能随该执行授权一同下传。
+                assertThat(bound.session().context().allowedOperations()).containsExactly(PUBLICATION_PUBLISH);
+                assertThat(bound.session().context().departmentId()).isEqualTo(17L);
+                assertThat(bound.session().context().runId()).isEqualTo("release-run");
+                assertThat(bound.session().context().sessionId()).isEqualTo("session-1");
+                return f.mapper.createObjectNode().put("status", "QUEUE_OUTCOME_UNKNOWN")
+                        .put("failureCode", "PUBLICATION_QUEUE_OUTCOME_UNKNOWN").put("queueMessageKey", "fixture-original-key");
+            });
+
+            f.post(path, body, List.of(PUBLICATION_PREPARE, PUBLICATION_READ), department).andExpect(status().isForbidden());
+            verifyNoInteractions(f.bindAuth, f.publication);
+            f.ingressRevision = 2;
+            f.post(path, body, List.of(PUBLICATION_PUBLISH), Map.of()).andExpect(status().isForbidden());
+            verifyNoInteractions(f.bindAuth, f.publication);
+
+            var allOperations = List.of(PUBLICATION_PREPARE, PUBLICATION_PUBLISH, PUBLICATION_READ);
+            f.ingressRevision = 3;
+            f.wrongRun = true;
+            f.post(path, body, allOperations, department).andExpect(status().isConflict());
+            verify(f.publication, never()).command(anyString(), anyLong(), anyString(), anyString(), anyString(), any());
+            f.wrongRun = false;
+            f.post(path, body, allOperations, department).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("QUEUE_OUTCOME_UNKNOWN"))
+                    .andExpect(jsonPath("$.data.queueMessageKey").value("fixture-original-key"))
+                    .andExpect(jsonPath("$.data.receipt").doesNotExist());
+
+            var grants = org.mockito.ArgumentCaptor.forClass(ExecutionBinding.class);
+            verify(f.bindAuth, times(2)).bindExecution(any(), grants.capture(), any());
+            String expected = AgentExecutionBindingCoordinator.publicationExecutionHash(f.store,
+                    "42", 17, "release-run", "session-1", "click-1", command);
+            for (var grant : grants.getAllValues()) {
+                assertThat(grant.executionHash()).isEqualTo(expected);
+                assertThat(grant.operations()).containsExactly(PUBLICATION_PUBLISH);
+            }
+            assertThat(f.originalIngress.context().runId()).isNull();
+            assertThat(f.consumer.monitor().registry().sessionCount()).isZero();
+            verifyNoInteractions(f.legacyAuth);
+        }
+    }
+
     static final class Fixture implements AutoCloseable {
         final Clock clock = Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC);
         final KeyPair authKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
@@ -159,6 +219,7 @@ class AgentExecutionBindingMvcTest {
         final AgentAuthorizationConsumer consumer;
         final AgentRagCredentialLeaseStore leases;
         final AgentExecutionBindingCoordinator coordinator;
+        final SupervisedPublicationCoordinator publication = mock(SupervisedPublicationCoordinator.class);
         final SupervisorTaskService tasks = mock(SupervisorTaskService.class);
         final SupervisorAsyncTaskService asyncTasks = mock(SupervisorAsyncTaskService.class);
         final SupervisorWorkflowService workflows = mock(SupervisorWorkflowService.class);
@@ -176,6 +237,7 @@ class AgentExecutionBindingMvcTest {
         int businessCalls;
         boolean wrongRun;
         boolean rateLimited;
+        long ingressRevision = 1;
 
         Fixture() throws Exception {
             var jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID()
@@ -226,7 +288,7 @@ class AgentExecutionBindingMvcTest {
                 var context = AuthzSignature.sign(new AuthorizationContext(c.actorId(), c.permissionRevision(), c.credentialEpoch(),
                         c.permissionHash(), b.operations(), c.audience(), b.requestId(), wrongRun ? "wrong" : b.runId(), b.sessionId(),
                         c.policyDigest(), proof.requestHash(), b.nonce(), NOW, c.expiresAtEpochSecond(), c.runHardDeadlineEpochSecond(),
-                        AuthzContract.ALGORITHM, "auth-key", null), authKey.getPrivate());
+                        c.businessIdentities(), AuthzContract.ALGORITHM, "auth-key", null), authKey.getPrivate());
                 return new AuthzResponse(ingress.snapshot(), context, ingress.freshness());
             });
             when(bindAuth.resolveRequestAuthorization(anyString(), any(), any())).thenAnswer(call -> {
@@ -274,19 +336,25 @@ class AgentExecutionBindingMvcTest {
         }
 
         org.springframework.test.web.servlet.ResultActions post(String path, String json) throws Exception {
+            return post(path, json, List.of("agent.chat.use"), Map.of());
+        }
+
+        org.springframework.test.web.servlet.ResultActions post(String path, String json, List<String> operations,
+                                                               Map<String, Long> identities) throws Exception {
             byte[] body = json.getBytes(StandardCharsets.UTF_8);
             String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
             String requestId = UUID.randomUUID().toString();
             String policy = AuthzCanonicalHash.bodyHash(new byte[0]);
             var binding = new RequestBinding("gateway", "agent-service", "POST", path, path, List.of(), requestId, null, null,
                     AuthzCanonicalHash.bodyHash(body), policy, nonce, NOW, NOW + 60);
-            var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("42", 1, 1, false, List.of("agent.chat.use"),
-                    null, AuthzContract.ALGORITHM, "auth-key", null), authKey.getPrivate());
+            var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("42", ingressRevision, 1, false,
+                    AuthzOperationPolicy.requiredPermissions(operations), null, identities,
+                    AuthzContract.ALGORITHM, "auth-key", null), authKey.getPrivate());
             String hash = AuthzCanonicalHash.snapshotHash(snapshot);
-            var context = AuthzSignature.sign(new AuthorizationContext("42", 1, 0, hash, snapshot.permissions(), "agent-service",
+            var context = AuthzSignature.sign(new AuthorizationContext("42", ingressRevision, 0, hash, operations, "agent-service",
                     requestId, null, null, policy, AuthzCanonicalHash.resolveRequestHash("real-token", binding), nonce,
-                    NOW, NOW + 300, NOW + 300, AuthzContract.ALGORITHM, "auth-key", null), authKey.getPrivate());
-            var freshness = AuthzSignature.sign(new AuthzFreshness("42", 1, 0, AuthorizationStatus.ACTIVE, hash,
+                    NOW, NOW + 300, NOW + 300, identities, AuthzContract.ALGORITHM, "auth-key", null), authKey.getPrivate());
+            var freshness = AuthzSignature.sign(new AuthzFreshness("42", ingressRevision, 0, AuthorizationStatus.ACTIVE, hash,
                     NOW, NOW + 30, nonce, AuthzContract.ALGORITHM, "auth-key", null), authKey.getPrivate());
             originalIngress = new AuthzResponse(snapshot, context, freshness);
             return mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path).contentType("application/json").content(body).header("Authorization", "Bearer real-token")
@@ -310,6 +378,9 @@ class AgentExecutionBindingMvcTest {
             return new AgentPrincipalContext(request, f.legacyAuth, f.properties);
         }
         @Bean AgentPrincipalExceptionHandler errors() { return new AgentPrincipalExceptionHandler(); }
+        @Bean SupervisedPublicationController publication(Fixture f) {
+            return new SupervisedPublicationController(f.publication, f.coordinator, f.ownership, f.governance, f.mapper);
+        }
         @Bean AgentController controller(AgentPrincipalContext principal, Fixture f) {
             var controller = new AgentController(null, null, null, null, null, null, null,
                     f.tasks, f.asyncTasks, f.asyncWorkflows, f.workflows, null, null, null, null, null, null,

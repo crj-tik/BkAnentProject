@@ -55,6 +55,8 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test \
 
 以上联验不覆盖 Studio 浏览器、实际网关及目标部署；5.1 仍待前端和目标环境核验。Studio 文案应把 `ENQUEUED` 显示为「发布请求已入队」，不显示为「小红书已发帖」。
 
+发布入口签发另验：`AgentExecutionBindingMvcTest` 使用真实入口验签过滤器和执行绑定器，合成 Auth 返回绑定凭据。只签入本次确认的发布操作、部门、运行与命令摘要；缺发布权、无部门和错运行返回均被拒。此测试的业务结果使用夹具，不替代上述 Broker 联验或目标 Auth 签发。
+
 ## Studio 待补验：原目标跟版
 
 - 通过 Gateway 读取 `GET /marketing/publication/image-updates`。这不是自动授权：只展示当前发布人有权且仍可跟版的目标。以返回的 `taskId` 关联原目标，不以房源 ID 或图 UUID 猜账号。

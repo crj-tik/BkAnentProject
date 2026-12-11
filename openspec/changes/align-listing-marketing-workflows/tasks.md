@@ -1,3 +1,5 @@
+> 首版验收优先级与未闭环证据见 [首版剩余验收清单](../../../docs/acceptance/listing-marketing-mvp-checklist.md)。清单不替代本任务的勾选标准。
+
 ## 1. 共享契约与 Supervisor
 
 - [x] 1.1 在共享模块发布共同 A2A 信封、动作及审批视图登记和样例。验收请求、结果、续接的正反例，并将输入和输出都纳入动作版本校验。2026-11-30 已在 `common-a2a` 打包并通过 `A2aWorkflowContractTest`（21 项）；共享组件与验收样例见[契约回归测试](../../../common-a2a/src/test/java/com/bkanent/common/a2a/workflow/A2aWorkflowContractTest.java)。运行态持久接线及 Studio 仍属 1.2/1.3。
