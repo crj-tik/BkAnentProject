@@ -232,3 +232,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 ### 成交案例：在隔离环境恢复待登录的首发
 
 首发探针可返回 `LOGIN_REQUIRED`，仅留下两分钟有效的独立等待记录，不返回二维码或渠道凭证，也不调用发送。原经办人通过 `POST /marketing/publication/channels/{accountId}/trade-cases/first-send/resume` 提交 `{expectedBindingVersion,decisionId,target,originalRequestId,attemptId,confirmResume:true}`。服务端独立检查同一渠道的登录结果，不接收客户端成功标记，并重新核正文、图片和终审。恢复消费原尝试的等待记录，合法重放不新增发送。过期、失权、旧稿、错账号和未知投递均不恢复。生产没有接入真实扫码和渠道；每条返回仍为 `published=false`。
+
+### 成交案例：核实未发后显式重发（隔离）
+
+`POST /marketing/publication/channels/{accountId}/trade-cases/resend` 提交 `{expectedBindingVersion,decisionId,target,originalRequestId,originalAttemptId,requestId,confirmResend:true}`。只有同账号、原经办人和确切终审的原尝试，且可信探针独立确认其未发，才进入模拟重发。登录还没完成、明确已发送、结果未知、无法核实、用权失效均不发送。客户端不能提供未发标记；新请求号不等于新的权限。
+
+原尝试保留，重发另记尝试和未发核验引用。每个原尝试最多一笔重发，同请求回读不再调用；生产没有可信核验和渠道适配器，`published=false`。

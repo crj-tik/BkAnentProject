@@ -105,6 +105,83 @@ public class CaseFirstSendWorkflow {
         });
     }
 
+    public Receipt resendAfterVerifiedNotSent(long accountId, ResendCommand command) {
+        requireOwnTransactions();
+        if (command == null || !Boolean.TRUE.equals(command.confirmResend()) || !validRequestId(command.originalRequestId())
+                || !validRequestId(command.requestId()) || command.originalRequestId().equals(command.requestId())
+                || !validAttemptId(command.originalAttemptId())) {
+            throw CampaignDomainException.invalid("invalid case resend confirmation");
+        }
+        var target = new CasePreparationRequest(command.expectedBindingVersion(), command.decisionId(), command.target());
+        var initial = tx.execute(status -> lockResendContext(accountId, target, command));
+        if (initial.previousResend() != null) return initial.previousResend().receipt();
+        var probe = requireProbe();
+        var rights = verifyRights(probe, initial.identity());
+        var notSent = verifyNotSent(probe, initial.identity(), command.originalAttemptId());
+
+        return tx.execute(status -> {
+            var current = lockResendContext(accountId, target, command);
+            if (!initial.identity().equals(current.identity())) throw forbidden();
+            if (current.previousResend() != null) return current.previousResend().receipt();
+            // 未发和使用权各自重新确认；未知结果不能直接重发，不覆盖原尝试。
+            requireCurrentVerification(current.identity(), rights);
+            requireNotSent(current.identity(), command.originalAttemptId(), notSent);
+            String attemptId = UUID.randomUUID().toString();
+            try {
+                jdbc.update("""
+                        INSERT INTO marketing_case_sim_resend(original_attempt_id,account_id,owner_user_id,request_id,
+                            attempt_id,not_sent_evidence_id,verified_epoch,outcome)
+                        VALUES(?,?,?,?,?,?,?,'SIMULATION_UNKNOWN')
+                        """, command.originalAttemptId(), accountId, current.identity().owner(), command.requestId(),
+                        attemptId, notSent.evidenceId(), notSent.checkedAtEpochSecond());
+            } catch (DuplicateKeyException conflict) {
+                throw CampaignDomainException.conflict(CampaignErrorCode.REQUEST_ID_CONFLICT, "case resend request conflicts");
+            }
+            requireCurrentVerification(current.identity(), rights);
+            requireNotSent(current.identity(), command.originalAttemptId(), notSent);
+            String outcome = simulateDelivery(probe, current.identity(), attemptId);
+            jdbc.update("UPDATE marketing_case_sim_resend SET outcome=? WHERE attempt_id=?", outcome, attemptId);
+            return new Receipt(attemptId, outcome, false);
+        });
+    }
+
+    private ResendContext lockResendContext(long accountId, CasePreparationRequest target, ResendCommand command) {
+        var identity = authority.lockApprovedCase(accountId, target);
+        var original = lockAttempt(identity);
+        if (original == null || !command.originalAttemptId().equals(original.attemptId())) throw forbidden();
+        requireOriginal(original, identity, command.originalRequestId());
+        var waiting = lockLogin(original.attemptId());
+        // 未完成登录时从未认领发送，不能当成未知投递；已成功的尝试也不能重发。
+        if (!"SIMULATION_UNKNOWN".equals(original.outcome()) || (waiting != null && !waiting.consumed())) throw forbidden();
+        var resend = jdbc.query("""
+                SELECT request_id,attempt_id,outcome FROM marketing_case_sim_resend WHERE original_attempt_id=? FOR UPDATE
+                """, rs -> rs.next() ? new ResendResult(rs.getString(1), new Receipt(rs.getString(2), rs.getString(3), false))
+                : null, original.attemptId());
+        if (resend != null && !command.requestId().equals(resend.requestId())) {
+            throw CampaignDomainException.conflict(CampaignErrorCode.PUBLICATION_TARGET_ALREADY_SENT,
+                    "case already has a linked resend");
+        }
+        return new ResendContext(identity, resend);
+    }
+
+    private static NotSentVerification verifyNotSent(IsolatedProbe probe, CaseDispatchIdentity identity, String attemptId) {
+        NotSentVerification verdict;
+        try {
+            verdict = probe.verifyNotSent(identity, attemptId);
+        } catch (RuntimeException unavailable) {
+            throw CampaignDomainException.unavailable(CampaignErrorCode.DEPENDENCY_UNAVAILABLE,
+                    "case original delivery cannot be verified");
+        }
+        requireNotSent(identity, attemptId, verdict);
+        return verdict;
+    }
+
+    private static void requireNotSent(CaseDispatchIdentity identity, String attemptId, NotSentVerification verdict) {
+        if (verdict == null || verdict.outcome() != ObservedDelivery.NOT_SENT || !identity.equals(verdict.identity())
+                || !attemptId.equals(verdict.attemptId()) || !validAttemptId(verdict.evidenceId())
+                || !currentEvidence(verdict.checkedAtEpochSecond(), verdict.expiresAtEpochSecond())) throw forbidden();
+    }
+
     private Resumable lockResumable(long accountId, CasePreparationRequest target, ResumeCommand command) {
         var identity = authority.lockApprovedCase(accountId, target);
         var attempt = lockAttempt(identity);
@@ -147,16 +224,20 @@ public class CaseFirstSendWorkflow {
     }
 
     private Receipt recordIsolatedOutcome(IsolatedProbe probe, CaseDispatchIdentity candidate, String attemptId) {
-        String outcome = "SIMULATION_UNKNOWN";
-        try {
-            // 这里只允许记录型隔离探针；结果未知不重试，也永远不生成真实发布回执。
-            probe.recordIsolatedDelivery(candidate, attemptId);
-            outcome = "SIMULATED";
-        } catch (RuntimeException uncertain) {
-            // 不回显下游异常；保留待人工核对的模拟记录。
-        }
+        String outcome = simulateDelivery(probe, candidate, attemptId);
         jdbc.update("UPDATE marketing_case_first_send_simulation SET outcome=? WHERE attempt_id=?", outcome, attemptId);
         return new Receipt(attemptId, outcome, false);
+    }
+
+    private static String simulateDelivery(IsolatedProbe probe, CaseDispatchIdentity identity, String attemptId) {
+        try {
+            // 这里只允许记录型隔离探针；结果未知不重试，也永远不生成真实发布回执。
+            probe.recordIsolatedDelivery(identity, attemptId);
+            return "SIMULATED";
+        } catch (RuntimeException uncertain) {
+            // 不回显下游异常；保留待人工核对的模拟记录。
+            return "SIMULATION_UNKNOWN";
+        }
     }
 
     private IsolatedProbe requireProbe() {
@@ -192,14 +273,21 @@ public class CaseFirstSendWorkflow {
     }
 
     private static void requireLogin(CaseDispatchIdentity identity, String attemptId, LoginVerification verdict) {
-        long now = Instant.now().getEpochSecond();
         if (verdict == null || !verdict.ready() || !identity.equals(verdict.identity()) || !attemptId.equals(verdict.attemptId())
-                || verdict.checkedAtEpochSecond() < now - EVIDENCE_TTL_SECONDS || verdict.checkedAtEpochSecond() > now
-                || verdict.expiresAtEpochSecond() <= now
-                || verdict.expiresAtEpochSecond() > verdict.checkedAtEpochSecond() + EVIDENCE_TTL_SECONDS) throw forbidden();
+                || !currentEvidence(verdict.checkedAtEpochSecond(), verdict.expiresAtEpochSecond())) throw forbidden();
     }
 
     private static boolean validRequestId(String id) { return id != null && id.matches("[A-Za-z0-9_-]{1,96}"); }
+
+    private static boolean validAttemptId(String id) {
+        return id != null && id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}");
+    }
+
+    private static boolean currentEvidence(long checked, long expires) {
+        long now = Instant.now().getEpochSecond();
+        return checked >= now - EVIDENCE_TTL_SECONDS && checked <= now
+                && expires > now && expires <= checked + EVIDENCE_TTL_SECONDS;
+    }
 
     private static void requireOwnTransactions() {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
@@ -208,11 +296,8 @@ public class CaseFirstSendWorkflow {
     }
 
     private static void requireCurrentVerification(CaseDispatchIdentity candidate, Verification verdict) {
-        long now = Instant.now().getEpochSecond();
         if (verdict == null || !candidate.equals(verdict.candidate()) || !verdict.bodyAllowed() || !verdict.imageAllowed()
-                || verdict.checkedAtEpochSecond() < now - EVIDENCE_TTL_SECONDS || verdict.checkedAtEpochSecond() > now
-                || verdict.expiresAtEpochSecond() <= now
-                || verdict.expiresAtEpochSecond() > verdict.checkedAtEpochSecond() + EVIDENCE_TTL_SECONDS) throw forbidden();
+                || !currentEvidence(verdict.checkedAtEpochSecond(), verdict.expiresAtEpochSecond())) throw forbidden();
     }
 
     private static CampaignDomainException forbidden() {
@@ -224,9 +309,12 @@ public class CaseFirstSendWorkflow {
         Verification verify(CaseDispatchIdentity candidate);
         default boolean requiresIsolatedLogin(CaseDispatchIdentity identity, String attemptId) { return false; }
         default LoginVerification verifyIsolatedLogin(CaseDispatchIdentity identity, String attemptId) { return null; }
+        default NotSentVerification verifyNotSent(CaseDispatchIdentity identity, String attemptId) { return null; }
         void recordIsolatedDelivery(CaseDispatchIdentity candidate, String attemptId);
     }
 
+    private record ResendContext(CaseDispatchIdentity identity, ResendResult previousResend) { }
+    private record ResendResult(String requestId, Receipt receipt) { }
     private record LoginWait(long expires, boolean consumed) { }
     private record Resumable(CaseDispatchIdentity identity, Previous previous, LoginWait waiting) { }
     private record Previous(String requestId, String decisionId, String frozenHash, long bindingVersion, String attemptId,
@@ -239,5 +327,10 @@ public class CaseFirstSendWorkflow {
                                 String originalRequestId, String attemptId, Boolean confirmResume) { }
     public record LoginVerification(CaseDispatchIdentity identity, String attemptId, boolean ready, long checkedAtEpochSecond,
                                     long expiresAtEpochSecond) { }
+    public record ResendCommand(long expectedBindingVersion, String decisionId, CaseImageTarget target,
+                                String originalRequestId, String originalAttemptId, String requestId, Boolean confirmResend) { }
+    public enum ObservedDelivery { NOT_SENT, SENT, UNKNOWN }
+    public record NotSentVerification(CaseDispatchIdentity identity, String attemptId, ObservedDelivery outcome,
+                                      String evidenceId, long checkedAtEpochSecond, long expiresAtEpochSecond) { }
     public record Receipt(String attemptId, String status, boolean published) { }
 }

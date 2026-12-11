@@ -19,11 +19,13 @@ public class CaseFirstSendController {
     private final CaseFirstSendWorkflow workflow;
     private final ObjectReader reader;
     private final ObjectReader resumeReader;
+    private final ObjectReader resendReader;
 
     public CaseFirstSendController(CaseFirstSendWorkflow workflow, ObjectMapper json) {
         this.workflow = workflow;
         this.reader = strictReader(json, CaseFirstSendWorkflow.Command.class);
         this.resumeReader = strictReader(json, CaseFirstSendWorkflow.ResumeCommand.class);
+        this.resendReader = strictReader(json, CaseFirstSendWorkflow.ResendCommand.class);
     }
 
     private static ObjectReader strictReader(ObjectMapper json, Class<?> type) {
@@ -50,6 +52,17 @@ public class CaseFirstSendController {
                     .body(ApiResponse.ok(workflow.resumeAfterLogin(accountId, resumeReader.readValue(raw))));
         } catch (java.io.IOException malformed) {
             throw CampaignDomainException.invalid("invalid case login resume confirmation");
+        }
+    }
+
+    @PostMapping("/marketing/publication/channels/{accountId}/trade-cases/resend")
+    public ResponseEntity<ApiResponse<CaseFirstSendWorkflow.Receipt>> resend(
+            @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
+        try {
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                    .body(ApiResponse.ok(workflow.resendAfterVerifiedNotSent(accountId, resendReader.readValue(raw))));
+        } catch (java.io.IOException malformed) {
+            throw CampaignDomainException.invalid("invalid case resend confirmation");
         }
     }
 }
