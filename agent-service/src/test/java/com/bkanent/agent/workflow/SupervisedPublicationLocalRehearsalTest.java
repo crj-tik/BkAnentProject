@@ -93,7 +93,7 @@ class SupervisedPublicationLocalRehearsalTest {
                     "MQ 联验未通过 (%s)。Agent:%n%s%nMarketing:%n%s",
                     completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"), processes.log("publication-mq")).isTrue();
             assertThat(processes.directory.resolve("publication-mq/error")).doesNotExist();
-            assertThat(processes.log("agent")).contains("SIGNED_PUBLICATION_ROCKETMQ_OK");
+            assertThat(processes.log("agent")).contains("SIGNED_PUBLICATION_ROCKETMQ_OK", "SHARED_IMAGE_MQ_FOLLOWUP_OK");
         }
     }
 
@@ -157,6 +157,7 @@ class SupervisedPublicationLocalRehearsalTest {
                 var rehearsal = new Rehearsal(work, jdbc);
                 if (Files.isRegularFile(work.resolve("mq-topic"))) {
                     rehearsal.publishToQueue(work);
+                    rehearsal.sharedImageUpgradeQueuesOnlyTheStillLicensedPlan(work);
                     return;
                 }
                 rehearsal.publishAfterScanAndRecoverLostResponse();
@@ -213,6 +214,105 @@ class SupervisedPublicationLocalRehearsalTest {
             } finally {
                 consumer.shutdown();
             }
+        }
+
+        private void sharedImageUpgradeQueuesOnlyTheStillLicensedPlan(Path work) throws Exception {
+            String namesrv = Files.readString(work.resolve("mq-namesrv"));
+            String topic = Files.readString(work.resolve("mq-topic"));
+            var consumer = new org.apache.rocketmq.client.consumer.DefaultMQPullConsumer("test-shared-mkt-" + java.util.UUID.randomUUID());
+            consumer.setNamesrvAddr(namesrv);
+            consumer.setVipChannelEnabled(false);
+            consumer.start();
+            try {
+                var queue = consumer.fetchSubscribeMessageQueues(topic).iterator().next();
+                long before = consumer.maxOffset(queue);
+                var originalAttempts = evidence().path("attempts");
+                String ownerRun = "mq-shared-owner";
+                String memberRun = "mq-shared-member";
+                var ownerOld = commandAs(41, ownerRun, "prepare", prepare("mwd-shared-owner"));
+                var memberOld = commandAs(42, memberRun, "prepare", prepare("mwd-shared-member"));
+                assertStatus(ownerOld, "WAITING_CONFIRMATION");
+                assertStatus(memberOld, "WAITING_CONFIRMATION");
+                assertThat(ownerOld.at("/plan/approvedDraft/draft/assetRefs"))
+                        .isEqualTo(memberOld.at("/plan/approvedDraft/draft/assetRefs"));
+                String ownerTask = storedCommand(ownerRun, "prepare").outbound().path("messageId").asText();
+                String memberTask = storedCommand(memberRun, "prepare").outbound().path("messageId").asText();
+                var ownerUpdate = sharedUpgrade("mwd-shared-owner", ownerTask);
+                var memberUpdate = sharedUpgrade("mwd-shared-member", memberTask);
+
+                Files.createFile(provider.resolve("advance-shared-mq-image"));
+                var unapproved = commandAs(41, "mq-shared-no-approval", "prepare", ownerUpdate);
+                assertThat(unapproved.path("failureCode").asText()).isEqualTo("CONTENT_NOT_APPROVED");
+                Files.createFile(provider.resolve("approve-shared-mq-v2"));
+                var borrowed = commandAs(42, "mq-shared-other-plan", "prepare", ownerUpdate);
+                assertThat(borrowed.path("failureCode").asText()).isEqualTo("PERMISSION_DENIED");
+
+                var oldClicks = java.util.concurrent.Executors.newFixedThreadPool(2);
+                try {
+                    var a = oldClicks.submit(() -> commandAs(41, ownerRun, "old-click", decision("PUBLISH", ownerOld)));
+                    var b = oldClicks.submit(() -> commandAs(42, memberRun, "old-click", decision("PUBLISH", memberOld)));
+                    assertThat(a.get(15, TimeUnit.SECONDS).path("failureCode").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
+                    assertThat(b.get(15, TimeUnit.SECONDS).path("failureCode").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
+                } finally {
+                    oldClicks.shutdownNow();
+                }
+                assertThat(consumer.maxOffset(queue)).isEqualTo(before);
+                assertThat(evidence().path("attempts")).isEqualTo(originalAttempts);
+
+                String newOwnerRun = ownerRun + "-v2";
+                String newMemberRun = memberRun + "-v2";
+                var ownerNew = commandAs(41, newOwnerRun, "prepare", ownerUpdate);
+                var memberNew = commandAs(42, newMemberRun, "prepare", memberUpdate);
+                assertStatus(ownerNew, "WAITING_CONFIRMATION");
+                assertStatus(memberNew, "WAITING_CONFIRMATION");
+                assertThat(ownerNew.at("/plan/approvedDraft/draft/assetRefs/0/version").asLong()).isEqualTo(4);
+                assertThat(memberNew.at("/plan/approvedDraft/draft/assetRefs"))
+                        .isEqualTo(ownerNew.at("/plan/approvedDraft/draft/assetRefs"));
+                assertThat(ownerNew.at("/plan/approvedDraft/draft/listingSnapshot"))
+                        .isEqualTo(ownerOld.at("/plan/approvedDraft/draft/listingSnapshot"));
+                assertThat(memberNew.at("/plan/approvedDraft/draft/listingSnapshot"))
+                        .isEqualTo(memberOld.at("/plan/approvedDraft/draft/listingSnapshot"));
+                assertThat(memberNew.at("/plan/approvedDraft/approvalId"))
+                        .isNotEqualTo(memberOld.at("/plan/approvedDraft/approvalId"));
+
+                // 只撤该成员对这份新方案的独立营销用权，不连带停掉作者的方案。
+                Files.createFile(provider.resolve("revoke-shared-mq-right"));
+                var denied = commandAs(42, newMemberRun, "click", decision("PUBLISH", memberNew));
+                assertThat(denied.path("failureCode").asText()).isEqualTo("PERMISSION_DENIED");
+                assertThat(consumer.maxOffset(queue)).isEqualTo(before);
+                var confirm = decision("PUBLISH", ownerNew);
+                var accepted = commandAs(41, newOwnerRun, "click", confirm);
+                assertStatus(accepted, "ENQUEUED");
+                assertThat(commandAs(41, newOwnerRun, "click", confirm)).isEqualTo(accepted);
+                var messages = consumer.pullBlockIfNotFound(queue, "*", before, 10).getMsgFoundList();
+                assertThat(messages).singleElement().satisfies(message -> {
+                    assertThat(message.getKeys()).isEqualTo(accepted.at("/receipt/queueMessageKey").asText());
+                    var body = json.readTree(message.getBody());
+                    assertThat(body.path("draft")).isEqualTo(ownerNew.at("/plan/approvedDraft/draft/ref"));
+                    assertThat(body.path("images")).isEqualTo(ownerNew.at("/plan/approvedDraft/draft/assetRefs"));
+                    assertThat(body.path("snapshotHash")).isEqualTo(ownerNew.at("/plan/ref/snapshotHash"));
+                });
+                assertThat(consumer.maxOffset(queue)).isEqualTo(before + 1);
+                var after = evidence();
+                assertThat(after.path("attempts").size()).isEqualTo(originalAttempts.size() + 1);
+                String attemptId = accepted.at("/receipt/attemptId").asText();
+                assertThat(attempt(after, attemptId).path("actorId").asLong()).isEqualTo(41);
+                for (var original : originalAttempts) {
+                    assertThat(attempt(after, original.path("attemptId").asText())).isEqualTo(original);
+                }
+                assertThat(after.path("loginChecks").asInt()).isZero();
+                assertThat(after.path("qrRequests").asInt()).isZero();
+                assertThat(after.path("sends").asInt()).isZero();
+                System.out.println("SHARED_IMAGE_MQ_FOLLOWUP_OK");
+            } finally {
+                consumer.shutdown();
+            }
+        }
+
+        private ObjectNode sharedUpgrade(String content, String originalTask) {
+            var result = prepare(content).put("followUpTaskId", originalTask);
+            result.withObject("/approvedDraft").put("revision", 2).put("contentHash", "d".repeat(64));
+            return result;
         }
 
         private void licensedReviewCannotPrepareForADifferentAccount() throws Exception {

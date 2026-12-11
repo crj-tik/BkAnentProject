@@ -44,6 +44,9 @@ public class LocalPublicationMarketingFixture {
     private static final Channel WAITING = new Channel(8L, 17L, "offline-waiting", "offline-waiting-channel", 2L, true);
     private static final Channel UNKNOWN = new Channel(9L, 17L, "offline-unknown", "offline-unknown-channel", 2L, true);
     private static final String TRIAD = "mwd-triad";
+    private static final String SHARED_OWNER = "mwd-shared-owner";
+    private static final String SHARED_MEMBER = "mwd-shared-member";
+    private static final String SHARED_MEMBER_V2_RIGHT = "70fef8ca-db9f-453e-a478-9309da43b7c4";
 
     @Bean
     ControlledChannel fixturePublicationChannel(JdbcTemplate jdbc, ApprovedPublicationContent approved,
@@ -108,6 +111,15 @@ public class LocalPublicationMarketingFixture {
         // An inconsistent rights record alone cannot change the target authorized by draft review.
         seedRight(jdbc, "mwd-publication", 1, CONTENT_HASH, 3, IMAGE_HASH, WAITING.accountId(),
                 java.util.UUID.randomUUID().toString());
+        if (Files.isRegularFile(work.getParent().resolve("mq-topic"))) {
+            jdbc.update("""
+                    INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,assigned_by)
+                    VALUES (7,41,'PUBLISH',2,1)
+                    """);
+            seedApprovedDraft(jdbc, SHARED_OWNER, "-shared-owner", "70fef8ca-db9f-453e-a478-9309da43b7c1");
+            seedApprovedDraft(jdbc, SHARED_MEMBER, "-shared-member", "70fef8ca-db9f-453e-a478-9309da43b7c2");
+            setSharedMemberOwner(jdbc, "-shared-member");
+        }
         return new ControlledChannel(jdbc, approved, work);
     }
 
@@ -155,6 +167,13 @@ public class LocalPublicationMarketingFixture {
                 VALUES (?,?,?,?,41,?,CURRENT_TIMESTAMP)
                 """, approval, contentId, revision, task, snapshot);
         seedRight(jdbc, contentId, revision, hash, imageRevision, imageHash, CHANNEL.accountId(), rightId);
+    }
+
+    private static void setSharedMemberOwner(JdbcTemplate jdbc, String suffix) {
+        jdbc.update("UPDATE marketing_workflow_draft SET owner_user_id=42 WHERE content_id=?", SHARED_MEMBER);
+        jdbc.update("UPDATE marketing_workflow_draft_task SET owner_user_id=42 WHERE task_id=?", "draft-task" + suffix);
+        jdbc.update("UPDATE marketing_workflow_draft_approval SET owner_user_id=42 WHERE task_id=?", "draft-task" + suffix);
+        jdbc.update("UPDATE marketing_workflow_draft_audit SET owner_user_id=42 WHERE task_id=?", "draft-task" + suffix);
     }
 
     private static void seedRight(JdbcTemplate jdbc, String contentId, long revision, String hash, long imageRevision,
@@ -249,6 +268,24 @@ public class LocalPublicationMarketingFixture {
 
         void advanceFixtureRevision() {
             try {
+                // 只在签名联验中推进合成图库事实；图库发布、草稿终审和营销用权是三步。
+                if (Files.deleteIfExists(work.resolve("advance-shared-mq-image"))) {
+                    jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=4,image_hash=? WHERE image_uuid=?",
+                            NEW_IMAGE_HASH, IMAGE);
+                    jdbc.update("INSERT INTO marketing_publication_image_upgrade(image_uuid,image_revision,image_hash) VALUES (?,4,?)",
+                            IMAGE, NEW_IMAGE_HASH);
+                }
+                if (Files.deleteIfExists(work.resolve("approve-shared-mq-v2"))) {
+                    seedApprovedRevision(jdbc, SHARED_OWNER, "-shared-owner-v2", "70fef8ca-db9f-453e-a478-9309da43b7c3",
+                            2, NEW_CONTENT_HASH, 4, NEW_IMAGE_HASH);
+                    seedApprovedRevision(jdbc, SHARED_MEMBER, "-shared-member-v2", SHARED_MEMBER_V2_RIGHT,
+                            2, NEW_CONTENT_HASH, 4, NEW_IMAGE_HASH);
+                    setSharedMemberOwner(jdbc, "-shared-member-v2");
+                }
+                if (Files.deleteIfExists(work.resolve("revoke-shared-mq-right"))) {
+                    jdbc.update("UPDATE marketing_publication_right SET revoked_at=CURRENT_TIMESTAMP,revoked_by=1 WHERE right_id=?",
+                            SHARED_MEMBER_V2_RIGHT);
+                }
                 if (!Files.deleteIfExists(work.resolve("advance-approved-revision"))) return;
             } catch (java.io.IOException failure) {
                 throw new AssertionError("Could not read fixture revision command", failure);

@@ -210,6 +210,10 @@ mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecified
 
 联验使用跨进程真实签名 HTTPS/A2A、实际部门授权与批准账本、合成图文审核产物和实际 RocketMQ。确认前读不到消息；确认后返回 `ENQUEUED`，从代理读取同一键、计划摘要和确切审核引用，精确重放和刷新不再次投递。另验结果不明不得返回业务成功，不触发旧渠道登录、扫码或发送。现有 Studio HTTP 保持返回任务视图，调用者要读取业务状态，不把 HTTP 200 解释为入队。此项不是同一房源全链路、真实外发、Studio 浏览器或目标环境验收。
 
+### 共享图升版的两份发布计划（3.9）
+
+复用上节签名 MQ runner。合成作者与成员的两份方案独立建稿，引用同一作品 UUID；先换图库发布版，再分别登记新版审核。两次旧确认并发拒绝，缺新版审核或借用另一人的原任务不生成投递。在新计划确认前撤回成员该稿的独立营销用权（不是撤共用图），成员无消息；作者确认后实际 Broker 只新增一条新版，消息键、确切稿版、图版及计划摘要一致。重放原确认不增消息，之前已入队的方案回执不变，两份方案房源事实不被图版改写，无登录、扫码或外发。图版与审批由合成夹具准备；未验自动跟版、Studio 浏览器或目标环境。回归标记 `SHARED_IMAGE_MQ_FOLLOWUP_OK`。
+
 ### 3.3 成交案例终审 → RocketMQ
 
 以前置的同一房源签约、独立过户办结与案例图文工作为来源，复用实际 Gateway 签名、内部去识别、逐项用权、独立终审和明确确认。可设置 `PUBLICATION_CASE_MQ_TEST_TOPIC=bk-marketing-publication-it-your-unique-suffix` 和 `PUBLICATION_CASE_MQ_TEST_NAMESRV=127.0.0.1:19876` 运行 `scripts/verification/run-trade-marketing-rehearsal.sh`；必须是独占的空回环测试主题。成功以 `COMPLETED_CASE_ROCKETMQ_ACK_READBACK_OK` 为准。回读消息必须匹配原消息键、回执、终审 ID、冻结图文包与图版，不含过户材料或客户资料。缺少核验、核验失败、撤权、过期、错账号和错包不发；回执未知使用定向模拟，不换键或重发。核验提供方使用测试证据，实际 Broker 与后端业务流程已分开验证；不是生产用权适配器、Studio 浏览器或小红书验收。
