@@ -3462,3 +3462,12 @@
 **原因**：组确认只证明人工看过特定冻结版本，不证明三项都有使用许可。撤回、过期、新旧稿交错、错位置或账号复用均可能把非当前许可误算进整组，故沿用渠道及稿头的事务锁，独立台账和命名空间，不使用单图准备或发布接口。当前仅内部服务，实时成交事实、独立终审和组入队还没有连接。
 
 **位置**：`DepartmentPublicationAuthority#registerCaseGroupPart`、`TradeCaseGroupRightSubject`、`marketing_trade_image_group_right`；关联 KI-377、LR-377、营销 3.3。
+
+
+## LR-379 用权管理员按精确确认引用核对双图，不开放原作者的私稿入口
+
+**结论**：部门用权管理 API 沿用现有 Gateway/Auth 权限与当前账号授予。只接受原作者人工确认后交接的精准组引用；有权管理员可查看三个分项摘要、登记和撤回，不因此拥有稿件、PNG、身份或许可原件读取权。三项齐备仍返回不可发布；不新增默认角色或待办搜索。
+
+**原因**：只凭组号或同门店身份做通用回查，会把原作者私有证据暴露给无关人员。以明确站内签名、账号绑定、复核回执和有序摘要收敛读写；严格 JSON 避免缺少位置默认为正文，或字符串 `"true"` 被当成人工确认。不把用权事实等同于终审及队列消息。
+
+**位置**：`DepartmentPublicationAdminController` 的 `/rights/trade-case-group`、`DepartmentPublicationAuthority#inspectCaseGroupForRegistration`。关联 LR-378、营销 3.3。

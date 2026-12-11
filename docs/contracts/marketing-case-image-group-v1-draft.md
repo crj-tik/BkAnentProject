@@ -69,11 +69,24 @@ JSON 成功返回既有 `ApiResponse`；数据含 `groupId`（`mtg-`）、`draft
 
 默认测试使用 H2；专项测试可由已运行受管清单的隔离回环 MySQL 提供 `BK_CASE_GROUP_TEST_PORT` 与 `BK_CASE_GROUP_TEST_SECRET`，使用临时 `bk_case_group_probe` 账号且需求涉及的三张核心表必须为空。只单独执行上述专项方法；不要指向已有业务或共享测试库。
 
-## 站内逐项用权登记：内部服务，不暴露 HTTP
+## 站内逐项用权的权限与数据契约
 
-只接受 Auth 已验签的站内身份、同部门现行渠道绑定、`marketing.campaign.rights.review` 和该账号的 `RIGHTS_REVIEW` 明确授予。当前还要求原经办人保有同账号的 `PUBLISH` 授予；管理员身份、同门店、可看原件或原作者身份都不是用权凭据，作者不能给自己的图组登记。本接口形态仅为营销服务内部，不提供用权待办、浏览器路由或其他人的私稿读取入口。
+只接受 Auth 已验签的站内身份、同部门现行渠道绑定、`marketing.campaign.rights.review` 和该账号的 `RIGHTS_REVIEW` 明确授予。当前还要求原经办人保有同账号的 `PUBLISH` 授予；管理员身份、同门店、可看原件或原作者身份都不是用权凭据，作者不能给自己的图组登记。不开放用权待办搜索、组枚举或其他人的私稿读取入口。
 
 - 用权标的是确切账号及绑定版本、稿号和当前修订、图组有序摘要、原送审和人工去识别确认号、用途 `TRADE_COMPLETED_CASE` 和位置。位置 0 为正文摘要；位置 1/2 分别取 UTF-8 字段以换行相连的 SHA-256：`trade-case:group-image-right:v1`、组摘要、位置、候选号、图片 UUID、图版、原图 SHA-256、带标预览 SHA-256。权限标的含完整组，不可拿单图包或另一位置的摘要代替。
 - 数据库事务内复核当前稿、原决定、确切正文及两张图的本地原始来源与当前版本。先前按内容原因退回过的同稿原样组合，换修订、候选号或调序仍不进入登记；只有「缺用权证据」退回不按内容封锁。本段不声称为本次调用取得了实时 Listing 业务事实，不能代替终审和入队再核；也不做全库的相似图文判断。
-- 有权人员须明确确认自己核验过许可，提供受控证据引用和到期时点，不上传许可原件。此记录是该管理员的核验事实，不是系统对外部文件鉴真。下一步接正式入口时，要通过部门范围内的最小授权交接准确目标，不开放原稿或图片读取权。
+- 有权人员须明确确认自己核验过许可，提供受控证据引用和到期时点，不上传许可原件。此记录是该管理员的核验事实，不是系统对外部文件鉴真。通过下述精确引用交接标的，不开放原稿或图片读取权。
 - 同账号、同人员同请求键只恢复同一条权利；改证据或改项拒绝，撤回后重放仍为已撤回。覆盖检查只统计同账号当前绑定的正文、第一图、第二图三项均匹配且有效的记录，不返回正文、图片或证据引用。下一阶段独立终审必须拒绝未齐状态；齐全也不自动终审，所有返回 `publishable=false`。无终审消费者、发布准备、MQ 或小红书调用；旧单图路径及权限不变。
+
+
+## 部门用权管理签名 API
+
+以下路径在 `/marketing/publication/channels/{accountId}/rights/trade-case-group` 下，均为 JSON POST，响应 `private, no-store`。三条路由共用现有 Auth 签名和账号授权，不新增或默认授予角色。经办人可把原 `internal-confirmation` 回执中的六个字段组成确切标的，在已有业务沟通中交给有权管理员；没有自动转派或批量搜索。管理员凭此引用及其账号授权只能读取分项摘要和覆盖状态，不能回查图组或私稿。
+
+| 路径 | 精确输入 | 成功结果 |
+| --- | --- | --- |
+| `/inspect` | `{expectedBindingVersion,target:{draftId,revision,groupId,groupHash,submissionId,confirmationId}}` | `{purpose,partHashes,coverage}`。数组位置 0/1/2 对应正文/第一图/第二图；逐项为当前且未撤回的许可覆盖，不返回核验人、原文或图像。 |
+| `/parts` | 核对输入加 `{requestId,position,partHash,purpose,evidenceRef,expiresAtEpochSecond,evidenceVerified:true}` | `{rightId,status,publishable:false}`。仅按管理员实际核验单独登记；缺项不会报齐，同键原样可回查。 |
+| `/parts/{rightId}/revoke` | `{expectedBindingVersion,confirmRevoke:true}` | 记录撤回；重放不恢复许可或改历史。 |
+
+错签名、角色、同部门账号授权、当前稿件或精确图组不给数据。字段必须显式且类型正确，不接受额外字段、重复键、尾随数据、任意图文或原件。历史稿不能拿来续登记。仍没有独立终审、组发布准备或双图 MQ，覆盖齐全不等于批准。

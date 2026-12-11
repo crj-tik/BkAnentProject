@@ -473,6 +473,7 @@ if len(sys.argv) > 6:
     group_evidence = None
     group_submission = None
     group_confirmation = None
+    group_rights = None
     group_finding = None
     if second_file.is_file():
         second_uuid, second_hash = second_file.read_text().split()
@@ -645,6 +646,52 @@ if len(sys.argv) > 6:
         assert request("GET", review_path, token=owner)["state"] == "INTERNAL_DEIDENTIFICATION_CONFIRMED"
         print("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_RECEIPT_OK", flush=True)
 
+        # 交接只传原确认引用；用权角色可核对三项摘要，仍不能读取作者的原稿或两张预览。
+        group_routes = rights_path + "group"
+        group_target = {key: group_confirmation[key] for key in (
+            "draftId", "revision", "groupId", "groupHash", "submissionId", "confirmationId")}
+        group_query = {"expectedBindingVersion": 1, "target": group_target}
+        for unauthorized in (owner, reviewer, foreign, login("pilot-admin")):
+            request("POST", group_routes + "/inspect", group_query, unauthorized, 403)
+        request("GET", internal_path, token=rights, expected=403)
+        request("GET", internal_path.replace("/internal-confirmation", "/previews/1"), token=rights, expected=403)
+        request("POST", group_routes + "/inspect", {**group_query, "expectedBindingVersion": 2}, rights, 409)
+        request("POST", group_routes + "/inspect", {**group_query, "target": {
+            **group_target, "groupHash": group_evidence["groupHash"]}}, rights, 403)
+        group_view = request("POST", group_routes + "/inspect", group_query, rights)
+        assert set(group_view) == {"purpose", "partHashes", "coverage"}
+        assert group_view["purpose"] == "TRADE_COMPLETED_CASE"
+        assert group_view["partHashes"][0] == group_confirmation["contentDigest"]
+        assert len(set(group_view["partHashes"])) == 3 and not any(group_view["coverage"].values())
+        group_commands = [{**group_query, "requestId": f"register-case-group-part-{position}", "position": position,
+                           "partHash": part_hash, "purpose": group_view["purpose"], "evidenceVerified": True,
+                           "evidenceRef": f"isolated-verified-group-part-{position}", "expiresAtEpochSecond": expiry}
+                          for position, part_hash in enumerate(group_view["partHashes"])]
+        group_parts = group_routes + "/parts"
+        request("POST", group_parts, {**group_commands[0], "evidenceVerified": "true"}, rights, 400)
+        request("POST", group_parts, {**group_commands[0], "position": 2}, rights, 403)
+        request("POST", group_parts, {**group_commands[0], "sourceDocument": "合成原件，接口不得接受"}, rights, 400)
+        body_right = request("POST", group_parts, group_commands[0], rights)
+        assert request("POST", group_parts, group_commands[0], rights) == body_right
+        request("POST", group_parts, {**group_commands[0], "evidenceRef": "changed-reference"}, rights, 409)
+        first_right = request("POST", group_parts, group_commands[1], rights)
+        assert request("POST", group_routes + "/inspect", group_query, rights)["coverage"] == {
+            "body": True, "firstImage": True, "secondImage": False, "allRecorded": False, "publishable": False}
+        second_right = request("POST", group_parts, group_commands[2], rights)
+        assert request("POST", group_routes + "/inspect", group_query, rights)["coverage"] == {
+            "body": True, "firstImage": True, "secondImage": True, "allRecorded": True, "publishable": False}
+        group_revoke = group_parts + "/" + first_right["rightId"] + "/revoke"
+        request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": False}, rights, 400)
+        request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": True}, owner, 403)
+        request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": True}, rights)
+        assert request("POST", group_parts, group_commands[1], rights)["status"] == "RIGHT_REVOKED"
+        assert request("POST", group_routes + "/inspect", group_query, rights)["coverage"] == {
+            "body": True, "firstImage": False, "secondImage": True, "allRecorded": False, "publishable": False}
+        group_rights = [{"rightId": right["rightId"], "partHash": command["partHash"],
+                         "evidenceRef": command["evidenceRef"], "expires": expiry}
+                        for right, command in zip((body_right, first_right, second_right), group_commands)]
+        print("PACKAGED_CASE_GROUP_RIGHTS_SIGNED_MANAGEMENT_OK", flush=True)
+
         old_finding = {**{k: v for k, v in internal_command.items() if k != "humanReviewedDeidentification"},
                        "requestId": "cannot-return-confirmed-group", "confirmReturn": True, "reason": "FACE_OR_CONTACT"}
         request("POST", internal_path.replace("/internal-confirmation", "/findings"), old_finding, owner, 409)
@@ -652,6 +699,8 @@ if len(sys.argv) > 6:
         correction = request("POST", draft_path, {**draft_input, "draftId": draft["draftId"],
             "requestId": "case-return-new-review-revision", "expectedRevision": draft["revision"]}, owner)
         assert correction["revision"] == 2
+        request("POST", group_routes + "/inspect", group_query, rights, 403)
+        request("POST", group_parts, group_commands[0], rights, 403)
         picked = [nominate_and_preview(asset, sha, key, correction)[0] for asset, sha, key in (
             (image_id, image_hash, "returned-case-a"), (second_uuid, second_hash, "returned-case-b"))]
         ordered_return = [{**{k: ref[k] for k in ("candidateId", "previewSha256")}, "imageUuid": asset,
@@ -759,7 +808,7 @@ if len(sys.argv) > 6:
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
         "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
-        "groupFinding": group_finding, "queueReceipt": receipt,
+        "groupFinding": group_finding, "groupRights": group_rights, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:
@@ -777,6 +826,11 @@ if len(sys.argv) > 6:
         assert after["permissionRevision"] > before["permissionRevision"]
         assert after["credentialEpoch"] == before["credentialEpoch"]
         request("POST", rights_path + "final", final_command, rights, 403)
+        if group_rights:
+            # 撤回当前有效的正文许可本可成功，同一旧登录在 Auth 撤权后必须立即被拦。
+            request("POST", group_parts + "/" + body_right["rightId"] + "/revoke",
+                    {"expectedBindingVersion": 1, "confirmRevoke": True}, rights, 403)
+            print("PACKAGED_CASE_GROUP_RIGHTS_OLD_SESSION_REVOKE_DENIED", flush=True)
         pathlib.Path(sys.argv[12]).write_text(json.dumps({
             "eventId": mutation["eventId"], "permissionRevision": after["permissionRevision"],
             "credentialEpoch": after["credentialEpoch"]}))

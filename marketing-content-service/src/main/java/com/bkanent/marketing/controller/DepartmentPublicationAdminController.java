@@ -3,7 +3,12 @@ package com.bkanent.marketing.controller;
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.marketing.campaign.CampaignDomainException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.cfg.CoercionAction;
+import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
+import com.fasterxml.jackson.databind.type.LogicalType;
+import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.BindRequest;
@@ -15,9 +20,13 @@ import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CasePrepara
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CasePreparationReceipt;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CaseRightReceipt;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GrantRequest;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPartRequest;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupRightsInspection;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupRightsReviewView;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.PreReviewRightRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.RightRequest;
 import org.springframework.http.CacheControl;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -36,6 +45,9 @@ public class DepartmentPublicationAdminController {
     private final ObjectReader caseBodyReader;
     private final ObjectReader caseFinalReader;
     private final ObjectReader casePreparationReader;
+    private final ObjectReader groupInspectionReader;
+    private final ObjectReader groupPartReader;
+    private final ObjectReader groupRevokeReader;
 
     public DepartmentPublicationAdminController(DepartmentPublicationAuthority authority, ObjectMapper mapper) {
         this.authority = authority;
@@ -43,6 +55,16 @@ public class DepartmentPublicationAdminController {
         this.caseBodyReader = strictReader(mapper, CaseBodyRightRequest.class);
         this.caseFinalReader = strictReader(mapper, CaseFinalRequest.class);
         this.casePreparationReader = strictReader(mapper, CasePreparationRequest.class);
+        // 用权命令不能把字符串、浮点数、默认值或重复字段当成操作者明确确认。
+        var groupMapper = JsonMapper.builder().disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+                .withCoercionConfig(LogicalType.Textual, c -> c
+                        .setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
+                        .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
+                        .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
+                .build();
+        this.groupInspectionReader = exactGroupReader(groupMapper, GroupRightsInspection.class);
+        this.groupPartReader = exactGroupReader(groupMapper, GroupPartRequest.class);
+        this.groupRevokeReader = exactGroupReader(groupMapper, GroupPartRevoke.class);
     }
 
     private static ObjectReader strictReader(ObjectMapper mapper, Class<?> type) {
@@ -50,6 +72,55 @@ public class DepartmentPublicationAdminController {
                 DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     }
+
+    private static ObjectReader exactGroupReader(ObjectMapper mapper, Class<?> type) {
+        return strictReader(mapper, type).without(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+                .with(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
+                        DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES, DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES);
+    }
+
+    @PostMapping(path = "/rights/trade-case-group/inspect", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<GroupRightsReviewView>> inspectCaseGroupPart(
+            @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
+        GroupRightsInspection input = groupRequest(groupInspectionReader, raw);
+        return groupResponse(authority.inspectCaseGroupForRegistration(accountId, input));
+    }
+
+    @PostMapping(path = "/rights/trade-case-group/parts", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<CaseRightReceipt>> registerCaseGroupPart(
+            @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
+        GroupPartRequest input = groupRequest(groupPartReader, raw);
+        return groupResponse(authority.registerCaseGroupPart(accountId, input));
+    }
+
+    @PostMapping(path = "/rights/trade-case-group/parts/{rightId}/revoke", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<Void>> revokeCaseGroupPart(@PathVariable(name = "accountId") long accountId,
+            @PathVariable(name = "rightId") String rightId, @RequestBody byte[] raw) {
+        GroupPartRevoke input = groupRequest(groupRevokeReader, raw);
+        if (!Boolean.TRUE.equals(input.confirmRevoke())) throw invalidGroup();
+        authority.revokeCaseGroupPart(accountId, input.expectedBindingVersion(), rightId);
+        return groupResponse(null);
+    }
+
+    private static <T> T groupRequest(ObjectReader reader, byte[] raw) {
+        try {
+            T command = reader.readValue(raw);
+            if (command == null) throw invalidGroup();
+            return command;
+        } catch (java.io.IOException malformed) {
+            throw invalidGroup();
+        }
+    }
+
+    private static <T> ResponseEntity<ApiResponse<T>> groupResponse(T value) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate()).body(ApiResponse.ok(value));
+    }
+
+    private static CampaignDomainException invalidGroup() {
+        return CampaignDomainException.invalid("invalid trade case group rights request");
+    }
+
+    private record GroupPartRevoke(long expectedBindingVersion, Boolean confirmRevoke) { }
 
     @PutMapping("/department")
     public ApiResponse<Map<String, Long>> bind(@PathVariable(name = "accountId") long accountId,

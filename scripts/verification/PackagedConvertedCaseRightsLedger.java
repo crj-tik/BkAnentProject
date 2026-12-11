@@ -126,6 +126,25 @@ class PackagedConvertedCaseRightsLedger {
                 noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong());
                 System.out.println("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_NATIVE_LEDGER_OK");
             }
+            var groupRights = expected.path("groupRights");
+            if (groupRights.isArray()) {
+                exact(db, 3, "SELECT COUNT(*) FROM marketing_trade_image_group_right");
+                for (int position = 0; position < 3; position++) {
+                    var part = groupRights.get(position);
+                    // 独立回读把已撤回的首图保留为历史；不与旧单图授权台账混计。
+                    exact(db, 1, """
+                            SELECT COUNT(*) FROM marketing_trade_image_group_right
+                            WHERE right_id=? AND account_id=7 AND binding_version=1 AND confirmation_id=?
+                              AND part_position=? AND purpose='TRADE_COMPLETED_CASE' AND part_hash=?
+                              AND reviewer_user_id=108 AND evidence_ref=? AND expires_epoch=?
+                              AND ((?=1 AND revoked_epoch IS NOT NULL AND revoked_by=108)
+                                 OR (?<>1 AND revoked_epoch IS NULL AND revoked_by IS NULL))
+                            """, part.path("rightId").asText(), internal.path("confirmationId").asText(), position,
+                            part.path("partHash").asText(), part.path("evidenceRef").asText(), part.path("expires").asLong(),
+                            position, position);
+                }
+                System.out.println("PACKAGED_CASE_GROUP_RIGHTS_SIGNED_NATIVE_LEDGER_OK");
+            }
             if (returnedGroup.isObject()) {
                 exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_image_group_decision");
                 var previews = returnedGroup.path("previewSha256");

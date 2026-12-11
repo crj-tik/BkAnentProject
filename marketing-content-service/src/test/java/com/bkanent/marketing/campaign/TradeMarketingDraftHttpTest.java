@@ -1634,6 +1634,66 @@ class TradeMarketingDraftHttpTest {
         }
     }
 
+    private void verifySignedGroupRightsWire(TradeCaseGroupRightSubject.Target target,
+                                             DepartmentPublicationAuthority.GroupPartRequest body) throws Exception {
+        final String path = "/marketing/publication/channels/7/rights/trade-case-group";
+        String inspect = json.writeValueAsString(new DepartmentPublicationAuthority.GroupRightsInspection(1, target));
+        String raw = json.writeValueAsString(body);
+        mvc.perform(request(HttpMethod.POST, path + "/inspect").contentType(MediaType.APPLICATION_JSON).content(inspect))
+                .andExpect(status().isUnauthorized());
+        for (String invalid : List.of("null", raw + " {}", raw.replace("\"position\":0", "\"position\":\"0\""),
+                raw.replace("\"position\":0", "\"position\":0.0"), raw.replace("\"position\":0,", ""),
+                raw.replace("\"position\":0", "\"position\":null"),
+                raw.replace("\"evidenceVerified\":true", "\"evidenceVerified\":\"true\""),
+                raw.replace("\"evidenceVerified\":true", "\"evidenceVerified\":false"),
+                raw.replace("\"evidenceRef\":\"fixture-verified-body\"", "\"evidenceRef\":123"),
+                raw.replace("\"draftId\":", "\"draftId\":\"other\",\"draftId\":"),
+                "{\"sourceDocument\":\"not-accepted\"," + raw.substring(1))) {
+            mvc.perform(caseSigned(HttpMethod.POST, path + "/parts", invalid, "777", RIGHT_REVIEW, DEPARTMENT))
+                    .andExpect(status().isBadRequest());
+        }
+        for (var actor : List.of("42", "778")) {
+            mvc.perform(caseSigned(HttpMethod.POST, path + "/inspect", inspect, actor, RIGHT_REVIEW, DEPARTMENT))
+                    .andExpect(status().isForbidden());
+            mvc.perform(caseSigned(HttpMethod.POST, path + "/parts", raw, actor, RIGHT_REVIEW, DEPARTMENT))
+                    .andExpect(status().isForbidden());
+        }
+        mvc.perform(caseSigned(HttpMethod.POST, path + "/inspect", inspect, "777", RIGHT_REVIEW, DEPARTMENT + 1))
+                .andExpect(status().isForbidden());
+        mvc.perform(caseSigned(HttpMethod.POST, path + "/inspect", inspect, "777", OPS, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        var inspectResponse = mvc.perform(caseSigned(HttpMethod.POST, path + "/inspect", inspect, "777", RIGHT_REVIEW, DEPARTMENT))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store, private"))
+                .andReturn().getResponse().getContentAsString();
+        var review = json.readTree(inspectResponse).path("data");
+        assertEquals(3, review.size());
+        assertEquals("TRADE_COMPLETED_CASE", review.path("purpose").asText());
+        assertEquals(3, review.path("partHashes").size());
+        assertEquals(body.partHash(), review.at("/partHashes/0").asText());
+        assertFalse(review.at("/coverage/allRecorded").asBoolean(true));
+        assertFalse(review.at("/coverage/publishable").asBoolean(true));
+
+        String response = mvc.perform(caseSigned(HttpMethod.POST, path + "/parts", raw, "777", RIGHT_REVIEW, DEPARTMENT))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store, private"))
+                .andReturn().getResponse().getContentAsString();
+        var stamped = json.readTree(response).path("data");
+        assertEquals("RIGHT_RECORDED", stamped.path("status").asText());
+        assertFalse(stamped.path("publishable").asBoolean(true));
+        mvc.perform(caseSigned(HttpMethod.POST, path + "/parts", raw, "777", RIGHT_REVIEW, DEPARTMENT))
+                .andExpect(content().json(response));
+        var partial = mvc.perform(caseSigned(HttpMethod.POST, path + "/inspect", inspect, "777", RIGHT_REVIEW, DEPARTMENT))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertTrue(json.readTree(partial).at("/data/coverage/body").asBoolean());
+        assertFalse(json.readTree(partial).at("/data/coverage/secondImage").asBoolean(true));
+        assertFalse(json.readTree(partial).at("/data/coverage/allRecorded").asBoolean(true));
+        String revoke = path + "/parts/" + stamped.path("rightId").asText() + "/revoke";
+        mvc.perform(caseSigned(HttpMethod.POST, revoke, "{\"expectedBindingVersion\":1,\"confirmRevoke\":\"true\"}",
+                "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isBadRequest());
+        mvc.perform(caseSigned(HttpMethod.POST, revoke, "{\"expectedBindingVersion\":2,\"confirmRevoke\":true}",
+                "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isConflict());
+        // 此处保留同一登记供台账回归断言；撤回成功由下方第二项请求独立覆盖。
+    }
+
     private void verifyCaseGroupRights(TradeCaseGroupRightSubject.Target target, String bodyHash,
                                        List<TradeMarketingImageCandidateService.GroupImage> images) throws Exception {
         caseAccounts("42");
@@ -1646,6 +1706,7 @@ class TradeMarketingDraftHttpTest {
                 groupPartHash(target.groupHash(), 1, images.get(0)), purpose, "fixture-verified-first", expiry, true);
         var second = new DepartmentPublicationAuthority.GroupPartRequest(1, target, "group-right-image-two", 2,
                 groupPartHash(target.groupHash(), 2, images.get(1)), purpose, "fixture-verified-second", expiry, true);
+        verifySignedGroupRightsWire(target, body);
         assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7, body));
         for (var identity : List.of("42", "778")) {
             try (var signed = caseRightsScope(identity, DEPARTMENT)) {
@@ -1656,7 +1717,8 @@ class TradeMarketingDraftHttpTest {
             assertThrows(CampaignDomainException.class, () -> groupRights.registerCaseGroupPart(7, body));
         }
         try (var signed = caseRightsScope("777", DEPARTMENT)) {
-            assertEquals(empty, groupRights.inspectCaseGroupParts(7, 1, target));
+            assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, false, false, false, false),
+                    groupRights.inspectCaseGroupParts(7, 1, target));
             assertThrows(CampaignDomainException.class, () -> groupRights.inspectCaseGroupParts(7, 2, target));
             var wrongGroup = new TradeCaseGroupRightSubject.Target(target.draftId(), 1, target.groupId(),
                     "a".repeat(64), target.submissionId(), target.confirmationId());
@@ -1687,7 +1749,13 @@ class TradeMarketingDraftHttpTest {
             groupRights.registerCaseGroupPart(7, second);
             assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, true, true, true, false),
                     groupRights.inspectCaseGroupParts(7, 1, target));
-            groupRights.revokeCaseGroupPart(7, 1, imageRight.rightId());
+            // HTTP 入口与服务共用相同权利，不新增第二次撤回事实。
+            String revoke = "/marketing/publication/channels/7/rights/trade-case-group/parts/" + imageRight.rightId() + "/revoke";
+            mvc.perform(caseSigned(HttpMethod.POST, revoke, "{\"expectedBindingVersion\":1,\"confirmRevoke\":true}",
+                    "777", RIGHT_REVIEW, DEPARTMENT + 1)).andExpect(status().isForbidden());
+            mvc.perform(caseSigned(HttpMethod.POST, revoke, "{\"expectedBindingVersion\":1,\"confirmRevoke\":true}",
+                    "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isOk())
+                    .andExpect(header().string("Cache-Control", "no-store, private"));
             groupRights.revokeCaseGroupPart(7, 1, imageRight.rightId());
             assertEquals("RIGHT_REVOKED", groupRights.registerCaseGroupPart(7, first).status());
             assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, false, true, false, false),

@@ -208,7 +208,19 @@ public class DepartmentPublicationAuthority {
     @Transactional
     public GroupRightsCoverage inspectCaseGroupParts(long accountId, long expectedBindingVersion,
             TradeCaseGroupRightSubject.Target target) {
-        var proof = lockGroupForRights(accountId, expectedBindingVersion, target);
+        return groupRightsCoverage(lockGroupForRights(accountId, expectedBindingVersion, target));
+    }
+
+    @Transactional
+    public GroupRightsReviewView inspectCaseGroupForRegistration(long accountId, GroupRightsInspection input) {
+        if (input == null) throw invalid();
+        var proof = lockGroupForRights(accountId, input.expectedBindingVersion(), input.target());
+        // 精确人工确认引用仅能换取三项摘要和当前有效状态，不开放原稿、原图、审核员身份或许可原件。
+        return new GroupRightsReviewView(TRADE_CASE, List.of(proof.part(0), proof.part(1), proof.part(2)),
+                groupRightsCoverage(proof));
+    }
+
+    private GroupRightsCoverage groupRightsCoverage(GroupRightProof proof) {
         long now = Instant.now().getEpochSecond();
         boolean[] active = new boolean[3];
         // 用权必须逐项覆盖同账号当前绑定、同决定和同版本；缺一项不报齐，齐全也不是终审。
@@ -219,7 +231,7 @@ public class DepartmentPublicationAuthority {
                 """, rs -> {
             int position = rs.getInt(1);
             if (position >= 0 && position <= 2 && proof.part(position).equals(rs.getString(2))) active[position] = true;
-        }, accountId, expectedBindingVersion, target.confirmationId(), TRADE_CASE, now);
+        }, proof.channel().accountId(), proof.channel().version(), proof.target().confirmationId(), TRADE_CASE, now);
         requirePermission(Operation.RIGHTS_REVIEW);
         return new GroupRightsCoverage(active[0], active[1], active[2], active[0] && active[1] && active[2], false);
     }
@@ -276,6 +288,8 @@ public class DepartmentPublicationAuthority {
                                    Boolean evidenceVerified) { }
     public record GroupRightsCoverage(boolean body, boolean firstImage, boolean secondImage, boolean allRecorded,
                                       boolean publishable) { }
+    public record GroupRightsInspection(long expectedBindingVersion, TradeCaseGroupRightSubject.Target target) { }
+    public record GroupRightsReviewView(String purpose, List<String> partHashes, GroupRightsCoverage coverage) { }
 
     @Transactional
     public CaseRightReceipt approveCaseImage(long accountId, CaseRightRequest request) {
