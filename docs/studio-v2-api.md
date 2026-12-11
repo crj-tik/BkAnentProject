@@ -244,3 +244,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 `POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/submit-review` 接受 `{requestId,sourceRequestId?,draftId,revision,contentDigest,confirmSubmit:true}`。源在售稿由原工作现行记录或本人指定的已落账历史回执解析，调用方不能提供源稿、房源、审核结果或正文。仅同源、本人、当前准确修订的已保存转换稿可提交；同版已冻结图文包则不能另走纯文案送审。
 
 返回 `REVIEW_SUBMITTED`、原工作 ID、选中稿和审核回执。不是批准，也不总表示回执当前仍待审；刷新可从原工作的转换清单核对现行待审状态。重试同一请求不多写一笔，改版、错摘要、跨原工作、越权均不放行。尚未接入转换稿带图送审、交接或 Studio 页面。
+
+### 从原在售工作选中并送审单张图文转换稿
+
+`POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/submit-image-review` 复用纯文案路径中的工作、稿件和明确确认字段，并要求 `image:{candidateId,imageUuid,imageVersion,imageHash,previewSha256}`。选中的候选必须属于本人同一份已保存草稿和当前修订；营销重算带标预览、复查权威来源和当前图版，在既有只读预览后的冻结账本写一次。不同预览、换图版、另一个同房稿及旧稿不放行。
+
+返回 `IMAGE_REVIEW_SUBMITTED`、`packetId`、原工作和确切稿件；同请求只回原包，不隐含批准。拥有审核权限时以确切包回查当前待去识别状态。不开放真实发布，没有多图、交接或 Studio 页面承诺。

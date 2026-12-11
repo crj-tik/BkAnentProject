@@ -32,6 +32,7 @@ public final class WorkflowContractRegistry {
     private static final Key TRADE_PENDING_REVIEW = new Key("marketing-agent", "marketing.trade-draft.pending-review.read", VERSION);
     private static final Key TRADE_PENDING_IMAGE = new Key("marketing-agent", "marketing.trade-draft.pending-image-review.read", VERSION);
     private static final Key SALE_SHOWCASE_CREATE = new Key("marketing-agent", "marketing.trade-draft.sale-showcase.create", VERSION);
+    private static final Key TRADE_CONVERSION_IMAGE_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit-image", VERSION);
     private static final Key TRADE_CONVERSION_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit", VERSION);
     private static final Key TRADE_SALE_CONVERSIONS = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
@@ -175,7 +176,8 @@ public final class WorkflowContractRegistry {
                         throw new IllegalArgumentException("Mismatched sale conversion page");
                     }
                 }
-                if (TRADE_CONVERSION_SUBMIT.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())) {
+                if ((TRADE_CONVERSION_SUBMIT.equals(responseKey) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(responseKey))
+                        && "SUCCEEDED".equals(result.path("status").textValue())) {
                     var expected = sentRequestOrResume.path("payload");
                     var received = result.at("/payload/command");
                     match(expected, "originalRunId", received, "originalRunId");
@@ -188,6 +190,16 @@ public final class WorkflowContractRegistry {
                     if (expected.at("/origin/revision").longValue() != received.at("/origin/revision").longValue()
                             || expected.at("/draft/revision").longValue() != received.at("/draft/revision").longValue()) {
                         throw new IllegalArgumentException("Mismatched trade conversion submit revision");
+                    }
+                    if (TRADE_CONVERSION_IMAGE_SUBMIT.equals(responseKey)) {
+                        var image = expected.path("image");
+                        var echoed = received.path("image");
+                        for (String field : List.of("candidateId", "imageUuid", "imageHash", "previewSha256")) {
+                            match(image, field, echoed, field);
+                        }
+                        if (image.path("imageVersion").longValue() != echoed.path("imageVersion").longValue()) {
+                            throw new IllegalArgumentException("Mismatched trade conversion image version");
+                        }
                     }
                 }
                 if ((TRADE_DRAFT_SOURCE.equals(responseKey) || TRADE_PENDING_REVIEW.equals(responseKey)

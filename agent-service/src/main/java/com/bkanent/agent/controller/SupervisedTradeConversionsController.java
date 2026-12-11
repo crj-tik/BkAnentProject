@@ -154,18 +154,31 @@ public final class SupervisedTradeConversionsController {
             consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<ApiResponse<JsonNode>> submitReview(HttpServletRequest request,
             @PathVariable(name = "runId") String runId, @RequestBody byte[] raw) throws IOException {
+        return submitSelected(request, runId, raw, false);
+    }
+
+    @PostMapping(value = "/agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/submit-image-review",
+            consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<JsonNode>> submitImageReview(HttpServletRequest request,
+            @PathVariable(name = "runId") String runId, @RequestBody byte[] raw) throws IOException {
+        return submitSelected(request, runId, raw, true);
+    }
+
+    private ResponseEntity<ApiResponse<JsonNode>> submitSelected(HttpServletRequest request, String runId, byte[] raw,
+                                                                   boolean image) throws IOException {
         var entry = AgentAuthorizationScope.fromRequest(request);
         String actor = entry.requireActor(null);
         SupervisedDraftHttp.id(runId);
         var input = reader.<JsonNode>readValue(raw);
-        if (input == null || !input.isObject() || input.size() != (input.has("sourceRequestId") ? 6 : 5)
+        if (input == null || !input.isObject() || input.size() != 5 + (image ? 1 : 0) + (input.has("sourceRequestId") ? 1 : 0)
                 || !input.path("requestId").isTextual() || !input.path("draftId").isTextual()
                 || !input.path("draftId").textValue().matches("mtd-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
                 || !input.path("revision").isIntegralNumber() || !input.path("revision").canConvertToLong()
                 || input.path("revision").longValue() <= 0
                 || !input.path("contentDigest").isTextual() || !input.path("contentDigest").textValue().matches("[a-f0-9]{64}")
                 || !input.path("confirmSubmit").isBoolean() || !input.path("confirmSubmit").booleanValue()
-                || input.has("sourceRequestId") && !input.path("sourceRequestId").isTextual()) {
+                || input.has("sourceRequestId") && !input.path("sourceRequestId").isTextual()
+                || image && !validImage(input.path("image"))) {
             throw new IllegalArgumentException("Invalid trade review submission");
         }
         String requestId = SupervisedDraftHttp.id(input.path("requestId").textValue());
@@ -189,16 +202,29 @@ public final class SupervisedTradeConversionsController {
                 .put("contentHash", origin.contentHash());
         command.putObject("draft").put("draftId", input.path("draftId").textValue())
                 .put("revision", input.path("revision").longValue()).put("contentDigest", input.path("contentDigest").textValue());
-        var binding = command.deepCopy().put("type", "SUBMIT_TRADE_CONVERSION_REVIEW");
+        if (image) command.set("image", input.path("image"));
+        var binding = command.deepCopy().put("type", image ? "SUBMIT_TRADE_CONVERSION_IMAGE_REVIEW" : "SUBMIT_TRADE_CONVERSION_REVIEW");
         execution.bindSupervisedDraft(actor, "trade-submit-" + UUID.randomUUID(), origin.sessionId(), requestId, binding, WRITE);
-        var result = transport.submitTradeConversion(command);
+        var result = transport.submitTradeConversion(command, image);
         ownership.assertOwned(origin.sessionId(), actor);
         entry.session().requirePermission(WRITE);
         entry.session().requirePermission(LISTING);
-        var view = mapper.createObjectNode().put("originalRunId", runId).put("state", "REVIEW_SUBMITTED")
-                .put("reviewId", result.path("reviewId").textValue());
+        var view = mapper.createObjectNode().put("originalRunId", runId).put("state", result.path("state").textValue());
+        String receiptField = image ? "packetId" : "reviewId";
+        view.put(receiptField, result.path(receiptField).textValue());
         view.set("draft", command.path("draft"));
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(view));
+    }
+
+    private static boolean validImage(JsonNode item) {
+        String uuid = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+        return item.isObject() && item.size() == 5
+                && item.path("candidateId").isTextual() && item.path("candidateId").textValue().matches("mti-" + uuid)
+                && item.path("imageUuid").isTextual() && item.path("imageUuid").textValue().matches(uuid)
+                && item.path("imageVersion").isIntegralNumber() && item.path("imageVersion").canConvertToLong()
+                && item.path("imageVersion").longValue() > 0
+                && item.path("imageHash").isTextual() && item.path("imageHash").textValue().matches("[a-f0-9]{64}")
+                && item.path("previewSha256").isTextual() && item.path("previewSha256").textValue().matches("[a-f0-9]{64}");
     }
 
     private static int bounded(JsonNode value, int max) {

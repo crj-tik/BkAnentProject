@@ -3150,3 +3150,11 @@
 **根因**：持有同一房的另一个稿号或已有原工作页面均不是提交凭据；使用本人且准确的原稿来源和当前版本双约束。原账本命令重放只能返回同一提交回执，待审是否存续仍从现行清单核实。图文包和纯文案都锁同一稿头，有任一已冻结审核就不能另走第二条路径。
 
 **位置与关联**：`SupervisedTradeConversionsController#submitReview`、独立契约 `marketing.trade-draft.sale-conversion.submit@1.0`、`TradeMarketingDraftService#submitWorkflowConversion`；营销 3.1、LR-333/335，无新增迁移。
+
+## LR-341 原在售工作的带图送审复用已有冻结账本
+
+**结论**：只接受原工作中同源已保存的确切转换稿，以及该修订自己的当前图片候选。明确确认后由独立 A2A 调用既有渲染、权威来源回查、稿头/图版核对和去重写入，不另外造一个只读或审批账本。
+
+**根因**：候选号不等于当前图版，预览摘要也不能由客户端代签。外部读取结束后重新对比锁内状态，既避免过时预览入审，也保留先前幂等回执；不能用送审回执猜测当前是否待审。
+
+**位置与关联**：`SupervisedTradeConversionsController#submitImageReview`、`marketing.trade-draft.sale-conversion.submit-image@1.0`、`TradeMarketingImageCandidateService#submitWorkflowConversionPacket`、LR-340、KI-367、营销 3.1；无迁移、无真实发布。

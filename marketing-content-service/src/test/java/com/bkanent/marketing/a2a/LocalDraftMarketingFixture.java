@@ -33,7 +33,7 @@ import static org.mockito.Mockito.mock;
 @Configuration(proxyBeanMethods = false)
 @EnableTransactionManagement(proxyTargetClass = true)
 @Import({MarketingOfficialA2aAgent.class, MarketingDraftWorkflowService.class, MarketingDraftWorkflowHandler.class,
-        DraftImageSelectionService.class, DraftImageLibraryService.class, ReviewedImageArtifacts.class,
+        DraftImageSelectionService.class, DraftImageLibraryService.class,
         DepartmentPublicationAuthority.class,
         com.bkanent.marketing.draft.TradeMarketingImageCandidateService.class,
         com.bkanent.marketing.draft.TradeMarketingImageFindingService.class,
@@ -192,6 +192,58 @@ class LocalDraftMarketingFixture {
     }
 
     @Bean
+    ReviewedImageArtifacts rehearsalArtifacts(JdbcTemplate jdbc,
+            org.springframework.beans.factory.ObjectProvider<DraftImageLibraryService> library,
+            @Qualifier("rehearsalWork") Path work) throws Exception {
+        if (java.nio.file.Files.exists(work.getParent().resolve("trade-preflight-only"))) {
+            return new com.bkanent.marketing.draft.LocalJourneyReviewedImages().artifacts(jdbc, library);
+        }
+        return new ReviewedImageArtifacts(jdbc, library, "", "", "", "", "");
+    }
+
+    private void seedSelectedTradeImage(JdbcTemplate jdbc, ObjectMapper json, Path work, JsonNode evidence) {
+        Path marker = work.getParent().resolve("trade-selected-test-image");
+        if (!java.nio.file.Files.isRegularFile(marker)) return;
+        try {
+            String draftId = java.nio.file.Files.readString(marker);
+            String image = "11223344-1122-4122-8122-112233445566";
+            String batch = "11223344-1122-4122-8122-112233445567";
+            String candidate = "mti-11223344-1122-4122-8122-112233445568";
+            var source = new com.bkanent.marketing.draft.LocalJourneyReviewedImages();
+            var font = Path.of(getClass().getResource("/imagelabel/MarketingLabelFixture.ttf").toURI());
+            var labeled = new com.bkanent.marketing.imagelabel.AiImageLabelService(font).label(source.original(), source.hash());
+            if (jdbc.queryForObject("SELECT COUNT(*) FROM marketing_trade_image_candidate WHERE candidate_id=?", Long.class,
+                    candidate) == 0) {
+                // 只预置合成候选；选图、带标重算、来源复查与冻结由真实写入口完成。
+                jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (?,123,11)", batch);
+                jdbc.update("""
+                        INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
+                        VALUES (?,?,?,1,?)
+                        """, batch, UUID.randomUUID().toString(), image, source.hash());
+                jdbc.update("""
+                        INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
+                        VALUES (?,1,?,123)
+                        """, image, source.hash());
+                int staged = jdbc.update("""
+                        INSERT INTO marketing_trade_image_candidate(candidate_id,draft_id,revision,actor_user_id,request_id,
+                            request_hash,content_digest,image_uuid,image_revision,image_hash,marketing_use,listing_version,basis_ref,saved_ms)
+                        SELECT ?,draft_id,revision,123,'selected-graphic-fixture',?,content_digest,?,1,?,
+                            marketing_use,listing_version,basis_ref,saved_ms
+                        FROM marketing_trade_draft_revision WHERE draft_id=? AND revision=1 AND actor_user_id=123
+                        """, candidate, new byte[32], image, source.hash(), draftId);
+                if (staged != 1) throw new IllegalStateException("Unexpected fixture image draft");
+            }
+            ((com.fasterxml.jackson.databind.node.ObjectNode) evidence).putObject("selectedImage")
+                    .put("candidateId", candidate).put("imageUuid", image).put("imageVersion", 1)
+                    .put("imageHash", source.hash()).put("previewSha256", labeled.sha256());
+            ((com.fasterxml.jackson.databind.node.ObjectNode) evidence).put("selectedPackets", jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM marketing_trade_image_review_packet WHERE draft_id=?", Long.class, draftId));
+        } catch (Exception e) {
+            throw new IllegalStateException("Selected fixture image was not prepared", e);
+        }
+    }
+
+    @Bean
     DataSourceTransactionManager transactionManager(JdbcTemplate jdbc) {
         return new DataSourceTransactionManager(jdbc.getDataSource());
     }
@@ -208,7 +260,7 @@ class LocalDraftMarketingFixture {
     }
 
     @Bean
-    Supplier<JsonNode> rehearsalEvidence(JdbcTemplate jdbc, ObjectMapper json) {
+    Supplier<JsonNode> rehearsalEvidence(JdbcTemplate jdbc, ObjectMapper json, @Qualifier("rehearsalWork") Path work) {
         return () -> {
             var evidence = json.createObjectNode();
             for (String suffix : new String[]{"task", "revision", "receipt", "approval"}) {
@@ -248,6 +300,7 @@ class LocalDraftMarketingFixture {
                 jdbc.query("SELECT draft_id,title,body FROM marketing_trade_draft_revision WHERE actor_user_id=123 ORDER BY draft_id",
                         row -> { saved.addObject().put("draftId", row.getString(1)).put("title", row.getString(2)).put("body", row.getString(3)); });
             }
+            seedSelectedTradeImage(jdbc, json, work, evidence);
             return evidence;
         };
     }

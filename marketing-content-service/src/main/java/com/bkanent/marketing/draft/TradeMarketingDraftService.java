@@ -323,7 +323,7 @@ public class TradeMarketingDraftService {
         return receipt;
     }
 
-    private DraftView readOwn(String id, Long revision, long actor, Runnable reauthorize) {
+    DraftView readOwn(String id, Long revision, long actor, Runnable reauthorize) {
         if (id == null || !id.matches(ID_PATTERN) || revision != null && revision <= 0) throw invalid();
         var rows = revision == null ? jdbc.query(REVISION_SELECT + """
                 WHERE d.actor_user_id=? AND d.draft_id=? AND r.revision=d.current_revision
@@ -364,16 +364,23 @@ public class TradeMarketingDraftService {
                 || !requestId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
                 || !originalRun.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) throw invalid();
         long actor = Long.parseLong(lease.authorizationContext().actorId());
-        Runnable authorize = () -> {
-            if (!WRITE.equals(lease.requireDelegatedOperation())
-                    || lease.authorizationContext().allowedOperations().contains("listing.read.all")) throw denied();
-            lease.requireOperation("listing.read");
-        };
+        Runnable authorize = () -> authorizeWorkflowWrite(lease);
         String key = "supervised-review:" + digest(requestId);
         byte[] hash = bytes(digest(String.join("\n", "supervised-trade-review:v1", originalRun,
                 origin.contentId(), origin.revision().toString(), origin.contentHash(), id, Long.toString(revision), digest)));
         return submitReview(id, new SubmitRequest(key, revision, digest), actor, authorize,
-                exact -> requireCheckedCandidate(exact, candidates.checkWorkflowTradeReview(exact, lease)), origin, hash);
+                exact -> checkWorkflowTradeReview(exact, lease), origin, hash);
+    }
+
+    static void authorizeWorkflowWrite(com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {
+        if (!WRITE.equals(lease.requireDelegatedOperation())
+                || lease.authorizationContext().allowedOperations().contains("listing.read.all")) throw denied();
+        lease.requireOperation("listing.read");
+    }
+
+    ListingMarketingCandidatePage.Item checkWorkflowTradeReview(ListingMarketingCandidateCheckInput exact,
+                                                                com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {
+        return requireCheckedCandidate(exact, candidates.checkWorkflowTradeReview(exact, lease));
     }
 
     private ReviewReceipt submitReview(String id, SubmitRequest input, long actor, Runnable authorize,
@@ -441,7 +448,7 @@ public class TradeMarketingDraftService {
         }
     }
 
-    private void requireConversionOrigin(String id, long actor, SaleOrigin origin) {
+    void requireConversionOrigin(String id, long actor, SaleOrigin origin) {
         var exact = jdbc.query("""
                 SELECT legacy_content_id,legacy_revision,legacy_hash FROM marketing_trade_draft_sale_origin
                 WHERE draft_id=? AND actor_user_id=?

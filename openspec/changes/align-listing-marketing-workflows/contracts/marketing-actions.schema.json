@@ -24,6 +24,11 @@
       "request": { "$ref": "#/$defs/SaleShowcaseCommand" },
       "result": { "$ref": "#/$defs/SaleShowcaseResult" }
     },
+    "marketing.trade-draft.sale-conversion.submit-image": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeConversionImageSubmitCommand" },
+      "result": { "$ref": "#/$defs/TradeConversionImageSubmitResult" }
+    },
     "marketing.trade-draft.sale-conversion.submit": {
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/TradeConversionSubmitCommand" },
@@ -276,6 +281,36 @@
         "command": { "$ref": "#/$defs/TradeConversionSubmitCommand" },
         "state": { "const": "REVIEW_SUBMITTED" },
         "reviewId": { "$ref": "#/$defs/TradeDraftPendingReviewReadResult/properties/reviewId" }
+      }
+    },
+    "TradeConversionSelectedImage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["candidateId", "imageUuid", "imageVersion", "imageHash", "previewSha256"],
+      "properties": {
+        "candidateId": { "type": "string", "pattern": "^mti-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+        "imageUuid": { "type": "string", "pattern": "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+        "imageVersion": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/revision" },
+        "imageHash": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/contentDigest" },
+        "previewSha256": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/contentDigest" }
+      }
+    },
+    "TradeConversionImageSubmitCommand": {
+      "type": "object", "additionalProperties": false,
+      "required": ["originalRunId", "requestId", "origin", "draft", "image"],
+      "properties": {
+        "originalRunId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "requestId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "origin": { "$ref": "#/$defs/TradeSaleOrigin" },
+        "draft": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+        "image": { "$ref": "#/$defs/TradeConversionSelectedImage" }
+      }
+    },
+    "TradeConversionImageSubmitResult": {
+      "type": "object", "additionalProperties": false, "required": ["command", "state", "packetId"],
+      "properties": {
+        "command": { "$ref": "#/$defs/TradeConversionImageSubmitCommand" },
+        "state": { "const": "IMAGE_REVIEW_SUBMITTED" },
+        "packetId": { "$ref": "#/$defs/TradeDraftReviewPacketId" }
       }
     },
     "SaleShowcaseCommandId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },

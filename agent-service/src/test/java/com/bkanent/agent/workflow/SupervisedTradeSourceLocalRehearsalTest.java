@@ -50,7 +50,8 @@ class SupervisedTradeSourceLocalRehearsalTest {
                     .isTrue();
             assertThat(processes.log("agent")).contains("TRADE_PREFLIGHT_SIGNED_TWO_PROVIDERS_OK",
                     "TRADE_PENDING_REVIEW_SIGNED_READ_ONLY_OK", "TRADE_PENDING_IMAGE_SIGNED_READ_ONLY_OK",
-                    "TRADE_CONVERSION_SIGNED_ORIGINAL_RUN_OK", "TRADE_SHOWCASE_WRITE_FROM_ORIGINAL_RUN_OK");
+                    "TRADE_CONVERSION_SIGNED_ORIGINAL_RUN_OK", "TRADE_SHOWCASE_WRITE_FROM_ORIGINAL_RUN_OK",
+                    "TRADE_SUBMIT_SELECTED_CONVERSION_IMAGE_FROM_ORIGINAL_RUN_OK");
         }
     }
 
@@ -278,8 +279,11 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 control(work, "/approve");
                 String firstBody;
                 String firstReview;
+                String firstPacket;
                 com.fasterxml.jackson.databind.node.ObjectNode submit;
+                com.fasterxml.jackson.databind.node.ObjectNode submitImage;
                 String submitRoute = route.replace("/showcase", "/submit-review");
+                String imageRoute = route.replace("/showcase", "/submit-image-review");
                 try (var ignored = owner.open("showcase-after", "after", "b".repeat(64))) {
                     var saved = readConversion(mvc, route, explicit.toString());
                     assertThat(saved.getStatus()).as("save: %s", saved.getContentAsString()).isEqualTo(200);
@@ -329,11 +333,52 @@ class SupervisedTradeSourceLocalRehearsalTest {
                             .isEqualTo("PENDING_REVIEW");
                     assertThat(json.readTree(afterSubmit.getContentAsString()).at("/data/items/0/tradeReviewId"))
                             .isEqualTo(submittedView.path("reviewId"));
+                    var extra = readConversion(mvc, route, explicit.deepCopy().put("requestId", "choose-graphic-showcase").toString());
+                    assertThat(extra.getStatus()).isEqualTo(200);
+                    var imageDraft = json.readTree(extra.getContentAsString()).at("/data/draft");
+                    assertThat(imageDraft.path("draftId").asText()).isNotEqualTo(data.at("/draft/draftId").asText());
+                    Files.writeString(work.resolve("trade-selected-test-image"), imageDraft.path("draftId").asText());
+                    assertThat(readConversion(mvc, route, explicit.toString()).getStatus()).isEqualTo(200);
+                    var seed = json.readTree(Files.readString(work.resolve("marketing/evidence.json")));
+                    assertThat(seed.path("selectedPackets").asInt()).isZero();
+                    assertThat(seed.path("selectedImage").isObject()).isTrue();
+                    submitImage = ((com.fasterxml.jackson.databind.node.ObjectNode) imageDraft).deepCopy()
+                            .put("requestId", "submit-selected-graphic").put("sourceRequestId", sourceRequest)
+                            .put("confirmSubmit", true);
+                    submitImage.set("image", seed.path("selectedImage"));
+                    assertThat(readConversion(mvc, imageRoute, submitImage.deepCopy().put("confirmSubmit", false).toString())
+                            .getStatus()).isEqualTo(400);
+                    assertThat(readConversion(mvc, imageRoute.replace("signed-sale", "same-house-other-copy"),
+                            submitImage.toString()).getStatus()).isEqualTo(403);
+                    var oldImage = submitImage.deepCopy();
+                    ((com.fasterxml.jackson.databind.node.ObjectNode) oldImage.path("image")).put("imageVersion", 2);
+                    assertThat(readConversion(mvc, imageRoute, oldImage.toString()).getStatus()).isEqualTo(409);
+                    var badPreview = submitImage.deepCopy();
+                    ((com.fasterxml.jackson.databind.node.ObjectNode) badPreview.path("image")).put("previewSha256", "f".repeat(64));
+                    assertThat(readConversion(mvc, imageRoute, badPreview.toString()).getStatus()).isEqualTo(409);
+                    var sentImage = readConversion(mvc, imageRoute, submitImage.toString());
+                    assertThat(sentImage.getStatus()).as("submit image: %s", sentImage.getContentAsString()).isEqualTo(200);
+                    firstPacket = sentImage.getContentAsString();
+                    var packetReceipt = json.readTree(firstPacket).path("data");
+                    assertThat(packetReceipt.path("state").asText()).isEqualTo("IMAGE_REVIEW_SUBMITTED");
+                    assertThat(packetReceipt.path("packetId").asText()).startsWith("mtp-");
+                    assertThat(firstPacket).doesNotContain("approvalId", "reviewId", "listingRef");
+                    assertThat(readConversion(mvc, imageRoute, submitImage.toString()).getContentAsString()).isEqualTo(firstPacket);
+                    var reviewScope = new LocalDraftBoundAuthorization(keys, "123", session,
+                            List.of("listing.read", "marketing.draft.write.own", "marketing.draft.review.own"), Map.of("BROKER", 41L));
+                    try (var ignoredReview = reviewScope.open("read-selected-graphic", "read-pending-graphic", "f".repeat(64))) {
+                        var imagePending = transport.readTradePendingImage(imageDraft.path("draftId").asText(), 1L,
+                                imageDraft.path("contentDigest").asText(), packetReceipt.path("packetId").asText(),
+                                seed.at("/selectedImage/previewSha256").asText());
+                        assertThat(imagePending.path("state").asText()).isEqualTo("PENDING_DEIDENTIFICATION_REVIEW");
+                        assertThat(imagePending.path("packetId")).isEqualTo(packetReceipt.path("packetId"));
+                    }
                     org.mockito.Mockito.verify(ownership, org.mockito.Mockito.atLeastOnce()).assertOwned(session, "123");
                 }
                 try (var ignored = other.open("showcase-other", "other", "c".repeat(64))) {
                     assertThat(readConversion(mvc, route, explicit.toString()).getStatus()).isEqualTo(404);
                     assertThat(readConversion(mvc, submitRoute, submit.toString()).getStatus()).isEqualTo(404);
+                    assertThat(readConversion(mvc, imageRoute, submitImage.toString()).getStatus()).isEqualTo(404);
                     assertThatThrownBy(() -> transport.createSaleShowcase("signed-sale", "choose-showcase",
                             "mwd-33333333-3333-4333-8333-333333333333", 1, "c".repeat(64)))
                             .isInstanceOfSatisfying(AuthzException.class, ex -> assertThat(ex.code()).isEqualTo(AuthzErrorCode.PERMISSION_DENIED));
@@ -345,13 +390,15 @@ class SupervisedTradeSourceLocalRehearsalTest {
                 control(work, "/stop");
                 try (var ignored = owner.open("showcase-replay", "replay", "d".repeat(64))) {
                     assertThat(readConversion(mvc, submitRoute, submit.toString()).getContentAsString()).isEqualTo(firstReview);
+                    assertThat(readConversion(mvc, imageRoute, submitImage.toString()).getContentAsString()).isEqualTo(firstPacket);
                     assertThat(readConversion(mvc, route, explicit.toString()).getContentAsString()).isEqualTo(firstBody);
                     var failure = readConversion(mvc, route, explicit.deepCopy().put("requestId", "fresh-write-source-down").toString());
                     assertThat(failure.getStatus()).isEqualTo(503);
                     assertThat(failure.getContentAsString()).doesNotContain("SHOWCASE_DRAFT_SAVED", "NO_SHOWCASE");
                 }
                 var evidence = json.readTree(Files.readString(work.resolve("marketing/evidence.json")));
-                assertThat(evidence.path("showcaseWrites").intValue()).isEqualTo(1);
+                assertThat(evidence.path("showcaseWrites").intValue()).isEqualTo(2);
+                assertThat(evidence.path("selectedPackets").asInt()).isEqualTo(1);
                 assertThat(evidence.path("showcaseApprovals").intValue()).isEqualTo(1);
                 assertThat(evidence.path("showcaseDecisions").intValue()).isZero();
                 assertThat(evidence.at("/showcases/0/body").asText()).contains("不作为在售房对外宣传")
@@ -361,6 +408,7 @@ class SupervisedTradeSourceLocalRehearsalTest {
                         .isEqualTo("DRAFT_LISTING_UNAVAILABLE");
                 System.out.println("TRADE_SHOWCASE_WRITE_FROM_ORIGINAL_RUN_OK");
                 System.out.println("TRADE_SUBMIT_SELECTED_CONVERSION_FROM_ORIGINAL_RUN_OK");
+                System.out.println("TRADE_SUBMIT_SELECTED_CONVERSION_IMAGE_FROM_ORIGINAL_RUN_OK");
             } finally {
                 db.shutdown();
             }

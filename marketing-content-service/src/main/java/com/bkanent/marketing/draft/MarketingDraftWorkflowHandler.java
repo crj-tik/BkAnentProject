@@ -33,6 +33,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String TRADE_REVIEW_READ = "marketing.trade-draft.pending-review.read";
     static final String TRADE_IMAGE_REVIEW_READ = "marketing.trade-draft.pending-image-review.read";
     static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
+    static final String TRADE_CONVERSION_IMAGE_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image";
     static final String TRADE_CONVERSION_SUBMIT = "marketing.trade-draft.sale-conversion.submit";
     static final String TRADE_CONVERSION_READ = "marketing.trade-draft.sale-conversions.read";
     static final String WRITE = "marketing.draft.write.own";
@@ -44,42 +45,56 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     private final TradeMarketingDraftService trade;
     private final TradeMarketingImageFindingService tradeImages;
     private final TradeMarketingDraftRecoveryService tradeRecovery;
+    private final TradeMarketingImageCandidateService imageCandidates;
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
 
     public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper) {
-        this(workflow, mapper, (DepartmentPublicationHandler) null, null, null, null);
+        this(workflow, mapper, (DepartmentPublicationHandler) null, null, null, null, null);
     }
 
     @Autowired
     public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
                                           ObjectProvider<DepartmentPublicationHandler> publication, ObjectProvider<TradeMarketingDraftService> trade,
                                           ObjectProvider<TradeMarketingImageFindingService> images,
+                                          ObjectProvider<TradeMarketingDraftRecoveryService> recovery,
+                                          ObjectProvider<TradeMarketingImageCandidateService> imageCandidates) {
+        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable(), images.getIfAvailable(),
+                recovery.getIfAvailable(), imageCandidates.getIfAvailable());
+    }
+
+    public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
+                                          ObjectProvider<DepartmentPublicationHandler> publication,
+                                          ObjectProvider<TradeMarketingDraftService> trade,
+                                          ObjectProvider<TradeMarketingImageFindingService> images,
                                           ObjectProvider<TradeMarketingDraftRecoveryService> recovery) {
-        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable(), images.getIfAvailable(), recovery.getIfAvailable());
+        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable(), images.getIfAvailable(),
+                recovery.getIfAvailable(), null);
     }
 
     public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
                                           ObjectProvider<DepartmentPublicationHandler> publication,
                                           ObjectProvider<TradeMarketingDraftService> trade,
                                           ObjectProvider<TradeMarketingImageFindingService> images) {
-        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable(), images.getIfAvailable(), null);
+        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable(), images.getIfAvailable(), null, null);
     }
 
     public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
                                           ObjectProvider<DepartmentPublicationHandler> publication,
                                           ObjectProvider<TradeMarketingDraftService> trade) {
-        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable(), null, null);
+        this(workflow, mapper, publication.getIfAvailable(), trade.getIfAvailable(), null, null, null);
     }
 
     MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper,
                                   DepartmentPublicationHandler publication, TradeMarketingDraftService trade,
-                                  TradeMarketingImageFindingService tradeImages, TradeMarketingDraftRecoveryService tradeRecovery) {
+                                  TradeMarketingImageFindingService tradeImages, TradeMarketingDraftRecoveryService tradeRecovery,
+                                  TradeMarketingImageCandidateService imageCandidates) {
         this.workflow = workflow;
         this.mapper = mapper;
         this.publication = publication;
         this.trade = trade;
         this.tradeImages = tradeImages;
         this.tradeRecovery = tradeRecovery;
+        this.imageCandidates = imageCandidates;
     }
 
     @Override
@@ -97,7 +112,9 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         try {
             String action = request.path("action").textValue();
             if (SALE_SHOWCASE_CREATE.equals(action)) return createShowcase(request);
-            if (TRADE_CONVERSION_SUBMIT.equals(action)) return submitConversion(request);
+            if (TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)) {
+                return submitConversion(request, action);
+            }
             return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) || TRADE_IMAGE_REVIEW_READ.equals(action) || TRADE_CONVERSION_READ.equals(action)
                     ? readTrade(request, action) : dispatch(request);
         } catch (AuthzException failure) {
@@ -147,8 +164,8 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         return result;
     }
 
-    private JsonNode submitConversion(JsonNode request) {
-        String action = TRADE_CONVERSION_SUBMIT;
+    private JsonNode submitConversion(JsonNode request, String action) {
+        boolean image = TRADE_CONVERSION_IMAGE_SUBMIT.equals(action);
         contracts.validateRequest(AGENT, action, VERSION, request);
         var result = mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "RESULT")
                 .put("messageId", java.util.UUID.randomUUID().toString()).put("workflowId", request.path("workflowId").textValue())
@@ -166,12 +183,27 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             var draft = command.path("draft");
             var exact = new TradeMarketingDraftService.SaleOrigin(origin.path("contentId").textValue(),
                     origin.path("revision").longValue(), origin.path("contentHash").textValue());
-            var receipt = trade.submitWorkflowConversion(draft.path("draftId").textValue(), draft.path("revision").longValue(),
-                    draft.path("contentDigest").textValue(), command.path("requestId").textValue(),
-                    command.path("originalRunId").textValue(), exact, lease);
+            String draftId = draft.path("draftId").textValue();
+            long revision = draft.path("revision").longValue();
+            String digest = draft.path("contentDigest").textValue();
+            String requestId = command.path("requestId").textValue();
+            String originalRunId = command.path("originalRunId").textValue();
+            var payload = result.putObject("payload");
+            if (image) {
+                if (imageCandidates == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                var selected = command.path("image");
+                var input = new TradeMarketingImageCandidateService.PacketRequest(requestId, selected.path("candidateId").textValue(),
+                        revision, digest, selected.path("previewSha256").textValue());
+                var ref = new TradeMarketingImageCandidateService.SelectedImage(selected.path("imageUuid").textValue(),
+                        selected.path("imageVersion").longValue(), selected.path("imageHash").textValue());
+                var packet = imageCandidates.submitWorkflowConversionPacket(draftId, input, ref, originalRunId, exact, lease);
+                payload.put("state", "IMAGE_REVIEW_SUBMITTED").put("packetId", packet.packetId());
+            } else {
+                var receipt = trade.submitWorkflowConversion(draftId, revision, digest, requestId, originalRunId, exact, lease);
+                payload.put("state", "REVIEW_SUBMITTED").put("reviewId", receipt.reviewId());
+            }
             // 仅回提交回执，历史重放不声称仍待审，也不自动批准。
-            result.putObject("payload").put("state", "REVIEW_SUBMITTED").put("reviewId", receipt.reviewId())
-                    .set("command", command.deepCopy());
+            payload.set("command", command.deepCopy());
         } catch (AuthzException failure) {
             submitFailure(result, failure.code().name());
         } catch (com.bkanent.common.rag.RagException failure) {
