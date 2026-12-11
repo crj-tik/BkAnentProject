@@ -468,6 +468,7 @@ if len(sys.argv) > 6:
 
     second_file = pathlib.Path(sys.argv[6]).with_name("second-image-ref")
     second_image = None
+    group_evidence = None
     if second_file.is_file():
         second_uuid, second_hash = second_file.read_text().split()
         chosen, first_bytes = nominate_and_preview(image_id, image_hash, "real-source-clean-case")
@@ -491,8 +492,57 @@ if len(sys.argv) > 6:
                  "contentDigest": converted["contentDigest"], "confirmSubmit": True}
         request("POST", supervisor, {**joint, "image": ordered}, owner, 400)
         request("POST", supervisor, {**joint, "image": ordered[0], "images": ordered}, owner, 400)
+        # 独立的双图入口只收集审前证据；旧单图审核、用权和 MQ 不认组号。
+        groups = image_base + "/image-group-evidence"
+        command_group = {"requestId": "confirmed-case-image-group", "revision": converted["revision"],
+                         "contentDigest": converted["contentDigest"], "images": ordered}
+        request("POST", groups, command_group, expected=401)
+        request("POST", groups, command_group, owner, 401, port=marketing)
+        request("POST", groups, command_group, owner, 400, port=marketing, extra_headers={
+            "X-Bkanent-Authz-Request-Binding": "invalid", "X-Bkanent-Authz-Response": "invalid"})
+        request("POST", groups, command_group, foreign, 403)
+        request("POST", groups, command_group, rights, 403)
+        request("POST", draft_path + "/" + draft["draftId"] + "/image-group-evidence", command_group, owner, 403)
+        malformed = (
+            {**command_group, "publishable": True},
+            {**command_group, "revision": str(converted["revision"])},
+            {**command_group, "images": [ordered[0]]},
+            {**command_group, "images": [ordered[0], ordered[0]]},
+            {**command_group, "images": [{**ordered[0], "extra": 1}, ordered[1]]},
+            {**command_group, "images": [{**ordered[0], "imageVersion": 1.0}, ordered[1]]},
+            json.dumps(command_group).replace('"candidateId":', f'"candidateId":"{candidates[1]}","candidateId":', 1).encode(),
+            (json.dumps(command_group) + " {}").encode(),
+        )
+        for invalid in malformed:
+            request("POST", groups, invalid, owner, 400)
+        request("POST", groups, {**command_group, "images": [
+            {**ordered[0], "previewSha256": hashes[1]}, ordered[1]]}, owner, 409)
+
+        group_evidence = request("POST", groups, command_group, owner)
+        assert group_evidence["images"] == ordered and group_evidence["draftId"] == draft_id
+        assert group_evidence["groupId"].startswith("mtg-") and group_evidence["status"] == "FROZEN_BEFORE_REVIEW"
+        assert group_evidence["publishable"] is False and group_evidence["basisRef"] == case["basisRef"]
+        assert request("POST", groups, command_group, owner) == group_evidence
+        request("POST", groups, {**command_group, "images": list(reversed(ordered))}, owner, 409)
+        group_path = groups + "/" + group_evidence["groupId"]
+        assert request("GET", group_path, token=owner) == group_evidence
+        request("GET", group_path, token=foreign, expected=403)
+        request("GET", group_path + "/previews/1", token=foreign, expected=403)
+        request("GET", group_path + "/previews/2", token=rights, expected=403)
+        request("GET", group_path + "/previews/3", token=owner, expected=400)
+        wrong_draft = draft_path + "/" + draft["draftId"] + "/image-group-evidence/" + group_evidence["groupId"]
+        request("GET", wrong_draft, token=owner, expected=403)
+        assert preview(group_path + "/previews/1", image_hash) == (first_bytes, hashes[0])
+        assert preview(group_path + "/previews/2", second_hash) == (second_bytes, hashes[1])
+        group_as_packet = {"draftId": draft_id, "packetId": group_evidence["groupId"],
+                           "revision": converted["revision"], "previewSha256": group_evidence["groupHash"]}
+        request("POST", rights_path + "body", {"expectedBindingVersion": 1, "target": group_as_packet,
+                "requestId": "wrong-evidence-type", "evidenceRef": "isolated-no-group-right",
+                "expiresAtEpochSecond": expiry}, rights, 400)
+        print("PACKAGED_CASE_GROUP_OWNER_SIGNED_FREEZE_AND_READ_OK", flush=True)
+
         packet_path, target = freeze_preview(chosen, first_bytes, image_hash)
-        # 两张图都有可用候选，但一个修订只能冻结一张，不得用第二次单图提交拼成双图。
+        # 双图证据不会替代单图审核；同一修订也不能用第二次单图提交拼成双图。
         request("POST", packets, other, owner, 409)
         assert preview(packet_path + "/preview", image_hash) == (first_bytes, hashes[0])
         second_image = {"assetId": second_uuid, "imageVersion": 1, "imageHash": second_hash,
@@ -554,7 +604,8 @@ if len(sys.argv) > 6:
         "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
         "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
-        "queueReceipt": receipt, "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
+        "groupEvidence": group_evidence, "queueReceipt": receipt,
+        "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:
         # 管理员撤权、伪造头拒绝和旧审核会话重放全部经过同一个真实 Gateway。

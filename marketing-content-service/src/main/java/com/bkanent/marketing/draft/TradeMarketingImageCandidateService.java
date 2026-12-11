@@ -139,7 +139,7 @@ public class TradeMarketingImageCandidateService {
     }
 
     // 私有审前证据，不复用单图送审包、审核状态或发布资格。
-    GroupReceipt freezeImageGroup(String id, GroupRequest input) {
+    public GroupReceipt freezeImageGroup(String id, GroupRequest input) {
         long actor = TradeMarketingDraftService.actor();
         if (!matches(id, "mtd-" + UUID_PATTERN) || input == null || input.revision() < 1
                 || !matches(input.requestId(), "[A-Za-z0-9._:-]{1,96}")
@@ -185,11 +185,11 @@ public class TradeMarketingImageCandidateService {
         }
     }
 
-    GroupReceipt readImageGroup(String id, String groupId) {
+    public GroupReceipt readImageGroup(String id, String groupId) {
         return ownedImageGroup(id, groupId).receipt();
     }
 
-    Preview readImageGroupPreview(String id, String groupId, int position) {
+    public Preview readImageGroupPreview(String id, String groupId, int position) {
         if (position < 1 || position > 2) throw invalid();
         var entry = ownedImageGroup(id, groupId).entries().get(position - 1);
         return new Preview(entry.png(), entry.selection().previewSha256());

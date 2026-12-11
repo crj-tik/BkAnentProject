@@ -52,7 +52,7 @@ class PackagedConvertedCaseRightsLedger {
                         WHERE candidate_id=? AND draft_id=? AND revision=? AND actor_user_id=103 AND image_uuid=? AND image_revision=?
                         """, second.path("candidateId").asText(), draft, revision, second.path("assetId").asText(),
                         second.path("imageVersion").asLong());
-                // 每个修订只有选中的确切图可冻结；第二张只是可预览候选，无用权或投递。
+                // 仍只有选中的确切单图进入审核；审前组中的第二张没有用权或投递。
                 exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_review_packet WHERE draft_id=? AND revision=?", draft, revision);
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_trade_image_review_packet
@@ -62,6 +62,25 @@ class PackagedConvertedCaseRightsLedger {
                 exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_right WHERE image_uuid=?", second.path("assetId").asText());
                 exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_delivery_use WHERE image_uuid=?", second.path("assetId").asText());
                 System.out.println("PACKAGED_CASE_DOUBLE_IMAGE_NEGATIVE_LEDGER_OK");
+            }
+            var group = expected.path("groupEvidence");
+            if (group.isObject()) {
+                var items = group.path("images");
+                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_evidence");
+                // 独立的冷读只使用原组选图和原字节，单图发布回执不参与证明双图组。
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_image_group_evidence g
+                        WHERE g.actor_user_id=103 AND g.group_id=? AND g.draft_id=? AND g.revision=?
+                          AND g.group_hash=? AND g.candidate_a_id=? AND g.candidate_b_id=?
+                          AND g.preview_a_hash=? AND g.preview_b_hash=?
+                          AND SHA2(g.preview_a_png,256)=LOWER(HEX(g.preview_a_hash))
+                          AND SHA2(g.preview_b_png,256)=LOWER(HEX(g.preview_b_hash))
+                        """, group.path("groupId").asText(), group.path("draftId").asText(),
+                        group.path("revision").asLong(), HexFormat.of().parseHex(group.path("groupHash").asText()),
+                        items.get(0).path("candidateId").asText(), items.get(1).path("candidateId").asText(),
+                        HexFormat.of().parseHex(items.get(0).path("previewSha256").asText()),
+                        HexFormat.of().parseHex(items.get(1).path("previewSha256").asText()));
+                System.out.println("PACKAGED_CASE_GROUP_FROZEN_NATIVE_LEDGER_OK");
             }
             var queue = expected.path("queueReceipt");
             exact(db, queue.isObject() ? 1 : 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");

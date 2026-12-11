@@ -31,6 +31,7 @@ public class TradeMarketingDraftController {
     private final ObjectReader correctionReader;
     private final ObjectReader imageReader;
     private final ObjectReader packetReader;
+    private final ObjectReader groupJsonReader;
     private final ObjectReader inputReader;
     private final ObjectReader convertReader;
     private final ObjectReader submitReader;
@@ -52,6 +53,9 @@ public class TradeMarketingDraftController {
                 .with(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
         this.packetReader = mapper.readerFor(TradeMarketingImageCandidateService.PacketRequest.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+        this.groupJsonReader = mapper.readerFor(JsonNode.class)
+                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
         this.imageReader = mapper.readerFor(TradeMarketingImageCandidateService.Nomination.class)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
@@ -160,6 +164,64 @@ public class TradeMarketingDraftController {
     public ResponseEntity<byte[]> previewImage(@PathVariable(name = "draftId") String id,
                                                @PathVariable(name = "candidateId") String candidate) {
         return png(images.preview(id, candidate));
+    }
+
+    @PostMapping(value = "/{draftId}/image-group-evidence", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupReceipt>> freezeImageGroup(
+            @PathVariable(name = "draftId") String id, @RequestBody byte[] raw) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.freezeImageGroup(id, readGroupInput(raw))));
+    }
+
+    @GetMapping("/{draftId}/image-group-evidence/{groupId}")
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupReceipt>> readImageGroup(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.readImageGroup(id, group)));
+    }
+
+    @GetMapping("/{draftId}/image-group-evidence/{groupId}/previews/{position}")
+    public ResponseEntity<byte[]> readImageGroupPreview(@PathVariable(name = "draftId") String id,
+            @PathVariable(name = "groupId") String group, @PathVariable(name = "position") int position) {
+        return png(images.readImageGroupPreview(id, group, position));
+    }
+
+    private TradeMarketingImageCandidateService.GroupRequest readGroupInput(byte[] raw) {
+        // 双图选择必须来自完整的原始 JSON；不猜测布尔确认、不折叠重复键或转换字符串版本。
+        if (raw == null || raw.length == 0 || raw.length > 4096) throw invalidGroupInput();
+        JsonNode input;
+        try {
+            input = groupJsonReader.readValue(raw);
+        } catch (IOException invalid) {
+            throw invalidGroupInput();
+        }
+        if (input == null || !input.isObject() || input.size() != 4) throw invalidGroupInput();
+        var selected = input.path("images");
+        if (!selected.isArray() || selected.size() != 2) throw invalidGroupInput();
+        var ordered = new java.util.ArrayList<TradeMarketingImageCandidateService.GroupImage>(2);
+        for (var item : selected) {
+            if (!item.isObject() || item.size() != 5) throw invalidGroupInput();
+            ordered.add(new TradeMarketingImageCandidateService.GroupImage(groupString(item, "candidateId"),
+                    groupString(item, "imageUuid"), groupLong(item, "imageVersion"), groupString(item, "imageHash"),
+                    groupString(item, "previewSha256")));
+        }
+        return new TradeMarketingImageCandidateService.GroupRequest(groupString(input, "requestId"),
+                groupLong(input, "revision"), groupString(input, "contentDigest"), ordered);
+    }
+
+    private static String groupString(JsonNode input, String field) {
+        if (!input.path(field).isTextual()) throw invalidGroupInput();
+        return input.path(field).textValue();
+    }
+
+    private static long groupLong(JsonNode input, String field) {
+        var value = input.path(field);
+        if (!value.isIntegralNumber() || !value.canConvertToLong()) throw invalidGroupInput();
+        return value.longValue();
+    }
+
+    private static AuthzException invalidGroupInput() {
+        return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
     }
 
     @PostMapping(value = "/{draftId}/image-review-packets", consumes = MediaType.APPLICATION_JSON_VALUE)

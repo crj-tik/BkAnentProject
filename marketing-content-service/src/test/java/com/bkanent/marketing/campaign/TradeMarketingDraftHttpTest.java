@@ -1291,6 +1291,52 @@ class TradeMarketingDraftHttpTest {
     }
 
     @Test
+    void signedGroupEvidenceRequiresExactWireAndDoesNotReuseSingleImageRoute() throws Exception {
+        var draft = saved(post(body("group-http-contract", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        String path = PATH + "/" + id + "/image-group-evidence";
+        var first = candidateWithValidPng(draft, "group-http-first");
+        var second = candidateWithValidPng(draft, "group-http-second");
+        var firstPreview = groupPreview(id, first);
+        var secondPreview = groupPreview(id, second);
+        var selected = List.of(groupSelection(firstPreview.image()), groupSelection(secondPreview.image()));
+        var input = new TradeMarketingImageCandidateService.GroupRequest("group-http-confirmed", 1,
+                draft.path("contentDigest").asText(), selected);
+        String raw = json.writeValueAsString(input);
+        String duplicate = raw.replace("\"candidateId\":", "\"candidateId\":\"" + selected.get(1).candidateId()
+                + "\",\"candidateId\":");
+        assertNotEquals(raw, duplicate);
+        for (String malformed : List.of(duplicate, raw + " {}", raw.replace("\"imageVersion\":1",
+                "\"imageVersion\":\"1\""), raw.replace("\"revision\":1", "\"revision\":1.0"),
+                ("{\"publishable\":true," + raw.substring(1)))) {
+            mvc.perform(signed(HttpMethod.POST, path, malformed, "42", OPS)).andExpect(status().isBadRequest());
+        }
+        mvc.perform(signed(HttpMethod.POST, path, raw, "43", OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.POST, path, raw, "42", List.of("listing.read")))
+                .andExpect(status().isForbidden());
+        mvc.perform(packet(id, raw, "42")).andExpect(status().isBadRequest());
+        assertEquals(0, count("marketing_trade_image_group_evidence"));
+
+        var frozen = mvc.perform(signed(HttpMethod.POST, path, raw, "42", OPS)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store, private")).andReturn().getResponse();
+        var group = json.readTree(frozen.getContentAsString()).path("data");
+        assertFalse(group.path("publishable").asBoolean(true));
+        assertEquals("FROZEN_BEFORE_REVIEW", group.path("status").asText());
+        String read = path + "/" + group.path("groupId").asText();
+        var stored = mvc.perform(signed(HttpMethod.GET, read, "", "42", OPS)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store, private")).andReturn().getResponse();
+        assertEquals(group, json.readTree(stored.getContentAsString()).path("data"));
+        mvc.perform(signed(HttpMethod.GET, read + "/previews/2", "", "43", OPS)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.GET, read + "/previews/2", "", "42", OPS)).andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.IMAGE_PNG))
+                .andExpect(header().string("Cache-Control", "no-store, private"))
+                .andExpect(header().string("X-Marketing-Preview-SHA256", selected.get(1).previewSha256()))
+                .andExpect(content().bytes(secondPreview.labeledPng()));
+        assertEquals(1, count("marketing_trade_image_group_evidence"));
+        assertEquals(0, count("marketing_trade_image_review_packet"));
+    }
+
+    @Test
     void proposedCaseImageGroupDigestMatchesCanonicalVector() throws Exception {
         var scope = new CaseImageGroupContract.Scope(42, "mtd-00000000-0000-0000-0000-000000000001", 12,
                 "c".repeat(64), "listing-v6", "transfer-completion:" + "d".repeat(64));

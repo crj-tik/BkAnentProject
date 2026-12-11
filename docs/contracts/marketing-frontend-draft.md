@@ -89,3 +89,7 @@
 `GET /marketing/drafts/v2/trade/{draftId}/image-review-packets/{packetId}/replacement-options?page=1&pageSize=20` 只接收本人当前确切的图文包。先向房源域核实该现行稿用途；失效房源依据不返回候选。如果原图版仍有效，返回 `CURRENT_IMAGE` 和空候选；如图版已升版、撤回或不再适用，返回 `RESELECT_IMAGE`，并只列同一套房、本人独立生成且图库当前仍为确切可信初版的图片。未发布到图库、其他房源、别的作者、旧营销稿生成图和缺少版本证据的新版均不返回。候选没有文件地址，也不代表公开使用许可。
 
 经纪人明确选图后，按返回的 `saveDraftPath`、`expectedDraftRevision` 和 `saveCandidate` 走既有另存，再调用现有 `image-candidates`、带标预览和显式送审接口。各写入独立复查，并按各自请求号进行幂等。旧稿、冻结预览和审核留档；新包进入待人工去识别，不继承旧决定，不自动换图或对外发。
+
+## 成交双图审前证据
+
+见[独立作者签名 API](marketing-case-image-group-v1-draft.md)。只存、查两张已预览图的审前证据；不改变单图送审、用权及 MQ 契约，不显示发布成功。
