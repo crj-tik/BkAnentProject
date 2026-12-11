@@ -3398,3 +3398,11 @@
 **原因**：成交包的单候选号、带标预览摘要和每修订唯一记录，被后续逐项用权、终审和 RocketMQ 消息以确切引用消费。若重字段被默默覆盖，会留下用户未明确选择的图文组。成交多图须另建统一顺序、逐件证据及回执语义，不能放宽解析器或拼凑两个旧单图包。
 
 **位置**：`TradeMarketingDraftController#submitImagePacket`、`TradeMarketingImageCandidateService#submitPacket`、`marketing_trade_image_review_packet`、`CasePublicationQueueWorkflow`。关联 KI-382、营销 3.3。
+
+## LR-371 双图成交案例用有序证据，不拼装两份单图包
+
+**结论**：先以独立的内部草案定义双图证据，绑定同一作者、成交稿修订、正文摘要和交易依据，以及顺序明确的两个候选和各自带标预览摘要。
+
+**原因**：两张图分别可读不证明它们属于同一次确认，换序也会改变最终图文组合。带标图读回校验和当前修订校验是两回事：旧记录可以保持可追溯，但不能送审新稿。现有单图用权和 MQ 无法证明整组逐件许可，不接受双图。
+
+**位置**：[成交图组内部草案](contracts/marketing-case-image-group-v1-draft.md)及 `TradeMarketingDraftHttpTest` 的有序证据验收。关联 LR-370、KI-382、营销 3.3。未更改正式接口。

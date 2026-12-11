@@ -1060,6 +1060,125 @@ class TradeMarketingDraftHttpTest {
     }
 
     @Test
+    void proposedCaseImageGroupBindsOrderedLabeledPreviewsAndDoesNotCreateAnApproval() throws Exception {
+        caseAccounts("42");
+        var draft = saved(post(body("ordered-case", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        String id = draft.path("draftId").asText();
+        var first = candidateWithValidPng(draft, "ordered-one");
+        // 两个预览必须真有不同的像素，才能证明调换预览字节会失败。
+        var alternate = javax.imageio.ImageIO.read(new ByteArrayInputStream(previewFixture.original()));
+        alternate.setRGB(30, 30, 0x00ff0000);
+        byte[] alternateBytes;
+        try (var output = new java.io.ByteArrayOutputStream()) {
+            javax.imageio.ImageIO.write(alternate, "png", output);
+            alternateBytes = output.toByteArray();
+        }
+        String alternateHash = AuthzCanonicalHash.bodyHash(alternateBytes);
+        String alternateUuid = admitWorkerImage(10, alternateHash);
+        var second = saved(nominate(id, nomination("ordered-two", draft, alternateUuid, "COMPLETED_CASE")
+                .replace("a".repeat(64), alternateHash), "42"));
+        objectSource = key -> key.endsWith("/" + alternateUuid + "/v1.png") ? alternateBytes : previewFixture.original();
+
+        var shownFirst = groupPreview(id, first);
+        var shownSecond = groupPreview(id, second);
+        var scope = shownFirst.scope();
+        var a = shownFirst.image();
+        var b = shownSecond.image();
+        assertNotEquals(a.previewSha256(), b.previewSha256());
+        assertNotEquals(a.imageHash(), a.previewSha256());
+        assertNotEquals(b.imageHash(), b.previewSha256());
+        var trusted = Map.of(a.candidateId(), shownFirst, b.candidateId(), shownSecond);
+        assertEquals(scope, shownSecond.scope());
+        var proposed = CaseImageGroupContract.prepare(scope, scope, List.of(a, b), trusted);
+        String digest = CaseImageGroupContract.digest(proposed);
+        assertEquals(digest, CaseImageGroupContract.digest(CaseImageGroupContract.prepare(
+                scope, scope, List.of(a, b), trusted)));
+        assertNotEquals(digest, CaseImageGroupContract.digest(CaseImageGroupContract.prepare(
+                scope, scope, List.of(b, a), trusted)));
+
+        var versions = List.of(
+                new CaseImageGroupContract.Image(b.candidateId(), b.imageUuid(), b.imageVersion() + 1,
+                        b.imageHash(), b.previewSha256()),
+                new CaseImageGroupContract.Image(b.candidateId(), b.imageUuid(), b.imageVersion(),
+                        b.imageHash(), a.previewSha256()),
+                new CaseImageGroupContract.Image(b.candidateId(), a.imageUuid(), b.imageVersion(),
+                        b.imageHash(), b.previewSha256()));
+        for (var invalid : versions) {
+            assertThrows(IllegalArgumentException.class, () ->
+                    CaseImageGroupContract.prepare(scope, scope, List.of(a, invalid), trusted));
+        }
+        assertThrows(IllegalArgumentException.class, () ->
+                CaseImageGroupContract.prepare(scope, scope, List.of(a, a), trusted));
+        assertThrows(IllegalArgumentException.class, () ->
+                CaseImageGroupContract.prepare(scope, scope, List.of(a, b), Map.of(a.candidateId(), shownFirst)));
+        var mixedBasis = new CaseImageGroupContract.Scope(scope.owner(), scope.draftId(), scope.revision(),
+                scope.contentDigest(), "listing-other", scope.basisRef());
+        var wrongOwner = new CaseImageGroupContract.Scope(43, scope.draftId(), scope.revision(),
+                scope.contentDigest(), scope.listingVersion(), scope.basisRef());
+        for (var wrongScope : List.of(mixedBasis, wrongOwner)) {
+            assertThrows(IllegalArgumentException.class, () -> CaseImageGroupContract.prepare(scope, scope, List.of(a, b),
+                    Map.of(a.candidateId(), shownFirst, b.candidateId(),
+                            new CaseImageGroupContract.VerifiedImage(wrongScope, b, shownSecond.labeledPng()))));
+        }
+        mvc.perform(signed(HttpMethod.GET, previewPath(id, second), "", "43", OPS)).andExpect(status().isForbidden());
+        var otherDraft = saved(post(body("ordered-other-same-owner", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        mvc.perform(signed(HttpMethod.GET, previewPath(otherDraft.path("draftId").asText(), second), "", "42", OPS))
+                .andExpect(status().isForbidden());
+
+        // 模拟只读历史证据回读。服务未写入任何双图组，序列化与预览字节都只是测试夹具。
+        var bytes = json.writeValueAsBytes(proposed);
+        assertEquals(proposed, CaseImageGroupContract.readEvidence(bytes, digest,
+                List.of(shownFirst.labeledPng(), shownSecond.labeledPng()), json));
+        assertThrows(IllegalArgumentException.class, () -> CaseImageGroupContract.readEvidence(bytes, digest,
+                List.of(shownSecond.labeledPng(), shownFirst.labeledPng()), json));
+
+        var updated = saved(post(body("ordered-new-revision", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        assertEquals(2, updated.path("revision").asInt());
+        mvc.perform(signed(HttpMethod.GET, previewPath(id, first), "", "42", OPS)).andExpect(status().isConflict());
+        mvc.perform(signed(HttpMethod.GET, previewPath(id, second), "", "42", OPS)).andExpect(status().isConflict());
+        var newScope = new CaseImageGroupContract.Scope(scope.owner(), id, 2, updated.path("contentDigest").asText(),
+                scope.listingVersion(), scope.basisRef());
+        assertThrows(IllegalArgumentException.class, () ->
+                CaseImageGroupContract.prepare(newScope, scope, List.of(a, b), trusted));
+        assertEquals(proposed, CaseImageGroupContract.readEvidence(bytes, digest,
+                List.of(shownFirst.labeledPng(), shownSecond.labeledPng()), json));
+
+        assertEquals(0, count("marketing_trade_image_review_packet"));
+        assertEquals(0, count("marketing_trade_image_finding"));
+        assertEquals(0, count("marketing_trade_image_internal_confirmation"));
+        assertEquals(0, count("marketing_case_body_right"));
+        assertEquals(0, count("marketing_publication_right"));
+        assertEquals(0, count("marketing_case_final_approval"));
+        assertEquals(0, count("marketing_publication_delivery_attempt"));
+    }
+
+    @Test
+    void proposedCaseImageGroupDigestMatchesCanonicalVector() throws Exception {
+        var scope = new CaseImageGroupContract.Scope(42, "mtd-00000000-0000-0000-0000-000000000001", 12,
+                "c".repeat(64), "listing-v6", "transfer-completion:" + "d".repeat(64));
+        var a = new CaseImageGroupContract.Image("mti-00000000-0000-0000-0000-000000000001",
+                "00000000-0000-0000-0001-000000000001", 1, "a".repeat(64), "1".repeat(64));
+        var b = new CaseImageGroupContract.Image("mti-00000000-0000-0000-0000-000000000002",
+                "00000000-0000-0000-0001-000000000002", 2, "a".repeat(64), "2".repeat(64));
+        assertEquals("dfb2fd38fd9d204ef409931bc396dacc67a9b64d42e3629f58e9c43eb2314582",
+                CaseImageGroupContract.digest(new CaseImageGroupContract.Manifest(scope, List.of(a, b))));
+    }
+
+    private CaseImageGroupContract.VerifiedImage groupPreview(String id, JsonNode receipt) throws Exception {
+        var response = mvc.perform(signed(HttpMethod.GET, previewPath(id, receipt), "", "42", OPS))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        assertEquals(id, receipt.path("draftId").asText());
+        assertEquals("COMPLETED_CASE", receipt.path("marketingUse").asText());
+        var scope = new CaseImageGroupContract.Scope(42, id, receipt.path("revision").asLong(),
+                receipt.path("contentDigest").asText(), receipt.path("listingVersion").asText(),
+                receipt.path("basisRef").asText());
+        var image = new CaseImageGroupContract.Image(receipt.path("candidateId").asText(),
+                receipt.path("imageUuid").asText(), receipt.path("imageVersion").asLong(),
+                receipt.path("imageHash").asText(), response.getHeader("X-Marketing-Preview-SHA256"));
+        return new CaseImageGroupContract.VerifiedImage(scope, image, response.getContentAsByteArray());
+    }
+
+    @Test
     void packetFailsClosedIfListingAccessOrImageEditionChangesAfterPreview() throws Exception {
         var draft = saved(post(body("packet-race", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
         String id = draft.path("draftId").asText();
