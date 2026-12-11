@@ -12,6 +12,8 @@ native_listing=false
 native_customer=false
 native_auth=false
 native_internal=false
+case_findings="${BK_CASE_FINDINGS_PROBE:-0}"
+if [[ "$case_findings" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 cold_api=false
 rollback_api=false
 if [[ "$mode" == --actual-sale-mq-mysql-rollback ]]; then
@@ -131,7 +133,7 @@ marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
     start_sale_mysql
-    python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
+    BK_CASE_FINDINGS_PROBE="$case_findings" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
 else
 for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_draft \
     20261209_marketing_trade_draft_sale_origin 20261204_marketing_draft_image_candidates \

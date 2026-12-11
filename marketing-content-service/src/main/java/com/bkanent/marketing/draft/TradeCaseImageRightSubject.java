@@ -24,6 +24,7 @@ public final class TradeCaseImageRightSubject {
                 SELECT current_revision FROM marketing_trade_draft WHERE draft_id=? FOR UPDATE
                 """, rs -> rs.next() ? rs.getLong(1) : null, draft);
         if (head == null || head != revision) return null;
+        // 同一成交稿换版仍使用原图、原文时，不得把已记录的内容风险当成已整改。
         var rows = jdbc.query("""
                 SELECT d.actor_user_id,v.source_system,v.source_id,v.listing_version,v.basis_ref,v.title,v.body,
                   v.content_digest,p.preview_png,c.image_uuid,c.image_revision,c.image_hash,cf.confirmation_id
@@ -51,6 +52,16 @@ public final class TradeCaseImageRightSubject {
                       AND b.owner_user_id=p.actor_user_id AND CONCAT('',b.listing_id)=v.source_id
                       AND b.draft_content_id IS NULL AND b.draft_revision_no IS NULL AND b.draft_content_hash IS NULL)
                   AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_finding f WHERE f.packet_id=p.packet_id)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM marketing_trade_image_review_packet old_p
+                    JOIN marketing_trade_image_finding old_f ON old_f.packet_id=old_p.packet_id
+                    JOIN marketing_trade_image_candidate old_c ON old_c.candidate_id=old_p.candidate_id
+                    JOIN marketing_trade_draft_revision old_v
+                      ON old_v.draft_id=old_p.draft_id AND old_v.revision=old_p.revision
+                    WHERE old_p.draft_id=p.draft_id AND old_p.actor_user_id=p.actor_user_id AND old_p.revision<p.revision
+                      AND old_f.reason_code<>'USAGE_EVIDENCE_MISSING'
+                      AND old_v.title=v.title AND old_v.body=v.body
+                      AND (old_c.image_hash=c.image_hash OR old_p.preview_hash=p.preview_hash))
                 FOR UPDATE
                 """, (rs, n) -> {
             ListingRef listing;

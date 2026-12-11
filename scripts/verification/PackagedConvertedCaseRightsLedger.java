@@ -1,4 +1,6 @@
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.HexFormat;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -35,6 +37,11 @@ class PackagedConvertedCaseRightsLedger {
                     expected.path("packetId").asText(), expected.path("previewSha256").asText(),
                     expected.path("revision").asLong(), expected.path("body").asText(), expected.path("image").asText(),
                     expected.path("origin").asText(), expected.path("listingId").asText(), expected.path("caseBasis").asText());
+            var rejected = expected.path("rejected");
+            if (rejected.isArray() && !rejected.isEmpty()) {
+                verifyRejected(db, expected, rejected, expected.path("unchanged"));
+                System.out.println("PACKAGED_CASE_MANUAL_FINDINGS_LEDGER_OK");
+            }
             var queue = expected.path("queueReceipt");
             exact(db, queue.isObject() ? 1 : 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
             if (queue.isObject()) {
@@ -49,6 +56,45 @@ class PackagedConvertedCaseRightsLedger {
             }
         }
         System.out.println("PACKAGED_CONVERTED_CASE_RIGHTS_LEDGER_OK");
+    }
+
+    private static void verifyRejected(Connection db, JsonNode expected, JsonNode rejected, JsonNode unchanged) throws Exception {
+        if (rejected.size() != 3 || expected.path("revision").asLong() != 5 || unchanged.path("revision").asLong() != 4) {
+            throw new AssertionError("预期三次退回、原图原文重送被拦和第五版唯一批准");
+        }
+        exact(db, 3, "SELECT COUNT(*) FROM marketing_trade_image_finding");
+        exact(db, 3, "SELECT COUNT(*) FROM marketing_trade_draft_correction");
+        String draft = expected.path("draftId").asText();
+        for (var packet : rejected) {
+            long revision = packet.path("revision").asLong();
+            // 三条发现须落在原冻结字节与同一稿，不能用其他版本的退回补齐证据。
+            exact(db, 1, """
+                    SELECT COUNT(*) FROM marketing_trade_image_finding f
+                    JOIN marketing_trade_image_review_packet p ON p.packet_id=f.packet_id
+                    JOIN marketing_trade_image_candidate img ON img.candidate_id=p.candidate_id
+                    JOIN marketing_trade_draft_correction c ON c.source_packet_id=p.packet_id AND c.source_finding_id=f.finding_id
+                    WHERE p.draft_id=? AND p.revision=? AND p.packet_id=? AND p.preview_hash=? AND img.image_uuid=?
+                      AND f.finding_id=? AND f.reason_code=? AND f.actor_user_id=103
+                      AND c.draft_id=p.draft_id AND c.source_revision=p.revision AND c.revision=p.revision+1
+                    """, draft, revision, packet.path("packetId").asText(),
+                    HexFormat.of().parseHex(packet.path("previewSha256").asText()), packet.path("imageUuid").asText(),
+                    packet.path("findingId").asText(), packet.path("reason").asText());
+            noReleaseFacts(db, draft, revision);
+        }
+        exact(db, 1, """
+                SELECT COUNT(*) FROM marketing_trade_image_internal_confirmation cf
+                JOIN marketing_trade_image_review_packet p ON p.packet_id=cf.packet_id AND p.preview_hash=cf.preview_hash
+                WHERE p.draft_id=? AND p.packet_id=? AND p.revision=? AND p.preview_hash=?
+                """, draft, unchanged.path("packetId").asText(), unchanged.path("revision").asLong(),
+                HexFormat.of().parseHex(unchanged.path("previewSha256").asText()));
+        noReleaseFacts(db, draft, unchanged.path("revision").asLong());
+    }
+
+    private static void noReleaseFacts(Connection db, String draft, long revision) throws Exception {
+        exact(db, 0, "SELECT COUNT(*) FROM marketing_case_final_approval WHERE draft_id=? AND revision=?", draft, revision);
+        exact(db, 0, "SELECT COUNT(*) FROM marketing_case_body_right WHERE draft_id=? AND revision=?", draft, revision);
+        exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_right WHERE content_id=? AND content_revision=?", draft, revision);
+        exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt WHERE content_id=? AND content_revision=?", draft, revision);
     }
 
     private static void exact(Connection db, int expected, String sql, Object... values) throws Exception {

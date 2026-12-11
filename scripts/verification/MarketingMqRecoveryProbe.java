@@ -68,6 +68,11 @@ class MarketingMqRecoveryProbe {
                     && expected.getString("packetId").equals(caseRef.getString("packetId"))
                     && expected.getString("previewSha256").equals(caseRef.getString("previewSha256"))
                     && expected.getLongValue("revision") == caseRef.getLongValue("revision"), "Broker 与终审或回执不一致");
+                var cleanImage = expected.getJSONObject("cleanImage");
+                if (cleanImage != null) {
+                    // 消息只引用最终干净图，不接受退回图或仅改修订号的冻结包。
+                    require(cleanImage.equals(parsed.getJSONObject("image")), "实际队列未引用独立复审后的图片");
+                }
                 require(parsed.keySet().equals(Set.of("schemaVersion", "type", "messageKey", "receiptId", "departmentId",
                         "accountId", "bindingVersion", "approvalId", "snapshotHash", "caseRef", "image")),
                         "不允许外部渠道凭据、客户资料或私有正文写入首版消息");

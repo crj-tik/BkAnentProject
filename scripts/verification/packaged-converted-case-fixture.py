@@ -1,6 +1,7 @@
 """只提供本轮合成图的 HTTPS 回读，不接收写入。"""
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
 import pathlib
 import ssl
 import struct
@@ -14,12 +15,24 @@ batch = "01000000-0000-4000-a000-000000000008"
 uuid = "01000000-0000-4000-a000-000000000009"
 item = "01000000-0000-4000-a000-000000000011"
 object_path = f"/{bucket}/1/{batch}/{uuid}/v1.png"
+# 仅是区分冻结素材的彩色合成标记；退回原因由测试审核人显式提交。
+finding_fixtures = (
+    ("ADDRESS_OR_LOCATION", (163, 65, 63)),
+    ("DOCUMENT_OR_TRANSACTION_DETAIL", (72, 137, 67)),
+    ("SALE_OR_APPOINTMENT_CLAIM", (130, 76, 163)),
+)
+finding_images = {
+    reason: (f"01000000-0000-4000-a000-{i:012d}", f"01000000-0000-4000-b000-{i:012d}", rgb)
+    for i, (reason, rgb) in enumerate(finding_fixtures, 21)
+}
+finding_paths = {f"/{bucket}/1/{batch}/{image}/v1.png": root / f"{reason}.png"
+                 for reason, (image, _, _) in finding_images.items()}
 
 def chunk(kind, contents):
     return struct.pack(">I", len(contents)) + kind + contents + struct.pack(">I", zlib.crc32(kind + contents))
 
-def png():
-    rgb_scanline = b"\0" + bytes((67, 112, 174)) * 640
+def png(rgb=(67, 112, 174)):
+    rgb_scanline = b"\0" + bytes(rgb) * 640
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", 640, 400, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(rgb_scanline * 400)) + chunk(b"IEND", b""))
 
@@ -39,6 +52,18 @@ VALUES (7,81,'isolated-rights-7','isolated-rights-endpoint-7',101);
 INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
 VALUES(7,108,'RIGHTS_REVIEW',1,1,101),(7,103,'PUBLISH',1,1,101);
 """)
+    if os.getenv("BK_CASE_FINDINGS_PROBE") == "1":
+        refs = []
+        for reason, (image, key, rgb) in finding_images.items():
+            data = png(rgb)
+            digest = hashlib.sha256(data).hexdigest()
+            (root / f"{reason}.png").write_bytes(data)
+            refs.append(f"{reason} {image} {digest}")
+            print(f"""
+INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash) VALUES ('{batch}','{key}','{image}',1,'{digest}');
+INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id) VALUES ('{image}',1,'{digest}',103);
+""")
+        (root / "finding-image-refs").write_text("\n".join(refs) + "\n")
     sys.exit()
 
 class Fixture(BaseHTTPRequestHandler):
@@ -48,6 +73,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply("application/xml", b'<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>')
         elif route.path == object_path and not route.query:
             self.reply("image/png", (root / "source.png").read_bytes())
+        elif route.path in finding_paths and not route.query and finding_paths[route.path].is_file():
+            self.reply("image/png", finding_paths[route.path].read_bytes())
         else:
             self.send_error(404)
 

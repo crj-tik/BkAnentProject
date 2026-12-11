@@ -282,3 +282,9 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 `--actual-sale-mq-mysql-cold-api` 先完成上面的六库同房联验，记住原业务会话、Agent run、SAVE 请求、原稿版本和 MQ 回执；再停止并重新启动 Gateway、Auth、Customer、Listing、Marketing、Agent、Memory。MySQL 使用原数据目录冷启，Redis 在本轮不落盘，重启不保留旧缓存。Broker、TLS 转发和合成图夹具保留原实例；没有外发通道。
 
 新进程中重新通过真实 Gateway 登录，但业务会话、run、请求号与正文保持原值。经纪人先读回原稿，再重放原 SAVE 及原发布命令，必须返回同一稿和同一回执；他人不可读，撤权审核员仍不能终审，换内容重放继续拒绝。停下重启后的应用，再独立以只读权限逐库核原记录及 Broker 原键唯一。此步骤是应用正常停启后的续接，不是异常断电、旧版应用回退或目标环境验证。
+
+### 成交案例 3.3：原样退回的图文不能换稿号放行
+
+在六库、实际 Gateway 和独立 RocketMQ 的同房链路上运行 `BK_CASE_FINDINGS_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full`。三份不同的合成冻结包由本稿有权人员分别记录定位线索、证件或交易材料、冒充在售或预约的退回；审批意见及对应预览保持可查，其他用户不能代审。未将这些标记当作自动识别的结果。尝试从结构化接口附加任意正文及过户原件字段均拒绝；未使用真实资料。
+
+只改稿号并再次作私有复核不能取得公开用权。旧制品曾接受新号的原样图文正文用权，候选在同一场景拒绝正文和图片用权（KI-377）。重新选用不同的合成图，经有权账号逐项登记用权、最终图文审查及经办人明示确认后，接口才返回隔离 MQ 入队成功。前三次退回及原样重送版保留原证据，均无授权、终审或发布尝试；使用新稿的真实批准号也不能在旧冻结包入队。数据库重启后的独立只读检查核对原编号；Broker 唯一消息引用最后一张图的确切字节摘要。此处仅验证后端首版 MQ 和单图流程，未验证目标环境、Studio 或外部平台。

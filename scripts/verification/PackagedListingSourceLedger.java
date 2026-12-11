@@ -57,16 +57,21 @@ class PackagedListingSourceLedger {
             db.setReadOnly(true);
             // 错版本和跨账号均不能多写；只有一份原案私稿，未声称在售来路。
             exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_draft");
-            exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_draft_revision");
+            boolean testedCorrection = report.contains("PACKAGED_CASE_MANUAL_FINDINGS_REVISIONS_OK 3")
+                    && report.contains("PACKAGED_CASE_UNCHANGED_RETURNED_COMBINATION_BLOCKED");
+            int conversionRevisions = testedCorrection ? 5 : 1;
+            exact(db, 1 + conversionRevisions, "SELECT COUNT(*) FROM marketing_trade_draft_revision");
             var origin = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK ")
                     || line.startsWith("PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK "))
                     .findFirst().orElseThrow().split(" ");
             exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft_sale_origin");
+            exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft WHERE draft_id=? AND current_revision=?",
+                    origin[1], conversionRevisions);
             exact(db, 1, """
                     SELECT COUNT(*) FROM marketing_trade_draft_sale_origin o
                     JOIN marketing_trade_draft_revision c ON o.draft_id=c.draft_id
                     WHERE o.draft_id=? AND o.legacy_content_id=? AND o.legacy_revision=1
-                      AND o.actor_user_id=103 AND c.listing_version='listing-v2' AND c.basis_ref=?
+                      AND o.actor_user_id=103 AND c.revision=1 AND c.listing_version='listing-v2' AND c.basis_ref=?
                     """, origin[1], origin[2], draft[3]);
             exact(db, 1, """
                     SELECT COUNT(*) FROM marketing_trade_draft_revision
