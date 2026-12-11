@@ -465,8 +465,11 @@ a2a:
 YML
 mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
+review_probe_headers=()
+# 仅隔离双图回归让完整管理员签名到达业务鉴权，不改变营销服务默认接收上限（KI-383）。
+if [[ "$case_double_image" == 1 ]]; then review_probe_headers=(--server.max-http-request-header-size=64KB); fi
 boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" \
-  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}"
+  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}" "${review_probe_headers[@]}"
 agent_audience_yaml=
 agent_route_yaml=
 if "$live_sale"; then

@@ -1339,6 +1339,9 @@ class TradeMarketingDraftHttpTest {
         assertEquals("NOT_SUBMITTED", groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS))
                 .path("state").asText());
         assertEquals(0, count("marketing_trade_image_group_submission"));
+        String tasks = PATH + "/" + id + "/image-group-review-tasks/current";
+        assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
+        mvc.perform(signed(HttpMethod.GET, tasks, "", "42", OPS)).andExpect(status().isForbidden());
         var command = json.createObjectNode().put("requestId", "group-http-send")
                 .put("revision", 1).put("contentDigest", group.path("contentDigest").asText())
                 .put("groupHash", group.path("groupHash").asText()).put("confirmSubmit", true);
@@ -1372,6 +1375,40 @@ class TradeMarketingDraftHttpTest {
         var waiting = groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS));
         assertEquals("AWAITING_REVIEW_ROUTING", waiting.path("state").asText());
         assertEquals(receipt, waiting.path("receipt"));
+        clearInvocations(listings);
+        var items = groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS));
+        verifyNoInteractions(listings);
+        assertEquals(1, items.size());
+        assertEquals(receipt.path("submissionId"), items.get(0).path("submissionId"));
+        assertEquals(group.path("groupHash"), items.get(0).path("groupHash"));
+        assertFalse(items.get(0).has("previewSha256"));
+        mvc.perform(signed(HttpMethod.GET, tasks, "", "43", REVIEW_OPS)).andExpect(status().isForbidden());
+
+        String readiness = read + "/review-readiness";
+        String exact = "submissionId=" + receipt.path("submissionId").asText()
+                + "&groupHash=" + group.path("groupHash").asText();
+        var ready = groupResponse(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS, exact));
+        verify(listings).checkMarketingCandidate(any(), any());
+        assertEquals("READY_FOR_OWNER_INTERNAL_REVIEW", ready.path("state").asText());
+        assertEquals(items.get(0), ready.path("task"));
+        assertFalse(ready.path("publishable").asBoolean(true));
+        assertEquals(json.valueToTree(selected.stream().map(TradeMarketingImageCandidateService.GroupImage::previewSha256)
+                .toList()), ready.path("previewSha256"));
+        mvc.perform(signed(HttpMethod.GET, readiness, "", "42", OPS, exact)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.GET, readiness, "", "43", REVIEW_OPS, exact)).andExpect(status().isForbidden());
+        mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS, exact + "&groupHash=" + "f".repeat(64)))
+                .andExpect(status().isBadRequest());
+        mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS,
+                exact.replace(group.path("groupHash").asText(), "a".repeat(64)))).andExpect(status().isConflict());
+
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?",
+                selected.get(1).imageUuid());
+        assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
+        mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS, exact)).andExpect(status().isConflict());
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?",
+                selected.get(1).imageUuid());
+        assertEquals(1, count("marketing_trade_image_group_submission"));
+        assertEquals(0, count("marketing_trade_image_internal_confirmation"));
         mvc.perform(signed(HttpMethod.POST, submission, command.deepCopy().put("requestId", "group-http-new-key").toString(),
                 "42", OPS)).andExpect(status().isConflict());
         mvc.perform(packet(id, packetBody("single-after-dual-submission", first, selected.get(0).previewSha256()), "42"))
@@ -1389,6 +1426,8 @@ class TradeMarketingDraftHttpTest {
         assertEquals("HISTORICAL_SUBMISSION", history.path("state").asText());
         assertFalse(history.path("currentRevision").asBoolean(true));
         assertEquals(receipt, history.path("receipt"));
+        assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
+        mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS, exact)).andExpect(status().isConflict());
         assertEquals(receipt, groupResponse(signed(HttpMethod.POST, submission, explicit, "42", OPS)));
     }
 

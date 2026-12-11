@@ -594,6 +594,26 @@ if len(sys.argv) > 6:
             "requestId": "text-after-image-group", "revision": draft["revision"],
             "contentDigest": draft["contentDigest"]}, owner, 409)
         print("PACKAGED_CASE_GROUP_EXPLICIT_REVIEW_AUTHOR_RECEIPT_OK", flush=True)
+
+        current_tasks = review_base + "/image-group-review-tasks/current"
+        tasks = request("GET", current_tasks, token=owner)
+        assert len(tasks) == 1 and tasks[0]["submissionId"] == group_submission["submissionId"]
+        assert tasks[0]["groupHash"] == submitted_group["groupHash"] and tasks[0]["publishable"] is False
+        assert "previewSha256" not in tasks[0] and "imageUuid" not in tasks[0]
+        ready_path = review_base + "/image-group-evidence/" + submitted_group["groupId"] + "/review-readiness"
+        expected_query = "?submissionId=" + group_submission["submissionId"] + "&groupHash=" + submitted_group["groupHash"]
+        assert request("GET", ready_path + expected_query, token=owner)["task"] == tasks[0]
+        ready = request("GET", ready_path + expected_query, token=owner)
+        assert ready["state"] == "READY_FOR_OWNER_INTERNAL_REVIEW" and ready["publishable"] is False
+        assert ready["previewSha256"] == [item["previewSha256"] for item in selected_images]
+        for non_owner in (foreign, rights, login("pilot-admin")):
+            request("GET", current_tasks, token=non_owner, expected=403)
+            request("GET", ready_path + expected_query, token=non_owner, expected=403)
+        request("GET", ready_path + expected_query + "&groupHash=" + group_evidence["groupHash"],
+                token=owner, expected=400)
+        request("GET", ready_path + expected_query.replace(submitted_group["groupHash"], group_evidence["groupHash"]),
+                token=owner, expected=409)
+        print("PACKAGED_CASE_GROUP_OWNER_SCOPED_REVIEW_READINESS_OK", flush=True)
     else:
         packet_path, target = freeze(image_id, image_hash, "real-source-clean-case")
     shown_hash = target["previewSha256"]

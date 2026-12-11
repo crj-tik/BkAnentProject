@@ -363,7 +363,7 @@ public class TradeMarketingImageFindingService {
         return prior.receipt();
     }
 
-    private static long reviewer() {
+    static long reviewer() {
         AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.REVIEW);
         return TradeMarketingDraftService.actor();
     }

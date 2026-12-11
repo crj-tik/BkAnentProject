@@ -13,7 +13,7 @@
 1. **预览**：用现有服务回读每个候选并重新校验实际图片版，再生成带可见标记的 PNG。待两张可读且各自字节摘要吻合，才把它们作为该次确认的输入。单张已就绪不代表图组就绪。
 2. **审前冻结**：写入前重新验证当前稿、作者、成交依据和逐图现行版本。拒绝任一项缺失、图版/预览/交易依据不符、跨稿/跨人或重复候选号和图片 UUID。即使版本不同，同 UUID 也不能重复入组。两张同序一起落账或都不落；预览渲染、Auth/Listing 外部核验不持本地写锁。组内展示顺序与数据库锁顺序独立。
 3. **回读**：回读按组编号返回原顺序和原冻结 PNG 或其不可变对象引用；逐项校验字节。缺一项、摘要损坏或图序不符时不返回可用组，也不现场重渲染替代冻结版。稿件升版之后，旧组只能在权限允许时查历史，不能作为新修订的送审依据。相同作者和请求键只允许完全相同的组摘要重放原回执；调序需要新的选择和请求键，不能改写既有组。相同修订、相同顺序和内容但另用请求键会冲突，不为相同证据开第二条记录。
-4. **后续另验**：图组冻结不是送审，作者送审回执也不是分派、审核决定、发布确认或用权。逐图用权和最终图文去识别必须覆盖整份确切组，缺一项不放行；本次没有审核员队列、决定、登记用权或 MQ 入口。
+4. **后续另验**：图组冻结不是送审，作者送审回执也不是分派、审核决定、发布确认或用权。逐图用权和最终图文去识别必须覆盖整份确切组，缺一项不放行；本次只有既有本人内部复核权限下的只读待办，没有向其他人分派、写审核决定、登记用权或 MQ 入口。
 
 ## 原作者通过 Gateway 冻结与回读
 
@@ -34,6 +34,13 @@ JSON 成功返回既有 `ApiResponse`；数据含 `groupId`（`mtg-`）、`draft
 - `POST`：仅接受 `{requestId,revision,contentDigest,groupHash,confirmSubmit:true}`，布尔值必须明确为真。服务先查确切证据、现行草稿与成交依据，再在稿头锁内确认两张图的版本，并与纯文案和单图送审互斥。进入送审的是这一份完整图组，不认另一个顺序的摘要。响应是固定 `mgs-` 回执，状态 `SUBMITTED_AWAITING_REVIEW_ROUTING`，`publishable=false`；同人同键原样重放可以查原回执，换内容、换键重提同稿或旧版新提交返回 409。
 - `GET`：仍限本人。返回 `NOT_SUBMITTED`、`AWAITING_REVIEW_ROUTING` 或 `HISTORICAL_SUBMISSION`，以及 `currentRevision`；有提交才附原回执。稿件升版后旧回执仍可查，但不当作当前待审。该状态描述作者提交及稿头，不是实时用权或审核员的工作队列。部门用权者不能凭该权限查看私稿或代提交。
 
+## 本人内部去识别待办（只读）
+
+沿用单图人工去识别的本人权限模型：Auth 签名需有 `marketing.draft.review.own`，并校验本人草稿写权、房源读权和稿件归属。普通作者（没有该专项权限）、其他经纪人、同部门用权者、非作者管理员都不能读审核视图。本接口不新授角色，不分派给第三方；有权管理员登记或核实用权仍是另一个动作。
+
+- `GET /marketing/drafts/v2/trade/{draftId}/image-group-review-tasks/current`：先按归属、现行稿版和两张当前图版过滤，返回零或一条摘要；不读 PNG，不逐条调用 Listing。
+- `GET /marketing/drafts/v2/trade/{draftId}/image-group-evidence/{groupId}/review-readiness?submissionId=...&groupHash=...`：必须精确匹配本次送审编号与有序摘要，参数不重复。服务复验权威成交依据、现行稿与逐图版，回读验证两张冻结 PNG，返回 `READY_FOR_OWNER_INTERNAL_REVIEW`、确切任务与按原位置排序的两个带标摘要。只读返回，不保存人工决定。权限不足返回 403；错号、换摘要、任一图版失效或草稿升版均不能进入现行复核。
+
 ## 摘要测试向量格式
 
 对下列嵌套 JSON **数组**（UTF-8、无 BOM/空白，整数十进制，现有 ASCII 标识原样、字符串按 JSON 规则转义）取 SHA-256 小写十六进制。位置从 1 开始，不按 UUID 排序。请求键、保存时间和回执号不改变内容摘要，组摘要本身不授予任何权限。
@@ -44,6 +51,6 @@ JSON 成功返回既有 `ApiResponse`；数据含 `groupId`（`mtg-`）、`draft
  [2,candidateB,uuidB,versionB,imageShaB,previewShaB]]
 ```
 
-`TradeMarketingDraftHttpTest#proposedCaseImageGroupBindsOrderedLabeledPreviewsAndDoesNotCreateAnApproval` 使用现有签名草稿和私有预览 HTTP 入口获两份不同的带标字节，再用验签上下文直接调用内部服务，验证两份字节一同写入、同键竞争只产生一个原回执、过期与不完整输入不写入、跨人和错位损坏无法回读。组表同时约束两项和原作者；签名 HTTP 入口供原作者冻结、明确送审、回读且默认不可发布；没有审核员分派、审核决定、用权或 MQ 消费者。后续任何可产生业务决定的消费方都须重新核验当次稿件与权限，不得把这份冻结的历史证明当作实时的 Listing 或用权授权。
+`TradeMarketingDraftHttpTest#proposedCaseImageGroupBindsOrderedLabeledPreviewsAndDoesNotCreateAnApproval` 使用现有签名草稿和私有预览 HTTP 入口获两份不同的带标字节，再用验签上下文直接调用内部服务，验证两份字节一同写入、同键竞争只产生一个原回执、过期与不完整输入不写入、跨人和错位损坏无法回读。组表同时约束两项和原作者；签名 HTTP 入口供原作者冻结、明确送审、回读且默认不可发布；没有跨人分派、审核决定、用权或 MQ 消费者。后续任何可产生业务决定的消费方都须重新核验当次稿件与权限，不得把这份冻结的历史证明当作实时的 Listing 或用权授权。
 
 默认测试使用 H2；专项测试可由已运行受管清单的隔离回环 MySQL 提供 `BK_CASE_GROUP_TEST_PORT` 与 `BK_CASE_GROUP_TEST_SECRET`，使用临时 `bk_case_group_probe` 账号且需求涉及的三张核心表必须为空。只单独执行上述专项方法；不要指向已有业务或共享测试库。

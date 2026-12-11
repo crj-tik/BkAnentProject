@@ -3430,3 +3430,11 @@
 **原因**：若同一版可以从双图待办悄悄跳到已获许可的单图路径，摘要与审阅范围会不同。必须先复核真实成交依据及两个图版，再在锁内查三种送审记录；同键只返回原回执。作者可查历史提交，但没有审核员分派、用权或投递权限。
 
 **位置**：`TradeMarketingImageCandidateService#submitImageGroup`、`TradeMarketingDraftService#submitReview`、`marketing_trade_image_group_submission`。关联 LR-372、LR-373、营销 3.3。
+
+## LR-375 双图去识别的本人待办与精确就绪检查分开
+
+**结论**：与单图使用同一份 Auth 签名本人复核资格：`marketing.draft.review.own`、本人稿件写权和房源读权。不会把同门店、用权管理员或其他经纪人的权限折算为双图审核；本轮只读，没有分派他人或写决定。
+
+**原因**：列表需低成本排除旧稿或任一图版失效；列表可见不等于能处理。点查需同时匹配确切组、送审号和有序摘要，重新验证权威成交事实、现行稿和两份冻结预览。不得把只读就绪当成审批、逐图授权或 MQ 凭据。
+
+**位置**：`TradeMarketingImageCandidateService#currentImageGroupReviewTasks`、`#imageGroupReviewReadiness`、`TradeMarketingImageFindingService#reviewer`。关联 LR-373、LR-374、营销 3.3。

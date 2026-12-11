@@ -208,6 +208,25 @@ public class TradeMarketingDraftController {
                 .body(ApiResponse.ok(images.readImageGroupSubmission(id, group)));
     }
 
+    @GetMapping("/{draftId}/image-group-review-tasks/current")
+    public ResponseEntity<ApiResponse<java.util.List<TradeMarketingImageCandidateService.GroupReviewTask>>> currentImageGroupReviewTasks(
+            @PathVariable(name = "draftId") String id) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.currentImageGroupReviewTasks(id)));
+    }
+
+    @GetMapping("/{draftId}/image-group-evidence/{groupId}/review-readiness")
+    public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupReviewReadiness>> imageGroupReviewReadiness(
+            @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group,
+            @RequestParam org.springframework.util.MultiValueMap<String, String> query) {
+        // 一个送审号与一个有序摘要才是确切目标；不让重复参数覆盖选择。
+        if (!query.keySet().equals(java.util.Set.of("submissionId", "groupHash"))
+                || query.values().stream().anyMatch(values -> values.size() != 1)) throw invalidGroupInput();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
+                .body(ApiResponse.ok(images.imageGroupReviewReadiness(id, group,
+                        query.getFirst("submissionId"), query.getFirst("groupHash"))));
+    }
+
     private JsonNode readGroupObject(byte[] raw, int fields) {
         // 由原始 JSON 保留重复键判定，不折叠为最后一项。
         if (raw == null || raw.length == 0 || raw.length > 4096) throw invalidGroupInput();

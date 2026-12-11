@@ -217,13 +217,7 @@ public class TradeMarketingImageCandidateService {
                         WHERE draft_id=? AND actor_user_id=? AND revision=?
                         """, Long.class, id, actor, group.revision()) != 0) throw conflict();
                 // 与单图及文案共用稿头锁；既不能把半份图组送审，也不能并行创建另一审核形态。
-                for (var image : group.images().stream().sorted(
-                        java.util.Comparator.comparing(GroupImage::imageUuid)).toList()) {
-                    var current = read(id, image.candidateId());
-                    if (!source.equals(previewCandidate(current))) throw conflict();
-                    verifyImage(image.imageUuid(), image.imageVersion(), image.imageHash(), actor,
-                            exactListingId(source.listingRef()), true);
-                }
+                validateCurrentGroupImages(group, source, actor);
                 var receipt = groupSubmissions.insert(actor, input.requestId(), group);
                 TradeMarketingDraftService.ensureActor(actor);
                 return receipt;
@@ -246,6 +240,59 @@ public class TradeMarketingImageCandidateService {
         return new GroupSubmissionView(groupId, current, receipt == null ? "NOT_SUBMITTED"
                 : current ? "AWAITING_REVIEW_ROUTING" : "HISTORICAL_SUBMISSION",
                 receipt == null ? null : checkedGroupSubmission(group, receipt), false);
+    }
+
+    public List<GroupReviewTask> currentImageGroupReviewTasks(String id) {
+        long actor = TradeMarketingImageFindingService.reviewer();
+        if (!matches(id, "mtd-" + UUID_PATTERN)) throw invalid();
+        drafts.read(id, null);
+        var pending = groupSubmissions.findCurrentReviewTask(actor, id);
+        ensureGroupReviewer(actor);
+        return pending == null ? List.of() : List.of(pending);
+    }
+
+    public GroupReviewReadiness imageGroupReviewReadiness(String id, String groupId, String submissionId, String groupHash) {
+        long actor = TradeMarketingImageFindingService.reviewer();
+        if (!matches(submissionId, "mgs-" + UUID_PATTERN) || !matches(groupHash, "[a-f0-9]{64}")) throw invalid();
+        var group = ownedImageGroup(id, groupId).receipt();
+        var submitted = groupSubmissions.byGroup(actor, id, groupId);
+        if (submitted == null || !submissionId.equals(submitted.submissionId()) || !groupHash.equals(group.groupHash())) {
+            throw conflict();
+        }
+        checkedGroupSubmission(group, submitted);
+        var source = previewCandidate(read(id, group.images().get(0).candidateId()));
+        var checkedSource = drafts.checkCandidate(source);
+
+        // 待办列表只作提示。进入确切组时重新核权威成交事实，并在稿头锁内核对两张冻结图。
+        return Objects.requireNonNull(tx.execute(status -> {
+            lockOwnerHead(id, actor);
+            ensureGroupReviewer(actor);
+            if (!group.equals(ownedImageGroup(id, groupId).receipt())
+                    || !submitted.equals(groupSubmissions.byGroup(actor, id, groupId))) throw conflict();
+            validateCurrentGroupImages(group, source, actor);
+            var current = groupSubmissions.findCurrentReviewTask(actor, id);
+            if (current == null || !submissionId.equals(current.submissionId()) || !groupHash.equals(current.groupHash())) {
+                throw conflict();
+            }
+            ensureGroupReviewer(actor);
+            return new GroupReviewReadiness(current, group.contentDigest(),
+                    group.images().stream().map(GroupImage::previewSha256).toList(), checkedSource.observedAt(),
+                    "READY_FOR_OWNER_INTERNAL_REVIEW", false);
+        }));
+    }
+
+    private void validateCurrentGroupImages(GroupReceipt group, ListingMarketingCandidateCheckInput source, long actor) {
+        for (var image : group.images().stream().sorted(java.util.Comparator.comparing(GroupImage::imageUuid)).toList()) {
+            var candidate = read(group.draftId(), image.candidateId());
+            if (!source.equals(previewCandidate(candidate))) throw conflict();
+            verifyImage(image.imageUuid(), image.imageVersion(), image.imageHash(), actor,
+                    exactListingId(source.listingRef()), true);
+        }
+    }
+
+    private static void ensureGroupReviewer(long actor) {
+        // 明确本人专项权限，不将部门用权、同门店或管理员身份当作资格。
+        if (TradeMarketingImageFindingService.reviewer() != actor) throw denied();
     }
 
     private static GroupSubmissionReceipt checkedGroupSubmission(GroupReceipt group, GroupSubmissionReceipt saved) {
@@ -725,6 +772,10 @@ public class TradeMarketingImageCandidateService {
     public record GroupSubmissionReceipt(String submissionId, String groupId, String draftId, long revision,
                                          String groupHash, String contentDigest, String listingVersion, String basisRef,
                                          Instant submittedAt, String status, boolean publishable) { }
+    public record GroupReviewTask(String submissionId, String groupId, String draftId, long revision,
+                                  String groupHash, Instant submittedAt, String state, boolean publishable) { }
+    public record GroupReviewReadiness(GroupReviewTask task, String contentDigest, List<String> previewSha256,
+                                       String sourceObservedAt, String state, boolean publishable) { }
     public record GroupSubmissionView(String groupId, boolean currentRevision, String state,
             @JsonInclude(JsonInclude.Include.NON_NULL) GroupSubmissionReceipt receipt, boolean publishable) { }
     public record GroupReceipt(String groupId, String draftId, long revision, String contentDigest,
