@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# 同一专用 MySQL 冷启前后回读真实素材快照；不启动业务服务或消息队列。
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+root="$PWD"
+p="$root/scripts/verification"
+umask 077
+[[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]] || exit 64
+w="$(mktemp -d /tmp/bk-handoff-material.XXXXXXXX)"
+logs="${BK_HANDOFF_MATERIAL_LOG_DIR:-$(mktemp -d /tmp/bk-handoff-material-logs.XXXXXXXX)}"
+mkdir -p "$logs"
+sale_mysql_pid=
+cleanup() {
+    if [[ -n "$sale_mysql_pid" ]]; then
+        kill "$sale_mysql_pid" 2>/dev/null || true
+        wait "$sale_mysql_pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$w"
+}
+trap cleanup EXIT
+native_listing=false
+native_customer=false
+native_auth=false
+native_internal=false
+source "$p/packaged-sale-native-mysql.sh"
+start_sale_mysql > "$logs/manifest-probe.log"
+cat "$logs/manifest-probe.log"
+# 管理清单已完成；生产库没有此探针用户、随机标记或写权限。
+probe_password="$(openssl rand -hex 32)"
+probe_marker="$(openssl rand -hex 32)"
+sale_mysql_root bk_marketing <<SQL
+CREATE USER 'bk_handoff_material_probe'@'127.0.0.1' IDENTIFIED BY '$probe_password';
+GRANT SELECT, INSERT, UPDATE ON bk_marketing.* TO 'bk_handoff_material_probe'@'127.0.0.1';
+CREATE TABLE bk_handoff_material_probe_marker (nonce CHAR(64) PRIMARY KEY);
+INSERT INTO bk_handoff_material_probe_marker VALUES ('$probe_marker');
+SQL
+export BK_HANDOFF_MATERIAL_TEST_PORT="$mysql_port"
+export BK_HANDOFF_MATERIAL_TEST_SECRET="$probe_password"
+export BK_HANDOFF_MATERIAL_TEST_MARKER="$probe_marker"
+maven="${MAVEN_BIN:-mvn}"
+test_case() {
+    "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+        "-Dtest=MarketingHandoffMaterialCutTest#$TEST_CASE" test
+}
+TEST_CASE=frozenSourcesIncludeUnusedPrivateImagesAndNewUploadInvalidatesOnlyTheComparison test_case "$@" > "$logs/native-capture.log" 2>&1
+grep -Fx HANDOFF_MATERIAL_CUT_NATIVE_GENERIC_OK "$logs/native-capture.log"
+restart_sale_mysql > "$logs/restart.log"
+cat "$logs/restart.log"
+TEST_CASE=nativeProcessRestartReadsBothCutsWithoutRebuildingOrUsingLivePages test_case "$@" > "$logs/native-readback.log" 2>&1
+grep -Fx HANDOFF_MATERIAL_CUT_MYSQL_COLD_READBACK_OK "$logs/native-readback.log"

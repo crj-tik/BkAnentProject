@@ -1,0 +1,420 @@
+package com.bkanent.marketing.handoff;
+
+import static com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Kind.ASSIGNMENT;
+import static com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Kind.DUTY;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthorizationSnapshot;
+import com.bkanent.common.authz.AuthorizationStatus;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzFreshness;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Subject;
+import com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Eligibility;
+import com.bkanent.marketing.handoff.MarketingHandoffMaterialCut.CutRef;
+import java.io.ByteArrayOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.SecureRandom;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import javax.imageio.ImageIO;
+import javax.sql.DataSource;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+
+class MarketingHandoffMaterialCutTest {
+    private static final long COMPANY = 11;
+    private static final long OWNER = 41;
+    private static final long RECEIVER = 42;
+    private static final long ADMIN = 99;
+    private static final UUID ORIGINAL = new UUID(0, 10);
+    private static final UUID IMPORTED = new UUID(0, 20);
+    private static final UUID LATER = new UUID(0, 21);
+    private static final UUID DERIVED = new UUID(0, 30);
+    private static final UUID FOREIGN = new UUID(0, 40);
+    private static final UUID DERIVED_PARENT = new UUID(0, 45);
+    private static final UUID GRANT = new UUID(0, 50);
+    private static final Instant NOW = Instant.parse("2026-12-12T03:00:00Z");
+    private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
+    private static final Subject ASSIGNED = new Subject(COMPANY, OWNER, RECEIVER, 142);
+    private static final Subject ON_DUTY = new Subject(COMPANY, 0, RECEIVER, 142);
+    private static final String HASH = "a".repeat(64);
+    private static final String NEW_HASH = "b".repeat(64);
+    private static final String TOKEN = "material-cut-test-session";
+    private static final String KEY = "material-cut-test-signer";
+    private static final String AUDIENCE = "marketing-content-service";
+
+    private EmbeddedDatabase h2;
+    private JdbcTemplate jdbc;
+    private MarketingHandoffEvidenceLedger ledger;
+    private MarketingHandoffMaterialCut cuts;
+    private KeyPair auth;
+    private byte[] png;
+    private boolean nativeDb;
+
+    @BeforeEach
+    void database() throws Exception {
+        auth = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var buffer = new ByteArrayOutputStream();
+        ImageIO.write(new java.awt.image.BufferedImage(16, 16, java.awt.image.BufferedImage.TYPE_INT_RGB), "PNG", buffer);
+        png = buffer.toByteArray();
+        String port = System.getenv("BK_HANDOFF_MATERIAL_TEST_PORT");
+        DataSource data;
+        nativeDb = port != null && !port.isBlank();
+        if (nativeDb) {
+            int loopbackPort = Integer.parseInt(port);
+            assertThat(loopbackPort).isBetween(1025, 65535);
+            var local = new com.mysql.cj.jdbc.MysqlDataSource();
+            local.setUrl("jdbc:mysql://127.0.0.1:" + loopbackPort + "/bk_marketing"
+                    + "?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true");
+            local.setUser("bk_handoff_material_probe");
+            local.setPassword(System.getenv("BK_HANDOFF_MATERIAL_TEST_SECRET"));
+            data = local;
+        } else {
+            h2 = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
+            jdbc = new JdbcTemplate(h2);
+            jdbc.execute("SET MODE MySQL");
+            var migrations = new ResourceDatabasePopulator();
+            for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261204_marketing_draft_image_candidates.sql",
+                    "20261204_marketing_draft_image_selection.sql", "20261204_marketing_draft_image_library.sql",
+                    "20261209_marketing_derivative_root_grant.sql", "20261209_marketing_root_derivative_draft.sql",
+                    "20261209_marketing_root_derivative_publication.sql", "20261209_marketing_root_derivative_edit.sql",
+                    "20261211_marketing_handoff_evidence.sql", "20261212_marketing_private_image_import.sql",
+                    "20261212_marketing_handoff_material_cut.sql")) {
+                var path = Path.of("sql/migrations", file);
+                migrations.addScript(new FileSystemResource(Files.isRegularFile(path) ? path : Path.of("..").resolve(path)));
+            }
+            migrations.execute(h2);
+            data = h2;
+        }
+        jdbc = new JdbcTemplate(data);
+        if (nativeDb) {
+            // 只运行在由专用探针新建的回环实例；连接任意其他业务库不能写测试记录。
+            assertThat(jdbc.queryForObject("SELECT nonce FROM bk_handoff_material_probe_marker", String.class))
+                    .isEqualTo(System.getenv("BK_HANDOFF_MATERIAL_TEST_MARKER"));
+        }
+        ledger = new MarketingHandoffEvidenceLedger(jdbc, CLOCK);
+        cuts = new MarketingHandoffMaterialCut(jdbc, new DataSourceTransactionManager(data), CLOCK);
+    }
+
+    @AfterEach
+    void close() {
+        if (h2 != null) h2.shutdown();
+    }
+
+    @Test
+    void frozenSourcesIncludeUnusedPrivateImagesAndNewUploadInvalidatesOnlyTheComparison() throws Exception {
+        assertThat(count("marketing_handoff_material_cut")).isZero();
+        seedPair();
+        seedAssets();
+        assertThat(com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.read(jdbc, OWNER, null, 10))
+                .extracting(row -> row.id()).containsExactly(DERIVED, IMPORTED, ORIGINAL);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+            var frozen = cuts.capture(OWNER);
+            assertThat(frozen.count()).isEqualTo(3);
+            assertThat(cuts.capture(OWNER)).isEqualTo(frozen);
+
+            var first = cuts.page(OWNER, frozen.ref(), null, 1);
+            var second = cuts.page(OWNER, frozen.ref(), first.nextAfter(), 1);
+            var last = cuts.page(OWNER, frozen.ref(), second.nextAfter(), 1);
+            assertThat(first.items().get(0).id()).isEqualTo(DERIVED);
+            assertThat(first.items().get(0).lineage().directSource()).isEqualTo(DERIVED_PARENT);
+            assertThat(second.items().get(0).id()).isEqualTo(IMPORTED);
+            assertThat(second.items().get(0).published()).isNull();
+            assertThat(last.items().get(0).id()).isEqualTo(ORIGINAL);
+            assertThat(last.items().get(0).published()).isNull();
+            assertThat(last.nextAfter()).isNull();
+            assertFailure(AuthzErrorCode.INVALID_ARGUMENT,
+                    () -> cuts.page(OWNER, frozen.ref(), "EXTERNAL_UPLOAD:" + FOREIGN, 1));
+            assertThat(cuts.compare(OWNER, frozen.ref()))
+                    .isEqualTo(MarketingHandoffMaterialCut.Recheck.CURRENT_MATERIAL_ONLY);
+            var evidence = cuts.partialInventory(OWNER, frozen.ref());
+            assertThat(evidence.completeMaterialLibrary()).isTrue();
+            assertThat(evidence.completeOpenWork()).isFalse();
+            assertThat(evidence.items()).hasSize(3);
+            var assignment = new MarketingHandoffIntegrity.Assignment(frozen.ref().assignment().toString(), 1, OWNER,
+                    RECEIVER, NOW.minusSeconds(30), NOW.plusSeconds(120));
+            var eligibility = new Eligibility(RECEIVER, true, true, NOW, NOW.plusSeconds(120), Set.copyOf(evidence.items()));
+            var allReceived = evidence.items().stream()
+                    .map(entry -> new MarketingHandoffIntegrity.Acceptance(entry.ref(), assignment.ref(), assignment.version(),
+                            evidence.ref(), evidence.version(), RECEIVER, entry, NOW)).toList();
+            assertThat(MarketingHandoffIntegrity.review(assignment, evidence, evidence, eligibility, allReceived, NOW))
+                    .isEqualTo(MarketingHandoffIntegrity.Review.INCOMPLETE_INVENTORY);
+            // 仅为纯校验器模拟已齐备未结业务；少签一张外来私图依然不能通过，线上快照绝不设置此标记。
+            var syntheticComplete = new MarketingHandoffIntegrity.Inventory(evidence.ref(), evidence.version(), OWNER,
+                    true, true, evidence.checkedAt(), evidence.evidenceExpiresAt(), evidence.items());
+            var missingPrivate = allReceived.stream().filter(item -> !item.item().ref().startsWith("EXTERNAL_UPLOAD:")).toList();
+            assertThat(MarketingHandoffIntegrity.review(assignment, syntheticComplete, syntheticComplete, eligibility,
+                    missingPrivate, NOW)).isEqualTo(MarketingHandoffIntegrity.Review.MISSING_ACCEPTANCE);
+
+            privateImage(LATER, OWNER, 2);
+            assertThat(cuts.page(OWNER, frozen.ref(), first.nextAfter(), 1)).isEqualTo(second);
+            assertThat(cuts.page(OWNER, frozen.ref(), second.nextAfter(), 1)).isEqualTo(last);
+            assertThat(cuts.compare(OWNER, frozen.ref())).isEqualTo(MarketingHandoffMaterialCut.Recheck.MATERIAL_CHANGED);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> cuts.partialInventory(OWNER, frozen.ref()));
+            var newCut = cuts.capture(OWNER);
+            assertThat(newCut.count()).isEqualTo(4);
+            assertThat(newCut.ref().version()).isEqualTo(2);
+            assertThat(cuts.compare(OWNER, frozen.ref())).isEqualTo(MarketingHandoffMaterialCut.Recheck.SUPERSEDED);
+            assertThat(cuts.capture(OWNER)).isEqualTo(newCut);
+        }
+        assertThat(count("marketing_handoff_material_cut")).isEqualTo(2);
+        assertThat(count("marketing_draft_image_publication")).isZero();
+        assertThat(count("marketing_draft_image_share")).isZero();
+        if (nativeDb) System.out.println("HANDOFF_MATERIAL_CUT_NATIVE_GENERIC_OK");
+    }
+
+    @Test
+    void materialChangePreservesFrozenHeadPublishedVersionAndScopeAndRejectsRevokedEvidence() throws Exception {
+        seedPair();
+        seedAssets();
+        CutRef frozen;
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+            frozen = cuts.capture(OWNER).ref();
+            jdbc.update("INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)"
+                    + " VALUES (?,?,?,?)", ORIGINAL.toString(), 1, HASH, OWNER);
+            jdbc.update("INSERT INTO marketing_draft_image_share(image_uuid,share_scope,scope_id) VALUES (?,'STORE',?)",
+                    ORIGINAL.toString(), 511);
+            jdbc.update("INSERT INTO marketing_draft_image_edit(image_uuid,image_revision,image_hash) VALUES (?,?,?)",
+                    ORIGINAL.toString(), 2, NEW_HASH);
+            assertThat(cuts.compare(OWNER, frozen)).isEqualTo(MarketingHandoffMaterialCut.Recheck.MATERIAL_CHANGED);
+            var next = cuts.capture(OWNER).ref();
+            var v2 = cuts.page(OWNER, next, "EXTERNAL_UPLOAD:" + IMPORTED, 1).items().get(0);
+            assertThat(v2.head().version()).isEqualTo(2);
+            assertThat(v2.published().version()).isOne();
+            assertThat(v2.scope()).isEqualTo("STORE");
+            assertThat(v2.organization()).isEqualTo(511);
+            assertThat(cuts.page(OWNER, frozen, "EXTERNAL_UPLOAD:" + IMPORTED, 1).items().get(0).published()).isNull();
+            jdbc.update("UPDATE marketing_draft_image_publication SET owner_user_id=? WHERE image_uuid=?",
+                    RECEIVER, ORIGINAL.toString());
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> cuts.capture(OWNER));
+            jdbc.update("UPDATE marketing_draft_image_publication SET owner_user_id=? WHERE image_uuid=?",
+                    OWNER, ORIGINAL.toString());
+            var beforeCorruption = cuts.capture(OWNER);
+            assertThat(beforeCorruption.ref()).isEqualTo(next);
+            jdbc.update("UPDATE marketing_handoff_material_cut SET item_count=0 WHERE cut_version=?", next.version());
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> cuts.page(OWNER, next, null, 50));
+            jdbc.update("UPDATE marketing_handoff_material_cut SET item_count=? WHERE cut_version=?",
+                    beforeCorruption.count(), next.version());
+            assertThat(count("marketing_handoff_material_cut")).isEqualTo(2);
+        }
+        try (var ignored = signed(RECEIVER, COMPANY, MarketingHandoffStation.ASSIGN)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> cuts.page(OWNER, frozen, null, 20));
+        }
+        try (var ignored = signed(ADMIN, COMPANY + 1, MarketingHandoffStation.ASSIGN)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> cuts.capture(OWNER));
+        }
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.VERIFY_DUTY)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> cuts.capture(OWNER));
+        }
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+            ledger.revoke(MarketingHandoffEvidenceLedger.canonicalKey(DUTY, COMPANY, RECEIVER), 1, ON_DUTY,
+                    ADMIN, "isolated-duty-revoked");
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> cuts.page(OWNER, frozen, null, 20));
+        }
+        assertThat(count("marketing_handoff_material_cut")).isEqualTo(2);
+    }
+
+    @Test
+    void concurrentSameCutIsUniqueAndOverflowCannotPretendToBeComplete() throws Exception {
+        seedPair();
+        seedAssets();
+        var pool = Executors.newFixedThreadPool(2);
+        var go = new CountDownLatch(1);
+        try {
+            var first = pool.submit(() -> {
+                assertThat(go.await(5, TimeUnit.SECONDS)).isTrue();
+                try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+                    return cuts.capture(OWNER);
+                }
+            });
+            var second = pool.submit(() -> {
+                assertThat(go.await(5, TimeUnit.SECONDS)).isTrue();
+                try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+                    return cuts.capture(OWNER);
+                }
+            });
+            go.countDown();
+            assertThat(first.get(15, TimeUnit.SECONDS)).isEqualTo(second.get(15, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+        var batch = new UUID(1, OWNER).toString();
+        List<Object[]> rows = new ArrayList<>();
+        for (int i = 1; i <= 498; i++) rows.add(new Object[] {batch, new UUID(3, i).toString(), new UUID(4, i).toString(), HASH});
+        jdbc.batchUpdate("INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)"
+                + " VALUES (?,?,?,1,?)", rows);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> cuts.capture(OWNER));
+        }
+        assertThat(count("marketing_handoff_material_cut")).isOne();
+    }
+
+    @Test
+    void aPausedOlderInventoryReadCannotReplaceTheWinnerWithANewerCutVersion() throws Exception {
+        seedPair();
+        seedAssets();
+        var oldRead = new CountDownLatch(1);
+        var releaseOld = new CountDownLatch(1);
+        var dataSource = java.util.Objects.requireNonNull(jdbc.getDataSource());
+        var delayed = new JdbcTemplate(dataSource) {
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> mapper, Object... args) {
+                var rows = super.query(sql, mapper, args);
+                if (sql.startsWith("SELECT inventory_ref,image_uuid,asset_kind")) {
+                    // 真实旧素材行已经读出，但等另一事务保存更完整的新快照后才让旧事务写入。
+                    oldRead.countDown();
+                    try {
+                        if (!releaseOld.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("等待并发验收超时");
+                    } catch (InterruptedException stopped) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(stopped);
+                    }
+                }
+                return rows;
+            }
+        };
+        var lateCut = new MarketingHandoffMaterialCut(delayed, new DataSourceTransactionManager(dataSource), CLOCK);
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var oldResult = executor.submit(() -> {
+                try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+                    return assertThrows(AuthzException.class, () -> lateCut.capture(OWNER)).code();
+                }
+            });
+            assertThat(oldRead.await(10, TimeUnit.SECONDS)).isTrue();
+            try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+                privateImage(LATER, OWNER, 2);
+                var winner = cuts.capture(OWNER);
+                assertThat(winner.count()).isEqualTo(4);
+                releaseOld.countDown();
+                assertThat(oldResult.get(10, TimeUnit.SECONDS)).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT);
+                assertThat(cuts.capture(OWNER)).isEqualTo(winner);
+                assertThat(count("marketing_handoff_material_cut")).isOne();
+            }
+        } finally {
+            releaseOld.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void nativeProcessRestartReadsBothCutsWithoutRebuildingOrUsingLivePages() throws Exception {
+        Assumptions.assumeTrue(nativeDb, "只在同一专用 MySQL 重启后验收");
+        var key = MarketingHandoffEvidenceLedger.canonicalKey(ASSIGNMENT, COMPANY, OWNER).ref();
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+            var first = new CutRef(key, 1);
+            var second = new CutRef(key, 2);
+            assertThat(cuts.page(OWNER, first, null, 50).items()).extracting(e -> e.id())
+                    .containsExactly(DERIVED, IMPORTED, ORIGINAL);
+            var rebuiltService = cuts.page(OWNER, second, null, 50);
+            assertThat(rebuiltService.items()).extracting(e -> e.id()).containsExactly(DERIVED, IMPORTED, LATER, ORIGINAL);
+            assertThat(cuts.capture(OWNER)).isEqualTo(rebuiltService.summary());
+            assertThat(cuts.compare(OWNER, first)).isEqualTo(MarketingHandoffMaterialCut.Recheck.SUPERSEDED);
+            assertThat(cuts.compare(OWNER, second)).isEqualTo(MarketingHandoffMaterialCut.Recheck.CURRENT_MATERIAL_ONLY);
+        }
+        assertThat(count("marketing_handoff_material_cut")).isEqualTo(2);
+        System.out.println("HANDOFF_MATERIAL_CUT_MYSQL_COLD_READBACK_OK");
+    }
+
+    private void seedPair() {
+        ledger.recordCanonical(ASSIGNMENT, 0, ASSIGNED, ADMIN, "isolated-assignment", NOW.minusSeconds(30), NOW.plusSeconds(120));
+        ledger.recordCanonical(DUTY, 0, ON_DUTY, ADMIN, "isolated-on-duty", NOW.minusSeconds(30), NOW.plusSeconds(120));
+    }
+
+    private void seedAssets() {
+        original(ORIGINAL, OWNER);
+        original(DERIVED_PARENT, RECEIVER);
+        privateImage(IMPORTED, OWNER, 1);
+        privateImage(FOREIGN, RECEIVER, 1);
+        String app = new UUID(0, 51).toString();
+        String decision = new UUID(0, 52).toString();
+        jdbc.update("INSERT INTO marketing_derivative_application(application_id,requester_id,request_id,source_uuid,"
+                + "source_revision,source_hash,requested_use,requested_at) VALUES (?,?,?,?,1,?,?,?)",
+                app, OWNER, "isolated-material-app", DERIVED_PARENT.toString(), HASH, "站内使用", Timestamp.from(NOW));
+        jdbc.update("INSERT INTO marketing_derivative_decision(decision_id,application_id,decided_by,decided_at,outcome)"
+                + " VALUES (?,?,?,?,'APPROVE')", decision, app, RECEIVER, Timestamp.from(NOW));
+        jdbc.update("INSERT INTO marketing_derivative_root_grant(grant_id,decision_id) VALUES (?,?)", GRANT.toString(), decision);
+        jdbc.update("INSERT INTO marketing_root_derivative_draft(image_uuid,creator_id,request_id,source_uuid,source_revision,"
+                + "source_hash,direct_grant_id,requested_use,content_hash,png_bytes,created_at) VALUES (?,?,?,?,1,?,?,?,?,?,?)",
+                DERIVED.toString(), OWNER, "isolated-material-derived", DERIVED_PARENT.toString(), HASH,
+                GRANT.toString(), "站内使用", HASH, png, Timestamp.from(NOW));
+    }
+
+    private void original(UUID image, long owner) {
+        var batch = new UUID(1, owner).toString();
+        jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id) VALUES (?,?)", batch, owner);
+        jdbc.update("INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)"
+                + " VALUES (?,?,?,1,?)", batch, new UUID(2, owner).toString(), image.toString(), HASH);
+    }
+
+    private void privateImage(UUID image, long owner, int slot) {
+        jdbc.update("INSERT INTO marketing_private_image_import(image_uuid,owner_user_id,owner_slot,request_id,request_hash,"
+                + "content_hash,png_bytes) VALUES (?,?,?,?,?,?,?)", image.toString(), owner, slot, image.toString(), HASH, HASH, png);
+    }
+
+    private AuthzRequestScope.Scope signed(long user, long company, String permission) {
+        Instant now = Instant.now();
+        long epoch = now.getEpochSecond();
+        var identities = Map.of(AuthzContract.COMPANY_IDENTITY, company);
+        var operations = List.of(permission);
+        var body = new byte[0];
+        var digest = AuthzCanonicalHash.bodyHash(body);
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+        String path = "/internal-synthetic/material-cut";
+        String actor = Long.toString(user);
+        var binding = new RequestBinding("gateway", AUDIENCE, "POST", path, path, List.of(), UUID.randomUUID().toString(),
+                null, null, digest, digest, nonce, epoch, epoch + 60);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, true, operations, null, identities,
+                AuthzContract.ALGORITHM, KEY, null), auth.getPrivate());
+        var hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 0, hash, operations, AUDIENCE,
+                binding.requestId(), null, null, digest, AuthzCanonicalHash.resolveRequestHash(TOKEN, binding), nonce,
+                epoch, epoch + 60, epoch + 300, identities, AuthzContract.ALGORITHM, KEY, null), auth.getPrivate());
+        var fresh = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE, hash, epoch, epoch + 30,
+                nonce, AuthzContract.ALGORITHM, KEY, null), auth.getPrivate());
+        return AuthzRequestScope.verifyAndOpen(new AuthzResponse(snapshot, context, fresh), binding, TOKEN,
+                AUDIENCE, "POST", path, null, body, Map.of(KEY, auth.getPublic()), now);
+    }
+
+    private static void assertFailure(AuthzErrorCode code, org.junit.jupiter.api.function.Executable action) {
+        assertThat(assertThrows(AuthzException.class, action).code()).isEqualTo(code);
+    }
+
+    private int count(String table) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class);
+    }
+}

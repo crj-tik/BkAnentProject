@@ -331,39 +331,15 @@ public class DraftImageLibraryService {
     @Transactional(readOnly = true)
     public OwnedImageInventory ownedImageInventory(String after, int limit) {
         long owner = reader().actor();
-        if (limit < 1 || limit > 50 || after != null && !after.matches(
-                "(?:DERIVATIVE|ORIGINAL|EXTERNAL_UPLOAD):[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) throw invalid();
+        if (limit < 1 || limit > 50 || after != null && !MarketingOwnedMaterialInventory.validRef(after)) throw invalid();
         try {
-            // 从生成成功和衍生创作台账查本人素材，不依赖分享、选用、待办或站内是否已发布。
-            var rows = jdbc.query("""
-                    SELECT inventory_ref,image_uuid,asset_kind,head_version,head_hash,published_version,published_hash
-                    FROM (
-                        SELECT CONCAT('ORIGINAL:',s.image_uuid) AS inventory_ref,s.image_uuid,'ORIGINAL' AS asset_kind,
-                               COALESCE(e.image_revision,s.image_revision) AS head_version,
-                               COALESCE(e.image_hash,s.image_hash) AS head_hash,
-                               p.image_revision AS published_version,p.image_hash AS published_hash
-                    """ + OWNED_ORIGINALS + """
-                        UNION ALL
-                        SELECT CONCAT('DERIVATIVE:',d.image_uuid),d.image_uuid,'DERIVATIVE',
-                               COALESCE(e.image_revision,1),COALESCE(e.content_hash,d.content_hash),
-                               CASE WHEN p.content_hash=d.content_hash THEN 1 END,
-                               CASE WHEN p.content_hash=d.content_hash THEN p.content_hash END
-                    """ + RootDerivativeDraftService.OWNED_DERIVATIVES + """
-                        UNION ALL
-                        SELECT CONCAT('EXTERNAL_UPLOAD:',u.image_uuid),u.image_uuid,'EXTERNAL_UPLOAD',
-                               1,u.content_hash,NULL,NULL
-                        FROM marketing_private_image_import u WHERE u.owner_user_id=?
-                    ) owned
-                    WHERE inventory_ref>?
-                    ORDER BY inventory_ref
-                    LIMIT ?
-                    """, (rs, n) -> {
-                        var head = new InventoryVersion(rs.getLong(4), rs.getString(5));
-                        var publishedVersion = rs.getObject(6, Long.class);
-                        var published = publishedVersion == null ? null : new InventoryVersion(publishedVersion, rs.getString(7));
-                        return new OwnedImageInventoryItem(rs.getString(1), UUID.fromString(rs.getString(2)),
-                                rs.getString(3), head, published);
-                    }, owner, owner, owner, after == null ? "" : after, limit + 1);
+            // 本人实时页与交接快照读取同一素材账源；此入口仍只返回当前页，不证明全库完整。
+            var rows = MarketingOwnedMaterialInventory.read(jdbc, owner, after, limit + 1).stream()
+                    .map(item -> new OwnedImageInventoryItem(item.ref(), item.id(), item.kind(),
+                            new InventoryVersion(item.head().version(), item.head().hash()),
+                            item.published() == null ? null :
+                                    new InventoryVersion(item.published().version(), item.published().hash())))
+                    .toList();
             if (reader().actor() != owner) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             // 作品是唯一盘点项；编辑和发布只更新其版本引用，不改变游标所属类别。
             var page = List.copyOf(rows.subList(0, Math.min(limit, rows.size())));
