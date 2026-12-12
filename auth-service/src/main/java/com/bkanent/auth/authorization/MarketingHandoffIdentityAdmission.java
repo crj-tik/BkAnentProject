@@ -20,7 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
-/** 仅内部验证，不发布 Web/RPC，不在运行配置安装服务许可。 */
+/** 核对调用服务与原签名命令；演习传输另行受控，默认不安装服务许可。 */
 final class MarketingHandoffIdentityAdmission {
     static final String CALLER = "marketing-content-service";
     static final String AUTH = "auth-service";

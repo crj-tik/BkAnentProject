@@ -3801,3 +3801,11 @@
 **根因**：同店或已获核身不等于已接手。历史有效回执不应覆盖当前稿件，再次确认不是执行原待审、获取原图或移权。缺正式传输、全量盘点与最终复核时仍不提供办结权限。
 
 **位置**：`MarketingHandoffTradeReceiptAdmission`、`MarketingHandoffStation`、`MarketingHandoffItemReceipt`、LR-407/408/411/412、KI-386、营销 4.7。
+
+## LR-421 交接身份核验演习的 RPC 默认不导出
+
+**结论**：Auth 核验单独使用演习 RPC；授权主开关、`handoff-rehearsal` profile 与 `auth.authorization.handoff-identity-rehearsal=true` 缺一不注册。演习只允许 JVM 内调用且不登记到注册中心；开启后缺显式营销服务操作、用途和至少一个专项动作，或者回执密钥配置错误，则拒绝启动该演习。核对调用服务及对应密钥许可、原命令和人员的当前权限后才签短时身份事实。
+
+**根因**：普遍的 Auth RPC 调用权不是人员盘点权；查询回执不证明在岗，也不等于接手方签收。JVM 内演习不能代替实际受管的进程间通道、Marketing 写入或全量办结验收。
+
+**位置**：`MarketingHandoffIdentityRpcConfiguration`、`MarketingHandoffIdentityAdmission`、`MarketingHandoffIdentityQueryTest`、LR-408/420、KI-386、营销 4.7。

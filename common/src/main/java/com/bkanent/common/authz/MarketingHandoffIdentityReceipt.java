@@ -5,6 +5,7 @@ import static com.bkanent.common.security.ServiceIdentityCrypto.decodeSignature;
 import static com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature;
 
 import com.bkanent.common.security.ServiceIdentityCrypto;
+import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.security.PrivateKey;
 import java.security.PublicKey;
@@ -13,7 +14,7 @@ import java.util.Map;
 
 /** Auth 对一次窄查询签发的短时人员事实，不表示在岗，也不授予交接办理权。 */
 public record MarketingHandoffIdentityReceipt(String requestHash, String callerProofHash,
-        String keyId, long issuedAt, long expiresAt, Identity outgoing, Identity receiver, String signature) {
+        String keyId, long issuedAt, long expiresAt, Identity outgoing, Identity receiver, String signature) implements Serializable {
     private static final String DOMAIN = "bkanent:auth:marketing-handoff-identity-receipt:v1";
     private static final long MAX_SECONDS = 5;
 
@@ -88,7 +89,7 @@ public record MarketingHandoffIdentityReceipt(String requestHash, String callerP
         AuthzContract.check(allowed, AuthzErrorCode.PERMISSION_DENIED);
     }
 
-    public record Identity(long user, long company, long broker, boolean accountActive) {
+    public record Identity(long user, long company, long broker, boolean accountActive) implements Serializable {
         public Identity {
             AuthzContract.require(user > 0 && company > 0 && broker > 0);
         }

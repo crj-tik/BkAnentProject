@@ -4,6 +4,20 @@ import static org.junit.jupiter.api.Assertions.*;
 import static com.bkanent.common.authz.MarketingHandoffOperations.*;
 
 import com.bkanent.common.authz.*;
+import com.bkanent.auth.config.AuthAuthorizationProperties;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.config.ProtocolConfig;
+import org.apache.dubbo.config.ReferenceConfig;
+import org.apache.dubbo.config.RegistryConfig;
+import org.apache.dubbo.config.spring.ServiceBean;
+import org.apache.dubbo.rpc.model.ModuleModel;
+import org.apache.dubbo.config.spring.context.annotation.EnableDubbo;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Configuration;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.time.Clock;
@@ -177,6 +191,127 @@ class MarketingHandoffIdentityQueryTest {
         assertNull(result.outgoing());
         assertEquals(102, result.receiver().broker());
     }
+
+    @Test
+    void rehearsalProviderNeedsBothSwitchesAndNeverRegistersWithOnlyNormalAuth() {
+        var runner = new ApplicationContextRunner().withUserConfiguration(MarketingHandoffIdentityRpcConfiguration.class);
+        runner.withPropertyValues("auth.authorization.enabled=true",
+                "auth.authorization.handoff-identity-rehearsal=true")
+                .run(context -> assertFalse(context.containsBean("marketingHandoffIdentityRpc")));
+        runner.withPropertyValues("spring.profiles.active=handoff-rehearsal", "auth.authorization.enabled=true")
+                .run(context -> assertFalse(context.containsBean("marketingHandoffIdentityRpc")));
+        runner.withPropertyValues("spring.profiles.active=handoff-rehearsal",
+                "auth.authorization.handoff-identity-rehearsal=true")
+                .run(context -> assertFalse(context.containsBean("marketingHandoffIdentityRpc")));
+    }
+
+    @Test
+    void enablingRehearsalWithoutAnExplicitMarketingSpecialtyRefusesToStart() throws Exception {
+        var marketing = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var caller = marketingCaller(marketing);
+        caller.setOperations(Set.of(AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION.name()));
+        var properties = new AuthAuthorizationProperties();
+        properties.setTrustedCallers(Map.of("test-marketing-service", caller));
+        providerRunner(properties).run(context -> {
+            assertNotNull(context.getStartupFailure());
+            assertTrue(context.getStartupFailure().getCause().getCause().getMessage().contains("缺少营销服务专项许可"));
+        });
+    }
+
+    @Test
+    void localDubboChecksRealDirectoryWithoutNetworkExportAndDeniesWrongServiceOrSpecialty(@TempDir Path keys)
+            throws Exception {
+        var marketing = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var caller = marketingCaller(marketing);
+        var properties = new AuthAuthorizationProperties();
+        Path keyFile = keys.resolve("ephemeral-auth.key");
+        Files.writeString(keyFile, "-----BEGIN PRIVATE KEY-----\n"
+                + Base64.getEncoder().encodeToString(issuer.getPrivate().getEncoded())
+                + "\n-----END PRIVATE KEY-----\n");
+        properties.setPrivateKeyFile(keyFile.toString());
+        properties.setResponseKeyId("test-handoff-signer");
+        properties.setResponsePublicKey(ServiceIdentityCrypto.encodePublicKey(issuer.getPublic()));
+        properties.setTrustedCallers(Map.of("test-marketing-service", caller));
+        providerRunner(properties).withUserConfiguration(IsolatedDubbo.class)
+                .withBean(ApplicationConfig.class, () -> {
+                    var app = new ApplicationConfig("auth-handoff-fixture-" + UUID.randomUUID());
+                    app.setQosEnable(false);
+                    return app;
+                })
+                .withBean(RegistryConfig.class, () -> new RegistryConfig("N/A"))
+                .withBean(ProtocolConfig.class, () -> {
+                    var protocol = new ProtocolConfig("dubbo", -1);
+                    protocol.setHost("127.0.0.1");
+                    return protocol;
+                })
+                .run(context -> {
+                    assertNull(context.getStartupFailure());
+                    var bean = context.getBean("marketingHandoffIdentityRpc", ServiceBean.class);
+                    assertTrue(bean.isExported());
+                    assertEquals("local", bean.getScope());
+                    assertFalse(bean.isRegister());
+                    var reference = new ReferenceConfig<MarketingHandoffIdentityRpc>((ModuleModel) bean.getScopeModel());
+                    reference.setInterface(MarketingHandoffIdentityRpc.class);
+                    reference.setGroup(MarketingHandoffIdentityRpcConfiguration.GROUP);
+                    reference.setVersion(MarketingHandoffIdentityRpcConfiguration.VERSION);
+                    reference.setInjvm(true);
+                    try {
+                        var rpc = reference.get();
+                        now = Instant.now();
+                        var duty = new MarketingHandoffIdentityCommand(MarketingHandoffIdentityCommand.Action.VERIFY_DUTY,
+                                0, 2, 0, "fixture-reference", now, now.plusSeconds(60));
+                        var original = ingress(duty);
+                        var foreign = service(duty, original, marketing, "listing-master-service", 20);
+                        assertThrows(AuthzException.class, () -> call(rpc, duty, original, foreign));
+                        var assignment = new MarketingHandoffIdentityCommand(MarketingHandoffIdentityCommand.Action.ASSIGN,
+                                1, 2, 0, "fixture-reference", now, now.plusSeconds(60));
+                        var assignOriginal = ingress(assignment);
+                        var assignProof = service(assignment, assignOriginal, marketing, "marketing-content-service", 20);
+                        assertThrows(AuthzException.class, () -> call(rpc, assignment, assignOriginal, assignProof));
+                        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_nonce", Integer.class));
+                        var proof = service(duty, original, marketing, "marketing-content-service", 20);
+                        var receipt = call(rpc, duty, original, proof);
+                        receipt.verify(duty, original.auth(), proof, Map.of("test-handoff-signer", issuer.getPublic()), Instant.now());
+                        assertEquals(102, receipt.receiver().broker());
+                        assertNull(receipt.outgoing());
+                        assertEquals(AuthzErrorCode.REPLAY_DETECTED,
+                                assertThrows(AuthzException.class, () -> call(rpc, duty, original, proof)).code());
+                        repository.mutateUsers(List.of(3L), "TEST_REVOKED", false,
+                                tx -> tx.update("UPDATE auth_user_role SET active=0 WHERE user_id=3"));
+                        var afterRevocation = service(duty, original, marketing, "marketing-content-service", 20);
+                        assertThrows(AuthzException.class, () -> call(rpc, duty, original, afterRevocation));
+                    } finally {
+                        reference.destroy();
+                    }
+                });
+    }
+
+    private ApplicationContextRunner providerRunner(AuthAuthorizationProperties properties) {
+        return new ApplicationContextRunner().withUserConfiguration(MarketingHandoffIdentityRpcConfiguration.class)
+                .withPropertyValues("spring.profiles.active=handoff-rehearsal", "auth.authorization.enabled=true",
+                        "auth.authorization.handoff-identity-rehearsal=true")
+                .withBean(AuthorizationRepository.class, () -> repository)
+                .withBean(AuthAuthorizationProperties.class, () -> properties);
+    }
+
+    private static AuthAuthorizationProperties.TrustedCaller marketingCaller(KeyPair marketing) {
+        var caller = new AuthAuthorizationProperties.TrustedCaller();
+        caller.setService("marketing-content-service");
+        caller.setAudiences(Set.of("marketing-content-service"));
+        caller.setPublicKey(ServiceIdentityCrypto.encodePublicKey(marketing.getPublic()));
+        caller.setOperations(Set.of(AuthzRpcOperation.CHECK_MARKETING_HANDOFF_IDENTITY.name()));
+        caller.setPermissionCodes(Set.of(VERIFY_DUTY));
+        return caller;
+    }
+
+    private static MarketingHandoffIdentityReceipt call(MarketingHandoffIdentityRpc rpc,
+            MarketingHandoffIdentityCommand command, Original original, CallerProof proof) {
+        return rpc.check(command, original.binding(), original.digest(), original.auth(), proof);
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableDubbo(scanBasePackages = "com.bkanent.auth.rehearsal.fixture")
+    static class IsolatedDubbo { }
 
     private MarketingHandoffIdentityAdmission admission(KeyPair marketing, Set<AuthzRpcOperation> acl, Instant time) {
         return new MarketingHandoffIdentityAdmission(repository, Map.of("test-handoff-signer", issuer.getPublic()),

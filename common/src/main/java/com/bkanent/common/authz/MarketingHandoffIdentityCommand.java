@@ -1,12 +1,13 @@
 package com.bkanent.common.authz;
 
+import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 
 /** 内部交接登记的定序原命令；不承载凭据、操作者、公司或客户端自报经纪号。 */
 public record MarketingHandoffIdentityCommand(Action action, long outgoing, long receiver, long expectedVersion,
-                                               String evidenceCode, Instant validFrom, Instant expiresAt) {
+                                               String evidenceCode, Instant validFrom, Instant expiresAt) implements Serializable {
     public MarketingHandoffIdentityCommand {
         AuthzContract.require(action != null && receiver > 0 && expectedVersion >= 0
                 && (action == Action.ASSIGN ? outgoing > 0 && outgoing != receiver : outgoing == 0)
