@@ -67,29 +67,37 @@ public final class PublicationHandoffQueueLedger {
         if (item == null || item.attempt() == null || !VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(item.target().platform())) {
             return false;
         }
-        var attempt = item.attempt();
-        if (!validId(attempt.messageKey()) || !validId(attempt.receiptId()) || attempt.leaseUntil() == null
-                || item.plans().size() != 1) return false;
+        return signableAttempt(item.state(), item.attempt()) && item.plans().size() == 1;
+    }
+
+    static boolean signableAttempt(State state, Attempt attempt) {
+        if (attempt == null || !validId(attempt.messageKey()) || !validId(attempt.receiptId()) || attempt.leaseUntil() == null) {
+            return false;
+        }
         // 只有真实在途或已落结果未知的尝试可签；租约过期未落账仍只是待核。
-        return item.state() == State.DISPATCH_IN_PROGRESS && attempt.version() == 2
-                || item.state() == State.QUEUE_OUTCOME_UNKNOWN && attempt.version() == 3;
+        return state == State.DISPATCH_IN_PROGRESS && attempt.version() == 2
+                || state == State.QUEUE_OUTCOME_UNKNOWN && attempt.version() == 3;
     }
 
     public static java.util.Optional<Item> lockReceiptAttempt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
-        if (!canAcknowledgeAttempt(frozen) || actor < 1 || department < 1
+        if (!canAcknowledgeAttempt(frozen) || !lockAttempt(jdbc, actor, department, frozen.attempt())) {
+            return java.util.Optional.empty();
+        }
+        return currentReceiptAttempt(jdbc, actor, department, frozen);
+    }
+
+    static boolean lockAttempt(JdbcTemplate jdbc, long actor, long department, Attempt attempt) {
+        if (actor < 1 || department < 1
                 || !org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
                 || !Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(
                     org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
         // 锁原尝试后再按渠道和目标检查是否有竞争记录，不锁整个投递账；不改租约、结果或消息。
-        var attempt = frozen.attempt();
-        var exact = jdbc.queryForList("""
+        return jdbc.queryForList("""
                 SELECT attempt_id FROM marketing_publication_delivery_attempt
                 WHERE attempt_id=? AND actor_user_id=? AND department_id=? FOR UPDATE
-                """, String.class, attempt.messageKey(), actor, department);
-        if (!exact.equals(List.of(attempt.messageKey()))) return java.util.Optional.empty();
-        return currentReceiptAttempt(jdbc, actor, department, frozen);
+                """, String.class, attempt.messageKey(), actor, department).equals(List.of(attempt.messageKey()));
     }
 
     public static boolean matchesCurrentReceiptAttempt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
@@ -98,17 +106,22 @@ public final class PublicationHandoffQueueLedger {
 
     private static java.util.Optional<Item> currentReceiptAttempt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
         var target = frozen.target();
-        var all = jdbc.queryForList("""
-                SELECT attempt_id FROM marketing_publication_delivery_attempt
-                WHERE platform=? AND account_id=? AND content_id=? ORDER BY attempt_id LIMIT 2
-                """, String.class, target.platform(), target.accountId(), target.contentId());
-        if (!all.equals(List.of(frozen.attempt().messageKey())) || !exactListingPlan(jdbc, actor, department, frozen)) return java.util.Optional.empty();
+        if (!uniqueTargetAttempt(jdbc, target, frozen.attempt()) || !exactListingPlan(jdbc, actor, department, frozen)) {
+            return java.util.Optional.empty();
+        }
         var now = java.util.Objects.requireNonNull(jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", Timestamp.class)).toInstant();
         var fresh = groupRows(jdbc.query(RECEIPT_SQL, PublicationHandoffQueueLedger::row, actor, department,
                 target.platform(), now.toEpochMilli(), target.accountId(), target.contentId(), Timestamp.from(now),
                 actor, department, target.platform(), target.accountId(), target.contentId(), LIMIT + 1));
         return fresh.size() == 1 && canAcknowledgeAttempt(fresh.get(0)) && frozen.equals(fresh.get(0))
                 ? java.util.Optional.of(fresh.get(0)) : java.util.Optional.empty();
+    }
+
+    static boolean uniqueTargetAttempt(JdbcTemplate jdbc, Target target, Attempt attempt) {
+        return jdbc.queryForList("""
+                SELECT attempt_id FROM marketing_publication_delivery_attempt
+                WHERE platform=? AND account_id=? AND content_id=? ORDER BY attempt_id LIMIT 2
+                """, String.class, target.platform(), target.accountId(), target.contentId()).equals(List.of(attempt.messageKey()));
     }
 
     private static boolean exactListingPlan(JdbcTemplate jdbc, long actor, long department, Item item) {

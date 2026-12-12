@@ -24,6 +24,7 @@ import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.CallerProof;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger;
+import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffListingQueueLossLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.State;
@@ -157,8 +158,8 @@ class MarketingHandoffMaterialCutTest {
             migrations.execute(h2);
             // H2 的 ALTER 语法不同；受管迁移和原行保持另在原生 MySQL 联验。
             jdbc.execute("ALTER TABLE marketing_handoff_work_receipt DROP CONSTRAINT ck_mhwr_kind");
-            jdbc.execute("ALTER TABLE marketing_handoff_work_receipt ADD CONSTRAINT ck_mhwr_receipt_kind_v2 "
-                    + "CHECK (item_kind IN ('TRADE_DRAFT','SITE_LOSS','LISTING_MQ'))");
+            jdbc.execute("ALTER TABLE marketing_handoff_work_receipt ADD CONSTRAINT ck_mhwr_receipt_kind_v3 "
+                    + "CHECK (item_kind IN ('TRADE_DRAFT','SITE_LOSS','LISTING_MQ','CASE_MQ'))");
             data = h2;
         }
         jdbc = new JdbcTemplate(data);
@@ -615,8 +616,10 @@ class MarketingHandoffMaterialCutTest {
         var definitiveSubject = source.find(done).orElseThrow().attemptId();
         var beforeDefinite = authorizeListingReceipt(receipts, listingReceiptTarget(lastActive, definitiveSubject, null),
                 until, "known-result-before");
-        tx.executeWithoutResult(status -> assertThat(source.finalizeClaim(lastClaim,
-                DepartmentPublicationDeliveryLedger.Outcome.ENQUEUED, null)).isTrue());
+        // 兼容升级的组合夹具不制造缺少入队用权证据的历史目标。
+        var known = "1".equals(System.getenv("BK_HANDOFF_LISTING_COMPAT_FIXTURE_ONLY"))
+                ? DepartmentPublicationDeliveryLedger.Outcome.FAILED : DepartmentPublicationDeliveryLedger.Outcome.ENQUEUED;
+        tx.executeWithoutResult(status -> assertThat(source.finalizeClaim(lastClaim, known, null)).isTrue());
         var definite = source.find(done).orElseThrow();
         assertThat(PublicationHandoffQueueLedger.read(jdbc, OWNER, 8, clock.instant()))
                 .noneMatch(item -> item.target().contentId().equals(doneContent));
@@ -632,6 +635,200 @@ class MarketingHandoffMaterialCutTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt WHERE platform='PUBLICATION_MQ'",
                 Integer.class)).isEqualTo(2);
         if (nativeDb) System.out.println("HANDOFF_LISTING_MQ_ATTEMPT_RECEIPTS_MYSQL_OK");
+    }
+
+    @Test
+    void signedCaseReceiptBindsSingleAndOrderedGroupWithoutSendingOrReusingAnotherMode() throws Exception {
+        var clock = Clock.systemUTC();
+        var current = new MarketingHandoffEvidenceLedger(jdbc, clock);
+        if (!nativeDb) seedCurrentPrivatePair(clock);
+        var pair = current.findCanonicalPair(COMPANY, OWNER).orElseThrow();
+        var until = current.latest(pair.duty().key()).orElseThrow().until().minusSeconds(10);
+        assertThat(until).isAfter(clock.instant());
+        var archive = new MarketingHandoffJointArchive(jdbc, clock);
+        var receiptService = new MarketingHandoffItemReceipt(jdbc, clock);
+        var delivery = new DepartmentPublicationDeliveryLedger(jdbc);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        original(ORIGINAL, OWNER);
+        appendOriginal(OWNER, UNUSED_ORIGINAL, new UUID(3, 23));
+        var singleDraft = "mtd-" + new UUID(0, 172);
+        var groupDraft = "mtd-" + new UUID(0, 920);
+        var hex = java.util.HexFormat.of();
+        seedOpenCase(singleDraft, hex.parseHex(HASH));
+        var singleId = new UUID(0, 178).toString();
+        var groupId = seedCaseReceiptGroup(groupDraft, hex.parseHex(HASH), hex.parseHex(NEW_HASH));
+        var waiting = privateCut(archive);
+        assertThat(waiting.frozen().items().stream().filter(i -> i.ref().startsWith("CASE_MQ_PENDING:"))).hasSize(2);
+        assertThat(waiting.supportedReceiptRefs()).noneMatch(ref -> ref.startsWith("CASE_MQ"));
+        var caseKind = MarketingHandoffItemReceipt.Kind.CASE_MQ;
+        var originalKey = caseKey(singleDraft);
+        var groupKey = caseKey(groupDraft);
+        var singleFacts = new DepartmentPublicationDeliveryLedger.Facts(OWNER, 8, 7, 1, "PUBLICATION_MQ", singleId, 1,
+                NEW_HASH, singleDraft, 1, HASH, List.of(new DepartmentPublicationDeliveryLedger.RightUse(
+                new UUID(0, 180).toString(), ORIGINAL.toString(), 1, HASH, "TRADE_COMPLETED_CASE")));
+        var groupFacts = new DepartmentPublicationDeliveryLedger.Facts(OWNER, 8, 7, 1, "PUBLICATION_MQ", groupId, 1,
+                HASH, groupDraft, 1, NEW_HASH, List.of(
+                new DepartmentPublicationDeliveryLedger.RightUse(groupRightId(1), ORIGINAL.toString(), 1, HASH, "TRADE_COMPLETED_CASE"),
+                new DepartmentPublicationDeliveryLedger.RightUse(groupRightId(2), UNUSED_ORIGINAL.toString(), 1, NEW_HASH, "TRADE_COMPLETED_CASE")));
+        var originalClaim = tx.execute(status -> {
+            delivery.createOrRead(originalKey, singleFacts);
+            return delivery.claim(originalKey, Duration.ofSeconds(140)).orElseThrow();
+        });
+        tx.executeWithoutResult(status -> {
+            delivery.createOrRead(groupKey, groupFacts);
+            delivery.claim(groupKey, Duration.ofSeconds(140)).orElseThrow();
+        });
+        var single = delivery.find(originalKey).orElseThrow();
+        var group = delivery.find(groupKey).orElseThrow();
+        var active = privateCut(archive);
+        assertThat(active.supportedReceiptRefs()).contains("CASE_MQ:" + single.attemptId(), "CASE_MQ:" + group.attemptId());
+        var singleTarget = mqReceiptTarget(active, caseKind, single.attemptId(), null);
+        var groupTarget = mqReceiptTarget(active, caseKind, group.attemptId(), null);
+        var forged = mqReceiptTarget(active, caseKind, group.attemptId(), singleTarget.itemDigest());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> authorizeListingReceipt(receiptService, forged, until, "swapped-mode"));
+        var wrongKind = mqReceiptTarget(active, MarketingHandoffItemReceipt.Kind.LISTING_MQ, group.attemptId(), groupTarget.itemDigest());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> authorizeListingReceipt(receiptService, wrongKind, until, "swapped-source"));
+        var singleReceive = authorizeListingReceipt(receiptService, singleTarget, until, "case-single-occupied");
+        var groupReceive = authorizeListingReceipt(receiptService, groupTarget, until, "case-group-occupied");
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receiptService, groupReceive, ADMIN, 8));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receiptService, groupReceive, RECEIVER, 9));
+        var r = acceptListingReceipt(receiptService, singleReceive, RECEIVER, 8);
+        assertThat(acceptListingReceipt(receiptService, singleReceive, RECEIVER, 8)).isEqualTo(r);
+        assertThat(delivery.find(originalKey)).contains(single);
+        assertThat(delivery.find(groupKey)).contains(group);
+        // 终审决定和消息号即使仍在，后台一条错版本的账也不能借用原组许可。
+        jdbc.update("UPDATE marketing_publication_delivery_use SET image_version=2 WHERE attempt_id=? AND image_uuid=?",
+                group.attemptId(), UNUSED_ORIGINAL.toString());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receiptService, groupReceive, RECEIVER, 8));
+        jdbc.update("UPDATE marketing_publication_delivery_use SET image_version=1 WHERE attempt_id=? AND image_uuid=?",
+                group.attemptId(), UNUSED_ORIGINAL.toString());
+        var groupRef = "mtg-" + new UUID(0, 923);
+        var first = "mtc-" + new UUID(0, 921);
+        var second = "mtc-" + new UUID(0, 922);
+        jdbc.update("UPDATE marketing_trade_image_group_evidence SET candidate_a_id=?,candidate_b_id=? WHERE group_id=?",
+                second, first, groupRef);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receiptService, groupReceive, RECEIVER, 8));
+        jdbc.update("UPDATE marketing_trade_image_group_evidence SET candidate_a_id=?,candidate_b_id=? WHERE group_id=?",
+                first, second, groupRef);
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET plan_id=? WHERE attempt_id=?",
+                "missing-final-decision", group.attemptId());
+        assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> privateCut(archive));
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET plan_id=? WHERE attempt_id=?", groupId, group.attemptId());
+        assertThat(delivery.find(groupKey)).contains(group);
+
+        tx.executeWithoutResult(status -> assertThat(delivery.finalizeClaim(originalClaim,
+                DepartmentPublicationDeliveryLedger.Outcome.FAILED, null)).isTrue());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receiptService, singleReceive, RECEIVER, 8));
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET lease_expires_at=? WHERE attempt_id=?",
+                Timestamp.from(clock.instant().minusSeconds(5)), group.attemptId());
+        var elapsed = privateCut(archive);
+        assertThat(elapsed.supportedReceiptRefs()).doesNotContain("CASE_MQ:" + group.attemptId());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> authorizeListingReceipt(receiptService,
+                mqReceiptTarget(elapsed, caseKind, group.attemptId(), null), until, "elapsed-case"));
+        assertThat(delivery.find(groupKey).orElseThrow().status()).isEqualTo(DepartmentPublicationDeliveryLedger.Status.CLAIMED);
+        tx.executeWithoutResult(status -> assertThat(delivery.expireClaim(groupKey)).isTrue());
+        var renewed = privateCut(archive);
+        var unknownTarget = mqReceiptTarget(renewed, caseKind, group.attemptId(), null);
+        assertThat(unknownTarget.itemDigest()).isNotEqualTo(groupTarget.itemDigest());
+        var unknown = authorizeListingReceipt(receiptService, unknownTarget, until, "case-group-unknown");
+        var business = delivery.find(groupKey).orElseThrow();
+        assertThat(business.status()).isEqualTo(DepartmentPublicationDeliveryLedger.Status.OUTCOME_UNKNOWN);
+        assertThat(business.receiptId()).isEqualTo(group.receiptId());
+        assertThat(business.facts()).isEqualTo(group.facts());
+        var rr = acceptListingReceipt(receiptService, unknown, RECEIVER, 8);
+        assertThat(acceptListingReceipt(receiptService, unknown, RECEIVER, 8)).isEqualTo(rr);
+        try (var ignored = signedAudit(8)) {
+            assertThat(new MarketingHandoffReceiptAudit(jdbc, clock).inspect(OWNER, unknownTarget.cut()).validReceipts()).isEqualTo(1);
+        }
+        var revoke = receiptIntent(MarketingHandoffItemReceipt.Action.REVOKE, unknown.permit(), unknown.target(), null);
+        signedReceipt(ADMIN, com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT, 8, revoke,
+                b -> { receiptService.revoke(revoke, b, AuthzCanonicalHash.credentialDigest(TOKEN)); return null; });
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receiptService, unknown, RECEIVER, 8));
+        assertThat(delivery.find(groupKey)).contains(business);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt WHERE task_id LIKE 'trade-case-mq:%'",
+                Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_case_final_approval", Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_trade_image_group_final_approval", Integer.class)).isOne();
+        if (nativeDb) System.out.println("HANDOFF_CASE_MQ_SINGLE_AND_GROUP_RECEIPTS_MYSQL_OK");
+    }
+
+    private static DepartmentPublicationDeliveryLedger.Key caseKey(String draft) {
+        return new DepartmentPublicationDeliveryLedger.Key("trade-case-mq:7:" + draft, "first-send");
+    }
+
+    private static String groupRightId(int position) { return new UUID(0, 951 + position).toString(); }
+
+    private String seedCaseReceiptGroup(String draft, byte[] body, byte[] groupHash) {
+        String a = "mtc-" + new UUID(0, 921), b = "mtc-" + new UUID(0, 922), group = "mtg-" + new UUID(0, 923);
+        String sent = "mgs-" + new UUID(0, 924), confirmed = "mgc-" + new UUID(0, 925);
+        String source = "mgl-" + new UUID(0, 926), seen = "mgh-" + new UUID(0, 927), decision = "mgd-" + new UUID(0, 928);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
+                VALUES (?,?,'legacy-local','2','COMPLETED_CASE',1)
+                """, draft, OWNER);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,
+                   source_system,source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
+                VALUES (?,1,?,'isolated-case-group-rev',?,'legacy-local','2','COMPLETED_CASE','v1','group-basis','合成标题','合成正文',?,1)
+                """, draft, OWNER, body, body);
+        for (int index = 0; index < 2; index++) {
+            boolean first = index == 0;
+            jdbc.update("""
+                    INSERT INTO marketing_trade_image_candidate(candidate_id,draft_id,revision,actor_user_id,request_id,request_hash,
+                       content_digest,image_uuid,image_revision,image_hash,marketing_use,listing_version,basis_ref,saved_ms)
+                    VALUES (?,?,1,?,?,?,?,?,1,?,'COMPLETED_CASE','v1','group-basis',1)
+                    """, first ? a : b, draft, OWNER, "isolated-case-group-image-" + index, body, body,
+                    (first ? ORIGINAL : UNUSED_ORIGINAL).toString(), first ? HASH : NEW_HASH);
+        }
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_group_evidence(group_id,draft_id,revision,actor_user_id,request_id,group_hash,
+                   candidate_a_id,preview_a_hash,preview_a_png,candidate_b_id,preview_b_hash,preview_b_png,saved_ms)
+                VALUES (?,?,1,?,'isolated-case-group',?,?,?,?,?,?,?,1)
+                """, group, draft, OWNER, groupHash, a, body, png, b, groupHash, png);
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_group_submission(submission_id,group_id,draft_id,revision,actor_user_id,request_id,
+                   group_hash,content_digest,listing_version,basis_ref,submitted_ms)
+                VALUES (?,?,?,1,?,'isolated-case-group-submission',?,?,'v1','group-basis',1)
+                """, sent, group, draft, OWNER, groupHash, body);
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_group_confirmation(confirmation_id,submission_id,group_id,draft_id,revision,
+                   actor_user_id,request_id,group_hash,content_digest,preview_a_hash,preview_b_hash,confirmed_ms)
+                VALUES (?,?,?,?,1,?,'isolated-case-group-confirmation',?,?,?,?,2)
+                """, confirmed, sent, group, draft, OWNER, groupHash, body, body, groupHash);
+        for (int pos = 0; pos < 3; pos++) {
+            jdbc.update("""
+                    INSERT INTO marketing_trade_image_group_right(right_id,account_id,binding_version,confirmation_id,
+                       part_position,purpose,part_hash,reviewer_user_id,evidence_ref,expires_epoch)
+                    VALUES (?,7,1,?,?,'TRADE_COMPLETED_CASE',?,?,'isolated-group-right',?)
+                    """, groupRightId(pos), confirmed, pos, pos == 2 ? NEW_HASH : HASH, ADMIN,
+                    Instant.now().plusSeconds(600).getEpochSecond());
+        }
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_group_source_proof(proof_id,confirmation_id,actor_user_id,request_id,
+                   evidence_hash,checked_ms,expires_ms)
+                VALUES (?,?,?,'isolated-group-source-proof',?,2,3000)
+                """, source, confirmed, OWNER, body);
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_group_preview_handoff(handoff_id,account_id,binding_version,owner_user_id,
+                   reviewer_user_id,request_id,confirmation_id,group_hash,created_ms,expires_ms)
+                VALUES (?,7,1,?,?,'isolated-group-preview',?,?,2,3000)
+                """, seen, OWNER, ADMIN, confirmed, groupHash);
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_group_final_approval(decision_id,account_id,binding_version,owner_user_id,
+                   reviewer_user_id,confirmation_id,handoff_id,source_proof_id,request_id,evidence_hash,
+                   body_right_id,first_image_right_id,second_image_right_id,approved_ms)
+                VALUES (?,7,1,?,?,?,?,?,'isolated-group-final',?,?,?,?,3)
+                """, decision, OWNER, ADMIN, confirmed, seen, source, body, groupRightId(0), groupRightId(1), groupRightId(2));
+        return decision;
+    }
+
+    private MarketingHandoffItemReceipt.Target mqReceiptTarget(MarketingHandoffJointArchive.ReviewEvidence checked,
+            MarketingHandoffItemReceipt.Kind kind, String key, String overrideDigest) {
+        var parts = checked.frozen().ref().split(":");
+        var cut = new MarketingHandoffJointArchive.Ref(UUID.fromString(parts[0]), Long.parseLong(parts[1]), checked.frozen().version());
+        var digest = overrideDigest == null ? checked.frozen().items().stream()
+                .filter(item -> item.ref().equals(kind.name() + ":" + key)).findFirst().orElseThrow().version() : overrideDigest;
+        return new MarketingHandoffItemReceipt.Target(cut, 1, 1, RECEIVER, kind, key, digest);
     }
 
     private void seedListingReceiptPlan(String task, String content, long expires) {

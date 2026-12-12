@@ -102,7 +102,7 @@ final class MarketingHandoffReceiptAudit {
     }
 
     private static Row row(ResultSet rs, String kind) throws SQLException {
-        if (!List.of("PRIVATE_IMAGE", "TRADE_DRAFT", "SITE_LOSS", "LISTING_MQ").contains(kind)) throw conflict();
+        if (!List.of("PRIVATE_IMAGE", "TRADE_DRAFT", "SITE_LOSS", "LISTING_MQ", "CASE_MQ").contains(kind)) throw conflict();
         return new Row(kind + ":" + rs.getString("subject"), rs.getLong("assignment_version"), rs.getLong("duty_version"),
                 rs.getLong("receiver_id"), rs.getString("item_digest"), rs.getLong("issued_by"),
                 instant(rs, "issued_at"), instant(rs, "expires_at"), instant(rs, "revoked_at"),

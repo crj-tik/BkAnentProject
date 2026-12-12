@@ -21,8 +21,7 @@ final class MarketingHandoffReviewItems {
         // 待审与同修订稿同算一项；摘要包含原审核回执，不拆成另一份事项。
         payload.tradeDrafts().forEach(row -> work(items, "TRADE_DRAFT:" + row.draftId(), row, digest));
         payload.listingWork().forEach(row -> work(items, listingReference(row), row, digest));
-        payload.caseWork().forEach(row -> work(items, "CASE_MQ:" + row.target().accountId() + ":"
-                + row.target().contentId(), row, digest));
+        payload.caseWork().forEach(row -> work(items, caseReference(row), row, digest));
         // 站内截止按原失权事件绑定；同发布目标的不同失权事件必须各自可核对。
         payload.siteLoss().forEach(target -> target.affectedImages().forEach(image ->
                 work(items, "SITE_LOSS:" + image.loss(),
@@ -41,6 +40,11 @@ final class MarketingHandoffReviewItems {
         // 有尝试后用原消息键，保留原计划和结果状态在摘要中，不签候选号或重算消息键。
         return row.attempt() == null ? "LISTING_MQ_PENDING:" + row.target().accountId() + ":" + row.target().contentId()
                 : "LISTING_MQ:" + row.attempt().messageKey();
+    }
+
+    static String caseReference(com.bkanent.marketing.campaign.PublicationHandoffCaseLedger.Item row) {
+        return row.attempt() == null ? "CASE_MQ_PENDING:" + row.target().accountId() + ":" + row.target().contentId()
+                : "CASE_MQ:" + row.attempt().messageKey();
     }
 
     private static void work(List<Item> items, String reference, Object row, Function<Object, String> digest) {

@@ -4,6 +4,7 @@ import static com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.State
 
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -44,16 +45,17 @@ public final class PublicationHandoffCaseLedger {
             )
             SELECT * FROM (
                 SELECT f.*,NULL AS attempt_id,NULL AS receipt_id,NULL AS attempt_version,
-                       NULL AS lease_expires_at,NULL AS attempt_hash,1 AS attempt_matches,'WAITING_RECHECK' AS work_state
+                       NULL AS lease_expires_at,NULL AS attempt_hash,NULL AS snapshot_hash,NULL AS plan_version,
+                       NULL AS task_id,NULL AS message_id,1 AS attempt_matches,'WAITING_RECHECK' AS work_state
                 FROM decisions f
                 JOIN marketing_department_channel ch ON ch.account_id=f.account_id
                   AND ch.binding_version=f.binding_version AND ch.active=1 AND ch.department_id=?
                 JOIN marketing_trade_draft d ON d.draft_id=f.draft_id AND d.actor_user_id=f.owner_user_id
                   AND d.current_revision=f.revision AND d.marketing_use='COMPLETED_CASE'
                 WHERE NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_attempt a
-                      WHERE a.platform=? AND a.account_id=f.account_id AND a.content_id=f.draft_id)
+                      WHERE a.platform=? AND a.account_id=f.account_id AND a.content_id=f.draft_id) %s
                 UNION ALL
-                SELECT f.*,a.attempt_id,a.receipt_id,a.attempt_version,a.lease_expires_at,a.content_hash,
+                SELECT f.*,a.attempt_id,a.receipt_id,a.attempt_version,a.lease_expires_at,a.content_hash,a.snapshot_hash,a.plan_version,a.task_id,a.message_id,
                        CASE WHEN f.owner_user_id=a.actor_user_id AND f.account_id=a.account_id
                              AND f.binding_version=a.binding_version AND f.draft_id=a.content_id
                              AND f.revision=a.content_revision THEN 1 ELSE 0 END,
@@ -62,10 +64,41 @@ public final class PublicationHandoffCaseLedger {
                 FROM marketing_publication_delivery_attempt a
                 JOIN decisions f ON f.decision_id=a.plan_id
                 WHERE a.actor_user_id=? AND a.department_id=? AND a.platform=?
-                  AND (a.status='CLAIMED' OR (a.status='OUTCOME_UNKNOWN' AND a.recorded_at IS NOT NULL))
+                  AND (a.status='CLAIMED' OR (a.status='OUTCOME_UNKNOWN' AND a.recorded_at IS NOT NULL)) %s
             ) work
             ORDER BY account_id,draft_id,image_mode,decision_id,attempt_id
             LIMIT ?
+            """;
+
+    private static final String INVENTORY_SQL = SQL.formatted("", "");
+    private static final String RECEIPT_SQL = SQL.formatted("AND f.account_id=? AND f.draft_id=?",
+            "AND a.account_id=? AND a.content_id=?");
+
+    private static final String SINGLE_IMAGES = """
+            SELECT c.image_uuid,c.image_revision,c.image_hash,f.image_right_id AS right_id
+            FROM marketing_case_final_approval f
+            JOIN marketing_trade_image_review_packet p ON p.packet_id=f.packet_id AND p.draft_id=f.draft_id
+              AND p.actor_user_id=f.owner_user_id AND p.revision=f.revision
+            JOIN marketing_trade_image_candidate c ON c.candidate_id=p.candidate_id AND c.draft_id=f.draft_id
+              AND c.revision=f.revision AND c.actor_user_id=f.owner_user_id AND c.marketing_use='COMPLETED_CASE'
+            WHERE f.decision_id=?
+            """;
+    private static final String GROUP_IMAGES = """
+            SELECT i.image_uuid,i.image_revision,i.image_hash,
+                   CASE WHEN slots.part_pos=1 THEN f.first_image_right_id ELSE f.second_image_right_id END AS right_id
+            FROM marketing_trade_image_group_final_approval f
+            JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=f.confirmation_id
+              AND c.actor_user_id=f.owner_user_id
+            JOIN marketing_trade_image_group_evidence g ON g.group_id=c.group_id AND g.draft_id=c.draft_id
+              AND g.revision=c.revision AND g.actor_user_id=c.actor_user_id AND g.group_hash=c.group_hash
+              AND g.preview_a_hash=c.preview_a_hash AND g.preview_b_hash=c.preview_b_hash
+            CROSS JOIN (SELECT 1 AS part_pos UNION ALL SELECT 2) slots
+            JOIN marketing_trade_image_candidate i
+              ON i.candidate_id=CASE WHEN slots.part_pos=1 THEN g.candidate_a_id ELSE g.candidate_b_id END
+              AND i.draft_id=c.draft_id AND i.revision=c.revision AND i.actor_user_id=c.actor_user_id
+              AND i.marketing_use='COMPLETED_CASE'
+            WHERE f.decision_id=?
+            ORDER BY slots.part_pos
             """;
 
     private PublicationHandoffCaseLedger() { }
@@ -78,9 +111,74 @@ public final class PublicationHandoffCaseLedger {
         if (actor < 1 || department < 1) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         String platform = VerifiedPublicationPort.Queue.LEDGER_PLATFORM;
         // 同语句读当前终审与原投递回执；占用按终审绑定，不从任务编号猜。
-        var rows = jdbc.query(SQL, PublicationHandoffCaseLedger::row,
+        var items = groups(jdbc.query(INVENTORY_SQL, PublicationHandoffCaseLedger::row,
                 actor, actor, department, platform, leaseAt == null ? null : Timestamp.from(leaseAt),
-                actor, department, platform, LIMIT + 1);
+                actor, department, platform, LIMIT + 1));
+        // 已有成交用图的未结原尝试若缺终审关联，是证据不全，不可偷偷从待交接盘点中消失。
+        var actual = jdbc.queryForList("""
+                SELECT a.attempt_id FROM marketing_publication_delivery_attempt a
+                WHERE a.actor_user_id=? AND a.department_id=? AND a.platform=?
+                  AND (a.status='CLAIMED' OR (a.status='OUTCOME_UNKNOWN' AND a.recorded_at IS NOT NULL))
+                  AND EXISTS (SELECT 1 FROM marketing_publication_delivery_use u
+                              WHERE u.attempt_id=a.attempt_id AND u.purpose='TRADE_COMPLETED_CASE')
+                ORDER BY a.attempt_id LIMIT ?
+                """, String.class, actor, department, platform, LIMIT + 1);
+        var projected = items.stream().filter(i -> i.attempt() != null).map(i -> i.attempt().messageKey())
+                .collect(java.util.stream.Collectors.toSet());
+        if (actual.size() > LIMIT || !projected.containsAll(actual)) throw unavailable();
+        return items;
+    }
+
+    public static java.util.Optional<Item> lockReceiptAttempt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
+        if (!signable(frozen) || !PublicationHandoffQueueLedger.lockAttempt(jdbc, actor, department, frozen.attempt())) {
+            return java.util.Optional.empty();
+        }
+        return matchesCurrentReceiptAttempt(jdbc, actor, department, frozen) ? java.util.Optional.of(frozen) : java.util.Optional.empty();
+    }
+
+    public static boolean matchesCurrentReceiptAttempt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
+        if (!signable(frozen) || !PublicationHandoffQueueLedger.uniqueTargetAttempt(jdbc, frozen.target(), frozen.attempt())) return false;
+        var now = java.util.Objects.requireNonNull(jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", Timestamp.class));
+        var target = frozen.target();
+        var live = groups(jdbc.query(RECEIPT_SQL, PublicationHandoffCaseLedger::row, actor, actor, department,
+                target.platform(), target.accountId(), target.contentId(), now, actor, department, target.platform(),
+                target.accountId(), target.contentId(), LIMIT + 1));
+        return live.size() == 1 && frozen.equals(live.get(0)) && exactCaseImages(jdbc, frozen);
+    }
+
+    private static boolean signable(Item item) {
+        if (item == null || item.binding() == null || item.decisions().size() != 1
+                || !VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(item.target().platform())
+                || !PublicationHandoffQueueLedger.signableAttempt(item.state(), item.attempt())) return false;
+        var frozen = item.binding();
+        // 成交首发键在单图、双图间共用；从确切终审关联才识别模式，不用键反推正文或用权。
+        return frozen.planVersion() == 1 && frozen.snapshotHash() != null && frozen.snapshotHash().matches("[a-f0-9]{64}")
+                && ("trade-case-mq:" + item.target().accountId() + ":" + item.target().contentId()).equals(frozen.taskId())
+                && "first-send".equals(frozen.messageId());
+    }
+
+    private static boolean exactCaseImages(JdbcTemplate jdbc, Item item) {
+        var decision = item.decisions().get(0);
+        boolean group = decision.mode() == ImageMode.GROUP;
+        var expected = jdbc.query(group ? GROUP_IMAGES : SINGLE_IMAGES, PublicationHandoffCaseLedger::image, decision.decisionId());
+        var original = jdbc.query("""
+                SELECT image_uuid,image_version,image_hash,right_id FROM marketing_publication_delivery_use
+                WHERE attempt_id=? AND purpose='TRADE_COMPLETED_CASE' ORDER BY image_uuid LIMIT 3
+                """, PublicationHandoffCaseLedger::image, item.attempt().messageKey());
+        var count = jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_use WHERE attempt_id=?",
+                Integer.class, item.attempt().messageKey());
+        // 双图次序由原组哈希和两个预览锁定；逐图用权再按确切 UUID、版本及许可比对，不用数量替代身份。
+        return expected.size() == (group ? 2 : 1) && original.size() == expected.size()
+                && Integer.valueOf(expected.size()).equals(count)
+                && expected.stream().distinct().count() == expected.size()
+                && java.util.Set.copyOf(expected).equals(java.util.Set.copyOf(original));
+    }
+
+    private static ImageUse image(ResultSet rs, int ignored) throws SQLException {
+        return new ImageUse(rs.getString(1), rs.getLong(2), rs.getString(3), rs.getString(4));
+    }
+
+    private static List<Item> groups(List<Row> rows) {
         if (rows.size() > LIMIT) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         var targets = new LinkedHashMap<PublicationHandoffQueueLedger.Target, List<Row>>();
         for (var row : rows) targets.computeIfAbsent(row.target(), ignored -> new ArrayList<>()).add(row);
@@ -113,13 +211,15 @@ public final class PublicationHandoffCaseLedger {
             attempt = new PublicationHandoffQueueLedger.Attempt(key, rs.getString("receipt_id"),
                     rs.getLong("attempt_version"), lease.toInstant());
         }
-        return new Row(target, decision, State.valueOf(rs.getString("work_state")), attempt);
+        AttemptBinding binding = attempt == null ? null : new AttemptBinding(rs.getLong("plan_version"),
+                rs.getString("snapshot_hash"), rs.getString("task_id"), rs.getString("message_id"));
+        return new Row(target, decision, State.valueOf(rs.getString("work_state")), attempt, binding);
     }
 
     private static Item group(PublicationHandoffQueueLedger.Target target, List<Row> rows) {
         var first = rows.get(0);
         if (rows.stream().anyMatch(row -> row.attempt() != null) && rows.size() != 1) throw unavailable();
-        return new Item(target, first.state(), rows.stream().map(Row::decision).toList(), first.attempt());
+        return new Item(target, first.state(), rows.stream().map(Row::decision).toList(), first.attempt(), first.binding());
     }
 
     private static String hex(byte[] bytes) {
@@ -132,10 +232,13 @@ public final class PublicationHandoffCaseLedger {
     }
 
     public record Item(PublicationHandoffQueueLedger.Target target, State state, List<Decision> decisions,
-                       PublicationHandoffQueueLedger.Attempt attempt) { }
+                       PublicationHandoffQueueLedger.Attempt attempt,
+                       @JsonInclude(JsonInclude.Include.NON_NULL) AttemptBinding binding) { }
+    public record AttemptBinding(long planVersion, String snapshotHash, String taskId, String messageId) { }
+    private record ImageUse(String uuid, long version, String hash, String right) { }
     public enum ImageMode { SINGLE, GROUP }
     public record Decision(String decisionId, long bindingVersion, long draftRevision, ImageMode mode,
                            String packageId, String packageHash, String contentDigest) { }
     private record Row(PublicationHandoffQueueLedger.Target target, Decision decision, State state,
-                       PublicationHandoffQueueLedger.Attempt attempt) { }
+                       PublicationHandoffQueueLedger.Attempt attempt, AttemptBinding binding) { }
 }

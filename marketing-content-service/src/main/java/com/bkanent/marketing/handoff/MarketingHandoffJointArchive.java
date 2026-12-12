@@ -147,6 +147,9 @@ final class MarketingHandoffJointArchive {
         snapshot.payload().listingWork().stream().filter(row ->
                         PublicationHandoffQueueLedger.matchesCurrentReceiptAttempt(jdbc, outgoing, snapshot.ref().department(), row))
                 .forEach(row -> supported.add(MarketingHandoffReviewItems.listingReference(row)));
+        snapshot.payload().caseWork().stream().filter(row ->
+                        PublicationHandoffCaseLedger.matchesCurrentReceiptAttempt(jdbc, outgoing, snapshot.ref().department(), row))
+                .forEach(row -> supported.add(MarketingHandoffReviewItems.caseReference(row)));
         return new ReviewEvidence(matched.stored().pair(), frozen, rechecked, Set.copyOf(supported));
     }
 
@@ -211,6 +214,14 @@ final class MarketingHandoffJointArchive {
                     .filter(row -> subject.equals(row.attempt().messageKey())).toList();
             if (frozen.size() != 1) throw conflict();
             var attempt = PublicationHandoffQueueLedger.lockReceiptAttempt(jdbc, pair.subject().outgoing(),
+                    ref.department(), frozen.get(0)).orElseThrow(MarketingHandoffJointArchive::conflict);
+            return digest(encode(attempt, MAX_BYTES));
+        }
+        if (kind == MarketingHandoffItemReceipt.Kind.CASE_MQ) {
+            var frozen = payload.caseWork().stream().filter(row -> row.attempt() != null
+                    && subject.equals(row.attempt().messageKey())).toList();
+            if (frozen.size() != 1) throw conflict();
+            var attempt = PublicationHandoffCaseLedger.lockReceiptAttempt(jdbc, pair.subject().outgoing(),
                     ref.department(), frozen.get(0)).orElseThrow(MarketingHandoffJointArchive::conflict);
             return digest(encode(attempt, MAX_BYTES));
         }
