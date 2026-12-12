@@ -23,6 +23,8 @@ public final class MarketingHandoffIdentityRehearsal {
         System.setOut(System.err);
         var mockAuth = new MarketingHandoffIdentityQueryTest();
         mockAuth.setup();
+        boolean trade = args.length == 2 && "trade-receipt".equals(args[1]);
+        if (trade) mockAuth.prepareTradeReceiptFixture();
         var issuer = mockAuth.rehearsalIssuer();
         var receiptKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var admission = new MarketingHandoffIdentityAdmission(mockAuth.rehearsalRepository(),
@@ -46,6 +48,17 @@ public final class MarketingHandoffIdentityRehearsal {
                             request.get("digest").asText(), json.treeToValue(request.get("ingress"), AuthzResponse.class),
                             json.treeToValue(request.get("proof"), CallerProof.class),
                             "auth-receipt-rehearsal", receiptKey.getPrivate());
+                    case "trade-proof" -> {
+                        if (!trade) throw new IllegalArgumentException("未启用隔离签收验收");
+                        yield mockAuth.rehearsalTradeProof(request.path("user").longValue(),
+                                request.path("operation").textValue(), request.path("body").binaryValue(),
+                                request.path("path").textValue());
+                    }
+                    case "grant-trade-receipt" -> {
+                        if (!trade) throw new IllegalArgumentException("未启用隔离签收验收");
+                        mockAuth.grantTradeReceiptFixture();
+                        yield Map.of("granted", true);
+                    }
                     case "revoke" -> {
                         mockAuth.rehearsalRepository().mutateUsers(java.util.List.of(3L), "TEST_REVOKED", false,
                                 tx -> tx.update("UPDATE auth_user_role SET active=0 WHERE user_id=3"));

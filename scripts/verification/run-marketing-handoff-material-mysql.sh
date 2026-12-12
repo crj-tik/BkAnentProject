@@ -64,6 +64,27 @@ test_case() {
     "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dtest=MarketingHandoffMaterialCutTest#$TEST_CASE" test
 }
+if [[ "${BK_HANDOFF_SIGNED_TRADE_ENTRY_ONLY:-0}" == 1 ]]; then
+    [[ -n "${HANDOFF_AUTH_TEST_CLASSPATH:-}" ]] || exit 64
+    TEST_CASE=authenticatedDirectoryAndCurrentReceiverSignSamePendingTradeItem test_case "$@" \
+        > "$logs/native-signed-trade-entry.log" 2>&1
+    grep -Fx HANDOFF_SIGNED_TRADE_DIRECTORY_RECEIPT_OK "$logs/native-signed-trade-entry.log"
+    receipt_sql="SELECT r.receipt_ref,r.request_key,r.receiver_id,r.cut_version,r.item_digest,r.received_at,
+       d.actor_user_id,d.current_revision,v.review_id,v.revision
+       FROM marketing_handoff_work_receipt r
+       JOIN marketing_trade_draft d ON d.draft_id=r.work_ref
+       JOIN marketing_trade_draft_review v ON v.draft_id=d.draft_id AND v.actor_user_id=d.actor_user_id
+       WHERE r.item_kind='TRADE_DRAFT' AND r.receipt_ref IS NOT NULL AND r.receiver_id=2 AND d.actor_user_id=1
+         AND d.current_revision=2 AND v.revision=1"
+    before="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
+    [[ -n "$before" && "$(printf '%s\n' "$before" | wc -l)" == 1 ]]
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_work_receipt')" == 1 ]]
+    restart_sale_mysql > "$logs/restart.log"
+    cat "$logs/restart.log"
+    [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$before" ]]
+    echo HANDOFF_SIGNED_TRADE_DIRECTORY_RECEIPT_MYSQL_COLD_OK
+    exit 0
+fi
 if [[ "${BK_HANDOFF_CUT_TRADE_ONLY:-0}" == 1 ]]; then
     TEST_CASE=draftCutIsOneItemPerHeadAndNeverTreatsOldReceiptAsCurrent test_case "$@" > "$logs/native-trade-work.log" 2>&1
     grep -Fx HANDOFF_TRADE_WORK_MYSQL_PROJECTION_OK "$logs/native-trade-work.log"

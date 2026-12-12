@@ -232,6 +232,54 @@ class MarketingHandoffIdentityQueryTest {
         return ingress(command);
     }
 
+    void prepareTradeReceiptFixture() {
+        // 只在隔离目录夹具分配有名称的角色。接手人尚未赋操作，不能从同公司或在岗获得签收。
+        jdbc.update("UPDATE auth_org_membership SET org_id=102 WHERE user_id=2");
+        for (String code : List.of(AUTHORIZE_WORK_RECEIPT, ACCEPT_WORK_RECEIPT)) {
+            jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'marketing',?,1,5)",
+                    code, code.substring("marketing.".length()));
+        }
+        jdbc.update("INSERT INTO auth_role_permission VALUES(20,?)", AUTHORIZE_WORK_RECEIPT);
+        jdbc.update("INSERT INTO auth_role(id,role_code,role_name,active,assignable,deleted) VALUES(61,'FIXTURE_HANDOFF','隔离签收',1,1,0)");
+        jdbc.update("INSERT INTO auth_role_permission VALUES(61,?)", ACCEPT_WORK_RECEIPT);
+    }
+
+    void grantTradeReceiptFixture() {
+        repository.mutateUsers(List.of(2L), "TEST_EXPLICIT_TRADE_RECEIPT", false,
+                tx -> tx.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(2,61,1)"));
+    }
+
+    Original rehearsalTradeProof(long user, String operation, byte[] body, String path) {
+        if (user < 1 || user > 3 || body.length > 640
+                || !(("/internal/marketing/handoff/work-receipt".equals(path)
+                          && List.of(AUTHORIZE_WORK_RECEIPT, ACCEPT_WORK_RECEIPT).contains(operation))
+                      || ("/internal-synthetic/handoff-cut".equals(path) && ASSIGN.equals(operation)))) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        var now = Instant.now();
+        var current = repository.snapshot(user, now).orElseThrow();
+        var identities = current.businessIdentities();
+        var permissions = current.permissions().contains(operation) ? List.of(operation) : List.<String>of();
+        String actor = Long.toString(user);
+        String audience = "marketing-content-service";
+        String key = "test-handoff-signer";
+        String credential = AuthzCanonicalHash.credentialDigest("isolated-trade-handoff-session-" + user);
+        String bodyHash = AuthzCanonicalHash.bodyHash(body);
+        long sec = now.getEpochSecond();
+        var binding = new RequestBinding("gateway", audience, "POST", path, path, List.of(), UUID.randomUUID().toString(),
+                null, null, bodyHash, bodyHash, nonce(), sec, sec + 30);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, current.permissionRevision(), 5,
+                true, permissions, null, identities, AuthzContract.ALGORITHM, key, null), issuer.getPrivate());
+        var hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var ctx = AuthzSignature.sign(new AuthorizationContext(actor, current.permissionRevision(), current.credentialEpoch(),
+                hash, permissions, audience, binding.requestId(), null, null, bodyHash,
+                AuthzCanonicalHash.resolveRequestHashFromDigest(credential, binding), binding.nonce(),
+                sec, sec + 30, sec + 30, identities, AuthzContract.ALGORITHM, key, null), issuer.getPrivate());
+        var fresh = AuthzSignature.sign(new AuthzFreshness(actor, current.permissionRevision(), current.credentialEpoch(),
+                AuthorizationStatus.ACTIVE, hash, sec, sec + 25, binding.nonce(), AuthzContract.ALGORITHM, key, null), issuer.getPrivate());
+        return new Original(binding, credential, new AuthzResponse(snapshot, ctx, fresh));
+    }
+
     private AuthzRequestScope.Scope signed(String operation, long company, String audience, KeyPair keys) {
         String token = "synthetic-auth-handoff-token";
         String path = "/marketing/test-only-handoff";

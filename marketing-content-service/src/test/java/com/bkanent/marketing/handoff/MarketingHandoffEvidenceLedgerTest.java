@@ -307,13 +307,13 @@ class MarketingHandoffEvidenceLedgerTest {
         }
     }
 
-    private static final class AuthBridge implements AutoCloseable {
+    static final class AuthBridge implements AutoCloseable {
         private final com.fasterxml.jackson.databind.ObjectMapper json =
                 new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
         private final java.io.BufferedReader output;
         private final java.io.BufferedWriter input;
-        private final java.security.PublicKey ingressKey;
-        private final java.security.PublicKey receiptKey;
+        final java.security.PublicKey ingressKey;
+        final java.security.PublicKey receiptKey;
 
         AuthBridge(Process child) throws java.io.IOException {
             output = child.inputReader(java.nio.charset.StandardCharsets.UTF_8);

@@ -1014,6 +1014,125 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    @org.junit.jupiter.api.Timeout(45)
+    void authenticatedDirectoryAndCurrentReceiverSignSamePendingTradeItem(
+            @org.junit.jupiter.api.io.TempDir Path logs) throws Exception {
+        String classpath = System.getenv("HANDOFF_AUTH_TEST_CLASSPATH");
+        Assumptions.assumeTrue(classpath != null && !classpath.isBlank(), "需要同版隔离 Auth 验收进程");
+        var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", classpath, "com.bkanent.auth.authorization.MarketingHandoffIdentityRehearsal",
+                com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(key.getPublic()), "trade-receipt")
+                .redirectError(logs.resolve("auth-directory.log").toFile()).start();
+        try (var bridge = new MarketingHandoffEvidenceLedgerTest.AuthBridge(child)) {
+            var clock = Clock.systemUTC();
+            var at = clock.instant().truncatedTo(ChronoUnit.SECONDS);
+            var until = at.plusSeconds(210);
+            var evidence = new MarketingHandoffEvidenceLedger(jdbc, clock);
+            var station = new MarketingHandoffStation(evidence, bridge::check, Map.of("auth-receipt-rehearsal", bridge.receiptKey),
+                    "marketing-rehearsal", key.getPrivate(), clock);
+            var assign = new com.bkanent.common.authz.MarketingHandoffIdentityCommand(
+                    com.bkanent.common.authz.MarketingHandoffIdentityCommand.Action.ASSIGN,
+                    1, 2, 0, "isolated-signed-designation", at.minusSeconds(30), until);
+            var duty = new com.bkanent.common.authz.MarketingHandoffIdentityCommand(
+                    com.bkanent.common.authz.MarketingHandoffIdentityCommand.Action.VERIFY_DUTY,
+                    0, 2, 0, "isolated-signed-duty", at.minusSeconds(30), until);
+            bridge.register(station, assign);
+            assertThat(evidence.findCanonicalPair(100, 1)).isEmpty();
+            bridge.register(station, duty);
+            assertThat(evidence.findCanonicalPair(100, 1).orElseThrow().subject()).isEqualTo(new Subject(100, 1, 2, 102));
+
+            String draft = "mtd-" + new UUID(0, 901);
+            byte[] digest = java.util.HexFormat.of().parseHex(HASH);
+            // 合成未结稿有真实受管头、修订与原待审回执；不启动外部房源或发布。
+            jdbc.update("""
+                    INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
+                    VALUES (?,1,'legacy-local','1','SHOWCASE',1)
+                    """, draft);
+            seedTradeRevision(draft, 1, 1, digest);
+            String review = "mtr-" + new UUID(0, 902);
+            jdbc.update("""
+                    INSERT INTO marketing_trade_draft_review(review_id,draft_id,revision,actor_user_id,request_id,request_hash,
+                        content_digest,source_system,source_id,marketing_use,listing_version,basis_ref,
+                        listing_status,source_observed_ms,submitted_ms)
+                    VALUES (?,?,1,1,'isolated-signed-review',?,?,'legacy-local','1','SHOWCASE','v1','basis-fixture','ACTIVE',1,1)
+                    """, review, draft, digest, digest);
+            var archive = new MarketingHandoffJointArchive(jdbc, clock);
+            var signerKeys = Map.of("test-handoff-signer", bridge.ingressKey);
+            String capturePath = "/internal-synthetic/handoff-cut";
+            var proof = directoryProof(bridge, 3, MarketingHandoffStation.ASSIGN, capturePath, new byte[0]);
+            MarketingHandoffJointArchive.Ref cut;
+            MarketingHandoffIntegrity.Item item;
+            try (var ignored = AuthzRequestScope.verifyAndOpen(proof.auth(), proof.binding(), tradeSession(3), AUDIENCE,
+                    "POST", capturePath, null, new byte[0], signerKeys, clock.instant())) {
+                cut = archive.capture(1).ref();
+                var frozen = archive.reviewEvidence(1, cut).frozen();
+                assertThat(frozen.items()).extracting(MarketingHandoffIntegrity.Item::ref).containsExactly("TRADE_DRAFT:" + draft);
+                item = frozen.items().get(0);
+            }
+            var entry = new MarketingHandoffTradeReceiptAdmission(jdbc, signerKeys, clock);
+            var target = new MarketingHandoffItemReceipt.Target(cut, 1, 1, 2, MarketingHandoffItemReceipt.Kind.TRADE_DRAFT,
+                    draft, item.version());
+            var authorizer = com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT;
+            var acceptor = com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT;
+            var issue = new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE, UUID.randomUUID(),
+                    target, until.minusSeconds(30).getEpochSecond(), null);
+            assertThat(enterTrade(bridge, entry, 3, authorizer, issue.body())).isEmpty();
+            var intent = receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, issue.permit(), target, "signed-trade-receipt-one");
+            // 目录确认及许可都不能隐式授予接手操作。先拒绝，再用明确赋予的隔离角色和接手人本人凭据。
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> enterTrade(bridge, entry, 2, acceptor, intent.body()));
+            assertThat(bridge.call(Map.of("op", "grant-trade-receipt")).path("granted").asBoolean()).isTrue();
+            var receipt = enterTrade(bridge, entry, 2, acceptor, intent.body()).orElseThrow();
+            assertThat(receipt.target()).isEqualTo(target);
+            assertThat(enterTrade(bridge, entry, 2, acceptor, intent.body())).contains(receipt);
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> enterTrade(bridge, entry, 1, acceptor, intent.body()));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> enterTrade(bridge, entry, 3, acceptor, intent.body()));
+            var changedKey = receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, issue.permit(), target, "different-receipt");
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> enterTrade(bridge, entry, 2, acceptor, changedKey.body()));
+            var old = directoryProof(bridge, 2, acceptor, MarketingHandoffItemReceipt.WORK_PATH, intent.body());
+            assertThrows(AuthzException.class, () -> entry.receive(changedKey.body(), old.binding(), tradeSession(2), old.auth()));
+            assertThrows(AuthzException.class, () -> entry.receive(intent.body(), old.binding(), tradeSession(3), old.auth()));
+            String wire = new String(intent.body(), java.nio.charset.StandardCharsets.US_ASCII);
+            var nonCanonical = wire.replace("\n102\n1\n", "\n0102\n1\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            assertFailure(AuthzErrorCode.INVALID_ARGUMENT, () -> enterTrade(bridge, entry, 2, acceptor, nonCanonical));
+
+            // 模拟稿主合法更新；此前的原签收永久留档，但不能成为新版的签收或办理凭证。
+            seedTradeRevision(draft, 1, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
+            jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=? AND actor_user_id=1", draft);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> enterTrade(bridge, entry, 2, acceptor, intent.body()));
+            assertThat(jdbc.queryForObject("SELECT receipt_ref FROM marketing_handoff_work_receipt WHERE work_ref=?", String.class,
+                    draft)).isEqualTo(receipt.ref().toString());
+            assertThat(jdbc.queryForObject("SELECT actor_user_id FROM marketing_trade_draft WHERE draft_id=?", Long.class, draft)).isEqualTo(1);
+            assertThat(jdbc.queryForObject("SELECT review_id FROM marketing_trade_draft_review WHERE draft_id=?", String.class, draft)).isEqualTo(review);
+            assertThat(count("marketing_publication_delivery_attempt")).isZero();
+            assertThat(count("marketing_handoff_private_receipt")).isZero();
+            System.out.println("HANDOFF_SIGNED_TRADE_DIRECTORY_RECEIPT_OK");
+        } finally {
+            child.destroyForcibly();
+            assertThat(child.waitFor(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static String tradeSession(long user) { return "isolated-trade-handoff-session-" + user; }
+
+    private static DirectoryProof directoryProof(MarketingHandoffEvidenceLedgerTest.AuthBridge bridge,
+            long user, String operation, String path, byte[] body) throws Exception {
+        var record = bridge.call(Map.of("op", "trade-proof", "user", user, "operation", operation, "path", path, "body", body));
+        var json = new ObjectMapper();
+        return new DirectoryProof(json.treeToValue(record.get("binding"), RequestBinding.class),
+                json.treeToValue(record.get("auth"), AuthzResponse.class));
+    }
+
+    private static java.util.Optional<MarketingHandoffItemReceipt.Receipt> enterTrade(
+            MarketingHandoffEvidenceLedgerTest.AuthBridge bridge, MarketingHandoffTradeReceiptAdmission entry,
+            long user, String operation, byte[] body) throws Exception {
+        var proof = directoryProof(bridge, user, operation, MarketingHandoffItemReceipt.WORK_PATH, body);
+        return entry.receive(body, proof.binding(), tradeSession(user), proof.auth());
+    }
+
+    private record DirectoryProof(RequestBinding binding, AuthzResponse auth) { }
+
+    @Test
     void sameBrokerPersistsPrivateDraftAndOriginalSiteLossReceiptsWithoutClosingOrMovingDeadline() throws Exception {
         var clock = Clock.systemUTC();
         var at = clock.instant().truncatedTo(ChronoUnit.MICROS);
