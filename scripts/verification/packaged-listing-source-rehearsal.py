@@ -70,6 +70,12 @@ else:
 def login(name):
     return request("POST", "/auth/login", {"username": name, "password": password})["accessToken"]
 
+if sys.argv[-1] == "--confirm-onsale":
+    from packaged_onsale_mq_probe import confirm
+    assert os.getenv("BK_ONSALE_MQ_PROBE") == "1"
+    confirm(request, login("pilot-agent"), login("pilot-other"), pathlib.Path(sys.argv[7]).parent)
+    raise SystemExit(0)
+
 def wait_signed_agent_reads(owner, foreign):
     # HTTP 健康不代表鉴权 RPC 已就绪。只探不存在的合成运行，不读原稿也不重试业务断言。
     probe = "/agent/supervisor/marketing-draft-runs/cold-readiness-probe-no-such-run"
@@ -263,6 +269,13 @@ print("REAL_LISTING_FOR_SALE_SOURCE_OK", ident, "row_versions=0/1/2", "old=" + o
       "current=" + new["listingVersion"], "price=9600000.01", flush=True)
 
 sale_origin = save(request, owner, foreign, new["listingRef"], sys.argv[10]) if live_sale else None
+if os.getenv("BK_ONSALE_MQ_PROBE") == "1":
+    from packaged_onsale_mq_probe import prepare
+    assert sale_origin is not None
+    sale_file = pathlib.Path(sys.argv[10])
+    prepare(request, opener, gateway, owner, foreign, login("pilot-case-rights"),
+            json.loads(sale_file.read_text()), sale_file.parent)
+    raise SystemExit(0)
 group_submit_from_work = os.getenv("BK_CASE_SUPERVISOR_GROUP_SUBMIT_PROBE") == "1"
 group_decide_from_work = os.getenv("BK_CASE_SUPERVISOR_GROUP_DECIDE_PROBE") == "1"
 alternate_run = "packaged-other-work-same-house"

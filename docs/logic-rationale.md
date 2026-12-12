@@ -3779,3 +3779,11 @@
 **根因**：候选起服或原回执读回只证明可读，不能推断写库可用；再点原发布却可能触发不必要的状态变化。采用一个新私稿既能证明写回数据库，也能用原键定位任何非预期投递。历史 Agent 仍不得为通过演习获写权限，目标环境与安全重新启用发布另验。
 
 **位置**：`packaged-sale-readonly-rollback.sh`、`packaged-listing-source-rehearsal.py`、`PackagedConvertedCaseRightsLedger#verifyRestoredDraft`、LR-197/416、KI-376/387、营销 5.2。
+
+## LR-418 在售稿首版入队从空主题观察明确确认，不借成交回执
+
+**结论**：真实 Gateway/Auth 验发在售图文时，同一在售房的挂牌事实、审批稿版、独立用权许可、实际带标示预览和本次确认生成的消息必须绑定。专用主题在计划准备之后仍为空；只有本次原经办明示确认得到 `ENQUEUED`，才在同一主题按原键读回唯一消息和审核预览摘要。合成正例不授生产权限，不触发外部发布。
+
+**根因**：成交案例直接入队与在售计划确认是两个入口。不能把买卖过户链的 ACK 或 HTTP 200 当作在售发布成功，也不能只验消息数量却漏掉错稿版、错计划和替换审核图。独占入队验证支路在过户前结束，不用失败夹具代替当前签发，不混入成交用权。
+
+**位置**：`packaged_onsale_mq_probe.py`、`run-packaged-listing-source-rehearsal.sh`、`MarketingMqRecoveryProbe` 的在售模式、营销 4.4/5.1。

@@ -41,6 +41,12 @@ if [[ "$case_group_pending" == 1 && "$case_double_image" != 1 ]]; then exit 64; 
 if [[ "$case_group_submit" == 1 && "$case_group_pending" != 1 ]]; then exit 64; fi
 if [[ "$case_group_decide" == 1 && "$case_group_submit" != 1 ]]; then exit 64; fi
 if [[ "$case_group_queue_loss" == 1 && ( "$case_double_image" != 1 || "$case_group_replacement" != 0 ) ]]; then exit 64; fi
+onsale_mq_probe="${BK_ONSALE_MQ_PROBE:-0}"
+# 在售支路只用独立空主题，不与过户、成交或其他专题共享发布事实。
+if [[ "$onsale_mq_probe" != 0 ]]; then
+    [[ "$onsale_mq_probe" == 1 && "$mode" == --actual-sale-mq-mysql-full && "$case_double_image" == 0
+        && "$appointment_probe" == 0 && "$case_findings" == 0 && "$case_alternatives" == 0 && "$case_private_import" == 0 ]] || exit 64
+fi
 cold_api=false
 rollback_api=false
 restore_write_probe="${BK_SALE_ROLLBACK_RESTORE_WRITE_PROBE:-0}"
@@ -220,6 +226,13 @@ fi
 seed_java=("${java_local[@]}")
 if "$native_auth"; then seed_java=("${java_env[@]}" BK_SALE_AUTH_APP_PW="$auth_app_pw" "$java_bin"); fi
 "${seed_java[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" "${auth_args[@]}" > "$logs/seed.log" 2>&1
+if [[ "$onsale_mq_probe" == 1 ]]; then
+    # 用已有权限点给本轮合成经纪角色开计划与读回；不改变业务默认授权或账号绑定。
+    sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_role_permission(role_id,permission_code) VALUES
+    (13,'marketing.campaign.prepare'),(13,'marketing.campaign.read');
+SQL
+fi
 if [[ "$case_alternatives" == 1 ]]; then
     sale_mysql_root bk_customer <<'SQL'
 INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted)
@@ -565,6 +578,17 @@ if "$live_sale"; then case_args+=("$agentport" "$w/save-result.json"); fi
 if "$native_customer"; then case_args+=("$w/customer-result.json"); fi
 if "$native_auth"; then case_args+=("$w/auth-result.json" "$authport"); fi
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
+
+if [[ "$onsale_mq_probe" == 1 ]]; then
+    # PREPARE 后必须还是空 Broker；缺这次检查就不送 PUBLISH。
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/onsale-before.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/onsale-before.log"
+    python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" \
+        "${case_args[@]}" --confirm-onsale | tee -a "$logs/result.log"
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --onsale "$w/onsale-receipt.json" > "$logs/onsale-readback.log" 2>&1
+    grep -Fx 'PACKAGED_ONSALE_MQ_ONLY_ONE_MATCHED_MESSAGE_OK' "$logs/onsale-readback.log"
+    exit 0
+fi
 
 if [[ "$shared_draft" == 1 ]]; then
     python3 "$p/packaged-shared-draft-upgrade.py" "$gwport" "$w/pass" "$w/shared-draft.json" | tee -a "$logs/result.log"

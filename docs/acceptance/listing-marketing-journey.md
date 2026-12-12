@@ -367,3 +367,9 @@ BK_CASE_DOUBLE_IMAGE_PROBE=1 BK_CASE_GROUP_REPLACEMENT_PROBE=2 \
 同一套合成房源经登记、真实性上架、负责人调价到 v2；Agent 实际生成同房原稿，真实双经纪各自确认、专项签约审核和过户办结后，用原稿转成交案例，独立用权终审。经办人明确确认后接口返回成功 `ENQUEUED`，`externalPublished=false`。同号原样返回，换号拒绝。冷重启七个应用、MySQL 和无持久化 Redis 后，先实测签名只读依赖恢复（记录一次启动 503），再验证本人同业务会话、原稿及原请求读回；跨账号、改请求正文、撤权旧会话仍拒绝。Broker 本轮不重启，退出前的独立读回按原键、回执 ID、终审与冻结稿版证实独占主题恰有一条。
 
 启动就绪问题见 KI-387；只验证隔离 API 与冷回读，不代替目标试点的接流量、实际前端或整栈回退。前端和小红书不在本轮接口放行条件内。
+
+## 在售稿经真实网关直接入队（2026-12-12）
+
+用 `BK_ONSALE_MQ_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full` 复跑，只允许专用回环 MySQL 与空 RocketMQ 主题。该支路在过户前结束；不使用成交草稿、过户或旧发布夹具冒充在售发布。仍使用同一套合成房源上架、调价至 `listing-v2`，真实 Gateway/Auth/Agent 创建原稿，选择一张隔离合成图、审核确切新修订并生成带标示预览；独立用权人员通过实际接口登记这版稿的精确图片许可。
+
+`PREPARE` 返回待确认后，独立读 Broker 仍为空，才允许经办人发 `PUBLISH`。确认接口返回 `ENQUEUED`，原号重放/刷新同收据，换号不补投；无权账号和错稿版被拒。Broker 按原键只有一条，计划 ID/摘要、审批 ID、原图引用和实际审核预览的 SHA-256 与 API 一致，无外部已发证据。照片与账号为合成样本，未登录/扫码或发到小红书；未部署目标环境，Studio 页面仍未验。

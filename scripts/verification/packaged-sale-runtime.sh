@@ -141,6 +141,8 @@ YML
 }
 
 prepare_live_sale_yaml() {
+    local publication_operations=
+    if [[ "$onsale_mq_probe" == 1 ]]; then publication_operations=", marketing.campaign.prepare, marketing.campaign.publish"; fi
     cat > "$w/auth-redis.yaml" <<YML
     redis:
       enabled: true
@@ -157,7 +159,7 @@ YML
         public-key: $(cat "$w/agent.pub")
         operations: [BIND_EXECUTION, REFRESH_AUTHORIZATION]
         audiences: [agent-service]
-        permission-codes: [listing.read, marketing.draft.write.own, marketing.draft.review.own]
+        permission-codes: [listing.read, marketing.draft.write.own, marketing.draft.review.own$publication_operations]
 YML
     cat > "$w/auth-a2a.yaml" <<YML
   a2a:

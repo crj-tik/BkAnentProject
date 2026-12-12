@@ -18,7 +18,8 @@ class MarketingMqRecoveryProbe {
     private static final String UUID_TEXT = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
     public static void main(String[] args) throws Exception {
-        if ((args.length != 2 && args.length != 3) || !args[0].matches("127[.]0[.]0[.]1:[0-9]{4,5}")
+        boolean onsale = args.length == 4 && "--onsale".equals(args[2]);
+        if ((args.length != 2 && args.length != 3 && !onsale) || !args[0].matches("127[.]0[.]0[.]1:[0-9]{4,5}")
                 || !args[1].matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) {
             throw new IllegalArgumentException("仅支持隔离回环和专用测试主题");
         }
@@ -85,6 +86,35 @@ class MarketingMqRecoveryProbe {
                         "accountId", "bindingVersion", "approvalId", "snapshotHash", "caseRef", "image")),
                         "不允许外部渠道凭据、客户资料或私有正文写入首版消息");
                 System.out.println("PACKAGED_CASE_MQ_RECEIPT_READBACK_OK");
+            }
+            if (onsale) {
+                var verified = JSON.parseObject(Files.readString(Path.of(args[3])));
+                var ack = verified.getJSONObject("receipt");
+                var plan = verified.getJSONObject("plan");
+                var ref = plan.getJSONObject("ref");
+                var approved = plan.getJSONObject("approvedDraft");
+                var draft = approved.getJSONObject("draft");
+                var target = plan.getJSONObject("target");
+                // 确切预览从审核 HTTP 读取，确切计划和回执从确认 API 取得；队列不可替换任一证据。
+                require("PUBLICATION_REQUESTED".equals(message.getTags()) && "ENQUEUED".equals(ack.getString("status"))
+                        && "ROCKETMQ".equals(plan.getString("deliveryMode"))
+                        && key.equals(ack.getString("queueMessageKey")) && receipt.equals(ack.getString("receiptId"))
+                        && ref.equals(ack.getJSONObject("plan"))
+                        && ref.getString("planId").equals(parsed.getString("planId"))
+                        && ref.getLongValue("planVersion") == parsed.getLongValue("planVersion")
+                        && ref.getString("snapshotHash").equals(parsed.getString("snapshotHash"))
+                        && target.getString("departmentId").equals(parsed.getString("departmentId"))
+                        && target.getString("accountId").equals(parsed.getString("accountId"))
+                        && approved.getString("approvalId").equals(parsed.getString("approvalId"))
+                        && draft.getJSONObject("ref").equals(parsed.getJSONObject("draft"))
+                        && draft.getJSONArray("assetRefs").equals(parsed.getJSONArray("images"))
+                        && parsed.getJSONArray("reviewedImageSha256s").size() == 1
+                        && verified.getString("preview").equals(parsed.getJSONArray("reviewedImageSha256s").getString(0))
+                        && parsed.keySet().equals(Set.of("schemaVersion", "type", "messageKey", "receiptId", "departmentId",
+                            "accountId", "bindingVersion", "planId", "planVersion", "snapshotHash", "approvalId",
+                            "draft", "images", "reviewedImageSha256s")),
+                        "在售队列消息与当前审批图版、回执或计划不一致");
+                System.out.println("PACKAGED_ONSALE_MQ_ONLY_ONE_MATCHED_MESSAGE_OK");
             }
             printSnapshot(args[1], queue, from, to, message, key, receipt);
         } finally {
