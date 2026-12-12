@@ -127,7 +127,8 @@ class MarketingHandoffMaterialCutTest {
                     "20261209_marketing_derivative_root_grant.sql", "20261209_marketing_root_derivative_draft.sql",
                     "20261209_marketing_root_derivative_publication.sql", "20261209_marketing_root_derivative_edit.sql",
                     "20261211_marketing_handoff_evidence.sql", "20261212_marketing_private_image_import.sql",
-                    "20261212_marketing_handoff_material_cut.sql", "20261209_marketing_trade_draft.sql",
+                    "20261212_marketing_handoff_material_cut.sql", "20261212_marketing_handoff_joint_cut.sql",
+                    "20261209_marketing_trade_draft.sql",
                     "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql",
                     "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql",
                     "20261209_marketing_trade_image_finding.sql", "20261210_marketing_trade_image_internal_confirmation.sql",
@@ -609,6 +610,147 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    void jointArchiveFreezesPartialEvidenceAndRejectsLateOrRevokedUse() throws Exception {
+        seedPair();
+        seedAssets();
+        seedArchiveDraft();
+        seedArchiveQueue();
+        var archive = new MarketingHandoffJointArchive(jdbc, CLOCK);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            // 两次同版盘点交错完成，只允许一条历史记录。
+            var expected = new java.util.concurrent.atomic.AtomicReference<MarketingHandoffJointArchive.Snapshot>();
+            var first = whileJointReadIsPaused("SELECT inventory_ref,image_uuid,asset_kind",
+                    delayed -> delayed.capture(OWNER), () -> expected.set(archive.capture(OWNER)));
+            assertThat(first).isEqualTo(expected.get());
+            assertThat(first.ref().version()).isOne();
+            assertThat(first.payload().coverage()).isEqualTo("PARTIAL_V1");
+            assertThat(first.payload().materials()).extracting(Entry::id).containsExactly(DERIVED, IMPORTED, ORIGINAL);
+            assertThat(first.payload().tradeDrafts()).singleElement().satisfies(draft -> {
+                assertThat(draft.draftId()).isEqualTo(archiveDraftId());
+                assertThat(draft.revision()).isEqualTo(1);
+            });
+            assertArchiveQueue(first, State.DISPATCH_IN_PROGRESS);
+            archive.requireCurrent(OWNER, first.ref());
+            assertThat(archive.read(OWNER, first.ref())).isEqualTo(first);
+            try (var wrongDepartment = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 9L)) {
+                assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> archive.read(OWNER, first.ref()));
+            }
+
+            var current = new java.util.concurrent.atomic.AtomicReference<MarketingHandoffJointArchive.Snapshot>();
+            var late = whileJointReadIsPaused("SELECT inventory_ref,image_uuid,asset_kind",
+                    delayed -> assertThrows(AuthzException.class, () -> delayed.capture(OWNER)).code(), () -> {
+                        privateImage(LATER, OWNER, 2);
+                        seedTradeRevision(archiveDraftId(), OWNER, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
+                        jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", archiveDraftId());
+                        jdbc.update("UPDATE marketing_publication_delivery_attempt SET lease_expires_at=? WHERE attempt_id=?",
+                                Timestamp.from(Instant.now().minusSeconds(10)), archiveMessageKey());
+                        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> archive.requireCurrent(OWNER, first.ref()));
+                        current.set(archive.capture(OWNER));
+                    });
+            assertThat(late).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT);
+            var second = current.get();
+            assertThat(second.ref().version()).isEqualTo(2);
+            assertArchiveQueue(second, State.QUEUE_OUTCOME_UNKNOWN);
+            assertThat(archive.read(OWNER, second.ref())).isEqualTo(second);
+            assertThat(archive.read(OWNER, first.ref())).isEqualTo(first);
+            assertThat(archive.capture(OWNER)).isEqualTo(second);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> archive.requireCurrent(OWNER, first.ref()));
+            archive.requireCurrent(OWNER, second.ref());
+            var payload = jdbc.queryForObject("SELECT item_json FROM marketing_handoff_joint_cut WHERE cut_version=2", String.class);
+            assertThat(payload).doesNotContain("合成标题", "合成正文", "png_bytes", "basis-fixture", TOKEN, "isolated-assignment", "archive-queue-session", "leaseToken",
+                    new UUID(0, 343).toString());
+
+            if (!nativeDb) {
+                var revoked = whileJointReadIsPaused("SELECT inventory_ref,image_uuid,asset_kind",
+                        delayed -> assertThrows(AuthzException.class, () -> delayed.capture(OWNER)).code(), () ->
+                                ledger.revoke(MarketingHandoffEvidenceLedger.canonicalKey(DUTY, COMPANY, RECEIVER), 1,
+                                        ON_DUTY, ADMIN, "isolated-archive-duty-revoked"));
+                assertThat(revoked).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT);
+                assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> archive.read(OWNER, second.ref()));
+            }
+        }
+        assertThat(count("marketing_handoff_joint_cut")).isEqualTo(2);
+        assertThat(count("marketing_handoff_material_cut")).isZero();
+        assertThat(count("marketing_publication_delivery_attempt")).isOne();
+        if (nativeDb) System.out.println("HANDOFF_JOINT_ARCHIVE_MYSQL_CAPTURE_OK");
+    }
+
+    @Test
+    void nativeJointArchiveColdReadDoesNotRebuildHistoricalEvidence() throws Exception {
+        Assumptions.assumeTrue(nativeDb, "仅冷启后读取同一专用数据库");
+        var archive = new MarketingHandoffJointArchive(jdbc, CLOCK);
+        var assignment = MarketingHandoffEvidenceLedger.canonicalKey(ASSIGNMENT, COMPANY, OWNER).ref();
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            var old = new MarketingHandoffJointArchive.Ref(assignment, 8L, 1L);
+            var head = new MarketingHandoffJointArchive.Ref(assignment, 8L, 2L);
+            var first = archive.read(OWNER, old);
+            var second = archive.read(OWNER, head);
+            assertThat(first.payload().tradeDrafts().get(0).revision()).isEqualTo(1);
+            assertThat(second.payload().tradeDrafts().get(0).revision()).isEqualTo(2);
+            assertThat(first.payload().materials()).extracting(Entry::id).containsExactly(DERIVED, IMPORTED, ORIGINAL);
+            assertThat(second.payload().materials()).extracting(Entry::id).containsExactly(DERIVED, IMPORTED, LATER, ORIGINAL);
+            assertArchiveQueue(first, State.DISPATCH_IN_PROGRESS);
+            assertArchiveQueue(second, State.QUEUE_OUTCOME_UNKNOWN);
+            assertThat(first.digest()).isNotEqualTo(second.digest());
+            assertThat(archive.capture(OWNER)).isEqualTo(second);
+            archive.requireCurrent(OWNER, head);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> archive.requireCurrent(OWNER, old));
+            jdbc.update("UPDATE marketing_handoff_joint_cut SET item_hash=? WHERE cut_version=1", HASH);
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> archive.read(OWNER, old));
+            assertThat(archive.read(OWNER, head)).isEqualTo(second);
+        }
+        assertThat(count("marketing_handoff_joint_cut")).isEqualTo(2);
+        assertThat(count("marketing_publication_delivery_attempt")).isOne();
+        System.out.println("HANDOFF_JOINT_ARCHIVE_MYSQL_COLD_READBACK_OK");
+    }
+
+    private static String archiveDraftId() { return "mtd-" + new UUID(0, 340); }
+
+    private void seedArchiveDraft() {
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
+                VALUES (?,?,'legacy-local','1','SHOWCASE',1)
+                """, archiveDraftId(), OWNER);
+        seedTradeRevision(archiveDraftId(), OWNER, 1, java.util.HexFormat.of().parseHex(HASH));
+    }
+
+    private static String archiveMessageKey() { return new UUID(0, 341).toString(); }
+
+    private static String archiveQueueReceipt() { return new UUID(0, 342).toString(); }
+
+    private void seedArchiveQueue() {
+        String task = "isolated-archive-queue";
+        var future = Instant.now().plusSeconds(3600);
+        jdbc.update("""
+                INSERT INTO marketing_publication_workflow(task_id,actor_user_id,department_id,run_id,session_id,stage,expires_ms)
+                VALUES (?,?,8,?,'archive-queue-session','WAITING_CONFIRM',?)
+                """, task, OWNER, task, future.toEpochMilli());
+        jdbc.update("""
+                INSERT INTO marketing_publication_plan_image_ref(task_id,image_uuid,image_revision,image_hash,content_id,
+                    content_revision,content_hash,actor_user_id,department_id,platform,account_id,binding_version,plan_id,
+                    plan_version,snapshot_hash)
+                VALUES (?,?,1,?,'mwd-archive',1,?,?,8,'PUBLICATION_MQ',7,1,?,1,?)
+                """, task, ORIGINAL.toString(), HASH, HASH, OWNER, task, HASH);
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_attempt(attempt_id,receipt_id,task_id,message_id,actor_user_id,
+                    department_id,account_id,binding_version,platform,plan_id,plan_version,snapshot_hash,
+                    content_id,content_revision,content_hash,status,attempt_version,lease_token,lease_expires_at)
+                VALUES (?,?,?,'isolated-archive-confirm',?,8,7,1,'PUBLICATION_MQ',?,1,?,'mwd-archive',1,?,
+                    'CLAIMED',2,?,?)
+                """, archiveMessageKey(), archiveQueueReceipt(), task, OWNER, task, HASH, HASH,
+                new UUID(0, 343).toString(), Timestamp.from(future));
+    }
+
+    private static void assertArchiveQueue(MarketingHandoffJointArchive.Snapshot archive, State state) {
+        assertThat(archive.payload().listingWork()).singleElement().satisfies(row -> {
+            assertThat(row.state()).isEqualTo(state);
+            assertThat(row.attempt().messageKey()).isEqualTo(archiveMessageKey());
+            assertThat(row.attempt().receiptId()).isEqualTo(archiveQueueReceipt());
+            assertThat(row.attempt().version()).isEqualTo(2);
+        });
+    }
+
+    @Test
     void openWorkCutDeniesIfAnySourceCannotBeRead() throws Exception {
         Assumptions.assumeFalse(nativeDb, "仅在隔离 H2 模拟源表不可用");
         seedPair();
@@ -703,6 +845,14 @@ class MarketingHandoffMaterialCutTest {
             assertThat(before.rows().siteLosses().get(1).affectedImages().get(0).loss()).isEqualTo(otherLoss);
             work.requireCurrent(before);
 
+            var archive = new MarketingHandoffJointArchive(jdbc, CLOCK);
+            var frozen = archive.capture(OWNER);
+            var frozenTarget = frozen.payload().siteLoss().get(0);
+            assertThat(frozenTarget.receipt()).isEqualTo(target.receiptId());
+            assertThat(frozenTarget.affectedImages().get(0).deadline()).isEqualTo(oldFirst.deadline());
+            assertThat(jdbc.queryForObject("SELECT item_json FROM marketing_handoff_joint_cut", String.class))
+                    .doesNotContain("site-original", "dispositionEvidence", "externalId");
+
             // 旧快照已读素材时才提交确切补授，不能让旧清单混入新授权。
             var restoredRight = new java.util.concurrent.atomic.AtomicReference<String>();
             var old = whileSourceReadIsPaused("SELECT inventory_ref,image_uuid,asset_kind", reader -> reader.read(OWNER),
@@ -714,6 +864,8 @@ class MarketingHandoffMaterialCutTest {
                     .satisfies(item -> assertThat(item.loss()).isEqualTo(second));
             assertThat(restored.rows().siteLosses().get(1)).isEqualTo(before.rows().siteLosses().get(1));
             assertThat(rights.find(oldFirst.lossId())).contains(oldFirst);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> archive.requireCurrent(OWNER, frozen.ref()));
+            assertThat(archive.read(OWNER, frozen.ref())).isEqualTo(frozen);
 
             // 后一次失权未落账时，不拿旧回执或旧截止冒充，也不返回空。
             var laterLoss = at.minusSeconds(30);
@@ -915,6 +1067,16 @@ class MarketingHandoffMaterialCutTest {
 
     private <T> T whileSourceReadIsPaused(String sqlPrefix, Function<MarketingHandoffOpenWorkCut, T> read, Runnable write)
             throws Exception {
+        return whileJdbcReadIsPaused(sqlPrefix, delayed -> read.apply(new MarketingHandoffOpenWorkCut(delayed, CLOCK)), write);
+    }
+
+    private <T> T whileJointReadIsPaused(String sqlPrefix, Function<MarketingHandoffJointArchive, T> read, Runnable write)
+            throws Exception {
+        return whileJdbcReadIsPaused(sqlPrefix, delayed -> read.apply(new MarketingHandoffJointArchive(delayed, CLOCK)), write);
+    }
+
+    private <T> T whileJdbcReadIsPaused(String sqlPrefix, Function<JdbcTemplate, T> read, Runnable write)
+            throws Exception {
         var readStarted = new CountDownLatch(1);
         var proceed = new CountDownLatch(1);
         var delayedJdbc = new JdbcTemplate(Objects.requireNonNull(jdbc.getDataSource())) {
@@ -937,7 +1099,7 @@ class MarketingHandoffMaterialCutTest {
         try {
             var reader = executor.submit(() -> {
                 try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
-                    return read.apply(new MarketingHandoffOpenWorkCut(delayedJdbc, CLOCK));
+                    return read.apply(delayedJdbc);
                 }
             });
             assertThat(readStarted.await(15, TimeUnit.SECONDS)).isTrue();

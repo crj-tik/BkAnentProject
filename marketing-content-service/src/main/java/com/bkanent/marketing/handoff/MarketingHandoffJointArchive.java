@@ -1,0 +1,266 @@
+package com.bkanent.marketing.handoff;
+
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
+import com.bkanent.marketing.campaign.PublicationHandoffListingQueueLossLedger;
+import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
+import com.bkanent.marketing.campaign.PublicationHandoffSingleQueueLossLedger;
+import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.SiteHandoffTarget;
+import com.bkanent.marketing.campaign.PublicationVerificationQuery.GroupQueueLossView;
+import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
+import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft;
+import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.EvidencePair;
+import com.bkanent.marketing.handoff.MarketingHandoffScope.Scope;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.function.Supplier;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** 已接账源的内部历史证据。没有封账、签收、代办或权限授予入口。 */
+final class MarketingHandoffJointArchive {
+    private static final int MAX_BYTES = 4 * 1024 * 1024;
+    private static final String READ = """
+            SELECT cut_version,evidence_json,item_json,item_hash,observed_at FROM marketing_handoff_joint_cut
+            WHERE assignment_ref=? AND department_id=?
+            """;
+    private final JdbcTemplate jdbc;
+    private final MarketingHandoffScope gate;
+    private final MarketingHandoffOpenWorkCut current;
+    private final ObjectMapper codec = new ObjectMapper().registerModule(new JavaTimeModule())
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    private final TransactionTemplate reads;
+    private final TransactionTemplate writes;
+
+    MarketingHandoffJointArchive(JdbcTemplate jdbc, Clock clock) {
+        this.jdbc = jdbc;
+        gate = new MarketingHandoffScope(new MarketingHandoffEvidenceLedger(jdbc, clock));
+        current = new MarketingHandoffOpenWorkCut(jdbc, clock);
+        var transactions = new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource()));
+        reads = transaction(transactions, true);
+        writes = transaction(transactions, false);
+    }
+
+    Snapshot capture(long outgoing) {
+        return guarded(() -> {
+            var scope = Objects.requireNonNull(reads.execute(tx -> gate.authorize(outgoing)));
+            long department = MarketingHandoffScope.department();
+            var assignment = scope.pair().assignment().key().ref();
+            // 先记归档头再读业务切片，避免慢读用较旧业务事实覆盖较新归档。
+            var prior = reads.execute(tx -> latest(assignment, department));
+            var observation = current.observe(outgoing);
+            var cut = observation.cut();
+            if (!cut.pair().equals(scope.pair()) || cut.department() != department) throw conflict();
+            var payload = project(cut.rows());
+            String content = encode(payload, MAX_BYTES);
+            String evidence = encode(scope.pair(), 4096);
+            current.requireCurrent(cut);
+            return Objects.requireNonNull(writes.execute(tx -> {
+                recheck(scope, department);
+                var head = latest(assignment, department);
+                if (identical(head, scope.pair(), payload)) return checked(scope, department, head);
+                if (!Objects.equals(prior, head)) throw conflict();
+                long version = head == null ? 1 : Math.incrementExact(head.snapshot().ref().version());
+                var ref = new Ref(assignment, department, version);
+                var observedAt = observation.asOf();
+                String digest = digest(ref, evidence, content, observedAt);
+                try {
+                    // 相同部门和指派共用一个版本槽。竞争只接受完全相同的结果，不覆盖赢家。
+                    jdbc.update("""
+                            INSERT INTO marketing_handoff_joint_cut
+                                (assignment_ref,department_id,cut_version,evidence_json,item_json,item_hash,observed_at)
+                            VALUES (?,?,?,?,?,?,?)
+                            """, assignment.toString(), department, version, evidence, content, digest,
+                            Timestamp.from(observedAt));
+                } catch (DuplicateKeyException raced) {
+                    var winner = latest(assignment, department);
+                    if (!identical(winner, scope.pair(), payload)) throw conflict();
+                    return checked(scope, department, winner);
+                }
+                recheck(scope, department);
+                return new Snapshot(ref, observedAt, digest, payload);
+            }));
+        });
+    }
+
+    Snapshot read(long outgoing, Ref ref) {
+        return guarded(() -> reads.execute(tx -> {
+            var scope = gate.authorize(outgoing);
+            var stored = load(scope, ref);
+            return checked(scope, ref.department(), stored);
+        }));
+    }
+
+    void requireCurrent(long outgoing, Ref ref) {
+        guarded(() -> reads.execute(tx -> {
+            var scope = gate.authorize(outgoing);
+            var stored = load(scope, ref);
+            var cut = current.read(outgoing);
+            // 旧版能原样回读不等于还能使用；只准查看仍相符的部分证据，不证明已盘完。
+            if (!cut.pair().equals(scope.pair()) || cut.department() != ref.department()
+                    || !stored.snapshot().payload().equals(project(cut.rows()))
+                    || !Objects.equals(stored, latest(ref.assignment(), ref.department()))) throw conflict();
+            recheck(scope, ref.department());
+            return stored;
+        }));
+    }
+
+    private Stored load(Scope scope, Ref ref) {
+        if (ref == null || ref.assignment() == null || ref.version() < 1 || ref.department() < 1) {
+            throw failure(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        if (!scope.pair().assignment().key().ref().equals(ref.assignment())
+                || ref.department() != MarketingHandoffScope.department()) throw failure(AuthzErrorCode.PERMISSION_DENIED);
+        var stored = jdbc.query(READ + " AND cut_version=?",
+                (rs, n) -> row(rs, ref.assignment(), ref.department()), ref.assignment().toString(),
+                ref.department(), ref.version()).stream().findFirst().orElseThrow(MarketingHandoffJointArchive::conflict);
+        if (!stored.pair().equals(scope.pair())) throw conflict();
+        return stored;
+    }
+
+    private Stored latest(UUID assignment, long department) {
+        return jdbc.query(READ + " ORDER BY cut_version DESC LIMIT 1",
+                (rs, n) -> row(rs, assignment, department), assignment.toString(), department)
+                .stream().findFirst().orElse(null);
+    }
+
+    private Stored row(ResultSet rs, UUID assignment, long department) throws SQLException {
+        try {
+            var ref = new Ref(assignment, department, rs.getLong("cut_version"));
+            var at = rs.getTimestamp("observed_at").toInstant();
+            String content = rs.getString("item_json");
+            String evidence = rs.getString("evidence_json");
+            String digest = rs.getString("item_hash");
+            if (!bounded(content, MAX_BYTES) || !bounded(evidence, 4096)
+                    || !digest(ref, evidence, content, at).equals(digest)) throw unavailable();
+            var pair = codec.readValue(evidence, EvidencePair.class);
+            var payload = codec.readValue(content, Payload.class);
+            if (!assignment.equals(pair.assignment().key().ref())) throw unavailable();
+            return new Stored(pair, new Snapshot(ref, at, digest, payload));
+        } catch (JsonProcessingException | RuntimeException malformed) {
+            throw unavailable();
+        }
+    }
+
+    private Snapshot checked(Scope scope, long department, Stored stored) {
+        recheck(scope, department);
+        return stored.snapshot();
+    }
+
+    private void recheck(Scope scope, long department) {
+        if (MarketingHandoffScope.department() != department) throw conflict();
+        gate.recheck(scope);
+    }
+
+    private static boolean identical(Stored candidate, EvidencePair pair, Payload payload) {
+        return candidate != null && candidate.pair().equals(pair) && candidate.snapshot().payload().equals(payload);
+    }
+
+    private String encode(Object object, int limit) {
+        try {
+            String json = codec.writeValueAsString(object);
+            if (!bounded(json, limit)) throw conflict();
+            return json;
+        } catch (JsonProcessingException malformed) {
+            throw unavailable();
+        }
+    }
+
+    private static boolean bounded(String text, int limit) {
+        return text != null && text.length() <= limit && text.getBytes(StandardCharsets.UTF_8).length <= limit;
+    }
+
+    private static String digest(Ref ref, String evidence, String content, Instant at) {
+        var raw = "joint-cut-v1\n" + ref.assignment() + "\n" + ref.department() + "\n" + ref.version()
+                + "\n" + at + "\n" + evidence + "\n" + content;
+        return AuthzCanonicalHash.bodyHash(raw.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static TransactionTemplate transaction(DataSourceTransactionManager manager, boolean readOnly) {
+        var tx = new TransactionTemplate(manager);
+        tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        tx.setReadOnly(readOnly);
+        return tx;
+    }
+
+    private static <T> T guarded(Supplier<T> operation) {
+        try {
+            return operation.get();
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw unavailable();
+        }
+    }
+
+    private static Payload project(MarketingHandoffOpenWorkCut.Rows rows) {
+        return new Payload("PARTIAL_V1", rows.materials(), rows.drafts(), rows.listings(), rows.cases(),
+                rows.siteLosses().stream().map(MarketingHandoffJointArchive::site).toList(),
+                rows.groupQueueLosses(), rows.singleQueueLosses(), rows.listingQueueLosses());
+    }
+
+    private static SiteTarget site(SiteHandoffTarget target) {
+        // 只保存站内确切引用、版本和截止，不复制外部目标标识或人工处置材料。
+        return new SiteTarget(target.attemptId(), target.receiptId(), target.accountId(),
+                target.affectedImages().stream().map(image -> {
+                    var loss = image.loss();
+                    var use = loss.use();
+                    return new SiteImage(loss.lossId(), use.bindingVersion(), use.planId(), use.planVersion(),
+                            use.snapshotHash(), use.contentId(), use.contentRevision(), use.contentHash(),
+                            use.imageUuid(), use.imageVersion(), use.imageHash(), use.originalRightId(), loss.lossRightId(),
+                            loss.lossInstant(), loss.deadline(), loss.status().name(), image.due());
+                }).toList());
+    }
+
+    private static AuthzException failure(AuthzErrorCode code) { return new AuthzException(code); }
+    private static AuthzException conflict() { return failure(AuthzErrorCode.CONTEXT_CONFLICT); }
+    private static AuthzException unavailable() { return failure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
+
+    record Ref(UUID assignment, long department, long version) { }
+    record Snapshot(Ref ref, Instant observedAt, String digest, Payload payload) { }
+    private record Stored(EvidencePair pair, Snapshot snapshot) { }
+
+    // 版本内只有已列出的类型。未接的恢复、旧外渠和全域失权账源不是空数组，也不标为完整。
+    record Payload(String coverage, List<Entry> materials, List<HandoffDraft> tradeDrafts,
+                   List<PublicationHandoffQueueLedger.Item> listingWork, List<PublicationHandoffCaseLedger.Item> caseWork,
+                   List<SiteTarget> siteLoss, List<GroupQueueLossView> groupQueueLoss,
+                   List<PublicationHandoffSingleQueueLossLedger.Item> singleQueueLoss,
+                   List<PublicationHandoffListingQueueLossLedger.Item> listingQueueLoss) {
+        Payload {
+            if (!"PARTIAL_V1".equals(coverage)) throw unavailable();
+            materials = List.copyOf(materials);
+            tradeDrafts = List.copyOf(tradeDrafts);
+            listingWork = List.copyOf(listingWork);
+            caseWork = List.copyOf(caseWork);
+            siteLoss = List.copyOf(siteLoss);
+            groupQueueLoss = List.copyOf(groupQueueLoss);
+            singleQueueLoss = List.copyOf(singleQueueLoss);
+            listingQueueLoss = List.copyOf(listingQueueLoss);
+        }
+    }
+
+    record SiteTarget(String attempt, String receipt, long account, List<SiteImage> affectedImages) {
+        SiteTarget { affectedImages = List.copyOf(affectedImages); }
+    }
+    record SiteImage(String loss, long bindingVersion, String plan, long planVersion, String planDigest,
+                     String content, long contentRevision, String contentDigest, String image, long imageVersion,
+                     String imageDigest, String originalRight, String endedRight, Instant lostAt, Instant deadline,
+                     String dispositionStatus, boolean due) { }
+}

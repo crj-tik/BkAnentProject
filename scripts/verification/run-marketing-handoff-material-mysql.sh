@@ -95,6 +95,15 @@ if [[ "${BK_HANDOFF_CUT_LISTING_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then
     grep -Fx HANDOFF_LISTING_QUEUE_LOSS_MYSQL_ORIGINAL_POSITION_OK "$logs/native-listing-queue-loss.log"
     exit 0
 fi
+if [[ "${BK_HANDOFF_CUT_JOINT_ARCHIVE_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=jointArchiveFreezesPartialEvidenceAndRejectsLateOrRevokedUse test_case "$@" > "$logs/native-joint-capture.log" 2>&1
+    grep -Fx HANDOFF_JOINT_ARCHIVE_MYSQL_CAPTURE_OK "$logs/native-joint-capture.log"
+    restart_sale_mysql > "$logs/restart.log"
+    cat "$logs/restart.log"
+    TEST_CASE=nativeJointArchiveColdReadDoesNotRebuildHistoricalEvidence test_case "$@" > "$logs/native-joint-readback.log" 2>&1
+    grep -Fx HANDOFF_JOINT_ARCHIVE_MYSQL_COLD_READBACK_OK "$logs/native-joint-readback.log"
+    exit 0
+fi
 TEST_CASE=frozenSourcesIncludeUnusedPrivateImagesAndNewUploadInvalidatesOnlyTheComparison test_case "$@" > "$logs/native-capture.log" 2>&1
 grep -Fx HANDOFF_MATERIAL_CUT_NATIVE_GENERIC_OK "$logs/native-capture.log"
 restart_sale_mysql > "$logs/restart.log"

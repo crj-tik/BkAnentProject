@@ -18,6 +18,7 @@ import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.EvidencePair
 import com.bkanent.marketing.handoff.MarketingHandoffScope.Scope;
 import java.sql.Timestamp;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -50,6 +51,10 @@ final class MarketingHandoffOpenWorkCut {
     }
 
     Cut read(long outgoing) {
+        return observe(outgoing).cut();
+    }
+
+    Observation observe(long outgoing) {
         try {
             long department = MarketingHandoffScope.department();
             var authorized = Objects.requireNonNull(fresh.execute(tx -> new Authorized(gate.authorize(outgoing), snapshot())));
@@ -58,7 +63,7 @@ final class MarketingHandoffOpenWorkCut {
             // 业务快照结束后用独立事务读最新证据，不让旧快照掩盖改派或撤岗。
             fresh.executeWithoutResult(tx -> gate.recheck(authorized.scope()));
             if (department != MarketingHandoffScope.department()) throw conflict();
-            return new Cut(authorized.scope().pair(), department, rows);
+            return new Observation(new Cut(authorized.scope().pair(), department, rows.rows()), rows.asOf());
         } catch (DataAccessException | TransactionException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
@@ -84,7 +89,7 @@ final class MarketingHandoffOpenWorkCut {
         };
     }
 
-    private Rows readSources(long owner, long department) {
+    private SourceRead readSources(long owner, long department) {
         var asOf = Objects.requireNonNull(jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", Timestamp.class)).toInstant();
         // 同一连接和事务快照读取全部账源，原期限也按同一个数据库时点分类。
         // 直接读素材账源，不拼已冻结的素材页，也不借用旧的素材快照号。
@@ -100,7 +105,8 @@ final class MarketingHandoffOpenWorkCut {
         var singleQueueLosses = PublicationHandoffSingleQueueLossLedger.read(jdbc, owner, department, asOf);
         var listingQueueLosses = PublicationHandoffListingQueueLossLedger.read(jdbc, owner, department, asOf);
         assertDistinctQueueLosses(groupQueueLosses, singleQueueLosses, listingQueueLosses);
-        return new Rows(materials, drafts, listings, cases, siteLosses, groupQueueLosses, singleQueueLosses, listingQueueLosses);
+        return new SourceRead(asOf, new Rows(materials, drafts, listings, cases, siteLosses, groupQueueLosses,
+                singleQueueLosses, listingQueueLosses));
     }
 
     static void assertDistinctQueueLosses(List<GroupQueueLossView> groups,
@@ -134,6 +140,10 @@ final class MarketingHandoffOpenWorkCut {
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
     private record Authorized(Scope scope, TransactionTemplate snapshot) { }
+
+    private record SourceRead(Instant asOf, Rows rows) { }
+
+    record Observation(Cut cut, Instant asOf) { }
 
     record Cut(EvidencePair pair, long department, Rows rows) { }
 
