@@ -66,13 +66,7 @@ public class DepartmentPublicationAdminController {
         this.caseBodyReader = strictReader(mapper, CaseBodyRightRequest.class);
         this.caseFinalReader = strictReader(mapper, CaseFinalRequest.class);
         this.casePreparationReader = strictReader(mapper, CasePreparationRequest.class);
-        // 用权命令不能把字符串、浮点数、默认值或重复字段当成操作者明确确认。
-        var groupMapper = JsonMapper.builder().disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
-                .withCoercionConfig(LogicalType.Textual, c -> c
-                        .setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
-                        .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
-                        .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
-                .build();
+        var groupMapper = exactGroupMapper();
         this.groupInspectionReader = exactGroupReader(groupMapper, GroupRightsInspection.class);
         this.groupPartReader = exactGroupReader(groupMapper, GroupPartRequest.class);
         this.groupRevokeReader = exactGroupReader(groupMapper, GroupPartRevoke.class);
@@ -81,13 +75,23 @@ public class DepartmentPublicationAdminController {
         this.groupPreparationReader = exactGroupReader(groupMapper, GroupPreparationRequest.class);
     }
 
+    static ObjectMapper exactGroupMapper() {
+        // 用权命令不能把字符串、浮点数、默认值或重复字段当成操作者明确确认。
+        return JsonMapper.builder().disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+                .withCoercionConfig(LogicalType.Textual, c -> c
+                        .setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
+                        .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
+                        .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
+                .build();
+    }
+
     private static ObjectReader strictReader(ObjectMapper mapper, Class<?> type) {
         return mapper.readerFor(type).with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
                 DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     }
 
-    private static ObjectReader exactGroupReader(ObjectMapper mapper, Class<?> type) {
+    static ObjectReader exactGroupReader(ObjectMapper mapper, Class<?> type) {
         return strictReader(mapper, type).without(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
                 .with(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
                         DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES, DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES);

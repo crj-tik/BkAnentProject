@@ -476,6 +476,7 @@ if len(sys.argv) > 6:
     group_source_proof = None
     group_preview_handoffs = None
     group_final_approval = None
+    group_queue = None
     group_rights = None
     group_finding = None
     if second_file.is_file():
@@ -793,6 +794,30 @@ if len(sys.argv) > 6:
         request("POST", "/marketing/publication/channels/7/trade-cases/preparation", group_prepare, owner, 400)
         print("PACKAGED_CASE_GROUP_OWNER_PREPARATION_NO_ENQUEUE_OK", flush=True)
 
+        group_enqueue = "/marketing/publication/channels/7/trade-cases/group-enqueue"
+        group_send = {**group_prepare, "requestId": "owner-confirm-exact-double-image", "confirmFirstSend": True}
+        if sys.argv[8] in ("--case-mq", "--actual-sale-mq"):
+            request("POST", group_enqueue, group_prepare, owner, 400)
+            request("POST", group_enqueue, {**group_send, "confirmFirstSend": "true"}, owner, 400)
+            request("POST", group_enqueue, {**group_send, "confirmFirstSend": False}, owner, 400)
+            request("POST", group_enqueue, {**group_send, "imageIds": []}, owner, 400)
+            request("POST", group_enqueue, group_send, rights, 403)
+            request("POST", group_enqueue, group_send, foreign, 403)
+            request("POST", enqueue, group_send, owner, 400)
+            group_ack = request("POST", group_enqueue, group_send, owner)
+            assert set(group_ack) == {"receiptId", "queueMessageKey", "status", "externalPublished"}
+            assert group_ack["status"] == "ENQUEUED" and group_ack["externalPublished"] is False
+            assert request("POST", group_enqueue, group_send, owner) == group_ack
+            request("POST", group_enqueue, {**group_send, "requestId": "cannot-use-new-key"}, owner, 409)
+            group_queue = {"ack": group_ack, "approvalId": group_decision["decisionId"],
+                           "groupRef": {**{k: group_send["target"][k] for k in (
+                               "draftId", "revision", "groupId", "groupHash", "confirmationId")},
+                               "contentDigest": shared["contentDigest"]},
+                           "images": [{"position": i + 1, "assetId": item["imageUuid"], "version": item["imageVersion"],
+                                       "contentHash": item["imageHash"], "previewSha256": item["previewSha256"]}
+                                      for i, item in enumerate(selected_images)]}
+            print("PACKAGED_CASE_GROUP_ENQUEUE_ACK", group_ack["queueMessageKey"], group_ack["receiptId"], flush=True)
+
         group_revoke = group_parts + "/" + first_right["rightId"] + "/revoke"
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": False}, rights, 400)
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": True}, owner, 403)
@@ -800,6 +825,8 @@ if len(sys.argv) > 6:
         assert request("POST", group_parts, group_commands[1], rights)["status"] == "RIGHT_REVOKED"
         request("POST", terminal_path, terminal_command, rights, 403)
         request("POST", group_prepare_path, group_prepare, owner, 403)
+        if group_queue:
+            request("POST", group_enqueue, group_send, owner, 403)
         assert request("POST", group_routes + "/inspect", group_query, rights)["coverage"] == {
             "body": True, "firstImage": False, "secondImage": True, "allRecorded": False, "publishable": False}
         group_rights = [{"rightId": right["rightId"], "partHash": command["partHash"],
@@ -815,6 +842,8 @@ if len(sys.argv) > 6:
             "requestId": "case-return-new-review-revision", "expectedRevision": draft["revision"]}, owner)
         assert correction["revision"] == 2
         request("POST", group_prepare_path, group_prepare, owner, 403)
+        if group_queue:
+            request("POST", group_enqueue, group_send, owner, 403)
         request("GET", active_preview_path, token=rights, expected=403)
         request("GET", active_preview_path + "/images/2", token=rights, expected=403)
         request("POST", group_source_path, group_source_command, owner, 403)
@@ -928,7 +957,8 @@ if len(sys.argv) > 6:
         "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
         "groupFinding": group_finding, "groupRights": group_rights, "groupSourceProof": group_source_proof,
-        "groupPreviewHandoffs": group_preview_handoffs, "groupFinalApproval": group_final_approval, "queueReceipt": receipt,
+        "groupPreviewHandoffs": group_preview_handoffs, "groupFinalApproval": group_final_approval,
+        "groupQueue": group_queue, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

@@ -342,6 +342,13 @@ public class DepartmentPublicationAuthority {
 
     @Transactional
     public GroupPreparationReceipt prepareGroupPublication(long accountId, GroupPreparationRequest request) {
+        var target = lockApprovedGroupQueueTarget(accountId, request);
+        // 准备回执只提供摘要，不签发可以缓存的投递凭据。
+        return new GroupPreparationReceipt(target.decisionId(), target.ref().groupHash(), target.bodyHash(),
+                target.images().stream().map(GroupQueueImage::previewSha256).toList(), "PREPARATION_VERIFIED", false);
+    }
+
+    GroupQueueTarget lockApprovedGroupQueueTarget(long accountId, GroupPreparationRequest request) {
         if (request == null) throw invalid();
         requireGroupPreviewOwner();
         validateGroupTarget(request.expectedBindingVersion(), request.target());
@@ -376,9 +383,15 @@ public class DepartmentPublicationAuthority {
         requireGroupPreviewOwner();
         requirePermission(Operation.PUBLISH);
         if (earliestExpiry <= Instant.now().getEpochSecond()) throw forbidden();
-        // 只返回本次读核的摘要，不生成可缓存的发送许可、投递尝试或队列回执。
-        return new GroupPreparationReceipt(request.decisionId(), request.target().groupHash(), subject.bodyHash(),
-                groupPreviewHashes(subject), "PREPARATION_VERIFIED", false);
+        var images = new java.util.ArrayList<GroupQueueImage>(2);
+        for (int index = 0; index < subject.images().size(); index++) {
+            var image = subject.images().get(index);
+            images.add(new GroupQueueImage(index + 1, image.imageUuid(), image.imageVersion(), image.imageHash(),
+                    image.previewSha256(), exactIds.get(index + 1)));
+        }
+        return new GroupQueueTarget(owner, channel.departmentId(), accountId, channel.version(), request.decisionId(),
+                request.target(), subject.bodyHash(), exactIds.get(0), java.util.HexFormat.of().formatHex(exactDigest),
+                List.copyOf(images), earliestExpiry);
     }
 
     private StoredGroupApproval readStoredGroupApproval(long accountId, long version, long owner, String decisionId) {
@@ -420,6 +433,15 @@ public class DepartmentPublicationAuthority {
     private record StoredGroupApproval(long reviewer, String confirmation, String handoff, String sourceProof,
             byte[] digest, String bodyRight, String firstImageRight, String secondImageRight, long approved) { }
     public record GroupPreparationRequest(long expectedBindingVersion, String decisionId, TradeCaseGroupRightSubject.Target target) { }
+    record GroupQueueTarget(long owner, long department, long account, long binding, String decisionId,
+                            TradeCaseGroupRightSubject.Target ref, String bodyHash, String bodyRightId,
+                            String approvalDigest, List<GroupQueueImage> images, long rightsExpire) { }
+    record GroupQueueImage(int position, String imageUuid, long imageVersion, String imageHash,
+                           String previewSha256, String rightId) {
+        DepartmentPublicationDeliveryLedger.RightUse rightUse() {
+            return new DepartmentPublicationDeliveryLedger.RightUse(rightId, imageUuid, imageVersion, imageHash, TRADE_CASE);
+        }
+    }
     public record GroupPreparationReceipt(String decisionId, String groupHash, String contentDigest,
             List<String> orderedPreviewSha256, String status, boolean publishable) { }
 

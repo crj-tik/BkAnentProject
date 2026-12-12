@@ -89,4 +89,6 @@ bash scripts/verification/run-packaged-listing-source-rehearsal.sh
 
 `run-packaged-listing-source-rehearsal.sh --actual-sale-mq` 在上述入队模式复用同案流程，但不导入历史在售稿。额外启动 Agent、Memory、隔离 Redis 以及固定回环 A2A 的 HTTPS 转接；需要 `BK_SALE_REDIS_SERVER` 指向已核验的本机 `redis-server`（原生库额外目录可用 `BK_SALE_REDIS_LIBRARY_PATH` 提供）。服务空库启动，使用真实登录、执行绑定和服务信标，主动调用在售稿 SAVE 并回读。后续转换必须使用本次返回的原稿 ID、修订与摘要，确认 MQ 后再独立读回会话归属、原命令、原稿、过户事实、两份用权、终审及唯一回执。通过标记包括 `PACKAGED_REAL_AGENT_SAVE_LEDGER_OK`、`PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK` 和 `PACKAGED_CASE_MQ_RECEIPT_READBACK_OK`。
 
+`BK_CASE_DOUBLE_IMAGE_PROBE=1` 在同一次 `--actual-sale-mq` 额外联验一个独立新建双图案例。原经办人经真实签名明确确认后，专用主题须恰有两条消息：双图原键及原顺序一条，另一个逻辑稿的原单图一条。读回验标记 `PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK` 与 `PACKAGED_CASE_GROUP_ENQUEUE_NATIVE_LEDGER_OK`；撤权、换版、错误身份和重复确认不能增加消息。
+
 仅证明隔离后端流程。回环 Redis、测试图及合成用权材料不证明目标 Redis 7.4/TLS/ACL、MySQL 或真实运营授权。没有真实图片服务、小红书、浏览器 UI 或生产部署。

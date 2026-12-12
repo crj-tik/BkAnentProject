@@ -599,4 +599,7 @@ fi
 if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/case-result.json" > "$logs/mq-readback.log" 2>&1
     grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
+    if [[ "${BK_CASE_DOUBLE_IMAGE_PROBE:-0}" == 1 ]]; then
+        grep -Fx 'PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
+    fi
 fi

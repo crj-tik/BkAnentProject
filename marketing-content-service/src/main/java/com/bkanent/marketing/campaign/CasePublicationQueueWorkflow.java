@@ -1,15 +1,19 @@
 package com.bkanent.marketing.campaign;
 
+import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.marketing.campaign.CampaignErrorCode;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CaseDispatchIdentity;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CasePreparationRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.CaseQueueTarget;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreparationRequest;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupQueueTarget;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Attempt;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Claim;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Facts;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Key;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Outcome;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.RightUse;
+import com.bkanent.marketing.draft.TradeCaseGroupRightSubject;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -19,6 +23,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 @Service
 public class CasePublicationQueueWorkflow {
@@ -39,24 +45,20 @@ public class CasePublicationQueueWorkflow {
     }
 
     public Receipt enqueue(long account, CaseFirstSendWorkflow.Command confirmation) {
-        if (TransactionSynchronizationManager.isActualTransactionActive()) {
-            throw new IllegalStateException("Case queue requires a committed claim");
-        }
-        if (confirmation == null || !Boolean.TRUE.equals(confirmation.confirmFirstSend()) || confirmation.requestId() == null
-                || !confirmation.requestId().matches("[A-Za-z0-9_-]{1,96}")) {
-            throw CampaignDomainException.invalid("invalid case queue confirmation");
-        }
+        validateConfirmation(confirmation == null ? null : confirmation.confirmFirstSend(),
+                confirmation == null ? null : confirmation.requestId());
         var request = new CasePreparationRequest(confirmation.expectedBindingVersion(), confirmation.decisionId(), confirmation.target());
-        var original = tx.execute(status -> authority.lockApprovedCaseQueueTarget(account, request));
-        var key = new Key("trade-case-mq:" + account + ":" + original.identity().draftId(), "first-send");
+        Supplier<CaseQueueTarget> lockTarget = () -> authority.lockApprovedCaseQueueTarget(account, request);
+        var original = tx.execute(status -> lockTarget.get());
+        var key = firstSendKey(account, original.identity().draftId());
         var facts = facts(original, confirmation.requestId());
         var prior = ledger.find(key).orElse(null);
         if (prior != null) return checkedReceipt(prior, facts);
-        var queue = queues.getIfUnique();
+        var queue = requireQueue();
         var verifier = verifiers.getIfUnique();
-        if (queue == null || verifier == null) {
+        if (verifier == null) {
             throw CampaignDomainException.unavailable(CampaignErrorCode.PROVIDER_NOT_CONFIGURED,
-                    "case MQ or trusted publication evidence is not configured");
+                    "case trusted publication evidence is not configured");
         }
         CaseFirstSendWorkflow.Verification evidence;
         try {
@@ -69,11 +71,68 @@ public class CasePublicationQueueWorkflow {
         }
         CaseFirstSendWorkflow.requireCurrentVerification(original.identity(), evidence);
 
-        var dispatch = tx.execute(status -> {
-            // 站内核验事务已结束；领取投递前再比较终审、账号、稿头、冻结图文和两份原用权。
-            var current = authority.lockApprovedCaseQueueTarget(account, request);
-            if (!original.equals(current)) throw forbidden();
+        return dispatch(key, facts, original, lockTarget, current -> {
             CaseFirstSendWorkflow.requireCurrentVerification(current.identity(), evidence);
+            return Math.min(evidence.expiresAtEpochSecond(), current.rightsExpire());
+        }, queue::enqueueCase);
+    }
+
+    public Receipt enqueueGroup(long account, GroupCommand confirmation) {
+        validateConfirmation(confirmation == null ? null : confirmation.confirmFirstSend(),
+                confirmation == null ? null : confirmation.requestId());
+        var request = new GroupPreparationRequest(confirmation.expectedBindingVersion(), confirmation.decisionId(),
+                confirmation.target());
+        Supplier<GroupQueueTarget> lockTarget = () -> authority.lockApprovedGroupQueueTarget(account, request);
+        var original = tx.execute(status -> lockTarget.get());
+        var key = firstSendKey(account, original.ref().draftId());
+        var facts = groupFacts(original, confirmation.requestId());
+        var prior = ledger.find(key).orElse(null);
+        if (prior != null) return checkedReceipt(prior, facts);
+        var queue = requireQueue();
+        // 双图直接锁独立终审、当时真实过户证据和当前三笔登记，不接受单图核验器或准备回执。
+        var auth = AuthzRequestScope.requireCurrent();
+        long deadline = Math.min(Instant.now().plusSeconds(15).getEpochSecond(),
+                Math.min(Math.min(auth.context().expiresAtEpochSecond(), auth.context().runHardDeadlineEpochSecond()),
+                        auth.freshness().notAfterEpochSecond()));
+        if (auth.snapshot().grantDeadlineEpochSecond() != null) {
+            deadline = Math.min(deadline, auth.snapshot().grantDeadlineEpochSecond());
+        }
+        final long verifiedUntil = deadline;
+        return dispatch(key, facts, original, lockTarget, current -> {
+            long end = Math.min(verifiedUntil, current.rightsExpire());
+            if (Instant.now().getEpochSecond() >= end) throw forbidden();
+            return end;
+        }, queue::enqueueGroup);
+    }
+
+    private static Key firstSendKey(long account, String draft) {
+        // 单图与双图共用同账号同逻辑稿的首发防重键，换版本、模式或请求号都不是新的首发。
+        return new Key("trade-case-mq:" + account + ":" + draft, "first-send");
+    }
+
+    private RocketMqPublicationQueue requireQueue() {
+        var queue = queues.getIfUnique();
+        if (queue == null) throw CampaignDomainException.unavailable(CampaignErrorCode.PROVIDER_NOT_CONFIGURED,
+                "case MQ is not configured");
+        return queue;
+    }
+
+    private static void validateConfirmation(Boolean confirm, String requestId) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Case queue requires a committed claim");
+        }
+        if (!Boolean.TRUE.equals(confirm) || requestId == null || !requestId.matches("[A-Za-z0-9_-]{1,96}")) {
+            throw CampaignDomainException.invalid("invalid case queue confirmation");
+        }
+    }
+
+    private <T> Receipt dispatch(Key key, Facts facts, T original, Supplier<T> lockTarget,
+                                 ToLongFunction<T> finalDeadline, QueueSend<T> enqueue) {
+        var dispatch = tx.execute(status -> {
+            // 领取投递前重核同一终审、账号、当前稿头和每项原用权。
+            var current = lockTarget.get();
+            if (!original.equals(current)) throw forbidden();
+            finalDeadline.applyAsLong(current);
             var attempt = ledger.createOrRead(key, facts);
             // 只有新鲜占用者可调用一次 broker，重放及进程重启均不能重新取得发送权。
             return new Dispatch(attempt, ledger.claim(key, Duration.ofSeconds(15)).orElse(null));
@@ -82,16 +141,16 @@ public class CasePublicationQueueWorkflow {
         return tx.execute(status -> {
             Outcome outcome;
             try {
-                var current = authority.lockApprovedCaseQueueTarget(account, request);
+                var current = lockTarget.get();
                 if (!original.equals(current)) throw forbidden();
-                CaseFirstSendWorkflow.requireCurrentVerification(current.identity(), evidence);
+                long authorizedUntil = finalDeadline.applyAsLong(current);
                 if (!ledger.isCurrentClaim(dispatch.claim(), Duration.ofSeconds(3))) {
                     return new Receipt(dispatch.attempt().receiptId(), dispatch.attempt().attemptId(), "QUEUE_OUTCOME_UNKNOWN", false);
                 }
                 // 在现有授权锁下仅做有界同步发送。事务异常时保留已提交的占用，绝不自动补投。
-                Instant deadline = Instant.ofEpochSecond(Math.min(evidence.expiresAtEpochSecond(), current.rightsExpire()));
+                Instant deadline = Instant.ofEpochSecond(authorizedUntil);
                 if (dispatch.claim().expiresAt().isBefore(deadline)) deadline = dispatch.claim().expiresAt();
-                var result = queue.enqueueCase(ledger.find(key).orElseThrow(), current, deadline);
+                var result = enqueue.send(ledger.find(key).orElseThrow(), current, deadline);
                 outcome = switch (result) {
                     case ENQUEUED -> Outcome.ENQUEUED;
                     case FAILED -> Outcome.FAILED;
@@ -108,6 +167,24 @@ public class CasePublicationQueueWorkflow {
             }
             return checkedReceipt(ledger.find(key).orElseThrow(), facts);
         });
+    }
+
+    @FunctionalInterface
+    private interface QueueSend<T> {
+        VerifiedPublicationPort.DeliveryStatus send(Attempt attempt, T target, Instant deadline);
+    }
+
+    private static Facts groupFacts(GroupQueueTarget target, String requestId) {
+        var ref = target.ref();
+        // 模式独立摘要固定顺序、正文用权和原终审；台账的图用权列表自身不承载顺序。
+        String snapshot = CampaignHash.sha256(String.join("\n", "trade-case-group-mq:v1", requestId,
+                Long.toString(target.account()), Long.toString(target.binding()), target.decisionId(), ref.groupHash(),
+                target.approvalDigest(), target.bodyHash(), target.bodyRightId(),
+                target.images().get(0).previewSha256(), target.images().get(1).previewSha256()));
+        return new Facts(target.owner(), target.department(), target.account(), target.binding(),
+                VerifiedPublicationPort.Queue.LEDGER_PLATFORM, target.decisionId(), 1, snapshot, ref.draftId(),
+                ref.revision(), ref.groupHash(), target.images().stream()
+                        .map(DepartmentPublicationAuthority.GroupQueueImage::rightUse).toList());
     }
 
     private static Facts facts(CaseQueueTarget target, String requestId) {
@@ -142,9 +219,12 @@ public class CasePublicationQueueWorkflow {
 
     private record Dispatch(Attempt attempt, Claim claim) { }
 
+    public record GroupCommand(long expectedBindingVersion, String decisionId, TradeCaseGroupRightSubject.Target target,
+                               String requestId, Boolean confirmFirstSend) { }
+
     public record Receipt(String receiptId, String queueMessageKey, String status, boolean externalPublished) { }
 
-    /** 首版由站内独立审核员登记的权利台账提供；隔离首发探针不能充当凭据。 */
+    /** 单图首版由有权管理员登记和核实的站内台账提供；隔离首发探针不能充当凭据。 */
     @FunctionalInterface
     public interface RightsVerifier {
         CaseFirstSendWorkflow.Verification verify(CaseDispatchIdentity identity);

@@ -1708,6 +1708,7 @@ class TradeMarketingDraftHttpTest {
     private record GroupSourceProbe(String command, String proofId) { }
     private record GroupApprovalProbe(DepartmentPublicationAuthority.LocalGroupFinalCheck exact, String preview,
                                       String finalCommand, String prepareCommand) { }
+    private static final String GROUP_MQ = "/marketing/publication/channels/7/trade-cases/group-enqueue";
     private static final String GROUP_PREPARATION = "/marketing/publication/channels/7/trade-cases/group-preparation";
     private static final List<String> GROUP_OWNER = List.of("listing.read", "marketing.draft.write.own",
             CampaignAuthorizationService.PLAN_CONFIRM);
@@ -1884,6 +1885,7 @@ class TradeMarketingDraftHttpTest {
         DepartmentPublicationAuthority.LocalGroupFinalCheck exact;
         String finalCommand;
         String prepareCommand;
+        String queueCommand;
         try (var signed = caseRightsScope("777", DEPARTMENT)) {
             assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, false, false, false, false),
                     groupRights.inspectCaseGroupParts(7, 1, target));
@@ -1931,6 +1933,7 @@ class TradeMarketingDraftHttpTest {
             finalCommand = finalInput.put("secondImageRightId", secondRight.rightId()).toString();
             var decision = verifySignedGroupApproval(terminal, finalInput, finalCommand, sourceProofId, target);
             prepareCommand = verifySignedGroupPreparation(target, images, bodyHash, sourceProofId, decision, preview);
+            queueCommand = assertGroupMqUnknown(prepareCommand, images, recorded.rightId());
             exact = new DepartmentPublicationAuthority.LocalGroupFinalCheck(1, target, recorded.rightId(),
                     imageRight.rightId(), secondRight.rightId(), true);
             var localEvidence = lockedGroupFinalEvidence(7, exact);
@@ -2008,7 +2011,9 @@ class TradeMarketingDraftHttpTest {
         assertEquals(0, count("marketing_case_body_right"));
         assertEquals(0, count("marketing_publication_right"));
         assertEquals(0, count("marketing_case_final_approval"));
-        assertEquals(0, count("marketing_publication_delivery_attempt"));
+        assertEquals(1, count("marketing_publication_delivery_attempt"));
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_MQ, queueCommand, "42", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isForbidden());
         assertEquals(1, count("marketing_trade_image_group_final_approval"));
         return new GroupApprovalProbe(exact, preview, finalCommand, prepareCommand);
     }
@@ -2065,6 +2070,62 @@ class TradeMarketingDraftHttpTest {
         assertEquals(1, count("marketing_trade_image_group_final_approval"));
         assertEquals(0, count("marketing_publication_delivery_attempt"));
         return decision;
+    }
+
+    private String assertGroupMqUnknown(String preparation, List<TradeMarketingImageCandidateService.GroupImage> images,
+                                        String bodyRight) throws Exception {
+        var sends = new AtomicInteger();
+        var observed = new java.util.concurrent.atomic.AtomicReference<org.apache.rocketmq.common.message.Message>();
+        caseProbes.addBean("groupLostAckMq", new RocketMqPublicationQueue(null, null, json, java.time.Clock.systemUTC(),
+                "bk-marketing-publication-it-case-group-unknown", (message, timeout) -> {
+                    assertTrue(timeout > 0 && timeout <= 3000);
+                    sends.incrementAndGet();
+                    observed.set(message);
+                    return null;
+                }));
+        var command = ((com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(preparation))
+                .put("requestId", "group-mq-unknown-original").put("confirmFirstSend", true);
+        for (var bad : List.of(command.deepCopy().put("confirmFirstSend", false),
+                command.deepCopy().put("confirmFirstSend", "true"), command.deepCopy().put("receiptId", "not-a-permit"))) {
+            mvc.perform(caseSigned(HttpMethod.POST, GROUP_MQ, bad.toString(), "42", GROUP_OWNER, DEPARTMENT))
+                    .andExpect(status().isBadRequest());
+        }
+        long expiry = jdbc.queryForObject("SELECT expires_epoch FROM marketing_trade_image_group_right WHERE right_id=?",
+                Long.class, bodyRight);
+        jdbc.update("UPDATE marketing_trade_image_group_right SET expires_epoch=0 WHERE right_id=?", bodyRight);
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_MQ, command.toString(), "42", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        assertEquals(0, sends.get());
+        assertEquals(0, count("marketing_publication_delivery_attempt"));
+        jdbc.update("UPDATE marketing_trade_image_group_right SET expires_epoch=? WHERE right_id=?", expiry, bodyRight);
+        String wire = command.toString();
+        JsonNode original = null;
+        for (int replay = 0; replay < 2; replay++) {
+            var result = mvc.perform(caseSigned(HttpMethod.POST, GROUP_MQ, wire, "42", GROUP_OWNER, DEPARTMENT))
+                    .andExpect(status().isConflict()).andReturn().getResponse();
+            var reply = json.readTree(result.getContentAsByteArray());
+            assertFalse(reply.path("success").asBoolean(true));
+            assertEquals("QUEUE_OUTCOME_UNKNOWN", reply.path("code").asText());
+            assertFalse(reply.at("/data/queueMessageKey").asText().isBlank());
+            if (original != null) assertEquals(original, reply);
+            original = reply;
+        }
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_MQ, command.put("requestId", "group-mq-new-request").toString(),
+                "42", GROUP_OWNER, DEPARTMENT)).andExpect(status().isConflict());
+        assertEquals(1, sends.get());
+        var message = observed.get();
+        assertEquals("CASE_GROUP_PUBLICATION_REQUESTED", message.getTags());
+        assertEquals(original.at("/data/queueMessageKey").asText(), message.getKeys());
+        var payload = json.readTree(message.getBody());
+        for (int i = 0; i < 2; i++) {
+            assertEquals(i + 1, payload.path("images").get(i).path("position").asInt());
+            assertEquals(images.get(i).imageUuid(), payload.path("images").get(i).path("assetId").asText());
+            assertEquals(images.get(i).previewSha256(), payload.path("images").get(i).path("previewSha256").asText());
+        }
+        assertEquals(2, count("marketing_publication_delivery_use"));
+        assertEquals("trade-case-mq:7:" + command.at("/target/draftId").asText(),
+                jdbc.queryForObject("SELECT task_id FROM marketing_publication_delivery_attempt", String.class));
+        return wire;
     }
 
     private String verifySignedGroupPreparation(TradeCaseGroupRightSubject.Target target,

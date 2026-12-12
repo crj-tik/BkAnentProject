@@ -41,23 +41,41 @@ class MarketingMqRecoveryProbe {
                 System.out.println("PACKAGED_CASE_MQ_EMPTY_OK");
                 return;
             }
-            require(from == 0 && to == 1, "测试主题必须从零开始且仅有一条消息");
-            // 从固定物理队列读，不订阅、不提交消费位点，也不启动业务消费者。
-            var pull = consumer.pull(queue, "*", from, 2, 3000);
-            require(pull.getPullStatus() == PullStatus.FOUND && pull.getMsgFoundList().size() == 1
-                    && pull.getNextBeginOffset() == to, "未按原位点读回唯一消息");
-            var message = pull.getMsgFoundList().get(0);
+            var expected = packagedCase ? JSON.parseObject(Files.readString(Path.of(args[2]))) : null;
+            var group = expected == null ? null : expected.getJSONObject("groupQueue");
+            require(from == 0 && to == (group == null ? 1 : 2), "独占主题物理计数不符，可能漏发或重复");
+            if (group != null) {
+                var first = readAt(consumer, queue, from);
+                var payload = JSON.parseObject(new String(first.getBody(), StandardCharsets.UTF_8));
+                var ack = group.getJSONObject("ack");
+                require(payload.keySet().equals(Set.of("schemaVersion", "type", "messageKey", "receiptId", "departmentId",
+                                "accountId", "bindingVersion", "approvalId", "snapshotHash", "groupRef", "images"))
+                        && payload.getIntValue("schemaVersion") == 1
+                        && "MARKETING_CASE_GROUP_PUBLICATION_REQUESTED".equals(payload.getString("type"))
+                        && "CASE_GROUP_PUBLICATION_REQUESTED".equals(first.getTags())
+                        && args[1].equals(first.getTopic()) && first.getQueueOffset() == from
+                        && queue.getQueueId() == first.getQueueId()
+                        && ack.getString("queueMessageKey").matches(UUID_TEXT)
+                        && ack.getString("queueMessageKey").equals(first.getKeys())
+                        && ack.getString("queueMessageKey").equals(payload.getString("messageKey"))
+                        && ack.getString("receiptId").equals(payload.getString("receiptId"))
+                        && group.getString("approvalId").equals(payload.getString("approvalId"))
+                        && group.getJSONObject("groupRef").equals(payload.getJSONObject("groupRef"))
+                        && group.getJSONArray("images").equals(payload.getJSONArray("images")), "双图原键、原终审、原冻结图序或消息边界不符");
+                System.out.println("PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK");
+            }
+            long singleOffset = to - 1;
+            var message = readAt(consumer, queue, singleOffset);
             var parsed = JSON.parseObject(new String(message.getBody(), StandardCharsets.UTF_8));
             String key = parsed.getString("messageKey");
             String receipt = parsed.getString("receiptId");
             require(key != null && key.matches(UUID_TEXT) && key.equals(message.getKeys())
                     && receipt != null && receipt.matches(UUID_TEXT)
                     && (packagedCase ? "MARKETING_CASE_PUBLICATION_REQUESTED" : "MARKETING_PUBLICATION_REQUESTED").equals(parsed.getString("type"))
-                    && args[1].equals(message.getTopic()) && message.getQueueOffset() == from
+                    && args[1].equals(message.getTopic()) && message.getQueueOffset() == singleOffset
                     && message.getQueueId() == queue.getQueueId() && consumer.maxOffset(queue) == to,
                     "原消息键、回执或队列定位不一致");
             if (packagedCase) {
-                var expected = JSON.parseObject(Files.readString(Path.of(args[2])));
                 var expectedAck = expected.getJSONObject("queueReceipt");
                 var caseRef = parsed.getJSONObject("caseRef");
                 // Broker 原键、业务回执、独立终审和冻结包须属于同一条消息。
@@ -84,6 +102,15 @@ class MarketingMqRecoveryProbe {
         } finally {
             consumer.shutdown();
         }
+    }
+
+    private static org.apache.rocketmq.common.message.MessageExt readAt(DefaultMQPullConsumer consumer,
+                                                                        MessageQueue queue, long offset) throws Exception {
+        // 从固定队列读物理位置，只核原消息，不注册订阅或提交位点。
+        var pull = consumer.pull(queue, "*", offset, 1, 3000);
+        require(pull.getPullStatus() == PullStatus.FOUND && pull.getMsgFoundList().size() == 1
+                && pull.getNextBeginOffset() == offset + 1, "未按确切物理位点读回原消息");
+        return pull.getMsgFoundList().get(0);
     }
 
     private static Set<MessageQueue> awaitTopicRoute(DefaultMQPullConsumer consumer, String topic) throws Exception {

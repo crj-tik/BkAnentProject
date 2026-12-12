@@ -111,6 +111,38 @@ final class RocketMqPublicationQueue implements VerifiedPublicationPort.Queue {
         return send(request, "CASE_PUBLICATION_REQUESTED", attempt.attemptId(), deadline);
     }
 
+    VerifiedPublicationPort.DeliveryStatus enqueueGroup(DepartmentPublicationDeliveryLedger.Attempt attempt,
+            DepartmentPublicationAuthority.GroupQueueTarget target, Instant deadline) {
+        var facts = attempt.facts();
+        var ref = target.ref();
+        var images = target.images();
+        if (!LEDGER_PLATFORM.equals(facts.platform()) || attempt.status() != DepartmentPublicationDeliveryLedger.Status.CLAIMED
+                || !target.decisionId().equals(facts.planId()) || !ref.groupHash().equals(facts.contentHash())
+                || !ref.draftId().equals(facts.contentId()) || ref.revision() != facts.contentRevision()
+                || facts.accountId() != target.account() || facts.bindingVersion() != target.binding()
+                || facts.departmentId() != target.department() || facts.actorUserId() != target.owner()
+                || images.size() != 2 || images.get(0).position() != 1 || images.get(1).position() != 2
+                || facts.uses().size() != 2 || images.stream().anyMatch(image -> !facts.uses().contains(image.rightUse()))) {
+            return VerifiedPublicationPort.DeliveryStatus.FAILED;
+        }
+        // 独立双图契约固定原终审和原顺序，只放脱敏成品的引用和摘要，不传正文、原图、过户资料或凭据。
+        var request = json.createObjectNode().put("schemaVersion", 1).put("type", "MARKETING_CASE_GROUP_PUBLICATION_REQUESTED")
+                .put("messageKey", attempt.attemptId()).put("receiptId", attempt.receiptId())
+                .put("departmentId", Long.toString(facts.departmentId())).put("accountId", Long.toString(facts.accountId()))
+                .put("bindingVersion", facts.bindingVersion()).put("approvalId", target.decisionId())
+                .put("snapshotHash", facts.snapshotHash());
+        request.putObject("groupRef").put("draftId", ref.draftId()).put("revision", ref.revision())
+                .put("groupId", ref.groupId()).put("groupHash", ref.groupHash()).put("confirmationId", ref.confirmationId())
+                .put("contentDigest", target.bodyHash());
+        var ordered = request.putArray("images");
+        for (var image : images) {
+            ordered.addObject().put("position", image.position()).put("assetId", image.imageUuid())
+                    .put("version", image.imageVersion()).put("contentHash", image.imageHash())
+                    .put("previewSha256", image.previewSha256());
+        }
+        return send(request, "CASE_GROUP_PUBLICATION_REQUESTED", attempt.attemptId(), deadline);
+    }
+
     private VerifiedPublicationPort.DeliveryStatus send(JsonNode request, String tag, String key, Instant deadline) {
         var message = new Message(topic, tag, key, request.toString().getBytes(StandardCharsets.UTF_8));
         long budget = Math.min(3000, Duration.between(clock.instant(), deadline).toMillis());

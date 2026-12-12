@@ -42,6 +42,7 @@ class PackagedConvertedCaseRightsLedger {
                 verifyRejected(db, expected, rejected, expected.path("unchanged"));
                 System.out.println("PACKAGED_CASE_MANUAL_FINDINGS_LEDGER_OK");
             }
+            var groupQueue = expected.path("groupQueue");
             var second = expected.path("secondImage");
             if (second.isObject()) {
                 String draft = expected.path("draftId").asText();
@@ -60,7 +61,11 @@ class PackagedConvertedCaseRightsLedger {
                         """, expected.path("packetId").asText(), second.path("chosenCandidateId").asText(), draft, revision,
                         HexFormat.of().parseHex(expected.path("previewSha256").asText()));
                 exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_right WHERE image_uuid=?", second.path("assetId").asText());
-                exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_delivery_use WHERE image_uuid=?", second.path("assetId").asText());
+                exact(db, 0, """
+                        SELECT COUNT(*) FROM marketing_publication_delivery_use u
+                        JOIN marketing_publication_delivery_attempt a ON a.attempt_id=u.attempt_id
+                        WHERE u.image_uuid=? AND a.content_id=?
+                        """, second.path("assetId").asText(), draft);
                 System.out.println("PACKAGED_CASE_DOUBLE_IMAGE_NEGATIVE_LEDGER_OK");
             }
             var returnedGroup = expected.path("groupFinding");
@@ -102,7 +107,7 @@ class PackagedConvertedCaseRightsLedger {
                         submission.path("draftId").asText(), submission.path("revision").asLong(),
                         HexFormat.of().parseHex(submission.path("groupHash").asText()),
                         submission.path("basisRef").asText(), submission.path("listingVersion").asText());
-                noReleaseFacts(db, submission.path("draftId").asText(), submission.path("revision").asLong());
+                noReleaseFacts(db, submission.path("draftId").asText(), submission.path("revision").asLong(), groupQueue);
                 System.out.println("PACKAGED_CASE_GROUP_EXPLICIT_REVIEW_NATIVE_LEDGER_OK");
             }
             var internal = expected.path("groupConfirmation");
@@ -123,7 +128,7 @@ class PackagedConvertedCaseRightsLedger {
                         """, internal.path("confirmationId").asText(), internal.path("submissionId").asText(),
                         internal.path("groupId").asText(), HexFormat.of().parseHex(previews.get(0).asText()),
                         HexFormat.of().parseHex(previews.get(1).asText()));
-                noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong());
+                noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong(), groupQueue);
                 System.out.println("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_NATIVE_LEDGER_OK");
             }
             var previewHandoffs = expected.path("groupPreviewHandoffs");
@@ -199,7 +204,11 @@ class PackagedConvertedCaseRightsLedger {
                         groupFinal.path("sourceProofId").asText(), internal.path("confirmationId").asText(),
                         groupRights.get(0).path("rightId").asText(), groupRights.get(1).path("rightId").asText(),
                         groupRights.get(2).path("rightId").asText());
-                noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong());
+                noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong(), groupQueue);
+                if (groupQueue.isObject()) {
+                    verifyGroupQueue(db, groupQueue, groupRights);
+                    System.out.println("PACKAGED_CASE_GROUP_ENQUEUE_NATIVE_LEDGER_OK");
+                }
                 System.out.println("PACKAGED_CASE_GROUP_FINAL_APPROVAL_NATIVE_LEDGER_OK");
             }
             if (returnedGroup.isObject()) {
@@ -226,7 +235,8 @@ class PackagedConvertedCaseRightsLedger {
                 System.out.println("PACKAGED_CASE_GROUP_MANUAL_RETURN_NATIVE_LEDGER_OK");
             }
             var queue = expected.path("queueReceipt");
-            exact(db, queue.isObject() ? 1 : 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
+            exact(db, (queue.isObject() ? 1 : 0) + (groupQueue.isObject() ? 1 : 0),
+                    "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
             if (queue.isObject()) {
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_publication_delivery_attempt a
@@ -273,11 +283,41 @@ class PackagedConvertedCaseRightsLedger {
         noReleaseFacts(db, draft, unchanged.path("revision").asLong());
     }
 
+    private static void verifyGroupQueue(Connection db, JsonNode queue, JsonNode rights) throws Exception {
+        var ack = queue.path("ack");
+        var ref = queue.path("groupRef");
+        String key = ack.path("queueMessageKey").asText();
+        exact(db, 1, """
+                SELECT COUNT(*) FROM marketing_publication_delivery_attempt d
+                JOIN marketing_trade_image_group_final_approval a ON a.decision_id=d.plan_id
+                JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=a.confirmation_id
+                WHERE d.attempt_id=? AND d.receipt_id=? AND d.status='ENQUEUED' AND d.external_id IS NULL
+                  AND d.platform='PUBLICATION_MQ' AND d.account_id=a.account_id AND d.binding_version=a.binding_version
+                  AND d.content_id=c.draft_id AND d.content_revision=c.revision AND d.content_hash=LOWER(HEX(c.group_hash))
+                  AND d.plan_id=? AND d.content_id=? AND d.content_revision=? AND d.content_hash=?
+                """, key, ack.path("receiptId").asText(), queue.path("approvalId").asText(),
+                ref.path("draftId").asText(), ref.path("revision").asLong(), ref.path("groupHash").asText());
+        exact(db, 2, "SELECT COUNT(*) FROM marketing_publication_delivery_use WHERE attempt_id=?", key);
+        for (var image : queue.path("images")) {
+            exact(db, 1, """
+                    SELECT COUNT(*) FROM marketing_publication_delivery_use
+                    WHERE attempt_id=? AND right_id=? AND image_uuid=? AND image_version=? AND image_hash=?
+                    """, key, rights.get(image.path("position").asInt()).path("rightId").asText(),
+                    image.path("assetId").asText(), image.path("version").asLong(), image.path("contentHash").asText());
+        }
+    }
+
     private static void noReleaseFacts(Connection db, String draft, long revision) throws Exception {
+        noReleaseFacts(db, draft, revision, null);
+    }
+
+    private static void noReleaseFacts(Connection db, String draft, long revision, JsonNode groupQueue) throws Exception {
         exact(db, 0, "SELECT COUNT(*) FROM marketing_case_final_approval WHERE draft_id=? AND revision=?", draft, revision);
         exact(db, 0, "SELECT COUNT(*) FROM marketing_case_body_right WHERE draft_id=? AND revision=?", draft, revision);
         exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_right WHERE content_id=? AND content_revision=?", draft, revision);
-        exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt WHERE content_id=? AND content_revision=?", draft, revision);
+        var ref = groupQueue == null ? null : groupQueue.path("groupRef");
+        int allowed = ref != null && draft.equals(ref.path("draftId").asText()) && revision == ref.path("revision").asLong() ? 1 : 0;
+        exact(db, allowed, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt WHERE content_id=? AND content_revision=?", draft, revision);
     }
 
     private static void exact(Connection db, int expected, String sql, Object... values) throws Exception {

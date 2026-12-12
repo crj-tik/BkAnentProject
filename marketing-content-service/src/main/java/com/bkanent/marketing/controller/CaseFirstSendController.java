@@ -20,6 +20,7 @@ public class CaseFirstSendController {
     private final CaseFirstSendWorkflow workflow;
     private final CasePublicationQueueWorkflow queue;
     private final ObjectReader reader;
+    private final ObjectReader groupQueueReader;
     private final ObjectReader resumeReader;
     private final ObjectReader resendReader;
 
@@ -27,6 +28,8 @@ public class CaseFirstSendController {
         this.workflow = workflow;
         this.queue = queue;
         this.reader = strictReader(json, CaseFirstSendWorkflow.Command.class);
+        this.groupQueueReader = DepartmentPublicationAdminController.exactGroupReader(
+                DepartmentPublicationAdminController.exactGroupMapper(), CasePublicationQueueWorkflow.GroupCommand.class);
         this.resumeReader = strictReader(json, CaseFirstSendWorkflow.ResumeCommand.class);
         this.resendReader = strictReader(json, CaseFirstSendWorkflow.ResendCommand.class);
     }
@@ -40,15 +43,31 @@ public class CaseFirstSendController {
     public ResponseEntity<ApiResponse<CasePublicationQueueWorkflow.Receipt>> enqueue(
             @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
         try {
-            var receipt = queue.enqueue(accountId, reader.readValue(raw));
-            if ("ENQUEUED".equals(receipt.status())) {
-                return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(receipt));
-            }
-            return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(
-                    new ApiResponse<>(false, receipt.status(), "Case queue delivery was not confirmed", receipt));
+            return queueResponse(queue.enqueue(accountId, reader.readValue(raw)));
         } catch (java.io.IOException malformed) {
             throw CampaignDomainException.invalid("invalid case queue confirmation");
         }
+    }
+
+    @PostMapping(path = "/marketing/publication/channels/{accountId}/trade-cases/group-enqueue",
+            consumes = org.springframework.http.MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<CasePublicationQueueWorkflow.Receipt>> enqueueGroup(
+            @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
+        try {
+            return queueResponse(queue.enqueueGroup(accountId, groupQueueReader.readValue(raw)));
+        } catch (java.io.IOException malformed) {
+            throw CampaignDomainException.invalid("invalid case group queue confirmation");
+        }
+    }
+
+    private static ResponseEntity<ApiResponse<CasePublicationQueueWorkflow.Receipt>> queueResponse(
+            CasePublicationQueueWorkflow.Receipt receipt) {
+        // 没有本次确切 Broker 回执时，不返回发布成功。
+        if ("ENQUEUED".equals(receipt.status())) {
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(receipt));
+        }
+        return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(
+                new ApiResponse<>(false, receipt.status(), "Case queue delivery was not confirmed", receipt));
     }
 
     @PostMapping("/marketing/publication/channels/{accountId}/trade-cases/first-send")
