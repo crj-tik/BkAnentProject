@@ -3691,3 +3691,11 @@
 **根因**：历史 Agent 原命令表不保存可供交接核对的组织及确切稿版引用。部门变化后本人仍可查询同一原记录，既不授权接手，也不说明哪个部门应盘点。跨库的域回执可能先于 Agent 结束记录，缺少同一版证据时不能将两次读取认作同一事实。
 
 **位置**：`SupervisedDraftStore#recoverable`、`SupervisedDraftCoordinator#recoverable`、`SupervisedDraftRecoveryHandoffEvidenceTest`。相关 LR-347/399/405、营销 4.7。
+
+## LR-407 原营销命令的组织证据与新命令一起写入
+
+**结论**：只在新命令的受信准入里取已验签组织和权限版本，以原运行、请求为主键，与原命令及执行占用在同一事务插入。字段不足不猜，重放、恢复、续租、终态不补写。无新读入口。
+
+**根因**：写在外部送达之后会漏掉传输不确定的原请求；恢复凭据只证明此时是否有权，不证明原组织。独立窄表不接触原稿、会话或签名，也便于旧版本不依赖新表。
+
+**位置**：`SupervisedDraftCoordinator#recordNewCommandOrigin`、`SupervisedDraftStore#insertCommandOrigin`、2090 受管迁移及 `SupervisedDraftRecoveryHandoffEvidenceTest`，关联 LR-347/405/406、KI-385、营销 4.7。

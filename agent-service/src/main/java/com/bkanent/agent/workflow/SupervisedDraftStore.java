@@ -115,6 +115,16 @@ final class SupervisedDraftStore {
                 run, request, hash, operation);
     }
 
+    void insertCommandOrigin(Row row, String request, long company, long department,
+                             long permissionRevision, long credentialEpoch, long now) {
+        // 与新命令同一事务只插一次；不得在重放、续租或恢复时回填原属范围。
+        checkOne(jdbc.update("""
+                INSERT INTO agent_supervised_draft_command_origin
+                    (run_id,request_id,actor_id,company_id,department_id,permission_revision,credential_epoch,admitted_ms)
+                VALUES (?,?,?,?,?,?,?,?)
+                """, row.run(), request, row.actor(), company, department, permissionRevision, credentialEpoch, now));
+    }
+
     void claim(Row row, String request, State state, String token, long until, long now) {
         checkOne(jdbc.update("UPDATE " + TABLE + " SET state_json=?,active_request_id=?,approval_id=NULL,approval_expires_ms=NULL,"
                         + " lease_token=?,lease_until_ms=?,updated_ms=? WHERE run_id=? AND actor_id=? AND (lease_token IS NULL OR lease_until_ms<=?)",

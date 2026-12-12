@@ -33,3 +33,18 @@ CREATE TABLE agent_supervised_draft_exchange (
     PRIMARY KEY (run_id, message_id),
     FOREIGN KEY (run_id, request_id) REFERENCES agent_supervised_draft_command(run_id, request_id)
 );
+
+-- 仅 Agent 原命令准入使用；本地夹具与受管迁移使用同一确切关联。
+CREATE TABLE agent_supervised_draft_command_origin (
+    run_id VARCHAR(128) NOT NULL,
+    request_id VARCHAR(128) NOT NULL,
+    actor_id VARCHAR(64) NOT NULL,
+    company_id BIGINT NOT NULL,
+    department_id BIGINT NOT NULL,
+    permission_revision BIGINT NOT NULL,
+    credential_epoch BIGINT NOT NULL,
+    admitted_ms BIGINT NOT NULL,
+    PRIMARY KEY (run_id,request_id),
+    FOREIGN KEY (run_id,request_id) REFERENCES agent_supervised_draft_command(run_id,request_id) ON DELETE CASCADE,
+    CHECK (company_id>0 AND department_id>0 AND permission_revision>0 AND credential_epoch>=0 AND admitted_ms>0)
+);

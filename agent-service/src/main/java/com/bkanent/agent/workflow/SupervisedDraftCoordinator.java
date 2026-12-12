@@ -250,6 +250,7 @@ public final class SupervisedDraftCoordinator {
             if (active != null) throw conflict("DRAFT_COMMAND_BUSY");
             state = begin(row, request, input, type, firstSave);
             store.insertReceipt(run, request, hash, operation);
+            recordNewCommandOrigin(row, request, operation, now);
         }
         boolean refresh = isDraftImageAdjustment(state.root().path("action").textValue());
         if (!(refresh ? transport.marketingConfigured() : transport.configured())) {
@@ -258,6 +259,21 @@ public final class SupervisedDraftCoordinator {
         String token = UUID.randomUUID().toString();
         store.claim(row, request, state, token, now + LEASE_MS, now);
         return new Admission(new Row(run, actor, session, state, request), request, operation, token, null);
+    }
+
+    private void recordNewCommandOrigin(Row row, String request, String operation, long now) {
+        var verified = identity(row.actor()).session();
+        verified.requirePermission(operation);
+        var bound = verified.context();
+        var company = bound.companyId();
+        var department = bound.departmentId();
+        // 组织信息只采信验签且绑定确切执行的上下文。任一项未提供有效标识即留空，不从经办人现属组织猜补。
+        if (company == null || company < 1 || department == null || department < 1) return;
+        if (!row.run().equals(bound.runId()) || !row.session().equals(bound.sessionId())) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        store.insertCommandOrigin(row, request, company, department,
+                bound.permissionRevision(), bound.credentialEpoch(), now);
     }
 
     private State begin(Row row, String requestId, JsonNode input, String type, boolean firstSave) {

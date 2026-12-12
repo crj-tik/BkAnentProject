@@ -5,7 +5,10 @@ import static com.bkanent.agent.workflow.SupervisedDraftCoordinator.REVIEW;
 import static com.bkanent.agent.workflow.SupervisedDraftCoordinator.WRITE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.bkanent.agent.authorization.LocalDraftBoundAuthorization;
@@ -17,6 +20,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.time.Clock;
@@ -24,6 +28,9 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -106,6 +113,119 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
             if (h2 != null) h2.shutdown();
         }
     }
+
+    @Test
+    void signedAdmissionWritesOneImmutableOriginWithoutBackfillingOldCommands() throws Exception {
+        String probePort = System.getenv("BK_RECOVERY_EVIDENCE_MYSQL_PORT");
+        boolean nativeDb = probePort != null && !probePort.isBlank();
+        EmbeddedDatabase h2 = nativeDb ? null : new EmbeddedDatabaseBuilder().generateUniqueName(true)
+                .setType(EmbeddedDatabaseType.H2).addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        var pool = Executors.newSingleThreadExecutor();
+        var admitted = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        try {
+            var data = nativeDb ? isolatedMysql(probePort) : h2;
+            var jdbc = new JdbcTemplate(data);
+            if (nativeDb) {
+                assertThat(jdbc.queryForObject("SELECT nonce FROM bk_recovery_evidence_probe", String.class))
+                        .isEqualTo(System.getenv("BK_RECOVERY_EVIDENCE_MYSQL_MARKER"));
+            }
+            assertThat(count(jdbc, "agent_supervised_draft_command_origin")).isZero();
+            var json = new ObjectMapper();
+            var store = new SupervisedDraftStore(jdbc, json, new DataSourceTransactionManager(data));
+            var transport = mock(SupervisedWorkflowTransport.class);
+            var stream = mock(SessionStreamService.class);
+            var hashes = new OrchestrationStore(jdbc, json);
+            var coordinator = new SupervisedDraftCoordinator(store, hashes, json, transport, stream, CLOCK);
+            when(transport.configured()).thenReturn(true);
+            when(transport.exchange(anyString(), anyString(), anyString(), anyString(), any())).thenAnswer(call -> {
+                JsonNode outbound = call.getArgument(4);
+                assertThat(outbound.path("kind").asText()).isEqualTo("REQUEST");
+                if ("fixture-origin-concurrent".equals(outbound.path("workflowId").asText())) {
+                    admitted.countDown();
+                    assertThat(finish.await(12, TimeUnit.SECONDS)).isTrue();
+                }
+                return failedResponse(json, outbound);
+            });
+            KeyPair key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var oldDept = sign(key, OWNER, 11L, 8L, READ_LISTING, WRITE);
+            var newDept = sign(key, OWNER, 11L, 9L, READ_LISTING, WRITE);
+            var noDept = new LocalDraftBoundAuthorization(key, OWNER, "fixture-session", List.of(READ_LISTING, WRITE),
+                    Map.of(AuthzContract.COMPANY_IDENTITY, 11L));
+            var save = (ObjectNode) json.readTree("""
+                    {"type":"SAVE","title":"合成标题","body":"合成正文","listingRef":{"sourceSystem":"legacy-local","sourceId":"21"}}
+                    """);
+            String run = "fixture-origin-concurrent", request = "fixture-origin-command";
+            var first = pool.submit(() -> invoke(coordinator, hashes, oldDept, run, request, save));
+            assertThat(admitted.await(12, TimeUnit.SECONDS)).isTrue();
+            // 同一运行和请求已原子提交；另一部门的并发重放不能把组织改成自己的。
+            var origin = readOrigin(jdbc, run, request);
+            assertThat(origin).isEqualTo(new Origin(OWNER, 11, 8, 1, 0, CLOCK.millis()));
+            assertThat(assertThrows(IllegalStateException.class,
+                    () -> invoke(coordinator, hashes, newDept, run, request, save)).getMessage()).isEqualTo("DRAFT_COMMAND_BUSY");
+            finish.countDown();
+            var result = first.get(12, TimeUnit.SECONDS);
+            assertThat(result.path("status").asText()).isEqualTo("FAILED");
+            assertThat(invoke(coordinator, hashes, newDept, run, request, save)).isEqualTo(result);
+            assertThat(readOrigin(jdbc, run, request)).isEqualTo(origin);
+            assertThat(count(jdbc, "agent_supervised_draft_command_origin")).isOne();
+
+            String legacy = "fixture-origin-no-dept";
+            var legacyResult = invoke(coordinator, hashes, noDept, legacy, request, save);
+            assertThat(legacyResult.path("status").asText()).isEqualTo("FAILED");
+            assertThat(invoke(coordinator, hashes, newDept, legacy, request, save)).isEqualTo(legacyResult);
+            assertThat(count(jdbc, "agent_supervised_draft_command_origin")).isOne();
+
+            var forged = save.deepCopy().put("departmentId", 99);
+            assertThat(assertThrows(IllegalArgumentException.class,
+                    () -> invoke(coordinator, hashes, newDept, "fixture-origin-input", request, forged)).getMessage())
+                    .isEqualTo("INVALID_DRAFT_COMMAND");
+            when(transport.configured()).thenReturn(false);
+            // 即使执行到插入原命令和证据，只要准入未完成，两者一并回滚。
+            assertThat(assertThrows(AuthzException.class,
+                    () -> invoke(coordinator, hashes, oldDept, "fixture-origin-rollback", request, save)).code())
+                    .isEqualTo(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            assertThat(count(jdbc, "agent_supervised_draft_workflow")).isEqualTo(2);
+            assertThat(count(jdbc, "agent_supervised_draft_command")).isEqualTo(2);
+            assertThat(count(jdbc, "agent_supervised_draft_command_origin")).isOne();
+            assertThat(count(jdbc, "agent_supervised_draft_exchange")).isEqualTo(2);
+            if (nativeDb) System.out.println("HANDOFF_NEW_COMMAND_ORIGIN_MYSQL_ATOMIC_OK");
+        } finally {
+            finish.countDown();
+            pool.shutdownNow();
+            if (h2 != null) h2.shutdown();
+        }
+    }
+
+    private static JsonNode failedResponse(ObjectMapper json, JsonNode outbound) {
+        var response = json.createObjectNode().put("schemaVersion", "1.0").put("contractVersion", "1.0")
+                .put("kind", "RESULT").put("messageId", "reply-" + outbound.path("messageId").asText())
+                .put("workflowId", outbound.path("workflowId").asText()).put("inReplyTo", outbound.path("messageId").asText())
+                .put("sentAt", CLOCK.instant().toString()).put("sourceAgent", "marketing-agent").put("targetAgent", "supervisor")
+                .put("action", outbound.path("action").asText()).put("status", "FAILED");
+        response.putObject("payload").put("code", "DRAFT_LISTING_UNAVAILABLE").put("message", "隔离模拟失败").put("recovery", "NONE");
+        return response;
+    }
+
+    private static JsonNode invoke(SupervisedDraftCoordinator coordinator, OrchestrationStore hashes,
+                                   LocalDraftBoundAuthorization signed, String run, String request, JsonNode input) throws Exception {
+        String hash = hashes.hash(hashes.json(Map.of("kind", "supervised-marketing-draft-command-v1", "actor", OWNER,
+                "runId", run, "sessionId", "fixture-session", "requestId", request, "command", input)));
+        try (var ignored = signed.open(run, request, hash)) {
+            return coordinator.command(OWNER, run, "fixture-session", request, input);
+        }
+    }
+
+    private static Origin readOrigin(JdbcTemplate jdbc, String run, String request) {
+        return jdbc.queryForObject("""
+                SELECT actor_id,company_id,department_id,permission_revision,credential_epoch,admitted_ms
+                FROM agent_supervised_draft_command_origin WHERE run_id=? AND request_id=?
+                """, (rows, n) -> new Origin(rows.getString(1), rows.getLong(2), rows.getLong(3),
+                rows.getLong(4), rows.getLong(5), rows.getLong(6)), run, request);
+    }
+
+    private record Origin(String actor, long company, long department, long permissionRevision, long credentialEpoch,
+                          long admittedMs) { }
 
     private static void seed(JdbcTemplate jdbc, String run, String owner, String operation, boolean finished,
                              String lease, long until) {
