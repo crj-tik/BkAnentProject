@@ -90,6 +90,11 @@ if [[ "${BK_HANDOFF_CUT_SITE_LOSS_ONLY:-0}" == 1 ]]; then
     grep -Fx HANDOFF_SITE_LOSS_MYSQL_DEADLINE_AND_COVERAGE_OK "$logs/native-site-loss.log"
     exit 0
 fi
+if [[ "${BK_HANDOFF_CUT_LISTING_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=listingQueueLossKeepsOriginalImagePositionAndReadVersionWithoutExternalDisposition test_case "$@" > "$logs/native-listing-queue-loss.log" 2>&1
+    grep -Fx HANDOFF_LISTING_QUEUE_LOSS_MYSQL_ORIGINAL_POSITION_OK "$logs/native-listing-queue-loss.log"
+    exit 0
+fi
 TEST_CASE=frozenSourcesIncludeUnusedPrivateImagesAndNewUploadInvalidatesOnlyTheComparison test_case "$@" > "$logs/native-capture.log" 2>&1
 grep -Fx HANDOFF_MATERIAL_CUT_NATIVE_GENERIC_OK "$logs/native-capture.log"
 restart_sale_mysql > "$logs/restart.log"

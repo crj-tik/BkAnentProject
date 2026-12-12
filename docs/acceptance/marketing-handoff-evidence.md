@@ -174,3 +174,15 @@ BK_HANDOFF_CUT_SINGLE_QUEUE_LOSS_ONLY=1 bash scripts/verification/run-marketing-
 ```
 
 原生回环 MySQL 成功标记：`HANDOFF_SINGLE_QUEUE_LOSS_MYSQL_EXACT_RECEIPTS_OK`。
+
+## 在售原图入队失权同版盘点（2026-12-12）
+
+在售已入队的原计划，通过工作流冻结稿与原图顺序、逐图索引、实际用权、原绑定及回执联合核对。两幅原图中仅撤一幅，按冻结图位返回原图 UUID、版本和准确撤回时点；异账号不相互补授，确切替代权仅提示复核。冻结缺图、用权不符或绑定更换必须拒绝清单；若与成交条目实际同账号同目标，不能重复计数。
+
+原工作流用队列替身确认后留下真实持久回执，H2 从原记录验读取。隔离 H2/MySQL 的合成签名交接读，在读出素材后由另一个连接提交图片撤回，旧快照不混入新事件，复核旧清单拒绝，重新盘点保留原回执。两账号分别验证不同图位。计划到期不推导用权失效，无站内三天期限、外渠已发结论、额外投递、下架或通知；统一持久版、签收和正式交接不在此用例。
+
+```bash
+BK_HANDOFF_CUT_LISTING_QUEUE_LOSS_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh
+```
+
+原生回环 MySQL 成功标记：`HANDOFF_LISTING_QUEUE_LOSS_MYSQL_ORIGINAL_POSITION_OK`。

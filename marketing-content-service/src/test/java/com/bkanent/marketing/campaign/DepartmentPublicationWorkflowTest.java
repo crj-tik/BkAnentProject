@@ -421,6 +421,25 @@ class DepartmentPublicationWorkflowTest {
     @Test
     void mqAckCompletesTheOriginalConfirmationWithoutCallingLoginOrPretendingExternalPublication() throws Exception {
         applyMqMigration();
+        for (String file : List.of("20261026_marketing_campaign_lifecycle.sql", "20261204_campaign_department_authority.sql")) {
+            var path = java.nio.file.Path.of("sql/migrations", file);
+            if (!java.nio.file.Files.isRegularFile(path)) path = java.nio.file.Path.of("..").resolve(path);
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                    new org.springframework.core.io.FileSystemResource(path)).execute(database);
+        }
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (7,'XIAOHONGSHU','test-account','isolated-workflow','REAL',1)
+                """);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (7,8,'test-account','fixture-endpoint',42)
+                """);
+        jdbc.update("""
+                INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,
+                   content_hash,image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref,approved_at)
+                VALUES ('use-1',7,1,'mwd-1',1,?,?,1,?,'SALES_PROMOTION',42,'isolated-workflow-right',?)
+                """, HASH, IMAGE, HASH, java.sql.Timestamp.from(Instant.now().minusSeconds(120)));
         var producer = mock(VerifiedPublicationPort.Queue.class);
         configureApprovedContent(producer);
         configureQueue(producer);
@@ -448,6 +467,24 @@ class DepartmentPublicationWorkflowTest {
                     .unresolvedQueue(7, "", 10).items()).isEmpty();
             assertThat(new PublicationWaitingQuery(jdbc, authority, json).queueInventory(7, "", 10).items()).isEmpty();
         }
+        var snapshot = new TransactionTemplate(transactions);
+        snapshot.setReadOnly(true);
+        snapshot.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
+        // 用原工作流真正写入的冻结 JSON、用权、消息键及回执验证，而非从测试侧另造冻结格式。
+        var unaffected = snapshot.execute(tx -> PublicationHandoffListingQueueLossLedger.read(jdbc, 42, 8, Instant.now()));
+        assertThat(unaffected).isEmpty();
+        var revoked = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        jdbc.update("UPDATE marketing_publication_right SET revoked_at=?,revoked_by=42 WHERE right_id='use-1'",
+                java.sql.Timestamp.from(revoked));
+        var affected = snapshot.execute(tx -> PublicationHandoffListingQueueLossLedger.read(jdbc, 42, 8, revoked));
+        assertThat(affected).singleElement().satisfies(item -> {
+            assertThat(item.queueMessageKey()).isEqualTo(result.at("/payload/attemptId").textValue());
+            assertThat(item.receiptId()).isEqualTo(result.at("/payload/receiptId").textValue());
+            assertThat(item.affectedImages()).singleElement().satisfies(image -> {
+                assertThat(image.position()).isEqualTo(1);
+                assertThat(image.endedAt()).isEqualTo(revoked);
+            });
+        });
         verify(producer, times(1)).enqueue(any(), any(), any());
         verify(producer, never()).login(any());
         verify(producer, never()).loginReference(any(), anyLong(), anyLong());

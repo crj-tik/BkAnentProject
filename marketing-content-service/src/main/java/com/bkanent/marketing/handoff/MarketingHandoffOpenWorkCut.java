@@ -6,6 +6,7 @@ import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Target;
 import com.bkanent.marketing.campaign.PublicationHandoffSingleQueueLossLedger;
+import com.bkanent.marketing.campaign.PublicationHandoffListingQueueLossLedger;
 import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger;
 import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.SiteHandoffTarget;
 import com.bkanent.marketing.campaign.PublicationVerificationQuery;
@@ -97,16 +98,20 @@ final class MarketingHandoffOpenWorkCut {
         var siteLosses = losses.readSiteHandoff(owner, department, asOf);
         var groupQueueLosses = PublicationVerificationQuery.readGroupQueueLossHandoff(jdbc, owner, department, asOf);
         var singleQueueLosses = PublicationHandoffSingleQueueLossLedger.read(jdbc, owner, department, asOf);
-        assertDistinctCaseLosses(groupQueueLosses, singleQueueLosses);
-        return new Rows(materials, drafts, listings, cases, siteLosses, groupQueueLosses, singleQueueLosses);
+        var listingQueueLosses = PublicationHandoffListingQueueLossLedger.read(jdbc, owner, department, asOf);
+        assertDistinctQueueLosses(groupQueueLosses, singleQueueLosses, listingQueueLosses);
+        return new Rows(materials, drafts, listings, cases, siteLosses, groupQueueLosses, singleQueueLosses, listingQueueLosses);
     }
 
-    static void assertDistinctCaseLosses(List<GroupQueueLossView> groups,
-            List<PublicationHandoffSingleQueueLossLedger.Item> singles) {
+    static void assertDistinctQueueLosses(List<GroupQueueLossView> groups,
+            List<PublicationHandoffSingleQueueLossLedger.Item> singles, List<PublicationHandoffListingQueueLossLedger.Item> listings) {
         // 图模式不是发布目标的身份；两来源同时报同账号同稿时不能各算一项。
         var keys = new HashSet<CaseLossKey>();
         for (var item : groups) if (!keys.add(new CaseLossKey(item.accountId(), item.draftId()))) throw conflict();
         for (var item : singles) {
+            if (!keys.add(new CaseLossKey(item.target().accountId(), item.target().contentId()))) throw conflict();
+        }
+        for (var item : listings) {
             if (!keys.add(new CaseLossKey(item.target().accountId(), item.target().contentId()))) throw conflict();
         }
     }
@@ -135,7 +140,8 @@ final class MarketingHandoffOpenWorkCut {
     record Rows(List<Entry> materials, List<HandoffDraft> drafts,
                 List<PublicationHandoffQueueLedger.Item> listings, List<PublicationHandoffCaseLedger.Item> cases,
                 List<SiteHandoffTarget> siteLosses, List<GroupQueueLossView> groupQueueLosses,
-                List<PublicationHandoffSingleQueueLossLedger.Item> singleQueueLosses) {
+                List<PublicationHandoffSingleQueueLossLedger.Item> singleQueueLosses,
+                List<PublicationHandoffListingQueueLossLedger.Item> listingQueueLosses) {
         Rows {
             materials = List.copyOf(materials);
             drafts = List.copyOf(drafts);
@@ -144,6 +150,7 @@ final class MarketingHandoffOpenWorkCut {
             siteLosses = List.copyOf(siteLosses);
             groupQueueLosses = List.copyOf(groupQueueLosses);
             singleQueueLosses = List.copyOf(singleQueueLosses);
+            listingQueueLosses = List.copyOf(listingQueueLosses);
         }
     }
 }

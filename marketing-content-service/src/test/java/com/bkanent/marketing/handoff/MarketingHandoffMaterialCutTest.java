@@ -17,6 +17,7 @@ import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.marketing.campaign.PublicationHandoffListingQueueLossLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.State;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Target;
 import com.bkanent.marketing.campaign.PublicationHandoffSingleQueueLossLedger.Item;
@@ -26,6 +27,7 @@ import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Subject;
 import com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Eligibility;
 import com.bkanent.marketing.handoff.MarketingHandoffMaterialCut.CutRef;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -667,7 +669,7 @@ class MarketingHandoffMaterialCutTest {
         seedLossAttempt(foreign, RECEIVER, account, "ON_SITE", "SUCCEEDED", "site-foreign", published);
         seedLossAttempt(mq, OWNER, account, "PUBLICATION_MQ", "ENQUEUED", null, published);
         seedLossUse(first, ORIGINAL, 1, firstRight);
-        for (String id : List.of(first, other, historical, foreign, mq)) seedLossUse(id, DERIVED, 3, secondRight);
+        for (String id : List.of(first, other, historical, foreign)) seedLossUse(id, DERIVED, 3, secondRight);
         var rights = new PublicationRightsDispositionLedger(jdbc);
         var tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
         var oldFirst = tx.execute(x -> rights.trackFromHistory(first, ORIGINAL.toString(), at).orElseThrow());
@@ -774,9 +776,142 @@ class MarketingHandoffMaterialCutTest {
                 new Target("PUBLICATION_MQ", 8, "same-draft"),
                 "other-message", "other-receipt", OWNER, 1, 2, "other-decision", "packet", "ENQUEUED", "NOT_VERIFIED", null);
         assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,
-                () -> MarketingHandoffOpenWorkCut.assertDistinctCaseLosses(List.of(group), List.of(single)));
-        MarketingHandoffOpenWorkCut.assertDistinctCaseLosses(List.of(group), List.of(anotherAccount));
+                () -> MarketingHandoffOpenWorkCut.assertDistinctQueueLosses(List.of(group), List.of(single), List.of()));
+        MarketingHandoffOpenWorkCut.assertDistinctQueueLosses(List.of(group), List.of(anotherAccount), List.of());
+        var listing = new PublicationHandoffListingQueueLossLedger.Item(new Target("PUBLICATION_MQ", 7, "same-draft"),
+                "listing-message", "listing-receipt", OWNER, 1, "plan", 1, 1, "ENQUEUED", "NOT_VERIFIED", List.of());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,
+                () -> MarketingHandoffOpenWorkCut.assertDistinctQueueLosses(List.of(group), List.of(anotherAccount), List.of(listing)));
     }
+
+    @Test
+    void listingQueueLossKeepsOriginalImagePositionAndReadVersionWithoutExternalDisposition() throws Exception {
+        seedPair();
+        var ackAt = Instant.now().minusSeconds(3600).truncatedTo(ChronoUnit.MICROS);
+        var first = seedListingLossAttempt(71, ackAt);
+        var other = seedListingLossAttempt(72, ackAt);
+        var revokedAt = ackAt.plusSeconds(200);
+        var reader = new MarketingHandoffOpenWorkCut(jdbc, CLOCK);
+        try (var otherDepartment = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 9L)) {
+            assertThat(reader.read(OWNER).rows().listingQueueLosses()).isEmpty();
+        }
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            var before = reader.read(OWNER);
+            assertThat(before.rows().listingQueueLosses()).isEmpty();
+            // 另一连接撤回第二图；旧快照已读素材，必须保持原图文和原授权的读版本。
+            var old = whileSourceReadIsPaused("SELECT inventory_ref,image_uuid,asset_kind", r -> r.read(OWNER),
+                    () -> revokeListingRight(first.secondRight(), revokedAt));
+            assertThat(old).isEqualTo(before);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> reader.requireCurrent(old));
+            var after = reader.read(OWNER);
+            assertThat(after.rows().listingQueueLosses()).singleElement().satisfies(item -> {
+                assertThat(item.target().accountId()).isEqualTo(71);
+                assertThat(item.queueMessageKey()).isEqualTo(first.attempt());
+                assertThat(item.receiptId()).isEqualTo(first.receipt());
+                assertThat(item.externalStatus()).isEqualTo("NOT_VERIFIED");
+                assertThat(item.affectedImages()).singleElement().satisfies(image -> {
+                    assertThat(image.position()).isEqualTo(2);
+                    assertThat(image.imageUuid()).isEqualTo(ORIGINAL.toString());
+                    assertThat(image.imageVersion()).isEqualTo(1);
+                    assertThat(image.originalRightId()).isEqualTo(first.secondRight());
+                    assertThat(image.endedAt()).isEqualTo(revokedAt);
+                    assertThat(image.coverageStatus()).isEqualTo("NO_CURRENT_EXACT_RIGHT");
+                });
+            });
+            seedListingRight(72, ORIGINAL, 1, revokedAt.plusSeconds(1));
+            assertThat(reader.read(OWNER)).isEqualTo(after);
+            seedListingRight(71, ORIGINAL, 1, revokedAt.plusSeconds(1));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> reader.requireCurrent(after));
+            revokeListingRight(other.firstRight(), revokedAt.plusSeconds(20));
+            var both = reader.read(OWNER).rows().listingQueueLosses();
+            assertThat(both).extracting(item -> item.receiptId()).containsExactly(first.receipt(), other.receipt());
+            assertThat(both.get(0).affectedImages().get(0).coverageStatus()).isEqualTo("ALTERNATE_RIGHT_RECHECK_REQUIRED");
+            assertThat(both.get(1).affectedImages().get(0).position()).isEqualTo(1);
+            assertThat(both.get(1).affectedImages().get(0).imageUuid()).isEqualTo(DERIVED.toString());
+            assertThat(both.get(1).affectedImages().get(0).endedAt()).isEqualTo(revokedAt.plusSeconds(20));
+
+            jdbc.update("UPDATE marketing_publication_plan_image_ref SET image_revision=99 WHERE task_id=? AND image_uuid=?",
+                    first.task(), DERIVED.toString());
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> reader.read(OWNER));
+            jdbc.update("UPDATE marketing_publication_plan_image_ref SET image_revision=2 WHERE task_id=? AND image_uuid=?",
+                    first.task(), DERIVED.toString());
+            jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=71");
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> reader.read(OWNER));
+        }
+        assertThat(count("marketing_publication_delivery_attempt")).isEqualTo(2);
+        assertThat(count("marketing_publication_right_loss")).isZero();
+        assertThat(count("marketing_handoff_material_cut")).isZero();
+        if (nativeDb) System.out.println("HANDOFF_LISTING_QUEUE_LOSS_MYSQL_ORIGINAL_POSITION_OK");
+    }
+
+    private ListingLossFixture seedListingLossAttempt(long account, Instant ackAt) {
+        var accountRef = "isolated-listing-account-" + account;
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (?,'XIAOHONGSHU',?,'isolated-listing-channel','REAL',1)
+                """, account, accountRef);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (?,8,?,?,?)
+                """, account, accountRef, accountRef, ADMIN);
+        String firstRight = seedListingRight(account, DERIVED, 2, ackAt.minusSeconds(60));
+        String secondRight = seedListingRight(account, ORIGINAL, 1, ackAt.minusSeconds(60));
+        String attempt = new UUID(8, account).toString();
+        String receipt = new UUID(9, account).toString();
+        String task = "isolated-listing-task-" + account;
+        String plan = "isolated-listing-plan-" + account;
+        String message = "isolated-listing-message-" + account;
+        var frozen = new ObjectMapper().createObjectNode().put("bindingVersion", 1).put("deliveryMessage", message);
+        List.of(firstRight, secondRight).stream().sorted().forEach(frozen.putArray("rightIds")::add);
+        var view = frozen.putObject("view").put("deliveryMode", "ROCKETMQ");
+        view.putObject("target").put("platform", "XIAOHONGSHU").put("departmentId", "8").put("accountId", Long.toString(account));
+        view.putObject("ref").put("planId", plan).put("planVersion", 1).put("snapshotHash", HASH);
+        var draft = view.putObject("approvedDraft").putObject("draft");
+        draft.putObject("ref").put("contentId", "mwd-isolated-loss").put("revision", 1).put("contentHash", HASH);
+        var images = draft.putArray("assetRefs");
+        images.addObject().put("assetId", DERIVED.toString()).put("version", 2).put("contentHash", HASH);
+        images.addObject().put("assetId", ORIGINAL.toString()).put("version", 1).put("contentHash", HASH);
+
+        jdbc.update("""
+                INSERT INTO marketing_publication_workflow(task_id,actor_user_id,department_id,run_id,session_id,stage,
+                  frozen_state_json,expires_ms) VALUES (?,?,8,?,'isolated-loss-session','DONE',?,?)
+                """, task, OWNER, task, frozen.toString(), ackAt.plusSeconds(30).toEpochMilli());
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_attempt(attempt_id,receipt_id,task_id,message_id,actor_user_id,
+                  department_id,account_id,binding_version,platform,plan_id,plan_version,snapshot_hash,content_id,
+                  content_revision,content_hash,status,attempt_version,lease_expires_at,recorded_at)
+                VALUES (?,?,?,?,?,8,?,1,'PUBLICATION_MQ',?,1,?,'mwd-isolated-loss',1,?,'ENQUEUED',3,?,?)
+                """, attempt, receipt, task, message, OWNER, account, plan, HASH, HASH,
+                Timestamp.from(ackAt.plusSeconds(30)), Timestamp.from(ackAt));
+        for (var image : images) {
+            String id = image.path("assetId").textValue();
+            long version = image.path("version").longValue();
+            jdbc.update("""
+                    INSERT INTO marketing_publication_plan_image_ref(task_id,image_uuid,image_revision,image_hash,content_id,
+                    content_revision,content_hash,actor_user_id,department_id,platform,account_id,binding_version,plan_id,plan_version,snapshot_hash)
+                    VALUES (?,?,?,?,'mwd-isolated-loss',1,?,?,8,'PUBLICATION_MQ',?,1,?,1,?)
+                    """, task, id, version, HASH, HASH, OWNER, account, plan, HASH);
+            seedLossUse(attempt, UUID.fromString(id), version, version == 2 ? firstRight : secondRight);
+        }
+        return new ListingLossFixture(task, attempt, receipt, firstRight, secondRight);
+    }
+
+    private String seedListingRight(long account, UUID image, long version, Instant approvedAt) {
+        String id = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,
+                   content_hash,image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref,approved_at)
+                VALUES (?,?,1,'mwd-isolated-loss',1,?,?,?,?,'SALES_PROMOTION',?,'isolated-original-right',?)
+                """, id, account, HASH, image.toString(), version, HASH, ADMIN, Timestamp.from(approvedAt));
+        return id;
+    }
+
+    private void revokeListingRight(String right, Instant revokedAt) {
+        jdbc.update("UPDATE marketing_publication_right SET revoked_at=?,revoked_by=? WHERE right_id=?",
+                Timestamp.from(revokedAt), ADMIN, right);
+    }
+
+    private record ListingLossFixture(String task, String attempt, String receipt, String firstRight, String secondRight) { }
 
     private <T> T whileSourceReadIsPaused(String sqlPrefix, Function<MarketingHandoffOpenWorkCut, T> read, Runnable write)
             throws Exception {

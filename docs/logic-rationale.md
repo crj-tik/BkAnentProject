@@ -3666,4 +3666,12 @@
 
 **原因**：换稿、延迟撤回或另一账号补授不会改写原入队事实。只对看出的确切失权给出原回执和失效时间，缺少原图许可到期记录、实际使用版不符、绑定换版或候选超过上限时不交付截断或空清单。入队仍不证明外部已发，不使用站内三天处置，不发出任何新消息。
 
-**位置**：`PublicationHandoffSingleQueueLossLedger`、`TradeCaseImageRightSubject#frozenHash`、`MarketingHandoffOpenWorkCut#assertDistinctCaseLosses`；关联 LR-347/399/402、营销 4.5/4.7。
+**位置**：`PublicationHandoffSingleQueueLossLedger`、`TradeCaseImageRightSubject#frozenHash`、`MarketingHandoffOpenWorkCut#assertDistinctQueueLosses`；关联 LR-347/399/402、营销 4.5/4.7。
+
+## LR-404 在售 MQ 失权按原冻结顺序与原用权交叉核对
+
+**结论**：在售已入队的图片失权同时核对原工作流的冻结稿、素材顺序、冻结索引、实际用权和确切账号绑定；只列原许可在数据库中记载的撤回及原回执。原目标按账号和稿归并，在售与成交同时报告同一逻辑目标时拒绝；不同账号分别列，同账号的替代许可只提示复核。
+
+**原因**：在售的原许可账源没有独立到期，计划和发送占用期限均不是许可失效时间。冻结索引没有图序，使用工作流原冻结资产顺序而非 UUID 排序或现行图库；原索引、用权、账源数目或绑定不符均拒绝，不把断链报告为空。只读联合快照，没有外渠已发结论、站内三天期限或后续处置。
+
+**位置**：`PublicationHandoffListingQueueLossLedger`、`MarketingHandoffOpenWorkCut#assertDistinctQueueLosses`；关联 LR-347/396/399/401/402/403、营销 4.5/4.7。
