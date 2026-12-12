@@ -3787,3 +3787,9 @@
 **根因**：成交案例直接入队与在售计划确认是两个入口。不能把买卖过户链的 ACK 或 HTTP 200 当作在售发布成功，也不能只验消息数量却漏掉错稿版、错计划和替换审核图。独占入队验证支路在过户前结束，不用失败夹具代替当前签发，不混入成交用权。
 
 **位置**：`packaged_onsale_mq_probe.py`、`run-packaged-listing-source-rehearsal.sh`、`MarketingMqRecoveryProbe` 的在售模式、营销 4.4/5.1。
+
+## LR-419 待确认计划在撤权后仍可追溯，但不能生成投递尝试
+
+**结论**：在售计划已冻结的正确稿版与显示过的图片不意味着当前仍有权发布。明确确认时重新检查同一图权；独立审核员撤回后，同计划得到耐久的业务拒绝，原经办只能读原计划和失败结果。留拒绝审计，不占发布尝试；不得自动恢复、换号补投或把原稿改为退回。
+
+**位置**：`packaged_onsale_mq_probe.py` 撤权分支、`run-packaged-listing-source-rehearsal.sh` 隔离 MySQL 和 Broker 独立核对，LR-418，营销 4.4/5.1。

@@ -47,6 +47,10 @@ if [[ "$onsale_mq_probe" != 0 ]]; then
     [[ "$onsale_mq_probe" == 1 && "$mode" == --actual-sale-mq-mysql-full && "$case_double_image" == 0
         && "$appointment_probe" == 0 && "$case_findings" == 0 && "$case_alternatives" == 0 && "$case_private_import" == 0 ]] || exit 64
 fi
+onsale_revoke_probe="${BK_ONSALE_REVOKE_BEFORE_CONFIRM:-0}"
+if [[ "$onsale_revoke_probe" != 0 ]]; then
+    [[ "$onsale_revoke_probe" == 1 && "$onsale_mq_probe" == 1 ]] || exit 64
+fi
 cold_api=false
 rollback_api=false
 restore_write_probe="${BK_SALE_ROLLBACK_RESTORE_WRITE_PROBE:-0}"
@@ -585,6 +589,27 @@ if [[ "$onsale_mq_probe" == 1 ]]; then
     grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/onsale-before.log"
     python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" \
         "${case_args[@]}" --confirm-onsale | tee -a "$logs/result.log"
+    if [[ "$onsale_revoke_probe" == 1 ]]; then
+        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/onsale-after-revoke.log" 2>&1
+        grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/onsale-after-revoke.log"
+        # 失败命令有工作流回执，但从未进入投递台账。只读独立核对本次固定合成范围。
+        revoke_check="$(sale_mysql_root bk_marketing <<'SQL'
+START TRANSACTION READ ONLY;
+SELECT COUNT(*) FROM marketing_publication_delivery_attempt;
+SELECT COUNT(*) FROM marketing_publication_right WHERE evidence_ref='isolated-onsale-image-right'
+  AND purpose='SALES_PROMOTION' AND approved_by=108 AND revoked_by=108 AND revoked_at IS NOT NULL;
+SELECT COUNT(*) FROM marketing_publication_workflow w
+  JOIN marketing_publication_workflow_receipt r ON w.task_id=r.task_id
+  WHERE w.run_id='packaged-direct-onsale' AND w.stage='DONE'
+    AND JSON_UNQUOTE(JSON_EXTRACT(r.result_json,'$.status'))='FAILED'
+    AND JSON_UNQUOTE(JSON_EXTRACT(r.result_json,'$.payload.code'))='PERMISSION_DENIED';
+COMMIT;
+SQL
+)"
+        [[ "$revoke_check" == $'0\n1\n1' ]]
+        printf 'PACKAGED_ONSALE_REVOKED_RIGHT_NO_DELIVERY_ATTEMPT_OK\n'
+        exit 0
+    fi
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --onsale "$w/onsale-receipt.json" > "$logs/onsale-readback.log" 2>&1
     grep -Fx 'PACKAGED_ONSALE_MQ_ONLY_ONE_MATCHED_MESSAGE_OK' "$logs/onsale-readback.log"
     exit 0

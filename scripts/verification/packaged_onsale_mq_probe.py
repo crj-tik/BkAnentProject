@@ -41,7 +41,8 @@ def prepare(request, opener, gateway, owner, foreign, rights, sale, files):
         "contentId": revision["contentId"], "contentRevision": revision["revision"], "contentHash": revision["contentHash"],
         "imageUuid": image_id, "imageVersion": 1, "imageHash": image_hash, "purpose": "SALES_PROMOTION"}}
     request("POST", right_path, right, owner, 403)
-    assert request("POST", right_path, right, rights)["rightId"]
+    right_id = request("POST", right_path, right, rights)["rightId"]
+    assert right_id
     route = "/agent/supervisor/marketing-publication-runs/packaged-direct-onsale"
     command = {"type": "PREPARE", "sessionId": session, "requestId": "onsale-prepare-exact",
                "platform": "XIAOHONGSHU", "approvedDraft": revision}
@@ -56,16 +57,32 @@ def prepare(request, opener, gateway, owner, foreign, rights, sale, files):
     assert plan["plan"]["approvedDraft"]["draft"]["assetRefs"] == [asset]
     print("PACKAGED_ONSALE_PREPARED_WAITING_CONFIRMATION", flush=True)
     (files / "onsale-prepared.json").write_text(json.dumps({
-        "route": route, "session": session, "plan": plan["plan"], "approval": plan["approval"], "preview": preview
+        "route": route, "session": session, "plan": plan["plan"], "approval": plan["approval"], "preview": preview, "rightId": right_id
     }), encoding="utf-8")
 
 
-def confirm(request, owner, foreign, files):
+def confirm(request, owner, foreign, files, revoker=None):
     frozen = json.loads((files / "onsale-prepared.json").read_text())
     route, plan, approval = (frozen[k] for k in ("route", "plan", "approval"))
     command = {"type": "PUBLISH", "sessionId": frozen["session"], "requestId": "onsale-explicit-publish",
                "approvalId": approval["approvalId"], "subject": approval["subject"]}
     request("POST", route + "/commands", command, foreign, 403)
+    if revoker is not None:
+        # 单独权利人撤销当前计划所用的许可；原经办没有撤销权，也不能用旧计划继续投递。
+        revoke = f"/marketing/publication/channels/7/rights/{frozen['rightId']}/revoke"
+        request("POST", revoke, token=owner, expected=403)
+        request("POST", revoke, token=revoker)
+        denied = request("POST", route + "/commands", command, owner)
+        assert (denied["status"], denied.get("failureCode")) == ("FAILED", "PERMISSION_DENIED"), (
+            denied["status"], denied.get("failureCode"))
+        assert "receipt" not in denied and "queueMessageKey" not in denied and denied["plan"] == plan
+        assert request("POST", route + "/commands", command, owner) == denied
+        request("POST", route + "/commands", {**command, "requestId": "onsale-revoked-do-not-send"}, owner, 409)
+        assert request("GET", route, token=owner) == denied
+        original = request("GET", "/agent/supervisor/marketing-draft-runs/packaged-original-sale", token=owner)
+        assert original["status"] == "APPROVED" and original["draft"] == plan["approvedDraft"]["draft"]
+        print("PACKAGED_ONSALE_REVOKED_PLAN_DURABLE_DENIAL_OK", flush=True)
+        return
     result = request("POST", route + "/commands", command, owner)
     assert result["status"] == "ENQUEUED", (result["status"], result.get("failureCode"))
     receipt = result["receipt"]

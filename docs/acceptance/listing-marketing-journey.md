@@ -373,3 +373,9 @@ BK_CASE_DOUBLE_IMAGE_PROBE=1 BK_CASE_GROUP_REPLACEMENT_PROBE=2 \
 用 `BK_ONSALE_MQ_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full` 复跑，只允许专用回环 MySQL 与空 RocketMQ 主题。该支路在过户前结束；不使用成交草稿、过户或旧发布夹具冒充在售发布。仍使用同一套合成房源上架、调价至 `listing-v2`，真实 Gateway/Auth/Agent 创建原稿，选择一张隔离合成图、审核确切新修订并生成带标示预览；独立用权人员通过实际接口登记这版稿的精确图片许可。
 
 `PREPARE` 返回待确认后，独立读 Broker 仍为空，才允许经办人发 `PUBLISH`。确认接口返回 `ENQUEUED`，原号重放/刷新同收据，换号不补投；无权账号和错稿版被拒。Broker 按原键只有一条，计划 ID/摘要、审批 ID、原图引用和实际审核预览的 SHA-256 与 API 一致，无外部已发证据。照片与账号为合成样本，未登录/扫码或发到小红书；未部署目标环境，Studio 页面仍未验。
+
+### 在售计划确认前撤权
+
+在同一在售支路另开一次隔离运行，设置 `BK_ONSALE_MQ_PROBE=1 BK_ONSALE_REVOKE_BEFORE_CONFIRM=1`。先核对确切稿版和许可产生待确认计划，Broker 为空。原经办试撤拒绝，独立审核员撤回该计划绑定的唯一图权；原经办才以同一计划明确确认。API 固定返回 `FAILED / PERMISSION_DENIED`，同号重放和刷新保留原计划及失败结果，换新号确认旧计划拒绝。原稿仍为审核通过的同一版，不把用权撤回伪装成稿件被退回。
+
+再次读 Broker 仍为空；MySQL 独立只读核对一条撤权、同一工作流一条拒绝回执、投递尝试为零。不调用平台、不补投；这是隔离后端验收，不代替目标环境验收。

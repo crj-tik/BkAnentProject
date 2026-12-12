@@ -73,7 +73,8 @@ def login(name):
 if sys.argv[-1] == "--confirm-onsale":
     from packaged_onsale_mq_probe import confirm
     assert os.getenv("BK_ONSALE_MQ_PROBE") == "1"
-    confirm(request, login("pilot-agent"), login("pilot-other"), pathlib.Path(sys.argv[7]).parent)
+    confirm(request, login("pilot-agent"), login("pilot-other"), pathlib.Path(sys.argv[7]).parent,
+            revoker=login("pilot-case-rights") if os.getenv("BK_ONSALE_REVOKE_BEFORE_CONFIRM") == "1" else None)
     raise SystemExit(0)
 
 def wait_signed_agent_reads(owner, foreign):
