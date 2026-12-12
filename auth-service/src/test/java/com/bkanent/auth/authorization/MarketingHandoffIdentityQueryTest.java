@@ -75,6 +75,24 @@ class MarketingHandoffIdentityQueryTest {
     }
 
     @Test
+    void assignmentAndDutyIdentityDoNotGrantReceiverAcceptance() throws Exception {
+        // 同店、有效、已绑经纪号的人仍不从管理员的身份查询获得任何交接专项操作。
+        try (var ignored = signed(ASSIGN, 100, "marketing-content-service", issuer)) {
+            assertEquals(new MarketingHandoffIdentityQuery.Identity(2, 100, 102, true),
+                    query.forAssignment(1, 2).receiver());
+        }
+        try (var ignored = signed(VERIFY_DUTY, 100, "marketing-content-service", issuer)) {
+            assertEquals(102, query.forDuty(2).broker());
+        }
+        var recipient = repository.snapshot(2, now).orElseThrow();
+        assertEquals("ACTIVE", recipient.status());
+        assertEquals(102L, recipient.businessIdentities().get("BROKER"));
+        assertEquals(List.of(), recipient.permissions().stream().filter(code -> code.startsWith("marketing.handoff.")).toList());
+        assertEquals(Set.of(ASSIGN, VERIFY_DUTY), Set.copyOf(repository.snapshot(3, now).orElseThrow().permissions()
+                .stream().filter(code -> code.startsWith("marketing.handoff.")).toList()));
+    }
+
+    @Test
     void readRechecksRevocationAndRejectsCrossCompanyOrMissingBroker() throws Exception {
         try (var ignored = signed(VERIFY_DUTY, 100, "marketing-content-service", issuer)) {
             assertEquals(2, query.forDuty(2).user());

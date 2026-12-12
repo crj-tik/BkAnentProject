@@ -956,6 +956,30 @@ class MarketingHandoffMaterialCutTest {
         var items = evidence.frozen().items();
         assertThat(items).extracting(MarketingHandoffIntegrity.Item::ref).containsExactly(
                 "EXTERNAL_UPLOAD:" + IMPORTED, "TRADE_DRAFT:" + archiveDraftId(), "SITE_LOSS:" + loss.lossId());
+        // 正式权限链和演习分开：确切在岗记录与同部门签名存在，仍不能替代专项盘点或私图授权。
+        assertThat(currentEvidence.matchesCurrentPair(evidence.pair().assignment(), evidence.pair().duty(),
+                evidence.pair().subject())).isTrue();
+        var library = new com.bkanent.marketing.draft.DraftImageLibraryService(jdbc);
+        try (var ignored = signed(OWNER, COMPANY, "marketing.draft.write.own", 8L)) {
+            assertThat(library.importedHead(IMPORTED)).isNotNull();
+        }
+        try (var ignored = signed(RECEIVER, COMPANY, "marketing.draft.write.own", 8L)) {
+            assertThat(AuthzRequestScope.actorId()).isEqualTo(RECEIVER);
+            assertThat(AuthzRequestScope.requireBrokerIdentity()).isEqualTo(evidence.pair().subject().broker());
+            assertThat(MarketingHandoffScope.department()).isEqualTo(captured.ref().department());
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> archive.reviewEvidence(OWNER, captured.ref()));
+            assertThat(library.ownedImageInventory(null, 10).items()).isEmpty();
+            assertThat(library.importedHead(IMPORTED)).isNull();
+        }
+        for (String registrationOperation : List.of(MarketingHandoffStation.ASSIGN, MarketingHandoffStation.VERIFY_DUTY)) {
+            // 即使错误给接手人发了登记权限，归档仍不能作为本人接单或取原图的旁路。
+            try (var ignored = signed(RECEIVER, COMPANY, registrationOperation, 8L)) {
+                assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> archive.reviewEvidence(OWNER, captured.ref()));
+            }
+        }
+        assertThat(rights.find(loss.lossId())).contains(loss);
+        assertThat(count("bk_handoff_fixture_acceptance")).isZero();
+
         var allowed = Set.copyOf(items);
         var picture = items.get(0);
         assertFailure(AuthzErrorCode.PERMISSION_DENIED, () ->
@@ -1011,7 +1035,10 @@ class MarketingHandoffMaterialCutTest {
         assertThat(count("marketing_publication_delivery_attempt")).isOne();
         assertThat(count("marketing_draft_image_share")).isZero();
         assertThat(count("bk_handoff_fixture_acceptance")).isEqualTo(3);
-        if (nativeDb) System.out.println("HANDOFF_MINIMAL_MYSQL_REHEARSAL_ONLY_OK");
+        if (nativeDb) {
+            System.out.println("HANDOFF_CURRENT_OPERATIONS_DO_NOT_GRANT_ACCEPTANCE");
+            System.out.println("HANDOFF_MINIMAL_MYSQL_REHEARSAL_ONLY_OK");
+        }
     }
 
     private void fixtureAccept(long actor, long department, MarketingHandoffIntegrity.Item item,

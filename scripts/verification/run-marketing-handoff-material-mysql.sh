@@ -103,6 +103,7 @@ CREATE TABLE bk_handoff_fixture_acceptance (receipt CHAR(36) PRIMARY KEY, item_r
     assignment_version BIGINT, inventory_ref VARCHAR(80), inventory_version BIGINT);
 SQL
     TEST_CASE=minimalSignedHandoffUsesRealArchiveAndRealDeadlinesButPartialCoverageBlocksClosure test_case "$@"         > "$logs/native-minimal-rehearsal.log" 2>&1
+    grep -Fx HANDOFF_CURRENT_OPERATIONS_DO_NOT_GRANT_ACCEPTANCE "$logs/native-minimal-rehearsal.log"
     grep -Fx HANDOFF_MINIMAL_MYSQL_REHEARSAL_ONLY_OK "$logs/native-minimal-rehearsal.log"
     # 冷重启后核对三份原签收与实际站内期限，不用现行清单重新生成。
     receipts_sql="SELECT receipt,item_ref,item_version,receiver,accepted_at,assignment_ref,assignment_version,

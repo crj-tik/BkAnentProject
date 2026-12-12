@@ -3707,3 +3707,11 @@
 **根因**：一张私图、一个待审稿和一个失权事件可在隔离边界走通同一人签收，却不能证明现实没有未接来源。若拿测试签足或历史回执直接办结，就会漏权、错接或延长原处置期。
 
 **位置**：`MarketingHandoffJointArchive#reviewEvidence`、`MarketingHandoffReviewItems`、`MarketingHandoffMaterialCutTest#minimalSignedHandoffUsesRealArchiveAndRealDeadlinesButPartialCoverageBlocksClosure`，关联 LR-347/399/405、营销 4.7。
+
+## LR-409 交接登记与接手人的逐项签收是两种授权
+
+**结论**：Auth 的指派、在岗核实只返回同公司经纪身份。Marketing 的联合归档是登记管理员的核验面，接手人持本人素材操作权限，甚至持登记操作，都不能借它领取原经办的私图或事项。正式签收不能用这两项权限或普通素材权限顶替。
+
+**根因**：允许某人承担交接不等于允许其读取原资料或操作每件事项。未来准入须以接手人本人签名绑定确切清单、事项摘要及指派版本，由领域权威逐项核对当前权限；持久回执只留必要引用。资料访问、实质处置、期限和办结仍另行校验。未接该权限源时不写正式回执。
+
+**位置**：`MarketingHandoffIdentityQueryTest#assignmentAndDutyIdentityDoNotGrantReceiverAcceptance`、`MarketingHandoffMaterialCutTest#minimalSignedHandoffUsesRealArchiveAndRealDeadlinesButPartialCoverageBlocksClosure`、LR-347/408、KI-386、营销 4.7。
