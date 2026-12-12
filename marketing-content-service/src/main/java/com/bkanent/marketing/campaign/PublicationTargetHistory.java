@@ -72,21 +72,23 @@ class PublicationTargetHistory {
     record QueueUnresolved(String attemptId, String receiptId, long attemptVersion, String planId,
                            long planVersion, String contentId, long contentRevision) { }
 
-    List<GroupQueueImageEvidence> groupQueueImageEvidence(long actor, long department, long account, long binding,
-                                                           String messageKey, long nowEpoch) {
-        // 只查确切 Broker 成功回执。不要连现行稿头或当前图库，本次失权影响的是已冻结入队的原图。
-        return jdbc.query("""
+    private static final String GROUP_QUEUE_SCOPE = """
+                SELECT d.* FROM marketing_publication_delivery_attempt d
+                WHERE d.actor_user_id=? AND d.department_id=? AND d.account_id=? AND d.binding_version=?
+                  AND d.platform=? AND d.status='ENQUEUED' AND d.external_id IS NULL
+                """;
+    private static final String GROUP_QUEUE_EVIDENCE = """
                 SELECT d.attempt_id,d.receipt_id,d.actor_user_id,d.content_id,d.content_revision,d.content_hash,
-                       d.plan_id,c.group_id,c.group_hash,r.part_position,u.image_uuid,u.image_version,u.image_hash,
+                       d.plan_id,c.group_id,c.group_hash,r.part_position AS part_position,u.image_uuid,u.image_version,u.image_hash,
                        r.right_id,r.part_hash,r.expires_epoch,r.revoked_epoch,i.candidate_id,
-                       CASE WHEN r.part_position=1 THEN g.preview_a_hash ELSE g.preview_b_hash END,
+                       CASE WHEN r.part_position=1 THEN g.preview_a_hash ELSE g.preview_b_hash END AS preview_hash,
                        EXISTS (SELECT 1 FROM marketing_trade_image_group_right alternative
                                WHERE alternative.account_id=r.account_id AND alternative.binding_version=r.binding_version
                                  AND alternative.confirmation_id=r.confirmation_id
                                  AND alternative.part_position=r.part_position AND alternative.purpose=r.purpose
                                  AND alternative.part_hash=r.part_hash AND alternative.right_id<>r.right_id
                                  AND alternative.revoked_epoch IS NULL AND alternative.expires_epoch>?) AS alternative_exists
-                FROM marketing_publication_delivery_attempt d
+                FROM scoped d
                 JOIN marketing_trade_image_group_final_approval f ON f.decision_id=d.plan_id
                    AND f.account_id=d.account_id AND f.binding_version=d.binding_version AND f.owner_user_id=d.actor_user_id
                 JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=f.confirmation_id
@@ -102,14 +104,48 @@ class PublicationTargetHistory {
                                                                                   ELSE g.candidate_b_id END
                    AND i.draft_id=d.content_id AND i.revision=d.content_revision AND i.actor_user_id=d.actor_user_id
                    AND i.image_uuid=u.image_uuid AND i.image_revision=u.image_version AND i.image_hash=u.image_hash
-                WHERE d.attempt_id=? AND d.actor_user_id=? AND d.department_id=? AND d.account_id=? AND d.binding_version=?
-                  AND d.platform=? AND d.status='ENQUEUED' AND d.external_id IS NULL
-                ORDER BY r.part_position
-                """, (rs, n) -> new GroupQueueImageEvidence(rs.getString(1), rs.getString(2), rs.getLong(3),
+                """;
+
+    List<GroupQueueImageEvidence> groupQueueImageEvidence(long actor, long department, long account, long binding,
+                                                           String messageKey, long nowEpoch) {
+        return jdbc.query("WITH scoped AS (" + GROUP_QUEUE_SCOPE + " AND d.attempt_id=?) "
+                        + GROUP_QUEUE_EVIDENCE + " ORDER BY part_position",
+                PublicationTargetHistory::groupQueueEvidenceRow, actor, department, account, binding,
+                VerifiedPublicationPort.Queue.LEDGER_PLATFORM, messageKey, nowEpoch);
+    }
+
+    List<GroupQueueImageEvidence> groupQueueImageLossPage(long actor, long department, long account, long binding,
+                                                          String after, int attemptLimit, long nowEpoch) {
+        // 先对原入队尝试分页，再读出它的两个原图位；否则一条双图回执可能被拆到两页。
+        String candidates = GROUP_QUEUE_SCOPE + """
+                  AND d.attempt_id>?
+                  AND EXISTS (SELECT 1 FROM marketing_trade_image_group_final_approval f
+                      JOIN marketing_trade_image_group_right lost ON lost.confirmation_id=f.confirmation_id
+                        AND lost.account_id=f.account_id AND lost.binding_version=f.binding_version
+                        AND lost.purpose='TRADE_COMPLETED_CASE'
+                        AND ((lost.part_position=1 AND lost.right_id=f.first_image_right_id)
+                          OR (lost.part_position=2 AND lost.right_id=f.second_image_right_id))
+                      WHERE f.decision_id=d.plan_id AND f.owner_user_id=d.actor_user_id
+                        AND f.account_id=d.account_id AND f.binding_version=d.binding_version
+                        AND (lost.expires_epoch<=? OR lost.revoked_epoch<=?))
+                ORDER BY d.attempt_id LIMIT ?
+                """;
+        // 左连保留候选回执；原证据完全缺失也应失败，而不是显示成没有失权记录。
+        return jdbc.query("WITH scoped AS (" + candidates + "), evidence AS (" + GROUP_QUEUE_EVIDENCE + ") "
+                        + "SELECT e.* FROM scoped d LEFT JOIN evidence e ON e.attempt_id=d.attempt_id"
+                        + " ORDER BY d.attempt_id,e.part_position",
+                PublicationTargetHistory::groupQueueEvidenceRow, actor, department, account, binding,
+                VerifiedPublicationPort.Queue.LEDGER_PLATFORM, after, nowEpoch, nowEpoch, attemptLimit, nowEpoch);
+    }
+
+    private static GroupQueueImageEvidence groupQueueEvidenceRow(java.sql.ResultSet rs, int row)
+            throws java.sql.SQLException {
+        String key = rs.getString(1);
+        if (key == null) throw new org.springframework.dao.DataRetrievalFailureException("missing original image evidence");
+        return new GroupQueueImageEvidence(key, rs.getString(2), rs.getLong(3),
                 rs.getString(4), rs.getLong(5), rs.getString(6), rs.getString(7), rs.getString(8), rs.getBytes(9),
                 rs.getInt(10), rs.getString(11), rs.getLong(12), rs.getString(13), rs.getString(14), rs.getString(15),
-                rs.getLong(16), rs.getObject(17, Long.class), rs.getString(18), rs.getBytes(19), rs.getBoolean(20)),
-                nowEpoch, messageKey, actor, department, account, binding, VerifiedPublicationPort.Queue.LEDGER_PLATFORM);
+                rs.getLong(16), rs.getObject(17, Long.class), rs.getString(18), rs.getBytes(19), rs.getBoolean(20));
     }
 
     record GroupQueueImageEvidence(String messageKey, String receiptId, long requesterUserId, String draftId,

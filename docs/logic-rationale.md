@@ -3552,3 +3552,11 @@
 **原因**：已发图失权扫描按 `SUCCEEDED` 和旧渠道图权追踪，不能直接纳入 `ENQUEUED` 或双图专用权利来触发通知、下架或三天时限。本查询核对原组和历史确切图权，保留消息的真实结果，待外部可信事实再走独立处置；未知回执不当作已入队。
 
 **位置**：`PublicationVerificationQuery#groupQueueImageLosses`、`PublicationTargetHistory#groupQueueImageEvidence`。关联 LR-352、LR-385、营销 4.5，不覆盖 4.6。
+
+## LR-390 本人双图失权清单以原入队消息为分页单元
+
+**结论**：以现行账号和绑定查同部门的原经办人，先限定有确切失效图权的已确认入队，再对原消息键分页；每条仍完整核两张原图，用与原键反查同一套凭据、位置和摘要匹配。单稿双图失权不拆页，同图跨稿各自用权，替代登记只标待复核。
+
+**原因**：先按图分页会把同一回执拆开，也易把同图另一稿的授权算作覆盖。先确认原终审绑定，再检查原证据，可以只列实际受影响项，不写新回执或外部事实；候选原证据缺失须显式报不可用，不应伪装成没有失权。
+
+**位置**：`PublicationTargetHistory#groupQueueImageLossPage`、`PublicationVerificationQuery#groupQueueImageLossPage`，关联 LR-385/389 与营销 4.5。

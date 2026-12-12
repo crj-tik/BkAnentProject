@@ -88,12 +88,19 @@ class PackagedListingSourceLedger {
                 args[2].startsWith("jdbc:mysql:") ? System.getenv("BK_SALE_MYSQL_READ_PW") : "")) {
             db.setReadOnly(true);
             // 错版本和跨账号均不能多写；只有一份原案私稿，未声称在售来路。
-            exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_draft");
+            var independent = report.stream().filter(line -> line.startsWith("PACKAGED_CASE_GROUP_LOSS_SECOND_DRAFT_ACK "))
+                    .findFirst().map(line -> line.split(" ")).orElse(null);
+            int extra = independent == null ? 0 : 1;
+            exact(db, 2 + extra, "SELECT COUNT(*) FROM marketing_trade_draft");
+            if (independent != null) {
+                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft WHERE draft_id=? AND current_revision=1 AND actor_user_id=103",
+                        independent[1]);
+            }
             boolean testedCorrection = report.contains("PACKAGED_CASE_MANUAL_FINDINGS_REVISIONS_OK 3")
                     && report.contains("PACKAGED_CASE_UNCHANGED_RETURNED_COMBINATION_BLOCKED");
             int conversionRevisions = testedCorrection ? 5 : 1;
             int standaloneRevisions = report.contains("PACKAGED_CASE_GROUP_MANUAL_RETURN_RECEIPT_OK") ? 3 : 1;
-            exact(db, standaloneRevisions + conversionRevisions, "SELECT COUNT(*) FROM marketing_trade_draft_revision");
+            exact(db, standaloneRevisions + conversionRevisions + extra, "SELECT COUNT(*) FROM marketing_trade_draft_revision");
             exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft WHERE draft_id=? AND current_revision=?",
                     draft[1], standaloneRevisions);
             var origin = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK ")

@@ -2123,6 +2123,34 @@ class TradeMarketingDraftHttpTest {
                 .andExpect(status().isNotFound());
         mvc.perform(caseSigned(HttpMethod.GET, lossPath, "", "777", RIGHT_REVIEW, DEPARTMENT))
                 .andExpect(status().isForbidden());
+        String lossPage = "/marketing/publication/group-queue-image-right-losses";
+        String query = "accountId=7&limit=1";
+        mvc.perform(makeSigned(HttpMethod.GET, lossPage, "", "42", GROUP_OWNER, query, DEPARTMENT))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items").isEmpty()).andExpect(jsonPath("$.data.nextAfter").doesNotExist());
+        mvc.perform(makeSigned(HttpMethod.GET, lossPage, "", "42", GROUP_OWNER, query + "&after=invalid", DEPARTMENT))
+                .andExpect(status().isBadRequest());
+        mvc.perform(makeSigned(HttpMethod.GET, lossPage, "", "777", RIGHT_REVIEW, query, DEPARTMENT))
+                .andExpect(status().isForbidden());
+
+        // 模拟 Broker 已确认的持久回执，用同一原图依赖验证默认 H2 数据库，不向 Broker 补投。
+        String firstRight = jdbc.queryForObject("SELECT first_image_right_id FROM marketing_trade_image_group_final_approval",
+                String.class);
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET status='ENQUEUED' WHERE attempt_id=?", message.getKeys());
+        jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=?,revoked_by=777 WHERE right_id=?",
+                Instant.now().getEpochSecond(), firstRight);
+        try {
+            mvc.perform(makeSigned(HttpMethod.GET, lossPage, "", "42", GROUP_OWNER, query, DEPARTMENT))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].queueMessageKey").value(message.getKeys()))
+                    .andExpect(jsonPath("$.data.items[0].affectedImages[0].originalRightId").value(firstRight))
+                    .andExpect(jsonPath("$.data.items[0].affectedImages.length()").value(1))
+                    .andExpect(jsonPath("$.data.nextAfter").doesNotExist());
+            mvc.perform(makeSigned(HttpMethod.GET, lossPage, "", "42", GROUP_OWNER, query + "&after=" + message.getKeys(), DEPARTMENT))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+        } finally {
+            jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=NULL,revoked_by=NULL WHERE right_id=?", firstRight);
+            jdbc.update("UPDATE marketing_publication_delivery_attempt SET status='OUTCOME_UNKNOWN' WHERE attempt_id=?", message.getKeys());
+        }
         assertEquals(1, sends.get());
         var payload = json.readTree(message.getBody());
         for (int i = 0; i < 2; i++) {

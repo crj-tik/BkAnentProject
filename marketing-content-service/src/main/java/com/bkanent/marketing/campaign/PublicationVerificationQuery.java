@@ -9,7 +9,9 @@ import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Optional;
 
@@ -103,39 +105,70 @@ public class PublicationVerificationQuery {
             var rows = history.groupQueueImageEvidence(scope.actor(), scope.department(), channel.accountId(),
                     channel.version(), queueMessageKey, now);
             if (!scope.equals(scope(accountId, queueMessageKey, 1))) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-            if (rows.isEmpty()) return Optional.empty();
-            if (rows.size() != 2 || rows.get(0).position() != 1 || rows.get(1).position() != 2
-                    || rows.get(0).imageUuid().equals(rows.get(1).imageUuid())) {
-                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-            }
-            var impacts = new java.util.ArrayList<GroupQueueImageLoss>();
-            for (var row : rows) {
-                if (!matchesHash(row.queueGroupHash(), row.confirmedGroupHash()) || row.previewHash() == null
-                        || row.previewHash().length != 32) {
-                    throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-                }
-                String part = AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-image-right:v1",
-                        row.queueGroupHash(), Integer.toString(row.position()), row.candidateId(), row.imageUuid(),
-                        Long.toString(row.imageVersion()), row.imageHash(), HexFormat.of().formatHex(row.previewHash()))
-                        .getBytes(StandardCharsets.UTF_8));
-                if (!part.equals(row.partHash())) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-
-                // 只列确切许可已结束的图片。替代登记必须同源同位置同摘要，仍需核实，不复活原终审。
-                boolean revokedFirst = row.revokedEpoch() != null && row.revokedEpoch() <= row.expiresEpoch();
-                long ended = revokedFirst ? row.revokedEpoch() : row.expiresEpoch();
-                if (ended > now) continue;
-                impacts.add(new GroupQueueImageLoss(row.position(), row.imageUuid(), row.imageVersion(), row.rightId(),
-                        Instant.ofEpochSecond(row.expiresEpoch()), Instant.ofEpochSecond(ended), revokedFirst ? "REVOKED" : "EXPIRED",
-                        row.alternativeExists() ? "ALTERNATE_RIGHT_RECHECK_REQUIRED" : "NO_CURRENT_EXACT_RIGHT"));
-            }
-            var first = rows.get(0);
-            return Optional.of(new GroupQueueLossView(first.messageKey(), first.receiptId(), first.requesterUserId(),
-                    channel.accountId(), channel.version(), first.draftId(), first.revision(), first.groupId(),
-                    first.decisionId(), "ENQUEUED", "NOT_VERIFIED", List.copyOf(impacts)));
+            return rows.isEmpty() ? Optional.empty() : Optional.of(projectGroupQueueLoss(rows, channel, now));
         } catch (DataAccessException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
     }
+
+    public GroupQueueLossPage groupQueueImageLossPage(long accountId, String after, int limit) {
+        var original = scope(accountId, after, limit);
+        var channel = original.channel();
+        long now = Instant.now().getEpochSecond();
+        try {
+            var rows = history.groupQueueImageLossPage(original.actor(), original.department(), channel.accountId(),
+                    channel.version(), after, limit + 1, now);
+            var byAttempt = new LinkedHashMap<String, List<PublicationTargetHistory.GroupQueueImageEvidence>>();
+            for (var row : rows) {
+                byAttempt.computeIfAbsent(row.messageKey(), key -> new ArrayList<>(2)).add(row);
+            }
+            var items = byAttempt.values().stream().limit(limit).map(parts -> {
+                var item = projectGroupQueueLoss(parts, channel, now);
+                if (item.affectedImages().isEmpty()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                return item;
+            }).toList();
+            if (!original.equals(scope(accountId, after, limit))) {
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }
+            return new GroupQueueLossPage(items, byAttempt.size() > limit ? items.get(limit - 1).queueMessageKey() : null);
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private static GroupQueueLossView projectGroupQueueLoss(List<PublicationTargetHistory.GroupQueueImageEvidence> rows,
+            DepartmentPublicationAuthority.Channel channel, long now) {
+        if (rows.size() != 2 || rows.get(0).position() != 1 || rows.get(1).position() != 2
+                || rows.get(0).imageUuid().equals(rows.get(1).imageUuid())) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        var impacts = new ArrayList<GroupQueueImageLoss>();
+        for (var row : rows) {
+            if (!matchesHash(row.queueGroupHash(), row.confirmedGroupHash()) || row.previewHash() == null
+                    || row.previewHash().length != 32) {
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
+            String part = AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-image-right:v1",
+                    row.queueGroupHash(), Integer.toString(row.position()), row.candidateId(), row.imageUuid(),
+                    Long.toString(row.imageVersion()), row.imageHash(), HexFormat.of().formatHex(row.previewHash()))
+                    .getBytes(StandardCharsets.UTF_8));
+            if (!part.equals(row.partHash())) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+
+            // 只列确切许可已结束的图片。替代登记必须同源同位置同摘要，仍需核实，不复活原终审。
+            boolean revokedFirst = row.revokedEpoch() != null && row.revokedEpoch() <= row.expiresEpoch();
+            long ended = revokedFirst ? row.revokedEpoch() : row.expiresEpoch();
+            if (ended > now) continue;
+            impacts.add(new GroupQueueImageLoss(row.position(), row.imageUuid(), row.imageVersion(), row.rightId(),
+                    Instant.ofEpochSecond(row.expiresEpoch()), Instant.ofEpochSecond(ended), revokedFirst ? "REVOKED" : "EXPIRED",
+                    row.alternativeExists() ? "ALTERNATE_RIGHT_RECHECK_REQUIRED" : "NO_CURRENT_EXACT_RIGHT"));
+        }
+        var first = rows.get(0);
+        return new GroupQueueLossView(first.messageKey(), first.receiptId(), first.requesterUserId(),
+                channel.accountId(), channel.version(), first.draftId(), first.revision(), first.groupId(),
+                first.decisionId(), "ENQUEUED", "NOT_VERIFIED", List.copyOf(impacts));
+    }
+
+    public record GroupQueueLossPage(List<GroupQueueLossView> items, String nextAfter) { }
 
     public record GroupQueueLossView(String queueMessageKey, String receiptId, long requesterUserId, long accountId,
                                     long bindingVersion, String draftId, long revision, String groupId, String decisionId,

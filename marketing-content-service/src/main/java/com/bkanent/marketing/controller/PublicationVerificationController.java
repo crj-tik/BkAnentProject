@@ -34,6 +34,15 @@ public class PublicationVerificationController {
                 .orElseGet(() -> ResponseEntity.notFound().cacheControl(CacheControl.noStore()).build());
     }
 
+    @GetMapping("/marketing/publication/group-queue-image-right-losses")
+    public ResponseEntity<ApiResponse<PublicationVerificationQuery.GroupQueueLossPage>> groupQueueImageLossPage(
+            @RequestParam(name = "accountId") long accountId,
+            @RequestParam(name = "after", defaultValue = "") String after,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(verification.groupQueueImageLossPage(accountId, after, limit)));
+    }
+
     @GetMapping("/marketing/publication/unlinked-not-published")
     public ResponseEntity<ApiResponse<PublicationVerificationQuery.CorrectedPage>> unlinkedNotPublished(
             @RequestParam(name = "accountId") long accountId,

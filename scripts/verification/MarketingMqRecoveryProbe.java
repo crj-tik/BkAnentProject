@@ -43,26 +43,16 @@ class MarketingMqRecoveryProbe {
             }
             var expected = packagedCase ? JSON.parseObject(Files.readString(Path.of(args[2]))) : null;
             var group = expected == null ? null : expected.getJSONObject("groupQueue");
-            require(from == 0 && to == (group == null ? 1 : 2), "独占主题物理计数不符，可能漏发或重复");
+            var independent = expected == null ? null : expected.getJSONObject("groupLossSecond");
+            require(from == 0 && to == 1 + (group == null ? 0 : 1) + (independent == null ? 0 : 1),
+                    "独占主题物理计数不符，可能漏发或重复");
             if (group != null) {
-                var first = readAt(consumer, queue, from);
-                var payload = JSON.parseObject(new String(first.getBody(), StandardCharsets.UTF_8));
-                var ack = group.getJSONObject("ack");
-                require(payload.keySet().equals(Set.of("schemaVersion", "type", "messageKey", "receiptId", "departmentId",
-                                "accountId", "bindingVersion", "approvalId", "snapshotHash", "groupRef", "images"))
-                        && payload.getIntValue("schemaVersion") == 1
-                        && "MARKETING_CASE_GROUP_PUBLICATION_REQUESTED".equals(payload.getString("type"))
-                        && "CASE_GROUP_PUBLICATION_REQUESTED".equals(first.getTags())
-                        && args[1].equals(first.getTopic()) && first.getQueueOffset() == from
-                        && queue.getQueueId() == first.getQueueId()
-                        && ack.getString("queueMessageKey").matches(UUID_TEXT)
-                        && ack.getString("queueMessageKey").equals(first.getKeys())
-                        && ack.getString("queueMessageKey").equals(payload.getString("messageKey"))
-                        && ack.getString("receiptId").equals(payload.getString("receiptId"))
-                        && group.getString("approvalId").equals(payload.getString("approvalId"))
-                        && group.getJSONObject("groupRef").equals(payload.getJSONObject("groupRef"))
-                        && group.getJSONArray("images").equals(payload.getJSONArray("images")), "双图原键、原终审、原冻结图序或消息边界不符");
+                verifyGroup(consumer, queue, args[1], from, group);
                 System.out.println("PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK");
+            }
+            if (independent != null) {
+                verifyGroup(consumer, queue, args[1], from + 1, independent.getJSONObject("queue"));
+                System.out.println("PACKAGED_CASE_GROUP_LOSS_SECOND_MQ_READBACK_OK");
             }
             long singleOffset = to - 1;
             var message = readAt(consumer, queue, singleOffset);
@@ -102,6 +92,27 @@ class MarketingMqRecoveryProbe {
         } finally {
             consumer.shutdown();
         }
+    }
+
+    private static void verifyGroup(DefaultMQPullConsumer consumer, MessageQueue queue, String topic, long offset,
+                                    com.alibaba.fastjson2.JSONObject group) throws Exception {
+        var first = readAt(consumer, queue, offset);
+        var payload = JSON.parseObject(new String(first.getBody(), StandardCharsets.UTF_8));
+        var ack = group.getJSONObject("ack");
+        require(payload.keySet().equals(Set.of("schemaVersion", "type", "messageKey", "receiptId", "departmentId",
+                        "accountId", "bindingVersion", "approvalId", "snapshotHash", "groupRef", "images"))
+                && payload.getIntValue("schemaVersion") == 1
+                && "MARKETING_CASE_GROUP_PUBLICATION_REQUESTED".equals(payload.getString("type"))
+                && "CASE_GROUP_PUBLICATION_REQUESTED".equals(first.getTags())
+                && topic.equals(first.getTopic()) && first.getQueueOffset() == offset
+                && queue.getQueueId() == first.getQueueId()
+                && ack.getString("queueMessageKey").matches(UUID_TEXT)
+                && ack.getString("queueMessageKey").equals(first.getKeys())
+                && ack.getString("queueMessageKey").equals(payload.getString("messageKey"))
+                && ack.getString("receiptId").equals(payload.getString("receiptId"))
+                && group.getString("approvalId").equals(payload.getString("approvalId"))
+                && group.getJSONObject("groupRef").equals(payload.getJSONObject("groupRef"))
+                && group.getJSONArray("images").equals(payload.getJSONArray("images")), "双图原键、原终审、原冻结图序或消息边界不符");
     }
 
     private static org.apache.rocketmq.common.message.MessageExt readAt(DefaultMQPullConsumer consumer,

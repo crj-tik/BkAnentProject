@@ -97,4 +97,6 @@ bash scripts/verification/run-packaged-listing-source-rehearsal.sh
 
 `BK_CASE_DOUBLE_IMAGE_PROBE=1 BK_CASE_GROUP_QUEUE_LOSS_PROBE=1` 使用确切双图入队原键重跑图片失权反查。原图许可撤回时只列失权的一张；同范围另有许可只标待复核，换新稿仍保留原回执，已入队不当成外部已发，未知或单图不命中。验 `PACKAGED_CASE_GROUP_QUEUE_EXACT_IMAGE_LOSS_ONLY_OK`、`PACKAGED_CASE_GROUP_QUEUE_LOSS_PRESERVES_ORIGINAL_RECEIPT_OK`、`PACKAGED_CASE_GROUP_QUEUE_LOSS_NATIVE_LEDGER_OK` 与原 Broker 读回标记。
 
+上述失权模式另用同两张合成图反序制作第二个独立双图案例；第一稿撤权后不影响第二稿，直至其本次许可也撤回。按每页一条验证两个原键各出现一次，原稿可同时显示两张失权图。三条实际 Broker 消息（两份双图、一份单图）按原键、回执和图序独立回读；以 `PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_PAGED_OK`、`PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_NATIVE_OK`、`PACKAGED_CASE_GROUP_LOSS_SECOND_MQ_READBACK_OK` 为追加验收标记。
+
 仅证明隔离后端流程。回环 Redis、测试图及合成用权材料不证明目标 Redis 7.4/TLS/ACL、MySQL 或真实运营授权。没有真实图片服务、小红书、浏览器 UI 或生产部署。

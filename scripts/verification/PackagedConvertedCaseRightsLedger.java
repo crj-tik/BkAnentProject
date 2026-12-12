@@ -44,7 +44,8 @@ class PackagedConvertedCaseRightsLedger {
             }
             var groupQueue = expected.path("groupQueue");
             var replacement = expected.path("groupReplacement");
-            int extra = replacement.isObject() ? 1 : 0;
+            var independent = expected.path("groupLossSecond");
+            int extra = (replacement.isObject() ? 1 : 0) + (independent.isObject() ? 1 : 0);
             var second = expected.path("secondImage");
             if (second.isObject()) {
                 String draft = expected.path("draftId").asText();
@@ -175,6 +176,7 @@ class PackagedConvertedCaseRightsLedger {
                 exact(db, 3 + 3 * extra + (queueLoss.isObject() ? 1 : 0), "SELECT COUNT(*) FROM marketing_trade_image_group_right");
                 for (int position = 0; position < 3; position++) {
                     var part = groupRights.get(position);
+                    int revoked = position == 1 || position == 2 && independent.isObject() ? 1 : 0;
                     // 独立回读把已撤回的首图保留为历史；不与旧单图授权台账混计。
                     exact(db, 1, """
                             SELECT COUNT(*) FROM marketing_trade_image_group_right
@@ -185,7 +187,7 @@ class PackagedConvertedCaseRightsLedger {
                                  OR (?<>1 AND revoked_epoch IS NULL AND revoked_by IS NULL))
                             """, part.path("rightId").asText(), internal.path("confirmationId").asText(), position,
                             part.path("partHash").asText(), part.path("evidenceRef").asText(), part.path("expires").asLong(),
-                            position, position);
+                            revoked, revoked);
                 }
                 System.out.println("PACKAGED_CASE_GROUP_RIGHTS_SIGNED_NATIVE_LEDGER_OK");
             }
@@ -261,8 +263,25 @@ class PackagedConvertedCaseRightsLedger {
                         queueLoss.path("alternativeId").asText());
                 System.out.println("PACKAGED_CASE_GROUP_QUEUE_LOSS_NATIVE_LEDGER_OK");
             }
+            if (independent.isObject()) {
+                var secondQueue = independent.path("queue");
+                var secondRights = independent.path("rights");
+                verifyGroupQueue(db, secondQueue, secondRights);
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_image_group_right
+                        WHERE right_id=? AND confirmation_id=? AND part_position=2 AND revoked_by=108 AND revoked_epoch IS NOT NULL
+                        """, secondRights.get(2).path("rightId").asText(),
+                        secondQueue.path("groupRef").path("confirmationId").asText());
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_image_group_right
+                        WHERE right_id=? AND part_position=2 AND revoked_by=108 AND revoked_epoch=?
+                        """, queueLoss.path("secondOriginalImage").path("originalRightId").asText(),
+                        java.time.Instant.parse(queueLoss.path("secondOriginalImage").path("originalRightEndedAt").asText()).getEpochSecond());
+                exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_right_loss");
+                System.out.println("PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_NATIVE_OK");
+            }
             var queue = expected.path("queueReceipt");
-            exact(db, (queue.isObject() ? 1 : 0) + (groupQueue.isObject() ? 1 : 0),
+            exact(db, (queue.isObject() ? 1 : 0) + (groupQueue.isObject() ? 1 : 0) + (independent.isObject() ? 1 : 0),
                     "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
             if (queue.isObject()) {
                 exact(db, 1, """

@@ -632,6 +632,9 @@ if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
         grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_EXACT_IMAGE_LOSS_ONLY_OK' "$logs/result.log"
         grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_LOSS_PRESERVES_ORIGINAL_RECEIPT_OK' "$logs/result.log"
         grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_LOSS_NATIVE_LEDGER_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_PAGED_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_NATIVE_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_CASE_GROUP_LOSS_SECOND_MQ_READBACK_OK' "$logs/mq-readback.log"
     fi
     case "$case_group_replacement" in
         1) grep -Fxq 'PACKAGED_CASE_GROUP_REPLACED_BEFORE_FIRST_SEND_ACK' "$logs/result.log" ;;

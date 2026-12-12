@@ -509,6 +509,7 @@ if len(sys.argv) > 6:
     group_queue = None
     group_loss_probe = os.getenv("BK_CASE_GROUP_QUEUE_LOSS_PROBE") == "1"
     group_queue_loss = None
+    group_loss_second = None
     group_replacement = None
     replacement_file = second_file.with_name("replacement-image-ref")
     replacement = replacement_file.read_text().split() if replacement_file.is_file() else None
@@ -965,9 +966,63 @@ if len(sys.argv) > 6:
                 group_queue = group_queue_expected(group_ack, group_send, shared["contentDigest"], selected_images)
                 print("PACKAGED_CASE_GROUP_ENQUEUE_ACK", group_ack["queueMessageKey"], group_ack["receiptId"], flush=True)
 
+        def enqueue_independent_loss_group():
+            # 同两张原图反序用于另一逻辑稿，一次真实入队，各自签发用权。
+            independent = request("POST", draft_path, {**draft_input, "requestId": "case-loss-list-independent"}, owner)
+            assert independent["draftId"] not in {draft["draftId"], draft_id}
+            base = draft_path + "/" + independent["draftId"]
+            images = []
+            for i, (asset, sha) in enumerate(((second_uuid, second_hash), (image_id, image_hash)), 1):
+                ref, _ = nominate_and_preview(asset, sha, f"loss-independent-{i}", independent)
+                images.append({k: ref[k] for k in ("candidateId", "previewSha256")} |
+                              {"imageUuid": asset, "imageVersion": 1, "imageHash": sha})
+            common = {"revision": independent["revision"], "contentDigest": independent["contentDigest"]}
+            group = request("POST", base + "/image-group-evidence",
+                            {**common, "images": images, "requestId": "loss-independent-freeze"}, owner)
+            path = base + "/image-group-evidence/" + group["groupId"]
+            common["groupHash"] = group["groupHash"]
+            submitted = request("POST", path + "/review-submission",
+                                {**common, "confirmSubmit": True, "requestId": "loss-independent-review"}, owner)
+            common["submissionId"] = submitted["submissionId"]
+            shown = [part["previewSha256"] for part in images]
+            confirmed = request("POST", path + "/internal-confirmation", {**common, "previewSha256": shown,
+                "humanReviewedDeidentification": True, "requestId": "loss-independent-confirm"}, owner)
+            independent_target = {k: confirmed[k] for k in group_target}
+            query = {**group_query, "target": independent_target}
+            shared_copy = request("POST", handoffs_path,
+                                  {**handoff_command, **query, "requestId": "loss-independent-share"}, owner)
+            proof = request("POST", path + "/source-proof", {**group_source_command, "revision": common["revision"], "groupHash": common["groupHash"],
+                "submissionId": common["submissionId"], "confirmationId": confirmed["confirmationId"], "requestId": "loss-independent-source"}, owner)
+            inspect = request("POST", group_routes + "/inspect", query, rights)
+            independent_rights = []
+            for position, part_hash in enumerate(inspect["partHashes"]):
+                command_part = {**group_commands[position], **query, "partHash": part_hash,
+                                "requestId": f"loss-independent-right-{position}"}
+                independent_rights.append(request("POST", group_parts, command_part, rights)["rightId"])
+            request("POST", group_parts, {**group_commands[1], **query, "position": 2,
+                "requestId": "loss-cross-group-position-not-a-substitute"}, rights, 403)
+            decision = request("POST", handoffs_path + "/" + shared_copy["handoffId"] + "/final-decision",
+                {**terminal_command, "requestId": "loss-independent-final", "groupHash": group["groupHash"],
+                 "contentDigest": independent["contentDigest"], "orderedPreviewSha256": shown,
+                 "sourceProofId": proof["proofId"], "bodyRightId": independent_rights[0],
+                 "firstImageRightId": independent_rights[1], "secondImageRightId": independent_rights[2]}, rights)
+            command = {**query, "decisionId": decision["decisionId"], "requestId": "loss-independent-send",
+                       "confirmFirstSend": True}
+            ack = request("POST", group_enqueue, command, owner)
+            assert request("POST", group_enqueue, command, owner) == ack
+            print("PACKAGED_CASE_GROUP_LOSS_SECOND_DRAFT_ACK", independent["draftId"], flush=True)
+            return {"queue": group_queue_expected(ack, command, independent["contentDigest"], images),
+                    "rights": [{"rightId": ident} for ident in independent_rights]}
+
         if group_loss_probe:
             assert group_queue and not replacement
             loss_path = f"/marketing/publication/channels/7/trade-cases/group-queue/{group_ack['queueMessageKey']}/image-right-losses"
+            group_loss_second = enqueue_independent_loss_group()
+            page_path = "/marketing/publication/group-queue-image-right-losses?accountId=7&limit=1"
+            assert request("GET", page_path, token=owner) == {"items": [], "nextAfter": None}
+            request("GET", page_path, token=rights, expected=403)
+            request("GET", page_path, token=foreign, expected=403)
+            request("GET", page_path.replace("accountId=7", "accountId=8"), token=owner, expected=403)
             original_loss_anchor = {"queueMessageKey": group_ack["queueMessageKey"], "receiptId": group_ack["receiptId"],
                 "requesterUserId": 103, "accountId": 7, "bindingVersion": 1, "draftId": draft["draftId"],
                 "revision": draft["revision"], "groupId": group_target["groupId"], "decisionId": group_decision["decisionId"],
@@ -1006,6 +1061,10 @@ if len(sys.argv) > 6:
             assert int(datetime.fromisoformat(image_loss["originalRightExpiresAt"].replace("Z", "+00:00")).timestamp()) == expiry
             assert loss == {**original_loss_anchor, "affectedImages": [image_loss]}
             assert request("GET", loss_path, token=owner) == loss
+            assert request("GET", page_path, token=owner) == {"items": [loss], "nextAfter": None}
+            second_key = group_loss_second["queue"]["ack"]["queueMessageKey"]
+            second_path = loss_path.replace(group_ack["queueMessageKey"], second_key)
+            assert request("GET", second_path, token=owner)["affectedImages"] == []
             updated_part = {**group_commands[1], "requestId": "replacement-right-for-exact-same-queue-image",
                             "evidenceRef": "isolated-same-image-same-purpose-current-right"}
             substitute = request("POST", group_parts, updated_part, rights)
@@ -1015,6 +1074,29 @@ if len(sys.argv) > 6:
             assert request("GET", loss_path, token=owner) == with_substitute
             request("POST", group_enqueue, group_send, owner, 403)
             group_queue_loss = {"image": image_loss, "alternativeId": substitute["rightId"]}
+            # 同稿两张都失权仍只占一条；另一稿只有独立撤回后才进入清单。
+            for revoked_id in (second_right["rightId"], group_loss_second["rights"][2]["rightId"]):
+                request("POST", group_parts + "/" + revoked_id + "/revoke",
+                        {"expectedBindingVersion": 1, "confirmRevoke": True}, rights)
+            original_both = request("GET", loss_path, token=owner)
+            assert [part["position"] for part in original_both["affectedImages"]] == [1, 2]
+            assert original_both["affectedImages"][0] == with_substitute["affectedImages"][0]
+            assert original_both["affectedImages"][1]["originalRightId"] == second_right["rightId"]
+            second_loss = request("GET", second_path, token=owner)
+            assert len(second_loss["affectedImages"]) == 1
+            reused_loss = second_loss["affectedImages"][0]
+            assert reused_loss["position"] == 2 and reused_loss["imageUuid"] == image_loss["imageUuid"]
+            assert reused_loss["originalRightId"] == group_loss_second["rights"][2]["rightId"]
+            assert reused_loss["coverageStatus"] == "NO_CURRENT_EXACT_RIGHT"
+            ordered_lost = sorted((original_both, second_loss), key=lambda item: item["queueMessageKey"])
+            first_key, last_key = (item["queueMessageKey"] for item in ordered_lost)
+            assert request("GET", page_path, token=owner) == {"items": ordered_lost[:1], "nextAfter": first_key}
+            assert request("GET", page_path + "&after=" + first_key, token=owner) == {"items": ordered_lost[1:], "nextAfter": None}
+            assert request("GET", page_path + "&after=" + last_key, token=owner) == {"items": [], "nextAfter": None}
+            assert request("GET", page_path.replace("limit=1", "limit=2"), token=owner) == {"items": ordered_lost, "nextAfter": None}
+            group_queue_loss["secondOriginalImage"] = original_both["affectedImages"][1]
+            with_substitute = original_both
+            print("PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_PAGED_OK", flush=True)
             print("PACKAGED_CASE_GROUP_QUEUE_EXACT_IMAGE_LOSS_ONLY_OK", flush=True)
 
 
@@ -1027,6 +1109,7 @@ if len(sys.argv) > 6:
         assert correction["revision"] == 2
         if group_loss_probe:
             assert request("GET", loss_path, token=owner) == with_substitute
+            assert request("GET", page_path.replace("limit=1", "limit=2"), token=owner)["items"] == ordered_lost
             print("PACKAGED_CASE_GROUP_QUEUE_LOSS_PRESERVES_ORIGINAL_RECEIPT_OK", flush=True)
         if group_submit_from_work:
             # 精确重放只能取原历史回执；换号不得让旧稿重新进入待审。
@@ -1286,7 +1369,7 @@ if len(sys.argv) > 6:
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
         "groupFinding": group_finding, "groupRights": group_rights, "groupSourceProof": group_source_proof,
         "groupPreviewHandoffs": group_preview_handoffs, "groupFinalApproval": group_final_approval,
-        "groupQueue": group_queue, "groupReplacement": group_replacement, "groupQueueLoss": group_queue_loss, "queueReceipt": receipt,
+        "groupQueue": group_queue, "groupReplacement": group_replacement, "groupQueueLoss": group_queue_loss, "groupLossSecond": group_loss_second, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:
