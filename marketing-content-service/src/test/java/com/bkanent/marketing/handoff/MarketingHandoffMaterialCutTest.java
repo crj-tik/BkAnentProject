@@ -17,6 +17,7 @@ import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.State;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Subject;
 import com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Eligibility;
 import com.bkanent.marketing.handoff.MarketingHandoffMaterialCut.CutRef;
@@ -116,7 +117,10 @@ class MarketingHandoffMaterialCutTest {
                     "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql",
                     "20261209_marketing_trade_image_finding.sql", "20261210_marketing_trade_image_internal_confirmation.sql",
                     "20261212_marketing_trade_image_group_evidence.sql", "20261212_marketing_trade_image_group_submission.sql",
-                    "20261212_marketing_trade_image_group_confirmation.sql", "20261212_marketing_trade_image_group_decision.sql")) {
+                    "20261212_marketing_trade_image_group_confirmation.sql", "20261212_marketing_trade_image_group_decision.sql",
+                    "20261204_marketing_publication_workflow.sql", "20261204_marketing_publication_delivery.sql",
+                    "20261204_marketing_publication_review.sql", "20261205_marketing_publication_image_update.sql",
+                    "20261209_marketing_publication_resend_origin.sql", "20261211_marketing_publication_mq.sql")) {
                 var path = Path.of("sql/migrations", file);
                 migrations.addScript(new FileSystemResource(Files.isRegularFile(path) ? path : Path.of("..").resolve(path)));
             }
@@ -412,6 +416,70 @@ class MarketingHandoffMaterialCutTest {
         if (nativeDb) System.out.println("HANDOFF_TRADE_WORK_MYSQL_PROJECTION_OK");
     }
 
+    @Test
+    void nativeQueueCutRetainsOccupiedKeyAndExpiryDoesNotWriteBack() throws Exception {
+        seedPair();
+        String task = "isolated-handoff-queue-main";
+        String alternative = "isolated-handoff-queue-alternate";
+        String message = new UUID(0, 160).toString();
+        String receipt = new UUID(0, 161).toString();
+        for (String id : List.of(task, alternative)) {
+            jdbc.update("""
+                    INSERT INTO marketing_publication_workflow(task_id,actor_user_id,department_id,run_id,session_id,stage,expires_ms)
+                    VALUES (?,?,8,?,'isolated-queue-session','WAITING_CONFIRM',?)
+                    """, id, OWNER, id, NOW.plusSeconds(300).toEpochMilli());
+            jdbc.update("""
+                    INSERT INTO marketing_publication_plan_image_ref(task_id,image_uuid,image_revision,image_hash,content_id,content_revision,
+                      content_hash,actor_user_id,department_id,platform,account_id,binding_version,plan_id,plan_version,snapshot_hash)
+                    VALUES (?,?,1,?,'mwd-fixture',1,?,?,8,'PUBLICATION_MQ',7,1,?,1,?)
+                    """, id, ORIGINAL.toString(), HASH, HASH, OWNER, id, HASH);
+        }
+        var work = new MarketingHandoffQueueWork(jdbc, CLOCK);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> work.read(OWNER));
+        }
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 9L)) {
+            assertThat(work.read(OWNER)).isEmpty();
+        }
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            assertThat(work.read(OWNER)).singleElement().satisfies(waiting -> {
+                assertThat(waiting.state()).isEqualTo(State.WAITING_RECHECK);
+                assertThat(waiting.plans()).hasSize(2);
+            });
+            jdbc.update("""
+                    INSERT INTO marketing_publication_delivery_attempt(attempt_id,receipt_id,task_id,message_id,actor_user_id,
+                      department_id,account_id,binding_version,platform,plan_id,plan_version,snapshot_hash,
+                      content_id,content_revision,content_hash,status,attempt_version,lease_token,lease_expires_at)
+                    VALUES (?,?,?,'isolated-confirm-command',?,8,7,1,'PUBLICATION_MQ',?,1,?,'mwd-fixture',1,?,
+                      'CLAIMED',2,?,?)
+                    """, message, receipt, task, OWNER, task, HASH, HASH, new UUID(0, 162).toString(),
+                    Timestamp.from(Instant.now().plusSeconds(60)));
+            var active = work.read(OWNER).get(0);
+            assertThat(active.state()).isEqualTo(State.DISPATCH_IN_PROGRESS);
+            assertThat(active.attempt().messageKey()).isEqualTo(message);
+            assertThat(active.attempt().receiptId()).isEqualTo(receipt);
+            assertThat(active.plans()).singleElement().satisfies(plan -> assertThat(plan.taskId()).isEqualTo(task));
+            jdbc.update("UPDATE marketing_publication_delivery_attempt SET lease_expires_at=? WHERE attempt_id=?",
+                    Timestamp.from(Instant.now().minusSeconds(5)), message);
+            var expired = work.read(OWNER).get(0);
+            assertThat(expired.state()).isEqualTo(State.QUEUE_OUTCOME_UNKNOWN);
+            assertThat(expired.attempt().messageKey()).isEqualTo(message);
+            assertThat(expired.attempt().receiptId()).isEqualTo(receipt);
+            assertThat(expired.attempt().version()).isEqualTo(2);
+            assertThat(jdbc.queryForObject("SELECT status FROM marketing_publication_delivery_attempt WHERE attempt_id=?",
+                    String.class, message)).isEqualTo("CLAIMED");
+            jdbc.update("""
+                    UPDATE marketing_publication_delivery_attempt SET status='ENQUEUED',attempt_version=3,
+                      lease_token=NULL,recorded_at=CURRENT_TIMESTAMP(6) WHERE attempt_id=?
+                    """, message);
+            assertThat(work.read(OWNER)).isEmpty();
+            ledger.revoke(MarketingHandoffEvidenceLedger.canonicalKey(DUTY, COMPANY, RECEIVER), 1,
+                    ON_DUTY, ADMIN, "isolated-duty-revoked");
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> work.read(OWNER));
+        }
+        if (nativeDb) System.out.println("HANDOFF_QUEUE_WORK_MYSQL_PROJECTION_OK");
+    }
+
     private void seedTradeRevision(String id, long owner, long revision, byte[] digest) {
         jdbc.update("""
                 INSERT INTO marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,
@@ -457,9 +525,14 @@ class MarketingHandoffMaterialCutTest {
     }
 
     private AuthzRequestScope.Scope signed(long user, long company, String permission) {
+        return signed(user, company, permission, null);
+    }
+
+    private AuthzRequestScope.Scope signed(long user, long company, String permission, Long department) {
         Instant now = Instant.now();
         long epoch = now.getEpochSecond();
-        var identities = Map.of(AuthzContract.COMPANY_IDENTITY, company);
+        var identities = department == null ? Map.of(AuthzContract.COMPANY_IDENTITY, company)
+                : Map.of(AuthzContract.COMPANY_IDENTITY, company, AuthzContract.DEPARTMENT_IDENTITY, department);
         var operations = List.of(permission);
         var body = new byte[0];
         var digest = AuthzCanonicalHash.bodyHash(body);

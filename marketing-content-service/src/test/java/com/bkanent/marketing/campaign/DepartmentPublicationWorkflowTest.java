@@ -508,6 +508,7 @@ class DepartmentPublicationWorkflowTest {
     @Test
     void handoffQueueReadsOriginalAttemptAcrossCommittedClaimAndLostAck() throws Exception {
         applyMqMigration();
+        jdbc.execute("CREATE TABLE marketing_publication_resend_origin (task_id VARCHAR(128) PRIMARY KEY)");
         when(clock.instant()).thenAnswer(call -> Instant.now());
         var producer = mock(VerifiedPublicationPort.Queue.class);
         configureApprovedContent(producer);
@@ -539,6 +540,13 @@ class DepartmentPublicationWorkflowTest {
             assertThat(waiting.queueInventory(7, "", 10).items()).extracting(PublicationWaitingQuery.QueueItem::taskId)
                     .containsExactlyInAnyOrder("request-1", "request-handoff-alternate-plan");
             assertThat(unknown.unresolvedQueue(7, "", 10).items()).isEmpty();
+            var before = PublicationHandoffQueueLedger.read(jdbc, 42, 8, Instant.now());
+            assertThat(before).hasSize(2);
+            var firstTarget = before.get(0);
+            assertThat(firstTarget.target().accountId()).isEqualTo(7);
+            assertThat(firstTarget.state()).isEqualTo(PublicationHandoffQueueLedger.State.WAITING_RECHECK);
+            assertThat(firstTarget.plans()).extracting(PublicationHandoffQueueLedger.Plan::taskId)
+                    .containsExactly("request-1", "request-handoff-alternate-plan");
             var response = executor.submit(() -> send(command));
             assertThat(entry.await(6, TimeUnit.SECONDS)).isTrue();
             var claim = jdbc.queryForMap(attempts);
@@ -549,6 +557,14 @@ class DepartmentPublicationWorkflowTest {
             assertThat(waiting.queueInventory(7, "", 10).items()).isEmpty();
             // 有效占用不是未知。两个本人视图都为空不能作为此时没有交接工作的证据。
             assertThat(unknown.unresolvedQueue(7, "", 10).items()).isEmpty();
+            var live = PublicationHandoffQueueLedger.read(jdbc, 42, 8, Instant.now());
+            assertThat(live.get(0).state()).isEqualTo(PublicationHandoffQueueLedger.State.DISPATCH_IN_PROGRESS);
+            assertThat(live.get(0).attempt().messageKey()).isEqualTo(claimedKey);
+            assertThat(live.get(0).attempt().receiptId()).isEqualTo(originalReceipt);
+            assertThat(live.get(0).attempt().version()).isEqualTo(2);
+            assertThat(live.get(0).plans()).extracting(PublicationHandoffQueueLedger.Plan::taskId)
+                    .containsExactly("request-1");
+            assertThat(live.get(1)).isEqualTo(before.get(1));
             finish.countDown();
             var failed = response.get(6, TimeUnit.SECONDS);
             assertThat(failed.at("/payload/code").textValue()).isEqualTo("PUBLICATION_QUEUE_OUTCOME_UNKNOWN");
@@ -568,6 +584,15 @@ class DepartmentPublicationWorkflowTest {
             assertThat(unknown.unresolvedQueue(9, "", 10).items()).isEmpty();
             assertThat(waiting.queueInventory(9, "", 10).items()).extracting(PublicationWaitingQuery.QueueItem::taskId)
                     .containsExactly("request-handoff-other-account");
+            var terminal = PublicationHandoffQueueLedger.read(jdbc, 42, 8, Instant.now());
+            assertThat(terminal.get(0).state()).isEqualTo(PublicationHandoffQueueLedger.State.QUEUE_OUTCOME_UNKNOWN);
+            assertThat(terminal.get(0).attempt().messageKey()).isEqualTo(claimedKey);
+            assertThat(terminal.get(0).attempt().receiptId()).isEqualTo(originalReceipt);
+            assertThat(terminal.get(0).attempt().version()).isEqualTo(3);
+            assertThat(terminal.get(0).plans()).isEqualTo(live.get(0).plans());
+            assertThat(terminal.get(1)).isEqualTo(before.get(1));
+            assertThat(PublicationHandoffQueueLedger.read(jdbc, 43, 8, Instant.now())).isEmpty();
+            assertThat(PublicationHandoffQueueLedger.read(jdbc, 42, 9, Instant.now())).isEmpty();
             assertThat(jdbc.queryForMap(attempts)).isEqualTo(stored);
         } finally {
             finish.countDown();
