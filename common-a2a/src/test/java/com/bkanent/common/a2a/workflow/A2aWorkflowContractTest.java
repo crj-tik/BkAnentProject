@@ -512,6 +512,7 @@ class A2aWorkflowContractTest {
                 "marketing.trade-draft.sale-conversions.read", "marketing.trade-draft.sale-showcase.create",
                 "marketing.trade-draft.sale-conversion.submit", "marketing.trade-draft.sale-conversion.submit-image",
                 "marketing.trade-draft.sale-conversion.submit-image-group",
+                "marketing.trade-draft.sale-conversion.decide-image-group",
                 "marketing.trade-draft.sale-conversion.decide", "marketing.trade-draft.sale-conversion.return-image",
                 "marketing.trade-draft.sale-conversion.confirm-image",
                 "marketing.trade-draft.sale-conversions.read-with-pending",
@@ -527,7 +528,8 @@ class A2aWorkflowContractTest {
                 "TradeConversionImageSubmitResult", "TradeConversionSelectedImage", "TradeConversionPendingReference",
                 "TradeSaleConversionsPendingItem", "TradeSaleConversionsPendingResult",
                 "TradeConversionGroupPendingReference", "TradeSaleConversionsGroupPendingItem",
-                "TradeSaleConversionsGroupPendingResult", "TradeConversionGroupSubmitCommand", "TradeConversionGroupSubmitResult"));
+                "TradeSaleConversionsGroupPendingResult", "TradeConversionGroupSubmitCommand", "TradeConversionGroupSubmitResult",
+                "TradeConversionGroupDecisionCommand", "TradeConversionGroupDecisionResult"));
         var legacy = registry(previous, marketing);
         assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
         marketing.path("x-actions").fieldNames().forEachRemaining(action ->
@@ -730,6 +732,42 @@ class A2aWorkflowContractTest {
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply));
         payload.set("command", command.deepCopy());
         payload.put("approvalId", "invalid-extra-field");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply));
+    }
+
+    @Test
+    void groupDecisionBindsOrderedEvidenceAndCannotSwapOutcomeOrReason() {
+        String action = "marketing.trade-draft.sale-conversion.decide-image-group";
+        var request = example("draftRequest").put("action", action);
+        var command = request.putObject("payload").put("originalRunId", "original-work").put("requestId", "review-group");
+        command.putObject("origin").put("contentId", "mwd-11111111-1111-4111-8111-111111111111")
+                .put("revision", 2L).put("contentHash", "a".repeat(64));
+        command.putObject("draft").put("draftId", "mtd-22222222-2222-4222-8222-222222222222")
+                .put("revision", 1L).put("contentDigest", "b".repeat(64));
+        command.putObject("group").put("groupId", "mtg-33333333-3333-4333-8333-333333333333").put("groupHash", "c".repeat(64))
+                .put("submissionId", "mgs-44444444-4444-4444-8444-444444444444")
+                .putArray("previewSha256").add("d".repeat(64)).add("e".repeat(64));
+        command.put("decision", "CONFIRM_INTERNAL").put("confirmDecision", true);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, action, VERSION, request));
+        command.put("humanReviewedDeidentification", true);
+        CONTRACTS.validateRequest(MARKETING, action, VERSION, request);
+        var reply = example("draftWait").put("action", action).put("status", "SUCCEEDED")
+                .put("inReplyTo", request.path("messageId").textValue());
+        var payload = reply.putObject("payload").put("state", "INTERNAL_DEIDENTIFICATION_CONFIRMED")
+                .put("decisionId", "mgc-55555555-5555-4555-8555-555555555555");
+        payload.set("command", command.deepCopy());
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply);
+        ((ObjectNode) payload.at("/command/group")).putArray("previewSha256").add("e".repeat(64)).add("d".repeat(64));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply));
+        command.put("decision", "REQUEST_CHANGES").remove("humanReviewedDeidentification");
+        command.put("reason", "COMBINED_IDENTIFICATION_RISK");
+        CONTRACTS.validateRequest(MARKETING, action, VERSION, request);
+        payload.set("command", command.deepCopy());
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply));
+        payload.put("state", "INTERNAL_DEIDENTIFICATION_CHANGES_REQUESTED")
+                .put("decisionId", "mgf-66666666-6666-4666-8666-666666666666");
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply);
+        ((ObjectNode) payload.path("command")).put("reason", "FACE_OR_CONTACT");
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply));
     }
 

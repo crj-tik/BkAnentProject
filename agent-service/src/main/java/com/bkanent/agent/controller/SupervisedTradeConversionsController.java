@@ -36,6 +36,9 @@ public final class SupervisedTradeConversionsController {
     private static final String WRITE = "marketing.draft.write.own";
     private static final String REVIEW = "marketing.draft.review.own";
     private static final String LISTING = "listing.read";
+    private static final java.util.Set<String> GROUP_RETURN_REASONS = java.util.Set.of("ADDRESS_OR_LOCATION", "FACE_OR_CONTACT",
+            "DOCUMENT_OR_TRANSACTION_DETAIL", "COMBINED_IDENTIFICATION_RISK", "USAGE_EVIDENCE_MISSING",
+            "SALE_OR_APPOINTMENT_CLAIM");
     private final SupervisedDraftCoordinator drafts;
     private final AgentExecutionBindingCoordinator execution;
     private final SupervisorSessionOwnershipService ownership;
@@ -222,7 +225,14 @@ public final class SupervisedTradeConversionsController {
         return handleReviewCommand(request, runId, raw, ReviewCommand.CONFIRM_IMAGE);
     }
 
-    private enum ReviewCommand { SUBMIT_TEXT, SUBMIT_IMAGE, SUBMIT_GROUP, DECIDE_TEXT, RETURN_IMAGE, CONFIRM_IMAGE }
+    @PostMapping(value = "/agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/decide-image-group-review",
+            consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<JsonNode>> decideImageGroupReview(HttpServletRequest request,
+            @PathVariable(name = "runId") String runId, @RequestBody byte[] raw) throws IOException {
+        return handleReviewCommand(request, runId, raw, ReviewCommand.DECIDE_GROUP);
+    }
+
+    private enum ReviewCommand { SUBMIT_TEXT, SUBMIT_IMAGE, SUBMIT_GROUP, DECIDE_TEXT, RETURN_IMAGE, CONFIRM_IMAGE, DECIDE_GROUP }
 
     private ResponseEntity<ApiResponse<JsonNode>> handleReviewCommand(HttpServletRequest request, String runId, byte[] raw,
                                                                     ReviewCommand mode) throws IOException {
@@ -232,7 +242,8 @@ public final class SupervisedTradeConversionsController {
         boolean returnImage = mode == ReviewCommand.RETURN_IMAGE;
         boolean confirmImage = mode == ReviewCommand.CONFIRM_IMAGE;
         boolean imageDecision = returnImage || confirmImage;
-        boolean review = decide || imageDecision;
+        boolean groupDecision = mode == ReviewCommand.DECIDE_GROUP;
+        boolean review = decide || imageDecision || groupDecision;
         var entry = AgentAuthorizationScope.fromRequest(request);
         String actor = entry.requireActor(null);
         SupervisedDraftHttp.id(runId);
@@ -240,7 +251,7 @@ public final class SupervisedTradeConversionsController {
         String confirmation = review ? "confirmDecision" : "confirmSubmit";
         if (input == null || !input.isObject()
                 || input.size() != 5 + (image ? 1 : group ? 2 : 0) + (input.has("sourceRequestId") ? 1 : 0)
-                        + (decide ? 2 + (input.has("reason") ? 1 : 0) : imageDecision ? 3 : 0)
+                        + (decide ? 2 + (input.has("reason") ? 1 : 0) : imageDecision ? 3 : groupDecision ? 6 : 0)
                 || !input.path("requestId").isTextual() || !input.path("draftId").isTextual()
                 || !input.path("draftId").textValue().matches("mtd-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
                 || !input.path("revision").isIntegralNumber() || !input.path("revision").canConvertToLong()
@@ -254,9 +265,8 @@ public final class SupervisedTradeConversionsController {
                             || !input.path("humanReviewedDeidentification").booleanValue()))
                 || input.has("sourceRequestId") && !input.path("sourceRequestId").isTextual()
                 || image && !validImage(input.path("image"))
-                || group && (!input.path("groupId").isTextual()
-                    || !input.path("groupId").textValue().matches("mtg-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
-                    || !input.path("groupHash").isTextual() || !input.path("groupHash").textValue().matches("[a-f0-9]{64}"))) {
+                || (group || groupDecision) && !validGroup(input)
+                || groupDecision && !validGroupDecision(input)) {
             throw new IllegalArgumentException("Invalid trade review command");
         }
         String requestId = SupervisedDraftHttp.id(input.path("requestId").textValue());
@@ -318,6 +328,32 @@ public final class SupervisedTradeConversionsController {
             decision.set("draft", command.path("draft"));
             return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(decision));
         }
+        if (groupDecision) {
+            command.putObject("group").put("groupId", input.path("groupId").textValue())
+                    .put("groupHash", input.path("groupHash").textValue())
+                    .put("submissionId", input.path("submissionId").textValue())
+                    .set("previewSha256", input.path("previewSha256"));
+            command.put("decision", input.path("decision").textValue()).set("confirmDecision", input.path("confirmDecision"));
+            String evidence = input.has("reason") ? "reason" : "humanReviewedDeidentification";
+            command.set(evidence, input.path(evidence));
+            var binding = command.deepCopy().put("type", "DECIDE_TRADE_CONVERSION_IMAGE_GROUP_REVIEW");
+            execution.bindSupervisedTradeDecision(actor, "trade-group-decision-" + UUID.randomUUID(), origin.sessionId(), requestId, binding);
+            var result = transport.decideTradeConversionGroup(command);
+            if (!origin.equals(drafts.tradeConversionOrigin(actor, runId, source))) {
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            }
+            ownership.assertOwned(origin.sessionId(), actor);
+            entry.session().requirePermission(REVIEW);
+            entry.session().requirePermission(WRITE);
+            entry.session().requirePermission(LISTING);
+            // 仅返回站内决定回执；查询、内部确认和退回都不能越过独立终审。
+            var view = mapper.createObjectNode().put("originalRunId", runId).put("state", result.path("state").textValue())
+                    .put("decisionId", result.path("decisionId").textValue()).put("publishable", false);
+            if (input.has("reason")) view.set("reason", input.path("reason"));
+            view.set("draft", command.path("draft"));
+            view.set("group", command.path("group"));
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(view));
+        }
         if (group) {
             // 原任务发出的命令只绑定用户明确确认的冻结组；不接客户端来源或授权。
             command.putObject("group").put("groupId", input.path("groupId").textValue())
@@ -350,6 +386,28 @@ public final class SupervisedTradeConversionsController {
         view.put(receiptField, result.path(receiptField).textValue());
         view.set("draft", command.path("draft"));
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(view));
+    }
+
+    private static boolean validGroup(JsonNode input) {
+        return input.path("groupId").isTextual()
+                && input.path("groupId").textValue().matches("mtg-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+                && input.path("groupHash").isTextual() && input.path("groupHash").textValue().matches("[a-f0-9]{64}");
+    }
+
+    private static boolean validGroupDecision(JsonNode input) {
+        var hashes = input.path("previewSha256");
+        if (!input.path("submissionId").isTextual()
+                || !input.path("submissionId").textValue().matches("mgs-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+                || !hashes.isArray() || hashes.size() != 2) return false;
+        for (var hash : hashes) if (!hash.isTextual() || !hash.textValue().matches("[a-f0-9]{64}")) return false;
+        String decision = input.path("decision").asText("");
+        return switch (decision) {
+            case "CONFIRM_INTERNAL" -> !input.has("reason") && input.path("humanReviewedDeidentification").isBoolean()
+                    && input.path("humanReviewedDeidentification").booleanValue();
+            case "REQUEST_CHANGES" -> !input.has("humanReviewedDeidentification") && input.path("reason").isTextual()
+                    && GROUP_RETURN_REASONS.contains(input.path("reason").textValue());
+            default -> false;
+        };
     }
 
     private static boolean validDecision(JsonNode input) {

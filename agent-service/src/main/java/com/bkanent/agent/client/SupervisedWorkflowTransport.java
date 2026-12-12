@@ -50,6 +50,7 @@ public class SupervisedWorkflowTransport {
     private static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
     private static final String TRADE_CONVERSION_IMAGE_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image";
     private static final String TRADE_CONVERSION_GROUP_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image-group";
+    private static final String TRADE_CONVERSION_GROUP_DECIDE = "marketing.trade-draft.sale-conversion.decide-image-group";
     private static final String TRADE_IMAGE_CONFIRM = "marketing.trade-draft.sale-conversion.confirm-image";
     private static final String TRADE_IMAGE_RETURN = "marketing.trade-draft.sale-conversion.return-image";
     private static final String TRADE_CONVERSION_DECIDE = "marketing.trade-draft.sale-conversion.decide";
@@ -254,6 +255,10 @@ public class SupervisedWorkflowTransport {
         return exchangeTradeReview(TRADE_IMAGE_CONFIRM, command);
     }
 
+    public JsonNode decideTradeConversionGroup(JsonNode command) {
+        return exchangeTradeReview(TRADE_CONVERSION_GROUP_DECIDE, command);
+    }
+
     private JsonNode exchangeTradeReview(String action, JsonNode request) {
         var entry = AgentAuthorizationScope.current();
         if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
@@ -445,7 +450,8 @@ public class SupervisedWorkflowTransport {
     }
 
     private static boolean isTradeReviewDecision(String action) {
-        return TRADE_CONVERSION_DECIDE.equals(action) || TRADE_IMAGE_RETURN.equals(action) || TRADE_IMAGE_CONFIRM.equals(action);
+        return TRADE_CONVERSION_DECIDE.equals(action) || TRADE_IMAGE_RETURN.equals(action) || TRADE_IMAGE_CONFIRM.equals(action)
+                || TRADE_CONVERSION_GROUP_DECIDE.equals(action);
     }
 
     private static boolean isTradeReviewRead(String action) {

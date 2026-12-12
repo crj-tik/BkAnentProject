@@ -3536,3 +3536,11 @@
 **原因**：同房源或同一个经办人不能替代确切的原工作来源。工作入口的请求键按原运行隔离，且不允许直连输入伪装为工作重放；同稿同修订的文案、单图、双图仍互斥。旧稿精确回执保留，但换键不能再提交旧稿。
 
 **位置**：`SupervisedTradeConversionsController#submitImageGroupReview`、`TradeMarketingImageCandidateService#submitWorkflowConversionGroup`。关联 LR-374、LR-386、营销 3.1。
+
+## LR-388 原任务双图办理与直连共用一份内部决定
+
+**结论**：本人从原任务明确确认整组已核实去识别，或按结构化原因退回。对原来源、当前草稿、准确提交、双图定序和本人审核权限一并核对；过户事实从 Listing 在事务外复核，返回后持原稿头锁再次查本地。两种入口读写同一双图决定占位，只有确认或退回之一能成立。
+
+**原因**：可见待办不等于审核，内部审核也不等于终审、使用许可或发布授权。精确重放只回同一组和同一原因的原决定；换序、改理由、同房异工作和旧稿新键不能改写原决定或创建新批准。
+
+**位置**：`SupervisedTradeConversionsController#decideImageGroupReview`、`TradeMarketingImageCandidateService#decideGroup`、`WorkflowContractRegistry` 的组决定关联校验。关联 LR-377、LR-386/387、营销 3.1。

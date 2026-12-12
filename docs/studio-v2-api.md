@@ -289,6 +289,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 原任务直接送审入口：`POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/submit-image-group-review`，接受 `{requestId,sourceRequestId?,draftId,revision,contentDigest,groupId,groupHash,confirmSubmit:true}`。服务端从本人原工作解析原在售稿和修订，不能自行指定来源或附图。Marketing 用同一原双图账本重核确切已冻结组和本次过户依据，成功只回原 `submissionId`、版本引用及 `SUBMITTED_AWAITING_REVIEW_ROUTING`、`publishable:false`。精确重放回原号，历史回执不恢复待办；另一工作、旧稿新请求或错组不产生待办。旧双图直连入口保留，不是第二份账本。
 
+原任务内部办理入口：`POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/decide-image-group-review`。命令还需准确 `submissionId`、两项按原顺序的 `previewSha256`、`confirmDecision:true`。操作 `CONFIRM_INTERNAL` 要求 `humanReviewedDeidentification:true`，不收理由；`REQUEST_CHANGES` 要求领域枚举理由，不收已去识别声明。只允许具备本人审核、草稿写及房源读权的原经办人办理同源稿。精确重放回原决定；改理由、换组、反序及同时确认和退回均拒绝。办理后从待办退出，回执 `publishable:false`，不走终审或发布。
+
+
 ## Studio 在售营销发布：首版 MQ 响应
 
 `POST /agent/supervisor/marketing-publication-runs/{runId}/commands` 确认、`GET /agent/supervisor/marketing-publication-runs/{runId}` 查询同一任务。外层 HTTP 200 / `success:true` 表示任务视图读取成功，不能直接当作入队。前端按 `data.status` 判定：

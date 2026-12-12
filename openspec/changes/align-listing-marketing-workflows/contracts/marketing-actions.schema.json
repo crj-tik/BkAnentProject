@@ -44,6 +44,11 @@
       "request": { "$ref": "#/$defs/TradeConversionDecisionCommand" },
       "result": { "$ref": "#/$defs/TradeConversionDecisionResult" }
     },
+    "marketing.trade-draft.sale-conversion.decide-image-group": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeConversionGroupDecisionCommand" },
+      "result": { "$ref": "#/$defs/TradeConversionGroupDecisionResult" }
+    },
     "marketing.trade-draft.sale-conversion.submit-image-group": {
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/TradeConversionGroupSubmitCommand" },
@@ -406,6 +411,45 @@
         "state": { "const": "IMAGE_REVIEW_SUBMITTED" },
         "packetId": { "$ref": "#/$defs/TradeDraftReviewPacketId" }
       }
+    },
+    "TradeConversionGroupDecisionCommand": {
+      "type": "object", "additionalProperties": false,
+      "required": ["originalRunId", "requestId", "origin", "draft", "group", "decision", "confirmDecision"],
+      "properties": {
+        "originalRunId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "requestId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "origin": { "$ref": "#/$defs/TradeSaleOrigin" },
+        "draft": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+        "decision": { "enum": ["CONFIRM_INTERNAL", "REQUEST_CHANGES"] },
+        "confirmDecision": { "const": true },
+        "humanReviewedDeidentification": { "const": true },
+        "reason": { "enum": ["ADDRESS_OR_LOCATION", "FACE_OR_CONTACT", "DOCUMENT_OR_TRANSACTION_DETAIL",
+          "COMBINED_IDENTIFICATION_RISK", "USAGE_EVIDENCE_MISSING", "SALE_OR_APPOINTMENT_CLAIM"] },
+        "group": {
+          "type": "object", "additionalProperties": false, "required": ["groupId", "groupHash", "submissionId", "previewSha256"],
+          "properties": {
+            "groupId": { "type": "string", "pattern": "^mtg-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+            "groupHash": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/contentDigest" },
+            "submissionId": { "type": "string", "pattern": "^mgs-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+            "previewSha256": { "type": "array", "minItems": 2, "maxItems": 2,
+              "items": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/contentDigest" } }
+          }
+        }
+      },
+      "if": { "properties": { "decision": { "const": "CONFIRM_INTERNAL" } } },
+      "then": { "required": ["humanReviewedDeidentification"], "not": { "required": ["reason"] } },
+      "else": { "required": ["reason"], "not": { "required": ["humanReviewedDeidentification"] } }
+    },
+    "TradeConversionGroupDecisionResult": {
+      "type": "object", "additionalProperties": false, "required": ["command", "state", "decisionId"],
+      "properties": {
+        "command": { "$ref": "#/$defs/TradeConversionGroupDecisionCommand" },
+        "state": { "enum": ["INTERNAL_DEIDENTIFICATION_CONFIRMED", "INTERNAL_DEIDENTIFICATION_CHANGES_REQUESTED"] },
+        "decisionId": { "type": "string", "pattern": "^mg[cf]-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" }
+      },
+      "if": { "properties": { "command": { "properties": { "decision": { "const": "CONFIRM_INTERNAL" } } } } },
+      "then": { "properties": { "state": { "const": "INTERNAL_DEIDENTIFICATION_CONFIRMED" }, "decisionId": { "pattern": "^mgc-" } } },
+      "else": { "properties": { "state": { "const": "INTERNAL_DEIDENTIFICATION_CHANGES_REQUESTED" }, "decisionId": { "pattern": "^mgf-" } } }
     },
     "TradeConversionGroupSubmitCommand": {
       "type": "object", "additionalProperties": false,

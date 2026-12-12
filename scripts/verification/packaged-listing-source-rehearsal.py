@@ -185,6 +185,7 @@ print("REAL_LISTING_FOR_SALE_SOURCE_OK", ident, "row_versions=0/1/2", "old=" + o
 
 sale_origin = save(request, owner, foreign, new["listingRef"], sys.argv[10]) if live_sale else None
 group_submit_from_work = os.getenv("BK_CASE_SUPERVISOR_GROUP_SUBMIT_PROBE") == "1"
+group_decide_from_work = os.getenv("BK_CASE_SUPERVISOR_GROUP_DECIDE_PROBE") == "1"
 alternate_run = "packaged-other-work-same-house"
 if group_submit_from_work:
     # 构造真实的同房、同经办人、不同工作，不能用它的签名借原稿送审。
@@ -738,11 +739,46 @@ if len(sys.argv) > 6:
         request("POST", internal_path, {**internal_command, "previewSha256": list(reversed(ready["previewSha256"]))}, owner, 409)
         request("POST", internal_path, internal_command, rights, 403)
         request("POST", internal_path, internal_command, foreign, 403)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            one = pool.submit(request, "POST", internal_path, internal_command, owner)
-            two = pool.submit(request, "POST", internal_path, internal_command, owner)
-            group_confirmation = one.result()
-            assert group_confirmation == two.result()
+        if group_decide_from_work:
+            decide_group = conversion_list + "/decide-image-group-review"
+            confirmed_command = {**internal_command, "groupId": submitted_group["groupId"], "draftId": draft["draftId"],
+                                 "decision": "CONFIRM_INTERNAL", "confirmDecision": True}
+            opposite_confirmation = {**{k: v for k, v in confirmed_command.items() if k != "humanReviewedDeidentification"},
+                                     "decision": "REQUEST_CHANGES", "reason": "FACE_OR_CONTACT"}
+            for bad in ({**confirmed_command, "confirmDecision": "true"},
+                        {**confirmed_command, "humanReviewedDeidentification": False},
+                        {**confirmed_command, "reason": "FACE_OR_CONTACT"},
+                        {**confirmed_command, "publishable": True},
+                        {**opposite_confirmation, "reason": "其他未受支持的原因"}):
+                request("POST", decide_group, bad, owner, 400)
+            request("POST", decide_group, {**confirmed_command, "previewSha256": list(reversed(ready["previewSha256"]))},
+                    owner, 409)
+            request("POST", decide_group, {**confirmed_command, "submissionId": "mgs-00000000-0000-4000-a000-000000000001"},
+                    owner, 409)
+            request("POST", decide_group.replace(run, alternate_run), confirmed_command, owner, 403)
+            request("POST", decide_group, confirmed_command, rights, (403, 404))
+            request("POST", decide_group, confirmed_command, foreign, (403, 404))
+            assert request("GET", internal_path, token=owner)["state"] == "NO_INTERNAL_CONFIRMATION"
+            supervisor_group_pending(expected_task)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                one = pool.submit(request, "POST", decide_group, confirmed_command, owner)
+                two = pool.submit(request, "POST", decide_group, confirmed_command, owner)
+                confirmation_result = one.result()
+                assert confirmation_result == two.result()
+            assert set(confirmation_result) == {"originalRunId", "state", "decisionId", "publishable", "draft", "group"}
+            assert confirmation_result["originalRunId"] == run and confirmation_result["publishable"] is False
+            group_confirmation = request("GET", internal_path, token=owner)["receipt"]
+            assert confirmation_result["decisionId"] == group_confirmation["confirmationId"]
+            assert confirmation_result["state"] == group_confirmation["status"]
+            request("POST", decide_group, opposite_confirmation, owner, 409)
+            request("POST", decide_group, {**opposite_confirmation, "requestId": "cannot-return-after-work-confirm"}, owner, 409)
+            print("PACKAGED_SUPERVISOR_GROUP_CONFIRMATION_SAME_LEDGER_OK", flush=True)
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                one = pool.submit(request, "POST", internal_path, internal_command, owner)
+                two = pool.submit(request, "POST", internal_path, internal_command, owner)
+                group_confirmation = one.result()
+                assert group_confirmation == two.result()
         assert group_confirmation["status"] == "INTERNAL_DEIDENTIFICATION_CONFIRMED"
         assert group_confirmation["previewSha256"] == ready["previewSha256"] and group_confirmation["publishable"] is False
         assert request("GET", internal_path, token=owner)["receipt"] == group_confirmation
@@ -984,14 +1020,43 @@ if len(sys.argv) > 6:
         findings_path = return_base + "/findings"
         request("POST", findings_path, {**finding, "confirmReturn": "true"}, owner, 400)
         request("POST", findings_path, {**finding, "previewSha256": list(reversed(return_hashes))}, owner, 409)
-        request("POST", findings_path, {**finding, "requestId": internal_command["requestId"]}, owner, 409)
+        if not group_decide_from_work:
+            request("POST", findings_path, {**finding, "requestId": internal_command["requestId"]}, owner, 409)
         request("POST", findings_path, finding, foreign, 403)
         request("POST", findings_path, finding, rights, 403)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            one = pool.submit(request, "POST", findings_path, finding, owner)
-            two = pool.submit(request, "POST", findings_path, finding, owner)
-            group_finding = one.result()
-            assert group_finding == two.result()
+        if group_decide_from_work:
+            return_command = {**{k: v for k, v in finding.items() if k != "confirmReturn"},
+                              "groupId": return_group["groupId"], "draftId": correction["draftId"],
+                              "decision": "REQUEST_CHANGES", "confirmDecision": True}
+            return_task = [{"kind": "IMAGE_GROUP_DEIDENTIFICATION_REVIEW",
+                            **{key: return_submission[key] for key in ("submissionId", "groupId", "groupHash")}}]
+            assert supervisor_group_pending(return_task)["revision"] == correction["revision"]
+            # 同一个原任务决定键不得改组、改稿或改动作。
+            request("POST", decide_group, {**return_command, "requestId": confirmed_command["requestId"]}, owner, 409)
+            no_reason = {k: v for k, v in return_command.items() if k != "reason"}
+            request("POST", decide_group, no_reason, owner, 400)
+            request("POST", decide_group, {**return_command, "groupHash": "0" * 64}, owner, 409)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                one = pool.submit(request, "POST", decide_group, return_command, owner)
+                two = pool.submit(request, "POST", decide_group, return_command, owner)
+                returned_result = one.result()
+                assert returned_result == two.result()
+            group_finding = request("GET", findings_path, token=owner)["receipt"]
+            assert set(returned_result) == {"originalRunId", "state", "decisionId", "publishable", "draft", "group", "reason"}
+            assert returned_result["decisionId"] == group_finding["findingId"]
+            assert returned_result["reason"] == finding["reason"] and returned_result["publishable"] is False
+            assert returned_result["state"] == group_finding["status"]
+            request("POST", decide_group, {**return_command, "reason": "FACE_OR_CONTACT"}, owner, 409)
+            request("POST", decide_group, {**no_reason, "decision": "CONFIRM_INTERNAL",
+                "humanReviewedDeidentification": True}, owner, 409)
+            supervisor_group_pending([])
+            print("PACKAGED_SUPERVISOR_GROUP_RETURN_SAME_LEDGER_OK", flush=True)
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                one = pool.submit(request, "POST", findings_path, finding, owner)
+                two = pool.submit(request, "POST", findings_path, finding, owner)
+                group_finding = one.result()
+                assert group_finding == two.result()
         assert group_finding["status"] == "INTERNAL_DEIDENTIFICATION_CHANGES_REQUESTED"
         assert group_finding["previewSha256"] == return_hashes and group_finding["publishable"] is False
         assert request("GET", findings_path, token=owner)["receipt"] == group_finding
@@ -1005,7 +1070,13 @@ if len(sys.argv) > 6:
         assert after_return["revision"] == 3
         history = request("GET", findings_path, token=owner)
         assert history["state"] == "HISTORICAL_INTERNAL_FINDING" and history["receipt"] == group_finding
-        assert request("POST", findings_path, finding, owner) == group_finding
+        if group_decide_from_work:
+            assert request("POST", decide_group, confirmed_command, owner) == confirmation_result
+            assert request("POST", decide_group, return_command, owner) == returned_result
+            request("POST", decide_group, {**return_command, "requestId": "cannot-decide-old-draft"}, owner, 409)
+            print("PACKAGED_SUPERVISOR_GROUP_DECISION_HISTORY_ONLY_OK", flush=True)
+        else:
+            assert request("POST", findings_path, finding, owner) == group_finding
         assert not request("GET", current_tasks, token=owner)
         if group_pending:
             assert supervisor_group_pending([])["revision"] == after_return["revision"]

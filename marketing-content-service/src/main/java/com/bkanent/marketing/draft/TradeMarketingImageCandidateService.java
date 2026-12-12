@@ -309,79 +309,101 @@ public class TradeMarketingImageCandidateService {
 
     public GroupConfirmationReceipt confirmImageGroupInternally(String id, String groupId, GroupConfirmationRequest command) {
         long actor = TradeMarketingImageFindingService.reviewer();
-        if (command == null || !command.humanReviewedDeidentification() || command.revision() < 1
-                || !matches(command.requestId(), "[A-Za-z0-9._:-]{1,96}")
-                || !matches(command.submissionId(), "mgs-" + UUID_PATTERN)
-                || !matches(command.contentDigest(), "[a-f0-9]{64}") || !matches(command.groupHash(), "[a-f0-9]{64}")
-                || command.previewSha256() == null || command.previewSha256().size() != 2
-                || command.previewSha256().stream().anyMatch(hash -> !matches(hash, "[a-f0-9]{64}"))) throw invalid();
-
-        var group = ownedImageGroup(id, groupId).receipt();
-        var submitted = groupSubmissions.byGroup(actor, id, groupId);
-        checkGroupDecisionEvidence(group, submitted, command.submissionId(), command.revision(),
-                command.contentDigest(), command.groupHash(), command.previewSha256());
-        var prior = groupSubmissions.confirmationByRequest(actor, command.requestId());
-        if (prior != null) return checkedGroupConfirmation(actor, group, submitted, prior);
-        if (groupSubmissions.decisionByRequest(actor, command.requestId()) != null) throw conflict();
-        try {
-            var source = previewCandidate(read(id, group.images().get(0).candidateId()));
-            drafts.checkCandidate(source);
-            return Objects.requireNonNull(tx.execute(status -> {
-                lockOwnerHead(id, actor);
-                var replay = groupSubmissions.confirmationByRequest(actor, command.requestId());
-                if (replay != null) return checkedGroupConfirmation(actor, group, submitted, replay);
-                validateCurrentReviewTarget(actor, group, submitted, source);
-                // 只在明确确认且当次完整证据仍可复核时留回执，不触发终审或外部动作。
-                var result = groupSubmissions.insertConfirmation(actor, command.requestId(), submitted, command.previewSha256());
-                ensureGroupReviewer(actor);
-                return result;
-            }));
-        } catch (AuthzException | RagException | DuplicateKeyException failure) {
-            var committed = groupSubmissions.confirmationByRequest(actor, command.requestId());
-            if (committed != null) return checkedGroupConfirmation(actor, group, submitted, committed);
-            if (failure instanceof DuplicateKeyException) throw conflict();
-            throw failure;
-        }
+        if (command == null || !command.humanReviewedDeidentification()
+                || !matches(command.requestId(), "[A-Za-z0-9._:-]{1,96}")) throw invalid();
+        return decideGroup(id, groupId, command.requestId(), command.submissionId(), command.revision(),
+                command.contentDigest(), command.groupHash(), command.previewSha256(), null, actor,
+                () -> ensureGroupReviewer(actor), drafts::checkCandidate, null).confirmation();
     }
 
     public GroupFindingReceipt returnImageGroupInternally(String id, String groupId, GroupFindingRequest command) {
         long actor = TradeMarketingImageFindingService.reviewer();
-        if (command == null || !command.confirmReturn() || command.reason() == null || command.revision() < 1
-                || !matches(command.requestId(), "[A-Za-z0-9._:-]{1,96}")
-                || !matches(command.submissionId(), "mgs-" + UUID_PATTERN)
-                || !matches(command.contentDigest(), "[a-f0-9]{64}") || !matches(command.groupHash(), "[a-f0-9]{64}")
-                || command.previewSha256() == null || command.previewSha256().size() != 2
-                || command.previewSha256().stream().anyMatch(hash -> !matches(hash, "[a-f0-9]{64}"))) throw invalid();
+        if (command == null || !command.confirmReturn() || command.reason() == null
+                || !matches(command.requestId(), "[A-Za-z0-9._:-]{1,96}")) throw invalid();
+        return decideGroup(id, groupId, command.requestId(), command.submissionId(), command.revision(),
+                command.contentDigest(), command.groupHash(), command.previewSha256(), command.reason(), actor,
+                () -> ensureGroupReviewer(actor), drafts::checkCandidate, null).finding();
+    }
 
-        var group = ownedImageGroup(id, groupId).receipt();
+    GroupInternalDecision decideWorkflowConversionGroup(String id, String groupId, String requestId, String submissionId,
+            long revision, String contentDigest, String groupHash, List<String> previews,
+            TradeMarketingImageFindingService.FindingReason reason, String originalRun,
+            TradeMarketingDraftService.SaleOrigin origin, com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {
+        if (!TradeMarketingDraftService.validSaleOrigin(origin) || !matches(requestId, "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+                || !matches(originalRun, "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) throw invalid();
+        long actor = Long.parseLong(lease.authorizationContext().actorId());
+        // 确认与退回共享工作键，且不能从直连入口伪装成原任务重放。
+        String key = "supervised-group-decision|" + token(String.join("\n", "trade-group-decision:v1", originalRun, requestId));
+        return decideGroup(id, groupId, key, submissionId, revision, contentDigest, groupHash, previews, reason, actor,
+                () -> TradeMarketingDraftService.authorizeWorkflowDecision(lease),
+                source -> drafts.checkWorkflowTradeDecision(source, lease), origin);
+    }
+
+    private GroupInternalDecision decideGroup(String id, String groupId, String key, String submissionId, long revision,
+            String contentDigest, String groupHash, List<String> previews, TradeMarketingImageFindingService.FindingReason reason,
+            long actor, Runnable authorize, java.util.function.Consumer<ListingMarketingCandidateCheckInput> check,
+            TradeMarketingDraftService.SaleOrigin origin) {
+        authorize.run();
+        if (revision < 1 || !matches(submissionId, "mgs-" + UUID_PATTERN) || !matches(contentDigest, "[a-f0-9]{64}")
+                || !matches(groupHash, "[a-f0-9]{64}") || previews == null || previews.size() != 2
+                || previews.stream().anyMatch(hash -> !matches(hash, "[a-f0-9]{64}"))) throw invalid();
+        if (origin != null) drafts.requireConversionOrigin(id, actor, origin);
+        var group = ownedImageGroup(id, groupId, actor, authorize).receipt();
         var submitted = groupSubmissions.byGroup(actor, id, groupId);
-        checkGroupDecisionEvidence(group, submitted, command.submissionId(), command.revision(),
-                command.contentDigest(), command.groupHash(), command.previewSha256());
-        var prior = groupSubmissions.decisionByRequest(actor, command.requestId());
-        if (prior != null) return groupFindingReplay(actor, group, submitted, command.reason(), prior);
-        if (groupSubmissions.confirmationByRequest(actor, command.requestId()) != null) throw conflict();
+        checkGroupDecisionEvidence(group, submitted, submissionId, revision, contentDigest, groupHash, previews, authorize);
+        var prior = groupDecisionReplay(actor, key, group, submitted, reason, authorize);
+        if (prior != null) return prior;
 
         try {
-            var source = previewCandidate(read(id, group.images().get(0).candidateId()));
-            drafts.checkCandidate(source);
+            var source = previewCandidate(read(id, group.images().get(0).candidateId(), actor, authorize), actor, authorize);
+            // 先在事务外核验过户来源，再锁原稿，重查授权、双图和待办状态。
+            check.accept(source);
             return Objects.requireNonNull(tx.execute(status -> {
-                lockOwnerHead(id, actor);
-                var replay = groupSubmissions.decisionByRequest(actor, command.requestId());
-                if (replay != null) return groupFindingReplay(actor, group, submitted, command.reason(), replay);
-                if (groupSubmissions.confirmationByRequest(actor, command.requestId()) != null) throw conflict();
-                validateCurrentReviewTarget(actor, group, submitted, source);
-                // 人工决定占位后不改原组、稿件或授权；更正只能另存并重新送审。
-                var saved = groupSubmissions.insertReturn(actor, command.requestId(), submitted.submissionId(),
-                        command.reason().name());
-                return groupFindingReplay(actor, group, submitted, command.reason(), saved);
+                lockOwnerHead(id, actor, authorize);
+                if (origin != null) drafts.requireConversionOrigin(id, actor, origin);
+                var replay = groupDecisionReplay(actor, key, group, submitted, reason, authorize);
+                if (replay != null) return replay;
+                validateCurrentReviewTarget(actor, group, submitted, source, authorize);
+                // 两个动作共用一个决定占位，只能留下其一，不变动任何用权或外部状态。
+                if (reason != null) {
+                    var saved = groupSubmissions.insertReturn(actor, key, submitted.submissionId(), reason.name());
+                    return new GroupInternalDecision(null, groupFindingReplay(group, submitted, reason, saved, authorize));
+                }
+                var confirmed = groupSubmissions.insertConfirmation(actor, key, submitted, previews);
+                authorize.run();
+                return new GroupInternalDecision(confirmed, null);
             }));
         } catch (AuthzException | RagException | DuplicateKeyException failure) {
-            var committed = groupSubmissions.decisionByRequest(actor, command.requestId());
-            if (committed != null) return groupFindingReplay(actor, group, submitted, command.reason(), committed);
+            authorize.run();
+            if (origin != null) drafts.requireConversionOrigin(id, actor, origin);
+            var committed = groupDecisionReplay(actor, key, group, submitted, reason, authorize);
+            if (committed != null) return committed;
             if (failure instanceof DuplicateKeyException) throw conflict();
             throw failure;
         }
     }
+
+    private GroupInternalDecision groupDecisionReplay(long actor, String key, GroupReceipt group,
+            GroupSubmissionReceipt submitted, TradeMarketingImageFindingService.FindingReason reason,
+            Runnable authorize) {
+        authorize.run();
+        if (reason == null) {
+            var confirmation = groupSubmissions.confirmationByRequest(actor, key);
+            if (confirmation != null) {
+                return new GroupInternalDecision(checkedGroupConfirmation(group, submitted, confirmation, authorize), null);
+            }
+            if (groupSubmissions.decisionByRequest(actor, key) != null) throw conflict();
+        } else {
+            var finding = groupSubmissions.decisionByRequest(actor, key);
+            if (finding != null) {
+                return new GroupInternalDecision(null, groupFindingReplay(group, submitted, reason, finding, authorize));
+            }
+            if (groupSubmissions.confirmationByRequest(actor, key) != null) throw conflict();
+        }
+        return null;
+    }
+
+    record GroupInternalDecision(GroupConfirmationReceipt confirmation, GroupFindingReceipt finding) { }
 
     public GroupFindingView readImageGroupFinding(String id, String groupId) {
         long actor = TradeMarketingImageFindingService.reviewer();
@@ -397,9 +419,10 @@ public class TradeMarketingImageCandidateService {
                 receipt, false);
     }
 
-    private static GroupFindingReceipt groupFindingReplay(long actor, GroupReceipt group, GroupSubmissionReceipt submitted,
-            TradeMarketingImageFindingService.FindingReason reason, TradeMarketingImageGroupSubmissionLedger.DecisionSlot saved) {
-        ensureGroupReviewer(actor);
+    private static GroupFindingReceipt groupFindingReplay(GroupReceipt group, GroupSubmissionReceipt submitted,
+            TradeMarketingImageFindingService.FindingReason reason, TradeMarketingImageGroupSubmissionLedger.DecisionSlot saved,
+            Runnable authorize) {
+        authorize.run();
         // 同键恢复的是原退回原因及原组，不能替换原因或改成确认。
         if (!saved.returned() || !submitted.submissionId().equals(saved.submissionId())
                 || !reason.name().equals(saved.reason())) throw conflict();
@@ -418,11 +441,11 @@ public class TradeMarketingImageCandidateService {
     }
 
     private static void checkGroupDecisionEvidence(GroupReceipt group, GroupSubmissionReceipt submitted,
-            String submissionId, long revision, String contentDigest, String groupHash, List<String> previewHashes) {
+            String submissionId, long revision, String contentDigest, String groupHash, List<String> previewHashes, Runnable authorize) {
         if (submitted == null || !submitted.submissionId().equals(submissionId)
                 || group.revision() != revision || !group.groupHash().equals(groupHash)
                 || !group.contentDigest().equals(contentDigest) || !groupPreviewHashes(group).equals(previewHashes)) throw conflict();
-        checkedGroupSubmission(group, submitted);
+        checkedGroupSubmission(group, submitted, authorize);
     }
 
     public GroupSourceReceipt verifyImageGroupSource(String id, String groupId, GroupSourceRequest request) {
@@ -525,13 +548,12 @@ public class TradeMarketingImageCandidateService {
         ensureGroupReviewer(actor);
         if (saved == null) return new GroupConfirmationView(groupId, current, "NO_INTERNAL_CONFIRMATION", null, false);
         return new GroupConfirmationView(groupId, current, current ? saved.status() : "HISTORICAL_INTERNAL_CONFIRMATION",
-                checkedGroupConfirmation(actor, group, submitted, saved), false);
+                checkedGroupConfirmation(group, submitted, saved, () -> ensureGroupReviewer(actor)), false);
     }
 
-    private static GroupConfirmationReceipt checkedGroupConfirmation(long actor, GroupReceipt group,
-            GroupSubmissionReceipt submitted, GroupConfirmationReceipt confirmation) {
-        ensureGroupReviewer(actor);
-        checkedGroupSubmission(group, submitted);
+    private static GroupConfirmationReceipt checkedGroupConfirmation(GroupReceipt group, GroupSubmissionReceipt submitted,
+            GroupConfirmationReceipt confirmation, Runnable authorize) {
+        checkedGroupSubmission(group, submitted, authorize);
         if (!submitted.submissionId().equals(confirmation.submissionId()) || !group.groupId().equals(confirmation.groupId())
                 || !group.draftId().equals(confirmation.draftId()) || group.revision() != confirmation.revision()
                 || !group.groupHash().equals(confirmation.groupHash())
@@ -542,23 +564,24 @@ public class TradeMarketingImageCandidateService {
 
     private GroupReviewTask validateCurrentReviewTarget(long actor, GroupReceipt group, GroupSubmissionReceipt submitted,
                                                         ListingMarketingCandidateCheckInput source) {
-        ensureGroupReviewer(actor);
-        if (!group.equals(ownedImageGroup(group.draftId(), group.groupId()).receipt())
+        return validateCurrentReviewTarget(actor, group, submitted, source, () -> ensureGroupReviewer(actor));
+    }
+
+    private GroupReviewTask validateCurrentReviewTarget(long actor, GroupReceipt group, GroupSubmissionReceipt submitted,
+                                                        ListingMarketingCandidateCheckInput source, Runnable authorize) {
+        authorize.run();
+        if (!group.equals(ownedImageGroup(group.draftId(), group.groupId(), actor, authorize).receipt())
                 || !submitted.equals(groupSubmissions.byGroup(actor, group.draftId(), group.groupId()))) throw conflict();
-        validateCurrentGroupImages(group, source, actor);
+        validateCurrentGroupImages(group, source, actor, authorize);
         var current = groupSubmissions.findCurrentReviewTask(actor, group.draftId());
         if (current == null || !submitted.submissionId().equals(current.submissionId())
                 || !group.groupHash().equals(current.groupHash())) throw conflict();
-        ensureGroupReviewer(actor);
+        authorize.run();
         return current;
     }
 
     private static List<String> groupPreviewHashes(GroupReceipt group) {
         return group.images().stream().map(GroupImage::previewSha256).toList();
-    }
-
-    private void validateCurrentGroupImages(GroupReceipt group, ListingMarketingCandidateCheckInput source, long actor) {
-        validateCurrentGroupImages(group, source, actor, () -> TradeMarketingDraftService.ensureActor(actor));
     }
 
     private void validateCurrentGroupImages(GroupReceipt group, ListingMarketingCandidateCheckInput source,

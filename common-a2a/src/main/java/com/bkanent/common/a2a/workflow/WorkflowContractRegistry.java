@@ -35,6 +35,7 @@ public final class WorkflowContractRegistry {
     private static final Key SALE_SHOWCASE_CREATE = new Key("marketing-agent", "marketing.trade-draft.sale-showcase.create", VERSION);
     private static final Key TRADE_CONVERSION_IMAGE_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit-image", VERSION);
     private static final Key TRADE_CONVERSION_GROUP_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit-image-group", VERSION);
+    private static final Key TRADE_CONVERSION_GROUP_DECIDE = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.decide-image-group", VERSION);
     private static final Key TRADE_IMAGE_CONFIRM = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.confirm-image", VERSION);
     private static final Key TRADE_IMAGE_RETURN = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.return-image", VERSION);
     private static final Key TRADE_CONVERSION_DECIDE = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.decide", VERSION);
@@ -226,7 +227,8 @@ public final class WorkflowContractRegistry {
                 }
                 if ((TRADE_CONVERSION_SUBMIT.equals(responseKey) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(responseKey)
                         || TRADE_CONVERSION_DECIDE.equals(responseKey) || TRADE_IMAGE_RETURN.equals(responseKey)
-                        || TRADE_IMAGE_CONFIRM.equals(responseKey) || TRADE_CONVERSION_GROUP_SUBMIT.equals(responseKey))
+                        || TRADE_IMAGE_CONFIRM.equals(responseKey) || TRADE_CONVERSION_GROUP_SUBMIT.equals(responseKey)
+                        || TRADE_CONVERSION_GROUP_DECIDE.equals(responseKey))
                         && "SUCCEEDED".equals(result.path("status").textValue())) {
                     var expected = sentRequestOrResume.path("payload");
                     var received = result.at("/payload/command");
@@ -255,6 +257,12 @@ public final class WorkflowContractRegistry {
                         match(expected, "decision", received, "decision");
                         if (!java.util.Objects.equals(expected.get("reason"), received.get("reason"))) {
                             throw new IllegalArgumentException("Mismatched trade conversion return reason");
+                        }
+                    }
+                    if (TRADE_CONVERSION_GROUP_DECIDE.equals(responseKey)) {
+                        // 顺序也是审核对象；回复不能换组、换顺序、换决定或替换理由。
+                        for (String field : List.of("group", "confirmDecision", "decision", "reason", "humanReviewedDeidentification")) {
+                            match(expected, field, received, field);
                         }
                     }
                     if (TRADE_CONVERSION_GROUP_SUBMIT.equals(responseKey)) {

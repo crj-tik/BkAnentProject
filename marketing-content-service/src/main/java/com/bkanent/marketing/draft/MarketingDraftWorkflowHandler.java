@@ -35,6 +35,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
     static final String TRADE_CONVERSION_IMAGE_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image";
     static final String TRADE_CONVERSION_GROUP_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image-group";
+    static final String TRADE_CONVERSION_GROUP_DECIDE = "marketing.trade-draft.sale-conversion.decide-image-group";
     static final String TRADE_IMAGE_CONFIRM = "marketing.trade-draft.sale-conversion.confirm-image";
     static final String TRADE_IMAGE_RETURN = "marketing.trade-draft.sale-conversion.return-image";
     static final String TRADE_CONVERSION_DECIDE = "marketing.trade-draft.sale-conversion.decide";
@@ -119,7 +120,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             String action = request.path("action").textValue();
             if (SALE_SHOWCASE_CREATE.equals(action)) return createShowcase(request);
             if (TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
-                    || TRADE_CONVERSION_GROUP_SUBMIT.equals(action)
+                    || TRADE_CONVERSION_GROUP_SUBMIT.equals(action) || TRADE_CONVERSION_GROUP_DECIDE.equals(action)
                     || TRADE_CONVERSION_DECIDE.equals(action) || TRADE_IMAGE_RETURN.equals(action) || TRADE_IMAGE_CONFIRM.equals(action)) {
                 return conversionCommand(request, action);
             }
@@ -219,6 +220,21 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
                         command.path("reason").textValue());
                 var receipt = trade.decideWorkflowConversion(draftId, input, originalRunId, exact, lease);
                 payload.put("decisionId", receipt.decisionId());
+            } else if (TRADE_CONVERSION_GROUP_DECIDE.equals(action)) {
+                if (imageCandidates == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                var group = command.path("group");
+                var hashes = java.util.List.of(group.path("previewSha256").get(0).textValue(),
+                        group.path("previewSha256").get(1).textValue());
+                var reason = command.has("reason") ? TradeMarketingImageFindingService.FindingReason.valueOf(
+                        command.path("reason").textValue()) : null;
+                var handled = imageCandidates.decideWorkflowConversionGroup(draftId, group.path("groupId").textValue(),
+                        requestId, group.path("submissionId").textValue(), revision, digest, group.path("groupHash").textValue(),
+                        hashes, reason, originalRunId, exact, lease);
+                if (handled.finding() != null) {
+                    payload.put("state", handled.finding().status()).put("decisionId", handled.finding().findingId());
+                } else {
+                    payload.put("state", handled.confirmation().status()).put("decisionId", handled.confirmation().confirmationId());
+                }
             } else if (TRADE_CONVERSION_GROUP_SUBMIT.equals(action)) {
                 if (imageCandidates == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
                 var frozen = command.path("group");
