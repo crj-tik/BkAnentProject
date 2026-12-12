@@ -1510,11 +1510,11 @@ class TradeMarketingDraftHttpTest {
 
 
         var next = saved(post(body("group-sent-advance", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
-        var historicalQueue = PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT);
+        var historicalQueue = PublicationHandoffCaseLedger.read(jdbc, 42, DEPARTMENT);
         assertEquals(1, historicalQueue.size());
         assertEquals(PublicationHandoffQueueLedger.State.QUEUE_OUTCOME_UNKNOWN, historicalQueue.get(0).state());
         assertEquals(1, historicalQueue.get(0).decisions().get(0).draftRevision());
-        assertEquals(group.path("groupHash").asText(), historicalQueue.get(0).decisions().get(0).groupHash());
+        assertEquals(group.path("groupHash").asText(), historicalQueue.get(0).decisions().get(0).packageHash());
 
         clearInvocations(listings);
         mvc.perform(signed(HttpMethod.POST, read + "/source-proof", sourceProbe.command(), "42", OPS)).andExpect(status().isForbidden());
@@ -1675,6 +1675,34 @@ class TradeMarketingDraftHttpTest {
         try (var signed = caseRightsScope("777", DEPARTMENT)) {
             assertThrows(CampaignDomainException.class, () -> groupRights.inspectCaseGroupParts(7, 1, unchangedTarget));
         }
+
+        // 同一真实稿升级为单图后，同账号旧双图未知仍占用；其他账号、其他稿分别保留。
+        var versionFive = saved(post(body("case-handoff-mode-v5", id, 4, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var singlePacket = freezeForFinding(versionFive, "case-handoff-mode-v5", "42");
+        var primary = approveReplacementCase(singlePacket, "case-handoff-mode-primary", null);
+        var independent = approveReplacementCase(singlePacket, "case-handoff-mode-other-account", null, 8, false);
+        var unrelated = saved(post(body("case-handoff-other-content", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var unrelatedCase = approveReplacementCase(freezeForFinding(unrelated, "case-handoff-other-content", "42"),
+                "case-handoff-other-content", null);
+        var merged = PublicationHandoffCaseLedger.read(jdbc, 42, DEPARTMENT);
+        assertEquals(3, merged.size());
+        var main = merged.stream().filter(row -> row.target().accountId() == 7 && row.target().contentId().equals(id))
+                .findFirst().orElseThrow();
+        assertEquals(historicalQueue.get(0), main);
+        assertTrue(merged.stream().noneMatch(row -> row.decisions().stream()
+                .anyMatch(d -> d.decisionId().equals(primary.send().path("decisionId").asText()))));
+        for (var control : List.of(independent, unrelatedCase)) {
+            var item = merged.stream().filter(row -> row.decisions().stream()
+                    .anyMatch(d -> d.decisionId().equals(control.send().path("decisionId").asText())))
+                    .findFirst().orElseThrow();
+            assertEquals(PublicationHandoffQueueLedger.State.WAITING_RECHECK, item.state());
+            assertEquals(PublicationHandoffCaseLedger.ImageMode.SINGLE, item.decisions().get(0).mode());
+        }
+        mvc.perform(caseSigned(HttpMethod.POST, CASE_MQ, primary.send().toString(), "42", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isConflict());
+        assertEquals(1, count("marketing_publication_delivery_attempt"));
+        if (nativeGroupProbe) System.out.println("HANDOFF_CASE_MODES_MYSQL_SHARED_TARGET_OK");
+
     }
 
     private GroupSourceProbe verifySignedGroupSource(String groupPath, TradeCaseGroupRightSubject.Target target,
@@ -2101,16 +2129,16 @@ class TradeMarketingDraftHttpTest {
 
     private String assertGroupMqUnknown(String preparation, List<TradeMarketingImageCandidateService.GroupImage> images,
                                         String bodyRight) throws Exception {
-        var initial = PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT);
+        var initial = PublicationHandoffCaseLedger.read(jdbc, 42, DEPARTMENT);
         assertEquals(1, initial.size());
         var candidate = initial.get(0);
         assertEquals(PublicationHandoffQueueLedger.State.WAITING_RECHECK, candidate.state());
         assertEquals(7, candidate.target().accountId());
         assertEquals(1, candidate.decisions().size());
         assertEquals(json.readTree(preparation).at("/decisionId").asText(), candidate.decisions().get(0).decisionId());
-        assertEquals(json.readTree(preparation).at("/target/groupHash").asText(), candidate.decisions().get(0).groupHash());
+        assertEquals(json.readTree(preparation).at("/target/groupHash").asText(), candidate.decisions().get(0).packageHash());
         assertEquals(0, count("marketing_publication_delivery_attempt"));
-        var claim = new java.util.concurrent.atomic.AtomicReference<PublicationHandoffCaseGroupLedger.Item>();
+        var claim = new java.util.concurrent.atomic.AtomicReference<PublicationHandoffCaseLedger.Item>();
         var sends = new AtomicInteger();
         var observed = new java.util.concurrent.atomic.AtomicReference<org.apache.rocketmq.common.message.Message>();
         caseProbes.addBean("groupLostAckMq", new RocketMqPublicationQueue(null, null, json, java.time.Clock.systemUTC(),
@@ -2121,7 +2149,7 @@ class TradeMarketingDraftHttpTest {
                     // 真正的发送边界前，占用已提交；独立连接直接查原账读面。
                     var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
                     try {
-                        var live = worker.submit(() -> PublicationHandoffCaseGroupLedger.read(
+                        var live = worker.submit(() -> PublicationHandoffCaseLedger.read(
                                 new JdbcTemplate(database), 42, DEPARTMENT)).get(3, java.util.concurrent.TimeUnit.SECONDS);
                         assertEquals(1, live.size());
                         claim.set(live.get(0));
@@ -2169,15 +2197,15 @@ class TradeMarketingDraftHttpTest {
         var message = observed.get();
         assertEquals("CASE_GROUP_PUBLICATION_REQUESTED", message.getTags());
         assertEquals(original.at("/data/queueMessageKey").asText(), message.getKeys());
-        var unknown = PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT);
+        var unknown = PublicationHandoffCaseLedger.read(jdbc, 42, DEPARTMENT);
         assertEquals(1, unknown.size());
         assertEquals(PublicationHandoffQueueLedger.State.QUEUE_OUTCOME_UNKNOWN, unknown.get(0).state());
         assertEquals(candidate.decisions(), unknown.get(0).decisions());
         assertEquals(claim.get().attempt().receiptId(), unknown.get(0).attempt().receiptId());
         assertEquals(message.getKeys(), unknown.get(0).attempt().messageKey());
         assertEquals(3, unknown.get(0).attempt().version());
-        assertTrue(PublicationHandoffCaseGroupLedger.read(jdbc, 43, DEPARTMENT).isEmpty());
-        assertTrue(PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT + 1).isEmpty());
+        assertTrue(PublicationHandoffCaseLedger.read(jdbc, 43, DEPARTMENT).isEmpty());
+        assertTrue(PublicationHandoffCaseLedger.read(jdbc, 42, DEPARTMENT + 1).isEmpty());
         var recorded = jdbc.queryForObject("SELECT recorded_at FROM marketing_publication_delivery_attempt WHERE attempt_id=?",
                 java.sql.Timestamp.class, message.getKeys());
         var originalLease = jdbc.queryForObject("SELECT lease_expires_at FROM marketing_publication_delivery_attempt WHERE attempt_id=?",
@@ -2187,7 +2215,7 @@ class TradeMarketingDraftHttpTest {
                     lease_expires_at=?,recorded_at=NULL WHERE attempt_id=?
                 """, UUID.randomUUID().toString(), java.sql.Timestamp.from(Instant.now().minusSeconds(5)), message.getKeys());
         try {
-            var expired = PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT).get(0);
+            var expired = PublicationHandoffCaseLedger.read(jdbc, 42, DEPARTMENT).get(0);
             assertEquals(PublicationHandoffQueueLedger.State.QUEUE_OUTCOME_UNKNOWN, expired.state());
             assertEquals(2, expired.attempt().version());
             assertEquals(unknown.get(0).attempt().receiptId(), expired.attempt().receiptId());
@@ -2221,7 +2249,7 @@ class TradeMarketingDraftHttpTest {
         String firstRight = jdbc.queryForObject("SELECT first_image_right_id FROM marketing_trade_image_group_final_approval",
                 String.class);
         jdbc.update("UPDATE marketing_publication_delivery_attempt SET status='ENQUEUED' WHERE attempt_id=?", message.getKeys());
-        assertTrue(PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT).isEmpty());
+        assertTrue(PublicationHandoffCaseLedger.read(jdbc, 42, DEPARTMENT).isEmpty());
 
         jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=?,revoked_by=777 WHERE right_id=?",
                 Instant.now().getEpochSecond(), firstRight);
@@ -3164,16 +3192,22 @@ class TradeMarketingDraftHttpTest {
     }
 
     private CaseApprovalFixture approveReplacementCase(JsonNode packet, String key, CaseApprovalFixture previous) throws Exception {
-        saved(signed(HttpMethod.POST, findingPath(packet) + "/internal-confirmation",
+        return approveReplacementCase(packet, key, previous, 7, true);
+    }
+
+    private CaseApprovalFixture approveReplacementCase(JsonNode packet, String key, CaseApprovalFixture previous,
+                                                       int account, boolean confirm) throws Exception {
+        if (confirm) saved(signed(HttpMethod.POST, findingPath(packet) + "/internal-confirmation",
                 internalInput(key + "-confirm-deidentification", packet), "42", REVIEW_OPS));
+        String path = "/channels/" + account + "/";
         var target = replacementTarget(packet);
         var grant = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", key + "-image")
                 .put("evidenceRef", "synthetic-isolated-" + key)
                 .put("expiresAtEpochSecond", Instant.now().plusSeconds(600).getEpochSecond());
         grant.set("target", target);
-        var image = saved(caseSigned(HttpMethod.POST, CASE_RIGHTS, grant.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
+        var image = saved(caseSigned(HttpMethod.POST, CASE_RIGHTS.replace("/channels/7/", path), grant.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
         var bodyGrant = grant.deepCopy().put("requestId", key + "-body");
-        var body = saved(caseSigned(HttpMethod.POST, CASE_BODY, bodyGrant.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
+        var body = saved(caseSigned(HttpMethod.POST, CASE_BODY.replace("/channels/7/", path), bodyGrant.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
         String imageRight = image.path("rightId").asText();
         String bodyRight = body.path("rightId").asText();
         var finalRequest = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", key + "-final")
@@ -3183,7 +3217,7 @@ class TradeMarketingDraftHttpTest {
             rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("imageRightId", previous.imageRight()), 403);
             rejectCaseFinal(CASE_FINAL, finalRequest.deepCopy().put("bodyRightId", previous.bodyRight()), 403);
         }
-        var approved = saved(caseSigned(HttpMethod.POST, CASE_FINAL, finalRequest.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
+        var approved = saved(caseSigned(HttpMethod.POST, CASE_FINAL.replace("/channels/7/", path), finalRequest.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
         var send = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", key + "-send")
                 .put("decisionId", approved.path("decisionId").asText()).put("confirmFirstSend", true);
         send.set("target", target);
@@ -3524,10 +3558,21 @@ class TradeMarketingDraftHttpTest {
     }
 
     private void checkCaseMqUnknown(com.fasterxml.jackson.databind.node.ObjectNode first, String owner) throws Exception {
+        long actor = Long.parseLong(owner);
+        var waiting = PublicationHandoffCaseLedger.read(jdbc, actor, DEPARTMENT);
+        assertEquals(1, waiting.size());
+        assertEquals(PublicationHandoffQueueLedger.State.WAITING_RECHECK, waiting.get(0).state());
+        assertEquals(PublicationHandoffCaseLedger.ImageMode.SINGLE, waiting.get(0).decisions().get(0).mode());
+        assertEquals(first.path("decisionId").asText(), waiting.get(0).decisions().get(0).decisionId());
         var invocations = new AtomicInteger();
         caseProbes.addBean("unknownCaseMq", new RocketMqPublicationQueue(null, null, json, java.time.Clock.systemUTC(),
                 "bk-marketing-publication-it-case-unknown", (message, timeout) -> {
                     invocations.incrementAndGet();
+                    var active = PublicationHandoffCaseLedger.read(jdbc, actor, DEPARTMENT);
+                    assertEquals(1, active.size());
+                    assertEquals(PublicationHandoffQueueLedger.State.DISPATCH_IN_PROGRESS, active.get(0).state());
+                    assertEquals(waiting.get(0).decisions(), active.get(0).decisions());
+                    assertEquals(message.getKeys(), active.get(0).attempt().messageKey());
                     return null;
                 }));
         caseProbes.addBean("registeredCaseRightsVerifier", registeredCaseRights);
@@ -3544,6 +3589,12 @@ class TradeMarketingDraftHttpTest {
             previous = view;
         }
         casePreparation(CASE_MQ, command.deepCopy().put("requestId", "attempt-to-bypass"), owner, 409);
+        var done = PublicationHandoffCaseLedger.read(jdbc, actor, DEPARTMENT);
+        assertEquals(1, done.size());
+        assertEquals(PublicationHandoffQueueLedger.State.QUEUE_OUTCOME_UNKNOWN, done.get(0).state());
+        assertEquals(previous.at("/data/receiptId").asText(), done.get(0).attempt().receiptId());
+        assertEquals(waiting.get(0).decisions(), done.get(0).decisions());
+        if (nativeGroupProbe) System.out.println("HANDOFF_CASE_SINGLE_MYSQL_TRANSITION_OK");
         var rowsBefore = jdbc.queryForList("SELECT * FROM marketing_publication_delivery_attempt");
         try (var scope = caseInventoryScope(owner, DEPARTMENT)) {
             assertTrue(publicationInventory.unconfirmedCases(7, "", 10).items().isEmpty());

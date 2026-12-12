@@ -4,7 +4,7 @@ import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
-import com.bkanent.marketing.campaign.PublicationHandoffCaseGroupLedger;
+import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Item;
 import java.time.Clock;
@@ -29,8 +29,8 @@ final class MarketingHandoffQueueWork {
         return readScoped(outgoing, (owner, department) -> PublicationHandoffQueueLedger.read(jdbc, owner, department, clock.instant()));
     }
 
-    List<PublicationHandoffCaseGroupLedger.Item> readGroupCases(long outgoing) {
-        return readScoped(outgoing, (owner, department) -> PublicationHandoffCaseGroupLedger.read(jdbc, owner, department));
+    List<PublicationHandoffCaseLedger.Item> readCases(long outgoing) {
+        return readScoped(outgoing, (owner, department) -> PublicationHandoffCaseLedger.read(jdbc, owner, department));
     }
 
     private <T> List<T> readScoped(long outgoing, BiFunction<Long, Long, List<T>> source) {
