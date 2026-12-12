@@ -158,8 +158,8 @@ class MarketingHandoffMaterialCutTest {
             migrations.execute(h2);
             // H2 的 ALTER 语法不同；受管迁移和原行保持另在原生 MySQL 联验。
             jdbc.execute("ALTER TABLE marketing_handoff_work_receipt DROP CONSTRAINT ck_mhwr_kind");
-            jdbc.execute("ALTER TABLE marketing_handoff_work_receipt ADD CONSTRAINT ck_mhwr_receipt_kind_v3 "
-                    + "CHECK (item_kind IN ('TRADE_DRAFT','SITE_LOSS','LISTING_MQ','CASE_MQ'))");
+            jdbc.execute("ALTER TABLE marketing_handoff_work_receipt ADD CONSTRAINT ck_mhwr_receipt_kind_v4 "
+                    + "CHECK (item_kind IN ('TRADE_DRAFT','SITE_LOSS','LISTING_MQ','CASE_MQ','QUEUE_LOSS'))");
             data = h2;
         }
         jdbc = new JdbcTemplate(data);
@@ -756,12 +756,20 @@ class MarketingHandoffMaterialCutTest {
         return new DepartmentPublicationDeliveryLedger.Key("trade-case-mq:7:" + draft, "first-send");
     }
 
-    private static String groupRightId(int position) { return new UUID(0, 951 + position).toString(); }
+    private static String groupRightId(int position) { return groupRightId(position, 0); }
+
+    private static String groupRightId(int position, long offset) { return new UUID(0, 951 + position + offset).toString(); }
 
     private String seedCaseReceiptGroup(String draft, byte[] body, byte[] groupHash) {
-        String a = "mtc-" + new UUID(0, 921), b = "mtc-" + new UUID(0, 922), group = "mtg-" + new UUID(0, 923);
-        String sent = "mgs-" + new UUID(0, 924), confirmed = "mgc-" + new UUID(0, 925);
-        String source = "mgl-" + new UUID(0, 926), seen = "mgh-" + new UUID(0, 927), decision = "mgd-" + new UUID(0, 928);
+        return seedCaseReceiptGroup(draft, body, groupHash, 7, 0);
+    }
+
+    private String seedCaseReceiptGroup(String draft, byte[] body, byte[] groupHash, long account, long offset) {
+        String a = "mtc-" + new UUID(0, 921 + offset), b = "mtc-" + new UUID(0, 922 + offset);
+        String group = "mtg-" + new UUID(0, 923 + offset);
+        String sent = "mgs-" + new UUID(0, 924 + offset), confirmed = "mgc-" + new UUID(0, 925 + offset);
+        String source = "mgl-" + new UUID(0, 926 + offset), seen = "mgh-" + new UUID(0, 927 + offset);
+        String decision = "mgd-" + new UUID(0, 928 + offset);
         jdbc.update("""
                 INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
                 VALUES (?,?,'legacy-local','2','COMPLETED_CASE',1)
@@ -769,56 +777,61 @@ class MarketingHandoffMaterialCutTest {
         jdbc.update("""
                 INSERT INTO marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,
                    source_system,source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
-                VALUES (?,1,?,'isolated-case-group-rev',?,'legacy-local','2','COMPLETED_CASE','v1','group-basis','合成标题','合成正文',?,1)
-                """, draft, OWNER, body, body);
+                VALUES (?,1,?,?,?,'legacy-local','2','COMPLETED_CASE','v1','group-basis','合成标题','合成正文',?,1)
+                """, draft, OWNER, "isolated-case-group-rev-" + offset, body, body);
         for (int index = 0; index < 2; index++) {
             boolean first = index == 0;
             jdbc.update("""
                     INSERT INTO marketing_trade_image_candidate(candidate_id,draft_id,revision,actor_user_id,request_id,request_hash,
                        content_digest,image_uuid,image_revision,image_hash,marketing_use,listing_version,basis_ref,saved_ms)
                     VALUES (?,?,1,?,?,?,?,?,1,?,'COMPLETED_CASE','v1','group-basis',1)
-                    """, first ? a : b, draft, OWNER, "isolated-case-group-image-" + index, body, body,
+                    """, first ? a : b, draft, OWNER, "isolated-case-group-image-" + offset + "-" + index, body, body,
                     (first ? ORIGINAL : UNUSED_ORIGINAL).toString(), first ? HASH : NEW_HASH);
         }
         jdbc.update("""
                 INSERT INTO marketing_trade_image_group_evidence(group_id,draft_id,revision,actor_user_id,request_id,group_hash,
                    candidate_a_id,preview_a_hash,preview_a_png,candidate_b_id,preview_b_hash,preview_b_png,saved_ms)
-                VALUES (?,?,1,?,'isolated-case-group',?,?,?,?,?,?,?,1)
-                """, group, draft, OWNER, groupHash, a, body, png, b, groupHash, png);
+                VALUES (?,?,1,?,?,?,?,?,?,?,?,?,1)
+                """, group, draft, OWNER, "isolated-case-group-" + offset, groupHash, a, body, png, b, groupHash, png);
         jdbc.update("""
                 INSERT INTO marketing_trade_image_group_submission(submission_id,group_id,draft_id,revision,actor_user_id,request_id,
                    group_hash,content_digest,listing_version,basis_ref,submitted_ms)
-                VALUES (?,?,?,1,?,'isolated-case-group-submission',?,?,'v1','group-basis',1)
-                """, sent, group, draft, OWNER, groupHash, body);
+                VALUES (?,?,?,1,?,?,?,?,'v1','group-basis',1)
+                """, sent, group, draft, OWNER, "isolated-case-group-submission-" + offset, groupHash, body);
         jdbc.update("""
                 INSERT INTO marketing_trade_image_group_confirmation(confirmation_id,submission_id,group_id,draft_id,revision,
                    actor_user_id,request_id,group_hash,content_digest,preview_a_hash,preview_b_hash,confirmed_ms)
-                VALUES (?,?,?,?,1,?,'isolated-case-group-confirmation',?,?,?,?,2)
-                """, confirmed, sent, group, draft, OWNER, groupHash, body, body, groupHash);
+                VALUES (?,?,?,?,1,?,?,?,?,?,?,2)
+                """, confirmed, sent, group, draft, OWNER, "isolated-case-group-confirmation-" + offset, groupHash, body, body, groupHash);
         for (int pos = 0; pos < 3; pos++) {
             jdbc.update("""
                     INSERT INTO marketing_trade_image_group_right(right_id,account_id,binding_version,confirmation_id,
                        part_position,purpose,part_hash,reviewer_user_id,evidence_ref,expires_epoch)
-                    VALUES (?,7,1,?,?,'TRADE_COMPLETED_CASE',?,?,'isolated-group-right',?)
-                    """, groupRightId(pos), confirmed, pos, pos == 2 ? NEW_HASH : HASH, ADMIN,
+                    VALUES (?,?,1,?,?,'TRADE_COMPLETED_CASE',?,?,'isolated-group-right',?)
+                    """, groupRightId(pos, offset), account, confirmed, pos, pos == 0 ? hex(body) :
+                    AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-image-right:v1", hex(groupHash),
+                        Integer.toString(pos), pos == 1 ? a : b, (pos == 1 ? ORIGINAL : UNUSED_ORIGINAL).toString(),
+                        "1", pos == 1 ? HASH : NEW_HASH, pos == 1 ? hex(body) : hex(groupHash))
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)), ADMIN,
                     Instant.now().plusSeconds(600).getEpochSecond());
         }
         jdbc.update("""
                 INSERT INTO marketing_trade_image_group_source_proof(proof_id,confirmation_id,actor_user_id,request_id,
                    evidence_hash,checked_ms,expires_ms)
-                VALUES (?,?,?,'isolated-group-source-proof',?,2,3000)
-                """, source, confirmed, OWNER, body);
+                VALUES (?,?,?,?,?,2,3000)
+                """, source, confirmed, OWNER, "isolated-group-source-proof-" + offset, body);
         jdbc.update("""
                 INSERT INTO marketing_trade_image_group_preview_handoff(handoff_id,account_id,binding_version,owner_user_id,
                    reviewer_user_id,request_id,confirmation_id,group_hash,created_ms,expires_ms)
-                VALUES (?,7,1,?,?,'isolated-group-preview',?,?,2,3000)
-                """, seen, OWNER, ADMIN, confirmed, groupHash);
+                VALUES (?,?,1,?,?,?,?,?,2,3000)
+                """, seen, account, OWNER, ADMIN, "isolated-group-preview-" + offset, confirmed, groupHash);
         jdbc.update("""
                 INSERT INTO marketing_trade_image_group_final_approval(decision_id,account_id,binding_version,owner_user_id,
                    reviewer_user_id,confirmation_id,handoff_id,source_proof_id,request_id,evidence_hash,
                    body_right_id,first_image_right_id,second_image_right_id,approved_ms)
-                VALUES (?,7,1,?,?,?,?,?,'isolated-group-final',?,?,?,?,3)
-                """, decision, OWNER, ADMIN, confirmed, seen, source, body, groupRightId(0), groupRightId(1), groupRightId(2));
+                VALUES (?,?,1,?,?,?,?,?,?,?,?,?,?,3)
+                """, decision, account, OWNER, ADMIN, confirmed, seen, source, "isolated-group-final-" + offset, body,
+                groupRightId(0, offset), groupRightId(1, offset), groupRightId(2, offset));
         return decision;
     }
 
@@ -2186,6 +2199,186 @@ class MarketingHandoffMaterialCutTest {
         assertThat(count("marketing_handoff_material_cut")).isZero();
         if (nativeDb) System.out.println("HANDOFF_LISTING_QUEUE_LOSS_MYSQL_ORIGINAL_POSITION_OK");
     }
+
+    @Test
+    void confirmedQueueLossAllowsOnlyTheSameImageEpisodeAcrossListingAndBothCaseModes() throws Exception {
+        var clock = Clock.systemUTC();
+        var evidence = new MarketingHandoffEvidenceLedger(jdbc, clock);
+        var now = clock.instant().truncatedTo(ChronoUnit.SECONDS);
+        for (var kind : List.of(ASSIGNMENT, DUTY)) {
+            var subject = kind == ASSIGNMENT ? ASSIGNED : ON_DUTY;
+            var key = MarketingHandoffEvidenceLedger.canonicalKey(kind, COMPANY, kind == ASSIGNMENT ? OWNER : RECEIVER);
+            long prior = evidence.latest(key).map(MarketingHandoffEvidenceLedger.Evidence::version).orElse(0L);
+            evidence.recordCanonical(kind, prior, subject, ADMIN, "isolated-queue-loss-" + kind.name(),
+                    now.minusSeconds(5), now.plusSeconds(240));
+        }
+        if (jdbc.queryForObject("SELECT COUNT(*) FROM marketing_draft_image_success WHERE image_uuid=?",
+                Integer.class, ORIGINAL.toString()) == 0) {
+            original(ORIGINAL, OWNER);
+            appendOriginal(OWNER, UNUSED_ORIGINAL, new UUID(3, 23));
+        }
+        var ackAt = now.minusSeconds(600);
+        var lossAt = now.minusSeconds(20);
+        var listing = seedListingLossAttempt(71, ackAt);
+        var single = seedSingleLossReceipt(74, ackAt, lossAt);
+        long offset = 100L;
+        long groupAccount = 75L;
+        seedLossChannel(groupAccount);
+        String groupDraft = "mtd-" + new UUID(0, 1060);
+        String groupFinal = seedCaseReceiptGroup(groupDraft, java.util.HexFormat.of().parseHex(HASH),
+                java.util.HexFormat.of().parseHex(NEW_HASH), groupAccount, offset);
+        String group = seedCaseLossAttempt(groupAccount, groupDraft, groupFinal, NEW_HASH, ackAt);
+        seedCaseLossUse(group, ORIGINAL, HASH, groupRightId(1, offset));
+        seedCaseLossUse(group, UNUSED_ORIGINAL, NEW_HASH, groupRightId(2, offset));
+        revokeListingRight(listing.secondRight(), lossAt);
+        jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=?,revoked_by=? WHERE right_id=?",
+                lossAt.getEpochSecond(), ADMIN, groupRightId(2, offset));
+
+        var archive = new MarketingHandoffJointArchive(jdbc, clock);
+        var original = privateCut(archive);
+        var receipts = new MarketingHandoffItemReceipt(jdbc, clock);
+        var originalKeys = List.of(listing.attempt() + ":2", single + ":1", group + ":2");
+        assertThat(original.supportedReceiptRefs()).containsAll(originalKeys.stream().map(k -> "QUEUE_LOSS:" + k).toList());
+        assertThat(original.frozen().items().stream().filter(row -> row.ref().startsWith("QUEUE_LOSS:"))).hasSize(3);
+        var absent = lossTarget(original, group + ":1", lossTarget(original, group + ":2", null).itemDigest());
+        var until = now.plusSeconds(160);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> authorizeListingReceipt(receipts, absent, until, "other-group-position"));
+        var previous = new ArrayList<MarketingHandoffItemReceipt.Intent>();
+        for (var key : originalKeys) {
+            var accept = authorizeListingReceipt(receipts, lossTarget(original, key, null), until, "loss-" + key);
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receipts, accept, ADMIN, 8));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receipts, accept, RECEIVER, 9));
+            var signed = acceptListingReceipt(receipts, accept, RECEIVER, 8);
+            assertThat(acceptListingReceipt(receipts, accept, RECEIVER, 8)).isEqualTo(signed);
+            previous.add(accept);
+        }
+        try (var ignored = signedAudit(8)) {
+            assertThat(new MarketingHandoffReceiptAudit(jdbc, clock).inspect(OWNER, previous.get(0).target().cut()).validReceipts()).isEqualTo(3);
+        }
+        // 另一账号的替代许可不影响本图位；同账号的替代登记只进入待复核，不再签旧事件。
+        seedLossChannel(72);
+        seedListingRight(72, ORIGINAL, 1, lossAt.plusSeconds(1));
+        assertThat(acceptListingReceipt(receipts, previous.get(0), RECEIVER, 8).target()).isEqualTo(previous.get(0).target());
+        seedListingRight(71, ORIGINAL, 1, lossAt.plusSeconds(2));
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, previous.get(0), RECEIVER, 8));
+        // 单图的真实失效时刻变化时，原签收即使保留也不能重新作为凭据。
+        jdbc.update("""
+                UPDATE marketing_publication_right SET revoked_at=? WHERE right_id=(
+                    SELECT right_id FROM marketing_publication_delivery_use WHERE attempt_id=?)
+                """, Timestamp.from(lossAt.plusSeconds(3)), single);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, previous.get(1), RECEIVER, 8));
+        var changed = privateCut(archive);
+        assertThat(changed.supportedReceiptRefs()).doesNotContain("QUEUE_LOSS:" + listing.attempt() + ":2");
+        assertThat(lossTarget(changed, single + ":1", null).itemDigest()).isNotEqualTo(previous.get(1).target().itemDigest());
+        var revoke = receiptIntent(MarketingHandoffItemReceipt.Action.REVOKE, previous.get(2).permit(), previous.get(2).target(), null);
+        signedReceipt(ADMIN, com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT, 8, revoke,
+                b -> { receipts.revoke(revoke, b, AuthzCanonicalHash.credentialDigest(TOKEN)); return null; });
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receipts, previous.get(2), RECEIVER, 8));
+
+        assertThat(jdbc.queryForList("SELECT status FROM marketing_publication_delivery_attempt WHERE attempt_id IN (?,?,?)",
+                String.class, listing.attempt(), single, group)).containsExactly("ENQUEUED", "ENQUEUED", "ENQUEUED");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_work_receipt WHERE item_kind='QUEUE_LOSS' "
+                + "AND receipt_ref IS NOT NULL", Integer.class)).isEqualTo(3);
+        if (nativeDb) System.out.println("HANDOFF_QUEUE_IMAGE_LOSS_EXACT_RECEIPTS_MYSQL_OK");
+    }
+
+    private MarketingHandoffItemReceipt.Target lossTarget(MarketingHandoffJointArchive.ReviewEvidence checked,
+            String key, String digest) {
+        var parts = checked.frozen().ref().split(":");
+        var cut = new MarketingHandoffJointArchive.Ref(UUID.fromString(parts[0]), Long.parseLong(parts[1]),
+                checked.frozen().version());
+        var version = digest != null ? digest : checked.frozen().items().stream()
+                .filter(row -> row.ref().equals("QUEUE_LOSS:" + key)).findFirst().orElseThrow().version();
+        return new MarketingHandoffItemReceipt.Target(cut, checked.pair().assignment().version(),
+                checked.pair().duty().version(), RECEIVER, MarketingHandoffItemReceipt.Kind.QUEUE_LOSS, key, version);
+    }
+
+    private void seedLossChannel(long account) {
+        String ref = "isolated-case-loss-" + account;
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (?,'XIAOHONGSHU',?,'isolated-case-loss-channel','REAL',1)
+                """, account, ref);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (?,8,?,?,?)
+                """, account, ref, ref, ADMIN);
+    }
+
+    private String seedSingleLossReceipt(long account, Instant ack, Instant loss) {
+        seedLossChannel(account);
+        String draft = "mtd-" + new UUID(0, 1010), candidate = "mtc-" + new UUID(0, 1011);
+        String packet = "mtp-" + new UUID(0, 1012), confirmation = "mtf-" + new UUID(0, 1013);
+        String decision = new UUID(0, 1014).toString(), body = new UUID(0, 1015).toString(), right = new UUID(0, 1016).toString();
+        var bytes = java.util.HexFormat.of().parseHex(HASH);
+        var frozen = com.bkanent.marketing.draft.TradeCaseImageRightSubject.frozenHash(draft, packet, 1, HASH, HASH,
+                ORIGINAL.toString(), 1, HASH, "case-loss-basis", confirmation);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
+                VALUES (?,?,'legacy-local','3','COMPLETED_CASE',1)
+                """, draft, OWNER);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,
+                  source_system,source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
+                VALUES (?,1,?,'isolated-single-loss-draft',?,'legacy-local','3','COMPLETED_CASE','v1','case-loss-basis','合成标题','合成正文',?,1)
+                """, draft, OWNER, bytes, bytes);
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_candidate(candidate_id,draft_id,revision,actor_user_id,request_id,request_hash,
+                   content_digest,image_uuid,image_revision,image_hash,marketing_use,listing_version,basis_ref,saved_ms)
+                VALUES (?,?,1,?,'isolated-single-loss-candidate',?,?,?,1,?,'COMPLETED_CASE','v1','case-loss-basis',1)
+                """, candidate, draft, OWNER, bytes, bytes, ORIGINAL.toString(), HASH);
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_review_packet(packet_id,candidate_id,draft_id,revision,actor_user_id,request_id,
+                   request_hash,preview_hash,preview_png,source_observed_ms,saved_ms)
+                VALUES (?,?,?,1,?,'isolated-single-loss-packet',?,?,?,1,1)
+                """, packet, candidate, draft, OWNER, bytes, bytes, png);
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_internal_confirmation(confirmation_id,packet_id,actor_user_id,request_id,
+                   request_hash,preview_hash,recorded_ms) VALUES (?,?,?,'isolated-single-loss-confirmation',?,?,2)
+                """, confirmation, packet, OWNER, bytes, bytes);
+        jdbc.update("""
+                INSERT INTO marketing_case_body_right(right_id,account_id,binding_version,owner_user_id,draft_id,revision,
+                   body_hash,reviewer_user_id,evidence_ref,expires_epoch)
+                VALUES (?,?,1,?,?,1,?,?,'isolated-single-loss-body',?)
+                """, body, account, OWNER, draft, HASH, ADMIN, loss.plusSeconds(300).getEpochSecond());
+        jdbc.update("""
+                INSERT INTO marketing_case_final_approval(decision_id,account_id,binding_version,owner_user_id,reviewer_user_id,
+                   draft_id,packet_id,revision,preview_hash,body_hash,frozen_hash,basis_ref,body_right_id,image_right_id)
+                VALUES (?,?,1,?,?,?,?,1,?,?,?,'case-loss-basis',?,?)
+                """, decision, account, OWNER, ADMIN, draft, packet, HASH, HASH, frozen, body, right);
+        jdbc.update("""
+                INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,
+                  content_hash,image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref,approved_at,revoked_at,revoked_by)
+                VALUES (?,?,1,?,1,?,?,1,?,'TRADE_COMPLETED_CASE',?,'isolated-case-right',?,?,?)
+                """, right, account, draft, frozen, ORIGINAL.toString(), HASH, ADMIN, Timestamp.from(ack.minusSeconds(60)),
+                Timestamp.from(loss), ADMIN);
+        jdbc.update("INSERT INTO marketing_case_image_expiry(right_id,expires_epoch) VALUES (?,?)",
+                right, loss.plusSeconds(300).getEpochSecond());
+        var attempt = seedCaseLossAttempt(account, draft, decision, frozen, ack);
+        seedCaseLossUse(attempt, ORIGINAL, HASH, right);
+        return attempt;
+    }
+
+    private String seedCaseLossAttempt(long account, String draft, String plan, String hash, Instant ack) {
+        String key = new UUID(10, account).toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_attempt(attempt_id,receipt_id,task_id,message_id,actor_user_id,
+                    department_id,account_id,binding_version,platform,plan_id,plan_version,snapshot_hash,content_id,
+                    content_revision,content_hash,status,attempt_version,lease_expires_at,recorded_at)
+                VALUES (?,?,?,'first-send',?,8,?,1,'PUBLICATION_MQ',?,1,?,?,1,?,'ENQUEUED',3,?,?)
+                """, key, new UUID(11, account).toString(), "trade-case-mq:" + account + ":" + draft, OWNER, account, plan,
+                HASH, draft, hash, Timestamp.from(ack.plusSeconds(30)), Timestamp.from(ack));
+        return key;
+    }
+
+    private void seedCaseLossUse(String attempt, UUID image, String hash, String right) {
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_use(attempt_id,image_uuid,image_version,image_hash,purpose,right_id)
+                VALUES (?,?,1,?,'TRADE_COMPLETED_CASE',?)
+                """, attempt, image.toString(), hash, right);
+    }
+
+    private static String hex(byte[] raw) { return java.util.HexFormat.of().formatHex(raw); }
 
     private ListingLossFixture seedListingLossAttempt(long account, Instant ackAt) {
         var accountRef = "isolated-listing-account-" + account;

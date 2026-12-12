@@ -150,6 +150,8 @@ final class MarketingHandoffJointArchive {
         snapshot.payload().caseWork().stream().filter(row ->
                         PublicationHandoffCaseLedger.matchesCurrentReceiptAttempt(jdbc, outgoing, snapshot.ref().department(), row))
                 .forEach(row -> supported.add(MarketingHandoffReviewItems.caseReference(row)));
+        MarketingHandoffQueueLossReceiptEvidence.project(snapshot.payload()).stream()
+                .filter(MarketingHandoffQueueLossReceiptEvidence.Episode::signable).forEach(row -> supported.add(row.ref()));
         return new ReviewEvidence(matched.stored().pair(), frozen, rechecked, Set.copyOf(supported));
     }
 
@@ -224,6 +226,14 @@ final class MarketingHandoffJointArchive {
             var attempt = PublicationHandoffCaseLedger.lockReceiptAttempt(jdbc, pair.subject().outgoing(),
                     ref.department(), frozen.get(0)).orElseThrow(MarketingHandoffJointArchive::conflict);
             return digest(encode(attempt, MAX_BYTES));
+        }
+        if (kind == MarketingHandoffItemReceipt.Kind.QUEUE_LOSS) {
+            var frozen = MarketingHandoffQueueLossReceiptEvidence.project(payload).stream()
+                    .filter(row -> row.subject().equals(subject) && row.signable()).toList();
+            if (frozen.size() != 1) throw conflict();
+            var exact = MarketingHandoffQueueLossReceiptEvidence.verify(jdbc, pair.subject().outgoing(),
+                    ref.department(), frozen.get(0));
+            return digest(encode(exact, MAX_BYTES));
         }
         if (kind != MarketingHandoffItemReceipt.Kind.SITE_LOSS) throw conflict();
         var frozen = siteReferences(payload.siteLoss(), subject);

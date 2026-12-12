@@ -6,7 +6,6 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -140,17 +139,22 @@ public class PublicationVerificationQuery {
 
     /** 交接层复核公司、部门和在岗后，只在同一只读快照内读原双图回执，不使用本人分页。 */
     public static List<GroupQueueLossView> readGroupQueueLossHandoff(JdbcTemplate jdbc, long actor, long department, Instant asOf) {
-        if (actor < 1 || department < 1 || asOf == null) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
-        if (!TransactionSynchronizationManager.isActualTransactionActive()
-                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
-                || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
-            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-        }
+        return readGroupQueueLossHandoff(jdbc, actor, department, asOf, null);
+    }
+
+    public static List<GroupQueueLossView> readGroupQueueLossForReceipt(JdbcTemplate jdbc, long actor, long department,
+            Instant asOf, String key) {
+        return readGroupQueueLossHandoff(jdbc, actor, department, asOf, QueueLossHandoffRead.receiptKey(key));
+    }
+
+    private static List<GroupQueueLossView> readGroupQueueLossHandoff(JdbcTemplate jdbc, long actor, long department,
+            Instant asOf, String key) {
+        QueueLossHandoffRead.require(jdbc, actor, department, asOf, key);
         final int attemptLimit = 500;
         long now = asOf.getEpochSecond();
         try {
             var byAttempt = new LinkedHashMap<String, List<PublicationTargetHistory.GroupQueueImageEvidence>>();
-            for (var row : new PublicationTargetHistory(jdbc).groupQueueEvidenceForHandoff(actor, department, attemptLimit + 1, now)) {
+            for (var row : new PublicationTargetHistory(jdbc).groupQueueEvidenceForHandoff(actor, department, attemptLimit + 1, now, key)) {
                 if (row.requesterUserId() != actor) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
                 byAttempt.computeIfAbsent(row.messageKey(), ignored -> new ArrayList<>(2)).add(row);
             }

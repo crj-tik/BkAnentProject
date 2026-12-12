@@ -12,7 +12,6 @@ import java.util.HexFormat;
 import java.util.List;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** 单图只按已入队的确切原回执与冻结包复核，不读取现行稿头或实际外渠。 */
 public final class PublicationHandoffSingleQueueLossLedger {
@@ -20,7 +19,7 @@ public final class PublicationHandoffSingleQueueLossLedger {
     private static final String SQL = """
             WITH scoped AS (
                 SELECT d.* FROM marketing_publication_delivery_attempt d
-                WHERE d.actor_user_id=? AND d.department_id=? AND d.platform=? AND d.status='ENQUEUED'
+                WHERE d.actor_user_id=? AND d.department_id=? AND d.platform=? AND d.status='ENQUEUED' %s
                   AND (EXISTS (SELECT 1 FROM marketing_case_final_approval f WHERE f.decision_id=d.plan_id)
                     OR (NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_final_approval g WHERE g.decision_id=d.plan_id)
                         AND (SELECT COUNT(*) FROM marketing_publication_delivery_use u
@@ -73,14 +72,19 @@ public final class PublicationHandoffSingleQueueLossLedger {
     private PublicationHandoffSingleQueueLossLedger() { }
 
     public static List<Item> read(JdbcTemplate jdbc, long owner, long department, Instant asOf) {
-        if (owner < 1 || department < 1 || asOf == null) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
-        if (!TransactionSynchronizationManager.isActualTransactionActive()
-                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
-                || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw unavailable();
+        return read(jdbc, owner, department, asOf, null);
+    }
+
+    public static List<Item> readForReceipt(JdbcTemplate jdbc, long owner, long department, Instant asOf, String key) {
+        return read(jdbc, owner, department, asOf, QueueLossHandoffRead.receiptKey(key));
+    }
+
+    private static List<Item> read(JdbcTemplate jdbc, long owner, long department, Instant asOf, String key) {
+        QueueLossHandoffRead.require(jdbc, owner, department, asOf, key);
         try {
             var at = Timestamp.from(asOf);
-            var rows = jdbc.query(SQL, (rs, n) -> row(rs), owner, department,
-                    VerifiedPublicationPort.Queue.LEDGER_PLATFORM, LIMIT + 1, at, at, asOf.getEpochSecond());
+            var rows = jdbc.query(SQL.formatted(key == null ? "" : "AND d.attempt_id=?"), (rs, n) -> row(rs),
+                    QueueLossHandoffRead.args(owner, department, key, LIMIT + 1, at, at, asOf.getEpochSecond()));
             if (rows.size() > LIMIT) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
             var targets = new HashSet<PublicationHandoffQueueLedger.Target>();
             for (var row : rows) {

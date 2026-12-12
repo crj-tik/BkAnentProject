@@ -23,9 +23,11 @@ native_customer=false
 native_auth=false
 native_internal=false
 source "$p/packaged-sale-native-mysql.sh"
-if [[ "${BK_HANDOFF_LISTING_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_CASE_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 ]]; then
+if [[ "${BK_HANDOFF_LISTING_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_CASE_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 \
+    || "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 ]]; then
     cutoff=2130
     if [[ "${BK_HANDOFF_CASE_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 ]]; then cutoff=2150; fi
+    if [[ "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 ]]; then cutoff=2160; fi
     # 在未升级的管理清单上先写旧回执；真实升级再运行当前清单，不改历史文件或校验值。
     prior_root="$w/before-listing-receipts"
     mkdir -p "$prior_root/docker/mysql"
@@ -81,6 +83,55 @@ test_case() {
     "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dtest=MarketingHandoffMaterialCutTest#$TEST_CASE" test
 }
+if [[ "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 ]]; then
+    BK_HANDOFF_RECEIPT_AUDIT_COLD_ONLY=1 \
+        TEST_CASE=sameBrokerPersistsPrivateDraftAndOriginalSiteLossReceiptsWithoutClosingOrMovingDeadline test_case "$@" \
+        > "$logs/native-legacy-receipts.log" 2>&1
+    grep -Fx HANDOFF_RECEIPT_AUDIT_MYSQL_INITIAL_OK "$logs/native-legacy-receipts.log"
+    BK_HANDOFF_LISTING_COMPAT_FIXTURE_ONLY=1 \
+        TEST_CASE=listingAttemptReceiptsRequireCurrentOriginalAttemptAndNeverGrantSend test_case "$@" \
+        > "$logs/native-legacy-listing.log" 2>&1
+    grep -Fx HANDOFF_LISTING_MQ_ATTEMPT_RECEIPTS_MYSQL_OK "$logs/native-legacy-listing.log"
+    TEST_CASE=signedCaseReceiptBindsSingleAndOrderedGroupWithoutSendingOrReusingAnotherMode test_case "$@" \
+        > "$logs/native-legacy-cases.log" 2>&1
+    grep -Fx HANDOFF_CASE_MQ_SINGLE_AND_GROUP_RECEIPTS_MYSQL_OK "$logs/native-legacy-cases.log"
+    old_sql="SELECT 'PRIVATE_IMAGE',image_ref,receiver_id,cut_version,item_digest,receipt_ref,received_at,revoked_at
+        FROM marketing_handoff_private_receipt WHERE receipt_ref IS NOT NULL UNION ALL
+        SELECT item_kind,work_ref,receiver_id,cut_version,item_digest,receipt_ref,received_at,revoked_at
+        FROM marketing_handoff_work_receipt WHERE item_kind IN ('TRADE_DRAFT','SITE_LOSS','LISTING_MQ','CASE_MQ')
+          AND receipt_ref IS NOT NULL ORDER BY 1,2,4"
+    prior="$(sale_mysql_root bk_marketing -e "$old_sql")"
+    [[ -n "$prior" && "$(printf '%s\n' "$prior" | wc -l)" == 7 ]]
+    env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio" \
+        BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$root" \
+        MYSQL_ROOT_PASSWORD="$mysql_root_pw" bash "$root/scripts/deploy/run-init-manifest.sh" --mode upgrade \
+        > "$logs/mysql-upgrade.log" 2>&1
+    grep -Fx 'Verified marketing-handoff-queue-loss-receipt-20261212-v1' "$logs/mysql-upgrade.log"
+    [[ "$(sale_mysql_root bk_marketing -e "$old_sql")" == "$prior" ]]
+    TEST_CASE=confirmedQueueLossAllowsOnlyTheSameImageEpisodeAcrossListingAndBothCaseModes test_case "$@" \
+        > "$logs/native-loss-receipts.log" 2>&1
+    grep -Fx HANDOFF_QUEUE_IMAGE_LOSS_EXACT_RECEIPTS_MYSQL_OK "$logs/native-loss-receipts.log"
+    loss_sql="SELECT w.receipt_ref,w.work_ref,w.receiver_id,w.cut_version,w.item_digest,w.revoked_at,
+      a.attempt_id,a.receipt_id,a.actor_user_id,a.status,a.content_id,a.content_revision,a.recorded_at,a.lease_expires_at
+      FROM marketing_handoff_work_receipt w
+      JOIN marketing_publication_delivery_attempt a
+        ON BINARY a.attempt_id=BINARY SUBSTRING_INDEX(w.work_ref,':',1)
+      WHERE w.item_kind='QUEUE_LOSS' AND w.receipt_ref IS NOT NULL ORDER BY w.work_ref"
+    rights_sql="SELECT right_id,revoked_at FROM marketing_publication_right WHERE revoked_at IS NOT NULL ORDER BY right_id"
+    group_rights_sql="SELECT right_id,expires_epoch,revoked_epoch FROM marketing_trade_image_group_right ORDER BY right_id"
+    loss="$(sale_mysql_root bk_marketing -e "$loss_sql")"
+    rights="$(sale_mysql_root bk_marketing -e "$rights_sql")"
+    group_rights="$(sale_mysql_root bk_marketing -e "$group_rights_sql")"
+    [[ -n "$loss" && "$(printf '%s\n' "$loss" | wc -l)" == 3 && -n "$rights" && -n "$group_rights" ]]
+    restart_sale_mysql > "$logs/restart.log"
+    cat "$logs/restart.log"
+    [[ "$(sale_mysql_root bk_marketing -e "$old_sql")" == "$prior" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "$loss_sql")" == "$loss" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "$rights_sql")" == "$rights" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "$group_rights_sql")" == "$group_rights" ]]
+    echo HANDOFF_QUEUE_IMAGE_LOSS_AND_LEGACY_MYSQL_COLD_OK
+    exit 0
+fi
 if [[ "${BK_HANDOFF_CASE_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 ]]; then
     BK_HANDOFF_RECEIPT_AUDIT_COLD_ONLY=1 \
         TEST_CASE=sameBrokerPersistsPrivateDraftAndOriginalSiteLossReceiptsWithoutClosingOrMovingDeadline test_case "$@" \

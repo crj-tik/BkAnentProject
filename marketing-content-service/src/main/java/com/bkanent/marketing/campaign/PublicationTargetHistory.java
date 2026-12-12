@@ -139,16 +139,16 @@ class PublicationTargetHistory {
                 VerifiedPublicationPort.Queue.LEDGER_PLATFORM, after, nowEpoch, nowEpoch, attemptLimit, nowEpoch);
     }
 
-    List<GroupQueueImageEvidence> groupQueueEvidenceForHandoff(long actor, long department, int attemptLimit, long nowEpoch) {
+    List<GroupQueueImageEvidence> groupQueueEvidenceForHandoff(long actor, long department, int attemptLimit, long nowEpoch, String key) {
         // 只认原双图终审，或者有双原图使用却缺终审的矛盾记录；不从稿件现状或任务号推定来源。
         String candidates = """
                 SELECT d.* FROM marketing_publication_delivery_attempt d
-                WHERE d.actor_user_id=? AND d.department_id=? AND d.platform=? AND d.status='ENQUEUED'
+                WHERE d.actor_user_id=? AND d.department_id=? AND d.platform=? AND d.status='ENQUEUED' %s
                   AND (EXISTS (SELECT 1 FROM marketing_trade_image_group_final_approval f WHERE f.decision_id=d.plan_id)
                     OR (SELECT COUNT(*) FROM marketing_publication_delivery_use u
                         WHERE u.attempt_id=d.attempt_id AND u.purpose='TRADE_COMPLETED_CASE')>=2)
                 ORDER BY d.account_id,d.attempt_id LIMIT ?
-                """;
+                """.formatted(key == null ? "" : "AND d.attempt_id=?");
         // 先限原尝试，不截断图位；原证据少一条、绑定缺失或已变更时整份盘点失败。
         return jdbc.query("WITH scoped AS (" + candidates + "), evidence AS (" + GROUP_QUEUE_EVIDENCE + ") " + """
                 SELECT e.*,a.platform AS channel_platform,a.data_mode,a.external_account_ref,c.external_user_id,
@@ -167,7 +167,7 @@ class PublicationTargetHistory {
                 throw new org.springframework.dao.DataRetrievalFailureException("双图原入队的账号绑定或回执状态不一致");
             }
             return groupQueueEvidenceRow(rs, row);
-        }, actor, department, VerifiedPublicationPort.Queue.LEDGER_PLATFORM, attemptLimit, nowEpoch);
+        }, QueueLossHandoffRead.args(actor, department, key, attemptLimit, nowEpoch));
     }
 
     private static GroupQueueImageEvidence groupQueueEvidenceRow(java.sql.ResultSet rs, int row)

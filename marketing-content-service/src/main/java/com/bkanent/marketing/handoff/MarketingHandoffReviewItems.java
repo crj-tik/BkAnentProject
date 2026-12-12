@@ -26,9 +26,8 @@ final class MarketingHandoffReviewItems {
         payload.siteLoss().forEach(target -> target.affectedImages().forEach(image ->
                 work(items, "SITE_LOSS:" + image.loss(),
                         new SiteReference(target.attempt(), target.receipt(), target.account(), image), digest)));
-        payload.groupQueueLoss().forEach(row -> work(items, "CASE_GROUP_LOSS:" + row.queueMessageKey(), row, digest));
-        payload.singleQueueLoss().forEach(row -> work(items, "CASE_SINGLE_LOSS:" + row.queueMessageKey(), row, digest));
-        payload.listingQueueLoss().forEach(row -> work(items, "LISTING_MQ_LOSS:" + row.queueMessageKey(), row, digest));
+        // 已入队的失权按原图位单列，不把同图组所有项合成一张许可。
+        MarketingHandoffQueueLossReceiptEvidence.project(payload).forEach(row -> work(items, row.ref(), row, digest));
         var keys = new HashSet<ItemKey>();
         for (Item item : items) {
             if (!keys.add(new ItemKey(item.kind(), item.ref()))) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);

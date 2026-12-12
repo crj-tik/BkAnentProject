@@ -15,7 +15,6 @@ import java.util.List;
 import java.util.Objects;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** 在售图片失权只回原入队证据，不检查当前图库或外部页面。 */
 public final class PublicationHandoffListingQueueLossLedger {
@@ -30,7 +29,7 @@ public final class PublicationHandoffListingQueueLossLedger {
             LEFT JOIN marketing_department_channel ch ON ch.account_id=d.account_id AND ch.department_id=d.department_id
               AND ch.binding_version=d.binding_version AND ch.active=1
             LEFT JOIN marketing_campaign_account a ON a.id=ch.account_id AND a.active=1
-            WHERE d.actor_user_id=? AND d.department_id=? AND d.platform=? AND d.status='ENQUEUED'
+            WHERE d.actor_user_id=? AND d.department_id=? AND d.platform=? AND d.status='ENQUEUED' %s
               AND (w.task_id IS NOT NULL
                 OR EXISTS (SELECT 1 FROM marketing_publication_plan_image_ref r WHERE r.task_id=d.task_id)
                 OR EXISTS (SELECT 1 FROM marketing_publication_delivery_use u
@@ -65,12 +64,18 @@ public final class PublicationHandoffListingQueueLossLedger {
     private PublicationHandoffListingQueueLossLedger() { }
 
     public static List<Item> read(JdbcTemplate jdbc, long owner, long department, Instant asOf) {
-        if (owner < 1 || department < 1 || asOf == null) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
-        if (!TransactionSynchronizationManager.isActualTransactionActive()
-                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
-                || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw unavailable();
+        return read(jdbc, owner, department, asOf, null);
+    }
+
+    public static List<Item> readForReceipt(JdbcTemplate jdbc, long owner, long department, Instant asOf, String key) {
+        return read(jdbc, owner, department, asOf, QueueLossHandoffRead.receiptKey(key));
+    }
+
+    private static List<Item> read(JdbcTemplate jdbc, long owner, long department, Instant asOf, String key) {
+        QueueLossHandoffRead.require(jdbc, owner, department, asOf, key);
         try {
-            var targets = jdbc.query(TARGETS, (rs, n) -> {
+            var args = QueueLossHandoffRead.args(owner, department, key, LIMIT + 1);
+            var targets = jdbc.query(TARGETS.formatted(key == null ? "" : "AND d.attempt_id=?"), (rs, n) -> {
                 String ref = rs.getString("external_account_ref");
                 var ack = rs.getTimestamp("recorded_at");
                 if (!"XIAOHONGSHU".equals(rs.getString("channel_platform")) || !"REAL".equals(rs.getString("data_mode"))
@@ -81,7 +86,7 @@ public final class PublicationHandoffListingQueueLossLedger {
                         rs.getLong("binding_version"), rs.getLong("content_revision"), rs.getString("content_hash"),
                         rs.getString("plan_id"), rs.getLong("plan_version"), rs.getString("snapshot_hash"), ack.toInstant(),
                         rs.getString("frozen_state_json"));
-            }, owner, department, VerifiedPublicationPort.Queue.LEDGER_PLATFORM, LIMIT + 1);
+            }, args);
             if (targets.size() > LIMIT) throw conflict();
             var keys = new HashSet<Target>();
             var losses = new ArrayList<Item>();
