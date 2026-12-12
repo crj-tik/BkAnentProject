@@ -150,3 +150,12 @@ JSON 成功返回既有 `ApiResponse`；数据含 `groupId`（`mtg-`）、`draft
 单图、双图共用同账号同逻辑稿的首发占用。重放完全相同的请求只读原回执，换模式、稿版或请求号不能补一次首发。先提交一次性发送占用，再重锁验证；发送等待受原权利、签名、占用和三秒上限约束。只有配置主题的实际 `SEND_OK` 返回 HTTP 200 及 `{receiptId,queueMessageKey,status:"ENQUEUED",externalPublished:false}`；无法确认是 HTTP 409 和原消息键，不能自动补投。
 
 MQ 使用独立标签 `CASE_GROUP_PUBLICATION_REQUESTED`、类型 `MARKETING_CASE_GROUP_PUBLICATION_REQUESTED` 与 `schemaVersion:1`。只包含台账/授权目标引用、`approvalId`、`snapshotHash`、`groupRef:{draftId,revision,groupId,groupHash,confirmationId,contentDigest}` 和顺序严格为 1、2 的 `images:[{position,assetId,version,contentHash,previewSha256}]`。消息键等于持久尝试号。禁止上传或携带正文、原图、房源及客户私有资料、用权原件和渠道凭据。只验入队，不扫码、不外发。
+
+
+## 已入队双图的图片用权反查
+
+`GET /marketing/publication/channels/{accountId}/trade-cases/group-queue/{messageKey}/image-right-losses` 只给同部门、现行账号绑定有发布权的原经办人读取确切双图入队回执。参数是 Broker 原消息键，不是回执号、组号或失权号。未入队、未知回执、旧单图及其他人的消息不返回该记录；不开放正式接手人代查。
+
+只显示原终审准确匹配、在该消息里且原许可已到期或撤回的图片；未失权的同组另一张不列入。结果标明两个原回执标识、经办人、账号绑定、稿版和组，图片逐项含原权利、图位、图版、有效截止和实际终止时刻。若相同账号、绑定、用途、确认组、位置和摘要有另一条当前许可，标为 `ALTERNATE_RIGHT_RECHECK_REQUIRED`，不自动替换原许可或恢复原终审。随后改稿仍按历史快照反查。
+
+回执只证明 `ENQUEUED`，渠道状态固定 `NOT_VERIFIED`。该查询没有撤销、重发、通知或外部核实副作用，不启动已发内容的三天处置时钟；不能用来宣称已发布、已下架或已通知。

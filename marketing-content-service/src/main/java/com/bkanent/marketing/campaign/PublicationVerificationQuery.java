@@ -1,14 +1,17 @@
 package com.bkanent.marketing.campaign;
 
+import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 
 import static com.bkanent.marketing.campaign.CampaignAuthorizationService.PLAN_CONFIRM;
 import static com.bkanent.marketing.campaign.DepartmentPublicationAuthority.Operation.PUBLISH;
@@ -90,6 +93,57 @@ public class PublicationVerificationQuery {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
     }
+
+    public Optional<GroupQueueLossView> groupQueueImageLosses(long accountId, String queueMessageKey) {
+        var scope = scope(accountId, queueMessageKey, 1);
+        if (queueMessageKey.isEmpty()) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        try {
+            long now = Instant.now().getEpochSecond();
+            var channel = scope.channel();
+            var rows = history.groupQueueImageEvidence(scope.actor(), scope.department(), channel.accountId(),
+                    channel.version(), queueMessageKey, now);
+            if (!scope.equals(scope(accountId, queueMessageKey, 1))) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            if (rows.isEmpty()) return Optional.empty();
+            if (rows.size() != 2 || rows.get(0).position() != 1 || rows.get(1).position() != 2
+                    || rows.get(0).imageUuid().equals(rows.get(1).imageUuid())) {
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
+            var impacts = new java.util.ArrayList<GroupQueueImageLoss>();
+            for (var row : rows) {
+                if (!matchesHash(row.queueGroupHash(), row.confirmedGroupHash()) || row.previewHash() == null
+                        || row.previewHash().length != 32) {
+                    throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                }
+                String part = AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-image-right:v1",
+                        row.queueGroupHash(), Integer.toString(row.position()), row.candidateId(), row.imageUuid(),
+                        Long.toString(row.imageVersion()), row.imageHash(), HexFormat.of().formatHex(row.previewHash()))
+                        .getBytes(StandardCharsets.UTF_8));
+                if (!part.equals(row.partHash())) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+
+                // 只列确切许可已结束的图片。替代登记必须同源同位置同摘要，仍需核实，不复活原终审。
+                boolean revokedFirst = row.revokedEpoch() != null && row.revokedEpoch() <= row.expiresEpoch();
+                long ended = revokedFirst ? row.revokedEpoch() : row.expiresEpoch();
+                if (ended > now) continue;
+                impacts.add(new GroupQueueImageLoss(row.position(), row.imageUuid(), row.imageVersion(), row.rightId(),
+                        Instant.ofEpochSecond(row.expiresEpoch()), Instant.ofEpochSecond(ended), revokedFirst ? "REVOKED" : "EXPIRED",
+                        row.alternativeExists() ? "ALTERNATE_RIGHT_RECHECK_REQUIRED" : "NO_CURRENT_EXACT_RIGHT"));
+            }
+            var first = rows.get(0);
+            return Optional.of(new GroupQueueLossView(first.messageKey(), first.receiptId(), first.requesterUserId(),
+                    channel.accountId(), channel.version(), first.draftId(), first.revision(), first.groupId(),
+                    first.decisionId(), "ENQUEUED", "NOT_VERIFIED", List.copyOf(impacts)));
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    public record GroupQueueLossView(String queueMessageKey, String receiptId, long requesterUserId, long accountId,
+                                    long bindingVersion, String draftId, long revision, String groupId, String decisionId,
+                                    String queueStatus, String externalStatus, List<GroupQueueImageLoss> affectedImages) { }
+
+    public record GroupQueueImageLoss(int position, String imageUuid, long imageVersion, String originalRightId,
+                                     Instant originalRightExpiresAt, Instant originalRightEndedAt, String lossReason,
+                                     String coverageStatus) { }
 
     private static boolean matchesHash(String expected, byte[] digest) {
         return digest != null && digest.length == 32 && HexFormat.of().formatHex(digest).equals(expected);

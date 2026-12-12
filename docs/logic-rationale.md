@@ -3544,3 +3544,11 @@
 **原因**：可见待办不等于审核，内部审核也不等于终审、使用许可或发布授权。精确重放只回同一组和同一原因的原决定；换序、改理由、同房异工作和旧稿新键不能改写原决定或创建新批准。
 
 **位置**：`SupervisedTradeConversionsController#decideImageGroupReview`、`TradeMarketingImageCandidateService#decideGroup`、`WorkflowContractRegistry` 的组决定关联校验。关联 LR-377、LR-386/387、营销 3.1。
+
+## LR-389 双图入队后逐项查原图失权，不进入外部处置
+
+**结论**：以 Broker 原键、现行本人账号授权及精确原终审、组版和入队依赖，只读反查已撤回或到期的具体图片。未受到影响的另一张不显示；独立现行许可只有完全同组、同位置、同摘要和同用途才作候核证据，不反向改写原队列、原终审或权利。
+
+**原因**：已发图失权扫描按 `SUCCEEDED` 和旧渠道图权追踪，不能直接纳入 `ENQUEUED` 或双图专用权利来触发通知、下架或三天时限。本查询核对原组和历史确切图权，保留消息的真实结果，待外部可信事实再走独立处置；未知回执不当作已入队。
+
+**位置**：`PublicationVerificationQuery#groupQueueImageLosses`、`PublicationTargetHistory#groupQueueImageEvidence`。关联 LR-352、LR-385、营销 4.5，不覆盖 4.6。

@@ -507,6 +507,8 @@ if len(sys.argv) > 6:
     group_preview_handoffs = None
     group_final_approval = None
     group_queue = None
+    group_loss_probe = os.getenv("BK_CASE_GROUP_QUEUE_LOSS_PROBE") == "1"
+    group_queue_loss = None
     group_replacement = None
     replacement_file = second_file.with_name("replacement-image-ref")
     replacement = replacement_file.read_text().split() if replacement_file.is_file() else None
@@ -963,6 +965,19 @@ if len(sys.argv) > 6:
                 group_queue = group_queue_expected(group_ack, group_send, shared["contentDigest"], selected_images)
                 print("PACKAGED_CASE_GROUP_ENQUEUE_ACK", group_ack["queueMessageKey"], group_ack["receiptId"], flush=True)
 
+        if group_loss_probe:
+            assert group_queue and not replacement
+            loss_path = f"/marketing/publication/channels/7/trade-cases/group-queue/{group_ack['queueMessageKey']}/image-right-losses"
+            original_loss_anchor = {"queueMessageKey": group_ack["queueMessageKey"], "receiptId": group_ack["receiptId"],
+                "requesterUserId": 103, "accountId": 7, "bindingVersion": 1, "draftId": draft["draftId"],
+                "revision": draft["revision"], "groupId": group_target["groupId"], "decisionId": group_decision["decisionId"],
+                "queueStatus": "ENQUEUED", "externalStatus": "NOT_VERIFIED"}
+            assert request("GET", loss_path, token=owner) == {**original_loss_anchor, "affectedImages": []}
+            request("GET", loss_path, token=foreign, expected=403)
+            request("GET", loss_path, token=rights, expected=403)
+            request("GET", loss_path.replace("/7/", "/8/"), token=owner, expected=403)
+            request("GET", loss_path.replace(group_ack["queueMessageKey"], group_ack["receiptId"]), token=owner, expected=404)
+
         group_revoke = group_parts + "/" + first_right["rightId"] + "/revoke"
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": False}, rights, 400)
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": True}, owner, 403)
@@ -979,6 +994,30 @@ if len(sys.argv) > 6:
                         for right, command in zip((body_right, first_right, second_right), group_commands)]
         print("PACKAGED_CASE_GROUP_RIGHTS_SIGNED_MANAGEMENT_OK", flush=True)
 
+        if group_loss_probe:
+            loss = request("GET", loss_path, token=owner)
+            assert len(loss["affectedImages"]) == 1
+            image_loss = loss["affectedImages"][0]
+            assert set(image_loss) == {"position", "imageUuid", "imageVersion", "originalRightId",
+                                       "originalRightExpiresAt", "originalRightEndedAt", "lossReason", "coverageStatus"}
+            assert image_loss["position"] == 1 and image_loss["originalRightId"] == first_right["rightId"]
+            assert image_loss["imageUuid"] == selected_images[0]["imageUuid"] and image_loss["imageVersion"] == 1
+            assert image_loss["lossReason"] == "REVOKED" and image_loss["coverageStatus"] == "NO_CURRENT_EXACT_RIGHT"
+            assert int(datetime.fromisoformat(image_loss["originalRightExpiresAt"].replace("Z", "+00:00")).timestamp()) == expiry
+            assert loss == {**original_loss_anchor, "affectedImages": [image_loss]}
+            assert request("GET", loss_path, token=owner) == loss
+            updated_part = {**group_commands[1], "requestId": "replacement-right-for-exact-same-queue-image",
+                            "evidenceRef": "isolated-same-image-same-purpose-current-right"}
+            substitute = request("POST", group_parts, updated_part, rights)
+            assert substitute["status"] == "RIGHT_RECORDED" and substitute["rightId"] != first_right["rightId"]
+            with_substitute = {**original_loss_anchor, "affectedImages": [
+                {**image_loss, "coverageStatus": "ALTERNATE_RIGHT_RECHECK_REQUIRED"}]}
+            assert request("GET", loss_path, token=owner) == with_substitute
+            request("POST", group_enqueue, group_send, owner, 403)
+            group_queue_loss = {"image": image_loss, "alternativeId": substitute["rightId"]}
+            print("PACKAGED_CASE_GROUP_QUEUE_EXACT_IMAGE_LOSS_ONLY_OK", flush=True)
+
+
         old_finding = {**{k: v for k, v in internal_command.items() if k != "humanReviewedDeidentification"},
                        "requestId": "cannot-return-confirmed-group", "confirmReturn": True, "reason": "FACE_OR_CONTACT"}
         request("POST", internal_path.replace("/internal-confirmation", "/findings"), old_finding, owner, 409)
@@ -986,6 +1025,9 @@ if len(sys.argv) > 6:
         correction = request("POST", draft_path, {**draft_input, "draftId": draft["draftId"],
             "requestId": "case-return-new-review-revision", "expectedRevision": draft["revision"]}, owner)
         assert correction["revision"] == 2
+        if group_loss_probe:
+            assert request("GET", loss_path, token=owner) == with_substitute
+            print("PACKAGED_CASE_GROUP_QUEUE_LOSS_PRESERVES_ORIGINAL_RECEIPT_OK", flush=True)
         if group_submit_from_work:
             # 精确重放只能取原历史回执；换号不得让旧稿重新进入待审。
             assert request("POST", supervisor_submit_group, signed_group_command, owner) == accepted
@@ -1233,6 +1275,10 @@ if len(sys.argv) > 6:
         assert request("POST", enqueue, command, owner) == receipt
         request("POST", enqueue, {**command, "requestId": "case-do-not-enqueue-again"}, owner, 409)
         print("PACKAGED_CONVERTED_CASE_ENQUEUE_ACK", receipt["queueMessageKey"], receipt["receiptId"], flush=True)
+        if group_loss_probe:
+            # 旧单图的真实 MQ 回执不具有双图记录；另一稿不应受撤权影响。
+            request("GET", loss_path.replace(group_ack["queueMessageKey"], receipt["queueMessageKey"]),
+                    token=owner, expected=404)
     pathlib.Path(sys.argv[7]).write_text(json.dumps({**target, "body": body["rightId"], "image": image["rightId"],
         "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
@@ -1240,7 +1286,7 @@ if len(sys.argv) > 6:
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
         "groupFinding": group_finding, "groupRights": group_rights, "groupSourceProof": group_source_proof,
         "groupPreviewHandoffs": group_preview_handoffs, "groupFinalApproval": group_final_approval,
-        "groupQueue": group_queue, "groupReplacement": group_replacement, "queueReceipt": receipt,
+        "groupQueue": group_queue, "groupReplacement": group_replacement, "groupQueueLoss": group_queue_loss, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

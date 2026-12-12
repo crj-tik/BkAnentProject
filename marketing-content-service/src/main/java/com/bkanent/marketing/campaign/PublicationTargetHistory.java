@@ -72,6 +72,51 @@ class PublicationTargetHistory {
     record QueueUnresolved(String attemptId, String receiptId, long attemptVersion, String planId,
                            long planVersion, String contentId, long contentRevision) { }
 
+    List<GroupQueueImageEvidence> groupQueueImageEvidence(long actor, long department, long account, long binding,
+                                                           String messageKey, long nowEpoch) {
+        // 只查确切 Broker 成功回执。不要连现行稿头或当前图库，本次失权影响的是已冻结入队的原图。
+        return jdbc.query("""
+                SELECT d.attempt_id,d.receipt_id,d.actor_user_id,d.content_id,d.content_revision,d.content_hash,
+                       d.plan_id,c.group_id,c.group_hash,r.part_position,u.image_uuid,u.image_version,u.image_hash,
+                       r.right_id,r.part_hash,r.expires_epoch,r.revoked_epoch,i.candidate_id,
+                       CASE WHEN r.part_position=1 THEN g.preview_a_hash ELSE g.preview_b_hash END,
+                       EXISTS (SELECT 1 FROM marketing_trade_image_group_right alternative
+                               WHERE alternative.account_id=r.account_id AND alternative.binding_version=r.binding_version
+                                 AND alternative.confirmation_id=r.confirmation_id
+                                 AND alternative.part_position=r.part_position AND alternative.purpose=r.purpose
+                                 AND alternative.part_hash=r.part_hash AND alternative.right_id<>r.right_id
+                                 AND alternative.revoked_epoch IS NULL AND alternative.expires_epoch>?) AS alternative_exists
+                FROM marketing_publication_delivery_attempt d
+                JOIN marketing_trade_image_group_final_approval f ON f.decision_id=d.plan_id
+                   AND f.account_id=d.account_id AND f.binding_version=d.binding_version AND f.owner_user_id=d.actor_user_id
+                JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=f.confirmation_id
+                   AND c.draft_id=d.content_id AND c.revision=d.content_revision AND c.actor_user_id=d.actor_user_id
+                JOIN marketing_trade_image_group_evidence g ON g.group_id=c.group_id AND g.draft_id=c.draft_id
+                   AND g.revision=c.revision AND g.actor_user_id=c.actor_user_id AND g.group_hash=c.group_hash
+                JOIN marketing_publication_delivery_use u ON u.attempt_id=d.attempt_id AND u.purpose='TRADE_COMPLETED_CASE'
+                JOIN marketing_trade_image_group_right r ON r.right_id=u.right_id
+                   AND r.account_id=d.account_id AND r.binding_version=d.binding_version AND r.purpose=u.purpose
+                   AND r.confirmation_id=c.confirmation_id AND ((r.part_position=1 AND r.right_id=f.first_image_right_id)
+                     OR (r.part_position=2 AND r.right_id=f.second_image_right_id))
+                JOIN marketing_trade_image_candidate i ON i.candidate_id=CASE WHEN r.part_position=1 THEN g.candidate_a_id
+                                                                                  ELSE g.candidate_b_id END
+                   AND i.draft_id=d.content_id AND i.revision=d.content_revision AND i.actor_user_id=d.actor_user_id
+                   AND i.image_uuid=u.image_uuid AND i.image_revision=u.image_version AND i.image_hash=u.image_hash
+                WHERE d.attempt_id=? AND d.actor_user_id=? AND d.department_id=? AND d.account_id=? AND d.binding_version=?
+                  AND d.platform=? AND d.status='ENQUEUED' AND d.external_id IS NULL
+                ORDER BY r.part_position
+                """, (rs, n) -> new GroupQueueImageEvidence(rs.getString(1), rs.getString(2), rs.getLong(3),
+                rs.getString(4), rs.getLong(5), rs.getString(6), rs.getString(7), rs.getString(8), rs.getBytes(9),
+                rs.getInt(10), rs.getString(11), rs.getLong(12), rs.getString(13), rs.getString(14), rs.getString(15),
+                rs.getLong(16), rs.getObject(17, Long.class), rs.getString(18), rs.getBytes(19), rs.getBoolean(20)),
+                nowEpoch, messageKey, actor, department, account, binding, VerifiedPublicationPort.Queue.LEDGER_PLATFORM);
+    }
+
+    record GroupQueueImageEvidence(String messageKey, String receiptId, long requesterUserId, String draftId,
+            long revision, String queueGroupHash, String decisionId, String groupId, byte[] confirmedGroupHash,
+            int position, String imageUuid, long imageVersion, String imageHash, String rightId, String partHash,
+            long expiresEpoch, Long revokedEpoch, String candidateId, byte[] previewHash, boolean alternativeExists) { }
+
     List<UnconfirmedCase> unconfirmedCases(long actor, long department, long account, long binding, String after, int limit) {
         // 只读当前稿头对应的终审元数据：近期再次终审不另计一份案例，旧稿仍保留历史。
         // 队列按同账号和稿件持久占用；包括未知在内的已有尝试不能回到「未确认」。

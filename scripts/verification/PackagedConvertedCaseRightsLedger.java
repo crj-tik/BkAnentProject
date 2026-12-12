@@ -170,8 +170,9 @@ class PackagedConvertedCaseRightsLedger {
                 System.out.println("PACKAGED_CASE_GROUP_LISTING_SOURCE_PROOF_NATIVE_LEDGER_OK");
             }
             var groupRights = expected.path("groupRights");
+            var queueLoss = expected.path("groupQueueLoss");
             if (groupRights.isArray()) {
-                exact(db, 3 + 3 * extra, "SELECT COUNT(*) FROM marketing_trade_image_group_right");
+                exact(db, 3 + 3 * extra + (queueLoss.isObject() ? 1 : 0), "SELECT COUNT(*) FROM marketing_trade_image_group_right");
                 for (int position = 0; position < 3; position++) {
                     var part = groupRights.get(position);
                     // 独立回读把已撤回的首图保留为历史；不与旧单图授权台账混计。
@@ -239,6 +240,26 @@ class PackagedConvertedCaseRightsLedger {
             if (replacement.isObject()) {
                 verifyReplacement(db, replacement, internal, groupFinal, groupQueue);
                 System.out.println("PACKAGED_CASE_GROUP_REPLACEMENT_NATIVE_LEDGER_OK");
+            }
+            if (queueLoss.isObject()) {
+                var row = queueLoss.path("image");
+                String attempt = groupQueue.path("ack").path("queueMessageKey").asText();
+                // 查询未写处置或通知，独立准备过的替代许可也没有覆盖历史消息引用。
+                exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_right_loss WHERE attempt_id=?", attempt);
+                exact(db, 0, "SELECT COUNT(*) FROM marketing_publication_loss_notice");
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_publication_delivery_use u
+                        JOIN marketing_trade_image_group_right original ON original.right_id=u.right_id
+                        JOIN marketing_trade_image_group_right newer ON newer.account_id=original.account_id
+                          AND newer.binding_version=original.binding_version AND newer.confirmation_id=original.confirmation_id
+                          AND newer.part_position=original.part_position AND newer.purpose=original.purpose
+                          AND newer.part_hash=original.part_hash AND newer.right_id<>original.right_id
+                        WHERE u.attempt_id=? AND u.image_uuid=? AND u.image_version=? AND original.right_id=?
+                          AND original.part_position=1 AND original.revoked_epoch=? AND newer.right_id=? AND newer.revoked_epoch IS NULL
+                        """, attempt, row.path("imageUuid").asText(), row.path("imageVersion").asLong(),
+                        row.path("originalRightId").asText(), java.time.Instant.parse(row.path("originalRightEndedAt").asText()).getEpochSecond(),
+                        queueLoss.path("alternativeId").asText());
+                System.out.println("PACKAGED_CASE_GROUP_QUEUE_LOSS_NATIVE_LEDGER_OK");
             }
             var queue = expected.path("queueReceipt");
             exact(db, (queue.isObject() ? 1 : 0) + (groupQueue.isObject() ? 1 : 0),

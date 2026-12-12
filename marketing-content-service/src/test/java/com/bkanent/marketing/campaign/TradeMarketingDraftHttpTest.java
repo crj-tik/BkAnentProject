@@ -185,6 +185,7 @@ class TradeMarketingDraftHttpTest {
                 new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)),
                 new MarketingCandidateController(client),
                 new com.bkanent.marketing.controller.DepartmentPublicationAdminController(publication, json),
+                new com.bkanent.marketing.controller.PublicationVerificationController(publicationInventory),
                 new com.bkanent.marketing.controller.CaseFirstSendController(new CaseFirstSendWorkflow(jdbc, publication,
                         manager, caseProbes.getBeanProvider(CaseFirstSendWorkflow.IsolatedProbe.class)),
                         new CasePublicationQueueWorkflow(publication, new DepartmentPublicationDeliveryLedger(jdbc), manager,
@@ -2116,6 +2117,13 @@ class TradeMarketingDraftHttpTest {
         var message = observed.get();
         assertEquals("CASE_GROUP_PUBLICATION_REQUESTED", message.getTags());
         assertEquals(original.at("/data/queueMessageKey").asText(), message.getKeys());
+        String lossPath = "/marketing/publication/channels/7/trade-cases/group-queue/" + message.getKeys() + "/image-right-losses";
+        // 回执未知不能被读取成已入队的失权记录；原消息也不会因这次查询重发。
+        mvc.perform(caseSigned(HttpMethod.GET, lossPath, "", "42", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isNotFound());
+        mvc.perform(caseSigned(HttpMethod.GET, lossPath, "", "777", RIGHT_REVIEW, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        assertEquals(1, sends.get());
         var payload = json.readTree(message.getBody());
         for (int i = 0; i < 2; i++) {
             assertEquals(i + 1, payload.path("images").get(i).path("position").asInt());
@@ -3772,7 +3780,8 @@ class TradeMarketingDraftHttpTest {
 
     @org.springframework.web.bind.annotation.RestControllerAdvice(assignableTypes = {
             com.bkanent.marketing.controller.DepartmentPublicationAdminController.class,
-            com.bkanent.marketing.controller.CaseFirstSendController.class, CaseAdmissionProbe.class})
+            com.bkanent.marketing.controller.CaseFirstSendController.class,
+            com.bkanent.marketing.controller.PublicationVerificationController.class, CaseAdmissionProbe.class})
     static class CaseAuthorizationErrors {
         @org.springframework.web.bind.annotation.ExceptionHandler(AuthzException.class)
         public org.springframework.http.ResponseEntity<com.bkanent.common.model.ApiResponse<Void>> authorization(AuthzException failure) {
