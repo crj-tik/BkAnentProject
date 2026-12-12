@@ -14,6 +14,7 @@ native_auth=false
 native_internal=false
 case_findings="${BK_CASE_FINDINGS_PROBE:-0}"
 case_double_image="${BK_CASE_DOUBLE_IMAGE_PROBE:-0}"
+case_group_replacement="${BK_CASE_GROUP_REPLACEMENT_PROBE:-0}"
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
 case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
 case_selection="${BK_CASE_SELECTION_PROBE:-0}"
@@ -24,6 +25,9 @@ if [[ "$case_alternatives" == 1 && ( "$mode" != --actual-sale-mq-mysql-full || "
 if [[ "$appointment_probe" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 if [[ "$case_findings" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 if [[ "$case_double_image" == 1 && ( "$mode" != --actual-sale-mq-mysql-full || "$case_findings" == 1 ) ]]; then exit 64; fi
+if [[ "$case_group_replacement" != 0 ]]; then
+    [[ "$case_double_image" == 1 && ( "$case_group_replacement" == 1 || "$case_group_replacement" == 2 ) ]] || exit 64
+fi
 cold_api=false
 rollback_api=false
 if [[ "$mode" == --actual-sale-mq-mysql-rollback ]]; then
@@ -150,7 +154,8 @@ marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
     start_sale_mysql
-    BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
+    BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" \
+        BK_CASE_GROUP_REPLACEMENT_PROBE="$case_group_replacement" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
 else
 for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_draft \
     20261209_marketing_trade_draft_sale_origin 20261204_marketing_draft_image_candidates \
@@ -599,7 +604,14 @@ fi
 if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/case-result.json" > "$logs/mq-readback.log" 2>&1
     grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
-    if [[ "${BK_CASE_DOUBLE_IMAGE_PROBE:-0}" == 1 ]]; then
+    if [[ "$case_double_image" == 1 ]]; then
         grep -Fx 'PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
+    fi
+    case "$case_group_replacement" in
+        1) grep -Fxq 'PACKAGED_CASE_GROUP_REPLACED_BEFORE_FIRST_SEND_ACK' "$logs/result.log" ;;
+        2) grep -Fxq 'PACKAGED_CASE_GROUP_REPLACED_AFTER_FIRST_SEND_BLOCKED' "$logs/result.log" ;;
+    esac
+    if [[ "$case_group_replacement" != 0 ]]; then
+        grep -Fxq 'PACKAGED_CASE_GROUP_REPLACEMENT_NATIVE_LEDGER_OK' "$logs/result.log"
     fi
 fi

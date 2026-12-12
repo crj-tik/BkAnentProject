@@ -43,6 +43,8 @@ class PackagedConvertedCaseRightsLedger {
                 System.out.println("PACKAGED_CASE_MANUAL_FINDINGS_LEDGER_OK");
             }
             var groupQueue = expected.path("groupQueue");
+            var replacement = expected.path("groupReplacement");
+            int extra = replacement.isObject() ? 1 : 0;
             var second = expected.path("secondImage");
             if (second.isObject()) {
                 String draft = expected.path("draftId").asText();
@@ -73,7 +75,7 @@ class PackagedConvertedCaseRightsLedger {
             var group = expected.path("groupEvidence");
             if (group.isObject()) {
                 var items = group.path("images");
-                exact(db, returnedGroup.isObject() ? 3 : submission.isObject() ? 2 : 1,
+                exact(db, (returnedGroup.isObject() ? 3 : submission.isObject() ? 2 : 1) + extra,
                         "SELECT COUNT(*) FROM marketing_trade_image_group_evidence");
                 // 独立的冷读只使用原组选图和原字节，单图发布回执不参与证明双图组。
                 exact(db, 1, """
@@ -91,7 +93,7 @@ class PackagedConvertedCaseRightsLedger {
                 System.out.println("PACKAGED_CASE_GROUP_FROZEN_NATIVE_LEDGER_OK");
             }
             if (submission.isObject()) {
-                exact(db, returnedGroup.isObject() ? 2 : 1, "SELECT COUNT(*) FROM marketing_trade_image_group_submission");
+                exact(db, (returnedGroup.isObject() ? 2 : 1) + extra, "SELECT COUNT(*) FROM marketing_trade_image_group_submission");
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_trade_image_group_submission s
                         JOIN marketing_trade_image_group_evidence g ON g.group_id=s.group_id
@@ -112,7 +114,7 @@ class PackagedConvertedCaseRightsLedger {
             }
             var internal = expected.path("groupConfirmation");
             if (internal.isObject()) {
-                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_confirmation");
+                exact(db, 1 + extra, "SELECT COUNT(*) FROM marketing_trade_image_group_confirmation");
                 var previews = internal.path("previewSha256");
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_trade_image_group_confirmation c
@@ -133,7 +135,7 @@ class PackagedConvertedCaseRightsLedger {
             }
             var previewHandoffs = expected.path("groupPreviewHandoffs");
             if (previewHandoffs.isObject()) {
-                exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_image_group_preview_handoff");
+                exact(db, 2 + extra, "SELECT COUNT(*) FROM marketing_trade_image_group_preview_handoff");
                 for (var state : java.util.List.of("revoked", "active")) {
                     // 重启回读交接关系及原组摘要，不重新开放历史稿的阅览。
                     exact(db, 1, """
@@ -152,7 +154,7 @@ class PackagedConvertedCaseRightsLedger {
             var groupFinal = expected.path("groupFinalApproval");
             var groupSource = expected.path("groupSourceProof");
             if (groupSource.isObject()) {
-                exact(db, groupFinal.isObject() ? 2 : 1, "SELECT COUNT(*) FROM marketing_trade_image_group_source_proof");
+                exact(db, (groupFinal.isObject() ? 2 : 1) + extra, "SELECT COUNT(*) FROM marketing_trade_image_group_source_proof");
                 // 重启后独立重算站内绑定；历史回执不是新的 Listing 核验，也没有终审事实。
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_trade_image_group_source_proof p
@@ -169,7 +171,7 @@ class PackagedConvertedCaseRightsLedger {
             }
             var groupRights = expected.path("groupRights");
             if (groupRights.isArray()) {
-                exact(db, 3, "SELECT COUNT(*) FROM marketing_trade_image_group_right");
+                exact(db, 3 + 3 * extra, "SELECT COUNT(*) FROM marketing_trade_image_group_right");
                 for (int position = 0; position < 3; position++) {
                     var part = groupRights.get(position);
                     // 独立回读把已撤回的首图保留为历史；不与旧单图授权台账混计。
@@ -187,7 +189,7 @@ class PackagedConvertedCaseRightsLedger {
                 System.out.println("PACKAGED_CASE_GROUP_RIGHTS_SIGNED_NATIVE_LEDGER_OK");
             }
             if (groupFinal.isObject()) {
-                exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_image_group_final_approval");
+                exact(db, 1 + extra, "SELECT COUNT(*) FROM marketing_trade_image_group_final_approval");
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_trade_image_group_final_approval a
                         JOIN marketing_trade_image_group_preview_handoff h ON h.handoff_id=a.handoff_id
@@ -205,14 +207,14 @@ class PackagedConvertedCaseRightsLedger {
                         groupRights.get(0).path("rightId").asText(), groupRights.get(1).path("rightId").asText(),
                         groupRights.get(2).path("rightId").asText());
                 noReleaseFacts(db, internal.path("draftId").asText(), internal.path("revision").asLong(), groupQueue);
-                if (groupQueue.isObject()) {
+                if (groupQueue.isObject() && groupFinal.path("decisionId").equals(groupQueue.path("approvalId"))) {
                     verifyGroupQueue(db, groupQueue, groupRights);
                     System.out.println("PACKAGED_CASE_GROUP_ENQUEUE_NATIVE_LEDGER_OK");
                 }
                 System.out.println("PACKAGED_CASE_GROUP_FINAL_APPROVAL_NATIVE_LEDGER_OK");
             }
             if (returnedGroup.isObject()) {
-                exact(db, 2, "SELECT COUNT(*) FROM marketing_trade_image_group_decision");
+                exact(db, 2 + extra, "SELECT COUNT(*) FROM marketing_trade_image_group_decision");
                 var previews = returnedGroup.path("previewSha256");
                 exact(db, 1, """
                         SELECT COUNT(*) FROM marketing_trade_image_group_decision f
@@ -231,8 +233,12 @@ class PackagedConvertedCaseRightsLedger {
                         returnedGroup.path("submissionId").asText());
                 int old = returnedGroup.path("revision").asInt();
                 noReleaseFacts(db, returnedGroup.path("draftId").asText(), old);
-                noReleaseFacts(db, returnedGroup.path("draftId").asText(), old + 1);
+                noReleaseFacts(db, returnedGroup.path("draftId").asText(), old + 1, groupQueue);
                 System.out.println("PACKAGED_CASE_GROUP_MANUAL_RETURN_NATIVE_LEDGER_OK");
+            }
+            if (replacement.isObject()) {
+                verifyReplacement(db, replacement, internal, groupFinal, groupQueue);
+                System.out.println("PACKAGED_CASE_GROUP_REPLACEMENT_NATIVE_LEDGER_OK");
             }
             var queue = expected.path("queueReceipt");
             exact(db, (queue.isObject() ? 1 : 0) + (groupQueue.isObject() ? 1 : 0),
@@ -281,6 +287,59 @@ class PackagedConvertedCaseRightsLedger {
                 """, draft, unchanged.path("packetId").asText(), unchanged.path("revision").asLong(),
                 HexFormat.of().parseHex(unchanged.path("previewSha256").asText()));
         noReleaseFacts(db, draft, unchanged.path("revision").asLong());
+    }
+
+    private static void verifyReplacement(Connection db, JsonNode next, JsonNode old, JsonNode oldFinal,
+                                          JsonNode queue) throws Exception {
+        var target = next.path("target");
+        var rights = next.path("rights");
+        var images = next.path("images");
+        String draft = target.path("draftId").asText();
+        long revision = target.path("revision").asLong();
+        boolean firstSendIsNew = "1".equals(next.path("mode").asText());
+        if (!draft.equals(old.path("draftId").asText()) || revision <= old.path("revision").asLong()
+                || target.path("groupHash").equals(old.path("groupHash"))
+                || !queue.path("approvalId").equals(firstSendIsNew ? next.path("final") : oldFinal.path("decisionId"))) {
+            throw new AssertionError("换图后必须保留同逻辑稿和首发对应的唯一旧或新终审");
+        }
+        // 原、新终审分别保留；新版只以原顺序的已冻结字节、对应新许可和本次过户核验为证据。
+        exact(db, 1, """
+                SELECT COUNT(*) FROM marketing_trade_image_group_final_approval a
+                JOIN marketing_trade_image_group_preview_handoff h ON h.handoff_id=a.handoff_id
+                  AND h.confirmation_id=a.confirmation_id AND h.owner_user_id=a.owner_user_id
+                  AND h.reviewer_user_id=a.reviewer_user_id
+                JOIN marketing_trade_image_group_source_proof p ON p.proof_id=a.source_proof_id
+                  AND p.actor_user_id=a.owner_user_id AND p.confirmation_id=a.confirmation_id
+                JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=a.confirmation_id
+                JOIN marketing_trade_image_group_submission s ON s.submission_id=c.submission_id AND s.group_id=c.group_id
+                JOIN marketing_trade_image_group_evidence g ON g.group_id=c.group_id AND g.group_hash=c.group_hash
+                JOIN marketing_trade_draft_revision r ON r.draft_id=c.draft_id AND r.revision=c.revision
+                WHERE a.decision_id=? AND p.proof_id=? AND h.handoff_id=? AND c.confirmation_id=? AND s.submission_id=?
+                  AND a.owner_user_id=103 AND a.reviewer_user_id=108 AND a.account_id=7 AND a.binding_version=1
+                  AND c.draft_id=? AND c.revision=? AND c.group_id=? AND LOWER(HEX(c.group_hash))=?
+                  AND s.basis_ref=r.basis_ref AND s.listing_version=r.listing_version
+                  AND a.approved_ms>=p.checked_ms AND a.approved_ms<p.expires_ms
+                  AND g.candidate_a_id=? AND g.candidate_b_id=?
+                  AND SHA2(g.preview_a_png,256)=? AND SHA2(g.preview_b_png,256)=?
+                  AND a.body_right_id=? AND a.first_image_right_id=? AND a.second_image_right_id=?
+                """, next.path("final").asText(), next.path("sourceProof").asText(), next.path("handoff").asText(),
+                target.path("confirmationId").asText(), target.path("submissionId").asText(),
+                draft, revision, target.path("groupId").asText(), target.path("groupHash").asText(),
+                images.get(0).path("candidateId").asText(), images.get(1).path("candidateId").asText(),
+                images.get(0).path("previewSha256").asText(), images.get(1).path("previewSha256").asText(),
+                rights.get(0).path("rightId").asText(), rights.get(1).path("rightId").asText(), rights.get(2).path("rightId").asText());
+        for (int i = 0; i < 3; i++) {
+            var part = rights.get(i);
+            exact(db, 1, """
+                    SELECT COUNT(*) FROM marketing_trade_image_group_right
+                    WHERE right_id=? AND account_id=7 AND binding_version=1 AND confirmation_id=?
+                      AND part_position=? AND purpose='TRADE_COMPLETED_CASE' AND part_hash=?
+                      AND reviewer_user_id=108 AND evidence_ref=? AND expires_epoch=? AND revoked_epoch IS NULL
+                    """, part.path("rightId").asText(), target.path("confirmationId").asText(), i,
+                    part.path("partHash").asText(), part.path("evidenceRef").asText(), part.path("expires").asLong());
+        }
+        exact(db, 1, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt WHERE account_id=7 AND content_id=?", draft);
+        if (firstSendIsNew) verifyGroupQueue(db, queue, rights);
     }
 
     private static void verifyGroupQueue(Connection db, JsonNode queue, JsonNode rights) throws Exception {

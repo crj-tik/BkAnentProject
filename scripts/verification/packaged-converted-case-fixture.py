@@ -18,6 +18,9 @@ object_path = f"/{bucket}/1/{batch}/{uuid}/v1.png"
 second_uuid = "01000000-0000-4000-a000-000000000031"
 second_item = "01000000-0000-4000-b000-000000000031"
 second_path = f"/{bucket}/1/{batch}/{second_uuid}/v1.png"
+replacement_uuid = "01000000-0000-4000-a000-000000000032"
+replacement_item = "01000000-0000-4000-b000-000000000032"
+replacement_path = f"/{bucket}/1/{batch}/{replacement_uuid}/v1.png"
 # 仅是区分冻结素材的彩色合成标记；退回原因由测试审核人显式提交。
 finding_fixtures = (
     ("ADDRESS_OR_LOCATION", (163, 65, 63)),
@@ -64,6 +67,16 @@ VALUES(7,108,'RIGHTS_REVIEW',1,1,101),(7,103,'PUBLISH',1,1,101);
 INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash) VALUES ('{batch}','{second_item}','{second_uuid}',1,'{second_digest}');
 INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id) VALUES ('{second_uuid}',1,'{second_digest}',103);
 """)
+    replacement_mode = os.getenv("BK_CASE_GROUP_REPLACEMENT_PROBE", "0")
+    if replacement_mode in ("1", "2"):
+        data = png((41, 149, 108))
+        digest = hashlib.sha256(data).hexdigest()
+        (root / "replacement-synthetic.png").write_bytes(data)
+        (root / "replacement-image-ref").write_text(f"{replacement_mode} {replacement_uuid} {digest}\n")
+        print(f"""
+INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash) VALUES ('{batch}','{replacement_item}','{replacement_uuid}',1,'{digest}');
+INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id) VALUES ('{replacement_uuid}',1,'{digest}',103);
+""")
     if os.getenv("BK_CASE_FINDINGS_PROBE") == "1":
         refs = []
         for reason, (image, key, rgb) in finding_images.items():
@@ -87,6 +100,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply("image/png", (root / "source.png").read_bytes())
         elif route.path == second_path and not route.query and (root / "second-synthetic.png").is_file():
             self.reply("image/png", (root / "second-synthetic.png").read_bytes())
+        elif route.path == replacement_path and not route.query and (root / "replacement-synthetic.png").is_file():
+            self.reply("image/png", (root / "replacement-synthetic.png").read_bytes())
         elif route.path in finding_paths and not route.query and finding_paths[route.path].is_file():
             self.reply("image/png", finding_paths[route.path].read_bytes())
         else:

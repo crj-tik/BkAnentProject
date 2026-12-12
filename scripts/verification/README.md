@@ -91,4 +91,6 @@ bash scripts/verification/run-packaged-listing-source-rehearsal.sh
 
 `BK_CASE_DOUBLE_IMAGE_PROBE=1` 在同一次 `--actual-sale-mq` 额外联验一个独立新建双图案例。原经办人经真实签名明确确认后，专用主题须恰有两条消息：双图原键及原顺序一条，另一个逻辑稿的原单图一条。读回验标记 `PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK` 与 `PACKAGED_CASE_GROUP_ENQUEUE_NATIVE_LEDGER_OK`；撤权、换版、错误身份和重复确认不能增加消息。
 
+`BK_CASE_DOUBLE_IMAGE_PROBE=1` 可叠加 `BK_CASE_GROUP_REPLACEMENT_PROBE=1` 或 `2`。均使用第三张合成图把同逻辑稿的一张旧图替换，经独立重审、三项新用权和新确认。模式 1 原稿未入队，只能读回新版一条；模式 2 旧稿已入队，新版明确确认返回冲突，Broker 仍只保留旧版一条。两种模式均另验独立单图稿且核对换图专项标记、原键、图序和重启后台账；不启动外部渠道。先完成打包，联验期间不能覆盖在用 JAR。
+
 仅证明隔离后端流程。回环 Redis、测试图及合成用权材料不证明目标 Redis 7.4/TLS/ACL、MySQL 或真实运营授权。没有真实图片服务、小红书、浏览器 UI 或生产部署。

@@ -1,4 +1,4 @@
-"""实际 Gateway/Listing 联验在售、双经纪签约和过户来源；不发消息。"""
+"""实际 Gateway/Listing 联验成交营销；选定模式只发隔离 Broker，不外发。"""
 import decimal
 import hashlib
 from datetime import datetime, timezone
@@ -477,6 +477,9 @@ if len(sys.argv) > 6:
     group_preview_handoffs = None
     group_final_approval = None
     group_queue = None
+    group_replacement = None
+    replacement_file = second_file.with_name("replacement-image-ref")
+    replacement = replacement_file.read_text().split() if replacement_file.is_file() else None
     group_rights = None
     group_finding = None
     if second_file.is_file():
@@ -794,6 +797,17 @@ if len(sys.argv) > 6:
         request("POST", "/marketing/publication/channels/7/trade-cases/preparation", group_prepare, owner, 400)
         print("PACKAGED_CASE_GROUP_OWNER_PREPARATION_NO_ENQUEUE_OK", flush=True)
 
+        def group_queue_expected(ack, command, body_digest, images):
+            assert set(ack) == {"receiptId", "queueMessageKey", "status", "externalPublished"}
+            assert ack["status"] == "ENQUEUED" and ack["externalPublished"] is False
+            return {"ack": ack, "approvalId": command["decisionId"],
+                    "groupRef": {**{k: command["target"][k] for k in (
+                        "draftId", "revision", "groupId", "groupHash", "confirmationId")},
+                        "contentDigest": body_digest},
+                    "images": [{"position": i + 1, "assetId": item["imageUuid"], "version": item["imageVersion"],
+                                "contentHash": item["imageHash"], "previewSha256": item["previewSha256"]}
+                               for i, item in enumerate(images)]}
+
         group_enqueue = "/marketing/publication/channels/7/trade-cases/group-enqueue"
         group_send = {**group_prepare, "requestId": "owner-confirm-exact-double-image", "confirmFirstSend": True}
         if sys.argv[8] in ("--case-mq", "--actual-sale-mq"):
@@ -804,19 +818,12 @@ if len(sys.argv) > 6:
             request("POST", group_enqueue, group_send, rights, 403)
             request("POST", group_enqueue, group_send, foreign, 403)
             request("POST", enqueue, group_send, owner, 400)
-            group_ack = request("POST", group_enqueue, group_send, owner)
-            assert set(group_ack) == {"receiptId", "queueMessageKey", "status", "externalPublished"}
-            assert group_ack["status"] == "ENQUEUED" and group_ack["externalPublished"] is False
-            assert request("POST", group_enqueue, group_send, owner) == group_ack
-            request("POST", group_enqueue, {**group_send, "requestId": "cannot-use-new-key"}, owner, 409)
-            group_queue = {"ack": group_ack, "approvalId": group_decision["decisionId"],
-                           "groupRef": {**{k: group_send["target"][k] for k in (
-                               "draftId", "revision", "groupId", "groupHash", "confirmationId")},
-                               "contentDigest": shared["contentDigest"]},
-                           "images": [{"position": i + 1, "assetId": item["imageUuid"], "version": item["imageVersion"],
-                                       "contentHash": item["imageHash"], "previewSha256": item["previewSha256"]}
-                                      for i, item in enumerate(selected_images)]}
-            print("PACKAGED_CASE_GROUP_ENQUEUE_ACK", group_ack["queueMessageKey"], group_ack["receiptId"], flush=True)
+            if not replacement or replacement[0] == "2":
+                group_ack = request("POST", group_enqueue, group_send, owner)
+                assert request("POST", group_enqueue, group_send, owner) == group_ack
+                request("POST", group_enqueue, {**group_send, "requestId": "cannot-use-new-key"}, owner, 409)
+                group_queue = group_queue_expected(group_ack, group_send, shared["contentDigest"], selected_images)
+                print("PACKAGED_CASE_GROUP_ENQUEUE_ACK", group_ack["queueMessageKey"], group_ack["receiptId"], flush=True)
 
         group_revoke = group_parts + "/" + first_right["rightId"] + "/revoke"
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": False}, rights, 400)
@@ -825,7 +832,7 @@ if len(sys.argv) > 6:
         assert request("POST", group_parts, group_commands[1], rights)["status"] == "RIGHT_REVOKED"
         request("POST", terminal_path, terminal_command, rights, 403)
         request("POST", group_prepare_path, group_prepare, owner, 403)
-        if group_queue:
+        if group_queue or replacement:
             request("POST", group_enqueue, group_send, owner, 403)
         assert request("POST", group_routes + "/inspect", group_query, rights)["coverage"] == {
             "body": True, "firstImage": False, "secondImage": True, "allRecorded": False, "publishable": False}
@@ -842,7 +849,7 @@ if len(sys.argv) > 6:
             "requestId": "case-return-new-review-revision", "expectedRevision": draft["revision"]}, owner)
         assert correction["revision"] == 2
         request("POST", group_prepare_path, group_prepare, owner, 403)
-        if group_queue:
+        if group_queue or replacement:
             request("POST", group_enqueue, group_send, owner, 403)
         request("GET", active_preview_path, token=rights, expected=403)
         request("GET", active_preview_path + "/images/2", token=rights, expected=403)
@@ -893,6 +900,99 @@ if len(sys.argv) > 6:
         assert request("POST", findings_path, finding, owner) == group_finding
         assert not request("GET", current_tasks, token=owner)
         print("PACKAGED_CASE_GROUP_MANUAL_RETURN_RECEIPT_OK", flush=True)
+        if replacement:
+            replacement_mode, replacement_id, replacement_sha = replacement
+            assert after_return["draftId"] == draft["draftId"] and after_return["basisRef"] == draft["basisRef"]
+            assert after_return["title"] == draft["title"] and after_return["body"] == draft["body"]
+            assert replacement_id not in (image_id, second_uuid) and replacement_sha not in (image_hash, second_hash)
+            replacement_previews = [nominate_and_preview(asset, sha, "replacement-first-send-" + str(pos), after_return)
+                                    for pos, (asset, sha) in enumerate(((image_id, image_hash), (replacement_id, replacement_sha)))]
+            replacement_images = [{**{k: ref[k] for k in ("candidateId", "previewSha256")}, "imageUuid": asset,
+                                   "imageVersion": 1, "imageHash": digest}
+                                  for (ref, _), (asset, digest) in zip(replacement_previews,
+                                      ((image_id, image_hash), (replacement_id, replacement_sha)))]
+            assert replacement_images[0]["imageHash"] == selected_images[0]["imageHash"]
+            assert replacement_images[1]["previewSha256"] != selected_images[1]["previewSha256"]
+            replacement_group = request("POST", review_base + "/image-group-evidence", {
+                "requestId": "freeze-one-image-replaced", "revision": after_return["revision"],
+                "contentDigest": after_return["contentDigest"], "images": replacement_images}, owner)
+            assert replacement_group["groupId"] != submitted_group["groupId"]
+            assert replacement_group["groupHash"] != submitted_group["groupHash"]
+            new_path = review_base + "/image-group-evidence/" + replacement_group["groupId"]
+            new_submission = request("POST", new_path + "/review-submission", {
+                "requestId": "submit-one-image-replaced", "revision": after_return["revision"],
+                "contentDigest": after_return["contentDigest"], "groupHash": replacement_group["groupHash"],
+                "confirmSubmit": True}, owner)
+            new_hashes = [item["previewSha256"] for item in replacement_images]
+            new_confirmation = {**internal_command, "requestId": "explicit-deidentification-for-replaced-image",
+                "submissionId": new_submission["submissionId"], "revision": after_return["revision"],
+                "groupHash": replacement_group["groupHash"], "contentDigest": after_return["contentDigest"],
+                "previewSha256": new_hashes}
+            request("POST", new_path + "/internal-confirmation", {
+                **new_confirmation, "previewSha256": list(reversed(new_hashes))}, owner, 409)
+            replacement_confirmation = request("POST", new_path + "/internal-confirmation", new_confirmation, owner)
+            assert replacement_confirmation["status"] == "INTERNAL_DEIDENTIFICATION_CONFIRMED"
+            new_target = {k: replacement_confirmation[k] for k in group_target}
+            new_query = {**group_query, "target": new_target}
+            request("POST", group_enqueue, {**group_send, "target": new_target}, owner, 403)
+            # 换一张图后仍必须逐项重核正文和两张图；旧确认号的三条许可均不继承。
+            new_view = request("POST", group_routes + "/inspect", new_query, rights)
+            assert not any(new_view["coverage"].values())
+            new_commands = [{**old, **new_query, "requestId": f"replacement-right-{pos}",
+                             "partHash": new_view["partHashes"][pos],
+                             "evidenceRef": f"isolated-replacement-verified-{pos}"}
+                            for pos, old in enumerate(group_commands)]
+            request("POST", group_parts, {**new_commands[2], "partHash": group_commands[2]["partHash"]}, rights, 403)
+            recorded_new_rights = [request("POST", group_parts, cmd, rights) for cmd in new_commands]
+            assert all(r["status"] == "RIGHT_RECORDED" for r in recorded_new_rights)
+            new_ids = [r["rightId"] for r in recorded_new_rights]
+            assert not set(new_ids).intersection(r["rightId"] for r in group_rights)
+            fresh_handoff = request("POST", handoffs_path, {**handoff_command, **new_query,
+                "requestId": "share-new-two-image-combination"}, owner)
+            new_review = handoffs_path + "/" + fresh_handoff["handoffId"]
+            visible = request("GET", new_review, token=rights)
+            assert visible["orderedPreviewSha256"] == new_hashes
+            for pos, source_hash in enumerate((image_hash, replacement_sha), 1):
+                assert preview(new_review + "/images/" + str(pos), source_hash, token=rights) == (
+                    replacement_previews[pos - 1][1], new_hashes[pos - 1])
+            fresh_proof = request("POST", new_path + "/source-proof", {
+                **{k: new_target[k] for k in ("revision", "groupHash", "submissionId", "confirmationId")},
+                "requestId": "verify-transfer-for-replaced-combination", "confirmRefresh": True}, owner)
+            assert fresh_proof["status"] == "LISTING_TRANSFER_VERIFIED"
+            new_final_path = new_review + "/final-decision"
+            new_final = {**terminal_command, "requestId": "approve-exact-replaced-combination",
+                         "groupHash": new_target["groupHash"], "contentDigest": visible["contentDigest"],
+                         "orderedPreviewSha256": new_hashes, "sourceProofId": fresh_proof["proofId"]}
+            right_fields = ("bodyRightId", "firstImageRightId", "secondImageRightId")
+            new_final.update(zip(right_fields, new_ids))
+            for field in right_fields:
+                request("POST", new_final_path, {**new_final, field: terminal_command[field]}, rights, 403)
+            request("POST", new_final_path, {**new_final, "sourceProofId": final_source["proofId"]}, rights, 403)
+            request("POST", new_final_path, {**new_final, "orderedPreviewSha256": list(reversed(new_hashes))}, rights, 409)
+            fresh_decision = request("POST", new_final_path, new_final, rights)
+            assert fresh_decision["status"] == "APPROVED_INTERNAL" and fresh_decision["decisionId"] != group_decision["decisionId"]
+            new_prepare = {**new_query, "decisionId": fresh_decision["decisionId"]}
+            assert request("POST", group_prepare_path, new_prepare, owner)["orderedPreviewSha256"] == new_hashes
+            request("POST", group_enqueue, new_prepare, owner, 400)
+            request("POST", group_enqueue, group_send, owner, 403)
+            fresh_command = {**new_prepare, "requestId": "explicit-confirm-replaced-images", "confirmFirstSend": True}
+            if replacement_mode == "1":
+                assert group_queue is None
+                new_ack = request("POST", group_enqueue, fresh_command, owner)
+                group_queue = group_queue_expected(new_ack, fresh_command, visible["contentDigest"], replacement_images)
+                assert request("POST", group_enqueue, fresh_command, owner) == new_ack
+                request("POST", group_enqueue, {**fresh_command, "requestId": "cannot-replay-replacement-new-key"}, owner, 409)
+                print("PACKAGED_CASE_GROUP_REPLACED_BEFORE_FIRST_SEND_ACK", flush=True)
+            else:
+                assert group_queue["ack"] == group_ack
+                # 首发已留下回执，合法的新稿终审也不能再抢同一个逻辑稿的首发占用。
+                assert request("POST", group_enqueue, fresh_command, owner, 409) == "REQUEST_ID_CONFLICT"
+                print("PACKAGED_CASE_GROUP_REPLACED_AFTER_FIRST_SEND_BLOCKED", flush=True)
+            group_replacement = {"mode": replacement_mode, "target": new_target, "final": fresh_decision["decisionId"],
+                "sourceProof": fresh_proof["proofId"], "handoff": fresh_handoff["handoffId"], "images": replacement_images,
+                "rights": [{"rightId": right["rightId"], "partHash": cmd["partHash"],
+                            "evidenceRef": cmd["evidenceRef"], "expires": expiry}
+                           for cmd, right in zip(new_commands, recorded_new_rights)]}
     else:
         packet_path, target = freeze(image_id, image_hash, "real-source-clean-case")
     shown_hash = target["previewSha256"]
@@ -958,7 +1058,7 @@ if len(sys.argv) > 6:
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
         "groupFinding": group_finding, "groupRights": group_rights, "groupSourceProof": group_source_proof,
         "groupPreviewHandoffs": group_preview_handoffs, "groupFinalApproval": group_final_approval,
-        "groupQueue": group_queue, "queueReceipt": receipt,
+        "groupQueue": group_queue, "groupReplacement": group_replacement, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

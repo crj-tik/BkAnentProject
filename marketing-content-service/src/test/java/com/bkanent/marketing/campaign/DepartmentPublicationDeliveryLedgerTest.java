@@ -1,6 +1,7 @@
 package com.bkanent.marketing.campaign;
 
 import com.bkanent.common.marketing.campaign.CampaignErrorCode;
+import com.bkanent.marketing.draft.TradeCaseGroupRightSubject;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Attempt;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Claim;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Facts;
@@ -11,6 +12,7 @@ import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger.Status
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.JdbcTransactionManager;
@@ -36,6 +38,8 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class DepartmentPublicationDeliveryLedgerTest {
     private static final Duration LEASE = Duration.ofSeconds(30);
@@ -162,6 +166,52 @@ class DepartmentPublicationDeliveryLedgerTest {
         assertThat(tx(() -> ledger.expireClaim(KEY))).isFalse();
         assertThat(tx(() -> ledger.claim(KEY, LEASE))).isEmpty();
         assertThat(tx(() -> ledger.createOrRead(KEY, FACTS))).isEqualTo(unknown);
+    }
+
+    @Test
+    void refusesChangedFirstSendAfterUnknownBrokerOutcomeAcrossRevisionAndMode() {
+        String draft = "mtd-synthetic";
+        Key caseKey = new Key("trade-case-mq:7:" + draft, "first-send");
+        var originalFacts = new Facts(42, 17, 7, 1, VerifiedPublicationPort.Queue.LEDGER_PLATFORM,
+                "old-double-decision", 1, "c".repeat(64), draft, 1, "d".repeat(64), List.of(FIRST, SECOND));
+        Attempt first = tx(() -> ledger.createOrRead(caseKey, originalFacts));
+        Claim claim = tx(() -> ledger.claim(caseKey, LEASE)).orElseThrow();
+        assertThat(tx(() -> ledger.finalizeClaim(claim, Outcome.OUTCOME_UNKNOWN, null))).isTrue();
+
+        var authority = mock(DepartmentPublicationAuthority.class);
+        var group = new TradeCaseGroupRightSubject.Target(draft, 2, "group-new", "e".repeat(64), "submission-new", "confirmed-new");
+        var groupRequest = new DepartmentPublicationAuthority.GroupPreparationRequest(1, "new-double-decision", group);
+        long expiry = Instant.now().plusSeconds(60).getEpochSecond();
+        var imageA = new DepartmentPublicationAuthority.GroupQueueImage(1, FIRST.imageUuid(), FIRST.imageVersion(),
+                FIRST.imageHash(), "a".repeat(64), "new-right-A");
+        var imageB = new DepartmentPublicationAuthority.GroupQueueImage(2, SECOND.imageUuid(), SECOND.imageVersion(),
+                SECOND.imageHash(), "b".repeat(64), "new-right-B");
+        when(authority.lockApprovedGroupQueueTarget(7, groupRequest))
+                .thenReturn(new DepartmentPublicationAuthority.GroupQueueTarget(42, 17, 7, 1, groupRequest.decisionId(),
+                        group, "f".repeat(64), "new-body-right", "c".repeat(64), List.of(imageA, imageB), expiry));
+        var single = new DepartmentPublicationAuthority.CaseImageTarget(draft, "packet-new", 2, "a".repeat(64));
+        var singleRequest = new DepartmentPublicationAuthority.CasePreparationRequest(1, "new-single-decision", single);
+        when(authority.lockApprovedCaseQueueTarget(7, singleRequest)).thenReturn(new DepartmentPublicationAuthority.CaseQueueTarget(
+                new DepartmentPublicationAuthority.CaseDispatchIdentity(7, 1, 42, draft, singleRequest.decisionId(),
+                        "f".repeat(64), "single-body-right", "single-image-right"), 17, 2, single.packetId(),
+                single.previewSha256(), FIRST.imageUuid(), FIRST.imageVersion(), FIRST.imageHash(), expiry));
+
+        // 即使新修订或单图已有合法终审，未知首发也必须在查找队列提供方之前拦住。
+        var noQueue = new StaticListableBeanFactory();
+        var queue = new CasePublicationQueueWorkflow(authority, ledger, manager,
+                noQueue.getBeanProvider(RocketMqPublicationQueue.class),
+                noQueue.getBeanProvider(CasePublicationQueueWorkflow.RightsVerifier.class));
+        var freshGroup = new CasePublicationQueueWorkflow.GroupCommand(1, groupRequest.decisionId(), group, "new-group", true);
+        var freshSingle = new CaseFirstSendWorkflow.Command(1, singleRequest.decisionId(), single, "new-single", true);
+        assertThat(assertThrows(CampaignDomainException.class, () -> queue.enqueueGroup(7, freshGroup)).code())
+                .isEqualTo(CampaignErrorCode.REQUEST_ID_CONFLICT);
+        assertThat(assertThrows(CampaignDomainException.class, () -> queue.enqueue(7, freshSingle)).code())
+                .isEqualTo(CampaignErrorCode.REQUEST_ID_CONFLICT);
+        Attempt remaining = ledger.find(caseKey).orElseThrow();
+        assertThat(remaining.status()).isEqualTo(Status.OUTCOME_UNKNOWN);
+        assertThat(remaining.attemptId()).isEqualTo(first.attemptId());
+        assertThat(remaining.receiptId()).isEqualTo(first.receiptId());
+        assertThat(attemptCount()).isEqualTo(1);
     }
 
     @Test

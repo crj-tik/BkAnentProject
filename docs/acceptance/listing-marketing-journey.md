@@ -331,6 +331,21 @@ mvn -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
 
 ### 3.3 成交案例两张候选的单图冻结边界
 
-`BK_CASE_DOUBLE_IMAGE_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full`。通过实际 Gateway、Auth、Supervisor/Marketing、隔离 MySQL 和 Broker，先从本次房源的成交事实建立转换稿，再对两张不同合成图分别预览。两个预览可以存在，但同一修订只有一张能冻结。数组、额外图列表或重复候选号返回 400；冻结第一张后以同一修订再冻结第二张返回 409。第二张的预览摘要不能套用第一张的用权或队列确认。仅选中的单图在独立用权、终审和明确确认后获得 ACK；数据库重启检查只有一包，实际 Broker 只收到该单图的原消息。检查标记：`PACKAGED_CASE_DOUBLE_IMAGE_PACKET_BOUNDARY_OK`、`PACKAGED_CASE_DOUBLE_IMAGE_NEGATIVE_LEDGER_OK`、`PACKAGED_CASE_MQ_RECEIPT_READBACK_OK`。
+`BK_CASE_DOUBLE_IMAGE_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full`。通过实际 Gateway、Auth、Supervisor/Marketing、隔离 MySQL 和 Broker，先从本次房源的成交事实建立转换稿，再对两张不同合成图分别预览。两个预览可以存在，但同一修订只有一张能冻结。数组、额外图列表或重复候选号返回 400；冻结第一张后以同一修订再冻结第二张返回 409。第二张的预览摘要不能套用第一张的用权或队列确认。对该转换稿，只有选中的单图在独立用权、终审和明确确认后获得 ACK；数据库重启检查该稿只有一包，Broker 对该稿只有原单图消息。另一个独立双图案例单独核对，不计入此稿。检查标记：`PACKAGED_CASE_DOUBLE_IMAGE_PACKET_BOUNDARY_OK`、`PACKAGED_CASE_DOUBLE_IMAGE_NEGATIVE_LEDGER_OK`、`PACKAGED_CASE_MQ_RECEIPT_READBACK_OK`。
 
-这是拒绝误入的验收，不是双图成品发布。正向双图能力还需独立有序冻图包、各图审核与逐项许可；本轮不动单图回执和渠道合同，也不接真实渠道。
+这是旧单图路径拒绝误入的验收。正向双图用独立组、终审与 MQ 消息，不借用单图冻结包或回执，也不接真实渠道。
+
+### 3.3 成交双图换一张后的首次入队
+
+在同一隔离营销环境分别跑两次，每轮创建专用主题、使用三张合成图并从真实签约和过户链获取房源依据：
+
+```bash
+BK_CASE_DOUBLE_IMAGE_PROBE=1 BK_CASE_GROUP_REPLACEMENT_PROBE=1 \
+  bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full
+BK_CASE_DOUBLE_IMAGE_PROBE=1 BK_CASE_GROUP_REPLACEMENT_PROBE=2 \
+  bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full
+```
+
+原双图已有独立终审。保留同一逻辑稿、正文和首图，次图用不同的实际合成 PNG，生成新版、独立图组及明确去识别决定。原终审、旧图序、旧过户核验号或任一旧用权不能使用。经有权管理员在站内逐项登记并核实三份新用权，指定的独立审核人读取实际带标预览，持本次真实过户证明做新终审。无经办人明确确认不入队。
+
+模式 1 在首发前换图，应只有新版得到成功回执；模式 2 原版先入队，新版重新审核和明确确认仍不得另投。Broker 分别按原键验证唯一双图消息和原顺序，隔离 MySQL 重启验证新旧终审、两张冻结成品摘要、三个新许可及同一逻辑稿的唯一首发记录。另一个逻辑稿的单图独立验收。MQ 未知回执的代码回归验证：原结果待确认时，换修订或切到单图也不得重领首发。目标环境、Studio、实际发帖和渠道人工重发不在本项后端验收范围。
