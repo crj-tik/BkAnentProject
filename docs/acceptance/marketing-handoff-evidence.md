@@ -301,3 +301,11 @@ Auth/Marketing 定向回归 67 项通过、3 项环境跳过。两笔同键并�
 从仓库根按上文「内部登记链的隔离复验」先生成同版 `HANDOFF_AUTH_TEST_CLASSPATH`，再用 `BK_HANDOFF_SIGNED_TRADE_ENTRY_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh`。Auth 用真实目录仓储的隔离 H2 夹具，Marketing 用受管 MySQL；独立过程用标准输入输出传签名证据，只对合成账号作测试授权。MySQL 冷读只复查原签收和旧审核引用，不从新稿重造原证据。
 
 Auth 目录与 Marketing 交接回归共 57 项通过、3 项依环境跳过；专用 MySQL 实测 207 项受管迁移，重启前后唯一受限签收、原稿归属及原审核引用相同。严格 OpenSpec 校验 40/40。
+
+## 4.7 登记与本人签收跨进程联验（2026-12-12）
+
+隔离 Marketing 调用独立 Auth JVM 的原生 Dubbo 环回接口。它复用演习提供方的真实验签、专项许可及目录，管理员的指定与在岗核实分别返回本次短时签名，Marketing 核对后才落证据。原始文档及接任人签收走相同的受管稿件账本；原稿、作者及原待审回执不变。只用合成账号，签名测试夹具由标准流签发；身份核验本身不通过标准流，也不在通道失败时退回夹具。
+
+复跑：生成同版 `HANDOFF_AUTH_TEST_CLASSPATH` 后，在隔离网络中设置 `BK_HANDOFF_SIGNED_TRADE_ENTRY_ONLY=1 BK_HANDOFF_SIGNED_TRADE_LOOPBACK_RPC=1`，运行 `scripts/verification/run-marketing-handoff-material-mysql.sh`；脚本同时要求跨进程标记及 MySQL 原行冷启对照。独立 Auth 试验 JVM 仅监听 IPv6 环回，不注册到服务发现；应用中的演习入口仍只限 JVM 内、默认关。此处不验证目标网关登录，也不授予正式接手、全量盘点或办结。
+
+考察点：冒用非营销服务声明不落登记；没有专项签收权、撤回接任人专项权限、其他人或者错稿均不能签收。同一原请求只回原收据，稿版改变不重签旧版；独立 MySQL 8.4.11 重启后保留唯一签收、原归属及原审核引用，未产生任何发布尝试。

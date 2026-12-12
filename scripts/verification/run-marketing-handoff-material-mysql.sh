@@ -69,6 +69,9 @@ if [[ "${BK_HANDOFF_SIGNED_TRADE_ENTRY_ONLY:-0}" == 1 ]]; then
     TEST_CASE=authenticatedDirectoryAndCurrentReceiverSignSamePendingTradeItem test_case "$@" \
         > "$logs/native-signed-trade-entry.log" 2>&1
     grep -Fx HANDOFF_SIGNED_TRADE_DIRECTORY_RECEIPT_OK "$logs/native-signed-trade-entry.log"
+    if [[ "${BK_HANDOFF_SIGNED_TRADE_LOOPBACK_RPC:-0}" == 1 ]]; then
+        grep -Fx HANDOFF_TRADE_IDENTITY_NATIVE_LOOPBACK_OK "$logs/native-signed-trade-entry.log"
+    fi
     receipt_sql="SELECT r.receipt_ref,r.request_key,r.receiver_id,r.cut_version,r.item_digest,r.received_at,
        d.actor_user_id,d.current_revision,v.review_id,v.revision
        FROM marketing_handoff_work_receipt r

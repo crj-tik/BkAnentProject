@@ -21,6 +21,7 @@ import com.bkanent.common.authz.AuthzFreshness;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.authz.CallerProof;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.marketing.campaign.PublicationHandoffListingQueueLossLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.State;
@@ -1020,16 +1021,26 @@ class MarketingHandoffMaterialCutTest {
         String classpath = System.getenv("HANDOFF_AUTH_TEST_CLASSPATH");
         Assumptions.assumeTrue(classpath != null && !classpath.isBlank(), "需要同版隔离 Auth 验收进程");
         var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-        var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        boolean nativeRpc = "1".equals(System.getenv("BK_HANDOFF_SIGNED_TRADE_LOOPBACK_RPC"));
+        if (nativeRpc && java.net.NetworkInterface.networkInterfaces().anyMatch(it -> !"lo".equals(it.getName()))) {
+            throw new IllegalStateException("跨进程签收演习只在单独的环回网络中运行");
+        }
+        var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-cp", classpath, "com.bkanent.auth.authorization.MarketingHandoffIdentityRehearsal",
-                com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(key.getPublic()), "trade-receipt")
-                .redirectError(logs.resolve("auth-directory.log").toFile()).start();
-        try (var bridge = new MarketingHandoffEvidenceLedgerTest.AuthBridge(child)) {
+                com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(key.getPublic()),
+                nativeRpc ? "trade-receipt-loopback" : "trade-receipt")
+                .redirectError(logs.resolve("auth-directory.log").toFile());
+        if (nativeRpc) {
+            process.environment().put("DUBBO_IP_TO_BIND", "::1");
+            process.environment().put("DUBBO_IP_TO_REGISTRY", "::1");
+        }
+        var child = process.start();
+        try (var bridge = new MarketingHandoffEvidenceLedgerTest.AuthBridge(child, nativeRpc)) {
             var clock = Clock.systemUTC();
             var at = clock.instant().truncatedTo(ChronoUnit.SECONDS);
             var until = at.plusSeconds(210);
             var evidence = new MarketingHandoffEvidenceLedger(jdbc, clock);
-            var station = new MarketingHandoffStation(evidence, bridge::check, Map.of("auth-receipt-rehearsal", bridge.receiptKey),
+            var station = new MarketingHandoffStation(evidence, bridge::check, Map.of(bridge.receiptKeyId, bridge.receiptKey),
                     "marketing-rehearsal", key.getPrivate(), clock);
             var assign = new com.bkanent.common.authz.MarketingHandoffIdentityCommand(
                     com.bkanent.common.authz.MarketingHandoffIdentityCommand.Action.ASSIGN,
@@ -1037,6 +1048,16 @@ class MarketingHandoffMaterialCutTest {
             var duty = new com.bkanent.common.authz.MarketingHandoffIdentityCommand(
                     com.bkanent.common.authz.MarketingHandoffIdentityCommand.Action.VERIFY_DUTY,
                     0, 2, 0, "isolated-signed-duty", at.minusSeconds(30), until);
+            if (nativeRpc) {
+                var wrongService = new MarketingHandoffStation(evidence, (command, binding, digest, ingress, proof) -> {
+                    var claim = AuthzSignature.sign(new CallerProof("listing-master-service", proof.audience(),
+                            proof.operation(), proof.requestId(), proof.requestHash(), proof.nonce(), proof.issuedAtEpochSecond(),
+                            proof.expiresAtEpochSecond(), proof.algorithm(), proof.keyId(), null), key.getPrivate());
+                    return bridge.check(command, binding, digest, ingress, claim);
+                }, Map.of(bridge.receiptKeyId, bridge.receiptKey), "marketing-rehearsal", key.getPrivate(), clock);
+                assertFailure(AuthzErrorCode.AUTHENTICATION_FAILED, () -> bridge.register(wrongService, assign));
+                assertThat(count("marketing_handoff_evidence")).isZero();
+            }
             bridge.register(station, assign);
             assertThat(evidence.findCanonicalPair(100, 1)).isEmpty();
             bridge.register(station, duty);
@@ -1096,6 +1117,11 @@ class MarketingHandoffMaterialCutTest {
             var nonCanonical = wire.replace("\n102\n1\n", "\n0102\n1\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
             assertFailure(AuthzErrorCode.INVALID_ARGUMENT, () -> enterTrade(bridge, entry, 2, acceptor, nonCanonical));
 
+            if (nativeRpc) {
+                assertThat(bridge.call(Map.of("op", "revoke-trade-receipt")).path("revoked").asBoolean()).isTrue();
+                assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> enterTrade(bridge, entry, 2, acceptor, intent.body()));
+                assertThat(bridge.call(Map.of("op", "restore-trade-receipt")).path("granted").asBoolean()).isTrue();
+            }
             // 模拟稿主合法更新；此前的原签收永久留档，但不能成为新版的签收或办理凭证。
             seedTradeRevision(draft, 1, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
             jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=? AND actor_user_id=1", draft);
@@ -1106,6 +1132,7 @@ class MarketingHandoffMaterialCutTest {
             assertThat(jdbc.queryForObject("SELECT review_id FROM marketing_trade_draft_review WHERE draft_id=?", String.class, draft)).isEqualTo(review);
             assertThat(count("marketing_publication_delivery_attempt")).isZero();
             assertThat(count("marketing_handoff_private_receipt")).isZero();
+            if (nativeRpc) System.out.println("HANDOFF_TRADE_IDENTITY_NATIVE_LOOPBACK_OK");
             System.out.println("HANDOFF_SIGNED_TRADE_DIRECTORY_RECEIPT_OK");
         } finally {
             child.destroyForcibly();

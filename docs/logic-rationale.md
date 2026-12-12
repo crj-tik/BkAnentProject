@@ -3806,6 +3806,6 @@
 
 **结论**：Auth 核验单独使用演习 RPC；授权主开关、`handoff-rehearsal` profile 与 `auth.authorization.handoff-identity-rehearsal=true` 缺一不注册。演习只允许 JVM 内调用且不登记到注册中心；开启后缺显式营销服务操作、用途和至少一个专项动作，或者回执密钥配置错误，则拒绝启动该演习。核对调用服务及对应密钥许可、原命令和人员的当前权限后才签短时身份事实。
 
-**根因**：普遍的 Auth RPC 调用权不是人员盘点权；查询回执不证明在岗，也不等于接手方签收。JVM 内演习不能代替实际受管的进程间通道、Marketing 写入或全量办结验收。
+**根因**：普遍的 Auth RPC 调用权不是人员盘点权；查询回执不证明在岗，也不等于接手方签收。应用的 JVM 内演习不能代替目标环境验收；另用仅存在于测试源的 IPv6 环回提供方复用同一验签，验证实际跨 JVM 传递及受管写入。测试核验不允许退回标准流夹具，未启用服务发现、生产路由或全量办结。
 
-**位置**：`MarketingHandoffIdentityRpcConfiguration`、`MarketingHandoffIdentityAdmission`、`MarketingHandoffIdentityQueryTest`、LR-408/420、KI-386、营销 4.7。
+**位置**：`MarketingHandoffIdentityRpcConfiguration`、`MarketingHandoffIdentityAdmission`、`MarketingHandoffIdentityQueryTest`、`MarketingHandoffIdentityRehearsal`、LR-408/420、KI-386、营销 4.7。

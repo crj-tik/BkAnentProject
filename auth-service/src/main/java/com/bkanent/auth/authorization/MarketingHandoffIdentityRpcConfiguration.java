@@ -33,6 +33,21 @@ class MarketingHandoffIdentityRpcConfiguration {
     ServiceBean<MarketingHandoffIdentityRpc> marketingHandoffIdentityRpc(AuthorizationRepository repository,
                                                                         AuthAuthorizationProperties properties,
                                                                         ApplicationContext context) {
+        var service = new ServiceBean<MarketingHandoffIdentityRpc>(context);
+        service.setInterface(MarketingHandoffIdentityRpc.class);
+        service.setRef(provider(repository, properties));
+        service.setGroup(GROUP);
+        service.setVersion(VERSION);
+        // 与受管 Auth RPC 一致，按构造器还原不可变签名对象，不能降级为普通反序列化。
+        service.setSerialization("fastjson2ctor");
+        service.setPreferSerialization("fastjson2ctor");
+        // 只导出 JVM 内演习服务，不挂网络协议、注册中心或网关。
+        service.setScope("local");
+        service.setRegister(false);
+        return service;
+    }
+
+    static MarketingHandoffIdentityRpc provider(AuthorizationRepository repository, AuthAuthorizationProperties properties) {
         var keys = new HashMap<String, PublicKey>();
         var permissions = new HashMap<String, Set<String>>();
         properties.getTrustedCallers().forEach((id, caller) -> {
@@ -62,7 +77,7 @@ class MarketingHandoffIdentityRpcConfiguration {
         }
         var admission = new MarketingHandoffIdentityAdmission(repository, Map.of(keyId, authority),
                 keys, Set.of(OPERATION), Clock.systemUTC());
-        MarketingHandoffIdentityRpc provider = (command, original, digest, ingress, proof) -> {
+        return (command, original, digest, ingress, proof) -> {
             // 即使服务持有调用凭证，也只允许该密钥获准的动作；人员专项权限仍由目录重新核验。
             if (command == null || proof == null
                     || !grants.getOrDefault(proof.keyId(), Set.of()).contains(command.action().operation())) {
@@ -76,17 +91,5 @@ class MarketingHandoffIdentityRpcConfiguration {
                 throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             }
         };
-        var service = new ServiceBean<MarketingHandoffIdentityRpc>(context);
-        service.setInterface(MarketingHandoffIdentityRpc.class);
-        service.setRef(provider);
-        service.setGroup(GROUP);
-        service.setVersion(VERSION);
-        // 与受管 Auth RPC 一致，按构造器还原不可变签名对象，不能降级为普通反序列化。
-        service.setSerialization("fastjson2ctor");
-        service.setPreferSerialization("fastjson2ctor");
-        // 只导出 JVM 内演习服务，不挂网络协议、注册中心或网关。
-        service.setScope("local");
-        service.setRegister(false);
-        return service;
     }
 }

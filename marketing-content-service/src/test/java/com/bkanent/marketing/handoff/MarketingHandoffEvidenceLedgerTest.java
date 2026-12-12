@@ -19,6 +19,9 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.config.ReferenceConfig;
+import org.apache.dubbo.config.RegistryConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -314,17 +317,55 @@ class MarketingHandoffEvidenceLedgerTest {
         private final java.io.BufferedWriter input;
         final java.security.PublicKey ingressKey;
         final java.security.PublicKey receiptKey;
+        final String receiptKeyId;
+        private final ReferenceConfig<MarketingHandoffIdentityRpc> reference;
+        private final MarketingHandoffIdentityRpc remote;
+
 
         AuthBridge(Process child) throws java.io.IOException {
+            this(child, false);
+        }
+
+        AuthBridge(Process child, boolean requireRemote) throws java.io.IOException {
             output = child.inputReader(java.nio.charset.StandardCharsets.UTF_8);
             input = child.outputWriter(java.nio.charset.StandardCharsets.UTF_8);
             var ready = read();
             ingressKey = com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(ready.path("ingressKey").asText());
             receiptKey = com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(ready.path("receiptKey").asText());
+            int port = ready.path("rpcPort").asInt();
+            if (requireRemote != (port > 0 && port <= 65535)) throw new java.io.IOException("演习服务通道不匹配");
+            receiptKeyId = requireRemote ? "test-handoff-signer" : "auth-receipt-rehearsal";
+            if (!requireRemote) {
+                reference = null;
+                remote = null;
+                return;
+            }
+            var app = new ApplicationConfig("marketing-handoff-loopback-fixture");
+            app.setQosEnable(false);
+            app.setEnableFileCache(false);
+            reference = new ReferenceConfig<>();
+            reference.setApplication(app);
+            reference.setRegistry(new RegistryConfig("N/A"));
+            reference.setInterface(MarketingHandoffIdentityRpc.class);
+            reference.setGroup("marketing-handoff-rehearsal");
+            reference.setVersion("1.0");
+            reference.setInjvm(false);
+            reference.setUrl("dubbo://[::1]:" + port + "/" + MarketingHandoffIdentityRpc.class.getName());
+            reference.setParameters(Map.of("serialization", "fastjson2ctor"));
+            reference.setRetries(0);
+            reference.setTimeout(2500);
+            try {
+                remote = reference.get();
+            } catch (RuntimeException failed) {
+                reference.destroy();
+                throw failed;
+            }
         }
 
         MarketingHandoffIdentityReceipt check(MarketingHandoffIdentityCommand c, RequestBinding b,
                 String d, AuthzResponse a, CallerProof p) {
+            // 环回模式必须走真实 RPC；网络异常不得退回标准流核验。
+            if (remote != null) return remote.check(c, b, d, a, p);
             try {
                 return json.treeToValue(call(Map.of("op", "check", "command", c, "binding", b, "digest", d,
                         "ingress", a, "proof", p)), MarketingHandoffIdentityReceipt.class);
@@ -367,6 +408,7 @@ class MarketingHandoffEvidenceLedgerTest {
         }
 
         @Override public void close() throws java.io.IOException {
+            if (reference != null) reference.destroy();
             input.close();
             output.close();
         }
