@@ -6,6 +6,7 @@ import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory;
 import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.Ref;
 import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.ReviewEvidence;
 import java.sql.ResultSet;
@@ -92,7 +93,7 @@ final class MarketingHandoffReceiptAudit {
         var args = new Object[] {ref.assignment().toString(), ref.department(), ref.version(), LIMIT + 1};
         var rows = new ArrayList<>(jdbc.query("SELECT image_ref AS subject," + COLUMNS
                 + " FROM marketing_handoff_private_receipt" + SCOPE,
-                (rs, n) -> row(rs, "EXTERNAL_UPLOAD"), args));
+                (rs, n) -> row(rs, "PRIVATE_IMAGE"), args));
         rows.addAll(jdbc.query("SELECT item_kind,work_ref AS subject," + COLUMNS
                 + " FROM marketing_handoff_work_receipt" + SCOPE,
                 (rs, n) -> row(rs, rs.getString("item_kind")), args));
@@ -101,7 +102,7 @@ final class MarketingHandoffReceiptAudit {
     }
 
     private static Row row(ResultSet rs, String kind) throws SQLException {
-        if (!List.of("EXTERNAL_UPLOAD", "TRADE_DRAFT", "SITE_LOSS").contains(kind)) throw conflict();
+        if (!List.of("PRIVATE_IMAGE", "TRADE_DRAFT", "SITE_LOSS").contains(kind)) throw conflict();
         return new Row(kind + ":" + rs.getString("subject"), rs.getLong("assignment_version"), rs.getLong("duty_version"),
                 rs.getLong("receiver_id"), rs.getString("item_digest"), rs.getLong("issued_by"),
                 instant(rs, "issued_at"), instant(rs, "expires_at"), instant(rs, "revoked_at"),
@@ -119,14 +120,19 @@ final class MarketingHandoffReceiptAudit {
         for (var item : frozen.items()) if (expected.putIfAbsent(item.ref(), item) != null) throw conflict();
         var supported = checked.supportedReceiptRefs();
         if (!expected.keySet().containsAll(supported)) throw conflict();
+        // 旧私图回执仍用 UUID 存储，按同一归档内唯一可签的类别绑定回原事项。
+        var privateRefs = supported.stream().filter(MarketingOwnedMaterialInventory::validRef)
+                .collect(java.util.stream.Collectors.toMap(ref -> "PRIVATE_IMAGE:" + ref.substring(ref.indexOf(':') + 1),
+                        java.util.function.Function.identity()));
         var distinct = new HashSet<String>();
         var seen = new HashSet<String>();
         int valid = 0;
         int awaiting = supported.size();
         int invalid = 0;
         for (var row : rows) {
-            if (!supported.contains(row.ref()) || !seen.add(row.ref())
-                    || !expected.get(row.ref()).version().equals(row.digest())
+            String ref = row.ref().startsWith("PRIVATE_IMAGE:") ? privateRefs.get(row.ref()) : row.ref();
+            if (ref == null || !supported.contains(ref) || !seen.add(ref)
+                    || !expected.get(ref).version().equals(row.digest())
                     || row.assignmentVersion() != active.assignment().version() || row.dutyVersion() != active.duty().version()
                     || row.receiver() != active.subject().receiver() || row.issuer() < 1 || row.issuer() == row.receiver()
                     || row.issuedAt() == null || row.expiresAt() == null

@@ -150,6 +150,40 @@ if [[ "${BK_HANDOFF_CUT_THREE_RECEIPTS_ONLY:-0}" == 1 || "${BK_HANDOFF_RECEIPT_A
     echo HANDOFF_THREE_RECEIPTS_MYSQL_COLD_OK
     exit 0
 fi
+if [[ "${BK_HANDOFF_CUT_PRIVATE_KINDS_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=threeUnusedPrivateKindsUseOneSignedReceiptFlowWithoutImageRights test_case "$@" \
+        > "$logs/native-private-kinds.log" 2>&1
+    grep -Fx HANDOFF_UNUSED_PRIVATE_KINDS_MYSQL_LEDGER_OK "$logs/native-private-kinds.log"
+    receipt_sql="SELECT image_ref,receiver_id,cut_version,item_digest,request_key,receipt_ref,revoked_at
+      FROM marketing_handoff_private_receipt WHERE receipt_ref IS NOT NULL ORDER BY image_ref"
+    source_sql="SELECT kind,uuid,actor,hash,extra FROM (
+      SELECT 'ORIGINAL' kind,s.image_uuid uuid,b.owner_user_id actor,s.image_hash hash,
+             CONCAT(COALESCE(e.image_revision,1),':',COALESCE(e.image_hash,s.image_hash)) extra
+      FROM marketing_draft_image_success s JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
+      LEFT JOIN marketing_draft_image_edit e ON e.image_uuid=s.image_uuid
+      LEFT JOIN marketing_draft_image_publication p ON p.image_uuid=s.image_uuid
+      WHERE p.image_uuid IS NULL
+      UNION ALL
+      SELECT 'DERIVATIVE',d.image_uuid,d.creator_id,d.content_hash,CONCAT(d.source_uuid,':',d.source_revision,':',d.direct_grant_id)
+      FROM marketing_root_derivative_draft d LEFT JOIN marketing_root_derivative_publication p ON p.image_uuid=d.image_uuid
+      WHERE p.image_uuid IS NULL
+      UNION ALL
+      SELECT 'EXTERNAL_UPLOAD',i.image_uuid,i.owner_user_id,i.content_hash,'1'
+      FROM marketing_private_image_import i
+      ) materials WHERE actor=41 ORDER BY kind,uuid"
+    receipts="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
+    sources="$(sale_mysql_root bk_marketing -e "$source_sql")"
+    [[ -n "$receipts" && "$(printf '%s\n' "$receipts" | wc -l)" == 3 ]]
+    [[ -n "$sources" && "$(printf '%s\n' "$sources" | wc -l)" == 3 ]]
+    restart_sale_mysql > "$logs/restart.log"
+    cat "$logs/restart.log"
+    [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$receipts" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "$source_sql")" == "$sources" ]]
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_draft_image_share')" == 0 ]]
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_publication_delivery_attempt')" == 0 ]]
+    echo HANDOFF_UNUSED_PRIVATE_KINDS_MYSQL_COLD_OK
+    exit 0
+fi
 if [[ "${BK_HANDOFF_CUT_PRIVATE_RECEIPT_ONLY:-0}" == 1 ]]; then
     TEST_CASE=signedPrivateReceiptUsesExplicitPermitNeverImageAccessAndSurvivesReplay test_case "$@" \
         > "$logs/native-private-receipt.log" 2>&1

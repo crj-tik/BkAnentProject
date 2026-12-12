@@ -9,6 +9,7 @@ import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffSingleQueueLossLedger;
 import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.SiteHandoffTarget;
 import com.bkanent.marketing.campaign.PublicationVerificationQuery.GroupQueueLossView;
+import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.EvidencePair;
@@ -134,7 +135,10 @@ final class MarketingHandoffJointArchive {
         var frozen = inventory(snapshot.ref(), outgoing, snapshot.observedAt(), matched.until(), items);
         var rechecked = inventory(snapshot.ref(), outgoing, matched.checkedAt(), matched.until(), items);
         var supported = new HashSet<String>();
-        snapshot.payload().materials().stream().filter(item -> "EXTERNAL_UPLOAD".equals(item.kind()))
+        var materials = snapshot.payload().materials();
+        var occurrences = materials.stream().collect(java.util.stream.Collectors.groupingBy(Entry::id,
+                java.util.stream.Collectors.counting()));
+        materials.stream().filter(item -> item.privateForReceipt() && occurrences.get(item.id()) == 1)
                 .forEach(item -> supported.add(item.ref()));
         snapshot.payload().tradeDrafts().stream().filter(item -> item.pending() != null)
                 .forEach(item -> supported.add("TRADE_DRAFT:" + item.draftId()));
@@ -175,16 +179,13 @@ final class MarketingHandoffJointArchive {
         var head = latest(ref.assignment(), ref.department());
         if (head == null || !head.snapshot().ref().equals(ref) || !head.pair().equals(pair)) throw conflict();
         var candidates = head.snapshot().payload().materials().stream()
-                .filter(entry -> entry.ref().equals("EXTERNAL_UPLOAD:" + image)).toList();
-        if (candidates.size() != 1) throw conflict();
+                .filter(entry -> entry.id().equals(image)).toList();
+        if (candidates.size() != 1 || !candidates.get(0).privateForReceipt()) throw conflict();
         var item = candidates.get(0);
-        var currentHash = jdbc.query("""
-                SELECT content_hash FROM marketing_private_image_import
-                WHERE image_uuid=? AND owner_user_id=? FOR UPDATE
-                """, (rs, n) -> rs.getString(1), image.toString(), pair.subject().outgoing())
-                .stream().findFirst().orElseThrow(MarketingHandoffJointArchive::conflict);
-        if (!item.head().hash().equals(currentHash)) throw conflict();
-        return digest(encode(item, 4096));
+        var current = MarketingOwnedMaterialInventory.lockPrivateReceiptCandidates(jdbc, pair.subject().outgoing(), item);
+        // 归档摘要包含类别、作者账源上的图版、分享状态及原衍生谱系；同字节不能代替同一事项。
+        if (!current.equals(candidates)) throw conflict();
+        return digest(encode(item, MAX_BYTES));
     }
 
     String verifyPendingReceiptItem(Ref ref, EvidencePair pair, MarketingHandoffItemReceipt.Kind kind, String subject,

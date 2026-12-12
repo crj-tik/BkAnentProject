@@ -3722,7 +3722,7 @@
 
 **根因**：指派只回答谁来接；同公司或旧管理员身份不能发权。签收只回答某人收到了哪一版事项，不应把取图、共享、发布、处置或转移绑定到同一动作。受管记录只留确切引用、摘要及操作事实，不复制图片、账号或私人上下文。隔离验收以独立签名操作与真实许可表联验；没有网关映射、现网角色授予或正式提交入口。
 
-**位置**：`MarketingHandoffPrivateReceipt`、`MarketingHandoffJointArchive#verifyPrivateReceiptItem`、受管迁移 2100、LR-347/408/409、KI-386、营销 4.7。
+**位置**：`MarketingHandoffItemReceipt`、`MarketingHandoffJointArchive#verifyPrivateReceiptItem`、受管迁移 2100、LR-347/408/409、KI-386、营销 4.7。
 
 ## LR-411 待审稿与站内失权签收复用原领域状态，不靠归档状态继续办
 
@@ -3825,3 +3825,11 @@
 **根因**：原价再次变化可产生多次通知和选择；只命中原审批会把下一次重审、文字改价后的新稿或历史决定误作通过。旧通知无授权范围、无摘要、再次调价尚在等待、改稿重审都不补写或猜测；盘点不改变原命令结果，不重审、补发或办结。
 
 **位置**：`MarketingReturnLineage.PriceChoice`、`SupervisedDraftStore`、`MarketingReturnLineageReader`、LR-422、KI-385、营销 4.7。
+
+## LR-424 未使用私图签收以确切类别和当前作者账本为准
+
+**结论**：未发布、未共享的原作、衍生作、私有导入共用原专项许可和本人签收。原命令格式及已有回执不变，事项摘要绑定归档内唯一 UUID、类别、图版及确切衍生谱系。同 UUID 多账源不能签；已发布、图版变更或撤权不接受旧票据。签收不是读取、共享、再创作或发布许可。
+
+**根因**：只列素材并不等于接任人签收；只凭 UUID 或摘要也不能跨类别借权。签收在串行事务中锁实际作者行，只按本次 UUID 读取三个账源，提交前重新核对现行指派、在岗及稿版。盘点用原归档反解历史 UUID，不将旧导入回执错算为原作。不更改原图、源谱系、授权及来源范围，不提供正式入口和办结。
+
+**位置**：`MarketingOwnedMaterialInventory`、`MarketingHandoffJointArchive#verifyPrivateReceiptItem`、`MarketingHandoffReceiptAudit`、LR-410、KI-386、营销 4.7。
