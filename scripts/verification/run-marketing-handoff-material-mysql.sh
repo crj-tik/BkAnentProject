@@ -25,7 +25,15 @@ native_internal=false
 source "$p/packaged-sale-native-mysql.sh"
 start_sale_mysql > "$logs/manifest-probe.log"
 cat "$logs/manifest-probe.log"
-if [[ "${BK_HANDOFF_CUT_GROUP_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then
+if [[ "${BK_HANDOFF_CUT_GROUP_QUEUE_LOSS_ONLY:-0}" == 1 || "${BK_HANDOFF_CUT_SINGLE_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then
+    case_test='signedGroupEvidenceRequiresExactWireAndDoesNotReuseSingleImageRoute'
+    result_marker='HANDOFF_GROUP_QUEUE_LOSS_MYSQL_CONSISTENT_READ_OK'
+    probe_log="$logs/native-group-queue-loss.log"
+    if [[ "${BK_HANDOFF_CUT_SINGLE_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then
+        case_test='singleCaseQueueHandoffUsesExactHistoricalImageAndOriginalRights'
+        result_marker='HANDOFF_SINGLE_QUEUE_LOSS_MYSQL_EXACT_RECEIPTS_OK'
+        probe_log="$logs/native-single-queue-loss.log"
+    fi
     # 签名夹具需撤回其临时补授；该账号只在专用本轮 MySQL 创建。
     probe_secret="$(openssl rand -hex 32)"
     sale_mysql_root <<SQL
@@ -33,10 +41,10 @@ CREATE USER 'bk_case_group_probe'@'127.0.0.1' IDENTIFIED BY '$probe_secret';
 GRANT SELECT, INSERT, UPDATE, DELETE ON bk_marketing.* TO 'bk_case_group_probe'@'127.0.0.1';
 SQL
     BK_CASE_GROUP_TEST_PORT="$mysql_port" BK_CASE_GROUP_TEST_SECRET="$probe_secret" \
-"${MAVEN_BIN:-mvn}" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
-'-Dtest=TradeMarketingDraftHttpTest#signedGroupEvidenceRequiresExactWireAndDoesNotReuseSingleImageRoute' test \
-> "$logs/native-group-queue-loss.log" 2>&1
-    grep -Fx HANDOFF_GROUP_QUEUE_LOSS_MYSQL_CONSISTENT_READ_OK "$logs/native-group-queue-loss.log"
+        "${MAVEN_BIN:-mvn}" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+        "-Dtest=TradeMarketingDraftHttpTest#$case_test" test \
+        > "$probe_log" 2>&1
+    grep -Fx "$result_marker" "$probe_log"
     exit 0
 fi
 # 管理清单已完成；生产库没有此探针用户、随机标记或写权限。

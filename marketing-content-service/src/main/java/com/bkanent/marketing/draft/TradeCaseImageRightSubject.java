@@ -86,12 +86,19 @@ public final class TradeCaseImageRightSubject {
                     || !TradeMarketingDraftService.matchesFixedCaseDraft(listing, version, basis,
                             rs.getString(6), rs.getString(7), digest)) return null;
             // 绑定确切图文包与去识别确认；同稿另渲染或仅换封面摘要都不是这份权利。
-            String frozen = AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case-use:v1", draft, packet,
-                    Long.toString(revision), digest, expectedPreview, image, Long.toString(imageVersion), imageHash,
-                    basis, confirmation).getBytes(StandardCharsets.UTF_8));
+            String frozen = frozenHash(draft, packet, revision, digest, expectedPreview, image, imageVersion,
+                    imageHash, basis, confirmation);
             return new Subject(rs.getLong(1), draft, revision, frozen, image, imageVersion, imageHash, digest, basis);
         }, draft, packet, revision, HexFormat.of().parseHex(expectedPreview));
         return rows.size() == 1 ? rows.get(0) : null;
+    }
+
+    // 写端和交接读面使用同一原图文包摘要；读面不要求此稿还是现行版本。
+    public static String frozenHash(String draft, String packet, long revision, String bodyHash, String previewHash,
+                                    String imageUuid, long imageVersion, String imageHash, String basis, String confirmation) {
+        return AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case-use:v1", draft, packet,
+                Long.toString(revision), bodyHash, previewHash, imageUuid, Long.toString(imageVersion),
+                imageHash, basis, confirmation).getBytes(StandardCharsets.UTF_8));
     }
 
     public record Subject(long owner, String draftId, long revision, String frozenHash, String imageUuid,

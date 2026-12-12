@@ -162,3 +162,15 @@ BK_HANDOFF_CUT_GROUP_QUEUE_LOSS_ONLY=1 bash scripts/verification/run-marketing-h
 ```
 
 原生回环 MySQL 成功标记：`HANDOFF_GROUP_QUEUE_LOSS_MYSQL_CONSISTENT_READ_OK`。
+
+## 成交单图入队失权同版盘点（2026-12-12）
+
+同一签名范围的联合快照并列读成交单图与双图；单图只核原终审、确切冻结包、原稿版和唯一图使用记录，保留消息键、原回执、图片 UUID 与实际版本，以及较早的原撤回或到期。原账号同范围有效替代许可仅提示复核；换稿不改变原图。两源若同时列出同账号同稿则拒绝，不默算两项；异账号保留独立目标。失权源不全或原绑定已变更拒绝出具清单。
+
+签名 HTTP 在替身返回成功回执后落真实入队账。同稿两个账号各用原图一次；旧快照首次读取后、事务结束前由另一连接提交撤回，下一次读只列相应账号。另一账号后撤回时仍按更早原到期；重新授权只改复核提示，新稿不改旧回执。核验没有重新投递、没有生成站内处置期限，也不推断外部实际发布，没有在售失权、持久联合版本、逐项签收或正式交接。
+
+```bash
+BK_HANDOFF_CUT_SINGLE_QUEUE_LOSS_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh
+```
+
+原生回环 MySQL 成功标记：`HANDOFF_SINGLE_QUEUE_LOSS_MYSQL_EXACT_RECEIPTS_OK`。

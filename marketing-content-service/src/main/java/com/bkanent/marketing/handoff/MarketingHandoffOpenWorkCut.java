@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Target;
+import com.bkanent.marketing.campaign.PublicationHandoffSingleQueueLossLedger;
 import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger;
 import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.SiteHandoffTarget;
 import com.bkanent.marketing.campaign.PublicationVerificationQuery;
@@ -95,8 +96,22 @@ final class MarketingHandoffOpenWorkCut {
         cases.forEach(row -> addTarget(targets, row.target()));
         var siteLosses = losses.readSiteHandoff(owner, department, asOf);
         var groupQueueLosses = PublicationVerificationQuery.readGroupQueueLossHandoff(jdbc, owner, department, asOf);
-        return new Rows(materials, drafts, listings, cases, siteLosses, groupQueueLosses);
+        var singleQueueLosses = PublicationHandoffSingleQueueLossLedger.read(jdbc, owner, department, asOf);
+        assertDistinctCaseLosses(groupQueueLosses, singleQueueLosses);
+        return new Rows(materials, drafts, listings, cases, siteLosses, groupQueueLosses, singleQueueLosses);
     }
+
+    static void assertDistinctCaseLosses(List<GroupQueueLossView> groups,
+            List<PublicationHandoffSingleQueueLossLedger.Item> singles) {
+        // 图模式不是发布目标的身份；两来源同时报同账号同稿时不能各算一项。
+        var keys = new HashSet<CaseLossKey>();
+        for (var item : groups) if (!keys.add(new CaseLossKey(item.accountId(), item.draftId()))) throw conflict();
+        for (var item : singles) {
+            if (!keys.add(new CaseLossKey(item.target().accountId(), item.target().contentId()))) throw conflict();
+        }
+    }
+
+    private record CaseLossKey(long account, String draft) { }
 
     private static void addTarget(HashSet<Target> targets, Target target) {
         // 两个账源对同一个真实目标同时报未结是矛盾，不能重复计数或随意丢一项。
@@ -119,7 +134,8 @@ final class MarketingHandoffOpenWorkCut {
 
     record Rows(List<Entry> materials, List<HandoffDraft> drafts,
                 List<PublicationHandoffQueueLedger.Item> listings, List<PublicationHandoffCaseLedger.Item> cases,
-                List<SiteHandoffTarget> siteLosses, List<GroupQueueLossView> groupQueueLosses) {
+                List<SiteHandoffTarget> siteLosses, List<GroupQueueLossView> groupQueueLosses,
+                List<PublicationHandoffSingleQueueLossLedger.Item> singleQueueLosses) {
         Rows {
             materials = List.copyOf(materials);
             drafts = List.copyOf(drafts);
@@ -127,6 +143,7 @@ final class MarketingHandoffOpenWorkCut {
             cases = List.copyOf(cases);
             siteLosses = List.copyOf(siteLosses);
             groupQueueLosses = List.copyOf(groupQueueLosses);
+            singleQueueLosses = List.copyOf(singleQueueLosses);
         }
     }
 }

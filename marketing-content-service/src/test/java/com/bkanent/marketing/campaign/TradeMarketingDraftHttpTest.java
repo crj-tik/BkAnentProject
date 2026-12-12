@@ -3329,6 +3329,114 @@ class TradeMarketingDraftHttpTest {
     }
 
     @Test
+    void singleCaseQueueHandoffUsesExactHistoricalImageAndOriginalRights() throws Exception {
+        caseAccounts("42");
+        String topic = "bk-marketing-publication-it-single-handoff";
+        var sends = new AtomicInteger();
+        caseProbes.addBean("isolatedSingleHandoffQueue", new RocketMqPublicationQueue(null, null, json,
+                java.time.Clock.systemUTC(), topic, (message, timeout) -> {
+                    sends.incrementAndGet();
+                    return new org.apache.rocketmq.client.producer.SendResult(
+                            org.apache.rocketmq.client.producer.SendStatus.SEND_OK,
+                            "isolated-" + message.getKeys(), "isolated-offset",
+                            new org.apache.rocketmq.common.message.MessageQueue(topic, "isolated-broker", 0), 0);
+                }));
+        caseProbes.addBean("registeredCaseRightsVerifier", registeredCaseRights);
+        var draft = saved(post(body("single-loss-draft", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var packet = freezeForFinding(draft, "single-loss-old-package");
+        var first = approveReplacementCase(packet, "single-loss-a", null);
+        var other = approveReplacementCase(packet, "single-loss-b", null, 8, false);
+        var receipt = saved(caseSigned(HttpMethod.POST, CASE_MQ, first.send().toString(), "42", PUBLISH, DEPARTMENT));
+        var control = saved(caseSigned(HttpMethod.POST, CASE_MQ.replace("/7/", "/8/"), other.send().toString(), "42", PUBLISH, DEPARTMENT));
+        assertEquals("ENQUEUED", receipt.path("status").asText());
+        assertEquals("ENQUEUED", control.path("status").asText());
+        assertFalse(receipt.path("externalPublished").asBoolean(true));
+        assertEquals(receipt, saved(caseSigned(HttpMethod.POST, CASE_MQ, first.send().toString(), "42", PUBLISH, DEPARTMENT)));
+        assertEquals(2, sends.get());
+
+        var manager = new DataSourceTransactionManager(database);
+        var snapshot = new org.springframework.transaction.support.TransactionTemplate(manager);
+        snapshot.setReadOnly(true);
+        snapshot.setIsolationLevel(nativeGroupProbe ? org.springframework.transaction.TransactionDefinition.ISOLATION_REPEATABLE_READ
+                : org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
+        var write = new org.springframework.transaction.support.TransactionTemplate(manager);
+        write.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        var revokedAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        assertThrows(com.bkanent.common.authz.AuthzException.class,
+                () -> PublicationHandoffSingleQueueLossLedger.read(jdbc, 42, DEPARTMENT, revokedAt));
+        // 模拟原回执已落账后才发生撤权。另一连接提交，新旧两次读不能混到一个快照。
+        snapshot.executeWithoutResult(tx -> {
+            assertTrue(PublicationHandoffSingleQueueLossLedger.read(jdbc, 42, DEPARTMENT, revokedAt).isEmpty());
+            write.executeWithoutResult(changed -> jdbc.update("""
+                    UPDATE marketing_publication_right SET revoked_at=?,revoked_by=777 WHERE right_id=?
+                    """, java.sql.Timestamp.from(revokedAt), first.imageRight()));
+            assertTrue(PublicationHandoffSingleQueueLossLedger.read(jdbc, 42, DEPARTMENT, revokedAt).isEmpty());
+        });
+        var rows = readSingleQueueLoss(snapshot, 42, DEPARTMENT, revokedAt);
+        assertEquals(1, rows.size());
+        var one = rows.get(0);
+        assertEquals(7, one.target().accountId());
+        assertEquals(receipt.path("queueMessageKey").asText(), one.queueMessageKey());
+        assertEquals(receipt.path("receiptId").asText(), one.receiptId());
+        assertEquals(first.send().path("decisionId").asText(), one.decisionId());
+        assertEquals(packet.path("packetId").asText(), one.packetId());
+        assertEquals(packet.path("imageUuid").asText(), one.image().imageUuid());
+        assertEquals(1, one.image().position());
+        assertEquals(first.imageRight(), one.image().originalRightId());
+        assertEquals(revokedAt, one.image().endedAt());
+        assertEquals("REVOKED", one.image().lossReason());
+        assertEquals("NOT_VERIFIED", one.externalStatus());
+        assertEquals("NO_CURRENT_EXACT_RIGHT", one.image().coverageStatus());
+        assertTrue(readSingleQueueLoss(snapshot, 43, DEPARTMENT, revokedAt).isEmpty());
+        assertTrue(readSingleQueueLoss(snapshot, 42, DEPARTMENT + 1, revokedAt).isEmpty());
+
+        var alternative = json.createObjectNode().put("expectedBindingVersion", 1).put("requestId", "single-loss-replacement")
+                .put("evidenceRef", "isolated-single-new-right")
+                .put("expiresAtEpochSecond", Instant.now().plusSeconds(3600).getEpochSecond());
+        alternative.set("target", replacementTarget(packet));
+        saved(caseSigned(HttpMethod.POST, CASE_RIGHTS, alternative.toString(), "777", RIGHT_REVIEW, DEPARTMENT));
+        var afterGrant = readSingleQueueLoss(snapshot, 42, DEPARTMENT, Instant.now()).get(0);
+        assertEquals("ALTERNATE_RIGHT_RECHECK_REQUIRED", afterGrant.image().coverageStatus());
+        assertEquals(revokedAt, afterGrant.image().endedAt());
+        assertEquals(one.receiptId(), afterGrant.receiptId());
+
+        // 异账号原许可后撤回时仍按更早的原到期，不会被同稿另一账号的补授权覆盖。
+        long expires = jdbc.queryForObject("SELECT expires_epoch FROM marketing_case_image_expiry WHERE right_id=?",
+                Long.class, other.imageRight());
+        var later = Instant.ofEpochSecond(expires + 5);
+        jdbc.update("UPDATE marketing_publication_right SET revoked_at=?,revoked_by=777 WHERE right_id=?",
+                java.sql.Timestamp.from(later), other.imageRight());
+        var both = readSingleQueueLoss(snapshot, 42, DEPARTMENT, later);
+        assertEquals(List.of(7L, 8L), both.stream().map(item -> item.target().accountId()).toList());
+        assertEquals(control.path("receiptId").asText(), both.get(1).receiptId());
+        assertEquals(Instant.ofEpochSecond(expires), both.get(1).image().endedAt());
+        assertEquals("EXPIRED", both.get(1).image().lossReason());
+        assertEquals("NO_CURRENT_EXACT_RIGHT", both.get(1).image().coverageStatus());
+
+        // 改稿不换原入队图；原号仍能核实，错误账源或账号换绑则拒绝整个清单。
+        var revised = saved(post(body("single-loss-new-head", draft.path("draftId").asText(), 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        assertEquals(2, revised.path("revision").asInt());
+        assertEquals(both, readSingleQueueLoss(snapshot, 42, DEPARTMENT, later));
+        jdbc.update("UPDATE marketing_publication_delivery_use SET image_version=2 WHERE attempt_id=?", one.queueMessageKey());
+        assertEquals(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
+                assertThrows(com.bkanent.common.authz.AuthzException.class,
+                        () -> readSingleQueueLoss(snapshot, 42, DEPARTMENT, later)).code());
+        jdbc.update("UPDATE marketing_publication_delivery_use SET image_version=1 WHERE attempt_id=?", one.queueMessageKey());
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=7");
+        assertEquals(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
+                assertThrows(com.bkanent.common.authz.AuthzException.class,
+                        () -> readSingleQueueLoss(snapshot, 42, DEPARTMENT, later)).code());
+        assertEquals(2, sends.get());
+        assertEquals(2, count("marketing_publication_delivery_attempt"));
+        if (nativeGroupProbe) System.out.println("HANDOFF_SINGLE_QUEUE_LOSS_MYSQL_EXACT_RECEIPTS_OK");
+    }
+
+    private List<PublicationHandoffSingleQueueLossLedger.Item> readSingleQueueLoss(
+            org.springframework.transaction.support.TransactionTemplate snapshot, long owner, long department, Instant cutoff) {
+        return snapshot.execute(tx -> PublicationHandoffSingleQueueLossLedger.read(jdbc, owner, department, cutoff));
+    }
+
+    @Test
     void caseLoginResumeRequiresFreshRightsAndTheOriginalLoginWait() throws Exception {
         var draft = saved(post(body("case-login-draft", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
         checkCaseRights(draft, "42", true, null, true, false);

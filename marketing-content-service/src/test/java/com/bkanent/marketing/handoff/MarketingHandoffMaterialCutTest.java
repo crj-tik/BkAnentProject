@@ -18,6 +18,9 @@ import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.State;
+import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Target;
+import com.bkanent.marketing.campaign.PublicationHandoffSingleQueueLossLedger.Item;
+import com.bkanent.marketing.campaign.PublicationVerificationQuery.GroupQueueLossView;
 import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Subject;
@@ -757,6 +760,22 @@ class MarketingHandoffMaterialCutTest {
                 INSERT INTO marketing_publication_delivery_use(attempt_id,image_uuid,image_version,image_hash,purpose,right_id)
                 VALUES (?,?,?,?,'SALES_PROMOTION',?)
                 """, attempt, image.toString(), version, HASH, right);
+    }
+
+    @Test
+    void singleAndGroupLossDoNotCountTheSameAccountAndDraftTwice() {
+        var group = new GroupQueueLossView(
+                "group-message", "group-receipt", OWNER, 7, 1, "same-draft", 1, "group", "group-decision",
+                "ENQUEUED", "NOT_VERIFIED", List.of());
+        var single = new Item(
+                new Target("PUBLICATION_MQ", 7, "same-draft"),
+                "single-message", "single-receipt", OWNER, 1, 2, "single-decision", "packet", "ENQUEUED", "NOT_VERIFIED", null);
+        var anotherAccount = new Item(
+                new Target("PUBLICATION_MQ", 8, "same-draft"),
+                "other-message", "other-receipt", OWNER, 1, 2, "other-decision", "packet", "ENQUEUED", "NOT_VERIFIED", null);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,
+                () -> MarketingHandoffOpenWorkCut.assertDistinctCaseLosses(List.of(group), List.of(single)));
+        MarketingHandoffOpenWorkCut.assertDistinctCaseLosses(List.of(group), List.of(anotherAccount));
     }
 
     private <T> T whileSourceReadIsPaused(String sqlPrefix, Function<MarketingHandoffOpenWorkCut, T> read, Runnable write)

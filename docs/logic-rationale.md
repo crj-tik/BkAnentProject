@@ -3659,3 +3659,11 @@
 **原因**：本人分页只覆盖单账号，且入队证明不是实际渠道发布。盘点优先校验候选所依赖的两幅原图，再排除两项仍有效的记录；不能丢一幅后算作空项。绑定变更、部分证据缺失或超过 500 个原尝试时明确拒绝，不拼页、不从现在的稿推回旧图。不写落账、通知、三天截止、下架或补投，站内失权仍独立处理。
 
 **位置**：`PublicationTargetHistory#groupQueueEvidenceForHandoff`、`PublicationVerificationQuery#readGroupQueueLossHandoff`、`MarketingHandoffOpenWorkCut`；关联 LR-347/399/401、营销 4.5/4.7。
+
+## LR-403 成交单图按原包盘点，单图与双图不能重复计算目标
+
+**结论**：只有确切已入队回执、账号绑定、单图终审、原冻结包及原图许可相符，才能盘点。通过原去识别确认和素材版本重算同一冻结摘要；不读当前稿头、不猜第二幅图。原撤回与原到期取较早时点，原账号同范围替代权只标需复核。联合盘点若单图和双图同时报告同账号同稿，须明确冲突；同稿另一账号独立。
+
+**原因**：换稿、延迟撤回或另一账号补授不会改写原入队事实。只对看出的确切失权给出原回执和失效时间，缺少原图许可到期记录、实际使用版不符、绑定换版或候选超过上限时不交付截断或空清单。入队仍不证明外部已发，不使用站内三天处置，不发出任何新消息。
+
+**位置**：`PublicationHandoffSingleQueueLossLedger`、`TradeCaseImageRightSubject#frozenHash`、`MarketingHandoffOpenWorkCut#assertDistinctCaseLosses`；关联 LR-347/399/402、营销 4.5/4.7。
