@@ -97,6 +97,19 @@ class EffectivePermissionServiceTest {
     }
 
     @Test
+    void originalRecoveryScopeReadIsNotAnImplicitAdministratorOperation() {
+        String operation = com.bkanent.common.authz.MarketingHandoffOperations.READ_RECOVERY_SCOPE;
+        var registered = List.of(new AuthorizationFacts.Permission(operation, "marketing", "handoff.recovery.read-scope",
+                true, 1));
+        assertFalse(service.calculate(new AuthorizationFacts(user(true), registered, List.of()), now)
+                .hasPermission(operation, now));
+        var assigned = service.calculate(new AuthorizationFacts(user(true), registered,
+                List.of(grant(1, true, false, true, null, now.plusSeconds(10), Set.of(operation)))), now);
+        assertTrue(assigned.hasPermission(operation, now));
+        assertFalse(assigned.hasPermission(operation, now.plusSeconds(10)));
+    }
+
+    @Test
     void workReceiptPermissionsDoNotFollowPrivateReceiptOrLegacyAdmin() {
         String authorize = com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT;
         String accept = com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT;

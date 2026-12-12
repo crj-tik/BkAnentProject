@@ -3747,3 +3747,11 @@
 **根因**：一个运行可有多个保存和审核；本次签名部门、运行号相同、客户端报稿版或读取当前稿头都不足以补写原事实。回包丢失不代表保存没发生。缺原组织或与原范围不符的处理不猜补；升版后旧原回执仍可查但只算历史。此对账不是跨库原子快照、复用授权或全量交接。
 
 **位置**：受管迁移 2120、`MarketingDraftJdbcStore#recordSaveLineage/readSaveLineage`、`SupervisedDraftStore#readSaveLineage`、`MarketingSaveLineage`、LR-406/407/412、KI-385、营销 4.7。
+
+## LR-414 待恢复盘点按受信原组织只读分类，不丢原命令
+
+**结论**：Marketing 仅在已验签的专项读取权限、当前指派/在岗和确切归档仍有效时签发短期盘点请求。Agent 校验受信服务签名，按原经办和原公司/部门扫未完成原命令，签回限定范围及观察时点；Marketing 复核原请求随机号、回签、当前授权，再对照自己的受管保存回执。结果区分域已保存但 Agent 待核、尚无可信稿版、历史稿版，以及同范围中无法分类的命令。尚未证实全量的标记始终保留。
+
+**根因**：把无原属旧命令或其他部门的任务凑进本部门会误交接；无可信范围也不能算零。换请求或归档、过期、撤岗、无法验签都不能用来收旧证明。不借用原用户会话，不把两库相继观察伪装成原子快照；每条待核命令仍单独保留，无自动重试或办结。
+
+**位置**：`MarketingRecoveryInventoryProof`、`MarketingRecoveryInventorySource`、`MarketingHandoffRecoveryInventory`、LR-406/407/412/413、KI-385、营销 4.7。

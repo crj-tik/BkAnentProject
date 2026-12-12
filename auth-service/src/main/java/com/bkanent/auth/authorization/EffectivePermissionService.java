@@ -24,6 +24,7 @@ public final class EffectivePermissionService {
             com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_PRIVATE_RECEIPT,
             com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT,
             com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT,
+            com.bkanent.common.authz.MarketingHandoffOperations.READ_RECOVERY_SCOPE,
             SigningBrokerPair.INVITE, SigningBrokerPair.RECEIVE, ListingSigningBuyerRequest.OPERATION,
             ListingSigningSellerRequest.OPERATION, SigningRegistrationQualification.OPERATION,
             SigningRegistrationQualification.REGISTER, SigningRegistrationQualification.PREPARE_CORRECTION,

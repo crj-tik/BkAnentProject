@@ -11,5 +11,7 @@ public final class MarketingHandoffOperations {
     public static final String AUTHORIZE_WORK_RECEIPT = "marketing.handoff.work-receipt.authorize";
     public static final String ACCEPT_WORK_RECEIPT = "marketing.handoff.work-receipt.accept";
 
+    public static final String READ_RECOVERY_SCOPE = "marketing.handoff.recovery.read-scope";
+
     private MarketingHandoffOperations() { }
 }

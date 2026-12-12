@@ -126,6 +126,23 @@ final class SupervisedDraftStore {
                 """, row.run(), request, row.actor(), company, department, permissionRevision, credentialEpoch, now));
     }
 
+    // 只取当前原命令；历史无原属及其他部门不出现在这份证明里，也不统计它们的数量。
+    List<PendingOrigin> originalRecoveryCandidates(String actor, long company, long department, long now, int limit) {
+        return jdbc.query("""
+                SELECT o.run_id,o.request_id
+                FROM agent_supervised_draft_command_origin o
+                JOIN agent_supervised_draft_workflow w ON w.run_id=o.run_id AND w.actor_id=o.actor_id
+                    AND w.active_request_id=o.request_id
+                JOIN agent_supervised_draft_command c ON c.run_id=o.run_id AND c.request_id=o.request_id
+                WHERE o.actor_id=? AND o.company_id=? AND o.department_id=? AND c.result_json IS NULL
+                  AND (w.lease_token IS NULL OR w.lease_until_ms<=?)
+                ORDER BY o.run_id,o.request_id LIMIT ?
+                """, (rs, row) -> new PendingOrigin(rs.getString(1), rs.getString(2)), actor, company, department,
+                now, limit);
+    }
+
+    record PendingOrigin(String run, String request) { }
+
     // 只供内部精确对账。客户端当前组织不是原归属，也不查询或返回其他命令及私人会话。
     java.util.Optional<MarketingSaveLineage.AgentCommand> readSaveLineage(
             String actor, long originalCompany, long originalDepartment, String run, String request) {

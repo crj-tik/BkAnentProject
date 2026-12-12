@@ -16,9 +16,11 @@ import com.bkanent.agent.client.SupervisedWorkflowTransport;
 import com.bkanent.agent.orchestration.OrchestrationStore;
 import com.bkanent.agent.stream.SessionStreamService;
 import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof;
 import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -266,16 +268,54 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
         assertThat(exchanges.get()).isEqualTo(3);
         verifyNoInteractions(stream);
         System.out.println("HANDOFF_AGENT_EXACT_SAVE_UNKNOWN_RESULT_OK");
+        if ("1".equals(System.getenv("BK_SIGNED_RECOVERY_INVENTORY_ONLY"))) {
+            // 新建隔离待核命令作为对照；不恢复、重发或探测已有命令。
+            org.mockito.Mockito.doAnswer(call -> { throw new SupervisedWorkflowTransport.TransportException(); })
+                    .when(transport).exchange(anyString(), anyString(), anyString(), anyString(), any());
+            assertThat(invoke(coordinator, hashes, signed, "handoff-save-no-result", "handoff-save-second", input)
+                    .path("status").textValue()).isEqualTo("RECOVERY_REQUIRED");
+            var differentScope = sign(key, OWNER, 11L, 9L, READ_LISTING, WRITE);
+            assertThat(invoke(coordinator, hashes, differentScope, "handoff-save-other-org", "handoff-save-third", input)
+                    .path("status").textValue()).isEqualTo("RECOVERY_REQUIRED");
+            seed(jdbc, "handoff-legacy", OWNER, WRITE, false, null, 0);
+            seed(jdbc, "handoff-scope-review", OWNER, REVIEW, false, null, 0);
+            var reviewRow = store.find(OWNER, "handoff-scope-review", false);
+            store.insertCommandOrigin(reviewRow, "fixture-command-handoff-scope-review", 11, 8, 1, 0, CLOCK.millis());
+            var serviceKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            writeBridge(dir.resolve("agent-recovery-key"), ServiceIdentityCrypto.encodePublicKey(serviceKey.getPublic()));
+            var marketKey = ServiceIdentityCrypto.decodePublicKey(Files.readString(awaitFile(dir.resolve("marketing-recovery-key"))));
+            var requestProof = json.readValue(awaitFile(dir.resolve("recovery-request.json")).toFile(),
+                    MarketingRecoveryInventoryProof.RequestProof.class);
+            var source = new MarketingRecoveryInventorySource(jdbc, json, Clock.systemUTC(), "bridge-marketing",
+                    marketKey, "bridge-agent", serviceKey.getPrivate());
+            var verified = source.observe(requestProof);
+            assertThat(verified.response().candidates()).extracting(candidate -> candidate.origin().run())
+                    .containsExactly("handoff-save-bridge", "handoff-save-no-result");
+            assertThat(verified.response().notClassifiable()).isOne();
+            writeBridge(dir.resolve("recovery-response.json"), json.writeValueAsString(verified));
+            assertThat(count(jdbc, "agent_supervised_draft_command")).isEqualTo(5);
+            assertThat(count(jdbc, "agent_supervised_draft_exchange")).isEqualTo(2);
+            verifyNoInteractions(stream);
+            System.out.println("HANDOFF_AGENT_ORIGINAL_SCOPE_RECOVERY_INVENTORY_OK");
+        }
     }
 
     private static JsonNode awaitBridge(ObjectMapper mapper, Path file) throws Exception {
+        return mapper.readTree(awaitFile(file).toFile());
+    }
+
+    private static Path awaitFile(Path file) throws Exception {
         for (int attempt = 0; attempt < 350 && !Files.exists(file); attempt++) Thread.sleep(200);
-        return mapper.readTree(file.toFile());
+        return file;
     }
 
     private static void writeBridge(Path file, JsonNode content) throws Exception {
+        writeBridge(file, content.toString());
+    }
+
+    private static void writeBridge(Path file, String content) throws Exception {
         var temp = Files.createTempFile(file.getParent(), "agent-bridge-", ".tmp");
-        Files.writeString(temp, content.toString());
+        Files.writeString(temp, content);
         Files.move(temp, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 

@@ -1,0 +1,71 @@
+package com.bkanent.agent.workflow;
+
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof;
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.RequestProof;
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ResponseProof;
+import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.time.Clock;
+import java.util.ArrayList;
+import java.util.Objects;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** Agent 权威账源的只读内部签名适配。无注册入口、无本人会话替代、无重试执行。 */
+final class MarketingRecoveryInventorySource {
+    private final SupervisedDraftStore store;
+    private final Clock clock;
+    private final String marketingKeyId;
+    private final PublicKey marketingKey;
+    private final String sourceKeyId;
+    private final PrivateKey sourceKey;
+    private final TransactionTemplate reads;
+
+    MarketingRecoveryInventorySource(JdbcTemplate db, ObjectMapper mapper, Clock clock, String marketingKeyId,
+            PublicKey marketingKey, String sourceKeyId, PrivateKey sourceKey) {
+        var transactions = new DataSourceTransactionManager(Objects.requireNonNull(db.getDataSource()));
+        this.store = new SupervisedDraftStore(db, mapper, transactions);
+        this.clock = clock;
+        this.marketingKeyId = marketingKeyId;
+        this.marketingKey = marketingKey;
+        this.sourceKeyId = sourceKeyId;
+        this.sourceKey = sourceKey;
+        reads = new TransactionTemplate(transactions);
+        reads.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        reads.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
+        reads.setReadOnly(true);
+    }
+
+    ResponseProof observe(RequestProof proof) {
+        var scope = MarketingRecoveryInventoryProof.verifyRequest(proof, marketingKeyId, marketingKey, clock.instant()).scope();
+        var actor = Long.toString(scope.outgoing());
+        try {
+            var sample = Objects.requireNonNull(reads.execute(tx -> {
+                var at = clock.instant();
+                var pending = store.originalRecoveryCandidates(actor, scope.company(), scope.department(), at.toEpochMilli(),
+                        MarketingRecoveryInventoryProof.LIMIT + 1);
+                // 上限不是完整性证明；不能在溢出时把截断的结果当成一次已盘点。
+                if (pending.size() > MarketingRecoveryInventoryProof.LIMIT) {
+                    throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                }
+                var evidence = new ArrayList<MarketingSaveLineage.AgentCommand>();
+                for (var row : pending) store.readSaveLineage(actor, scope.company(), scope.department(), row.run(), row.request())
+                        .filter(command -> command.accepted() == null).ifPresent(evidence::add);
+                return MarketingRecoveryInventoryProof.response(proof, evidence, pending.size() - evidence.size(),
+                        at, sourceKeyId, sourceKey);
+            }));
+            MarketingRecoveryInventoryProof.verifyRequest(proof, marketingKeyId, marketingKey, clock.instant());
+            return sample;
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+}

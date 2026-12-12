@@ -1,0 +1,129 @@
+package com.bkanent.marketing.handoff;
+
+import static com.bkanent.common.authz.MarketingHandoffOperations.READ_RECOVERY_SCOPE;
+
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof;
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.RequestProof;
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ResponseProof;
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Scope;
+import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
+import com.bkanent.common.authz.AuthzDeadlines;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.marketing.draft.MarketingSaveLineageReader;
+import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.Ref;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.time.Clock;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** 只读部分盘点。无 HTTP 或 RPC 注册，不写交接、接收或恢复状态，也不回填旧归属。 */
+final class MarketingHandoffRecoveryInventory {
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper mapper;
+    private final Clock clock;
+    private final String marketingKeyId;
+    private final PublicKey marketingKey;
+    private final PrivateKey issuer;
+    private final String sourceKeyId;
+    private final PublicKey sourceKey;
+    private final MarketingHandoffScope gate;
+    private final MarketingHandoffJointArchive archive;
+    private final TransactionTemplate reads;
+
+    MarketingHandoffRecoveryInventory(JdbcTemplate jdbc, ObjectMapper mapper, Clock clock, String marketingKeyId,
+            PublicKey marketingKey, PrivateKey issuer, String sourceKeyId, PublicKey sourceKey) {
+        this.jdbc = jdbc;
+        this.mapper = mapper;
+        this.clock = clock;
+        this.marketingKeyId = marketingKeyId;
+        this.marketingKey = marketingKey;
+        this.issuer = issuer;
+        this.sourceKeyId = sourceKeyId;
+        this.sourceKey = sourceKey;
+        this.gate = new MarketingHandoffScope(new MarketingHandoffEvidenceLedger(jdbc, clock));
+        this.archive = new MarketingHandoffJointArchive(jdbc, clock);
+        reads = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        reads.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        reads.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
+        reads.setReadOnly(true);
+    }
+
+    RequestProof begin(long outgoing, Ref ref) {
+        var scoped = currentScope(outgoing, ref);
+        var ingress = AuthzRequestScope.requireCurrent();
+        long now = clock.instant().getEpochSecond();
+        long expires = Math.min(Math.min(now + MarketingRecoveryInventoryProof.MAX_SECONDS, scoped.until()),
+                AuthzDeadlines.effectiveDeadline(ingress.context(), ingress.snapshot(), ingress.freshness()));
+        if (expires <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        return MarketingRecoveryInventoryProof.request(new MarketingRecoveryInventoryProof.Request(
+                scoped.scope(), UUID.randomUUID(), now, expires), marketingKeyId, issuer);
+    }
+
+    Result inspect(long outgoing, Ref ref, RequestProof request, ResponseProof response) {
+        if (response == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        var scoped = currentScope(outgoing, ref);
+        var original = MarketingRecoveryInventoryProof.verifyRequest(request, marketingKeyId, marketingKey, clock.instant());
+        if (!scoped.scope().equals(original.scope())) throw conflict();
+        var observed = MarketingRecoveryInventoryProof.verifyResponse(request, response, sourceKeyId, sourceKey, clock.instant());
+        List<Pending> rows;
+        try {
+            // 两库不是同一快照；这里只以真实稿版和原回执做关联，不从缺键推断从未保存。
+            rows = Objects.requireNonNull(reads.execute(tx -> observed.candidates().stream().map(candidate -> {
+                var linked = MarketingSaveLineage.compare(candidate,
+                        MarketingSaveLineageReader.read(jdbc, mapper, candidate.origin()).orElse(null));
+                var state = switch (linked) {
+                    case SAVED_AGENT_OUTCOME_UNKNOWN -> State.SAVED_AWAITING_AGENT;
+                    case HISTORICAL_ONLY -> State.HISTORICAL_SAVE_NOT_CURRENT;
+                    default -> State.NO_TRUSTED_SAVED_REVISION;
+                };
+                // 即使域已保存也保留独立的原待恢复命令。结果不给恢复执行或办结资格。
+                return new Pending(candidate.origin().run(), candidate.origin().request(), state);
+            }).toList()));
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        if (!scoped.equals(currentScope(outgoing, ref))) throw conflict();
+        MarketingRecoveryInventoryProof.verifyResponse(request, response, sourceKeyId, sourceKey, clock.instant());
+        return new Result(rows, observed.notClassifiable(), observed.observedAt(),
+                Coverage.ORIGINAL_SCOPE_AND_OTHER_SOURCES_NOT_PROVEN_COMPLETE);
+    }
+
+    private Scoped currentScope(long outgoing, Ref ref) {
+        AuthzRequestScope.requireOperation(READ_RECOVERY_SCOPE);
+        if (!"marketing-content-service".equals(AuthzRequestScope.requireCurrent().context().audience())) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        var current = gate.authorize(outgoing);
+        archive.requireCurrent(outgoing, ref);
+        var snapshot = archive.read(outgoing, ref);
+        var pair = current.pair();
+        var who = pair.subject();
+        var scope = new Scope(who.company(), ref.department(), who.outgoing(), who.receiver(), AuthzRequestScope.actorId(),
+                ref.assignment(), pair.assignment().version(), pair.duty().version(), ref.version(), snapshot.digest());
+        return new Scoped(scope, gate.recheck(current).getEpochSecond());
+    }
+
+    private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+
+    enum State { SAVED_AWAITING_AGENT, NO_TRUSTED_SAVED_REVISION, HISTORICAL_SAVE_NOT_CURRENT }
+
+    enum Coverage { ORIGINAL_SCOPE_AND_OTHER_SOURCES_NOT_PROVEN_COMPLETE }
+
+    record Pending(String originalRun, String originalRequest, State state) { }
+
+    record Result(List<Pending> certifiedOriginalCommands, int sameScopeNotClassifiable, long agentObservedEpochSecond,
+                  Coverage coverage) { }
+
+    private record Scoped(Scope scope, long until) { }
+}

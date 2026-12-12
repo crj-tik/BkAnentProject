@@ -36,7 +36,7 @@ CREATE TABLE bk_recovery_evidence_probe(nonce CHAR(64) PRIMARY KEY);
 INSERT INTO bk_recovery_evidence_probe VALUES ('$marker');
 GRANT SELECT ON bk_agent.bk_recovery_evidence_probe TO 'bk_recovery_evidence_probe'@'127.0.0.1';
 SQL
-if [[ "${BK_SAVE_LINEAGE_BRIDGE_ONLY:-0}" == 1 ]]; then
+if [[ "${BK_SAVE_LINEAGE_BRIDGE_ONLY:-0}" == 1 || "${BK_SIGNED_RECOVERY_INVENTORY_ONLY:-0}" == 1 ]]; then
     sale_mysql_root bk_marketing <<SQL
 CREATE USER 'bk_save_lineage_probe'@'127.0.0.1' IDENTIFIED BY '$password';
 GRANT SELECT,INSERT,UPDATE ON bk_marketing.* TO 'bk_save_lineage_probe'@'127.0.0.1';
@@ -70,6 +70,10 @@ SQL
     [[ "$agent_result" == 0 && "$marketing_result" == 0 ]]
     grep -Fx HANDOFF_MARKETING_EXACT_SAVE_LINEAGE_OK "$logs/native-marketing-save-lineage.log"
     grep -Fx HANDOFF_AGENT_EXACT_SAVE_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
+    if [[ "${BK_SIGNED_RECOVERY_INVENTORY_ONLY:-0}" == 1 ]]; then
+        grep -Fx HANDOFF_MARKETING_SIGNED_RECOVERY_INVENTORY_OK "$logs/native-marketing-save-lineage.log"
+        grep -Fx HANDOFF_AGENT_ORIGINAL_SCOPE_RECOVERY_INVENTORY_OK "$logs/native-agent-save-lineage.log"
+    fi
     # 冷读只导出确切引用和版本，不导出原命令或返回正文。
     exact_sql="SELECT m.task_id,m.request_id,m.company_id,m.department_id,m.continuation_id,
             m.result_message_id,m.content_id,m.revision_no,m.content_hash

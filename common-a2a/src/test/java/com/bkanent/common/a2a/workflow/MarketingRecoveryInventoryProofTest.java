@@ -1,0 +1,53 @@
+package com.bkanent.common.a2a.workflow;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import java.security.KeyPairGenerator;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+
+class MarketingRecoveryInventoryProofTest {
+    @Test
+    void signedInventoryIsBoundToOriginalDepartmentVersionAndNonce() throws Exception {
+        var now = Instant.parse("2026-12-12T10:30:00Z");
+        var generator = KeyPairGenerator.getInstance("Ed25519");
+        var market = generator.generateKeyPair();
+        var agent = generator.generateKeyPair();
+        var scoped = new MarketingRecoveryInventoryProof.Scope(11, 8, 41, 42, 99,
+                new UUID(11, 41), 3, 2, 7, "a".repeat(64));
+        var request = new MarketingRecoveryInventoryProof.Request(scoped, UUID.randomUUID(), now.getEpochSecond(),
+                now.plusSeconds(18).getEpochSecond());
+        var original = MarketingRecoveryInventoryProof.request(request, "market", market.getPrivate());
+        assertEquals(request, MarketingRecoveryInventoryProof.verifyRequest(original, "market", market.getPublic(), now));
+        var origin = new MarketingSaveLineage.Origin("41", 11, 8, "run-1", "original-request", "root-1");
+        var row = new MarketingSaveLineage.AgentCommand(origin, "resume-1", null);
+        var reply = MarketingRecoveryInventoryProof.response(original, List.of(row), 1, now, "agent", agent.getPrivate());
+        assertEquals(List.of(row), MarketingRecoveryInventoryProof.verifyResponse(original, reply, "agent",
+                agent.getPublic(), now).candidates());
+        var newRequest = MarketingRecoveryInventoryProof.request(new MarketingRecoveryInventoryProof.Request(scoped,
+                UUID.randomUUID(), request.issuedAt(), request.expiresAt()), "market", market.getPrivate());
+        assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.verifyResponse(newRequest, reply, "agent",
+                agent.getPublic(), now));
+        assertEquals(AuthzErrorCode.EXPIRED, assertThrows(AuthzException.class, () ->
+                MarketingRecoveryInventoryProof.verifyResponse(original, reply, "agent", agent.getPublic(),
+                        now.plusSeconds(19))).code());
+        assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.verifyRequest(original, "market",
+                agent.getPublic(), now));
+        var tampered = new MarketingRecoveryInventoryProof.ResponseProof(
+                new MarketingRecoveryInventoryProof.Response(reply.response().requestHash(), reply.response().observedAt(),
+                        reply.response().candidates(), 0), reply.keyId(), reply.signature());
+        assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.verifyResponse(original, tampered,
+                "agent", agent.getPublic(), now));
+        var foreign = new MarketingSaveLineage.AgentCommand(
+                new MarketingSaveLineage.Origin("41", 11, 9, "foreign", "another-command", "root-2"), null, null);
+        assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.response(original, List.of(foreign),
+                0, now, "agent", agent.getPrivate()));
+        assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.response(original, List.of(row, row),
+                0, now, "agent", agent.getPrivate()));
+    }
+}

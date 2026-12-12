@@ -1,0 +1,160 @@
+package com.bkanent.common.a2a.workflow;
+
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import java.nio.charset.StandardCharsets;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.time.Instant;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+/** 分别由 Marketing 和 Agent 签署的短期、只读盘点证明。方向、字段和版本独立，不复用用户会话。 */
+public final class MarketingRecoveryInventoryProof {
+    public static final int LIMIT = 64;
+    public static final long MAX_SECONDS = 20;
+    private static final String REQUEST = "bkanent:marketing-to-agent:handoff-recovery:v1";
+    private static final String RESPONSE = "bkanent:agent-to-marketing:handoff-recovery:v1";
+
+    private MarketingRecoveryInventoryProof() { }
+
+    public static RequestProof request(Request request, String keyId, PrivateKey key) {
+        return new RequestProof(request, keyId, sign(REQUEST, requestBytes(request, keyId), key));
+    }
+
+    public static Request verifyRequest(RequestProof proof, String keyId, PublicKey key, Instant now) {
+        check(proof != null && Objects.equals(keyId, proof.keyId()));
+        verify(REQUEST, requestBytes(proof.request(), proof.keyId()), proof.signature(), key);
+        live(proof.request(), now);
+        return proof.request();
+    }
+
+    public static ResponseProof response(RequestProof original, List<MarketingSaveLineage.AgentCommand> candidates,
+                                         int notClassifiable, Instant observed, String keyId, PrivateKey key) {
+        live(original.request(), observed);
+        var reply = new Response(requestHash(original), observed.getEpochSecond(), candidates, notClassifiable);
+        exactScope(original.request(), reply);
+        return new ResponseProof(reply, keyId, sign(RESPONSE, responseBytes(reply, keyId), key));
+    }
+
+    public static Response verifyResponse(RequestProof original, ResponseProof proof, String keyId,
+                                          PublicKey key, Instant now) {
+        check(proof != null && Objects.equals(keyId, proof.keyId()));
+        live(original.request(), now);
+        var reply = proof.response();
+        verify(RESPONSE, responseBytes(reply, proof.keyId()), proof.signature(), key);
+        check(requestHash(original).equals(reply.requestHash())
+                && reply.observedAt() >= original.request().issuedAt()
+                && reply.observedAt() <= now.getEpochSecond()
+                && reply.observedAt() < original.request().expiresAt());
+        exactScope(original.request(), reply);
+        return reply;
+    }
+
+    private static void exactScope(Request request, Response response) {
+        var scope = request.scope();
+        var keys = new HashSet<List<String>>();
+        for (var row : response.candidates()) {
+            var origin = row.origin();
+            // 只读源返回的仍是 Agent 未确认的原命令，不接受伪装成已完成的返回。
+            check(Long.toString(scope.outgoing()).equals(origin.actor()) && scope.company() == origin.company()
+                    && scope.department() == origin.department() && row.accepted() == null
+                    && keys.add(List.of(origin.run(), origin.request())));
+        }
+    }
+
+    private static void live(Request request, Instant at) {
+        check(request != null && at != null);
+        long now = at.getEpochSecond();
+        if (now < request.issuedAt() || now >= request.expiresAt()) {
+            throw new AuthzException(AuthzErrorCode.EXPIRED);
+        }
+    }
+
+    private static byte[] requestBytes(Request request, String key) {
+        check(request != null && key != null && key.matches("[A-Za-z0-9._:-]{1,96}"));
+        var s = request.scope();
+        return ascii(String.join("\n", key, request.nonce().toString(), Long.toString(request.issuedAt()),
+                Long.toString(request.expiresAt()), Long.toString(s.company()), Long.toString(s.department()),
+                Long.toString(s.outgoing()), Long.toString(s.receiver()), Long.toString(s.operator()),
+                s.assignment().toString(), Long.toString(s.assignmentVersion()), Long.toString(s.dutyVersion()),
+                Long.toString(s.cutVersion()), s.cutDigest()));
+    }
+
+    private static byte[] responseBytes(Response reply, String key) {
+        check(reply != null && key != null && key.matches("[A-Za-z0-9._:-]{1,96}"));
+        var raw = new StringBuilder().append(key).append('\n').append(reply.requestHash()).append('\n')
+                .append(reply.observedAt()).append('\n').append(reply.notClassifiable()).append('\n')
+                .append(reply.candidates().size());
+        for (var row : reply.candidates()) {
+            var o = row.origin();
+            raw.append('\n').append(o.actor()).append('\n').append(o.company()).append('\n').append(o.department())
+                    .append('\n').append(o.run()).append('\n').append(o.request()).append('\n').append(o.rootMessage())
+                    .append('\n').append(row.continuation() == null ? "" : row.continuation());
+            check(row.accepted() == null);
+        }
+        return ascii(raw.toString());
+    }
+
+    private static String requestHash(RequestProof proof) {
+        return AuthzCanonicalHash.bodyHash(ascii(new String(requestBytes(proof.request(), proof.keyId()),
+                StandardCharsets.US_ASCII) + "\n" + proof.signature()));
+    }
+
+    private static String sign(String domain, byte[] value, PrivateKey key) {
+        return ServiceIdentityCrypto.encodeSignature(ServiceIdentityCrypto.sign(domain, ServiceIdentityCrypto.ED25519, value, key));
+    }
+
+    private static void verify(String domain, byte[] value, String signature, PublicKey key) {
+        try {
+            check(ServiceIdentityCrypto.verify(domain, ServiceIdentityCrypto.ED25519, value,
+                    ServiceIdentityCrypto.decodeSignature(signature), key));
+        } catch (IllegalArgumentException malformed) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+    }
+
+    private static byte[] ascii(String value) { return value.getBytes(StandardCharsets.US_ASCII); }
+    private static void check(boolean valid) {
+        if (!valid) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+    }
+
+    public record Scope(long company, long department, long outgoing, long receiver, long operator, UUID assignment,
+                        long assignmentVersion, long dutyVersion, long cutVersion, String cutDigest) {
+        public Scope {
+            check(company > 0 && department > 0 && outgoing > 0 && receiver > 0 && operator > 0
+                    && receiver != outgoing && receiver != operator && new UUID(company, outgoing).equals(assignment)
+                    && assignmentVersion > 0 && dutyVersion > 0 && cutVersion > 0
+                    && cutDigest != null && cutDigest.matches("[a-f0-9]{64}"));
+        }
+    }
+
+    public record Request(Scope scope, UUID nonce, long issuedAt, long expiresAt) {
+        public Request {
+            check(scope != null && nonce != null && issuedAt > 0 && expiresAt > issuedAt
+                    && expiresAt - issuedAt <= MAX_SECONDS);
+        }
+    }
+
+    public record RequestProof(Request request, String keyId, String signature) {
+        @Override public String toString() { return "待恢复盘点请求[受限]"; }
+    }
+
+    public record Response(String requestHash, long observedAt, List<MarketingSaveLineage.AgentCommand> candidates,
+                           int notClassifiable) {
+        public Response {
+            check(requestHash != null && requestHash.matches("[a-f0-9]{64}") && observedAt > 0
+                    && candidates != null && candidates.size() <= LIMIT && notClassifiable >= 0
+                    && notClassifiable <= LIMIT - candidates.size());
+            candidates = List.copyOf(candidates);
+        }
+    }
+
+    public record ResponseProof(Response response, String keyId, String signature) {
+        @Override public String toString() { return "待恢复盘点证明[受限]"; }
+    }
+}

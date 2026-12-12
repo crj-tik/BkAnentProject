@@ -196,6 +196,9 @@ class MarketingDraftWorkflowTest {
         assertThat(count("revision")).isOne();
         writeBridge(dir.resolve("marketing-proof.json"), json.valueToTree(lineage));
         System.out.println("HANDOFF_MARKETING_EXACT_SAVE_LINEAGE_OK");
+        if ("1".equals(System.getenv("BK_SIGNED_RECOVERY_INVENTORY_ONLY"))) {
+            com.bkanent.marketing.handoff.MarketingRecoveryBridgeChecks.exercise(jdbc, json, dir);
+        }
     }
 
     private JsonNode sendForLineage(JsonNode envelope, long department) {
