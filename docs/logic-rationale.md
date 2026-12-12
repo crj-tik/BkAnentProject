@@ -3771,3 +3771,11 @@
 **根因**：Gateway 的 Auth 直连短时失联会返回 503；它既不是该房的越权 404，也不表示结果丢失。就绪探测不读真实业务对象、不重试验收断言、不执行发布或调整权限；测试通过也仅能说明隔离环境在就绪后可恢复，未证明目标接流量策略。
 
 **位置**：`scripts/verification/packaged-listing-source-rehearsal.py#wait_signed_agent_reads`、KI-387、营销 5.1/5.2。
+
+## LR-417 回切恢复写入用独立私稿，不以重放发布证明恢复
+
+**结论**：回切候选允许一次新的业务写，但新稿只引用已核同房及过户依据，不改原已审/入队稿。只在隔离单图演习显式开启，新版恢复写时仍禁 MQ 生产者与外部渠道。原权限拒绝和按人幂等不变；验收必须从实际网关、MySQL 和原 Broker 单独取证。
+
+**根因**：候选起服或原回执读回只证明可读，不能推断写库可用；再点原发布却可能触发不必要的状态变化。采用一个新私稿既能证明写回数据库，也能用原键定位任何非预期投递。历史 Agent 仍不得为通过演习获写权限，目标环境与安全重新启用发布另验。
+
+**位置**：`packaged-sale-readonly-rollback.sh`、`packaged-listing-source-rehearsal.py`、`PackagedConvertedCaseRightsLedger#verifyRestoredDraft`、LR-197/416、KI-376/387、营销 5.2。

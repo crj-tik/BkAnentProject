@@ -293,10 +293,36 @@ class PackagedConvertedCaseRightsLedger {
                         """, queue.path("queueMessageKey").asText(), queue.path("receiptId").asText(),
                         expected.path("decision").asText());
             }
+            if (args.length == 3) {
+                var restored = new ObjectMapper().readTree(Path.of(args[2]).toFile());
+                verifyRestoredDraft(db, expected, restored);
+                System.out.println("PACKAGED_ROLLBACK_FIRST_PRIVATE_DRAFT_LEDGER_OK");
+            }
             if (independent.isObject()) printGroupQueueSnapshot(db);
             if (expected.path("privateImports").isObject()) verifyPrivateImports(db, expected.path("privateImports"));
         }
         System.out.println("PACKAGED_CONVERTED_CASE_RIGHTS_LEDGER_OK");
+    }
+
+    private static void verifyRestoredDraft(Connection db, JsonNode original, JsonNode restored) throws Exception {
+        String id = restored.path("draftId").asText();
+        if (id.isBlank() || id.equals(original.path("draftId").asText()) || !original.path("queueReceipt").isObject()) {
+            throw new AssertionError("回切必须保存另一份稿，并保留原入队回执");
+        }
+        // 原请求跨账号重放不能多写；恰好三份稿：原直接私稿、原已入队转换稿、本轮新私稿。
+        exact(db, 3, "SELECT COUNT(*) FROM marketing_trade_draft");
+        exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft_revision WHERE draft_id=?", id);
+        exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft_revision WHERE request_id=?", restored.path("requestId").asText());
+        exact(db, 1, """
+                SELECT COUNT(*) FROM marketing_trade_draft d
+                JOIN marketing_trade_draft_revision r ON r.draft_id=d.draft_id AND r.revision=d.current_revision
+                WHERE d.draft_id=? AND d.current_revision=1 AND d.actor_user_id=103 AND r.actor_user_id=103
+                  AND r.request_id=? AND r.source_id=? AND r.marketing_use='COMPLETED_CASE'
+                  AND r.listing_version='listing-v2' AND r.basis_ref=? AND LOWER(HEX(r.content_digest))=?
+                """, id, restored.path("requestId").asText(), original.path("listingId").asText(),
+                original.path("caseBasis").asText(), restored.path("contentDigest").asText());
+        exact(db, 0, "SELECT COUNT(*) FROM marketing_trade_draft_review WHERE draft_id=?", id);
+        noReleaseFacts(db, id, 1);
     }
 
     private static void verifyPrivateImports(Connection db, JsonNode imports) throws Exception {

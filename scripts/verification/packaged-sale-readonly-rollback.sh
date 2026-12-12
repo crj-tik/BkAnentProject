@@ -64,15 +64,16 @@ sale_fallback_agent_ledger() {
 
 sale_rollback_read() {
     python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" \
-        "${case_args[@]}" "$1"
+        "${case_args[@]}" "$@"
 }
 
 sale_receipt_read() {
+    local phase="$1"; shift
     "${java_env[@]}" BK_SALE_MYSQL_READ_PW="$marketing_read_pw" "$java_bin" -cp "$cp" \
-        "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" | tee "$logs/db-$1.log"
+        "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" "$@" | tee "$logs/db-$phase.log"
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/case-result.json" \
-        > "$logs/mq-$1.log" 2>&1
-    grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-$1.log"
+        > "$logs/mq-$phase.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-$phase.log"
 }
 
 launch_readonly_rollback_marketing() {
@@ -126,6 +127,11 @@ run_sale_readonly_rollback() {
         launch_readonly_sale_app agent "$root/agent-service/target/agent-service-1.0.0-SNAPSHOT.jar" restored \
             --agent.distributed.async-runtime.enabled=false
         sale_readonly_sql_proof
+    elif [[ "$restore_write_probe" == 1 ]]; then
+        # 只恢复候选的业务库写入。生产者连配置也关闭，不让候选误补投。
+        launch_packaged_app marketing --marketing.campaign.publication-mq.enabled=false \
+            --marketing.campaign.publication-mq.namesrv-address=127.0.0.1:1
+        launch_packaged_app agent --agent.distributed.async-runtime.enabled=false
     else
         launch_packaged_app marketing
         launch_packaged_app agent
@@ -137,6 +143,13 @@ run_sale_readonly_rollback() {
         diff -u <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-before-rollback.log") \
             <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-$phase.log")
     done
+    if [[ "$restore_write_probe" == 1 ]]; then
+        sale_rollback_read "$w/restore-write.json" --write-restored
+        sale_receipt_read after-restore-write "$w/restore-write.json"
+        diff -u <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-before-rollback.log") \
+            <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-after-restore-write.log")
+        printf 'PACKAGED_ROLLBACK_WRITABLE_DRAFT_NO_REPLAY_OK\n'
+    fi
     if [[ "$case_group_queue_loss" == 1 ]]; then
         for phase in before-rollback during-rollback candidate-readonly after-rollback; do
             [[ "$(grep -c '^MQ_COLD_SNAPSHOT ' "$logs/mq-$phase.log")" == 3 ]]

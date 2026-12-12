@@ -1,3 +1,4 @@
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -90,11 +91,21 @@ class PackagedListingSourceLedger {
             // 错版本和跨账号均不能多写；只有一份原案私稿，未声称在售来路。
             var independent = report.stream().filter(line -> line.startsWith("PACKAGED_CASE_GROUP_LOSS_SECOND_DRAFT_ACK "))
                     .findFirst().map(line -> line.split(" ")).orElse(null);
-            int extra = independent == null ? 0 : 1;
+            var restored = args.length == 4 ? new ObjectMapper().readTree(Path.of(args[3]).toFile()) : null;
+            // 冷读基线只增加实际回切写成的稿，不忽略重放或跨账号留下的额外记录。
+            int extra = (independent == null ? 0 : 1) + (restored == null ? 0 : 1);
             exact(db, 2 + extra, "SELECT COUNT(*) FROM marketing_trade_draft");
             if (independent != null) {
                 exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft WHERE draft_id=? AND current_revision=1 AND actor_user_id=103",
                         independent[1]);
+            }
+            if (restored != null) {
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_draft d
+                        JOIN marketing_trade_draft_revision r ON r.draft_id=d.draft_id AND r.revision=d.current_revision
+                        WHERE d.draft_id=? AND d.current_revision=1 AND d.actor_user_id=103 AND d.source_id=?
+                          AND r.request_id=?
+                        """, restored.path("draftId").asText(), Long.toString(id), restored.path("requestId").asText());
             }
             boolean testedCorrection = report.contains("PACKAGED_CASE_MANUAL_FINDINGS_REVISIONS_OK 3")
                     && report.contains("PACKAGED_CASE_UNCHANGED_RETURNED_COMBINATION_BLOCKED");

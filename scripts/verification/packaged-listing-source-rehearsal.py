@@ -17,7 +17,7 @@ gateway, listing, customer_rpc = map(int, sys.argv[1:4])
 marketing = int(sys.argv[5])
 live_sale = len(sys.argv) > 9
 cold_api = sys.argv[-1] == "--replay-cold"
-rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-baseline", "--read-candidate-readonly", "--read-restored") else None
+rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-baseline", "--read-candidate-readonly", "--read-restored", "--write-restored") else None
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -135,6 +135,30 @@ if rollback_phase:
             request("GET", page, token=login("pilot-case-rights"), expected=403)
             print("PACKAGED_ROLLBACK_GROUP_LOSS_CURRENT_API_OK" if rollback_phase == "--read-current"
                   else "PACKAGED_ROLLBACK_GROUP_LOSS_RESTORED_API_OK", flush=True)
+
+    if rollback_phase == "--write-restored":
+        original_head = request("GET", draft_path, token=owner)
+        assert original_head == trade, "原已入队稿不能在恢复写入前漂移"
+        path = "/marketing/drafts/v2/trade"
+        write = {"requestId": "isolated-first-draft-after-restore", "expectedRevision": 0, "candidate": {
+            "listingRef": trade["listingRef"], "marketingUse": "COMPLETED_CASE",
+            "expectedListingVersion": trade["listingVersion"], "expectedBasisRef": trade["basisRef"]}}
+        # 从原稿取同一套房的确切事实，但不指向原稿 ID；第一笔写只创建私稿，不写审核或发布。
+        request("POST", path, write, foreign, 403)
+        saved = request("POST", path, write, owner)
+        assert saved["draftId"] != trade["draftId"] and saved["revision"] == 1 and saved["publishable"] is False
+        assert "saleOrigin" not in saved
+        assert all(saved[field] == trade[field] for field in ("listingRef", "listingVersion", "basisRef", "marketingUse"))
+        new_path = path + "/" + saved["draftId"]
+        assert request("POST", path, write, owner) == saved and request("GET", new_path, token=owner) == saved
+        request("POST", path, write, foreign, 403)
+        request("GET", new_path, token=foreign, expected=403)
+        assert request("GET", draft_path, token=owner) == original_head
+        pathlib.Path(sys.argv[-2]).write_text(json.dumps({
+            "requestId": write["requestId"], "draftId": saved["draftId"],
+            "contentDigest": saved["contentDigest"]}), encoding="utf-8")
+        print("PACKAGED_ROLLBACK_FIRST_PRIVATE_DRAFT_API_OK", flush=True)
+        raise SystemExit(0)
 
     markers = {
         "--read-current": "PACKAGED_ROLLBACK_BEFORE_API_OK",

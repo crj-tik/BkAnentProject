@@ -43,6 +43,11 @@ if [[ "$case_group_decide" == 1 && "$case_group_submit" != 1 ]]; then exit 64; f
 if [[ "$case_group_queue_loss" == 1 && ( "$case_double_image" != 1 || "$case_group_replacement" != 0 ) ]]; then exit 64; fi
 cold_api=false
 rollback_api=false
+restore_write_probe="${BK_SALE_ROLLBACK_RESTORE_WRITE_PROBE:-0}"
+# 恢复写入只用于单图隔离回切；双图历史回验继续全程只读。
+if [[ "$restore_write_probe" != 0 ]]; then
+    [[ "$restore_write_probe" == 1 && "$mode" == --actual-sale-mq-mysql-rollback && "$case_double_image" == 0 ]] || exit 64
+fi
 if [[ "$mode" == --actual-sale-mq-mysql-rollback ]]; then
     rollback_api=true
     source "$p/packaged-sale-readonly-rollback.sh"
@@ -78,8 +83,9 @@ declare -A app_pids=()
 app_stage=
 launch_packaged_app() {
     local name="$1"
+    shift
     local -n stored="packaged_${name}_argv"
-    "${stored[@]}" > "$logs/$name$app_stage.log" 2>&1 & app_pids["$name"]=$!
+    "${stored[@]}" "$@" > "$logs/$name$app_stage.log" 2>&1 & app_pids["$name"]=$!
 }
 register_packaged_app() {
     local name="$1"; shift
@@ -601,7 +607,10 @@ fi
 if "$native_customer"; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedCustomerIdentityLedger.java" "$customerdb" "$listingdb" "$w/customer-result.json" | tee -a "$logs/result.log"
 fi
-"${ledger_java[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" | tee -a "$logs/result.log"
+restore_write_evidence=()
+if [[ "$restore_write_probe" == 1 ]]; then restore_write_evidence=("$w/restore-write.json"); fi
+"${ledger_java[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" \
+    "${restore_write_evidence[@]}" | tee -a "$logs/result.log"
 if [[ "$shared_draft" == 1 ]]; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedSharedDraftUpgradeLedger.java" "$marketingdb" "$w/shared-draft.json" | tee -a "$logs/result.log"
 fi
@@ -612,7 +621,8 @@ if [[ "$case_selection" == 1 ]]; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedCaseAppointmentLedger.java" "$listingdb" "$customerdb" "$w/selection-result.json" | tee -a "$logs/result.log"
 fi
 if [[ "$mode" != --source-only ]]; then
-    "${ledger_java[@]}" -cp "$cp" "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" | tee -a "$logs/result.log"
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" \
+        "${restore_write_evidence[@]}" | tee -a "$logs/result.log"
 fi
 if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/case-result.json" > "$logs/mq-readback.log" 2>&1
