@@ -3683,3 +3683,11 @@
 **根因**：直接拼各来源当前视图会丢掉原回执或篡改历史；旧外渠、恢复和全域失权来源尚未完备，不能把空缺当零。即便已接来源对照相同，也不能签收、办结或续处置期。
 
 **位置**：`MarketingHandoffJointArchive`、`MarketingHandoffOpenWorkCut#observe`、确切管理清单迁移 2080，关联 LR-347/393/399–404、营销 4.7。
+
+## LR-406 本人待恢复索引不能证明原任务的组织归属
+
+**结论**：未结候选以运行、活跃请求、未完成原命令以及执行租约为准。本人当前签名只约束谁在查，不能把其中的部门填作未结记录的原部门；当前两套账源也不能只凭运行号合并成一项。
+
+**根因**：历史 Agent 原命令表不保存可供交接核对的组织及确切稿版引用。部门变化后本人仍可查询同一原记录，既不授权接手，也不说明哪个部门应盘点。跨库的域回执可能先于 Agent 结束记录，缺少同一版证据时不能将两次读取认作同一事实。
+
+**位置**：`SupervisedDraftStore#recoverable`、`SupervisedDraftCoordinator#recoverable`、`SupervisedDraftRecoveryHandoffEvidenceTest`。相关 LR-347/399/405、营销 4.7。

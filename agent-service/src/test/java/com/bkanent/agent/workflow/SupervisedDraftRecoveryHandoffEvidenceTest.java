@@ -1,0 +1,157 @@
+package com.bkanent.agent.workflow;
+
+import static com.bkanent.agent.workflow.SupervisedDraftCoordinator.READ_LISTING;
+import static com.bkanent.agent.workflow.SupervisedDraftCoordinator.REVIEW;
+import static com.bkanent.agent.workflow.SupervisedDraftCoordinator.WRITE;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+
+import com.bkanent.agent.authorization.LocalDraftBoundAuthorization;
+import com.bkanent.agent.client.SupervisedWorkflowTransport;
+import com.bkanent.agent.orchestration.OrchestrationStore;
+import com.bkanent.agent.stream.SessionStreamService;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import javax.sql.DataSource;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
+
+class SupervisedDraftRecoveryHandoffEvidenceTest {
+    private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-12-12T08:00:00Z"), ZoneOffset.UTC);
+    private static final String OWNER = "41";
+    private static final String ADMIN = "99";
+    private static final String HASH = "a".repeat(64);
+
+    @Test
+    void signedPersonalRecoveryUsesOriginalCommandAndLeaseButDoesNotProveOriginalDepartment() throws Exception {
+        String probePort = System.getenv("BK_RECOVERY_EVIDENCE_MYSQL_PORT");
+        boolean nativeDb = probePort != null && !probePort.isBlank();
+        EmbeddedDatabase h2 = nativeDb ? null : new EmbeddedDatabaseBuilder().generateUniqueName(true)
+                .setType(EmbeddedDatabaseType.H2).addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        try {
+            var data = nativeDb ? isolatedMysql(probePort) : h2;
+            var jdbc = new JdbcTemplate(data);
+            if (nativeDb) {
+                assertThat(jdbc.queryForObject("SELECT nonce FROM bk_recovery_evidence_probe", String.class))
+                        .isEqualTo(System.getenv("BK_RECOVERY_EVIDENCE_MYSQL_MARKER"));
+            }
+            assertThat(count(jdbc, "agent_supervised_draft_workflow")).isZero();
+            seed(jdbc, "fixture-owner-released", OWNER, WRITE, false, null, 0);
+            seed(jdbc, "fixture-owner-expired", OWNER, WRITE, false,
+                    "00000000-0000-0000-0000-000000000041", CLOCK.millis());
+            seed(jdbc, "fixture-owner-live", OWNER, WRITE, false,
+                    "00000000-0000-0000-0000-000000000042", CLOCK.millis() + 1);
+            seed(jdbc, "fixture-owner-complete", OWNER, WRITE, true, null, 0);
+            seed(jdbc, "fixture-owner-review", OWNER, REVIEW, false, null, 0);
+            seed(jdbc, "fixture-foreign", "42", WRITE, false, null, 0);
+            var json = new ObjectMapper();
+            var store = new SupervisedDraftStore(jdbc, json, new DataSourceTransactionManager(data));
+            var transport = mock(SupervisedWorkflowTransport.class);
+            var stream = mock(SessionStreamService.class);
+            var coordinator = new SupervisedDraftCoordinator(store, new OrchestrationStore(jdbc, json),
+                    json, transport, stream, CLOCK);
+            KeyPair key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var inDepartment8 = sign(key, OWNER, 11L, 8L, READ_LISTING, WRITE);
+            var inDepartment9 = sign(key, OWNER, 11L, 9L, READ_LISTING, WRITE);
+            var reviewer = sign(key, OWNER, 11L, 8L, READ_LISTING, REVIEW);
+            var admin = sign(key, ADMIN, 11L, 8L, READ_LISTING, WRITE);
+            List<JsonNode> original;
+            try (var ignored = inDepartment8.open("fixture-ingress", "fixture-read-eight", HASH)) {
+                original = coordinator.recoverable(OWNER, 1, 20);
+                assertThat(ids(original)).containsExactly("fixture-owner-expired", "fixture-owner-released");
+                assertThat(original).allSatisfy(row -> {
+                    assertThat(row.size()).isEqualTo(3);
+                    assertThat(row.path("status").asText()).isEqualTo("RECOVERY_REQUIRED");
+                    assertThat(row.path("updatedAt").asText()).isEqualTo(CLOCK.instant().toString());
+                });
+            }
+            try (var ignored = inDepartment9.open("fixture-ingress", "fixture-read-nine", HASH)) {
+                // 同一人换了当前签名部门，原记录不变；本人能看不等于已证明它属于新部门。
+                assertThat(coordinator.recoverable(OWNER, 1, 20)).isEqualTo(original);
+            }
+            try (var ignored = reviewer.open("fixture-ingress", "fixture-read-review", HASH)) {
+                assertThat(ids(coordinator.recoverable(OWNER, 1, 20))).containsExactly("fixture-owner-review");
+            }
+            try (var ignored = admin.open("fixture-ingress", "fixture-read-admin", HASH)) {
+                assertThat(assertThrows(AuthzException.class, () -> coordinator.recoverable(OWNER, 1, 20)).code())
+                        .isEqualTo(AuthzErrorCode.AUTHENTICATION_FAILED);
+                assertThat(coordinator.recoverable(ADMIN, 1, 20)).isEmpty();
+            }
+            try (var ignored = inDepartment8.open("fixture-ingress", "fixture-after-finish", HASH)) {
+                // 使用合成事务模拟另一个执行者完成；读接口从未发送或重试原命令。
+                new TransactionTemplateForFixture(data).finish(jdbc);
+                assertThat(ids(coordinator.recoverable(OWNER, 1, 20))).containsExactly("fixture-owner-expired");
+            }
+            verifyNoInteractions(transport, stream);
+            assertThat(count(jdbc, "agent_supervised_draft_command")).isEqualTo(6);
+            assertThat(count(jdbc, "agent_supervised_draft_exchange")).isZero();
+            if (nativeDb) System.out.println("HANDOFF_RECOVERY_MYSQL_PERSONAL_SCOPE_ONLY_OK");
+        } finally {
+            if (h2 != null) h2.shutdown();
+        }
+    }
+
+    private static void seed(JdbcTemplate jdbc, String run, String owner, String operation, boolean finished,
+                             String lease, long until) {
+        String request = "fixture-command-" + run;
+        // 不放原稿、私人会话或授权凭证；索引也不会反序列化此字段。
+        jdbc.update("""
+                INSERT INTO agent_supervised_draft_workflow
+                    (run_id,actor_id,session_id,state_json,active_request_id,lease_token,lease_until_ms,updated_ms)
+                VALUES (?,?,'fixture-session','{}',?,?,?,?)
+                """, run, owner, request, lease, until, CLOCK.millis());
+        jdbc.update("""
+                INSERT INTO agent_supervised_draft_command(run_id,request_id,input_hash,required_operation,result_json)
+                VALUES (?,?,?,?,?)
+                """, run, request, HASH, operation, finished ? "{}" : null);
+    }
+
+    private static LocalDraftBoundAuthorization sign(KeyPair key, String actor, long company, long department,
+                                                     String... permissions) {
+        return new LocalDraftBoundAuthorization(key, actor, "fixture-session", List.of(permissions),
+                Map.of(AuthzContract.COMPANY_IDENTITY, company, AuthzContract.DEPARTMENT_IDENTITY, department));
+    }
+
+    private static List<String> ids(List<JsonNode> rows) { return rows.stream().map(row -> row.path("runId").asText()).toList(); }
+
+    private static int count(JdbcTemplate jdbc, String table) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class);
+    }
+
+    private static DataSource isolatedMysql(String port) {
+        int localPort = Integer.parseInt(port);
+        assertThat(localPort).isBetween(1025, 65535);
+        var data = new com.mysql.cj.jdbc.MysqlDataSource();
+        data.setUrl("jdbc:mysql://127.0.0.1:" + localPort + "/bk_agent"
+                + "?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true");
+        data.setUser("bk_recovery_evidence_probe");
+        data.setPassword(System.getenv("BK_RECOVERY_EVIDENCE_MYSQL_SECRET"));
+        return data;
+    }
+
+    private record TransactionTemplateForFixture(DataSource data) {
+        void finish(JdbcTemplate jdbc) {
+            var tx = new org.springframework.transaction.support.TransactionTemplate(new DataSourceTransactionManager(data));
+            tx.executeWithoutResult(ignored -> {
+                jdbc.update("UPDATE agent_supervised_draft_workflow SET active_request_id=NULL WHERE run_id='fixture-owner-released'");
+                jdbc.update("UPDATE agent_supervised_draft_command SET result_json='{}' WHERE run_id='fixture-owner-released'");
+            });
+        }
+    }
+}
