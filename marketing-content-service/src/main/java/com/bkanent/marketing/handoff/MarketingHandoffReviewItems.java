@@ -1,0 +1,47 @@
+package com.bkanent.marketing.handoff;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Item;
+import com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Kind;
+import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.Payload;
+import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.SiteImage;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.function.Function;
+
+/** 从原样归档生成逐项核对的窄引用，不签收、不颁发权限。 */
+final class MarketingHandoffReviewItems {
+    private MarketingHandoffReviewItems() { }
+
+    static List<Item> from(Payload payload, Function<Object, String> digest) {
+        var items = new ArrayList<Item>();
+        payload.materials().forEach(row -> items.add(new Item(Kind.MATERIAL, row.ref(), digest.apply(row))));
+        // 待审与同修订稿同算一项；摘要包含原审核回执，不拆成另一份事项。
+        payload.tradeDrafts().forEach(row -> work(items, "TRADE_DRAFT:" + row.draftId(), row, digest));
+        payload.listingWork().forEach(row -> work(items, "LISTING_MQ:" + row.target().accountId() + ":"
+                + row.target().contentId(), row, digest));
+        payload.caseWork().forEach(row -> work(items, "CASE_MQ:" + row.target().accountId() + ":"
+                + row.target().contentId(), row, digest));
+        // 站内截止按原失权事件绑定；同发布目标的不同失权事件必须各自可核对。
+        payload.siteLoss().forEach(target -> target.affectedImages().forEach(image ->
+                work(items, "SITE_LOSS:" + image.loss(),
+                        new SiteReference(target.attempt(), target.receipt(), target.account(), image), digest)));
+        payload.groupQueueLoss().forEach(row -> work(items, "CASE_GROUP_LOSS:" + row.queueMessageKey(), row, digest));
+        payload.singleQueueLoss().forEach(row -> work(items, "CASE_SINGLE_LOSS:" + row.queueMessageKey(), row, digest));
+        payload.listingQueueLoss().forEach(row -> work(items, "LISTING_MQ_LOSS:" + row.queueMessageKey(), row, digest));
+        var keys = new HashSet<ItemKey>();
+        for (Item item : items) {
+            if (!keys.add(new ItemKey(item.kind(), item.ref()))) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        return List.copyOf(items);
+    }
+
+    private static void work(List<Item> items, String reference, Object row, Function<Object, String> digest) {
+        items.add(new Item(Kind.OPEN_WORK, reference, digest.apply(row)));
+    }
+
+    private record ItemKey(Kind kind, String reference) { }
+    private record SiteReference(String attempt, String receipt, long account, SiteImage image) { }
+}

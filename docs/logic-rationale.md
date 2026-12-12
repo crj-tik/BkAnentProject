@@ -3699,3 +3699,11 @@
 **根因**：写在外部送达之后会漏掉传输不确定的原请求；恢复凭据只证明此时是否有权，不证明原组织。独立窄表不接触原稿、会话或签名，也便于旧版本不依赖新表。
 
 **位置**：`SupervisedDraftCoordinator#recordNewCommandOrigin`、`SupervisedDraftStore#insertCommandOrigin`、2090 受管迁移及 `SupervisedDraftRecoveryHandoffEvidenceTest`，关联 LR-347/405/406、KI-385、营销 4.7。
+
+## LR-408 部分留档可以逐项复核，不能凭签齐猜成全量
+
+**结论**：从同一当前联合归档生成每个确切项目的窄引用和摘要，稿与同稿待审合一，站内失权保留独立事件及原回执截止。独立读取最新指派、在岗和业务版本后，向复核器交付部分清单而非完整授权。
+
+**根因**：一张私图、一个待审稿和一个失权事件可在隔离边界走通同一人签收，却不能证明现实没有未接来源。若拿测试签足或历史回执直接办结，就会漏权、错接或延长原处置期。
+
+**位置**：`MarketingHandoffJointArchive#reviewEvidence`、`MarketingHandoffReviewItems`、`MarketingHandoffMaterialCutTest#minimalSignedHandoffUsesRealArchiveAndRealDeadlinesButPartialCoverageBlocksClosure`，关联 LR-347/399/405、营销 4.7。

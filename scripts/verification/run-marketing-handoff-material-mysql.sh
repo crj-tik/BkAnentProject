@@ -95,6 +95,29 @@ if [[ "${BK_HANDOFF_CUT_LISTING_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then
     grep -Fx HANDOFF_LISTING_QUEUE_LOSS_MYSQL_ORIGINAL_POSITION_OK "$logs/native-listing-queue-loss.log"
     exit 0
 fi
+if [[ "${BK_HANDOFF_CUT_MINIMAL_REHEARSAL_ONLY:-0}" == 1 ]]; then
+    # 临时签收表只在隔离验收建立，不列入生产迁移。
+    sale_mysql_root bk_marketing <<'SQL'
+CREATE TABLE bk_handoff_fixture_acceptance (receipt CHAR(36) PRIMARY KEY, item_ref VARCHAR(240) UNIQUE,
+    item_version CHAR(64), receiver BIGINT, accepted_at TIMESTAMP(6), assignment_ref CHAR(36),
+    assignment_version BIGINT, inventory_ref VARCHAR(80), inventory_version BIGINT);
+SQL
+    TEST_CASE=minimalSignedHandoffUsesRealArchiveAndRealDeadlinesButPartialCoverageBlocksClosure test_case "$@"         > "$logs/native-minimal-rehearsal.log" 2>&1
+    grep -Fx HANDOFF_MINIMAL_MYSQL_REHEARSAL_ONLY_OK "$logs/native-minimal-rehearsal.log"
+    # 冷重启后核对三份原签收与实际站内期限，不用现行清单重新生成。
+    receipts_sql="SELECT receipt,item_ref,item_version,receiver,accepted_at,assignment_ref,assignment_version,
+        inventory_ref,inventory_version FROM bk_handoff_fixture_acceptance ORDER BY item_ref"
+    loss_sql="SELECT loss_id,loss_instant,deadline,status FROM marketing_publication_right_loss ORDER BY loss_id"
+    receipts="$(sale_mysql_root bk_marketing -e "$receipts_sql")"
+    losses="$(sale_mysql_root bk_marketing -e "$loss_sql")"
+    [[ "$(printf '%s\n' "$receipts" | wc -l)" == 3 && -n "$losses" ]]
+    restart_sale_mysql > "$logs/restart.log"
+    cat "$logs/restart.log"
+    [[ "$(sale_mysql_root bk_marketing -e "$receipts_sql")" == "$receipts" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "$loss_sql")" == "$losses" ]]
+    echo HANDOFF_MINIMAL_MYSQL_COLD_RECEIPTS_AND_DEADLINE_OK
+    exit 0
+fi
 if [[ "${BK_HANDOFF_CUT_JOINT_ARCHIVE_ONLY:-0}" == 1 ]]; then
     TEST_CASE=jointArchiveFreezesPartialEvidenceAndRejectsLateOrRevokedUse test_case "$@" > "$logs/native-joint-capture.log" 2>&1
     grep -Fx HANDOFF_JOINT_ARCHIVE_MYSQL_CAPTURE_OK "$logs/native-joint-capture.log"

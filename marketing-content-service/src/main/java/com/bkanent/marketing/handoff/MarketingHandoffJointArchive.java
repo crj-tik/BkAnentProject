@@ -110,17 +110,40 @@ final class MarketingHandoffJointArchive {
     }
 
     void requireCurrent(long outgoing, Ref ref) {
-        guarded(() -> reads.execute(tx -> {
+        matchCurrent(outgoing, ref);
+    }
+
+    ReviewEvidence reviewEvidence(long outgoing, Ref ref) {
+        var matched = matchCurrent(outgoing, ref);
+        var snapshot = matched.stored().snapshot();
+        if (matched.checkedAt().isBefore(snapshot.observedAt()) || !matched.checkedAt().isBefore(matched.until())) {
+            throw conflict();
+        }
+        var items = MarketingHandoffReviewItems.from(snapshot.payload(), item -> digest(encode(item, MAX_BYTES)));
+        var frozen = inventory(ref, outgoing, snapshot.observedAt(), matched.until(), items);
+        var rechecked = inventory(ref, outgoing, matched.checkedAt(), matched.until(), items);
+        return new ReviewEvidence(matched.stored().pair(), frozen, rechecked);
+    }
+
+    private Matched matchCurrent(long outgoing, Ref ref) {
+        return guarded(() -> reads.execute(tx -> {
             var scope = gate.authorize(outgoing);
             var stored = load(scope, ref);
-            var cut = current.read(outgoing);
+            var observation = current.observe(outgoing);
+            var cut = observation.cut();
             // 旧版能原样回读不等于还能使用；只准查看仍相符的部分证据，不证明已盘完。
             if (!cut.pair().equals(scope.pair()) || cut.department() != ref.department()
                     || !stored.snapshot().payload().equals(project(cut.rows()))
                     || !Objects.equals(stored, latest(ref.assignment(), ref.department()))) throw conflict();
-            recheck(scope, ref.department());
-            return stored;
+            return new Matched(stored, observation.asOf(), recheck(scope, ref.department()));
         }));
+    }
+
+    private static MarketingHandoffIntegrity.Inventory inventory(Ref ref, long outgoing, Instant at, Instant until,
+            List<MarketingHandoffIntegrity.Item> items) {
+        // 部分清单的逐项引用可以核对；没有全量未结账源时，绝不返回可办结的完整证据。
+        return new MarketingHandoffIntegrity.Inventory(ref.assignment() + ":" + ref.department(), ref.version(),
+                outgoing, true, false, at, until, items);
     }
 
     private Stored load(Scope scope, Ref ref) {
@@ -165,9 +188,9 @@ final class MarketingHandoffJointArchive {
         return stored.snapshot();
     }
 
-    private void recheck(Scope scope, long department) {
+    private Instant recheck(Scope scope, long department) {
         if (MarketingHandoffScope.department() != department) throw conflict();
-        gate.recheck(scope);
+        return gate.recheck(scope);
     }
 
     private static boolean identical(Stored candidate, EvidencePair pair, Payload payload) {
@@ -188,10 +211,14 @@ final class MarketingHandoffJointArchive {
         return text != null && text.length() <= limit && text.getBytes(StandardCharsets.UTF_8).length <= limit;
     }
 
+    private static String digest(String value) {
+        return AuthzCanonicalHash.bodyHash(value.getBytes(StandardCharsets.UTF_8));
+    }
+
     private static String digest(Ref ref, String evidence, String content, Instant at) {
         var raw = "joint-cut-v1\n" + ref.assignment() + "\n" + ref.department() + "\n" + ref.version()
                 + "\n" + at + "\n" + evidence + "\n" + content;
-        return AuthzCanonicalHash.bodyHash(raw.getBytes(StandardCharsets.UTF_8));
+        return digest(raw);
     }
 
     private static TransactionTemplate transaction(DataSourceTransactionManager manager, boolean readOnly) {
@@ -236,6 +263,9 @@ final class MarketingHandoffJointArchive {
     record Ref(UUID assignment, long department, long version) { }
     record Snapshot(Ref ref, Instant observedAt, String digest, Payload payload) { }
     private record Stored(EvidencePair pair, Snapshot snapshot) { }
+    private record Matched(Stored stored, Instant checkedAt, Instant until) { }
+    record ReviewEvidence(EvidencePair pair, MarketingHandoffIntegrity.Inventory frozen,
+                          MarketingHandoffIntegrity.Inventory rechecked) { }
 
     // 版本内只有已列出的类型。未接的恢复、旧外渠和全域失权账源不是空数组，也不标为完整。
     record Payload(String coverage, List<Entry> materials, List<HandoffDraft> tradeDrafts,

@@ -2,6 +2,11 @@ package com.bkanent.marketing.handoff;
 
 import static com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Kind.ASSIGNMENT;
 import static com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Kind.DUTY;
+import static com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Review.EVIDENCE_MATCHED_FOR_REVIEW;
+import static com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Review.INCOMPLETE_INVENTORY;
+import static com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Review.INELIGIBLE_RECEIVER;
+import static com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Review.INVENTORY_CHANGED;
+import static com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Review.MISSING_ACCEPTANCE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -888,6 +893,177 @@ class MarketingHandoffMaterialCutTest {
         if (nativeDb) System.out.println("HANDOFF_SITE_LOSS_MYSQL_DEADLINE_AND_COVERAGE_OK");
     }
 
+    @Test
+    void minimalSignedHandoffUsesRealArchiveAndRealDeadlinesButPartialCoverageBlocksClosure() throws Exception {
+        var actualClock = Clock.systemUTC();
+        var at = actualClock.instant().truncatedTo(ChronoUnit.MICROS);
+        var currentEvidence = new MarketingHandoffEvidenceLedger(jdbc, actualClock);
+        var start = at.minusSeconds(45);
+        var end = at.plusSeconds(240);
+        currentEvidence.recordCanonical(ASSIGNMENT, 0, ASSIGNED, ADMIN, "fixture-minimal-assignment", start, end);
+        currentEvidence.recordCanonical(DUTY, 0, ON_DUTY, ADMIN, "fixture-minimal-duty", start, end);
+        privateImage(IMPORTED, OWNER, 1);
+        seedArchiveDraft();
+        String review = "mtr-" + new UUID(0, 441);
+        var bytes = java.util.HexFormat.of().parseHex(HASH);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_review(review_id,draft_id,revision,actor_user_id,request_id,request_hash,
+                    content_digest,source_system,source_id,marketing_use,listing_version,basis_ref,
+                    listing_status,source_observed_ms,submitted_ms)
+                VALUES (?,?,1,?,'fixture-minimal-review',?,?,'legacy-local','1','SHOWCASE','v1','basis-fixture',
+                    'ACTIVE',1,1)
+                """, review, archiveDraftId(), OWNER, bytes, bytes);
+        long account = 81L;
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (?,'ON_SITE','fixture-minimal-site','fixture-site-permission','REAL',1)
+                """, account);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (?,8,'fixture-minimal-site','fixture-site-endpoint',?)
+                """, account, ADMIN);
+        String attempt = new UUID(0, 442).toString();
+        var published = at.minus(Duration.ofDays(4));
+        var lostAt = at.minus(Duration.ofDays(2));
+        var right = seedSiteRight(account, ORIGINAL, 1, published.minusSeconds(30), lostAt);
+        seedLossAttempt(attempt, OWNER, account, "ON_SITE", "SUCCEEDED", "fixture-minimal-target", published);
+        seedLossUse(attempt, ORIGINAL, 1, right);
+        var rights = new PublicationRightsDispositionLedger(jdbc);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        var loss = tx.execute(x -> rights.trackFromHistory(attempt, ORIGINAL.toString(), at).orElseThrow());
+        assertThat(loss.deadline()).isEqualTo(lostAt.plus(Duration.ofDays(3)));
+        if (!nativeDb) {
+            jdbc.execute("""
+                    CREATE TABLE bk_handoff_fixture_acceptance (receipt CHAR(36) PRIMARY KEY, item_ref VARCHAR(240) UNIQUE,
+                        item_version CHAR(64), receiver BIGINT, accepted_at TIMESTAMP(6), assignment_ref CHAR(36),
+                        assignment_version BIGINT, inventory_ref VARCHAR(80), inventory_version BIGINT)
+                    """);
+        }
+
+        var archive = new MarketingHandoffJointArchive(jdbc, actualClock);
+        var assignmentKey = currentEvidence.findCanonicalPair(COMPANY, OWNER).orElseThrow().assignment().key();
+        var assignment = new MarketingHandoffIntegrity.Assignment(assignmentKey.ref().toString(), 1L, OWNER, RECEIVER,
+                start, end);
+        MarketingHandoffJointArchive.Snapshot captured;
+        MarketingHandoffJointArchive.ReviewEvidence evidence;
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            captured = archive.capture(OWNER);
+            evidence = archive.reviewEvidence(OWNER, captured.ref());
+            assertThat(captured.payload().tradeDrafts()).singleElement()
+                    .satisfies(draft -> assertThat(draft.pending().ref()).isEqualTo(review));
+            assertThat(captured.payload().siteLoss().get(0).receipt()).isEqualTo(loss.use().receiptId());
+        }
+        var items = evidence.frozen().items();
+        assertThat(items).extracting(MarketingHandoffIntegrity.Item::ref).containsExactly(
+                "EXTERNAL_UPLOAD:" + IMPORTED, "TRADE_DRAFT:" + archiveDraftId(), "SITE_LOSS:" + loss.lossId());
+        var allowed = Set.copyOf(items);
+        var picture = items.get(0);
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () ->
+                fixtureAccept(43, 8, picture, captured.ref(), allowed, currentEvidence, evidence.pair(), actualClock));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () ->
+                fixtureAccept(RECEIVER, 9, picture, captured.ref(), allowed, currentEvidence, evidence.pair(), actualClock));
+        assertThat(count("bk_handoff_fixture_acceptance")).isZero();
+        for (var item : items.subList(1, 3)) {
+            fixtureAccept(RECEIVER, 8, item, captured.ref(), allowed, currentEvidence, evidence.pair(), actualClock);
+        }
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            var checked = archive.reviewEvidence(OWNER, captured.ref());
+            var eligibility = fixtureEligibility(RECEIVER, allowed, end, actualClock);
+            var receipts = fixtureReceipts(checked.frozen());
+            assertThat(MarketingHandoffIntegrity.review(assignment, checked.frozen(), checked.rechecked(),
+                    eligibility, receipts, actualClock.instant())).isEqualTo(INCOMPLETE_INVENTORY);
+            // 仅本场景可证明三件测试夹具就是全集；运行码永远不把这份留档标为全部未结。
+            assertThat(MarketingHandoffIntegrity.review(assignment, fixtureComplete(checked.frozen()),
+                    fixtureComplete(checked.rechecked()), eligibility, receipts, actualClock.instant()))
+                    .isEqualTo(MISSING_ACCEPTANCE);
+        }
+        fixtureAccept(RECEIVER, 8, picture, captured.ref(), allowed, currentEvidence, evidence.pair(), actualClock);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            var checked = archive.reviewEvidence(OWNER, captured.ref());
+            var eligibility = fixtureEligibility(RECEIVER, allowed, end, actualClock);
+            var accepted = fixtureReceipts(checked.frozen());
+            assertThat(accepted).hasSize(3).allMatch(row -> row.receiver() == RECEIVER);
+            assertThat(MarketingHandoffIntegrity.review(assignment, fixtureComplete(checked.frozen()),
+                    fixtureComplete(checked.rechecked()), eligibility, accepted, actualClock.instant()))
+                    .isEqualTo(EVIDENCE_MATCHED_FOR_REVIEW);
+            assertThat(MarketingHandoffIntegrity.review(assignment, checked.frozen(), checked.rechecked(),
+                    eligibility, accepted, actualClock.instant())).isEqualTo(INCOMPLETE_INVENTORY);
+            var missingRight = fixtureEligibility(RECEIVER, Set.of(items.get(1), items.get(2)), end, actualClock);
+            assertThat(MarketingHandoffIntegrity.review(assignment, fixtureComplete(checked.frozen()),
+                    fixtureComplete(checked.rechecked()), missingRight, accepted, actualClock.instant()))
+                    .isEqualTo(INELIGIBLE_RECEIVER);
+
+            seedTradeRevision(archiveDraftId(), OWNER, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
+            jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", archiveDraftId());
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> archive.reviewEvidence(OWNER, captured.ref()));
+            var newer = archive.capture(OWNER);
+            var fresh = archive.reviewEvidence(OWNER, newer.ref());
+            assertThat(MarketingHandoffIntegrity.review(assignment, fixtureComplete(checked.frozen()),
+                    fixtureComplete(fresh.rechecked()), eligibility, accepted, actualClock.instant()))
+                    .isEqualTo(INVENTORY_CHANGED);
+            currentEvidence.revoke(MarketingHandoffEvidenceLedger.canonicalKey(DUTY, COMPANY, RECEIVER), 1L, ON_DUTY,
+                    ADMIN, "fixture-minimal-duty-revoked");
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> archive.reviewEvidence(OWNER, newer.ref()));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () ->
+                    fixtureAccept(RECEIVER, 8, picture, captured.ref(), allowed, currentEvidence, evidence.pair(), actualClock));
+        }
+        assertThat(rights.find(loss.lossId())).contains(loss);
+        assertThat(count("marketing_publication_delivery_attempt")).isOne();
+        assertThat(count("marketing_draft_image_share")).isZero();
+        assertThat(count("bk_handoff_fixture_acceptance")).isEqualTo(3);
+        if (nativeDb) System.out.println("HANDOFF_MINIMAL_MYSQL_REHEARSAL_ONLY_OK");
+    }
+
+    private void fixtureAccept(long actor, long department, MarketingHandoffIntegrity.Item item,
+            MarketingHandoffJointArchive.Ref ref, Set<MarketingHandoffIntegrity.Item> allowed,
+            MarketingHandoffEvidenceLedger current, MarketingHandoffEvidenceLedger.EvidencePair pair, Clock clock) {
+        String permission = "marketing.handoff.fixture.accept";
+        byte[] body = (ref + "\n" + pair.assignment().version() + "\n" + item.kind() + "\n" + item.ref() + "\n" + item.version())
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try (var ignored = signed(actor, COMPANY, permission, department, body)) {
+            AuthzRequestScope.requireOperation(permission);
+            // 合成的逐项权限由演习独立提供；签名请求绑定原清单、确切事项及摘要，不冒充已接 Auth。
+            if (AuthzRequestScope.actorId() != pair.subject().receiver()
+                    || AuthzRequestScope.requireBrokerIdentity() != pair.subject().broker()
+                    || !Long.valueOf(pair.subject().company()).equals(AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY))
+                    || MarketingHandoffScope.department() != ref.department() || !allowed.contains(item)
+                    || !current.matchesCurrentPair(pair.assignment(), pair.duty(), pair.subject())) {
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }
+            jdbc.update("""
+                    INSERT INTO bk_handoff_fixture_acceptance(receipt,item_ref,item_version,receiver,accepted_at,
+                        assignment_ref,assignment_version,inventory_ref,inventory_version)
+                    VALUES (?,?,?,?,?,?,?,?,?)
+                    """, UUID.randomUUID().toString(), item.ref(), item.version(), actor,
+                    Timestamp.from(clock.instant().truncatedTo(ChronoUnit.MICROS)), ref.assignment().toString(),
+                    pair.assignment().version(), ref.assignment() + ":" + ref.department(), ref.version());
+        }
+    }
+
+    private List<MarketingHandoffIntegrity.Acceptance> fixtureReceipts(MarketingHandoffIntegrity.Inventory frozen) {
+        return jdbc.query("""
+                SELECT receipt,item_ref,item_version,receiver,accepted_at,assignment_ref,assignment_version,
+                    inventory_ref,inventory_version FROM bk_handoff_fixture_acceptance ORDER BY item_ref
+                """, (rs, n) -> {
+            String ref = rs.getString(2);
+            String ver = rs.getString(3);
+            var item = frozen.items().stream().filter(row -> row.ref().equals(ref) && row.version().equals(ver))
+                    .findFirst().orElseThrow();
+            return new MarketingHandoffIntegrity.Acceptance(rs.getString(1), rs.getString(6), rs.getLong(7),
+                    rs.getString(8), rs.getLong(9), rs.getLong(4), item, rs.getTimestamp(5).toInstant());
+        });
+    }
+
+    private static Eligibility fixtureEligibility(long receiver, Set<MarketingHandoffIntegrity.Item> allowed,
+            Instant until, Clock clock) {
+        return new Eligibility(receiver, true, true, clock.instant(), until, allowed);
+    }
+
+    private static MarketingHandoffIntegrity.Inventory fixtureComplete(MarketingHandoffIntegrity.Inventory partial) {
+        return new MarketingHandoffIntegrity.Inventory(partial.ref(), partial.version(), partial.owner(),
+                true, true, partial.checkedAt(), partial.evidenceExpiresAt(), partial.items());
+    }
+
     private String seedSiteRight(long account, UUID image, long version, Instant approved, Instant revoked) {
         String right = UUID.randomUUID().toString();
         jdbc.update("""
@@ -1206,12 +1382,17 @@ class MarketingHandoffMaterialCutTest {
     }
 
     private AuthzRequestScope.Scope signed(long user, long company, String permission, Long department) {
+        return signed(user, company, permission, department, new byte[0]);
+    }
+
+    private AuthzRequestScope.Scope signed(long user, long company, String permission, Long department, byte[] body) {
         Instant now = Instant.now();
         long epoch = now.getEpochSecond();
-        var identities = department == null ? Map.of(AuthzContract.COMPANY_IDENTITY, company)
-                : Map.of(AuthzContract.COMPANY_IDENTITY, company, AuthzContract.DEPARTMENT_IDENTITY, department);
+        var identities = new java.util.HashMap<String, Long>();
+        identities.put(AuthzContract.COMPANY_IDENTITY, company);
+        if (department != null) identities.put(AuthzContract.DEPARTMENT_IDENTITY, department);
+        if (user == RECEIVER) identities.put("BROKER", ASSIGNED.broker());
         var operations = List.of(permission);
-        var body = new byte[0];
         var digest = AuthzCanonicalHash.bodyHash(body);
         byte[] random = new byte[32];
         new SecureRandom().nextBytes(random);
