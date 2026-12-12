@@ -47,11 +47,11 @@ class MarketingMqRecoveryProbe {
             require(from == 0 && to == 1 + (group == null ? 0 : 1) + (independent == null ? 0 : 1),
                     "独占主题物理计数不符，可能漏发或重复");
             if (group != null) {
-                verifyGroup(consumer, queue, args[1], from, group);
+                verifyGroup(consumer, queue, args[1], from, to, from, group);
                 System.out.println("PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK");
             }
             if (independent != null) {
-                verifyGroup(consumer, queue, args[1], from + 1, independent.getJSONObject("queue"));
+                verifyGroup(consumer, queue, args[1], from, to, from + 1, independent.getJSONObject("queue"));
                 System.out.println("PACKAGED_CASE_GROUP_LOSS_SECOND_MQ_READBACK_OK");
             }
             long singleOffset = to - 1;
@@ -86,16 +86,14 @@ class MarketingMqRecoveryProbe {
                         "不允许外部渠道凭据、客户资料或私有正文写入首版消息");
                 System.out.println("PACKAGED_CASE_MQ_RECEIPT_READBACK_OK");
             }
-            String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(message.getBody()));
-            System.out.printf("MQ_COLD_SNAPSHOT topic=%s queue=%d min=%d max=%d offset=%d key=%s receipt=%s sha256=%s%n",
-                    args[1], queue.getQueueId(), from, to, message.getQueueOffset(), key, receipt, sha);
+            printSnapshot(args[1], queue, from, to, message, key, receipt);
         } finally {
             consumer.shutdown();
         }
     }
 
-    private static void verifyGroup(DefaultMQPullConsumer consumer, MessageQueue queue, String topic, long offset,
-                                    com.alibaba.fastjson2.JSONObject group) throws Exception {
+    private static void verifyGroup(DefaultMQPullConsumer consumer, MessageQueue queue, String topic, long from, long to,
+                                    long offset, com.alibaba.fastjson2.JSONObject group) throws Exception {
         var first = readAt(consumer, queue, offset);
         var payload = JSON.parseObject(new String(first.getBody(), StandardCharsets.UTF_8));
         var ack = group.getJSONObject("ack");
@@ -113,6 +111,16 @@ class MarketingMqRecoveryProbe {
                 && group.getString("approvalId").equals(payload.getString("approvalId"))
                 && group.getJSONObject("groupRef").equals(payload.getJSONObject("groupRef"))
                 && group.getJSONArray("images").equals(payload.getJSONArray("images")), "双图原键、原终审、原冻结图序或消息边界不符");
+        printSnapshot(topic, queue, from, to, first, ack.getString("queueMessageKey"), ack.getString("receiptId"));
+    }
+
+    private static void printSnapshot(String topic, MessageQueue queue, long from, long to,
+                                      org.apache.rocketmq.common.message.MessageExt message, String key, String receipt)
+            throws Exception {
+        // 每条消息记录原始字节摘要，回退阶段不能只比较最后一条单图。
+        String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(message.getBody()));
+        System.out.printf("MQ_COLD_SNAPSHOT topic=%s queue=%d min=%d max=%d offset=%d key=%s receipt=%s sha256=%s%n",
+                topic, queue.getQueueId(), from, to, message.getQueueOffset(), key, receipt, sha);
     }
 
     private static org.apache.rocketmq.common.message.MessageExt readAt(DefaultMQPullConsumer consumer,

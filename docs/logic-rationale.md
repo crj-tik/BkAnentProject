@@ -3560,3 +3560,11 @@
 **原因**：先按图分页会把同一回执拆开，也易把同图另一稿的授权算作覆盖。先确认原终审绑定，再检查原证据，可以只列实际受影响项，不写新回执或外部事实；候选原证据缺失须显式报不可用，不应伪装成没有失权。
 
 **位置**：`PublicationTargetHistory#groupQueueImageLossPage`、`PublicationVerificationQuery#groupQueueImageLossPage`，关联 LR-385/389 与营销 4.5。
+
+## LR-391 双图回退逐消息核验，候选回切仍只读
+
+**结论**：隔离回退期间保留同一个 MySQL 与 Broker，不回迁或重放。历史版本不认识新增失权清单，只读原稿且不推断外部发布；候选回切继续持单库只读权限，在原网关恢复本人失权分页和单键查询。
+
+**原因**：只核最后一条单图消息不能证明两个双图保真；必须逐条核原字节摘要、原位点和原回执，并逐阶段以数据库摘要验证历史未改。先确认只读恢复，不把本地只读切换当成恢复写入获准。
+
+**位置**：`packaged-sale-readonly-rollback.sh#run_sale_readonly_rollback`、`MarketingMqRecoveryProbe#verifyGroup`、`PackagedConvertedCaseRightsLedger#printGroupQueueSnapshot`；关联 KI-376、LR-385/390、营销 5.2。

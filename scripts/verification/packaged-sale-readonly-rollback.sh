@@ -69,26 +69,14 @@ sale_rollback_read() {
 
 sale_receipt_read() {
     "${java_env[@]}" BK_SALE_MYSQL_READ_PW="$marketing_read_pw" "$java_bin" -cp "$cp" \
-        "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json"
+        "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" | tee "$logs/db-$1.log"
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/case-result.json" \
         > "$logs/mq-$1.log" 2>&1
     grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-$1.log"
 }
 
-run_sale_readonly_rollback() {
-    local -a retained=()
-    local n
-    for n in auth gateway listing customer memory; do retained+=("${app_pids[$n]}"); done
-    sale_readonly_sql_proof
-    sale_receipt_read before-rollback
-    printf 'spring:\n  datasource:\n    username: bk_sale_agent_reader\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' \
-        "$agent_read_pw" > "$w/agent-rollback-db.yaml"
-    printf 'spring:\n  datasource:\n    username: bk_sale_reader\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' \
-        "$marketing_read_pw" > "$w/marketing-rollback-db.yaml"
-
-    # 先停止新版两进程，旧进程连接各自单库只读账号；其他五个进程保持原 PID。
-    stop_packaged_apps agent marketing
-    launch_readonly_sale_app marketing "$old_marketing" rollback \
+launch_readonly_rollback_marketing() {
+    launch_readonly_sale_app marketing "$1" "$2" \
         --marketing.campaign.dispatch-enabled=false --marketing.campaign.publication-mq.enabled=false \
         --marketing.campaign.publication-mq.namesrv-address=127.0.0.1:1 \
         --marketing.campaign.xiaohongshu.login.enabled=false --marketing.campaign.xiaohongshu.delivery.enabled=false \
@@ -97,6 +85,25 @@ run_sale_readonly_rollback() {
         --marketing.publication-image-update.share-withdrawal-notices-enabled=false \
         --marketing.derivative-withdrawal.notice-preparation-enabled=false \
         --marketing.derivative-withdrawal.notice-dispatch-enabled=false
+}
+
+run_sale_readonly_rollback() {
+    local -a retained=()
+    local n
+    for n in auth gateway listing customer memory; do retained+=("${app_pids[$n]}"); done
+    sale_readonly_sql_proof
+    if [[ "$case_group_queue_loss" == 1 ]]; then
+        sale_rollback_read --read-current
+    fi
+    sale_receipt_read before-rollback
+    printf 'spring:\n  datasource:\n    username: bk_sale_agent_reader\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' \
+        "$agent_read_pw" > "$w/agent-rollback-db.yaml"
+    printf 'spring:\n  datasource:\n    username: bk_sale_reader\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' \
+        "$marketing_read_pw" > "$w/marketing-rollback-db.yaml"
+
+    # 先停止新版两进程，旧进程连接各自单库只读账号；其他五个进程保持原 PID。
+    stop_packaged_apps agent marketing
+    launch_readonly_rollback_marketing "$old_marketing" rollback
     launch_readonly_sale_app agent "$old_agent" rollback --agent.distributed.async-runtime.enabled=false
     # KI-376：历史 Agent 的启动复位会写库，即使停调度也不能运行；禁止给旧进程补写权限。
     expect_historical_agent_to_refuse_readonly_boot
@@ -113,8 +120,16 @@ run_sale_readonly_rollback() {
 
     stop_packaged_apps agent marketing
     app_stage=-restored
-    launch_packaged_app marketing
-    launch_packaged_app agent
+    if [[ "$case_group_queue_loss" == 1 ]]; then
+        # 恢复候选时仍用数据库只读权限，保留外发、入队和任务调度的硬关闭。
+        launch_readonly_rollback_marketing "$root/marketing-content-service/target/marketing-content-service-1.0.0-SNAPSHOT.jar" restored
+        launch_readonly_sale_app agent "$root/agent-service/target/agent-service-1.0.0-SNAPSHOT.jar" restored \
+            --agent.distributed.async-runtime.enabled=false
+        sale_readonly_sql_proof
+    else
+        launch_packaged_app marketing
+        launch_packaged_app agent
+    fi
     sale_rollback_read --read-restored
     sale_receipt_read after-rollback
     local phase
@@ -122,6 +137,15 @@ run_sale_readonly_rollback() {
         diff -u <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-before-rollback.log") \
             <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-$phase.log")
     done
+    if [[ "$case_group_queue_loss" == 1 ]]; then
+        for phase in before-rollback during-rollback candidate-readonly after-rollback; do
+            [[ "$(grep -c '^MQ_COLD_SNAPSHOT ' "$logs/mq-$phase.log")" == 3 ]]
+            [[ "$(grep -c '^PACKAGED_CASE_GROUP_QUEUE_DB_SNAPSHOT ' "$logs/db-$phase.log")" == 1 ]]
+            diff -u <(grep '^PACKAGED_CASE_GROUP_QUEUE_DB_SNAPSHOT ' "$logs/db-before-rollback.log") \
+                <(grep '^PACKAGED_CASE_GROUP_QUEUE_DB_SNAPSHOT ' "$logs/db-$phase.log")
+        done
+        printf 'PACKAGED_ROLLBACK_GROUP_HISTORY_AND_BROKER_UNCHANGED_OK\n'
+    fi
     local index=0
     for n in auth gateway listing customer memory; do
         [[ "${app_pids[$n]}" == "${retained[$index]}" ]]

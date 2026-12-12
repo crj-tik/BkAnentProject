@@ -17,7 +17,7 @@ gateway, listing, customer_rpc = map(int, sys.argv[1:4])
 marketing = int(sys.argv[5])
 live_sale = len(sys.argv) > 9
 cold_api = sys.argv[-1] == "--replay-cold"
-rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-baseline", "--read-candidate-readonly", "--read-restored") else None
+rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-baseline", "--read-candidate-readonly", "--read-restored") else None
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -83,7 +83,38 @@ if rollback_phase:
     assert trade["draftId"] == publication["draftId"] and trade["revision"] == publication["revision"]
     assert trade["contentDigest"] == publication["tradeDigest"] and trade["saleOrigin"]["contentId"] == original["contentId"]
     request("GET", draft_path, token=foreign, expected=403)
+    loss_page = publication.get("groupQueueLossPage")
+    if loss_page is not None:
+        assert len(loss_page) == 2
+        old_marketing = rollback_phase in ("--read-baseline", "--read-candidate-readonly")
+        for receipt in loss_page:
+            route = f"/marketing/drafts/v2/trade/{receipt['draftId']}/revisions/{receipt['revision']}"
+            old_draft = request("GET", route, token=owner)
+            assert (old_draft["draftId"], old_draft["revision"]) == (receipt["draftId"], receipt["revision"])
+            request("GET", route, token=foreign, expected=403)
+            detail = (f"/marketing/publication/channels/7/trade-cases/group-queue/"
+                      f"{receipt['queueMessageKey']}/image-right-losses")
+            if not old_marketing:
+                assert request("GET", detail, token=owner) == receipt
+                request("GET", detail, token=foreign, expected=403)
+        assert request("GET", "/marketing/publication/unverified-attempts?accountId=7", token=owner)["items"] == []
+        page = "/marketing/publication/group-queue-image-right-losses?accountId=7&limit=1"
+        if old_marketing:
+            # 旧包没有双图查询，不把未识别的入队记录伪装成渠道成功或待人工重发。
+            request("GET", page, token=owner, expected=404)
+            print("PACKAGED_ROLLBACK_OLD_MARKETING_NO_GROUP_PROJECTION", flush=True)
+        else:
+            first = request("GET", page, token=owner)
+            assert first == {"items": loss_page[:1], "nextAfter": loss_page[0]["queueMessageKey"]}
+            assert request("GET", page + "&after=" + first["nextAfter"], token=owner) == {
+                "items": loss_page[1:], "nextAfter": None}
+            request("GET", page, token=foreign, expected=403)
+            request("GET", page, token=login("pilot-case-rights"), expected=403)
+            print("PACKAGED_ROLLBACK_GROUP_LOSS_CURRENT_API_OK" if rollback_phase == "--read-current"
+                  else "PACKAGED_ROLLBACK_GROUP_LOSS_RESTORED_API_OK", flush=True)
+
     markers = {
+        "--read-current": "PACKAGED_ROLLBACK_BEFORE_API_OK",
         "--read-baseline": "PACKAGED_ROLLBACK_BASELINE_MARKETING_API_OK",
         "--read-candidate-readonly": "PACKAGED_ROLLBACK_CANDIDATE_AGENT_READONLY_API_OK",
         "--read-restored": "PACKAGED_ROLLBACK_RESTORED_API_OK",
@@ -510,6 +541,7 @@ if len(sys.argv) > 6:
     group_loss_probe = os.getenv("BK_CASE_GROUP_QUEUE_LOSS_PROBE") == "1"
     group_queue_loss = None
     group_loss_second = None
+    group_queue_loss_page = None
     group_replacement = None
     replacement_file = second_file.with_name("replacement-image-ref")
     replacement = replacement_file.read_text().split() if replacement_file.is_file() else None
@@ -1089,6 +1121,7 @@ if len(sys.argv) > 6:
             assert reused_loss["originalRightId"] == group_loss_second["rights"][2]["rightId"]
             assert reused_loss["coverageStatus"] == "NO_CURRENT_EXACT_RIGHT"
             ordered_lost = sorted((original_both, second_loss), key=lambda item: item["queueMessageKey"])
+            group_queue_loss_page = ordered_lost
             first_key, last_key = (item["queueMessageKey"] for item in ordered_lost)
             assert request("GET", page_path, token=owner) == {"items": ordered_lost[:1], "nextAfter": first_key}
             assert request("GET", page_path + "&after=" + first_key, token=owner) == {"items": ordered_lost[1:], "nextAfter": None}
@@ -1369,7 +1402,8 @@ if len(sys.argv) > 6:
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,
         "groupFinding": group_finding, "groupRights": group_rights, "groupSourceProof": group_source_proof,
         "groupPreviewHandoffs": group_preview_handoffs, "groupFinalApproval": group_final_approval,
-        "groupQueue": group_queue, "groupReplacement": group_replacement, "groupQueueLoss": group_queue_loss, "groupLossSecond": group_loss_second, "queueReceipt": receipt,
+        "groupQueue": group_queue, "groupReplacement": group_replacement, "groupQueueLoss": group_queue_loss, "groupLossSecond": group_loss_second,
+        "groupQueueLossPage": group_queue_loss_page, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

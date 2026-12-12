@@ -293,8 +293,36 @@ class PackagedConvertedCaseRightsLedger {
                         """, queue.path("queueMessageKey").asText(), queue.path("receiptId").asText(),
                         expected.path("decision").asText());
             }
+            if (independent.isObject()) printGroupQueueSnapshot(db);
         }
         System.out.println("PACKAGED_CONVERTED_CASE_RIGHTS_LEDGER_OK");
+    }
+
+    private static void printGroupQueueSnapshot(Connection db) throws Exception {
+        // 同一库对每条原回执、逐图引用和实效许可取有序摘要；不同范围的数据不能抵消一条记录的变动。
+        var mapper = new ObjectMapper();
+        var tableRows = mapper.createArrayNode();
+        for (String query : java.util.List.of(
+                "SELECT * FROM marketing_publication_delivery_attempt ORDER BY attempt_id",
+                "SELECT * FROM marketing_publication_delivery_use ORDER BY attempt_id,image_uuid",
+                "SELECT * FROM marketing_trade_image_group_right ORDER BY right_id",
+                """
+                SELECT decision_id,account_id,binding_version,owner_user_id,reviewer_user_id,confirmation_id,handoff_id,
+                    source_proof_id,request_id,HEX(evidence_hash),body_right_id,first_image_right_id,second_image_right_id,approved_ms
+                FROM marketing_trade_image_group_final_approval ORDER BY decision_id
+                """)) {
+            var table = tableRows.addArray();
+            try (var statement = db.createStatement(); var rows = statement.executeQuery(query)) {
+                int size = rows.getMetaData().getColumnCount();
+                while (rows.next()) {
+                    var row = table.addArray();
+                    for (int col = 1; col <= size; col++) row.add(rows.getString(col));
+                }
+            }
+        }
+        String hash = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(mapper.writeValueAsBytes(tableRows)));
+        System.out.println("PACKAGED_CASE_GROUP_QUEUE_DB_SNAPSHOT " + hash);
     }
 
     private static void verifyRejected(Connection db, JsonNode expected, JsonNode rejected, JsonNode unchanged) throws Exception {

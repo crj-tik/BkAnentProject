@@ -28,7 +28,10 @@ if [[ "$case_selection" == 1 ]]; then case_alternatives=1; fi
 if [[ "$case_alternatives" == 1 && ( "$mode" != --actual-sale-mq-mysql-full || "$appointment_probe" == 1 ) ]]; then exit 64; fi
 if [[ "$appointment_probe" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 if [[ "$case_findings" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
-if [[ "$case_double_image" == 1 && ( "$mode" != --actual-sale-mq-mysql-full || "$case_findings" == 1 ) ]]; then exit 64; fi
+if [[ "$case_double_image" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then
+    [[ "$mode" == --actual-sale-mq-mysql-rollback && "$case_group_queue_loss" == 1 && "$case_group_pending" == 0 ]] || exit 64
+fi
+if [[ "$case_double_image" == 1 && "$case_findings" == 1 ]]; then exit 64; fi
 if [[ "$case_group_replacement" != 0 ]]; then
     [[ "$case_double_image" == 1 && ( "$case_group_replacement" == 1 || "$case_group_replacement" == 2 ) ]] || exit 64
 fi

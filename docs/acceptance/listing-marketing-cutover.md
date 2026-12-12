@@ -85,3 +85,16 @@ bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale
 同一主链先产生真实入队回执，再仅切换 Agent 和 Marketing，保留另外五个服务进程及相同的 MySQL、Redis、Broker。旧制品账号实际授予且仅授予各自单库的 SELECT；禁用投递和业务调度。**历史 Agent 无法启动**：关闭异步仍会更新任务表，MySQL 在启动时拒绝（KI-376）。这时只从独立只读账本查原 Agent run、会话和在售稿，不向旧版授写权限。历史 Marketing 用真实网关读取原成交稿版本和摘要，校验他人不可读；回切后用候选接口读取原 run 和同一稿。 修复后的候选 Agent 还须在同一只读账号且异步关闭时起服，配合旧 Marketing 用网关读同一 run、同一在售稿及成交稿，校验跨账号拒绝；此独立阶段以 `PACKAGED_ROLLBACK_CANDIDATE_AGENT_READONLY_API_OK` 为准。入队回执以原 SQL 台账和 Broker 原键核对，逐阶段对比位点与消息字节摘要；回退或回切期间不调用发布命令。旧 Campaign 的回执查询只读其独立回执表，不是本轮成交 MQ 的回执查询入口。
 
 `PACKAGED_SALE_MARKETING_READONLY_ROLLBACK_AND_AGENT_RESTORED_OK` 仅表示旧 Marketing 和候选回切成功，不表示历史 Agent、目标环境、旧前端或整栈回退通过。
+
+### 同一 MySQL 的双图入队历史只读回退
+
+沿用上面的历史制品、校验和及隔离依赖，使用两个开关：
+
+```bash
+BK_CASE_DOUBLE_IMAGE_PROBE=1 BK_CASE_GROUP_QUEUE_LOSS_PROBE=1 \
+  bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-rollback
+```
+
+先从同案产生两条双图和一条单图真实入队。第一稿的两个原图已失权，第二稿同一图片只因独立撤权才入清单。先用实际网关读回两页。降至历史 Marketing 后，可只读各稿原修订；旧应用的双图清单入口不存在，旧渠道核对清单也不把这三条入队当作外发未知。历史 Agent 仍受 KI-376 限制，保留原账本读取，不补写权限。
+
+候选回切继续使用各自单库的 SELECT 账号，禁用投递与调度；再验原经办人的逐图和分页结果、跨账号拒绝。对比原版、历史版、候选 Agent 配历史 Marketing、候选回切四阶段：MySQL 原回执、逐图引用、授权和终审的有序摘要必须一致，三条 Broker 消息逐条比较原键、回执、位点和字节摘要。以 `PACKAGED_ROLLBACK_GROUP_LOSS_RESTORED_API_OK` 和 `PACKAGED_ROLLBACK_GROUP_HISTORY_AND_BROKER_UNCHANGED_OK` 为准。这个演练不证明目标环境回退、旧 Agent 可用或恢复写入安全。
