@@ -90,6 +90,8 @@ bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale
 
 `PACKAGED_SALE_MARKETING_READONLY_ROLLBACK_AND_AGENT_RESTORED_OK` 仅表示旧 Marketing 和候选回切成功，不表示历史 Agent、目标环境、旧前端或整栈回退通过。
 
+2026-12-12 以 `741f68d` 的七制品重跑本段；兼容性与新版回切通过。四个阶段的原 MQ 键、位点、回执和字节摘要逐项相等，业务查询读到同一在售原稿和成交稿，跨账号仍拒。历史 Agent 仍被只读库拒绝，不放宽授权；此轮回切后只做查询和对账，**没有试写新业务记录**，还不能当作恢复写入、历史 Agent 可启动或目标环境整栈回退证据。
+
 ### 同一 MySQL 的双图入队历史只读回退
 
 沿用上面的历史制品、校验和及隔离依赖，使用两个开关：
