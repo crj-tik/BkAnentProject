@@ -43,5 +43,11 @@ final class MarketingHandoffReviewItems {
     }
 
     private record ItemKey(Kind kind, String reference) { }
-    private record SiteReference(String attempt, String receipt, long account, SiteImage image) { }
+    record SiteReference(String attempt, String receipt, long account, SiteImage image) {
+        boolean sameEpisode(SiteReference current) {
+            // 是否已到期由时钟派生；越过原截止不重写原期限，也不把待处置改成办结。
+            return new SiteReference(current.attempt, current.receipt, current.account,
+                    current.image.withDue(image.due())).equals(this);
+        }
+    }
 }

@@ -2,6 +2,8 @@ package com.bkanent.marketing.handoff;
 
 import static com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_PRIVATE_RECEIPT;
 import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT;
+import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT;
+import static com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT;
 
 import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzContract;
@@ -29,9 +31,10 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** 私图仅签收的内部事务，不注册入口，不提供素材权限、处置、移权或办结。 */
-final class MarketingHandoffPrivateReceipt {
+/** 逐项仅签收的内部事务，不注册入口，不提供素材权限、处置、移权或办结。 */
+final class MarketingHandoffItemReceipt {
     static final String PATH = "/internal/marketing/handoff/private-receipt";
+    static final String WORK_PATH = "/internal/marketing/handoff/work-receipt";
     private static final String AUDIENCE = "marketing-content-service";
     private final JdbcTemplate jdbc;
     private final Clock clock;
@@ -39,7 +42,7 @@ final class MarketingHandoffPrivateReceipt {
     private final MarketingHandoffJointArchive archive;
     private final TransactionTemplate writer;
 
-    MarketingHandoffPrivateReceipt(JdbcTemplate jdbc, Clock clock) {
+    MarketingHandoffItemReceipt(JdbcTemplate jdbc, Clock clock) {
         this.jdbc = Objects.requireNonNull(jdbc);
         this.clock = Objects.requireNonNull(clock);
         this.evidence = new MarketingHandoffEvidenceLedger(jdbc, clock);
@@ -53,7 +56,7 @@ final class MarketingHandoffPrivateReceipt {
         var actor = require(intent, Action.AUTHORIZE, binding, credentialDigest);
         if (actor == intent.target().receiver()) throw denied();
         inTransaction(() -> {
-            var old = locked(intent.permit());
+            var old = locked(intent.permit(), intent.target().kind());
             var authorityUntil = verifyTarget(intent.target(), false);
             var now = now();
             var expiry = Instant.ofEpochSecond(intent.expiry());
@@ -63,21 +66,39 @@ final class MarketingHandoffPrivateReceipt {
                 if (old.revoked() || !old.target().equals(intent.target()) || old.issuer() != actor
                         || !old.expires().equals(expiry)) throw conflict();
             } else {
-                var t = intent.target();
-                jdbc.update("""
-                        INSERT INTO marketing_handoff_private_receipt(
-                          permit_ref,assignment_ref,department_id,cut_version,assignment_version,duty_version,
-                          receiver_id,image_ref,item_digest,issued_by,issued_at,expires_at)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-                        """, intent.permit().toString(), t.cut().assignment().toString(), t.cut().department(),
-                        t.cut().version(), t.assignmentVersion(), t.dutyVersion(), t.receiver(), t.image().toString(),
-                        t.itemDigest(), actor, Timestamp.from(now), Timestamp.from(expiry));
+                insertPermit(intent, actor, now, expiry);
             }
             require(intent, Action.AUTHORIZE, binding, credentialDigest);
             verifyTarget(intent.target(), false);
             if (!now().isBefore(expiry)) throw conflict();
             return Boolean.TRUE;
         });
+    }
+
+    private void insertPermit(Intent intent, long issuer, Instant issuedAt, Instant expiry) {
+        var target = intent.target();
+        var kind = target.kind();
+        var common = new Object[] {intent.permit().toString(), target.cut().assignment().toString(),
+                target.cut().department(), target.cut().version(), target.assignmentVersion(), target.dutyVersion(),
+                target.receiver(), target.subject(), target.itemDigest(), issuer, Timestamp.from(issuedAt), Timestamp.from(expiry)};
+        // 私图保留既有表和命令格式；受管工作收讫是独立类型，不能通过更换类型借用许可。
+        if (kind == Kind.PRIVATE_IMAGE) {
+            jdbc.update("""
+                    INSERT INTO marketing_handoff_private_receipt(
+                      permit_ref,assignment_ref,department_id,cut_version,assignment_version,duty_version,
+                      receiver_id,image_ref,item_digest,issued_by,issued_at,expires_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, common);
+        } else {
+            var typed = java.util.Arrays.copyOf(common, common.length + 1);
+            typed[common.length] = kind.name();
+            jdbc.update("""
+                    INSERT INTO marketing_handoff_work_receipt(
+                      permit_ref,assignment_ref,department_id,cut_version,assignment_version,duty_version,
+                      receiver_id,work_ref,item_digest,issued_by,issued_at,expires_at,item_kind)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, typed);
+        }
     }
 
     Receipt accept(Intent intent, RequestBinding binding, String credentialDigest) {
@@ -93,9 +114,9 @@ final class MarketingHandoffPrivateReceipt {
                 receipt = new Receipt(UUID.randomUUID(), intent.permit(), permit.target(), now());
                 if (!receipt.receivedAt().isBefore(permit.expires())) throw denied();
                 if (jdbc.update("""
-                        UPDATE marketing_handoff_private_receipt SET request_key=?,receipt_ref=?,received_at=?
+                        UPDATE %s SET request_key=?,receipt_ref=?,received_at=?
                         WHERE permit_ref=? AND receipt_ref IS NULL AND revoked_at IS NULL
-                        """, intent.requestKey(), receipt.ref().toString(), Timestamp.from(receipt.receivedAt()),
+                        """.formatted(permit.target().kind().table()), intent.requestKey(), receipt.ref().toString(), Timestamp.from(receipt.receivedAt()),
                         intent.permit().toString()) != 1) throw conflict();
             } else if (!intent.requestKey().equals(permit.requestKey())) {
                 throw conflict();
@@ -116,9 +137,9 @@ final class MarketingHandoffPrivateReceipt {
             if (actor != permit.issuer()) throw denied();
             if (!permit.revoked()) {
                 jdbc.update("""
-                        UPDATE marketing_handoff_private_receipt SET revoked_by=?,revoked_at=?
+                        UPDATE %s SET revoked_by=?,revoked_at=?
                         WHERE permit_ref=? AND revoked_at IS NULL
-                        """, actor, Timestamp.from(now()), intent.permit().toString());
+                        """.formatted(permit.target().kind().table()), actor, Timestamp.from(now()), intent.permit().toString());
             }
             require(intent, Action.REVOKE, binding, credentialDigest);
             return Boolean.TRUE;
@@ -126,7 +147,7 @@ final class MarketingHandoffPrivateReceipt {
     }
 
     private Permit requirePermit(Intent intent) {
-        var permit = locked(intent.permit());
+        var permit = locked(intent.permit(), intent.target().kind());
         if (permit == null || !permit.target().equals(intent.target())) throw denied();
         return permit;
     }
@@ -135,16 +156,19 @@ final class MarketingHandoffPrivateReceipt {
         long company = company();
         var cut = target.cut();
         var aKey = new MarketingHandoffEvidenceLedger.Key(MarketingHandoffEvidenceLedger.Kind.ASSIGNMENT, cut.assignment());
-        var assignment = evidence.latest(aKey).orElseThrow(MarketingHandoffPrivateReceipt::denied);
+        var assignment = evidence.latest(aKey).orElseThrow(MarketingHandoffItemReceipt::denied);
         var pair = evidence.findCanonicalPair(company, assignment.subject().outgoing())
-                .orElseThrow(MarketingHandoffPrivateReceipt::denied);
+                .orElseThrow(MarketingHandoffItemReceipt::denied);
         if (!pair.assignment().key().equals(aKey) || pair.assignment().version() != target.assignmentVersion()
                 || pair.duty().version() != target.dutyVersion() || pair.subject().receiver() != target.receiver()
                 || pair.subject().company() != company) throw denied();
         if (recipient && AuthzRequestScope.requireBrokerIdentity() != pair.subject().broker()) throw denied();
         // 使用真实最新指派、在岗、归档和作者图版，不信任外来可签集合或管理员角色标志。
-        if (!target.itemDigest().equals(archive.verifyPrivateReceiptItem(cut, pair, target.image()))) throw conflict();
-        var duty = evidence.latest(pair.duty().key()).orElseThrow(MarketingHandoffPrivateReceipt::denied);
+        var actualDigest = target.kind() == Kind.PRIVATE_IMAGE
+                ? archive.verifyPrivateReceiptItem(cut, pair, UUID.fromString(target.subject()))
+                : archive.verifyPendingReceiptItem(cut, pair, target.kind(), target.subject(), now());
+        if (!target.itemDigest().equals(actualDigest)) throw conflict();
+        var duty = evidence.latest(pair.duty().key()).orElseThrow(MarketingHandoffItemReceipt::denied);
         if (duty.version() != pair.duty().version() || !evidence.matchesCurrentPair(pair.assignment(), pair.duty(),
                 pair.subject())) throw conflict();
         return assignment.until().isBefore(duty.until()) ? assignment.until() : duty.until();
@@ -152,12 +176,16 @@ final class MarketingHandoffPrivateReceipt {
 
     private long require(Intent intent, Action action, RequestBinding b, String credentialDigest) {
         if (intent == null || intent.action() != action) throw denied();
-        AuthzRequestScope.requireOperation(action == Action.ACCEPT ? ACCEPT_PRIVATE_RECEIPT : AUTHORIZE_PRIVATE_RECEIPT);
+        boolean privateImage = intent.target().kind() == Kind.PRIVATE_IMAGE;
+        AuthzRequestScope.requireOperation(action == Action.ACCEPT
+                ? (privateImage ? ACCEPT_PRIVATE_RECEIPT : ACCEPT_WORK_RECEIPT)
+                : (privateImage ? AUTHORIZE_PRIVATE_RECEIPT : AUTHORIZE_WORK_RECEIPT));
+        String path = privateImage ? PATH : WORK_PATH;
         var c = AuthzRequestScope.requireCurrent().context();
         // 同一已验签身份不能把别的请求换成签收；变更项、版本、动作或键都会改变原始摘要。
         if (b == null || !"gateway".equals(b.callerService()) || !AUDIENCE.equals(b.audience())
-                || !AUDIENCE.equals(c.audience()) || !"POST".equals(b.method()) || !PATH.equals(b.originalPath())
-                || !PATH.equals(b.targetPath()) || !b.query().isEmpty() || b.runId() != null || b.sessionId() != null
+                || !AUDIENCE.equals(c.audience()) || !"POST".equals(b.method()) || !path.equals(b.originalPath())
+                || !path.equals(b.targetPath()) || !b.query().isEmpty() || b.runId() != null || b.sessionId() != null
                 || c.runId() != null || c.sessionId() != null || !b.requestId().equals(c.requestId())
                 || !b.nonce().equals(c.nonce()) || !b.policyDigest().equals(c.policyDigest())
                 || !b.bodyHash().equals(AuthzCanonicalHash.bodyHash(intent.body()))
@@ -175,17 +203,20 @@ final class MarketingHandoffPrivateReceipt {
         return company;
     }
 
-    private Permit locked(UUID permit) {
+    private Permit locked(UUID permit, Kind kind) {
         return jdbc.query("""
-                SELECT * FROM marketing_handoff_private_receipt WHERE permit_ref=? FOR UPDATE
-                """, (rs, row) -> decode(permit, rs), permit.toString()).stream().findFirst().orElse(null);
+                SELECT * FROM %s WHERE permit_ref=? FOR UPDATE
+                """.formatted(kind.table()), (rs, row) -> decode(permit, kind, rs), permit.toString())
+                .stream().findFirst().orElse(null);
     }
 
-    private static Permit decode(UUID permit, ResultSet rs) throws SQLException {
+    private static Permit decode(UUID permit, Kind kind, ResultSet rs) throws SQLException {
         var cut = new Ref(UUID.fromString(rs.getString("assignment_ref")), rs.getLong("department_id"),
                 rs.getLong("cut_version"));
+        if (kind != Kind.PRIVATE_IMAGE && !kind.name().equals(rs.getString("item_kind"))) throw denied();
         var target = new Target(cut, rs.getLong("assignment_version"), rs.getLong("duty_version"),
-                rs.getLong("receiver_id"), UUID.fromString(rs.getString("image_ref")), rs.getString("item_digest"));
+                rs.getLong("receiver_id"), kind, rs.getString(kind == Kind.PRIVATE_IMAGE ? "image_ref" : "work_ref"),
+                rs.getString("item_digest"));
         var receiptRef = rs.getString("receipt_ref");
         var receipt = receiptRef == null ? null :
                 new Receipt(UUID.fromString(receiptRef), permit, target, rs.getTimestamp("received_at").toInstant());
@@ -215,10 +246,26 @@ final class MarketingHandoffPrivateReceipt {
 
     enum Action { AUTHORIZE, ACCEPT, REVOKE }
 
-    record Target(Ref cut, long assignmentVersion, long dutyVersion, long receiver, UUID image, String itemDigest) {
+    enum Kind {
+        PRIVATE_IMAGE, TRADE_DRAFT, SITE_LOSS;
+
+        private String table() {
+            return this == PRIVATE_IMAGE ? "marketing_handoff_private_receipt" : "marketing_handoff_work_receipt";
+        }
+    }
+
+    record Target(Ref cut, long assignmentVersion, long dutyVersion, long receiver, Kind kind, String subject,
+                  String itemDigest) {
+        private static final String UUID_RE = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+
+        Target(Ref cut, long assignmentVersion, long dutyVersion, long receiver, UUID image, String itemDigest) {
+            this(cut, assignmentVersion, dutyVersion, receiver, Kind.PRIVATE_IMAGE,
+                    image == null ? null : image.toString(), itemDigest);
+        }
         Target {
             if (cut == null || cut.assignment() == null || cut.department() < 1 || cut.version() < 1
-                    || assignmentVersion < 1 || dutyVersion < 1 || receiver < 1 || image == null
+                    || assignmentVersion < 1 || dutyVersion < 1 || receiver < 1 || kind == null || subject == null
+                    || !subject.matches((kind == Kind.TRADE_DRAFT ? "mtd-" : "") + UUID_RE)
                     || itemDigest == null || !itemDigest.matches("[a-f0-9]{64}")) {
                 throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
             }
@@ -235,14 +282,16 @@ final class MarketingHandoffPrivateReceipt {
 
         byte[] body() {
             var cut = target.cut();
-            return String.join("\n", "private-handoff-receipt-v1", action.name(), permit.toString(),
+            boolean privateImage = target.kind() == Kind.PRIVATE_IMAGE;
+            String domain = privateImage ? "private-handoff-receipt-v1" : "work-handoff-receipt-v1:" + target.kind().name();
+            return String.join("\n", domain, action.name(), permit.toString(),
                     cut.assignment().toString(), Long.toString(cut.department()), Long.toString(cut.version()),
                     Long.toString(target.assignmentVersion()), Long.toString(target.dutyVersion()),
-                    Long.toString(target.receiver()), target.image().toString(), target.itemDigest(),
+                    Long.toString(target.receiver()), target.subject(), target.itemDigest(),
                     Long.toString(expiry), requestKey == null ? "" : requestKey).getBytes(StandardCharsets.US_ASCII);
         }
 
-        @Override public String toString() { return "营销私图签收命令[受限]"; }
+        @Override public String toString() { return "营销事项签收命令[受限]"; }
     }
 
     record Receipt(UUID ref, UUID permit, Target target, Instant receivedAt) { }

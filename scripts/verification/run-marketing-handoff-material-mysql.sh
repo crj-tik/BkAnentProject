@@ -95,6 +95,26 @@ if [[ "${BK_HANDOFF_CUT_LISTING_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then
     grep -Fx HANDOFF_LISTING_QUEUE_LOSS_MYSQL_ORIGINAL_POSITION_OK "$logs/native-listing-queue-loss.log"
     exit 0
 fi
+if [[ "${BK_HANDOFF_CUT_THREE_RECEIPTS_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=sameBrokerPersistsPrivateDraftAndOriginalSiteLossReceiptsWithoutClosingOrMovingDeadline test_case "$@" \
+        > "$logs/native-three-receipts.log" 2>&1
+    grep -Fx HANDOFF_THREE_KINDS_REAL_LEDGER_OK "$logs/native-three-receipts.log"
+    # 冷读三类原回执及原失权时间，不从当前状态重建，也不写已恢复的处置。
+    receipt_sql="SELECT 'PRIVATE_IMAGE',image_ref,receiver_id,cut_version,item_digest,receipt_ref,received_at
+      FROM marketing_handoff_private_receipt WHERE receipt_ref IS NOT NULL UNION ALL
+      SELECT item_kind,work_ref,receiver_id,cut_version,item_digest,receipt_ref,received_at
+      FROM marketing_handoff_work_receipt WHERE receipt_ref IS NOT NULL ORDER BY 1,2"
+    loss_sql="SELECT loss_id,loss_instant,deadline,status FROM marketing_publication_right_loss ORDER BY loss_id"
+    receipts="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
+    losses="$(sale_mysql_root bk_marketing -e "$loss_sql")"
+    [[ "$(printf '%s\n' "$receipts" | wc -l)" == 3 && -n "$losses" ]]
+    restart_sale_mysql > "$logs/restart.log"
+    cat "$logs/restart.log"
+    [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$receipts" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "$loss_sql")" == "$losses" ]]
+    echo HANDOFF_THREE_RECEIPTS_MYSQL_COLD_OK
+    exit 0
+fi
 if [[ "${BK_HANDOFF_CUT_PRIVATE_RECEIPT_ONLY:-0}" == 1 ]]; then
     TEST_CASE=signedPrivateReceiptUsesExplicitPermitNeverImageAccessAndSurvivesReplay test_case "$@" \
         > "$logs/native-private-receipt.log" 2>&1

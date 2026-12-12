@@ -133,7 +133,8 @@ class MarketingHandoffMaterialCutTest {
                     "20261209_marketing_root_derivative_publication.sql", "20261209_marketing_root_derivative_edit.sql",
                     "20261211_marketing_handoff_evidence.sql", "20261212_marketing_private_image_import.sql",
                     "20261212_marketing_handoff_material_cut.sql", "20261212_marketing_handoff_joint_cut.sql",
-                    "20261212_marketing_handoff_private_receipt.sql", "20261209_marketing_trade_draft.sql",
+                    "20261212_marketing_handoff_private_receipt.sql", "20261212_marketing_handoff_work_receipt.sql",
+                    "20261209_marketing_trade_draft.sql",
                     "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql",
                     "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql",
                     "20261209_marketing_trade_image_finding.sql", "20261210_marketing_trade_image_internal_confirmation.sql",
@@ -902,20 +903,20 @@ class MarketingHandoffMaterialCutTest {
         current.recordCanonical(DUTY, 0, ON_DUTY, ADMIN, "isolated-private-duty", at.minusSeconds(30), at.plusSeconds(300));
         privateImage(IMPORTED, OWNER, 1);
         var archive = new MarketingHandoffJointArchive(jdbc, realClock);
-        MarketingHandoffPrivateReceipt.Target target;
+        MarketingHandoffItemReceipt.Target target;
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
             var cut = archive.capture(OWNER).ref();
             var checked = archive.reviewEvidence(OWNER, cut);
             var item = checked.frozen().items().get(0);
             assertThat(item.ref()).isEqualTo("EXTERNAL_UPLOAD:" + IMPORTED);
-            target = new MarketingHandoffPrivateReceipt.Target(cut, 1, 1, RECEIVER, IMPORTED, item.version());
+            target = new MarketingHandoffItemReceipt.Target(cut, 1, 1, RECEIVER, IMPORTED, item.version());
         }
-        var service = new MarketingHandoffPrivateReceipt(jdbc, realClock);
+        var service = new MarketingHandoffItemReceipt(jdbc, realClock);
         var permit = UUID.randomUUID();
-        var authorize = new MarketingHandoffPrivateReceipt.Intent(MarketingHandoffPrivateReceipt.Action.AUTHORIZE,
+        var authorize = new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE,
                 permit, target, at.plusSeconds(180).getEpochSecond(), null);
-        var accept = receiptIntent(MarketingHandoffPrivateReceipt.Action.ACCEPT, permit, target, "isolated-receive-one");
-        var revoke = receiptIntent(MarketingHandoffPrivateReceipt.Action.REVOKE, permit, target, null);
+        var accept = receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, permit, target, "isolated-receive-one");
+        var revoke = receiptIntent(MarketingHandoffItemReceipt.Action.REVOKE, permit, target, null);
         String authz = com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT;
         String receive = com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_PRIVATE_RECEIPT;
         assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receive, 8, accept,
@@ -932,15 +933,15 @@ class MarketingHandoffMaterialCutTest {
                 b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
         assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receive, 9, accept,
                 b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
-        var changed = receiptIntent(MarketingHandoffPrivateReceipt.Action.ACCEPT, permit, target, "different-key");
+        var changed = receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, permit, target, "different-key");
         assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receive, 8, accept,
                 b -> service.accept(changed, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
         assertThat(jdbc.queryForObject("SELECT COUNT(receipt_ref) FROM marketing_handoff_private_receipt", Integer.class)).isZero();
-        MarketingHandoffPrivateReceipt.Receipt receipt;
+        MarketingHandoffItemReceipt.Receipt receipt;
         var pool = Executors.newFixedThreadPool(2);
         try {
             var ready = new CountDownLatch(2);
-            java.util.concurrent.Callable<MarketingHandoffPrivateReceipt.Receipt> sameRequest = () -> {
+            java.util.concurrent.Callable<MarketingHandoffItemReceipt.Receipt> sameRequest = () -> {
                 ready.countDown();
                 if (!ready.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("等待并发签收超时");
                 return signedReceipt(RECEIVER, receive, 8, accept,
@@ -972,14 +973,14 @@ class MarketingHandoffMaterialCutTest {
                 b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
         // 撤岗独立拒绝新版本的签收；原正式回执依然可作为历史证据盘查。
         privateImage(LATER, OWNER, 2);
-        MarketingHandoffPrivateReceipt.Target nextTarget;
+        MarketingHandoffItemReceipt.Target nextTarget;
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
             var next = archive.capture(OWNER).ref();
             assertThat(next.version()).isEqualTo(2);
-            nextTarget = new MarketingHandoffPrivateReceipt.Target(next, 1, 1, RECEIVER, IMPORTED, target.itemDigest());
+            nextTarget = new MarketingHandoffItemReceipt.Target(next, 1, 1, RECEIVER, IMPORTED, target.itemDigest());
         }
         var nextPermit = UUID.randomUUID();
-        var nextAuthorization = new MarketingHandoffPrivateReceipt.Intent(MarketingHandoffPrivateReceipt.Action.AUTHORIZE,
+        var nextAuthorization = new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE,
                 nextPermit, nextTarget, authorize.expiry(), null);
         signedReceipt(ADMIN, authz, 8, nextAuthorization, b -> {
             service.authorize(nextAuthorization, b, AuthzCanonicalHash.credentialDigest(TOKEN));
@@ -987,7 +988,7 @@ class MarketingHandoffMaterialCutTest {
         });
         current.revoke(MarketingHandoffEvidenceLedger.canonicalKey(DUTY, COMPANY, RECEIVER), 1L, ON_DUTY,
                 ADMIN, "isolated-private-duty-revoked");
-        var nextAccept = receiptIntent(MarketingHandoffPrivateReceipt.Action.ACCEPT, nextPermit, nextTarget, "isolated-next");
+        var nextAccept = receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, nextPermit, nextTarget, "isolated-next");
         assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receive, 8, nextAccept,
                 b -> service.accept(nextAccept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
         assertThat(jdbc.queryForObject("SELECT receipt_ref FROM marketing_handoff_private_receipt WHERE received_at IS NOT NULL",
@@ -997,18 +998,138 @@ class MarketingHandoffMaterialCutTest {
         if (nativeDb) System.out.println("HANDOFF_PRIVATE_RECEIPT_REAL_LEDGER_OK");
     }
 
-    private static MarketingHandoffPrivateReceipt.Intent receiptIntent(MarketingHandoffPrivateReceipt.Action action,
-            UUID permit, MarketingHandoffPrivateReceipt.Target target, String key) {
-        return new MarketingHandoffPrivateReceipt.Intent(action, permit, target, 0L, key);
+    private static MarketingHandoffItemReceipt.Intent receiptIntent(MarketingHandoffItemReceipt.Action action,
+            UUID permit, MarketingHandoffItemReceipt.Target target, String key) {
+        return new MarketingHandoffItemReceipt.Intent(action, permit, target, 0L, key);
     }
 
-    private <T> T signedReceipt(long user, String operation, long department, MarketingHandoffPrivateReceipt.Intent intent,
+    private <T> T signedReceipt(long user, String operation, long department, MarketingHandoffItemReceipt.Intent intent,
             Function<RequestBinding, T> call) {
         var bindingRef = new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
-        try (var ignored = signed(user, COMPANY, operation, department, intent.body(), MarketingHandoffPrivateReceipt.PATH,
-                bindingRef::set)) {
+        var path = intent.target().kind() == MarketingHandoffItemReceipt.Kind.PRIVATE_IMAGE
+                ? MarketingHandoffItemReceipt.PATH : MarketingHandoffItemReceipt.WORK_PATH;
+        try (var ignored = signed(user, COMPANY, operation, department, intent.body(), path, bindingRef::set)) {
             return call.apply(bindingRef.get());
         }
+    }
+
+    @Test
+    void sameBrokerPersistsPrivateDraftAndOriginalSiteLossReceiptsWithoutClosingOrMovingDeadline() throws Exception {
+        var clock = Clock.systemUTC();
+        var at = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        var current = new MarketingHandoffEvidenceLedger(jdbc, clock);
+        var start = at.minusSeconds(45);
+        var end = at.plusSeconds(240);
+        current.recordCanonical(ASSIGNMENT, 0, ASSIGNED, ADMIN, "isolated-joint-receipt", start, end);
+        current.recordCanonical(DUTY, 0, ON_DUTY, ADMIN, "isolated-joint-duty", start, end);
+        privateImage(IMPORTED, OWNER, 1);
+        seedArchiveDraft();
+        var originalReview = "mtr-" + new UUID(0, 443);
+        var bytes = java.util.HexFormat.of().parseHex(HASH);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_review(review_id,draft_id,revision,actor_user_id,request_id,request_hash,
+                    content_digest,source_system,source_id,marketing_use,listing_version,basis_ref,
+                    listing_status,source_observed_ms,submitted_ms)
+                VALUES (?,?,1,?,'isolated-receipt-review',?,?,'legacy-local','1','SHOWCASE','v1','basis-fixture','ACTIVE',1,1)
+                """, originalReview, archiveDraftId(), OWNER, bytes, bytes);
+        long account = 82L;
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (?,'ON_SITE','fixture-receipt-site','fixture-site-permission','REAL',1)
+                """, account);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (?,8,'fixture-receipt-site','fixture-site-endpoint',?)
+                """, account, ADMIN);
+        var attempt = new UUID(0, 444).toString();
+        var published = at.minus(Duration.ofDays(4));
+        var lostAt = at.minus(Duration.ofDays(2));
+        var right = seedSiteRight(account, ORIGINAL, 1, published.minusSeconds(30), lostAt);
+        seedLossAttempt(attempt, OWNER, account, "ON_SITE", "SUCCEEDED", "fixture-receipt-target", published);
+        seedLossUse(attempt, ORIGINAL, 1, right);
+        var rights = new PublicationRightsDispositionLedger(jdbc);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        var loss = tx.execute(x -> rights.trackFromHistory(attempt, ORIGINAL.toString(), at).orElseThrow());
+        assertThat(loss.deadline()).isEqualTo(lostAt.plus(Duration.ofDays(3)));
+
+        var archive = new MarketingHandoffJointArchive(jdbc, clock);
+        MarketingHandoffJointArchive.Ref cut;
+        MarketingHandoffJointArchive.ReviewEvidence evidence;
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            cut = archive.capture(OWNER).ref();
+            evidence = archive.reviewEvidence(OWNER, cut);
+        }
+        var items = evidence.frozen().items();
+        assertThat(items).extracting(MarketingHandoffIntegrity.Item::ref).containsExactly("EXTERNAL_UPLOAD:" + IMPORTED,
+                "TRADE_DRAFT:" + archiveDraftId(), "SITE_LOSS:" + loss.lossId());
+        var service = new MarketingHandoffItemReceipt(jdbc, clock);
+        var credentials = AuthzCanonicalHash.credentialDigest(TOKEN);
+        var kinds = List.of(MarketingHandoffItemReceipt.Kind.PRIVATE_IMAGE, MarketingHandoffItemReceipt.Kind.TRADE_DRAFT,
+                MarketingHandoffItemReceipt.Kind.SITE_LOSS);
+        var authorizers = List.of(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        var receivers = List.of(com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_PRIVATE_RECEIPT,
+                com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT,
+                com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT);
+        var subjects = List.of(IMPORTED.toString(), archiveDraftId(), loss.lossId());
+        var acceptIntents = new ArrayList<MarketingHandoffItemReceipt.Intent>();
+        var accepted = new ArrayList<MarketingHandoffIntegrity.Acceptance>();
+        for (int i = 0; i < kinds.size(); i++) {
+            var item = items.get(i);
+            var target = new MarketingHandoffItemReceipt.Target(cut, 1, 1, RECEIVER, kinds.get(i), subjects.get(i), item.version());
+            var issue = new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE,
+                    UUID.randomUUID(), target, end.minusSeconds(30).getEpochSecond(), null);
+            signedReceipt(ADMIN, authorizers.get(i), 8, issue, b -> { service.authorize(issue, b, credentials); return null; });
+            var receive = receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, issue.permit(), target, "joint-receipt-" + i);
+            acceptIntents.add(receive);
+            String permission = receivers.get(i);
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(43, permission, 8, receive,
+                    b -> service.accept(receive, b, credentials)));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, permission, 9, receive,
+                    b -> service.accept(receive, b, credentials)));
+            if (i != 0) assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receivers.get(0), 8,
+                    receive, b -> service.accept(receive, b, credentials)));
+            var receipt = signedReceipt(RECEIVER, permission, 8, receive, b -> service.accept(receive, b, credentials));
+            var replay = signedReceipt(RECEIVER, permission, 8, receive, b -> service.accept(receive, b, credentials));
+            assertThat(replay).isEqualTo(receipt);
+            accepted.add(new MarketingHandoffIntegrity.Acceptance(receipt.ref().toString(), cut.assignment().toString(), 1,
+                    evidence.frozen().ref(), cut.version(), receipt.target().receiver(), item, receipt.receivedAt()));
+        }
+        var draftPermitAsLoss = receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, acceptIntents.get(1).permit(),
+                acceptIntents.get(2).target(), "join-swapped-type");
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receivers.get(2), 8, draftPermitAsLoss,
+                b -> service.accept(draftPermitAsLoss, b, credentials)));
+        assertThat(accepted).hasSize(3).allMatch(a -> a.receiver() == RECEIVER);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            var checked = archive.reviewEvidence(OWNER, cut);
+            var assign = new MarketingHandoffIntegrity.Assignment(cut.assignment().toString(), 1, OWNER, RECEIVER, start, end);
+            var eligibility = new Eligibility(RECEIVER, true, true, checked.rechecked().checkedAt(), end, Set.copyOf(items));
+            assertThat(MarketingHandoffIntegrity.review(assign, checked.frozen(), checked.rechecked(), eligibility, accepted,
+                    clock.instant())).isEqualTo(INCOMPLETE_INVENTORY);
+        }
+        // 已经签收仍不等于处理。恢复独立授权时不等处置表写回就拒绝继续签收。
+        seedSiteRight(account, ORIGINAL, 1, at.minusSeconds(5), null);
+        var siteReceipt = acceptIntents.get(2);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> signedReceipt(RECEIVER, receivers.get(2), 8, siteReceipt,
+                b -> service.accept(siteReceipt, b, credentials)));
+        assertThat(rights.find(loss.lossId())).contains(loss);
+        var draftReceipt = acceptIntents.get(1);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_decision(decision_id,review_id,actor_user_id,request_id,request_hash,
+                    outcome,observed_ms,decided_ms) VALUES (?,?,?,'isolated-later-decision',?,'APPROVE_INTERNAL',1,1)
+                """, "mtd-" + new UUID(0, 446), originalReview, OWNER, bytes);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> signedReceipt(RECEIVER, receivers.get(1), 8, draftReceipt,
+                b -> service.accept(draftReceipt, b, credentials)));
+        seedTradeRevision(archiveDraftId(), OWNER, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
+        jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", archiveDraftId());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> signedReceipt(RECEIVER, receivers.get(1), 8, draftReceipt,
+                b -> service.accept(draftReceipt, b, credentials)));
+        assertThat(jdbc.queryForObject("SELECT COUNT(receipt_ref) FROM marketing_handoff_work_receipt", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(receipt_ref) FROM marketing_handoff_private_receipt", Integer.class)).isOne();
+        assertThat(count("marketing_draft_image_share")).isZero();
+        assertThat(count("marketing_publication_delivery_attempt")).isOne();
+        if (nativeDb) System.out.println("HANDOFF_THREE_KINDS_REAL_LEDGER_OK");
     }
 
     @Test

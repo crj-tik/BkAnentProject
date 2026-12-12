@@ -142,12 +142,31 @@ public class PublicationRightsDispositionLedger {
                 || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
                 || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw handoffUnavailable();
 
+        return siteHandoff(publisher, department, asOf, null);
+    }
+
+    /** 仅在同一可串行化签收事务中读取一笔确切损失；复用真正的现行授权历史，不作处置。 */
+    public List<SiteHandoffTarget> readSiteReceiptLoss(long publisher, long department, String lossId, Instant asOf) {
+        if (publisher < 1 || department < 1 || asOf == null || lossId == null) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        if (!TransactionSynchronizationManager.isActualTransactionActive()
+                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
+                || !Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE)
+                        .equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())) throw handoffUnavailable();
+        return siteHandoff(publisher, department, asOf, lossId);
+    }
+
+    private List<SiteHandoffTarget> siteHandoff(long publisher, long department, Instant asOf, String exactLoss) {
+        String exact = exactLoss == null ? "" : " AND l.loss_id=? ";
+        Object[] args = exactLoss == null ? new Object[] {publisher, department, HANDOFF_LIMIT + 1}
+                : new Object[] {publisher, department, exactLoss, 2};
         var candidates = jdbc.query(LOSS_SELECT + """
                 WHERE a.actor_user_id=? AND a.department_id=? AND a.platform='ON_SITE'
                   AND a.status='SUCCEEDED' AND l.status='PENDING' AND NOT EXISTS (SELECT 1
-                """ + NOT_PUBLISHED + """
-                ) ORDER BY a.account_id,a.attempt_id,u.image_uuid,l.loss_instant,l.loss_id LIMIT ?
-                """, (rs, row) -> readLoss(rs), publisher, department, HANDOFF_LIMIT + 1);
+                """ + NOT_PUBLISHED + ")" + exact + """
+                 ORDER BY a.account_id,a.attempt_id,u.image_uuid,l.loss_instant,l.loss_id LIMIT ?
+                """, (rs, row) -> readLoss(rs), args);
         if (candidates.size() > HANDOFF_LIMIT) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         var byUse = new LinkedHashMap<ExactUse, List<Loss>>();
         candidates.forEach(loss -> byUse.computeIfAbsent(loss.use(), ignored -> new ArrayList<>()).add(loss));
@@ -166,7 +185,7 @@ public class PublicationRightsDispositionLedger {
             if (boundary.isEmpty()) continue;
             var current = entry.getValue().stream().filter(loss -> loss.lossInstant().equals(boundary.get().instant()))
                     .findFirst().orElseGet(() -> readHandoffEpisode(use, boundary.get().instant()));
-            if (!current.status().active()) continue;
+            if (!current.status().active() || exactLoss != null && !exactLoss.equals(current.lossId())) continue;
             if (current.status() != Status.PENDING || !current.lossRightId().equals(boundary.get().rightId())
                     || !current.deadline().isAfter(current.lossInstant())) throw handoffUnavailable();
             // 到期不是办结。只保留原截止并标识是否到期，不改展示、不续期。

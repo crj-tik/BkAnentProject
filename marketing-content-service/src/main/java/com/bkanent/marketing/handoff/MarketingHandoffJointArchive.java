@@ -166,6 +166,37 @@ final class MarketingHandoffJointArchive {
         return digest(encode(item, 4096));
     }
 
+    String verifyPendingReceiptItem(Ref ref, EvidencePair pair, MarketingHandoffItemReceipt.Kind kind, String subject,
+            Instant now) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw unavailable();
+        }
+        var head = latest(ref.assignment(), ref.department());
+        if (head == null || !head.snapshot().ref().equals(ref) || !head.pair().equals(pair)) throw conflict();
+        var payload = head.snapshot().payload();
+        if (kind == MarketingHandoffItemReceipt.Kind.TRADE_DRAFT) {
+            var frozen = payload.tradeDrafts().stream().filter(row -> row.draftId().equals(subject)).toList();
+            var current = com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService
+                    .readPendingReceiptDraft(jdbc, pair.subject().outgoing(), subject).orElseThrow(MarketingHandoffJointArchive::conflict);
+            if (frozen.size() != 1 || !frozen.get(0).equals(current)) throw conflict();
+            return digest(encode(current, MAX_BYTES));
+        }
+        if (kind != MarketingHandoffItemReceipt.Kind.SITE_LOSS) throw conflict();
+        var frozen = siteReferences(payload.siteLoss(), subject);
+        var current = siteReferences(new com.bkanent.marketing.campaign.PublicationRightsDispositionLedger(jdbc)
+                .readSiteReceiptLoss(pair.subject().outgoing(), ref.department(), subject, now).stream()
+                .map(MarketingHandoffJointArchive::site).toList(), subject);
+        if (frozen.size() != 1 || current.size() != 1 || !frozen.get(0).sameEpisode(current.get(0))) throw conflict();
+        return digest(encode(frozen.get(0), MAX_BYTES));
+    }
+
+    private static List<MarketingHandoffReviewItems.SiteReference> siteReferences(List<SiteTarget> targets, String loss) {
+        return targets.stream().flatMap(target -> target.affectedImages().stream()
+                .filter(image -> image.loss().equals(loss))
+                .map(image -> new MarketingHandoffReviewItems.SiteReference(target.attempt(), target.receipt(),
+                        target.account(), image))).toList();
+    }
+
     private Stored load(Scope scope, Ref ref) {
         if (ref == null || ref.assignment() == null || ref.version() < 1 || ref.department() < 1) {
             throw failure(AuthzErrorCode.INVALID_ARGUMENT);
@@ -312,5 +343,11 @@ final class MarketingHandoffJointArchive {
     record SiteImage(String loss, long bindingVersion, String plan, long planVersion, String planDigest,
                      String content, long contentRevision, String contentDigest, String image, long imageVersion,
                      String imageDigest, String originalRight, String endedRight, Instant lostAt, Instant deadline,
-                     String dispositionStatus, boolean due) { }
+                     String dispositionStatus, boolean due) {
+        SiteImage withDue(boolean next) {
+            return new SiteImage(loss, bindingVersion, plan, planVersion, planDigest, content, contentRevision,
+                    contentDigest, image, imageVersion, imageDigest, originalRight, endedRight, lostAt, deadline,
+                    dispositionStatus, next);
+        }
+    }
 }

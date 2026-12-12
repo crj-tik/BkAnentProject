@@ -8,5 +8,8 @@ public final class MarketingHandoffOperations {
     public static final String AUTHORIZE_PRIVATE_RECEIPT = "marketing.handoff.private-receipt.authorize";
     public static final String ACCEPT_PRIVATE_RECEIPT = "marketing.handoff.private-receipt.accept";
 
+    public static final String AUTHORIZE_WORK_RECEIPT = "marketing.handoff.work-receipt.authorize";
+    public static final String ACCEPT_WORK_RECEIPT = "marketing.handoff.work-receipt.accept";
+
     private MarketingHandoffOperations() { }
 }

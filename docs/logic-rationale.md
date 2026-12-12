@@ -3723,3 +3723,11 @@
 **根因**：指派只回答谁来接；同公司或旧管理员身份不能发权。签收只回答某人收到了哪一版事项，不应把取图、共享、发布、处置或转移绑定到同一动作。受管记录只留确切引用、摘要及操作事实，不复制图片、账号或私人上下文。隔离验收以独立签名操作与真实许可表联验；没有网关映射、现网角色授予或正式提交入口。
 
 **位置**：`MarketingHandoffPrivateReceipt`、`MarketingHandoffJointArchive#verifyPrivateReceiptItem`、受管迁移 2100、LR-347/408/409、KI-386、营销 4.7。
+
+## LR-411 待审稿与站内失权签收复用原领域状态，不靠归档状态继续办
+
+**结论**：未结事项按确切类型和引用独立落收讫。稿件与同版的原待审回执是一项；读取现行稿头及原待审状态，与归档不一致就拒绝。站内失权按原投递、原回执、实际用图、失权事件及原截止复算独立许可；已恢复或已完成不继续签收。跨过原截止只改变到期提示，不得重置期限或视为已经办结。
+
+**根因**：封存只证明盘点时看到的事实，不能给迟到签收自动开绿灯。工作类发起、接手操作与原私图权限分开，受管 2110 单独保管待审、失权许可和回执，2100 表与私图入参不变。三项签齐仍不是完整盘点，未加正式入口、资料授权、实质处置、移权、通知或办结状态。
+
+**位置**：`MarketingHandoffItemReceipt`、`MarketingHandoffJointArchive#verifyPendingReceiptItem`、`TradeMarketingDraftRecoveryService#readPendingReceiptDraft`、`PublicationRightsDispositionLedger#readSiteReceiptLoss`、LR-347/405/410、KI-386、营销 4.7。

@@ -97,6 +97,25 @@ class EffectivePermissionServiceTest {
     }
 
     @Test
+    void workReceiptPermissionsDoNotFollowPrivateReceiptOrLegacyAdmin() {
+        String authorize = com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT;
+        String accept = com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT;
+        String privateAccept = com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_PRIVATE_RECEIPT;
+        var registered = List.of(authorize, accept, privateAccept).stream().map(code ->
+                new AuthorizationFacts.Permission(code, "marketing", code.substring("marketing.".length()), true, 1)).toList();
+        var legacy = service.calculate(new AuthorizationFacts(user(true), registered,
+                List.of(grant(1, true, false, true, null, null, Set.of(privateAccept)))), now);
+        assertTrue(legacy.hasPermission(privateAccept, now));
+        assertFalse(legacy.hasPermission(authorize, now));
+        assertFalse(legacy.hasPermission(accept, now));
+        var workReceiver = service.calculate(new AuthorizationFacts(user(false), registered,
+                List.of(grant(2, true, false, true, null, null, Set.of(accept)))), now);
+        assertTrue(workReceiver.hasPermission(accept, now));
+        assertFalse(workReceiver.hasPermission(authorize, now));
+        assertFalse(workReceiver.hasPermission(privateAccept, now));
+    }
+
+    @Test
     void signingCollaborationNeverUsesImplicitAdminExpansionOrSiblingOperation() {
         String invite = com.bkanent.common.authz.SigningBrokerPair.INVITE;
         String receive = com.bkanent.common.authz.SigningBrokerPair.RECEIVE;
