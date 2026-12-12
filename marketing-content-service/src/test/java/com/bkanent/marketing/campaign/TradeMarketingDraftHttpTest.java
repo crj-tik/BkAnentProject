@@ -1393,6 +1393,12 @@ class TradeMarketingDraftHttpTest {
         assertFalse(items.get(0).has("previewSha256"));
         mvc.perform(signed(HttpMethod.GET, tasks, "", "43", REVIEW_OPS)).andExpect(status().isForbidden());
 
+        var groupCut = TradeMarketingDraftRecoveryService.readHandoffDrafts(jdbc, 42, 10);
+        assertEquals(1, groupCut.size());
+        assertEquals(id, groupCut.get(0).draftId());
+        assertEquals(new TradeMarketingDraftRecoveryService.HandoffReview("TRADE_IMAGE_GROUP",
+                receipt.path("submissionId").asText(), 1, group.path("groupHash").asText()), groupCut.get(0).pending());
+
         String readiness = read + "/review-readiness";
         String exact = "submissionId=" + receipt.path("submissionId").asText()
                 + "&groupHash=" + group.path("groupHash").asText();
@@ -1413,6 +1419,10 @@ class TradeMarketingDraftHttpTest {
         jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?",
                 selected.get(1).imageUuid());
         assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
+        var staleGroupWork = TradeMarketingDraftRecoveryService.readHandoffDrafts(jdbc, 42, 10);
+        assertEquals(1, staleGroupWork.size());
+        assertEquals("SOURCE_RECHECK_REQUIRED", staleGroupWork.get(0).state());
+        assertNull(staleGroupWork.get(0).pending());
         mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS, exact)).andExpect(status().isConflict());
         jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?",
                 selected.get(1).imageUuid());
@@ -1458,6 +1468,7 @@ class TradeMarketingDraftHttpTest {
 
         var internalReceipt = groupResponse(signed(HttpMethod.POST, confirmation, confirmedBody, "42", REVIEW_OPS));
         assertEquals("INTERNAL_DEIDENTIFICATION_CONFIRMED", internalReceipt.path("status").asText());
+        assertTrue(TradeMarketingDraftRecoveryService.readHandoffDrafts(jdbc, 42, 10).isEmpty());
         assertFalse(internalReceipt.path("publishable").asBoolean(true));
         assertEquals(ready.path("previewSha256"), internalReceipt.path("previewSha256"));
         assertEquals(receipt.path("submissionId"), internalReceipt.path("submissionId"));
@@ -1518,6 +1529,11 @@ class TradeMarketingDraftHttpTest {
         assertEquals(internalReceipt, oldConfirmation.path("receipt"));
         assertEquals(internalReceipt, groupResponse(signed(HttpMethod.POST, confirmation, confirmedBody, "42", REVIEW_OPS)));
         assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
+        var newGroupHead = TradeMarketingDraftRecoveryService.readHandoffDrafts(jdbc, 42, 10);
+        assertEquals(1, newGroupHead.size());
+        assertEquals(2, newGroupHead.get(0).revision());
+        assertEquals("UNSUBMITTED", newGroupHead.get(0).state());
+        assertNull(newGroupHead.get(0).pending());
         mvc.perform(signed(HttpMethod.GET, readiness, "", "42", REVIEW_OPS, exact)).andExpect(status().isConflict());
         assertEquals(receipt, groupResponse(signed(HttpMethod.POST, submission, explicit, "42", OPS)));
         try (var signed = caseRightsScope("777", DEPARTMENT)) {
@@ -1573,6 +1589,10 @@ class TradeMarketingDraftHttpTest {
         assertEquals(0, groupResponse(signed(HttpMethod.GET, tasks, "", "42", REVIEW_OPS)).size());
         assertEquals("INTERNAL_DEIDENTIFICATION_CHANGES_REQUESTED",
                 groupResponse(signed(HttpMethod.GET, nextBase + "/review-submission", "", "42", OPS)).path("state").asText());
+        var returnedGroupWork = TradeMarketingDraftRecoveryService.readHandoffDrafts(jdbc, 42, 10);
+        assertEquals(1, returnedGroupWork.size());
+        assertEquals("CHANGES_REQUESTED", returnedGroupWork.get(0).state());
+        assertNull(returnedGroupWork.get(0).pending());
         assertEquals(2, count("marketing_trade_image_group_decision"));
         assertEquals(1, count("marketing_trade_image_group_confirmation"));
         assertEquals(0, count("marketing_trade_image_finding"));
@@ -2674,7 +2694,7 @@ class TradeMarketingDraftHttpTest {
     void openDraftInventoryKeepsAuthoringAndReturnsWithoutRecountingSupersededRevisions() throws Exception {
         var unsent = saved(post(body("open-unsent", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
         var reviewing = saved(post(body("open-reviewing", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
-        queued(reviewing, "open-submit", "42");
+        var textPending = queued(reviewing, "open-submit", "42");
         var textReturned = saved(post(body("open-text-returned", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
         var returnedText = queued(textReturned, "open-text-submit", "42");
         saved(decide(textReturned.path("draftId").asText(), decisionBody("open-text-return", returnedText,
@@ -2723,6 +2743,22 @@ class TradeMarketingDraftHttpTest {
                 graphicPending.path("draftId").asText(), "PENDING_REVIEW",
                 graphicReturned.path("draftId").asText(), "CHANGES_REQUESTED",
                 staleImage.path("draftId").asText(), "SOURCE_RECHECK_REQUIRED"), states);
+        var cut = TradeMarketingDraftRecoveryService.readHandoffDrafts(jdbc, 42, 10);
+        assertEquals(states.keySet(), cut.stream().map(TradeMarketingDraftRecoveryService.HandoffDraft::draftId)
+                .collect(java.util.stream.Collectors.toSet()));
+        assertEquals(6, cut.size());
+        var receipts = cut.stream().filter(row -> row.pending() != null)
+                .collect(java.util.stream.Collectors.toMap(TradeMarketingDraftRecoveryService.HandoffDraft::draftId,
+                        TradeMarketingDraftRecoveryService.HandoffDraft::pending));
+        assertEquals(Set.of(reviewing.path("draftId").asText(), graphicPending.path("draftId").asText()), receipts.keySet());
+        assertEquals(new TradeMarketingDraftRecoveryService.HandoffReview("TRADE_DRAFT_TEXT_REVIEW",
+                textPending.path("reviewId").asText(), 1, reviewing.path("contentDigest").asText()),
+                receipts.get(reviewing.path("draftId").asText()));
+        assertEquals(new TradeMarketingDraftRecoveryService.HandoffReview("TRADE_IMAGE_PACKET",
+                graphicPending.path("packetId").asText(), 1, graphicPending.path("previewSha256").asText()),
+                receipts.get(graphicPending.path("draftId").asText()));
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT, assertThrows(AuthzException.class,
+                () -> TradeMarketingDraftRecoveryService.readHandoffDrafts(jdbc, 42, 5)).code());
         assertEquals(first, saved(openDrafts("42", REVIEW_OPS, null, 2)));
         assertEquals(foreign.path("draftId"), saved(openDrafts("43", REVIEW_OPS, null, 50)).at("/items/0/draftId"));
         mvc.perform(openDrafts("42", OPS, null, 1)).andExpect(status().isForbidden());
@@ -2747,6 +2783,18 @@ class TradeMarketingDraftHttpTest {
             assertEquals(2, matches.get(0).path("revision").intValue());
             assertEquals("UNSUBMITTED", matches.get(0).path("state").asText());
         }
+        var revised = TradeMarketingDraftRecoveryService.readHandoffDrafts(jdbc, 42, 10);
+        assertNotEquals(cut, revised);
+        assertEquals(6, revised.size());
+        for (var active : List.of(corrected, textCorrected)) {
+            var row = revised.stream().filter(i -> i.draftId().equals(active.path("draftId").asText()))
+                    .findFirst().orElseThrow();
+            assertEquals(2, row.revision());
+            assertNull(row.pending());
+        }
+        jdbc.update("UPDATE marketing_trade_draft SET current_revision=999 WHERE draft_id=?", unsent.path("draftId").asText());
+        assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, assertThrows(AuthzException.class,
+                () -> TradeMarketingDraftRecoveryService.readHandoffDrafts(jdbc, 42, 10)).code());
     }
 
     private MockHttpServletRequestBuilder openDrafts(String actor, List<String> operations, String after, int limit) {

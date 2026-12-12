@@ -83,3 +83,9 @@ bash scripts/verification/run-marketing-handoff-material-mysql.sh
 ```
 
 脚本先装受管清单，用合成指派和素材、当前签名作用域写两版，再关闭并重开同一个数据库及测试进程。须从两版各读回确切项目、原排序和不变的摘要；以 `HANDOFF_MATERIAL_CUT_NATIVE_GENERIC_OK` 和 `HANDOFF_MATERIAL_CUT_MYSQL_COLD_READBACK_OK` 为准。未接目标环境和实际接手入口。
+
+## 内部未结交易稿及待审归并（2026-12-12）
+
+在同一当前指派和在岗证据下，一个稿头只计一个交接候选。跨稿、跨作者不混，纯文案、单图和双图的现行待审回执保留其原号、原稿修订与证据摘要。退回后仍保留当前待改稿，但不再显示旧待审；修订或换图后必须重查，已内审确认的有效稿头不当作待审。确切稿头缺失或结果超限直接拒绝，不输出部分结果或假空清单。
+
+本人实时接口保持原口径。交易切片是一次数据库读面，不落正式交接工作快照，尚不包含在售待确认、案例终审后未确认、MQ 结果未知、失权处置等独立工作来源；不改变经办人、素材范围及截止时间，不开放签收、权限或代办。可用 `BK_HANDOFF_CUT_TRADE_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh` 在有本地模拟资源的专用回环 MySQL 中复验稿版和回执归并；成功标记为 `HANDOFF_TRADE_WORK_MYSQL_PROJECTION_OK`。

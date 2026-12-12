@@ -111,7 +111,12 @@ class MarketingHandoffMaterialCutTest {
                     "20261209_marketing_derivative_root_grant.sql", "20261209_marketing_root_derivative_draft.sql",
                     "20261209_marketing_root_derivative_publication.sql", "20261209_marketing_root_derivative_edit.sql",
                     "20261211_marketing_handoff_evidence.sql", "20261212_marketing_private_image_import.sql",
-                    "20261212_marketing_handoff_material_cut.sql")) {
+                    "20261212_marketing_handoff_material_cut.sql", "20261209_marketing_trade_draft.sql",
+                    "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql",
+                    "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql",
+                    "20261209_marketing_trade_image_finding.sql", "20261210_marketing_trade_image_internal_confirmation.sql",
+                    "20261212_marketing_trade_image_group_evidence.sql", "20261212_marketing_trade_image_group_submission.sql",
+                    "20261212_marketing_trade_image_group_confirmation.sql", "20261212_marketing_trade_image_group_decision.sql")) {
                 var path = Path.of("sql/migrations", file);
                 migrations.addScript(new FileSystemResource(Files.isRegularFile(path) ? path : Path.of("..").resolve(path)));
             }
@@ -346,6 +351,73 @@ class MarketingHandoffMaterialCutTest {
         }
         assertThat(count("marketing_handoff_material_cut")).isEqualTo(2);
         System.out.println("HANDOFF_MATERIAL_CUT_MYSQL_COLD_READBACK_OK");
+    }
+
+    @Test
+    void draftCutIsOneItemPerHeadAndNeverTreatsOldReceiptAsCurrent() throws Exception {
+        seedPair();
+        String a = "mtd-" + new UUID(0, 101);
+        String b = "mtd-" + new UUID(0, 102);
+        String other = "mtd-" + new UUID(0, 103);
+        String receipt = "mtr-" + new UUID(0, 104);
+        var digest = AuthzCanonicalHash.bodyHash(new byte[]{1});
+        var bytes = java.util.HexFormat.of().parseHex(digest);
+        for (String id : List.of(a, b, other)) {
+            long owner = id.equals(other) ? RECEIVER : OWNER;
+            jdbc.update("""
+                    INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
+                    VALUES (?,?,'legacy-local','1','SHOWCASE',1)
+                    """, id, owner);
+            seedTradeRevision(id, owner, 1, bytes);
+        }
+        var work = new MarketingHandoffTradeWork(jdbc, CLOCK);
+        try (var ignored = signed(ADMIN, COMPANY + 1, MarketingHandoffStation.ASSIGN)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> work.read(OWNER));
+        }
+        try (var ignored = signed(RECEIVER, COMPANY, MarketingHandoffStation.ASSIGN)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> work.read(OWNER));
+        }
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN)) {
+            var authoring = work.read(OWNER);
+            assertThat(authoring.drafts()).hasSize(2).allMatch(row -> row.pending() == null);
+            jdbc.update("""
+                    INSERT INTO marketing_trade_draft_review(review_id,draft_id,revision,actor_user_id,request_id,request_hash,
+                        content_digest,source_system,source_id,marketing_use,listing_version,basis_ref,
+                        listing_status,source_observed_ms,submitted_ms)
+                    VALUES (?,?,1,?,'isolated-trade-review',?,?,'legacy-local','1','SHOWCASE','v1','basis-fixture',
+                        'ACTIVE',1,1)
+                    """, receipt, a, OWNER, bytes, bytes);
+            var queued = work.read(OWNER);
+            assertThat(queued.drafts()).extracting(row -> row.draftId()).containsExactly(a, b);
+            var pending = queued.drafts().get(0).pending();
+            assertThat(pending.ref()).isEqualTo(receipt);
+            assertThat(pending.revision()).isEqualTo(1);
+            assertThat(pending.evidenceDigest()).isEqualTo(digest);
+            assertThat(work.unchanged(queued)).isTrue();
+            assertThat(work.unchanged(authoring)).isFalse();
+            seedTradeRevision(a, OWNER, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
+            jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", a);
+            var newer = work.read(OWNER);
+            assertThat(newer.drafts()).extracting(row -> row.draftId()).containsExactly(a, b);
+            assertThat(newer.drafts().get(0).revision()).isEqualTo(2);
+            assertThat(newer.drafts().get(0).contentDigest()).isEqualTo(NEW_HASH);
+            assertThat(newer.drafts().get(0).pending()).isNull();
+            assertThat(work.unchanged(queued)).isFalse();
+            assertThat(jdbc.queryForObject("SELECT review_id FROM marketing_trade_draft_review WHERE draft_id=?",
+                    String.class, a)).isEqualTo(receipt);
+            ledger.revoke(MarketingHandoffEvidenceLedger.canonicalKey(DUTY, COMPANY, RECEIVER), 1,
+                    ON_DUTY, ADMIN, "isolated-duty-revoked");
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> work.unchanged(newer));
+        }
+        if (nativeDb) System.out.println("HANDOFF_TRADE_WORK_MYSQL_PROJECTION_OK");
+    }
+
+    private void seedTradeRevision(String id, long owner, long revision, byte[] digest) {
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,
+                    source_system,source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
+                VALUES (?,?,?,?,?,'legacy-local','1','SHOWCASE','v1','basis-fixture','合成标题','合成正文',?,1)
+                """, id, revision, owner, id + ":" + revision, digest, digest);
     }
 
     private void seedPair() {

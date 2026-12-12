@@ -1,10 +1,8 @@
 package com.bkanent.marketing.handoff;
 
 import com.bkanent.common.authz.AuthzCanonicalHash;
-import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
-import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.EvidencePair;
@@ -12,6 +10,7 @@ import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Key;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Kind;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Subject;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Version;
+import com.bkanent.marketing.handoff.MarketingHandoffScope.Scope;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -42,7 +41,7 @@ final class MarketingHandoffMaterialCut {
     private static final TypeReference<List<Entry>> ENTRIES = new TypeReference<>() { };
     private static final String READ = "SELECT * FROM marketing_handoff_material_cut WHERE assignment_ref=?";
     private final JdbcTemplate jdbc;
-    private final MarketingHandoffEvidenceLedger evidence;
+    private final MarketingHandoffScope gate;
     private final ObjectMapper codec = new ObjectMapper();
     private final Clock clock;
     private final TransactionTemplate writes;
@@ -51,7 +50,7 @@ final class MarketingHandoffMaterialCut {
     MarketingHandoffMaterialCut(JdbcTemplate jdbc, PlatformTransactionManager transactions, Clock clock) {
         this.jdbc = Objects.requireNonNull(jdbc);
         this.clock = Objects.requireNonNull(clock);
-        this.evidence = new MarketingHandoffEvidenceLedger(jdbc, clock);
+        this.gate = new MarketingHandoffScope(new MarketingHandoffEvidenceLedger(jdbc, clock));
         this.writes = transaction(transactions, false);
         this.reads = transaction(transactions, true);
     }
@@ -65,7 +64,7 @@ final class MarketingHandoffMaterialCut {
 
     Summary capture(long outgoing) {
         return exec(writes, () -> {
-            var scope = authorize(outgoing);
+            var scope = gate.authorize(outgoing);
             var ref = scope.pair().assignment().key().ref();
             // 先读快照版本，再盘点；较早的读不能在新的快照之后借更高版本写入。
             var prior = latest(ref);
@@ -73,7 +72,7 @@ final class MarketingHandoffMaterialCut {
             var content = encode(items);
             var digest = digest(content);
             if (identical(prior, scope, items, digest)) {
-                recheck(scope);
+                gate.recheck(scope);
                 var newest = latest(ref);
                 if (newest == null || !newest.summary().ref().equals(prior.summary().ref())) throw conflict();
                 return newest.summary();
@@ -82,7 +81,7 @@ final class MarketingHandoffMaterialCut {
             var now = clock.instant().truncatedTo(ChronoUnit.MICROS);
             var pair = scope.pair();
             var subject = pair.subject();
-            recheck(scope);
+            gate.recheck(scope);
             try {
                 // 共用原指派槽的下一快照版；并发不覆盖原快照，也不能把换人的版本当成同一次。
                 jdbc.update("""
@@ -97,10 +96,10 @@ final class MarketingHandoffMaterialCut {
             } catch (DuplicateKeyException raced) {
                 var winner = latest(ref);
                 if (!identical(winner, scope, items, digest)) throw conflict();
-                recheck(scope);
+                gate.recheck(scope);
                 return winner.summary();
             }
-            recheck(scope);
+            gate.recheck(scope);
             return new Summary(new CutRef(ref, version), items.size(), digest, now);
         });
     }
@@ -108,7 +107,7 @@ final class MarketingHandoffMaterialCut {
     Page page(long outgoing, CutRef ref, String after, int limit) {
         if (limit < 1 || limit > 50 || after != null && !MarketingOwnedMaterialInventory.validRef(after)) throw invalid();
         return exec(reads, () -> {
-            var scope = authorize(outgoing);
+            var scope = gate.authorize(outgoing);
             var stored = load(scope, ref);
             int start = 0;
             if (after != null) {
@@ -119,7 +118,7 @@ final class MarketingHandoffMaterialCut {
             // 游标只能继续同一份已保存的完整切片；随后新上传的图不插入旧页。
             int end = Math.min(start + limit, stored.items().size());
             var page = List.copyOf(stored.items().subList(start, end));
-            recheck(scope);
+            gate.recheck(scope);
             return new Page(stored.summary(), page, end == stored.items().size() ? null : page.get(page.size() - 1).ref());
         });
     }
@@ -141,14 +140,14 @@ final class MarketingHandoffMaterialCut {
 
     private Compared compareCut(long outgoing, CutRef ref) {
         return exec(reads, () -> {
-            var scope = authorize(outgoing);
+            var scope = gate.authorize(outgoing);
             var stored = load(scope, ref);
             var current = source(scope);
             var latest = latest(ref.assignment());
             if (latest == null) throw corrupt();
             var status = !latest.summary().ref().equals(ref) ? Recheck.SUPERSEDED
                     : !stored.items().equals(current) ? Recheck.MATERIAL_CHANGED : Recheck.CURRENT_MATERIAL_ONLY;
-            var until = recheck(scope);
+            var until = gate.recheck(scope);
             return new Compared(status, stored, until);
         });
     }
@@ -212,32 +211,6 @@ final class MarketingHandoffMaterialCut {
         }
     }
 
-    private Scope authorize(long outgoing) {
-        var caller = administrator();
-        if (outgoing < 1) throw invalid();
-        var pair = evidence.findCanonicalPair(caller.company(), outgoing).orElseThrow(MarketingHandoffMaterialCut::denied);
-        if (pair.subject().receiver() == caller.actor()) throw denied();
-        return new Scope(caller, pair);
-    }
-
-    private Instant recheck(Scope scope) {
-        if (!scope.admin().equals(administrator())) throw denied();
-        var pair = scope.pair();
-        var a = evidence.latest(pair.assignment().key()).orElseThrow(MarketingHandoffMaterialCut::conflict);
-        var d = evidence.latest(pair.duty().key()).orElseThrow(MarketingHandoffMaterialCut::conflict);
-        if (a.version() != pair.assignment().version() || d.version() != pair.duty().version()
-                || !evidence.matchesCurrentPair(pair.assignment(), pair.duty(), pair.subject())) throw conflict();
-        return a.until().isBefore(d.until()) ? a.until() : d.until();
-    }
-
-    private static Admin administrator() {
-        AuthzRequestScope.requireOperation(MarketingHandoffStation.ASSIGN);
-        Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
-        long actor = AuthzRequestScope.actorId();
-        if (actor < 1 || company == null || company < 1) throw denied();
-        return new Admin(actor, company);
-    }
-
     private String encode(Object value) {
         try {
             var json = codec.writeValueAsString(value);
@@ -273,6 +246,4 @@ final class MarketingHandoffMaterialCut {
     record Page(Summary summary, List<Entry> items, String nextAfter) { }
     private record Stored(Summary summary, EvidencePair pair, List<Entry> items) { }
     private record Compared(Recheck status, Stored stored, Instant validUntil) { }
-    private record Admin(long actor, long company) { }
-    private record Scope(Admin admin, EvidencePair pair) { }
 }

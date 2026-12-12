@@ -42,6 +42,11 @@ test_case() {
     "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dtest=MarketingHandoffMaterialCutTest#$TEST_CASE" test
 }
+if [[ "${BK_HANDOFF_CUT_TRADE_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=draftCutIsOneItemPerHeadAndNeverTreatsOldReceiptAsCurrent test_case "$@" > "$logs/native-trade-work.log" 2>&1
+    grep -Fx HANDOFF_TRADE_WORK_MYSQL_PROJECTION_OK "$logs/native-trade-work.log"
+    exit 0
+fi
 TEST_CASE=frozenSourcesIncludeUnusedPrivateImagesAndNewUploadInvalidatesOnlyTheComparison test_case "$@" > "$logs/native-capture.log" 2>&1
 grep -Fx HANDOFF_MATERIAL_CUT_NATIVE_GENERIC_OK "$logs/native-capture.log"
 restart_sale_mysql > "$logs/restart.log"

@@ -65,46 +65,9 @@ public class TradeMarketingDraftRecoveryService {
         }
         try {
             // 只按稿头盘点，每稿一行。旧审核和旧退回保留历史，不成为新修订的待办。
-            var rows = jdbc.query("""
-                    SELECT draft_id,revision,draft_state FROM (
-                      SELECT d.draft_id,v.revision,
-                        CASE
-                          WHEN r.review_id IS NULL AND p.packet_id IS NULL THEN 'UNSUBMITTED'
-                          WHEN r.review_id IS NOT NULL AND p.packet_id IS NOT NULL THEN 'SOURCE_RECHECK_REQUIRED'
-                          WHEN r.review_id IS NOT NULL AND (r.content_digest<>v.content_digest
-                              OR r.source_system<>v.source_system OR r.source_id<>v.source_id
-                              OR r.marketing_use<>v.marketing_use OR r.listing_version<>v.listing_version
-                              OR r.basis_ref<>v.basis_ref) THEN 'SOURCE_RECHECK_REQUIRED'
-                          WHEN p.packet_id IS NOT NULL AND (current_image.packet_id IS NULL OR
-                              (f.finding_id IS NOT NULL AND cf.confirmation_id IS NOT NULL) OR (cf.confirmation_id IS NOT NULL
-                                AND cf.preview_hash<>p.preview_hash))
-                              THEN 'SOURCE_RECHECK_REQUIRED'
-                          WHEN f.finding_id IS NOT NULL OR x.outcome='REQUEST_CHANGES' THEN 'CHANGES_REQUESTED'
-                          WHEN cf.confirmation_id IS NOT NULL OR x.outcome='APPROVE_INTERNAL' THEN 'INTERNALLY_CLOSED'
-                          ELSE 'PENDING_REVIEW'
-                        END AS draft_state
-                      FROM marketing_trade_draft d
-                      JOIN marketing_trade_draft_revision v ON v.draft_id=d.draft_id AND v.actor_user_id=d.actor_user_id
-                                                            AND v.revision=d.current_revision
-                      LEFT JOIN marketing_trade_draft_review r ON r.draft_id=d.draft_id AND r.actor_user_id=d.actor_user_id
-                                                               AND r.revision=v.revision
-                      LEFT JOIN marketing_trade_draft_decision x ON x.review_id=r.review_id AND x.actor_user_id=d.actor_user_id
-                      LEFT JOIN marketing_trade_image_review_packet p ON p.draft_id=d.draft_id AND p.actor_user_id=d.actor_user_id
-                                                                      AND p.revision=v.revision
-                      LEFT JOIN marketing_trade_image_finding f ON f.packet_id=p.packet_id AND f.actor_user_id=d.actor_user_id
-                      LEFT JOIN marketing_trade_image_internal_confirmation cf ON cf.packet_id=p.packet_id
-                            AND cf.actor_user_id=d.actor_user_id
-                      LEFT JOIN (
-                        SELECT p.packet_id
-                    """ + TradeMarketingImageFindingService.CURRENT_IMAGE + """
-                      ) current_image ON current_image.packet_id=p.packet_id
-                      WHERE d.actor_user_id=? AND d.draft_id>?
-                    ) draft_inventory
-                    WHERE draft_state<>'INTERNALLY_CLOSED'
-                    ORDER BY draft_id
-                    LIMIT ?
-                    """, (row, n) -> new OpenDraftItem(row.getString(1), row.getLong(2), "TRADE_MARKETING_DRAFT",
-                    row.getString(3)), actor, actor, after == null ? "" : after, limit + 1);
+            var rows = jdbc.query(openDraftSql(false),
+                    (row, n) -> new OpenDraftItem(row.getString(1), row.getLong(2), "TRADE_MARKETING_DRAFT",
+                            row.getString(3)), actor, actor, after == null ? "" : after, limit + 1);
             if (requireInventoryActor() != actor) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             // 版本不一致仍保留待核对项。盘点不判定放行资格，不接替逐条查房或审批。
             boolean hasMore = rows.size() > limit;
@@ -115,6 +78,114 @@ public class TradeMarketingDraftRecoveryService {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
     }
+
+    private static String openDraftSql(boolean handoff) {
+        String evidenceFields = handoff ? """
+                CASE WHEN current_group.submission_id IS NOT NULL AND gd.submission_id IS NULL
+                          AND gc.submission_id IS NULL THEN 'TRADE_IMAGE_GROUP'
+                     WHEN r.review_id IS NOT NULL THEN 'TRADE_DRAFT_TEXT_REVIEW'
+                     WHEN p.packet_id IS NOT NULL THEN 'TRADE_IMAGE_PACKET' END AS receipt_kind,
+                COALESCE(current_group.submission_id,r.review_id,p.packet_id) AS receipt_ref,
+                COALESCE(current_group.group_hash,r.content_digest,p.preview_hash) AS receipt_digest,
+                """ : "NULL AS receipt_kind,NULL AS receipt_ref,NULL AS receipt_digest, ";
+        String groupState = handoff ? """
+                WHEN v.revision IS NULL THEN 'MISSING_HEAD'
+                WHEN g.submission_id IS NOT NULL AND (r.review_id IS NOT NULL OR p.packet_id IS NOT NULL
+                     OR current_group.submission_id IS NULL OR gd.actor_user_id<>d.actor_user_id
+                     OR gc.actor_user_id<>d.actor_user_id) THEN 'SOURCE_RECHECK_REQUIRED'
+                WHEN gd.decision_kind='RETURN' AND gc.submission_id IS NULL THEN 'CHANGES_REQUESTED'
+                WHEN gd.decision_kind='CONFIRM' AND gc.confirmation_id=gd.decision_id
+                     AND gc.group_hash=g.group_hash AND gc.content_digest=v.content_digest
+                     AND gc.draft_id=d.draft_id AND gc.revision=v.revision AND gc.group_id=g.group_id
+                     THEN 'INTERNALLY_CLOSED'
+                WHEN g.submission_id IS NOT NULL AND (gd.submission_id IS NOT NULL OR gc.submission_id IS NOT NULL)
+                     THEN 'SOURCE_RECHECK_REQUIRED'
+                WHEN g.submission_id IS NOT NULL THEN 'PENDING_REVIEW'
+                """ : "";
+        String groupJoin = handoff ? """
+                LEFT JOIN marketing_trade_image_group_submission g ON g.draft_id=d.draft_id
+                    AND g.actor_user_id=d.actor_user_id AND g.revision=v.revision
+                LEFT JOIN marketing_trade_image_group_decision gd ON gd.submission_id=g.submission_id
+                LEFT JOIN marketing_trade_image_group_confirmation gc ON gc.submission_id=g.submission_id
+                LEFT JOIN (
+                    SELECT s.submission_id,s.group_hash
+                """ + TradeMarketingImageGroupSubmissionLedger.CURRENT_EVIDENCE + """
+                ) current_group ON current_group.submission_id=g.submission_id
+                """ : "";
+        String headJoin = handoff ? "LEFT JOIN" : "JOIN";
+        return """
+            SELECT draft_id,revision,draft_state,content_digest,receipt_kind,receipt_ref,receipt_digest FROM (
+              SELECT d.draft_id,v.revision,v.content_digest,
+                """ + evidenceFields + """
+                CASE
+                  """ + groupState + """
+                  WHEN r.review_id IS NULL AND p.packet_id IS NULL THEN 'UNSUBMITTED'
+                  WHEN r.review_id IS NOT NULL AND p.packet_id IS NOT NULL THEN 'SOURCE_RECHECK_REQUIRED'
+                  WHEN r.review_id IS NOT NULL AND (r.content_digest<>v.content_digest
+                      OR r.source_system<>v.source_system OR r.source_id<>v.source_id
+                      OR r.marketing_use<>v.marketing_use OR r.listing_version<>v.listing_version
+                      OR r.basis_ref<>v.basis_ref) THEN 'SOURCE_RECHECK_REQUIRED'
+                  WHEN p.packet_id IS NOT NULL AND (current_image.packet_id IS NULL OR
+                      (f.finding_id IS NOT NULL AND cf.confirmation_id IS NOT NULL) OR (cf.confirmation_id IS NOT NULL
+                        AND cf.preview_hash<>p.preview_hash))
+                      THEN 'SOURCE_RECHECK_REQUIRED'
+                  WHEN f.finding_id IS NOT NULL OR x.outcome='REQUEST_CHANGES' THEN 'CHANGES_REQUESTED'
+                  WHEN cf.confirmation_id IS NOT NULL OR x.outcome='APPROVE_INTERNAL' THEN 'INTERNALLY_CLOSED'
+                  ELSE 'PENDING_REVIEW'
+                END AS draft_state
+              FROM marketing_trade_draft d
+              """ + headJoin + """
+               marketing_trade_draft_revision v ON v.draft_id=d.draft_id AND v.actor_user_id=d.actor_user_id
+                                                    AND v.revision=d.current_revision
+              LEFT JOIN marketing_trade_draft_review r ON r.draft_id=d.draft_id AND r.actor_user_id=d.actor_user_id
+                                                       AND r.revision=v.revision
+              LEFT JOIN marketing_trade_draft_decision x ON x.review_id=r.review_id AND x.actor_user_id=d.actor_user_id
+              LEFT JOIN marketing_trade_image_review_packet p ON p.draft_id=d.draft_id AND p.actor_user_id=d.actor_user_id
+                                                              AND p.revision=v.revision
+              LEFT JOIN marketing_trade_image_finding f ON f.packet_id=p.packet_id AND f.actor_user_id=d.actor_user_id
+              LEFT JOIN marketing_trade_image_internal_confirmation cf ON cf.packet_id=p.packet_id
+                    AND cf.actor_user_id=d.actor_user_id
+              LEFT JOIN (
+                SELECT p.packet_id
+            """ + TradeMarketingImageFindingService.CURRENT_IMAGE + """
+              ) current_image ON current_image.packet_id=p.packet_id
+              """ + groupJoin + """
+              WHERE d.actor_user_id=? AND d.draft_id>?
+            ) draft_inventory
+            WHERE draft_state<>'INTERNALLY_CLOSED'
+            ORDER BY draft_id
+            LIMIT ?
+            """;
+    }
+
+    // 由交接层验证当前指派和在岗；只取稿头及真实待审引用，不拼两个本人接口的分页。
+    public static List<HandoffDraft> readHandoffDrafts(JdbcTemplate jdbc, long owner, int bound) {
+        if (owner < 1 || bound < 1 || bound > 500) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        var rows = jdbc.query(openDraftSql(true), (row, n) -> {
+            var state = row.getString("draft_state");
+            if ("MISSING_HEAD".equals(state)) throw unavailableHandoffSource();
+            var pending = "PENDING_REVIEW".equals(state)
+                    ? new HandoffReview(row.getString("receipt_kind"), row.getString("receipt_ref"),
+                            row.getLong("revision"), HexFormat.of().formatHex(row.getBytes("receipt_digest")))
+                    : null;
+            return new HandoffDraft(row.getString("draft_id"), row.getLong("revision"),
+                    HexFormat.of().formatHex(row.getBytes("content_digest")), state, pending);
+        }, owner, owner, owner, "", bound + 1);
+        if (rows.size() > bound) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        String previous = "";
+        for (var row : rows) {
+            if (row.draftId().compareTo(previous) <= 0) throw unavailableHandoffSource();
+            previous = row.draftId();
+        }
+        return List.copyOf(rows);
+    }
+
+    private static AuthzException unavailableHandoffSource() {
+        return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
+    public record HandoffDraft(String draftId, long revision, String contentDigest, String state, HandoffReview pending) { }
+    public record HandoffReview(String kind, String ref, long revision, String evidenceDigest) { }
 
     public record OpenDraftItem(String draftId, long revision, String kind, String state) { }
 

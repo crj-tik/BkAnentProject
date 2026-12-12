@@ -24,7 +24,7 @@ final class TradeMarketingImageGroupSubmissionLedger {
             FROM marketing_trade_image_group_decision WHERE actor_user_id=?
             """;
     // 原任务投影和本人双图待办共用完整门槛；变更图版或结束审核后同时退出。
-    static final String CURRENT_PENDING = """
+    static final String CURRENT_EVIDENCE = """
                 FROM marketing_trade_image_group_submission s
                 JOIN marketing_trade_draft d ON d.draft_id=s.draft_id AND d.actor_user_id=s.actor_user_id
                    AND d.current_revision=s.revision
@@ -45,16 +45,18 @@ final class TradeMarketingImageGroupSubmissionLedger {
                    AND pb.image_revision=b.image_revision AND pb.image_hash=b.image_hash
                 WHERE s.actor_user_id=? AND v.marketing_use='COMPLETED_CASE'
                   AND v.source_system='legacy-local' AND a.image_revision=1 AND b.image_revision=1 AND a.image_uuid<>b.image_uuid
-                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_confirmation c
-                                  WHERE c.submission_id=s.submission_id)
-                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_decision c
-                                  WHERE c.submission_id=s.submission_id)
                   AND (SELECT COUNT(*) FROM marketing_draft_image_success img
                        JOIN marketing_draft_image_batch origin ON origin.batch_id=img.batch_id
                        WHERE origin.owner_user_id=s.actor_user_id AND CONCAT('',origin.listing_id)=v.source_id
                          AND origin.draft_content_id IS NULL AND origin.draft_revision_no IS NULL AND origin.draft_content_hash IS NULL
                          AND ((img.image_uuid=a.image_uuid AND img.image_revision=a.image_revision AND img.image_hash=a.image_hash)
                            OR (img.image_uuid=b.image_uuid AND img.image_revision=b.image_revision AND img.image_hash=b.image_hash)))=2
+                """;
+    static final String CURRENT_PENDING = CURRENT_EVIDENCE + """
+                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_confirmation c
+                                  WHERE c.submission_id=s.submission_id)
+                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_decision c
+                                  WHERE c.submission_id=s.submission_id)
                 """;
     private final JdbcTemplate jdbc;
 
