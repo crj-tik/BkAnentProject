@@ -506,6 +506,78 @@ class DepartmentPublicationWorkflowTest {
     }
 
     @Test
+    void handoffQueueReadsOriginalAttemptAcrossCommittedClaimAndLostAck() throws Exception {
+        applyMqMigration();
+        when(clock.instant()).thenAnswer(call -> Instant.now());
+        var producer = mock(VerifiedPublicationPort.Queue.class);
+        configureApprovedContent(producer);
+        configureQueue(producer);
+        var entry = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        when(producer.enqueue(any(), any(), any())).thenAnswer(call -> {
+            // 暂停在真实工作流已经提交占用、仍未收到投递结果的边界。
+            entry.countDown();
+            if (!finish.await(8, TimeUnit.SECONDS)) throw new AssertionError("未释放合成确认");
+            return VerifiedPublicationPort.DeliveryStatus.OUTCOME_UNKNOWN;
+        });
+        var first = prepare();
+        var alternate = prepare("handoff-alternate-plan");
+        var waiting = new PublicationWaitingQuery(jdbc, authority, json);
+        var unknown = new PublicationVerificationQuery(new PublicationTargetHistory(jdbc), authority);
+        var command = decision("handoff-lose-ack", first, "PUBLISH");
+        String attempts = "SELECT * FROM marketing_publication_delivery_attempt";
+        String claimedKey;
+        String originalReceipt;
+        when(authority.require(7, DepartmentPublicationAuthority.Operation.PUBLISH)).thenReturn(channel);
+        var independent = new DepartmentPublicationAuthority.Channel(9L, 8L, "fixture-other", "fixture", 1L, true);
+        configureApprovedContent(producer, independent);
+        when(authority.selectForPublication()).thenReturn(independent);
+        prepare("handoff-other-account");
+        when(authority.selectForPublication()).thenReturn(channel);
+        var executor = Executors.newSingleThreadExecutor();
+        try (var scope = queueInventoryScope()) {
+            assertThat(waiting.queueInventory(7, "", 10).items()).extracting(PublicationWaitingQuery.QueueItem::taskId)
+                    .containsExactlyInAnyOrder("request-1", "request-handoff-alternate-plan");
+            assertThat(unknown.unresolvedQueue(7, "", 10).items()).isEmpty();
+            var response = executor.submit(() -> send(command));
+            assertThat(entry.await(6, TimeUnit.SECONDS)).isTrue();
+            var claim = jdbc.queryForMap(attempts);
+            assertThat(claim).containsEntry("STATUS", "CLAIMED");
+            claimedKey = (String) claim.get("ATTEMPT_ID");
+            originalReceipt = (String) claim.get("RECEIPT_ID");
+            assertThat(originalReceipt).isNotBlank();
+            assertThat(waiting.queueInventory(7, "", 10).items()).isEmpty();
+            // 有效占用不是未知。两个本人视图都为空不能作为此时没有交接工作的证据。
+            assertThat(unknown.unresolvedQueue(7, "", 10).items()).isEmpty();
+            finish.countDown();
+            var failed = response.get(6, TimeUnit.SECONDS);
+            assertThat(failed.at("/payload/code").textValue()).isEqualTo("PUBLICATION_QUEUE_OUTCOME_UNKNOWN");
+            assertThat(failed.at("/payload/diagnosticId").textValue()).isEqualTo(claimedKey);
+            assertThat(send(command)).isEqualTo(failed);
+            assertThat(send(decision("handoff-retry-other-plan", alternate, "PUBLISH")).path("status").textValue())
+                    .isEqualTo("FAILED");
+            assertThat(waiting.queueInventory(7, "", 10).items()).isEmpty();
+            var stored = jdbc.queryForMap(attempts);
+            assertThat(unknown.unresolvedQueue(7, "", 10).items()).singleElement().satisfies(item -> {
+                assertThat(item.queueMessageKey()).isEqualTo(claimedKey);
+                assertThat(item.receiptId()).isEqualTo(originalReceipt);
+                assertThat(item.planId()).isEqualTo(first.at("/payload/view/ref/planId").textValue());
+                assertThat(item.planVersion()).isEqualTo(first.at("/payload/view/ref/planVersion").longValue());
+                assertThat(item.attemptVersion()).isEqualTo(3);
+            });
+            assertThat(unknown.unresolvedQueue(9, "", 10).items()).isEmpty();
+            assertThat(waiting.queueInventory(9, "", 10).items()).extracting(PublicationWaitingQuery.QueueItem::taskId)
+                    .containsExactly("request-handoff-other-account");
+            assertThat(jdbc.queryForMap(attempts)).isEqualTo(stored);
+        } finally {
+            finish.countDown();
+            executor.shutdownNow();
+        }
+        verify(producer, times(1)).enqueue(any(), any(), any());
+        verify(producer, never()).login(any());
+    }
+
+    @Test
     void realMqReadsTheSingleAcknowledgedMessageFromItsTopic() throws Exception {
         org.junit.jupiter.api.Assumptions.assumeTrue(Boolean.getBoolean("publicationMqRehearsal"));
         applyMqMigration();
