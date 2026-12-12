@@ -87,7 +87,8 @@ class PublicationTargetHistory {
                                  AND alternative.confirmation_id=r.confirmation_id
                                  AND alternative.part_position=r.part_position AND alternative.purpose=r.purpose
                                  AND alternative.part_hash=r.part_hash AND alternative.right_id<>r.right_id
-                                 AND alternative.revoked_epoch IS NULL AND alternative.expires_epoch>?) AS alternative_exists
+                                 AND alternative.revoked_epoch IS NULL AND alternative.expires_epoch>?) AS alternative_exists,
+                       d.account_id,d.binding_version
                 FROM scoped d
                 JOIN marketing_trade_image_group_final_approval f ON f.decision_id=d.plan_id
                    AND f.account_id=d.account_id AND f.binding_version=d.binding_version AND f.owner_user_id=d.actor_user_id
@@ -138,6 +139,37 @@ class PublicationTargetHistory {
                 VerifiedPublicationPort.Queue.LEDGER_PLATFORM, after, nowEpoch, nowEpoch, attemptLimit, nowEpoch);
     }
 
+    List<GroupQueueImageEvidence> groupQueueEvidenceForHandoff(long actor, long department, int attemptLimit, long nowEpoch) {
+        // 只认原双图终审，或者有双原图使用却缺终审的矛盾记录；不从稿件现状或任务号推定来源。
+        String candidates = """
+                SELECT d.* FROM marketing_publication_delivery_attempt d
+                WHERE d.actor_user_id=? AND d.department_id=? AND d.platform=? AND d.status='ENQUEUED'
+                  AND (EXISTS (SELECT 1 FROM marketing_trade_image_group_final_approval f WHERE f.decision_id=d.plan_id)
+                    OR (SELECT COUNT(*) FROM marketing_publication_delivery_use u
+                        WHERE u.attempt_id=d.attempt_id AND u.purpose='TRADE_COMPLETED_CASE')>=2)
+                ORDER BY d.account_id,d.attempt_id LIMIT ?
+                """;
+        // 先限原尝试，不截断图位；原证据少一条、绑定缺失或已变更时整份盘点失败。
+        return jdbc.query("WITH scoped AS (" + candidates + "), evidence AS (" + GROUP_QUEUE_EVIDENCE + ") " + """
+                SELECT e.*,a.platform AS channel_platform,a.data_mode,a.external_account_ref,c.external_user_id,
+                       d.external_id AS unexpected_external_id
+                FROM scoped d
+                LEFT JOIN evidence e ON e.attempt_id=d.attempt_id
+                LEFT JOIN marketing_department_channel c ON c.account_id=d.account_id AND c.department_id=d.department_id
+                    AND c.binding_version=d.binding_version AND c.active=1
+                LEFT JOIN marketing_campaign_account a ON a.id=c.account_id AND a.active=1
+                ORDER BY d.account_id,d.attempt_id,e.part_position
+                """, (rs, row) -> {
+            String ref = rs.getString("external_account_ref");
+            if (!"XIAOHONGSHU".equals(rs.getString("channel_platform")) || !"REAL".equals(rs.getString("data_mode"))
+                    || ref == null || ref.isBlank() || !ref.equals(rs.getString("external_user_id"))
+                    || rs.getString("unexpected_external_id") != null) {
+                throw new org.springframework.dao.DataRetrievalFailureException("双图原入队的账号绑定或回执状态不一致");
+            }
+            return groupQueueEvidenceRow(rs, row);
+        }, actor, department, VerifiedPublicationPort.Queue.LEDGER_PLATFORM, attemptLimit, nowEpoch);
+    }
+
     private static GroupQueueImageEvidence groupQueueEvidenceRow(java.sql.ResultSet rs, int row)
             throws java.sql.SQLException {
         String key = rs.getString(1);
@@ -145,13 +177,15 @@ class PublicationTargetHistory {
         return new GroupQueueImageEvidence(key, rs.getString(2), rs.getLong(3),
                 rs.getString(4), rs.getLong(5), rs.getString(6), rs.getString(7), rs.getString(8), rs.getBytes(9),
                 rs.getInt(10), rs.getString(11), rs.getLong(12), rs.getString(13), rs.getString(14), rs.getString(15),
-                rs.getLong(16), rs.getObject(17, Long.class), rs.getString(18), rs.getBytes(19), rs.getBoolean(20));
+                rs.getLong(16), rs.getObject(17, Long.class), rs.getString(18), rs.getBytes(19), rs.getBoolean(20),
+                rs.getLong(21), rs.getLong(22));
     }
 
     record GroupQueueImageEvidence(String messageKey, String receiptId, long requesterUserId, String draftId,
             long revision, String queueGroupHash, String decisionId, String groupId, byte[] confirmedGroupHash,
             int position, String imageUuid, long imageVersion, String imageHash, String rightId, String partHash,
-            long expiresEpoch, Long revokedEpoch, String candidateId, byte[] previewHash, boolean alternativeExists) { }
+            long expiresEpoch, Long revokedEpoch, String candidateId, byte[] previewHash, boolean alternativeExists,
+            long accountId, long bindingVersion) { }
 
     List<UnconfirmedCase> unconfirmedCases(long actor, long department, long account, long binding, String after, int limit) {
         // 只读当前稿头对应的终审元数据：近期再次终审不另计一份案例，旧稿仍保留历史。

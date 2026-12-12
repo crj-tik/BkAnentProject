@@ -5,6 +5,8 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -105,7 +107,7 @@ public class PublicationVerificationQuery {
             var rows = history.groupQueueImageEvidence(scope.actor(), scope.department(), channel.accountId(),
                     channel.version(), queueMessageKey, now);
             if (!scope.equals(scope(accountId, queueMessageKey, 1))) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-            return rows.isEmpty() ? Optional.empty() : Optional.of(projectGroupQueueLoss(rows, channel, now));
+            return rows.isEmpty() ? Optional.empty() : Optional.of(projectGroupQueueLoss(rows, channel.accountId(), channel.version(), now));
         } catch (DataAccessException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
@@ -123,7 +125,7 @@ public class PublicationVerificationQuery {
                 byAttempt.computeIfAbsent(row.messageKey(), key -> new ArrayList<>(2)).add(row);
             }
             var items = byAttempt.values().stream().limit(limit).map(parts -> {
-                var item = projectGroupQueueLoss(parts, channel, now);
+                var item = projectGroupQueueLoss(parts, channel.accountId(), channel.version(), now);
                 if (item.affectedImages().isEmpty()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
                 return item;
             }).toList();
@@ -136,15 +138,47 @@ public class PublicationVerificationQuery {
         }
     }
 
+    /** 交接层复核公司、部门和在岗后，只在同一只读快照内读原双图回执，不使用本人分页。 */
+    public static List<GroupQueueLossView> readGroupQueueLossHandoff(JdbcTemplate jdbc, long actor, long department, Instant asOf) {
+        if (actor < 1 || department < 1 || asOf == null) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        if (!TransactionSynchronizationManager.isActualTransactionActive()
+                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
+                || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        final int attemptLimit = 500;
+        long now = asOf.getEpochSecond();
+        try {
+            var byAttempt = new LinkedHashMap<String, List<PublicationTargetHistory.GroupQueueImageEvidence>>();
+            for (var row : new PublicationTargetHistory(jdbc).groupQueueEvidenceForHandoff(actor, department, attemptLimit + 1, now)) {
+                if (row.requesterUserId() != actor) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                byAttempt.computeIfAbsent(row.messageKey(), ignored -> new ArrayList<>(2)).add(row);
+            }
+            if (byAttempt.size() > attemptLimit) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            return byAttempt.values().stream().map(parts -> {
+                var first = parts.get(0);
+                return projectGroupQueueLoss(parts, first.accountId(), first.bindingVersion(), now);
+            }).filter(item -> !item.affectedImages().isEmpty()).toList();
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
     private static GroupQueueLossView projectGroupQueueLoss(List<PublicationTargetHistory.GroupQueueImageEvidence> rows,
-            DepartmentPublicationAuthority.Channel channel, long now) {
-        if (rows.size() != 2 || rows.get(0).position() != 1 || rows.get(1).position() != 2
+            long accountId, long bindingVersion, long now) {
+        if (accountId < 1 || bindingVersion < 1 || rows.size() != 2 || rows.get(0).position() != 1 || rows.get(1).position() != 2
                 || rows.get(0).imageUuid().equals(rows.get(1).imageUuid())) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
+        var first = rows.get(0);
         var impacts = new ArrayList<GroupQueueImageLoss>();
         for (var row : rows) {
-            if (!matchesHash(row.queueGroupHash(), row.confirmedGroupHash()) || row.previewHash() == null
+            if (row.accountId() != accountId || row.bindingVersion() != bindingVersion
+                    || !first.messageKey().equals(row.messageKey()) || !first.receiptId().equals(row.receiptId())
+                    || !first.decisionId().equals(row.decisionId()) || !first.groupId().equals(row.groupId())
+                    || !first.draftId().equals(row.draftId()) || row.revision() != first.revision()
+                    || row.requesterUserId() != first.requesterUserId()
+                    || !matchesHash(row.queueGroupHash(), row.confirmedGroupHash()) || row.previewHash() == null
                     || row.previewHash().length != 32) {
                 throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             }
@@ -162,9 +196,8 @@ public class PublicationVerificationQuery {
                     Instant.ofEpochSecond(row.expiresEpoch()), Instant.ofEpochSecond(ended), revokedFirst ? "REVOKED" : "EXPIRED",
                     row.alternativeExists() ? "ALTERNATE_RIGHT_RECHECK_REQUIRED" : "NO_CURRENT_EXACT_RIGHT"));
         }
-        var first = rows.get(0);
         return new GroupQueueLossView(first.messageKey(), first.receiptId(), first.requesterUserId(),
-                channel.accountId(), channel.version(), first.draftId(), first.revision(), first.groupId(),
+                accountId, bindingVersion, first.draftId(), first.revision(), first.groupId(),
                 first.decisionId(), "ENQUEUED", "NOT_VERIFIED", List.copyOf(impacts));
     }
 

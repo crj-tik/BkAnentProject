@@ -150,3 +150,15 @@ BK_HANDOFF_CUT_SITE_LOSS_ONLY=1 bash scripts/verification/run-marketing-handoff-
 ```
 
 原生回环 MySQL 成功标记：`HANDOFF_SITE_LOSS_MYSQL_DEADLINE_AND_COVERAGE_OK`。
+
+## 成交双图入队失权同版盘点（2026-12-12）
+
+签名公司、确切指派、签名部门及在岗验证后，联合快照按原经办人读已入队成交双图，不拼各账号的实时页；读两幅准确原图并按实际失权逐图列出，保留稿版、终审、消息键和原回执。替代许可须原账号、原用途、同图位及确切摘要，只标需复核。若原证据不足或现行绑定不同则拒绝出具清单，不误报为空；只读上限为 500 个原尝试，不能在两图位之间截断。
+
+签名工作流保留原投递证据，用模拟的 Broker 已确认落账隔离验证读面。先读旧快照，另一连接提交撤权，旧清单不混入新证据；新的快照只列第一图及原失效时间。其他部门或其他经办人不列，另一账号的补授不生效，原账号同范围补授只提示复核。故意改变第二图实际使用版本或重绑账号，均拒绝出具清单。读面未增加发送次数，不证明外渠真实已发，不标站内三天处置期限，不覆盖单图、在售或外部用权损失，不签收、不正式交接。
+
+```bash
+BK_HANDOFF_CUT_GROUP_QUEUE_LOSS_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh
+```
+
+原生回环 MySQL 成功标记：`HANDOFF_GROUP_QUEUE_LOSS_MYSQL_CONSISTENT_READ_OK`。

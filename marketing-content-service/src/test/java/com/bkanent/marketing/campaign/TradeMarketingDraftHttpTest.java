@@ -2251,9 +2251,45 @@ class TradeMarketingDraftHttpTest {
         jdbc.update("UPDATE marketing_publication_delivery_attempt SET status='ENQUEUED' WHERE attempt_id=?", message.getKeys());
         assertTrue(PublicationHandoffCaseLedger.read(jdbc, 42, DEPARTMENT).isEmpty());
 
-        jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=?,revoked_by=777 WHERE right_id=?",
-                Instant.now().getEpochSecond(), firstRight);
+        Instant revokedAt = Instant.ofEpochSecond(Instant.now().getEpochSecond());
+        var txManager = new DataSourceTransactionManager(database);
+        var snapshot = new org.springframework.transaction.support.TransactionTemplate(txManager);
+        snapshot.setReadOnly(true);
+        snapshot.setIsolationLevel(nativeGroupProbe ? org.springframework.transaction.TransactionDefinition.ISOLATION_REPEATABLE_READ
+                : org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
+        var newWrite = new org.springframework.transaction.support.TransactionTemplate(txManager);
+        newWrite.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        assertThrows(com.bkanent.common.authz.AuthzException.class,
+                () -> PublicationVerificationQuery.readGroupQueueLossHandoff(jdbc, 42, DEPARTMENT, revokedAt));
         try {
+            // 同一事务先读取旧版两图权利；另一连接提交撤权，旧读版本不混入新失权。
+            snapshot.executeWithoutResult(tx -> {
+                assertTrue(PublicationVerificationQuery.readGroupQueueLossHandoff(jdbc, 42, DEPARTMENT, revokedAt).isEmpty());
+                newWrite.executeWithoutResult(write -> jdbc.update(
+                        "UPDATE marketing_trade_image_group_right SET revoked_epoch=?,revoked_by=777 WHERE right_id=?",
+                        revokedAt.getEpochSecond(), firstRight));
+                assertTrue(PublicationVerificationQuery.readGroupQueueLossHandoff(jdbc, 42, DEPARTMENT, revokedAt).isEmpty());
+            });
+            var joint = readGroupLoss(snapshot, 42, DEPARTMENT, revokedAt);
+            assertEquals(1, joint.size());
+            var item = joint.get(0);
+            assertEquals(message.getKeys(), item.queueMessageKey());
+            assertEquals(unknown.get(0).attempt().receiptId(), item.receiptId());
+            assertEquals(7, item.accountId());
+            assertEquals(1, item.bindingVersion());
+            assertEquals(json.readTree(preparation).at("/decisionId").asText(), item.decisionId());
+            assertEquals(json.readTree(preparation).at("/target/revision").asLong(), item.revision());
+            assertEquals("NOT_VERIFIED", item.externalStatus());
+            assertEquals(1, item.affectedImages().size());
+            var lost = item.affectedImages().get(0);
+            assertEquals(1, lost.position());
+            assertEquals(images.get(0).imageUuid(), lost.imageUuid());
+            assertEquals(images.get(0).imageVersion(), lost.imageVersion());
+            assertEquals(firstRight, lost.originalRightId());
+            assertEquals(revokedAt, lost.originalRightEndedAt());
+            assertEquals("NO_CURRENT_EXACT_RIGHT", lost.coverageStatus());
+            assertTrue(readGroupLoss(snapshot, 43, DEPARTMENT, revokedAt).isEmpty());
+            assertTrue(readGroupLoss(snapshot, 42, DEPARTMENT + 1, revokedAt).isEmpty());
             mvc.perform(makeSigned(HttpMethod.GET, lossPage, "", "42", GROUP_OWNER, query, DEPARTMENT))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].queueMessageKey").value(message.getKeys()))
                     .andExpect(jsonPath("$.data.items[0].affectedImages[0].originalRightId").value(firstRight))
@@ -2261,6 +2297,43 @@ class TradeMarketingDraftHttpTest {
                     .andExpect(jsonPath("$.data.nextAfter").doesNotExist());
             mvc.perform(makeSigned(HttpMethod.GET, lossPage, "", "42", GROUP_OWNER, query + "&after=" + message.getKeys(), DEPARTMENT))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+
+            // 其他账号不能替原入队图补权；原账号的确切替代证据也只提示复核。
+            String otherRight = standaloneGroupLossRight(firstRight, 8);
+            assertEquals(joint, readGroupLoss(snapshot, 42, DEPARTMENT, revokedAt));
+            String replacement = standaloneGroupLossRight(firstRight, 7);
+            try {
+                assertEquals("ALTERNATE_RIGHT_RECHECK_REQUIRED",
+                        readGroupLoss(snapshot, 42, DEPARTMENT, revokedAt).get(0).affectedImages().get(0).coverageStatus());
+                jdbc.update("DELETE FROM marketing_trade_image_group_right WHERE right_id=?", replacement);
+                assertEquals(joint, readGroupLoss(snapshot, 42, DEPARTMENT, revokedAt));
+            } finally {
+                jdbc.update("DELETE FROM marketing_trade_image_group_right WHERE right_id IN (?,?)", otherRight, replacement);
+            }
+
+            // 缺少第二幅准确图版或现行绑定已更换时，不能把候选当成没有失权。
+            String secondImage = images.get(1).imageUuid();
+            long priorVersion = images.get(1).imageVersion();
+            jdbc.update("UPDATE marketing_publication_delivery_use SET image_version=? WHERE attempt_id=? AND image_uuid=?",
+                    priorVersion + 1, message.getKeys(), secondImage);
+            try {
+                assertEquals(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
+                        assertThrows(com.bkanent.common.authz.AuthzException.class,
+                                () -> readGroupLoss(snapshot, 42, DEPARTMENT, revokedAt)).code());
+            } finally {
+                jdbc.update("UPDATE marketing_publication_delivery_use SET image_version=? WHERE attempt_id=? AND image_uuid=?",
+                        priorVersion, message.getKeys(), secondImage);
+            }
+            jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=7");
+            try {
+                assertEquals(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
+                        assertThrows(com.bkanent.common.authz.AuthzException.class,
+                                () -> readGroupLoss(snapshot, 42, DEPARTMENT, revokedAt)).code());
+            } finally {
+                jdbc.update("UPDATE marketing_department_channel SET binding_version=1 WHERE account_id=7");
+            }
+            assertEquals(joint, readGroupLoss(snapshot, 42, DEPARTMENT, revokedAt));
+            if (nativeGroupProbe) System.out.println("HANDOFF_GROUP_QUEUE_LOSS_MYSQL_CONSISTENT_READ_OK");
         } finally {
             jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=NULL,revoked_by=NULL WHERE right_id=?", firstRight);
             jdbc.update("UPDATE marketing_publication_delivery_attempt SET status='OUTCOME_UNKNOWN' WHERE attempt_id=?", message.getKeys());
@@ -2276,6 +2349,23 @@ class TradeMarketingDraftHttpTest {
         assertEquals("trade-case-mq:7:" + command.at("/target/draftId").asText(),
                 jdbc.queryForObject("SELECT task_id FROM marketing_publication_delivery_attempt", String.class));
         return wire;
+    }
+
+    private List<PublicationVerificationQuery.GroupQueueLossView> readGroupLoss(
+            org.springframework.transaction.support.TransactionTemplate snapshot, long owner, long department, Instant cutoff) {
+        return snapshot.execute(tx -> PublicationVerificationQuery.readGroupQueueLossHandoff(jdbc, owner, department, cutoff));
+    }
+
+    private String standaloneGroupLossRight(String original, long account) {
+        String id = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_group_right(right_id,account_id,binding_version,confirmation_id,
+                      part_position,purpose,part_hash,reviewer_user_id,evidence_ref,expires_epoch)
+                SELECT ?,?,binding_version,confirmation_id,part_position,purpose,part_hash,reviewer_user_id,
+                      'isolated-group-handoff-alternate',expires_epoch
+                FROM marketing_trade_image_group_right WHERE right_id=?
+                """, id, account, original);
+        return id;
     }
 
     private String verifySignedGroupPreparation(TradeCaseGroupRightSubject.Target target,

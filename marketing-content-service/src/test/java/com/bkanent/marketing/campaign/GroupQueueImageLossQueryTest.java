@@ -73,6 +73,6 @@ class GroupQueueImageLossQueryTest {
                 Integer.toString(position), candidate, image, "1", IMAGE_HASH, PREVIEW).getBytes(StandardCharsets.UTF_8));
         return new PublicationTargetHistory.GroupQueueImageEvidence(KEY, "receipt", 42, "draft", 1, GROUP,
                 "decision", "group", HexFormat.of().parseHex(GROUP), position, image, 1, IMAGE_HASH,
-                "right-" + position, part, expiry, revoked, candidate, HexFormat.of().parseHex(PREVIEW), hasAlternative);
+                "right-" + position, part, expiry, revoked, candidate, HexFormat.of().parseHex(PREVIEW), hasAlternative, 7, 1);
     }
 }

@@ -7,6 +7,8 @@ import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Target;
 import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger;
 import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.SiteHandoffTarget;
+import com.bkanent.marketing.campaign.PublicationVerificationQuery;
+import com.bkanent.marketing.campaign.PublicationVerificationQuery.GroupQueueLossView;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft;
@@ -92,7 +94,8 @@ final class MarketingHandoffOpenWorkCut {
         listings.forEach(row -> addTarget(targets, row.target()));
         cases.forEach(row -> addTarget(targets, row.target()));
         var siteLosses = losses.readSiteHandoff(owner, department, asOf);
-        return new Rows(materials, drafts, listings, cases, siteLosses);
+        var groupQueueLosses = PublicationVerificationQuery.readGroupQueueLossHandoff(jdbc, owner, department, asOf);
+        return new Rows(materials, drafts, listings, cases, siteLosses, groupQueueLosses);
     }
 
     private static void addTarget(HashSet<Target> targets, Target target) {
@@ -116,13 +119,14 @@ final class MarketingHandoffOpenWorkCut {
 
     record Rows(List<Entry> materials, List<HandoffDraft> drafts,
                 List<PublicationHandoffQueueLedger.Item> listings, List<PublicationHandoffCaseLedger.Item> cases,
-                List<SiteHandoffTarget> siteLosses) {
+                List<SiteHandoffTarget> siteLosses, List<GroupQueueLossView> groupQueueLosses) {
         Rows {
             materials = List.copyOf(materials);
             drafts = List.copyOf(drafts);
             listings = List.copyOf(listings);
             cases = List.copyOf(cases);
             siteLosses = List.copyOf(siteLosses);
+            groupQueueLosses = List.copyOf(groupQueueLosses);
         }
     }
 }

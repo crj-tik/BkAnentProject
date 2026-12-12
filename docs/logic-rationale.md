@@ -3651,3 +3651,11 @@
 **原因**：原人工盘点页的落账状态只是待复核的线索；重新授权可早于定时写回。复用现有连续失权算法，在同一只读快照中读证据，比照写端的原图及用权范围，不执行写端加锁或终结逻辑。到期标记不是展示核实或下架结论。MQ 入队不证明外部已发，也不借站内规则计算 MQ 的三天，其他留待接入。
 
 **位置**：`PublicationRightsDispositionLedger#readSiteHandoff`、`MarketingHandoffOpenWorkCut`、`MarketingHandoffMaterialCutTest#siteLossCutPreservesOriginalReceiptsAndDeadlinesWithoutClosingOrRenewing`；关联 LR-347/399/400、4.5/4.6/4.7。
+
+## LR-402 双图 MQ 失权按原入队图位复核，不借站内处置截止
+
+**结论**：在联合只读快照中读取原发布人、部门及匹配账号下已入队的成交双图。沿用核对原终审、原图组和逐图摘要的同一投影，保留消息键、原回执、稿版、原许可结束时间以及需复核的同范围替代权。不同账号不混用替代权；同账号的替代权也不恢复原终审，不改变原投递。
+
+**原因**：本人分页只覆盖单账号，且入队证明不是实际渠道发布。盘点优先校验候选所依赖的两幅原图，再排除两项仍有效的记录；不能丢一幅后算作空项。绑定变更、部分证据缺失或超过 500 个原尝试时明确拒绝，不拼页、不从现在的稿推回旧图。不写落账、通知、三天截止、下架或补投，站内失权仍独立处理。
+
+**位置**：`PublicationTargetHistory#groupQueueEvidenceForHandoff`、`PublicationVerificationQuery#readGroupQueueLossHandoff`、`MarketingHandoffOpenWorkCut`；关联 LR-347/399/401、营销 4.5/4.7。
