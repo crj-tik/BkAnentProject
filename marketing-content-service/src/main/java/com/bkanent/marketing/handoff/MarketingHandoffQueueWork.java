@@ -1,9 +1,7 @@
 package com.bkanent.marketing.handoff;
 
-import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
-import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Item;
@@ -36,21 +34,15 @@ final class MarketingHandoffQueueWork {
     private <T> List<T> readScoped(long outgoing, BiFunction<Long, Long, List<T>> source) {
         try {
             var scope = gate.authorize(outgoing);
-            long department = department();
+            long department = MarketingHandoffScope.department();
             var rows = source.apply(scope.pair().subject().outgoing(), department);
             // 公司指派不能替代部门范围；返回前分别复核，其他部门不会混入本次切片。
             gate.recheck(scope);
-            if (department != department()) throw denied();
+            if (department != MarketingHandoffScope.department()) throw denied();
             return rows;
         } catch (DataAccessException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
-    }
-
-    private static long department() {
-        var department = AuthzRequestScope.businessIdentity(AuthzContract.DEPARTMENT_IDENTITY);
-        if (department == null || department < 1) throw denied();
-        return department;
     }
 
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }

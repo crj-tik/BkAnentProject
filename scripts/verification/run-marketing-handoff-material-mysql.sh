@@ -52,6 +52,11 @@ if [[ "${BK_HANDOFF_CUT_QUEUE_ONLY:-0}" == 1 ]]; then
     grep -Fx HANDOFF_QUEUE_WORK_MYSQL_PROJECTION_OK "$logs/native-queue-work.log"
     exit 0
 fi
+if [[ "${BK_HANDOFF_CUT_OPEN_WORK_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=openWorkCutUsesOneSnapshotAndDoesNotHideNewerEvidence test_case "$@" > "$logs/native-open-work.log" 2>&1
+    grep -Fx HANDOFF_OPEN_WORK_MYSQL_CONSISTENT_SNAPSHOT_OK "$logs/native-open-work.log"
+    exit 0
+fi
 TEST_CASE=frozenSourcesIncludeUnusedPrivateImagesAndNewUploadInvalidatesOnlyTheComparison test_case "$@" > "$logs/native-capture.log" 2>&1
 grep -Fx HANDOFF_MATERIAL_CUT_NATIVE_GENERIC_OK "$logs/native-capture.log"
 restart_sale_mysql > "$logs/restart.log"

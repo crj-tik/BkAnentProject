@@ -3116,3 +3116,9 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 **证据（2026-12-12）**：隔离 Gateway/Auth/MySQL 中，已授权的原作者可读双图复核待办；另一经纪人和独立用权人员在业务层得到 403。全局管理员用真实签名请求同一路径时，Marketing Tomcat 在进入应用验签和所有权校验之前报 `Request header is too large`，Gateway 返回 400。这不是双图业务鉴权放行，也不能据此把 400 当作业务拒绝。与已解决的 Auth 接收端问题 KI-375 不同，本次溢出出现在 Marketing 接收端。
 
 **修复**：Marketing 应用默认接收上限与 Auth 对齐为 64 KiB；不修改部署文件、签名或角色，部署仍可显式覆盖。删除隔离启动参数后实测完整管理员签名到达业务校验，跨人查稿正常返回 403；超限探针仍被 Marketing 接收端拒绝。目标环境及反代实际预算未验。
+
+## KI-384 [FIXED·内部只读·P1] H2 可重复读下跨账源盘点可能混读新版本
+
+- **观察**：交易稿旧版读出后暂停，另一事务一次性换稿、占用在售发布并关闭成交候选所用的账号绑定；H2 可重复读仍看见后两项变化，把旧稿与新 MQ 状态拼到一起。
+- **修复**：同一连接内对 H2 使用可串行化，MySQL InnoDB 使用可重复读；快照外复核最新指派和在岗，清单漂移拒绝重用。只覆盖三个营销账源，不涉及线上交接。
+- **回归**：`MarketingHandoffMaterialCutTest#openWorkCutUsesOneSnapshotAndDoesNotHideNewerEvidence` 控制两连接顺序；另验同目标跨源矛盾和单源不可读时不交付。

@@ -32,6 +32,12 @@ final class MarketingHandoffScope {
         return a.until().isBefore(d.until()) ? a.until() : d.until();
     }
 
+    static long department() {
+        var department = AuthzRequestScope.businessIdentity(AuthzContract.DEPARTMENT_IDENTITY);
+        if (department == null || department < 1) throw denied();
+        return department;
+    }
+
     private static Admin administrator() {
         AuthzRequestScope.requireOperation(MarketingHandoffStation.ASSIGN);
         Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);

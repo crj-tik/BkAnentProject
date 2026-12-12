@@ -35,11 +35,13 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import javax.imageio.ImageIO;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
@@ -48,11 +50,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.transaction.support.TransactionTemplate;
 
 class MarketingHandoffMaterialCutTest {
     private static final long COMPANY = 11;
@@ -120,7 +124,11 @@ class MarketingHandoffMaterialCutTest {
                     "20261212_marketing_trade_image_group_confirmation.sql", "20261212_marketing_trade_image_group_decision.sql",
                     "20261204_marketing_publication_workflow.sql", "20261204_marketing_publication_delivery.sql",
                     "20261204_marketing_publication_review.sql", "20261205_marketing_publication_image_update.sql",
-                    "20261209_marketing_publication_resend_origin.sql", "20261211_marketing_publication_mq.sql")) {
+                    "20261209_marketing_publication_resend_origin.sql", "20261211_marketing_publication_mq.sql",
+                    "20261204_campaign_department_authority.sql", "20261211_marketing_case_final_approval.sql",
+                    "20261212_marketing_trade_image_group_right.sql", "20261212_marketing_trade_image_group_source_proof.sql",
+                    "20261212_marketing_trade_image_group_preview_handoff.sql",
+                    "20261212_marketing_trade_image_group_final_approval.sql")) {
                 var path = Path.of("sql/migrations", file);
                 migrations.addScript(new FileSystemResource(Files.isRegularFile(path) ? path : Path.of("..").resolve(path)));
             }
@@ -296,10 +304,10 @@ class MarketingHandoffMaterialCutTest {
         seedAssets();
         var oldRead = new CountDownLatch(1);
         var releaseOld = new CountDownLatch(1);
-        var dataSource = java.util.Objects.requireNonNull(jdbc.getDataSource());
+        var dataSource = Objects.requireNonNull(jdbc.getDataSource());
         var delayed = new JdbcTemplate(dataSource) {
             @Override
-            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> mapper, Object... args) {
+            public <T> List<T> query(String sql, RowMapper<T> mapper, Object... args) {
                 var rows = super.query(sql, mapper, args);
                 if (sql.startsWith("SELECT inventory_ref,image_uuid,asset_kind")) {
                     // 真实旧素材行已经读出，但等另一事务保存更完整的新快照后才让旧事务写入。
@@ -478,6 +486,181 @@ class MarketingHandoffMaterialCutTest {
             assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> work.read(OWNER));
         }
         if (nativeDb) System.out.println("HANDOFF_QUEUE_WORK_MYSQL_PROJECTION_OK");
+    }
+
+    @Test
+    void openWorkCutUsesOneSnapshotAndDoesNotHideNewerEvidence() throws Exception {
+        seedPair();
+        String draft = "mtd-" + new UUID(0, 171);
+        String caseDraft = "mtd-" + new UUID(0, 172);
+        String task = "isolated-handoff-joint-plan";
+        String message = new UUID(0, 173).toString();
+        String receipt = new UUID(0, 174).toString();
+        byte[] digest = java.util.HexFormat.of().parseHex(HASH);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
+                VALUES (?,?,'legacy-local','1','SHOWCASE',1)
+                """, draft, OWNER);
+        seedTradeRevision(draft, OWNER, 1, digest);
+        seedOpenCase(caseDraft, digest);
+        Instant future = Instant.now().plusSeconds(300);
+        jdbc.update("""
+                INSERT INTO marketing_publication_workflow(task_id,actor_user_id,department_id,run_id,session_id,stage,expires_ms)
+                VALUES (?,?,8,?,'isolated-joint-session','WAITING_CONFIRM',?)
+                """, task, OWNER, task, future.toEpochMilli());
+        jdbc.update("""
+                INSERT INTO marketing_publication_plan_image_ref(task_id,image_uuid,image_revision,image_hash,content_id,content_revision,
+                  content_hash,actor_user_id,department_id,platform,account_id,binding_version,plan_id,plan_version,snapshot_hash)
+                VALUES (?,?,1,?,'mwd-joint-fixture',1,?,?,8,'PUBLICATION_MQ',7,1,?,1,?)
+                """, task, ORIGINAL.toString(), HASH, HASH, OWNER, task, HASH);
+        var dataSource = Objects.requireNonNull(jdbc.getDataSource());
+        var normal = new MarketingHandoffOpenWorkCut(jdbc, CLOCK);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            var before = normal.read(OWNER);
+            assertThat(before.rows().drafts()).extracting(row -> row.draftId()).containsExactly(draft, caseDraft);
+            assertThat(before.rows().listings()).singleElement()
+                    .satisfies(row -> assertThat(row.state()).isEqualTo(State.WAITING_RECHECK));
+            assertThat(before.rows().cases()).singleElement().satisfies(row -> {
+                assertThat(row.target().contentId()).isEqualTo(caseDraft);
+                assertThat(row.state()).isEqualTo(State.WAITING_RECHECK);
+            });
+            normal.requireCurrent(before);
+            try (var otherDepartment = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 9L)) {
+                assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> normal.requireCurrent(before));
+            }
+
+            // 冲突的确切发布键不能作为两项，也不能任选一份丢弃。
+            jdbc.update("UPDATE marketing_publication_plan_image_ref SET content_id=? WHERE task_id=?", caseDraft, task);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> normal.read(OWNER));
+            jdbc.update("UPDATE marketing_publication_plan_image_ref SET content_id='mwd-joint-fixture' WHERE task_id=?", task);
+
+            // 先读出旧稿，再由另一连接原子提交稿头和投递占用，同时使成交候选退出。
+            var old = whileDraftReadIsPaused(delayed -> delayed.read(OWNER), () -> {
+                var write = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+                write.executeWithoutResult(tx -> {
+                    seedTradeRevision(draft, OWNER, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
+                    jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", draft);
+                    jdbc.update("UPDATE marketing_department_channel SET active=0 WHERE account_id=7");
+                    jdbc.update("""
+                            INSERT INTO marketing_publication_delivery_attempt(attempt_id,receipt_id,task_id,message_id,actor_user_id,
+                              department_id,account_id,binding_version,platform,plan_id,plan_version,snapshot_hash,
+                              content_id,content_revision,content_hash,status,attempt_version,lease_token,lease_expires_at)
+                            VALUES (?,?,?,'isolated-joint-confirm',?,8,7,1,'PUBLICATION_MQ',?,1,?,'mwd-joint-fixture',1,?,
+                              'CLAIMED',2,?,?)
+                            """, message, receipt, task, OWNER, task, HASH, HASH, new UUID(0, 175).toString(),
+                            Timestamp.from(future));
+                });
+            });
+            assertThat(old).isEqualTo(before);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> normal.requireCurrent(old));
+            var newer = normal.read(OWNER);
+            assertThat(newer.rows().drafts().get(0).revision()).isEqualTo(2);
+            assertThat(newer.rows().cases()).isEmpty();
+            assertThat(newer.rows().listings()).singleElement().satisfies(row -> {
+                assertThat(row.state()).isEqualTo(State.DISPATCH_IN_PROGRESS);
+                assertThat(row.attempt().messageKey()).isEqualTo(message);
+                assertThat(row.attempt().receiptId()).isEqualTo(receipt);
+            });
+
+            // 撤岗写入在业务快照开始后提交；独立复核必须看到撤岗，不能交付旧读面。
+            var denied = whileDraftReadIsPaused(delayed -> assertThrows(AuthzException.class, () -> delayed.read(OWNER)).code(),
+                    () -> ledger.revoke(MarketingHandoffEvidenceLedger.canonicalKey(DUTY, COMPANY, RECEIVER), 1,
+                            ON_DUTY, ADMIN, "isolated-joint-duty-revoked"));
+            assertThat(denied).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        assertThat(count("marketing_publication_delivery_attempt")).isOne();
+        assertThat(count("marketing_handoff_material_cut")).isZero();
+        if (nativeDb) System.out.println("HANDOFF_OPEN_WORK_MYSQL_CONSISTENT_SNAPSHOT_OK");
+    }
+
+    @Test
+    void openWorkCutDeniesIfAnySourceCannotBeRead() throws Exception {
+        Assumptions.assumeFalse(nativeDb, "仅在隔离 H2 模拟源表不可用");
+        seedPair();
+        jdbc.execute("ALTER TABLE marketing_case_final_approval RENAME TO unavailable_case_final_approval");
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            var work = new MarketingHandoffOpenWorkCut(jdbc, CLOCK);
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> work.read(OWNER));
+        }
+    }
+
+    private <T> T whileDraftReadIsPaused(Function<MarketingHandoffOpenWorkCut, T> read, Runnable write)
+            throws Exception {
+        var readStarted = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var delayedJdbc = new JdbcTemplate(Objects.requireNonNull(jdbc.getDataSource())) {
+            @Override
+            public <R> List<R> query(String sql, RowMapper<R> mapper, Object... args) {
+                var rows = super.query(sql, mapper, args);
+                if (sql.startsWith("SELECT draft_id,revision,draft_state")) {
+                    readStarted.countDown();
+                    try {
+                        if (!proceed.await(15, TimeUnit.SECONDS)) throw new IllegalStateException("等待并发验收超时");
+                    } catch (InterruptedException stopped) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(stopped);
+                    }
+                }
+                return rows;
+            }
+        };
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var reader = executor.submit(() -> {
+                try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+                    return read.apply(new MarketingHandoffOpenWorkCut(delayedJdbc, CLOCK));
+                }
+            });
+            assertThat(readStarted.await(15, TimeUnit.SECONDS)).isTrue();
+            write.run();
+            proceed.countDown();
+            return reader.get(15, TimeUnit.SECONDS);
+        } finally {
+            proceed.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private void seedOpenCase(String draft, byte[] digest) {
+        var candidate = "mtc-" + new UUID(0, 176);
+        var packet = "mtp-" + new UUID(0, 177);
+        var decision = new UUID(0, 178).toString();
+        var right = new UUID(0, 179).toString();
+        var imageRight = new UUID(0, 180).toString();
+        original(ORIGINAL, OWNER);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (7,8,'isolated-joint-channel','isolated-joint-endpoint',?)
+                """, ADMIN);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
+                VALUES (?,?,'legacy-local','1','COMPLETED_CASE',1)
+                """, draft, OWNER);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_revision(draft_id,revision,actor_user_id,request_id,request_hash,
+                   source_system,source_id,marketing_use,listing_version,basis_ref,title,body,content_digest,saved_ms)
+                VALUES (?,1,?,'isolated-case-rev',?,'legacy-local','1','COMPLETED_CASE','v1','basis-fixture','合成标题','合成正文',?,1)
+                """, draft, OWNER, digest, digest);
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_candidate(candidate_id,draft_id,revision,actor_user_id,request_id,request_hash,
+                   content_digest,image_uuid,image_revision,image_hash,marketing_use,listing_version,basis_ref,saved_ms)
+                VALUES (?,?,1,?,'isolated-case-candidate',?,?,?,1,?,'COMPLETED_CASE','v1','basis-fixture',1)
+                """, candidate, draft, OWNER, digest, digest, ORIGINAL.toString(), HASH);
+        jdbc.update("""
+                INSERT INTO marketing_trade_image_review_packet(packet_id,candidate_id,draft_id,revision,actor_user_id,request_id,
+                   request_hash,preview_hash,preview_png,source_observed_ms,saved_ms)
+                VALUES (?,?,?,1,?,'isolated-case-packet',?,?,?,1,1)
+                """, packet, candidate, draft, OWNER, digest, digest, png);
+        jdbc.update("""
+                INSERT INTO marketing_case_body_right(right_id,account_id,binding_version,owner_user_id,draft_id,revision,
+                   body_hash,reviewer_user_id,evidence_ref,expires_epoch)
+                VALUES (?,7,1,?,?,1,?,?,'isolated-case-body',?)
+                """, right, OWNER, draft, HASH, ADMIN, Instant.now().plusSeconds(300).getEpochSecond());
+        jdbc.update("""
+                INSERT INTO marketing_case_final_approval(decision_id,account_id,binding_version,owner_user_id,reviewer_user_id,
+                   draft_id,packet_id,revision,preview_hash,body_hash,frozen_hash,basis_ref,body_right_id,image_right_id)
+                VALUES (?,7,1,?,?,?,?,1,?,?,?,'basis-fixture',?,?)
+                """, decision, OWNER, ADMIN, draft, packet, HASH, HASH, HASH, right, imageRight);
     }
 
     private void seedTradeRevision(String id, long owner, long revision, byte[] digest) {

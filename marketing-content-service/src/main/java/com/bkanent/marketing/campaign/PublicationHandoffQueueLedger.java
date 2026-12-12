@@ -4,6 +4,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -32,7 +33,7 @@ public final class PublicationHandoffQueueLedger {
               SELECT a.platform,a.account_id,a.binding_version,a.content_id,a.content_revision,a.content_hash,
                      a.task_id,a.plan_id,a.plan_version,a.snapshot_hash,w.expires_ms,
                      a.attempt_id,a.receipt_id,a.attempt_version,a.lease_expires_at,
-                     CASE WHEN a.status='CLAIMED' AND a.lease_expires_at>CURRENT_TIMESTAMP(6)
+                     CASE WHEN a.status='CLAIMED' AND a.lease_expires_at>COALESCE(CAST(? AS DATETIME(6)),CURRENT_TIMESTAMP(6))
                           THEN 'DISPATCH_IN_PROGRESS' ELSE 'QUEUE_OUTCOME_UNKNOWN' END
               FROM marketing_publication_delivery_attempt a
               JOIN marketing_publication_workflow w ON w.task_id=a.task_id
@@ -47,11 +48,15 @@ public final class PublicationHandoffQueueLedger {
     private PublicationHandoffQueueLedger() { }
 
     public static List<Item> read(JdbcTemplate jdbc, long actor, long department, Instant now) {
+        return read(jdbc, actor, department, now, null);
+    }
+
+    public static List<Item> read(JdbcTemplate jdbc, long actor, long department, Instant now, Instant leaseAt) {
         if (actor < 1 || department < 1) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         var platform = VerifiedPublicationPort.Queue.LEDGER_PLATFORM;
         // 候选与占用必须在一条 SQL 中读取；先后查两页会把先前候选和稍后的占用重算为两项。
         var rows = jdbc.query(SQL, PublicationHandoffQueueLedger::row, actor, department, platform,
-                now.toEpochMilli(), actor, department, platform, LIMIT + 1);
+                now.toEpochMilli(), leaseAt == null ? null : Timestamp.from(leaseAt), actor, department, platform, LIMIT + 1);
         if (rows.size() > LIMIT) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         var groups = new LinkedHashMap<Target, List<Row>>();
         var candidateTasks = new HashSet<String>();

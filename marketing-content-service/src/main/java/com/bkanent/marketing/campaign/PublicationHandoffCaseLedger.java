@@ -6,6 +6,8 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -55,7 +57,7 @@ public final class PublicationHandoffCaseLedger {
                        CASE WHEN f.owner_user_id=a.actor_user_id AND f.account_id=a.account_id
                              AND f.binding_version=a.binding_version AND f.draft_id=a.content_id
                              AND f.revision=a.content_revision THEN 1 ELSE 0 END,
-                       CASE WHEN a.status='CLAIMED' AND a.lease_expires_at>CURRENT_TIMESTAMP(6)
+                       CASE WHEN a.status='CLAIMED' AND a.lease_expires_at>COALESCE(CAST(? AS DATETIME(6)),CURRENT_TIMESTAMP(6))
                             THEN 'DISPATCH_IN_PROGRESS' ELSE 'QUEUE_OUTCOME_UNKNOWN' END
                 FROM marketing_publication_delivery_attempt a
                 JOIN decisions f ON f.decision_id=a.plan_id
@@ -69,11 +71,16 @@ public final class PublicationHandoffCaseLedger {
     private PublicationHandoffCaseLedger() { }
 
     public static List<Item> read(JdbcTemplate jdbc, long actor, long department) {
+        return read(jdbc, actor, department, null);
+    }
+
+    public static List<Item> read(JdbcTemplate jdbc, long actor, long department, Instant leaseAt) {
         if (actor < 1 || department < 1) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         String platform = VerifiedPublicationPort.Queue.LEDGER_PLATFORM;
         // 同语句读当前终审与原投递回执；占用按终审绑定，不从任务编号猜。
         var rows = jdbc.query(SQL, PublicationHandoffCaseLedger::row,
-                actor, actor, department, platform, actor, department, platform, LIMIT + 1);
+                actor, actor, department, platform, leaseAt == null ? null : Timestamp.from(leaseAt),
+                actor, department, platform, LIMIT + 1);
         if (rows.size() > LIMIT) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         var targets = new LinkedHashMap<PublicationHandoffQueueLedger.Target, List<Row>>();
         for (var row : rows) targets.computeIfAbsent(row.target(), ignored -> new ArrayList<>()).add(row);
