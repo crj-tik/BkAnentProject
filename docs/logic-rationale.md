@@ -3643,3 +3643,11 @@
 **原因**：已有素材冻结编号只证明旧素材截面，与之后读取的稿和投递状态可能不在同一提交版本。复用同一公司指派、签名部门和在岗证据不代表扩张素材共享范围，照旧只读本人素材，不拿他人的私图补齐，不制造新冻结编号或办理凭证。联合清单仍缺未结失权处置等来源及逐项签收。
 
 **位置**：`MarketingHandoffMaterialCut#readSource`、`MarketingHandoffOpenWorkCut`、`MarketingHandoffMaterialCutTest`；关联 LR-347/393/399、营销 4.7。
+
+## LR-401 站内交接复核已落账的连续失权，保留原处置期限
+
+**结论**：联合快照按原实际发布人、签名部门和确切账号绑定读取站内成功回执下已落账的未结失权。用具体图片 UUID、版本及确切用权历史复核；已恢复许可和已办结不加入，到期未结仍保留原期限。同一实际投递的各图逐项保留，不按同稿合并独立目标。新一轮失权未落账或绑定错版时拒绝出具清单，不回用旧期限。
+
+**原因**：原人工盘点页的落账状态只是待复核的线索；重新授权可早于定时写回。复用现有连续失权算法，在同一只读快照中读证据，比照写端的原图及用权范围，不执行写端加锁或终结逻辑。到期标记不是展示核实或下架结论。MQ 入队不证明外部已发，也不借站内规则计算 MQ 的三天，其他留待接入。
+
+**位置**：`PublicationRightsDispositionLedger#readSiteHandoff`、`MarketingHandoffOpenWorkCut`、`MarketingHandoffMaterialCutTest#siteLossCutPreservesOriginalReceiptsAndDeadlinesWithoutClosingOrRenewing`；关联 LR-347/399/400、4.5/4.6/4.7。

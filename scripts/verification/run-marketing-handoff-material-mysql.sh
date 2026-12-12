@@ -63,6 +63,11 @@ if [[ "${BK_HANDOFF_CUT_MATERIAL_BOUND_ONLY:-0}" == 1 ]]; then
     grep -Fx HANDOFF_MATERIAL_OPEN_WORK_MYSQL_LIMIT_OK "$logs/native-material-bound.log"
     exit 0
 fi
+if [[ "${BK_HANDOFF_CUT_SITE_LOSS_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=siteLossCutPreservesOriginalReceiptsAndDeadlinesWithoutClosingOrRenewing test_case "$@" > "$logs/native-site-loss.log" 2>&1
+    grep -Fx HANDOFF_SITE_LOSS_MYSQL_DEADLINE_AND_COVERAGE_OK "$logs/native-site-loss.log"
+    exit 0
+fi
 TEST_CASE=frozenSourcesIncludeUnusedPrivateImagesAndNewUploadInvalidatesOnlyTheComparison test_case "$@" > "$logs/native-capture.log" 2>&1
 grep -Fx HANDOFF_MATERIAL_CUT_NATIVE_GENERIC_OK "$logs/native-capture.log"
 restart_sale_mysql > "$logs/restart.log"

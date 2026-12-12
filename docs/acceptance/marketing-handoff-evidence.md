@@ -138,3 +138,15 @@ BK_HANDOFF_CUT_MATERIAL_BOUND_ONLY=1 bash scripts/verification/run-marketing-han
 ```
 
 原生回环 MySQL 两例成功标记：`HANDOFF_MATERIAL_OPEN_WORK_MYSQL_SAME_VERSION_OK`、`HANDOFF_MATERIAL_OPEN_WORK_MYSQL_LIMIT_OK`。
+
+## 站内已落账失权同版盘点（2026-12-12）
+
+把站内成功回执对应的已落账失权并入素材和未结工作的联合快照。按签名部门、原实际发布人及当前匹配的账号绑定筛选；同一次成功投递按图 UUID 和实际版本保留原用权、失效时间、回执和截止，不猜图序、不把同稿的不同目标合并。超过截止仍列待处置，已办结或用权已恢复不列，不假设扣留或已下架；绑定错版、证据无法核对或后一次失权尚未落账时拒出清单。只限现有站内成功投递及失权台账，不发现所有未跟踪的失权。
+
+签名合成夹具由真实失权账本生成记录：同一目标两张图、同稿另一目标、已结及他人记录；盘点不纳入 MQ 入队。暂停在素材查询后，另一连接提交原图的精确补授；旧快照仍同版，新盘点只去掉恢复的图，旧清单不能复用，账本原状态和原截止不动。再失权须等到真实新失权条目落账后才列新期限。验证未改变展示、投递和通知；不推断任何外部实际发布、MQ 用权损失、站内当前展示、逐项接收或正式交接。
+
+```bash
+BK_HANDOFF_CUT_SITE_LOSS_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh
+```
+
+原生回环 MySQL 成功标记：`HANDOFF_SITE_LOSS_MYSQL_DEADLINE_AND_COVERAGE_OK`。

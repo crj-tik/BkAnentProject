@@ -18,6 +18,7 @@ import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.State;
+import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Subject;
 import com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Eligibility;
@@ -30,8 +31,10 @@ import java.security.KeyPairGenerator;
 import java.security.SecureRandom;
 import java.sql.Timestamp;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -131,7 +134,8 @@ class MarketingHandoffMaterialCutTest {
                     "20261204_campaign_department_authority.sql", "20261211_marketing_case_final_approval.sql",
                     "20261212_marketing_trade_image_group_right.sql", "20261212_marketing_trade_image_group_source_proof.sql",
                     "20261212_marketing_trade_image_group_preview_handoff.sql",
-                    "20261212_marketing_trade_image_group_final_approval.sql")) {
+                    "20261212_marketing_trade_image_group_final_approval.sql", "20261026_marketing_campaign_lifecycle.sql",
+                    "20261204_marketing_publication_disposition.sql")) {
                 var path = Path.of("sql/migrations", file);
                 migrations.addScript(new FileSystemResource(Files.isRegularFile(path) ? path : Path.of("..").resolve(path)));
             }
@@ -629,6 +633,130 @@ class MarketingHandoffMaterialCutTest {
         }
         assertThat(count("marketing_handoff_material_cut")).isZero();
         if (nativeDb) System.out.println("HANDOFF_MATERIAL_OPEN_WORK_MYSQL_LIMIT_OK");
+    }
+
+    @Test
+    void siteLossCutPreservesOriginalReceiptsAndDeadlinesWithoutClosingOrRenewing() throws Exception {
+        seedPair();
+        long account = 71;
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (?,'ON_SITE','isolated-site-account','isolated-site-key','REAL',1)
+                """, account);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (?,8,'isolated-site-account','isolated-site-endpoint',?)
+                """, account, ADMIN);
+        var at = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        var published = at.minus(Duration.ofDays(6));
+        var firstLost = at.minus(Duration.ofDays(4));
+        var secondLost = at.minus(Duration.ofDays(1));
+        String first = new UUID(6, 1).toString();
+        String other = new UUID(6, 2).toString();
+        String historical = new UUID(6, 3).toString();
+        String foreign = new UUID(6, 4).toString();
+        String mq = new UUID(6, 5).toString();
+        var firstRight = seedSiteRight(account, ORIGINAL, 1, published.minusSeconds(30), firstLost);
+        var secondRight = seedSiteRight(account, DERIVED, 3, published.minusSeconds(30), secondLost);
+        seedLossAttempt(first, OWNER, account, "ON_SITE", "SUCCEEDED", "site-original", published);
+        seedLossAttempt(other, OWNER, account, "ON_SITE", "SUCCEEDED", "site-independent", published);
+        seedLossAttempt(historical, OWNER, account, "ON_SITE", "SUCCEEDED", "site-closed", published);
+        seedLossAttempt(foreign, RECEIVER, account, "ON_SITE", "SUCCEEDED", "site-foreign", published);
+        seedLossAttempt(mq, OWNER, account, "PUBLICATION_MQ", "ENQUEUED", null, published);
+        seedLossUse(first, ORIGINAL, 1, firstRight);
+        for (String id : List.of(first, other, historical, foreign, mq)) seedLossUse(id, DERIVED, 3, secondRight);
+        var rights = new PublicationRightsDispositionLedger(jdbc);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        var oldFirst = tx.execute(x -> rights.trackFromHistory(first, ORIGINAL.toString(), at).orElseThrow());
+        var second = tx.execute(x -> rights.trackFromHistory(first, DERIVED.toString(), at).orElseThrow());
+        var otherLoss = tx.execute(x -> rights.trackFromHistory(other, DERIVED.toString(), at).orElseThrow());
+        var closed = tx.execute(x -> rights.trackFromHistory(historical, DERIVED.toString(), at).orElseThrow());
+        tx.execute(x -> rights.trackFromHistory(foreign, DERIVED.toString(), at).orElseThrow());
+        jdbc.update("""
+                UPDATE marketing_publication_right_loss SET status='ALREADY_ABSENT',
+                       disposition_evidence='isolated-history',disposed_at=? WHERE loss_id=?
+                """, Timestamp.from(at), closed.lossId());
+        var noPublishedLoss = tx.execute(x -> rights.trackFromHistory(mq, DERIVED.toString(), at));
+        assertThat(noPublishedLoss).isEmpty();
+
+        var work = new MarketingHandoffOpenWorkCut(jdbc, CLOCK);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 9L)) {
+            assertThat(work.read(OWNER).rows().siteLosses()).isEmpty();
+        }
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            var before = work.read(OWNER);
+            assertThat(before.rows().siteLosses()).extracting(item -> item.attemptId()).containsExactly(first, other);
+            var target = before.rows().siteLosses().get(0);
+            assertThat(target.receiptId()).isEqualTo(oldFirst.use().receiptId());
+            assertThat(target.targetId()).isEqualTo("site-original");
+            assertThat(target.accountId()).isEqualTo(account);
+            assertThat(target.affectedImages()).extracting(item -> item.loss()).containsExactly(oldFirst, second);
+            assertThat(target.affectedImages()).extracting(item -> item.due()).containsExactly(true, false);
+            assertThat(oldFirst.deadline()).isEqualTo(firstLost.plus(Duration.ofDays(3)));
+            assertThat(second.deadline()).isEqualTo(secondLost.plus(Duration.ofDays(3)));
+            assertThat(second.use().imageVersion()).isEqualTo(3);
+            assertThat(before.rows().siteLosses().get(1).affectedImages().get(0).loss()).isEqualTo(otherLoss);
+            work.requireCurrent(before);
+
+            // 旧快照已读素材时才提交确切补授，不能让旧清单混入新授权。
+            var restoredRight = new java.util.concurrent.atomic.AtomicReference<String>();
+            var old = whileSourceReadIsPaused("SELECT inventory_ref,image_uuid,asset_kind", reader -> reader.read(OWNER),
+                    () -> restoredRight.set(seedSiteRight(account, ORIGINAL, 1, at.minusSeconds(120), null)));
+            assertThat(old).isEqualTo(before);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> work.requireCurrent(old));
+            var restored = work.read(OWNER);
+            assertThat(restored.rows().siteLosses().get(0).affectedImages()).singleElement()
+                    .satisfies(item -> assertThat(item.loss()).isEqualTo(second));
+            assertThat(restored.rows().siteLosses().get(1)).isEqualTo(before.rows().siteLosses().get(1));
+            assertThat(rights.find(oldFirst.lossId())).contains(oldFirst);
+
+            // 后一次失权未落账时，不拿旧回执或旧截止冒充，也不返回空。
+            var laterLoss = at.minusSeconds(30);
+            jdbc.update("UPDATE marketing_publication_right SET revoked_at=?,revoked_by=? WHERE right_id=?",
+                    Timestamp.from(laterLoss), ADMIN, restoredRight.get());
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> work.read(OWNER));
+            var renewedEpisode = tx.execute(x -> rights.trackFromHistory(first, ORIGINAL.toString(), at).orElseThrow());
+            var latest = work.read(OWNER);
+            assertThat(latest.rows().siteLosses().get(0).affectedImages()).extracting(item -> item.loss())
+                    .containsExactly(renewedEpisode, second);
+            assertThat(renewedEpisode.lossId()).isNotEqualTo(oldFirst.lossId());
+            assertThat(renewedEpisode.deadline()).isEqualTo(laterLoss.plus(Duration.ofDays(3)));
+            assertThat(rights.find(oldFirst.lossId())).contains(oldFirst);
+            jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=?", account);
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> work.requireCurrent(latest));
+        }
+        assertThat(count("marketing_publication_right_loss")).isEqualTo(6);
+        assertThat(count("marketing_publication_delivery_attempt")).isEqualTo(5);
+        assertThat(count("marketing_handoff_material_cut")).isZero();
+        if (nativeDb) System.out.println("HANDOFF_SITE_LOSS_MYSQL_DEADLINE_AND_COVERAGE_OK");
+    }
+
+    private String seedSiteRight(long account, UUID image, long version, Instant approved, Instant revoked) {
+        String right = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,
+                   content_hash,image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref,approved_at,revoked_by,revoked_at)
+                VALUES (?,?,1,'isolated-site-content',1,?,?,?,?,'SALES_PROMOTION',?,'isolated-site-evidence',?,?,?)
+                """, right, account, HASH, image.toString(), version, HASH, ADMIN, Timestamp.from(approved),
+                revoked == null ? null : ADMIN, revoked == null ? null : Timestamp.from(revoked));
+        return right;
+    }
+
+    private void seedLossAttempt(String id, long actor, long account, String platform, String status, String target, Instant recorded) {
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_attempt(attempt_id,receipt_id,task_id,message_id,actor_user_id,
+                   department_id,account_id,binding_version,platform,plan_id,plan_version,snapshot_hash,content_id,
+                   content_revision,content_hash,status,attempt_version,lease_expires_at,external_id,recorded_at)
+                VALUES (?,?,?,'isolated-site-message',?,8,?,1,?,'isolated-site-plan',1,?,'isolated-site-content',1,?,?,3,?,?,?)
+                """, id, UUID.randomUUID().toString(), id, actor, account, platform, HASH, HASH, status,
+                Timestamp.from(recorded.plusSeconds(30)), target, Timestamp.from(recorded));
+    }
+
+    private void seedLossUse(String attempt, UUID image, long version, String right) {
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_use(attempt_id,image_uuid,image_version,image_hash,purpose,right_id)
+                VALUES (?,?,?,?,'SALES_PROMOTION',?)
+                """, attempt, image.toString(), version, HASH, right);
     }
 
     private <T> T whileSourceReadIsPaused(String sqlPrefix, Function<MarketingHandoffOpenWorkCut, T> read, Runnable write)

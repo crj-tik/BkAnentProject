@@ -1,5 +1,7 @@
 package com.bkanent.marketing.campaign;
 
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.IllegalTransactionStateException;
@@ -11,7 +13,10 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -22,6 +27,7 @@ import java.util.function.Function;
 @Repository
 public class PublicationRightsDispositionLedger {
     public static final String ON_SITE = "ON_SITE";
+    private static final int HANDOFF_LIMIT = 500;
     private static final Duration GRACE = Duration.ofDays(3);
     private static final String USE_COLUMNS = """
             a.attempt_id,a.receipt_id,a.actor_user_id,a.department_id,a.account_id,a.binding_version,a.platform,
@@ -127,6 +133,78 @@ public class PublicationRightsDispositionLedger {
                 actor, department, account, bindingVersion, platform, after, limit);
     }
 
+    /** 只在交接联合快照中复核已落账的站内失权，不发现新失权、不写处置，也不把 MQ 入队当成已展示。 */
+    public List<SiteHandoffTarget> readSiteHandoff(long publisher, long department, Instant asOf) {
+        if (publisher < 1 || department < 1 || asOf == null) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        if (!TransactionSynchronizationManager.isActualTransactionActive()
+                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
+                || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw handoffUnavailable();
+
+        var candidates = jdbc.query(LOSS_SELECT + """
+                WHERE a.actor_user_id=? AND a.department_id=? AND a.platform='ON_SITE'
+                  AND a.status='SUCCEEDED' AND l.status='PENDING' AND NOT EXISTS (SELECT 1
+                """ + NOT_PUBLISHED + """
+                ) ORDER BY a.account_id,a.attempt_id,u.image_uuid,l.loss_instant,l.loss_id LIMIT ?
+                """, (rs, row) -> readLoss(rs), publisher, department, HANDOFF_LIMIT + 1);
+        if (candidates.size() > HANDOFF_LIMIT) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var byUse = new LinkedHashMap<ExactUse, List<Loss>>();
+        candidates.forEach(loss -> byUse.computeIfAbsent(loss.use(), ignored -> new ArrayList<>()).add(loss));
+        var verifiedBindings = new HashSet<SiteBinding>();
+        var targets = new LinkedHashMap<String, List<SiteHandoffImage>>();
+        for (var entry : byUse.entrySet()) {
+            var use = entry.getKey();
+            var binding = new SiteBinding(use.accountId(), use.bindingVersion(), use.departmentId());
+            if (verifiedBindings.add(binding)) requireSiteBinding(binding);
+            if (!ON_SITE.equals(use.platform()) || use.externalId() == null || use.externalId().isBlank()) {
+                throw handoffUnavailable();
+            }
+            // 沿用真实处置对具体用权历史的判定；已恢复不能等定时器写回后才离开盘点。
+            var boundary = exactHistory(use, asOf, false).orElseThrow(PublicationRightsDispositionLedger::handoffUnavailable)
+                    .currentLoss();
+            if (boundary.isEmpty()) continue;
+            var current = entry.getValue().stream().filter(loss -> loss.lossInstant().equals(boundary.get().instant()))
+                    .findFirst().orElseGet(() -> readHandoffEpisode(use, boundary.get().instant()));
+            if (!current.status().active()) continue;
+            if (current.status() != Status.PENDING || !current.lossRightId().equals(boundary.get().rightId())
+                    || !current.deadline().isAfter(current.lossInstant())) throw handoffUnavailable();
+            // 到期不是办结。只保留原截止并标识是否到期，不改展示、不续期。
+            targets.computeIfAbsent(use.attemptId(), ignored -> new ArrayList<>()).add(new SiteHandoffImage(
+                    current, !asOf.isBefore(current.deadline())));
+        }
+        return targets.values().stream().map(images -> {
+            var use = images.get(0).loss().use();
+            return new SiteHandoffTarget(use.attemptId(), use.receiptId(), use.accountId(), use.externalId(),
+                    List.copyOf(images));
+        }).toList();
+    }
+
+    private Loss readHandoffEpisode(ExactUse use, Instant instant) {
+        // 后续失权还没落账，不能拿旧期限顶上，也不能把本来源当成没有未结。
+        return jdbc.query(LOSS_SELECT + "WHERE l.attempt_id=? AND l.image_uuid=? AND l.loss_instant=?",
+                (rs, row) -> readLoss(rs), use.attemptId(), use.imageUuid(), Timestamp.from(instant))
+                .stream().findFirst().orElseThrow(PublicationRightsDispositionLedger::handoffUnavailable);
+    }
+
+    private void requireSiteBinding(SiteBinding binding) {
+        boolean active = jdbc.query("""
+                SELECT ca.platform,ca.data_mode,ca.external_account_ref,ch.external_user_id
+                FROM marketing_campaign_account ca
+                JOIN marketing_department_channel ch ON ch.account_id=ca.id
+                WHERE ca.id=? AND ca.active=1 AND ch.active=1 AND ch.department_id=? AND ch.binding_version=?
+                """, rs -> rs.next() && ON_SITE.equals(rs.getString("platform")) && "REAL".equals(rs.getString("data_mode"))
+                        && rs.getString("external_account_ref") != null && !rs.getString("external_account_ref").isBlank()
+                        && rs.getString("external_account_ref").equals(rs.getString("external_user_id")),
+                binding.account(), binding.department(), binding.version());
+        // 旧渠道绑定不当作空清单，也不沿用过去的绑定授权。
+        if (!active) throw handoffUnavailable();
+    }
+
+    private static AuthzException handoffUnavailable() {
+        return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     /** Candidates only: revalidate each immediately before planning a durable notification. Restart each scan at "". */
     public List<Loss> listActiveAfter(String afterLossId, int limit) {
         requirePage(afterLossId, limit);
@@ -227,19 +305,25 @@ public class PublicationRightsDispositionLedger {
         if (!platforms.equals(List.of(use.platform()))) return Optional.empty();
         if (jdbc.query("SELECT account_id FROM marketing_department_channel WHERE account_id=? FOR UPDATE",
                 (rs, row) -> rs.getLong(1), use.accountId()).isEmpty()) return Optional.empty();
+        return exactHistory(use, observedAt, true);
+    }
+
+    private Optional<History> exactHistory(ExactUse use, Instant observedAt, boolean lock) {
         var matching = jdbc.query("""
                 SELECT right_id,content_id,content_hash,image_uuid,image_hash,purpose,approved_at,revoked_at
                 FROM marketing_publication_right
                 WHERE account_id=? AND binding_version=? AND content_id=? AND content_revision=? AND content_hash=?
-                  AND image_uuid=? AND image_version=? AND image_hash=? AND purpose=? FOR UPDATE
-                """, (rs, row) -> {
+                  AND image_uuid=? AND image_version=? AND image_hash=? AND purpose=?
+                """ + (lock ? " FOR UPDATE" : " LIMIT " + (HANDOFF_LIMIT + 1)), (rs, row) -> {
             // SQL can use the installed index/collation, but only byte-exact scope is evidence (legacy collation may fold case).
             if (!use.contentId().equals(rs.getString("content_id")) || !use.contentHash().equals(rs.getString("content_hash"))
                     || !use.imageUuid().equals(rs.getString("image_uuid")) || !use.imageHash().equals(rs.getString("image_hash"))
                     || !use.purpose().equals(rs.getString("purpose"))) return null;
             return new RightInterval(rs.getString("right_id"), instant(rs, "approved_at"), instant(rs, "revoked_at"));
         }, use.accountId(), use.bindingVersion(), use.contentId(), use.contentRevision(), use.contentHash(),
-                use.imageUuid(), use.imageVersion(), use.imageHash(), use.purpose()).stream().filter(Objects::nonNull).toList();
+                use.imageUuid(), use.imageVersion(), use.imageHash(), use.purpose());
+        if (!lock && matching.size() > HANDOFF_LIMIT) throw handoffUnavailable();
+        matching = matching.stream().filter(Objects::nonNull).toList();
         if (observedAt.isBefore(use.publishedAt()) || matching.stream().anyMatch(right -> !right.coherentAt(observedAt))) {
             return Optional.empty();
         }
@@ -324,6 +408,13 @@ public class PublicationRightsDispositionLedger {
                            long bindingVersion, String platform, String planId, long planVersion, String snapshotHash,
                            String contentId, long contentRevision, String contentHash, String imageUuid, long imageVersion,
                            String imageHash, String purpose, String originalRightId, String externalId, Instant publishedAt) { }
+
+    private record SiteBinding(long account, long version, long department) { }
+
+    public record SiteHandoffTarget(String attemptId, String receiptId, long accountId, String targetId,
+                                    List<SiteHandoffImage> affectedImages) { }
+
+    public record SiteHandoffImage(Loss loss, boolean due) { }
 
     public record LossEvidence(ExactUse use, Instant lossInstant) { }
 

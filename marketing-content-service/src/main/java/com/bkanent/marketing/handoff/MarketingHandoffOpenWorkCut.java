@@ -5,6 +5,8 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Target;
+import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger;
+import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.SiteHandoffTarget;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft;
@@ -23,17 +25,19 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** 全库素材与三个未结账源的内部只读切片，不是正式交接、签收或全部未结的证明。 */
+/** 全库素材与已接未结账源的内部只读切片，不是正式交接、签收或全部未结的证明。 */
 final class MarketingHandoffOpenWorkCut {
     private static final int DRAFT_LIMIT = 500;
     private final JdbcTemplate jdbc;
     private final MarketingHandoffScope gate;
+    private final PublicationRightsDispositionLedger losses;
     private final TransactionTemplate mysqlSnapshot;
     private final TransactionTemplate h2Snapshot;
     private final TransactionTemplate fresh;
 
     MarketingHandoffOpenWorkCut(JdbcTemplate jdbc, Clock clock) {
         this.jdbc = jdbc;
+        this.losses = new PublicationRightsDispositionLedger(jdbc);
         this.gate = new MarketingHandoffScope(new MarketingHandoffEvidenceLedger(jdbc, clock));
         var manager = new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource()));
         mysqlSnapshot = readOnly(manager, TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -87,7 +91,8 @@ final class MarketingHandoffOpenWorkCut {
         var targets = new HashSet<Target>();
         listings.forEach(row -> addTarget(targets, row.target()));
         cases.forEach(row -> addTarget(targets, row.target()));
-        return new Rows(materials, drafts, listings, cases);
+        var siteLosses = losses.readSiteHandoff(owner, department, asOf);
+        return new Rows(materials, drafts, listings, cases, siteLosses);
     }
 
     private static void addTarget(HashSet<Target> targets, Target target) {
@@ -110,12 +115,14 @@ final class MarketingHandoffOpenWorkCut {
     record Cut(EvidencePair pair, long department, Rows rows) { }
 
     record Rows(List<Entry> materials, List<HandoffDraft> drafts,
-                List<PublicationHandoffQueueLedger.Item> listings, List<PublicationHandoffCaseLedger.Item> cases) {
+                List<PublicationHandoffQueueLedger.Item> listings, List<PublicationHandoffCaseLedger.Item> cases,
+                List<SiteHandoffTarget> siteLosses) {
         Rows {
             materials = List.copyOf(materials);
             drafts = List.copyOf(drafts);
             listings = List.copyOf(listings);
             cases = List.copyOf(cases);
+            siteLosses = List.copyOf(siteLosses);
         }
     }
 }
