@@ -68,7 +68,7 @@ final class MarketingHandoffMaterialCut {
             var ref = scope.pair().assignment().key().ref();
             // 先读快照版本，再盘点；较早的读不能在新的快照之后借更高版本写入。
             var prior = latest(ref);
-            var items = source(scope);
+            var items = readSource(jdbc, scope.pair().subject().outgoing());
             var content = encode(items);
             var digest = digest(content);
             if (identical(prior, scope, items, digest)) {
@@ -142,7 +142,7 @@ final class MarketingHandoffMaterialCut {
         return exec(reads, () -> {
             var scope = gate.authorize(outgoing);
             var stored = load(scope, ref);
-            var current = source(scope);
+            var current = readSource(jdbc, scope.pair().subject().outgoing());
             var latest = latest(ref.assignment());
             if (latest == null) throw corrupt();
             var status = !latest.summary().ref().equals(ref) ? Recheck.SUPERSEDED
@@ -152,9 +152,9 @@ final class MarketingHandoffMaterialCut {
         });
     }
 
-    private List<Entry> source(Scope scope) {
+    static List<Entry> readSource(JdbcTemplate jdbc, long outgoing) {
         // 单次数据库一致读取得三类全量素材，超过安全上限时明确不出具快照，不截断当作完整。
-        var entries = MarketingOwnedMaterialInventory.read(jdbc, scope.pair().subject().outgoing(), null, LIMIT + 1);
+        var entries = MarketingOwnedMaterialInventory.read(jdbc, outgoing, null, LIMIT + 1);
         if (entries.size() > LIMIT) throw conflict();
         ensureOrder(entries);
         return entries;

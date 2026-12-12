@@ -55,6 +55,12 @@ fi
 if [[ "${BK_HANDOFF_CUT_OPEN_WORK_ONLY:-0}" == 1 ]]; then
     TEST_CASE=openWorkCutUsesOneSnapshotAndDoesNotHideNewerEvidence test_case "$@" > "$logs/native-open-work.log" 2>&1
     grep -Fx HANDOFF_OPEN_WORK_MYSQL_CONSISTENT_SNAPSHOT_OK "$logs/native-open-work.log"
+    grep -Fx HANDOFF_MATERIAL_OPEN_WORK_MYSQL_SAME_VERSION_OK "$logs/native-open-work.log"
+    exit 0
+fi
+if [[ "${BK_HANDOFF_CUT_MATERIAL_BOUND_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=openWorkCutDoesNotTruncateMaterialsAtTheInventoryLimit test_case "$@" > "$logs/native-material-bound.log" 2>&1
+    grep -Fx HANDOFF_MATERIAL_OPEN_WORK_MYSQL_LIMIT_OK "$logs/native-material-bound.log"
     exit 0
 fi
 TEST_CASE=frozenSourcesIncludeUnusedPrivateImagesAndNewUploadInvalidatesOnlyTheComparison test_case "$@" > "$logs/native-capture.log" 2>&1

@@ -125,3 +125,16 @@ BK_HANDOFF_CUT_OPEN_WORK_ONLY=1 bash scripts/verification/run-marketing-handoff-
 ```
 
 专用回环 MySQL 的成功标记为 `HANDOFF_OPEN_WORK_MYSQL_CONSISTENT_SNAPSHOT_OK`；常规 H2 同名测试不需要原生数据库。
+
+## 素材与三个未结账源同版盘点（2026-12-12）
+
+先在联合快照读取原作、衍生、外来私图，再由同一连接读交易稿、在售 MQ 和成交案例 MQ；不从以前的素材冻结页补数据。材料保留现行编辑头、发布版、共享范围和真实直接来源。包含未用未共享原图与外来私图；素材按签名公司下确切指派的原经办人读取，发布条目另受签名部门限制；不能把其他账号的素材算进来。盘点不共享、移交或改变任何权限。
+
+控制第一条素材 SQL 已返回后暂停，另一连接一次提交新私图、换稿、在售投递占用并使成交候选退出。原快照保持提交前的三类素材及三个工作账源；重读得到新私图、新稿、原投递消息键与回执。单独添加一张私图也使此前联合清单失效；跨部门不能复用，核验中撤岗不交付。有源不可读、作品矛盾或超 500 项拒出清单，不把缺失解释为空或截断。未持久化联合快照，无真实发送，未涵盖完整失权处置、逐项签收或正式交接。
+
+```bash
+BK_HANDOFF_CUT_OPEN_WORK_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh
+BK_HANDOFF_CUT_MATERIAL_BOUND_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh
+```
+
+原生回环 MySQL 两例成功标记：`HANDOFF_MATERIAL_OPEN_WORK_MYSQL_SAME_VERSION_OK`、`HANDOFF_MATERIAL_OPEN_WORK_MYSQL_LIMIT_OK`。

@@ -3635,3 +3635,11 @@
 **原因**：三个各自正确的查询也会混入不同提交版本。MySQL InnoDB 使用可重复读；H2 在同一级别下可能混入读取新表时的已提交变更，隔离验证改用可串行化。指派、部门及在岗不能借旧快照复验，完成读面后必须核对最新证据；复核并不拿锁、提交签收或授权后续写入。
 
 **位置**：`MarketingHandoffOpenWorkCut`、`MarketingHandoffMaterialCutTest#openWorkCutUsesOneSnapshotAndDoesNotHideNewerEvidence`；关联 LR-347/393/394/396/398、KI-384、营销 4.7。
+
+## LR-400 素材与未结工作同读版本，但不借素材旧页证明联合完整
+
+**结论**：沿用 LR-393 的三类本人素材账源、唯一作品检查和 500 项上限，在 LR-399 的事务内读取；原作、衍生、外来私图包括从未用过、从未共享者，保留版、范围及实际衍生来源。核对时仅素材变化也要拒用旧清单。任何一源不可读、素材冲突或超限，不返回部分清单。
+
+**原因**：已有素材冻结编号只证明旧素材截面，与之后读取的稿和投递状态可能不在同一提交版本。复用同一公司指派、签名部门和在岗证据不代表扩张素材共享范围，照旧只读本人素材，不拿他人的私图补齐，不制造新冻结编号或办理凭证。联合清单仍缺未结失权处置等来源及逐项签收。
+
+**位置**：`MarketingHandoffMaterialCut#readSource`、`MarketingHandoffOpenWorkCut`、`MarketingHandoffMaterialCutTest`；关联 LR-347/393/399、营销 4.7。

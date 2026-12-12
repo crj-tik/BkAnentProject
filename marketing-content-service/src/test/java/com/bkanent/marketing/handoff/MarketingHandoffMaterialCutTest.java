@@ -18,6 +18,7 @@ import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.State;
+import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Subject;
 import com.bkanent.marketing.handoff.MarketingHandoffIntegrity.Eligibility;
 import com.bkanent.marketing.handoff.MarketingHandoffMaterialCut.CutRef;
@@ -66,6 +67,8 @@ class MarketingHandoffMaterialCutTest {
     private static final UUID ORIGINAL = new UUID(0, 10);
     private static final UUID IMPORTED = new UUID(0, 20);
     private static final UUID LATER = new UUID(0, 21);
+    private static final UUID LATEST_PRIVATE = new UUID(0, 22);
+    private static final UUID UNUSED_ORIGINAL = new UUID(0, 23);
     private static final UUID DERIVED = new UUID(0, 30);
     private static final UUID FOREIGN = new UUID(0, 40);
     private static final UUID DERIVED_PARENT = new UUID(0, 45);
@@ -491,6 +494,8 @@ class MarketingHandoffMaterialCutTest {
     @Test
     void openWorkCutUsesOneSnapshotAndDoesNotHideNewerEvidence() throws Exception {
         seedPair();
+        seedAssets();
+        appendOriginal(OWNER, UNUSED_ORIGINAL, new UUID(3, 23));
         String draft = "mtd-" + new UUID(0, 171);
         String caseDraft = "mtd-" + new UUID(0, 172);
         String task = "isolated-handoff-joint-plan";
@@ -515,8 +520,15 @@ class MarketingHandoffMaterialCutTest {
                 """, task, ORIGINAL.toString(), HASH, HASH, OWNER, task, HASH);
         var dataSource = Objects.requireNonNull(jdbc.getDataSource());
         var normal = new MarketingHandoffOpenWorkCut(jdbc, CLOCK);
+        try (var wrongCompany = signed(ADMIN, COMPANY + 1, MarketingHandoffStation.ASSIGN, 8L)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> normal.read(OWNER));
+        }
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
             var before = normal.read(OWNER);
+            assertThat(before.rows().materials()).extracting(Entry::id).containsExactly(DERIVED, IMPORTED, ORIGINAL, UNUSED_ORIGINAL);
+            assertThat(before.rows().materials()).allMatch(item -> "OWNER".equals(item.scope())
+                    && item.organization() == null && item.published() == null);
+            assertThat(before.rows().materials().get(0).lineage().directSource()).isEqualTo(DERIVED_PARENT);
             assertThat(before.rows().drafts()).extracting(row -> row.draftId()).containsExactly(draft, caseDraft);
             assertThat(before.rows().listings()).singleElement()
                     .satisfies(row -> assertThat(row.state()).isEqualTo(State.WAITING_RECHECK));
@@ -534,10 +546,11 @@ class MarketingHandoffMaterialCutTest {
             assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> normal.read(OWNER));
             jdbc.update("UPDATE marketing_publication_plan_image_ref SET content_id='mwd-joint-fixture' WHERE task_id=?", task);
 
-            // 先读出旧稿，再由另一连接原子提交稿头和投递占用，同时使成交候选退出。
-            var old = whileDraftReadIsPaused(delayed -> delayed.read(OWNER), () -> {
+            // 先读旧素材，再由另一连接同时提交新私图、新稿和投递占用，旧快照不能混入新工作。
+            var old = whileSourceReadIsPaused("SELECT inventory_ref,image_uuid,asset_kind", delayed -> delayed.read(OWNER), () -> {
                 var write = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
                 write.executeWithoutResult(tx -> {
+                    privateImage(LATER, OWNER, 2);
                     seedTradeRevision(draft, OWNER, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
                     jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", draft);
                     jdbc.update("UPDATE marketing_department_channel SET active=0 WHERE account_id=7");
@@ -554,6 +567,10 @@ class MarketingHandoffMaterialCutTest {
             assertThat(old).isEqualTo(before);
             assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> normal.requireCurrent(old));
             var newer = normal.read(OWNER);
+            assertThat(newer.rows().materials()).extracting(Entry::id)
+                    .containsExactly(DERIVED, IMPORTED, LATER, ORIGINAL, UNUSED_ORIGINAL);
+            assertThat(newer.rows().materials()).allMatch(item -> "OWNER".equals(item.scope())
+                    && item.organization() == null && item.published() == null);
             assertThat(newer.rows().drafts().get(0).revision()).isEqualTo(2);
             assertThat(newer.rows().cases()).isEmpty();
             assertThat(newer.rows().listings()).singleElement().satisfies(row -> {
@@ -562,15 +579,24 @@ class MarketingHandoffMaterialCutTest {
                 assertThat(row.attempt().receiptId()).isEqualTo(receipt);
             });
 
-            // 撤岗写入在业务快照开始后提交；独立复核必须看到撤岗，不能交付旧读面。
-            var denied = whileDraftReadIsPaused(delayed -> assertThrows(AuthzException.class, () -> delayed.read(OWNER)).code(),
+            // 只改素材、不改未结状态，也不能继续用旧联合清单。
+            privateImage(LATEST_PRIVATE, OWNER, 3);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> normal.requireCurrent(newer));
+            assertThat(normal.read(OWNER).rows().listings()).isEqualTo(newer.rows().listings());
+
+            // 撤岗在业务快照开始后提交；独立复核不能交付旧读面。
+            var denied = whileSourceReadIsPaused("SELECT draft_id,revision,draft_state",
+                    delayed -> assertThrows(AuthzException.class, () -> delayed.read(OWNER)).code(),
                     () -> ledger.revoke(MarketingHandoffEvidenceLedger.canonicalKey(DUTY, COMPANY, RECEIVER), 1,
                             ON_DUTY, ADMIN, "isolated-joint-duty-revoked"));
             assertThat(denied).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT);
         }
         assertThat(count("marketing_publication_delivery_attempt")).isOne();
         assertThat(count("marketing_handoff_material_cut")).isZero();
-        if (nativeDb) System.out.println("HANDOFF_OPEN_WORK_MYSQL_CONSISTENT_SNAPSHOT_OK");
+        if (nativeDb) {
+            System.out.println("HANDOFF_OPEN_WORK_MYSQL_CONSISTENT_SNAPSHOT_OK");
+            System.out.println("HANDOFF_MATERIAL_OPEN_WORK_MYSQL_SAME_VERSION_OK");
+        }
     }
 
     @Test
@@ -581,10 +607,31 @@ class MarketingHandoffMaterialCutTest {
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
             var work = new MarketingHandoffOpenWorkCut(jdbc, CLOCK);
             assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> work.read(OWNER));
+            jdbc.execute("ALTER TABLE unavailable_case_final_approval RENAME TO marketing_case_final_approval");
+            jdbc.execute("ALTER TABLE marketing_private_image_import RENAME TO unavailable_private_image_import");
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> work.read(OWNER));
         }
     }
 
-    private <T> T whileDraftReadIsPaused(Function<MarketingHandoffOpenWorkCut, T> read, Runnable write)
+    @Test
+    void openWorkCutDoesNotTruncateMaterialsAtTheInventoryLimit() throws Exception {
+        seedPair();
+        original(ORIGINAL, OWNER);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            for (int i = 2; i <= 500; i++) appendOriginal(OWNER, new UUID(4, i), new UUID(5, i));
+            var work = new MarketingHandoffOpenWorkCut(jdbc, CLOCK);
+            var atLimit = work.read(OWNER);
+            assertThat(atLimit.rows().materials()).hasSize(500);
+            work.requireCurrent(atLimit);
+            appendOriginal(OWNER, new UUID(4, 501), new UUID(5, 501));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> work.read(OWNER));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> work.requireCurrent(atLimit));
+        }
+        assertThat(count("marketing_handoff_material_cut")).isZero();
+        if (nativeDb) System.out.println("HANDOFF_MATERIAL_OPEN_WORK_MYSQL_LIMIT_OK");
+    }
+
+    private <T> T whileSourceReadIsPaused(String sqlPrefix, Function<MarketingHandoffOpenWorkCut, T> read, Runnable write)
             throws Exception {
         var readStarted = new CountDownLatch(1);
         var proceed = new CountDownLatch(1);
@@ -592,7 +639,7 @@ class MarketingHandoffMaterialCutTest {
             @Override
             public <R> List<R> query(String sql, RowMapper<R> mapper, Object... args) {
                 var rows = super.query(sql, mapper, args);
-                if (sql.startsWith("SELECT draft_id,revision,draft_state")) {
+                if (sql.startsWith(sqlPrefix)) {
                     readStarted.countDown();
                     try {
                         if (!proceed.await(15, TimeUnit.SECONDS)) throw new IllegalStateException("等待并发验收超时");
@@ -627,7 +674,6 @@ class MarketingHandoffMaterialCutTest {
         var decision = new UUID(0, 178).toString();
         var right = new UUID(0, 179).toString();
         var imageRight = new UUID(0, 180).toString();
-        original(ORIGINAL, OWNER);
         jdbc.update("""
                 INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
                 VALUES (7,8,'isolated-joint-channel','isolated-joint-endpoint',?)
@@ -698,8 +744,12 @@ class MarketingHandoffMaterialCutTest {
     private void original(UUID image, long owner) {
         var batch = new UUID(1, owner).toString();
         jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id) VALUES (?,?)", batch, owner);
+        appendOriginal(owner, image, new UUID(2, owner));
+    }
+
+    private void appendOriginal(long owner, UUID image, UUID item) {
         jdbc.update("INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)"
-                + " VALUES (?,?,?,1,?)", batch, new UUID(2, owner).toString(), image.toString(), HASH);
+                + " VALUES (?,?,?,1,?)", new UUID(1, owner).toString(), item.toString(), image.toString(), HASH);
     }
 
     private void privateImage(UUID image, long owner, int slot) {

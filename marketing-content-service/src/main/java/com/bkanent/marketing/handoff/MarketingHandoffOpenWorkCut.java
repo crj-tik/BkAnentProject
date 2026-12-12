@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Target;
+import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.EvidencePair;
@@ -22,7 +23,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** 三个未结账源的内部只读切片，不是正式交接、签收或整库完整性证明。 */
+/** 全库素材与三个未结账源的内部只读切片，不是正式交接、签收或全部未结的证明。 */
 final class MarketingHandoffOpenWorkCut {
     private static final int DRAFT_LIMIT = 500;
     private final JdbcTemplate jdbc;
@@ -44,7 +45,8 @@ final class MarketingHandoffOpenWorkCut {
         try {
             long department = MarketingHandoffScope.department();
             var authorized = Objects.requireNonNull(fresh.execute(tx -> new Authorized(gate.authorize(outgoing), snapshot())));
-            var rows = Objects.requireNonNull(authorized.snapshot().execute(tx -> readSources(outgoing, department)));
+            long owner = authorized.scope().pair().subject().outgoing();
+            var rows = Objects.requireNonNull(authorized.snapshot().execute(tx -> readSources(owner, department)));
             // 业务快照结束后用独立事务读最新证据，不让旧快照掩盖改派或撤岗。
             fresh.executeWithoutResult(tx -> gate.recheck(authorized.scope()));
             if (department != MarketingHandoffScope.department()) throw conflict();
@@ -59,7 +61,7 @@ final class MarketingHandoffOpenWorkCut {
         if (previous.department != MarketingHandoffScope.department()) {
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         }
-        // 旧稿、待办过期或已占用均须基于新盘点处理，不允许将旧清单当作当前证据。
+        // 素材、稿版、期限或投递状态变动，均不能复用旧清单。
         if (!previous.equals(read(previous.pair.subject().outgoing()))) throw conflict();
     }
 
@@ -77,13 +79,15 @@ final class MarketingHandoffOpenWorkCut {
     private Rows readSources(long owner, long department) {
         var asOf = Objects.requireNonNull(jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", Timestamp.class)).toInstant();
         // 同一连接和事务快照读取全部账源，原期限也按同一个数据库时点分类。
+        // 直接读素材账源，不拼已冻结的素材页，也不借用旧的素材快照号。
+        var materials = MarketingHandoffMaterialCut.readSource(jdbc, owner);
         var drafts = TradeMarketingDraftRecoveryService.readHandoffDrafts(jdbc, owner, DRAFT_LIMIT);
         var listings = PublicationHandoffQueueLedger.read(jdbc, owner, department, asOf, asOf);
         var cases = PublicationHandoffCaseLedger.read(jdbc, owner, department, asOf);
         var targets = new HashSet<Target>();
         listings.forEach(row -> addTarget(targets, row.target()));
         cases.forEach(row -> addTarget(targets, row.target()));
-        return new Rows(drafts, listings, cases);
+        return new Rows(materials, drafts, listings, cases);
     }
 
     private static void addTarget(HashSet<Target> targets, Target target) {
@@ -105,9 +109,10 @@ final class MarketingHandoffOpenWorkCut {
 
     record Cut(EvidencePair pair, long department, Rows rows) { }
 
-    record Rows(List<HandoffDraft> drafts, List<PublicationHandoffQueueLedger.Item> listings,
-                List<PublicationHandoffCaseLedger.Item> cases) {
+    record Rows(List<Entry> materials, List<HandoffDraft> drafts,
+                List<PublicationHandoffQueueLedger.Item> listings, List<PublicationHandoffCaseLedger.Item> cases) {
         Rows {
+            materials = List.copyOf(materials);
             drafts = List.copyOf(drafts);
             listings = List.copyOf(listings);
             cases = List.copyOf(cases);
