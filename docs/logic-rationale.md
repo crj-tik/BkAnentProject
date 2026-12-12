@@ -3715,3 +3715,11 @@
 **根因**：允许某人承担交接不等于允许其读取原资料或操作每件事项。未来准入须以接手人本人签名绑定确切清单、事项摘要及指派版本，由领域权威逐项核对当前权限；持久回执只留必要引用。资料访问、实质处置、期限和办结仍另行校验。未接该权限源时不写正式回执。
 
 **位置**：`MarketingHandoffIdentityQueryTest#assignmentAndDutyIdentityDoNotGrantReceiverAcceptance`、`MarketingHandoffMaterialCutTest#minimalSignedHandoffUsesRealArchiveAndRealDeadlinesButPartialCoverageBlocksClosure`、LR-347/408、KI-386、营销 4.7。
+
+## LR-410 私图交接签收许可不授予原图访问或实际处置
+
+**结论**：仅针对联合归档里的一项私有导入，专项发起人签名登记一份限时许可。指定在岗经纪人再以独立操作、原请求签名、同公司部门和经纪映射签收。以当前的指派、在岗、归档和原素材票据摘要为准，旧版和撤回不复活。同一许可同键只留一份回执，不接办结。
+
+**根因**：指派只回答谁来接；同公司或旧管理员身份不能发权。签收只回答某人收到了哪一版事项，不应把取图、共享、发布、处置或转移绑定到同一动作。受管记录只留确切引用、摘要及操作事实，不复制图片、账号或私人上下文。隔离验收以独立签名操作与真实许可表联验；没有网关映射、现网角色授予或正式提交入口。
+
+**位置**：`MarketingHandoffPrivateReceipt`、`MarketingHandoffJointArchive#verifyPrivateReceiptItem`、受管迁移 2100、LR-347/408/409、KI-386、营销 4.7。

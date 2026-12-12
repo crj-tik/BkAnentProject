@@ -95,6 +95,25 @@ if [[ "${BK_HANDOFF_CUT_LISTING_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then
     grep -Fx HANDOFF_LISTING_QUEUE_LOSS_MYSQL_ORIGINAL_POSITION_OK "$logs/native-listing-queue-loss.log"
     exit 0
 fi
+if [[ "${BK_HANDOFF_CUT_PRIVATE_RECEIPT_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=signedPrivateReceiptUsesExplicitPermitNeverImageAccessAndSurvivesReplay test_case "$@" \
+        > "$logs/native-private-receipt.log" 2>&1
+    grep -Fx HANDOFF_PRIVATE_RECEIPT_REAL_LEDGER_OK "$logs/native-private-receipt.log"
+    # 冷启核对受管原回执和私图归属，不重写、不尝试恢复已撤回权限。
+    receipt_sql="SELECT permit_ref,assignment_ref,department_id,cut_version,assignment_version,duty_version,receiver_id,
+        image_ref,item_digest,request_key,receipt_ref,received_at,revoked_at
+        FROM marketing_handoff_private_receipt WHERE receipt_ref IS NOT NULL ORDER BY permit_ref"
+    source_sql="SELECT image_uuid,owner_user_id,content_hash FROM marketing_private_image_import ORDER BY image_uuid"
+    receipt="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
+    sources="$(sale_mysql_root bk_marketing -e "$source_sql")"
+    [[ -n "$receipt" && "$(printf '%s\n' "$receipt" | wc -l)" == 1 && -n "$sources" ]]
+    restart_sale_mysql > "$logs/restart.log"
+    cat "$logs/restart.log"
+    [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$receipt" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "$source_sql")" == "$sources" ]]
+    echo HANDOFF_PRIVATE_RECEIPT_MYSQL_COLD_OK
+    exit 0
+fi
 if [[ "${BK_HANDOFF_CUT_MINIMAL_REHEARSAL_ONLY:-0}" == 1 ]]; then
     # 临时签收表只在隔离验收建立，不列入生产迁移。
     sale_mysql_root bk_marketing <<'SQL'

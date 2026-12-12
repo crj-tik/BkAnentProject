@@ -20,6 +20,8 @@ public final class EffectivePermissionService {
             "marketing.campaign.publish.manage", "marketing.campaign.channel.bind", "marketing.campaign.rights.review",
             com.bkanent.common.authz.MarketingHandoffOperations.ASSIGN,
             com.bkanent.common.authz.MarketingHandoffOperations.VERIFY_DUTY,
+            com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT,
+            com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_PRIVATE_RECEIPT,
             SigningBrokerPair.INVITE, SigningBrokerPair.RECEIVE, ListingSigningBuyerRequest.OPERATION,
             ListingSigningSellerRequest.OPERATION, SigningRegistrationQualification.OPERATION,
             SigningRegistrationQualification.REGISTER, SigningRegistrationQualification.PREPARE_CORRECTION,

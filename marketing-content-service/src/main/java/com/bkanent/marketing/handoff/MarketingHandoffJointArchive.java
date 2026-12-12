@@ -146,6 +146,26 @@ final class MarketingHandoffJointArchive {
                 outgoing, true, false, at, until, items);
     }
 
+    // 仅内部签收事务可核对私有导入条目。绝不返回清单、完整性证明或原图。
+    String verifyPrivateReceiptItem(Ref ref, EvidencePair pair, UUID image) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw unavailable();
+        }
+        var head = latest(ref.assignment(), ref.department());
+        if (head == null || !head.snapshot().ref().equals(ref) || !head.pair().equals(pair)) throw conflict();
+        var candidates = head.snapshot().payload().materials().stream()
+                .filter(entry -> entry.ref().equals("EXTERNAL_UPLOAD:" + image)).toList();
+        if (candidates.size() != 1) throw conflict();
+        var item = candidates.get(0);
+        var currentHash = jdbc.query("""
+                SELECT content_hash FROM marketing_private_image_import
+                WHERE image_uuid=? AND owner_user_id=? FOR UPDATE
+                """, (rs, n) -> rs.getString(1), image.toString(), pair.subject().outgoing())
+                .stream().findFirst().orElseThrow(MarketingHandoffJointArchive::conflict);
+        if (!item.head().hash().equals(currentHash)) throw conflict();
+        return digest(encode(item, 4096));
+    }
+
     private Stored load(Scope scope, Ref ref) {
         if (ref == null || ref.assignment() == null || ref.version() < 1 || ref.department() < 1) {
             throw failure(AuthzErrorCode.INVALID_ARGUMENT);

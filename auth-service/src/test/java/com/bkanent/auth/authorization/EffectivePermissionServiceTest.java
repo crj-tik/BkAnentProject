@@ -76,6 +76,27 @@ class EffectivePermissionServiceTest {
     }
 
     @Test
+    void privateReceiptAuthorizationAndAcceptanceAreIndependentExplicitOperations() {
+        String authorize = com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT;
+        String accept = com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_PRIVATE_RECEIPT;
+        var registered = List.of(authorize, accept).stream().map(code ->
+                new AuthorizationFacts.Permission(code, "marketing", code.substring("marketing.".length()), true, 1)).toList();
+        // 旧管理员展开权限也不能同时拿到发起或接手资格。
+        var noRoles = service.calculate(new AuthorizationFacts(user(true), registered, List.of()), now);
+        assertFalse(noRoles.hasPermission(authorize, now));
+        assertFalse(noRoles.hasPermission(accept, now));
+        var authorizer = service.calculate(new AuthorizationFacts(user(true), registered,
+                List.of(grant(1, true, false, true, null, null, Set.of(authorize)))), now);
+        assertTrue(authorizer.hasPermission(authorize, now));
+        assertFalse(authorizer.hasPermission(accept, now));
+        var recipient = service.calculate(new AuthorizationFacts(user(false), registered,
+                List.of(grant(2, true, false, true, null, now.plusSeconds(1), Set.of(accept)))), now);
+        assertFalse(recipient.hasPermission(authorize, now));
+        assertTrue(recipient.hasPermission(accept, now));
+        assertFalse(recipient.hasPermission(accept, now.plusSeconds(1)));
+    }
+
+    @Test
     void signingCollaborationNeverUsesImplicitAdminExpansionOrSiblingOperation() {
         String invite = com.bkanent.common.authz.SigningBrokerPair.INVITE;
         String receive = com.bkanent.common.authz.SigningBrokerPair.RECEIVE;

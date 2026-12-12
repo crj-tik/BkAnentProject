@@ -5,5 +5,8 @@ public final class MarketingHandoffOperations {
     public static final String ASSIGN = "marketing.handoff.assignment.record";
     public static final String VERIFY_DUTY = "marketing.handoff.duty.verify";
 
+    public static final String AUTHORIZE_PRIVATE_RECEIPT = "marketing.handoff.private-receipt.authorize";
+    public static final String ACCEPT_PRIVATE_RECEIPT = "marketing.handoff.private-receipt.accept";
+
     private MarketingHandoffOperations() { }
 }

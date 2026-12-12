@@ -133,7 +133,7 @@ class MarketingHandoffMaterialCutTest {
                     "20261209_marketing_root_derivative_publication.sql", "20261209_marketing_root_derivative_edit.sql",
                     "20261211_marketing_handoff_evidence.sql", "20261212_marketing_private_image_import.sql",
                     "20261212_marketing_handoff_material_cut.sql", "20261212_marketing_handoff_joint_cut.sql",
-                    "20261209_marketing_trade_draft.sql",
+                    "20261212_marketing_handoff_private_receipt.sql", "20261209_marketing_trade_draft.sql",
                     "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql",
                     "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql",
                     "20261209_marketing_trade_image_finding.sql", "20261210_marketing_trade_image_internal_confirmation.sql",
@@ -894,6 +894,124 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    void signedPrivateReceiptUsesExplicitPermitNeverImageAccessAndSurvivesReplay() throws Exception {
+        var realClock = Clock.systemUTC();
+        var at = realClock.instant().truncatedTo(ChronoUnit.SECONDS);
+        var current = new MarketingHandoffEvidenceLedger(jdbc, realClock);
+        current.recordCanonical(ASSIGNMENT, 0, ASSIGNED, ADMIN, "isolated-private-receipt", at.minusSeconds(30), at.plusSeconds(300));
+        current.recordCanonical(DUTY, 0, ON_DUTY, ADMIN, "isolated-private-duty", at.minusSeconds(30), at.plusSeconds(300));
+        privateImage(IMPORTED, OWNER, 1);
+        var archive = new MarketingHandoffJointArchive(jdbc, realClock);
+        MarketingHandoffPrivateReceipt.Target target;
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            var cut = archive.capture(OWNER).ref();
+            var checked = archive.reviewEvidence(OWNER, cut);
+            var item = checked.frozen().items().get(0);
+            assertThat(item.ref()).isEqualTo("EXTERNAL_UPLOAD:" + IMPORTED);
+            target = new MarketingHandoffPrivateReceipt.Target(cut, 1, 1, RECEIVER, IMPORTED, item.version());
+        }
+        var service = new MarketingHandoffPrivateReceipt(jdbc, realClock);
+        var permit = UUID.randomUUID();
+        var authorize = new MarketingHandoffPrivateReceipt.Intent(MarketingHandoffPrivateReceipt.Action.AUTHORIZE,
+                permit, target, at.plusSeconds(180).getEpochSecond(), null);
+        var accept = receiptIntent(MarketingHandoffPrivateReceipt.Action.ACCEPT, permit, target, "isolated-receive-one");
+        var revoke = receiptIntent(MarketingHandoffPrivateReceipt.Action.REVOKE, permit, target, null);
+        String authz = com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT;
+        String receive = com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_PRIVATE_RECEIPT;
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receive, 8, accept,
+                b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(ADMIN, MarketingHandoffStation.ASSIGN,
+                8, authorize, b -> { service.authorize(authorize, b, AuthzCanonicalHash.credentialDigest(TOKEN)); return null; }));
+        signedReceipt(ADMIN, authz, 8, authorize, b -> {
+            service.authorize(authorize, b, AuthzCanonicalHash.credentialDigest(TOKEN));
+            return null;
+        });
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, "marketing.draft.write.own", 8, accept,
+                b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(ADMIN, receive, 8, accept,
+                b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receive, 9, accept,
+                b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
+        var changed = receiptIntent(MarketingHandoffPrivateReceipt.Action.ACCEPT, permit, target, "different-key");
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receive, 8, accept,
+                b -> service.accept(changed, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
+        assertThat(jdbc.queryForObject("SELECT COUNT(receipt_ref) FROM marketing_handoff_private_receipt", Integer.class)).isZero();
+        MarketingHandoffPrivateReceipt.Receipt receipt;
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var ready = new CountDownLatch(2);
+            java.util.concurrent.Callable<MarketingHandoffPrivateReceipt.Receipt> sameRequest = () -> {
+                ready.countDown();
+                if (!ready.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("等待并发签收超时");
+                return signedReceipt(RECEIVER, receive, 8, accept,
+                        b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN)));
+            };
+            var first = pool.submit(sameRequest);
+            var replay = pool.submit(sameRequest);
+            receipt = first.get(15, TimeUnit.SECONDS);
+            assertThat(replay.get(15, TimeUnit.SECONDS)).isEqualTo(receipt);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> signedReceipt(RECEIVER, receive, 8, changed,
+                b -> service.accept(changed, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
+        var library = new com.bkanent.marketing.draft.DraftImageLibraryService(jdbc);
+        try (var ignored = signed(RECEIVER, COMPANY, "marketing.draft.write.own", 8L)) {
+            assertThat(library.importedHead(IMPORTED)).isNull();
+        }
+        try (var ignored = signed(OWNER, COMPANY, "marketing.draft.write.own", 8L)) {
+            assertThat(library.importedHead(IMPORTED)).isNotNull();
+        }
+        // 错图摘要或新版盘点不可沿用旧回执。先复验图源漂移，再还原隔离夹具测试撤权。
+        jdbc.update("UPDATE marketing_private_image_import SET content_hash=? WHERE image_uuid=?", NEW_HASH, IMPORTED.toString());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> signedReceipt(RECEIVER, receive, 8, accept,
+                b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
+        jdbc.update("UPDATE marketing_private_image_import SET content_hash=? WHERE image_uuid=?", HASH, IMPORTED.toString());
+        signedReceipt(ADMIN, authz, 8, revoke, b -> { service.revoke(revoke, b, AuthzCanonicalHash.credentialDigest(TOKEN)); return null; });
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receive, 8, accept,
+                b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
+        // 撤岗独立拒绝新版本的签收；原正式回执依然可作为历史证据盘查。
+        privateImage(LATER, OWNER, 2);
+        MarketingHandoffPrivateReceipt.Target nextTarget;
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            var next = archive.capture(OWNER).ref();
+            assertThat(next.version()).isEqualTo(2);
+            nextTarget = new MarketingHandoffPrivateReceipt.Target(next, 1, 1, RECEIVER, IMPORTED, target.itemDigest());
+        }
+        var nextPermit = UUID.randomUUID();
+        var nextAuthorization = new MarketingHandoffPrivateReceipt.Intent(MarketingHandoffPrivateReceipt.Action.AUTHORIZE,
+                nextPermit, nextTarget, authorize.expiry(), null);
+        signedReceipt(ADMIN, authz, 8, nextAuthorization, b -> {
+            service.authorize(nextAuthorization, b, AuthzCanonicalHash.credentialDigest(TOKEN));
+            return null;
+        });
+        current.revoke(MarketingHandoffEvidenceLedger.canonicalKey(DUTY, COMPANY, RECEIVER), 1L, ON_DUTY,
+                ADMIN, "isolated-private-duty-revoked");
+        var nextAccept = receiptIntent(MarketingHandoffPrivateReceipt.Action.ACCEPT, nextPermit, nextTarget, "isolated-next");
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receive, 8, nextAccept,
+                b -> service.accept(nextAccept, b, AuthzCanonicalHash.credentialDigest(TOKEN))));
+        assertThat(jdbc.queryForObject("SELECT receipt_ref FROM marketing_handoff_private_receipt WHERE received_at IS NOT NULL",
+                String.class)).isEqualTo(receipt.ref().toString());
+        assertThat(count("marketing_draft_image_share")).isZero();
+        assertThat(count("marketing_draft_image_publication")).isZero();
+        if (nativeDb) System.out.println("HANDOFF_PRIVATE_RECEIPT_REAL_LEDGER_OK");
+    }
+
+    private static MarketingHandoffPrivateReceipt.Intent receiptIntent(MarketingHandoffPrivateReceipt.Action action,
+            UUID permit, MarketingHandoffPrivateReceipt.Target target, String key) {
+        return new MarketingHandoffPrivateReceipt.Intent(action, permit, target, 0L, key);
+    }
+
+    private <T> T signedReceipt(long user, String operation, long department, MarketingHandoffPrivateReceipt.Intent intent,
+            Function<RequestBinding, T> call) {
+        var bindingRef = new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var ignored = signed(user, COMPANY, operation, department, intent.body(), MarketingHandoffPrivateReceipt.PATH,
+                bindingRef::set)) {
+            return call.apply(bindingRef.get());
+        }
+    }
+
+    @Test
     void minimalSignedHandoffUsesRealArchiveAndRealDeadlinesButPartialCoverageBlocksClosure() throws Exception {
         var actualClock = Clock.systemUTC();
         var at = actualClock.instant().truncatedTo(ChronoUnit.MICROS);
@@ -1413,6 +1531,11 @@ class MarketingHandoffMaterialCutTest {
     }
 
     private AuthzRequestScope.Scope signed(long user, long company, String permission, Long department, byte[] body) {
+        return signed(user, company, permission, department, body, "/internal-synthetic/material-cut", ignored -> { });
+    }
+
+    private AuthzRequestScope.Scope signed(long user, long company, String permission, Long department, byte[] body,
+            String path, java.util.function.Consumer<RequestBinding> capture) {
         Instant now = Instant.now();
         long epoch = now.getEpochSecond();
         var identities = new java.util.HashMap<String, Long>();
@@ -1424,7 +1547,6 @@ class MarketingHandoffMaterialCutTest {
         byte[] random = new byte[32];
         new SecureRandom().nextBytes(random);
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
-        String path = "/internal-synthetic/material-cut";
         String actor = Long.toString(user);
         var binding = new RequestBinding("gateway", AUDIENCE, "POST", path, path, List.of(), UUID.randomUUID().toString(),
                 null, null, digest, digest, nonce, epoch, epoch + 60);
@@ -1436,6 +1558,7 @@ class MarketingHandoffMaterialCutTest {
                 epoch, epoch + 60, epoch + 300, identities, AuthzContract.ALGORITHM, KEY, null), auth.getPrivate());
         var fresh = AuthzSignature.sign(new AuthzFreshness(actor, 1, 0, AuthorizationStatus.ACTIVE, hash, epoch, epoch + 30,
                 nonce, AuthzContract.ALGORITHM, KEY, null), auth.getPrivate());
+        capture.accept(binding);
         return AuthzRequestScope.verifyAndOpen(new AuthzResponse(snapshot, context, fresh), binding, TOKEN,
                 AUDIENCE, "POST", path, null, body, Map.of(KEY, auth.getPublic()), now);
     }
