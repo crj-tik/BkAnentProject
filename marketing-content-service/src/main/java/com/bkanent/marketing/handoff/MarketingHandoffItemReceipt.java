@@ -247,7 +247,7 @@ final class MarketingHandoffItemReceipt {
     enum Action { AUTHORIZE, ACCEPT, REVOKE }
 
     enum Kind {
-        PRIVATE_IMAGE, TRADE_DRAFT, SITE_LOSS;
+        PRIVATE_IMAGE, TRADE_DRAFT, SITE_LOSS, LISTING_MQ;
 
         private String table() {
             return this == PRIVATE_IMAGE ? "marketing_handoff_private_receipt" : "marketing_handoff_work_receipt";

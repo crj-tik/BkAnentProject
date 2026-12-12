@@ -20,8 +20,7 @@ final class MarketingHandoffReviewItems {
         payload.materials().forEach(row -> items.add(new Item(Kind.MATERIAL, row.ref(), digest.apply(row))));
         // 待审与同修订稿同算一项；摘要包含原审核回执，不拆成另一份事项。
         payload.tradeDrafts().forEach(row -> work(items, "TRADE_DRAFT:" + row.draftId(), row, digest));
-        payload.listingWork().forEach(row -> work(items, "LISTING_MQ:" + row.target().accountId() + ":"
-                + row.target().contentId(), row, digest));
+        payload.listingWork().forEach(row -> work(items, listingReference(row), row, digest));
         payload.caseWork().forEach(row -> work(items, "CASE_MQ:" + row.target().accountId() + ":"
                 + row.target().contentId(), row, digest));
         // 站内截止按原失权事件绑定；同发布目标的不同失权事件必须各自可核对。
@@ -36,6 +35,12 @@ final class MarketingHandoffReviewItems {
             if (!keys.add(new ItemKey(item.kind(), item.ref()))) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
         return List.copyOf(items);
+    }
+
+    static String listingReference(com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Item row) {
+        // 有尝试后用原消息键，保留原计划和结果状态在摘要中，不签候选号或重算消息键。
+        return row.attempt() == null ? "LISTING_MQ_PENDING:" + row.target().accountId() + ":" + row.target().contentId()
+                : "LISTING_MQ:" + row.attempt().messageKey();
     }
 
     private static void work(List<Item> items, String reference, Object row, Function<Object, String> digest) {

@@ -144,6 +144,9 @@ final class MarketingHandoffJointArchive {
                 .forEach(item -> supported.add("TRADE_DRAFT:" + item.draftId()));
         snapshot.payload().siteLoss().forEach(target -> target.affectedImages()
                 .forEach(image -> supported.add("SITE_LOSS:" + image.loss())));
+        snapshot.payload().listingWork().stream().filter(row ->
+                        PublicationHandoffQueueLedger.matchesCurrentReceiptAttempt(jdbc, outgoing, snapshot.ref().department(), row))
+                .forEach(row -> supported.add(MarketingHandoffReviewItems.listingReference(row)));
         return new ReviewEvidence(matched.stored().pair(), frozen, rechecked, Set.copyOf(supported));
     }
 
@@ -202,6 +205,14 @@ final class MarketingHandoffJointArchive {
                     .readPendingReceiptDraft(jdbc, pair.subject().outgoing(), subject).orElseThrow(MarketingHandoffJointArchive::conflict);
             if (frozen.size() != 1 || !frozen.get(0).equals(current)) throw conflict();
             return digest(encode(current, MAX_BYTES));
+        }
+        if (kind == MarketingHandoffItemReceipt.Kind.LISTING_MQ) {
+            var frozen = payload.listingWork().stream().filter(PublicationHandoffQueueLedger::canAcknowledgeAttempt)
+                    .filter(row -> subject.equals(row.attempt().messageKey())).toList();
+            if (frozen.size() != 1) throw conflict();
+            var attempt = PublicationHandoffQueueLedger.lockReceiptAttempt(jdbc, pair.subject().outgoing(),
+                    ref.department(), frozen.get(0)).orElseThrow(MarketingHandoffJointArchive::conflict);
+            return digest(encode(attempt, MAX_BYTES));
         }
         if (kind != MarketingHandoffItemReceipt.Kind.SITE_LOSS) throw conflict();
         var frozen = siteReferences(payload.siteLoss(), subject);

@@ -23,7 +23,9 @@ import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.CallerProof;
 import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffListingQueueLossLedger;
+import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.State;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Target;
 import com.bkanent.marketing.campaign.PublicationHandoffSingleQueueLossLedger.Item;
@@ -153,6 +155,10 @@ class MarketingHandoffMaterialCutTest {
                 migrations.addScript(new FileSystemResource(Files.isRegularFile(path) ? path : Path.of("..").resolve(path)));
             }
             migrations.execute(h2);
+            // H2 的 ALTER 语法不同；受管迁移和原行保持另在原生 MySQL 联验。
+            jdbc.execute("ALTER TABLE marketing_handoff_work_receipt DROP CONSTRAINT ck_mhwr_kind");
+            jdbc.execute("ALTER TABLE marketing_handoff_work_receipt ADD CONSTRAINT ck_mhwr_receipt_kind_v2 "
+                    + "CHECK (item_kind IN ('TRADE_DRAFT','SITE_LOSS','LISTING_MQ'))");
             data = h2;
         }
         jdbc = new JdbcTemplate(data);
@@ -506,6 +512,171 @@ class MarketingHandoffMaterialCutTest {
             assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> work.read(OWNER));
         }
         if (nativeDb) System.out.println("HANDOFF_QUEUE_WORK_MYSQL_PROJECTION_OK");
+    }
+
+    @Test
+    void listingAttemptReceiptsRequireCurrentOriginalAttemptAndNeverGrantSend() throws Exception {
+        var clock = Clock.systemUTC();
+        var current = new MarketingHandoffEvidenceLedger(jdbc, clock);
+        if (!nativeDb) seedCurrentPrivatePair(clock);
+        var pair = current.findCanonicalPair(COMPANY, OWNER).orElseThrow();
+        var until = current.latest(pair.duty().key()).orElseThrow().until().minusSeconds(10);
+        assertThat(until).isAfter(clock.instant());
+        var archive = new MarketingHandoffJointArchive(jdbc, clock);
+        var receipts = new MarketingHandoffItemReceipt(jdbc, clock);
+        var source = new DepartmentPublicationDeliveryLedger(jdbc);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        var id = "listing-receipt-original";
+        var alt = "listing-receipt-alternate";
+        var targetContent = "mwd-listing-receipt";
+        var waitingExpires = clock.instant().plusSeconds(600).toEpochMilli();
+        seedListingReceiptPlan(id, targetContent, waitingExpires);
+        seedListingReceiptPlan(alt, targetContent, waitingExpires);
+        var pending = privateCut(archive);
+        var pendingItem = pending.frozen().items().stream().filter(item -> item.ref().startsWith("LISTING_MQ_PENDING:"))
+                .findFirst().orElseThrow();
+        assertThat(pending.supportedReceiptRefs()).doesNotContain(pendingItem.ref());
+        var noAttempt = listingReceiptTarget(pending, UUID.randomUUID().toString(), pendingItem.version());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> authorizeListingReceipt(receipts, noAttempt, until, "only-a-plan"));
+        jdbc.update("UPDATE marketing_publication_workflow SET expires_ms=1 WHERE task_id IN (?,?)", id, alt);
+        assertThat(privateCut(archive).frozen().items()).noneMatch(item -> item.ref().startsWith("LISTING_MQ_PENDING:"));
+        jdbc.update("UPDATE marketing_publication_workflow SET expires_ms=? WHERE task_id IN (?,?)", waitingExpires, id, alt);
+
+        var original = new DepartmentPublicationDeliveryLedger.Key(id, "listing-receipt-real-command");
+        var facts = listingReceiptFacts(id, targetContent);
+        tx.executeWithoutResult(status -> {
+            source.createOrRead(original, facts);
+            source.claim(original, Duration.ofSeconds(150)).orElseThrow();
+        });
+        var occupied = source.find(original).orElseThrow();
+        assertThat(occupied.status()).isEqualTo(DepartmentPublicationDeliveryLedger.Status.CLAIMED);
+        var activeCut = privateCut(archive);
+        var active = listingReceiptTarget(activeCut, occupied.attemptId(), null);
+        assertThat(activeCut.supportedReceiptRefs()).contains("LISTING_MQ:" + occupied.attemptId());
+        var incoming = authorizeListingReceipt(receipts, active, until, "occupied-ack");
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receipts, incoming, ADMIN, 8));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receipts, incoming, RECEIVER, 9));
+        assertThat(acceptListingReceipt(receipts, incoming, RECEIVER, 8)).isEqualTo(acceptListingReceipt(receipts, incoming, RECEIVER, 8));
+        assertThat(source.find(original)).contains(occupied);
+
+        // 改写图版索引或同目标出现第二条竞争记录时，旧签收不再是当前凭据。
+        jdbc.update("UPDATE marketing_publication_plan_image_ref SET content_revision=2 WHERE task_id=?", id);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, incoming, RECEIVER, 8));
+        jdbc.update("UPDATE marketing_publication_plan_image_ref SET content_revision=1 WHERE task_id=?", id);
+        var other = new DepartmentPublicationDeliveryLedger.Key(alt, "isolated-conflicting-command");
+        tx.executeWithoutResult(status -> {
+            source.createOrRead(other, listingReceiptFacts(alt, targetContent));
+            // 只在未提交的探针事务内模拟重复目标，真实账本仍只有原尝试。
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt WHERE content_id=?",
+                    Integer.class, targetContent)).isEqualTo(2);
+            assertThat(PublicationHandoffQueueLedger.matchesCurrentReceiptAttempt(jdbc, OWNER, 8,
+                    PublicationHandoffQueueLedger.read(jdbc, OWNER, 8, clock.instant()).stream()
+                            .filter(item -> item.target().contentId().equals(targetContent)).findFirst().orElseThrow())).isFalse();
+            status.setRollbackOnly();
+        });
+        assertThat(source.find(other)).isEmpty();
+
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET lease_expires_at=? WHERE attempt_id=?",
+                Timestamp.from(clock.instant().minusSeconds(5)), occupied.attemptId());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, incoming, RECEIVER, 8));
+        var expired = privateCut(archive);
+        var notYetRecorded = listingReceiptTarget(expired, occupied.attemptId(), null);
+        assertThat(expired.supportedReceiptRefs()).doesNotContain("LISTING_MQ:" + occupied.attemptId());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () ->
+                authorizeListingReceipt(receipts, notYetRecorded, until, "elapsed-not-durable"));
+        assertThat(source.find(original).orElseThrow().status()).isEqualTo(DepartmentPublicationDeliveryLedger.Status.CLAIMED);
+
+        // 由原投递账本独立记录未知；重新盘点并独立签收，消息键和业务回执仍是原来的。
+        tx.executeWithoutResult(status -> assertThat(source.expireClaim(original)).isTrue());
+        var resolvedScope = privateCut(archive);
+        var unknown = listingReceiptTarget(resolvedScope, occupied.attemptId(), null);
+        assertThat(unknown.itemDigest()).isNotEqualTo(active.itemDigest()).isNotEqualTo(notYetRecorded.itemDigest());
+        var later = authorizeListingReceipt(receipts, unknown, until, "unknown-ack");
+        var exactUnknown = source.find(original).orElseThrow();
+        assertThat(exactUnknown.status()).isEqualTo(DepartmentPublicationDeliveryLedger.Status.OUTCOME_UNKNOWN);
+        assertThat(exactUnknown.receiptId()).isEqualTo(occupied.receiptId());
+        assertThat(exactUnknown.facts()).isEqualTo(occupied.facts());
+        var signedUnknown = acceptListingReceipt(receipts, later, RECEIVER, 8);
+        assertThat(acceptListingReceipt(receipts, later, RECEIVER, 8)).isEqualTo(signedUnknown);
+        assertThat(source.find(original)).contains(exactUnknown);
+        try (var ignored = signedAudit(8)) {
+            assertThat(new MarketingHandoffReceiptAudit(jdbc, clock).inspect(OWNER, unknown.cut()).validReceipts()).isEqualTo(1);
+        }
+
+        String doneTask = "listing-already-enqueued";
+        String doneContent = "mwd-already-enqueued";
+        seedListingReceiptPlan(doneTask, doneContent, waitingExpires);
+        var done = new DepartmentPublicationDeliveryLedger.Key(doneTask, "isolated-enqueue-ack");
+        var lastClaim = tx.execute(status -> {
+            source.createOrRead(done, listingReceiptFacts(doneTask, doneContent));
+            return source.claim(done, Duration.ofSeconds(120)).orElseThrow();
+        });
+        var lastActive = privateCut(archive);
+        var definitiveSubject = source.find(done).orElseThrow().attemptId();
+        var beforeDefinite = authorizeListingReceipt(receipts, listingReceiptTarget(lastActive, definitiveSubject, null),
+                until, "known-result-before");
+        tx.executeWithoutResult(status -> assertThat(source.finalizeClaim(lastClaim,
+                DepartmentPublicationDeliveryLedger.Outcome.ENQUEUED, null)).isTrue());
+        var definite = source.find(done).orElseThrow();
+        assertThat(PublicationHandoffQueueLedger.read(jdbc, OWNER, 8, clock.instant()))
+                .noneMatch(item -> item.target().contentId().equals(doneContent));
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, beforeDefinite, RECEIVER, 8));
+        var revoke = receiptIntent(MarketingHandoffItemReceipt.Action.REVOKE, later.permit(), later.target(), null);
+        signedReceipt(ADMIN, com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT, 8, revoke,
+                b -> { receipts.revoke(revoke, b, AuthzCanonicalHash.credentialDigest(TOKEN)); return null; });
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receipts, later, RECEIVER, 8));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_work_receipt WHERE item_kind='LISTING_MQ' "
+                + "AND receipt_ref IS NOT NULL", Integer.class)).isEqualTo(2);
+        assertThat(source.find(original)).contains(exactUnknown);
+        assertThat(source.find(done)).contains(definite);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt WHERE platform='PUBLICATION_MQ'",
+                Integer.class)).isEqualTo(2);
+        if (nativeDb) System.out.println("HANDOFF_LISTING_MQ_ATTEMPT_RECEIPTS_MYSQL_OK");
+    }
+
+    private void seedListingReceiptPlan(String task, String content, long expires) {
+        jdbc.update("""
+                INSERT INTO marketing_publication_workflow(task_id,actor_user_id,department_id,run_id,session_id,stage,expires_ms)
+                VALUES (?,?,8,?,'listing-handoff-session','WAITING_CONFIRM',?)
+                """, task, OWNER, task, expires);
+        jdbc.update("""
+                INSERT INTO marketing_publication_plan_image_ref(task_id,image_uuid,image_revision,image_hash,content_id,
+                    content_revision,content_hash,actor_user_id,department_id,platform,account_id,binding_version,plan_id,
+                    plan_version,snapshot_hash)
+                VALUES (?,?,1,?,?,1,?,?,8,'PUBLICATION_MQ',73,1,?,1,?)
+                """, task, ORIGINAL.toString(), HASH, content, HASH, OWNER, task, HASH);
+    }
+
+    private static DepartmentPublicationDeliveryLedger.Facts listingReceiptFacts(String task, String content) {
+        return new DepartmentPublicationDeliveryLedger.Facts(OWNER, 8, 73, 1, "PUBLICATION_MQ", task, 1, HASH,
+                content, 1, HASH, List.of(new DepartmentPublicationDeliveryLedger.RightUse(GRANT.toString(),
+                ORIGINAL.toString(), 1, HASH, "SALES_PROMOTION")));
+    }
+
+    private MarketingHandoffItemReceipt.Target listingReceiptTarget(MarketingHandoffJointArchive.ReviewEvidence checked,
+            String key, String overrideDigest) {
+        var parts = checked.frozen().ref().split(":");
+        var cut = new MarketingHandoffJointArchive.Ref(UUID.fromString(parts[0]), Long.parseLong(parts[1]),
+                checked.frozen().version());
+        var item = overrideDigest == null ? checked.frozen().items().stream().filter(row -> row.ref().equals("LISTING_MQ:" + key))
+                .findFirst().orElseThrow().version() : overrideDigest;
+        return new MarketingHandoffItemReceipt.Target(cut, 1, 1, RECEIVER, MarketingHandoffItemReceipt.Kind.LISTING_MQ, key, item);
+    }
+
+    private MarketingHandoffItemReceipt.Intent authorizeListingReceipt(MarketingHandoffItemReceipt service,
+            MarketingHandoffItemReceipt.Target target, Instant until, String key) throws Exception {
+        var permit = UUID.randomUUID();
+        var issue = new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE,
+                permit, target, until.getEpochSecond(), null);
+        signedReceipt(ADMIN, com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT, 8, issue,
+                b -> { service.authorize(issue, b, AuthzCanonicalHash.credentialDigest(TOKEN)); return null; });
+        return receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, permit, target, key);
+    }
+
+    private MarketingHandoffItemReceipt.Receipt acceptListingReceipt(MarketingHandoffItemReceipt service,
+            MarketingHandoffItemReceipt.Intent accept, long actor, long department) throws Exception {
+        return signedReceipt(actor, com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT, department,
+                accept, b -> service.accept(accept, b, AuthzCanonicalHash.credentialDigest(TOKEN)));
     }
 
     @Test

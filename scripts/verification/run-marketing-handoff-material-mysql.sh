@@ -23,7 +23,22 @@ native_customer=false
 native_auth=false
 native_internal=false
 source "$p/packaged-sale-native-mysql.sh"
-start_sale_mysql > "$logs/manifest-probe.log"
+if [[ "${BK_HANDOFF_LISTING_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 ]]; then
+    # 在未升级的管理清单上先写旧回执；真实升级再运行当前清单，不改历史文件或校验值。
+    prior_root="$w/before-listing-receipts"
+    mkdir -p "$prior_root/docker/mysql"
+    ln -s "$root/sql" "$prior_root/sql"
+    ln -s "$root/scripts" "$prior_root/scripts"
+    ln -s "$root/docker/mysql/checks" "$prior_root/docker/mysql/checks"
+    awk -F '\t' '$1 !~ /^[0-9]+$/ || $1 < 2130' "$root/docker/mysql/init-manifest.tsv" \
+        > "$prior_root/docker/mysql/init-manifest.tsv"
+    current_root="$root"
+    root="$prior_root"
+    start_sale_mysql > "$logs/manifest-probe.log"
+    root="$current_root"
+else
+    start_sale_mysql > "$logs/manifest-probe.log"
+fi
 cat "$logs/manifest-probe.log"
 if [[ "${BK_HANDOFF_CUT_GROUP_QUEUE_LOSS_ONLY:-0}" == 1 || "${BK_HANDOFF_CUT_SINGLE_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then
     case_test='signedGroupEvidenceRequiresExactWireAndDoesNotReuseSingleImageRoute'
@@ -64,6 +79,47 @@ test_case() {
     "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dtest=MarketingHandoffMaterialCutTest#$TEST_CASE" test
 }
+if [[ "${BK_HANDOFF_LISTING_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 ]]; then
+    BK_HANDOFF_RECEIPT_AUDIT_COLD_ONLY=1 \
+        TEST_CASE=sameBrokerPersistsPrivateDraftAndOriginalSiteLossReceiptsWithoutClosingOrMovingDeadline test_case "$@" \
+        > "$logs/native-before-upgrade.log" 2>&1
+    grep -Fx HANDOFF_RECEIPT_AUDIT_MYSQL_INITIAL_OK "$logs/native-before-upgrade.log"
+    old_receipt_sql="SELECT 'PRIVATE_IMAGE',image_ref,receiver_id,cut_version,item_digest,receipt_ref,received_at
+      FROM marketing_handoff_private_receipt WHERE receipt_ref IS NOT NULL UNION ALL
+      SELECT item_kind,work_ref,receiver_id,cut_version,item_digest,receipt_ref,received_at
+      FROM marketing_handoff_work_receipt WHERE item_kind IN ('TRADE_DRAFT','SITE_LOSS') AND receipt_ref IS NOT NULL
+      ORDER BY 1,2"
+    prior_receipts="$(sale_mysql_root bk_marketing -e "$old_receipt_sql")"
+    [[ -n "$prior_receipts" && "$(printf '%s\n' "$prior_receipts" | wc -l)" == 3 ]]
+    env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio" \
+        BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$root" \
+        MYSQL_ROOT_PASSWORD="$mysql_root_pw" bash "$root/scripts/deploy/run-init-manifest.sh" --mode upgrade \
+        > "$logs/mysql-upgrade.log" 2>&1
+    for step in receipt lookup; do
+        grep -Fx "Verified marketing-handoff-listing-mq-$step-20261212-v1" "$logs/mysql-upgrade.log"
+    done
+    [[ "$(sale_mysql_root bk_marketing -e "$old_receipt_sql")" == "$prior_receipts" ]]
+    BK_HANDOFF_RECEIPT_AUDIT_COLD_ONLY=1 \
+        TEST_CASE=nativeReceiptAuditColdReadsCurrentAuthoritiesAndOriginalManagedReceipts test_case "$@" \
+        > "$logs/native-after-upgrade.log" 2>&1
+    grep -Fx HANDOFF_RECEIPT_AUDIT_MYSQL_COLD_OK "$logs/native-after-upgrade.log"
+    TEST_CASE=listingAttemptReceiptsRequireCurrentOriginalAttemptAndNeverGrantSend test_case "$@" \
+        > "$logs/native-listing-attempt-receipts.log" 2>&1
+    grep -Fx HANDOFF_LISTING_MQ_ATTEMPT_RECEIPTS_MYSQL_OK "$logs/native-listing-attempt-receipts.log"
+    receipt_sql="SELECT w.receipt_ref,w.request_key,w.receiver_id,w.cut_version,w.item_digest,w.revoked_at,
+       a.attempt_id,a.receipt_id,a.actor_user_id,a.status,a.attempt_version,a.plan_id,a.plan_version,a.content_id,
+       a.content_revision,a.lease_expires_at,a.recorded_at
+       FROM marketing_handoff_work_receipt w JOIN marketing_publication_delivery_attempt a ON a.attempt_id=w.work_ref
+       WHERE w.item_kind='LISTING_MQ' AND w.receipt_ref IS NOT NULL ORDER BY w.request_key"
+    listing_receipts="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
+    [[ -n "$listing_receipts" && "$(printf '%s\n' "$listing_receipts" | wc -l)" == 2 ]]
+    restart_sale_mysql > "$logs/restart.log"
+    cat "$logs/restart.log"
+    [[ "$(sale_mysql_root bk_marketing -e "$old_receipt_sql")" == "$prior_receipts" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$listing_receipts" ]]
+    echo HANDOFF_LISTING_MQ_ATTEMPT_AND_LEGACY_RECEIPTS_MYSQL_COLD_OK
+    exit 0
+fi
 if [[ "${BK_HANDOFF_SIGNED_TRADE_ENTRY_ONLY:-0}" == 1 ]]; then
     [[ -n "${HANDOFF_AUTH_TEST_CLASSPATH:-}" ]] || exit 64
     TEST_CASE=authenticatedDirectoryAndCurrentReceiverSignSamePendingTradeItem test_case "$@" \

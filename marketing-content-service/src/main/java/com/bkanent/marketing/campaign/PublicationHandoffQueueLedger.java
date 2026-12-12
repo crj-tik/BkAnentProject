@@ -25,7 +25,7 @@ public final class PublicationHandoffQueueLedger {
               JOIN marketing_publication_plan_image_ref r ON r.task_id=w.task_id
                   AND r.actor_user_id=w.actor_user_id AND r.department_id=w.department_id
               WHERE w.actor_user_id=? AND w.department_id=? AND r.platform=?
-                  AND w.stage='WAITING_CONFIRM' AND w.expires_ms>?
+                  AND w.stage='WAITING_CONFIRM' AND w.expires_ms>? %s
                   AND NOT EXISTS (SELECT 1 FROM marketing_publication_resend_origin o WHERE o.task_id=w.task_id)
                   AND NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_attempt a
                       WHERE a.content_id=r.content_id AND a.platform=r.platform AND a.account_id=r.account_id)
@@ -39,11 +39,15 @@ public final class PublicationHandoffQueueLedger {
               JOIN marketing_publication_workflow w ON w.task_id=a.task_id
                   AND w.actor_user_id=a.actor_user_id AND w.department_id=a.department_id
               WHERE a.actor_user_id=? AND a.department_id=? AND a.platform=?
-                  AND (a.status='CLAIMED' OR (a.status='OUTCOME_UNKNOWN' AND a.recorded_at IS NOT NULL))
+                  AND (a.status='CLAIMED' OR (a.status='OUTCOME_UNKNOWN' AND a.recorded_at IS NOT NULL)) %s
             ) work
             ORDER BY platform,account_id,content_id,task_id,attempt_id
             LIMIT ?
             """;
+
+    private static final String INVENTORY_SQL = SQL.formatted("", "");
+    private static final String RECEIPT_SQL = SQL.formatted("AND r.account_id=? AND r.content_id=?",
+            "AND a.account_id=? AND a.content_id=?");
 
     private PublicationHandoffQueueLedger() { }
 
@@ -55,8 +59,84 @@ public final class PublicationHandoffQueueLedger {
         if (actor < 1 || department < 1) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         var platform = VerifiedPublicationPort.Queue.LEDGER_PLATFORM;
         // 候选与占用必须在一条 SQL 中读取；先后查两页会把先前候选和稍后的占用重算为两项。
-        var rows = jdbc.query(SQL, PublicationHandoffQueueLedger::row, actor, department, platform,
-                now.toEpochMilli(), leaseAt == null ? null : Timestamp.from(leaseAt), actor, department, platform, LIMIT + 1);
+        return groupRows(jdbc.query(INVENTORY_SQL, PublicationHandoffQueueLedger::row, actor, department, platform,
+                now.toEpochMilli(), leaseAt == null ? null : Timestamp.from(leaseAt), actor, department, platform, LIMIT + 1));
+    }
+
+    public static boolean canAcknowledgeAttempt(Item item) {
+        if (item == null || item.attempt() == null || !VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(item.target().platform())) {
+            return false;
+        }
+        var attempt = item.attempt();
+        if (!validId(attempt.messageKey()) || !validId(attempt.receiptId()) || attempt.leaseUntil() == null
+                || item.plans().size() != 1) return false;
+        // 只有真实在途或已落结果未知的尝试可签；租约过期未落账仍只是待核。
+        return item.state() == State.DISPATCH_IN_PROGRESS && attempt.version() == 2
+                || item.state() == State.QUEUE_OUTCOME_UNKNOWN && attempt.version() == 3;
+    }
+
+    public static java.util.Optional<Item> lockReceiptAttempt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
+        if (!canAcknowledgeAttempt(frozen) || actor < 1 || department < 1
+                || !org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+                || !Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(
+                    org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        // 锁原尝试后再按渠道和目标检查是否有竞争记录，不锁整个投递账；不改租约、结果或消息。
+        var attempt = frozen.attempt();
+        var exact = jdbc.queryForList("""
+                SELECT attempt_id FROM marketing_publication_delivery_attempt
+                WHERE attempt_id=? AND actor_user_id=? AND department_id=? FOR UPDATE
+                """, String.class, attempt.messageKey(), actor, department);
+        if (!exact.equals(List.of(attempt.messageKey()))) return java.util.Optional.empty();
+        return currentReceiptAttempt(jdbc, actor, department, frozen);
+    }
+
+    public static boolean matchesCurrentReceiptAttempt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
+        return canAcknowledgeAttempt(frozen) && currentReceiptAttempt(jdbc, actor, department, frozen).isPresent();
+    }
+
+    private static java.util.Optional<Item> currentReceiptAttempt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
+        var target = frozen.target();
+        var all = jdbc.queryForList("""
+                SELECT attempt_id FROM marketing_publication_delivery_attempt
+                WHERE platform=? AND account_id=? AND content_id=? ORDER BY attempt_id LIMIT 2
+                """, String.class, target.platform(), target.accountId(), target.contentId());
+        if (!all.equals(List.of(frozen.attempt().messageKey())) || !exactListingPlan(jdbc, actor, department, frozen)) return java.util.Optional.empty();
+        var now = java.util.Objects.requireNonNull(jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", Timestamp.class)).toInstant();
+        var fresh = groupRows(jdbc.query(RECEIPT_SQL, PublicationHandoffQueueLedger::row, actor, department,
+                target.platform(), now.toEpochMilli(), target.accountId(), target.contentId(), Timestamp.from(now),
+                actor, department, target.platform(), target.accountId(), target.contentId(), LIMIT + 1));
+        return fresh.size() == 1 && canAcknowledgeAttempt(fresh.get(0)) && frozen.equals(fresh.get(0))
+                ? java.util.Optional.of(fresh.get(0)) : java.util.Optional.empty();
+    }
+
+    private static boolean exactListingPlan(JdbcTemplate jdbc, long actor, long department, Item item) {
+        var plan = item.plans().get(0);
+        var target = item.target();
+        // 已占用以实际尝试为主，还要能反查同一份在售冻结计划；缺账不能用其他相同内容的任务代签。
+        return Boolean.TRUE.equals(jdbc.query("""
+                SELECT CASE WHEN COUNT(*) BETWEEN 1 AND 9 AND COUNT(*)=(
+                    SELECT COUNT(*) FROM marketing_publication_delivery_use WHERE attempt_id=?
+                  ) AND COUNT(*)=SUM(CASE WHEN
+                    r.actor_user_id=? AND r.department_id=? AND r.platform=? AND r.account_id=? AND r.content_id=?
+                    AND r.binding_version=? AND r.plan_id=? AND r.plan_version=? AND r.snapshot_hash=?
+                    AND r.content_revision=? AND r.content_hash=? AND u.image_uuid IS NOT NULL THEN 1 ELSE 0 END)
+                  THEN 1 ELSE 0 END
+                FROM marketing_publication_plan_image_ref r
+                LEFT JOIN marketing_publication_delivery_use u ON u.attempt_id=? AND u.image_uuid=r.image_uuid
+                  AND u.image_version=r.image_revision AND u.image_hash=r.image_hash AND u.purpose='SALES_PROMOTION'
+                WHERE r.task_id=?
+                """, rs -> rs.next() && rs.getBoolean(1), item.attempt().messageKey(), actor, department, target.platform(),
+                target.accountId(), target.contentId(), plan.bindingVersion(), plan.planId(), plan.planVersion(),
+                plan.snapshotHash(), plan.contentRevision(), plan.contentHash(), item.attempt().messageKey(), plan.taskId()));
+    }
+
+    private static boolean validId(String value) {
+        return value != null && value.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}");
+    }
+
+    private static List<Item> groupRows(List<Row> rows) {
         if (rows.size() > LIMIT) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         var groups = new LinkedHashMap<Target, List<Row>>();
         var candidateTasks = new HashSet<String>();
