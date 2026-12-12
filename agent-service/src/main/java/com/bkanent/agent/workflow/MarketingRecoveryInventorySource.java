@@ -4,6 +4,7 @@ import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof;
 import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.RequestProof;
 import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ResponseProof;
 import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
+import com.bkanent.common.a2a.workflow.MarketingReturnLineage;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -57,10 +58,15 @@ final class MarketingRecoveryInventorySource {
                     throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
                 }
                 var evidence = new ArrayList<MarketingSaveLineage.AgentCommand>();
-                for (var row : pending) store.readSaveLineage(actor, scope.company(), scope.department(), row.run(), row.request())
-                        .filter(command -> command.accepted() == null).ifPresent(evidence::add);
-                return MarketingRecoveryInventoryProof.response(proof, evidence, pending.size() - evidence.size(),
-                        at, sourceKeyId, sourceKey);
+                var returns = new ArrayList<MarketingReturnLineage.Pending>();
+                for (var row : pending) {
+                    var save = store.readSaveLineage(actor, scope.company(), scope.department(), row.run(), row.request())
+                            .filter(command -> command.accepted() == null);
+                    if (save.isPresent()) evidence.add(save.get());
+                    else store.readPendingReturn(actor, scope.company(), scope.department(), row.run(), row.request()).ifPresent(returns::add);
+                }
+                return MarketingRecoveryInventoryProof.response(proof, evidence, returns,
+                        pending.size() - evidence.size() - returns.size(), at, sourceKeyId, sourceKey);
             }));
             MarketingRecoveryInventoryProof.verifyRequest(proof, marketingKeyId, marketingKey, clock.instant());
             return sample;

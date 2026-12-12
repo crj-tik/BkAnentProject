@@ -3755,3 +3755,11 @@
 **根因**：把无原属旧命令或其他部门的任务凑进本部门会误交接；无可信范围也不能算零。换请求或归档、过期、撤岗、无法验签都不能用来收旧证明。不借用原用户会话，不把两库相继观察伪装成原子快照；每条待核命令仍单独保留，无自动重试或办结。
 
 **位置**：`MarketingRecoveryInventoryProof`、`MarketingRecoveryInventorySource`、`MarketingHandoffRecoveryInventory`、LR-406/407/412/413、KI-385、营销 4.7。
+
+## LR-415 普通在售稿退回按原决定确切对账，不靠共用的提交运行号
+
+**结论**：Agent 从原 DECIDE 的原组织、请求键和未完成调用取决定信封 ID、待审回包、审批 ID、原稿版及规范化摘要；不会将先前 SUBMIT 的请求键当作当前审核请求。Marketing 从实际写入的审核事件和受管回执独立核对相同字段及真实稿版，只有版本化服务验证出的相同公司、部门才可作此证据。回包丢失时可读为「已退回、Agent 待核」；稿件升版后原回执仅是历史。
+
+**根因**：一个运行内可多次提交与审核；共享运行号、猜测旧归属或重放旧客户端回执都不能证明是哪次请求写了什么。只读盘点检查原请求双向服务签名，不触发新决定、不复用审核、不自动回填或恢复，没有对外入口、签收或办结能力。范围仅为普通在售稿退回，未证审核通过、调价、其他路径与完整交接；兼容无退回扩展的原盘点签名字节。
+
+**位置**：`MarketingReturnLineage`、`SupervisedDraftStore#readPendingReturn`、`MarketingDraftWorkflowService#decide`、`MarketingReturnLineageReader`、LR-407/412/414、KI-385、营销 4.7。

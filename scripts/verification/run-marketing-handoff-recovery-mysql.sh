@@ -73,6 +73,8 @@ SQL
     if [[ "${BK_SIGNED_RECOVERY_INVENTORY_ONLY:-0}" == 1 ]]; then
         grep -Fx HANDOFF_MARKETING_SIGNED_RECOVERY_INVENTORY_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_AGENT_ORIGINAL_SCOPE_RECOVERY_INVENTORY_OK "$logs/native-agent-save-lineage.log"
+        grep -Fx HANDOFF_AGENT_EXACT_RETURN_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
+        grep -Fx HANDOFF_MARKETING_EXACT_RETURN_RECEIPT_OK "$logs/native-marketing-save-lineage.log"
     fi
     # 冷读只导出确切引用和版本，不导出原命令或返回正文。
     exact_sql="SELECT m.task_id,m.request_id,m.company_id,m.department_id,m.continuation_id,
@@ -92,10 +94,37 @@ SQL
           AND BINARY JSON_UNQUOTE(JSON_EXTRACT(t.result_json,'$.messageId'))=BINARY m.result_message_id"
     before="$(sale_mysql_root -e "$exact_sql")"
     [[ -n "$before" && "$(printf '%s\n' "$before" | wc -l)" == 1 ]]
+    if [[ "${BK_SIGNED_RECOVERY_INVENTORY_ONLY:-0}" == 1 ]]; then
+        review_sql="SELECT o.run_id,o.request_id,a.task_id,a.decision_id,a.approval_id,
+                       JSON_UNQUOTE(JSON_EXTRACT(t.result_json,'$.messageId')),v.content_id,v.revision_no,v.content_hash
+                    FROM bk_agent.agent_supervised_draft_command_origin o
+                    JOIN bk_agent.agent_supervised_draft_command c ON c.run_id=o.run_id AND c.request_id=o.request_id
+                    JOIN bk_agent.agent_supervised_draft_workflow w ON w.run_id=o.run_id AND w.active_request_id=o.request_id
+                    JOIN bk_marketing.marketing_workflow_draft_audit a ON a.owner_user_id=CAST(o.actor_id AS UNSIGNED)
+                        AND BINARY a.task_id=BINARY JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.root.messageId'))
+                        AND BINARY a.decision_id=BINARY JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.call.request.messageId'))
+                    JOIN bk_marketing.marketing_workflow_draft_receipt t ON t.task_id=a.task_id AND t.request_message_id=a.request_message_id
+                    JOIN bk_marketing.marketing_workflow_draft_revision v
+                        ON v.content_id=JSON_UNQUOTE(JSON_EXTRACT(a.details_json,'$.decision.subject.resourceId'))
+                        AND v.revision_no=CAST(JSON_UNQUOTE(JSON_EXTRACT(a.details_json,'$.decision.subject.revision')) AS UNSIGNED)
+                        AND v.content_hash=JSON_UNQUOTE(JSON_EXTRACT(a.details_json,'$.authenticatedReturnScope.contentHash'))
+                    WHERE o.run_id='handoff-return-bridge' AND o.request_id='handoff-return-original'
+                        AND c.result_json IS NULL AND a.event_kind='HUMAN_DECISION'
+                        AND o.company_id=CAST(JSON_EXTRACT(a.details_json,'$.authenticatedReturnScope.company') AS UNSIGNED)
+                        AND o.department_id=CAST(JSON_EXTRACT(a.details_json,'$.authenticatedReturnScope.department') AS UNSIGNED)
+                        AND BINARY JSON_UNQUOTE(JSON_EXTRACT(t.result_json,'$.inReplyTo'))=BINARY a.decision_id
+                        AND JSON_UNQUOTE(JSON_EXTRACT(t.result_json,'$.payload.code'))='DRAFT_RETURNED'"
+        review_before="$(sale_mysql_root -e "$review_sql")"
+        [[ -n "$review_before" && "$(printf '%s\n' "$review_before" | wc -l)" == 1 ]]
+    fi
     restart_sale_mysql > "$logs/restart.log"
     cat "$logs/restart.log"
     [[ "$(sale_mysql_root -e "$exact_sql")" == "$before" ]]
     echo HANDOFF_EXACT_SAVE_LINEAGE_MYSQL_COLD_OK
+    if [[ "${BK_SIGNED_RECOVERY_INVENTORY_ONLY:-0}" == 1 ]]; then
+        [[ "$(sale_mysql_root -e "$review_sql")" == "$review_before" ]]
+        echo HANDOFF_EXACT_RETURN_RECEIPT_MYSQL_COLD_OK
+    fi
     exit 0
 fi
 # 原命令账本有运行、经办、请求与租约，但没有可信的原公司、部门或确切业务稿版列。

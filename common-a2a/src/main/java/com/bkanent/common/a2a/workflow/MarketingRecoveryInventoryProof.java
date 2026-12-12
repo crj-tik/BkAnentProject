@@ -35,8 +35,14 @@ public final class MarketingRecoveryInventoryProof {
 
     public static ResponseProof response(RequestProof original, List<MarketingSaveLineage.AgentCommand> candidates,
                                          int notClassifiable, Instant observed, String keyId, PrivateKey key) {
+        return response(original, candidates, List.of(), notClassifiable, observed, keyId, key);
+    }
+
+    public static ResponseProof response(RequestProof original, List<MarketingSaveLineage.AgentCommand> candidates,
+                                         List<MarketingReturnLineage.Pending> returns, int notClassifiable,
+                                         Instant observed, String keyId, PrivateKey key) {
         live(original.request(), observed);
-        var reply = new Response(requestHash(original), observed.getEpochSecond(), candidates, notClassifiable);
+        var reply = new Response(requestHash(original), observed.getEpochSecond(), candidates, notClassifiable, returns);
         exactScope(original.request(), reply);
         return new ResponseProof(reply, keyId, sign(RESPONSE, responseBytes(reply, keyId), key));
     }
@@ -64,6 +70,11 @@ public final class MarketingRecoveryInventoryProof {
             check(Long.toString(scope.outgoing()).equals(origin.actor()) && scope.company() == origin.company()
                     && scope.department() == origin.department() && row.accepted() == null
                     && keys.add(List.of(origin.run(), origin.request())));
+        }
+        for (var row : response.returns()) {
+            var origin = row.origin();
+            check(Long.toString(scope.outgoing()).equals(origin.actor()) && scope.company() == origin.company()
+                    && scope.department() == origin.department() && keys.add(List.of(origin.run(), origin.request())));
         }
     }
 
@@ -96,6 +107,18 @@ public final class MarketingRecoveryInventoryProof {
                     .append('\n').append(o.run()).append('\n').append(o.request()).append('\n').append(o.rootMessage())
                     .append('\n').append(row.continuation() == null ? "" : row.continuation());
             check(row.accepted() == null);
+        }
+        // 空扩展保持原规范字节；有退回证据时签名覆盖每一项，删掉或改类型会验签失败。
+        if (!reply.returns().isEmpty()) {
+            raw.append("\nreturns-v1\n").append(reply.returns().size());
+            for (var row : reply.returns()) {
+                var o = row.origin();
+                raw.append('\n').append(o.actor()).append('\n').append(o.company()).append('\n').append(o.department())
+                        .append('\n').append(o.run()).append('\n').append(o.request()).append('\n').append(o.rootMessage())
+                        .append('\n').append(row.decision()).append('\n').append(row.waitMessage()).append('\n').append(row.approval())
+                        .append('\n').append(row.requestHash()).append('\n').append(row.content()).append('\n').append(row.revision())
+                        .append('\n').append(row.contentHash());
+            }
         }
         return ascii(raw.toString());
     }
@@ -145,11 +168,18 @@ public final class MarketingRecoveryInventoryProof {
     }
 
     public record Response(String requestHash, long observedAt, List<MarketingSaveLineage.AgentCommand> candidates,
-                           int notClassifiable) {
+                           int notClassifiable, List<MarketingReturnLineage.Pending> returns) {
+        public Response(String requestHash, long observedAt, List<MarketingSaveLineage.AgentCommand> candidates,
+                        int notClassifiable) {
+            this(requestHash, observedAt, candidates, notClassifiable, List.of());
+        }
+
         public Response {
+            returns = returns == null ? List.of() : List.copyOf(returns);
             check(requestHash != null && requestHash.matches("[a-f0-9]{64}") && observedAt > 0
                     && candidates != null && candidates.size() <= LIMIT && notClassifiable >= 0
-                    && notClassifiable <= LIMIT - candidates.size());
+                    && returns.size() <= LIMIT - candidates.size()
+                    && notClassifiable <= LIMIT - candidates.size() - returns.size());
             candidates = List.copyOf(candidates);
         }
     }

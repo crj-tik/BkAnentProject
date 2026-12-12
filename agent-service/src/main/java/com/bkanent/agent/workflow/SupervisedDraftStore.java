@@ -1,6 +1,7 @@
 package com.bkanent.agent.workflow;
 
 import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
+import com.bkanent.common.a2a.workflow.MarketingReturnLineage;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -194,6 +195,33 @@ final class SupervisedDraftStore {
             var saved = new MarketingSaveLineage.Saved(continuation, reply.path("messageId").textValue(),
                     draft.path("contentId").textValue(), draft.path("revision").longValue(), draft.path("contentHash").textValue());
             return java.util.Optional.of(new MarketingSaveLineage.AgentCommand(origin, continuation, saved));
+        } catch (IllegalArgumentException malformed) {
+            return java.util.Optional.empty();
+        }
+    }
+
+    java.util.Optional<MarketingReturnLineage.Pending> readPendingReturn(
+            String actor, long company, long department, String run, String request) {
+        var stateJson = first(jdbc.query("""
+                SELECT w.state_json
+                FROM agent_supervised_draft_command_origin o
+                JOIN agent_supervised_draft_workflow w ON w.run_id=o.run_id AND w.actor_id=o.actor_id
+                    AND w.active_request_id=o.request_id
+                JOIN agent_supervised_draft_command c ON c.run_id=o.run_id AND c.request_id=o.request_id
+                WHERE o.run_id=? AND o.request_id=? AND o.actor_id=? AND o.company_id=? AND o.department_id=?
+                  AND c.required_operation='marketing.draft.review.own' AND c.result_json IS NULL
+                """, (rs, n) -> rs.getString(1), run, request, actor, company, department));
+        if (stateJson == null) return java.util.Optional.empty();
+        try {
+            var state = decode(stateJson, State.class);
+            if (state == null || state.root() == null || state.call() == null || state.call().request() == null
+                    || state.draft() == null || !MarketingReturnLineage.ACTION.equals(state.root().path("action").textValue())) {
+                return java.util.Optional.empty();
+            }
+            // 原 DECIDE 有自己的请求键；共享的提交根只用于定位 Marketing 任务。
+            var origin = new MarketingSaveLineage.Origin(actor, company, department, run, request,
+                    state.root().path("messageId").textValue());
+            return java.util.Optional.of(MarketingReturnLineage.pending(origin, state.call().request(), state.draft().path("ref")));
         } catch (IllegalArgumentException malformed) {
             return java.util.Optional.empty();
         }

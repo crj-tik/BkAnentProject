@@ -3,6 +3,7 @@ package com.bkanent.marketing.draft;
 import com.bkanent.common.a2a.A2aInputException;
 import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
+import com.bkanent.common.a2a.workflow.MarketingReturnLineage;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
@@ -110,7 +111,7 @@ public class MarketingDraftWorkflowService {
             throw invalidCheckpoint();
         }
         reauthorize.run();
-        String hash = sha256(canonical(request).toString());
+        String hash = MarketingReturnLineage.requestHash(request);
         var receipt = store.receipt(task, messageId);
         if (receipt != null) {
             if (!receipt.hash().equals(hash)) throw invalidCheckpoint();
@@ -130,7 +131,7 @@ public class MarketingDraftWorkflowService {
             next = switch (task.stage()) {
                 case INITIAL -> start(task, result);
                 case SAVE_SOURCE -> sourceForSave(task, request, result, now);
-                case REVIEW, PRICE -> decide(task, request, result, now);
+                case REVIEW, PRICE -> decide(task, request, result, now, actor);
                 case REVIEW_SOURCE, PRICE_SOURCE -> sourceForReview(task, request, result, now);
                 case DONE -> throw invalidCheckpoint();
             };
@@ -434,7 +435,7 @@ public class MarketingDraftWorkflowService {
         return done();
     }
 
-    private Transition decide(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {
+    private Transition decide(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now, Actor actor) {
         JsonNode payload = request.path("payload");
         if (!OffsetDateTime.parse(task.checkpoint().path("payload").path("expiresAt").textValue()).toInstant().isAfter(now)) {
             return fail(result, "DRAFT_REVIEW_EXPIRED", "The marketing review has expired", "NONE");
@@ -449,8 +450,17 @@ public class MarketingDraftWorkflowService {
         }
         ObjectNode state = task.state().deepCopy();
         String decision = payload.path("decision").textValue();
+        var details = mapper.createObjectNode();
+        details.set("decision", payload);
+        if (task.stage() == Stage.REVIEW && MarketingReturnLineage.ACTION.equals(task.action()) && "RETURN_FOR_CHANGES".equals(decision)
+                && actor.hasOriginalOrganization() && actor.run().equals(task.workflow())
+                && request.path("messageId").equals(payload.path("decisionId"))) {
+            // 部门只取当前已验证的服务身份；跨组织续办不冒充原命令，历史决定不补写。
+            details.putObject("authenticatedReturnScope").put("company", actor.company()).put("department", actor.department())
+                    .put("waitMessage", request.path("inReplyTo").textValue()).put("contentHash", draft.hash());
+        }
         audit(task, request, "HUMAN_DECISION", payload.path("approvalId").textValue(), payload.path("decisionId").textValue(),
-                null, mapper.createObjectNode().set("decision", payload), now);
+                null, details, now);
         if (task.stage() == Stage.REVIEW && "RETURN_FOR_CHANGES".equals(decision)) {
             releaseReview(draft);
             return fail(result, "DRAFT_RETURNED", "Draft returned for changes", "NONE");

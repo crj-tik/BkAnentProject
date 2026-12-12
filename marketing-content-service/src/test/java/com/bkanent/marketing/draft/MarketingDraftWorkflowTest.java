@@ -3,6 +3,7 @@ package com.bkanent.marketing.draft;
 import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.a2a.A2aInputException;
 import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
+import com.bkanent.common.a2a.workflow.MarketingReturnLineage;
 import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.common.authz.AuthorizationContext;
 import com.bkanent.common.authz.AuthorizationSnapshot;
@@ -197,12 +198,41 @@ class MarketingDraftWorkflowTest {
         writeBridge(dir.resolve("marketing-proof.json"), json.valueToTree(lineage));
         System.out.println("HANDOFF_MARKETING_EXACT_SAVE_LINEAGE_OK");
         if ("1".equals(System.getenv("BK_SIGNED_RECOVERY_INVENTORY_ONLY"))) {
+            exerciseReturn(dir);
             com.bkanent.marketing.handoff.MarketingRecoveryBridgeChecks.exercise(jdbc, json, dir);
         }
     }
 
+    private void exerciseReturn(Path dir) throws Exception {
+        JsonNode saved = null;
+        for (int n : new int[]{1, 3, 4, 5}) {
+            var request = awaitBridge(dir.resolve("return-in-" + n));
+            var reply = n == 5 ? sendForLineage(request, 8, REVIEW) : sendForLineage(request, 8);
+            if (n == 3) saved = reply;
+            if (n == 5) {
+                var lineage = MarketingReturnLineage.pending(
+                        new MarketingSaveLineage.Origin("41", 11, 8, "handoff-return-bridge", "handoff-return-original",
+                                request.at("/payload/agentTaskId").textValue()), request, saved.at("/payload/ref"));
+                assertThat(MarketingReturnLineageReader.read(jdbc, json, lineage))
+                        .contains(new MarketingReturnLineageReader.Receipt(reply.path("messageId").textValue(), true));
+                var original = lineage.origin();
+                var foreign = new MarketingSaveLineage.Origin("41", 11, 9, original.run(), original.request(), original.rootMessage());
+                var reScoped = MarketingReturnLineage.pending(foreign, request, saved.at("/payload/ref"));
+                assertThat(MarketingReturnLineageReader.read(jdbc, json, reScoped)).isEmpty();
+                assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isOne();
+                assertThat(count("approval")).isZero();
+            }
+            writeBridge(dir.resolve("return-out-" + n), reply);
+        }
+        System.out.println("HANDOFF_MARKETING_EXACT_RETURN_RECEIPT_OK");
+    }
+
     private JsonNode sendForLineage(JsonNode envelope, long department) {
-        return asWorkflowActor(WRITE, "41", envelope.path("workflowId").textValue(), "fixture-session", 11L,
+        return sendForLineage(envelope, department, WRITE);
+    }
+
+    private JsonNode sendForLineage(JsonNode envelope, long department, String operation) {
+        return asWorkflowActor(operation, "41", envelope.path("workflowId").textValue(), "fixture-session", 11L,
                 department, () -> handler.handle(context(envelope)));
     }
 
@@ -215,6 +245,47 @@ class MarketingDraftWorkflowTest {
         var temp = Files.createTempFile(file.getParent(), "market-bridge-", ".tmp");
         Files.writeString(temp, content.toString());
         Files.move(temp, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    @Test
+    void originalReturnReceiptRequiresExactMessageScopeAndRevisionWithoutBackfill() {
+        var initial = saveRequest(null);
+        var saved = sendForLineage(source(initial, sendForLineage(initial, 8),
+                available("21", "v1", "3200000.00", "2BR")), 8).at("/payload/ref");
+        var submit = submit(saved);
+        var waiting = sendForLineage(submit, 8);
+        var decision = human(submit, waiting, "RETURN_FOR_CHANGES", json.createObjectNode().put("reason", "原决定"));
+        decision.withObjectProperty("payload").put("decisionId", decision.path("messageId").textValue());
+        var origin = new MarketingSaveLineage.Origin("41", 11, 8, "workflow", "original-return",
+                submit.path("messageId").textValue());
+        var pending = MarketingReturnLineage.pending(origin, decision, saved);
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, pending)).isEmpty();
+        var returned = sendForLineage(decision, 8, REVIEW);
+        var expected = new MarketingReturnLineageReader.Receipt(returned.path("messageId").textValue(), true);
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, pending)).contains(expected);
+        var changed = decision.deepCopy();
+        changed.withObjectProperty("payload").withObjectProperty("answers").put("reason", "改了原请求");
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, MarketingReturnLineage.pending(origin, changed, saved))).isEmpty();
+        assertThat(sendForLineage(decision, 9, REVIEW)).isEqualTo(returned);
+        var newDepartment = new MarketingSaveLineage.Origin("41", 11, 9, "workflow", "original-return", origin.rootMessage());
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, MarketingReturnLineage.pending(newDepartment, decision, saved))).isEmpty();
+        assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isOne();
+        var update = saveRequest(saved);
+        var newDraft = sendForLineage(source(update, sendForLineage(update, 8),
+                available("21", "v1", "3200000.00", "2BR")), 8);
+        assertThat(newDraft.at("/payload/ref/revision").asInt()).isEqualTo(2);
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, pending))
+                .contains(new MarketingReturnLineageReader.Receipt(expected.resultMessage(), false));
+        var next = submit(newDraft.at("/payload/ref"));
+        var legacy = human(next, sendForLineage(next, 8), "RETURN_FOR_CHANGES", json.createObjectNode().put("reason", "旧归属缺失"));
+        legacy.withObjectProperty("payload").put("decisionId", legacy.path("messageId").textValue());
+        var legacyReply = asWorkflowActor(REVIEW, "41", "workflow", "fixture-session", () -> handler.handle(context(legacy)));
+        assertThat(sendForLineage(legacy, 8, REVIEW)).isEqualTo(legacyReply);
+        var legacyOrigin = new MarketingSaveLineage.Origin("41", 11, 8, "workflow", "legacy-decision",
+                next.path("messageId").textValue());
+        assertThat(MarketingReturnLineageReader.read(jdbc, json,
+                MarketingReturnLineage.pending(legacyOrigin, legacy, newDraft.at("/payload/ref")))).isEmpty();
+        assertThat(count("approval")).isZero();
     }
 
     @Test

@@ -12,6 +12,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.marketing.draft.MarketingSaveLineageReader;
+import com.bkanent.marketing.draft.MarketingReturnLineageReader;
 import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.Ref;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.security.PrivateKey;
@@ -79,7 +80,8 @@ final class MarketingHandoffRecoveryInventory {
         List<Pending> rows;
         try {
             // 两库不是同一快照；这里只以真实稿版和原回执做关联，不从缺键推断从未保存。
-            rows = Objects.requireNonNull(reads.execute(tx -> observed.candidates().stream().map(candidate -> {
+            rows = Objects.requireNonNull(reads.execute(tx -> java.util.stream.Stream.concat(
+                    observed.candidates().stream().map(candidate -> {
                 var linked = MarketingSaveLineage.compare(candidate,
                         MarketingSaveLineageReader.read(jdbc, mapper, candidate.origin()).orElse(null));
                 var state = switch (linked) {
@@ -89,7 +91,12 @@ final class MarketingHandoffRecoveryInventory {
                 };
                 // 即使域已保存也保留独立的原待恢复命令。结果不给恢复执行或办结资格。
                 return new Pending(candidate.origin().run(), candidate.origin().request(), state);
-            }).toList()));
+            }), observed.returns().stream().map(candidate -> {
+                var receipt = MarketingReturnLineageReader.read(jdbc, mapper, candidate).orElse(null);
+                var state = receipt == null ? State.NO_TRUSTED_RETURN_RECEIPT
+                        : receipt.currentRevision() ? State.RETURNED_AWAITING_AGENT : State.HISTORICAL_RETURN_NOT_CURRENT;
+                return new Pending(candidate.origin().run(), candidate.origin().request(), state);
+            })).toList()));
         } catch (DataAccessException | TransactionException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
@@ -116,7 +123,10 @@ final class MarketingHandoffRecoveryInventory {
 
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
-    enum State { SAVED_AWAITING_AGENT, NO_TRUSTED_SAVED_REVISION, HISTORICAL_SAVE_NOT_CURRENT }
+    enum State {
+        SAVED_AWAITING_AGENT, NO_TRUSTED_SAVED_REVISION, HISTORICAL_SAVE_NOT_CURRENT,
+        RETURNED_AWAITING_AGENT, NO_TRUSTED_RETURN_RECEIPT, HISTORICAL_RETURN_NOT_CURRENT
+    }
 
     enum Coverage { ORIGINAL_SCOPE_AND_OTHER_SOURCES_NOT_PROVEN_COMPLETE }
 

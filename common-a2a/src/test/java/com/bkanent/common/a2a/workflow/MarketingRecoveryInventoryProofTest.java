@@ -49,5 +49,22 @@ class MarketingRecoveryInventoryProofTest {
                 0, now, "agent", agent.getPrivate()));
         assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.response(original, List.of(row, row),
                 0, now, "agent", agent.getPrivate()));
+        var returned = new MarketingReturnLineage.Pending(
+                new MarketingSaveLineage.Origin("41", 11, 8, "run-1", "original-review", "review-root"),
+                "decision-1", "wait-1", "approval-1", "a".repeat(64), "mwd-01234567-0123-0123-0123-0123456789ab",
+                1, "b".repeat(64));
+        var extended = MarketingRecoveryInventoryProof.response(original, List.of(row), List.of(returned),
+                0, now, "agent", agent.getPrivate());
+        assertEquals(List.of(returned), MarketingRecoveryInventoryProof.verifyResponse(original, extended, "agent",
+                agent.getPublic(), now).returns());
+        var stripped = new MarketingRecoveryInventoryProof.ResponseProof(
+                new MarketingRecoveryInventoryProof.Response(extended.response().requestHash(), extended.response().observedAt(),
+                        extended.response().candidates(), 0), extended.keyId(), extended.signature());
+        assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.verifyResponse(original, stripped,
+                "agent", agent.getPublic(), now));
+        var alias = new MarketingReturnLineage.Pending(origin, returned.decision(), returned.waitMessage(), returned.approval(),
+                returned.requestHash(), returned.content(), returned.revision(), returned.contentHash());
+        assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.response(original, List.of(row),
+                List.of(alias), 0, now, "agent", agent.getPrivate()));
     }
 }
