@@ -23,6 +23,39 @@ final class TradeMarketingImageGroupSubmissionLedger {
             SELECT decision_id,submission_id,decision_kind,reason_code,decided_ms
             FROM marketing_trade_image_group_decision WHERE actor_user_id=?
             """;
+    // 原任务投影和本人双图待办共用完整门槛；变更图版或结束审核后同时退出。
+    static final String CURRENT_PENDING = """
+                FROM marketing_trade_image_group_submission s
+                JOIN marketing_trade_draft d ON d.draft_id=s.draft_id AND d.actor_user_id=s.actor_user_id
+                   AND d.current_revision=s.revision
+                JOIN marketing_trade_draft_revision v ON v.draft_id=s.draft_id AND v.actor_user_id=s.actor_user_id
+                   AND v.revision=s.revision AND v.content_digest=s.content_digest
+                   AND v.listing_version=s.listing_version AND v.basis_ref=s.basis_ref
+                JOIN marketing_trade_image_group_evidence g ON g.group_id=s.group_id AND g.draft_id=s.draft_id
+                   AND g.actor_user_id=s.actor_user_id AND g.revision=s.revision AND g.group_hash=s.group_hash
+                JOIN marketing_trade_image_candidate a ON a.candidate_id=g.candidate_a_id AND a.draft_id=s.draft_id
+                   AND a.actor_user_id=s.actor_user_id AND a.revision=s.revision AND a.content_digest=s.content_digest
+                   AND a.listing_version=s.listing_version AND a.basis_ref=s.basis_ref AND a.marketing_use=v.marketing_use
+                JOIN marketing_trade_image_candidate b ON b.candidate_id=g.candidate_b_id AND b.draft_id=s.draft_id
+                   AND b.actor_user_id=s.actor_user_id AND b.revision=s.revision AND b.content_digest=s.content_digest
+                   AND b.listing_version=s.listing_version AND b.basis_ref=s.basis_ref AND b.marketing_use=v.marketing_use
+                JOIN marketing_draft_image_publication pa ON pa.image_uuid=a.image_uuid AND pa.owner_user_id=s.actor_user_id
+                   AND pa.image_revision=a.image_revision AND pa.image_hash=a.image_hash
+                JOIN marketing_draft_image_publication pb ON pb.image_uuid=b.image_uuid AND pb.owner_user_id=s.actor_user_id
+                   AND pb.image_revision=b.image_revision AND pb.image_hash=b.image_hash
+                WHERE s.actor_user_id=? AND v.marketing_use='COMPLETED_CASE'
+                  AND v.source_system='legacy-local' AND a.image_revision=1 AND b.image_revision=1 AND a.image_uuid<>b.image_uuid
+                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_confirmation c
+                                  WHERE c.submission_id=s.submission_id)
+                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_decision c
+                                  WHERE c.submission_id=s.submission_id)
+                  AND (SELECT COUNT(*) FROM marketing_draft_image_success img
+                       JOIN marketing_draft_image_batch origin ON origin.batch_id=img.batch_id
+                       WHERE origin.owner_user_id=s.actor_user_id AND CONCAT('',origin.listing_id)=v.source_id
+                         AND origin.draft_content_id IS NULL AND origin.draft_revision_no IS NULL AND origin.draft_content_hash IS NULL
+                         AND ((img.image_uuid=a.image_uuid AND img.image_revision=a.image_revision AND img.image_hash=a.image_hash)
+                           OR (img.image_uuid=b.image_uuid AND img.image_revision=b.image_revision AND img.image_hash=b.image_hash)))=2
+                """;
     private final JdbcTemplate jdbc;
 
     TradeMarketingImageGroupSubmissionLedger(JdbcTemplate jdbc) { this.jdbc = jdbc; }
@@ -45,37 +78,7 @@ final class TradeMarketingImageGroupSubmissionLedger {
         // 只读候选摘要和当前图库引用；详情另验两份冻结字节及真实成交依据。
         return jdbc.query("""
                 SELECT s.submission_id,s.group_id,s.draft_id,s.revision,s.group_hash,s.submitted_ms
-                FROM marketing_trade_image_group_submission s
-                JOIN marketing_trade_draft d ON d.draft_id=s.draft_id AND d.actor_user_id=s.actor_user_id
-                   AND d.current_revision=s.revision
-                JOIN marketing_trade_draft_revision v ON v.draft_id=s.draft_id AND v.actor_user_id=s.actor_user_id
-                   AND v.revision=s.revision AND v.content_digest=s.content_digest
-                   AND v.listing_version=s.listing_version AND v.basis_ref=s.basis_ref
-                JOIN marketing_trade_image_group_evidence g ON g.group_id=s.group_id AND g.draft_id=s.draft_id
-                   AND g.actor_user_id=s.actor_user_id AND g.revision=s.revision AND g.group_hash=s.group_hash
-                JOIN marketing_trade_image_candidate a ON a.candidate_id=g.candidate_a_id AND a.draft_id=s.draft_id
-                   AND a.actor_user_id=s.actor_user_id AND a.revision=s.revision AND a.content_digest=s.content_digest
-                   AND a.listing_version=s.listing_version AND a.basis_ref=s.basis_ref AND a.marketing_use=v.marketing_use
-                JOIN marketing_trade_image_candidate b ON b.candidate_id=g.candidate_b_id AND b.draft_id=s.draft_id
-                   AND b.actor_user_id=s.actor_user_id AND b.revision=s.revision AND b.content_digest=s.content_digest
-                   AND b.listing_version=s.listing_version AND b.basis_ref=s.basis_ref AND b.marketing_use=v.marketing_use
-                JOIN marketing_draft_image_publication pa ON pa.image_uuid=a.image_uuid AND pa.owner_user_id=s.actor_user_id
-                   AND pa.image_revision=a.image_revision AND pa.image_hash=a.image_hash
-                JOIN marketing_draft_image_publication pb ON pb.image_uuid=b.image_uuid AND pb.owner_user_id=s.actor_user_id
-                   AND pb.image_revision=b.image_revision AND pb.image_hash=b.image_hash
-                WHERE s.actor_user_id=? AND s.draft_id=? AND v.marketing_use='COMPLETED_CASE'
-                  AND v.source_system='legacy-local' AND a.image_revision=1 AND b.image_revision=1 AND a.image_uuid<>b.image_uuid
-                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_confirmation c
-                                  WHERE c.submission_id=s.submission_id)
-                  AND NOT EXISTS (SELECT 1 FROM marketing_trade_image_group_decision c
-                                  WHERE c.submission_id=s.submission_id)
-                  AND (SELECT COUNT(*) FROM marketing_draft_image_success img
-                       JOIN marketing_draft_image_batch origin ON origin.batch_id=img.batch_id
-                       WHERE origin.owner_user_id=s.actor_user_id AND CONCAT('',origin.listing_id)=v.source_id
-                         AND origin.draft_content_id IS NULL AND origin.draft_revision_no IS NULL AND origin.draft_content_hash IS NULL
-                         AND ((img.image_uuid=a.image_uuid AND img.image_revision=a.image_revision AND img.image_hash=a.image_hash)
-                           OR (img.image_uuid=b.image_uuid AND img.image_revision=b.image_revision AND img.image_hash=b.image_hash)))=2
-                """, (r, n) -> new TradeMarketingImageCandidateService.GroupReviewTask(
+                """ + CURRENT_PENDING + " AND s.draft_id=?", (r, n) -> new TradeMarketingImageCandidateService.GroupReviewTask(
                 r.getString(1), r.getString(2), r.getString(3), r.getLong(4), HEX.formatHex(r.getBytes(5)),
                 Instant.ofEpochMilli(r.getLong(6)), "PENDING_INTERNAL_GROUP_REVIEW", false), actor, draft)
                 .stream().findFirst().orElse(null);

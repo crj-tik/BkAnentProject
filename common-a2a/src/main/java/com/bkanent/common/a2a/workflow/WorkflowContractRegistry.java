@@ -39,6 +39,7 @@ public final class WorkflowContractRegistry {
     private static final Key TRADE_CONVERSION_DECIDE = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.decide", VERSION);
     private static final Key TRADE_CONVERSION_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit", VERSION);
     private static final Key TRADE_SALE_PENDING = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read-with-pending", VERSION);
+    private static final Key TRADE_SALE_GROUP_PENDING = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read-with-group-pending", VERSION);
     private static final Key TRADE_SALE_CONVERSIONS = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
@@ -184,7 +185,8 @@ public final class WorkflowContractRegistry {
                         throw new IllegalArgumentException("Mismatched sale showcase revision");
                     }
                 }
-                if ((TRADE_SALE_CONVERSIONS.equals(responseKey) || TRADE_SALE_PENDING.equals(responseKey))
+                if ((TRADE_SALE_CONVERSIONS.equals(responseKey) || TRADE_SALE_PENDING.equals(responseKey)
+                        || TRADE_SALE_GROUP_PENDING.equals(responseKey))
                         && "SUCCEEDED".equals(result.path("status").textValue())) {
                     var expected = sentRequestOrResume.path("payload");
                     var page = result.path("payload");
@@ -196,15 +198,24 @@ public final class WorkflowContractRegistry {
                             || page.path("items").size() > expected.path("pageSize").intValue()) {
                         throw new IllegalArgumentException("Mismatched sale conversion page");
                     }
-                    if (TRADE_SALE_PENDING.equals(responseKey)) {
+                    if (TRADE_SALE_PENDING.equals(responseKey) || TRADE_SALE_GROUP_PENDING.equals(responseKey)) {
                         for (JsonNode item : page.path("items")) {
                             var conversion = item.path("conversion");
                             long textCount = 0;
                             long imageCount = 0;
                             for (JsonNode pending : item.path("pendingReviews")) {
-                                if ("TEXT_REVIEW".equals(pending.path("kind").textValue())) {
+                                String kind = pending.path("kind").textValue();
+                                if ("TEXT_REVIEW".equals(kind)) {
                                     match(conversion, "tradeReviewId", pending, "reviewId");
                                     textCount++;
+                                } else if ("IMAGE_GROUP_DEIDENTIFICATION_REVIEW".equals(kind)) {
+                                    // 双图待办必须明确请求，且同一成交稿版不能同时出现其他送审方式。
+                                    if (!TRADE_SALE_GROUP_PENDING.equals(responseKey)
+                                            || !"COMPLETED_CASE".equals(conversion.path("marketingUse").textValue())
+                                            || item.path("pendingReviews").size() != 1) {
+                                        throw new IllegalArgumentException("Mismatched current image group review projection");
+                                    }
+                                    imageCount++;
                                 } else imageCount++;
                             }
                             if (textCount != ("PENDING_REVIEW".equals(conversion.path("status").textValue()) ? 1 : 0)

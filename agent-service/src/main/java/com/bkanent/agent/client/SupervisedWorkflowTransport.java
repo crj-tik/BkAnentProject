@@ -54,6 +54,7 @@ public class SupervisedWorkflowTransport {
     private static final String TRADE_CONVERSION_DECIDE = "marketing.trade-draft.sale-conversion.decide";
     private static final String TRADE_CONVERSION_SUBMIT = "marketing.trade-draft.sale-conversion.submit";
     private static final String TRADE_SALE_PENDING = "marketing.trade-draft.sale-conversions.read-with-pending";
+    private static final String TRADE_SALE_GROUP_PENDING = "marketing.trade-draft.sale-conversions.read-with-group-pending";
     private static final String TRADE_SALE_CONVERSIONS = "marketing.trade-draft.sale-conversions.read";
     private static final String TRADE_LISTING_CHECK = "listing.marketing.trade-source.check";
     private static final String CASE_ALTERNATIVES = "listing.marketing.case-alternatives.read";
@@ -179,6 +180,12 @@ public class SupervisedWorkflowTransport {
 
     public JsonNode readTradeSaleConversions(String contentId, long revision, String contentHash, int page, int pageSize,
                                              boolean includePending) {
+        return readTradeSaleConversions(contentId, revision, contentHash, page, pageSize, includePending, false);
+    }
+
+    public JsonNode readTradeSaleConversions(String contentId, long revision, String contentHash, int page, int pageSize,
+                                             boolean includePending, boolean includeGroup) {
+        if (includeGroup && !includePending) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         var entry = AgentAuthorizationScope.current();
         if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         entry.requireRunAssociation();
@@ -188,8 +195,9 @@ public class SupervisedWorkflowTransport {
         if (includePending) session.requirePermission(REVIEW);
         var request = mapper.createObjectNode().put("page", page).put("pageSize", pageSize);
         request.putObject("origin").put("contentId", contentId).put("revision", revision).put("contentHash", contentHash);
+        String action = includeGroup ? TRADE_SALE_GROUP_PENDING : includePending ? TRADE_SALE_PENDING : TRADE_SALE_CONVERSIONS;
         var result = exchange(MARKETING, includePending ? REVIEW : WRITE, UUID.randomUUID().toString(), session.context().sessionId(),
-                tradeRequest(session.context().runId(), MARKETING, includePending ? TRADE_SALE_PENDING : TRADE_SALE_CONVERSIONS, request));
+                tradeRequest(session.context().runId(), MARKETING, action, request));
         requireTradeSuccess(result);
         session.requirePermission("listing.read");
         if (includePending) session.requirePermission(REVIEW);
@@ -430,7 +438,8 @@ public class SupervisedWorkflowTransport {
     }
 
     private static boolean isTradeReviewRead(String action) {
-        return TRADE_PENDING_REVIEW.equals(action) || TRADE_PENDING_IMAGE.equals(action) || TRADE_SALE_PENDING.equals(action);
+        return TRADE_PENDING_REVIEW.equals(action) || TRADE_PENDING_IMAGE.equals(action) || TRADE_SALE_PENDING.equals(action)
+                || TRADE_SALE_GROUP_PENDING.equals(action);
     }
 
     public static boolean isDraftImageAdjustment(String action) {

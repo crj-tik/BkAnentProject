@@ -3,6 +3,7 @@ import decimal
 import hashlib
 from datetime import datetime, timezone
 import json
+import os
 import pathlib
 import socket
 import sys
@@ -37,7 +38,8 @@ def request(method, path, data=None, token=None, expected=200, port=gateway, raw
             reply = json.load(error)
         except (json.JSONDecodeError, UnicodeError):
             reply = {"code": "NON_JSON_HTTP_ERROR"}
-    assert status == expected, (path, method, status, reply.get("code"), reply.get("message"))
+    assert status in (expected if isinstance(expected, tuple) else (expected,)), (
+        path, method, status, reply.get("code"), reply.get("message"))
     if expected != 200:
         return reply.get("code")
     if raw:
@@ -337,16 +339,27 @@ old_input = {"requestId": "stale-case-draft", "expectedRevision": 0,
     "candidate": {**draft_input["candidate"], "expectedListingVersion": "listing-v1"}}
 assert request("POST", draft_path, old_input, owner, 409) == "SOURCE_VERSION_CONFLICT"
 request("POST", draft_path, draft_input, foreign, 403)
-draft = request("POST", draft_path, draft_input, owner)
+group_pending = os.getenv("BK_CASE_SUPERVISOR_GROUP_PENDING_PROBE") == "1"
+origin = sale_origin or {"contentId": "mwd-11111111-0000-4000-a000-000000000001", "revision": 1, "contentHash": "a" * 64}
+group_save = {"requestId": "convert-original-sale-for-group-pending", "origin": origin, "candidate": draft_input["candidate"]}
+if group_pending:
+    # 同一个在售来源独立保存两份稿：双图待办不污染另一份单图转换。
+    assert live_sale
+    draft = request("POST", draft_path + "/from-sale", group_save, owner)
+    assert draft["saleOrigin"] == origin
+    assert request("POST", draft_path + "/from-sale", group_save, owner) == draft
+    print("PACKAGED_CASE_GROUP_CONVERTED_FROM_REAL_SALE_OK", draft["draftId"], origin["contentId"], flush=True)
+else:
+    draft = request("POST", draft_path, draft_input, owner)
+    assert "saleOrigin" not in draft
+    assert request("POST", draft_path, draft_input, owner) == draft
 assert draft["listingRef"] == case["listingRef"] and draft["listingVersion"] == "listing-v2"
 assert draft["basisRef"] == case["basisRef"] and draft["marketingUse"] == "COMPLETED_CASE"
-assert draft["revision"] == 1 and draft["publishable"] is False and "saleOrigin" not in draft
-assert request("POST", draft_path, draft_input, owner) == draft
+assert draft["revision"] == 1 and draft["publishable"] is False
 assert request("GET", draft_path + "/" + draft["draftId"], token=owner) == draft
 request("GET", draft_path + "/" + draft["draftId"], token=foreign, expected=403)
 print("PACKAGED_REAL_COMPLETED_CASE_DRAFT_OK", draft["draftId"], draft["contentDigest"], case["basisRef"], flush=True)
 
-origin = sale_origin or {"contentId": "mwd-11111111-0000-4000-a000-000000000001", "revision": 1, "contentHash": "a" * 64}
 conversion = {"requestId": "convert-original-sale-to-real-case", "origin": origin, "candidate": draft_input["candidate"]}
 request("POST", draft_path + "/from-sale", conversion, foreign, 403)
 request("POST", draft_path + "/from-sale", {**conversion, "origin": {**origin, "contentHash": "b" * 64}}, owner, 409)
@@ -357,7 +370,8 @@ assert "合成旧在售私稿" not in converted["body"] and "仅用于隔离测�
 assert request("POST", draft_path + "/from-sale", conversion, owner) == converted
 assert request("GET", draft_path + "/" + converted["draftId"], token=owner) == converted
 history = request("GET", draft_path + "/from-sale/" + origin["contentId"] + "/revisions/1/conversions?contentHash=" + origin["contentHash"], token=owner)
-assert len(history["items"]) == 1 and history["items"][0]["draftId"] == converted["draftId"]
+assert {item["draftId"] for item in history["items"]} == (
+    {draft["draftId"], converted["draftId"]} if group_pending else {converted["draftId"]})
 origin_marker = "PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK" if live_sale else "PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK"
 print(origin_marker, converted["draftId"], origin["contentId"], flush=True)
 
@@ -497,7 +511,31 @@ if len(sys.argv) > 6:
         assert repeated != raw
         request("POST", packets, repeated.encode(), owner, 400)
         run = json.loads(pathlib.Path(sys.argv[10]).read_text())["runId"]
-        supervisor = f"/agent/supervisor/marketing-draft-runs/{run}/trade-conversions/submit-image-review"
+        conversion_list = f"/agent/supervisor/marketing-draft-runs/{run}/trade-conversions"
+        supervisor = conversion_list + "/submit-image-review"
+        if group_pending:
+            old_projection = {"requestId": "read-original-task-and-current-reviews", "page": 1,
+                              "pageSize": 10, "includePendingReviews": True}
+            group_projection = {**old_projection, "includeImageGroupPending": True}
+
+            def supervisor_group_pending(expected, *, legacy=False):
+                command = old_projection if legacy else group_projection
+                page = request("POST", conversion_list, command, owner)
+                assert page["originalRunId"] == run and page["originalRevision"] == origin["revision"]
+                results = {row["draftId"]: row for row in page["items"]}
+                assert len(page["items"]) == len(results) == 2
+                assert set(results) == {draft["draftId"], converted["draftId"]}
+                current = results[draft["draftId"]]
+                assert current["pendingReviews"] == expected
+                for pending in current["pendingReviews"]:
+                    assert set(pending) == {"kind", "submissionId", "groupId", "groupHash"}
+                return current
+            assert supervisor_group_pending([])["revision"] == draft["revision"]
+            request("POST", conversion_list, {**group_projection, "includePendingReviews": False}, owner, 400)
+            request("POST", conversion_list, {**group_projection, "includeImageGroupPending": "true"}, owner, 400)
+            request("POST", conversion_list, group_projection, foreign, (403, 404))
+            request("POST", conversion_list, group_projection, rights, (403, 404))
+            request("POST", conversion_list, group_projection, expected=401)
         ordered = [{**{k: ref[k] for k in ("candidateId", "previewSha256")}, "imageUuid": asset,
                     "imageVersion": 1, "imageHash": sha}
                    for ref, asset, sha in ((chosen, image_id, image_hash), (other, second_uuid, second_hash))]
@@ -578,6 +616,10 @@ if len(sys.argv) > 6:
             "contentDigest": draft["contentDigest"], "images": selected_images}, owner)
         review_path = review_base + "/image-group-evidence/" + submitted_group["groupId"] + "/review-submission"
         assert request("GET", review_path, token=owner)["state"] == "NOT_SUBMITTED"
+        if group_pending:
+            # 保存、冻结后的再次读取仍是空，不写待办。
+            assert request("POST", draft_path + "/from-sale", group_save, owner) == draft
+            assert supervisor_group_pending([])["contentDigest"] == draft["contentDigest"]
         review_command = {"requestId": "owner-explicit-dual-review", "revision": draft["revision"],
                           "contentDigest": draft["contentDigest"], "groupHash": submitted_group["groupHash"],
                           "confirmSubmit": True}
@@ -596,6 +638,12 @@ if len(sys.argv) > 6:
         assert group_submission["groupHash"] == submitted_group["groupHash"]
         assert group_submission["status"] == "SUBMITTED_AWAITING_REVIEW_ROUTING"
         assert group_submission["publishable"] is False
+        if group_pending:
+            expected_task = [{"kind": "IMAGE_GROUP_DEIDENTIFICATION_REVIEW",
+                **{key: group_submission[key] for key in ("submissionId", "groupId", "groupHash")}}]
+            assert supervisor_group_pending(expected_task)["revision"] == group_submission["revision"]
+            assert supervisor_group_pending(expected_task)["contentDigest"] == group_submission["contentDigest"]
+            supervisor_group_pending([], legacy=True)
         waiting = request("GET", review_path, token=owner)
         assert waiting["state"] == "AWAITING_REVIEW_ROUTING" and waiting["receipt"] == group_submission
         request("POST", review_path, {**review_command, "requestId": "new-key-already-submitted"}, owner, 409)
@@ -651,6 +699,9 @@ if len(sys.argv) > 6:
         assert not request("GET", current_tasks, token=owner)
         request("GET", ready_path + expected_query, token=owner, expected=409)
         assert request("GET", review_path, token=owner)["state"] == "INTERNAL_DEIDENTIFICATION_CONFIRMED"
+        if group_pending:
+            supervisor_group_pending([])
+            print("PACKAGED_SUPERVISOR_GROUP_PENDING_EXPLICIT_SUBMIT_AND_CLOSE_OK", flush=True)
         print("PACKAGED_CASE_GROUP_MANUAL_INTERNAL_RECEIPT_OK", flush=True)
 
         # 真实 Listing 由原经办人权限当次重查；用权人不取得房源身份或原始办结材料。
@@ -899,6 +950,9 @@ if len(sys.argv) > 6:
         assert history["state"] == "HISTORICAL_INTERNAL_FINDING" and history["receipt"] == group_finding
         assert request("POST", findings_path, finding, owner) == group_finding
         assert not request("GET", current_tasks, token=owner)
+        if group_pending:
+            assert supervisor_group_pending([])["revision"] == after_return["revision"]
+            print("PACKAGED_SUPERVISOR_GROUP_PENDING_HISTORICAL_SUPPRESSED_OK", flush=True)
         print("PACKAGED_CASE_GROUP_MANUAL_RETURN_RECEIPT_OK", flush=True)
         if replacement:
             replacement_mode, replacement_id, replacement_sha = replacement

@@ -15,6 +15,7 @@ native_internal=false
 case_findings="${BK_CASE_FINDINGS_PROBE:-0}"
 case_double_image="${BK_CASE_DOUBLE_IMAGE_PROBE:-0}"
 case_group_replacement="${BK_CASE_GROUP_REPLACEMENT_PROBE:-0}"
+case_group_pending="${BK_CASE_SUPERVISOR_GROUP_PENDING_PROBE:-0}"
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
 case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
 case_selection="${BK_CASE_SELECTION_PROBE:-0}"
@@ -28,6 +29,7 @@ if [[ "$case_double_image" == 1 && ( "$mode" != --actual-sale-mq-mysql-full || "
 if [[ "$case_group_replacement" != 0 ]]; then
     [[ "$case_double_image" == 1 && ( "$case_group_replacement" == 1 || "$case_group_replacement" == 2 ) ]] || exit 64
 fi
+if [[ "$case_group_pending" == 1 && "$case_double_image" != 1 ]]; then exit 64; fi
 cold_api=false
 rollback_api=false
 if [[ "$mode" == --actual-sale-mq-mysql-rollback ]]; then
@@ -606,6 +608,10 @@ if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
     grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
     if [[ "$case_double_image" == 1 ]]; then
         grep -Fx 'PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
+    fi
+    if [[ "$case_group_pending" == 1 ]]; then
+        grep -Fx 'PACKAGED_SUPERVISOR_GROUP_PENDING_EXPLICIT_SUBMIT_AND_CLOSE_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_SUPERVISOR_GROUP_PENDING_HISTORICAL_SUPPRESSED_OK' "$logs/result.log"
     fi
     case "$case_group_replacement" in
         1) grep -Fxq 'PACKAGED_CASE_GROUP_REPLACED_BEFORE_FIRST_SEND_ACK' "$logs/result.log" ;;

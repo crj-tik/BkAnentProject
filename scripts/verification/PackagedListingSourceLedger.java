@@ -99,7 +99,21 @@ class PackagedListingSourceLedger {
             var origin = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK ")
                     || line.startsWith("PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK "))
                     .findFirst().orElseThrow().split(" ");
-            exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft_sale_origin");
+            var groupedOrigin = report.stream().filter(line -> line.startsWith("PACKAGED_CASE_GROUP_CONVERTED_FROM_REAL_SALE_OK "))
+                    .findFirst().map(line -> line.split(" ")).orElse(null);
+            exact(db, groupedOrigin == null ? 1 : 2, "SELECT COUNT(*) FROM marketing_trade_draft_sale_origin");
+            if (groupedOrigin != null) {
+                // 两份转换草稿各自独立，但原任务只读同一个真实来源及确切修订。
+                if (!draft[1].equals(groupedOrigin[1]) || !origin[2].equals(groupedOrigin[2])) {
+                    throw new AssertionError("双图待办的转换稿没有绑定到同一个在售任务");
+                }
+                exact(db, 1, """
+                        SELECT COUNT(*) FROM marketing_trade_draft_sale_origin o
+                        JOIN marketing_trade_image_group_submission s ON s.draft_id=o.draft_id AND s.actor_user_id=o.actor_user_id
+                        WHERE o.draft_id=? AND o.legacy_content_id=? AND o.legacy_revision=1
+                          AND s.revision=1 AND s.actor_user_id=103
+                        """, groupedOrigin[1], origin[2]);
+            }
             exact(db, 1, "SELECT COUNT(*) FROM marketing_trade_draft WHERE draft_id=? AND current_revision=?",
                     origin[1], conversionRevisions);
             exact(db, 1, """

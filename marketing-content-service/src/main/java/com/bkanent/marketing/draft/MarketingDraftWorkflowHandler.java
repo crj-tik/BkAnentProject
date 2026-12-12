@@ -39,6 +39,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String TRADE_CONVERSION_DECIDE = "marketing.trade-draft.sale-conversion.decide";
     static final String TRADE_CONVERSION_SUBMIT = "marketing.trade-draft.sale-conversion.submit";
     static final String TRADE_CONVERSION_PENDING = "marketing.trade-draft.sale-conversions.read-with-pending";
+    static final String TRADE_CONVERSION_GROUP_PENDING = "marketing.trade-draft.sale-conversions.read-with-group-pending";
     static final String TRADE_CONVERSION_READ = "marketing.trade-draft.sale-conversions.read";
     static final String WRITE = "marketing.draft.write.own";
     static final String REVIEW = "marketing.draft.review.own";
@@ -121,6 +122,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
                 return conversionCommand(request, action);
             }
             return TRADE_SOURCE.equals(action) || TRADE_REVIEW_READ.equals(action) || TRADE_IMAGE_REVIEW_READ.equals(action) || TRADE_CONVERSION_READ.equals(action) || TRADE_CONVERSION_PENDING.equals(action)
+                    || TRADE_CONVERSION_GROUP_PENDING.equals(action)
                     ? readTrade(request, action) : dispatch(request);
         } catch (AuthzException failure) {
             throw new A2aInputException(failure.code().name(), "Marketing workflow is not authorized");
@@ -253,7 +255,8 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
 
     private JsonNode readTrade(JsonNode request, String action) {
         boolean image = TRADE_IMAGE_REVIEW_READ.equals(action);
-        boolean aggregate = TRADE_CONVERSION_PENDING.equals(action);
+        boolean groupPending = TRADE_CONVERSION_GROUP_PENDING.equals(action);
+        boolean aggregate = groupPending || TRADE_CONVERSION_PENDING.equals(action);
         boolean conversion = aggregate || TRADE_CONVERSION_READ.equals(action);
         boolean pending = image || TRADE_REVIEW_READ.equals(action) || aggregate;
         contracts.validateRequest(AGENT, action, VERSION, request);
@@ -290,7 +293,8 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
                 var exact = new TradeMarketingDraftService.SaleOrigin(origin.path("contentId").textValue(),
                         origin.path("revision").longValue(), origin.path("contentHash").textValue());
                 var page = tradeRecovery.readForWorkflow(exact, draft.path("page").intValue(),
-                        draft.path("pageSize").intValue(), actor, aggregate, reauthorize);
+                        draft.path("pageSize").intValue(), actor, aggregate,
+                        groupPending, reauthorize);
                 payload.set("origin", origin.deepCopy());
                 payload.put("page", page.page()).put("pageSize", page.pageSize()).put("hasMore", page.hasMore())
                         .put("sourceCurrent", page.sourceCurrent());
@@ -309,6 +313,12 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
                         }
                         if (item.pendingImagePacketId() != null) {
                             queue.addObject().put("kind", "IMAGE_DEIDENTIFICATION_REVIEW").put("packetId", item.pendingImagePacketId());
+                        }
+                        if (item.pendingImageGroup() != null) {
+                            var group = item.pendingImageGroup();
+                            queue.addObject().put("kind", "IMAGE_GROUP_DEIDENTIFICATION_REVIEW")
+                                    .put("submissionId", group.submissionId()).put("groupId", group.groupId())
+                                    .put("groupHash", group.groupHash());
                         }
                     }
                     if (item.reviewId() != null) view.put("tradeReviewId", item.reviewId());

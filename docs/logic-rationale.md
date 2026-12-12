@@ -3519,3 +3519,12 @@
 **原因**：将图组伪装成单图会丢失组身份和顺序；给两种模式不同首发键会重复入队。同一持久台账配独立图组摘要和标签，正文用权进入终审事实摘要，两个图权在台账逐项留痕。Broker 只收到两个固定有序的带标成品引用和摘要，不收到私有材料或凭据。
 
 **位置**：`CasePublicationQueueWorkflow#enqueueGroup`、`RocketMqPublicationQueue#enqueueGroup`、`/trade-cases/group-enqueue`。关联 LR-383/384、营销 3.3。
+
+
+## LR-386 原在售任务按显式模式只读聚合双图待审
+
+**结论**：原在售工作只显示同经办人、同准确来源修订及摘要的转换稿待审。双图扩展沿用本人审核权限，在原查询显式选择开启，底层用独立 A2A 动作保留旧合同指纹。双图投影只回现行提交号、组号和组摘要，复用本人待审对稿头、两图版本、来源事实和未办结状态的筛选。
+
+**原因**：保存、冻结和列表刷新不能产生审核任务。只要任一图版失效、稿头变动或已完成内部审核，就不应再显示成待办。复用原 Marketing 提交账本产生原编号，不写第二份 Supervisor 待审，也不让原工作查询变成授权、代办、发布或查看私稿正文的入口。
+
+**位置**：`SupervisedTradeConversionsController`、`TradeMarketingDraftRecoveryService`、`TradeMarketingImageGroupSubmissionLedger.CURRENT_PENDING`。关联 LR-374/375、KI-370、营销 3.1。

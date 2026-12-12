@@ -513,7 +513,8 @@ class A2aWorkflowContractTest {
                 "marketing.trade-draft.sale-conversion.submit", "marketing.trade-draft.sale-conversion.submit-image",
                 "marketing.trade-draft.sale-conversion.decide", "marketing.trade-draft.sale-conversion.return-image",
                 "marketing.trade-draft.sale-conversion.confirm-image",
-                "marketing.trade-draft.sale-conversions.read-with-pending"));
+                "marketing.trade-draft.sale-conversions.read-with-pending",
+                "marketing.trade-draft.sale-conversions.read-with-group-pending"));
         ((ObjectNode) marketing.path("$defs")).remove(List.of("TradeDraftSourceReadInput", "TradeDraftSourceReadResult",
                 "TradeDraftPendingReviewReadResult", "TradeDraftPendingImageReadInput", "TradeDraftPendingImageReadResult",
                 "TradeDraftReviewPacketId", "TradeSaleOrigin", "TradeSaleConversionsInput", "TradeSaleConversion",
@@ -523,7 +524,9 @@ class A2aWorkflowContractTest {
                 "TradeConversionImageReturnCommand", "TradeConversionImageReturnResult",
                 "TradeConversionImageConfirmCommand", "TradeConversionImageConfirmResult",
                 "TradeConversionImageSubmitResult", "TradeConversionSelectedImage", "TradeConversionPendingReference",
-                "TradeSaleConversionsPendingItem", "TradeSaleConversionsPendingResult"));
+                "TradeSaleConversionsPendingItem", "TradeSaleConversionsPendingResult",
+                "TradeConversionGroupPendingReference", "TradeSaleConversionsGroupPendingItem",
+                "TradeSaleConversionsGroupPendingResult"));
         var legacy = registry(previous, marketing);
         assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
         marketing.path("x-actions").fieldNames().forEachRemaining(action ->
@@ -725,6 +728,27 @@ class A2aWorkflowContractTest {
         queue.remove(0);
         queue.addObject().put("kind", "IMAGE_DEIDENTIFICATION_REVIEW").put("packetId", "mtp-55555555-5555-4555-8555-555555555555");
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+
+        queue.removeAll();
+        var group = queue.addObject().put("kind", "IMAGE_GROUP_DEIDENTIFICATION_REVIEW")
+                .put("submissionId", "mgs-55555555-5555-4555-8555-555555555555")
+                .put("groupId", "mtg-66666666-6666-4666-8666-666666666666").put("groupHash", "c".repeat(64));
+        conversion.put("status", "DRAFT").put("marketingUse", "COMPLETED_CASE").remove("tradeReviewId");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+        String groupAction = "marketing.trade-draft.sale-conversions.read-with-group-pending";
+        request.put("action", groupAction);
+        result.put("action", groupAction);
+        CONTRACTS.validateRequest(MARKETING, groupAction, VERSION, request);
+        CONTRACTS.validateResponse(MARKETING, groupAction, VERSION, request, result);
+
+        conversion.put("marketingUse", "SHOWCASE");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, groupAction, VERSION, request, result));
+        conversion.put("marketingUse", "COMPLETED_CASE");
+        group.put("publishable", true);
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, groupAction, VERSION, request, result));
+        group.remove("publishable");
+        queue.addObject().put("kind", "IMAGE_DEIDENTIFICATION_REVIEW").put("packetId", "mtp-55555555-5555-4555-8555-555555555555");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, groupAction, VERSION, request, result));
     }
 
     @Test

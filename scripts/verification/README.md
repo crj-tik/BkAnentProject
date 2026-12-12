@@ -93,4 +93,6 @@ bash scripts/verification/run-packaged-listing-source-rehearsal.sh
 
 `BK_CASE_DOUBLE_IMAGE_PROBE=1` 可叠加 `BK_CASE_GROUP_REPLACEMENT_PROBE=1` 或 `2`。均使用第三张合成图把同逻辑稿的一张旧图替换，经独立重审、三项新用权和新确认。模式 1 原稿未入队，只能读回新版一条；模式 2 旧稿已入队，新版明确确认返回冲突，Broker 仍只保留旧版一条。两种模式均另验独立单图稿且核对换图专项标记、原键、图序和重启后台账；不启动外部渠道。先完成打包，联验期间不能覆盖在用 JAR。
 
+`BK_CASE_DOUBLE_IMAGE_PROBE=1 BK_CASE_SUPERVISOR_GROUP_PENDING_PROBE=1` 将独立双图用例绑定到真实在售 SAVE 的同一个来源修订。检查不同稿分开、保存和冻结零待审、明确送审后 Supervisor 仅有原号一条、默认旧列表不显示、内部确认和旧版不进入当前待办。通过标记是 `PACKAGED_SUPERVISOR_GROUP_PENDING_EXPLICIT_SUBMIT_AND_CLOSE_OK`、`PACKAGED_SUPERVISOR_GROUP_PENDING_HISTORICAL_SUPPRESSED_OK`；写端仍为 Marketing 原入口。
+
 仅证明隔离后端流程。回环 Redis、测试图及合成用权材料不证明目标 Redis 7.4/TLS/ACL、MySQL 或真实运营授权。没有真实图片服务、小红书、浏览器 UI 或生产部署。

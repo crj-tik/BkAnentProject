@@ -65,7 +65,8 @@ public final class SupervisedTradeConversionsController {
         String actor = entry.requireActor(null);
         SupervisedDraftHttp.id(runId);
         var input = reader.<JsonNode>readValue(raw);
-        if (input == null || !input.isObject() || input.size() != 3 + (input.has("sourceRequestId") ? 1 : 0) + (input.has("includePendingReviews") ? 1 : 0)
+        if (input == null || !input.isObject() || input.size() != 3 + (input.has("sourceRequestId") ? 1 : 0)
+                    + (input.has("includePendingReviews") ? 1 : 0) + (input.has("includeImageGroupPending") ? 1 : 0)
                 || input.has("includePendingReviews") && !input.path("includePendingReviews").isBoolean()
                 || !input.path("requestId").isTextual() || input.has("sourceRequestId") && !input.path("sourceRequestId").isTextual()) {
             throw new IllegalArgumentException("Invalid trade conversion query");
@@ -73,6 +74,11 @@ public final class SupervisedTradeConversionsController {
         String requestId = SupervisedDraftHttp.id(input.path("requestId").textValue());
         String historical = input.has("sourceRequestId") ? SupervisedDraftHttp.id(input.path("sourceRequestId").textValue()) : null;
         boolean includePending = input.path("includePendingReviews").booleanValue();
+        boolean includeGroup = input.has("includeImageGroupPending");
+        if (includeGroup && (!includePending || !input.path("includeImageGroupPending").isBoolean()
+                || !input.path("includeImageGroupPending").booleanValue())) {
+            throw new IllegalArgumentException("Invalid image group pending query");
+        }
         if (includePending) entry.session().requirePermission(REVIEW);
         int page = bounded(input.path("page"), 500);
         int pageSize = bounded(input.path("pageSize"), 50);
@@ -94,6 +100,8 @@ public final class SupervisedTradeConversionsController {
                 .put("contentId", origin.contentId()).put("revision", origin.revision()).put("contentHash", origin.contentHash())
                 .put("page", page).put("pageSize", pageSize);
         if (historical != null) command.put("sourceRequestId", historical);
+        // 新的待办类型仅在请求显式选择时返回，默认老列表及签名字段保持不变。
+        if (includeGroup) command.put("includeImageGroupPending", true);
         if (includePending) {
             execution.bindSupervisedTradeReviewRead(actor, "trade-sale-pending-" + UUID.randomUUID(), origin.sessionId(),
                     requestId, command);
@@ -101,7 +109,7 @@ public final class SupervisedTradeConversionsController {
             execution.bindSupervisedDraft(actor, "trade-sale-read-" + UUID.randomUUID(), origin.sessionId(), requestId, command, WRITE);
         }
         var pageResult = transport.readTradeSaleConversions(origin.contentId(), origin.revision(), origin.contentHash(),
-                page, pageSize, includePending);
+                page, pageSize, includePending, includeGroup);
         if (!origin.equals(drafts.tradeConversionOrigin(actor, runId, historical))) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }

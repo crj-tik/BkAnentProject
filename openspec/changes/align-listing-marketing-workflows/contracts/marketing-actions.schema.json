@@ -54,6 +54,11 @@
       "request": { "$ref": "#/$defs/TradeSaleConversionsInput" },
       "result": { "$ref": "#/$defs/TradeSaleConversionsPendingResult" }
     },
+    "marketing.trade-draft.sale-conversions.read-with-group-pending": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeSaleConversionsInput" },
+      "result": { "$ref": "#/$defs/TradeSaleConversionsGroupPendingResult" }
+    },
     "marketing.trade-draft.sale-conversions.read": {
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/TradeSaleConversionsInput" },
@@ -505,6 +510,43 @@
         "hasMore": { "type": "boolean" },
         "sourceCurrent": { "type": "boolean" },
         "items": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/TradeSaleConversionsPendingItem" } }
+      }
+    },
+    "TradeConversionGroupPendingReference": {
+      "oneOf": [
+        { "$ref": "#/$defs/TradeConversionPendingReference" },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "submissionId", "groupId", "groupHash"],
+          "properties": {
+            "kind": { "const": "IMAGE_GROUP_DEIDENTIFICATION_REVIEW" },
+            "submissionId": { "type": "string", "pattern": "^mgs-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+            "groupId": { "type": "string", "pattern": "^mtg-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+            "groupHash": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/contentDigest" }
+          }
+        }
+      ]
+    },
+    "TradeSaleConversionsGroupPendingItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["conversion", "pendingReviews"],
+      "properties": {
+        "conversion": { "$ref": "#/$defs/TradeSaleConversion" },
+        "pendingReviews": {
+          "type": "array", "maxItems": 2, "uniqueItems": true,
+          "items": { "$ref": "#/$defs/TradeConversionGroupPendingReference" }
+        }
+      }
+    },
+    "TradeSaleConversionsGroupPendingResult": {
+      "type": "object", "additionalProperties": false,
+      "required": ["origin", "page", "pageSize", "hasMore", "sourceCurrent", "items"],
+      "properties": {
+        "origin": { "$ref": "#/$defs/TradeSaleOrigin" },
+        "page": { "$ref": "#/$defs/TradeSaleConversionsInput/properties/page" },
+        "pageSize": { "$ref": "#/$defs/TradeSaleConversionsInput/properties/pageSize" },
+        "hasMore": { "type": "boolean" },
+        "sourceCurrent": { "type": "boolean" },
+        "items": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/TradeSaleConversionsGroupPendingItem" } }
       }
     },
     "DraftCandidateSearchInput": {
