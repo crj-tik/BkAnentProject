@@ -222,6 +222,8 @@ mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecified
 
 **未送审工作稿的待办**：用 `BK_SHARED_DRAFT_UPGRADE_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --source-only` 在实际 Gateway、Auth 和 Marketing 制品上验收，使用隔离 H2。只预置合成私稿和图生成成功；原图发布、共享、两人各自选图、保存新版和再次发布均走正式 HTTP。只保存不提示；明确发布 v2 后，作者与共享成员分别按自己原稿的版本和摘要读到同一图 UUID 的新版待办。反复发布、并发读取不加修订，撤共享后成员读不到新版且不能跟版；作者明确跟版及重放只新增一条自己的修订。关停应用后只读重开数据库，核对一次升版记录、历史 v1、原稿房源事实不变，无新增审核或发布计划。标记 `PACKAGED_SHARED_DRAFT_UPGRADE_API_OK` 与 `PACKAGED_SHARED_DRAFT_UPGRADE_LEDGER_OK`。这项不启动 Broker，不替代已确认计划／扫码待恢复、全量自动跟版或 Studio 页面验收。
 
+**图库升版撞上在途审批**：审批决定先进入房源复核，分作者及同店有权成员两种顺序。用签名图库接口明确发布 v2 后，再交付仍有效的原房源结果；旧回调以 `DRAFT_IMAGE_SELECTION_CHANGED` 拒绝，原稿和另一份已完成审批不改，重放不增。两份方案随后须分别跟版、明确重新送审和批准。另在跨进程签名 HTTPS/A2A 同房链路，取到 Listing 真实结果后先触发图库升版并从签名读入口确认 v2，再把原回调交给 Marketing；待审稿不得生成审批，另一旧计划也不能入队。只允许重审重确的新计划入隔离 RocketMQ，一条原消息，匹配新版图、稿及审批。看 `SIGNED_INFLIGHT_IMAGE_APPROVAL_REJECTS_OLD_CALLBACK_OK` 与 `LISTING_MARKETING_ROCKETMQ_JOURNEY_OK`。签名跨进程夹具的图和身份为合成，不代表全量自动跟版、Studio 浏览器或目标环境。
+
 ### 3.3 成交案例终审 → RocketMQ
 
 以前置的同一房源签约、独立过户办结与案例图文工作为来源，复用实际 Gateway 签名、内部去识别、逐项用权、独立终审和明确确认。可设置 `PUBLICATION_CASE_MQ_TEST_TOPIC=bk-marketing-publication-it-your-unique-suffix` 和 `PUBLICATION_CASE_MQ_TEST_NAMESRV=127.0.0.1:19876` 运行 `scripts/verification/run-trade-marketing-rehearsal.sh`；必须是独占的空回环测试主题。成功以 `COMPLETED_CASE_ROCKETMQ_ACK_READBACK_OK` 为准。回读消息必须匹配原消息键、回执、终审 ID、冻结图文包与图版，不含过户材料或客户资料。缺少核验、核验失败、撤权、过期、错账号和错包不发；回执未知使用定向模拟，不换键或重发。首版使用真实站内许可台账核验器，站内用权由独立审核员分别登记、撤回。用权证据、角色与交易资料是隔离合成样本；不是目标环境、Studio 浏览器或小红书验收。

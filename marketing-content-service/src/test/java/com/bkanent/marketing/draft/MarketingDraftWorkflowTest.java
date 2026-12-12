@@ -588,8 +588,12 @@ class MarketingDraftWorkflowTest {
         assertThat(countWhere("approval", "revision_no=4")).isOne();
     }
 
-    @Test
-    void publishedLibraryUpgradeRejectsALateDecisionAndKeepsTheOtherApprovalHistorical() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"owner-late-click", "owner-in-flight", "member-in-flight"})
+    void publishedLibraryUpgradeSeparatesStaleDecisionsAndInFlightCallbacks(String timing) throws Exception {
+        boolean lateClick = "owner-late-click".equals(timing);
+        String staleActor = "member-in-flight".equals(timing) ? "18" : "17";
+        String approvedFirstActor = staleActor.equals("17") ? "18" : "17";
         new ResourceDatabasePopulator(migration("20261204_marketing_draft_image_library.sql"),
                 migration("20261205_marketing_publication_image_update.sql")).execute(jdbc.getDataSource());
         var library = new DraftImageLibraryService(jdbc);
@@ -619,9 +623,9 @@ class MarketingDraftWorkflowTest {
         assertThat(signedDraftCall(mvc, keypair, "PUT", path + "/scope", "17", WRITE, scope,
                 jsonType, json.writeValueAsBytes(json.createObjectNode().put("scope", "STORE"))).getStatus()).isEqualTo(200);
         var a = save("100").path("ref");
-        var startB = saveRequest(null);
-        var sourceB = send(startB, WRITE, "18", "member-run", "session");
-        var b = send(source(startB, sourceB, available("21", "v1", "100", "2BR")), WRITE, "18", "member-run", "session")
+        var saveMember = saveRequest(null);
+        var sourceB = send(saveMember, WRITE, "18", "member-run", "session");
+        var b = send(source(saveMember, sourceB, available("21", "v1", "100", "2BR")), WRITE, "18", "member-run", "session")
                 .at("/payload/ref");
         assertThat(a.path("contentId")).isNotEqualTo(b.path("contentId"));
         for (var ref : List.of(a, b)) {
@@ -633,21 +637,37 @@ class MarketingDraftWorkflowTest {
         }
 
         var beginA = imageSubmit(a, image);
-        var startA = send(beginA, WRITE);
-        var lateDecision = human(beginA, startA, "APPROVE", json.createObjectNode());
+        var startA = sendSharedReview(beginA, WRITE, "17");
         var beginB = imageSubmit(b, image);
-        var startBReview = send(beginB, WRITE, "18", "member-run", "session");
-        var memberDecision = send(human(beginB, startBReview, "APPROVE", json.createObjectNode()),
-                REVIEW, "18", "member-run", "session");
-        var memberSource = source(beginB, memberDecision, available("21", "v1", "100", "2BR"));
-        var accepted = send(memberSource, REVIEW, "18", "member-run", "session");
+        var startB = sendSharedReview(beginB, WRITE, "18");
+        var oldDraftA = startA.at("/payload/view/draft");
+        var oldDraftB = startB.at("/payload/view/draft");
+        var oldRefA = oldDraftA.path("ref");
+        var oldRefB = oldDraftB.path("ref");
+        var begins = Map.of("17", beginA, "18", beginB);
+        var decisions = Map.of("17", human(beginA, startA, "APPROVE", json.createObjectNode()),
+                "18", human(beginB, startB, "APPROVE", json.createObjectNode()));
+        var firstDependency = sendSharedReview(decisions.get(approvedFirstActor), REVIEW, approvedFirstActor);
+        var firstSource = source(begins.get(approvedFirstActor), firstDependency, available("21", "v1", "100", "2BR"));
+        var accepted = sendSharedReview(firstSource, REVIEW, approvedFirstActor);
         assertThat(accepted.path("status").asText()).isEqualTo("SUCCEEDED");
         var oldApproval = jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval");
-        var oldRefA = startA.at("/payload/view/draft/ref");
-        var oldRefB = accepted.at("/payload/draft/ref");
-        String review = "/marketing/draft-images/drafts/" + a.path("contentId").asText() + "/reviews/"
-                + oldRefA.path("revision").asLong() + "/" + oldRefA.path("contentHash").asText() + "/images/" + image.imageUuid();
-        var frozen = signedDraftCall(mvc, keypair, "GET", review, "17", REVIEW, scope, jsonType, new byte[0]);
+
+        JsonNode staleCommand = decisions.get(staleActor);
+        int decisionsBeforeUpgrade = lateClick ? 1 : 2;
+        if (!lateClick) {
+            // 真实续办已记录人工决定但还未完成房源复核：把原回调留到显式升版后再交付。
+            var pending = sendSharedReview(staleCommand, REVIEW, staleActor);
+            assertThat(pending.path("status").asText()).isEqualTo("WAITING_DOMAIN");
+            assertThat(pending.at("/payload/request/purpose").asText()).isEqualTo("MARKETING_DRAFT_CONFIRM");
+            staleCommand = source(begins.get(staleActor), pending, available("21", "v1", "100", "2BR"));
+        }
+        assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isEqualTo(decisionsBeforeUpgrade);
+        assertThat(count("approval")).isOne();
+        var staleRef = staleActor.equals("17") ? oldRefA : oldRefB;
+        String review = "/marketing/draft-images/drafts/" + staleRef.path("contentId").asText() + "/reviews/"
+                + staleRef.path("revision").asLong() + "/" + staleRef.path("contentHash").asText() + "/images/" + image.imageUuid();
+        var frozen = signedDraftCall(mvc, keypair, "GET", review, staleActor, REVIEW, scope, jsonType, new byte[0]);
         assertThat(frozen.getStatus()).isEqualTo(200);
 
         // 保存私有新版不改变待审内容，也不为已审方案生成新用权或投递。
@@ -657,7 +677,7 @@ class MarketingDraftWorkflowTest {
         var next = json.treeToValue(json.readTree(edit.getContentAsByteArray()).path("data"), ImageRef.class);
         assertThat(next.imageUuid()).isEqualTo(image.imageUuid());
         assertThat(next.version()).isEqualTo(2);
-        assertThat(signedDraftCall(mvc, keypair, "GET", review, "17", REVIEW, scope, jsonType, new byte[0])
+        assertThat(signedDraftCall(mvc, keypair, "GET", review, staleActor, REVIEW, scope, jsonType, new byte[0])
                 .getContentAsByteArray()).isEqualTo(frozen.getContentAsByteArray());
         for (var ref : List.of(oldRefA, oldRefB)) {
             var current = signedSelectionUpdate(mvc, keypair, ref, ref == oldRefA ? "17" : "18", scope);
@@ -670,7 +690,7 @@ class MarketingDraftWorkflowTest {
                     .getStatus()).isEqualTo(200);
         }
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_image_upgrade", Long.class)).isOne();
-        assertThat(signedDraftCall(mvc, keypair, "GET", review, "17", REVIEW, scope, jsonType, new byte[0]).getStatus()).isEqualTo(404);
+        assertThat(signedDraftCall(mvc, keypair, "GET", review, staleActor, REVIEW, scope, jsonType, new byte[0]).getStatus()).isEqualTo(404);
         for (var ref : List.of(oldRefA, oldRefB)) {
             for (int replay = 0; replay < 2; replay++) {
                 var current = signedSelectionUpdate(mvc, keypair, ref, ref == oldRefA ? "17" : "18", scope);
@@ -679,15 +699,20 @@ class MarketingDraftWorkflowTest {
             }
         }
         assertThat(count("revision")).isEqualTo(4);
-        assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isOne();
+        assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isEqualTo(decisionsBeforeUpgrade);
 
-        // 旧决定在图库明确升版后才到，不能进入权威房源复核，也不能生成可执行审批。
-        var denied = send(lateDecision, REVIEW);
+        // 迟到回调带来的房源仍有效，拒绝原因必须是旧图；已完成的另一稿审批只保留原历史回执。
+        var denied = sendSharedReview(staleCommand, REVIEW, staleActor);
         assertThat(denied.path("status").asText()).isEqualTo("FAILED");
         assertThat(denied.at("/payload/code").asText()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
-        assertThat(send(lateDecision, REVIEW)).isEqualTo(denied);
-        assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isOne();
-        assertThat(send(memberSource, REVIEW, "18", "member-run", "session")).isEqualTo(accepted);
+        var receiptCount = count("receipt");
+        var auditCount = count("audit");
+        assertThat(sendSharedReview(staleCommand, REVIEW, staleActor)).isEqualTo(denied);
+        assertThat(sendSharedReview(firstSource, REVIEW, approvedFirstActor)).isEqualTo(accepted);
+        assertThat(count("receipt")).isEqualTo(receiptCount);
+        assertThat(count("audit")).isEqualTo(auditCount);
+        assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isEqualTo(decisionsBeforeUpgrade);
+        assertThat(jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval")).isEqualTo(oldApproval);
         for (var ref : List.of(oldRefA, oldRefB)) {
             String actor = ref == oldRefA ? "17" : "18";
             var expected = new DraftRef(ref.path("contentId").asText(), ref.path("revision").asLong(), ref.path("contentHash").asText());
@@ -701,14 +726,45 @@ class MarketingDraftWorkflowTest {
                     actor, WRITE, scope, jsonType, body);
             assertThat(json.readTree(replay.getContentAsByteArray()).path("data")).isEqualTo(refreshed);
             var fresh = imageSubmit(refreshed.path("draft"), next);
-            var waiting = actor.equals("17") ? send(fresh, WRITE) : send(fresh, WRITE, "18", "member-run", "session");
+            var waiting = sendSharedReview(fresh, WRITE, actor);
             assertThat(waiting.path("status").asText()).isEqualTo("WAITING_HUMAN");
             assertThat(waiting.at("/payload/view/draft/assetRefs/0/version").asLong()).isEqualTo(2);
             assertThat(waiting.at("/payload/view/draft/listingSnapshot")).isEqualTo(accepted.at("/payload/draft/listingSnapshot"));
+            assertThat(waiting.at("/payload/challengeId")).isNotEqualTo(
+                    (actor.equals("17") ? startA : startB).at("/payload/challengeId"));
+            if (!lateClick) {
+                // 升版与跟版均不批准新版；新版只有再次点审并完成同一房源复核才能成为新的审批事实。
+                long before = count("approval");
+                var newDecision = human(fresh, waiting, "APPROVE", json.createObjectNode());
+                var dependency = sendSharedReview(newDecision, REVIEW, actor);
+                assertThat(count("approval")).isEqualTo(before);
+                var freshSource = source(fresh, dependency, available("21", "v1", "100", "2BR"));
+                var approved = sendSharedReview(freshSource, REVIEW, actor);
+                assertThat(approved.path("status").asText()).isEqualTo("SUCCEEDED");
+                assertThat(approved.at("/payload/approvalId")).isEqualTo(newDecision.at("/payload/approvalId"));
+                assertThat(approved.at("/payload/draft/assetRefs/0/version").asLong()).isEqualTo(2);
+                assertThat(sendSharedReview(freshSource, REVIEW, actor)).isEqualTo(approved);
+                assertThat(count("approval")).isEqualTo(before + 1);
+            }
         }
         assertThat(count("revision")).isEqualTo(8);
-        assertThat(jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval")).isEqualTo(oldApproval);
+        assertThat(count("approval")).isEqualTo(lateClick ? 1 : 3);
+        assertThat(jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval WHERE approval_id=?",
+                accepted.at("/payload/approvalId").asText())).isEqualTo(oldApproval);
+        assertThat(countWhere("approval", "revision_no=2")).isOne();
+        assertThat(countWhere("approval", "revision_no=4")).isEqualTo(lateClick ? 0 : 2);
+        for (var oldDraft : List.of(oldDraftA, oldDraftB)) {
+            assertThat(jdbc.queryForObject("SELECT draft_json FROM marketing_workflow_draft_revision"
+                    + " WHERE content_id=? AND revision_no=2", String.class, oldDraft.at("/ref/contentId").asText()))
+                    .isEqualTo(oldDraft.toString());
+        }
+        assertThat(sendSharedReview(staleCommand, REVIEW, staleActor)).isEqualTo(denied);
+        assertThat(count("approval")).isEqualTo(lateClick ? 1 : 3);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Long.class)).isZero();
+    }
+
+    private JsonNode sendSharedReview(JsonNode request, String operation, String actor) {
+        return actor.equals("17") ? send(request, operation) : send(request, operation, "18", "member-run", "session");
     }
 
     private JsonNode signedSelectionUpdate(org.springframework.test.web.servlet.MockMvc mvc, java.security.KeyPair keypair,

@@ -155,20 +155,38 @@ class LocalJourneyMarketingFixture {
     private static void selectFixtureImage(JdbcTemplate jdbc, JsonNode ref, String hash) {
         String id = ref.path("contentId").textValue();
         long revision = ref.path("revision").longValue();
-        String batch = UUID.randomUUID().toString();
-        int count = jdbc.update("""
-                INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id,draft_content_id,draft_revision_no,draft_content_hash)
-                SELECT ?,42,?,d.content_id,r.revision_no,r.content_hash FROM marketing_workflow_draft d
-                JOIN marketing_workflow_draft_revision r ON r.content_id=d.content_id AND r.revision_no=d.current_revision
-                WHERE d.owner_user_id=42 AND d.content_id=? AND r.revision_no=? AND r.content_hash=?
-                """, batch, ref.path("listingId").longValue(), id, revision, ref.path("contentHash").textValue());
-        if (count != 1) throw new IllegalStateException("Expected exact current fixture draft");
-        jdbc.update("""
-                INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash) VALUES (?,?,?,1,?)
-                """, batch, UUID.randomUUID().toString(), IMAGE, hash);
-        jdbc.update("""
-                INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id) VALUES (?,1,?,42)
-                """, IMAGE, hash);
+        var existing = jdbc.queryForList("""
+                SELECT owner_user_id,image_revision,image_hash FROM marketing_draft_image_publication WHERE image_uuid=?
+                """, IMAGE);
+        if (existing.isEmpty()) {
+            String batch = UUID.randomUUID().toString();
+            int count = jdbc.update("""
+                    INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id,draft_content_id,draft_revision_no,draft_content_hash)
+                    SELECT ?,42,?,d.content_id,r.revision_no,r.content_hash FROM marketing_workflow_draft d
+                    JOIN marketing_workflow_draft_revision r ON r.content_id=d.content_id AND r.revision_no=d.current_revision
+                    WHERE d.owner_user_id=42 AND d.content_id=? AND r.revision_no=? AND r.content_hash=?
+                    """, batch, ref.path("listingId").longValue(), id, revision, ref.path("contentHash").textValue());
+            if (count != 1) throw new IllegalStateException("Expected exact current fixture draft");
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash) VALUES (?,?,?,1,?)
+                    """, batch, UUID.randomUUID().toString(), IMAGE, hash);
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id) VALUES (?,1,?,42)
+                    """, IMAGE, hash);
+        } else {
+            // 第二份独立合成稿引用同一原图版，不重复创建图库事实。
+            var head = existing.get(0);
+            if (existing.size() != 1 || ((Number) head.get("OWNER_USER_ID")).longValue() != 42
+                    || ((Number) head.get("IMAGE_REVISION")).longValue() != 1 || !hash.equals(head.get("IMAGE_HASH"))) {
+                throw new IllegalStateException("不是本轮合成素材的原发布版");
+            }
+            int count = jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM marketing_workflow_draft d
+                    JOIN marketing_workflow_draft_revision r ON r.content_id=d.content_id AND r.revision_no=d.current_revision
+                    WHERE d.owner_user_id=42 AND d.content_id=? AND r.revision_no=? AND r.content_hash=?
+                    """, Integer.class, id, revision, ref.path("contentHash").textValue());
+            if (count != 1) throw new IllegalStateException("第二份合成稿不是原经办人的当前修订");
+        }
         jdbc.update("""
                 INSERT INTO marketing_draft_image_selection(draft_content_id,draft_revision_no,image_uuid,selected_image_revision,
                   selected_image_hash,selected_by) VALUES (?,?,?,1,?,42)

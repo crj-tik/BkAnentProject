@@ -100,8 +100,10 @@ public class SupervisedDraftLocalRehearsalTest {
                     completed ? "exit " + agent.exitValue() : "timeout", processes.log("agent"),
                     processes.log(listing), processes.log(marketing)).isTrue();
             if (journey) {
-                assertThat(processes.log("agent")).contains("GENERATED_MARKETING_COPY_EXPLICIT_REVIEW_OK");
+                assertThat(processes.log("agent")).contains("GENERATED_MARKETING_COPY_EXPLICIT_REVIEW_OK",
+                        "SIGNED_INFLIGHT_IMAGE_APPROVAL_REJECTS_OLD_CALLBACK_OK");
                 System.out.println("GENERATED_MARKETING_COPY_EXPLICIT_REVIEW_OK");
+                System.out.println("SIGNED_INFLIGHT_IMAGE_APPROVAL_REJECTS_OLD_CALLBACK_OK");
             }
             if (!journey) {
                 assertThat(processes.log("agent")).contains("SIGNED_DRAFT_APPROVAL_GUARDS_OK",
@@ -129,6 +131,7 @@ public class SupervisedDraftLocalRehearsalTest {
         private final LocalDraftBoundAuthorization authorization;
         private final SupervisedWorkflowTransport transport;
         private final KeyPair authority;
+        private Runnable afterInFlightListingRead;
         private JdbcTemplate jdbc;
         private SupervisedDraftStore store;
         private OrchestrationStore canonical;
@@ -156,7 +159,23 @@ public class SupervisedDraftLocalRehearsalTest {
             var environment = new StandardEnvironment();
             environment.getPropertySources().remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
             transport = new SupervisedWorkflowTransport(json, properties, new A2aBeaconAuthentication(environment),
-                    listingEndpoint, marketingEndpoint);
+                    listingEndpoint, marketingEndpoint) {
+                @Override
+                public JsonNode exchange(String target, String operation, String task, String context, JsonNode envelope) {
+                    JsonNode reply = super.exchange(target, operation, task, context, envelope);
+                    if (afterInFlightListingRead != null && "listing-agent".equals(target)
+                            && "registered-listing-inflight-review".equals(envelope.path("workflowId").asText())
+                            && "MARKETING_DRAFT_CONFIRM".equals(envelope.at("/payload/purpose").asText())) {
+                        // 等真实房源结果已返回，先发布新版，再放行原结果到 Supervisor 和营销回调。
+                        assertThat(reply.path("status").asText()).isEqualTo("SUCCEEDED");
+                        assertThat(reply.at("/payload/status").asText()).isEqualTo("AVAILABLE");
+                        var upgrade = afterInFlightListingRead;
+                        afterInFlightListingRead = null;
+                        upgrade.run();
+                    }
+                    return reply;
+                }
+            };
             assertThat(transport.configured()).isTrue();
         }
 
@@ -474,6 +493,50 @@ public class SupervisedDraftLocalRehearsalTest {
             return result;
         }
 
+        private void rejectInFlightImageReview(SupervisedDraftCoordinator coordinator, String listingId,
+                                               JsonNode alreadyApproved) throws Exception {
+            String run = "registered-listing-inflight-review";
+            var saved = saveGeneratedCopy(coordinator, run, listingId);
+            var ref = saved.at("/draft/ref");
+            assertThat(ref.path("contentId")).isNotEqualTo(alreadyApproved.path("contentId"));
+            Files.writeString(marketing.resolve("select-fixture-image"),
+                    ((ObjectNode) ref.deepCopy()).put("listingId", Long.parseLong(listingId)).toString());
+            var submit = json.createObjectNode().put("type", "SUBMIT_WITH_IMAGES");
+            submit.set("draft", ref);
+            submit.putArray("selectedAssets").add(json.readTree(Files.readString(marketing.resolve("asset-spec.json"))));
+            var pending = command(coordinator, run, "submit-inflight-image", submit);
+            var approval = approval(coordinator, run, pending);
+            var input = decision(approval, "APPROVE");
+            var before = evidence(marketing);
+            afterInFlightListingRead = () -> {
+                try {
+                    Files.createFile(marketing.resolve("publish-fixture-image-v2"));
+                    var current = selectionUpdate(alreadyApproved, ACTOR, 200);
+                    assertThat(current.path("state").asText()).isEqualTo("UPDATE_AVAILABLE");
+                    assertThat(current.at("/currentAssets/0/version").asInt()).isEqualTo(2);
+                } catch (Exception failure) {
+                    throw new AssertionError("房源返回后未能在回调前完成图库升版", failure);
+                }
+            };
+            JsonNode rejected;
+            try {
+                rejected = command(coordinator, run, "approve-inflight-image", input);
+                assertThat(afterInFlightListingRead).isNull();
+            } finally {
+                afterInFlightListingRead = null;
+            }
+            assertThat(rejected.path("status").asText()).isEqualTo("FAILED");
+            assertThat(rejected.at("/failure/code").asText()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+            var rejectedEvidence = evidence(marketing);
+            assertThat(rejectedEvidence.path("draftApprovals")).isEqualTo(before.path("draftApprovals"));
+            assertThat(rejectedEvidence.path("imageUpgrades").asInt()).isOne();
+            assertThat(rejectedEvidence.path("payloads")).isEmpty();
+            assertThat(rejectedEvidence.path("attempts")).isEmpty();
+            assertThat(command(coordinator, run, "approve-inflight-image", input)).isEqualTo(rejected);
+            assertThat(evidence(marketing)).isEqualTo(rejectedEvidence);
+            System.out.println("SIGNED_INFLIGHT_IMAGE_APPROVAL_REJECTS_OLD_CALLBACK_OK");
+        }
+
         private void publishApprovedImageDraft(Path migration) throws Exception {
             // A text-only approval is not publication evidence. Review the selected labeled image in its own draft,
             // on the very same registered and corrected Listing (no seeded approval or prebuilt plan).
@@ -520,7 +583,7 @@ public class SupervisedDraftLocalRehearsalTest {
             var oldClick = json.createObjectNode().put("type", "PUBLISH").put("approvalId", stale.at("/approval/approvalId").asText());
             oldClick.set("subject", stale.at("/approval/subject"));
             assertThat(evidence(marketing).path("imageUpgrades").intValue()).isZero();
-            Files.createFile(marketing.resolve("publish-fixture-image-v2"));
+            rejectInFlightImageReview(coordinator, listingId, oldDraft.path("ref"));
             var rejected = publicationCommand(publisher, publication, staleRun, "old-click", oldClick);
             assertThat(rejected.path("failureCode").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
             var afterUpgrade = evidence(marketing);
