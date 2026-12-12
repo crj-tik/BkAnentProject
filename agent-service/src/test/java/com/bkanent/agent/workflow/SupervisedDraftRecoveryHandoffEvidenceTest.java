@@ -15,12 +15,15 @@ import com.bkanent.agent.authorization.LocalDraftBoundAuthorization;
 import com.bkanent.agent.client.SupervisedWorkflowTransport;
 import com.bkanent.agent.orchestration.OrchestrationStore;
 import com.bkanent.agent.stream.SessionStreamService;
+import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
 import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.time.Clock;
@@ -195,6 +198,85 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
             pool.shutdownNow();
             if (h2 != null) h2.shutdown();
         }
+    }
+
+    @Test
+    void nativeAgentKeepsOriginalContinuationWhenMarketingSavedButResponseWasLost() throws Exception {
+        String port = System.getenv("BK_RECOVERY_EVIDENCE_MYSQL_PORT");
+        String bridge = System.getenv("BK_SAVE_LINEAGE_BRIDGE_DIR");
+        org.junit.jupiter.api.Assumptions.assumeTrue(port != null && bridge != null);
+        var dir = Path.of(bridge);
+        var data = isolatedMysql(port);
+        var jdbc = new JdbcTemplate(data);
+        assertThat(jdbc.queryForObject("SELECT nonce FROM bk_recovery_evidence_probe", String.class))
+                .isEqualTo(System.getenv("BK_RECOVERY_EVIDENCE_MYSQL_MARKER"));
+        var json = new ObjectMapper();
+        var store = new SupervisedDraftStore(jdbc, json, new DataSourceTransactionManager(data));
+        var transport = mock(SupervisedWorkflowTransport.class);
+        var stream = mock(SessionStreamService.class);
+        var hashes = new OrchestrationStore(jdbc, json);
+        var coordinator = new SupervisedDraftCoordinator(store, hashes, json, transport, stream, CLOCK);
+        when(transport.configured()).thenReturn(true);
+        String run = "handoff-save-bridge", request = "handoff-save-original";
+        var received = new java.util.concurrent.atomic.AtomicReference<MarketingSaveLineage.MarketingSave>();
+        var exchanges = new java.util.concurrent.atomic.AtomicInteger();
+        when(transport.exchange(anyString(), anyString(), anyString(), anyString(), any())).thenAnswer(call -> {
+            JsonNode outbound = call.getArgument(4);
+            int observed = exchanges.incrementAndGet();
+            if (observed == 1) {
+                assertThat(outbound.path("kind").textValue()).isEqualTo("REQUEST");
+                writeBridge(dir.resolve("root.json"), outbound);
+                return awaitBridge(json, dir.resolve("waiting.json"));
+            }
+            if (observed == 2) {
+                assertThat(outbound.path("targetAgent").textValue()).isEqualTo("listing-agent");
+                var response = (ObjectNode) failedResponse(json, outbound);
+                response.put("sourceAgent", "listing-agent").put("status", "SUCCEEDED");
+                var result = response.putObject("payload").put("status", "AVAILABLE");
+                result.putObject("snapshot").put("listingId", "21").put("listingVersion", "listing-v1")
+                        .put("contentHash", HASH).put("listingStatus", "ON_SALE").put("askingPriceYuan", "3200000.00")
+                        .put("observedAt", CLOCK.instant().toString())
+                        .putObject("facts").put("title", "样本").put("layout", "两居").put("areaSquareMetres", "90.25");
+                return response;
+            }
+            // Marketing 确实处理了原 RESUME_DOMAIN；仅模拟回包丢失，不执行另一份业务请求。
+            assertThat(observed).isEqualTo(3);
+            assertThat(outbound.path("kind").textValue()).isEqualTo("RESUME_DOMAIN");
+            writeBridge(dir.resolve("resume.json"), outbound);
+            received.set(json.treeToValue(awaitBridge(json, dir.resolve("marketing-proof.json")),
+                    MarketingSaveLineage.MarketingSave.class));
+            throw new SupervisedWorkflowTransport.TransportException();
+        });
+        KeyPair key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var signed = sign(key, OWNER, 11L, 8L, READ_LISTING, WRITE);
+        var input = json.readTree("""
+                {"type":"SAVE","title":"合成标题","body":"合成正文","listingRef":{"sourceSystem":"legacy-local","sourceId":"21"}}
+                """);
+        var result = invoke(coordinator, hashes, signed, run, request, input);
+        assertThat(result.path("status").textValue()).isEqualTo("RECOVERY_REQUIRED");
+        assertThat(result.at("/failure/code").textValue()).isEqualTo("DRAFT_TRANSPORT_UNKNOWN");
+        var pending = store.readSaveLineage(OWNER, 11, 8, run, request).orElseThrow();
+        assertThat(pending.accepted()).isNull();
+        assertThat(MarketingSaveLineage.compare(pending, received.get()))
+                .isEqualTo(MarketingSaveLineage.Result.SAVED_AGENT_OUTCOME_UNKNOWN);
+        assertThat(store.readSaveLineage(OWNER, 11, 9, run, request)).isEmpty();
+        assertThat(store.readSaveLineage("42", 11, 8, run, request)).isEmpty();
+        assertThat(store.readSaveLineage(OWNER, 11, 8, run, "other-request")).isEmpty();
+        assertThat(MarketingSaveLineage.compare(pending, null)).isEqualTo(MarketingSaveLineage.Result.UNPROVEN);
+        assertThat(exchanges.get()).isEqualTo(3);
+        verifyNoInteractions(stream);
+        System.out.println("HANDOFF_AGENT_EXACT_SAVE_UNKNOWN_RESULT_OK");
+    }
+
+    private static JsonNode awaitBridge(ObjectMapper mapper, Path file) throws Exception {
+        for (int attempt = 0; attempt < 350 && !Files.exists(file); attempt++) Thread.sleep(200);
+        return mapper.readTree(file.toFile());
+    }
+
+    private static void writeBridge(Path file, JsonNode content) throws Exception {
+        var temp = Files.createTempFile(file.getParent(), "agent-bridge-", ".tmp");
+        Files.writeString(temp, content.toString());
+        Files.move(temp, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
     private static JsonNode failedResponse(ObjectMapper json, JsonNode outbound) {

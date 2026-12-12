@@ -3739,3 +3739,11 @@
 **根因**：一次签收成功是历史，不代表下次提交仍有权；调用方转交的签收列表或可见项计数都不是当前权威。原位检查允许指出缺口，不写审计结果、关账票据或业务状态。联合清单未证明全量，三项均有效也返回 `INCOMPLETE_INVENTORY`。诊断不替代未来提交与复核的原子边界。
 
 **位置**：`MarketingHandoffReceiptAudit`、`MarketingHandoffJointArchive#reviewEvidenceForReceiptAudit`、`MarketingHandoffOpenWorkCut#observeForReceiptAudit`、LR-347/405/410/411、KI-385/386、营销 4.7。
+
+## LR-413 原 SAVE 关联按受信原命令和确切回执，不按运行号猜稿
+
+**结论**：Marketing 在版本化 Agent A2A SAVE 准入下，绑定原经办、公司、部门、原请求及根信封；续办出现原部门的真实保存回执时，在同一事务关联确切续办信封、结果 ID 和持久稿版/摘要。Agent 在独立账源按同一原组织和请求，从当前未完成调用或已接受原交换核对相同根与续办信封。确切结果存在但 Agent 未收到，只记「域已保存、Agent 结果未知」，待恢复仍保留，不再发送原命令。
+
+**根因**：一个运行可有多个保存和审核；本次签名部门、运行号相同、客户端报稿版或读取当前稿头都不足以补写原事实。回包丢失不代表保存没发生。缺原组织或与原范围不符的处理不猜补；升版后旧原回执仍可查但只算历史。此对账不是跨库原子快照、复用授权或全量交接。
+
+**位置**：受管迁移 2120、`MarketingDraftJdbcStore#recordSaveLineage/readSaveLineage`、`SupervisedDraftStore#readSaveLineage`、`MarketingSaveLineage`、LR-406/407/412、KI-385、营销 4.7。

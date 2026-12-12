@@ -1,5 +1,6 @@
 package com.bkanent.agent.workflow;
 
+import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -124,6 +125,82 @@ final class SupervisedDraftStore {
                 VALUES (?,?,?,?,?,?,?,?)
                 """, row.run(), request, row.actor(), company, department, permissionRevision, credentialEpoch, now));
     }
+
+    // 只供内部精确对账。客户端当前组织不是原归属，也不查询或返回其他命令及私人会话。
+    java.util.Optional<MarketingSaveLineage.AgentCommand> readSaveLineage(
+            String actor, long originalCompany, long originalDepartment, String run, String request) {
+        var command = first(jdbc.query("""
+                SELECT w.active_request_id,w.state_json,c.result_json
+                FROM agent_supervised_draft_command_origin o
+                JOIN agent_supervised_draft_workflow w ON w.run_id=o.run_id AND w.actor_id=o.actor_id
+                JOIN agent_supervised_draft_command c ON c.run_id=o.run_id AND c.request_id=o.request_id
+                WHERE o.run_id=? AND o.request_id=? AND o.actor_id=? AND o.company_id=? AND o.department_id=?
+                  AND c.required_operation='marketing.draft.write.own'
+                """, (rs, n) -> new SaveSource(rs.getString(1), rs.getString(2), rs.getString(3)),
+                run, request, actor, originalCompany, originalDepartment));
+        if (command == null) return java.util.Optional.empty();
+        try {
+            if (command.result() == null) {
+                if (!request.equals(command.active())) return java.util.Optional.empty();
+                var state = decode(command.state(), State.class);
+                var root = state == null ? null : state.root();
+                if (!saveRoot(root, run, request)) return java.util.Optional.empty();
+                var origin = new MarketingSaveLineage.Origin(actor, originalCompany, originalDepartment, run, request,
+                        root.path("messageId").textValue());
+                var next = state.call() == null ? null : state.call().request();
+                String continuation = saveContinuation(next, origin) ? next.path("messageId").textValue() : null;
+                return java.util.Optional.of(new MarketingSaveLineage.AgentCommand(origin, continuation, null));
+            }
+            var local = decode(command.result(), JsonNode.class);
+            if (!"SAVED".equals(local.path("status").textValue())) return java.util.Optional.empty();
+            var exchanges = jdbc.query("""
+                    SELECT request_json,result_json FROM agent_supervised_draft_exchange
+                    WHERE run_id=? AND request_id=? LIMIT 17
+                    """, (rs, n) -> new SavedExchange(decode(rs.getString(1), JsonNode.class), decode(rs.getString(2), JsonNode.class)),
+                    run, request);
+            if (exchanges.size() > 16) return java.util.Optional.empty();
+            var roots = exchanges.stream().map(SavedExchange::sent).filter(root -> saveRoot(root, run, request)).toList();
+            if (roots.size() != 1) return java.util.Optional.empty();
+            var origin = new MarketingSaveLineage.Origin(actor, originalCompany, originalDepartment, run, request,
+                    roots.get(0).path("messageId").textValue());
+            var results = exchanges.stream().filter(exchange -> saveContinuation(exchange.sent(), origin)
+                    && exchange.received() != null && "SUCCEEDED".equals(exchange.received().path("status").textValue())).toList();
+            if (results.size() != 1) return java.util.Optional.empty();
+            var result = results.get(0);
+            var continuation = result.sent().path("messageId").textValue();
+            var reply = result.received();
+            var draft = reply.at("/payload/ref");
+            if (!continuation.equals(reply.path("inReplyTo").textValue())
+                    || !run.equals(reply.path("workflowId").textValue()) || !saveAction(reply)
+                    || !SupervisedDraftCoordinator.MARKETING.equals(reply.path("sourceAgent").textValue())
+                    || !draft.equals(local.at("/draft/ref"))) return java.util.Optional.empty();
+            var saved = new MarketingSaveLineage.Saved(continuation, reply.path("messageId").textValue(),
+                    draft.path("contentId").textValue(), draft.path("revision").longValue(), draft.path("contentHash").textValue());
+            return java.util.Optional.of(new MarketingSaveLineage.AgentCommand(origin, continuation, saved));
+        } catch (IllegalArgumentException malformed) {
+            return java.util.Optional.empty();
+        }
+    }
+
+    private static boolean saveRoot(JsonNode root, String run, String request) {
+        return saveAction(root) && "REQUEST".equals(root.path("kind").textValue())
+                && run.equals(root.path("workflowId").textValue()) && request.equals(root.path("idempotencyKey").textValue())
+                && SupervisedDraftCoordinator.MARKETING.equals(root.path("targetAgent").textValue());
+    }
+
+    private static boolean saveContinuation(JsonNode envelope, MarketingSaveLineage.Origin origin) {
+        return saveAction(envelope) && "RESUME_DOMAIN".equals(envelope.path("kind").textValue())
+                && origin.run().equals(envelope.path("workflowId").textValue())
+                && origin.rootMessage().equals(envelope.at("/payload/agentTaskId").textValue())
+                && SupervisedDraftCoordinator.MARKETING.equals(envelope.path("targetAgent").textValue());
+    }
+
+    private static boolean saveAction(JsonNode node) {
+        return node != null && SupervisedDraftCoordinator.SAVE.equals(node.path("action").textValue());
+    }
+
+    private record SaveSource(String active, String state, String result) { }
+    private record SavedExchange(JsonNode sent, JsonNode received) { }
 
     void claim(Row row, String request, State state, String token, long until, long now) {
         checkOne(jdbc.update("UPDATE " + TABLE + " SET state_json=?,active_request_id=?,approval_id=NULL,approval_expires_ms=NULL,"

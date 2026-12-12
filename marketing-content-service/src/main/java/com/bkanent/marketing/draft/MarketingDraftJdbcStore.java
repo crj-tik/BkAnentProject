@@ -1,5 +1,6 @@
 package com.bkanent.marketing.draft;
 
+import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -57,6 +58,64 @@ class MarketingDraftJdbcStore {
         jdbc.update("""
                 INSERT INTO marketing_workflow_draft_receipt (task_id,request_message_id,request_hash,result_json) VALUES (?,?,?,?)
                 """, task.id(), messageId, hash, result.toString());
+    }
+
+    void recordSaveLineage(Task task, MarketingDraftWorkflowService.Actor actor, JsonNode accepted) {
+        String command = accepted.path("idempotencyKey").textValue();
+        if (command == null || !command.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+                || !task.id().matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+                || !task.run().matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) return;
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_save_lineage
+                    (task_id,request_id,owner_user_id,company_id,department_id,run_id)
+                VALUES (?,?,?,?,?,?)
+                """, task.id(), command, actor.owner(), actor.company(), actor.department(), actor.run());
+    }
+
+    void linkSaveReceipt(Task task, MarketingDraftWorkflowService.Actor actor, String continuation, JsonNode receipt) {
+        var ref = receipt.at("/payload/ref");
+        // 只关联刚写入的真实成功回执。改当前部门的续办不能覆盖原属，也不冒充原部门的成功落账。
+        var saved = new MarketingSaveLineage.Saved(continuation, receipt.path("messageId").textValue(),
+                ref.path("contentId").textValue(), ref.path("revision").longValue(), ref.path("contentHash").textValue());
+        jdbc.update("""
+                UPDATE marketing_workflow_draft_save_lineage
+                SET continuation_id=?,result_message_id=?,content_id=?,revision_no=?,content_hash=?
+                WHERE task_id=? AND owner_user_id=? AND company_id=? AND department_id=? AND run_id=?
+                  AND continuation_id IS NULL
+                """, saved.continuation(), saved.receipt(), saved.content(), saved.revision(), saved.hash(), task.id(),
+                actor.owner(), actor.company(), actor.department(), actor.run());
+    }
+
+    // 内部按完全限定的原范围只读，不注册入口；旧任务或作用域不符不会回填或被猜为完成。
+    java.util.Optional<MarketingSaveLineage.MarketingSave> readSaveLineage(MarketingSaveLineage.Origin expected) {
+        return jdbc.query("""
+                SELECT p.continuation_id,p.result_message_id,p.content_id,p.revision_no,p.content_hash,
+                       d.current_revision,r.content_hash AS stored_hash,x.result_json AS saved_result
+                FROM marketing_workflow_draft_save_lineage p
+                JOIN marketing_workflow_draft_task t ON t.task_id=p.task_id AND t.owner_user_id=p.owner_user_id
+                    AND t.run_id=p.run_id AND t.action_name='marketing.draft.save'
+                LEFT JOIN marketing_workflow_draft_receipt x ON x.task_id=p.task_id AND x.request_message_id=p.continuation_id
+                LEFT JOIN marketing_workflow_draft d ON d.content_id=p.content_id AND d.owner_user_id=p.owner_user_id
+                LEFT JOIN marketing_workflow_draft_revision r ON r.content_id=d.content_id AND r.revision_no=p.revision_no
+                WHERE p.task_id=? AND p.run_id=? AND p.request_id=? AND p.owner_user_id=? AND p.company_id=? AND p.department_id=?
+                """, (rs, row) -> {
+            String continuation = rs.getString("continuation_id");
+            if (continuation == null) return new MarketingSaveLineage.MarketingSave(expected, null, false);
+            var saved = new MarketingSaveLineage.Saved(continuation, rs.getString("result_message_id"),
+                    rs.getString("content_id"), rs.getLong("revision_no"), rs.getString("content_hash"));
+            var receipt = read(rs.getString("saved_result"));
+            if (!saved.hash().equals(rs.getString("stored_hash")) || receipt == null
+                    || !"SUCCEEDED".equals(receipt.path("status").textValue())
+                    || !saved.receipt().equals(receipt.path("messageId").textValue())
+                    || !saved.continuation().equals(receipt.path("inReplyTo").textValue())
+                    || !saved.content().equals(receipt.at("/payload/ref/contentId").textValue())
+                    || saved.revision() != receipt.at("/payload/ref/revision").longValue()
+                    || !saved.hash().equals(receipt.at("/payload/ref/contentHash").textValue())) {
+                throw new org.springframework.dao.DataRetrievalFailureException("营销原稿版证据与账本不一致");
+            }
+            return new MarketingSaveLineage.MarketingSave(expected, saved, rs.getLong("current_revision") == saved.revision());
+        }, expected.rootMessage(), expected.run(), expected.request(), Long.parseLong(expected.actor()),
+                expected.company(), expected.department()).stream().findFirst();
     }
 
     Draft lockDraft(String id, long owner) {

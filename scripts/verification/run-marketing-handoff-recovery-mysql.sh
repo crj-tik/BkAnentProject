@@ -36,6 +36,64 @@ CREATE TABLE bk_recovery_evidence_probe(nonce CHAR(64) PRIMARY KEY);
 INSERT INTO bk_recovery_evidence_probe VALUES ('$marker');
 GRANT SELECT ON bk_agent.bk_recovery_evidence_probe TO 'bk_recovery_evidence_probe'@'127.0.0.1';
 SQL
+if [[ "${BK_SAVE_LINEAGE_BRIDGE_ONLY:-0}" == 1 ]]; then
+    sale_mysql_root bk_marketing <<SQL
+CREATE USER 'bk_save_lineage_probe'@'127.0.0.1' IDENTIFIED BY '$password';
+GRANT SELECT,INSERT,UPDATE ON bk_marketing.* TO 'bk_save_lineage_probe'@'127.0.0.1';
+CREATE TABLE bk_save_lineage_probe(nonce CHAR(64) PRIMARY KEY);
+INSERT INTO bk_save_lineage_probe VALUES ('$marker');
+SQL
+    mkdir -p "$w/lineage"
+    export BK_SAVE_LINEAGE_BRIDGE_DIR="$w/lineage"
+    export BK_RECOVERY_EVIDENCE_MYSQL_PORT="$mysql_port" BK_RECOVERY_EVIDENCE_MYSQL_SECRET="$password" \
+        BK_RECOVERY_EVIDENCE_MYSQL_MARKER="$marker"
+    export BK_SAVE_LINEAGE_MYSQL_PORT="$mysql_port" BK_SAVE_LINEAGE_MYSQL_SECRET="$password" \
+        BK_SAVE_LINEAGE_MYSQL_MARKER="$marker"
+    # 两套 Maven 顺序构建各用独立源码树，避免定制 SDK 的生成目录相互覆盖。
+    mkdir -p "$w/marketing-src"
+    git ls-files --cached --others --exclude-standard -z | tar --null -T - -cf - \
+        | tar -xf - -C "$w/marketing-src"
+    # 通过闸门交付同一组真实业务信封；仅模拟 Listing 依赖与 Marketing 回包丢失。
+    "${MAVEN_BIN:-mvn}" -B -ntp "$@" -pl agent-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+        "-Dtest=SupervisedDraftRecoveryHandoffEvidenceTest#nativeAgentKeepsOriginalContinuationWhenMarketingSavedButResponseWasLost" \
+        test > "$logs/native-agent-save-lineage.log" 2>&1 &
+    agent_test=$!
+    "${MAVEN_BIN:-mvn}" -B -ntp "$@" -f "$w/marketing-src/pom.xml" -pl marketing-content-service -am \
+        -Dsurefire.failIfNoSpecifiedTests=false \
+        "-Dtest=MarketingDraftWorkflowTest#nativeMarketingReceivesExactAgentCommandAndWritesTrustedSaveLineage" \
+        test > "$logs/native-marketing-save-lineage.log" 2>&1 &
+    marketing_test=$!
+    agent_result=0
+    marketing_result=0
+    wait "$agent_test" || agent_result=$?
+    wait "$marketing_test" || marketing_result=$?
+    [[ "$agent_result" == 0 && "$marketing_result" == 0 ]]
+    grep -Fx HANDOFF_MARKETING_EXACT_SAVE_LINEAGE_OK "$logs/native-marketing-save-lineage.log"
+    grep -Fx HANDOFF_AGENT_EXACT_SAVE_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
+    # 冷读只导出确切引用和版本，不导出原命令或返回正文。
+    exact_sql="SELECT m.task_id,m.request_id,m.company_id,m.department_id,m.continuation_id,
+            m.result_message_id,m.content_id,m.revision_no,m.content_hash
+        FROM bk_marketing.marketing_workflow_draft_save_lineage m
+        JOIN bk_agent.agent_supervised_draft_command_origin o ON BINARY o.run_id=BINARY m.run_id
+          AND BINARY o.request_id=BINARY m.request_id AND o.company_id=m.company_id AND o.department_id=m.department_id
+          AND o.actor_id=CAST(m.owner_user_id AS CHAR)
+        JOIN bk_agent.agent_supervised_draft_command c ON c.run_id=o.run_id AND c.request_id=o.request_id
+        JOIN bk_agent.agent_supervised_draft_workflow w ON w.run_id=o.run_id AND w.active_request_id=o.request_id
+        JOIN bk_marketing.marketing_workflow_draft_receipt t ON t.task_id=m.task_id AND t.request_message_id=m.continuation_id
+        JOIN bk_marketing.marketing_workflow_draft_revision v ON v.content_id=m.content_id AND v.revision_no=m.revision_no
+          AND v.content_hash=m.content_hash
+        WHERE c.result_json IS NULL AND JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.status'))='RECOVERY_REQUIRED'
+          AND BINARY JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.root.messageId'))=BINARY m.task_id
+          AND BINARY JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.call.request.messageId'))=BINARY m.continuation_id
+          AND BINARY JSON_UNQUOTE(JSON_EXTRACT(t.result_json,'$.messageId'))=BINARY m.result_message_id"
+    before="$(sale_mysql_root -e "$exact_sql")"
+    [[ -n "$before" && "$(printf '%s\n' "$before" | wc -l)" == 1 ]]
+    restart_sale_mysql > "$logs/restart.log"
+    cat "$logs/restart.log"
+    [[ "$(sale_mysql_root -e "$exact_sql")" == "$before" ]]
+    echo HANDOFF_EXACT_SAVE_LINEAGE_MYSQL_COLD_OK
+    exit 0
+fi
 # 原命令账本有运行、经办、请求与租约，但没有可信的原公司、部门或确切业务稿版列。
 scope_columns="$(sale_mysql_root -e "SELECT COUNT(*) FROM information_schema.columns
   WHERE table_schema='bk_agent' AND table_name IN ('agent_supervised_draft_workflow','agent_supervised_draft_command')

@@ -413,7 +413,10 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         if (auth.runId() == null || auth.sessionId() == null) {
             throw new A2aInputException("PERMISSION_DENIED", "Marketing workflow is not authorized");
         }
-        var actor = new MarketingDraftWorkflowService.Actor(Long.parseLong(auth.actorId()), auth.runId(), auth.sessionId());
+        // 只在版本化 A2A 验签边界取组织；不从正文、会话所属门店或当前经办档案猜补。
+        boolean fromAgent = lease.versioned() && "agent-service".equals(auth.audience());
+        var actor = new MarketingDraftWorkflowService.Actor(Long.parseLong(auth.actorId()), auth.runId(), auth.sessionId(),
+                fromAgent ? auth.companyId() : null, fromAgent ? auth.departmentId() : null);
         return refresh ? workflow.applyImageRefresh(request, actor, reauthorize) : workflow.apply(request, actor, reauthorize);
     }
 

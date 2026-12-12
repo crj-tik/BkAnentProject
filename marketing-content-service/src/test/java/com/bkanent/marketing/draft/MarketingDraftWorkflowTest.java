@@ -2,6 +2,7 @@ package com.bkanent.marketing.draft;
 
 import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.a2a.A2aInputException;
+import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
 import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.common.authz.AuthorizationContext;
 import com.bkanent.common.authz.AuthorizationSnapshot;
@@ -90,13 +91,30 @@ class MarketingDraftWorkflowTest {
 
     @BeforeEach
     void database() throws Exception {
-        var ds = new JdbcDataSource();
-        ds.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
-        var populator = new ResourceDatabasePopulator(migration("20261203_marketing_workflow_drafts.sql"),
-                migration("20261204_marketing_draft_image_candidates.sql"), migration("20261204_marketing_draft_image_selection.sql"),
-                migration("20261204_marketing_reviewed_image_artifacts.sql"), migration("20261204_marketing_publication_delivery.sql"));
-        populator.execute(ds);
-        populator.execute(ds);
+        javax.sql.DataSource ds;
+        String port = System.getenv("BK_SAVE_LINEAGE_MYSQL_PORT");
+        if (port == null) {
+            var h2 = new JdbcDataSource();
+            h2.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
+            var populator = new ResourceDatabasePopulator(migration("20261203_marketing_workflow_drafts.sql"),
+                    migration("20261212_marketing_save_command_lineage.sql"),
+                    migration("20261204_marketing_draft_image_candidates.sql"), migration("20261204_marketing_draft_image_selection.sql"),
+                    migration("20261204_marketing_reviewed_image_artifacts.sql"), migration("20261204_marketing_publication_delivery.sql"));
+            populator.execute(h2);
+            populator.execute(h2);
+            ds = h2;
+        } else {
+            int loopbackPort = Integer.parseInt(port);
+            assertThat(loopbackPort).isBetween(1025, 65535);
+            var mysql = new com.mysql.cj.jdbc.MysqlDataSource();
+            mysql.setUrl("jdbc:mysql://127.0.0.1:" + loopbackPort + "/bk_marketing"
+                    + "?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true");
+            mysql.setUser("bk_save_lineage_probe");
+            mysql.setPassword(System.getenv("BK_SAVE_LINEAGE_MYSQL_SECRET"));
+            ds = mysql;
+            assertThat(new JdbcTemplate(ds).queryForObject("SELECT nonce FROM bk_save_lineage_probe", String.class))
+                    .isEqualTo(System.getenv("BK_SAVE_LINEAGE_MYSQL_MARKER"));
+        }
         jdbc = new JdbcTemplate(ds);
         tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
         var store = new MarketingDraftJdbcStore(jdbc, json);
@@ -106,6 +124,94 @@ class MarketingDraftWorkflowTest {
                 new com.bkanent.marketing.imagelabel.AiImageLabelService(font));
         service = new MarketingDraftWorkflowService(store, selection, json, clock, artifacts);
         handler = new MarketingDraftWorkflowHandler(service, json);
+    }
+
+    @Test
+    void saveLineageRejectsWrongOriginalScopeAndOldRevisionWithoutReplaying() {
+        var initial = saveRequest(null);
+        String run = initial.path("workflowId").textValue();
+        var origin = new MarketingSaveLineage.Origin("41", 11, 8, run, initial.path("idempotencyKey").textValue(),
+                initial.path("messageId").textValue());
+        var store = new MarketingDraftJdbcStore(jdbc, json);
+        var wait = sendForLineage(initial, 8);
+        assertThat(store.readSaveLineage(origin)).contains(new MarketingSaveLineage.MarketingSave(origin, null, false));
+        var continuation = source(initial, wait, available("21", "listing-v1", "3200000.00", "两居"));
+        var success = sendForLineage(continuation, 8);
+        assertThat(success.path("status").textValue()).isEqualTo("SUCCEEDED");
+        var evidence = store.readSaveLineage(origin).orElseThrow();
+        assertThat(evidence.current()).isTrue();
+        assertThat(evidence.outcome().continuation()).isEqualTo(continuation.path("messageId").textValue());
+        assertThat(evidence.outcome().receipt()).isEqualTo(success.path("messageId").textValue());
+        assertThat(evidence.outcome().hash()).isEqualTo(success.at("/payload/ref/contentHash").textValue());
+        assertThat(sendForLineage(continuation, 9)).isEqualTo(success);
+        assertThat(store.readSaveLineage(new MarketingSaveLineage.Origin("41", 11, 9, run, origin.request(),
+                origin.rootMessage()))).isEmpty();
+        assertThat(store.readSaveLineage(new MarketingSaveLineage.Origin("41", 11, 8, run, "other-original-request",
+                origin.rootMessage()))).isEmpty();
+        assertThat(count("save_lineage")).isOne();
+        var changed = saveRequest(success.at("/payload/ref"));
+        var changedWait = sendForLineage(changed, 8);
+        var newResult = sendForLineage(source(changed, changedWait, available("21", "listing-v1", "3200000.00", "两居")), 8);
+        assertThat(newResult.at("/payload/ref/revision").asInt()).isEqualTo(2);
+        assertThat(store.readSaveLineage(origin)).contains(new MarketingSaveLineage.MarketingSave(origin, evidence.outcome(), false));
+        assertThat(count("revision")).isEqualTo(2);
+
+        // 新命令原属缺失和在另一部门才完成均不能伪造原部门的成功回执。
+        var legacy = saveRequest(null);
+        var legacyWait = asWorkflowActor(WRITE, "41", run, "fixture-session", () -> handler.handle(context(legacy)));
+        var legacyResume = source(legacy, legacyWait, available("21", "listing-v1", "3200000.00", "两居"));
+        assertThat(sendForLineage(legacyResume, 8).path("status").textValue()).isEqualTo("SUCCEEDED");
+        var missing = new MarketingSaveLineage.Origin("41", 11, 8, run, legacy.path("idempotencyKey").textValue(),
+                legacy.path("messageId").textValue());
+        assertThat(store.readSaveLineage(missing)).isEmpty();
+        var moved = saveRequest(null);
+        var movedWait = sendForLineage(moved, 8);
+        assertThat(sendForLineage(source(moved, movedWait, available("21", "listing-v1", "3200000.00", "两居")), 9)
+                .path("status").textValue()).isEqualTo("SUCCEEDED");
+        var movedOrigin = new MarketingSaveLineage.Origin("41", 11, 8, run, moved.path("idempotencyKey").textValue(),
+                moved.path("messageId").textValue());
+        assertThat(store.readSaveLineage(movedOrigin)).contains(new MarketingSaveLineage.MarketingSave(movedOrigin, null, false));
+    }
+
+    @Test
+    void nativeMarketingReceivesExactAgentCommandAndWritesTrustedSaveLineage() throws Exception {
+        String bridge = System.getenv("BK_SAVE_LINEAGE_BRIDGE_DIR");
+        org.junit.jupiter.api.Assumptions.assumeTrue(bridge != null && System.getenv("BK_SAVE_LINEAGE_MYSQL_PORT") != null);
+        var dir = Path.of(bridge);
+        clock.now = Instant.parse("2026-12-12T08:00:00Z");
+        var initial = awaitBridge(dir.resolve("root.json"));
+        var origin = new MarketingSaveLineage.Origin("41", 11, 8, initial.path("workflowId").textValue(),
+                initial.path("idempotencyKey").textValue(), initial.path("messageId").textValue());
+        var store = new MarketingDraftJdbcStore(jdbc, json);
+        var wait = sendForLineage(initial, 8);
+        assertThat(wait.path("status").textValue()).isEqualTo("WAITING_DOMAIN");
+        assertThat(store.readSaveLineage(origin)).contains(new MarketingSaveLineage.MarketingSave(origin, null, false));
+        writeBridge(dir.resolve("waiting.json"), wait);
+        var continuation = awaitBridge(dir.resolve("resume.json"));
+        var saved = sendForLineage(continuation, 8);
+        assertThat(saved.path("status").textValue()).isEqualTo("SUCCEEDED");
+        var lineage = store.readSaveLineage(origin).orElseThrow();
+        assertThat(lineage.outcome().receipt()).isEqualTo(saved.path("messageId").textValue());
+        assertThat(lineage.outcome().continuation()).isEqualTo(continuation.path("messageId").textValue());
+        assertThat(count("revision")).isOne();
+        writeBridge(dir.resolve("marketing-proof.json"), json.valueToTree(lineage));
+        System.out.println("HANDOFF_MARKETING_EXACT_SAVE_LINEAGE_OK");
+    }
+
+    private JsonNode sendForLineage(JsonNode envelope, long department) {
+        return asWorkflowActor(WRITE, "41", envelope.path("workflowId").textValue(), "fixture-session", 11L,
+                department, () -> handler.handle(context(envelope)));
+    }
+
+    private JsonNode awaitBridge(Path file) throws Exception {
+        for (int attempt = 0; attempt < 350 && !Files.exists(file); attempt++) Thread.sleep(200);
+        return json.readTree(file.toFile());
+    }
+
+    private void writeBridge(Path file, JsonNode content) throws Exception {
+        var temp = Files.createTempFile(file.getParent(), "market-bridge-", ".tmp");
+        Files.writeString(temp, content.toString());
+        Files.move(temp, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
     @Test
@@ -1681,6 +1787,11 @@ class MarketingDraftWorkflowTest {
     }
 
     private <T> T asWorkflowActor(String operation, String actor, String run, String session, Supplier<T> action) {
+        return asWorkflowActor(operation, actor, run, session, null, 8L, action);
+    }
+
+    private <T> T asWorkflowActor(String operation, String actor, String run, String session, Long company,
+            long department, Supplier<T> action) {
         var lease = mock(A2aCredentialContext.Lease.class);
         var auth = mock(AuthorizationContext.class);
         when(lease.requireDelegatedOperation()).thenReturn(operation);
@@ -1691,7 +1802,8 @@ class MarketingDraftWorkflowTest {
         when(auth.sessionId()).thenReturn(session);
         when(auth.audience()).thenReturn("agent-service");
         when(auth.allowedOperations()).thenReturn(List.of(WRITE, REVIEW));
-        when(auth.departmentId()).thenReturn(8L);
+        when(auth.companyId()).thenReturn(company);
+        when(auth.departmentId()).thenReturn(department);
         when(auth.businessIdentities()).thenReturn(Map.of("ORG_STORE", 8L));
         var freshness = mock(com.bkanent.common.authz.AuthzFreshness.class);
         when(lease.freshness()).thenReturn(freshness);

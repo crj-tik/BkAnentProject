@@ -142,6 +142,13 @@ public class MarketingDraftWorkflowService {
         contracts.validateResponse(AGENT, action, VERSION, request, result);
         store.checkpoint(task, next.stage(), next.state(), result);
         store.receipt(task, messageId, hash, result);
+        // 该证据与原受管任务、回执和稿版同事务写入。历史重放在此之前返回，不补记组织。
+        if (SAVE.equals(action) && actor.hasOriginalOrganization() && actor.run().equals(workflowId)) {
+            if (initial) store.recordSaveLineage(task, actor, request);
+            else if ("SUCCEEDED".equals(result.path("status").textValue())) {
+                store.linkSaveReceipt(task, actor, messageId, result);
+            }
+        }
         reauthorize.run(); // expired proofs cannot commit a transition that acquired locks slowly
         return result;
     }
@@ -831,6 +838,10 @@ public class MarketingDraftWorkflowService {
     public record SelectionUpdate(SelectionUpdateState state, List<ImageRef> currentAssets) { }
 
     public record RefreshResult(DraftRef draft, List<ImageRef> selectedAssets) { }
-    record Actor(long owner, String run, String session) { }
+    record Actor(long owner, String run, String session, Long company, Long department) {
+        Actor(long owner, String run, String session) { this(owner, run, session, null, null); }
+
+        boolean hasOriginalOrganization() { return company != null && company > 0 && department != null && department > 0; }
+    }
     private record Transition(Stage stage, JsonNode state) { }
 }
