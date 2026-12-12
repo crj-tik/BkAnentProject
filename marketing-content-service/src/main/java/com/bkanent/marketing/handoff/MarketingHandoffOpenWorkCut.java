@@ -28,6 +28,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** 全库素材与已接未结账源的内部只读切片，不是正式交接、签收或全部未结的证明。 */
@@ -67,6 +68,17 @@ final class MarketingHandoffOpenWorkCut {
         } catch (DataAccessException | TransactionException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
+    }
+
+    Observation observeForReceiptAudit(Scope authorized, long department) {
+        // 复核必须和受管回执共用一份数据库快照，不借用上一轮盘点事务的结论。
+        if (!TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
+                || !Integer.valueOf(TransactionDefinition.ISOLATION_SERIALIZABLE).equals(
+                        TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                || MarketingHandoffScope.department() != department) throw conflict();
+        var rows = readSources(authorized.pair().subject().outgoing(), department);
+        return new Observation(new Cut(authorized.pair(), department, rows.rows()), rows.asOf());
     }
 
     void requireCurrent(Cut previous) {

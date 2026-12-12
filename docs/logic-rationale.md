@@ -3731,3 +3731,11 @@
 **根因**：封存只证明盘点时看到的事实，不能给迟到签收自动开绿灯。工作类发起、接手操作与原私图权限分开，受管 2110 单独保管待审、失权许可和回执，2100 表与私图入参不变。三项签齐仍不是完整盘点，未加正式入口、资料授权、实质处置、移权、通知或办结状态。
 
 **位置**：`MarketingHandoffItemReceipt`、`MarketingHandoffJointArchive#verifyPendingReceiptItem`、`TradeMarketingDraftRecoveryService#readPendingReceiptDraft`、`PublicationRightsDispositionLedger#readSiteReceiptLoss`、LR-347/405/410、KI-386、营销 4.7。
+
+## LR-412 办结前复核直读受管收讫，部分账源永不转成通过
+
+**结论**：同时有指派和两类签收授权的内部核对者，以原指派和当前部门限定确切归档版。在同一可串行化只读事务对照 2100/2110 许可、回执以及真实领域账源。拒绝其他接手人、重复回执、旧指派或在岗版、事项摘要和有效期不符。未签、已撤或过期、当前无法签收分别计数；当前业务头或许可在二次检查有漂移，拒绝返回旧样本。
+
+**根因**：一次签收成功是历史，不代表下次提交仍有权；调用方转交的签收列表或可见项计数都不是当前权威。原位检查允许指出缺口，不写审计结果、关账票据或业务状态。联合清单未证明全量，三项均有效也返回 `INCOMPLETE_INVENTORY`。诊断不替代未来提交与复核的原子边界。
+
+**位置**：`MarketingHandoffReceiptAudit`、`MarketingHandoffJointArchive#reviewEvidenceForReceiptAudit`、`MarketingHandoffOpenWorkCut#observeForReceiptAudit`、LR-347/405/410/411、KI-385/386、营销 4.7。

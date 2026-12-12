@@ -1063,6 +1063,11 @@ class MarketingHandoffMaterialCutTest {
         assertThat(items).extracting(MarketingHandoffIntegrity.Item::ref).containsExactly("EXTERNAL_UPLOAD:" + IMPORTED,
                 "TRADE_DRAFT:" + archiveDraftId(), "SITE_LOSS:" + loss.lossId());
         var service = new MarketingHandoffItemReceipt(jdbc, clock);
+        var audit = new MarketingHandoffReceiptAudit(jdbc, clock);
+        try (var ignored = signedAudit(8)) {
+            assertThat(audit.inspect(OWNER, cut)).isEqualTo(new MarketingHandoffReceiptAudit.Result(0, 3, 0, 0,
+                    INCOMPLETE_INVENTORY));
+        }
         var credentials = AuthzCanonicalHash.credentialDigest(TOKEN);
         var kinds = List.of(MarketingHandoffItemReceipt.Kind.PRIVATE_IMAGE, MarketingHandoffItemReceipt.Kind.TRADE_DRAFT,
                 MarketingHandoffItemReceipt.Kind.SITE_LOSS);
@@ -1101,6 +1106,39 @@ class MarketingHandoffMaterialCutTest {
         assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, receivers.get(2), 8, draftPermitAsLoss,
                 b -> service.accept(draftPermitAsLoss, b, credentials)));
         assertThat(accepted).hasSize(3).allMatch(a -> a.receiver() == RECEIVER);
+        try (var ignored = signedAudit(8)) {
+            assertThat(audit.inspect(OWNER, cut)).isEqualTo(new MarketingHandoffReceiptAudit.Result(3, 0, 0, 0,
+                    INCOMPLETE_INVENTORY));
+        }
+        try (var ignored = signedAudit(9)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> audit.inspect(OWNER, cut));
+        }
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> audit.inspect(OWNER, cut));
+        }
+        if (nativeDb && "1".equals(System.getenv("BK_HANDOFF_RECEIPT_AUDIT_COLD_ONLY"))) {
+            System.out.println("HANDOFF_RECEIPT_AUDIT_MYSQL_INITIAL_OK");
+            return;
+        }
+        // 已经读到旧回执，再用另一连接切稿头；后续复核必须拒绝旧资料。
+        seedTradeRevision(archiveDraftId(), OWNER, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
+        var race = assertThrows(java.util.concurrent.ExecutionException.class, () ->
+                whileJdbcReadIsPaused("SELECT image_ref AS subject,", delayed -> {
+                    try (var ignored = signedAudit(8)) {
+                        return new MarketingHandoffReceiptAudit(delayed, clock).inspect(OWNER, cut);
+                    }
+                }, () -> jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", archiveDraftId())));
+        assertThat(race.getCause()).isInstanceOfSatisfying(AuthzException.class,
+                rejected -> assertThat(rejected.code()).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT));
+        jdbc.update("UPDATE marketing_trade_draft SET current_revision=1 WHERE draft_id=?", archiveDraftId());
+        var privatePermit = acceptIntents.get(0);
+        var revoke = receiptIntent(MarketingHandoffItemReceipt.Action.REVOKE, privatePermit.permit(), privatePermit.target(), null);
+        signedReceipt(ADMIN, authorizers.get(0), 8, revoke, b -> { service.revoke(revoke, b, credentials); return null; });
+        try (var ignored = signedAudit(8)) {
+            assertThat(audit.inspect(OWNER, cut)).isEqualTo(new MarketingHandoffReceiptAudit.Result(2, 0, 1, 0,
+                    INCOMPLETE_INVENTORY));
+        }
+
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
             var checked = archive.reviewEvidence(OWNER, cut);
             var assign = new MarketingHandoffIntegrity.Assignment(cut.assignment().toString(), 1, OWNER, RECEIVER, start, end);
@@ -1121,7 +1159,6 @@ class MarketingHandoffMaterialCutTest {
                 """, "mtd-" + new UUID(0, 446), originalReview, OWNER, bytes);
         assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> signedReceipt(RECEIVER, receivers.get(1), 8, draftReceipt,
                 b -> service.accept(draftReceipt, b, credentials)));
-        seedTradeRevision(archiveDraftId(), OWNER, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
         jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", archiveDraftId());
         assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> signedReceipt(RECEIVER, receivers.get(1), 8, draftReceipt,
                 b -> service.accept(draftReceipt, b, credentials)));
@@ -1130,6 +1167,29 @@ class MarketingHandoffMaterialCutTest {
         assertThat(count("marketing_draft_image_share")).isZero();
         assertThat(count("marketing_publication_delivery_attempt")).isOne();
         if (nativeDb) System.out.println("HANDOFF_THREE_KINDS_REAL_LEDGER_OK");
+    }
+
+    private AuthzRequestScope.Scope signedAudit(long department) {
+        return signed(ADMIN, COMPANY, List.of(MarketingHandoffStation.ASSIGN,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT),
+                department, new byte[0], "/internal-synthetic/receipt-audit", ignored -> { });
+    }
+
+    @Test
+    void nativeReceiptAuditColdReadsCurrentAuthoritiesAndOriginalManagedReceipts() {
+        Assumptions.assumeTrue(nativeDb && "1".equals(System.getenv("BK_HANDOFF_RECEIPT_AUDIT_COLD_ONLY")));
+        var cut = jdbc.queryForObject("""
+                SELECT assignment_ref,department_id,cut_version FROM marketing_handoff_joint_cut
+                """, (rs, row) -> new MarketingHandoffJointArchive.Ref(UUID.fromString(rs.getString(1)),
+                        rs.getLong(2), rs.getLong(3)));
+        try (var ignored = signedAudit(8)) {
+            assertThat(new MarketingHandoffReceiptAudit(jdbc, Clock.systemUTC()).inspect(OWNER, cut))
+                    .isEqualTo(new MarketingHandoffReceiptAudit.Result(3, 0, 0, 0, INCOMPLETE_INVENTORY));
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(receipt_ref) FROM marketing_handoff_work_receipt", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(receipt_ref) FROM marketing_handoff_private_receipt", Integer.class)).isOne();
+        System.out.println("HANDOFF_RECEIPT_AUDIT_MYSQL_COLD_OK");
     }
 
     @Test
@@ -1657,13 +1717,17 @@ class MarketingHandoffMaterialCutTest {
 
     private AuthzRequestScope.Scope signed(long user, long company, String permission, Long department, byte[] body,
             String path, java.util.function.Consumer<RequestBinding> capture) {
+        return signed(user, company, List.of(permission), department, body, path, capture);
+    }
+
+    private AuthzRequestScope.Scope signed(long user, long company, List<String> operations, Long department, byte[] body,
+            String path, java.util.function.Consumer<RequestBinding> capture) {
         Instant now = Instant.now();
         long epoch = now.getEpochSecond();
         var identities = new java.util.HashMap<String, Long>();
         identities.put(AuthzContract.COMPANY_IDENTITY, company);
         if (department != null) identities.put(AuthzContract.DEPARTMENT_IDENTITY, department);
         if (user == RECEIVER) identities.put("BROKER", ASSIGNED.broker());
-        var operations = List.of(permission);
         var digest = AuthzCanonicalHash.bodyHash(body);
         byte[] random = new byte[32];
         new SecureRandom().nextBytes(random);

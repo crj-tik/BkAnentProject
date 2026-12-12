@@ -1,0 +1,182 @@
+package com.bkanent.marketing.handoff;
+
+import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT;
+import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT;
+
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.Ref;
+import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.ReviewEvidence;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** 只读办结前诊断，不注册入口、不产生可用于办结的票据。 */
+final class MarketingHandoffReceiptAudit {
+    private static final int LIMIT = 2000;
+    private static final String COLUMNS = """
+            assignment_version,duty_version,receiver_id,item_digest,issued_by,issued_at,expires_at,revoked_at,
+            request_key,receipt_ref,received_at
+            """;
+    private static final String SCOPE = " WHERE assignment_ref=? AND department_id=? AND cut_version=? LIMIT ?";
+    private final JdbcTemplate jdbc;
+    private final Clock clock;
+    private final MarketingHandoffJointArchive archive;
+    private final MarketingHandoffScope gate;
+    private final TransactionTemplate snapshot;
+    private final TransactionTemplate fresh;
+
+    MarketingHandoffReceiptAudit(JdbcTemplate jdbc, Clock clock) {
+        this.jdbc = Objects.requireNonNull(jdbc);
+        this.clock = Objects.requireNonNull(clock);
+        this.archive = new MarketingHandoffJointArchive(jdbc, clock);
+        this.gate = new MarketingHandoffScope(new MarketingHandoffEvidenceLedger(jdbc, clock));
+        var transactions = new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource()));
+        snapshot = readOnly(transactions, TransactionDefinition.ISOLATION_SERIALIZABLE);
+        fresh = readOnly(transactions, TransactionDefinition.ISOLATION_READ_COMMITTED);
+    }
+
+    Result inspect(long outgoing, Ref ref) {
+        try {
+            // 授权据本次签名和最新指派；绝不接收旧结果、签收列表或客户端自报的全量标记。
+            var initial = Objects.requireNonNull(fresh.execute(tx -> authorize(outgoing, ref)));
+            var seen = Objects.requireNonNull(snapshot.execute(tx -> {
+                var scoped = authorize(outgoing, ref);
+                if (!initial.equals(scoped)) throw conflict();
+                var rows = readLedger(ref);
+                var checked = archive.reviewEvidenceForReceiptAudit(outgoing, ref);
+                if (!checked.pair().equals(scoped.pair())) throw conflict();
+                evaluate(checked, rows);
+                return new Inspection(rows, checked);
+            }));
+            // 冷读前后若有改派、撤岗、撤权或签收并发写入，旧样本不得充当新的复核。
+            archive.requireCurrent(outgoing, ref);
+            return Objects.requireNonNull(fresh.execute(tx -> {
+                if (!initial.equals(authorize(outgoing, ref)) || !seen.rows().equals(readLedger(ref))) throw conflict();
+                return evaluate(seen.evidence(), seen.rows());
+            }));
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private MarketingHandoffScope.Scope authorize(long outgoing, Ref ref) {
+        AuthzRequestScope.requireOperation(AUTHORIZE_PRIVATE_RECEIPT);
+        AuthzRequestScope.requireOperation(AUTHORIZE_WORK_RECEIPT);
+        var scope = gate.authorize(outgoing);
+        if (ref == null || ref.assignment() == null || ref.version() < 1
+                || ref.department() != MarketingHandoffScope.department()
+                || !ref.assignment().equals(scope.pair().assignment().key().ref())) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        return scope;
+    }
+
+    private List<Row> readLedger(Ref ref) {
+        var args = new Object[] {ref.assignment().toString(), ref.department(), ref.version(), LIMIT + 1};
+        var rows = new ArrayList<>(jdbc.query("SELECT image_ref AS subject," + COLUMNS
+                + " FROM marketing_handoff_private_receipt" + SCOPE,
+                (rs, n) -> row(rs, "EXTERNAL_UPLOAD"), args));
+        rows.addAll(jdbc.query("SELECT item_kind,work_ref AS subject," + COLUMNS
+                + " FROM marketing_handoff_work_receipt" + SCOPE,
+                (rs, n) -> row(rs, rs.getString("item_kind")), args));
+        if (rows.size() > LIMIT) throw conflict();
+        return rows.stream().sorted(java.util.Comparator.comparing(Row::ref)).toList();
+    }
+
+    private static Row row(ResultSet rs, String kind) throws SQLException {
+        if (!List.of("EXTERNAL_UPLOAD", "TRADE_DRAFT", "SITE_LOSS").contains(kind)) throw conflict();
+        return new Row(kind + ":" + rs.getString("subject"), rs.getLong("assignment_version"), rs.getLong("duty_version"),
+                rs.getLong("receiver_id"), rs.getString("item_digest"), rs.getLong("issued_by"),
+                instant(rs, "issued_at"), instant(rs, "expires_at"), instant(rs, "revoked_at"),
+                rs.getString("request_key"), rs.getString("receipt_ref"), instant(rs, "received_at"));
+    }
+
+    private Result evaluate(ReviewEvidence checked, List<Row> rows) {
+        var active = checked.pair();
+        var frozen = checked.frozen();
+        var inventory = checked.rechecked();
+        var now = clock.instant();
+        if (inventory.completeOpenWork() || frozen.completeOpenWork() || !now.isBefore(inventory.evidenceExpiresAt())
+                || now.isBefore(frozen.checkedAt())) throw conflict();
+        Map<String, MarketingHandoffIntegrity.Item> expected = new HashMap<>();
+        for (var item : frozen.items()) if (expected.putIfAbsent(item.ref(), item) != null) throw conflict();
+        var supported = checked.supportedReceiptRefs();
+        if (!expected.keySet().containsAll(supported)) throw conflict();
+        var distinct = new HashSet<String>();
+        var seen = new HashSet<String>();
+        int valid = 0;
+        int awaiting = supported.size();
+        int invalid = 0;
+        for (var row : rows) {
+            if (!supported.contains(row.ref()) || !seen.add(row.ref())
+                    || !expected.get(row.ref()).version().equals(row.digest())
+                    || row.assignmentVersion() != active.assignment().version() || row.dutyVersion() != active.duty().version()
+                    || row.receiver() != active.subject().receiver() || row.issuer() < 1 || row.issuer() == row.receiver()
+                    || row.issuedAt() == null || row.expiresAt() == null
+                    || row.issuedAt().isBefore(frozen.checkedAt()) || row.issuedAt().isAfter(now)
+                    || !row.issuedAt().isBefore(row.expiresAt()) || row.expiresAt().isAfter(inventory.evidenceExpiresAt())
+                    || (row.receipt() == null) != (row.receivedAt() == null)
+                    || (row.receipt() == null) != (row.requestKey() == null)) throw conflict();
+            if (row.receipt() != null) {
+                if (!canonicalUuid(row.receipt()) || !distinct.add(row.receipt())
+                        || row.receivedAt().isBefore(row.issuedAt()) || row.receivedAt().isAfter(now)
+                        || !row.receivedAt().isBefore(row.expiresAt())) throw conflict();
+            }
+            if (row.revokedAt() != null || !now.isBefore(row.expiresAt())) {
+                awaiting--;
+                invalid++;
+            } else if (row.receipt() != null) {
+                awaiting--;
+                valid++;
+            }
+        }
+        return new Result(valid, awaiting, invalid, expected.size() - supported.size(),
+                MarketingHandoffIntegrity.Review.INCOMPLETE_INVENTORY);
+    }
+
+    private static TransactionTemplate readOnly(DataSourceTransactionManager manager, int isolation) {
+        var tx = new TransactionTemplate(manager);
+        tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tx.setIsolationLevel(isolation);
+        tx.setReadOnly(true);
+        return tx;
+    }
+
+    private static Instant instant(ResultSet rs, String column) throws SQLException {
+        Timestamp ts = rs.getTimestamp(column);
+        return ts == null ? null : ts.toInstant();
+    }
+
+    private static boolean canonicalUuid(String value) {
+        try { return UUID.fromString(value).toString().equals(value); }
+        catch (IllegalArgumentException malformed) { return false; }
+    }
+
+    private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
+
+    record Result(int validReceipts, int awaitingReceipt, int invalidPermit, int uncoveredItems,
+                  MarketingHandoffIntegrity.Review closureBlocker) { }
+
+    private record Inspection(List<Row> rows, ReviewEvidence evidence) { }
+
+    private record Row(String ref, long assignmentVersion, long dutyVersion, long receiver, String digest, long issuer,
+                       Instant issuedAt, Instant expiresAt, Instant revokedAt, String requestKey, String receipt,
+                       Instant receivedAt) { }
+}

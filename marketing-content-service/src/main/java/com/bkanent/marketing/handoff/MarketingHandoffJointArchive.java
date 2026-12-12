@@ -23,7 +23,9 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -114,29 +116,48 @@ final class MarketingHandoffJointArchive {
     }
 
     ReviewEvidence reviewEvidence(long outgoing, Ref ref) {
-        var matched = matchCurrent(outgoing, ref);
+        return evidence(outgoing, matchCurrent(outgoing, ref));
+    }
+
+    ReviewEvidence reviewEvidenceForReceiptAudit(long outgoing, Ref ref) {
+        var scope = gate.authorize(outgoing);
+        var stored = load(scope, ref);
+        return evidence(outgoing, matchCurrent(scope, stored, ref, current.observeForReceiptAudit(scope, ref.department())));
+    }
+
+    private ReviewEvidence evidence(long outgoing, Matched matched) {
         var snapshot = matched.stored().snapshot();
         if (matched.checkedAt().isBefore(snapshot.observedAt()) || !matched.checkedAt().isBefore(matched.until())) {
             throw conflict();
         }
         var items = MarketingHandoffReviewItems.from(snapshot.payload(), item -> digest(encode(item, MAX_BYTES)));
-        var frozen = inventory(ref, outgoing, snapshot.observedAt(), matched.until(), items);
-        var rechecked = inventory(ref, outgoing, matched.checkedAt(), matched.until(), items);
-        return new ReviewEvidence(matched.stored().pair(), frozen, rechecked);
+        var frozen = inventory(snapshot.ref(), outgoing, snapshot.observedAt(), matched.until(), items);
+        var rechecked = inventory(snapshot.ref(), outgoing, matched.checkedAt(), matched.until(), items);
+        var supported = new HashSet<String>();
+        snapshot.payload().materials().stream().filter(item -> "EXTERNAL_UPLOAD".equals(item.kind()))
+                .forEach(item -> supported.add(item.ref()));
+        snapshot.payload().tradeDrafts().stream().filter(item -> item.pending() != null)
+                .forEach(item -> supported.add("TRADE_DRAFT:" + item.draftId()));
+        snapshot.payload().siteLoss().forEach(target -> target.affectedImages()
+                .forEach(image -> supported.add("SITE_LOSS:" + image.loss())));
+        return new ReviewEvidence(matched.stored().pair(), frozen, rechecked, Set.copyOf(supported));
     }
 
     private Matched matchCurrent(long outgoing, Ref ref) {
         return guarded(() -> reads.execute(tx -> {
             var scope = gate.authorize(outgoing);
             var stored = load(scope, ref);
-            var observation = current.observe(outgoing);
-            var cut = observation.cut();
-            // 旧版能原样回读不等于还能使用；只准查看仍相符的部分证据，不证明已盘完。
-            if (!cut.pair().equals(scope.pair()) || cut.department() != ref.department()
-                    || !stored.snapshot().payload().equals(project(cut.rows()))
-                    || !Objects.equals(stored, latest(ref.assignment(), ref.department()))) throw conflict();
-            return new Matched(stored, observation.asOf(), recheck(scope, ref.department()));
+            return matchCurrent(scope, stored, ref, current.observe(outgoing));
         }));
+    }
+
+    private Matched matchCurrent(Scope scope, Stored stored, Ref ref, MarketingHandoffOpenWorkCut.Observation observation) {
+        var cut = observation.cut();
+        // 旧版能原样回读不等于还能使用；只准查看仍相符的部分证据，不证明已盘完。
+        if (!cut.pair().equals(scope.pair()) || cut.department() != ref.department()
+                || !stored.snapshot().payload().equals(project(cut.rows()))
+                || !Objects.equals(stored, latest(ref.assignment(), ref.department()))) throw conflict();
+        return new Matched(stored, observation.asOf(), recheck(scope, ref.department()));
     }
 
     private static MarketingHandoffIntegrity.Inventory inventory(Ref ref, long outgoing, Instant at, Instant until,
@@ -316,7 +337,7 @@ final class MarketingHandoffJointArchive {
     private record Stored(EvidencePair pair, Snapshot snapshot) { }
     private record Matched(Stored stored, Instant checkedAt, Instant until) { }
     record ReviewEvidence(EvidencePair pair, MarketingHandoffIntegrity.Inventory frozen,
-                          MarketingHandoffIntegrity.Inventory rechecked) { }
+                          MarketingHandoffIntegrity.Inventory rechecked, Set<String> supportedReceiptRefs) { }
 
     // 版本内只有已列出的类型。未接的恢复、旧外渠和全域失权账源不是空数组，也不标为完整。
     record Payload(String coverage, List<Entry> materials, List<HandoffDraft> tradeDrafts,
