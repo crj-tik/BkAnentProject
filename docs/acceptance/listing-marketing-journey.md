@@ -214,6 +214,14 @@ mvn -s .mvn-settings.xml -pl agent-service -am test -Dsurefire.failIfNoSpecified
 
 联验使用跨进程真实签名 HTTPS/A2A、实际部门授权与批准账本、合成图文审核产物和实际 RocketMQ。确认前读不到消息；确认后返回 `ENQUEUED`，从代理读取同一键、计划摘要和确切审核引用，精确重放和刷新不再次投递。另验结果不明不得返回业务成功，不触发旧渠道登录、扫码或发送。现有 Studio HTTP 保持返回任务视图，调用者要读取业务状态，不把 HTTP 200 解释为入队。此项不是同一房源全链路、真实外发、Studio 浏览器或目标环境验收。
 
+### 站外加工图再上传（3.8）
+
+`POST /marketing/draft-images/library/imports?requestId=<本次请求键>` 走网关签名，仅接收不超过 1 MiB、单边 4096 且总像素不超过 400 万的静态 `image/png`，不收来源、权利、用途等客户端附加字段。服务校验 PNG 后只保留像素解码所需的区块；为上传者新建一条私有 `EXTERNAL_UPLOAD` 素材。原请求按上传者和请求键精确重放；同键改字节或超过单人 32 份上限返回冲突。不同账号即使使用相同请求键和字节，也只读各自的素材。返回的 `image.contentHash` 是实际保存字节的摘要，不是作品来源证据。
+
+`GET /marketing/draft-images/library/imports/{imageUuid}` 与 `GET /marketing/draft-images/library/imports/{imageUuid}/versions/1/{contentHash}` 只给上传者取详情和确切字节。同作者同摘要也不会被归到站内原图；本人素材盘点单列此项，不出现在原作、共享库或衍生作品里，原作者不能读取。首版不提供共享、外发、从此图申请站内衍生或直接纳入营销稿，也不授予接手权。另行核实许可、审核和发布确认不因上传成功而省略。
+
+用原生 MySQL 的隔离制品联验，打开 `BK_PRIVATE_IMAGE_IMPORT_PROBE=1` 并运行 `scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full`。验证同原图字节、含元数据的上传、并发重放、跨账号读取及营销用途拒绝；关停重启 MySQL 后比对原字节与确切上传者，检查未创建站内衍生、用权、审核候选或 MQ 依赖。额外的正常案例消息是对照，不能算成上传素材已发布。标记：`PACKAGED_PRIVATE_IMAGE_IMPORT_AUTH_SCOPE_NO_PROVENANCE_OK`、`PACKAGED_PRIVATE_IMAGE_IMPORT_NATIVE_LEDGER_OK` 及原有 Broker 回执读回。未部署目标环境或验收正式接手。
+
 ### 共享图升版的两份发布计划（3.9）
 
 复用上节签名 MQ runner。合成作者与成员的两份方案独立建稿，引用同一作品 UUID；先换图库发布版，再分别登记新版审核。两次旧确认并发拒绝，缺新版审核或借用另一人的原任务不生成投递。在新计划确认前撤回成员该稿的独立营销用权（不是撤共用图），成员无消息；作者确认后实际 Broker 只新增一条新版，消息键、确切稿版、图版及计划摘要一致。重放原确认不增消息，之前已入队的方案回执不变，两份方案房源事实不被图版改写，无登录、扫码或外发。图版与审批由合成夹具准备；未验自动跟版、Studio 浏览器或目标环境。回归标记 `SHARED_IMAGE_MQ_FOLLOWUP_OK`。

@@ -18,6 +18,8 @@ case_group_replacement="${BK_CASE_GROUP_REPLACEMENT_PROBE:-0}"
 case_group_pending="${BK_CASE_SUPERVISOR_GROUP_PENDING_PROBE:-0}"
 case_group_submit="${BK_CASE_SUPERVISOR_GROUP_SUBMIT_PROBE:-0}"
 case_group_decide="${BK_CASE_SUPERVISOR_GROUP_DECIDE_PROBE:-0}"
+case_private_import="${BK_PRIVATE_IMAGE_IMPORT_PROBE:-0}"
+if [[ "$case_private_import" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 case_group_queue_loss="${BK_CASE_GROUP_QUEUE_LOSS_PROBE:-0}"
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
 case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
@@ -638,6 +640,10 @@ if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
         grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_PAGED_OK' "$logs/result.log"
         grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_NATIVE_OK' "$logs/result.log"
         grep -Fx 'PACKAGED_CASE_GROUP_LOSS_SECOND_MQ_READBACK_OK' "$logs/mq-readback.log"
+    fi
+    if [[ "$case_private_import" == 1 ]]; then
+        grep -Fx 'PACKAGED_PRIVATE_IMAGE_IMPORT_AUTH_SCOPE_NO_PROVENANCE_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_PRIVATE_IMAGE_IMPORT_NATIVE_LEDGER_OK' "$logs/result.log"
     fi
     case "$case_group_replacement" in
         1) grep -Fxq 'PACKAGED_CASE_GROUP_REPLACED_BEFORE_FIRST_SEND_ACK' "$logs/result.log" ;;

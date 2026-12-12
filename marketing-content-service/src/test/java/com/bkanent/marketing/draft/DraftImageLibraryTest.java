@@ -119,7 +119,8 @@ class DraftImageLibraryTest {
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_parent_binding.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_withdrawal_notice.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_notice_delivery.sql")),
-                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_draft_restoration.sql"))).execute(source);
+                new FileSystemResource(migration.resolveSibling("20261209_marketing_derivative_draft_restoration.sql")),
+                new FileSystemResource(migration.resolveSibling("20261212_marketing_private_image_import.sql"))).execute(source);
         generatedSource = mock(ReviewedImageArtifacts.class);
         var beans = new StaticListableBeanFactory(Map.of("generatedSource", generatedSource));
         var proxy = new ProxyFactory(new DraftImageLibraryService(jdbc, beans.getBeanProvider(ReviewedImageArtifacts.class)));
@@ -391,6 +392,138 @@ class DraftImageLibraryTest {
         assertThat(count("marketing_derivative_root_grant")).isOne();
         assertThat(count("marketing_derivative_root_revocation")).isOne();
         assertThat(count("marketing_workflow_draft")).isZero();
+    }
+
+    @Test
+    void signedExternalImportWithTheSameBytesCannotInheritNativeOriginOrShareScope() throws Exception {
+        var original = BASE + "/" + first.imageUuid();
+        publish(original, first, OWNER).andExpect(status().isOk());
+        scope(original, "STORE", OWNER, STORE).andExpect(status().isOk());
+        get(exact(original, first), MEMBER, STORE).andExpect(status().isOk()).andExpect(content().bytes(generatedPng));
+        var importedResponse = importImage("same-image", MEMBER, generatedPng).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.sourceKind").value("EXTERNAL_UPLOAD"))
+                .andExpect(jsonPath("$.data.visibility").value("PRIVATE"))
+                .andExpect(jsonPath("$.data.publishable").value(false))
+                .andExpect(jsonPath("$.data.parentImageUuid").doesNotExist())
+                .andExpect(jsonPath("$.data.grantId").doesNotExist()).andReturn().getResponse().getContentAsString();
+        var ref = json.treeToValue(json.readTree(importedResponse).at("/data/image"), ImageRef.class);
+        assertThat(ref.imageUuid()).isNotEqualTo(first.imageUuid());
+        assertThat(ref.version()).isOne();
+        assertThat(ref.contentHash()).isEqualTo(first.contentHash());
+        importImage("same-image", MEMBER, generatedPng).andExpect(status().isOk()).andExpect(content().json(importedResponse));
+        importImage("same-image", MEMBER, png(0x663399)).andExpect(status().isConflict());
+        var copy = BASE + "/imports/" + ref.imageUuid();
+        get(copy, MEMBER, STORE).andExpect(status().isOk()).andExpect(content().json(importedResponse));
+        get(exact(copy, ref), MEMBER, STORE).andExpect(status().isOk()).andExpect(content().bytes(generatedPng))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"));
+        get(copy, OWNER, STORE).andExpect(status().isNotFound());
+        get(exact(copy, ref), OWNER, STORE).andExpect(status().isNotFound());
+        get(exact(copy, new ImageRef(ref.imageUuid(), 1, "f".repeat(64))), MEMBER, STORE).andExpect(status().isNotFound());
+
+        String ordinary = BASE + "/" + ref.imageUuid();
+        get(ordinary, MEMBER, STORE).andExpect(status().isNotFound());
+        get(ordinary + "/draft", MEMBER, STORE).andExpect(status().isForbidden());
+        publish(ordinary, ref, MEMBER).andExpect(status().isForbidden());
+        scope(ordinary, "STORE", MEMBER, STORE).andExpect(status().isForbidden());
+        derivativePut("/marketing/draft-images/derivative-applications/requests/imported-is-not-native",
+                MEMBER, STORE, json.createObjectNode().put("sourceImageUuid", ref.imageUuid().toString())
+                        .put("requestedUse", "合成培训图片")).andExpect(status().isForbidden());
+        get(BASE + "/owned-originals", MEMBER, STORE).andExpect(jsonPath("$.data.items").isEmpty());
+        var inventory = BASE + "/handoff-inventory";
+        get(inventory, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].kind").value("EXTERNAL_UPLOAD"))
+                .andExpect(jsonPath("$.data.items[0].imageUuid").value(ref.imageUuid().toString()))
+                .andExpect(jsonPath("$.data.items[0].published").doesNotExist());
+        get(inventory, OWNER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].imageUuid").value(first.imageUuid().toString()));
+        var separate = importImage("same-image", OWNER, generatedPng).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(separate).at("/data/image/imageUuid")).isNotEqualTo(json.readTree(importedResponse).at("/data/image/imageUuid"));
+        var altered = png(0x663399);
+        String alteredResponse = importImage("new-externally-edited", MEMBER, altered).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourceKind").value("EXTERNAL_UPLOAD"))
+                .andExpect(jsonPath("$.data.publishable").value(false))
+                .andReturn().getResponse().getContentAsString();
+        var alteredRef = json.treeToValue(json.readTree(alteredResponse).at("/data/image"), ImageRef.class);
+        assertThat(alteredRef.imageUuid()).isNotEqualTo(ref.imageUuid());
+        assertThat(alteredRef.contentHash()).isNotEqualTo(first.contentHash());
+        get(exact(BASE + "/imports/" + alteredRef.imageUuid(), alteredRef), MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(content().bytes(altered));
+        assertThat(count("marketing_private_image_import")).isEqualTo(3);
+        assertThat(count("marketing_draft_image_success")).isOne();
+        assertThat(count("marketing_draft_image_publication")).isOne();
+        assertThat(count("marketing_derivative_root_grant")).isZero();
+        assertThat(count("marketing_root_derivative_draft")).isZero();
+    }
+
+    @Test
+    void externalImportStripsMetadataAndRejectsUnboundOrMalformedInputs() throws Exception {
+        String base = BASE + "/imports?requestId=private-sample";
+        call("POST", base, OWNER, STORE, List.of(), MediaType.IMAGE_PNG, generatedPng).andExpect(status().isForbidden());
+        mvc.perform(request(HttpMethod.POST, URI.create(base)).contentType(MediaType.IMAGE_PNG).content(generatedPng))
+                .andExpect(status().isUnauthorized());
+        call("POST", base + "&sourceImageUuid=" + first.imageUuid(), OWNER, STORE, List.of(WRITE), MediaType.IMAGE_PNG,
+                generatedPng).andExpect(status().isBadRequest());
+        assertThatThrownBy(() -> AuthzWireCodec.parseQuery("requestId=private-sample&requestId=second"))
+                .isInstanceOf(com.bkanent.common.authz.AuthzException.class);
+        importImage("invalid", OWNER, new byte[60]).andExpect(status().isBadRequest());
+        byte[] padded = Arrays.copyOf(generatedPng, generatedPng.length + 1);
+        importImage("padded", OWNER, padded).andExpect(status().isBadRequest());
+        importImage("over-limit", OWNER, new byte[AuthzContract.MAX_BODY_BYTES + 1]).andExpect(status().isBadRequest());
+
+        // 带文本区块的重新上传只保存像素数据，请求摘要仍指向收到的原始字节。
+        byte[] text = ("Comment" + (char) 0 + "isolated-metadata-marker").getBytes(StandardCharsets.UTF_8);
+        byte[] kind = "tEXt".getBytes(StandardCharsets.US_ASCII);
+        var crc = new java.util.zip.CRC32();
+        crc.update(kind);
+        crc.update(text);
+        byte[] withMetadata = ByteBuffer.allocate(generatedPng.length + 12 + text.length)
+                .put(generatedPng, 0, 33).putInt(text.length).put(kind).put(text).putInt((int) crc.getValue())
+                .put(generatedPng, 33, generatedPng.length - 33).array();
+        var reply = importImage("metadata", OWNER, withMetadata).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        var imported = json.treeToValue(json.readTree(reply).at("/data/image"), ImageRef.class);
+        get(exact(BASE + "/imports/" + imported.imageUuid(), imported), OWNER, STORE).andExpect(status().isOk())
+                .andExpect(content().bytes(generatedPng));
+        importImage("metadata", OWNER, generatedPng).andExpect(status().isConflict());
+        assertThat(count("marketing_private_image_import")).isOne();
+    }
+
+    @Test
+    void privateImportReplaysAndCapacityAreAtomicAcrossConcurrentSignedRequests() throws Exception {
+        var pool = Executors.newFixedThreadPool(4);
+        try {
+            var duplicate = List.of(pool.submit(() -> importImage("one-receipt", MEMBER, generatedPng)
+                            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()),
+                    pool.submit(() -> importImage("one-receipt", MEMBER, generatedPng)
+                            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()));
+            assertThat(duplicate.get(0).get(10, TimeUnit.SECONDS)).isEqualTo(duplicate.get(1).get(10, TimeUnit.SECONDS));
+            for (int slot = 2; slot < 32; slot++) {
+                jdbc.update("""
+                        INSERT INTO marketing_private_image_import
+                            (image_uuid,owner_user_id,owner_slot,request_id,request_hash,content_hash,png_bytes)
+                        VALUES (?,?,?,?,?,?,?)
+                        """, UUID.randomUUID().toString(), MEMBER, slot, "fixture-" + slot, first.contentHash(),
+                        first.contentHash(), generatedPng);
+            }
+            var competing = List.of(pool.submit(() -> importImage("quota-a", MEMBER, generatedPng)
+                            .andReturn().getResponse().getStatus()),
+                    pool.submit(() -> importImage("quota-b", MEMBER, generatedPng)
+                            .andReturn().getResponse().getStatus()));
+            assertThat(List.of(competing.get(0).get(10, TimeUnit.SECONDS), competing.get(1).get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 409);
+            importImage("one-receipt", MEMBER, generatedPng).andExpect(status().isOk());
+            assertThat(count("marketing_private_image_import")).isEqualTo(32);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private ResultActions importImage(String requestId, long actor, byte[] png) throws Exception {
+        return call("POST", BASE + "/imports?requestId=" + requestId, actor, STORE, List.of(WRITE), MediaType.IMAGE_PNG, png);
     }
 
     @Test

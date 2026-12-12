@@ -3570,3 +3570,12 @@
 **原因**：只核最后一条单图消息不能证明两个双图保真；必须逐条核原字节摘要、原位点和原回执，并逐阶段以数据库摘要验证历史未改。先确认只读恢复，不把本地只读切换当成恢复写入获准。
 
 **位置**：`packaged-sale-readonly-rollback.sh#run_sale_readonly_rollback`、`MarketingMqRecoveryProbe#verifyGroup`、`PackagedConvertedCaseRightsLedger#printGroupQueueSnapshot`；关联 KI-376、LR-385/390、营销 5.2。
+
+
+## LR-392 私有再上传不是站内作品及许可
+
+**结论**：用与私有图编辑相同的受限营销库和 PNG 校验，独立保存经过净化的上传字节；不塞进以生成记录为锚的图编辑表或发布表。记录以经签名的上传者和请求键重放，按确切 UUID、版号和净图摘要读回。每账号的数据库容量槽与请求唯一约束共同防并发超限。
+
+**原因**：相同上传人或相同字节都不能补证站内原作、父版本或授权。保留上传原始请求摘要只用于冲突判断，素材盘点明确列为私有外部上传，无已发布版；不出现在共享库和衍生树，营销候选仍只认自身确切来源。故不写历史授权、不通知疑似源作者、不调度发布。
+
+**位置**：`DraftImageLibraryService#importPrivate`、`DraftImageLibraryController#importPrivate`、2060 受管迁移。关联 LR-228、营销 3.8/4.7，不覆盖正式接手或目标部署。

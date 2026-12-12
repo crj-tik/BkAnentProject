@@ -294,8 +294,31 @@ class PackagedConvertedCaseRightsLedger {
                         expected.path("decision").asText());
             }
             if (independent.isObject()) printGroupQueueSnapshot(db);
+            if (expected.path("privateImports").isObject()) verifyPrivateImports(db, expected.path("privateImports"));
         }
         System.out.println("PACKAGED_CONVERTED_CASE_RIGHTS_LEDGER_OK");
+    }
+
+    private static void verifyPrivateImports(Connection db, JsonNode imports) throws Exception {
+        exact(db, 2, "SELECT COUNT(*) FROM marketing_private_image_import");
+        for (var image : imports.path("images")) {
+            String id = image.path("imageUuid").asText();
+            // 私有来源与可投递引用必须仍分离，确认数据库没有继承原图的任何关系。
+            exact(db, 1, """
+                    SELECT COUNT(*) FROM marketing_private_image_import
+                    WHERE image_uuid=? AND owner_user_id=? AND owner_slot=1 AND request_id='private-offsite-reimport'
+                      AND request_hash=? AND content_hash=? AND SHA2(png_bytes,256)=content_hash AND OCTET_LENGTH(png_bytes)=?
+                    """, id, image.path("owner").asLong(), imports.path("requestHash").asText(),
+                    imports.path("contentHash").asText(), imports.path("storedLength").asInt());
+            for (String table : java.util.List.of("marketing_draft_image_success", "marketing_draft_image_publication",
+                    "marketing_root_derivative_draft", "marketing_trade_image_candidate",
+                    "marketing_publication_right", "marketing_publication_delivery_use")) {
+                exact(db, 0, "SELECT COUNT(*) FROM " + table + " WHERE image_uuid=?", id);
+            }
+        }
+        exact(db, 1, "SELECT COUNT(*) FROM marketing_draft_image_success WHERE image_uuid=? AND image_hash=?",
+                imports.path("original").asText(), imports.path("contentHash").asText());
+        System.out.println("PACKAGED_PRIVATE_IMAGE_IMPORT_NATIVE_LEDGER_OK");
     }
 
     private static void printGroupQueueSnapshot(Connection db) throws Exception {

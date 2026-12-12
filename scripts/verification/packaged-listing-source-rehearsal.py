@@ -437,6 +437,70 @@ if len(sys.argv) > 6:
     image_base = draft_path + "/" + draft_id
     rights_path = "/marketing/publication/channels/7/rights/trade-case-"
     enqueue = "/marketing/publication/channels/7/trade-cases/enqueue"
+    imported_images = None
+
+    if os.getenv("BK_PRIVATE_IMAGE_IMPORT_PROBE") == "1":
+        import struct
+        import zlib
+        from concurrent.futures import ThreadPoolExecutor
+        raw = pathlib.Path(sys.argv[6]).with_name("source.png").read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == image_hash
+        metadata = b"Comment\x00isolated-marker-not-persisted"
+        text_chunk = struct.pack(">I", len(metadata)) + b"tEXt" + metadata + struct.pack(">I", zlib.crc32(b"tEXt" + metadata))
+        edited = raw[:33] + text_chunk + raw[33:]
+        library = "/marketing/draft-images/library"
+        original_image_path = library + "/" + image_id
+        imports = library + "/imports"
+        import_path = imports + "?requestId=private-offsite-reimport"
+        member = login("pilot-buyer")
+        content_type = {"Content-Type": "image/png"}
+        original = request("POST", original_image_path + "/publish", {"version": 1, "contentHash": image_hash}, owner)
+        assert original == {"imageUuid": image_id, "version": 1, "contentHash": image_hash}
+        request("POST", import_path, edited, expected=401, extra_headers=content_type)
+        request("POST", import_path, edited + bytes(1024 * 1024), owner, 413, extra_headers=content_type)
+        request("POST", import_path + "&parentImageUuid=" + image_id, edited, owner, 400, extra_headers=content_type)
+        request("POST", import_path + "&requestId=second", edited, owner, 400, extra_headers=content_type)
+        request("POST", import_path, edited + b"x", owner, 400, extra_headers=content_type)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(request, "POST", import_path, edited, owner, extra_headers=content_type) for _ in range(2)]
+            uploaded = calls[0].result()
+            assert calls[1].result() == uploaded
+        assert set(uploaded) == {"image", "sourceKind", "visibility", "publishable"}
+        assert uploaded["sourceKind"] == "EXTERNAL_UPLOAD" and uploaded["visibility"] == "PRIVATE" and uploaded["publishable"] is False
+        item = uploaded["image"]
+        assert item["imageUuid"] != image_id and item["version"] == 1 and item["contentHash"] == image_hash
+        request("POST", import_path, raw, owner, 409, extra_headers=content_type)
+        second_upload = request("POST", import_path, edited, member, extra_headers=content_type)
+        second_item = second_upload["image"]
+        assert second_item["imageUuid"] not in {image_id, item["imageUuid"]}
+        assert second_item["contentHash"] == image_hash
+        for asset, token, other_token in ((item, owner, member), (second_item, member, owner)):
+            image_path = imports + "/" + asset["imageUuid"]
+            assert request("GET", image_path, token=token)["image"] == asset
+            request("GET", image_path, token=other_token, expected=404)
+            stored = image_path + "/versions/1/" + image_hash
+            query = urllib.request.Request(f"http://127.0.0.1:{gateway}{stored}", headers={"Authorization": "Bearer " + token})
+            with opener.open(query, timeout=8) as response:
+                assert response.read() == raw and response.headers["Cache-Control"] == "no-store"
+                assert response.headers["X-Content-Type-Options"] == "nosniff"
+            request("GET", stored, token=other_token, expected=404)
+            inventory = request("GET", library + "/handoff-inventory", token=token)["items"]
+            matches = [row for row in inventory if row["kind"] == "EXTERNAL_UPLOAD"]
+            assert len(matches) == 1 and matches[0]["imageUuid"] == asset["imageUuid"]
+            assert not matches[0].get("published")
+            request("GET", library + "/" + asset["imageUuid"], token=token, expected=404)
+            request("POST", library + "/" + asset["imageUuid"] + "/publish",
+                    {"version": 1, "contentHash": image_hash}, token, 403)
+            request("PUT", "/marketing/draft-images/derivative-applications/requests/import-is-not-a-source",
+                    {"sourceImageUuid": asset["imageUuid"], "requestedUse": "隔离测试"}, token, 403)
+        request("POST", image_base + "/image-candidates",
+                {"requestId": "import-not-trade-image", "revision": converted["revision"],
+                 "contentDigest": converted["contentDigest"], "marketingUse": "COMPLETED_CASE",
+                 "imageUuid": item["imageUuid"], "imageVersion": 1, "imageHash": image_hash}, owner, 403)
+        imported_images = {"original": image_id, "contentHash": image_hash, "requestHash": hashlib.sha256(edited).hexdigest(),
+                           "storedLength": len(raw), "images": [{"owner": 103, **item}, {"owner": 105, **second_item}]}
+        print("PACKAGED_PRIVATE_IMAGE_IMPORT_AUTH_SCOPE_NO_PROVENANCE_OK", flush=True)
+
 
     def preview(path, source_hash, token=owner):
         q = urllib.request.Request(f"http://127.0.0.1:{gateway}{path}", headers={"Authorization": "Bearer " + token})
@@ -1403,7 +1467,7 @@ if len(sys.argv) > 6:
         "groupFinding": group_finding, "groupRights": group_rights, "groupSourceProof": group_source_proof,
         "groupPreviewHandoffs": group_preview_handoffs, "groupFinalApproval": group_final_approval,
         "groupQueue": group_queue, "groupReplacement": group_replacement, "groupQueueLoss": group_queue_loss, "groupLossSecond": group_loss_second,
-        "groupQueueLossPage": group_queue_loss_page, "queueReceipt": receipt,
+        "groupQueueLossPage": group_queue_loss_page, "privateImports": imported_images, "queueReceipt": receipt,
         "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
 
     if len(sys.argv) > 12:

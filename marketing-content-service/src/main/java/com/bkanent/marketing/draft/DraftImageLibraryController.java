@@ -1,10 +1,12 @@
 package com.bkanent.marketing.draft;
 
+import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.model.ApiResponse;
 import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -34,6 +36,31 @@ public class DraftImageLibraryController {
     public ResponseEntity<ApiResponse<List<ImageRef>>> list(@RequestParam(name = "after", required = false) UUID after,
                                                             @RequestParam(name = "limit", defaultValue = "50") int limit) {
         return ok(library.list(after, limit));
+    }
+
+    @PostMapping(value = "/imports", consumes = MediaType.IMAGE_PNG_VALUE)
+    public ResponseEntity<ApiResponse<DraftImageLibraryService.PrivateImport>> importPrivate(
+            @RequestParam MultiValueMap<String, String> parameters, @RequestBody byte[] bytes) {
+        var keys = parameters.get("requestId");
+        if (parameters.size() != 1 || keys == null || keys.size() != 1) {
+            // 不兼容自报源图、原作者、用途或营销授权字段。
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        return ok(library.importPrivate(keys.get(0), bytes));
+    }
+
+    @GetMapping("/imports/{imageUuid}")
+    public ResponseEntity<ApiResponse<DraftImageLibraryService.PrivateImport>> importedHead(
+            @PathVariable(name = "imageUuid") UUID imageUuid) {
+        var imported = library.importedHead(imageUuid);
+        return imported == null ? notFound() : ok(imported);
+    }
+
+    @GetMapping(value = "/imports/{imageUuid}/versions/{version}/{contentHash}", produces = MediaType.IMAGE_PNG_VALUE)
+    public ResponseEntity<byte[]> importedPng(@PathVariable(name = "imageUuid") UUID imageUuid,
+                                               @PathVariable(name = "version") long version,
+                                               @PathVariable(name = "contentHash") String hash) {
+        return png(library.importedPng(new ImageRef(imageUuid, version, hash)));
     }
 
     @GetMapping("/handoff-inventory")

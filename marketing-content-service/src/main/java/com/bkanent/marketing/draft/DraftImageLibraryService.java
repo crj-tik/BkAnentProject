@@ -9,13 +9,16 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
@@ -35,6 +38,11 @@ import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.WRITE;
 @Service
 public class DraftImageLibraryService {
     private static final int MAX_EDITION_BYTES = AuthzContract.MAX_BODY_BYTES;
+    private static final int MAX_PRIVATE_IMPORTS = 32;
+    private static final long MAX_IMPORT_PIXELS = 4_000_000;
+    private static final String IMPORT_SOURCE = "EXTERNAL_UPLOAD";
+    private static final int PLTE = 0x504c5445;
+    private static final int TRNS = 0x74524e53;
     private static final byte[] PNG_SIGNATURE = {(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10};
     private static final int IHDR = 0x49484452;
     private static final int IDAT = 0x49444154;
@@ -66,6 +74,112 @@ public class DraftImageLibraryService {
         this.jdbc = jdbc;
         this.generatedSource = generatedSource;
     }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public PrivateImport importPrivate(String requestId, byte[] submitted) {
+        long owner = reader().actor();
+        if (owner < 1 || requestId == null || !requestId.matches("[a-zA-Z0-9_-]{1,96}")
+                || submitted == null || submitted.length < 45 || submitted.length > MAX_EDITION_BYTES) throw invalid();
+        byte[] input = submitted.clone();
+        String requestHash = sha256(input);
+        try {
+            var prior = importReceipt(owner, requestId, requestHash);
+            if (prior != null) return prior;
+            byte[] png = sanitizeImport(input);
+            String digest = sha256(png);
+            var id = UUID.randomUUID();
+            for (int retry = 0; retry < MAX_PRIVATE_IMPORTS; retry++) {
+                // 容量槽与请求键都由数据库唯一约束保护；并发不能突破单人配额或生成重复素材。
+                var used = new java.util.HashSet<>(jdbc.queryForList("""
+                        SELECT owner_slot FROM marketing_private_image_import WHERE owner_user_id=?
+                        """, Integer.class, owner));
+                int slot = 1;
+                while (slot <= MAX_PRIVATE_IMPORTS && used.contains(slot)) slot++;
+                if (slot > MAX_PRIVATE_IMPORTS) {
+                    prior = importReceipt(owner, requestId, requestHash);
+                    if (prior != null) return prior;
+                    throw conflict();
+                }
+                requireSameActor(owner);
+                try {
+                    // 不查相似度或已有图摘要；只记私有上传，不写生成、发布和衍生事实。
+                    jdbc.update("""
+                            INSERT INTO marketing_private_image_import
+                              (image_uuid,owner_user_id,owner_slot,request_id,request_hash,content_hash,png_bytes)
+                            VALUES (?,?,?,?,?,?,?)
+                            """, id.toString(), owner, slot, requestId, requestHash, digest, png);
+                    requireSameActor(owner);
+                    return privateImport(id, digest);
+                } catch (DuplicateKeyException collision) {
+                    prior = importReceipt(owner, requestId, requestHash);
+                    if (prior != null) return prior;
+                }
+            }
+            throw conflict();
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private PrivateImport importReceipt(long owner, String requestId, String requestHash) {
+        var result = jdbc.query("""
+                SELECT image_uuid,content_hash,request_hash FROM marketing_private_image_import
+                WHERE owner_user_id=? AND request_id=?
+                """, rs -> {
+            if (!rs.next()) return null;
+            if (!requestHash.equals(rs.getString(3))) throw conflict();
+            return privateImport(UUID.fromString(rs.getString(1)), rs.getString(2));
+        }, owner, requestId);
+        requireSameActor(owner);
+        return result;
+    }
+
+    @Transactional(readOnly = true)
+    public PrivateImport importedHead(UUID id) {
+        if (id == null) throw invalid();
+        long owner = reader().actor();
+        try {
+            var value = jdbc.query("""
+                    SELECT content_hash FROM marketing_private_image_import WHERE image_uuid=? AND owner_user_id=?
+                    """, rs -> rs.next() ? privateImport(id, rs.getString(1)) : null, id.toString(), owner);
+            requireSameActor(owner);
+            return value;
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public byte[] importedPng(ImageRef exact) {
+        validate(exact);
+        if (exact.version() != 1) return null;
+        long owner = reader().actor();
+        try {
+            // 单独以上传者和精确摘要查，不走图库共享或历史衍生入口。
+            byte[] png = jdbc.query("""
+                    SELECT png_bytes FROM marketing_private_image_import
+                    WHERE image_uuid=? AND owner_user_id=? AND content_hash=?
+                    """, rs -> rs.next() ? rs.getBytes(1) : null,
+                    exact.imageUuid().toString(), owner, exact.contentHash());
+            requireSameActor(owner);
+            if (png != null && (png.length > MAX_EDITION_BYTES || !exact.contentHash().equals(sha256(png)))) {
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
+            return png;
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private static void requireSameActor(long actor) {
+        if (reader().actor() != actor) throw denied();
+    }
+
+    private static PrivateImport privateImport(UUID id, String hash) {
+        return new PrivateImport(new ImageRef(id, 1, hash), IMPORT_SOURCE, "PRIVATE", false);
+    }
+
+    public record PrivateImport(ImageRef image, String sourceKind, String visibility, boolean publishable) { }
 
     @Transactional
     public ImageRef saveEdited(ImageRef expectedHead, byte[] png) {
@@ -218,7 +332,7 @@ public class DraftImageLibraryService {
     public OwnedImageInventory ownedImageInventory(String after, int limit) {
         long owner = reader().actor();
         if (limit < 1 || limit > 50 || after != null && !after.matches(
-                "(?:DERIVATIVE|ORIGINAL):[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) throw invalid();
+                "(?:DERIVATIVE|ORIGINAL|EXTERNAL_UPLOAD):[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) throw invalid();
         try {
             // 从生成成功和衍生创作台账查本人素材，不依赖分享、选用、待办或站内是否已发布。
             var rows = jdbc.query("""
@@ -235,6 +349,10 @@ public class DraftImageLibraryService {
                                CASE WHEN p.content_hash=d.content_hash THEN 1 END,
                                CASE WHEN p.content_hash=d.content_hash THEN p.content_hash END
                     """ + RootDerivativeDraftService.OWNED_DERIVATIVES + """
+                        UNION ALL
+                        SELECT CONCAT('EXTERNAL_UPLOAD:',u.image_uuid),u.image_uuid,'EXTERNAL_UPLOAD',
+                               1,u.content_hash,NULL,NULL
+                        FROM marketing_private_image_import u WHERE u.owner_user_id=?
                     ) owned
                     WHERE inventory_ref>?
                     ORDER BY inventory_ref
@@ -245,7 +363,7 @@ public class DraftImageLibraryService {
                         var published = publishedVersion == null ? null : new InventoryVersion(publishedVersion, rs.getString(7));
                         return new OwnedImageInventoryItem(rs.getString(1), UUID.fromString(rs.getString(2)),
                                 rs.getString(3), head, published);
-                    }, owner, owner, after == null ? "" : after, limit + 1);
+                    }, owner, owner, owner, after == null ? "" : after, limit + 1);
             if (reader().actor() != owner) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             // 作品是唯一盘点项；编辑和发布只更新其版本引用，不改变游标所属类别。
             var page = List.copyOf(rows.subList(0, Math.min(limit, rows.size())));
@@ -386,6 +504,21 @@ public class DraftImageLibraryService {
     }
 
     static void validatePng(byte[] bytes) {
+        checkPng(bytes, null, AiImageLabelService.MAX_PIXELS);
+        decodePng(bytes);
+    }
+
+    private static byte[] sanitizeImport(byte[] input) {
+        var clean = new ByteArrayOutputStream(input.length);
+        clean.writeBytes(PNG_SIGNATURE);
+        // 导入只保留像素所需的区块，丢弃 EXIF、文本等站外附带数据，再验证净图可以解码。
+        checkPng(input, clean, MAX_IMPORT_PIXELS);
+        byte[] bytes = clean.toByteArray();
+        decodePng(bytes);
+        return bytes;
+    }
+
+    private static void checkPng(byte[] bytes, ByteArrayOutputStream clean, long maxPixels) {
         if (bytes.length < 45 || Arrays.mismatch(PNG_SIGNATURE, 0, PNG_SIGNATURE.length, bytes, 0, PNG_SIGNATURE.length) >= 0) {
             throw invalid();
         }
@@ -394,7 +527,7 @@ public class DraftImageLibraryService {
         int height = header.getInt(20);
         if (header.getInt(8) != 13 || header.getInt(12) != IHDR || width < 1 || height < 1
                 || width > AiImageLabelService.MAX_DIMENSION || height > AiImageLabelService.MAX_DIMENSION
-                || (long) width * height > AiImageLabelService.MAX_PIXELS) throw invalid();
+                || (long) width * height > maxPixels) throw invalid();
         // The JDK reader may accept a corrupt/padded or animated PNG as a single image. Validate its container too.
         var crc = new CRC32();
         boolean data = false;
@@ -407,11 +540,15 @@ public class DraftImageLibraryService {
             crc.reset();
             crc.update(bytes, offset + 4, 4 + length);
             if ((int) crc.getValue() != header.getInt(checksumOffset)) throw invalid();
+            if (clean != null) {
+                boolean pixelChunk = type == IHDR || type == PLTE || type == IDAT || type == IEND || type == TRNS;
+                if (!pixelChunk && (bytes[offset + 4] & 0x20) == 0) throw invalid();
+                if (pixelChunk) clean.write(bytes, offset, length + 12);
+            }
             offset = checksumOffset + 4;
             if (type == IDAT) data = true;
             if (type == IEND) {
                 if (length != 0 || !data || offset != bytes.length) throw invalid();
-                decodePng(bytes);
                 return;
             }
         }
