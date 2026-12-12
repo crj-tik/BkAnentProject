@@ -1510,6 +1510,12 @@ class TradeMarketingDraftHttpTest {
 
 
         var next = saved(post(body("group-sent-advance", id, 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var historicalQueue = PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT);
+        assertEquals(1, historicalQueue.size());
+        assertEquals(PublicationHandoffQueueLedger.State.QUEUE_OUTCOME_UNKNOWN, historicalQueue.get(0).state());
+        assertEquals(1, historicalQueue.get(0).decisions().get(0).draftRevision());
+        assertEquals(group.path("groupHash").asText(), historicalQueue.get(0).decisions().get(0).groupHash());
+
         clearInvocations(listings);
         mvc.perform(signed(HttpMethod.POST, read + "/source-proof", sourceProbe.command(), "42", OPS)).andExpect(status().isForbidden());
         verifyNoInteractions(listings);
@@ -2095,6 +2101,16 @@ class TradeMarketingDraftHttpTest {
 
     private String assertGroupMqUnknown(String preparation, List<TradeMarketingImageCandidateService.GroupImage> images,
                                         String bodyRight) throws Exception {
+        var initial = PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT);
+        assertEquals(1, initial.size());
+        var candidate = initial.get(0);
+        assertEquals(PublicationHandoffQueueLedger.State.WAITING_RECHECK, candidate.state());
+        assertEquals(7, candidate.target().accountId());
+        assertEquals(1, candidate.decisions().size());
+        assertEquals(json.readTree(preparation).at("/decisionId").asText(), candidate.decisions().get(0).decisionId());
+        assertEquals(json.readTree(preparation).at("/target/groupHash").asText(), candidate.decisions().get(0).groupHash());
+        assertEquals(0, count("marketing_publication_delivery_attempt"));
+        var claim = new java.util.concurrent.atomic.AtomicReference<PublicationHandoffCaseGroupLedger.Item>();
         var sends = new AtomicInteger();
         var observed = new java.util.concurrent.atomic.AtomicReference<org.apache.rocketmq.common.message.Message>();
         caseProbes.addBean("groupLostAckMq", new RocketMqPublicationQueue(null, null, json, java.time.Clock.systemUTC(),
@@ -2102,6 +2118,22 @@ class TradeMarketingDraftHttpTest {
                     assertTrue(timeout > 0 && timeout <= 3000);
                     sends.incrementAndGet();
                     observed.set(message);
+                    // 真正的发送边界前，占用已提交；独立连接直接查原账读面。
+                    var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+                    try {
+                        var live = worker.submit(() -> PublicationHandoffCaseGroupLedger.read(
+                                new JdbcTemplate(database), 42, DEPARTMENT)).get(3, java.util.concurrent.TimeUnit.SECONDS);
+                        assertEquals(1, live.size());
+                        claim.set(live.get(0));
+                        assertEquals(PublicationHandoffQueueLedger.State.DISPATCH_IN_PROGRESS, live.get(0).state());
+                        assertEquals(candidate.decisions(), live.get(0).decisions());
+                        assertEquals(2, live.get(0).attempt().version());
+                        assertEquals(message.getKeys(), live.get(0).attempt().messageKey());
+                    } catch (Exception failed) {
+                        throw new AssertionError(failed);
+                    } finally {
+                        worker.shutdownNow();
+                    }
                     return null;
                 }));
         var command = ((com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(preparation))
@@ -2137,6 +2169,38 @@ class TradeMarketingDraftHttpTest {
         var message = observed.get();
         assertEquals("CASE_GROUP_PUBLICATION_REQUESTED", message.getTags());
         assertEquals(original.at("/data/queueMessageKey").asText(), message.getKeys());
+        var unknown = PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT);
+        assertEquals(1, unknown.size());
+        assertEquals(PublicationHandoffQueueLedger.State.QUEUE_OUTCOME_UNKNOWN, unknown.get(0).state());
+        assertEquals(candidate.decisions(), unknown.get(0).decisions());
+        assertEquals(claim.get().attempt().receiptId(), unknown.get(0).attempt().receiptId());
+        assertEquals(message.getKeys(), unknown.get(0).attempt().messageKey());
+        assertEquals(3, unknown.get(0).attempt().version());
+        assertTrue(PublicationHandoffCaseGroupLedger.read(jdbc, 43, DEPARTMENT).isEmpty());
+        assertTrue(PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT + 1).isEmpty());
+        var recorded = jdbc.queryForObject("SELECT recorded_at FROM marketing_publication_delivery_attempt WHERE attempt_id=?",
+                java.sql.Timestamp.class, message.getKeys());
+        var originalLease = jdbc.queryForObject("SELECT lease_expires_at FROM marketing_publication_delivery_attempt WHERE attempt_id=?",
+                java.sql.Timestamp.class, message.getKeys());
+        jdbc.update("""
+                UPDATE marketing_publication_delivery_attempt SET status='CLAIMED',attempt_version=2,lease_token=?,
+                    lease_expires_at=?,recorded_at=NULL WHERE attempt_id=?
+                """, UUID.randomUUID().toString(), java.sql.Timestamp.from(Instant.now().minusSeconds(5)), message.getKeys());
+        try {
+            var expired = PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT).get(0);
+            assertEquals(PublicationHandoffQueueLedger.State.QUEUE_OUTCOME_UNKNOWN, expired.state());
+            assertEquals(2, expired.attempt().version());
+            assertEquals(unknown.get(0).attempt().receiptId(), expired.attempt().receiptId());
+            assertEquals(unknown.get(0).attempt().messageKey(), expired.attempt().messageKey());
+            assertEquals("CLAIMED", jdbc.queryForObject("SELECT status FROM marketing_publication_delivery_attempt WHERE attempt_id=?",
+                    String.class, message.getKeys()));
+        } finally {
+            jdbc.update("""
+                    UPDATE marketing_publication_delivery_attempt SET status='OUTCOME_UNKNOWN',attempt_version=3,
+                        lease_token=NULL,lease_expires_at=?,recorded_at=? WHERE attempt_id=?
+                    """, originalLease, recorded, message.getKeys());
+        }
+        if (nativeGroupProbe) System.out.println("HANDOFF_CASE_GROUP_MYSQL_TRANSITION_OK");
         String lossPath = "/marketing/publication/channels/7/trade-cases/group-queue/" + message.getKeys() + "/image-right-losses";
         // 回执未知不能被读取成已入队的失权记录；原消息也不会因这次查询重发。
         mvc.perform(caseSigned(HttpMethod.GET, lossPath, "", "42", GROUP_OWNER, DEPARTMENT))
@@ -2157,6 +2221,8 @@ class TradeMarketingDraftHttpTest {
         String firstRight = jdbc.queryForObject("SELECT first_image_right_id FROM marketing_trade_image_group_final_approval",
                 String.class);
         jdbc.update("UPDATE marketing_publication_delivery_attempt SET status='ENQUEUED' WHERE attempt_id=?", message.getKeys());
+        assertTrue(PublicationHandoffCaseGroupLedger.read(jdbc, 42, DEPARTMENT).isEmpty());
+
         jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=?,revoked_by=777 WHERE right_id=?",
                 Instant.now().getEpochSecond(), firstRight);
         try {
