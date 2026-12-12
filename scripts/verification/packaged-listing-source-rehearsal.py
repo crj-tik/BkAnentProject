@@ -21,7 +21,7 @@ rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-base
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-def request(method, path, data=None, token=None, expected=200, port=gateway, raw=False, extra_headers=None):
+def request(method, path, data=None, token=None, expected=200, port=gateway, raw=False, extra_headers=None, timeout=8, status_code=False):
     headers = {"Content-Type": "application/json"}
     if extra_headers:
         headers.update(extra_headers)
@@ -30,7 +30,7 @@ def request(method, path, data=None, token=None, expected=200, port=gateway, raw
     wire = data if isinstance(data, bytes) else None if data is None else json.dumps(data, ensure_ascii=False).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=wire, headers=headers, method=method)
     try:
-        with opener.open(req, timeout=8) as response:
+        with opener.open(req, timeout=timeout) as response:
             status, reply = response.status, json.load(response)
     except urllib.error.HTTPError as error:
         status = error.code
@@ -40,6 +40,8 @@ def request(method, path, data=None, token=None, expected=200, port=gateway, raw
             reply = {"code": "NON_JSON_HTTP_ERROR"}
     assert status in (expected if isinstance(expected, tuple) else (expected,)), (
         path, method, status, reply.get("code"), reply.get("message"))
+    if status_code:
+        return status, reply.get("code")
     if expected != 200:
         return reply.get("code")
     if raw:
@@ -67,6 +69,27 @@ else:
 
 def login(name):
     return request("POST", "/auth/login", {"username": name, "password": password})["accessToken"]
+
+def wait_signed_agent_reads(owner, foreign):
+    # HTTP 健康不代表鉴权 RPC 已就绪。只探不存在的合成运行，不读原稿也不重试业务断言。
+    probe = "/agent/supervisor/marketing-draft-runs/cold-readiness-probe-no-such-run"
+    until = time.monotonic() + 20
+    unavailable = 0
+    while time.monotonic() < until:
+        for token in (owner, foreign):
+            remaining = until - time.monotonic()
+            assert remaining > 0, "冷重启后签名只读未在预算内就绪"
+            status, code = request("GET", probe, token=token, expected=(404, 503),
+                                   timeout=min(8, remaining), status_code=True)
+            if (status, code) == (503, "AUTHORIZATION_UNAVAILABLE"):
+                unavailable += 1
+                break
+            assert (status, code) == (404, "DRAFT_WORKFLOW_NOT_FOUND"), ("签名只读探测返回非预期结果", status, code)
+        else:
+            print("PACKAGED_COLD_SIGNED_AGENT_READS_READY", f"startup503={unavailable}", flush=True)
+            return
+        time.sleep(max(0, min(0.5, until - time.monotonic())))
+    raise AssertionError(("冷重启后签名只读未在预算内就绪", unavailable))
 
 if rollback_phase:
     original = json.loads(pathlib.Path(sys.argv[10]).read_text())
@@ -127,6 +150,7 @@ if cold_api:
     publication = json.loads(pathlib.Path(sys.argv[7]).read_text())
     saved_auth = json.loads(pathlib.Path(sys.argv[12]).read_text())
     owner, foreign, revoked = map(login, ("pilot-agent", "pilot-other", "pilot-case-rights"))
+    wait_signed_agent_reads(owner, foreign)
     route = "/agent/supervisor/marketing-draft-runs/" + original["runId"]
     reference = {field: original[field] for field in ("contentId", "revision", "contentHash")}
     # 新进程重登不换业务会话、run 或请求号；先读，再精确重放原命令。

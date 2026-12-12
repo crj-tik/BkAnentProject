@@ -20,6 +20,10 @@
 
 执行后记录服务/数据库版本、迁移清单、脱敏的 ID/版本与前后读回对照、每个目标的替身调用次数、重启和回退日志。只运行了静态检查，或只重建了协调器，不得勾选 5.2。变更逻辑见 [LR-197](../logic-rationale.md#lr-197-上架申请审核草稿自审与发布确认各自绑定业务版本)；同房源业务试验见 [5.1 本地联验](listing-marketing-journey.md)。
 
+### 冷启动接流量前检查签名链
+
+Gateway、Auth 与 Agent 的 HTTP 探活只能证明进程活着。用目标测试区合成账号，先经 Gateway 对一个保证不存在的合成营销运行做只读查询。两个隔离账号都得到明确的 `404 DRAFT_WORKFLOW_NOT_FOUND`，才验原稿、越权拒绝和原入队回执。启动窗口的 `503 AUTHORIZATION_UNAVAILABLE` 要单独记录为授权依赖未就绪；不能代替越权结论，也不能自动重放发布。探活后依赖仍不可用应继续停写；不调整业务权限或依靠旧会话。见 [KI-387](../known-issues.md#ki-387-open试点就绪待验p1-冷启动探活通过不等于-gatewayauth-已可签发)。
+
 ### 隔离 MySQL 自动演练
 
 `bash scripts/deploy/check-isolated-mysql-init.sh` 使用本次独立 Compose 项目和空卷，随机生成三个测试口令，不映射宿主端口；完成后只移除该临时项目和卷。它核对初始化日志与整个清单，再重启 MySQL 并确认所有已应用版本仍由原台账验证，不重放 SQL。需要 Docker Engine 与 Compose，GitHub 上见 `Isolated MySQL Initialization`。这只覆盖空库和同库重启，不替代旧库升级、应用回退和目标环境验收。
