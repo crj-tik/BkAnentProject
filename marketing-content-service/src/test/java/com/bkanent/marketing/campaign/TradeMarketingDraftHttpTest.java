@@ -1506,6 +1506,8 @@ class TradeMarketingDraftHttpTest {
         mvc.perform(caseSigned(HttpMethod.POST, independentPreview + "/final-decision", approvalProbe.finalCommand(),
                 "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isForbidden());
         assertEquals(1, count("marketing_trade_image_group_final_approval"));
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, approvalProbe.prepareCommand(), "42", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isForbidden());
         var history = groupResponse(signed(HttpMethod.GET, submission, "", "42", OPS));
         assertEquals("HISTORICAL_SUBMISSION", history.path("state").asText());
         assertFalse(history.path("currentRevision").asBoolean(true));
@@ -1704,7 +1706,11 @@ class TradeMarketingDraftHttpTest {
     }
 
     private record GroupSourceProbe(String command, String proofId) { }
-    private record GroupApprovalProbe(DepartmentPublicationAuthority.LocalGroupFinalCheck exact, String preview, String finalCommand) { }
+    private record GroupApprovalProbe(DepartmentPublicationAuthority.LocalGroupFinalCheck exact, String preview,
+                                      String finalCommand, String prepareCommand) { }
+    private static final String GROUP_PREPARATION = "/marketing/publication/channels/7/trade-cases/group-preparation";
+    private static final List<String> GROUP_OWNER = List.of("listing.read", "marketing.draft.write.own",
+            CampaignAuthorizationService.PLAN_CONFIRM);
 
     private String verifyIndependentGroupPreview(TradeCaseGroupRightSubject.Target target,
                                                 List<TradeMarketingImageCandidateService.GroupImage> images) throws Exception {
@@ -1877,6 +1883,7 @@ class TradeMarketingDraftHttpTest {
         }
         DepartmentPublicationAuthority.LocalGroupFinalCheck exact;
         String finalCommand;
+        String prepareCommand;
         try (var signed = caseRightsScope("777", DEPARTMENT)) {
             assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, false, false, false, false),
                     groupRights.inspectCaseGroupParts(7, 1, target));
@@ -1922,7 +1929,8 @@ class TradeMarketingDraftHttpTest {
             assertEquals(0, count("marketing_trade_image_group_final_approval"));
             var secondRight = groupRights.registerCaseGroupPart(7, second);
             finalCommand = finalInput.put("secondImageRightId", secondRight.rightId()).toString();
-            verifySignedGroupApproval(terminal, finalInput, finalCommand, sourceProofId, target);
+            var decision = verifySignedGroupApproval(terminal, finalInput, finalCommand, sourceProofId, target);
+            prepareCommand = verifySignedGroupPreparation(target, images, bodyHash, sourceProofId, decision, preview);
             exact = new DepartmentPublicationAuthority.LocalGroupFinalCheck(1, target, recorded.rightId(),
                     imageRight.rightId(), secondRight.rightId(), true);
             var localEvidence = lockedGroupFinalEvidence(7, exact);
@@ -1956,6 +1964,8 @@ class TradeMarketingDraftHttpTest {
             assertEquals("RIGHT_REVOKED", groupRights.registerCaseGroupPart(7, first).status());
             mvc.perform(caseSigned(HttpMethod.POST, terminal, finalCommand, "777", RIGHT_REVIEW, DEPARTMENT))
                     .andExpect(status().isForbidden());
+            mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, prepareCommand, "42", GROUP_OWNER, DEPARTMENT))
+                    .andExpect(status().isForbidden());
             assertEquals(new DepartmentPublicationAuthority.GroupRightsCoverage(true, false, true, false, false),
                     groupRights.inspectCaseGroupParts(7, 1, target));
             assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, exact));
@@ -1965,6 +1975,8 @@ class TradeMarketingDraftHttpTest {
             var refreshed = new DepartmentPublicationAuthority.LocalGroupFinalCheck(1, target, recorded.rightId(),
                     newerRight.rightId(), secondRight.rightId(), true);
             assertTrue(groupRights.inspectCaseGroupParts(7, 1, target).allRecorded());
+            mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, prepareCommand, "42", GROUP_OWNER, DEPARTMENT))
+                    .andExpect(status().isForbidden());
             mvc.perform(caseSigned(HttpMethod.POST, terminal, finalInput.deepCopy().put("firstImageRightId", newerRight.rightId()).toString(),
                     "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isConflict());
             assertThrows(CampaignDomainException.class, () -> lockedGroupFinalEvidence(7, exact));
@@ -1998,10 +2010,10 @@ class TradeMarketingDraftHttpTest {
         assertEquals(0, count("marketing_case_final_approval"));
         assertEquals(0, count("marketing_publication_delivery_attempt"));
         assertEquals(1, count("marketing_trade_image_group_final_approval"));
-        return new GroupApprovalProbe(exact, preview, finalCommand);
+        return new GroupApprovalProbe(exact, preview, finalCommand, prepareCommand);
     }
 
-    private void verifySignedGroupApproval(String terminal, com.fasterxml.jackson.databind.node.ObjectNode input,
+    private JsonNode verifySignedGroupApproval(String terminal, com.fasterxml.jackson.databind.node.ObjectNode input,
                                            String valid, String sourceProofId, TradeCaseGroupRightSubject.Target target) throws Exception {
         for (String actor : List.of("42", "778", "780")) {
             mvc.perform(caseSigned(HttpMethod.POST, terminal, valid, actor, RIGHT_REVIEW, DEPARTMENT))
@@ -2052,6 +2064,77 @@ class TradeMarketingDraftHttpTest {
                 "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isConflict());
         assertEquals(1, count("marketing_trade_image_group_final_approval"));
         assertEquals(0, count("marketing_publication_delivery_attempt"));
+        return decision;
+    }
+
+    private String verifySignedGroupPreparation(TradeCaseGroupRightSubject.Target target,
+                                                List<TradeMarketingImageCandidateService.GroupImage> images,
+                                                String contentDigest, String sourceId, JsonNode decision,
+                                                String previewPath) throws Exception {
+        String decisionId = decision.path("decisionId").asText();
+        String handoffId = previewPath.substring(previewPath.lastIndexOf('/') + 1);
+        var command = json.createObjectNode().put("expectedBindingVersion", 1).put("decisionId", decisionId);
+        command.set("target", json.valueToTree(target));
+        String payload = command.toString();
+        clearInvocations(listings);
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, payload, "777", RIGHT_REVIEW, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, payload, "43", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, payload, "42", GROUP_OWNER, DEPARTMENT + 1))
+                .andExpect(status().isForbidden());
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION.replace("/7/", "/8/"), payload, "42", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, command.deepCopy().put("expectedBindingVersion", 2).toString(),
+                "42", GROUP_OWNER, DEPARTMENT)).andExpect(status().isConflict());
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, command.deepCopy().put("bodyRightId", "replacement").toString(),
+                "42", GROUP_OWNER, DEPARTMENT)).andExpect(status().isBadRequest());
+        var forged = command.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) forged.path("target")).put("groupHash", "a".repeat(64));
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, forged.toString(), "42", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        var prepared = groupResponse(caseSigned(HttpMethod.POST, GROUP_PREPARATION, payload, "42", GROUP_OWNER, DEPARTMENT));
+        assertEquals("PREPARATION_VERIFIED", prepared.path("status").asText());
+        assertEquals(decision.path("decisionId"), prepared.path("decisionId"));
+        assertEquals(target.groupHash(), prepared.path("groupHash").asText());
+        assertEquals(contentDigest, prepared.path("contentDigest").asText());
+        assertEquals(json.valueToTree(images.stream().map(TradeMarketingImageCandidateService.GroupImage::previewSha256).toList()),
+                prepared.path("orderedPreviewSha256"));
+        assertFalse(prepared.path("publishable").asBoolean(true));
+
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", images.get(1).imageUuid());
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, payload, "42", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", images.get(1).imageUuid());
+
+        // 来源证明终审当时的真实事实；窗口过了不重查 Listing，也不让它变成发送票。
+        long approved = jdbc.queryForObject("SELECT approved_ms FROM marketing_trade_image_group_final_approval WHERE decision_id=?",
+                Long.class, decisionId);
+        long expires = jdbc.queryForObject("SELECT expires_ms FROM marketing_trade_image_group_source_proof WHERE proof_id=?",
+                Long.class, sourceId);
+        jdbc.update("UPDATE marketing_trade_image_group_source_proof SET expires_ms=? WHERE proof_id=?", approved + 1, sourceId);
+        assertEquals(prepared, groupResponse(caseSigned(HttpMethod.POST, GROUP_PREPARATION, payload, "42", GROUP_OWNER, DEPARTMENT)));
+        jdbc.update("UPDATE marketing_trade_image_group_source_proof SET expires_ms=? WHERE proof_id=?", expires, sourceId);
+
+        long rightsExpiry = jdbc.queryForObject("""
+                SELECT r.expires_epoch FROM marketing_trade_image_group_right r
+                JOIN marketing_trade_image_group_final_approval a ON r.right_id=a.body_right_id
+                WHERE a.decision_id=?
+                """, Long.class, decisionId);
+        String bodyRight = jdbc.queryForObject("SELECT body_right_id FROM marketing_trade_image_group_final_approval WHERE decision_id=?",
+                String.class, decisionId);
+        jdbc.update("UPDATE marketing_trade_image_group_right SET expires_epoch=0 WHERE right_id=?", bodyRight);
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, payload, "42", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        jdbc.update("UPDATE marketing_trade_image_group_right SET expires_epoch=? WHERE right_id=?", rightsExpiry, bodyRight);
+        jdbc.update("UPDATE marketing_trade_image_group_preview_handoff SET revoked_ms=2 WHERE handoff_id=?", handoffId);
+        mvc.perform(caseSigned(HttpMethod.POST, GROUP_PREPARATION, payload, "42", GROUP_OWNER, DEPARTMENT))
+                .andExpect(status().isForbidden());
+        jdbc.update("UPDATE marketing_trade_image_group_preview_handoff SET revoked_ms=NULL WHERE handoff_id=?", handoffId);
+        verifyNoInteractions(listings);
+        assertEquals(1, count("marketing_trade_image_group_final_approval"));
+        assertEquals(0, count("marketing_publication_delivery_attempt"));
+        return payload;
     }
 
     private DepartmentPublicationAuthority.LocalGroupFinalEvidence lockedGroupFinalEvidence(

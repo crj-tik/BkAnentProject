@@ -23,6 +23,8 @@ import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GrantReques
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPartRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupFinalApprovalRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupFinalApprovalReceipt;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreparationRequest;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreparationReceipt;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreviewHandoffRequest;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreviewHandoffReceipt;
 import com.bkanent.marketing.campaign.DepartmentPublicationAuthority.GroupPreviewView;
@@ -56,6 +58,7 @@ public class DepartmentPublicationAdminController {
     private final ObjectReader groupRevokeReader;
     private final ObjectReader groupPreviewHandoffReader;
     private final ObjectReader groupFinalApprovalReader;
+    private final ObjectReader groupPreparationReader;
 
     public DepartmentPublicationAdminController(DepartmentPublicationAuthority authority, ObjectMapper mapper) {
         this.authority = authority;
@@ -75,6 +78,7 @@ public class DepartmentPublicationAdminController {
         this.groupRevokeReader = exactGroupReader(groupMapper, GroupPartRevoke.class);
         this.groupPreviewHandoffReader = exactGroupReader(groupMapper, GroupPreviewHandoffRequest.class);
         this.groupFinalApprovalReader = exactGroupReader(groupMapper, GroupFinalApprovalRequest.class);
+        this.groupPreparationReader = exactGroupReader(groupMapper, GroupPreparationRequest.class);
     }
 
     private static ObjectReader strictReader(ObjectMapper mapper, Class<?> type) {
@@ -155,6 +159,13 @@ public class DepartmentPublicationAdminController {
             @RequestBody byte[] raw) {
         GroupFinalApprovalRequest command = groupRequest(groupFinalApprovalReader, raw);
         return groupResponse(authority.approveGroupReview(accountId, handoff, command));
+    }
+
+    @PostMapping(path = "/trade-cases/group-preparation", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<GroupPreparationReceipt>> prepareGroupPublication(
+            @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
+        GroupPreparationRequest input = groupRequest(groupPreparationReader, raw);
+        return groupResponse(authority.prepareGroupPublication(accountId, input));
     }
 
     private static <T> T groupRequest(ObjectReader reader, byte[] raw) {

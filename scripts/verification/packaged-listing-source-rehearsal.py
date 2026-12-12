@@ -774,12 +774,32 @@ if len(sys.argv) > 6:
                                 "handoffId": active_handoff["handoffId"]}
         print("PACKAGED_CASE_GROUP_INDEPENDENT_FINAL_APPROVAL_OK", flush=True)
 
+        # 只有原经办人能消费确切的双图终审做只读准备；审核员不能借回执准备、单图接口不能代用。
+        group_prepare_path = "/marketing/publication/channels/7/trade-cases/group-preparation"
+        group_prepare = {**group_query, "decisionId": group_decision["decisionId"]}
+        request("POST", group_prepare_path, group_prepare, rights, 403)
+        request("POST", group_prepare_path, group_prepare, foreign, 403)
+        request("POST", group_prepare_path, {**group_prepare, "expectedBindingVersion": 2}, owner, 409)
+        request("POST", group_prepare_path, {**group_prepare, "target": {
+            **group_prepare["target"], "groupHash": group_evidence["groupHash"]}}, owner, 403)
+        request("POST", group_prepare_path, {**group_prepare, "bodyRightId": body_right["rightId"]}, owner, 400)
+        prepared_group = request("POST", group_prepare_path, group_prepare, owner)
+        assert set(prepared_group) == {"decisionId", "groupHash", "contentDigest", "orderedPreviewSha256",
+                                       "status", "publishable"}
+        assert prepared_group == {"decisionId": group_decision["decisionId"], "groupHash": group_confirmation["groupHash"],
+            "contentDigest": shared["contentDigest"], "orderedPreviewSha256": shared["orderedPreviewSha256"],
+            "status": "PREPARATION_VERIFIED", "publishable": False}
+        assert request("POST", group_prepare_path, group_prepare, owner) == prepared_group
+        request("POST", "/marketing/publication/channels/7/trade-cases/preparation", group_prepare, owner, 400)
+        print("PACKAGED_CASE_GROUP_OWNER_PREPARATION_NO_ENQUEUE_OK", flush=True)
+
         group_revoke = group_parts + "/" + first_right["rightId"] + "/revoke"
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": False}, rights, 400)
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": True}, owner, 403)
         request("POST", group_revoke, {"expectedBindingVersion": 1, "confirmRevoke": True}, rights)
         assert request("POST", group_parts, group_commands[1], rights)["status"] == "RIGHT_REVOKED"
         request("POST", terminal_path, terminal_command, rights, 403)
+        request("POST", group_prepare_path, group_prepare, owner, 403)
         assert request("POST", group_routes + "/inspect", group_query, rights)["coverage"] == {
             "body": True, "firstImage": False, "secondImage": True, "allRecorded": False, "publishable": False}
         group_rights = [{"rightId": right["rightId"], "partHash": command["partHash"],
@@ -794,6 +814,7 @@ if len(sys.argv) > 6:
         correction = request("POST", draft_path, {**draft_input, "draftId": draft["draftId"],
             "requestId": "case-return-new-review-revision", "expectedRevision": draft["revision"]}, owner)
         assert correction["revision"] == 2
+        request("POST", group_prepare_path, group_prepare, owner, 403)
         request("GET", active_preview_path, token=rights, expected=403)
         request("GET", active_preview_path + "/images/2", token=rights, expected=403)
         request("POST", group_source_path, group_source_command, owner, 403)

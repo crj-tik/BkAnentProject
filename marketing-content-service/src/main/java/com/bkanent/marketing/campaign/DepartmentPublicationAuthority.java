@@ -299,23 +299,15 @@ public class DepartmentPublicationAuthority {
         }
         var proof = lockGroupForRights(accountId, handoff.binding(), handoff.target());
         var subject = proof.group();
-        if (!subject.bodyHash().equals(request.contentDigest()) || !subject.images().stream()
-                .map(com.bkanent.marketing.draft.TradeMarketingImageCandidateService.GroupImage::previewSha256)
-                .toList().equals(request.orderedPreviewSha256())) throw stale();
+        if (!subject.bodyHash().equals(request.contentDigest())
+                || !groupPreviewHashes(subject).equals(request.orderedPreviewSha256())) throw stale();
 
         // 阅览、明确人工确认、三条当前用权和源回执是不同证据；缺一项都没有终审写入。
         var rights = verifyLockedGroupFinalEvidence(accountId, proof, ids);
-        Long sourceExpires = jdbc.query("""
-                SELECT expires_ms FROM marketing_trade_image_group_source_proof
-                WHERE proof_id=? AND actor_user_id=? AND confirmation_id=? AND evidence_hash=? FOR UPDATE
-                """, rs -> rs.next() ? rs.getLong(1) : null, request.sourceProofId(), handoff.owner(),
-                handoff.target().confirmationId(), TradeCaseGroupRightSubject.sourceHash(handoff.owner(), handoff.target(), subject));
-        if (sourceExpires == null) throw forbidden();
+        var source = lockGroupSourceWitness(handoff.owner(), handoff.target(), subject, request.sourceProofId());
+        long sourceExpires = source.expires();
         requireFreshGroupApproval(handoff, sourceExpires, rights);
-        byte[] digest = java.util.HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n",
-                "trade-case:group-final-approval:v1", rights.evidenceDigest(), handoffId, request.sourceProofId(),
-                request.contentDigest(), request.orderedPreviewSha256().get(0), request.orderedPreviewSha256().get(1))
-                .getBytes(StandardCharsets.UTF_8)));
+        byte[] digest = groupApprovalDigest(rights.evidenceDigest(), handoffId, request.sourceProofId(), subject);
         var prior = jdbc.query("""
                 SELECT decision_id,evidence_hash,approved_ms FROM marketing_trade_image_group_final_approval
                 WHERE account_id=? AND reviewer_user_id=? AND request_id=? FOR UPDATE
@@ -347,6 +339,89 @@ public class DepartmentPublicationAuthority {
         requireFreshGroupApproval(handoff, sourceExpires, rights);
         return groupApprovalReceipt(decisionId, now);
     }
+
+    @Transactional
+    public GroupPreparationReceipt prepareGroupPublication(long accountId, GroupPreparationRequest request) {
+        if (request == null) throw invalid();
+        requireGroupPreviewOwner();
+        validateGroupTarget(request.expectedBindingVersion(), request.target());
+        groupId(request.decisionId(), "mgd-");
+        var channel = requireLockedGrant(accountId, Operation.PUBLISH);
+        if (channel.version() != request.expectedBindingVersion()) throw stale();
+        long owner = actor();
+        var historical = readStoredGroupApproval(accountId, channel.version(), owner, request.decisionId());
+        if (historical == null || !historical.confirmation().equals(request.target().confirmationId())
+                || historical.reviewer() == owner) throw forbidden();
+        var handoff = findGroupPreview("h.account_id=? AND h.handoff_id=?", accountId, historical.handoff());
+        if (handoff == null || handoff.revoked() || handoff.binding() != channel.version() || handoff.owner() != owner
+                || handoff.reviewer() != historical.reviewer() || !handoff.target().equals(request.target())
+                || historical.approved() < handoff.created() || historical.approved() >= handoff.expires()) {
+            throw forbidden();
+        }
+
+        // 准备只使用同账号当前作者与原终审的确切三条许可；不从“又有新许可”推定旧决定仍可用。
+        requireGrant(channel, historical.reviewer(), Operation.RIGHTS_REVIEW);
+        var subject = groupSubjects.lock(owner, request.target());
+        if (subject == null) throw forbidden();
+        var proof = new GroupRightProof(channel, historical.reviewer(), request.target(), subject);
+        var exactIds = requireGroupRightIds(historical.bodyRight(), historical.firstImageRight(), historical.secondImageRight());
+        long earliestExpiry = lockExactGroupRights(proof, exactIds);
+        var source = lockGroupSourceWitness(owner, request.target(), subject, historical.sourceProof());
+        // 来源窗口只证明终审当时确实查过 Listing；准备不因调价或普通下架再查一次房源。
+        if (historical.approved() < source.checked() || historical.approved() >= source.expires()) throw forbidden();
+        var exactDigest = groupApprovalDigest(groupLocalEvidenceDigest(accountId, proof, exactIds),
+                historical.handoff(), historical.sourceProof(), subject);
+        if (!java.security.MessageDigest.isEqual(historical.digest(), exactDigest)) throw forbidden();
+
+        requireGroupPreviewOwner();
+        requirePermission(Operation.PUBLISH);
+        if (earliestExpiry <= Instant.now().getEpochSecond()) throw forbidden();
+        // 只返回本次读核的摘要，不生成可缓存的发送许可、投递尝试或队列回执。
+        return new GroupPreparationReceipt(request.decisionId(), request.target().groupHash(), subject.bodyHash(),
+                groupPreviewHashes(subject), "PREPARATION_VERIFIED", false);
+    }
+
+    private StoredGroupApproval readStoredGroupApproval(long accountId, long version, long owner, String decisionId) {
+        return jdbc.query("""
+                SELECT reviewer_user_id,confirmation_id,handoff_id,source_proof_id,
+                       evidence_hash,body_right_id,first_image_right_id,second_image_right_id,approved_ms
+                FROM marketing_trade_image_group_final_approval
+                WHERE decision_id=? AND account_id=? AND binding_version=? AND owner_user_id=?
+                """, rs -> rs.next() ? new StoredGroupApproval(rs.getLong(1), rs.getString(2), rs.getString(3),
+                rs.getString(4), rs.getBytes(5), rs.getString(6), rs.getString(7), rs.getString(8), rs.getLong(9)) : null,
+                decisionId, accountId, version, owner);
+    }
+
+    private GroupSourceWindow lockGroupSourceWitness(long owner, TradeCaseGroupRightSubject.Target target,
+            TradeCaseGroupRightSubject.Subject subject, String sourceProof) {
+        var row = jdbc.query("""
+                SELECT checked_ms,expires_ms FROM marketing_trade_image_group_source_proof
+                WHERE proof_id=? AND actor_user_id=? AND confirmation_id=? AND evidence_hash=? FOR UPDATE
+                """, rs -> rs.next() ? new GroupSourceWindow(rs.getLong(1), rs.getLong(2)) : null,
+                sourceProof, owner, target.confirmationId(), TradeCaseGroupRightSubject.sourceHash(owner, target, subject));
+        if (row == null) throw forbidden();
+        return row;
+    }
+
+    private static List<String> groupPreviewHashes(TradeCaseGroupRightSubject.Subject subject) {
+        return subject.images().stream().map(com.bkanent.marketing.draft.TradeMarketingImageCandidateService.GroupImage::previewSha256)
+                .toList();
+    }
+
+    private static byte[] groupApprovalDigest(String localRightsDigest, String handoffId, String sourceProofId,
+                                               TradeCaseGroupRightSubject.Subject subject) {
+        var previews = groupPreviewHashes(subject);
+        return java.util.HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n",
+                "trade-case:group-final-approval:v1", localRightsDigest, handoffId, sourceProofId,
+                subject.bodyHash(), previews.get(0), previews.get(1)).getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private record GroupSourceWindow(long checked, long expires) { }
+    private record StoredGroupApproval(long reviewer, String confirmation, String handoff, String sourceProof,
+            byte[] digest, String bodyRight, String firstImageRight, String secondImageRight, long approved) { }
+    public record GroupPreparationRequest(long expectedBindingVersion, String decisionId, TradeCaseGroupRightSubject.Target target) { }
+    public record GroupPreparationReceipt(String decisionId, String groupHash, String contentDigest,
+            List<String> orderedPreviewSha256, String status, boolean publishable) { }
 
     private static void requireFreshGroupApproval(GroupPreviewHandoff handoff, long sourceExpires,
                                                   LocalGroupFinalEvidence rights) {
@@ -383,13 +458,13 @@ public class DepartmentPublicationAuthority {
     private GroupPreviewHandoff findGroupPreview(String criteria, Object... params) {
         return jdbc.query("""
                 SELECT h.handoff_id,h.binding_version,h.owner_user_id,h.reviewer_user_id,h.expires_ms,
-                       h.revoked_ms,h.group_hash,c.draft_id,c.revision,c.group_id,c.submission_id,c.confirmation_id
+                       h.revoked_ms,h.group_hash,c.draft_id,c.revision,c.group_id,c.submission_id,c.confirmation_id,h.created_ms
                 FROM marketing_trade_image_group_preview_handoff h
                 JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=h.confirmation_id
                    AND c.actor_user_id=h.owner_user_id AND c.group_hash=h.group_hash
                 WHERE
                 """ + criteria, rs -> rs.next() ? new GroupPreviewHandoff(rs.getString(1), rs.getLong(2),
-                rs.getLong(3), rs.getLong(4), rs.getLong(5), rs.getObject(6) != null,
+                rs.getLong(3), rs.getLong(4), rs.getLong(13), rs.getLong(5), rs.getObject(6) != null,
                 new TradeCaseGroupRightSubject.Target(rs.getString(8), rs.getLong(9), rs.getString(10),
                         java.util.HexFormat.of().formatHex(rs.getBytes(7)), rs.getString(11), rs.getString(12))) : null, params);
     }
@@ -399,7 +474,7 @@ public class DepartmentPublicationAuthority {
         requirePublicationPermission(DRAFT_WRITE);
     }
 
-    private record GroupPreviewHandoff(String id, long binding, long owner, long reviewer, long expires, boolean revoked,
+    private record GroupPreviewHandoff(String id, long binding, long owner, long reviewer, long created, long expires, boolean revoked,
                                        TradeCaseGroupRightSubject.Target target) {
         boolean active(long now) { return !revoked && expires > now; }
         GroupPreviewHandoffReceipt receipt() {
@@ -447,6 +522,14 @@ public class DepartmentPublicationAuthority {
     }
 
     private LocalGroupFinalEvidence verifyLockedGroupFinalEvidence(long accountId, GroupRightProof proof, List<String> exactIds) {
+        long expiry = lockExactGroupRights(proof, exactIds);
+        requirePermission(Operation.RIGHTS_REVIEW);
+        // 当前仅校验本地冻结证据与逐项许可，不代替 Listing 的权威事实。
+        return new LocalGroupFinalEvidence(groupLocalEvidenceDigest(accountId, proof, exactIds), expiry,
+                "LOCAL_EVIDENCE_VERIFIED", false);
+    }
+
+    private long lockExactGroupRights(GroupRightProof proof, List<String> exactIds) {
         long earliestExpiry = Long.MAX_VALUE;
         // 终审候选必须明确绑定三条确切权利。按正文、首图、次图逐项锁定，不从“覆盖齐备”自动补证。
         for (int position = 0; position < exactIds.size(); position++) {
@@ -454,20 +537,20 @@ public class DepartmentPublicationAuthority {
             if (expiration == null) throw forbidden();
             earliestExpiry = Math.min(earliestExpiry, expiration);
         }
-        requirePermission(Operation.RIGHTS_REVIEW);
         if (earliestExpiry <= Instant.now().getEpochSecond()) throw forbidden();
+        return earliestExpiry;
+    }
 
+    private static String groupLocalEvidenceDigest(long accountId, GroupRightProof proof, List<String> exactIds) {
         var group = proof.group();
         var target = proof.target();
-        String digest = AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-final-local:v1",
+        return AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-final-local:v1",
                 Long.toString(accountId), Long.toString(proof.channel().departmentId()),
                 Long.toString(proof.channel().version()), Long.toString(proof.reviewer()), TRADE_CASE,
                 target.draftId(), Long.toString(target.revision()), target.groupId(), target.groupHash(),
                 target.submissionId(), target.confirmationId(), Long.toString(group.listingId()),
                 group.listingVersion(), group.basisRef(), proof.part(0), exactIds.get(0),
                 proof.part(1), exactIds.get(1), proof.part(2), exactIds.get(2)).getBytes(StandardCharsets.UTF_8));
-        // 仅验证本地冻结证据和现行权利，不代替 Listing 实时核验，也不产生终审号或发布许可。
-        return new LocalGroupFinalEvidence(digest, earliestExpiry, "LOCAL_EVIDENCE_VERIFIED", false);
     }
 
     private Long lockExactGroupPart(GroupRightProof proof, int position, String rightId) {
