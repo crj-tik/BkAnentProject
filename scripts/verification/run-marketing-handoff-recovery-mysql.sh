@@ -76,6 +76,8 @@ SQL
         grep -Fx HANDOFF_AGENT_EXACT_RETURN_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
         grep -Fx HANDOFF_AGENT_EXACT_APPROVAL_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
         grep -Fx HANDOFF_MARKETING_EXACT_APPROVAL_RECEIPT_OK "$logs/native-marketing-save-lineage.log"
+        grep -Fx HANDOFF_AGENT_EXACT_KEEP_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
+        grep -Fx HANDOFF_MARKETING_EXACT_KEEP_RECEIPT_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_MARKETING_EXACT_RETURN_RECEIPT_OK "$logs/native-marketing-save-lineage.log"
     fi
     # 冷读只导出确切引用和版本，不导出原命令或返回正文。
@@ -134,6 +136,19 @@ SQL
              AND JSON_UNQUOTE(JSON_EXTRACT(r.result_json,'$.status'))='SUCCEEDED'"
         approval_before="$(sale_mysql_root -e "$approval_sql")"
         [[ -n "$approval_before" && "$(printf '%s\n' "$approval_before" | wc -l)" == 1 ]]
+        keep_sql="SELECT v.*,k.decision_id,keep_notice.request_message_id
+          FROM (${approval_sql//handoff-approve/handoff-keep}) v(run_id,request_id,review_id,final_id,approval_id,content_id,revision_no,receipt_id)
+          JOIN bk_marketing.marketing_workflow_draft_audit f ON f.request_message_id=v.final_id
+             AND f.event_kind='APPROVAL_FINALIZED'
+          JOIN bk_marketing.marketing_workflow_draft_audit k ON k.task_id=f.task_id AND k.event_kind='HUMAN_DECISION'
+             AND k.decision_id=JSON_UNQUOTE(JSON_EXTRACT(f.details_json,'$.priceDecisionId'))
+             AND JSON_UNQUOTE(JSON_EXTRACT(k.details_json,'$.decision.decision'))='KEEP_DRAFT_PRICE'
+          JOIN bk_marketing.marketing_workflow_draft_audit keep_notice ON keep_notice.task_id=k.task_id AND keep_notice.event_kind='PRICE_NOTICE'
+             AND keep_notice.request_message_id=JSON_UNQUOTE(JSON_EXTRACT(k.details_json,'$.authenticatedPriceScope.noticeRequest'))
+          JOIN bk_marketing.marketing_workflow_draft_audit retained ON retained.task_id=f.task_id
+             AND retained.event_kind='PRICE_RETAINED' AND retained.request_message_id=f.request_message_id"
+        keep_before="$(sale_mysql_root -e "$keep_sql")"
+        [[ -n "$keep_before" && "$(printf '%s\n' "$keep_before" | wc -l)" == 1 ]]
         review_before="$(sale_mysql_root -e "$review_sql")"
         [[ -n "$review_before" && "$(printf '%s\n' "$review_before" | wc -l)" == 1 ]]
     fi
@@ -146,6 +161,8 @@ SQL
         echo HANDOFF_EXACT_RETURN_RECEIPT_MYSQL_COLD_OK
         [[ "$(sale_mysql_root -e "$approval_sql")" == "$approval_before" ]]
         echo HANDOFF_EXACT_APPROVAL_RECEIPT_MYSQL_COLD_OK
+        [[ "$(sale_mysql_root -e "$keep_sql")" == "$keep_before" ]]
+        echo HANDOFF_EXACT_KEEP_RECEIPT_MYSQL_COLD_OK
     fi
     exit 0
 fi

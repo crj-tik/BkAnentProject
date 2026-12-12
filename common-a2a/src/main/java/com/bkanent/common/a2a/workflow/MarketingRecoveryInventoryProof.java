@@ -131,6 +131,14 @@ public final class MarketingRecoveryInventoryProof {
                         .append('\n').append(end.dependency()).append('\n').append(end.observation()).append('\n').append(end.hash());
             }
         }
+        var retained = approvals.stream().filter(row -> row.price() != null).toList();
+        if (!retained.isEmpty()) {
+            raw.append("\nretained-price-v1\n").append(retained.size());
+            for (var row : retained) {
+                raw.append('\n').append(row.origin().run()).append('\n').append(row.origin().request())
+                        .append('\n').append(row.price().originalApproval()).append('\n').append(row.price().noticeHash());
+            }
+        }
         return ascii(raw.toString());
     }
 

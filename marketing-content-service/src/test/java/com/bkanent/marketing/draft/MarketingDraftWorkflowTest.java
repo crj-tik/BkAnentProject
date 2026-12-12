@@ -200,6 +200,7 @@ class MarketingDraftWorkflowTest {
         if ("1".equals(System.getenv("BK_SIGNED_RECOVERY_INVENTORY_ONLY"))) {
             exerciseReturn(dir);
             exerciseApproval(dir);
+            exerciseRetainedPrice(dir);
             com.bkanent.marketing.handoff.MarketingRecoveryBridgeChecks.exercise(jdbc, json, dir);
         }
     }
@@ -261,6 +262,34 @@ class MarketingDraftWorkflowTest {
         System.out.println("HANDOFF_MARKETING_EXACT_APPROVAL_RECEIPT_OK");
     }
 
+    private void exerciseRetainedPrice(Path dir) throws Exception {
+        JsonNode original = null, notice = null, choice = null, waiting = null, ref = null;
+        for (int n : new int[]{1, 3, 4, 5, 7, 8, 10}) {
+            var request = awaitBridge(dir.resolve("keep-in-" + n));
+            MarketingReturnLineage.Pending candidate = null;
+            if (n == 10) {
+                var origin = new MarketingSaveLineage.Origin("41", 11, 8, "handoff-keep-bridge", "handoff-keep-original",
+                        request.at("/payload/agentTaskId").textValue());
+                candidate = MarketingReturnLineage.approval(origin, choice, ref, waiting, request,
+                        new MarketingReturnLineage.PriceChoice(original.at("/payload/approvalId").textValue(),
+                                MarketingReturnLineage.requestHash(notice)));
+                assertThat(MarketingReturnLineageReader.read(jdbc, json, candidate)).isEmpty();
+            }
+            var reply = sendForLineage(request, 8, n >= 5 ? REVIEW : WRITE);
+            if (n == 3) ref = reply.at("/payload/ref");
+            if (n == 5) original = request;
+            if (n == 7) notice = reply;
+            if (n == 8) { choice = request; waiting = reply; }
+            if (n == 10) {
+                assertThat(reply.at("/payload/draft/ref")).isEqualTo(ref);
+                assertThat(MarketingReturnLineageReader.read(jdbc, json, candidate))
+                        .contains(new MarketingReturnLineageReader.Receipt(reply.path("messageId").textValue(), true));
+            }
+            writeBridge(dir.resolve("keep-out-" + n), reply);
+        }
+        System.out.println("HANDOFF_MARKETING_EXACT_KEEP_RECEIPT_OK");
+    }
+
     private JsonNode sendForLineage(JsonNode envelope, long department) {
         return sendForLineage(envelope, department, WRITE);
     }
@@ -307,6 +336,54 @@ class MarketingDraftWorkflowTest {
         assertThat(revision.at("/payload/ref/revision").asInt()).isEqualTo(2);
         assertThat(MarketingReturnLineageReader.read(jdbc, json, pending))
                 .contains(new MarketingReturnLineageReader.Receipt(receipt, false));
+    }
+
+    @Test
+    void retainedPriceUsesOnlyExactNoticeOriginalApprovalAndSuccessfulKeep() {
+        var initial = saveRequest(null);
+        var original = available("21", "v1", "100", "2BR");
+        var second = available("21", "v2", "200", "2BR");
+        var third = available("21", "v3", "300", "2BR");
+        var saved = sendForLineage(source(initial, sendForLineage(initial, 8), original), 8).at("/payload/ref");
+        var submit = submit(saved);
+        var review = human(submit, sendForLineage(submit, 8), "APPROVE", json.createObjectNode());
+        review.withObjectProperty("payload").put("decisionId", review.path("messageId").textValue());
+        var firstNotice = sendForLineage(source(submit, sendForLineage(review, 8, REVIEW), second), 8, REVIEW);
+        var firstKeep = human(submit, firstNotice, "KEEP_DRAFT_PRICE", json.createObjectNode());
+        firstKeep.withObjectProperty("payload").put("decisionId", firstKeep.path("messageId").textValue());
+        var firstWait = sendForLineage(firstKeep, 8, REVIEW);
+        var changed = source(submit, firstWait, third);
+        var origin = new MarketingSaveLineage.Origin("41", 11, 8, "workflow", "keep-first", submit.path("messageId").textValue());
+        var approval = review.at("/payload/approvalId").textValue();
+        var priorProof = new MarketingReturnLineage.PriceChoice(approval, MarketingReturnLineage.requestHash(firstNotice));
+        var nextNotice = sendForLineage(changed, 8, REVIEW);
+        assertThat(nextNotice.path("status").textValue()).isEqualTo("WAITING_HUMAN");
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, MarketingReturnLineage.approval(origin, firstKeep,
+                saved, firstWait, changed, priorProof))).isEmpty();
+        var lastKeep = human(submit, nextNotice, "KEEP_DRAFT_PRICE", json.createObjectNode());
+        lastKeep.withObjectProperty("payload").put("decisionId", lastKeep.path("messageId").textValue());
+        var wait = sendForLineage(lastKeep, 8, REVIEW);
+        var resume = source(submit, wait, third);
+        var link = new MarketingReturnLineage.PriceChoice(approval, MarketingReturnLineage.requestHash(nextNotice));
+        var lastOrigin = new MarketingSaveLineage.Origin("41", 11, 8, "workflow", "keep-last", origin.rootMessage());
+        var pending = MarketingReturnLineage.approval(lastOrigin, lastKeep, saved, wait, resume, link);
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, pending)).isEmpty();
+        var approved = sendForLineage(resume, 8, REVIEW);
+        assertThat(approved.at("/payload/approvalId").textValue()).isEqualTo(approval)
+                .isNotEqualTo(lastKeep.at("/payload/approvalId").textValue());
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, pending))
+                .contains(new MarketingReturnLineageReader.Receipt(approved.path("messageId").textValue(), true));
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, MarketingReturnLineage.approval(lastOrigin, lastKeep,
+                saved, wait, resume, priorProof))).isEmpty();
+        var wrongApproval = new MarketingReturnLineage.PriceChoice("other-original", link.noticeHash());
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, MarketingReturnLineage.approval(lastOrigin, lastKeep,
+                saved, wait, resume, wrongApproval))).isEmpty();
+        var foreign = new MarketingSaveLineage.Origin("41", 11, 9, "workflow", "keep-last", origin.rootMessage());
+        assertThat(MarketingReturnLineageReader.read(jdbc, json, MarketingReturnLineage.approval(foreign, lastKeep,
+                saved, wait, resume, link))).isEmpty();
+        assertThat(sendForLineage(resume, 8, REVIEW)).isEqualTo(approved);
+        assertThat(count("approval")).isOne();
+        assertThat(countWhere("audit", "event_kind='PRICE_RETAINED'")).isOne();
     }
 
     @Test

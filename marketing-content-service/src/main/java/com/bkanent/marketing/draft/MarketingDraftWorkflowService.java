@@ -132,7 +132,7 @@ public class MarketingDraftWorkflowService {
                 case INITIAL -> start(task, result);
                 case SAVE_SOURCE -> sourceForSave(task, request, result, now);
                 case REVIEW, PRICE -> decide(task, request, result, now, actor);
-                case REVIEW_SOURCE, PRICE_SOURCE -> sourceForReview(task, request, result, now);
+                case REVIEW_SOURCE, PRICE_SOURCE -> sourceForReview(task, request, result, now, actor);
                 case DONE -> throw invalidCheckpoint();
             };
         } catch (DuplicateKeyException duplicate) {
@@ -143,17 +143,20 @@ public class MarketingDraftWorkflowService {
         contracts.validateResponse(AGENT, action, VERSION, request, result);
         store.checkpoint(task, next.stage(), next.state(), result);
         store.receipt(task, messageId, hash, result);
-        if (task.stage() == Stage.REVIEW_SOURCE && MarketingReturnLineage.ACTION.equals(action)
+        boolean keptPrice = task.stage() == Stage.PRICE_SOURCE
+                && "KEEP_DRAFT_PRICE".equals(task.state().at("/priceDecision/decision").textValue());
+        if ((task.stage() == Stage.REVIEW_SOURCE || keptPrice) && MarketingReturnLineage.ACTION.equals(action)
                 && "APPROVE".equals(task.state().at("/reviewDecision/decision").textValue())
                 && "SUCCEEDED".equals(result.path("status").textValue()) && actor.hasOriginalOrganization()
                 && actor.run().equals(workflowId)) {
-            // 只为普通审核通过落确切完成点；改价、失败或旧回执不补写此证据。
+            // 只在实际通过时写确切完成点；继续等调价选择或生成新版都不是通过。
             var finalScope = mapper.createObjectNode().put("company", actor.company()).put("department", actor.department())
                     .put("decisionId", task.state().at("/reviewDecision/decisionId").textValue())
                     .put("approvalId", result.at("/payload/approvalId").textValue())
                     .put("waitMessage", request.path("inReplyTo").textValue())
                     .put("dependency", request.at("/payload/dependencyId").textValue())
                     .put("observation", request.at("/payload/outcome/messageId").textValue());
+            if (keptPrice) finalScope.put("priceDecisionId", task.state().at("/priceDecision/decisionId").textValue());
             audit(task, request, "APPROVAL_FINALIZED", null, null, null, finalScope, now);
         }
         // 该证据与原受管任务、回执和稿版同事务写入。历史重放在此之前返回，不补记组织。
@@ -474,6 +477,14 @@ public class MarketingDraftWorkflowService {
                     .put("company", actor.company()).put("department", actor.department())
                     .put("waitMessage", request.path("inReplyTo").textValue()).put("contentHash", draft.hash());
         }
+        if (task.stage() == Stage.PRICE && MarketingReturnLineage.ACTION.equals(task.action())
+                && "KEEP_DRAFT_PRICE".equals(decision) && actor.hasOriginalOrganization()
+                && actor.run().equals(task.workflow()) && request.path("messageId").equals(payload.path("decisionId"))) {
+            details.putObject("authenticatedPriceScope").put("company", actor.company()).put("department", actor.department())
+                    .put("waitMessage", request.path("inReplyTo").textValue()).put("contentHash", draft.hash())
+                    .put("originalApproval", task.state().at("/reviewDecision/approvalId").textValue())
+                    .put("noticeRequest", task.checkpoint().path("inReplyTo").textValue());
+        }
         audit(task, request, "HUMAN_DECISION", payload.path("approvalId").textValue(), payload.path("decisionId").textValue(),
                 null, details, now);
         if (task.stage() == Stage.REVIEW && "RETURN_FOR_CHANGES".equals(decision)) {
@@ -485,7 +496,7 @@ public class MarketingDraftWorkflowService {
                 draft.view().path("listingSnapshot").path("listingRef"), CONFIRM_PURPOSE, state);
     }
 
-    private Transition sourceForReview(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {
+    private Transition sourceForReview(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now, Actor actor) {
         boolean licensed = SUBMIT_WITH_LICENSED_IMAGES.equals(task.action());
         var input = task.initial().path("payload");
         var target = licensed ? lockLicensedTarget(input, MarketingDraftWorkflowHandler.REVIEW) : null;
@@ -543,11 +554,11 @@ public class MarketingDraftWorkflowService {
             return approved;
         }
         if (task.stage() == Stage.REVIEW_SOURCE) {
-            return priceChanged ? priceWait(task, result, draft, listingRef, source, request, now) : approve(task, result, draft, source, now);
+            return priceChanged ? priceWait(task, result, draft, listingRef, source, request, now, actor) : approve(task, result, draft, source, now);
         }
         JsonNode noticed = task.state().path("noticedSource");
         if (!sameSource(noticed, source)) {
-            if (priceChanged) return priceWait(task, result, draft, listingRef, source, request, now);
+            if (priceChanged) return priceWait(task, result, draft, listingRef, source, request, now, actor);
             return reviewWait(task, result, draft.view(), now);
         }
         JsonNode choice = task.state().path("priceDecision");
@@ -629,14 +640,19 @@ public class MarketingDraftWorkflowService {
     }
 
     private Transition priceWait(MarketingDraftJdbcStore.Task task, ObjectNode result, MarketingDraftJdbcStore.Draft draft,
-                                 JsonNode listingRef, JsonNode source, JsonNode request, Instant now) {
+                                 JsonNode listingRef, JsonNode source, JsonNode request, Instant now, Actor actor) {
         JsonNode ref = draft.view().path("ref");
         ObjectNode payload = humanWait(task, result, RESOLVE_PRICE, ref, now, "KEEP_DRAFT_PRICE", "UPDATE_DRAFT_PRICE");
         ObjectNode view = payload.putObject("view");
         view.set("draft", ref);
         view.set("draftPrice", draft.view().path("listingSnapshot").path("askingPrice"));
         view.set("currentListingSnapshot", projectSource(listingRef, source));
-        audit(task, request, "PRICE_NOTICE", null, null, null, payload, now);
+        var evidence = payload.deepCopy();
+        if (MarketingReturnLineage.ACTION.equals(task.action()) && actor.hasOriginalOrganization()
+                && actor.run().equals(task.workflow())) {
+            evidence.putObject("authenticatedNoticeScope").put("company", actor.company()).put("department", actor.department());
+        }
+        audit(task, request, "PRICE_NOTICE", null, null, null, evidence, now);
         ObjectNode state = mapper.createObjectNode();
         state.set("draft", ref);
         state.set("reviewDecision", task.state().path("reviewDecision"));

@@ -241,8 +241,18 @@ final class SupervisedDraftStore {
                         && outbound.at("/payload/outcome/messageId").equals(pair.get(1).path("messageId"))
                         && outbound.at("/payload/outcome/payload").equals(pair.get(1).path("payload"))).count();
                 if (listing != 1) return java.util.Optional.empty();
+                var choice = state.call().humanDecision();
+                MarketingReturnLineage.PriceChoice price = null;
+                if ("KEEP_DRAFT_PRICE".equals(parent.get(0).at("/payload/decision").textValue())) {
+                    // 只认本次选择绑定的调价通知和原审核号；旧命令无通知摘要时保留未知。
+                    if (choice == null || !parent.get(0).at("/payload/decisionId").equals(choice.path("decisionId"))) {
+                        return java.util.Optional.empty();
+                    }
+                    price = new MarketingReturnLineage.PriceChoice(choice.path("originalApprovalId").textValue(),
+                            choice.path("priceNoticeHash").textValue());
+                }
                 return java.util.Optional.of(MarketingReturnLineage.approval(origin, parent.get(0), state.draft().path("ref"),
-                        parent.get(1), outbound));
+                        parent.get(1), outbound, price));
             }
             return java.util.Optional.of(MarketingReturnLineage.pending(origin, outbound, state.draft().path("ref")));
         } catch (IllegalArgumentException malformed) {

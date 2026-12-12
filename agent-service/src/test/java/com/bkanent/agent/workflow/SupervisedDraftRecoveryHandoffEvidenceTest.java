@@ -281,8 +281,9 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
             seed(jdbc, "handoff-scope-review", OWNER, REVIEW, false, null, 0);
             var reviewRow = store.find(OWNER, "handoff-scope-review", false);
             store.insertCommandOrigin(reviewRow, "fixture-command-handoff-scope-review", 11, 8, 1, 0, CLOCK.millis());
-            exerciseDecision(dir, json, jdbc, store, coordinator, hashes, transport, key, input, false);
-            exerciseDecision(dir, json, jdbc, store, coordinator, hashes, transport, key, input, true);
+            exerciseDecision(dir, json, jdbc, store, coordinator, hashes, transport, key, input, false, false);
+            exerciseDecision(dir, json, jdbc, store, coordinator, hashes, transport, key, input, true, false);
+            exerciseDecision(dir, json, jdbc, store, coordinator, hashes, transport, key, input, true, true);
             var serviceKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             writeBridge(dir.resolve("agent-recovery-key"), ServiceIdentityCrypto.encodePublicKey(serviceKey.getPublic()));
             var marketKey = ServiceIdentityCrypto.decodePublicKey(Files.readString(awaitFile(dir.resolve("marketing-recovery-key"))));
@@ -295,34 +296,36 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
                     .containsExactly("handoff-save-bridge", "handoff-save-no-result");
             assertThat(verified.response().notClassifiable()).isOne();
             assertThat(verified.response().returns()).extracting(candidate -> candidate.origin().run())
-                    .containsExactly("handoff-approve-bridge", "handoff-return-bridge");
+                    .containsExactly("handoff-approve-bridge", "handoff-keep-bridge", "handoff-return-bridge");
             assertThat(verified.response().returns().get(0).completion()).isNotNull();
-            assertThat(verified.response().returns().get(1).completion()).isNull();
+            assertThat(verified.response().returns().get(1).price()).isNotNull();
+            assertThat(verified.response().returns().get(2).completion()).isNull();
             writeBridge(dir.resolve("recovery-response.json"), json.writeValueAsString(verified));
-            assertThat(count(jdbc, "agent_supervised_draft_command")).isEqualTo(11);
-            assertThat(count(jdbc, "agent_supervised_draft_exchange")).isEqualTo(12);
+            assertThat(count(jdbc, "agent_supervised_draft_command")).isEqualTo(15);
+            assertThat(count(jdbc, "agent_supervised_draft_exchange")).isEqualTo(21);
             System.out.println("HANDOFF_AGENT_ORIGINAL_SCOPE_RECOVERY_INVENTORY_OK");
         }
     }
 
     private static void exerciseDecision(Path dir, ObjectMapper json, JdbcTemplate jdbc, SupervisedDraftStore store,
                                        SupervisedDraftCoordinator coordinator, OrchestrationStore hashes,
-                                       SupervisedWorkflowTransport transport, KeyPair key, JsonNode save, boolean approve) throws Exception {
+                                       SupervisedWorkflowTransport transport, KeyPair key, JsonNode save, boolean approve, boolean priced) throws Exception {
         var signed = sign(key, OWNER, 11, 8, READ_LISTING, WRITE, REVIEW);
-        String name = approve ? "approve" : "return";
+        String name = priced ? "keep" : approve ? "approve" : "return";
         String prefix = "handoff-" + name;
         String run = prefix + "-bridge";
-        int finalCall = approve ? 7 : 5;
+        int finalCall = priced ? 10 : approve ? 7 : 5;
         var exchanged = new java.util.concurrent.atomic.AtomicInteger();
         org.mockito.Mockito.doAnswer(call -> {
             JsonNode outbound = call.getArgument(4);
             int n = exchanged.incrementAndGet();
-            if (n == 2 || approve && n == 6) {
+            if (n == 2 || approve && n == 6 || priced && n == 9) {
                 var response = (ObjectNode) failedResponse(json, outbound);
                 response.put("sourceAgent", "listing-agent").put("status", "SUCCEEDED");
                 response.putObject("payload").put("status", "AVAILABLE").putObject("snapshot").put("listingId", "21")
-                        .put("listingVersion", "listing-v1").put("contentHash", HASH).put("listingStatus", "ON_SALE")
-                        .put("askingPriceYuan", "3200000.00").put("observedAt", CLOCK.instant().toString())
+                        .put("listingVersion", priced && n > 2 ? "listing-v2" : "listing-v1")
+                        .put("contentHash", HASH).put("listingStatus", "ON_SALE")
+                        .put("askingPriceYuan", priced && n > 2 ? "3300000.00" : "3200000.00").put("observedAt", CLOCK.instant().toString())
                         .putObject("facts").put("title", "样本").put("layout", "两居").put("areaSquareMetres", "90.25");
                 return response;
             }
@@ -348,6 +351,13 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
         decide.set("subject", sourceWait.at("/payload/subject"));
         var answers = decide.putObject("answers");
         if (!approve) answers.put("reason", "隔离原决定");
+        if (priced) {
+            var priceWait = invoke(coordinator, hashes, signed, run, prefix + "-initial-approval", decide);
+            assertThat(priceWait.path("status").textValue()).isEqualTo("WAITING_HUMAN");
+            sourceWait = awaitBridge(json, dir.resolve(name + "-out-7"));
+            decide.put("approvalId", priceWait.path("approvalId").textValue()).put("decision", "KEEP_DRAFT_PRICE");
+            decide.set("subject", sourceWait.at("/payload/subject"));
+        }
         var unknown = invoke(coordinator, hashes, signed, run, prefix + "-original", decide);
         assertThat(unknown.path("status").textValue()).isEqualTo("RECOVERY_REQUIRED");
         var pending = store.readPendingReturn(OWNER, 11, 8, run, prefix + "-original").orElseThrow();
@@ -360,7 +370,9 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
         assertThat(jdbc.queryForObject("""
                 SELECT COUNT(*) FROM agent_supervised_draft_exchange WHERE run_id=? AND request_id=?
                 """, Integer.class, run, prefix + "-original")).isEqualTo(approve ? 2 : 0);
-        System.out.println(approve ? "HANDOFF_AGENT_EXACT_APPROVAL_UNKNOWN_RESULT_OK" : "HANDOFF_AGENT_EXACT_RETURN_UNKNOWN_RESULT_OK");
+        assertThat(pending.price() != null).isEqualTo(priced);
+        System.out.println(priced ? "HANDOFF_AGENT_EXACT_KEEP_UNKNOWN_RESULT_OK"
+                : approve ? "HANDOFF_AGENT_EXACT_APPROVAL_UNKNOWN_RESULT_OK" : "HANDOFF_AGENT_EXACT_RETURN_UNKNOWN_RESULT_OK");
     }
 
     private static JsonNode awaitBridge(ObjectMapper mapper, Path file) throws Exception {

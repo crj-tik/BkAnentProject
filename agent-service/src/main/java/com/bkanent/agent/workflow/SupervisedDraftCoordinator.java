@@ -4,6 +4,7 @@ import com.bkanent.agent.authorization.AgentAuthorizationScope;
 import com.bkanent.agent.client.SupervisedWorkflowTransport;
 import com.bkanent.agent.orchestration.OrchestrationStore;
 import com.bkanent.agent.stream.SessionStreamService;
+import com.bkanent.common.a2a.workflow.MarketingReturnLineage;
 import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
 import com.bkanent.common.agent.SessionStreamEvent;
 import com.bkanent.common.agent.SessionStreamVisibility;
@@ -305,6 +306,7 @@ public final class SupervisedDraftCoordinator {
                 decision.put("originalApprovalId", old.originalApproval());
                 // Local checkpoint metadata, not a field of the signed RESUME_HUMAN payload.
                 decision.set("noticedSnapshot", wait.at("/payload/view/currentListingSnapshot"));
+                decision.put("priceNoticeHash", MarketingReturnLineage.requestHash(wait));
             } else {
                 decision.put("originalApprovalId", old.approval());
             }

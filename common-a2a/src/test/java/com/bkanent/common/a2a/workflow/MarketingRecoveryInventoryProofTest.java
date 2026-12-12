@@ -74,6 +74,16 @@ class MarketingRecoveryInventoryProofTest {
                 completed.keyId(), completed.signature());
         assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.verifyResponse(original, withoutCompletion,
                 "agent", agent.getPublic(), now));
+        var retained = new MarketingReturnLineage.Pending(approved.origin(), approved.decision(), approved.waitMessage(),
+                approved.approval(), approved.requestHash(), approved.content(), approved.revision(), approved.contentHash(),
+                completion, new MarketingReturnLineage.PriceChoice("prior-approval", "d".repeat(64)));
+        var priceSigned = MarketingRecoveryInventoryProof.response(original, List.of(row), List.of(retained), 0, now,
+                "agent", agent.getPrivate());
+        assertEquals(List.of(retained), MarketingRecoveryInventoryProof.verifyResponse(original, priceSigned, "agent",
+                agent.getPublic(), now).returns());
+        assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.verifyResponse(original,
+                new MarketingRecoveryInventoryProof.ResponseProof(completed.response(), priceSigned.keyId(), priceSigned.signature()),
+                "agent", agent.getPublic(), now));
         var alias = new MarketingReturnLineage.Pending(origin, returned.decision(), returned.waitMessage(), returned.approval(),
                 returned.requestHash(), returned.content(), returned.revision(), returned.contentHash());
         assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.response(original, List.of(row),
