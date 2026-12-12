@@ -511,6 +511,7 @@ class A2aWorkflowContractTest {
                 "marketing.trade-draft.pending-review.read", "marketing.trade-draft.pending-image-review.read",
                 "marketing.trade-draft.sale-conversions.read", "marketing.trade-draft.sale-showcase.create",
                 "marketing.trade-draft.sale-conversion.submit", "marketing.trade-draft.sale-conversion.submit-image",
+                "marketing.trade-draft.sale-conversion.submit-image-group",
                 "marketing.trade-draft.sale-conversion.decide", "marketing.trade-draft.sale-conversion.return-image",
                 "marketing.trade-draft.sale-conversion.confirm-image",
                 "marketing.trade-draft.sale-conversions.read-with-pending",
@@ -526,7 +527,7 @@ class A2aWorkflowContractTest {
                 "TradeConversionImageSubmitResult", "TradeConversionSelectedImage", "TradeConversionPendingReference",
                 "TradeSaleConversionsPendingItem", "TradeSaleConversionsPendingResult",
                 "TradeConversionGroupPendingReference", "TradeSaleConversionsGroupPendingItem",
-                "TradeSaleConversionsGroupPendingResult"));
+                "TradeSaleConversionsGroupPendingResult", "TradeConversionGroupSubmitCommand", "TradeConversionGroupSubmitResult"));
         var legacy = registry(previous, marketing);
         assertEquals(legacy.fingerprint(LISTING, READ, VERSION), CONTRACTS.fingerprint(LISTING, READ, VERSION));
         marketing.path("x-actions").fieldNames().forEachRemaining(action ->
@@ -701,6 +702,35 @@ class A2aWorkflowContractTest {
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
         image.put("imageVersion", 1).put("previewSha256", "e".repeat(64));
         assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, result));
+    }
+
+    @Test
+    void groupSubmitRequiresExplicitConfirmationAndReturnsOnlySameFrozenGroup() {
+        String action = "marketing.trade-draft.sale-conversion.submit-image-group";
+        var request = example("draftRequest").put("action", action);
+        var command = request.putObject("payload").put("originalRunId", "original-work").put("requestId", "submit-group");
+        command.putObject("origin").put("contentId", "mwd-11111111-1111-4111-8111-111111111111")
+                .put("revision", 2L).put("contentHash", "a".repeat(64));
+        command.putObject("draft").put("draftId", "mtd-22222222-2222-4222-8222-222222222222")
+                .put("revision", 1L).put("contentDigest", "b".repeat(64));
+        command.putObject("group").put("groupId", "mtg-33333333-3333-4333-8333-333333333333")
+                .put("groupHash", "c".repeat(64));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, action, VERSION, request));
+        command.put("confirmSubmit", "true");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateRequest(MARKETING, action, VERSION, request));
+        command.put("confirmSubmit", true);
+        CONTRACTS.validateRequest(MARKETING, action, VERSION, request);
+        var reply = example("draftWait").put("action", action).put("status", "SUCCEEDED")
+                .put("inReplyTo", request.path("messageId").textValue());
+        var payload = reply.putObject("payload").put("state", "SUBMITTED_AWAITING_REVIEW_ROUTING")
+                .put("submissionId", "mgs-44444444-4444-4444-8444-444444444444");
+        payload.set("command", command.deepCopy());
+        CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply);
+        ((ObjectNode) payload.at("/command/group")).put("groupHash", "f".repeat(64));
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply));
+        payload.set("command", command.deepCopy());
+        payload.put("approvalId", "invalid-extra-field");
+        assertThrows(IllegalArgumentException.class, () -> CONTRACTS.validateResponse(MARKETING, action, VERSION, request, reply));
     }
 
     @Test

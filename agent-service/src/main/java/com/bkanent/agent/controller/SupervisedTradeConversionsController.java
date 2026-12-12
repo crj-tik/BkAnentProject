@@ -194,6 +194,13 @@ public final class SupervisedTradeConversionsController {
         return handleReviewCommand(request, runId, raw, ReviewCommand.SUBMIT_IMAGE);
     }
 
+    @PostMapping(value = "/agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/submit-image-group-review",
+            consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<JsonNode>> submitImageGroupReview(HttpServletRequest request,
+            @PathVariable(name = "runId") String runId, @RequestBody byte[] raw) throws IOException {
+        return handleReviewCommand(request, runId, raw, ReviewCommand.SUBMIT_GROUP);
+    }
+
     @PostMapping(value = "/agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/decide-review",
             consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<ApiResponse<JsonNode>> decideReview(HttpServletRequest request,
@@ -215,11 +222,12 @@ public final class SupervisedTradeConversionsController {
         return handleReviewCommand(request, runId, raw, ReviewCommand.CONFIRM_IMAGE);
     }
 
-    private enum ReviewCommand { SUBMIT_TEXT, SUBMIT_IMAGE, DECIDE_TEXT, RETURN_IMAGE, CONFIRM_IMAGE }
+    private enum ReviewCommand { SUBMIT_TEXT, SUBMIT_IMAGE, SUBMIT_GROUP, DECIDE_TEXT, RETURN_IMAGE, CONFIRM_IMAGE }
 
     private ResponseEntity<ApiResponse<JsonNode>> handleReviewCommand(HttpServletRequest request, String runId, byte[] raw,
                                                                     ReviewCommand mode) throws IOException {
         boolean image = mode == ReviewCommand.SUBMIT_IMAGE;
+        boolean group = mode == ReviewCommand.SUBMIT_GROUP;
         boolean decide = mode == ReviewCommand.DECIDE_TEXT;
         boolean returnImage = mode == ReviewCommand.RETURN_IMAGE;
         boolean confirmImage = mode == ReviewCommand.CONFIRM_IMAGE;
@@ -231,7 +239,7 @@ public final class SupervisedTradeConversionsController {
         var input = reader.<JsonNode>readValue(raw);
         String confirmation = review ? "confirmDecision" : "confirmSubmit";
         if (input == null || !input.isObject()
-                || input.size() != 5 + (image ? 1 : 0) + (input.has("sourceRequestId") ? 1 : 0)
+                || input.size() != 5 + (image ? 1 : group ? 2 : 0) + (input.has("sourceRequestId") ? 1 : 0)
                         + (decide ? 2 + (input.has("reason") ? 1 : 0) : imageDecision ? 3 : 0)
                 || !input.path("requestId").isTextual() || !input.path("draftId").isTextual()
                 || !input.path("draftId").textValue().matches("mtd-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
@@ -245,7 +253,10 @@ public final class SupervisedTradeConversionsController {
                         : !input.path("humanReviewedDeidentification").isBoolean()
                             || !input.path("humanReviewedDeidentification").booleanValue()))
                 || input.has("sourceRequestId") && !input.path("sourceRequestId").isTextual()
-                || image && !validImage(input.path("image"))) {
+                || image && !validImage(input.path("image"))
+                || group && (!input.path("groupId").isTextual()
+                    || !input.path("groupId").textValue().matches("mtg-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+                    || !input.path("groupHash").isTextual() || !input.path("groupHash").textValue().matches("[a-f0-9]{64}"))) {
             throw new IllegalArgumentException("Invalid trade review command");
         }
         String requestId = SupervisedDraftHttp.id(input.path("requestId").textValue());
@@ -306,6 +317,27 @@ public final class SupervisedTradeConversionsController {
                     .put("decision", result.at("/command/decision").textValue()).put("publishable", false);
             decision.set("draft", command.path("draft"));
             return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(decision));
+        }
+        if (group) {
+            // 原任务发出的命令只绑定用户明确确认的冻结组；不接客户端来源或授权。
+            command.putObject("group").put("groupId", input.path("groupId").textValue())
+                    .put("groupHash", input.path("groupHash").textValue());
+            command.set("confirmSubmit", input.path("confirmSubmit"));
+            var binding = command.deepCopy().put("type", "SUBMIT_TRADE_CONVERSION_IMAGE_GROUP_REVIEW");
+            execution.bindSupervisedDraft(actor, "trade-group-submit-" + UUID.randomUUID(), origin.sessionId(), requestId, binding, WRITE);
+            var result = transport.submitTradeConversionGroup(command);
+            if (!origin.equals(drafts.tradeConversionOrigin(actor, runId, source))) {
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            }
+            ownership.assertOwned(origin.sessionId(), actor);
+            entry.session().requirePermission(WRITE);
+            entry.session().requirePermission(LISTING);
+            var view = mapper.createObjectNode().put("originalRunId", runId)
+                    .put("state", result.path("state").textValue())
+                    .put("submissionId", result.path("submissionId").textValue()).put("publishable", false);
+            view.set("draft", command.path("draft"));
+            view.set("group", command.path("group"));
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(view));
         }
         var binding = command.deepCopy().put("type", image ? "SUBMIT_TRADE_CONVERSION_IMAGE_REVIEW" : "SUBMIT_TRADE_CONVERSION_REVIEW");
         execution.bindSupervisedDraft(actor, "trade-submit-" + UUID.randomUUID(), origin.sessionId(), requestId, binding, WRITE);

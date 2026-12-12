@@ -44,6 +44,11 @@
       "request": { "$ref": "#/$defs/TradeConversionDecisionCommand" },
       "result": { "$ref": "#/$defs/TradeConversionDecisionResult" }
     },
+    "marketing.trade-draft.sale-conversion.submit-image-group": {
+      "contractVersion": "1.0",
+      "request": { "$ref": "#/$defs/TradeConversionGroupSubmitCommand" },
+      "result": { "$ref": "#/$defs/TradeConversionGroupSubmitResult" }
+    },
     "marketing.trade-draft.sale-conversion.submit": {
       "contractVersion": "1.0",
       "request": { "$ref": "#/$defs/TradeConversionSubmitCommand" },
@@ -400,6 +405,32 @@
         "command": { "$ref": "#/$defs/TradeConversionImageSubmitCommand" },
         "state": { "const": "IMAGE_REVIEW_SUBMITTED" },
         "packetId": { "$ref": "#/$defs/TradeDraftReviewPacketId" }
+      }
+    },
+    "TradeConversionGroupSubmitCommand": {
+      "type": "object", "additionalProperties": false,
+      "required": ["originalRunId", "requestId", "origin", "draft", "group", "confirmSubmit"],
+      "properties": {
+        "originalRunId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "requestId": { "$ref": "#/$defs/SaleShowcaseCommandId" },
+        "origin": { "$ref": "#/$defs/TradeSaleOrigin" },
+        "draft": { "$ref": "#/$defs/TradeDraftSourceReadInput" },
+        "confirmSubmit": { "const": true },
+        "group": {
+          "type": "object", "additionalProperties": false, "required": ["groupId", "groupHash"],
+          "properties": {
+            "groupId": { "type": "string", "pattern": "^mtg-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+            "groupHash": { "$ref": "#/$defs/TradeDraftSourceReadInput/properties/contentDigest" }
+          }
+        }
+      }
+    },
+    "TradeConversionGroupSubmitResult": {
+      "type": "object", "additionalProperties": false, "required": ["command", "state", "submissionId"],
+      "properties": {
+        "command": { "$ref": "#/$defs/TradeConversionGroupSubmitCommand" },
+        "state": { "const": "SUBMITTED_AWAITING_REVIEW_ROUTING" },
+        "submissionId": { "type": "string", "pattern": "^mgs-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" }
       }
     },
     "SaleShowcaseCommandId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },

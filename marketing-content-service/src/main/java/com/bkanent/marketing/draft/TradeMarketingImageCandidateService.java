@@ -193,42 +193,69 @@ public class TradeMarketingImageCandidateService {
 
     public GroupSubmissionReceipt submitImageGroup(String id, String groupId, GroupSubmissionRequest input) {
         long actor = TradeMarketingDraftService.actor();
-        if (!matches(id, "mtd-" + UUID_PATTERN) || !matches(groupId, "mtg-" + UUID_PATTERN) || input == null
-                || !input.confirmSubmit() || !matches(input.requestId(), "[A-Za-z0-9._:-]{1,96}")
-                || input.revision() < 1 || !matches(input.contentDigest(), "[a-f0-9]{64}")
+        if (input == null || !matches(input.requestId(), "[A-Za-z0-9._:-]{1,96}")) throw invalid();
+        return submitImageGroup(id, groupId, input, actor, () -> TradeMarketingDraftService.ensureActor(actor),
+                drafts::checkCandidate, null);
+    }
+
+    GroupSubmissionReceipt submitWorkflowConversionGroup(String id, String groupId, GroupSubmissionRequest input,
+            String originalRun, TradeMarketingDraftService.SaleOrigin origin,
+            com.bkanent.common.a2a.A2aCredentialContext.Lease lease) {
+        if (input == null || !TradeMarketingDraftService.validSaleOrigin(origin)
+                || !matches(input.requestId(), "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+                || !matches(originalRun, "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) throw invalid();
+        long actor = Long.parseLong(lease.authorizationContext().actorId());
+        // 内部键绑定原运行且不能从公开直连接口传入；同一工作重放只能采用原确切图组。
+        String key = "supervised-group-review|" + token(String.join("\n", "trade-group-submit:v1", originalRun, input.requestId()));
+        var exact = new GroupSubmissionRequest(key, input.revision(), input.contentDigest(), input.groupHash(), input.confirmSubmit());
+        return submitImageGroup(id, groupId, exact, actor, () -> TradeMarketingDraftService.authorizeWorkflowWrite(lease),
+                source -> drafts.checkWorkflowTradeReview(source, lease), origin);
+    }
+
+    private GroupSubmissionReceipt submitImageGroup(String id, String groupId, GroupSubmissionRequest input,
+            long actor, Runnable authorize, java.util.function.Consumer<ListingMarketingCandidateCheckInput> check,
+            TradeMarketingDraftService.SaleOrigin origin) {
+        authorize.run();
+        if (!matches(id, "mtd-" + UUID_PATTERN) || !matches(groupId, "mtg-" + UUID_PATTERN)
+                || !input.confirmSubmit() || input.revision() < 1 || !matches(input.contentDigest(), "[a-f0-9]{64}")
                 || !matches(input.groupHash(), "[a-f0-9]{64}")) throw invalid();
 
-        var group = ownedImageGroup(id, groupId).receipt();
+        // 同房不等于同工作；只有服务端认定的来源才允许打开这份转换稿。
+        if (origin != null) drafts.requireConversionOrigin(id, actor, origin);
+        var group = ownedImageGroup(id, groupId, actor, authorize).receipt();
         if (input.revision() != group.revision() || !input.contentDigest().equals(group.contentDigest())
                 || !input.groupHash().equals(group.groupHash())) throw conflict();
         var prior = groupSubmissions.byRequest(actor, input.requestId());
-        if (prior != null) return checkedGroupSubmission(group, prior);
+        if (prior != null) return checkedGroupSubmission(group, prior, authorize);
 
         try {
-            var candidate = read(id, group.images().get(0).candidateId());
-            var source = previewCandidate(candidate);
-            // 先核验真实成交依据；再持本地稿头锁复核两张图，绝不重新渲染或在事务里调用 Listing。
-            drafts.checkCandidate(source);
+            var candidate = read(id, group.images().get(0).candidateId(), actor, authorize);
+            var source = previewCandidate(candidate, actor, authorize);
+            // 事务外查真实成交依据；持同一稿头锁后再确认来源、稿版、两份原冻结证据和权限。
+            check.accept(source);
             return Objects.requireNonNull(tx.execute(status -> {
-                lockOwnerHead(id, actor);
+                lockOwnerHead(id, actor, authorize);
+                if (origin != null) drafts.requireConversionOrigin(id, actor, origin);
                 var repeated = groupSubmissions.byRequest(actor, input.requestId());
-                if (repeated != null) return checkedGroupSubmission(group, repeated);
-                if (!group.equals(ownedImageGroup(id, groupId).receipt())) throw conflict();
+                if (repeated != null) return checkedGroupSubmission(group, repeated, authorize);
+                if (!group.equals(ownedImageGroup(id, groupId, actor, authorize).receipt())) throw conflict();
                 ensureOpen(id, group.revision(), actor);
                 if (TradeMarketingImageGroupSubmissionLedger.exists(jdbc, id, actor, group.revision())
                         || jdbc.queryForObject("""
                         SELECT COUNT(*) FROM marketing_trade_image_review_packet
                         WHERE draft_id=? AND actor_user_id=? AND revision=?
                         """, Long.class, id, actor, group.revision()) != 0) throw conflict();
-                // 与单图及文案共用稿头锁；既不能把半份图组送审，也不能并行创建另一审核形态。
-                validateCurrentGroupImages(group, source, actor);
+                // 与直连双图、单图和文案共用锁和账本，不从工作入口再建一份送审记录。
+                validateCurrentGroupImages(group, source, actor, authorize);
                 var receipt = groupSubmissions.insert(actor, input.requestId(), group);
-                TradeMarketingDraftService.ensureActor(actor);
+                authorize.run();
                 return receipt;
             }));
         } catch (AuthzException | RagException | DuplicateKeyException failure) {
+            authorize.run();
+            if (origin != null) drafts.requireConversionOrigin(id, actor, origin);
             var committed = groupSubmissions.byRequest(actor, input.requestId());
-            if (committed != null) return checkedGroupSubmission(group, committed);
+            if (committed != null) return checkedGroupSubmission(group, committed, authorize);
             if (failure instanceof DuplicateKeyException) throw conflict();
             throw failure;
         }
@@ -531,9 +558,14 @@ public class TradeMarketingImageCandidateService {
     }
 
     private void validateCurrentGroupImages(GroupReceipt group, ListingMarketingCandidateCheckInput source, long actor) {
+        validateCurrentGroupImages(group, source, actor, () -> TradeMarketingDraftService.ensureActor(actor));
+    }
+
+    private void validateCurrentGroupImages(GroupReceipt group, ListingMarketingCandidateCheckInput source,
+                                            long actor, Runnable authorize) {
         for (var image : group.images().stream().sorted(java.util.Comparator.comparing(GroupImage::imageUuid)).toList()) {
-            var candidate = read(group.draftId(), image.candidateId());
-            if (!source.equals(previewCandidate(candidate))) throw conflict();
+            var candidate = read(group.draftId(), image.candidateId(), actor, authorize);
+            if (!source.equals(previewCandidate(candidate, actor, authorize))) throw conflict();
             verifyImage(image.imageUuid(), image.imageVersion(), image.imageHash(), actor,
                     exactListingId(source.listingRef()), true);
         }
@@ -545,7 +577,12 @@ public class TradeMarketingImageCandidateService {
     }
 
     private static GroupSubmissionReceipt checkedGroupSubmission(GroupReceipt group, GroupSubmissionReceipt saved) {
-        TradeMarketingDraftService.actor();
+        return checkedGroupSubmission(group, saved, () -> TradeMarketingDraftService.actor());
+    }
+
+    private static GroupSubmissionReceipt checkedGroupSubmission(GroupReceipt group, GroupSubmissionReceipt saved,
+                                                                 Runnable authorize) {
+        authorize.run();
         if (!group.groupId().equals(saved.groupId()) || !group.draftId().equals(saved.draftId())
                 || group.revision() != saved.revision() || !group.groupHash().equals(saved.groupHash())
                 || !group.contentDigest().equals(saved.contentDigest()) || !group.listingVersion().equals(saved.listingVersion())
@@ -565,10 +602,15 @@ public class TradeMarketingImageCandidateService {
 
     private TradeMarketingImageGroupLedger.Evidence ownedImageGroup(String id, String groupId) {
         long actor = TradeMarketingDraftService.actor();
+        return ownedImageGroup(id, groupId, actor, () -> TradeMarketingDraftService.ensureActor(actor));
+    }
+
+    private TradeMarketingImageGroupLedger.Evidence ownedImageGroup(String id, String groupId, long actor, Runnable authorize) {
+        authorize.run();
         if (!matches(id, "mtd-" + UUID_PATTERN) || !matches(groupId, "mtg-" + UUID_PATTERN)) throw invalid();
         var found = imageGroups.byId(actor, id, groupId);
         if (found == null) throw denied();
-        TradeMarketingDraftService.ensureActor(actor);
+        authorize.run();
         return found;
     }
 

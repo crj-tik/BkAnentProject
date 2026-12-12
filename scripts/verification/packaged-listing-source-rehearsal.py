@@ -184,6 +184,21 @@ print("REAL_LISTING_FOR_SALE_SOURCE_OK", ident, "row_versions=0/1/2", "old=" + o
       "current=" + new["listingVersion"], "price=9600000.01", flush=True)
 
 sale_origin = save(request, owner, foreign, new["listingRef"], sys.argv[10]) if live_sale else None
+group_submit_from_work = os.getenv("BK_CASE_SUPERVISOR_GROUP_SUBMIT_PROBE") == "1"
+alternate_run = "packaged-other-work-same-house"
+if group_submit_from_work:
+    # 构造真实的同房、同经办人、不同工作，不能用它的签名借原稿送审。
+    saved_path = pathlib.Path(sys.argv[10])
+    saved_origin = json.loads(saved_path.read_text())
+    same_house_command = {**saved_origin["operation"], "requestId": "alternate-save-same-house",
+                          "title": "同房源的另一原工作"}
+    alternate = request("POST", f"/agent/supervisor/marketing-draft-runs/{alternate_run}/commands", same_house_command, owner)
+    assert alternate["status"] == "SAVED"
+    alternate_ref = alternate["draft"]["ref"]
+    assert alternate_ref["contentId"] != sale_origin["contentId"]
+    saved_origin["alternate"] = {**alternate_ref, "runId": alternate_run, "requestId": same_house_command["requestId"]}
+    saved_path.write_text(json.dumps(saved_origin))
+
 
 fixture_dir = pathlib.Path(sys.argv[4]).parent
 case_alternatives = (fixture_dir / "case-alternatives-enabled").is_file()
@@ -629,11 +644,47 @@ if len(sys.argv) > 6:
         request("POST", review_path, review_command, rights, 403)
         request("GET", review_path, token=rights, expected=403)
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            one = pool.submit(request, "POST", review_path, review_command, owner)
-            two = pool.submit(request, "POST", review_path, review_command, owner)
-            group_submission = one.result()
-            assert group_submission == two.result()
+        if group_submit_from_work:
+            supervisor_submit_group = conversion_list + "/submit-image-group-review"
+            signed_group_command = {**review_command, "draftId": draft["draftId"], "groupId": submitted_group["groupId"]}
+            for invalid in (
+                    {**signed_group_command, "confirmSubmit": False},
+                    {**signed_group_command, "confirmSubmit": "true"},
+                    {**signed_group_command, "origin": origin},
+                    {**signed_group_command, "images": selected_images},
+                    {**signed_group_command, "publishable": True}):
+                request("POST", supervisor_submit_group, invalid, owner, 400)
+            request("POST", supervisor_submit_group, {**signed_group_command, "groupHash": "0" * 64}, owner, 409)
+            request("POST", supervisor_submit_group, {**signed_group_command, "groupId": group_evidence["groupId"]}, owner, 403)
+            request("POST", supervisor_submit_group, {**signed_group_command, "revision": 2}, owner, 409)
+            request("POST", supervisor_submit_group.replace(run, alternate_run), signed_group_command, owner, 403)
+            request("POST", supervisor_submit_group, signed_group_command, foreign, (403, 404))
+            request("POST", supervisor_submit_group, signed_group_command, rights, (403, 404))
+            request("POST", supervisor_submit_group, signed_group_command, expected=401)
+            private_key = "supervised-group-review|" + hashlib.sha256(
+                ("trade-group-submit:v1\n" + run + "\n" + review_command["requestId"]).encode()).hexdigest()
+            request("POST", review_path, {**review_command, "requestId": private_key}, owner, 400)
+            supervisor_group_pending([])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                one = pool.submit(request, "POST", supervisor_submit_group, signed_group_command, owner)
+                two = pool.submit(request, "POST", supervisor_submit_group, signed_group_command, owner)
+                accepted = one.result()
+                assert accepted == two.result()
+            assert set(accepted) == {"originalRunId", "state", "submissionId", "publishable", "draft", "group"}
+            assert accepted["originalRunId"] == run and accepted["publishable"] is False
+            assert accepted["state"] == "SUBMITTED_AWAITING_REVIEW_ROUTING"
+            assert accepted["draft"] == {key: signed_group_command[key] for key in ("draftId", "revision", "contentDigest")}
+            assert accepted["group"] == {key: signed_group_command[key] for key in ("groupId", "groupHash")}
+            group_submission = request("GET", review_path, token=owner)["receipt"]
+            assert group_submission["submissionId"] == accepted["submissionId"]
+            request("POST", review_path, {**review_command, "requestId": "direct-cannot-create-extra"}, owner, 409)
+            print("PACKAGED_SUPERVISOR_EXPLICIT_GROUP_SUBMIT_SAME_LEDGER_OK", flush=True)
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                one = pool.submit(request, "POST", review_path, review_command, owner)
+                two = pool.submit(request, "POST", review_path, review_command, owner)
+                group_submission = one.result()
+                assert group_submission == two.result()
         assert group_submission["groupId"] == submitted_group["groupId"]
         assert group_submission["groupHash"] == submitted_group["groupHash"]
         assert group_submission["status"] == "SUBMITTED_AWAITING_REVIEW_ROUTING"
@@ -899,6 +950,12 @@ if len(sys.argv) > 6:
         correction = request("POST", draft_path, {**draft_input, "draftId": draft["draftId"],
             "requestId": "case-return-new-review-revision", "expectedRevision": draft["revision"]}, owner)
         assert correction["revision"] == 2
+        if group_submit_from_work:
+            # 精确重放只能取原历史回执；换号不得让旧稿重新进入待审。
+            assert request("POST", supervisor_submit_group, signed_group_command, owner) == accepted
+            request("POST", supervisor_submit_group, {**signed_group_command, "requestId": "old-draft-new-submit"}, owner, 409)
+            supervisor_group_pending([])
+            print("PACKAGED_SUPERVISOR_EXPLICIT_GROUP_SUBMIT_HISTORY_ONLY_OK", flush=True)
         request("POST", group_prepare_path, group_prepare, owner, 403)
         if group_queue or replacement:
             request("POST", group_enqueue, group_send, owner, 403)

@@ -3528,3 +3528,11 @@
 **原因**：保存、冻结和列表刷新不能产生审核任务。只要任一图版失效、稿头变动或已完成内部审核，就不应再显示成待办。复用原 Marketing 提交账本产生原编号，不写第二份 Supervisor 待审，也不让原工作查询变成授权、代办、发布或查看私稿正文的入口。
 
 **位置**：`SupervisedTradeConversionsController`、`TradeMarketingDraftRecoveryService`、`TradeMarketingImageGroupSubmissionLedger.CURRENT_PENDING`。关联 LR-374/375、KI-370、营销 3.1。
+
+## LR-387 原任务双图显式送审沿用领域账本
+
+**结论**：本人从精确的原工作选择当前转换稿和已冻结双图组，必须明确提交。服务端以原工作实际已保存来源重查同一转换；在真实过户核验返回后持稿头锁再验证来源、原图组、当前图版和签名。送审和重放只写/读原双图提交台账，不复制待办，不授予批准或发布。
+
+**原因**：同房源或同一个经办人不能替代确切的原工作来源。工作入口的请求键按原运行隔离，且不允许直连输入伪装为工作重放；同稿同修订的文案、单图、双图仍互斥。旧稿精确回执保留，但换键不能再提交旧稿。
+
+**位置**：`SupervisedTradeConversionsController#submitImageGroupReview`、`TradeMarketingImageCandidateService#submitWorkflowConversionGroup`。关联 LR-374、LR-386、营销 3.1。

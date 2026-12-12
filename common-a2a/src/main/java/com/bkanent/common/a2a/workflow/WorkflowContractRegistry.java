@@ -34,6 +34,7 @@ public final class WorkflowContractRegistry {
     private static final Key TRADE_PENDING_IMAGE = new Key("marketing-agent", "marketing.trade-draft.pending-image-review.read", VERSION);
     private static final Key SALE_SHOWCASE_CREATE = new Key("marketing-agent", "marketing.trade-draft.sale-showcase.create", VERSION);
     private static final Key TRADE_CONVERSION_IMAGE_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit-image", VERSION);
+    private static final Key TRADE_CONVERSION_GROUP_SUBMIT = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.submit-image-group", VERSION);
     private static final Key TRADE_IMAGE_CONFIRM = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.confirm-image", VERSION);
     private static final Key TRADE_IMAGE_RETURN = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.return-image", VERSION);
     private static final Key TRADE_CONVERSION_DECIDE = new Key("marketing-agent", "marketing.trade-draft.sale-conversion.decide", VERSION);
@@ -225,7 +226,7 @@ public final class WorkflowContractRegistry {
                 }
                 if ((TRADE_CONVERSION_SUBMIT.equals(responseKey) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(responseKey)
                         || TRADE_CONVERSION_DECIDE.equals(responseKey) || TRADE_IMAGE_RETURN.equals(responseKey)
-                        || TRADE_IMAGE_CONFIRM.equals(responseKey))
+                        || TRADE_IMAGE_CONFIRM.equals(responseKey) || TRADE_CONVERSION_GROUP_SUBMIT.equals(responseKey))
                         && "SUCCEEDED".equals(result.path("status").textValue())) {
                     var expected = sentRequestOrResume.path("payload");
                     var received = result.at("/payload/command");
@@ -255,6 +256,11 @@ public final class WorkflowContractRegistry {
                         if (!java.util.Objects.equals(expected.get("reason"), received.get("reason"))) {
                             throw new IllegalArgumentException("Mismatched trade conversion return reason");
                         }
+                    }
+                    if (TRADE_CONVERSION_GROUP_SUBMIT.equals(responseKey)) {
+                        match(expected, "confirmSubmit", received, "confirmSubmit");
+                        match(expected.path("group"), "groupId", received.path("group"), "groupId");
+                        match(expected.path("group"), "groupHash", received.path("group"), "groupHash");
                     }
                     if (TRADE_CONVERSION_IMAGE_SUBMIT.equals(responseKey)) {
                         var image = expected.path("image");

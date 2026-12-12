@@ -34,6 +34,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String TRADE_IMAGE_REVIEW_READ = "marketing.trade-draft.pending-image-review.read";
     static final String SALE_SHOWCASE_CREATE = "marketing.trade-draft.sale-showcase.create";
     static final String TRADE_CONVERSION_IMAGE_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image";
+    static final String TRADE_CONVERSION_GROUP_SUBMIT = "marketing.trade-draft.sale-conversion.submit-image-group";
     static final String TRADE_IMAGE_CONFIRM = "marketing.trade-draft.sale-conversion.confirm-image";
     static final String TRADE_IMAGE_RETURN = "marketing.trade-draft.sale-conversion.return-image";
     static final String TRADE_CONVERSION_DECIDE = "marketing.trade-draft.sale-conversion.decide";
@@ -118,6 +119,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
             String action = request.path("action").textValue();
             if (SALE_SHOWCASE_CREATE.equals(action)) return createShowcase(request);
             if (TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
+                    || TRADE_CONVERSION_GROUP_SUBMIT.equals(action)
                     || TRADE_CONVERSION_DECIDE.equals(action) || TRADE_IMAGE_RETURN.equals(action) || TRADE_IMAGE_CONFIRM.equals(action)) {
                 return conversionCommand(request, action);
             }
@@ -217,6 +219,14 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
                         command.path("reason").textValue());
                 var receipt = trade.decideWorkflowConversion(draftId, input, originalRunId, exact, lease);
                 payload.put("decisionId", receipt.decisionId());
+            } else if (TRADE_CONVERSION_GROUP_SUBMIT.equals(action)) {
+                if (imageCandidates == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                var frozen = command.path("group");
+                var input = new TradeMarketingImageCandidateService.GroupSubmissionRequest(requestId, revision, digest,
+                        frozen.path("groupHash").textValue(), command.path("confirmSubmit").booleanValue());
+                var submitted = imageCandidates.submitWorkflowConversionGroup(draftId, frozen.path("groupId").textValue(),
+                        input, originalRunId, exact, lease);
+                payload.put("state", submitted.status()).put("submissionId", submitted.submissionId());
             } else if (image) {
                 if (imageCandidates == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
                 var selected = command.path("image");

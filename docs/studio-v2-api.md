@@ -285,7 +285,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 在原 `POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions` 请求加 `includePendingReviews:true`，额外要求原经办人具备审核权限。默认省略或传 `false` 保持原返回。开启后，每个已保存转换稿条目增加 `pendingReviews` 数组，仅包含当前有效的 `{kind:"TEXT_REVIEW",reviewId}` 或 `{kind:"IMAGE_DEIDENTIFICATION_REVIEW",packetId}`。已有的 `status` 和 `tradeReviewId` 仍是纯文案的兼容字段，不表示当前图文待审。退回、内部确认、换稿或当前图版变动后，从新读取的当前待审数组退出；图文包和历史回执不改。响应不含图片、历史退回原因、许可或可批准凭据。
 
-需要同时展示本人双图案例待审时，在同一请求显式加 `includePendingReviews:true,includeImageGroupPending:true`。必须同时具备原工作所有权、草稿写权、房源读取和本人草稿审核权。旧请求不出现新待办类型。双图仍通过 Marketing 的原冻结组明确送审；仅保存、冻结或刷新不出现任务。同一现行转换稿的双图条目仅为 `{kind:"IMAGE_GROUP_DEIDENTIFICATION_REVIEW",submissionId,groupId,groupHash}`，与其外层的当前稿号和修订一起定位原稿；不返回图像、授权或批准，也不自动送审。任一图版失效、换稿、内部确认或退回会退出当前待办，旧记录仍是历史。正式接手权限与浏览器/SSE 另验。
+需要同时展示本人双图案例待审时，在同一请求显式加 `includePendingReviews:true,includeImageGroupPending:true`。必须同时具备原工作所有权、草稿写权、房源读取和本人草稿审核权。旧请求不出现新待办类型。双图必须对原冻结组明确送审；仅保存、冻结或刷新不出现任务。同一现行转换稿的双图条目仅为 `{kind:"IMAGE_GROUP_DEIDENTIFICATION_REVIEW",submissionId,groupId,groupHash}`，与其外层的当前稿号和修订一起定位原稿；不返回图像、授权或批准，也不自动送审。任一图版失效、换稿、内部确认或退回会退出当前待办，旧记录仍是历史。正式接手权限与浏览器/SSE 另验。
+
+原任务直接送审入口：`POST /agent/supervisor/marketing-draft-runs/{runId}/trade-conversions/submit-image-group-review`，接受 `{requestId,sourceRequestId?,draftId,revision,contentDigest,groupId,groupHash,confirmSubmit:true}`。服务端从本人原工作解析原在售稿和修订，不能自行指定来源或附图。Marketing 用同一原双图账本重核确切已冻结组和本次过户依据，成功只回原 `submissionId`、版本引用及 `SUBMITTED_AWAITING_REVIEW_ROUTING`、`publishable:false`。精确重放回原号，历史回执不恢复待办；另一工作、旧稿新请求或错组不产生待办。旧双图直连入口保留，不是第二份账本。
 
 ## Studio 在售营销发布：首版 MQ 响应
 
