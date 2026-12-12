@@ -74,6 +74,8 @@ SQL
         grep -Fx HANDOFF_MARKETING_SIGNED_RECOVERY_INVENTORY_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_AGENT_ORIGINAL_SCOPE_RECOVERY_INVENTORY_OK "$logs/native-agent-save-lineage.log"
         grep -Fx HANDOFF_AGENT_EXACT_RETURN_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
+        grep -Fx HANDOFF_AGENT_EXACT_APPROVAL_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
+        grep -Fx HANDOFF_MARKETING_EXACT_APPROVAL_RECEIPT_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_MARKETING_EXACT_RETURN_RECEIPT_OK "$logs/native-marketing-save-lineage.log"
     fi
     # 冷读只导出确切引用和版本，不导出原命令或返回正文。
@@ -114,6 +116,24 @@ SQL
                         AND o.department_id=CAST(JSON_EXTRACT(a.details_json,'$.authenticatedReturnScope.department') AS UNSIGNED)
                         AND BINARY JSON_UNQUOTE(JSON_EXTRACT(t.result_json,'$.inReplyTo'))=BINARY a.decision_id
                         AND JSON_UNQUOTE(JSON_EXTRACT(t.result_json,'$.payload.code'))='DRAFT_RETURNED'"
+        approval_sql="SELECT o.run_id,o.request_id,a.request_message_id, f.request_message_id,p.approval_id,
+                       p.content_id,p.revision_no,JSON_UNQUOTE(JSON_EXTRACT(r.result_json,'$.messageId'))
+          FROM bk_agent.agent_supervised_draft_command_origin o
+          JOIN bk_agent.agent_supervised_draft_command c ON c.run_id=o.run_id AND c.request_id=o.request_id
+          JOIN bk_agent.agent_supervised_draft_workflow w ON w.run_id=o.run_id AND w.active_request_id=o.request_id
+          JOIN bk_marketing.marketing_workflow_draft_audit a ON BINARY a.task_id=BINARY JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.root.messageId'))
+             AND a.owner_user_id=CAST(o.actor_id AS UNSIGNED) AND a.event_kind='HUMAN_DECISION'
+          JOIN bk_marketing.marketing_workflow_draft_audit f ON f.task_id=a.task_id AND f.owner_user_id=a.owner_user_id
+             AND f.event_kind='APPROVAL_FINALIZED' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(f.details_json,'$.decisionId'))=BINARY a.decision_id
+             AND BINARY f.request_message_id=BINARY JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.call.request.messageId'))
+          JOIN bk_marketing.marketing_workflow_draft_receipt r ON r.task_id=f.task_id AND r.request_message_id=f.request_message_id
+          JOIN bk_marketing.marketing_workflow_draft_approval p ON p.approval_id=a.approval_id AND p.task_id=f.task_id
+             AND p.owner_user_id=a.owner_user_id
+          WHERE o.run_id='handoff-approve-bridge' AND o.request_id='handoff-approve-original' AND c.result_json IS NULL
+             AND JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.status'))='RECOVERY_REQUIRED'
+             AND JSON_UNQUOTE(JSON_EXTRACT(r.result_json,'$.status'))='SUCCEEDED'"
+        approval_before="$(sale_mysql_root -e "$approval_sql")"
+        [[ -n "$approval_before" && "$(printf '%s\n' "$approval_before" | wc -l)" == 1 ]]
         review_before="$(sale_mysql_root -e "$review_sql")"
         [[ -n "$review_before" && "$(printf '%s\n' "$review_before" | wc -l)" == 1 ]]
     fi
@@ -124,6 +144,8 @@ SQL
     if [[ "${BK_SIGNED_RECOVERY_INVENTORY_ONLY:-0}" == 1 ]]; then
         [[ "$(sale_mysql_root -e "$review_sql")" == "$review_before" ]]
         echo HANDOFF_EXACT_RETURN_RECEIPT_MYSQL_COLD_OK
+        [[ "$(sale_mysql_root -e "$approval_sql")" == "$approval_before" ]]
+        echo HANDOFF_EXACT_APPROVAL_RECEIPT_MYSQL_COLD_OK
     fi
     exit 0
 fi

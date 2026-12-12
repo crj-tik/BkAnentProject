@@ -28,32 +28,83 @@ public final class MarketingReturnLineageReader {
             if (!rs.next()) return Optional.<Receipt>empty();
             try {
                 var details = mapper.readTree(rs.getString(1));
-                var scope = details.path("authenticatedReturnScope");
+                var continuation = pending.completion();
+                var scope = details.path(continuation == null ? "authenticatedReturnScope" : "authenticatedApprovalScope");
                 var subject = details.at("/decision/subject");
                 var reply = mapper.readTree(rs.getString(2));
-                // 同一次签名请求必须同时有确切组织、原稿版、审核事件和退回回执，缺一项仅记待核。
+                // 原组织、稿版、原决定回执缺一项仅记待核；通过还须另核确切复核完成回执。
                 if (!positiveEquals(scope.path("company"), who.company())
                         || !positiveEquals(scope.path("department"), who.department())
                         || !pending.waitMessage().equals(scope.path("waitMessage").textValue())
                         || !pending.contentHash().equals(scope.path("contentHash").textValue())
                         || !pending.content().equals(subject.path("resourceId").textValue())
                         || !Long.toString(pending.revision()).equals(subject.path("revision").textValue())
-                        || !"RETURN_FOR_CHANGES".equals(details.at("/decision/decision").textValue())
-                        || !"FAILED".equals(reply.path("status").textValue())
-                        || !"DRAFT_RETURNED".equals(reply.at("/payload/code").textValue())
+                        || !(continuation == null ? "RETURN_FOR_CHANGES" : "APPROVE").equals(details.at("/decision/decision").textValue())
+                        || !(continuation == null ? "FAILED" : "WAITING_DOMAIN").equals(reply.path("status").textValue())
                         || !pending.decision().equals(reply.path("inReplyTo").textValue())
                         || !who.run().equals(reply.path("workflowId").textValue())
                         || !MarketingReturnLineage.ACTION.equals(reply.path("action").textValue())
                         || !"marketing-agent".equals(reply.path("sourceAgent").textValue())) return Optional.<Receipt>empty();
                 String receipt = reply.path("messageId").textValue();
+                boolean current = rs.getLong(3) == pending.revision();
+                if (continuation != null) {
+                    if (!continuation.waitMessage().equals(receipt)
+                            || !continuation.dependency().equals(reply.at("/payload/dependencyId").textValue())) return Optional.empty();
+                    return completed(jdbc, mapper, pending, continuation, current);
+                }
+                if (!"DRAFT_RETURNED".equals(reply.at("/payload/code").textValue())) return Optional.empty();
                 return receipt == null || !receipt.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-                        ? Optional.empty() : Optional.of(new Receipt(receipt, rs.getLong(3) == pending.revision()));
+                        ? Optional.empty() : Optional.of(new Receipt(receipt, current));
             } catch (JsonProcessingException malformed) {
                 return Optional.<Receipt>empty();
             }
         }, pending.content(), pending.revision(), pending.contentHash(), who.rootMessage(), Long.parseLong(who.actor()),
                 who.run(), who.run(), MarketingReturnLineage.ACTION, pending.decision(), pending.decision(),
                 pending.approval(), pending.requestHash());
+    }
+
+    private static Optional<Receipt> completed(JdbcTemplate jdbc, ObjectMapper mapper, MarketingReturnLineage.Pending pending,
+            MarketingReturnLineage.ApprovalContinuation link, boolean current) {
+        var who = pending.origin();
+        return jdbc.query("""
+                SELECT a.details_json,r.result_json,p.approved_at
+                FROM marketing_workflow_draft_audit a
+                JOIN marketing_workflow_draft_receipt r ON r.task_id=a.task_id AND r.request_message_id=a.request_message_id
+                JOIN marketing_workflow_draft_approval p ON p.task_id=a.task_id AND p.owner_user_id=a.owner_user_id
+                WHERE a.task_id=? AND a.owner_user_id=? AND a.event_kind='APPROVAL_FINALIZED'
+                  AND a.request_message_id=? AND r.request_hash=?
+                  AND p.approval_id=? AND p.content_id=? AND p.revision_no=?
+                """, rs -> {
+            if (!rs.next()) return Optional.<Receipt>empty();
+            try {
+                var scope = mapper.readTree(rs.getString(1));
+                var result = mapper.readTree(rs.getString(2));
+                var ref = result.at("/payload/draft/ref");
+                String id = result.path("messageId").textValue();
+                // 同一通过必须同时命中正式通过行和确切续办回执；WAITING_DOMAIN 不代表已经通过。
+                if (!positiveEquals(scope.path("company"), who.company()) || !positiveEquals(scope.path("department"), who.department())
+                        || !pending.decision().equals(scope.path("decisionId").textValue())
+                        || !pending.approval().equals(scope.path("approvalId").textValue())
+                        || !link.waitMessage().equals(scope.path("waitMessage").textValue())
+                        || !link.dependency().equals(scope.path("dependency").textValue())
+                        || !link.observation().equals(scope.path("observation").textValue())
+                        || !"SUCCEEDED".equals(result.path("status").textValue())
+                        || !"marketing-agent".equals(result.path("sourceAgent").textValue())
+                        || !MarketingReturnLineage.ACTION.equals(result.path("action").textValue())
+                        || !who.run().equals(result.path("workflowId").textValue())
+                        || !link.message().equals(result.path("inReplyTo").textValue())
+                        || !pending.approval().equals(result.at("/payload/approvalId").textValue())
+                        || !pending.content().equals(ref.path("contentId").textValue())
+                        || !positiveEquals(ref.path("revision"), pending.revision())
+                        || !pending.contentHash().equals(ref.path("contentHash").textValue())
+                        || !rs.getTimestamp(3).toInstant().equals(java.time.Instant.parse(result.at("/payload/approvedAt").asText()))
+                        || id == null || !id.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) return Optional.<Receipt>empty();
+                return Optional.of(new Receipt(id, current));
+            } catch (JsonProcessingException | java.time.DateTimeException malformed) {
+                return Optional.<Receipt>empty();
+            }
+        }, who.rootMessage(), Long.parseLong(who.actor()), link.message(), link.hash(), pending.approval(),
+                pending.content(), pending.revision());
     }
 
     private static boolean positiveEquals(JsonNode value, long expected) {

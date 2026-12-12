@@ -93,8 +93,11 @@ final class MarketingHandoffRecoveryInventory {
                 return new Pending(candidate.origin().run(), candidate.origin().request(), state);
             }), observed.returns().stream().map(candidate -> {
                 var receipt = MarketingReturnLineageReader.read(jdbc, mapper, candidate).orElse(null);
-                var state = receipt == null ? State.NO_TRUSTED_RETURN_RECEIPT
-                        : receipt.currentRevision() ? State.RETURNED_AWAITING_AGENT : State.HISTORICAL_RETURN_NOT_CURRENT;
+                var state = candidate.completion() == null
+                        ? (receipt == null ? State.NO_TRUSTED_RETURN_RECEIPT
+                            : receipt.currentRevision() ? State.RETURNED_AWAITING_AGENT : State.HISTORICAL_RETURN_NOT_CURRENT)
+                        : (receipt == null ? State.NO_TRUSTED_APPROVAL_RECEIPT
+                            : receipt.currentRevision() ? State.APPROVED_AWAITING_AGENT : State.HISTORICAL_APPROVAL_NOT_CURRENT);
                 return new Pending(candidate.origin().run(), candidate.origin().request(), state);
             })).toList()));
         } catch (DataAccessException | TransactionException unavailable) {
@@ -125,7 +128,8 @@ final class MarketingHandoffRecoveryInventory {
 
     enum State {
         SAVED_AWAITING_AGENT, NO_TRUSTED_SAVED_REVISION, HISTORICAL_SAVE_NOT_CURRENT,
-        RETURNED_AWAITING_AGENT, NO_TRUSTED_RETURN_RECEIPT, HISTORICAL_RETURN_NOT_CURRENT
+        RETURNED_AWAITING_AGENT, NO_TRUSTED_RETURN_RECEIPT, HISTORICAL_RETURN_NOT_CURRENT,
+        APPROVED_AWAITING_AGENT, NO_TRUSTED_APPROVAL_RECEIPT, HISTORICAL_APPROVAL_NOT_CURRENT
     }
 
     enum Coverage { ORIGINAL_SCOPE_AND_OTHER_SOURCES_NOT_PROVEN_COMPLETE }

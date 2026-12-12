@@ -62,6 +62,18 @@ class MarketingRecoveryInventoryProofTest {
                         extended.response().candidates(), 0), extended.keyId(), extended.signature());
         assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.verifyResponse(original, stripped,
                 "agent", agent.getPublic(), now));
+        var completion = new MarketingReturnLineage.ApprovalContinuation("domain-final", "listing-wait", "dependency-1",
+                "listing-result", "c".repeat(64));
+        var approved = new MarketingReturnLineage.Pending(returned.origin(), returned.decision(), returned.waitMessage(),
+                returned.approval(), returned.requestHash(), returned.content(), returned.revision(), returned.contentHash(), completion);
+        var completed = MarketingRecoveryInventoryProof.response(original, List.of(row), List.of(approved), 0, now,
+                "agent", agent.getPrivate());
+        assertEquals(List.of(approved), MarketingRecoveryInventoryProof.verifyResponse(original, completed, "agent",
+                agent.getPublic(), now).returns());
+        var withoutCompletion = new MarketingRecoveryInventoryProof.ResponseProof(extended.response(),
+                completed.keyId(), completed.signature());
+        assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.verifyResponse(original, withoutCompletion,
+                "agent", agent.getPublic(), now));
         var alias = new MarketingReturnLineage.Pending(origin, returned.decision(), returned.waitMessage(), returned.approval(),
                 returned.requestHash(), returned.content(), returned.revision(), returned.contentHash());
         assertThrows(AuthzException.class, () -> MarketingRecoveryInventoryProof.response(original, List.of(row),

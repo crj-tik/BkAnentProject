@@ -309,3 +309,9 @@ Auth 目录与 Marketing 交接回归共 57 项通过、3 项依环境跳过；�
 复跑：生成同版 `HANDOFF_AUTH_TEST_CLASSPATH` 后，在隔离网络中设置 `BK_HANDOFF_SIGNED_TRADE_ENTRY_ONLY=1 BK_HANDOFF_SIGNED_TRADE_LOOPBACK_RPC=1`，运行 `scripts/verification/run-marketing-handoff-material-mysql.sh`；脚本同时要求跨进程标记及 MySQL 原行冷启对照。独立 Auth 试验 JVM 仅监听 IPv6 环回，不注册到服务发现；应用中的演习入口仍只限 JVM 内、默认关。此处不验证目标网关登录，也不授予正式接手、全量盘点或办结。
 
 考察点：冒用非营销服务声明不落登记；没有专项签收权、撤回接任人专项权限、其他人或者错稿均不能签收。同一原请求只回原收据，稿版改变不重签旧版；独立 MySQL 8.4.11 重启后保留唯一签收、原归属及原审核引用，未产生任何发布尝试。
+
+## 4.7 原审核通过回包丢失的只读核对（2026-12-12）
+
+普通在售稿用原 DECIDE、房源复核的确切续办、实际审核通过行和完整成功回执核对。待房源复核不是通过，错原请求、错组织或证据缺失亦不算通过；原稿升版后原回执只作历史。接任人撤岗后原盘点签名不能再用。读到已通过也不冒充 Agent 已完成，不自动重审、恢复、发布或办结。
+
+复跑 `BK_SIGNED_RECOVERY_INVENTORY_ONLY=1 bash scripts/verification/run-marketing-handoff-recovery-mysql.sh`。实际 Agent 协调器完成送审、审批决定及房源复核续办，实际 Marketing 落通过证据后只让 Agent 丢失最后回包；独立签名盘点显示已通过待核。隔离 MySQL 8.4.11 的 207 项受管清单完成；冷启前后原通过行及两个请求和域回执相同，Agent 仍未确认。房源观察来自合成夹具，不覆盖调价、其他分支、生产通道或全量办结。

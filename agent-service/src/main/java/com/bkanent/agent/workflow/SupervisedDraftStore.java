@@ -221,7 +221,30 @@ final class SupervisedDraftStore {
             // 原 DECIDE 有自己的请求键；共享的提交根只用于定位 Marketing 任务。
             var origin = new MarketingSaveLineage.Origin(actor, company, department, run, request,
                     state.root().path("messageId").textValue());
-            return java.util.Optional.of(MarketingReturnLineage.pending(origin, state.call().request(), state.draft().path("ref")));
+            var outbound = state.call().request();
+            if ("RESUME_DOMAIN".equals(outbound.path("kind").textValue())) {
+                // 通过决定还要等房源复核；从原请求自己的已确认交换定位原决定，不能拿最近一次审核代替。
+                var hops = jdbc.query("""
+                        SELECT request_json,result_json FROM agent_supervised_draft_exchange
+                        WHERE run_id=? AND request_id=? LIMIT 3
+                        """, (rs, n) -> List.of(decode(rs.getString(1), JsonNode.class), decode(rs.getString(2), JsonNode.class)),
+                        run, request);
+                var parents = hops.stream().filter(pair -> "RESUME_HUMAN".equals(pair.get(0).path("kind").textValue())
+                        && outbound.path("inReplyTo").equals(pair.get(1).path("messageId"))).toList();
+                if (hops.size() != 2 || parents.size() != 1) return java.util.Optional.empty();
+                var parent = parents.get(0);
+                var listing = hops.stream().filter(pair -> "listing-agent".equals(pair.get(0).path("targetAgent").textValue())
+                        && outbound.path("inReplyTo").equals(pair.get(0).path("causationId"))
+                        && outbound.at("/payload/dependencyId").equals(pair.get(0).path("idempotencyKey"))
+                        && pair.get(0).path("messageId").equals(pair.get(1).path("inReplyTo"))
+                        && "SUCCEEDED".equals(pair.get(1).path("status").textValue())
+                        && outbound.at("/payload/outcome/messageId").equals(pair.get(1).path("messageId"))
+                        && outbound.at("/payload/outcome/payload").equals(pair.get(1).path("payload"))).count();
+                if (listing != 1) return java.util.Optional.empty();
+                return java.util.Optional.of(MarketingReturnLineage.approval(origin, parent.get(0), state.draft().path("ref"),
+                        parent.get(1), outbound));
+            }
+            return java.util.Optional.of(MarketingReturnLineage.pending(origin, outbound, state.draft().path("ref")));
         } catch (IllegalArgumentException malformed) {
             return java.util.Optional.empty();
         }

@@ -120,6 +120,17 @@ public final class MarketingRecoveryInventoryProof {
                         .append('\n').append(row.contentHash());
             }
         }
+        // 旧退回的签名原字节不变；新的完成证据必须签齐续办、依赖及消息摘要，不能被删成旧格式。
+        var approvals = reply.returns().stream().filter(row -> row.completion() != null).toList();
+        if (!approvals.isEmpty()) {
+            raw.append("\napproval-continuations-v1\n").append(approvals.size());
+            for (var row : approvals) {
+                var end = row.completion();
+                raw.append('\n').append(row.origin().run()).append('\n').append(row.origin().request())
+                        .append('\n').append(end.message()).append('\n').append(end.waitMessage())
+                        .append('\n').append(end.dependency()).append('\n').append(end.observation()).append('\n').append(end.hash());
+            }
+        }
         return ascii(raw.toString());
     }
 

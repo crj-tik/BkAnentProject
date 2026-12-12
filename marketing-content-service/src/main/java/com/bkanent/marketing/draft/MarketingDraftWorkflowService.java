@@ -143,6 +143,19 @@ public class MarketingDraftWorkflowService {
         contracts.validateResponse(AGENT, action, VERSION, request, result);
         store.checkpoint(task, next.stage(), next.state(), result);
         store.receipt(task, messageId, hash, result);
+        if (task.stage() == Stage.REVIEW_SOURCE && MarketingReturnLineage.ACTION.equals(action)
+                && "APPROVE".equals(task.state().at("/reviewDecision/decision").textValue())
+                && "SUCCEEDED".equals(result.path("status").textValue()) && actor.hasOriginalOrganization()
+                && actor.run().equals(workflowId)) {
+            // 只为普通审核通过落确切完成点；改价、失败或旧回执不补写此证据。
+            var finalScope = mapper.createObjectNode().put("company", actor.company()).put("department", actor.department())
+                    .put("decisionId", task.state().at("/reviewDecision/decisionId").textValue())
+                    .put("approvalId", result.at("/payload/approvalId").textValue())
+                    .put("waitMessage", request.path("inReplyTo").textValue())
+                    .put("dependency", request.at("/payload/dependencyId").textValue())
+                    .put("observation", request.at("/payload/outcome/messageId").textValue());
+            audit(task, request, "APPROVAL_FINALIZED", null, null, null, finalScope, now);
+        }
         // 该证据与原受管任务、回执和稿版同事务写入。历史重放在此之前返回，不补记组织。
         if (SAVE.equals(action) && actor.hasOriginalOrganization() && actor.run().equals(workflowId)) {
             if (initial) store.recordSaveLineage(task, actor, request);
@@ -452,11 +465,13 @@ public class MarketingDraftWorkflowService {
         String decision = payload.path("decision").textValue();
         var details = mapper.createObjectNode();
         details.set("decision", payload);
-        if (task.stage() == Stage.REVIEW && MarketingReturnLineage.ACTION.equals(task.action()) && "RETURN_FOR_CHANGES".equals(decision)
+        if (task.stage() == Stage.REVIEW && MarketingReturnLineage.ACTION.equals(task.action())
+                && ("RETURN_FOR_CHANGES".equals(decision) || "APPROVE".equals(decision))
                 && actor.hasOriginalOrganization() && actor.run().equals(task.workflow())
                 && request.path("messageId").equals(payload.path("decisionId"))) {
             // 部门只取当前已验证的服务身份；跨组织续办不冒充原命令，历史决定不补写。
-            details.putObject("authenticatedReturnScope").put("company", actor.company()).put("department", actor.department())
+            details.putObject("APPROVE".equals(decision) ? "authenticatedApprovalScope" : "authenticatedReturnScope")
+                    .put("company", actor.company()).put("department", actor.department())
                     .put("waitMessage", request.path("inReplyTo").textValue()).put("contentHash", draft.hash());
         }
         audit(task, request, "HUMAN_DECISION", payload.path("approvalId").textValue(), payload.path("decisionId").textValue(),

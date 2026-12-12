@@ -9,23 +9,65 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.TreeMap;
 
-/** 普通在售稿退回的原请求证据，不附审核意见、正文、会话或任何可重放载荷。 */
+/** 普通在售稿审核决定的原请求证据，不附审核意见、正文、会话或任何可重放载荷。 */
 public final class MarketingReturnLineage {
     public static final String ACTION = "marketing.draft.submit";
 
     private MarketingReturnLineage() { }
 
     public record Pending(MarketingSaveLineage.Origin origin, String decision, String waitMessage, String approval,
-                          String requestHash, String content, long revision, String contentHash) {
+                          String requestHash, String content, long revision, String contentHash, ApprovalContinuation completion) {
+        public Pending(MarketingSaveLineage.Origin origin, String decision, String waitMessage, String approval,
+                       String requestHash, String content, long revision, String contentHash) {
+            this(origin, decision, waitMessage, approval, requestHash, content, revision, contentHash, null);
+        }
         public Pending {
             if (origin == null || !id(decision) || !id(waitMessage) || !id(approval) || !hash(requestHash)) {
                 throw new IllegalArgumentException("原审核命令证据不完整");
             }
             new MarketingSaveLineage.Saved(decision, decision, content, revision, contentHash);
+            if (completion != null && (completion.message().equals(decision) || completion.waitMessage().equals(waitMessage))) {
+                throw new IllegalArgumentException("复核续办不能复用原决定或待审回执");
+            }
+        }
+    }
+
+    public record ApprovalContinuation(String message, String waitMessage, String dependency, String observation, String hash) {
+        public ApprovalContinuation {
+            if (!id(message) || !id(waitMessage) || !id(dependency) || !id(observation) || !MarketingReturnLineage.hash(hash)) {
+                throw new IllegalArgumentException("原通过续办证据不完整");
+            }
         }
     }
 
     public static Pending pending(MarketingSaveLineage.Origin origin, JsonNode request, JsonNode draftRef) {
+        return pending(origin, request, draftRef, null);
+    }
+
+    public static Pending approval(MarketingSaveLineage.Origin origin, JsonNode decision, JsonNode draftRef,
+                                   JsonNode waiting, JsonNode resume) {
+        var message = waiting.path("messageId").textValue();
+        var dependency = waiting.at("/payload/dependencyId").textValue();
+        if (!"WAITING_DOMAIN".equals(waiting.path("status").textValue()) || !ACTION.equals(waiting.path("action").textValue())
+                || !"marketing-agent".equals(waiting.path("sourceAgent").textValue())
+                || !origin.run().equals(waiting.path("workflowId").textValue())
+                || !decision.path("messageId").equals(waiting.path("inReplyTo"))
+                || !"RESUME_DOMAIN".equals(resume.path("kind").textValue()) || !ACTION.equals(resume.path("action").textValue())
+                || !"supervisor".equals(resume.path("sourceAgent").textValue())
+                || !"marketing-agent".equals(resume.path("targetAgent").textValue())
+                || !origin.run().equals(resume.path("workflowId").textValue())
+                || message == null || !message.equals(resume.path("inReplyTo").textValue())
+                || !origin.rootMessage().equals(resume.at("/payload/agentTaskId").textValue())
+                || dependency == null || !dependency.equals(resume.at("/payload/dependencyId").textValue())
+                || !"SUCCEEDED".equals(resume.at("/payload/outcome/status").textValue())) {
+            throw new IllegalArgumentException("不是原审核通过的确切续办");
+        }
+        return pending(origin, decision, draftRef, new ApprovalContinuation(resume.path("messageId").textValue(), message,
+                dependency, resume.at("/payload/outcome/messageId").textValue(), requestHash(resume)));
+    }
+
+    private static Pending pending(MarketingSaveLineage.Origin origin, JsonNode request, JsonNode draftRef,
+                                   ApprovalContinuation completion) {
         var subject = request.at("/payload/subject");
         var decision = request.path("messageId").textValue();
         if (!"RESUME_HUMAN".equals(request.path("kind").textValue())
@@ -36,16 +78,16 @@ public final class MarketingReturnLineage {
                 || !origin.rootMessage().equals(request.at("/payload/agentTaskId").textValue())
                 || decision == null || !decision.equals(request.at("/payload/decisionId").textValue())
                 || !"marketing.review-draft".equals(request.at("/payload/humanAction").textValue())
-                || !"RETURN_FOR_CHANGES".equals(request.at("/payload/decision").textValue())
+                || !(completion == null ? "RETURN_FOR_CHANGES" : "APPROVE").equals(request.at("/payload/decision").textValue())
                 || !"marketing-draft".equals(subject.path("resourceType").textValue())
                 || !subject.path("resourceId").equals(draftRef.path("contentId"))
                 || !subject.path("revision").asText().equals(draftRef.path("revision").asText())
                 || !draftRef.path("revision").isIntegralNumber() || !draftRef.path("revision").canConvertToLong()) {
-            throw new IllegalArgumentException("不是确切原稿版的退回决定");
+            throw new IllegalArgumentException("不是确切原稿版的审核决定");
         }
         return new Pending(origin, decision, request.path("inReplyTo").textValue(),
                 request.at("/payload/approvalId").textValue(), requestHash(request), draftRef.path("contentId").textValue(),
-                draftRef.path("revision").longValue(), draftRef.path("contentHash").textValue());
+                draftRef.path("revision").longValue(), draftRef.path("contentHash").textValue(), completion);
     }
 
     /** 沿用营销受管回执的规范化摘要，旧签名回执不改写。 */

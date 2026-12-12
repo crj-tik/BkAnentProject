@@ -3760,7 +3760,7 @@
 
 **结论**：Agent 从原 DECIDE 的原组织、请求键和未完成调用取决定信封 ID、待审回包、审批 ID、原稿版及规范化摘要；不会将先前 SUBMIT 的请求键当作当前审核请求。Marketing 从实际写入的审核事件和受管回执独立核对相同字段及真实稿版，只有版本化服务验证出的相同公司、部门才可作此证据。回包丢失时可读为「已退回、Agent 待核」；稿件升版后原回执仅是历史。
 
-**根因**：一个运行内可多次提交与审核；共享运行号、猜测旧归属或重放旧客户端回执都不能证明是哪次请求写了什么。只读盘点检查原请求双向服务签名，不触发新决定、不复用审核、不自动回填或恢复，没有对外入口、签收或办结能力。范围仅为普通在售稿退回，未证审核通过、调价、其他路径与完整交接；兼容无退回扩展的原盘点签名字节。
+**根因**：一个运行内可多次提交与审核；共享运行号、猜测旧归属或重放旧客户端回执都不能证明是哪次请求写了什么。只读盘点检查原请求双向服务签名，不触发新决定、不复用审核、不自动回填或恢复，没有对外入口、签收或办结能力。退回不需要房源续办；普通审核通过的确切续办另见 LR-422。调价、其他路径与完整交接未证；兼容无退回扩展的原盘点签名字节。
 
 **位置**：`MarketingReturnLineage`、`SupervisedDraftStore#readPendingReturn`、`MarketingDraftWorkflowService#decide`、`MarketingReturnLineageReader`、LR-407/412/414、KI-385、营销 4.7。
 
@@ -3809,3 +3809,11 @@
 **根因**：普遍的 Auth RPC 调用权不是人员盘点权；查询回执不证明在岗，也不等于接手方签收。应用的 JVM 内演习不能代替目标环境验收；另用仅存在于测试源的 IPv6 环回提供方复用同一验签，验证实际跨 JVM 传递及受管写入。测试核验不允许退回标准流夹具，未启用服务发现、生产路由或全量办结。
 
 **位置**：`MarketingHandoffIdentityRpcConfiguration`、`MarketingHandoffIdentityAdmission`、`MarketingHandoffIdentityQueryTest`、`MarketingHandoffIdentityRehearsal`、LR-408/420、KI-386、营销 4.7。
+
+## LR-422 普通审核通过必须用原决定和确切复核回执同时对账
+
+**结论**：普通在售稿的 `APPROVE` 先返回待房源复核，不能据此认定已经通过。Agent 从原请求自身已收的两个环节关联原决定、房源结果和唯一待确认续办；签名盘点新增字段覆盖续办号、等待号、依赖、观察及确切请求摘要。Marketing 只在原审核及复核结束同组织、通过行和原续办成功回执可同时验证时标示「已通过、Agent 待核」。新版不沿用旧审批。老数据证据缺失不补猜。
+
+**根因**：批准意向和正式批准相隔一次房源复核，运行号、待复核回执或相同稿版均可能属于另一笔。兼容已有退回签名原字节，新增部分不能删掉或改成退回；不重发命令，不更改自身确认结果，不允许签收或办结。
+
+**位置**：`MarketingReturnLineage`、`MarketingRecoveryInventoryProof`、`SupervisedDraftStore`、`MarketingReturnLineageReader`、LR-415、KI-385、营销 4.7。

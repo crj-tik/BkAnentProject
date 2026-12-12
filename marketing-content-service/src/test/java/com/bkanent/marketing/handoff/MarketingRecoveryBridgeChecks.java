@@ -70,6 +70,8 @@ public final class MarketingRecoveryBridgeChecks {
                             MarketingHandoffRecoveryInventory.State.SAVED_AWAITING_AGENT),
                     new MarketingHandoffRecoveryInventory.Pending("handoff-save-no-result", "handoff-save-second",
                             MarketingHandoffRecoveryInventory.State.NO_TRUSTED_SAVED_REVISION),
+                    new MarketingHandoffRecoveryInventory.Pending("handoff-approve-bridge", "handoff-approve-original",
+                            MarketingHandoffRecoveryInventory.State.APPROVED_AWAITING_AGENT),
                     new MarketingHandoffRecoveryInventory.Pending("handoff-return-bridge", "handoff-return-original",
                             MarketingHandoffRecoveryInventory.State.RETURNED_AWAITING_AGENT));
             assertThat(result.sameScopeNotClassifiable()).isOne();
