@@ -150,6 +150,17 @@ run_sale_readonly_rollback() {
             <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-after-restore-write.log")
         printf 'PACKAGED_ROLLBACK_WRITABLE_DRAFT_NO_REPLAY_OK\n'
     fi
+    if [[ "$restore_mq_probe" == 1 ]]; then
+        # 回切本地生产者后，先证明原主题未补投，再接受新稿的单独明确确认。
+        sale_rollback_read "$w/restored-mq.json" --enqueue-restored
+        "${java_env[@]}" BK_SALE_MYSQL_READ_PW="$marketing_read_pw" "$java_bin" -cp "$cp" \
+            "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/restored-mq.json"
+        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/restored-mq.json" \
+            > "$logs/mq-after-restore-send.log" 2>&1
+        grep -Fx 'PACKAGED_ROLLBACK_MQ_TWO_EXACT_MESSAGES_OK' "$logs/mq-after-restore-send.log"
+        diff -u <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-before-rollback.log" | sed 's/ max=1 / max=2 /') \
+            <(grep '^MQ_COLD_SNAPSHOT .* offset=0 ' "$logs/mq-after-restore-send.log")
+    fi
     if [[ "$case_group_queue_loss" == 1 ]]; then
         for phase in before-rollback during-rollback candidate-readonly after-rollback; do
             [[ "$(grep -c '^MQ_COLD_SNAPSHOT ' "$logs/mq-$phase.log")" == 3 ]]

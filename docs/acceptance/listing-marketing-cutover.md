@@ -112,3 +112,16 @@ BK_CASE_DOUBLE_IMAGE_PROBE=1 BK_CASE_GROUP_QUEUE_LOSS_PROBE=1 \
 先从同案产生两条双图和一条单图真实入队。第一稿的两个原图已失权，第二稿同一图片只因独立撤权才入清单。先用实际网关读回两页。降至历史 Marketing 后，可只读各稿原修订；旧应用的双图清单入口不存在，旧渠道核对清单也不把这三条入队当作外发未知。历史 Agent 仍受 KI-376 限制，保留原账本读取，不补写权限。
 
 候选回切继续使用各自单库的 SELECT 账号，禁用投递与调度；再验原经办人的逐图和分页结果、跨账号拒绝。对比原版、历史版、候选 Agent 配历史 Marketing、候选回切四阶段：MySQL 原回执、逐图引用、授权和终审的有序摘要必须一致，三条 Broker 消息逐条比较原键、回执、位点和字节摘要。以 `PACKAGED_ROLLBACK_GROUP_LOSS_RESTORED_API_OK` 和 `PACKAGED_ROLLBACK_GROUP_HISTORY_AND_BROKER_UNCHANGED_OK` 为准。这个演练不证明目标环境回退、旧 Agent 可用或恢复写入安全。
+
+### 同房源回切后恢复首版 MQ 投递
+
+沿用同一套候选和校验过的历史制品，只在环回运行：
+
+```bash
+BK_SALE_ROLLBACK_RESTORE_MQ_PROBE=1 \
+  bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-rollback
+```
+
+准备用同房源、同过户事实的两份独立案例：一份已有入队回执；另一份有自己的冻结预览、两项用权和终审，但不确认。历史制品只读且不启生产者；候选回切后仅恢复本地独占主题的生产者，不启外部登录、外部投递或失权通知。第二稿切换前无投递，旧稿原号回旧回执、另号不补投；第二稿无本人明确确认或使用其他账号不放行，本人确认后恰好新增一条，原键、原位点和原消息摘要不变。由只读库复核两份终审与回执，重启后再查。以 `PACKAGED_ROLLBACK_MQ_OLD_REPLAY_AND_NEW_CONFIRM_OK`、`PACKAGED_ROLLBACK_MQ_TWO_EXACT_MESSAGES_OK` 及重启后的 `PACKAGED_ROLLBACK_MQ_TWO_EXACT_LEDGER_RECEIPTS_OK` 为判据。此演习不等于目标环境验收。
+
+2026-12-13：以 `106b1bf` 的七个候选制品、经散列核对的 `decd957` 历史制品、MySQL 8.4.11 和隔离 RocketMQ 5.3.1 实跑通过。原消息位点 0，回切后新确认位点 1，同号重放及新号重复均未增加消息；停应用重启 MySQL 后两条原样读回。实际外发仍关闭，未部署目标试点。

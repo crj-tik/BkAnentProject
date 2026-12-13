@@ -3921,3 +3921,11 @@
 **原因**：同一目标可以在旧图失权到期时换入包含相同图片 UUID 的新稿版。账号和图 UUID 相同不代表授权或展示版相同；用当前展示围栏和原尝试锁定核对，避免旧读快照覆盖新版。
 
 **位置**：`PublicationOnSiteDisplay#lockDisplay`、`PublicationRightsDispositionLedger#disposeDue`；并发回归 `PublicationOnSiteDisplayTest#replacementCommitsAfterWorkerReadsOldSnapshotWithoutHidingTheNewDisplay`。关联 KI-389、LR-223、OpenSpec 4.6。
+
+## LR-436 回切后恢复生产者不等于重放待办
+
+**结论**：回退阶段使用只读库和关闭生产者的历史制品。回切候选后，先以原键、原位点与消息字节核对旧回执；原号返回旧回执，另号不能重发。第二份独立稿必须有自己的冻结包、两项用权、终审及经办人显式确认，才产生下一条入队消息。
+
+**原因**：恢复私稿写入只证明数据库可写，既不能证明生产者可用，也不能证明切换时没有补投。旧、新键分别对照真实 Broker、API 回执及冷重启后的 MySQL，避免把其中一路当作另一条的证据。
+
+**位置**：`scripts/verification/packaged-sale-readonly-rollback.sh`、`MarketingMqRecoveryProbe`、`PackagedConvertedCaseRightsLedger`。关联 LR-197/416、KI-376/387/390、OpenSpec 5.2。

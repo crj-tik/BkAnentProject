@@ -1,4 +1,5 @@
 import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
 import org.apache.rocketmq.client.consumer.DefaultMQPullConsumer;
 import org.apache.rocketmq.client.consumer.PullStatus;
 import org.apache.rocketmq.client.exception.MQClientException;
@@ -45,6 +46,25 @@ class MarketingMqRecoveryProbe {
             var expected = packagedCase ? JSON.parseObject(Files.readString(Path.of(args[2]))) : null;
             var group = expected == null ? null : expected.getJSONObject("groupQueue");
             var independent = expected == null ? null : expected.getJSONObject("groupLossSecond");
+            var restored = expected == null ? null : expected.getJSONObject("restorePending");
+            if (restored != null && restored.getJSONObject("queueReceipt") != null) {
+                require(group == null && independent == null && from == 0 && to == 2,
+                        "回切演习必须只含原消息和新确认消息");
+                for (long offset = 0; offset < to; offset++) {
+                    var record = offset == 0 ? expected : restored;
+                    var item = readAt(consumer, queue, offset);
+                    var payload = JSON.parseObject(new String(item.getBody(), StandardCharsets.UTF_8));
+                    var ack = record.getJSONObject("queueReceipt");
+                    verifySingleCase(args[1], queue, offset, item, payload, record, ack);
+                    printSnapshot(args[1], queue, from, to, item, ack.getString("queueMessageKey"), ack.getString("receiptId"));
+                }
+                require(!expected.getJSONObject("queueReceipt").getString("queueMessageKey")
+                        .equals(restored.getJSONObject("queueReceipt").getString("queueMessageKey"))
+                        && consumer.maxOffset(queue) == to, "原新消息不能共用键或重复入队");
+                System.out.println("PACKAGED_ROLLBACK_MQ_TWO_EXACT_MESSAGES_OK");
+                System.out.println("PACKAGED_CASE_MQ_RECEIPT_READBACK_OK");
+                return;
+            }
             require(from == 0 && to == 1 + (group == null ? 0 : 1) + (independent == null ? 0 : 1),
                     "独占主题物理计数不符，可能漏发或重复");
             if (group != null) {
@@ -67,24 +87,7 @@ class MarketingMqRecoveryProbe {
                     && message.getQueueId() == queue.getQueueId() && consumer.maxOffset(queue) == to,
                     "原消息键、回执或队列定位不一致");
             if (packagedCase) {
-                var expectedAck = expected.getJSONObject("queueReceipt");
-                var caseRef = parsed.getJSONObject("caseRef");
-                // Broker 原键、业务回执、独立终审和冻结包须属于同一条消息。
-                require(expectedAck != null && key.equals(expectedAck.getString("queueMessageKey"))
-                    && receipt.equals(expectedAck.getString("receiptId")) && "CASE_PUBLICATION_REQUESTED".equals(message.getTags())
-                    && expected.getString("decision").equals(parsed.getString("approvalId"))
-                    && expected.getString("draftId").equals(caseRef.getString("draftId"))
-                    && expected.getString("packetId").equals(caseRef.getString("packetId"))
-                    && expected.getString("previewSha256").equals(caseRef.getString("previewSha256"))
-                    && expected.getLongValue("revision") == caseRef.getLongValue("revision"), "Broker 与终审或回执不一致");
-                var cleanImage = expected.getJSONObject("cleanImage");
-                if (cleanImage != null) {
-                    // 消息只引用最终干净图，不接受退回图或仅改修订号的冻结包。
-                    require(cleanImage.equals(parsed.getJSONObject("image")), "实际队列未引用独立复审后的图片");
-                }
-                require(parsed.keySet().equals(Set.of("schemaVersion", "type", "messageKey", "receiptId", "departmentId",
-                        "accountId", "bindingVersion", "approvalId", "snapshotHash", "caseRef", "image")),
-                        "不允许外部渠道凭据、客户资料或私有正文写入首版消息");
+                verifySingleCase(args[1], queue, singleOffset, message, parsed, expected, expected.getJSONObject("queueReceipt"));
                 System.out.println("PACKAGED_CASE_MQ_RECEIPT_READBACK_OK");
             }
             if (onsale) {
@@ -120,6 +123,31 @@ class MarketingMqRecoveryProbe {
         } finally {
             consumer.shutdown();
         }
+    }
+
+    private static void verifySingleCase(String topic, MessageQueue queue, long offset,
+                                         org.apache.rocketmq.common.message.MessageExt message,
+                                         JSONObject parsed, JSONObject expected, JSONObject ack) {
+        // Broker 原键、业务回执、独立终审和冻结包必须同时命中；回切后也按确切物理位置比对。
+        String key = parsed.getString("messageKey"), receipt = parsed.getString("receiptId");
+        var caseRef = parsed.getJSONObject("caseRef");
+        require(ack != null && "ENQUEUED".equals(ack.getString("status")) && !ack.getBooleanValue("externalPublished")
+                && key != null && key.matches(UUID_TEXT) && key.equals(message.getKeys())
+                && receipt != null && receipt.matches(UUID_TEXT)
+                && key.equals(ack.getString("queueMessageKey")) && receipt.equals(ack.getString("receiptId"))
+                && "CASE_PUBLICATION_REQUESTED".equals(message.getTags())
+                && "MARKETING_CASE_PUBLICATION_REQUESTED".equals(parsed.getString("type"))
+                && topic.equals(message.getTopic()) && message.getQueueOffset() == offset && message.getQueueId() == queue.getQueueId()
+                && expected.getString("decision").equals(parsed.getString("approvalId"))
+                && expected.getString("draftId").equals(caseRef.getString("draftId"))
+                && expected.getString("packetId").equals(caseRef.getString("packetId"))
+                && expected.getString("previewSha256").equals(caseRef.getString("previewSha256"))
+                && expected.getLongValue("revision") == caseRef.getLongValue("revision"), "Broker 与终审或回执不一致");
+        var cleanImage = expected.getJSONObject("cleanImage");
+        if (cleanImage != null) require(cleanImage.equals(parsed.getJSONObject("image")), "队列未引用独立复审的确切图");
+        require(parsed.keySet().equals(Set.of("schemaVersion", "type", "messageKey", "receiptId", "departmentId",
+                "accountId", "bindingVersion", "approvalId", "snapshotHash", "caseRef", "image")),
+                "首版消息不得包含外部渠道凭据、客户资料或私有正文");
     }
 
     private static void verifyGroup(DefaultMQPullConsumer consumer, MessageQueue queue, String topic, long from, long to,

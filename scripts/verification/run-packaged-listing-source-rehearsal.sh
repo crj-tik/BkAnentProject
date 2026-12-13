@@ -58,6 +58,12 @@ restore_write_probe="${BK_SALE_ROLLBACK_RESTORE_WRITE_PROBE:-0}"
 if [[ "$restore_write_probe" != 0 ]]; then
     [[ "$restore_write_probe" == 1 && "$mode" == --actual-sale-mq-mysql-rollback && "$case_double_image" == 0 ]] || exit 64
 fi
+restore_mq_probe="${BK_SALE_ROLLBACK_RESTORE_MQ_PROBE:-0}"
+if [[ "$restore_mq_probe" != 0 ]]; then
+    # 恢复生产者仅适用于单图专用隔离演习，不能叠加只恢复写入的探针。
+    [[ "$restore_mq_probe" == 1 && "$mode" == --actual-sale-mq-mysql-rollback && "$case_double_image" == 0
+        && "$restore_write_probe" == 0 ]] || exit 64
+fi
 if [[ "$mode" == --actual-sale-mq-mysql-rollback ]]; then
     rollback_api=true
     source "$p/packaged-sale-readonly-rollback.sh"
@@ -669,12 +675,14 @@ fi
 if [[ "$case_selection" == 1 ]]; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedCaseAppointmentLedger.java" "$listingdb" "$customerdb" "$w/selection-result.json" | tee -a "$logs/result.log"
 fi
+case_read_evidence="$w/case-result.json"
+if [[ "$restore_mq_probe" == 1 ]]; then case_read_evidence="$w/restored-mq.json"; fi
 if [[ "$mode" != --source-only ]]; then
-    "${ledger_java[@]}" -cp "$cp" "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$w/case-result.json" \
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$case_read_evidence" \
         "${restore_write_evidence[@]}" | tee -a "$logs/result.log"
 fi
 if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
-    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$w/case-result.json" > "$logs/mq-readback.log" 2>&1
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$case_read_evidence" > "$logs/mq-readback.log" 2>&1
     grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
     if [[ "$case_double_image" == 1 ]]; then
         grep -Fx 'PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"

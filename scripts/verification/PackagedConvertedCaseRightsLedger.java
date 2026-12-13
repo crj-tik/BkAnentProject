@@ -12,9 +12,11 @@ class PackagedConvertedCaseRightsLedger {
                 args[0].startsWith("jdbc:mysql:") ? "bk_sale_reader" : "sa",
                 args[0].startsWith("jdbc:mysql:") ? System.getenv("BK_SALE_MYSQL_READ_PW") : "")) {
             db.setReadOnly(true);
-            exact(db, 1, "SELECT COUNT(*) FROM marketing_case_body_right");
-            exact(db, 1, "SELECT COUNT(*) FROM marketing_publication_right");
-            exact(db, 1, "SELECT COUNT(*) FROM marketing_case_final_approval");
+            var pending = expected.path("restorePending");
+            int singleCount = pending.isObject() ? 2 : 1;
+            exact(db, singleCount, "SELECT COUNT(*) FROM marketing_case_body_right");
+            exact(db, singleCount, "SELECT COUNT(*) FROM marketing_publication_right");
+            exact(db, singleCount, "SELECT COUNT(*) FROM marketing_case_final_approval");
             // 从原稿及真实过户版本串到冻结包、正文/图片用权和终审，不把各自独立的成功拼接。
             exact(db, 1, """
                     SELECT COUNT(*) FROM marketing_case_final_approval f
@@ -281,17 +283,31 @@ class PackagedConvertedCaseRightsLedger {
                 System.out.println("PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_NATIVE_OK");
             }
             var queue = expected.path("queueReceipt");
-            exact(db, (queue.isObject() ? 1 : 0) + (groupQueue.isObject() ? 1 : 0) + (independent.isObject() ? 1 : 0),
-                    "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
-            if (queue.isObject()) {
+            var restoredQueue = pending.path("queueReceipt");
+            exact(db, (queue.isObject() ? 1 : 0) + (groupQueue.isObject() ? 1 : 0) + (independent.isObject() ? 1 : 0)
+                            + (restoredQueue.isObject() ? 1 : 0), "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
+            if (queue.isObject()) verifySingleQueue(db, expected);
+            if (pending.isObject()) {
+                // 同一房源的另一份稿有自己确切的正文用权、图片用权和终审。
                 exact(db, 1, """
-                        SELECT COUNT(*) FROM marketing_publication_delivery_attempt a
-                        JOIN marketing_case_final_approval f ON f.decision_id=a.plan_id
-                        WHERE a.attempt_id=? AND a.receipt_id=? AND a.status='ENQUEUED'
-                          AND a.platform='PUBLICATION_MQ' AND a.external_id IS NULL
-                          AND a.content_id=f.draft_id AND a.content_revision=f.revision AND f.decision_id=?
-                        """, queue.path("queueMessageKey").asText(), queue.path("receiptId").asText(),
-                        expected.path("decision").asText());
+                        SELECT COUNT(*) FROM marketing_case_final_approval f
+                        JOIN marketing_case_body_right b ON b.right_id=f.body_right_id
+                        JOIN marketing_publication_right i ON i.right_id=f.image_right_id
+                        JOIN marketing_trade_draft_revision r ON r.draft_id=f.draft_id AND r.revision=f.revision
+                        WHERE f.decision_id=? AND f.draft_id=? AND f.packet_id=? AND f.preview_hash=? AND f.revision=?
+                          AND b.right_id=? AND i.right_id=? AND b.draft_id=f.draft_id AND i.content_id=f.draft_id
+                          AND b.revision=f.revision AND i.content_revision=f.revision AND i.content_hash=f.frozen_hash
+                          AND r.source_id=? AND r.basis_ref=? AND r.basis_ref=f.basis_ref
+                          AND f.owner_user_id=103 AND f.reviewer_user_id=108 AND f.account_id=7 AND f.binding_version=1
+                        """, pending.path("decision").asText(), pending.path("draftId").asText(), pending.path("packetId").asText(),
+                        pending.path("previewSha256").asText(), pending.path("revision").asLong(), pending.path("body").asText(),
+                        pending.path("image").asText(), expected.path("listingId").asText(), expected.path("caseBasis").asText());
+                exact(db, restoredQueue.isObject() ? 1 : 0,
+                        "SELECT COUNT(*) FROM marketing_publication_delivery_attempt WHERE content_id=?", pending.path("draftId").asText());
+                if (restoredQueue.isObject()) {
+                    verifySingleQueue(db, pending);
+                    System.out.println("PACKAGED_ROLLBACK_MQ_TWO_EXACT_LEDGER_RECEIPTS_OK");
+                }
             }
             if (args.length == 3) {
                 var restored = new ObjectMapper().readTree(Path.of(args[2]).toFile());
@@ -302,6 +318,18 @@ class PackagedConvertedCaseRightsLedger {
             if (expected.path("privateImports").isObject()) verifyPrivateImports(db, expected.path("privateImports"));
         }
         System.out.println("PACKAGED_CONVERTED_CASE_RIGHTS_LEDGER_OK");
+    }
+
+    private static void verifySingleQueue(Connection db, JsonNode expected) throws Exception {
+        var receipt = expected.path("queueReceipt");
+        exact(db, 1, """
+                SELECT COUNT(*) FROM marketing_publication_delivery_attempt a
+                JOIN marketing_case_final_approval f ON f.decision_id=a.plan_id
+                WHERE a.attempt_id=? AND a.receipt_id=? AND a.status='ENQUEUED'
+                  AND a.platform='PUBLICATION_MQ' AND a.external_id IS NULL
+                  AND a.content_id=f.draft_id AND a.content_revision=f.revision AND f.decision_id=?
+                """, receipt.path("queueMessageKey").asText(), receipt.path("receiptId").asText(),
+                expected.path("decision").asText());
     }
 
     private static void verifyRestoredDraft(Connection db, JsonNode original, JsonNode restored) throws Exception {

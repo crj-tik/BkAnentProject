@@ -17,7 +17,7 @@ gateway, listing, customer_rpc = map(int, sys.argv[1:4])
 marketing = int(sys.argv[5])
 live_sale = len(sys.argv) > 9
 cold_api = sys.argv[-1] == "--replay-cold"
-rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-baseline", "--read-candidate-readonly", "--read-restored", "--write-restored") else None
+rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-baseline", "--read-candidate-readonly", "--read-restored", "--write-restored", "--enqueue-restored") else None
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -142,6 +142,34 @@ if rollback_phase:
             request("GET", page, token=login("pilot-case-rights"), expected=403)
             print("PACKAGED_ROLLBACK_GROUP_LOSS_CURRENT_API_OK" if rollback_phase == "--read-current"
                   else "PACKAGED_ROLLBACK_GROUP_LOSS_RESTORED_API_OK", flush=True)
+
+    if rollback_phase == "--enqueue-restored":
+        assert os.getenv("BK_SALE_ROLLBACK_RESTORE_MQ_PROBE") == "1"
+        enqueue = "/marketing/publication/channels/7/trade-cases/enqueue"
+        old = publication["queueCommand"]
+        request("POST", enqueue, old, foreign, 403)
+        assert request("POST", enqueue, old, owner) == publication["queueReceipt"]
+        request("POST", enqueue, {**old, "requestId": "rollback-mq-old-duplicate"}, owner, 409)
+        pending = publication["restorePending"]
+        assert pending["draftId"] != publication["draftId"]
+        command = {"expectedBindingVersion": 1, "target": {k: pending[k] for k in
+                   ("draftId", "packetId", "revision", "previewSha256")}, "requestId": "rollback-mq-fresh-confirm",
+                   "decisionId": pending["decision"]}
+        request("POST", enqueue, command, owner, 400)
+        command["confirmFirstSend"] = True
+        request("POST", enqueue, command, foreign, 403)
+        ack = request("POST", enqueue, command, owner)
+        assert ack["status"] == "ENQUEUED" and ack["externalPublished"] is False
+        assert ack["queueMessageKey"] != publication["queueReceipt"]["queueMessageKey"]
+        assert ack["receiptId"] != publication["queueReceipt"]["receiptId"]
+        assert request("POST", enqueue, command, owner) == ack
+        request("POST", enqueue, {**command, "requestId": "rollback-mq-fresh-duplicate"}, owner, 409)
+        assert request("GET", draft_path, token=owner) == trade
+        assert request("POST", enqueue, old, owner) == publication["queueReceipt"]
+        pending["queueReceipt"] = ack
+        pathlib.Path(sys.argv[-2]).write_text(json.dumps(publication), encoding="utf-8")
+        print("PACKAGED_ROLLBACK_MQ_OLD_REPLAY_AND_NEW_CONFIRM_OK", flush=True)
+        raise SystemExit(0)
 
     if rollback_phase == "--write-restored":
         original_head = request("GET", draft_path, token=owner)
@@ -1521,6 +1549,31 @@ if len(sys.argv) > 6:
             # 旧单图的真实 MQ 回执不具有双图记录；另一稿不应受撤权影响。
             request("GET", loss_path.replace(group_ack["queueMessageKey"], receipt["queueMessageKey"]),
                     token=owner, expected=404)
+    restore_pending = None
+    if os.getenv("BK_SALE_ROLLBACK_RESTORE_MQ_PROBE") == "1":
+        assert live_sale and not group_pending and not second_image and receipt is not None
+        # 另一份独立私稿需要自己的冻结包和两项授权；切换前只备齐，不确认、不投递。
+        freeze_command, shown = nominate_and_preview(image_id, image_hash, "rollback-mq", case_draft=draft)
+        packets_path = draft_path + "/" + draft["draftId"] + "/image-review-packets"
+        frozen = request("POST", packets_path, freeze_command, owner)
+        fresh_path = packets_path + "/" + frozen["packetId"]
+        fresh = {k: frozen[k] for k in ("draftId", "packetId", "revision", "previewSha256")}
+        assert preview(fresh_path + "/preview", image_hash) == (shown, fresh["previewSha256"])
+        request("POST", fresh_path + "/internal-confirmation", internal_confirmation("rollback-mq-deidentify", fresh), owner)
+        fresh_rights = {}
+        for part in ("body", "image"):
+            rights_command = {**body_command, "target": fresh, "requestId": "rollback-mq-right-" + part}
+            request("POST", rights_path + part, rights_command, owner, 403)
+            right = request("POST", rights_path + part, rights_command, rights)
+            assert right["status"] == "RIGHT_RECORDED" and right["publishable"] is False
+            fresh_rights[part] = right["rightId"]
+        fresh_final = request("POST", rights_path + "final", {**final_command,
+            "target": fresh, "requestId": "rollback-mq-final", "bodyRightId": fresh_rights["body"],
+            "imageRightId": fresh_rights["image"]}, rights)
+        assert fresh_final["status"] == "APPROVED_INTERNAL"
+        restore_pending = {**fresh, **fresh_rights, "decision": fresh_final["decisionId"],
+                           "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}}
+        print("PACKAGED_ROLLBACK_MQ_SECOND_CASE_APPROVED_NO_CONFIRM", flush=True)
     pathlib.Path(sys.argv[7]).write_text(json.dumps({**target, "body": body["rightId"], "image": image["rightId"],
         "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
@@ -1530,7 +1583,8 @@ if len(sys.argv) > 6:
         "groupPreviewHandoffs": group_preview_handoffs, "groupFinalApproval": group_final_approval,
         "groupQueue": group_queue, "groupReplacement": group_replacement, "groupQueueLoss": group_queue_loss, "groupLossSecond": group_loss_second,
         "groupQueueLossPage": group_queue_loss_page, "privateImports": imported_images, "queueReceipt": receipt,
-        "queueCommand": command if receipt is not None else None, "finalCommand": final_command}))
+        "queueCommand": command if receipt is not None else None, "finalCommand": final_command,
+        "restorePending": restore_pending}))
 
     if len(sys.argv) > 12:
         # 管理员撤权、伪造头拒绝和旧审核会话重放全部经过同一个真实 Gateway。
