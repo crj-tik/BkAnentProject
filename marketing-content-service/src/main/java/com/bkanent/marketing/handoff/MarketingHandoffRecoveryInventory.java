@@ -109,6 +109,17 @@ final class MarketingHandoffRecoveryInventory {
                 Coverage.ORIGINAL_SCOPE_AND_OTHER_SOURCES_NOT_PROVEN_COMPLETE);
     }
 
+    ClosureDiagnostic inspectClosure(long outgoing, Ref ref, RequestProof request, ResponseProof response) {
+        // 两个账源各验本次权限和当前归档。先核对本地签收，再验 Agent 短期回执，任一缺证不作零。
+        var receipts = new MarketingHandoffReceiptAudit(jdbc, clock).inspect(outgoing, ref);
+        var recovery = inspect(outgoing, ref, request, response);
+        // 恢复命令可能与营销稿有关，但两侧证据不是同一事务，也不能相加为全量待办。
+        return new ClosureDiagnostic(receipts, recovery, List.of(
+                ClosureGap.AGENT_LEGACY_ORIGINAL_SCOPE_UNPROVEN,
+                ClosureGap.OTHER_OPEN_WORK_SOURCES_UNPROVEN,
+                ClosureGap.SUCCESSOR_ACTION_AND_FORMAL_CLOSE_UNVERIFIED));
+    }
+
     private Scoped currentScope(long outgoing, Ref ref) {
         AuthzRequestScope.requireOperation(READ_RECOVERY_SCOPE);
         if (!"marketing-content-service".equals(AuthzRequestScope.requireCurrent().context().audience())) {
@@ -138,6 +149,19 @@ final class MarketingHandoffRecoveryInventory {
 
     record Result(List<Pending> certifiedOriginalCommands, int sameScopeNotClassifiable, long agentObservedEpochSecond,
                   Coverage coverage) { }
+
+    enum ClosureGap {
+        AGENT_LEGACY_ORIGINAL_SCOPE_UNPROVEN,
+        OTHER_OPEN_WORK_SOURCES_UNPROVEN,
+        SUCCESSOR_ACTION_AND_FORMAL_CLOSE_UNVERIFIED
+    }
+
+    record ClosureDiagnostic(MarketingHandoffReceiptAudit.Result localReceipts, Result agentRecovery,
+                             List<ClosureGap> gaps) {
+        ClosureDiagnostic {
+            gaps = List.copyOf(gaps);
+        }
+    }
 
     private record Scoped(Scope scope, long until) { }
 }

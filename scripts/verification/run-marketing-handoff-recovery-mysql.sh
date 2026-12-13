@@ -72,6 +72,7 @@ SQL
     grep -Fx HANDOFF_AGENT_EXACT_SAVE_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
     if [[ "${BK_SIGNED_RECOVERY_INVENTORY_ONLY:-0}" == 1 ]]; then
         grep -Fx HANDOFF_MARKETING_SIGNED_RECOVERY_INVENTORY_OK "$logs/native-marketing-save-lineage.log"
+        grep -Fx HANDOFF_CLOSURE_DIAGNOSTIC_SEPARATE_SOURCES_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_AGENT_ORIGINAL_SCOPE_RECOVERY_INVENTORY_OK "$logs/native-agent-save-lineage.log"
         grep -Fx HANDOFF_AGENT_EXACT_RETURN_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
         grep -Fx HANDOFF_AGENT_EXACT_APPROVAL_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"

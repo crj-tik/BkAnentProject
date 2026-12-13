@@ -1,6 +1,8 @@
 package com.bkanent.marketing.handoff;
 
 import static com.bkanent.common.authz.MarketingHandoffOperations.ASSIGN;
+import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT;
+import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT;
 import static com.bkanent.common.authz.MarketingHandoffOperations.READ_RECOVERY_SCOPE;
 import static com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Kind.ASSIGNMENT;
 import static com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Kind.DUTY;
@@ -55,10 +57,11 @@ public final class MarketingRecoveryBridgeChecks {
         var agent = ServiceIdentityCrypto.decodePublicKey(Files.readString(await(bridge.resolve("agent-recovery-key"))));
         var service = new MarketingHandoffRecoveryInventory(db, json, clock, "bridge-marketing", marketer.getPublic(),
                 marketer.getPrivate(), "bridge-agent", agent);
+        var closureOps = List.of(ASSIGN, READ_RECOVERY_SCOPE, AUTHORIZE_PRIVATE_RECEIPT, AUTHORIZE_WORK_RECEIPT);
         MarketingHandoffJointArchive.Ref ref;
         MarketingRecoveryInventoryProof.RequestProof request;
         MarketingRecoveryInventoryProof.ResponseProof reply;
-        try (var ignored = signed(auth, 8, List.of(ASSIGN, READ_RECOVERY_SCOPE))) {
+        try (var ignored = signed(auth, 8, closureOps)) {
             ref = new MarketingHandoffJointArchive(db, clock).capture(41).ref();
             request = service.begin(41, ref);
             write(bridge.resolve("recovery-request.json"), json.writeValueAsString(request));
@@ -79,12 +82,27 @@ public final class MarketingRecoveryBridgeChecks {
             assertThat(result.sameScopeNotClassifiable()).isOne();
             assertThat(result.coverage()).isEqualTo(
                     MarketingHandoffRecoveryInventory.Coverage.ORIGINAL_SCOPE_AND_OTHER_SOURCES_NOT_PROVEN_COMPLETE);
-            assertThatThrownBy(() -> service.inspect(41, ref, service.begin(41, ref), reply)).isInstanceOf(AuthzException.class);
+            var closure = service.inspectClosure(41, ref, request, reply);
+            assertThat(closure.localReceipts().closureBlocker())
+                    .isEqualTo(MarketingHandoffIntegrity.Review.INCOMPLETE_INVENTORY);
+            assertThat(closure.agentRecovery()).isEqualTo(result);
+            assertThat(closure.gaps()).containsExactlyInAnyOrder(MarketingHandoffRecoveryInventory.ClosureGap.values());
+            assertThatThrownBy(() -> service.inspectClosure(41, ref, service.begin(41, ref), reply))
+                    .isInstanceOf(AuthzException.class);
+            assertThat(assertThrows(AuthzException.class, () -> service.inspectClosure(41, ref, request, null)).code())
+                    .isEqualTo(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             assertThat(assertThrows(AuthzException.class, () -> service.inspect(41, ref, request, null)).code())
                     .isEqualTo(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
-        try (var ignored = signed(auth, 9, List.of(ASSIGN, READ_RECOVERY_SCOPE))) {
-            assertThatThrownBy(() -> service.inspect(41, ref, request, reply)).isInstanceOf(AuthzException.class);
+        try (var ignored = signed(auth, 9, closureOps)) {
+            assertThatThrownBy(() -> service.inspectClosure(41, ref, request, reply)).isInstanceOf(AuthzException.class);
+        }
+        for (var missing : List.of(READ_RECOVERY_SCOPE, AUTHORIZE_PRIVATE_RECEIPT, AUTHORIZE_WORK_RECEIPT)) {
+            try (var ignored = signed(auth, 8, closureOps.stream().filter(op -> !op.equals(missing)).toList())) {
+                assertThat(assertThrows(AuthzException.class,
+                        () -> service.inspectClosure(41, ref, request, reply)).code())
+                        .isEqualTo(AuthzErrorCode.PERMISSION_DENIED);
+            }
         }
         try (var ignored = signed(auth, 8, List.of(ASSIGN))) {
             assertThat(assertThrows(AuthzException.class, () -> service.begin(41, ref)).code())
@@ -94,10 +112,11 @@ public final class MarketingRecoveryBridgeChecks {
         var duty = MarketingHandoffEvidenceLedger.canonicalKey(DUTY, 11, 42);
         var old = station.latest(duty).orElseThrow();
         station.revoke(duty, old.version(), old.subject(), 99, "isolated-recovery-duty-revoked");
-        try (var ignored = signed(auth, 8, List.of(ASSIGN, READ_RECOVERY_SCOPE))) {
-            assertThatThrownBy(() -> service.inspect(41, ref, request, reply)).isInstanceOf(AuthzException.class);
+        try (var ignored = signed(auth, 8, closureOps)) {
+            assertThatThrownBy(() -> service.inspectClosure(41, ref, request, reply)).isInstanceOf(AuthzException.class);
         }
         System.out.println("HANDOFF_MARKETING_SIGNED_RECOVERY_INVENTORY_OK");
+        System.out.println("HANDOFF_CLOSURE_DIAGNOSTIC_SEPARATE_SOURCES_OK");
     }
 
     private static Path await(Path file) throws Exception {
