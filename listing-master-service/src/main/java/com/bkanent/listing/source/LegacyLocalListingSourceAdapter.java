@@ -3,6 +3,7 @@ package com.bkanent.listing.source;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.listing.ListingBusinessSearchRequest;
+import com.bkanent.common.listing.ListingCompletedTransferBasis;
 import com.bkanent.common.listing.ListingMarketingCandidatePage;
 import com.bkanent.common.listing.ListingMarketingCandidateCheckInput;
 import com.bkanent.common.listing.ListingDataMode;
@@ -160,13 +161,15 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
     private static ListingMarketingCandidatePage.Item toTradeCandidate(boolean completed, ListingMapper.TradeCandidate row) {
         String use = completed ? "COMPLETED_CASE" : "SHOWCASE";
         String status = completed ? "SOLD" : "ON_SALE";
-        String prefix = completed ? "transfer-completion:" : "signing-approval:";
         String version = "listing-v" + row.listingVersion();
-        String digest = AuthzCanonicalHash.bodyHash(String.join("\n", "listing-marketing-trade-candidate:v1",
-                SOURCE, String.valueOf(row.listingId()), version, use, row.basisId(),
-                String.valueOf(row.observedMs())).getBytes(StandardCharsets.UTF_8));
+        // 只复用已获准本域查询的原完成依据；交接合同不能反向取得个人房源读取权限。
+        String basis = completed ? ListingCompletedTransferBasis.of(row.listingId(), row.listingVersion(),
+                row.basisId(), row.observedMs())
+                : "signing-approval:" + AuthzCanonicalHash.bodyHash(String.join("\n", "listing-marketing-trade-candidate:v1",
+                        SOURCE, String.valueOf(row.listingId()), version, use, row.basisId(),
+                        String.valueOf(row.observedMs())).getBytes(StandardCharsets.UTF_8));
         return new ListingMarketingCandidatePage.Item(new ListingRef(SOURCE, String.valueOf(row.listingId())),
-                status, use, version, Instant.ofEpochMilli(row.observedMs()).toString(), prefix + digest, row.actualListingStatus());
+                status, use, version, Instant.ofEpochMilli(row.observedMs()).toString(), basis, row.actualListingStatus());
     }
 
     record TradeCandidatePage(List<ListingMarketingCandidatePage.Item> items, String nextCursor) { }

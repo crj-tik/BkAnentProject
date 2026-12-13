@@ -3945,3 +3945,11 @@
 **原因**：草稿、当前审核和历史决定是三个事实。用确切稿版与审核号隔离它们，可以恢复旧操作回执而不回拨新待办。新版审核只批准新版，不给发布资格或生成消息。
 
 **位置**：`SupervisedDraftCoordinator#receiptView`、`MarketingDraftWorkflowService`、`packaged_marketing_draft_resubmit.py`。关联 LR-238/437、KI-392、OpenSpec 3.1。
+
+## LR-439 成交交接证明和日常本人房源读取分离
+
+**结论**：交接使用独立的 Listing 签名域，绑定本次随机查询标识、交接登记及在岗版本、联合归档版本及摘要、公司部门与两人、原稿版和终审、原账号绑定、确切房源版本和过户完成摘要。最长五秒且不能超过本次已验交接范围的更早截止。
+
+**原因**：原作者的可读委托和曾经的终审并不能证明接任人本次有权交接。日常候选沿用相同的已办结摘要字节以保持原稿可核，但不会用该摘要或签名格式发新权限。消费时必须从本次已核范围独立构造预期对象并配置 Listing 专用验签公钥，不能信回执自报的预期对象、期限或信任来源。
+
+**位置**：`ListingHandoffTransferReceipt`、`ListingCompletedTransferBasis`、`LegacyLocalListingSourceAdapter`。仅共享合同和消费验签，不注册签发器、服务调用或新的读取范围。后续接 Listing 权威现况与两侧信任前，成交待确认维持只读。关联 KI-386/393、OpenSpec 4.7。
