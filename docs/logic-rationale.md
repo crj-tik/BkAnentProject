@@ -3993,3 +3993,11 @@
 **根因**：历史收讫证明当时签过，不说明过户、权限或待发送状态现在仍有效。复核不再写回执、不触发 MQ、不授予处理权限，也不把单图证明用于双图或其他事项。
 
 **位置**：`MarketingHandoffReceiptAudit#inspectWithTransfer`、`MarketingHandoffJointArchive#recheckWaitingSingleForAudit`。不注册正式入口。关联 LR-443、KI-397、OpenSpec 4.7。
+
+## LR-445 双图待确认用完整终审键签收并复核
+
+**结论**：同一成交的双图终审保留 `mgd-` 前缀，和单图 UUID 共用 `CASE_WAIT`、与已投递的 `CASE_MQ` 隔离。按原终审、原稿版和指定在岗人绑定；本次过户证明不能在同套房的单图、双图之间互用。双图正文许可和两个有序图位都要有效；任一图失权或版次不符，签收及办结前复核均拒绝。
+
+**根因**：同套房和同一过户事实并不能证明是同一套图或同一份许可。去掉原终审前缀会丢失模式，历史双图核对也不代替当前过户证明。
+
+**位置**：`PublicationHandoffCaseLedger#waitingReceiptSubject/lockCurrentWaitingReceipt`、`MarketingHandoffReceiptAudit#inspectWithTransfer`，受管迁移 2200。仍为内部部分清单，无投递、代办或正式办结。关联 LR-443/444、KI-397、OpenSpec 4.7。

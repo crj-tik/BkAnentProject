@@ -177,11 +177,11 @@ final class MarketingHandoffJointArchive {
         });
     }
 
-    void recheckWaitingSingleForAudit(long outgoing, Ref ref, long receiver, String decision,
+    void recheckWaitingCaseForAudit(long outgoing, Ref ref, long receiver, String decision,
             MarketingHandoffTransferCheck.Verified transfer) {
         var sample = transferSample(outgoing, ref, receiver, decision);
-        // 双图或其他候选不借用单图签收；只读复核不拿签收事务的写锁。
-        if (PublicationHandoffCaseLedger.waitingSingleSubject(sample.item()).filter(decision::equals).isEmpty()) {
+        // 原终审事项必须是对应的单图或双图；只读复核不拿签收事务的写锁。
+        if (PublicationHandoffCaseLedger.waitingReceiptSubject(sample.item()).filter(decision::equals).isEmpty()) {
             throw conflict();
         }
         transfer.require(subject(ref, sample, transfer.nonce()), clock.instant());
@@ -316,13 +316,13 @@ final class MarketingHandoffJointArchive {
         return draft.pending() == null && ("UNSUBMITTED".equals(draft.state()) || "CHANGES_REQUESTED".equals(draft.state()));
     }
 
-    String verifyWaitingSingleCaseReceipt(Ref ref, EvidencePair pair, String decision, MarketingHandoffTransferCheck.Verified transfer) {
+    String verifyWaitingCaseReceipt(Ref ref, EvidencePair pair, String decision, MarketingHandoffTransferCheck.Verified transfer) {
         var head = latest(ref.assignment(), ref.department());
         if (head == null || !head.snapshot().ref().equals(ref) || !head.pair().equals(pair)) throw conflict();
         var snapshot = head.snapshot();
         var frozen = snapshot.payload().caseWork().stream().filter(row ->
-                PublicationHandoffCaseLedger.waitingSingleSubject(row).filter(decision::equals).isPresent()).toList();
-        if (frozen.size() != 1 || !PublicationHandoffCaseLedger.lockCurrentWaitingSingleReceipt(jdbc,
+                PublicationHandoffCaseLedger.waitingReceiptSubject(row).filter(decision::equals).isPresent()).toList();
+        if (frozen.size() != 1 || !PublicationHandoffCaseLedger.lockCurrentWaitingReceipt(jdbc,
                 pair.subject().outgoing(), ref.department(), frozen.get(0))) throw conflict();
         if (transfer != null) {
             // 签收前只做本地重核与验签；证明与此刻原稿、当前归档及指定人必须逐字段相同。

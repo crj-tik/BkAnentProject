@@ -663,6 +663,13 @@ class MarketingHandoffMaterialCutTest {
         // 合成只读凭据准确指向原稿、原确认和终审时点；即使完全相符也不是现在的过户核验。
         boolean transferChain = "1".equals(System.getenv("BK_HANDOFF_TRANSFER_CHAIN"));
         var basis = transferChain ? HandoffTransferListingFixture.BASIS : "transfer-completion:" + HASH;
+        boolean groupWait = "1".equals(System.getenv("BK_HANDOFF_GROUP_WAIT_RECEIPT"));
+        long groupListing = groupWait ? 1 : 2;
+        if (groupWait) {
+            // 单图与双图共用同一套过户事实，但稿件、图位和原终审不同，证明不可互借。
+            jdbc.update("UPDATE marketing_trade_draft SET source_id='1' WHERE draft_id=?", group);
+            jdbc.update("UPDATE marketing_trade_draft_revision SET source_id='1' WHERE draft_id=?", group);
+        }
         var prior = ref;
         jdbc.update("UPDATE marketing_trade_draft_revision SET basis_ref=?,listing_version='listing-v1' WHERE draft_id IN (?,?)",
                 basis, group, single);
@@ -676,7 +683,7 @@ class MarketingHandoffMaterialCutTest {
         ref = captureBeforeSend(archive);
         var groupTarget = new com.bkanent.marketing.draft.TradeCaseGroupRightSubject.Target(group, 1,
                 "mtg-" + new UUID(0, 923), NEW_HASH, "mgs-" + new UUID(0, 924), "mgc-" + new UUID(0, 925));
-        var groupSubject = new com.bkanent.marketing.draft.TradeCaseGroupRightSubject.Subject(HASH, List.of(), 2, "listing-v1", basis);
+        var groupSubject = new com.bkanent.marketing.draft.TradeCaseGroupRightSubject.Subject(HASH, List.of(), groupListing, "listing-v1", basis);
         var digest = com.bkanent.marketing.draft.TradeCaseGroupRightSubject.sourceHash(OWNER, groupTarget, groupSubject);
         jdbc.update("UPDATE marketing_trade_image_group_source_proof SET evidence_hash=? WHERE confirmation_id=?",
                 digest, groupTarget.confirmationId());
@@ -709,7 +716,7 @@ class MarketingHandoffMaterialCutTest {
             assertThat(second.subject().requestNonce()).isNotEqualTo(subject.requestNonce());
             var groupCheck = archive.prepareTransferCheck(OWNER, ref, RECEIVER, groupDecision);
             assertThat(groupCheck.subject().decisionId()).isEqualTo(groupDecision);
-            assertThat(groupCheck.subject().listingId()).isEqualTo(2);
+            assertThat(groupCheck.subject().listingId()).isEqualTo(groupListing);
 
             assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> archive.prepareTransferCheck(OWNER, prior, RECEIVER, singleDecision));
             var current = ref;
@@ -720,7 +727,7 @@ class MarketingHandoffMaterialCutTest {
             jdbc.update("UPDATE marketing_trade_draft SET source_id='1' WHERE draft_id=?", single);
         }
         var current = ref;
-        var signedCase = transferChain ? verifySignedTransferChain(archive, current, singleDecision, clock) : null;
+        var signedCase = transferChain ? verifySignedTransferChain(archive, current, singleDecision, groupWait ? groupDecision : null, clock) : null;
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.VERIFY_DUTY, 8L)) {
             assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> archive.prepareTransferCheck(OWNER, current, RECEIVER, singleDecision));
         }
@@ -753,7 +760,7 @@ class MarketingHandoffMaterialCutTest {
         assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> authorizeListingReceipt(new MarketingHandoffItemReceipt(jdbc, clock),
                 mqReceiptTarget(checked, MarketingHandoffItemReceipt.Kind.CASE_MQ, singleDecision, HASH), until, "not-case-attempt"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_work_receipt", Integer.class))
-                .isEqualTo(signedCase == null ? 0 : 1);
+                .isEqualTo(signedCase == null ? 0 : groupWait ? 2 : 1);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
         jdbc.update("UPDATE marketing_case_image_expiry SET expires_epoch=? WHERE right_id=?", now + 120, singleImageRight);
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
@@ -784,7 +791,7 @@ class MarketingHandoffMaterialCutTest {
     }
 
     private CaseWaitProbe verifySignedTransferChain(MarketingHandoffJointArchive archive, MarketingHandoffJointArchive.Ref ref,
-            String decision, Clock clock) throws Exception {
+            String decision, String groupDecision, Clock clock) throws Exception {
         var origin = new HandoffTransferListingFixture(nativeDb, OWNER);
         var marketingKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var listingKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
@@ -836,6 +843,10 @@ class MarketingHandoffMaterialCutTest {
         if (!"1".equals(System.getenv("BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY"))) return null;
         var signed = verifyCaseWaitReceipt(archive, ref, clock, straight, selection);
         verifyCaseWaitAudit(archive, ref, clock, straight, revokedDuringCall, selection, origin);
+        if (groupDecision != null) {
+            var group = new ListingHandoffTransferRequest.Selection(OWNER, RECEIVER, ref.assignment(), 8, ref.version(), groupDecision);
+            verifyGroupWaitReceiptAndAudit(archive, ref, clock, straight, selection, group, origin);
+        }
         return signed;
     }
 
@@ -913,6 +924,56 @@ class MarketingHandoffMaterialCutTest {
         assertThat(count("marketing_handoff_private_receipt")).isOne();
         assertThat(count("marketing_publication_delivery_attempt")).isZero();
         System.out.println(nativeDb ? "HANDOFF_CASE_WAIT_AUDIT_MYSQL_OK" : "HANDOFF_CASE_WAIT_AUDIT_H2_OK");
+    }
+
+    private void verifyGroupWaitReceiptAndAudit(MarketingHandoffJointArchive archive, MarketingHandoffJointArchive.Ref ref,
+            Clock clock, MarketingHandoffTransferCheck checker, ListingHandoffTransferRequest.Selection single,
+            ListingHandoffTransferRequest.Selection group, HandoffTransferListingFixture origin) throws Exception {
+        var service = new MarketingHandoffItemReceipt(jdbc, clock);
+        var target = mqReceiptTarget(privateCut(archive), MarketingHandoffItemReceipt.Kind.CASE_WAIT, group.decisionId(), null);
+        var intent = authorizeListingReceipt(service, target, clock.instant().plusSeconds(60), "case-wait-group-accept");
+        var audit = new MarketingHandoffReceiptAudit(jdbc, clock);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> inspectTransfer(audit, checker, group));
+        var singleProof = runTransferCheck(checker, single, MarketingHandoffStation.ASSIGN);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptCaseWait(service, intent, singleProof, RECEIVER, 8));
+        var groupProof = runTransferCheck(checker, group, MarketingHandoffStation.ASSIGN);
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptCaseWait(service, intent, groupProof, ADMIN, 8));
+        var receipt = acceptCaseWait(service, intent, groupProof, RECEIVER, 8);
+        var freshGroupProof = runTransferCheck(checker, group, MarketingHandoffStation.ASSIGN);
+        assertThat(acceptCaseWait(service, intent, freshGroupProof, RECEIVER, 8)).isEqualTo(receipt);
+        var otherKey = receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, intent.permit(), target, "group-different-key");
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptCaseWait(service, otherKey, freshGroupProof, RECEIVER, 8));
+
+        MarketingHandoffReceiptAudit.Result base;
+        try (var ignored = signedAudit(8)) {
+            base = audit.inspect(OWNER, ref);
+        }
+        assertThat(base.validReceipts()).isOne();
+        var expected = new MarketingHandoffReceiptAudit.Result(base.validReceipts() + 1, base.awaitingReceipt(),
+                base.invalidPermit(), base.uncoveredItems() - 1, INCOMPLETE_INVENTORY);
+        assertThat(inspectTransfer(audit, checker, group)).isEqualTo(expected);
+        for (int position : List.of(1, 2)) {
+            var live = runTransferCheck(checker, group, MarketingHandoffStation.ASSIGN);
+            assertThat(jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=?,revoked_by=? WHERE right_id=?",
+                    clock.instant().getEpochSecond(), ADMIN, groupRightId(position))).isOne();
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptCaseWait(service, intent, live, RECEIVER, 8));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> inspectTransfer(audit, checker, group));
+            assertThat(inspectTransfer(audit, checker, single)).isEqualTo(expected);
+            jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=NULL,revoked_by=NULL WHERE right_id=?",
+                    groupRightId(position));
+        }
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", UNUSED_ORIGINAL.toString());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> inspectTransfer(audit, checker, group));
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", UNUSED_ORIGINAL.toString());
+        origin.listingVersion(2);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> inspectTransfer(audit, checker, group));
+        origin.listingVersion(1);
+        assertThat(inspectTransfer(audit, checker, group)).isEqualTo(expected);
+        assertThat(jdbc.queryForList("SELECT receipt_ref FROM marketing_handoff_work_receipt WHERE work_ref=?", String.class,
+                group.decisionId())).containsExactly(receipt.ref().toString());
+        assertThat(count("marketing_handoff_work_receipt")).isEqualTo(2);
+        assertThat(count("marketing_publication_delivery_attempt")).isZero();
+        System.out.println(nativeDb ? "HANDOFF_GROUP_WAIT_RECEIPT_AUDIT_MYSQL_OK" : "HANDOFF_GROUP_WAIT_RECEIPT_AUDIT_H2_OK");
     }
 
     private MarketingHandoffReceiptAudit.Result inspectTransfer(MarketingHandoffReceiptAudit audit,

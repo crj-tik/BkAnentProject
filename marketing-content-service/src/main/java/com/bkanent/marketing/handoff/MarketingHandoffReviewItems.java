@@ -46,7 +46,7 @@ final class MarketingHandoffReviewItems {
 
     static String caseReference(com.bkanent.marketing.campaign.PublicationHandoffCaseLedger.Item row) {
         return row.attempt() == null
-                ? com.bkanent.marketing.campaign.PublicationHandoffCaseLedger.waitingSingleSubject(row)
+                ? com.bkanent.marketing.campaign.PublicationHandoffCaseLedger.waitingReceiptSubject(row)
                     .map(decision -> "CASE_WAIT:" + decision)
                     .orElse("CASE_MQ_PENDING:" + row.target().accountId() + ":" + row.target().contentId())
                 : "CASE_MQ:" + row.attempt().messageKey();

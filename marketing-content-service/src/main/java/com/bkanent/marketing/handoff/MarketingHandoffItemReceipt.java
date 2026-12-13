@@ -171,7 +171,7 @@ final class MarketingHandoffItemReceipt {
         // 使用真实最新指派、在岗、归档和作者图版，不信任外来可签集合或管理员角色标志。
         var actualDigest = target.kind() == Kind.PRIVATE_IMAGE
                 ? archive.verifyPrivateReceiptItem(cut, pair, UUID.fromString(target.subject()))
-                : target.kind() == Kind.CASE_WAIT ? archive.verifyWaitingSingleCaseReceipt(cut, pair, target.subject(), transfer)
+                : target.kind() == Kind.CASE_WAIT ? archive.verifyWaitingCaseReceipt(cut, pair, target.subject(), transfer)
                 : archive.verifyPendingReceiptItem(cut, pair, target.kind(), target.subject(), now());
         if (!target.itemDigest().equals(actualDigest)) throw conflict();
         var duty = evidence.latest(pair.duty().key()).orElseThrow(MarketingHandoffItemReceipt::denied);
@@ -271,7 +271,7 @@ final class MarketingHandoffItemReceipt {
         Target {
             if (cut == null || cut.assignment() == null || cut.department() < 1 || cut.version() < 1
                     || assignmentVersion < 1 || dutyVersion < 1 || receiver < 1 || kind == null || subject == null
-                    || !subject.matches((kind == Kind.TRADE_DRAFT ? "mtd-" : "") + UUID_RE
+                    || !subject.matches((kind == Kind.TRADE_DRAFT ? "mtd-" : kind == Kind.CASE_WAIT ? "(?:mgd-)?" : "") + UUID_RE
                         + (kind == Kind.QUEUE_LOSS ? ":[1-9]" : ""))
                     || itemDigest == null || !itemDigest.matches("[a-f0-9]{64}")) {
                 throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);

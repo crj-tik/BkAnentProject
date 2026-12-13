@@ -121,7 +121,7 @@ final class MarketingHandoffReceiptAudit {
         // 本次只覆盖已落库的原签收，不把未签许可、其他历史回执算作现行证据。
         if (rows.stream().noneMatch(row -> row.ref().equals("CASE_WAIT:" + selection.decisionId())
                 && row.receipt() != null)) throw conflict();
-        archive.recheckWaitingSingleForAudit(outgoing, ref, selection.receiver(), selection.decisionId(), transfer);
+        archive.recheckWaitingCaseForAudit(outgoing, ref, selection.receiver(), selection.decisionId(), transfer);
     }
 
     private List<Row> readLedger(Ref ref, String decision) {

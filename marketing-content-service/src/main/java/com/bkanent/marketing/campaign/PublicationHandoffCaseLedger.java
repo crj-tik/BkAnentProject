@@ -129,19 +129,20 @@ public final class PublicationHandoffCaseLedger {
         return items;
     }
 
-    public static java.util.Optional<String> waitingSingleSubject(Item item) {
+    public static java.util.Optional<String> waitingReceiptSubject(Item item) {
         if (item.state() != State.WAITING_RECHECK || item.attempt() != null || item.decisions().size() != 1
                 || item.transferSource() == null || !VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(item.target().platform())) {
             return java.util.Optional.empty();
         }
         var decision = item.decisions().get(0);
-        return decision.mode() == ImageMode.SINGLE
-                && decision.decisionId().matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+        // 保留终审原键的类型前缀，双图事项不会与同 UUID 的单图或 MQ 回执混用。
+        String prefix = decision.mode() == ImageMode.GROUP ? "mgd-" : "";
+        return decision.decisionId().matches(prefix + "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
                 ? java.util.Optional.of(decision.decisionId()) : java.util.Optional.empty();
     }
 
-    public static boolean lockCurrentWaitingSingleReceipt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
-        if (waitingSingleSubject(frozen).isEmpty()
+    public static boolean lockCurrentWaitingReceipt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
+        if (waitingReceiptSubject(frozen).isEmpty()
                 || !Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(
                         org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
                 || !org.springframework.transaction.support.TransactionSynchronizationManager.hasResource(jdbc.getDataSource())) return false;
