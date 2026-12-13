@@ -61,6 +61,12 @@ if [[ "$onsale_revoke_probe" != 0 ]]; then
 fi
 approval_recovery_probe="${BK_DRAFT_APPROVAL_RECOVERY_PROBE:-0}"
 draft_resubmit_probe="${BK_DRAFT_RETURN_RESUBMIT_PROBE:-0}"
+expiry_probe="${BK_DRAFT_APPROVAL_EXPIRY_PROBE:-0}"
+if [[ "$expiry_probe" != 0 ]]; then
+    [[ "$expiry_probe" == 1 && "$mode" == --actual-sale-mq-mysql-full && "$onsale_mq_probe" == 0 && "$same_house_mq_probe" == 0
+        && "$case_double_image" == 0 && "$appointment_probe" == 0 && "$case_findings" == 0
+        && "$case_alternatives" == 0 && "$case_private_import" == 0 && "$approval_recovery_probe" == 0 && "$draft_resubmit_probe" == 0 ]] || exit 64
+fi
 image_resubmit_probe="${BK_DRAFT_IMAGE_RESUBMIT_PROBE:-0}"
 if [[ "$image_resubmit_probe" != 0 ]]; then
     [[ "$image_resubmit_probe" == 1 && "$draft_resubmit_probe" == 1 ]] || exit 64
@@ -355,11 +361,24 @@ base=(--server.address=127.0.0.1 --spring.sql.init.mode=never
 boot(){
     local mod="$1" config="$2" envdb="$3" http="$4" rpc="$5"; shift 5
     local args=()
+    local loader="${h2[0]}"
+    if [[ "$config" == agent && "$expiry_probe" == 1 ]]; then
+        local initializer="com.bkanent.agent.workflow.PackagedDraftExpiryClock"
+        local compiled="$w/expiry-class"
+        mkdir -p "$compiled" "$w/expiry-agent-lib"
+        (cd "$w/expiry-agent-lib"; "$jar_bin" xf "$root/agent-service/target/agent-service-1.0.0-SNAPSHOT.jar" BOOT-INF/lib BOOT-INF/classes)
+        "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$w/expiry-agent-lib/BOOT-INF/classes:$w/expiry-agent-lib/BOOT-INF/lib/*" \
+            -d "$compiled" "$p/fixtures/PackagedDraftExpiryClock.java"
+        "$jar_bin" cf "$w/isolated-expiry-clock.jar" -C "$compiled" .
+        printf 'SYSTEM\n' > "$w/draft-approval-clock"
+        loader+=",$w/isolated-expiry-clock.jar"
+        args+=("-Dbk.rehearsal.draft.clock.file=$w/draft-approval-clock" "-Dloader.main=$initializer")
+    fi
     local defaults=(--spring.datasource.username=sa --spring.datasource.password=)
     # MySQL 配置只由本次临时实例生成，不允许沿用 H2 凭据或现有部署配置。
     if [[ -s "$w/$config-db.yaml" ]]; then defaults=(--spring.config.additional-location="file:$w/$config-db.yaml"); fi
     while [[ "${1:-}" == -D* ]]; do args+=("$1"); shift; done
-    register_packaged_app "$config" "${java_local[@]}" "${args[@]}" "-Dloader.path=${h2[0]}" \
+    register_packaged_app "$config" "${java_local[@]}" "${args[@]}" "-Dloader.path=$loader" \
       -cp "$root/$mod/target/$mod-1.0.0-SNAPSHOT.jar" org.springframework.boot.loader.launch.PropertiesLauncher \
       "${base[@]}" "${defaults[@]}" --spring.config.location="file:$w/$config.yml" --spring.application.name="$mod" \
       --server.port="$http" --dubbo.application.name="$mod" --dubbo.protocol.port="$rpc" --spring.datasource.url="$envdb" "$@"
@@ -618,6 +637,29 @@ if "$native_customer"; then case_args+=("$w/customer-result.json"); fi
 if "$native_auth"; then case_args+=("$w/auth-result.json" "$authport"); fi
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
 
+if [[ "$expiry_probe" == 1 ]]; then
+    grep -Fx 'PACKAGED_DRAFT_EXPIRY_COORDINATOR_CLOCK_ACTIVE' "$logs/agent.log"
+    grep -Fx 'PACKAGED_DRAFT_EXACT_EXPIRY_GATEWAY_CONTROL_UNCHANGED_OK' "$logs/result.log"
+    stop_packaged_apps
+    restart_sale_mysql >> "$logs/result.log"
+    # 只读核实两条原待办及准确期限都保留，旧操作没有落任何新的审核决定。
+    expiry_ledger="$(sale_mysql_root <<'SQL'
+START TRANSACTION READ ONLY;
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_workflow
+  WHERE run_id IN ('packaged-original-sale','packaged-approval-expiry-control') AND approval_id IS NOT NULL AND approval_expires_ms IS NOT NULL;
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command WHERE request_id='expired-decision';
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_audit WHERE event_kind='HUMAN_DECISION';
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval;
+SELECT COUNT(*) FROM bk_marketing.marketing_publication_delivery_attempt;
+COMMIT;
+SQL
+)"
+    [[ "$expiry_ledger" == $'2\n0\n0\n0\n0' ]]
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/expiry-cold-empty.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/expiry-cold-empty.log"
+    printf 'PACKAGED_DRAFT_EXACT_EXPIRY_TWO_ORIGINAL_ITEMS_ZERO_DECISIONS_COLD_OK\n' | tee -a "$logs/result.log"
+    exit 0
+fi
 if [[ "$draft_resubmit_probe" == 1 ]]; then
     grep -Fx 'PACKAGED_MANUAL_DRAFT_RETURN_RESUBMIT_CURRENT_ONLY_OK' "$logs/result.log"
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/draft-resubmit-empty.log" 2>&1

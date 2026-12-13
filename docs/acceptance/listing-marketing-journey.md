@@ -435,3 +435,15 @@ BK_DRAFT_RETURN_RESUBMIT_PROBE=1 BK_DRAFT_IMAGE_RESUBMIT_PROBE=1 \
 保存初稿、选图本身均不出待办；明确提交第一张图才冻结 v2、生成一个审核项，并从 HTTP 读取带标 PNG。退回留原理由，显式清除旧选择另存 v3；选第二张仍不出待办，明确重提才冻结 v4。旧请求可读回原决定但不能推进，旧审核按钮不能处理新稿。仅 v4 获内部批准，两次预览按原图版和实际响应摘要区分。
 
 停应用、重启隔离 MySQL 8.4，以只读账号确认同一房源两次送审、两个决定、各自冻结预览和仅 v4 获批。Broker 独占主题在业务结束和冷读后均为空。以 `PACKAGED_MANUAL_IMAGE_DRAFT_RETURN_AND_REPLACE_API_OK` 及 `PACKAGED_MANUAL_IMAGE_DRAFT_TWO_EXACT_PREVIEWS_COLD_OK` 为判据。无 MQ 发布、模型、交接、页面或目标环境验收。
+
+
+### 本人审核待办到期边界（1.3）
+
+```bash
+BK_DRAFT_APPROVAL_EXPIRY_PROBE=1 BK_REHEARSAL_HEALTH_SECONDS=150 \
+  bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full
+```
+
+实际 Gateway/Auth/Agent/Marketing 和隔离 MySQL。通过临时测试启动器替换 Supervisor 既有业务时钟，先正常创建两个不同的本人待办，再对照原始期限的前一毫秒与确切到期时点。不会改已存截止字段、账号、签名使用的时钟或应用制品。过期项新旧会话仍可读原稿和 `APPROVAL_EXPIRED`；列表和详情不再提供可操作项。原送审重放和原号恢复只回过期状态；旧决定按钮和恢复未接收的决定均不执行。另一项仍能读到完全相同的待办。
+
+停应用重启 MySQL，原两条待办记录仍在，旧决定未入账，零人工决定、零批准、零投递尝试；独占 Broker 主题仍为空。判据为 `PACKAGED_DRAFT_EXACT_EXPIRY_GATEWAY_CONTROL_UNCHANGED_OK` 与 `PACKAGED_DRAFT_EXACT_EXPIRY_TWO_ORIGINAL_ITEMS_ZERO_DECISIONS_COLD_OK`。演习只验证本人的真实 API 到期门禁；不接目标环境、不代替 Marketing 独立时钟、页面、SSE、正式代办或第三方渠道验收。
