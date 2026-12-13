@@ -72,6 +72,21 @@ class ListingHandoffTransferReceiptTest {
     }
 
     @Test
+    void groupApprovalKeepsItsExactDecisionIdentity() throws Exception {
+        var keys = keys();
+        var single = subject(nonce, 3, 4, 6, 9, 5, BASIS);
+        var group = new ListingHandoffTransferReceipt.Subject(single.requestNonce(), single.assignment(),
+                single.assignmentVersion(), single.dutyVersion(), single.archiveVersion(), single.archiveDigest(),
+                single.company(), single.department(), single.outgoing(), single.receiver(), single.draftId(),
+                single.draftRevision(), single.draftDigest(), "mgd-" + single.decisionId(), single.accountId(),
+                single.bindingVersion(), single.listingId(), single.listingVersion(), single.transferBasis());
+        var receipt = sign(group, keys, TIME + 4);
+        var trusted = Map.of(KEY_ID, keys.getPublic());
+        receipt.verify(group, ISSUED.plusSeconds(4), trusted, ISSUED);
+        assertRejected(AuthzErrorCode.PERMISSION_DENIED, () -> receipt.verify(single, ISSUED.plusSeconds(4), trusted, ISSUED));
+    }
+
+    @Test
     void exactTransferBasisDoesNotMatchOtherListingVersionOrCompletion() {
         assertNotEquals(BASIS, ListingCompletedTransferBasis.of(12, 5, COMPLETION, 5678));
         assertNotEquals(BASIS, ListingCompletedTransferBasis.of(11, 6, COMPLETION, 5678));

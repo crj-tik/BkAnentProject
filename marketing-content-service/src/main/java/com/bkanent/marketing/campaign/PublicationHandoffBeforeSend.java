@@ -52,6 +52,43 @@ public final class PublicationHandoffBeforeSend {
         return List.copyOf(items);
     }
 
+    public static boolean permitsTransferCheck(JdbcTemplate jdbc, long outgoing, long department,
+            long asOfMillis, PublicationHandoffCaseLedger.Item row) {
+        if (!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(
+                TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
+                || row.attempt() != null || row.state() != State.WAITING_RECHECK || row.decisions().size() != 1
+                || !VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(row.target().platform())) return false;
+        var decision = row.decisions().get(0);
+        // 只要原逻辑目标已有任意尝试，不按状态或单、双图入口挑选可重投的一条。
+        if (!Integer.valueOf(0).equals(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM marketing_publication_delivery_attempt
+                WHERE platform=? AND account_id=? AND content_id=?
+                """, Integer.class, row.target().platform(), row.target().accountId(), row.target().contentId()))) return false;
+        if (row.transferSource() == null || !activeBinding(jdbc, row.target(), department, decision.bindingVersion())
+                || !PublicationHandoffCaseLedger.hasExactFrozenDecisionImages(jdbc, decision)) return false;
+        // 原稿头与终审稿版必须仍指向同一 Listing；不能用换过来源的稿头申请核对。
+        if (!Integer.valueOf(1).equals(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM marketing_trade_draft
+                WHERE draft_id=? AND actor_user_id=? AND current_revision=?
+                  AND marketing_use='COMPLETED_CASE' AND source_system='legacy-local' AND source_id=?
+                """, Integer.class, row.target().contentId(), outgoing, decision.draftRevision(),
+                Long.toString(row.transferSource().listingId())))) return false;
+        if (decision.mode() == PublicationHandoffCaseLedger.ImageMode.SINGLE
+                && !Integer.valueOf(1).equals(jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM marketing_case_final_approval f
+                    JOIN marketing_trade_image_review_packet p ON p.packet_id=f.packet_id
+                        AND p.actor_user_id=f.owner_user_id AND p.draft_id=f.draft_id AND p.revision=f.revision
+                    JOIN marketing_trade_image_candidate i ON i.candidate_id=p.candidate_id
+                        AND i.actor_user_id=f.owner_user_id AND i.draft_id=f.draft_id AND i.revision=f.revision
+                    WHERE f.decision_id=? AND i.content_digest=? AND i.listing_version=? AND i.basis_ref=?
+                    """, Integer.class, decision.decisionId(), java.util.HexFormat.of().parseHex(decision.contentDigest()),
+                    "listing-v" + row.transferSource().listingVersion(), row.transferSource().basis()))) return false;
+        // 终审时点的双图旧证明只能支撑提出新核对，不能直接抵消现在的过户核验。
+        var authority = PublicationHandoffCaseAuthorityRead.inspect(jdbc, outgoing, row.target(), decision, asOfMillis);
+        return authority == CaseAuthority.REQUIRES_CURRENT_TRANSFER || authority == CaseAuthority.HISTORICAL_TRANSFER_ONLY;
+    }
+
     public static Optional<String> listingWaitingSubject(PublicationHandoffQueueLedger.Item item) {
         if (item.attempt() != null || item.state() != State.WAITING_RECHECK || item.plans().size() != 1
                 || !VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(item.target().platform())) return Optional.empty();

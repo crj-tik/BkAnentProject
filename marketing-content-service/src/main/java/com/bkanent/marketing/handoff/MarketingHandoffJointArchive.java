@@ -1,6 +1,9 @@
 package com.bkanent.marketing.handoff;
 
 import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzDeadlines;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.ListingHandoffTransferReceipt.Subject;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.marketing.campaign.PublicationHandoffBeforeSend;
@@ -48,6 +51,7 @@ final class MarketingHandoffJointArchive {
             WHERE assignment_ref=? AND department_id=?
             """;
     private final JdbcTemplate jdbc;
+    private final Clock clock;
     private final MarketingHandoffScope gate;
     private final MarketingHandoffOpenWorkCut current;
     private final ObjectMapper codec = new ObjectMapper().registerModule(new JavaTimeModule())
@@ -58,6 +62,7 @@ final class MarketingHandoffJointArchive {
 
     MarketingHandoffJointArchive(JdbcTemplate jdbc, Clock clock) {
         this.jdbc = jdbc;
+        this.clock = clock;
         gate = new MarketingHandoffScope(new MarketingHandoffEvidenceLedger(jdbc, clock));
         current = new MarketingHandoffOpenWorkCut(jdbc, clock);
         var transactions = new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource()));
@@ -139,6 +144,51 @@ final class MarketingHandoffJointArchive {
             if (!first.equals(fresh)) throw conflict();
             return fresh;
         });
+    }
+
+    TransferCheck prepareTransferCheck(long outgoing, Ref ref, long expectedReceiver, String decisionId) {
+        return guarded(() -> {
+            var ingress = AuthzRequestScope.requireCurrent();
+            var first = transferSample(outgoing, ref, expectedReceiver, decisionId);
+            var fresh = transferSample(outgoing, ref, expectedReceiver, decisionId);
+            // 重读排除归档、用权或占用的可见变更；核对号从服务侧生成，不允许调用者填写事实。
+            if (!first.equals(fresh) || AuthzRequestScope.requireCurrent() != ingress) throw conflict();
+            var signedUntil = Instant.ofEpochSecond(AuthzDeadlines.effectiveDeadline(
+                    ingress.context(), ingress.snapshot(), ingress.freshness()));
+            var now = clock.instant();
+            var deadline = now.plusSeconds(5);
+            if (fresh.until().isBefore(deadline)) deadline = fresh.until();
+            if (signedUntil.isBefore(deadline)) deadline = signedUntil;
+            if (deadline.getEpochSecond() <= now.getEpochSecond()) throw failure(AuthzErrorCode.EXPIRED);
+            var pair = fresh.pair();
+            var target = fresh.item().target();
+            var decision = fresh.item().decisions().get(0);
+            var source = fresh.item().transferSource();
+            return new TransferCheck(new Subject(UUID.randomUUID(), ref.assignment(), pair.assignment().version(),
+                    pair.duty().version(), ref.version(), fresh.digest(), pair.subject().company(), ref.department(),
+                    outgoing, pair.subject().receiver(), target.contentId(), decision.draftRevision(),
+                    decision.contentDigest(), decision.decisionId(), target.accountId(), decision.bindingVersion(),
+                    source.listingId(), source.listingVersion(), source.basis()), deadline);
+        });
+    }
+
+    private TransferSample transferSample(long outgoing, Ref ref, long expectedReceiver, String decisionId) {
+        return Objects.requireNonNull(beforeSendReads.execute(tx -> {
+            var scope = gate.authorize(outgoing);
+            var pair = scope.pair();
+            if (pair.subject().receiver() != expectedReceiver) throw failure(AuthzErrorCode.PERMISSION_DENIED);
+            var stored = load(scope, ref);
+            var snapshot = stored.snapshot();
+            var choices = snapshot.payload().caseWork().stream().filter(item -> item.decisions().stream()
+                    .anyMatch(decision -> decision.decisionId().equals(decisionId))).toList();
+            if (choices.size() != 1 || !PublicationHandoffBeforeSend.permitsTransferCheck(jdbc, outgoing,
+                    ref.department(), clock.millis(), choices.get(0))) throw conflict();
+            var matched = matchCurrent(scope, stored, ref, current.observeForReceiptAudit(scope, ref.department()));
+            if (matched.checkedAt().isBefore(snapshot.observedAt()) || !matched.checkedAt().isBefore(matched.until())) {
+                throw conflict();
+            }
+            return new TransferSample(pair, snapshot.digest(), choices.get(0), recheck(scope, ref.department()));
+        }));
     }
 
     private List<PublicationHandoffBeforeSend.Item> beforeSendSample(long outgoing, Ref ref) {
@@ -428,6 +478,10 @@ final class MarketingHandoffJointArchive {
     record Snapshot(Ref ref, Instant observedAt, String digest, Payload payload) { }
     private record Stored(EvidencePair pair, Snapshot snapshot) { }
     private record Matched(Stored stored, Instant checkedAt, Instant until) { }
+    private record TransferSample(EvidencePair pair, String digest, PublicationHandoffCaseLedger.Item item,
+                                  Instant until) { }
+    // 仅待发送核对的内部参数；未赋予签发、签收、代办或读取原资料的权限。
+    record TransferCheck(Subject subject, Instant until) { }
     record ReviewEvidence(EvidencePair pair, MarketingHandoffIntegrity.Inventory frozen,
                           MarketingHandoffIntegrity.Inventory rechecked, Set<String> supportedReceiptRefs) { }
 

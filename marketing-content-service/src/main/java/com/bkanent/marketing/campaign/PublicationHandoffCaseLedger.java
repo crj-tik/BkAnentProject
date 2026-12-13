@@ -23,7 +23,7 @@ public final class PublicationHandoffCaseLedger {
                 SELECT f.decision_id,f.account_id,f.binding_version,f.owner_user_id,
                        c.draft_id,c.revision,c.group_id AS package_id,c.group_hash,c.content_digest,
                        NULL AS frozen_hash,NULL AS body_hash,NULL AS wanted_preview,NULL AS stored_preview,
-                       NULL AS wanted_basis,v.basis_ref AS stored_basis,'GROUP' AS image_mode
+                       NULL AS wanted_basis,v.basis_ref AS stored_basis,v.source_system,v.source_id,v.listing_version,'GROUP' AS image_mode
                 FROM marketing_trade_image_group_final_approval f
                 JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=f.confirmation_id
                   AND c.actor_user_id=f.owner_user_id
@@ -35,7 +35,7 @@ public final class PublicationHandoffCaseLedger {
                 UNION ALL
                 SELECT f.decision_id,f.account_id,f.binding_version,f.owner_user_id,
                        f.draft_id,f.revision,f.packet_id,NULL,v.content_digest,
-                       f.frozen_hash,f.body_hash,f.preview_hash,p.preview_hash,f.basis_ref,v.basis_ref,'SINGLE'
+                       f.frozen_hash,f.body_hash,f.preview_hash,p.preview_hash,f.basis_ref,v.basis_ref,v.source_system,v.source_id,v.listing_version,'SINGLE'
                 FROM marketing_case_final_approval f
                 JOIN marketing_trade_image_review_packet p ON p.packet_id=f.packet_id AND p.draft_id=f.draft_id
                   AND p.actor_user_id=f.owner_user_id AND p.revision=f.revision
@@ -240,6 +240,9 @@ public final class PublicationHandoffCaseLedger {
         if (packageHash == null || !packageHash.matches("[a-f0-9]{64}")) throw unavailable();
         var target = new PublicationHandoffQueueLedger.Target(VerifiedPublicationPort.Queue.LEDGER_PLATFORM,
                 rs.getLong("account_id"), rs.getString("draft_id"));
+        var state = State.valueOf(rs.getString("work_state"));
+        // 来源只补进待确认归档；已有 MQ 回执维持原快照形状和摘要。
+        var source = state == State.WAITING_RECHECK ? transferSource(rs) : null;
         var decision = new Decision(rs.getString("decision_id"), rs.getLong("binding_version"), rs.getLong("revision"),
                 mode, rs.getString("package_id"), packageHash, contentDigest);
         String key = rs.getString("attempt_id");
@@ -252,13 +255,27 @@ public final class PublicationHandoffCaseLedger {
         }
         AttemptBinding binding = attempt == null ? null : new AttemptBinding(rs.getLong("plan_version"),
                 rs.getString("snapshot_hash"), rs.getString("task_id"), rs.getString("message_id"));
-        return new Row(target, decision, State.valueOf(rs.getString("work_state")), attempt, binding);
+        return new Row(target, decision, state, attempt, binding, source);
+    }
+
+    private static TransferSource transferSource(ResultSet rs) throws SQLException {
+        if (!"legacy-local".equals(rs.getString("source_system"))) return null;
+        String id = rs.getString("source_id"), version = rs.getString("listing_version"), basis = rs.getString("stored_basis");
+        if (id == null || !id.matches("[1-9][0-9]{0,18}") || version == null
+                || !version.matches("listing-v(?:0|[1-9][0-9]{0,18})")
+                || basis == null || !basis.matches("transfer-completion:[a-f0-9]{64}")) return null;
+        try {
+            return new TransferSource(Long.parseLong(id), Long.parseLong(version.substring("listing-v".length())), basis);
+        } catch (NumberFormatException outOfRange) {
+            return null;
+        }
     }
 
     private static Item group(PublicationHandoffQueueLedger.Target target, List<Row> rows) {
         var first = rows.get(0);
         if (rows.stream().anyMatch(row -> row.attempt() != null) && rows.size() != 1) throw unavailable();
-        return new Item(target, first.state(), rows.stream().map(Row::decision).toList(), first.attempt(), first.binding());
+        return new Item(target, first.state(), rows.stream().map(Row::decision).toList(), first.attempt(), first.binding(),
+                rows.size() == 1 ? first.transferSource() : null);
     }
 
     private static String hex(byte[] bytes) {
@@ -272,12 +289,19 @@ public final class PublicationHandoffCaseLedger {
 
     public record Item(PublicationHandoffQueueLedger.Target target, State state, List<Decision> decisions,
                        PublicationHandoffQueueLedger.Attempt attempt,
-                       @JsonInclude(JsonInclude.Include.NON_NULL) AttemptBinding binding) { }
+                       @JsonInclude(JsonInclude.Include.NON_NULL) AttemptBinding binding,
+                       @JsonInclude(JsonInclude.Include.NON_NULL) TransferSource transferSource) {
+        public Item(PublicationHandoffQueueLedger.Target target, State state, List<Decision> decisions,
+                PublicationHandoffQueueLedger.Attempt attempt, AttemptBinding binding) {
+            this(target, state, decisions, attempt, binding, null);
+        }
+    }
     public record AttemptBinding(long planVersion, String snapshotHash, String taskId, String messageId) { }
     private record ImageUse(String uuid, long version, String hash, String right) { }
     public enum ImageMode { SINGLE, GROUP }
     public record Decision(String decisionId, long bindingVersion, long draftRevision, ImageMode mode,
                            String packageId, String packageHash, String contentDigest) { }
+    public record TransferSource(long listingId, long listingVersion, String basis) { }
     private record Row(PublicationHandoffQueueLedger.Target target, Decision decision, State state,
-                       PublicationHandoffQueueLedger.Attempt attempt, AttemptBinding binding) { }
+                       PublicationHandoffQueueLedger.Attempt attempt, AttemptBinding binding, TransferSource transferSource) { }
 }

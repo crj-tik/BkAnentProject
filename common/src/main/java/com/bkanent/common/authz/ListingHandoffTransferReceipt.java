@@ -61,7 +61,7 @@ public record ListingHandoffTransferReceipt(Subject subject, String keyId, long 
                     && company > 0 && department > 0 && outgoing > 0 && receiver > 0 && outgoing != receiver
                     && draftId != null && draftId.matches("mtd-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
                     && draftRevision > 0 && decisionId != null
-                    && decisionId.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+                    && decisionId.matches("(?:mgd-)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
                     && accountId > 0 && bindingVersion > 0 && listingId > 0 && listingVersion >= 0
                     && transferBasis != null && transferBasis.matches("transfer-completion:[a-f0-9]{64}"));
             AuthzContract.hash(archiveDigest);

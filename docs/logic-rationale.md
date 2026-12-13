@@ -3961,3 +3961,11 @@
 **原因**：挂牌显示已售、签约通过或历史过户号都不能替代现在仍成立的完成链；为交接把房源按旧经办个人读权重新打开，会把证明变成另一条读取入口。校验只返回布尔值，不投影附件、客户或原始完成号。
 
 **位置**：`ListingHandoffCompletedFacts`、`ListingHandoffCompletedFactsTest`。仅 Listing 本域内部事实校验，不注册服务；签发前仍需验证同一次 Auth/Marketing 的交接与在岗。关联 LR-439、KI-393/394、OpenSpec 4.7。
+
+## LR-441 交接过户核对的预期对象从现行归档生成
+
+**结论**：从已验签的公司/部门管理员范围和同版指派、在岗、归档中选择唯一未发送终审。归档冻住原 Listing 来源、版本和完成摘要；对当前原稿、图包、用权、账号及尝试状态两次只读核对后才生成随机号。期限不超过五秒、原授权或指派在岗时限。双图保留 `mgd-` 原决策标识。
+
+**根因**：管理员给的是事项选择条件，不是房源来源或新的稿件/投递授权。旧归档、历史过户核验、原经办人许可都不能替接任人建立权限。新增原房源来源只用于待确认快照，已投递占用及历史回执的序列化与摘要不变。
+
+**位置**：`MarketingHandoffJointArchive#prepareTransferCheck`、`PublicationHandoffBeforeSend`、`PublicationHandoffCaseLedger`。没有 RPC 或签发器；后续拿到 Listing 回执后须复核相同现行范围，不复用旧权限。关联 LR-439/440、KI-395、OpenSpec 4.7。
