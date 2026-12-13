@@ -142,7 +142,10 @@ YML
 
 prepare_live_sale_yaml() {
     local publication_operations=
-    if [[ "$onsale_mq_probe" == 1 ]]; then publication_operations=", marketing.campaign.prepare, marketing.campaign.publish"; fi
+    # 只有确实执行在售发布的隔离演习，才给 Agent 到 Marketing 的签名链授这两项。
+    if [[ "$onsale_mq_probe" == 1 || "$same_house_mq_probe" == 1 ]]; then
+        publication_operations=", marketing.campaign.prepare, marketing.campaign.publish"
+    fi
     cat > "$w/auth-redis.yaml" <<YML
     redis:
       enabled: true

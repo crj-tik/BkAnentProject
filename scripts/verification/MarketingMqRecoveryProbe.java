@@ -20,7 +20,8 @@ class MarketingMqRecoveryProbe {
 
     public static void main(String[] args) throws Exception {
         boolean onsale = args.length == 4 && "--onsale".equals(args[2]);
-        if ((args.length != 2 && args.length != 3 && !onsale) || !args[0].matches("127[.]0[.]0[.]1:[0-9]{4,5}")
+        boolean sameHouse = args.length == 5 && "--same-house".equals(args[2]);
+        if ((args.length != 2 && args.length != 3 && !onsale && !sameHouse) || !args[0].matches("127[.]0[.]0[.]1:[0-9]{4,5}")
                 || !args[1].matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) {
             throw new IllegalArgumentException("仅支持隔离回环和专用测试主题");
         }
@@ -41,6 +42,25 @@ class MarketingMqRecoveryProbe {
             if (empty) {
                 require(from == 0 && to == 0, "首发前专用主题必须为空");
                 System.out.println("PACKAGED_CASE_MQ_EMPTY_OK");
+                return;
+            }
+            if (sameHouse) {
+                require(from == 0 && to == 2, "同房联验必须一条在售、一条成交，不能漏发或重复");
+                var sale = JSON.parseObject(Files.readString(Path.of(args[3])));
+                var trade = JSON.parseObject(Files.readString(Path.of(args[4])));
+                var first = readAt(consumer, queue, 0);
+                var second = readAt(consumer, queue, 1);
+                var saleBody = JSON.parseObject(new String(first.getBody(), StandardCharsets.UTF_8));
+                var tradeBody = JSON.parseObject(new String(second.getBody(), StandardCharsets.UTF_8));
+                verifyOnSale(args[1], queue, 0, first, saleBody, sale);
+                var caseAck = trade.getJSONObject("queueReceipt");
+                verifySingleCase(args[1], queue, 1, second, tradeBody, trade, caseAck);
+                require(!first.getKeys().equals(second.getKeys()) && consumer.maxOffset(queue) == to,
+                        "在售与成交不能共用键或重复入队");
+                printSnapshot(args[1], queue, from, to, first, first.getKeys(), saleBody.getString("receiptId"));
+                printSnapshot(args[1], queue, from, to, second, second.getKeys(), tradeBody.getString("receiptId"));
+                System.out.println("PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK");
+                System.out.println("PACKAGED_CASE_MQ_RECEIPT_READBACK_OK");
                 return;
             }
             var expected = packagedCase ? JSON.parseObject(Files.readString(Path.of(args[2]))) : null;
@@ -92,37 +112,49 @@ class MarketingMqRecoveryProbe {
             }
             if (onsale) {
                 var verified = JSON.parseObject(Files.readString(Path.of(args[3])));
-                var ack = verified.getJSONObject("receipt");
-                var plan = verified.getJSONObject("plan");
-                var ref = plan.getJSONObject("ref");
-                var approved = plan.getJSONObject("approvedDraft");
-                var draft = approved.getJSONObject("draft");
-                var target = plan.getJSONObject("target");
-                // 确切预览从审核 HTTP 读取，确切计划和回执从确认 API 取得；队列不可替换任一证据。
-                require("PUBLICATION_REQUESTED".equals(message.getTags()) && "ENQUEUED".equals(ack.getString("status"))
-                        && "ROCKETMQ".equals(plan.getString("deliveryMode"))
-                        && key.equals(ack.getString("queueMessageKey")) && receipt.equals(ack.getString("receiptId"))
-                        && ref.equals(ack.getJSONObject("plan"))
-                        && ref.getString("planId").equals(parsed.getString("planId"))
-                        && ref.getLongValue("planVersion") == parsed.getLongValue("planVersion")
-                        && ref.getString("snapshotHash").equals(parsed.getString("snapshotHash"))
-                        && target.getString("departmentId").equals(parsed.getString("departmentId"))
-                        && target.getString("accountId").equals(parsed.getString("accountId"))
-                        && approved.getString("approvalId").equals(parsed.getString("approvalId"))
-                        && draft.getJSONObject("ref").equals(parsed.getJSONObject("draft"))
-                        && draft.getJSONArray("assetRefs").equals(parsed.getJSONArray("images"))
-                        && parsed.getJSONArray("reviewedImageSha256s").size() == 1
-                        && verified.getString("preview").equals(parsed.getJSONArray("reviewedImageSha256s").getString(0))
-                        && parsed.keySet().equals(Set.of("schemaVersion", "type", "messageKey", "receiptId", "departmentId",
-                            "accountId", "bindingVersion", "planId", "planVersion", "snapshotHash", "approvalId",
-                            "draft", "images", "reviewedImageSha256s")),
-                        "在售队列消息与当前审批图版、回执或计划不一致");
+                verifyOnSale(args[1], queue, singleOffset, message, parsed, verified);
                 System.out.println("PACKAGED_ONSALE_MQ_ONLY_ONE_MATCHED_MESSAGE_OK");
             }
             printSnapshot(args[1], queue, from, to, message, key, receipt);
         } finally {
             consumer.shutdown();
         }
+    }
+
+    private static void verifyOnSale(String topic, MessageQueue queue, long offset,
+                                     org.apache.rocketmq.common.message.MessageExt message,
+                                     JSONObject parsed, JSONObject verified) {
+        String key = parsed.getString("messageKey"), receipt = parsed.getString("receiptId");
+        require(key != null && key.matches(UUID_TEXT) && key.equals(message.getKeys())
+                && receipt != null && receipt.matches(UUID_TEXT)
+                && "MARKETING_PUBLICATION_REQUESTED".equals(parsed.getString("type"))
+                && topic.equals(message.getTopic()) && message.getQueueOffset() == offset
+                && message.getQueueId() == queue.getQueueId(), "在售原键或队列定位不一致");
+        var ack = verified.getJSONObject("receipt");
+        var plan = verified.getJSONObject("plan");
+        var ref = plan.getJSONObject("ref");
+        var approved = plan.getJSONObject("approvedDraft");
+        var draft = approved.getJSONObject("draft");
+        var target = plan.getJSONObject("target");
+        // 确切预览从审核 HTTP 读取，确切计划和回执从确认 API 取得；队列不可替换任一证据。
+        require("PUBLICATION_REQUESTED".equals(message.getTags()) && "ENQUEUED".equals(ack.getString("status"))
+                && "ROCKETMQ".equals(plan.getString("deliveryMode"))
+                && key.equals(ack.getString("queueMessageKey")) && receipt.equals(ack.getString("receiptId"))
+                && ref.equals(ack.getJSONObject("plan"))
+                && ref.getString("planId").equals(parsed.getString("planId"))
+                && ref.getLongValue("planVersion") == parsed.getLongValue("planVersion")
+                && ref.getString("snapshotHash").equals(parsed.getString("snapshotHash"))
+                && target.getString("departmentId").equals(parsed.getString("departmentId"))
+                && target.getString("accountId").equals(parsed.getString("accountId"))
+                && approved.getString("approvalId").equals(parsed.getString("approvalId"))
+                && draft.getJSONObject("ref").equals(parsed.getJSONObject("draft"))
+                && draft.getJSONArray("assetRefs").equals(parsed.getJSONArray("images"))
+                && parsed.getJSONArray("reviewedImageSha256s").size() == 1
+                && verified.getString("preview").equals(parsed.getJSONArray("reviewedImageSha256s").getString(0))
+                && parsed.keySet().equals(Set.of("schemaVersion", "type", "messageKey", "receiptId", "departmentId",
+                    "accountId", "bindingVersion", "planId", "planVersion", "snapshotHash", "approvalId",
+                    "draft", "images", "reviewedImageSha256s")),
+                "在售队列消息与当前审批图版、回执或计划不一致");
     }
 
     private static void verifySingleCase(String topic, MessageQueue queue, long offset,

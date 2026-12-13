@@ -15,7 +15,8 @@ class PackagedConvertedCaseRightsLedger {
             var pending = expected.path("restorePending");
             int singleCount = pending.isObject() ? 2 : 1;
             exact(db, singleCount, "SELECT COUNT(*) FROM marketing_case_body_right");
-            exact(db, singleCount, "SELECT COUNT(*) FROM marketing_publication_right");
+            exact(db, singleCount + (expected.path("sameHouseOnSale").asBoolean() ? 1 : 0),
+                    "SELECT COUNT(*) FROM marketing_publication_right");
             exact(db, singleCount, "SELECT COUNT(*) FROM marketing_case_final_approval");
             // 从原稿及真实过户版本串到冻结包、正文/图片用权和终审，不把各自独立的成功拼接。
             exact(db, 1, """
@@ -26,7 +27,7 @@ class PackagedConvertedCaseRightsLedger {
                     JOIN marketing_trade_draft_sale_origin o ON o.draft_id=f.draft_id AND o.actor_user_id=f.owner_user_id
                     JOIN marketing_trade_draft_revision r ON r.draft_id=f.draft_id AND r.revision=f.revision
                     WHERE f.decision_id=? AND f.draft_id=? AND f.packet_id=? AND f.preview_hash=? AND f.revision=?
-                      AND b.right_id=? AND i.right_id=? AND o.legacy_content_id=? AND o.legacy_revision=1
+                      AND b.right_id=? AND i.right_id=? AND o.legacy_content_id=? AND o.legacy_revision=?
                       AND r.source_id=? AND r.listing_version='listing-v2' AND r.basis_ref=?
                       AND f.owner_user_id=103 AND f.reviewer_user_id=108 AND c.department_id=81 AND f.account_id=7
                       AND b.reviewer_user_id=108 AND i.approved_by=108
@@ -38,7 +39,8 @@ class PackagedConvertedCaseRightsLedger {
                     """, expected.path("decision").asText(), expected.path("draftId").asText(),
                     expected.path("packetId").asText(), expected.path("previewSha256").asText(),
                     expected.path("revision").asLong(), expected.path("body").asText(), expected.path("image").asText(),
-                    expected.path("origin").asText(), expected.path("listingId").asText(), expected.path("caseBasis").asText());
+                    expected.path("origin").asText(), expected.path("originRevision").asLong(1),
+                    expected.path("listingId").asText(), expected.path("caseBasis").asText());
             var rejected = expected.path("rejected");
             if (rejected.isArray() && !rejected.isEmpty()) {
                 verifyRejected(db, expected, rejected, expected.path("unchanged"));
@@ -285,7 +287,8 @@ class PackagedConvertedCaseRightsLedger {
             var queue = expected.path("queueReceipt");
             var restoredQueue = pending.path("queueReceipt");
             exact(db, (queue.isObject() ? 1 : 0) + (groupQueue.isObject() ? 1 : 0) + (independent.isObject() ? 1 : 0)
-                            + (restoredQueue.isObject() ? 1 : 0), "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
+                            + (restoredQueue.isObject() ? 1 : 0) + (expected.path("sameHouseOnSale").asBoolean() ? 1 : 0),
+                    "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
             if (queue.isObject()) verifySingleQueue(db, expected);
             if (pending.isObject()) {
                 // 同一房源的另一份稿有自己确切的正文用权、图片用权和终审。

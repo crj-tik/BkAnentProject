@@ -117,6 +117,12 @@ class PackagedListingSourceLedger {
             var origin = report.stream().filter(line -> line.startsWith("PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK ")
                     || line.startsWith("PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK "))
                     .findFirst().orElseThrow().split(" ");
+            var publishedOrigin = report.stream().filter(line -> line.startsWith("PACKAGED_SAME_HOUSE_APPROVED_ORIGIN "))
+                    .findFirst().map(line -> line.split(" ")).orElse(null);
+            long originRevision = publishedOrigin == null ? 1 : Long.parseLong(publishedOrigin[2]);
+            if (publishedOrigin != null && (!origin[2].equals(publishedOrigin[1]) || originRevision <= 1)) {
+                throw new AssertionError("同房成交转换必须沿用原在售工作里实际入队的确切版本");
+            }
             var groupedOrigin = report.stream().filter(line -> line.startsWith("PACKAGED_CASE_GROUP_CONVERTED_FROM_REAL_SALE_OK "))
                     .findFirst().map(line -> line.split(" ")).orElse(null);
             exact(db, groupedOrigin == null ? 1 : 2, "SELECT COUNT(*) FROM marketing_trade_draft_sale_origin");
@@ -137,9 +143,9 @@ class PackagedListingSourceLedger {
             exact(db, 1, """
                     SELECT COUNT(*) FROM marketing_trade_draft_sale_origin o
                     JOIN marketing_trade_draft_revision c ON o.draft_id=c.draft_id
-                    WHERE o.draft_id=? AND o.legacy_content_id=? AND o.legacy_revision=1
+                    WHERE o.draft_id=? AND o.legacy_content_id=? AND o.legacy_revision=?
                       AND o.actor_user_id=103 AND c.revision=1 AND c.listing_version='listing-v2' AND c.basis_ref=?
-                    """, origin[1], origin[2], draft[3]);
+                    """, origin[1], origin[2], originRevision, draft[3]);
             exact(db, 1, """
                     SELECT COUNT(*) FROM marketing_trade_draft_revision
                     WHERE draft_id=? AND source_system='legacy-local' AND source_id=?

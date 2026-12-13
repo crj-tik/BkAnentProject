@@ -17,21 +17,23 @@ class PackagedSavedSaleLedger {
         String session = target.path("sessionId").asText();
         var alternate = target.path("alternate");
         int runs = alternate.isObject() ? 2 : 1;
+        var publication = args.length == 5 ? JSON.readTree(Path.of(args[4]).toFile()) : null;
+        long currentRevision = publication == null ? 1 : 2;
         try (var marketing = open(args[1], "bk_sale_reader", "BK_SALE_MYSQL_READ_PW");
                 var agent = open(args[2], "bk_sale_agent_reader", "BK_SALE_AGENT_MYSQL_READ_PW");
                 var memory = open(args[3], "bk_sale_memory_reader", "BK_SALE_MEMORY_MYSQL_READ_PW")) {
             // 审查真实 SAVE 写出的业务唯一值，不能用 HTTP 200 或预置稿件代替。
             expect(marketing, runs, "SELECT COUNT(*) FROM marketing_workflow_draft");
-            expect(marketing, runs, "SELECT COUNT(*) FROM marketing_workflow_draft_revision");
-            expect(marketing, 0, "SELECT COUNT(*) FROM marketing_workflow_draft_approval");
+            expect(marketing, runs + (publication == null ? 0 : 1), "SELECT COUNT(*) FROM marketing_workflow_draft_revision");
+            expect(marketing, publication == null ? 0 : 1, "SELECT COUNT(*) FROM marketing_workflow_draft_approval");
             var sql = """
                     SELECT r.draft_json,r.listing_snapshot_json FROM marketing_workflow_draft_revision r
                     JOIN marketing_workflow_draft d ON d.content_id=r.content_id
-                    WHERE d.content_id=? AND d.owner_user_id=103 AND d.current_revision=1
+                    WHERE d.content_id=? AND d.owner_user_id=103 AND d.current_revision=?
                       AND r.revision_no=1 AND r.content_hash=? AND d.active_review_task_id IS NULL
                     """;
             try (var p = marketing.prepareStatement(sql)) {
-                p.setString(1, draft); p.setString(2, hash);
+                p.setString(1, draft); p.setLong(2, currentRevision); p.setString(3, hash);
                 try (var rows = p.executeQuery()) {
                     if (!rows.next()) throw new AssertionError("营销库找不到签名命令产生的原稿");
                     var saved = JSON.readTree(rows.getString(1));
@@ -48,7 +50,43 @@ class PackagedSavedSaleLedger {
                     SELECT COUNT(*) FROM agent_supervised_draft_workflow
                     WHERE run_id=? AND actor_id='103' AND session_id=?
                     """, run, session);
-            expect(agent, runs, "SELECT COUNT(*) FROM agent_supervised_draft_command");
+            if (publication == null) {
+                expect(agent, runs, "SELECT COUNT(*) FROM agent_supervised_draft_command");
+            } else {
+                var approved = publication.at("/plan/approvedDraft");
+                var ref = approved.at("/draft/ref");
+                var plan = publication.at("/plan/ref");
+                var receipt = publication.path("receipt");
+                if (!draft.equals(ref.path("contentId").asText()) || ref.path("revision").asLong() != currentRevision) {
+                    throw new AssertionError("在售批准不是实际 SAVE 粗稿的确切下一版");
+                }
+                // 入队记录、独立审核、确切修订和成交来源必须指向同一套房的同一份在售稿。
+                expect(marketing, 1, """
+                        SELECT COUNT(*) FROM marketing_publication_delivery_attempt q
+                        JOIN marketing_publication_workflow w ON w.task_id=q.task_id AND w.actor_user_id=q.actor_user_id
+                        JOIN marketing_publication_workflow_receipt wr ON wr.task_id=w.task_id AND wr.message_id=q.message_id
+                        JOIN marketing_workflow_draft_approval a ON a.content_id=q.content_id AND a.revision_no=q.content_revision
+                        JOIN marketing_workflow_draft_revision r ON r.content_id=q.content_id AND r.revision_no=q.content_revision
+                        JOIN marketing_trade_draft_sale_origin o ON o.legacy_content_id=r.content_id AND o.legacy_revision=r.revision_no
+                          AND o.legacy_hash=r.content_hash AND o.actor_user_id=q.actor_user_id
+                        JOIN marketing_trade_draft t ON t.draft_id=o.draft_id AND t.actor_user_id=o.actor_user_id
+                        JOIN marketing_case_final_approval f ON f.draft_id=t.draft_id
+                        JOIN marketing_publication_delivery_attempt case_q ON case_q.plan_id=f.decision_id
+                          AND case_q.content_id=t.draft_id AND case_q.content_revision=f.revision
+                        WHERE q.attempt_id=? AND q.receipt_id=? AND q.plan_id=? AND q.snapshot_hash=?
+                          AND q.content_id=? AND q.content_revision=? AND q.content_hash=? AND r.content_hash=q.content_hash
+                          AND q.status='ENQUEUED' AND q.platform='PUBLICATION_MQ' AND q.external_id IS NULL
+                          AND w.run_id='packaged-direct-onsale' AND w.stage='DONE'
+                          AND JSON_UNQUOTE(JSON_EXTRACT(wr.result_json,'$.payload.status'))='ENQUEUED'
+                          AND JSON_UNQUOTE(JSON_EXTRACT(wr.result_json,'$.payload.receiptId'))=q.receipt_id
+                          AND JSON_UNQUOTE(JSON_EXTRACT(wr.result_json,'$.payload.queueMessageKey'))=q.attempt_id
+                          AND a.approval_id=? AND a.owner_user_id=103 AND case_q.status='ENQUEUED'
+                          AND t.source_id=? AND q.attempt_id<>case_q.attempt_id
+                        """, receipt.path("queueMessageKey").asText(), receipt.path("receiptId").asText(),
+                        plan.path("planId").asText(), plan.path("snapshotHash").asText(), draft, currentRevision,
+                        ref.path("contentHash").asText(), approved.path("approvalId").asText(), listing);
+                System.out.println("PACKAGED_SAME_HOUSE_SALE_AND_CASE_COLD_LEDGER_OK");
+            }
             expect(agent, 1, """
                     SELECT COUNT(*) FROM agent_supervised_draft_command WHERE run_id=?
                      AND request_id='actual-first-save' AND result_json LIKE ? AND result_json LIKE ?

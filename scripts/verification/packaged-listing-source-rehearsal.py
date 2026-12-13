@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -18,10 +19,14 @@ marketing = int(sys.argv[5])
 live_sale = len(sys.argv) > 9
 cold_api = sys.argv[-1] == "--replay-cold"
 rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-baseline", "--read-candidate-readonly", "--read-restored", "--write-restored", "--enqueue-restored") else None
+same_house_broker = pathlib.Path(sys.argv[4]).parent / "same-house-broker-check"
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-def request(method, path, data=None, token=None, expected=200, port=gateway, raw=False, extra_headers=None, timeout=8, status_code=False):
+def request(method, path, data=None, token=None, expected=200, port=gateway, raw=False, extra_headers=None, timeout=None, status_code=False):
+    # 本地七制品演习的慢启动不应由测试 HTTP 客户端先切断；服务端业务/RPC 超时仍不变。
+    if timeout is None:
+        timeout = 20 if same_house_broker.is_file() else 8
     headers = {"Content-Type": "application/json"}
     if extra_headers:
         headers.update(extra_headers)
@@ -41,7 +46,7 @@ def request(method, path, data=None, token=None, expected=200, port=gateway, raw
     assert status in (expected if isinstance(expected, tuple) else (expected,)), (
         path, method, status, reply.get("code"), reply.get("message"))
     if status_code:
-        return status, reply.get("code")
+        return status, reply if raw else reply.get("code")
     if expected != 200:
         return reply.get("code")
     if raw:
@@ -249,7 +254,18 @@ candidates = base + "/marketing-candidates"
 registration = {"ownerCustomerId": 70001, "requestId": "pilot-fresh-one-listing",
     "title": "隔离试验一号房", "address": "合成地址不对应门牌", "communityName": "合成小区",
     "districtCode": "440106", "layout": "4室2厅", "area": 200, "totalPrice": 950}
-created = request("POST", "/listings", registration, owner)
+if same_house_broker.is_file():
+    status, first = request("POST", "/listings", registration, owner, expected=(200, 503), raw=True, status_code=True)
+    if status == 503 and first.get("code") == "DEPENDENCY_UNAVAILABLE":
+        # 隔离冷启的档案核验可能迟到；只沿原登记键重放一次，任何发布确认均不走此路径。
+        time.sleep(1)
+        created = request("POST", "/listings", registration, owner)
+        print("PACKAGED_SAME_HOUSE_ORIGINAL_REGISTRATION_KEY_RECOVERED", flush=True)
+    else:
+        assert status == 200 and first.get("success") is True, (status, first.get("code"))
+        created = first["data"]
+else:
+    created = request("POST", "/listings", registration, owner)
 ident = str(created["id"])
 assert str(created["version"]) == "0" and created["status"] == "PENDING_REVIEW"
 assert str(request("POST", "/listings", registration, owner)["id"]) == ident
@@ -329,6 +345,21 @@ if os.getenv("BK_ONSALE_MQ_PROBE") == "1":
     prepare(request, opener, gateway, owner, foreign, login("pilot-case-rights"),
             json.loads(sale_file.read_text()), sale_file.parent)
     raise SystemExit(0)
+if same_house_broker.is_file():
+    from packaged_onsale_mq_probe import confirm, prepare
+    assert live_sale and sale_origin is not None
+    sale_file = pathlib.Path(sys.argv[10])
+    prepare(request, opener, gateway, owner, foreign, login("pilot-case-rights"),
+            json.loads(sale_file.read_text()), sale_file.parent)
+    subprocess.run(["bash", same_house_broker, "--empty"], check=True)
+    confirm(request, owner, foreign, sale_file.parent)
+    onsale_receipt = sale_file.parent / "onsale-receipt.json"
+    onsale_proof = json.loads(onsale_receipt.read_text())
+    approved_origin = onsale_proof["plan"]["approvedDraft"]["draft"]["ref"]
+    assert approved_origin["contentId"] == sale_origin["contentId"]
+    assert approved_origin["revision"] == sale_origin["revision"] + 1
+    # 转换用实际已入队的确切稿版，不把旧初稿或拼接的来源当成同一链。
+    sale_origin = approved_origin
 group_submit_from_work = os.getenv("BK_CASE_SUPERVISOR_GROUP_SUBMIT_PROBE") == "1"
 group_decide_from_work = os.getenv("BK_CASE_SUPERVISOR_GROUP_DECIDE_PROBE") == "1"
 alternate_run = "packaged-other-work-same-house"
@@ -530,11 +561,14 @@ assert converted["basisRef"] == case["basisRef"] and converted["publishable"] is
 assert "合成旧在售私稿" not in converted["body"] and "仅用于隔离测试的在售稿" not in converted["body"]
 assert request("POST", draft_path + "/from-sale", conversion, owner) == converted
 assert request("GET", draft_path + "/" + converted["draftId"], token=owner) == converted
-history = request("GET", draft_path + "/from-sale/" + origin["contentId"] + "/revisions/1/conversions?contentHash=" + origin["contentHash"], token=owner)
+history = request("GET", f"{draft_path}/from-sale/{origin['contentId']}/revisions/{origin['revision']}"
+                  f"/conversions?contentHash={origin['contentHash']}", token=owner)
 assert {item["draftId"] for item in history["items"]} == (
     {draft["draftId"], converted["draftId"]} if group_pending else {converted["draftId"]})
 origin_marker = "PACKAGED_CASE_CONVERTED_FROM_REAL_SALE_OK" if live_sale else "PACKAGED_REAL_CASE_CONVERTED_FROM_SEEDED_SALE_OK"
 print(origin_marker, converted["draftId"], origin["contentId"], flush=True)
+if same_house_broker.is_file():
+    print("PACKAGED_SAME_HOUSE_APPROVED_ORIGIN", origin["contentId"], origin["revision"], origin["contentHash"], flush=True)
 
 if case_alternatives:
     from packaged_case_alternatives_probe import verify
@@ -1564,6 +1598,13 @@ if len(sys.argv) > 6:
             request("POST", enqueue, {**command, "target": {**target, "previewSha256": hashes[1]}}, owner, 403)
             request("POST", enqueue, {**command, "images": ordered}, owner, 400)
         request("POST", enqueue, command, rights, 403)
+        if same_house_broker.is_file():
+            # 成交终审、无确认和错身份都不能出第二条消息；读出原在售消息后才确认。
+            broker_before_case = subprocess.check_output(
+                ["bash", same_house_broker, "--onsale", onsale_receipt], text=True)
+            snapshot_lines = [line for line in broker_before_case.splitlines() if line.startswith("MQ_COLD_SNAPSHOT ")]
+            assert len(snapshot_lines) == 1
+            (onsale_receipt.parent / "onsale-before-case.log").write_text(snapshot_lines[0] + "\n")
         receipt = request("POST", enqueue, command, owner)
         assert receipt["status"] == "ENQUEUED" and receipt["externalPublished"] is False
         assert request("POST", enqueue, command, owner) == receipt
@@ -1599,7 +1640,8 @@ if len(sys.argv) > 6:
                            "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}}
         print("PACKAGED_ROLLBACK_MQ_SECOND_CASE_APPROVED_NO_CONFIRM", flush=True)
     pathlib.Path(sys.argv[7]).write_text(json.dumps({**target, "body": body["rightId"], "image": image["rightId"],
-        "decision": final["decisionId"], "origin": origin["contentId"], "listingId": ident, "caseBasis": case["basisRef"],
+        "decision": final["decisionId"], "origin": origin["contentId"], "sameHouseOnSale": same_house_broker.is_file(),
+        "originRevision": origin["revision"], "listingId": ident, "caseBasis": case["basisRef"],
         "tradeDigest": converted["contentDigest"], "rejected": rejected, "unchanged": unchanged,
         "cleanImage": {"assetId": image_id, "version": 1, "contentHash": image_hash}, "secondImage": second_image,
         "groupEvidence": group_evidence, "groupSubmission": group_submission, "groupConfirmation": group_confirmation,

@@ -47,6 +47,14 @@ if [[ "$onsale_mq_probe" != 0 ]]; then
     [[ "$onsale_mq_probe" == 1 && "$mode" == --actual-sale-mq-mysql-full && "$case_double_image" == 0
         && "$appointment_probe" == 0 && "$case_findings" == 0 && "$case_alternatives" == 0 && "$case_private_import" == 0 ]] || exit 64
 fi
+same_house_mq_probe="${BK_SAME_HOUSE_MQ_PROBE:-0}"
+# 同房专项使用两条真实发布，不与其他专题的合成记录混跑。
+if [[ "$same_house_mq_probe" != 0 ]]; then
+    [[ "$same_house_mq_probe" == 1 && "$mode" == --actual-sale-mq-mysql-full
+        && "$onsale_mq_probe" == 0 && "$case_double_image" == 0 && "$appointment_probe" == 0
+        && "$case_findings" == 0 && "$case_alternatives" == 0 && "$case_private_import" == 0
+        && "${BK_DRAFT_APPROVAL_RECOVERY_PROBE:-0}" == 0 && "${BK_DRAFT_RETURN_RESUBMIT_PROBE:-0}" == 0 ]] || exit 64
+fi
 onsale_revoke_probe="${BK_ONSALE_REVOKE_BEFORE_CONFIRM:-0}"
 if [[ "$onsale_revoke_probe" != 0 ]]; then
     [[ "$onsale_revoke_probe" == 1 && "$onsale_mq_probe" == 1 ]] || exit 64
@@ -248,7 +256,7 @@ fi
 seed_java=("${java_local[@]}")
 if "$native_auth"; then seed_java=("${java_env[@]}" BK_SALE_AUTH_APP_PW="$auth_app_pw" "$java_bin"); fi
 "${seed_java[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" "${auth_args[@]}" > "$logs/seed.log" 2>&1
-if [[ "$onsale_mq_probe" == 1 ]]; then
+if [[ "$onsale_mq_probe" == 1 || "$same_house_mq_probe" == 1 ]]; then
     # 用已有权限点给本轮合成经纪角色开计划与读回；不改变业务默认授权或账号绑定。
     sale_mysql_root bk_auth <<'SQL'
 INSERT INTO auth_role_permission(role_id,permission_code) VALUES
@@ -496,6 +504,11 @@ if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
     source "$p/marketing-case-loopback-broker.sh"
     start_case_loopback_broker
     case_mq=true
+    if [[ "$same_house_mq_probe" == 1 ]]; then
+        # 只把本轮的回环 Broker 只读探针交给业务链，用于对账后才进入下一次确认。
+        { printf 'exec '; printf '%q ' "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic"; printf '"$@"\n'; } \
+            > "$w/same-house-broker-check"
+    fi
 fi
 cat > "$w/marketing.yml" <<YML
 $(cat "$w/marketing-a2a.yaml")
@@ -723,7 +736,10 @@ if "$cold_api"; then
     stop_packaged_apps
 fi
 if "$live_sale"; then
-    "${ledger_java[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" | tee -a "$logs/result.log"
+    sale_ledger_args=()
+    if [[ "$same_house_mq_probe" == 1 ]]; then sale_ledger_args=("$w/onsale-receipt.json"); fi
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" \
+        "${sale_ledger_args[@]}" | tee -a "$logs/result.log"
 fi
 if "$native_auth"; then
     "${ledger_java[@]}" -cp "$cp" "$p/PackagedNativeAuthLedger.java" "$db" "$w/auth-result.json" | tee -a "$logs/result.log"
@@ -751,7 +767,18 @@ if [[ "$mode" != --source-only ]]; then
         "${restore_write_evidence[@]}" | tee -a "$logs/result.log"
 fi
 if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
-    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "$case_read_evidence" > "$logs/mq-readback.log" 2>&1
+    mq_read_args=("$case_read_evidence")
+    if [[ "$same_house_mq_probe" == 1 ]]; then
+        mq_read_args=(--same-house "$w/onsale-receipt.json" "$case_read_evidence")
+    fi
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "${mq_read_args[@]}" > "$logs/mq-readback.log" 2>&1
+    if [[ "$same_house_mq_probe" == 1 ]]; then
+        grep -Fx 'PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK' "$logs/mq-readback.log"
+        # max 从 1 变 2 属正常；第一条的原键、位点、回执和实际字节仍须逐项相等。
+        diff -u <(sed -n '/^MQ_COLD_SNAPSHOT /s/ max=1 / max=2 /p' "$w/onsale-before-case.log") \
+            <(grep '^MQ_COLD_SNAPSHOT .* offset=0 ' "$logs/mq-readback.log")
+        printf 'PACKAGED_SAME_HOUSE_ORIGINAL_SALE_BYTES_UNCHANGED_OK\n'
+    fi
     grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
     if [[ "$case_double_image" == 1 ]]; then
         grep -Fx 'PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"

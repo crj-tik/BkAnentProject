@@ -405,3 +405,18 @@ BK_DRAFT_RETURN_RESUBMIT_PROBE=1 \
 作者及原已获权成员引用同一作品。图库明确发布新版后，各自从原稿发两次独立签名跟版请求。四个请求同时发出，每份稿只追加一版，两次响应同稿同版；撤共享后，成员重放原请求仍被拒绝，不返回新版引用，作者和两份原稿历史不变。待审路径另用签名接口并发跟版，确认旧审核不继承，需重新送审，不跳过已有图版和发布检查。
 
 `BK_SHARED_DRAFT_UPGRADE_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --source-only`；实际 Gateway/Auth/Marketing 隔离调用，关停应用后只读核对两份稿件的原版和唯一后继、房源事实及图版。没有自动批准或发布。参见 `PACKAGED_SHARED_DRAFT_UPGRADE_CONCURRENT_REFRESH_OK`。全量自动跟版、Studio 和扫码链路仍不计入本项已验范围。
+
+## 同一房源在售与成交分别入队
+
+使用本地合成数据、仅回环网卡、独占空主题和隔离 MySQL 8.4。按制品联验的前置准备启动：
+
+```bash
+BK_SAME_HOUSE_MQ_PROBE=1 BK_REHEARSAL_HEALTH_SECONDS=150 \
+    bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full
+```
+
+1. 通过实际网关登记、上架和调价，再保存同房在售原稿；核对明确审核、实际带标预览、独立登记的发布用权与冻结计划。仅有准备任务时从 Broker 确认主题仍空；本人明确确认取得 `ENQUEUED`。同键重放回原回执，换键不能补投。
+2. 同一房源两名经纪各自确认，签约专项批准，过户专项独立办结。用第 1 步**已入队的确切在售稿修订**另存成交案例，独立登记正文和图片用权、取得本案例终审。明确确认前，按原位点核对只有原在售消息；错身份和未确认不产生第二条。本人确认才获得第二条 `ENQUEUED`，重放不多投。
+3. 停应用并重启 MySQL 后，以只读账号复核在售修订、审批、原回执与成交稿来源的绑定，按独立终审核对成交回执。Broker 仍运行，按位点 0、1 读回不同消息键，原在售消息摘要不变，且主题没有第三条。以 `PACKAGED_SAME_HOUSE_SALE_AND_CASE_COLD_LEDGER_OK`、`PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK` 和 `PACKAGED_SAME_HOUSE_ORIGINAL_SALE_BYTES_UNCHANGED_OK` 为判据。
+
+本演习不启动业务消费者，不外发，不代替目标环境 API、整栈切换或浏览器验收。
