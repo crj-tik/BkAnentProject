@@ -94,8 +94,9 @@ final class MarketingHandoffReceiptAudit {
         var rows = new ArrayList<>(jdbc.query("SELECT image_ref AS subject," + COLUMNS
                 + " FROM marketing_handoff_private_receipt" + SCOPE,
                 (rs, n) -> row(rs, "PRIVATE_IMAGE"), args));
+        // 成交待确认的历史签收不等于本次 Listing 核验；仍记作未覆盖，不用于办结判断。
         rows.addAll(jdbc.query("SELECT item_kind,work_ref AS subject," + COLUMNS
-                + " FROM marketing_handoff_work_receipt" + SCOPE,
+                + " FROM marketing_handoff_work_receipt" + SCOPE.replace(" LIMIT", " AND item_kind<>'CASE_WAIT' LIMIT"),
                 (rs, n) -> row(rs, rs.getString("item_kind")), args));
         if (rows.size() > LIMIT) throw conflict();
         return rows.stream().sorted(java.util.Comparator.comparing(Row::ref)).toList();

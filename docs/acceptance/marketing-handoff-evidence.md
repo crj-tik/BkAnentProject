@@ -425,3 +425,9 @@ Auth 目录与 Marketing 交接回归共 57 项通过、3 项依环境跳过；�
 以同一笔合成成交跑实际 Marketing 取当前归档、独立 Listing 从权威表读过户并签回、Marketing 验签和用权回查。专用管理员原签名包、受限 Marketing 调用签名和独立 Listing 签名分别验证；初次核对随机号落受管防重表，即使更换实例、重签外层随机号也不能重放。错签名、无专项操作、换凭证摘要、Listing 版本变化及回包时撤委托不通过。整个过程不写交接签收、不发送或重发 MQ。
 
 使用 `BK_HANDOFF_TRANSFER_CHAIN=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh` 在只含环回网卡的专用 MySQL 复跑。两个模块在隔离测试中用本进程接口连接并注入独立测试密钥；事实查询只读，防重账号只读写防重表。没有连接正式 Auth/RPC 网络、正式签收或办理入口，没有部署或勾选 4.7。
+
+## 4.7 成交单图待确认逐项收讫（2026-12-13）
+
+仅在受管迁移 2190 后为未尝试的原单图终审记 `CASE_WAIT`。管理员许可与接任人实际签收分别验签。过户证明通过隔离 Listing 事实源签发、在事务外取得；收讫事务重验接任人和归档、锁原稿和同一队列目标、重新验用权、有效期与原签名，不在事务里调用跨服务。错误经纪人或部门、无证明、过期、撤权、账号停用、有原投递或另用请求号均不可多写；原请求合法重放只回原号、不触发投递。
+
+复跑 `BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh`，专用 MySQL 先执行到 2180 再只增量迁移 2190，冷启后比较同一收讫及原终审。不发布、不代理确认，不把历史收讫加入当前联合办结证明；正式入口和双图尚未开通。

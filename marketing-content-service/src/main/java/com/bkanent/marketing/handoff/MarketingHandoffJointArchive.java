@@ -306,6 +306,22 @@ final class MarketingHandoffJointArchive {
         return draft.pending() == null && ("UNSUBMITTED".equals(draft.state()) || "CHANGES_REQUESTED".equals(draft.state()));
     }
 
+    String verifyWaitingSingleCaseReceipt(Ref ref, EvidencePair pair, String decision, MarketingHandoffTransferCheck.Verified transfer) {
+        var head = latest(ref.assignment(), ref.department());
+        if (head == null || !head.snapshot().ref().equals(ref) || !head.pair().equals(pair)) throw conflict();
+        var snapshot = head.snapshot();
+        var frozen = snapshot.payload().caseWork().stream().filter(row ->
+                PublicationHandoffCaseLedger.waitingSingleSubject(row).filter(decision::equals).isPresent()).toList();
+        if (frozen.size() != 1 || !PublicationHandoffCaseLedger.lockCurrentWaitingSingleReceipt(jdbc,
+                pair.subject().outgoing(), ref.department(), frozen.get(0))) throw conflict();
+        if (transfer != null) {
+            // 签收前只做本地重核与验签；证明与此刻原稿、当前归档及指定人必须逐字段相同。
+            var sample = new TransferSample(pair, snapshot.digest(), frozen.get(0), clock.instant());
+            transfer.require(subject(ref, sample, transfer.nonce()), clock.instant());
+        }
+        return digest(encode(frozen.get(0), MAX_BYTES));
+    }
+
     String verifyPendingReceiptItem(Ref ref, EvidencePair pair, MarketingHandoffItemReceipt.Kind kind, String subject,
             Instant now) {
         if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {

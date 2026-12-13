@@ -129,6 +129,53 @@ public final class PublicationHandoffCaseLedger {
         return items;
     }
 
+    public static java.util.Optional<String> waitingSingleSubject(Item item) {
+        if (item.state() != State.WAITING_RECHECK || item.attempt() != null || item.decisions().size() != 1
+                || item.transferSource() == null || !VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(item.target().platform())) {
+            return java.util.Optional.empty();
+        }
+        var decision = item.decisions().get(0);
+        return decision.mode() == ImageMode.SINGLE
+                && decision.decisionId().matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+                ? java.util.Optional.of(decision.decisionId()) : java.util.Optional.empty();
+    }
+
+    public static boolean lockCurrentWaitingSingleReceipt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
+        if (waitingSingleSubject(frozen).isEmpty()
+                || !Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(
+                        org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                || !org.springframework.transaction.support.TransactionSynchronizationManager.hasResource(jdbc.getDataSource())) return false;
+        var target = frozen.target();
+        var decision = frozen.decisions().get(0);
+        // 按原投递顺序锁账号、部门绑定、原发布委托，再锁稿头和同一逻辑目标，避免逆序争抢。
+        if (!jdbc.queryForList("""
+                SELECT id FROM marketing_campaign_account
+                WHERE id=? AND platform='XIAOHONGSHU' AND data_mode='REAL' AND active=1 FOR UPDATE
+                """, Long.class, target.accountId()).equals(List.of(target.accountId()))
+                || !jdbc.queryForList("""
+                SELECT account_id FROM marketing_department_channel
+                WHERE account_id=? AND department_id=? AND binding_version=? AND active=1 FOR UPDATE
+                """, Long.class, target.accountId(), department, decision.bindingVersion()).equals(List.of(target.accountId()))
+                || !jdbc.queryForList("""
+                SELECT actor_user_id FROM marketing_department_channel_grant
+                WHERE account_id=? AND actor_user_id=? AND operation='PUBLISH' AND binding_version=? AND active=1 FOR UPDATE
+                """, Long.class, target.accountId(), actor, decision.bindingVersion()).equals(List.of(actor))
+                || !jdbc.queryForList("""
+                SELECT draft_id FROM marketing_trade_draft
+                WHERE draft_id=? AND actor_user_id=? AND current_revision=? FOR UPDATE
+                """, String.class, target.contentId(), actor, decision.draftRevision()).equals(List.of(target.contentId()))
+                || !jdbc.queryForList("""
+                SELECT attempt_id FROM marketing_publication_delivery_attempt
+                WHERE platform=? AND account_id=? AND content_id=? FOR UPDATE
+                """, String.class, target.platform(), target.accountId(), target.contentId()).isEmpty()) return false;
+        var now = java.util.Objects.requireNonNull(jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", Timestamp.class));
+        var live = groups(jdbc.query(RECEIPT_SQL, PublicationHandoffCaseLedger::row, actor, actor, department,
+                target.platform(), target.accountId(), target.contentId(), now, actor, department, target.platform(),
+                target.accountId(), target.contentId(), LIMIT + 1));
+        return live.equals(List.of(frozen)) && PublicationHandoffBeforeSend.permitsTransferCheck(jdbc, actor, department,
+                now.toInstant().toEpochMilli(), frozen);
+    }
+
     public static java.util.Optional<Item> lockReceiptAttempt(JdbcTemplate jdbc, long actor, long department, Item frozen) {
         if (!signable(frozen) || !PublicationHandoffQueueLedger.lockAttempt(jdbc, actor, department, frozen.attempt())) {
             return java.util.Optional.empty();

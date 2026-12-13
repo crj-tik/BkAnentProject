@@ -3977,3 +3977,11 @@
 **根因**：复用原经办会话会打开非交接房源；只验签不重核就会在等待回包时沿用已经撤回的权利。核对号由 Marketing 生成，防重以该号分域落库，不能靠换外层服务 nonce 或切换 Listing 实例重新核同一次。事实查询可使用 SELECT 账号，随机号只写现有受管防重表。
 
 **位置**：`ListingHandoffTransferRequest`、`ListingHandoffTransferIssuer`、`MarketingHandoffTransferCheck`。只在隔离演习明确装入两个实现，不注册任何默认 RPC/HTTP 端、信任配置、权限、队列或办理。关联 KI-393/394/395/396、OpenSpec 4.7。
+
+## LR-443 成交待确认签收与原投递、当前过户证明分开
+
+**结论**：未起投递的单图终审增加独立 `CASE_WAIT` 收讫，原终审 UUID 不是 MQ 消息键。管理员按原事项签发许可，指定在岗经纪人必须另签同一许可与原请求键。Listing 核对在写事务外完成；签收事务按原投递顺序锁渠道账号、部门绑定、原委托，再锁原稿头和队列目标、重核现行归档、原用权及有效期，仅在本地复核专用签名。重复原键回同一回执，改键不另写。
+
+**根因**：签收不能代替经纪人确认发布，也不能把管理员证明当成接任权限或让客户端提交证据对象。落库的历史签收更不能替代以后办理时的 Listing 现行核验。
+
+**位置**：`MarketingHandoffItemReceipt`、`MarketingHandoffJointArchive#verifyWaitingSingleCaseReceipt`、`PublicationHandoffCaseLedger#lockCurrentWaitingSingleReceipt`、受管迁移 2190。联合办结诊断仍不把这类历史收讫算作已复核；未注册正式入口。关联 LR-442、KI-397、OpenSpec 4.7。

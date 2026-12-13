@@ -40,7 +40,11 @@ final class MarketingHandoffTransferCheck {
         this.clock = Objects.requireNonNull(clock);
     }
 
-    void verify(ListingHandoffTransferRequest.Selection selection, RequestBinding original, String credentialDigest) {
+    Verified verify(ListingHandoffTransferRequest.Selection selection, RequestBinding original, String credentialDigest) {
+        // 等待 Listing 不可占用签收事务与本地行锁。
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
         var ingress = AuthzRequestScope.requireCurrent();
         selection.requireOriginal(original, credentialDigest, ingress, clock.instant());
         var ref = new MarketingHandoffJointArchive.Ref(selection.assignment(), selection.department(), selection.archiveVersion());
@@ -73,5 +77,29 @@ final class MarketingHandoffTransferCheck {
         var checkedAt = clock.instant();
         request.requireOriginal(original, credentialDigest, ingress, checkedAt);
         receipt.verify(prepared.subject(), deadline, listingKeys, checkedAt);
+        return new Verified(receipt, prepared.subject(), deadline, listingKeys);
+    }
+
+    /** 内部即时核对结果。不可由请求反序列化构造，不能替代接任人请求的授权。 */
+    static final class Verified {
+        private final ListingHandoffTransferReceipt receipt;
+        private final ListingHandoffTransferReceipt.Subject subject;
+        private final Instant deadline;
+        private final Map<String, PublicKey> keys;
+
+        private Verified(ListingHandoffTransferReceipt receipt, ListingHandoffTransferReceipt.Subject subject,
+                Instant deadline, Map<String, PublicKey> keys) {
+            this.receipt = receipt;
+            this.subject = subject;
+            this.deadline = deadline;
+            this.keys = keys;
+        }
+
+        java.util.UUID nonce() { return subject.requestNonce(); }
+
+        void require(ListingHandoffTransferReceipt.Subject current, Instant now) {
+            if (!subject.equals(current)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            receipt.verify(current, deadline, keys, now);
+        }
     }
 }

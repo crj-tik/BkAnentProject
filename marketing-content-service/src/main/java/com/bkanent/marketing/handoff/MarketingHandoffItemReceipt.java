@@ -57,7 +57,7 @@ final class MarketingHandoffItemReceipt {
         if (actor == intent.target().receiver()) throw denied();
         inTransaction(() -> {
             var old = locked(intent.permit(), intent.target().kind());
-            var authorityUntil = verifyTarget(intent.target(), false);
+            var authorityUntil = verifyTarget(intent.target(), false, null);
             var now = now();
             var expiry = Instant.ofEpochSecond(intent.expiry());
             // 授权依据必须是当前指派和在岗；回执不能反向延长任何许可期限。
@@ -69,7 +69,7 @@ final class MarketingHandoffItemReceipt {
                 insertPermit(intent, actor, now, expiry);
             }
             require(intent, Action.AUTHORIZE, binding, credentialDigest);
-            verifyTarget(intent.target(), false);
+            verifyTarget(intent.target(), false, null);
             if (!now().isBefore(expiry)) throw conflict();
             return Boolean.TRUE;
         });
@@ -102,12 +102,17 @@ final class MarketingHandoffItemReceipt {
     }
 
     Receipt accept(Intent intent, RequestBinding binding, String credentialDigest) {
+        return accept(intent, binding, credentialDigest, null);
+    }
+
+    Receipt accept(Intent intent, RequestBinding binding, String credentialDigest, MarketingHandoffTransferCheck.Verified transfer) {
         var actor = require(intent, Action.ACCEPT, binding, credentialDigest);
-        if (actor != intent.target().receiver()) throw denied();
+        if (actor != intent.target().receiver()
+                || (intent.target().kind() == Kind.CASE_WAIT) != (transfer != null)) throw denied();
         return inTransaction(() -> {
             var permit = requirePermit(intent);
             if (permit.revoked() || !now().isBefore(permit.expires())) throw denied();
-            verifyTarget(permit.target(), true);
+            verifyTarget(permit.target(), true, transfer);
             // 同一许可只认原请求键；撤权、改版和替换接手人后，历史回执不再用于签收。
             Receipt receipt = permit.receipt();
             if (receipt == null) {
@@ -122,7 +127,7 @@ final class MarketingHandoffItemReceipt {
                 throw conflict();
             }
             require(intent, Action.ACCEPT, binding, credentialDigest);
-            verifyTarget(permit.target(), true);
+            verifyTarget(permit.target(), true, transfer);
             if (!now().isBefore(permit.expires())) throw denied();
             return receipt;
         });
@@ -152,7 +157,7 @@ final class MarketingHandoffItemReceipt {
         return permit;
     }
 
-    private Instant verifyTarget(Target target, boolean recipient) {
+    private Instant verifyTarget(Target target, boolean recipient, MarketingHandoffTransferCheck.Verified transfer) {
         long company = company();
         var cut = target.cut();
         var aKey = new MarketingHandoffEvidenceLedger.Key(MarketingHandoffEvidenceLedger.Kind.ASSIGNMENT, cut.assignment());
@@ -166,6 +171,7 @@ final class MarketingHandoffItemReceipt {
         // 使用真实最新指派、在岗、归档和作者图版，不信任外来可签集合或管理员角色标志。
         var actualDigest = target.kind() == Kind.PRIVATE_IMAGE
                 ? archive.verifyPrivateReceiptItem(cut, pair, UUID.fromString(target.subject()))
+                : target.kind() == Kind.CASE_WAIT ? archive.verifyWaitingSingleCaseReceipt(cut, pair, target.subject(), transfer)
                 : archive.verifyPendingReceiptItem(cut, pair, target.kind(), target.subject(), now());
         if (!target.itemDigest().equals(actualDigest)) throw conflict();
         var duty = evidence.latest(pair.duty().key()).orElseThrow(MarketingHandoffItemReceipt::denied);
@@ -247,7 +253,7 @@ final class MarketingHandoffItemReceipt {
     enum Action { AUTHORIZE, ACCEPT, REVOKE }
 
     enum Kind {
-        PRIVATE_IMAGE, TRADE_DRAFT, SITE_LOSS, LISTING_MQ, CASE_MQ, QUEUE_LOSS, LISTING_WAIT;
+        PRIVATE_IMAGE, TRADE_DRAFT, SITE_LOSS, LISTING_MQ, CASE_MQ, QUEUE_LOSS, LISTING_WAIT, CASE_WAIT;
 
         private String table() {
             return this == PRIVATE_IMAGE ? "marketing_handoff_private_receipt" : "marketing_handoff_work_receipt";

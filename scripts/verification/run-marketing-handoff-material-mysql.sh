@@ -24,11 +24,13 @@ native_auth=false
 native_internal=false
 source "$p/packaged-sale-native-mysql.sh"
 if [[ "${BK_HANDOFF_LISTING_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_CASE_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 \
-    || "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
+    || "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 \
+    || "${BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
     cutoff=2130
     if [[ "${BK_HANDOFF_CASE_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 ]]; then cutoff=2150; fi
     if [[ "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 ]]; then cutoff=2160; fi
     if [[ "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then cutoff=2180; fi
+    if [[ "${BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then cutoff=2190; fi
     # 在未升级的管理清单上先写旧回执；真实升级再运行当前清单，不改历史文件或校验值。
     prior_root="$w/before-listing-receipts"
     mkdir -p "$prior_root/docker/mysql"
@@ -148,7 +150,15 @@ if [[ "${BK_HANDOFF_LOSS_RECIPIENT_ONLY:-0}" == 1 ]]; then
     grep -Fx HANDOFF_LOSS_NOTICE_EXACT_GRANT_MYSQL_OK "$logs/native-loss-recipient.log"
     exit 0
 fi
-if [[ "${BK_HANDOFF_TRANSFER_CHAIN:-0}" == 1 ]]; then
+if [[ "${BK_HANDOFF_TRANSFER_CHAIN:-0}" == 1 || "${BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
+    export BK_HANDOFF_TRANSFER_CHAIN=1
+    if [[ "${BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
+        env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio" \
+            BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$root" \
+            MYSQL_ROOT_PASSWORD="$mysql_root_pw" bash "$root/scripts/deploy/run-init-manifest.sh" --mode upgrade \
+            > "$logs/mysql-case-wait-upgrade.log" 2>&1
+        grep -Fx 'Verified marketing-handoff-case-wait-receipt-20261213-v1' "$logs/mysql-case-wait-upgrade.log"
+    fi
     # 三套账号分离事实读取、仅防重表写入和合成数据准备，不使用生产授权。
     fixture_secret="$(openssl rand -hex 32)"
     read_secret="$(openssl rand -hex 32)"
@@ -169,6 +179,18 @@ SQL
         TEST_CASE=beforeSendCaseAuthorityDistinguishesHistoricalTransferFromCurrentRights \
         test_case -Phandoff-transfer-rehearsal "$@" > "$logs/native-case-transfer-chain.log" 2>&1
     grep -Fx HANDOFF_TRANSFER_CHAIN_MYSQL_OK "$logs/native-case-transfer-chain.log"
+    if [[ "${BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
+        grep -Fx HANDOFF_CASE_WAIT_RECEIPT_MYSQL_OK "$logs/native-case-transfer-chain.log"
+        receipt_sql="SELECT r.receipt_ref,r.work_ref,r.item_digest,r.request_key,r.cut_version,r.receiver_id,r.received_at,
+            a.draft_id,a.revision,a.owner_user_id FROM marketing_handoff_work_receipt r
+            JOIN marketing_case_final_approval a ON a.decision_id=r.work_ref
+            WHERE r.item_kind='CASE_WAIT' AND r.receipt_ref IS NOT NULL"
+        before="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
+        [[ -n "$before" && "$(printf '%s\n' "$before" | wc -l)" == 1 ]]
+        restart_sale_mysql > "$logs/case-wait-cold-restart.log"
+        [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$before" ]]
+        printf '%s\n' HANDOFF_CASE_WAIT_RECEIPT_MYSQL_COLD_OK
+    fi
     exit 0
 fi
 if [[ "${BK_HANDOFF_CASE_AUTHORITY_ONLY:-0}" == 1 ]]; then
