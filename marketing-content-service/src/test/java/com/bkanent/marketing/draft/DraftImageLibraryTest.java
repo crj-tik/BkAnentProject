@@ -765,6 +765,74 @@ class DraftImageLibraryTest {
     }
 
     @Test
+    void withdrawingOneRootBranchDoesNotTurnCreationRightsIntoMarketingSelection() throws Exception {
+        String applications = "/marketing/draft-images/derivative-applications";
+        String drafts = "/marketing/draft-images/derivative-drafts";
+        String publications = "/marketing/draft-images/derivative-publications";
+        String use = "本店培训";
+        long creator = 9L;
+        String root = BASE + "/" + first.imageUuid();
+        publish(root, first, OWNER).andExpect(status().isOk());
+        scope(root, "STORE", OWNER, STORE).andExpect(status().isOk());
+        var input = json.createObjectNode().put("sourceImageUuid", first.imageUuid().toString()).put("requestedUse", use);
+        var approve = json.createObjectNode().put("decision", "APPROVE");
+        String g1 = directGrant(applications, "marketing-boundary-g1", MEMBER, input, approve);
+        String g2 = directGrant(applications, "marketing-boundary-g2", creator, input, approve);
+
+        byte[] parentBytes = png(0x123654);
+        String parentId = responseText(derivativeCreate(drafts, "marketing-boundary-parent", MEMBER, first, g1, use, parentBytes),
+                "/data/image/imageUuid");
+        var parent = new ImageRef(UUID.fromString(parentId), 1, hash(parentBytes));
+        String publication = publishDerivative(publications, MEMBER, parent, "隔离父成品");
+        var childInput = json.createObjectNode().put("sourceImageUuid", parentId)
+                .put("sourcePublicationRef", publication).put("requestedUse", use);
+        String childApp = responseText(derivativePut(applications + "/requests/marketing-boundary-child", creator, STORE, childInput),
+                "/data/applicationId");
+        String childGrant = responseText(derivativePut(applications + "/" + childApp + "/decision", MEMBER, STORE, approve),
+                "/data/grant/grantId");
+        var childBytes = png(0x89abc1);
+        var siblingBytes = png(0x89abf1);
+        String childId = responseText(derivativeCreate(drafts, "marketing-boundary-child", creator, parent, childGrant, use, childBytes),
+                "/data/image/imageUuid");
+        String siblingId = responseText(derivativeCreate(drafts, "marketing-boundary-sibling", creator, first, g2, use, siblingBytes),
+                "/data/image/imageUuid");
+        var child = new ImageRef(UUID.fromString(childId), 1, hash(childBytes));
+        var sibling = new ImageRef(UUID.fromString(siblingId), 1, hash(siblingBytes));
+
+        var store = new MarketingDraftJdbcStore(jdbc, json);
+        String draft = "mwd-" + UUID.randomUUID(), draftHash = "e".repeat(64);
+        store.newDraft(draft, creator);
+        store.revision(draft, 1, draftHash, json.createObjectNode(), json.createObjectNode(), Instant.now());
+        // 同一个作者、同一有效营销草稿：创作许可有效时也不能替代营销素材来源。
+        for (var derived : List.of(child, sibling)) {
+            select(creator, STORE, draft, draftHash, derived).andExpect(status().isForbidden());
+        }
+        select(creator, STORE, draft, draftHash, first).andExpect(status().isOk());
+
+        String revokeUrl = applications + "/grants/" + g1 + "/revocation";
+        String revoked = responseText(call("PUT", revokeUrl, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY),
+                "/data/revocationRef");
+        assertThat(responseText(call("PUT", revokeUrl, OWNER, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY),
+                "/data/revocationRef")).isEqualTo(revoked);
+        get(drafts + "/" + childId, creator, STORE).andExpect(status().isOk());
+        get(drafts + "/" + childId, OWNER, STORE).andExpect(status().isNotFound());
+        derivativePut(publications + "/" + childId, creator, STORE, json.createObjectNode()
+                .put("version", 1).put("contentHash", child.contentHash()).put("title", "隔离孙稿"))
+                .andExpect(status().isForbidden());
+        assertThat(publishDerivative(publications, creator, sibling, "隔离独立分支")).isNotBlank();
+
+        // G2 仍可站内发布成品，但不会因此出现在营销选图；原图和原选图快照保持可用。
+        for (var derived : List.of(child, sibling)) {
+            select(creator, STORE, draft, draftHash, derived).andExpect(status().isForbidden());
+        }
+        select(creator, STORE, draft, draftHash, first).andExpect(status().isOk());
+        assertThat(jdbc.queryForList("SELECT image_uuid FROM marketing_draft_image_selection", String.class))
+                .containsExactly(first.imageUuid().toString());
+        assertThat(count("marketing_workflow_draft_approval")).isZero();
+        assertThat(count("marketing_derivative_root_revocation")).isOne();
+    }
+
+    @Test
     void publishedLineageTraversesEachParentAndOnlyItsActualDescendantsLoseUse() throws Exception {
         String base = "/marketing/draft-images/derivative-applications";
         String drafts = "/marketing/draft-images/derivative-drafts";
