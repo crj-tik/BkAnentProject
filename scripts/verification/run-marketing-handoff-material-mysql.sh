@@ -101,6 +101,12 @@ test_case() {
     "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dtest=MarketingHandoffMaterialCutTest#$TEST_CASE" test
 }
+if [[ "${BK_HANDOFF_BEFORE_SEND_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=beforeSendDiagnosticsKeepListingSingleAndGroupSeparateFromActualAttempts test_case "$@" \
+        > "$logs/native-before-send.log" 2>&1
+    grep -Fx HANDOFF_BEFORE_SEND_THREE_MODES_MYSQL_OK "$logs/native-before-send.log"
+    exit 0
+fi
 if [[ "${BK_HANDOFF_OPEN_TRADE_RECEIPT_ONLY:-0}" == 1 ]]; then
     TEST_CASE=sameReceiverSignsOnlyCurrentOriginalScopeUnsubmittedAndReturnedTradeDrafts test_case "$@" \
         > "$logs/native-open-trade-receipt.log" 2>&1

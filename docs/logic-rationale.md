@@ -3881,3 +3881,11 @@
 **原因**：把所有未结稿视为待审会混淆不同业务事实；仅留原公司门店也不能放行改稿后的旧签收。缺源不签、不把历史当新授权，原受管回执作为历史保留。
 
 **位置**：`MarketingHandoffJointArchive#verifyPendingReceiptItem`、`TradeMarketingDraftRecoveryService#readScopedDraftForReceipt`、LR-429、KI-386、营销 4.7。
+
+## LR-431 交接中先分清发布前候选与已有尝试
+
+**结论**：当前交接归档可独立核对在售待确认和成交单、双图终审；冻结引用、部门账号和有序图位分别核对。已有原尝试不再列作发布前待办。
+
+**原因**：同目标可能有多份冻结计划，三类来源也不能相互借用。只读诊断重读两次授权快照，不能从索引、图数或无结果推定可发、可签或已办结。当前发布权限和用权仍以正式执行校验为准。
+
+**位置**：`MarketingHandoffJointArchive#diagnoseBeforeSend`、`PublicationHandoffBeforeSend`、`PublicationWaitingQuery#frozenQueuePlanMatches`、`PublicationHandoffCaseLedger#hasExactFrozenDecisionImages`、LR-425/426/430、KI-386、营销 4.7。

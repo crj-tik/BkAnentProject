@@ -157,6 +157,45 @@ public final class PublicationHandoffCaseLedger {
                 && "first-send".equals(frozen.messageId());
     }
 
+    static boolean hasExactFrozenDecisionImages(JdbcTemplate jdbc, Decision decision) {
+        boolean group = decision.mode() == ImageMode.GROUP;
+        var expected = jdbc.query(group ? GROUP_IMAGES : SINGLE_IMAGES, PublicationHandoffCaseLedger::image,
+                decision.decisionId());
+        // 双图既要同一冻结组与有序预览，也要不同图位的原图引用；用权是否仍可使用另验。
+        if (expected.size() != (group ? 2 : 1)
+                || expected.stream().map(ImageUse::uuid).distinct().count() != expected.size()
+                || expected.stream().anyMatch(image -> image.version() < 1 || image.uuid() == null
+                        || image.hash() == null || !image.hash().matches("[a-f0-9]{64}")
+                        || image.right() == null || image.right().isBlank())) return false;
+        if (!group) return true;
+        // 共享真正的图位摘要算法，互换候选或原许可都不能冒充原有序预览。
+        var proofs = jdbc.query("""
+                SELECT r.part_position,r.part_hash,
+                    CASE WHEN r.part_position=1 THEN g.candidate_a_id ELSE g.candidate_b_id END AS candidate,
+                    CASE WHEN r.part_position=1 THEN g.preview_a_hash ELSE g.preview_b_hash END AS preview
+                FROM marketing_trade_image_group_final_approval f
+                JOIN marketing_trade_image_group_confirmation c ON c.confirmation_id=f.confirmation_id
+                JOIN marketing_trade_image_group_evidence g ON g.group_id=c.group_id AND g.group_hash=c.group_hash
+                JOIN marketing_trade_image_group_right r ON r.confirmation_id=c.confirmation_id
+                    AND r.account_id=f.account_id AND r.binding_version=f.binding_version AND r.purpose='TRADE_COMPLETED_CASE'
+                    AND ((r.part_position=1 AND r.right_id=f.first_image_right_id)
+                      OR (r.part_position=2 AND r.right_id=f.second_image_right_id))
+                WHERE f.decision_id=? ORDER BY r.part_position
+                """, (rs, n) -> new FrozenGroupPart(rs.getInt(1), rs.getString(2), rs.getString(3), hex(rs.getBytes(4))),
+                decision.decisionId());
+        if (proofs.size() != 2) return false;
+        for (int i = 0; i < 2; i++) {
+            var proof = proofs.get(i);
+            var image = expected.get(i);
+            if (proof.position() != i + 1 || proof.candidate() == null || !DepartmentPublicationAuthority.frozenGroupImagePart(
+                    decision.packageHash(), proof.position(), proof.candidate(), image.uuid(), image.version(),
+                    image.hash(), proof.preview()).equals(proof.hash())) return false;
+        }
+        return true;
+    }
+
+    private record FrozenGroupPart(int position, String hash, String candidate, String preview) { }
+
     private static boolean exactCaseImages(JdbcTemplate jdbc, Item item) {
         var decision = item.decisions().get(0);
         boolean group = decision.mode() == ImageMode.GROUP;

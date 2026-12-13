@@ -635,14 +635,20 @@ public class DepartmentPublicationAuthority {
         uuid(value.substring(prefix.length()));
     }
 
+    static String frozenGroupImagePart(String groupHash, int position, String candidate, String uuid, long version,
+            String imageHash, String previewHash) {
+        return AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-image-right:v1", groupHash,
+                Integer.toString(position), candidate, uuid, Long.toString(version), imageHash, previewHash)
+                .getBytes(StandardCharsets.UTF_8));
+    }
+
     private record GroupRightProof(Channel channel, long reviewer, TradeCaseGroupRightSubject.Target target,
                                    TradeCaseGroupRightSubject.Subject group) {
         String part(int position) {
             if (position == 0) return group.bodyHash();
             var image = group.images().get(position - 1);
-            return AuthzCanonicalHash.bodyHash(String.join("\n", "trade-case:group-image-right:v1", target.groupHash(),
-                    Integer.toString(position), image.candidateId(), image.imageUuid(), Long.toString(image.imageVersion()),
-                    image.imageHash(), image.previewSha256()).getBytes(StandardCharsets.UTF_8));
+            return frozenGroupImagePart(target.groupHash(), position, image.candidateId(), image.imageUuid(),
+                    image.imageVersion(), image.imageHash(), image.previewSha256());
         }
     }
 

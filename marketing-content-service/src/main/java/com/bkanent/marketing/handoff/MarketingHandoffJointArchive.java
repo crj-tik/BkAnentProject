@@ -3,6 +3,7 @@ package com.bkanent.marketing.handoff;
 import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
+import com.bkanent.marketing.campaign.PublicationHandoffBeforeSend;
 import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffListingQueueLossLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
@@ -52,6 +53,7 @@ final class MarketingHandoffJointArchive {
     private final ObjectMapper codec = new ObjectMapper().registerModule(new JavaTimeModule())
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
     private final TransactionTemplate reads;
+    private final TransactionTemplate beforeSendReads;
     private final TransactionTemplate writes;
 
     MarketingHandoffJointArchive(JdbcTemplate jdbc, Clock clock) {
@@ -60,6 +62,8 @@ final class MarketingHandoffJointArchive {
         current = new MarketingHandoffOpenWorkCut(jdbc, clock);
         var transactions = new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource()));
         reads = transaction(transactions, true);
+        beforeSendReads = transaction(transactions, true);
+        beforeSendReads.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
         writes = transaction(transactions, false);
     }
 
@@ -125,6 +129,27 @@ final class MarketingHandoffJointArchive {
         var scope = gate.authorize(outgoing);
         var stored = load(scope, ref);
         return evidence(outgoing, matchCurrent(scope, stored, ref, current.observeForReceiptAudit(scope, ref.department())));
+    }
+
+    List<PublicationHandoffBeforeSend.Item> diagnoseBeforeSend(long outgoing, Ref ref) {
+        return guarded(() -> {
+            var first = beforeSendSample(outgoing, ref);
+            var fresh = beforeSendSample(outgoing, ref);
+            // 时钟越界、占用写入或绑定改变不能继续复用旧样本；整个过程只返回诊断。
+            if (!first.equals(fresh)) throw conflict();
+            return fresh;
+        });
+    }
+
+    private List<PublicationHandoffBeforeSend.Item> beforeSendSample(long outgoing, Ref ref) {
+        return Objects.requireNonNull(beforeSendReads.execute(tx -> {
+            var scope = gate.authorize(outgoing);
+            var stored = load(scope, ref);
+            var matched = matchCurrent(scope, stored, ref, current.observeForReceiptAudit(scope, ref.department()));
+            var payload = stored.snapshot().payload();
+            return PublicationHandoffBeforeSend.diagnose(jdbc, codec, outgoing, ref.department(),
+                    matched.checkedAt().toEpochMilli(), payload.listingWork(), payload.caseWork());
+        }));
     }
 
     private ReviewEvidence evidence(long outgoing, Matched matched) {

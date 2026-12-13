@@ -116,23 +116,31 @@ public class PublicationWaitingQuery {
     }
 
     private boolean queuePlanMatches(InventoryScope scope, Candidate row) {
-        if (row.frozen() == null) return false;
+        return frozenQueuePlanMatches(json, row.frozen(), scope.department(), scope.channel().accountId(),
+                scope.channel().version(), row.planId(), row.planVersion(), row.snapshotHash(),
+                row.contentId(), row.contentRevision(), row.contentHash());
+    }
+
+    static boolean frozenQueuePlanMatches(ObjectMapper json, String raw, long department, long account, long binding,
+            String planId, long planVersion, String snapshotHash, String content, long revision, String contentHash) {
+        if (raw == null) return false;
         try {
-            var stored = json.readTree(row.frozen());
+            var stored = json.readTree(raw);
+            if (stored == null || !stored.isObject()) return false;
             var plan = stored.at("/view/ref");
             var draft = stored.at("/view/approvedDraft/draft/ref");
             var target = stored.at("/view/target");
-            // 不用索引替代原计划：标记队列、账号、内容和确切计划版本须来自同一份冻结记录。
+            // 索引不能替代原计划；队列标记、部门账号、稿版和计划版须来自同一份冻结记录。
             return "ROCKETMQ".equals(stored.at("/view/deliveryMode").textValue()) && !stored.has("correction")
-                    && stored.path("bindingVersion").asLong(0) == scope.channel().version()
-                    && Long.toString(scope.channel().accountId()).equals(target.path("accountId").textValue())
-                    && Long.toString(scope.department()).equals(target.path("departmentId").textValue())
-                    && row.planId().equals(plan.path("planId").textValue())
-                    && row.planVersion() == plan.path("planVersion").asLong(0)
-                    && row.snapshotHash().equals(plan.path("snapshotHash").textValue())
-                    && row.contentId().equals(draft.path("contentId").textValue())
-                    && row.contentRevision() == draft.path("revision").asLong(0)
-                    && row.contentHash().equals(draft.path("contentHash").textValue());
+                    && stored.path("bindingVersion").asLong(0) == binding
+                    && Long.toString(account).equals(target.path("accountId").textValue())
+                    && Long.toString(department).equals(target.path("departmentId").textValue())
+                    && planId.equals(plan.path("planId").textValue())
+                    && planVersion == plan.path("planVersion").asLong(0)
+                    && snapshotHash.equals(plan.path("snapshotHash").textValue())
+                    && content.equals(draft.path("contentId").textValue())
+                    && revision == draft.path("revision").asLong(0)
+                    && contentHash.equals(draft.path("contentHash").textValue());
         } catch (JsonProcessingException malformed) {
             return false;
         }

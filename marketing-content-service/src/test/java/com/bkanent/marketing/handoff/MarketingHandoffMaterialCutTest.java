@@ -24,6 +24,7 @@ import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.CallerProof;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger;
+import com.bkanent.marketing.campaign.PublicationHandoffBeforeSend;
 import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffListingQueueLossLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
@@ -513,6 +514,108 @@ class MarketingHandoffMaterialCutTest {
             assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> work.read(OWNER));
         }
         if (nativeDb) System.out.println("HANDOFF_QUEUE_WORK_MYSQL_PROJECTION_OK");
+    }
+
+    @Test
+    void beforeSendDiagnosticsKeepListingSingleAndGroupSeparateFromActualAttempts() throws Exception {
+        var clock = Clock.systemUTC();
+        seedCurrentPrivatePair(clock);
+        var archive = new MarketingHandoffJointArchive(jdbc, clock);
+        var listing = "mwd-before-send";
+        var task = "listing-before-send";
+        var single = "mtd-" + new UUID(0, 741);
+        var group = "mtd-" + new UUID(0, 742);
+        var hex = java.util.HexFormat.of();
+        var expires = clock.instant().plusSeconds(160).toEpochMilli();
+        for (var account : List.of(7L, 73L)) {
+            var external = account == 7 ? "isolated-joint-channel" : "isolated-waiting-listing-channel";
+            jdbc.update("""
+                    INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                    VALUES (?,'XIAOHONGSHU',?,?,'REAL',1)
+                    """, account, external, "isolated-before-send-" + account);
+            if (account == 73L) jdbc.update("""
+                    INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                    VALUES (?,8,?,'isolated-before-send-endpoint',?)
+                    """, account, external, ADMIN);
+        }
+        original(ORIGINAL, OWNER);
+        appendOriginal(OWNER, UNUSED_ORIGINAL, new UUID(3, 23));
+        seedOpenCase(single, hex.parseHex(HASH));
+        var groupDecision = seedCaseReceiptGroup(group, hex.parseHex(HASH), hex.parseHex(NEW_HASH));
+        seedListingReceiptPlan(task, listing, expires);
+        var json = new ObjectMapper();
+        var frozen = json.createObjectNode().put("bindingVersion", 1);
+        frozen.putArray("rightIds").add(GRANT.toString());
+        var view = frozen.putObject("view").put("deliveryMode", "ROCKETMQ");
+        view.putObject("ref").put("planId", task).put("planVersion", 1).put("snapshotHash", HASH);
+        view.putObject("target").put("accountId", "73").put("departmentId", "8");
+        var draft = view.putObject("approvedDraft").putObject("draft");
+        draft.putObject("ref").put("contentId", listing).put("revision", 1).put("contentHash", HASH);
+        draft.putArray("assetRefs").addObject().put("assetId", ORIGINAL.toString())
+                .put("version", 1).put("contentHash", HASH);
+        jdbc.update("UPDATE marketing_publication_workflow SET frozen_state_json=? WHERE task_id=?", frozen.toString(), task);
+        var original = captureBeforeSend(archive);
+        var matched = readBeforeSend(archive, original);
+        assertThat(matched).hasSize(3).allMatch(item -> item.finding() == PublicationHandoffBeforeSend.Finding.FROZEN_EVIDENCE_MATCHED);
+        assertThat(matched).extracting(PublicationHandoffBeforeSend.Item::kind)
+                .containsExactlyInAnyOrder(PublicationHandoffBeforeSend.Kind.LISTING,
+                        PublicationHandoffBeforeSend.Kind.CASE_SINGLE, PublicationHandoffBeforeSend.Kind.CASE_GROUP);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 9L)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> archive.diagnoseBeforeSend(OWNER, original));
+        }
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=73");
+        assertThat(readBeforeSend(archive, original).get(0).finding()).isEqualTo(PublicationHandoffBeforeSend.Finding.BINDING_CHANGED);
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=1 WHERE account_id=73");
+        jdbc.update("UPDATE marketing_publication_plan_image_ref SET image_revision=2 WHERE task_id=?", task);
+        assertThat(readBeforeSend(archive, original).get(0).finding()).isEqualTo(PublicationHandoffBeforeSend.Finding.NEEDS_FROZEN_EVIDENCE);
+        jdbc.update("UPDATE marketing_publication_plan_image_ref SET image_revision=1 WHERE task_id=?", task);
+        var groupRef = "mtg-" + new UUID(0, 923);
+        var a = "mtc-" + new UUID(0, 921);
+        var b = "mtc-" + new UUID(0, 922);
+        jdbc.update("UPDATE marketing_trade_image_group_evidence SET candidate_a_id=?,candidate_b_id=? WHERE group_id=?", b, a, groupRef);
+        assertThat(readBeforeSend(archive, original)).anyMatch(item -> item.kind() == PublicationHandoffBeforeSend.Kind.CASE_GROUP
+                && item.finding() == PublicationHandoffBeforeSend.Finding.NEEDS_FROZEN_EVIDENCE);
+        jdbc.update("UPDATE marketing_trade_image_group_evidence SET candidate_a_id=?,candidate_b_id=? WHERE group_id=?", a, b, groupRef);
+
+        seedListingReceiptPlan("duplicate-before-send", listing, expires);
+        assertThat(readBeforeSend(archive, captureBeforeSend(archive)).get(0).finding())
+                .isEqualTo(PublicationHandoffBeforeSend.Finding.AMBIGUOUS_TARGET);
+        jdbc.update("UPDATE marketing_publication_workflow SET expires_ms=1 WHERE task_id='duplicate-before-send'");
+        var waiting = captureBeforeSend(archive);
+        assertThat(readBeforeSend(archive, waiting)).hasSize(3);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+        var delivery = new DepartmentPublicationDeliveryLedger(jdbc);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        var listKey = new DepartmentPublicationDeliveryLedger.Key(task, "isolate-first-listing");
+        var groupKey = caseKey(group);
+        tx.executeWithoutResult(s -> {
+            delivery.createOrRead(listKey, listingReceiptFacts(task, listing));
+            delivery.claim(listKey, Duration.ofSeconds(80)).orElseThrow();
+            delivery.createOrRead(groupKey, new DepartmentPublicationDeliveryLedger.Facts(OWNER, 8, 7, 1,
+                    "PUBLICATION_MQ", groupDecision, 1, HASH, group, 1, NEW_HASH, List.of(
+                    new DepartmentPublicationDeliveryLedger.RightUse(groupRightId(1), ORIGINAL.toString(), 1, HASH, "TRADE_COMPLETED_CASE"),
+                    new DepartmentPublicationDeliveryLedger.RightUse(groupRightId(2), UNUSED_ORIGINAL.toString(), 1, NEW_HASH, "TRADE_COMPLETED_CASE"))));
+            delivery.claim(groupKey, Duration.ofSeconds(80)).orElseThrow();
+        });
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> readBeforeSend(archive, waiting));
+        assertThat(readBeforeSend(archive, captureBeforeSend(archive))).singleElement()
+                .satisfies(row -> assertThat(row.kind()).isEqualTo(PublicationHandoffBeforeSend.Kind.CASE_SINGLE));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_work_receipt", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isEqualTo(2);
+        if (nativeDb) System.out.println("HANDOFF_BEFORE_SEND_THREE_MODES_MYSQL_OK");
+    }
+
+    private MarketingHandoffJointArchive.Ref captureBeforeSend(MarketingHandoffJointArchive archive) {
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            return archive.capture(OWNER).ref();
+        }
+    }
+
+    private List<PublicationHandoffBeforeSend.Item> readBeforeSend(MarketingHandoffJointArchive archive,
+            MarketingHandoffJointArchive.Ref ref) {
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            return archive.diagnoseBeforeSend(OWNER, ref);
+        }
     }
 
     @Test
