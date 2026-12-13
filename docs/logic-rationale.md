@@ -3929,3 +3929,11 @@
 **原因**：恢复私稿写入只证明数据库可写，既不能证明生产者可用，也不能证明切换时没有补投。旧、新键分别对照真实 Broker、API 回执及冷重启后的 MySQL，避免把其中一路当作另一条的证据。
 
 **位置**：`scripts/verification/packaged-sale-readonly-rollback.sh`、`MarketingMqRecoveryProbe`、`PackagedConvertedCaseRightsLedger`。关联 LR-197/416、KI-376/387/390、OpenSpec 5.2。
+
+## LR-437 本人待办回执恢复仍要有原操作权限
+
+**结论**：已持久化的审核结果可按同一工作、会话和请求编号恢复；恢复动作仍需要原审核权限，不能凭草稿所有权或仍有效的登录凭据取代。撤审核权不撤草稿读写者的本人访问，也不把另一份当前待办改成已办。
+
+**原因**：响应未读不代表事务没发生。恢复读取原结果，不应再次提交决定；管理侧撤的是操作权限，不必吊销整个账号才能立刻收紧待办。用另一份真待办区分「已办为空」和「无权查看」。
+
+**位置**：`SupervisedDraftController#command/pending/approval`、`SupervisedDraftCoordinator#recoveryOperation`、`packaged_marketing_approval_recovery.py`。关联 LR-238、KI-283/323/391、OpenSpec 1.3。

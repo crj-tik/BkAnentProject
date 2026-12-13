@@ -51,6 +51,13 @@ onsale_revoke_probe="${BK_ONSALE_REVOKE_BEFORE_CONFIRM:-0}"
 if [[ "$onsale_revoke_probe" != 0 ]]; then
     [[ "$onsale_revoke_probe" == 1 && "$onsale_mq_probe" == 1 ]] || exit 64
 fi
+approval_recovery_probe="${BK_DRAFT_APPROVAL_RECOVERY_PROBE:-0}"
+if [[ "$approval_recovery_probe" != 0 ]]; then
+    # 仅在完整合成库跑本人的审批权限变化，不叠加发布或其他业务夹具。
+    [[ "$approval_recovery_probe" == 1 && "$mode" == --actual-sale-mq-mysql-full && "$onsale_mq_probe" == 0
+        && "$case_double_image" == 0 && "$appointment_probe" == 0 && "$case_findings" == 0
+        && "$case_alternatives" == 0 && "$case_private_import" == 0 ]] || exit 64
+fi
 cold_api=false
 rollback_api=false
 restore_write_probe="${BK_SALE_ROLLBACK_RESTORE_WRITE_PROBE:-0}"
@@ -589,6 +596,30 @@ if "$native_customer"; then case_args+=("$w/customer-result.json"); fi
 if "$native_auth"; then case_args+=("$w/auth-result.json" "$authport"); fi
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
 
+if [[ "$approval_recovery_probe" == 1 ]]; then
+    grep -Fx 'PACKAGED_DRAFT_APPROVAL_RECOVERED_AND_REVOKED_AT_GATEWAY_OK' "$logs/result.log"
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/approval-recovery-empty.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/approval-recovery-empty.log"
+    stop_packaged_apps
+    restart_sale_mysql >> "$logs/result.log"
+    approval_ledger="$(sale_mysql_root <<'SQL'
+START TRANSACTION READ ONLY;
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command
+  WHERE run_id='packaged-original-sale' AND request_id='pilot-approval-decision'
+    AND required_operation='marketing.draft.review.own' AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.status'))='APPROVED';
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command
+  WHERE run_id='packaged-approval-revoke-control' AND required_operation='marketing.draft.review.own';
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_workflow
+  WHERE run_id='packaged-approval-revoke-control' AND approval_id IS NOT NULL;
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval WHERE owner_user_id=103;
+SELECT COUNT(*) FROM bk_marketing.marketing_publication_delivery_attempt;
+COMMIT;
+SQL
+)"
+    [[ "$approval_ledger" == $'1\n0\n1\n1\n0' ]]
+    printf 'PACKAGED_DRAFT_APPROVAL_ONE_DECISION_AND_PENDING_MYSQL_COLD_OK\n' | tee -a "$logs/result.log"
+    exit 0
+fi
 if [[ "$onsale_mq_probe" == 1 ]]; then
     # PREPARE 后必须还是空 Broker；缺这次检查就不送 PUBLISH。
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/onsale-before.log" 2>&1

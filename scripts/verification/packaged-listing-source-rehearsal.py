@@ -298,6 +298,13 @@ print("REAL_LISTING_FOR_SALE_SOURCE_OK", ident, "row_versions=0/1/2", "old=" + o
       "current=" + new["listingVersion"], "price=9600000.01", flush=True)
 
 sale_origin = save(request, owner, foreign, new["listingRef"], sys.argv[10]) if live_sale else None
+if os.getenv("BK_DRAFT_APPROVAL_RECOVERY_PROBE") == "1":
+    from packaged_marketing_approval_recovery import verify
+    assert sale_origin is not None
+    sale_file = pathlib.Path(sys.argv[10])
+    sale = json.loads(sale_file.read_text())
+    verify(request, opener, gateway, owner, foreign, login, sale["runId"], sale, sale_file.parent)
+    raise SystemExit(0)
 if os.getenv("BK_ONSALE_MQ_PROBE") == "1":
     from packaged_onsale_mq_probe import prepare
     assert sale_origin is not None
