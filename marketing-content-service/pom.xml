@@ -89,6 +89,19 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+    <profiles>
+        <profile>
+            <id>handoff-transfer-rehearsal</id>
+            <dependencies>
+                <dependency>
+                    <groupId>com.bkanent</groupId>
+                    <artifactId>listing-master-service</artifactId>
+                    <version>${project.version}</version>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
     <build>
         <plugins>
             <plugin>

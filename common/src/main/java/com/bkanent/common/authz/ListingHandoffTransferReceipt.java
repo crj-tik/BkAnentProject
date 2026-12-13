@@ -4,6 +4,7 @@ import com.bkanent.common.security.ServiceIdentityCrypto;
 import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.security.PublicKey;
+import java.security.PrivateKey;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
@@ -20,6 +21,16 @@ public record ListingHandoffTransferReceipt(Subject subject, String keyId, long 
         AuthzContract.require(subject != null && signature != null && expiresAt <= Instant.MAX.getEpochSecond());
         AuthzContract.signature(ALGORITHM, keyId, signature);
         AuthzContract.period(issuedAt, expiresAt, MAX_SECONDS);
+    }
+
+    /** 签名构造不授予权限；只允许可信 Listing 签发器在完成校验后调用。 */
+    public static ListingHandoffTransferReceipt issue(Subject subject, String keyId, PrivateKey key,
+            Instant now, long expiresAt) {
+        long issued = now.getEpochSecond();
+        AuthzContract.period(issued, expiresAt, MAX_SECONDS);
+        byte[] message = payload(subject, keyId, issued, expiresAt);
+        String signature = ServiceIdentityCrypto.encodeSignature(ServiceIdentityCrypto.sign(DOMAIN, ALGORITHM, message, key));
+        return new ListingHandoffTransferReceipt(subject, keyId, issued, expiresAt, signature);
     }
 
     /**

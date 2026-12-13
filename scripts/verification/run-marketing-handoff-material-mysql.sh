@@ -148,6 +148,29 @@ if [[ "${BK_HANDOFF_LOSS_RECIPIENT_ONLY:-0}" == 1 ]]; then
     grep -Fx HANDOFF_LOSS_NOTICE_EXACT_GRANT_MYSQL_OK "$logs/native-loss-recipient.log"
     exit 0
 fi
+if [[ "${BK_HANDOFF_TRANSFER_CHAIN:-0}" == 1 ]]; then
+    # 三套账号分离事实读取、仅防重表写入和合成数据准备，不使用生产授权。
+    fixture_secret="$(openssl rand -hex 32)"
+    read_secret="$(openssl rand -hex 32)"
+    nonce_secret="$(openssl rand -hex 32)"
+    marker="$(openssl rand -hex 32)"
+    sale_mysql_root bk_listing <<SQL
+CREATE USER 'bk_transfer_chain_fixture'@'127.0.0.1' IDENTIFIED BY '$fixture_secret';
+CREATE USER 'bk_transfer_chain_reader'@'127.0.0.1' IDENTIFIED BY '$read_secret';
+CREATE USER 'bk_transfer_chain_nonce'@'127.0.0.1' IDENTIFIED BY '$nonce_secret';
+GRANT SELECT, INSERT, UPDATE ON bk_listing.* TO 'bk_transfer_chain_fixture'@'127.0.0.1';
+GRANT SELECT ON bk_listing.* TO 'bk_transfer_chain_reader'@'127.0.0.1';
+GRANT SELECT, INSERT, DELETE ON bk_listing.a2a_request_nonce TO 'bk_transfer_chain_nonce'@'127.0.0.1';
+CREATE TABLE bk_transfer_chain_probe_marker (nonce CHAR(64) PRIMARY KEY);
+INSERT INTO bk_transfer_chain_probe_marker VALUES ('$marker');
+SQL
+    BK_TRANSFER_CHAIN_FIXTURE_SECRET="$fixture_secret" BK_TRANSFER_CHAIN_READ_SECRET="$read_secret" \
+        BK_TRANSFER_CHAIN_NONCE_SECRET="$nonce_secret" BK_TRANSFER_CHAIN_MARKER="$marker" \
+        TEST_CASE=beforeSendCaseAuthorityDistinguishesHistoricalTransferFromCurrentRights \
+        test_case -Phandoff-transfer-rehearsal "$@" > "$logs/native-case-transfer-chain.log" 2>&1
+    grep -Fx HANDOFF_TRANSFER_CHAIN_MYSQL_OK "$logs/native-case-transfer-chain.log"
+    exit 0
+fi
 if [[ "${BK_HANDOFF_CASE_AUTHORITY_ONLY:-0}" == 1 ]]; then
     TEST_CASE=beforeSendCaseAuthorityDistinguishesHistoricalTransferFromCurrentRights test_case "$@" \
         > "$logs/native-case-authority.log" 2>&1

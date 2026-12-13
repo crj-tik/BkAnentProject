@@ -3969,3 +3969,11 @@
 **根因**：管理员给的是事项选择条件，不是房源来源或新的稿件/投递授权。旧归档、历史过户核验、原经办人许可都不能替接任人建立权限。新增原房源来源只用于待确认快照，已投递占用及历史回执的序列化与摘要不变。
 
 **位置**：`MarketingHandoffJointArchive#prepareTransferCheck`、`PublicationHandoffBeforeSend`、`PublicationHandoffCaseLedger`。没有 RPC 或签发器；后续拿到 Listing 回执后须复核相同现行范围，不复用旧权限。关联 LR-439/440、KI-395、OpenSpec 4.7。
+
+## LR-442 成交过户核对的双向签名与回包复核
+
+**结论**：可信 Marketing 服务证明绑定原 Auth 签名请求、当前归档事项和最多五秒的截止；Listing 验公司/部门、管理员操作、专用服务密钥与 ACL，再独立提交一次性随机号并只读复核过户完成事实。签发使用与 Auth、Marketing 均分离的 Listing 密钥。Marketing 收到证明后验签，重新核原稿、在岗、用权和尝试状态，不把证明当作新的办理权限。
+
+**根因**：复用原经办会话会打开非交接房源；只验签不重核就会在等待回包时沿用已经撤回的权利。核对号由 Marketing 生成，防重以该号分域落库，不能靠换外层服务 nonce 或切换 Listing 实例重新核同一次。事实查询可使用 SELECT 账号，随机号只写现有受管防重表。
+
+**位置**：`ListingHandoffTransferRequest`、`ListingHandoffTransferIssuer`、`MarketingHandoffTransferCheck`。只在隔离演习明确装入两个实现，不注册任何默认 RPC/HTTP 端、信任配置、权限、队列或办理。关联 KI-393/394/395/396、OpenSpec 4.7。

@@ -160,16 +160,33 @@ final class MarketingHandoffJointArchive {
             if (fresh.until().isBefore(deadline)) deadline = fresh.until();
             if (signedUntil.isBefore(deadline)) deadline = signedUntil;
             if (deadline.getEpochSecond() <= now.getEpochSecond()) throw failure(AuthzErrorCode.EXPIRED);
-            var pair = fresh.pair();
-            var target = fresh.item().target();
-            var decision = fresh.item().decisions().get(0);
-            var source = fresh.item().transferSource();
-            return new TransferCheck(new Subject(UUID.randomUUID(), ref.assignment(), pair.assignment().version(),
-                    pair.duty().version(), ref.version(), fresh.digest(), pair.subject().company(), ref.department(),
-                    outgoing, pair.subject().receiver(), target.contentId(), decision.draftRevision(),
-                    decision.contentDigest(), decision.decisionId(), target.accountId(), decision.bindingVersion(),
-                    source.listingId(), source.listingVersion(), source.basis()), deadline);
+            return new TransferCheck(subject(ref, fresh, UUID.randomUUID()), deadline);
         });
+    }
+
+    void recheckTransferCheck(TransferCheck original, Ref ref) {
+        guarded(() -> {
+            var expected = original.subject();
+            var fresh = transferSample(expected.outgoing(), ref, expected.receiver(), expected.decisionId());
+            // 验签成功后仍核现行范围；原签发结果不能替代在岗、用权或原稿状态。
+            if (!expected.equals(subject(ref, fresh, expected.requestNonce())) || original.until().isAfter(fresh.until())) {
+                throw conflict();
+            }
+            if (!clock.instant().isBefore(original.until())) throw failure(AuthzErrorCode.EXPIRED);
+            return Boolean.TRUE;
+        });
+    }
+
+    private static Subject subject(Ref ref, TransferSample sample, UUID nonce) {
+        var pair = sample.pair();
+        var target = sample.item().target();
+        var decision = sample.item().decisions().get(0);
+        var source = sample.item().transferSource();
+        return new Subject(nonce, ref.assignment(), pair.assignment().version(),
+                pair.duty().version(), ref.version(), sample.digest(), pair.subject().company(), ref.department(),
+                pair.subject().outgoing(), pair.subject().receiver(), target.contentId(), decision.draftRevision(),
+                decision.contentDigest(), decision.decisionId(), target.accountId(), decision.bindingVersion(),
+                source.listingId(), source.listingVersion(), source.basis());
     }
 
     private TransferSample transferSample(long outgoing, Ref ref, long expectedReceiver, String decisionId) {

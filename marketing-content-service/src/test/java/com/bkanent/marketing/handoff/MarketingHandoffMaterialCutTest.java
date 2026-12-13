@@ -22,6 +22,8 @@ import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.CallerProof;
+import com.bkanent.common.authz.AuthzRpcOperation;
+import com.bkanent.common.authz.ListingHandoffTransferRequest;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffBeforeSend;
@@ -658,7 +660,8 @@ class MarketingHandoffMaterialCutTest {
                 .isEqualTo(PublicationHandoffBeforeSend.CaseAuthority.HISTORICAL_TRANSFER_UNVERIFIED);
 
         // 合成只读凭据准确指向原稿、原确认和终审时点；即使完全相符也不是现在的过户核验。
-        var basis = "transfer-completion:" + HASH;
+        boolean transferChain = "1".equals(System.getenv("BK_HANDOFF_TRANSFER_CHAIN"));
+        var basis = transferChain ? HandoffTransferListingFixture.BASIS : "transfer-completion:" + HASH;
         var prior = ref;
         jdbc.update("UPDATE marketing_trade_draft_revision SET basis_ref=?,listing_version='listing-v1' WHERE draft_id IN (?,?)",
                 basis, group, single);
@@ -716,6 +719,7 @@ class MarketingHandoffMaterialCutTest {
             jdbc.update("UPDATE marketing_trade_draft SET source_id='1' WHERE draft_id=?", single);
         }
         var current = ref;
+        if (transferChain) verifySignedTransferChain(archive, current, singleDecision, clock);
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.VERIFY_DUTY, 8L)) {
             assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> archive.prepareTransferCheck(OWNER, current, RECEIVER, singleDecision));
         }
@@ -771,6 +775,68 @@ class MarketingHandoffMaterialCutTest {
             assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> archive.prepareTransferCheck(OWNER, current, RECEIVER + 1, groupDecision));
         }
         if (nativeDb) System.out.println("HANDOFF_BEFORE_SEND_CASE_AUTHORITY_MYSQL_OK");
+        if (transferChain) System.out.println(nativeDb ? "HANDOFF_TRANSFER_CHAIN_MYSQL_OK" : "HANDOFF_TRANSFER_CHAIN_H2_OK");
+    }
+
+    private void verifySignedTransferChain(MarketingHandoffJointArchive archive, MarketingHandoffJointArchive.Ref ref,
+            String decision, Clock clock) throws Exception {
+        var origin = new HandoffTransferListingFixture(nativeDb, OWNER);
+        var marketingKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var listingKeys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var wrongMarketing = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var operation = AuthzRpcOperation.CHECK_MARKETING_HANDOFF_TRANSFER;
+        String marketingId = "marketing-handoff-rehearsal", listingId = "listing-handoff-rehearsal";
+        var issuer = origin.issuer(auth, marketingKeys, listingKeys, KEY, marketingId, listingId, Set.of(operation), clock);
+        var secondIssuer = origin.issuer(auth, marketingKeys, listingKeys, KEY, marketingId, listingId, Set.of(operation), clock);
+        var wrongService = origin.issuer(auth, wrongMarketing, listingKeys, KEY, marketingId, listingId, Set.of(operation), clock);
+        var deniedOperation = origin.issuer(auth, marketingKeys, listingKeys, KEY, marketingId, listingId, Set.of(), clock);
+        var selection = new ListingHandoffTransferRequest.Selection(OWNER, RECEIVER, ref.assignment(), 8, ref.version(), decision);
+        var trusted = Map.of(listingId, listingKeys.getPublic());
+        var roundTrip = new MarketingHandoffTransferCheck(archive, (request, original, digest, ingress, proof) -> {
+            assertFailure(AuthzErrorCode.AUTHENTICATION_FAILED, () -> wrongService.check(request, original, digest, ingress, proof));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> deniedOperation.check(request, original, digest, ingress, proof));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> issuer.check(request, original, NEW_HASH, ingress, proof));
+            assertThat(origin.consumed()).isZero();
+            var receipt = issuer.check(request, original, digest, ingress, proof);
+            // 重启一个签发对象仍共享数据库防重记录；替换外层 nonce 不会生成第二张证明。
+            byte[] salt = new byte[32];
+            new SecureRandom().nextBytes(salt);
+            var replay = AuthzSignature.sign(new CallerProof(proof.callerService(), proof.audience(), proof.operation(),
+                    proof.requestId(), proof.requestHash(), Base64.getUrlEncoder().withoutPadding().encodeToString(salt),
+                    proof.issuedAtEpochSecond(), proof.expiresAtEpochSecond(), proof.algorithm(), proof.keyId(), null),
+                    marketingKeys.getPrivate());
+            assertFailure(AuthzErrorCode.REPLAY_DETECTED, () -> secondIssuer.check(request, original, digest, ingress, replay));
+            return receipt;
+        }, trusted, marketingId, marketingKeys.getPrivate(), clock);
+        runTransferCheck(roundTrip, selection, MarketingHandoffStation.ASSIGN);
+        assertThat(origin.consumed()).isEqualTo(1);
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,
+                () -> runTransferCheck(roundTrip, selection, MarketingHandoffStation.VERIFY_DUTY));
+        assertThat(origin.consumed()).isEqualTo(1);
+
+        var straight = new MarketingHandoffTransferCheck(archive, issuer, trusted, marketingId, marketingKeys.getPrivate(), clock);
+        origin.listingVersion(2);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> runTransferCheck(straight, selection, MarketingHandoffStation.ASSIGN));
+        origin.listingVersion(1);
+        var revokedDuringCall = new MarketingHandoffTransferCheck(archive, (request, original, digest, ingress, proof) -> {
+            var receipt = issuer.check(request, original, digest, ingress, proof);
+            jdbc.update("UPDATE marketing_department_channel_grant SET active=0 WHERE account_id=7 AND actor_user_id=? AND operation='PUBLISH'", OWNER);
+            return receipt;
+        }, trusted, marketingId, marketingKeys.getPrivate(), clock);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,
+                () -> runTransferCheck(revokedDuringCall, selection, MarketingHandoffStation.ASSIGN));
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=1 WHERE account_id=7 AND actor_user_id=? AND operation='PUBLISH'", OWNER);
+        assertThat(count("marketing_handoff_work_receipt")).isZero();
+        assertThat(count("marketing_publication_delivery_attempt")).isZero();
+    }
+
+    private void runTransferCheck(MarketingHandoffTransferCheck checker, ListingHandoffTransferRequest.Selection selection,
+            String permission) {
+        var binding = new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var ignored = signed(ADMIN, COMPANY, permission, 8L, selection.ingressBody(), ListingHandoffTransferRequest.PATH,
+                binding::set)) {
+            checker.verify(selection, binding.get(), AuthzCanonicalHash.credentialDigest(TOKEN));
+        }
     }
 
     private static PublicationHandoffBeforeSend.CaseAuthority caseGate(List<PublicationHandoffBeforeSend.Item> rows,

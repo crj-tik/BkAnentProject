@@ -419,3 +419,9 @@ Auth 目录与 Marketing 交接回归共 57 项通过、3 项依环境跳过；�
 从已验签的合成管理员范围、同版登记和在岗记录，以及现行联合归档组装核对项。仅原稿头、确切单/双图终审、原有效用权、账号和 Listing 来源都对得上且尚未尝试投递时，才生成一次随机号。不同接任人、变更指派、失效在岗、旧归档、换房源、旧图版或已有 MQ 尝试均拒绝；双图过去的过户回执不当作本次核验结果。确认旧占用与结果未知证据的 JSON 不加入新字段，不会改变原回执摘要。原来缺规范来源的现行旧归档须按当前账源重新采集，不能手工回填旧档。
 
 复跑 `BK_HANDOFF_CASE_AUTHORITY_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh`。用已验签的合成入口与 MySQL 复核，未连接 Listing 签发入口、未签收、未发消息、未部署。
+
+## 4.7 成交单图的隔离过户证明往返（2026-12-13）
+
+以同一笔合成成交跑实际 Marketing 取当前归档、独立 Listing 从权威表读过户并签回、Marketing 验签和用权回查。专用管理员原签名包、受限 Marketing 调用签名和独立 Listing 签名分别验证；初次核对随机号落受管防重表，即使更换实例、重签外层随机号也不能重放。错签名、无专项操作、换凭证摘要、Listing 版本变化及回包时撤委托不通过。整个过程不写交接签收、不发送或重发 MQ。
+
+使用 `BK_HANDOFF_TRANSFER_CHAIN=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh` 在只含环回网卡的专用 MySQL 复跑。两个模块在隔离测试中用本进程接口连接并注入独立测试密钥；事实查询只读，防重账号只读写防重表。没有连接正式 Auth/RPC 网络、正式签收或办理入口，没有部署或勾选 4.7。
