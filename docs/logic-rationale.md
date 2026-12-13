@@ -3937,3 +3937,11 @@
 **原因**：响应未读不代表事务没发生。恢复读取原结果，不应再次提交决定；管理侧撤的是操作权限，不必吊销整个账号才能立刻收紧待办。用另一份真待办区分「已办为空」和「无权查看」。
 
 **位置**：`SupervisedDraftController#command/pending/approval`、`SupervisedDraftCoordinator#recoveryOperation`、`packaged_marketing_approval_recovery.py`。关联 LR-238、KI-283/323/391、OpenSpec 1.3。
+
+## LR-438 手工稿退回、另存和重提不共用待办
+
+**结论**：退回决定绑定当时稿版和审核号，另存只追加工作稿修订；只有再次明确送审才产生新版待办。原退回同号仍回原理由，原送审重放只保留历史版信息、不能恢复旧按钮，另号旧决定不能作用于新版。
+
+**原因**：草稿、当前审核和历史决定是三个事实。用确切稿版与审核号隔离它们，可以恢复旧操作回执而不回拨新待办。新版审核只批准新版，不给发布资格或生成消息。
+
+**位置**：`SupervisedDraftCoordinator#receiptView`、`MarketingDraftWorkflowService`、`packaged_marketing_draft_resubmit.py`。关联 LR-238/437、KI-392、OpenSpec 3.1。

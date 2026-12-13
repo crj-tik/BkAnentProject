@@ -390,3 +390,12 @@ BK_DRAFT_APPROVAL_RECOVERY_PROBE=1 \
 只在回环的完整合成环境执行。经纪人显式提交纯文案，确认当前待办后提交决定；客户端不读取首次响应体。按原号执行 `RECOVER` 和原决定重放必须回同一批准，当前列表不复活。另建一份仍待办的本人稿，经真实 Auth 管理入口仅移除合成经纪角色的审核权限；旧会话和重新登录均仍能读自己的草稿，但不能读审核列表和详情、恢复旧审核或决定新待办。独立只读查询核对 MySQL 重启后只一份批准回执、第二份仍有待办、无发布尝试且 Broker 主题为空。不涉及浏览器 SSE 和正式代办。
 
 以 `PACKAGED_DRAFT_APPROVAL_RECOVERED_AND_REVOKED_AT_GATEWAY_OK` 和重启后的 `PACKAGED_DRAFT_APPROVAL_ONE_DECISION_AND_PENDING_MYSQL_COLD_OK` 为准。
+
+### 手工在售稿退回、修改和重新提交（3.1）
+
+```bash
+BK_DRAFT_RETURN_RESUBMIT_PROBE=1 \
+  bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full
+```
+
+只在回环合成环境执行，不能与本人审批恢复或发布探针同时开启。同一在售房和本人工作依次保存 v1、明确送审、带理由退回、另存 v2、明确重新送审、批准 v2。保存和改稿不产生待办；空白理由、交叉账号、旧稿号以及新号点击旧审批均不推进。原退回重放仍返回 v1 与原原因，原送审重放不露活按钮，新待办不变；批准只落 v2。隔离 MySQL 重启后 Agent 和 Marketing 台账分别核对两份决定、两份修订、一个通过及零投递，实际试验主题也为空。以 `PACKAGED_MANUAL_DRAFT_RETURN_RESUBMIT_CURRENT_ONLY_OK` 和 `PACKAGED_MANUAL_DRAFT_TWO_REVISIONS_TWO_DECISIONS_MYSQL_COLD_OK` 为判据；不代表实际页面、委派或目标环境验收。

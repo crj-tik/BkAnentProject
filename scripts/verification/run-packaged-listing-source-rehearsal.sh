@@ -52,9 +52,13 @@ if [[ "$onsale_revoke_probe" != 0 ]]; then
     [[ "$onsale_revoke_probe" == 1 && "$onsale_mq_probe" == 1 ]] || exit 64
 fi
 approval_recovery_probe="${BK_DRAFT_APPROVAL_RECOVERY_PROBE:-0}"
-if [[ "$approval_recovery_probe" != 0 ]]; then
+draft_resubmit_probe="${BK_DRAFT_RETURN_RESUBMIT_PROBE:-0}"
+if [[ "$draft_resubmit_probe" != 0 ]]; then
+    [[ "$draft_resubmit_probe" == 1 && "$approval_recovery_probe" == 0 ]] || exit 64
+fi
+if [[ "$approval_recovery_probe" != 0 || "$draft_resubmit_probe" == 1 ]]; then
     # 仅在完整合成库跑本人的审批权限变化，不叠加发布或其他业务夹具。
-    [[ "$approval_recovery_probe" == 1 && "$mode" == --actual-sale-mq-mysql-full && "$onsale_mq_probe" == 0
+    [[ ( "$approval_recovery_probe" == 1 || "$draft_resubmit_probe" == 1 ) && "$mode" == --actual-sale-mq-mysql-full && "$onsale_mq_probe" == 0
         && "$case_double_image" == 0 && "$appointment_probe" == 0 && "$case_findings" == 0
         && "$case_alternatives" == 0 && "$case_private_import" == 0 ]] || exit 64
 fi
@@ -596,6 +600,39 @@ if "$native_customer"; then case_args+=("$w/customer-result.json"); fi
 if "$native_auth"; then case_args+=("$w/auth-result.json" "$authport"); fi
 python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
 
+if [[ "$draft_resubmit_probe" == 1 ]]; then
+    grep -Fx 'PACKAGED_MANUAL_DRAFT_RETURN_RESUBMIT_CURRENT_ONLY_OK' "$logs/result.log"
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/draft-resubmit-empty.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/draft-resubmit-empty.log"
+    stop_packaged_apps
+    restart_sale_mysql >> "$logs/result.log"
+    # 两域账本同时确认旧决定与新批准分属两次送审，历史请求不写第三份决定。
+    resubmit_ledger="$(sale_mysql_root <<'SQL'
+START TRANSACTION READ ONLY;
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command
+  WHERE run_id='packaged-original-sale' AND request_id='resubmit-original-return'
+    AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.failure.code'))='DRAFT_RETURNED'
+    AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.draft.ref.revision'))='1';
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command
+  WHERE run_id='packaged-original-sale' AND request_id='resubmit-current-approve'
+    AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.status'))='APPROVED'
+    AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.draft.ref.revision'))='2';
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_audit a
+  JOIN bk_marketing.marketing_workflow_draft_task t ON t.task_id=a.task_id
+  WHERE t.run_id='packaged-original-sale' AND a.event_kind='HUMAN_DECISION';
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval p
+  JOIN bk_marketing.marketing_workflow_draft_task t ON t.task_id=p.task_id
+  WHERE t.run_id='packaged-original-sale' AND p.revision_no=2 AND p.owner_user_id=103;
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval;
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_revision;
+SELECT COUNT(*) FROM bk_marketing.marketing_publication_delivery_attempt;
+COMMIT;
+SQL
+)"
+    [[ "$resubmit_ledger" == $'1\n1\n2\n1\n1\n2\n0' ]]
+    printf 'PACKAGED_MANUAL_DRAFT_TWO_REVISIONS_TWO_DECISIONS_MYSQL_COLD_OK\n' | tee -a "$logs/result.log"
+    exit 0
+fi
 if [[ "$approval_recovery_probe" == 1 ]]; then
     grep -Fx 'PACKAGED_DRAFT_APPROVAL_RECOVERED_AND_REVOKED_AT_GATEWAY_OK' "$logs/result.log"
     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/approval-recovery-empty.log" 2>&1
