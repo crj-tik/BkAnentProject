@@ -3985,3 +3985,11 @@
 **根因**：签收不能代替经纪人确认发布，也不能把管理员证明当成接任权限或让客户端提交证据对象。落库的历史签收更不能替代以后办理时的 Listing 现行核验。
 
 **位置**：`MarketingHandoffItemReceipt`、`MarketingHandoffJointArchive#verifyWaitingSingleCaseReceipt`、`PublicationHandoffCaseLedger#lockCurrentWaitingSingleReceipt`、受管迁移 2190。联合办结诊断仍不把这类历史收讫算作已复核；未注册正式入口。关联 LR-442、KI-397、OpenSpec 4.7。
+
+## LR-444 单图交接复核只认可本次重新核对的回执
+
+**结论**：默认诊断不计历史 `CASE_WAIT`。有本次管理员的精确事项签名时，在本地快照事务外向 Listing 重新核对。复核只纳入同一归档、同一终审的既有收讫；读快照及最终返回前重新检查指定在岗人、原稿、渠道用权和无投递尝试，并校验证明时限。结果仍是部分清单。
+
+**根因**：历史收讫证明当时签过，不说明过户、权限或待发送状态现在仍有效。复核不再写回执、不触发 MQ、不授予处理权限，也不把单图证明用于双图或其他事项。
+
+**位置**：`MarketingHandoffReceiptAudit#inspectWithTransfer`、`MarketingHandoffJointArchive#recheckWaitingSingleForAudit`。不注册正式入口。关联 LR-443、KI-397、OpenSpec 4.7。

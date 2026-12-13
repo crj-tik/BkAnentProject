@@ -622,6 +622,7 @@ class MarketingHandoffMaterialCutTest {
         var hex = java.util.HexFormat.of();
         original(ORIGINAL, OWNER);
         appendOriginal(OWNER, UNUSED_ORIGINAL, new UUID(3, 23));
+        appendOriginal(OWNER, new UUID(3, 24), new UUID(3, 25));
         jdbc.update("UPDATE marketing_draft_image_success SET image_hash=? WHERE image_uuid=?",
                 NEW_HASH, UNUSED_ORIGINAL.toString());
         jdbc.update("""
@@ -833,7 +834,9 @@ class MarketingHandoffMaterialCutTest {
         assertThat(count("marketing_handoff_work_receipt")).isZero();
         assertThat(count("marketing_publication_delivery_attempt")).isZero();
         if (!"1".equals(System.getenv("BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY"))) return null;
-        return verifyCaseWaitReceipt(archive, ref, clock, straight, selection);
+        var signed = verifyCaseWaitReceipt(archive, ref, clock, straight, selection);
+        verifyCaseWaitAudit(archive, ref, clock, straight, revokedDuringCall, selection, origin);
+        return signed;
     }
 
     private CaseWaitProbe verifyCaseWaitReceipt(MarketingHandoffJointArchive archive, MarketingHandoffJointArchive.Ref ref,
@@ -877,6 +880,50 @@ class MarketingHandoffMaterialCutTest {
             assertThat(stats.closureBlocker()).isEqualTo(INCOMPLETE_INVENTORY);
         }
         return new CaseWaitProbe(service, accept, repeatedProof);
+    }
+
+    private void verifyCaseWaitAudit(MarketingHandoffJointArchive archive, MarketingHandoffJointArchive.Ref ref,
+            Clock clock, MarketingHandoffTransferCheck checker, MarketingHandoffTransferCheck revokedDuringCall,
+            ListingHandoffTransferRequest.Selection selection, HandoffTransferListingFixture origin) throws Exception {
+        var service = new MarketingHandoffItemReceipt(jdbc, clock);
+        var privateIntent = authorizePrivate(service, privateTarget(privateCut(archive), "ORIGINAL", new UUID(3, 24)),
+                clock.instant().plusSeconds(70), "unaffected-private-audit");
+        acceptPrivate(service, privateIntent);
+        var audit = new MarketingHandoffReceiptAudit(jdbc, clock);
+        MarketingHandoffReceiptAudit.Result base;
+        try (var ignored = signedAudit(8)) {
+            base = audit.inspect(OWNER, ref);
+        }
+        assertThat(base.validReceipts()).isOne();
+        assertThat(base.uncoveredItems()).isGreaterThan(1);
+        assertThat(inspectTransfer(audit, checker, selection)).isEqualTo(new MarketingHandoffReceiptAudit.Result(
+                base.validReceipts() + 1, base.awaitingReceipt(), base.invalidPermit(), base.uncoveredItems() - 1,
+                INCOMPLETE_INVENTORY));
+        assertFailure(AuthzErrorCode.EXPIRED, () -> inspectTransfer(
+                new MarketingHandoffReceiptAudit(jdbc, Clock.offset(clock, Duration.ofSeconds(6))), checker, selection));
+        origin.listingVersion(2);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> inspectTransfer(audit, checker, selection));
+        origin.listingVersion(1);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> inspectTransfer(audit, revokedDuringCall, selection));
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=1 WHERE account_id=7 AND actor_user_id=? AND operation='PUBLISH'", OWNER);
+        try (var ignored = signedAudit(8)) {
+            assertThat(audit.inspect(OWNER, ref)).isEqualTo(base);
+        }
+        assertThat(count("marketing_handoff_work_receipt")).isOne();
+        assertThat(count("marketing_handoff_private_receipt")).isOne();
+        assertThat(count("marketing_publication_delivery_attempt")).isZero();
+        System.out.println(nativeDb ? "HANDOFF_CASE_WAIT_AUDIT_MYSQL_OK" : "HANDOFF_CASE_WAIT_AUDIT_H2_OK");
+    }
+
+    private MarketingHandoffReceiptAudit.Result inspectTransfer(MarketingHandoffReceiptAudit audit,
+            MarketingHandoffTransferCheck checker, ListingHandoffTransferRequest.Selection selection) {
+        var binding = new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var ignored = signed(ADMIN, COMPANY, List.of(MarketingHandoffStation.ASSIGN,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT), 8L,
+                selection.ingressBody(), ListingHandoffTransferRequest.PATH, binding::set)) {
+            return audit.inspectWithTransfer(selection, binding.get(), AuthzCanonicalHash.credentialDigest(TOKEN), checker);
+        }
     }
 
     private MarketingHandoffItemReceipt.Receipt acceptCaseWait(MarketingHandoffItemReceipt service,

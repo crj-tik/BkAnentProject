@@ -181,6 +181,7 @@ SQL
     grep -Fx HANDOFF_TRANSFER_CHAIN_MYSQL_OK "$logs/native-case-transfer-chain.log"
     if [[ "${BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
         grep -Fx HANDOFF_CASE_WAIT_RECEIPT_MYSQL_OK "$logs/native-case-transfer-chain.log"
+        grep -Fx HANDOFF_CASE_WAIT_AUDIT_MYSQL_OK "$logs/native-case-transfer-chain.log"
         receipt_sql="SELECT r.receipt_ref,r.work_ref,r.item_digest,r.request_key,r.cut_version,r.receiver_id,r.received_at,
             a.draft_id,a.revision,a.owner_user_id FROM marketing_handoff_work_receipt r
             JOIN marketing_case_final_approval a ON a.decision_id=r.work_ref

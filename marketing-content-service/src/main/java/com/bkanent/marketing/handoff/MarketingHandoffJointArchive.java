@@ -177,6 +177,16 @@ final class MarketingHandoffJointArchive {
         });
     }
 
+    void recheckWaitingSingleForAudit(long outgoing, Ref ref, long receiver, String decision,
+            MarketingHandoffTransferCheck.Verified transfer) {
+        var sample = transferSample(outgoing, ref, receiver, decision);
+        // 双图或其他候选不借用单图签收；只读复核不拿签收事务的写锁。
+        if (PublicationHandoffCaseLedger.waitingSingleSubject(sample.item()).filter(decision::equals).isEmpty()) {
+            throw conflict();
+        }
+        transfer.require(subject(ref, sample, transfer.nonce()), clock.instant());
+    }
+
     private static Subject subject(Ref ref, TransferSample sample, UUID nonce) {
         var pair = sample.pair();
         var target = sample.item().target();

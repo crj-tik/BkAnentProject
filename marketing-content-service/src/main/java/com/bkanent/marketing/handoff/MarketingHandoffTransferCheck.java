@@ -99,7 +99,11 @@ final class MarketingHandoffTransferCheck {
 
         void require(ListingHandoffTransferReceipt.Subject current, Instant now) {
             if (!subject.equals(current)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-            receipt.verify(current, deadline, keys, now);
+            requireLive(now);
+        }
+
+        void requireLive(Instant now) {
+            receipt.verify(subject, deadline, keys, now);
         }
     }
 }
