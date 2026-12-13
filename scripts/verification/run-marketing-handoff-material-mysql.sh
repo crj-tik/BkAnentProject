@@ -101,6 +101,27 @@ test_case() {
     "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dtest=MarketingHandoffMaterialCutTest#$TEST_CASE" test
 }
+if [[ "${BK_HANDOFF_OPEN_TRADE_RECEIPT_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=sameReceiverSignsOnlyCurrentOriginalScopeUnsubmittedAndReturnedTradeDrafts test_case "$@" \
+        > "$logs/native-open-trade-receipt.log" 2>&1
+    grep -Fx HANDOFF_OPEN_TRADE_ORIGINAL_SCOPE_RECEIPTS_MYSQL_OK "$logs/native-open-trade-receipt.log"
+    preserved_sql="SELECT r.receipt_ref,r.work_ref,r.request_key,r.item_digest,r.receiver_id,d.actor_user_id,
+        d.current_revision,o.company_id,o.department_id,HEX(o.content_digest),x.outcome,x.decision_id
+        FROM marketing_handoff_work_receipt r
+        JOIN marketing_trade_draft d ON d.draft_id=r.work_ref
+        JOIN marketing_trade_draft_original_scope o ON o.draft_id=d.draft_id AND o.revision=1
+            AND o.actor_user_id=d.actor_user_id
+        LEFT JOIN marketing_trade_draft_review v ON v.draft_id=d.draft_id AND v.revision=1
+            AND v.actor_user_id=d.actor_user_id
+        LEFT JOIN marketing_trade_draft_decision x ON x.review_id=v.review_id
+        WHERE r.receipt_ref IS NOT NULL AND r.item_kind='TRADE_DRAFT' ORDER BY r.work_ref"
+    before="$(sale_mysql_root bk_marketing -e "$preserved_sql")"
+    [[ -n "$before" && "$(printf '%s\n' "$before" | wc -l)" == 2 ]]
+    restart_sale_mysql
+    [[ "$(sale_mysql_root bk_marketing -e "$preserved_sql")" == "$before" ]]
+    printf '%s\n' HANDOFF_OPEN_TRADE_ORIGINAL_SCOPE_RECEIPTS_MYSQL_COLD_OK
+    exit 0
+fi
 if [[ "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 ]]; then
     BK_HANDOFF_RECEIPT_AUDIT_COLD_ONLY=1 \
         TEST_CASE=sameBrokerPersistsPrivateDraftAndOriginalSiteLossReceiptsWithoutClosingOrMovingDeadline test_case "$@" \

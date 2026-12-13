@@ -11,6 +11,7 @@ import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.SiteHan
 import com.bkanent.marketing.campaign.PublicationVerificationQuery.GroupQueueLossView;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
+import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.EvidencePair;
 import com.bkanent.marketing.handoff.MarketingHandoffScope.Scope;
@@ -142,6 +143,15 @@ final class MarketingHandoffJointArchive {
                 .forEach(item -> supported.add(item.ref()));
         snapshot.payload().tradeDrafts().stream().filter(item -> item.pending() != null)
                 .forEach(item -> supported.add("TRADE_DRAFT:" + item.draftId()));
+        if (snapshot.payload().tradeDrafts().stream().anyMatch(MarketingHandoffJointArchive::scopedDraftState)
+                && TradeMarketingDraftRecoveryService.scopedReceiptSourceInstalled(jdbc)) {
+            var actor = matched.stored().pair().subject();
+            var verified = new HashSet<>(TradeMarketingDraftRecoveryService.readScopedUnsubmittedOrReturned(jdbc,
+                    actor.outgoing(), actor.company(), snapshot.ref().department(), 500));
+            // 缺少原组织证据的是不可签事项，不用当前部门填补，也不重写原归档。
+            snapshot.payload().tradeDrafts().stream().filter(verified::contains)
+                    .forEach(item -> supported.add("TRADE_DRAFT:" + item.draftId()));
+        }
         snapshot.payload().siteLoss().forEach(target -> target.affectedImages()
                 .forEach(image -> supported.add("SITE_LOSS:" + image.loss())));
         snapshot.payload().listingWork().stream().filter(row ->
@@ -196,6 +206,10 @@ final class MarketingHandoffJointArchive {
         return digest(encode(item, MAX_BYTES));
     }
 
+    private static boolean scopedDraftState(HandoffDraft draft) {
+        return draft.pending() == null && ("UNSUBMITTED".equals(draft.state()) || "CHANGES_REQUESTED".equals(draft.state()));
+    }
+
     String verifyPendingReceiptItem(Ref ref, EvidencePair pair, MarketingHandoffItemReceipt.Kind kind, String subject,
             Instant now) {
         if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
@@ -206,9 +220,18 @@ final class MarketingHandoffJointArchive {
         var payload = head.snapshot().payload();
         if (kind == MarketingHandoffItemReceipt.Kind.TRADE_DRAFT) {
             var frozen = payload.tradeDrafts().stream().filter(row -> row.draftId().equals(subject)).toList();
-            var current = com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService
-                    .readPendingReceiptDraft(jdbc, pair.subject().outgoing(), subject).orElseThrow(MarketingHandoffJointArchive::conflict);
-            if (frozen.size() != 1 || !frozen.get(0).equals(current)) throw conflict();
+            if (frozen.size() != 1) throw conflict();
+            var item = frozen.get(0);
+            var actor = pair.subject();
+            // 待审沿用原回执。未送审和退回必须另外复核原组织和当前稿版，旧清单不能借权。
+            boolean scopedDraft = scopedDraftState(item);
+            if (scopedDraft && !TradeMarketingDraftRecoveryService.scopedReceiptSourceInstalled(jdbc)) throw conflict();
+            var current = (scopedDraft
+                    ? TradeMarketingDraftRecoveryService.readScopedDraftForReceipt(jdbc, actor.outgoing(),
+                            actor.company(), ref.department(), subject)
+                    : TradeMarketingDraftRecoveryService.readPendingReceiptDraft(jdbc, actor.outgoing(), subject))
+                    .orElseThrow(MarketingHandoffJointArchive::conflict);
+            if (!item.equals(current)) throw conflict();
             return digest(encode(current, MAX_BYTES));
         }
         if (kind == MarketingHandoffItemReceipt.Kind.LISTING_MQ) {

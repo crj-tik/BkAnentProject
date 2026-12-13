@@ -3873,3 +3873,11 @@
 **原因**：本人能编辑不等于任何现部门都是原归属。盘点按稿头、原组织、原作者与摘要交叉核对，只补已证未送审与退回，不能给旧版或他人代办；待审回执、发布和正式接任是独立状态和权限。
 
 **位置**：`TradeMarketingDraftService#recordOriginalScope`、`TradeMarketingDraftRecoveryService#readScopedUnsubmittedOrReturned`、`MarketingHandoffRecoveryInventory#inspectClosure`、LR-428、KI-386、营销 4.7。
+
+## LR-430 未送审与退回稿沿用确切签收而非通过待审
+
+**结论**：受管签收复用 `TRADE_DRAFT`，但只有冻结稿的版、状态和摘要等于当前已验证原组织记录才可签未送审或退回。待审仍核原确切待审凭据，不向独立分支借用依据。
+
+**原因**：把所有未结稿视为待审会混淆不同业务事实；仅留原公司门店也不能放行改稿后的旧签收。缺源不签、不把历史当新授权，原受管回执作为历史保留。
+
+**位置**：`MarketingHandoffJointArchive#verifyPendingReceiptItem`、`TradeMarketingDraftRecoveryService#readScopedDraftForReceipt`、LR-429、KI-386、营销 4.7。

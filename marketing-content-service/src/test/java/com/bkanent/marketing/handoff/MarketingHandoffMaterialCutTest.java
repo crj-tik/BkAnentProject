@@ -138,7 +138,7 @@ class MarketingHandoffMaterialCutTest {
                     "20261211_marketing_handoff_evidence.sql", "20261212_marketing_private_image_import.sql",
                     "20261212_marketing_handoff_material_cut.sql", "20261212_marketing_handoff_joint_cut.sql",
                     "20261212_marketing_handoff_private_receipt.sql", "20261212_marketing_handoff_work_receipt.sql",
-                    "20261209_marketing_trade_draft.sql",
+                    "20261209_marketing_trade_draft.sql", "20261213_marketing_trade_draft_original_scope.sql",
                     "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql",
                     "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql",
                     "20261209_marketing_trade_image_finding.sql", "20261210_marketing_trade_image_internal_confirmation.sql",
@@ -1714,6 +1714,94 @@ class MarketingHandoffMaterialCutTest {
     }
 
     private record DirectoryProof(RequestBinding binding, AuthzResponse auth) { }
+
+    @Test
+    void sameReceiverSignsOnlyCurrentOriginalScopeUnsubmittedAndReturnedTradeDrafts() throws Exception {
+        var clock = Clock.systemUTC();
+        var end = seedCurrentPrivatePair(clock);
+        var unsubmitted = "mtd-" + new UUID(0, 701);
+        var returned = "mtd-" + new UUID(0, 702);
+        var legacy = "mtd-" + new UUID(0, 703);
+        var otherStore = "mtd-" + new UUID(0, 704);
+        var originalReview = "mtr-" + new UUID(0, 705);
+        var returnDecision = "mrc-" + new UUID(0, 706);
+        byte[] bytes = java.util.HexFormat.of().parseHex(HASH);
+        for (String draft : List.of(unsubmitted, returned, legacy, otherStore)) {
+            jdbc.update("""
+                    INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
+                    VALUES (?,?,'legacy-local','1','SHOWCASE',1)
+                    """, draft, OWNER);
+            seedTradeRevision(draft, OWNER, 1, bytes);
+            if (!legacy.equals(draft)) jdbc.update("""
+                    INSERT INTO marketing_trade_draft_original_scope
+                        (draft_id,revision,actor_user_id,company_id,department_id,content_digest)
+                    VALUES (?,1,?,?,?,?)
+                    """, draft, OWNER, COMPANY, otherStore.equals(draft) ? 9 : 8, bytes);
+        }
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_review(review_id,draft_id,revision,actor_user_id,request_id,request_hash,
+                    content_digest,source_system,source_id,marketing_use,listing_version,basis_ref,
+                    listing_status,source_observed_ms,submitted_ms)
+                VALUES (?,?,1,?,'isolated-open-receipt-review',?,?,'legacy-local','1','SHOWCASE','v1','basis-fixture','ACTIVE',1,1)
+                """, originalReview, returned, OWNER, bytes, bytes);
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_decision(decision_id,review_id,actor_user_id,request_id,
+                    request_hash,outcome,observed_ms,decided_ms)
+                VALUES (?,?,?,'isolated-open-receipt-decision',?,'REQUEST_CHANGES',1,1)
+                """, returnDecision, originalReview, OWNER, bytes);
+        var archive = new MarketingHandoffJointArchive(jdbc, clock);
+        var reviewed = privateCut(archive);
+        assertThat(reviewed.supportedReceiptRefs()).containsExactlyInAnyOrder("TRADE_DRAFT:" + unsubmitted,
+                "TRADE_DRAFT:" + returned);
+        var parts = reviewed.frozen().ref().split(":");
+        var cut = new MarketingHandoffJointArchive.Ref(UUID.fromString(parts[0]), 8, reviewed.frozen().version());
+        var service = new MarketingHandoffItemReceipt(jdbc, clock);
+        var accepted = new ArrayList<MarketingHandoffItemReceipt.Intent>();
+        String issueOp = com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT;
+        String acceptOp = com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT;
+        var key = AuthzCanonicalHash.credentialDigest(TOKEN);
+        for (String draft : List.of(unsubmitted, returned, legacy, otherStore)) {
+            var item = reviewed.frozen().items().stream().filter(row -> row.ref().equals("TRADE_DRAFT:" + draft))
+                    .findFirst().orElseThrow();
+            var target = new MarketingHandoffItemReceipt.Target(cut, 1, 1, RECEIVER,
+                    MarketingHandoffItemReceipt.Kind.TRADE_DRAFT, draft, item.version());
+            var permit = UUID.randomUUID();
+            var issue = new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE,
+                    permit, target, end.getEpochSecond(), null);
+            Runnable grant = () -> signedReceipt(ADMIN, issueOp, 8, issue,
+                    b -> { service.authorize(issue, b, key); return null; });
+            if (List.of(legacy, otherStore).contains(draft)) {
+                assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, grant::run);
+                continue;
+            }
+            grant.run();
+            var accept = receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, permit, target, "open-work-" + draft);
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(43, acceptOp, 8,
+                    accept, b -> service.accept(accept, b, key)));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> signedReceipt(RECEIVER, acceptOp, 9,
+                    accept, b -> service.accept(accept, b, key)));
+            var receipt = signedReceipt(RECEIVER, acceptOp, 8, accept, b -> service.accept(accept, b, key));
+            var replay = signedReceipt(RECEIVER, acceptOp, 8, accept, b -> service.accept(accept, b, key));
+            assertThat(replay).isEqualTo(receipt);
+            var differentKey = receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT, permit, target, "another-open-request");
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> signedReceipt(RECEIVER, acceptOp, 8,
+                    differentKey, b -> service.accept(differentKey, b, key)));
+            accepted.add(accept);
+        }
+        try (var ignored = signedAudit(8)) {
+            assertThat(new MarketingHandoffReceiptAudit(jdbc, clock).inspect(OWNER, cut))
+                    .isEqualTo(new MarketingHandoffReceiptAudit.Result(2, 0, 0, 2, INCOMPLETE_INVENTORY));
+        }
+        assertThat(jdbc.queryForObject("SELECT outcome FROM marketing_trade_draft_decision WHERE decision_id=?",
+                String.class, returnDecision)).isEqualTo("REQUEST_CHANGES");
+        seedTradeRevision(returned, OWNER, 2, java.util.HexFormat.of().parseHex(NEW_HASH));
+        jdbc.update("UPDATE marketing_trade_draft SET current_revision=2 WHERE draft_id=?", returned);
+        var obsolete = accepted.get(1);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> signedReceipt(RECEIVER, acceptOp, 8,
+                obsolete, b -> service.accept(obsolete, b, key)));
+        assertThat(jdbc.queryForObject("SELECT COUNT(receipt_ref) FROM marketing_handoff_work_receipt", Integer.class)).isEqualTo(2);
+        if (nativeDb) System.out.println("HANDOFF_OPEN_TRADE_ORIGINAL_SCOPE_RECEIPTS_MYSQL_OK");
+    }
 
     @Test
     void sameBrokerPersistsPrivateDraftAndOriginalSiteLossReceiptsWithoutClosingOrMovingDeadline() throws Exception {

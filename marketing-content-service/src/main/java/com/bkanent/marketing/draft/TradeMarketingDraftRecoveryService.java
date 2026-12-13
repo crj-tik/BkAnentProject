@@ -183,6 +183,25 @@ public class TradeMarketingDraftRecoveryService {
                 owner, owner, owner, "", company, department, bound + 1);
     }
 
+    public static java.util.Optional<HandoffDraft> readScopedDraftForReceipt(JdbcTemplate jdbc, long owner,
+            long company, long department, String draft) {
+        return readHandoffRows(jdbc, openDraftSql(true, true, true), 1,
+                owner, owner, owner, draft, company, department, 2).stream().findFirst();
+    }
+
+    // 升级前的历史签收仍可读；缺新证据表只禁止新切片，不认作来源已验证。
+    public static boolean scopedReceiptSourceInstalled(JdbcTemplate jdbc) {
+        return Boolean.TRUE.equals(jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Boolean>) connection -> {
+            var meta = connection.getMetaData();
+            String expected = "marketing_trade_draft_original_scope";
+            String pattern = meta.storesUpperCaseIdentifiers() ? expected.toUpperCase(java.util.Locale.ROOT) : expected;
+            try (var tables = meta.getTables(connection.getCatalog(), connection.getSchema(), pattern, null)) {
+                while (tables.next()) if (expected.equalsIgnoreCase(tables.getString("TABLE_NAME"))) return true;
+                return false;
+            }
+        }));
+    }
+
     /** 确切签收只复核同版正待审稿，不扫其他人的稿件或读取正文。 */
     public static java.util.Optional<HandoffDraft> readPendingReceiptDraft(JdbcTemplate jdbc, long owner, String draft) {
         return readHandoffDraftRows(jdbc, owner, draft, 1, true).stream().findFirst()
