@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+from threading import Barrier
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -81,14 +82,31 @@ with ThreadPoolExecutor(max_workers=4) as pool:
     for read in reads:
         assert read.result() == {"state": "UPDATE_AVAILABLE", "currentAssets": [v2]}
 
-# 成员不跟版；撤共享后不能从旧待办取图。作者的明确跟版及原请求重放只追加一条。
+# 两人的写请求同时到达，每个原稿的两次独立请求必须收敛到同一新稿版。
+start = Barrier(4, timeout=8)
+
+def racing_refresh(ref, token):
+    start.wait()
+    return refresh(ref, token)
+
+with ThreadPoolExecutor(max_workers=4) as pool:
+    pending = [pool.submit(racing_refresh, ref, token) for ref, token in pairs * 2]
+    upgraded = [request.result() for request in pending]
+for index, (ref, token) in enumerate(pairs):
+    first = upgraded[index]
+    assert first == upgraded[index + 2]
+    assert first["draft"]["contentId"] == ref["contentId"]
+    assert first["draft"]["revision"] == 2 and first["selectedAssets"] == [v2]
+    assert refresh(ref, token) == first
+    state(ref, token, 409)
+    assert state(first["draft"], token) == {"state": "CURRENT", "currentAssets": []}
+assert upgraded[0]["draft"]["contentId"] != upgraded[1]["draft"]["contentId"]
+
+# 跟版后的旧请求也不能越过撤共享继续返回新版引用；作者自己的回执仍可重取。
 assert call("PUT", library + "/scope", owner, {"scope": "OWNER"}) == "OWNER"
-assert state(shared, member) == {"state": "UNAVAILABLE", "currentAssets": []}
+assert state(upgraded[1]["draft"], member) == {"state": "UNAVAILABLE", "currentAssets": []}
 refresh(shared, member, 403)
-upgraded = refresh(own, owner)
-assert upgraded["draft"]["revision"] == 2 and upgraded["selectedAssets"] == [v2]
-assert refresh(own, owner) == upgraded
-state(own, owner, 409)
-assert state(upgraded["draft"], owner) == {"state": "CURRENT", "currentAssets": []}
-Path(result).write_text(json.dumps({"image": v2, "draft": upgraded["draft"]}))
+assert refresh(own, owner) == upgraded[0]
+Path(result).write_text(json.dumps({"image": v2, "draft": upgraded[0]["draft"], "memberDraft": upgraded[1]["draft"]}))
+print("PACKAGED_SHARED_DRAFT_UPGRADE_CONCURRENT_REFRESH_OK", flush=True)
 print("PACKAGED_SHARED_DRAFT_UPGRADE_API_OK", flush=True)

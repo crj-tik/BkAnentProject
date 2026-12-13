@@ -399,3 +399,9 @@ BK_DRAFT_RETURN_RESUBMIT_PROBE=1 \
 ```
 
 只在回环合成环境执行，不能与本人审批恢复或发布探针同时开启。同一在售房和本人工作依次保存 v1、明确送审、带理由退回、另存 v2、明确重新送审、批准 v2。保存和改稿不产生待办；空白理由、交叉账号、旧稿号以及新号点击旧审批均不推进。原退回重放仍返回 v1 与原原因，原送审重放不露活按钮，新待办不变；批准只落 v2。隔离 MySQL 重启后 Agent 和 Marketing 台账分别核对两份决定、两份修订、一个通过及零投递，实际试验主题也为空。以 `PACKAGED_MANUAL_DRAFT_RETURN_RESUBMIT_CURRENT_ONLY_OK` 和 `PACKAGED_MANUAL_DRAFT_TWO_REVISIONS_TWO_DECISIONS_MYSQL_COLD_OK` 为判据；不代表实际页面、委派或目标环境验收。
+
+### 3.9 显式跟版的并发与撤权（2026-12-13）
+
+作者及原已获权成员引用同一作品。图库明确发布新版后，各自从原稿发两次独立签名跟版请求。四个请求同时发出，每份稿只追加一版，两次响应同稿同版；撤共享后，成员重放原请求仍被拒绝，不返回新版引用，作者和两份原稿历史不变。待审路径另用签名接口并发跟版，确认旧审核不继承，需重新送审，不跳过已有图版和发布检查。
+
+`BK_SHARED_DRAFT_UPGRADE_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --source-only`；实际 Gateway/Auth/Marketing 隔离调用，关停应用后只读核对两份稿件的原版和唯一后继、房源事实及图版。没有自动批准或发布。参见 `PACKAGED_SHARED_DRAFT_UPGRADE_CONCURRENT_REFRESH_OK`。全量自动跟版、Studio 和扫码链路仍不计入本项已验范围。

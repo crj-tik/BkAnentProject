@@ -1585,15 +1585,34 @@ class DraftImageLibraryTest {
         refresh(MEMBER, STORE, ownerDraft, List.of(WRITE)).andExpect(status().isForbidden());
         refresh(MEMBER, LEGACY_ONLY, memberDraft, List.of(WRITE)).andExpect(status().isForbidden());
         refresh(MEMBER, STORE, memberDraft, List.of()).andExpect(status().isForbidden());
-        refresh(OWNER, Map.of(), ownerDraft, List.of(WRITE)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.draft.revision").value(2))
-                .andExpect(jsonPath("$.data.selectedAssets[0].version").value(2));
-        String response = refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk())
-                .andExpect(header().string("Cache-Control", "no-store"))
-                .andExpect(jsonPath("$.data.draft.revision").value(2))
-                .andExpect(jsonPath("$.data.selectedAssets[0].imageUuid").value(first.imageUuid().toString()))
-                .andExpect(jsonPath("$.data.selectedAssets[0].contentHash").value(second.contentHash()))
-                .andReturn().getResponse().getContentAsString();
+        // 每份待审的两个真实签名请求一起发；旧审不继承，同稿只追加一份工作修订。
+        var ready = new java.util.concurrent.CyclicBarrier(4);
+        var pool = Executors.newFixedThreadPool(4);
+        String response;
+        try {
+            java.util.concurrent.Callable<String> own = () -> {
+                ready.await(5, TimeUnit.SECONDS);
+                return refresh(OWNER, Map.of(), ownerDraft, List.of(WRITE)).andExpect(status().isOk())
+                        .andExpect(jsonPath("$.data.draft.revision").value(2))
+                        .andExpect(jsonPath("$.data.selectedAssets[0].version").value(2))
+                        .andReturn().getResponse().getContentAsString();
+            };
+            java.util.concurrent.Callable<String> shared = () -> {
+                ready.await(5, TimeUnit.SECONDS);
+                return refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk())
+                        .andExpect(header().string("Cache-Control", "no-store"))
+                        .andExpect(jsonPath("$.data.draft.revision").value(2))
+                        .andExpect(jsonPath("$.data.selectedAssets[0].imageUuid").value(first.imageUuid().toString()))
+                        .andExpect(jsonPath("$.data.selectedAssets[0].contentHash").value(second.contentHash()))
+                        .andReturn().getResponse().getContentAsString();
+            };
+            var result = pool.invokeAll(List.of(own, shared, own, shared), 15, TimeUnit.SECONDS);
+            assertThat(json.readTree(result.get(0).get())).isEqualTo(json.readTree(result.get(2).get()));
+            response = result.get(1).get();
+            assertThat(json.readTree(response)).isEqualTo(json.readTree(result.get(3).get()));
+        } finally {
+            pool.shutdownNow();
+        }
         refresh(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isOk()).andExpect(content().json(response));
         selectionUpdate(MEMBER, STORE, memberDraft, List.of(WRITE)).andExpect(status().isConflict());
         var newMemberRef = new DraftImageCandidateLedger.DraftRef(memberDraft.contentId(), 2,

@@ -215,7 +215,8 @@ for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_dra
     20261212_marketing_trade_image_group_preview_handoff \
     20261212_marketing_trade_image_group_final_approval \
     20261209_marketing_trade_image_finding 20261209_marketing_trade_draft_correction \
-    20261209_marketing_trade_draft_review 20261209_marketing_trade_draft_decision 20261210_marketing_trade_draft_return_reason; do
+    20261209_marketing_trade_draft_review 20261209_marketing_trade_draft_decision 20261210_marketing_trade_draft_return_reason \
+    20261213_marketing_trade_draft_original_scope; do
     sed -E 's/ CHARACTER SET ascii COLLATE ascii_bin//g; s/\) ENGINE=InnoDB[^;]*;/);/' "sql/migrations/$migration.sql" >> "$w/marketing.sql"
 done
 if [[ "$shared_draft" == 1 ]]; then
