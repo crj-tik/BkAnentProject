@@ -22,6 +22,7 @@ rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-base
 same_house_broker = pathlib.Path(sys.argv[4]).parent / "same-house-broker-check"
 image_resubmit = os.getenv("BK_DRAFT_IMAGE_RESUBMIT_PROBE") == "1"
 approval_expiry = os.getenv("BK_DRAFT_APPROVAL_EXPIRY_PROBE") == "1"
+approval_recovery = os.getenv("BK_DRAFT_APPROVAL_RECOVERY_PROBE") == "1"
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -99,7 +100,7 @@ if sys.argv[-1] == "--confirm-onsale":
 def wait_signed_agent_reads(owner, foreign):
     # HTTP 健康不代表鉴权 RPC 已就绪。只探不存在的合成运行，不读原稿也不重试业务断言。
     probe = "/agent/supervisor/marketing-draft-runs/cold-readiness-probe-no-such-run"
-    until = time.monotonic() + 20
+    until = time.monotonic() + (45 if approval_recovery or approval_expiry else 20)
     unavailable = 0
     while time.monotonic() < until:
         for token in (owner, foreign):
@@ -251,12 +252,15 @@ if cold_api:
     raise SystemExit(0)
 
 owner, reviewer, foreign = map(login, ("pilot-agent", "pilot-review", "pilot-other"))
+# 授权依赖要先通过真实签名读，不能用写请求试探它是否就绪。
+if approval_recovery or approval_expiry:
+    wait_signed_agent_reads(owner, foreign)
 base = "/listings/business/v1"
 candidates = base + "/marketing-candidates"
 registration = {"ownerCustomerId": 70001, "requestId": "pilot-fresh-one-listing",
     "title": "隔离试验一号房", "address": "合成地址不对应门牌", "communityName": "合成小区",
     "districtCode": "440106", "layout": "4室2厅", "area": 200, "totalPrice": 950}
-if same_house_broker.is_file() or image_resubmit or approval_expiry:
+if same_house_broker.is_file() or image_resubmit or approval_expiry or approval_recovery:
     status, first = request("POST", "/listings", registration, owner, expected=(200, 503), raw=True, status_code=True)
     if status == 503 and first.get("code") == "DEPENDENCY_UNAVAILABLE":
         # 隔离冷启的档案核验可能迟到；只沿原登记键重放一次，任何发布确认均不走此路径。
@@ -264,6 +268,7 @@ if same_house_broker.is_file() or image_resubmit or approval_expiry:
         created = request("POST", "/listings", registration, owner)
         print("PACKAGED_IMAGE_RESUBMIT_ORIGINAL_REGISTRATION_KEY_RECOVERED" if image_resubmit
               else "PACKAGED_EXPIRY_ORIGINAL_REGISTRATION_KEY_RECOVERED" if approval_expiry
+              else "PACKAGED_RECOVERY_ORIGINAL_REGISTRATION_KEY_RECOVERED" if approval_recovery
               else "PACKAGED_SAME_HOUSE_ORIGINAL_REGISTRATION_KEY_RECOVERED", flush=True)
     else:
         assert status == 200 and first.get("success") is True, (status, first.get("code"))
