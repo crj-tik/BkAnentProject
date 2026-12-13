@@ -49,23 +49,35 @@ def request(method, path, data=None, token=None, expected=200, port=gateway, raw
     assert reply.get("success") is True, (path, method, reply.get("code"), reply.get("message"))
     return reply.get("data")
 
-for _ in range(70):
+# 七个本地制品冷启动可能竞争资源；仅允许延长隔离探活，不改变签名或业务判定。
+health_budget = int(os.getenv("BK_REHEARSAL_HEALTH_SECONDS", "70"))
+if not 70 <= health_budget <= 180:
+    raise ValueError("隔离探活时限必须在 70 到 180 秒之间")
+health_deadline = time.monotonic() + health_budget
+while True:
     try:
+        health_stage = "Customer RPC"
         with socket.create_connection(("::1", customer_rpc), 1):
             pass
+        health_stage = "Listing HTTP"
         request("GET", "/listings/health", port=listing)
+        health_stage = "Gateway/Auth HTTP"
         request("GET", "/auth/health")
+        health_stage = "Marketing HTTP"
         request("GET", "/marketing/health", port=marketing)
         if live_sale and rollback_phase != "--read-baseline":
+            health_stage = "Agent HTTP"
             request("GET", "/agent/health", port=int(sys.argv[9]))
         if cold_api:
+            health_stage = "Redis TCP"
             with socket.create_connection(("127.0.0.1", int(sys.argv[-2])), 1):
                 pass
         break
-    except (OSError, AssertionError):
-        time.sleep(1)
-else:
-    raise AssertionError("实际制品未全部就绪")
+    except (OSError, AssertionError) as exc:
+        remaining = health_deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"实际制品未全部就绪：{health_stage}") from exc
+        time.sleep(min(1, remaining))
 
 def login(name):
     return request("POST", "/auth/login", {"username": name, "password": password})["accessToken"]
