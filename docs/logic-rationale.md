@@ -4001,3 +4001,11 @@
 **根因**：同套房和同一过户事实并不能证明是同一套图或同一份许可。去掉原终审前缀会丢失模式，历史双图核对也不代替当前过户证明。
 
 **位置**：`PublicationHandoffCaseLedger#waitingReceiptSubject/lockCurrentWaitingReceipt`、`MarketingHandoffReceiptAudit#inspectWithTransfer`，受管迁移 2200。仍为内部部分清单，无投递、代办或正式办结。关联 LR-443/444、KI-397、OpenSpec 4.7。
+
+## LR-446 首次站内失权没落账时不能返回零待办
+
+**结论**：交接盘点从同一原经办、同一部门的站内成功发布用图反查。原许可已撤回或找不到、且该图从未记录过失权时，在同一只读快照核对原绑定、原稿版/图版和完整的精确许可历史。仍有精确有效覆盖才可不计；无覆盖或证据不全，拒绝清单和归档，不补写失权或延长原期限。
+
+**根因**：只从待处置行起查，会漏掉首次失权发生后、异步处置任务写账前的窗口。原成功回执和每图的用权历史在同一个域有据可查；这不等于知道其他渠道、旧绑定或全部业务来源。入队、被核实未发布和其他经办的目标不属于这一步。
+
+**位置**：`PublicationRightsDispositionLedger#requireFirstSiteLossRecorded`。盘点仍为部分覆盖；另见 LR-445、KI-397、OpenSpec 4.7。

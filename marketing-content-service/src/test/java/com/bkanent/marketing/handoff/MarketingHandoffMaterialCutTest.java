@@ -1846,6 +1846,14 @@ class MarketingHandoffMaterialCutTest {
         for (String id : List.of(first, other, historical, foreign)) seedLossUse(id, DERIVED, 3, secondRight);
         var rights = new PublicationRightsDispositionLedger(jdbc);
         var tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        var work = new MarketingHandoffOpenWorkCut(jdbc, CLOCK);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> work.read(OWNER));
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> new MarketingHandoffJointArchive(jdbc, CLOCK).capture(OWNER));
+        }
+        assertThat(count("marketing_publication_right_loss")).isZero();
+        assertThat(count("marketing_handoff_joint_cut")).isZero();
+        if (nativeDb) System.out.println("HANDOFF_FIRST_UNRECORDED_SITE_LOSS_MYSQL_BLOCKED");
         var oldFirst = tx.execute(x -> rights.trackFromHistory(first, ORIGINAL.toString(), at).orElseThrow());
         var second = tx.execute(x -> rights.trackFromHistory(first, DERIVED.toString(), at).orElseThrow());
         var otherLoss = tx.execute(x -> rights.trackFromHistory(other, DERIVED.toString(), at).orElseThrow());
@@ -1858,7 +1866,6 @@ class MarketingHandoffMaterialCutTest {
         var noPublishedLoss = tx.execute(x -> rights.trackFromHistory(mq, DERIVED.toString(), at));
         assertThat(noPublishedLoss).isEmpty();
 
-        var work = new MarketingHandoffOpenWorkCut(jdbc, CLOCK);
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 9L)) {
             assertThat(work.read(OWNER).rows().siteLosses()).isEmpty();
         }

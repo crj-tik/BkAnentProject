@@ -422,6 +422,7 @@ fi
 if [[ "${BK_HANDOFF_CUT_SITE_LOSS_ONLY:-0}" == 1 ]]; then
     TEST_CASE=siteLossCutPreservesOriginalReceiptsAndDeadlinesWithoutClosingOrRenewing test_case "$@" > "$logs/native-site-loss.log" 2>&1
     grep -Fx HANDOFF_SITE_LOSS_MYSQL_DEADLINE_AND_COVERAGE_OK "$logs/native-site-loss.log"
+    grep -Fx HANDOFF_FIRST_UNRECORDED_SITE_LOSS_MYSQL_BLOCKED "$logs/native-site-loss.log"
     exit 0
 fi
 if [[ "${BK_HANDOFF_CUT_LISTING_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then

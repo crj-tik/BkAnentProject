@@ -133,7 +133,7 @@ public class PublicationRightsDispositionLedger {
                 actor, department, account, bindingVersion, platform, after, limit);
     }
 
-    /** 只在交接联合快照中复核已落账的站内失权，不发现新失权、不写处置，也不把 MQ 入队当成已展示。 */
+    /** 只在交接联合快照中复核站内失权，不落新账、不写处置，也不把 MQ 入队当成已展示。 */
     public List<SiteHandoffTarget> readSiteHandoff(long publisher, long department, Instant asOf) {
         if (publisher < 1 || department < 1 || asOf == null) {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
@@ -142,6 +142,7 @@ public class PublicationRightsDispositionLedger {
                 || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
                 || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw handoffUnavailable();
 
+        requireFirstSiteLossRecorded(publisher, department, asOf);
         return siteHandoff(publisher, department, asOf, null);
     }
 
@@ -155,6 +156,26 @@ public class PublicationRightsDispositionLedger {
                 || !Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE)
                         .equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())) throw handoffUnavailable();
         return siteHandoff(publisher, department, asOf, lossId);
+    }
+
+    private void requireFirstSiteLossRecorded(long publisher, long department, Instant asOf) {
+        // 空失权表不证明没有未结：从已展示的原用图反查首次未落账，按原经办及部门隔离。
+        var unrecorded = jdbc.query("SELECT " + USE_COLUMNS + USE_FROM + """
+                LEFT JOIN marketing_publication_right r ON r.right_id=u.right_id
+                WHERE a.actor_user_id=? AND a.department_id=? AND a.platform='ON_SITE'
+                  AND a.status='SUCCEEDED' AND (r.right_id IS NULL OR r.revoked_at<=?)
+                  AND NOT EXISTS (SELECT 1 FROM marketing_publication_right_loss l
+                    WHERE l.attempt_id=u.attempt_id AND l.image_uuid=u.image_uuid)
+                  AND NOT EXISTS (SELECT 1
+                """ + NOT_PUBLISHED + ") ORDER BY a.attempt_id,u.image_uuid LIMIT ?",
+                (rs, n) -> readUse(rs), publisher, department, Timestamp.from(asOf), HANDOFF_LIMIT + 1);
+        if (unrecorded.size() > HANDOFF_LIMIT) throw handoffUnavailable();
+        for (var use : unrecorded) {
+            requireSiteBinding(new SiteBinding(use.accountId(), use.bindingVersion(), use.departmentId()));
+            var history = exactHistory(use, asOf, false).orElseThrow(PublicationRightsDispositionLedger::handoffUnavailable);
+            // 精确替代权仍有效不算失权；证明缺失或确有中断则拒绝清单，不伪造处置记录/期限。
+            if (history.currentLoss().isPresent()) throw handoffUnavailable();
+        }
     }
 
     private List<SiteHandoffTarget> siteHandoff(long publisher, long department, Instant asOf, String exactLoss) {
