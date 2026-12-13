@@ -56,6 +56,15 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml \
 
 **失败即停**：签名链没就绪、摘要不符、越权通过、同键多条、冷读不一致或结果未知，立即关闭隔离投递、保留原 DB/台账及 MQ 原键；不换号、不补投、不反向执行 SQL、不改消息状态。结果未知按 `QUEUE_OUTCOME_UNKNOWN` 查原键并人工对账，不能作为成功。如果不能安全启用旧制品，保持停写和只读，记录实际可用路径，待授权后再恢复。不能以 HTTP 200、健康检查、文档通过或规范校验代替上述证据。
 
+### 锁定候选的入队与回切复验（2026-12-13）
+
+本轮运行的是上表七个已核对 SHA-256 的 `c654fcf` 制品；脚本、迁移和接口均取自该源码快照。两轮分别用临时合成库、不同的独占空主题和仅回环网络，未接生产、外部渠道或业务消费者。仍按第 2 节记录目标环境结果，不能用下表代签。
+
+| 验收项 | 本轮实测证据 |
+| --- | --- |
+| 5.1 同房两路入队 | 先在售，双经纪各自确认，经签约审核和过户办结后另存成交稿。两份稿均由原经办确认，Broker 总数恰好两条；在售原位点与消息摘要不变，MySQL 冷重启按原稿版和两个原回执读回。判据：`PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK`、`PACKAGED_SAME_HOUSE_ORIGINAL_SALE_BYTES_UNCHANGED_OK`、`PACKAGED_SAME_HOUSE_SALE_AND_CASE_COLD_LEDGER_OK`。 |
+| 5.2 只读回退及回切 | 历史 Marketing 只读兼容；历史 Agent 因写尝试未能只读启动，保留拒绝，不加写权。候选 Agent 关闭异步时可只读启动。切回候选后，原稿重放返回原回执，另号不补投；第二稿经独立终审和本人确认才新增一条，原消息的位点和摘要不变。停应用重启 MySQL 后，按原键读回两份回执。判据：`PACKAGED_ROLLBACK_MQ_OLD_REPLAY_AND_NEW_CONFIRM_OK`、`PACKAGED_ROLLBACK_MQ_TWO_EXACT_MESSAGES_OK`、`PACKAGED_ROLLBACK_MQ_TWO_EXACT_LEDGER_RECEIPTS_OK`。 |
+
 ### 本轮留证字段
 
 `轮次 / 环境 / 候选及回退摘要 / 克隆和迁移台账 / 专用主题 / 步骤 / 合成角色与范围 / requestId / 房源与稿版 / 预览摘要 / decisionId / receiptId / queueMessageKey / Broker 位点和只读查询结果 / 冷读结果 / 执行与复核人 / 放行或保持停写`。只留脱敏字段，不贴授权头、凭据或业务原件。
