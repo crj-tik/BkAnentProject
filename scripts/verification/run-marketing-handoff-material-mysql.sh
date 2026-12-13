@@ -133,6 +133,12 @@ if [[ "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
     printf '%s\n' HANDOFF_WAITING_LISTING_AND_LEGACY_MYSQL_COLD_OK
     exit 0
 fi
+if [[ "${BK_HANDOFF_CASE_AUTHORITY_ONLY:-0}" == 1 ]]; then
+    TEST_CASE=beforeSendCaseAuthorityDistinguishesHistoricalTransferFromCurrentRights test_case "$@" \
+        > "$logs/native-case-authority.log" 2>&1
+    grep -Fx HANDOFF_BEFORE_SEND_CASE_AUTHORITY_MYSQL_OK "$logs/native-case-authority.log"
+    exit 0
+fi
 if [[ "${BK_HANDOFF_BEFORE_SEND_ONLY:-0}" == 1 ]]; then
     TEST_CASE=beforeSendDiagnosticsKeepListingSingleAndGroupSeparateFromActualAttempts test_case "$@" \
         > "$logs/native-before-send.log" 2>&1

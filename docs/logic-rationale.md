@@ -3897,3 +3897,11 @@
 **原因**：冻结引用存在不表示仍可发；新许可不能替换原许可，同一目标已有任一尝试就不能兼记为发布前签收。收讫只保存原事项，不改变投递、归属、权限或期限。
 
 **位置**：`PublicationHandoffBeforeSend#matchesListingWaitingReceipt`、`MarketingHandoffJointArchive#verifyPendingReceiptItem`、受管迁移 2180、LR-425/431、KI-386、营销 4.7。
+
+## LR-433 成交待确认的现行权限和历史过户不能互相替代
+
+**结论**：发布前交接对成交单/双图分别复核原经办人的发布委托、原冻结许可和当前图头，再区分缺少历史过户证据与仅有历史过户证据。没有可信的本次过户核验，两种模式都不得接入签收。
+
+**原因**：双图的短期原证明确认的是终审当时，并不是现在；单图即使原许可仍齐备也不能从标的引用反推过户。只读诊断不借原经办人的签名、不续期、不查询原始交易材料。
+
+**位置**：`PublicationHandoffBeforeSend`、`PublicationHandoffCaseAuthorityRead`、`TradeCaseGroupRightSubject#sourceHash`、LR-431/432、KI-386。

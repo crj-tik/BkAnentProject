@@ -608,6 +608,94 @@ class MarketingHandoffMaterialCutTest {
         if (nativeDb) System.out.println("HANDOFF_BEFORE_SEND_THREE_MODES_MYSQL_OK");
     }
 
+    @Test
+    void beforeSendCaseAuthorityDistinguishesHistoricalTransferFromCurrentRights() throws Exception {
+        var clock = Clock.systemUTC();
+        var until = seedCurrentPrivatePair(clock);
+        var now = clock.instant().getEpochSecond();
+        var single = "mtd-" + new UUID(0, 741);
+        var group = "mtd-" + new UUID(0, 742);
+        var singleDecision = new UUID(0, 178).toString();
+        var singleImageRight = new UUID(0, 180).toString();
+        var hex = java.util.HexFormat.of();
+        original(ORIGINAL, OWNER);
+        appendOriginal(OWNER, UNUSED_ORIGINAL, new UUID(3, 23));
+        jdbc.update("UPDATE marketing_draft_image_success SET image_hash=? WHERE image_uuid=?",
+                NEW_HASH, UNUSED_ORIGINAL.toString());
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (7,'XIAOHONGSHU','isolated-joint-channel','isolated-case-current','REAL',1)
+                """);
+        seedOpenCase(single, hex.parseHex(HASH));
+        seedCaseReceiptGroup(group, hex.parseHex(HASH), hex.parseHex(NEW_HASH));
+        var archive = new MarketingHandoffJointArchive(jdbc, clock);
+        var ref = captureBeforeSend(archive);
+        assertThat(readBeforeSend(archive, ref)).hasSize(2).allMatch(row ->
+                row.caseAuthority() == PublicationHandoffBeforeSend.CaseAuthority.ORIGINAL_GRANT_MISSING);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,assigned_by)
+                VALUES (7,?,'PUBLISH',1,?),(7,?,'RIGHTS_REVIEW',1,?)
+                """, OWNER, ADMIN, ADMIN, OWNER);
+        assertThat(readBeforeSend(archive, ref)).allMatch(row ->
+                row.caseAuthority() == PublicationHandoffBeforeSend.CaseAuthority.ORIGINAL_RIGHTS_OR_IMAGES_CHANGED);
+        for (var image : List.of(ORIGINAL, UNUSED_ORIGINAL)) {
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
+                    VALUES (?,1,?,?)
+                    """, image.toString(), image.equals(ORIGINAL) ? HASH : NEW_HASH, OWNER);
+        }
+        jdbc.update("""
+                INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,
+                    content_hash,image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref)
+                VALUES (?,7,1,?,1,?,?,1,?,'TRADE_COMPLETED_CASE',?,'isolated-case-original-image')
+                """, singleImageRight, single, HASH, ORIGINAL.toString(), HASH, ADMIN);
+        jdbc.update("INSERT INTO marketing_case_image_expiry(right_id,expires_epoch) VALUES (?,?)", singleImageRight, now + 120);
+        ref = captureBeforeSend(archive);
+        var verified = readBeforeSend(archive, ref);
+        assertThat(caseGate(verified, PublicationHandoffBeforeSend.Kind.CASE_SINGLE))
+                .isEqualTo(PublicationHandoffBeforeSend.CaseAuthority.REQUIRES_CURRENT_TRANSFER);
+        assertThat(caseGate(verified, PublicationHandoffBeforeSend.Kind.CASE_GROUP))
+                .isEqualTo(PublicationHandoffBeforeSend.CaseAuthority.HISTORICAL_TRANSFER_UNVERIFIED);
+
+        // 合成只读凭据准确指向原稿、原确认和终审时点；即使完全相符也不是现在的过户核验。
+        var basis = "transfer-completion:" + HASH;
+        jdbc.update("UPDATE marketing_trade_draft_revision SET basis_ref=? WHERE draft_id=?", basis, group);
+        ref = captureBeforeSend(archive);
+        var groupTarget = new com.bkanent.marketing.draft.TradeCaseGroupRightSubject.Target(group, 1,
+                "mtg-" + new UUID(0, 923), NEW_HASH, "mgs-" + new UUID(0, 924), "mgc-" + new UUID(0, 925));
+        var groupSubject = new com.bkanent.marketing.draft.TradeCaseGroupRightSubject.Subject(HASH, List.of(), 2, "v1", basis);
+        var digest = com.bkanent.marketing.draft.TradeCaseGroupRightSubject.sourceHash(OWNER, groupTarget, groupSubject);
+        jdbc.update("UPDATE marketing_trade_image_group_source_proof SET evidence_hash=? WHERE confirmation_id=?",
+                digest, groupTarget.confirmationId());
+        assertThat(caseGate(readBeforeSend(archive, ref), PublicationHandoffBeforeSend.Kind.CASE_GROUP))
+                .isEqualTo(PublicationHandoffBeforeSend.CaseAuthority.HISTORICAL_TRANSFER_ONLY);
+        jdbc.update("UPDATE marketing_trade_image_group_source_proof SET evidence_hash=? WHERE confirmation_id=?",
+                hex.parseHex(HASH), groupTarget.confirmationId());
+        assertThat(caseGate(readBeforeSend(archive, ref), PublicationHandoffBeforeSend.Kind.CASE_GROUP))
+                .isEqualTo(PublicationHandoffBeforeSend.CaseAuthority.HISTORICAL_TRANSFER_UNVERIFIED);
+        jdbc.update("UPDATE marketing_trade_image_group_source_proof SET evidence_hash=? WHERE confirmation_id=?",
+                digest, groupTarget.confirmationId());
+        jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=?,revoked_by=? WHERE right_id=?",
+                now, ADMIN, groupRightId(2));
+        assertThat(caseGate(readBeforeSend(archive, ref), PublicationHandoffBeforeSend.Kind.CASE_GROUP))
+                .isEqualTo(PublicationHandoffBeforeSend.CaseAuthority.ORIGINAL_RIGHTS_OR_IMAGES_CHANGED);
+        jdbc.update("UPDATE marketing_case_image_expiry SET expires_epoch=? WHERE right_id=?", now - 1, singleImageRight);
+        assertThat(caseGate(readBeforeSend(archive, ref), PublicationHandoffBeforeSend.Kind.CASE_SINGLE))
+                .isEqualTo(PublicationHandoffBeforeSend.CaseAuthority.ORIGINAL_RIGHTS_OR_IMAGES_CHANGED);
+        var checked = privateCut(archive);
+        assertThat(checked.supportedReceiptRefs()).noneMatch(key -> key.startsWith("CASE_MQ"));
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> authorizeListingReceipt(new MarketingHandoffItemReceipt(jdbc, clock),
+                mqReceiptTarget(checked, MarketingHandoffItemReceipt.Kind.CASE_MQ, singleDecision, HASH), until, "not-case-attempt"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_work_receipt", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+        if (nativeDb) System.out.println("HANDOFF_BEFORE_SEND_CASE_AUTHORITY_MYSQL_OK");
+    }
+
+    private static PublicationHandoffBeforeSend.CaseAuthority caseGate(List<PublicationHandoffBeforeSend.Item> rows,
+            PublicationHandoffBeforeSend.Kind kind) {
+        return rows.stream().filter(row -> row.kind() == kind).findFirst().orElseThrow().caseAuthority();
+    }
+
     private MarketingHandoffJointArchive.Ref captureBeforeSend(MarketingHandoffJointArchive archive) {
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
             return archive.capture(OWNER).ref();

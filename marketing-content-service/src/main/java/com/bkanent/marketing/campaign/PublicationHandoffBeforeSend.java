@@ -45,7 +45,9 @@ public final class PublicationHandoffBeforeSend {
             var finding = !activeBinding(jdbc, row.target(), department, decision.bindingVersion())
                     ? Finding.BINDING_CHANGED : PublicationHandoffCaseLedger.hasExactFrozenDecisionImages(jdbc, decision)
                         ? Finding.FROZEN_EVIDENCE_MATCHED : Finding.NEEDS_FROZEN_EVIDENCE;
-            items.add(new Item(row.target(), kind, finding));
+            var authority = finding == Finding.FROZEN_EVIDENCE_MATCHED
+                    ? PublicationHandoffCaseAuthorityRead.inspect(jdbc, outgoing, row.target(), decision, asOfMillis) : null;
+            items.add(new Item(row.target(), kind, finding, authority));
         }
         return List.copyOf(items);
     }
@@ -192,5 +194,11 @@ public final class PublicationHandoffBeforeSend {
 
     public enum Kind { LISTING, CASE_SINGLE, CASE_GROUP, CASE }
     public enum Finding { FROZEN_EVIDENCE_MATCHED, NEEDS_FROZEN_EVIDENCE, BINDING_CHANGED, AMBIGUOUS_TARGET }
-    public record Item(Target target, Kind kind, Finding finding) { }
+    public enum CaseAuthority {
+        ORIGINAL_GRANT_MISSING, ORIGINAL_RIGHTS_OR_IMAGES_CHANGED, REQUIRES_CURRENT_TRANSFER,
+        HISTORICAL_TRANSFER_ONLY, HISTORICAL_TRANSFER_UNVERIFIED
+    }
+    public record Item(Target target, Kind kind, Finding finding, CaseAuthority caseAuthority) {
+        Item(Target target, Kind kind, Finding finding) { this(target, kind, finding, null); }
+    }
 }
