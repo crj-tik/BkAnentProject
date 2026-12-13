@@ -420,3 +420,18 @@ BK_SAME_HOUSE_MQ_PROBE=1 BK_REHEARSAL_HEALTH_SECONDS=150 \
 3. 停应用并重启 MySQL 后，以只读账号复核在售修订、审批、原回执与成交稿来源的绑定，按独立终审核对成交回执。Broker 仍运行，按位点 0、1 读回不同消息键，原在售消息摘要不变，且主题没有第三条。以 `PACKAGED_SAME_HOUSE_SALE_AND_CASE_COLD_LEDGER_OK`、`PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK` 和 `PACKAGED_SAME_HOUSE_ORIGINAL_SALE_BYTES_UNCHANGED_OK` 为判据。
 
 本演习不启动业务消费者，不外发，不代替目标环境 API、整栈切换或浏览器验收。
+
+
+### 手工在售图文稿退回后换图重提（3.1）
+
+以下只启用隔离网关与合成房源，复用首版原稿、图库及审批接口：
+
+```bash
+BK_DRAFT_RETURN_RESUBMIT_PROBE=1 BK_DRAFT_IMAGE_RESUBMIT_PROBE=1 \
+  BK_REHEARSAL_HEALTH_SECONDS=150 \
+  bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full
+```
+
+保存初稿、选图本身均不出待办；明确提交第一张图才冻结 v2、生成一个审核项，并从 HTTP 读取带标 PNG。退回留原理由，显式清除旧选择另存 v3；选第二张仍不出待办，明确重提才冻结 v4。旧请求可读回原决定但不能推进，旧审核按钮不能处理新稿。仅 v4 获内部批准，两次预览按原图版和实际响应摘要区分。
+
+停应用、重启隔离 MySQL 8.4，以只读账号确认同一房源两次送审、两个决定、各自冻结预览和仅 v4 获批。Broker 独占主题在业务结束和冷读后均为空。以 `PACKAGED_MANUAL_IMAGE_DRAFT_RETURN_AND_REPLACE_API_OK` 及 `PACKAGED_MANUAL_IMAGE_DRAFT_TWO_EXACT_PREVIEWS_COLD_OK` 为判据。无 MQ 发布、模型、交接、页面或目标环境验收。

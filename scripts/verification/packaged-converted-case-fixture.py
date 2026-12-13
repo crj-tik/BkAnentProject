@@ -58,7 +58,7 @@ VALUES (7,81,'isolated-rights-7','isolated-rights-endpoint-7',101);
 INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
 VALUES(7,108,'RIGHTS_REVIEW',1,1,101),(7,103,'PUBLISH',1,1,101);
 """)
-    if os.getenv("BK_CASE_DOUBLE_IMAGE_PROBE") == "1":
+    if os.getenv("BK_CASE_DOUBLE_IMAGE_PROBE") == "1" or os.getenv("BK_DRAFT_IMAGE_RESUBMIT_PROBE") == "1":
         data = png((186, 127, 39))
         second_digest = hashlib.sha256(data).hexdigest()
         (root / "second-synthetic.png").write_bytes(data)

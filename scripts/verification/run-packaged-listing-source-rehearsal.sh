@@ -61,6 +61,10 @@ if [[ "$onsale_revoke_probe" != 0 ]]; then
 fi
 approval_recovery_probe="${BK_DRAFT_APPROVAL_RECOVERY_PROBE:-0}"
 draft_resubmit_probe="${BK_DRAFT_RETURN_RESUBMIT_PROBE:-0}"
+image_resubmit_probe="${BK_DRAFT_IMAGE_RESUBMIT_PROBE:-0}"
+if [[ "$image_resubmit_probe" != 0 ]]; then
+    [[ "$image_resubmit_probe" == 1 && "$draft_resubmit_probe" == 1 ]] || exit 64
+fi
 if [[ "$draft_resubmit_probe" != 0 ]]; then
     [[ "$draft_resubmit_probe" == 1 && "$approval_recovery_probe" == 0 ]] || exit 64
 fi
@@ -620,6 +624,15 @@ if [[ "$draft_resubmit_probe" == 1 ]]; then
     grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/draft-resubmit-empty.log"
     stop_packaged_apps
     restart_sale_mysql >> "$logs/result.log"
+    if [[ "$image_resubmit_probe" == 1 ]]; then
+        grep -Fx 'PACKAGED_MANUAL_IMAGE_DRAFT_RETURN_AND_REPLACE_API_OK' "$logs/result.log"
+        "${java_env[@]}" BK_SALE_AGENT_MYSQL_READ_PW="$agent_read_pw" BK_SALE_MYSQL_READ_PW="$marketing_read_pw" \
+            "$java_bin" -cp "$cp" "$p/PackagedImageResubmitLedger.java" "$w/image-resubmit-proof.json" "$agentdb" "$marketingdb" \
+            | tee -a "$logs/result.log"
+        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/image-resubmit-cold-empty.log" 2>&1
+        grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/image-resubmit-cold-empty.log"
+        exit 0
+    fi
     # 两域账本同时确认旧决定与新批准分属两次送审，历史请求不写第三份决定。
     resubmit_ledger="$(sale_mysql_root <<'SQL'
 START TRANSACTION READ ONLY;

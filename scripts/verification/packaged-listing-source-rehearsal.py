@@ -20,13 +20,14 @@ live_sale = len(sys.argv) > 9
 cold_api = sys.argv[-1] == "--replay-cold"
 rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-baseline", "--read-candidate-readonly", "--read-restored", "--write-restored", "--enqueue-restored") else None
 same_house_broker = pathlib.Path(sys.argv[4]).parent / "same-house-broker-check"
+image_resubmit = os.getenv("BK_DRAFT_IMAGE_RESUBMIT_PROBE") == "1"
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def request(method, path, data=None, token=None, expected=200, port=gateway, raw=False, extra_headers=None, timeout=None, status_code=False):
     # 本地七制品演习的慢启动不应由测试 HTTP 客户端先切断；服务端业务/RPC 超时仍不变。
     if timeout is None:
-        timeout = 20 if same_house_broker.is_file() else 8
+        timeout = 20 if same_house_broker.is_file() or image_resubmit else 8
     headers = {"Content-Type": "application/json"}
     if extra_headers:
         headers.update(extra_headers)
@@ -254,13 +255,14 @@ candidates = base + "/marketing-candidates"
 registration = {"ownerCustomerId": 70001, "requestId": "pilot-fresh-one-listing",
     "title": "隔离试验一号房", "address": "合成地址不对应门牌", "communityName": "合成小区",
     "districtCode": "440106", "layout": "4室2厅", "area": 200, "totalPrice": 950}
-if same_house_broker.is_file():
+if same_house_broker.is_file() or image_resubmit:
     status, first = request("POST", "/listings", registration, owner, expected=(200, 503), raw=True, status_code=True)
     if status == 503 and first.get("code") == "DEPENDENCY_UNAVAILABLE":
         # 隔离冷启的档案核验可能迟到；只沿原登记键重放一次，任何发布确认均不走此路径。
         time.sleep(1)
         created = request("POST", "/listings", registration, owner)
-        print("PACKAGED_SAME_HOUSE_ORIGINAL_REGISTRATION_KEY_RECOVERED", flush=True)
+        print("PACKAGED_IMAGE_RESUBMIT_ORIGINAL_REGISTRATION_KEY_RECOVERED" if image_resubmit
+              else "PACKAGED_SAME_HOUSE_ORIGINAL_REGISTRATION_KEY_RECOVERED", flush=True)
     else:
         assert status == 200 and first.get("success") is True, (status, first.get("code"))
         created = first["data"]
@@ -329,7 +331,9 @@ sale_origin = save(request, owner, foreign, new["listingRef"], sys.argv[10]) if 
 if os.getenv("BK_DRAFT_RETURN_RESUBMIT_PROBE") == "1":
     from packaged_marketing_draft_resubmit import verify
     assert sale_origin is not None
-    verify(request, owner, foreign, json.loads(pathlib.Path(sys.argv[10]).read_text()))
+    sale_file = pathlib.Path(sys.argv[10])
+    image_context = (opener, gateway, sale_file.parent) if image_resubmit else None
+    verify(request, owner, foreign, json.loads(sale_file.read_text()), image_context)
     raise SystemExit(0)
 if os.getenv("BK_DRAFT_APPROVAL_RECOVERY_PROBE") == "1":
     from packaged_marketing_approval_recovery import verify
