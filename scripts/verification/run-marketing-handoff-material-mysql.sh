@@ -133,6 +133,14 @@ if [[ "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
     printf '%s\n' HANDOFF_WAITING_LISTING_AND_LEGACY_MYSQL_COLD_OK
     exit 0
 fi
+if [[ "${BK_SITE_REPLACEMENT_RACE_ONLY:-0}" == 1 ]]; then
+    "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+        -DisolatedSiteRaceMysql=true \
+        "-Dtest=PublicationOnSiteDisplayTest#replacementCommitsAfterWorkerReadsOldSnapshotWithoutHidingTheNewDisplay" test \
+        > "$logs/native-site-replacement-race.log" 2>&1
+    grep -Fx MARKETING_SITE_REPLACEMENT_COMMIT_FENCE_MYSQL_OK "$logs/native-site-replacement-race.log"
+    exit 0
+fi
 if [[ "${BK_HANDOFF_LOSS_RECIPIENT_ONLY:-0}" == 1 ]]; then
     "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dtest=PublicationLossWorkerTest#localChannelRevocationDuringAuthStopsNoticeWithoutSilentlyUsingAnotherPermission" test \

@@ -22,6 +22,9 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import static com.bkanent.marketing.campaign.PublicationOnSiteDisplay.Mode.*;
@@ -46,6 +49,7 @@ class PublicationOnSiteDisplayTest {
     private static final Instant LOST = PUBLISHED.plusSeconds(60);
     private static final Instant DUE = LOST.plus(Duration.ofDays(3));
 
+    private static final boolean LOOPBACK_MYSQL = Boolean.getBoolean("isolatedSiteRaceMysql");
     private EmbeddedDatabase database;
     private JdbcTemplate jdbc;
     private TransactionTemplate transaction;
@@ -55,6 +59,22 @@ class PublicationOnSiteDisplayTest {
 
     @BeforeEach
     void setUp() {
+        if (LOOPBACK_MYSQL) {
+            int port = Integer.parseInt(System.getenv("BK_HANDOFF_MATERIAL_TEST_PORT"));
+            assertThat(port).isBetween(1025, 65535);
+            var source = new org.springframework.jdbc.datasource.DriverManagerDataSource("jdbc:mysql://127.0.0.1:"
+                    + port + "/bk_marketing?connectTimeout=5000&socketTimeout=10000&sslMode=DISABLED"
+                    + "&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true",
+                    "bk_handoff_material_probe", java.util.Objects.requireNonNull(System.getenv("BK_HANDOFF_MATERIAL_TEST_SECRET")));
+            jdbc = new JdbcTemplate(source);
+            assertThat(jdbc.queryForObject("SELECT VERSION()", String.class)).startsWith("8.4.");
+            assertThat(jdbc.queryForObject("SELECT nonce FROM bk_handoff_material_probe_marker", String.class))
+                    .isEqualTo(java.util.Objects.requireNonNull(System.getenv("BK_HANDOFF_MATERIAL_TEST_MARKER")));
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_account", Integer.class)).isZero();
+            transaction = new TransactionTemplate(new JdbcTransactionManager(source));
+            initializeScenario();
+            return;
+        }
         if (Boolean.getBoolean("isolatedSiteMysql")) {
             String host = System.getenv("BK_SITE_PROBE_HOST");
             String secret = System.getenv("BK_SITE_PROBE_SECRET");
@@ -245,6 +265,61 @@ class PublicationOnSiteDisplayTest {
         assertThat(closed.dispositionEvidence()).isEqualTo(next.token());
         assertThat(display.readCurrent(ACCOUNT, TARGET).orElseThrow().images()).containsExactly(new VisibleImage(IMAGE, 8, HASH));
     }
+
+    @Test
+    void replacementCommitsAfterWorkerReadsOldSnapshotWithoutHidingTheNewDisplay() throws Exception {
+        var original = success(ACCOUNT, ON_SITE, TARGET, PUBLISHED, 1, 7, IMAGE, OTHER_IMAGE);
+        var oldFence = register(original, IMAGE_ROWS);
+        var lost = use(original, IMAGE);
+        var unaffected = use(original, OTHER_IMAGE);
+        revoke(lost);
+        var loss = track(original, IMAGE);
+        var replacement = success(ACCOUNT, ON_SITE, TARGET, DUE.minusSeconds(1), 2, 8, IMAGE, OTHER_IMAGE);
+        var oldSnapshotRead = new CountDownLatch(1);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            // 先持有换版事务；并发处置先读到旧展示，再以锁定读判断当前版。
+            var worker = tx(() -> {
+                var next = display.register(replacement, Optional.of(oldFence)).orElseThrow();
+                var pending = pool.submit(() -> tx(() -> {
+                    var oldSnapshot = display.readCurrent(ACCOUNT, TARGET).orElseThrow();
+                    assertThat(oldSnapshot.revision()).isEqualTo(oldFence);
+                    assertThat(oldSnapshot.receiptId()).isEqualTo(original.receiptId());
+                    oldSnapshotRead.countDown();
+                    return ledger.disposeDue(loss.lossId(), DUE, display).orElseThrow();
+                }));
+                await(oldSnapshotRead);
+                return new ReplacementRace(next, pending);
+            });
+            var result = worker.dispose().get(12, TimeUnit.SECONDS);
+            assertThat(result.status()).isEqualTo(Status.ALREADY_ABSENT);
+            assertThat(result.deadline()).isEqualTo(DUE);
+            assertThat(result.dispositionEvidence()).isEqualTo(worker.revision().token());
+            var current = display.readCurrent(ACCOUNT, TARGET).orElseThrow();
+            assertThat(current.revision()).isEqualTo(worker.revision());
+            assertThat(current.receiptId()).isEqualTo(replacement.receiptId());
+            assertThat(current.images()).containsExactlyInAnyOrder(
+                    new VisibleImage(IMAGE, 8, HASH), new VisibleImage(OTHER_IMAGE, 8, HASH));
+            assertThat(use(original, IMAGE)).isEqualTo(lost);
+            assertThat(use(original, OTHER_IMAGE)).isEqualTo(unaffected);
+            assertThat(tx(() -> ledger.disposeDue(loss.lossId(), DUE, display))).isEmpty();
+            if (LOOPBACK_MYSQL) System.out.println("MARKETING_SITE_REPLACEMENT_COMMIT_FENCE_MYSQL_OK");
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(12, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(8, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+
+    private record ReplacementRace(Revision revision, java.util.concurrent.Future<Loss> dispose) {}
 
     @Test
     void noDisplayOrUnregisteredUseDoesNotProveAbsenceAndExternalCannotRegister() {
@@ -440,7 +515,7 @@ class PublicationOnSiteDisplayTest {
     }
 
     private void account(long account, String platform) {
-        if (Boolean.getBoolean("isolatedSiteMysql")) {
+        if (LOOPBACK_MYSQL || Boolean.getBoolean("isolatedSiteMysql")) {
             jdbc.update("""
                     INSERT INTO marketing_campaign_account (id,platform,external_account_ref,permission_code,data_mode,active)
                     VALUES (?,?,?,'fixture-only','REAL',1)

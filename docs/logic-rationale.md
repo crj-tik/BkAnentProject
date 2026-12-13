@@ -3913,3 +3913,11 @@
 **原因**：跨服务验权回包只证明该次 Auth 操作；渠道账号的本地授权可以在等待期间变化。末次读之后不跨服务持数据库锁，网络重试继续由通知服务按事件和收件人去重。不会从签收推出新接任资格。
 
 **位置**：`PublicationLossWorker#notifyEligible`、`PublicationLossWorkerTest`、KI-381/388、营销 4.5。
+
+## LR-435 换版和到期处置以事务中的现行站内展示为准
+
+**结论**：到期任务即使已经读到旧展示，也不能据此撤现行新版；锁定读取发现确切旧版已有换版证据，只记录旧使用已不在展示，不重新置换截止时间或修改发布回执。
+
+**原因**：同一目标可以在旧图失权到期时换入包含相同图片 UUID 的新稿版。账号和图 UUID 相同不代表授权或展示版相同；用当前展示围栏和原尝试锁定核对，避免旧读快照覆盖新版。
+
+**位置**：`PublicationOnSiteDisplay#lockDisplay`、`PublicationRightsDispositionLedger#disposeDue`；并发回归 `PublicationOnSiteDisplayTest#replacementCommitsAfterWorkerReadsOldSnapshotWithoutHidingTheNewDisplay`。关联 KI-389、LR-223、OpenSpec 4.6。
