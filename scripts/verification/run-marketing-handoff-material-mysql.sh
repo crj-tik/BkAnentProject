@@ -24,10 +24,11 @@ native_auth=false
 native_internal=false
 source "$p/packaged-sale-native-mysql.sh"
 if [[ "${BK_HANDOFF_LISTING_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_CASE_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 \
-    || "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 ]]; then
+    || "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
     cutoff=2130
     if [[ "${BK_HANDOFF_CASE_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 ]]; then cutoff=2150; fi
     if [[ "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 ]]; then cutoff=2160; fi
+    if [[ "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then cutoff=2180; fi
     # 在未升级的管理清单上先写旧回执；真实升级再运行当前清单，不改历史文件或校验值。
     prior_root="$w/before-listing-receipts"
     mkdir -p "$prior_root/docker/mysql"
@@ -101,6 +102,37 @@ test_case() {
     "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dtest=MarketingHandoffMaterialCutTest#$TEST_CASE" test
 }
+if [[ "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
+    # 在上一版清单留下真实旧类型收据，再验证新类别与旧行可以同时回读。
+    TEST_CASE=sameReceiverSignsOnlyCurrentOriginalScopeUnsubmittedAndReturnedTradeDrafts test_case "$@" \
+        > "$logs/native-legacy-trade-receipt.log" 2>&1
+    grep -Fx HANDOFF_OPEN_TRADE_ORIGINAL_SCOPE_RECEIPTS_MYSQL_OK "$logs/native-legacy-trade-receipt.log"
+    old_sql="SELECT receipt_ref,work_ref,item_digest,request_key,receiver_id FROM marketing_handoff_work_receipt
+        WHERE receipt_ref IS NOT NULL AND item_kind='TRADE_DRAFT' ORDER BY work_ref"
+    old="$(sale_mysql_root bk_marketing -e "$old_sql")"
+    [[ -n "$old" && "$(printf '%s\n' "$old" | wc -l)" == 2 ]]
+    env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio" \
+        BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$root" \
+        MYSQL_ROOT_PASSWORD="$mysql_root_pw" bash "$root/scripts/deploy/run-init-manifest.sh" --mode upgrade \
+        > "$logs/mysql-upgrade.log" 2>&1
+    grep -Fx 'Verified marketing-handoff-listing-wait-receipt-20261213-v1' "$logs/mysql-upgrade.log"
+    TEST_CASE=waitingListingReceiptRequiresOriginalPlanApprovalAndRightsWithoutSending test_case "$@" \
+        > "$logs/native-listing-wait-receipt.log" 2>&1
+    grep -Fx HANDOFF_WAITING_LISTING_RECEIPT_MYSQL_OK "$logs/native-listing-wait-receipt.log"
+    current_sql="SELECT r.receipt_ref,r.work_ref,r.item_digest,r.request_key,a.attempt_id,a.status,w.stage,w.expires_ms
+        FROM marketing_handoff_work_receipt r
+        JOIN marketing_publication_plan_image_ref f ON f.plan_id=r.work_ref
+        JOIN marketing_publication_workflow w ON w.task_id=f.task_id
+        JOIN marketing_publication_delivery_attempt a ON a.task_id=f.task_id AND a.plan_id=f.plan_id
+        WHERE r.item_kind='LISTING_WAIT' AND r.receipt_ref IS NOT NULL"
+    before="$(sale_mysql_root bk_marketing -e "$current_sql")"
+    [[ -n "$before" && "$(printf '%s\n' "$before" | wc -l)" == 1 ]]
+    restart_sale_mysql
+    [[ "$(sale_mysql_root bk_marketing -e "$old_sql")" == "$old" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "$current_sql")" == "$before" ]]
+    printf '%s\n' HANDOFF_WAITING_LISTING_AND_LEGACY_MYSQL_COLD_OK
+    exit 0
+fi
 if [[ "${BK_HANDOFF_BEFORE_SEND_ONLY:-0}" == 1 ]]; then
     TEST_CASE=beforeSendDiagnosticsKeepListingSingleAndGroupSeparateFromActualAttempts test_case "$@" \
         > "$logs/native-before-send.log" 2>&1

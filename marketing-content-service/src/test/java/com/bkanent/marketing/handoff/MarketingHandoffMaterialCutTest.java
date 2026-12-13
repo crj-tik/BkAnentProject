@@ -25,6 +25,9 @@ import com.bkanent.common.authz.CallerProof;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffBeforeSend;
+import com.bkanent.marketing.campaign.ApprovedPublicationContent;
+import com.bkanent.marketing.campaign.CampaignHash;
+import com.bkanent.marketing.campaign.DepartmentPublicationAuthority;
 import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffListingQueueLossLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
@@ -159,8 +162,8 @@ class MarketingHandoffMaterialCutTest {
             migrations.execute(h2);
             // H2 的 ALTER 语法不同；受管迁移和原行保持另在原生 MySQL 联验。
             jdbc.execute("ALTER TABLE marketing_handoff_work_receipt DROP CONSTRAINT ck_mhwr_kind");
-            jdbc.execute("ALTER TABLE marketing_handoff_work_receipt ADD CONSTRAINT ck_mhwr_receipt_kind_v4 "
-                    + "CHECK (item_kind IN ('TRADE_DRAFT','SITE_LOSS','LISTING_MQ','CASE_MQ','QUEUE_LOSS'))");
+            jdbc.execute("ALTER TABLE marketing_handoff_work_receipt ADD CONSTRAINT ck_mhwr_receipt_kind_v5 "
+                    + "CHECK (item_kind IN ('TRADE_DRAFT','SITE_LOSS','LISTING_MQ','CASE_MQ','QUEUE_LOSS','LISTING_WAIT'))");
             data = h2;
         }
         jdbc = new JdbcTemplate(data);
@@ -616,6 +619,140 @@ class MarketingHandoffMaterialCutTest {
         try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
             return archive.diagnoseBeforeSend(OWNER, ref);
         }
+    }
+
+    @Test
+    void waitingListingReceiptRequiresOriginalPlanApprovalAndRightsWithoutSending() throws Exception {
+        var clock = Clock.systemUTC();
+        var authority = new MarketingHandoffEvidenceLedger(jdbc, clock);
+        var until = authority.findCanonicalPair(COMPANY, OWNER)
+                .map(pair -> authority.latest(pair.duty().key()).orElseThrow().until().minusSeconds(10))
+                .orElseGet(() -> seedCurrentPrivatePair(clock));
+        var archive = new MarketingHandoffJointArchive(jdbc, clock);
+        var receipts = new MarketingHandoffItemReceipt(jdbc, clock);
+        var task = "listing-wait-receipt-task";
+        var content = "mwd-wait-receipt";
+        var plan = UUID.randomUUID().toString();
+        var expires = clock.instant().plusSeconds(155).toEpochMilli();
+        var snapshot = seedSignableWaitingListing(task, content, plan, expires);
+        var checked = privateCut(archive);
+        assertThat(checked.supportedReceiptRefs()).contains("LISTING_WAIT:" + plan);
+        var target = mqReceiptTarget(checked, MarketingHandoffItemReceipt.Kind.LISTING_WAIT, plan, null);
+        var wrongKind = mqReceiptTarget(checked, MarketingHandoffItemReceipt.Kind.LISTING_MQ, plan, target.itemDigest());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> authorizeListingReceipt(receipts, wrongKind, until, "not-an-attempt"));
+        var intent = authorizeListingReceipt(receipts, target, until, "waiting-receive");
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receipts, intent, ADMIN, 8));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> acceptListingReceipt(receipts, intent, RECEIVER, 9));
+        var signed = acceptListingReceipt(receipts, intent, RECEIVER, 8);
+        assertThat(acceptListingReceipt(receipts, intent, RECEIVER, 8)).isEqualTo(signed);
+        try (var ignored = signedAudit(8)) {
+            assertThat(new MarketingHandoffReceiptAudit(jdbc, clock).inspect(OWNER, target.cut()).validReceipts()).isEqualTo(1);
+        }
+
+        // 只变原稿冻结正文、原图指针、发布委托或原许可，旧签收都不能继续作为现行凭据。
+        String raw = jdbc.queryForObject("SELECT frozen_state_json FROM marketing_publication_workflow WHERE task_id=?", String.class, task);
+        jdbc.update("UPDATE marketing_publication_workflow SET frozen_state_json=? WHERE task_id=?",
+                raw.replace("隔离原稿", "被改写的稿"), task);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, intent, RECEIVER, 8));
+        jdbc.update("UPDATE marketing_publication_workflow SET frozen_state_json=? WHERE task_id=?", raw, task);
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=2 WHERE image_uuid=?", ORIGINAL.toString());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, intent, RECEIVER, 8));
+        jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=1 WHERE image_uuid=?", ORIGINAL.toString());
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=0 WHERE account_id=73 AND actor_user_id=?", OWNER);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, intent, RECEIVER, 8));
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=1 WHERE account_id=73 AND actor_user_id=?", OWNER);
+        jdbc.update("UPDATE marketing_publication_right SET revoked_at=CURRENT_TIMESTAMP(6),revoked_by=? WHERE right_id=?",
+                ADMIN, GRANT.toString());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, intent, RECEIVER, 8));
+        jdbc.update("UPDATE marketing_publication_right SET revoked_at=NULL,revoked_by=NULL WHERE right_id=?", GRANT.toString());
+        jdbc.update("UPDATE marketing_publication_workflow SET expires_ms=1 WHERE task_id=?", task);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, intent, RECEIVER, 8));
+        jdbc.update("UPDATE marketing_publication_workflow SET expires_ms=? WHERE task_id=?", expires, task);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+
+        // 测试独立建立真实原投递尝试；它不是签收生成的，也不能借接任收据确认。
+        var delivery = new DepartmentPublicationDeliveryLedger(jdbc);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        var key = new DepartmentPublicationDeliveryLedger.Key(task, "isolated-first-after-wait-receipt");
+        tx.executeWithoutResult(status -> {
+            delivery.createOrRead(key, new DepartmentPublicationDeliveryLedger.Facts(OWNER, 8, 73, 1,
+                    "PUBLICATION_MQ", plan, 1, snapshot, content, 1, HASH,
+                    List.of(new DepartmentPublicationDeliveryLedger.RightUse(GRANT.toString(), ORIGINAL.toString(),
+                            1, HASH, "SALES_PROMOTION"))));
+            delivery.claim(key, Duration.ofSeconds(100)).orElseThrow();
+        });
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptListingReceipt(receipts, intent, RECEIVER, 8));
+        assertThat(jdbc.queryForObject("SELECT receipt_ref FROM marketing_handoff_work_receipt WHERE item_kind='LISTING_WAIT'",
+                String.class)).isEqualTo(signed.ref().toString());
+        assertThat(jdbc.queryForObject("SELECT stage FROM marketing_publication_workflow WHERE task_id=?", String.class, task))
+                .isEqualTo("WAITING_CONFIRM");
+        if (nativeDb) System.out.println("HANDOFF_WAITING_LISTING_RECEIPT_MYSQL_OK");
+    }
+
+    private String seedSignableWaitingListing(String task, String content, String plan, long expires) {
+        original(ORIGINAL, OWNER);
+        jdbc.update("""
+                INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
+                VALUES (?,1,?,?)
+                """, ORIGINAL.toString(), HASH, OWNER);
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (73,'XIAOHONGSHU','isolated-current-listing','isolated-waiting-receipt','REAL',1)
+                """);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (73,8,'isolated-current-listing','isolated-current-endpoint',?)
+                """, ADMIN);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (73,?,'PUBLISH',1,1,?)
+                """, OWNER, ADMIN);
+        jdbc.update("""
+                INSERT INTO marketing_publication_right(right_id,account_id,binding_version,content_id,content_revision,
+                    content_hash,image_uuid,image_version,image_hash,purpose,approved_by,evidence_ref)
+                VALUES (?,73,1,?,1,?,?,1,?,'SALES_PROMOTION',?,'isolated-original-right')
+                """, GRANT.toString(), content, HASH, ORIGINAL.toString(), HASH, ADMIN);
+        var json = new ObjectMapper();
+        var draft = json.createObjectNode().put("title", "隔离原稿");
+        var ref = draft.putObject("ref").put("contentId", content).put("revision", 1).put("contentHash", HASH);
+        draft.putArray("assetRefs").addObject().put("assetId", ORIGINAL.toString())
+                .put("version", 1).put("contentHash", HASH);
+        jdbc.update("INSERT INTO marketing_workflow_draft(content_id,owner_user_id,current_revision) VALUES (?,?,1)", content, OWNER);
+        jdbc.update("INSERT INTO marketing_workflow_draft_revision(content_id,revision_no,content_hash,draft_json,listing_snapshot_json,created_at)"
+                + " VALUES (?,1,?,?,'{}',CURRENT_TIMESTAMP(6))", content, HASH, draft.toString());
+        var reviewTask = "isolated-wait-review";
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_task(task_id,idempotency_scope,owner_user_id,run_id,session_id,workflow_id,
+                    action_name,initial_request_json,stage)
+                VALUES (?,?,?,'isolated-run','isolated-session','isolated-workflow','marketing.draft.submit','{}','DONE')
+                """, reviewTask, HASH, OWNER);
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_audit(task_id,request_message_id,event_kind,owner_user_id,approval_id,details_json,recorded_at)
+                VALUES (?,'isolated-decision','APPROVED',?,'isolated-wait-approval','{}',CURRENT_TIMESTAMP(6))
+                """, reviewTask, OWNER);
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_approval(approval_id,content_id,revision_no,task_id,owner_user_id,
+                    confirmed_listing_snapshot_json,approved_at)
+                VALUES ('isolated-wait-approval',?,1,?,?,'{}',CURRENT_TIMESTAMP(6))
+                """, content, reviewTask, OWNER);
+        var approved = new ApprovedPublicationContent(jdbc, json).find(ref,
+                new DepartmentPublicationAuthority.Channel(73, 8, "isolated-current-listing", "isolated-current-endpoint", 1, true));
+        var view = json.createObjectNode().put("deliveryMode", "ROCKETMQ");
+        view.putObject("target").put("accountId", "73").put("departmentId", "8");
+        var planRef = view.putObject("ref").put("planId", plan).put("planVersion", 1);
+        view.set("approvedDraft", approved.approvedDraft());
+        var root = json.createObjectNode().put("bindingVersion", 1).put("expiresMs", expires).put("deliveryMode", "ROCKETMQ");
+        root.set("plan", view.deepCopy());
+        root.putArray("rights").add(GRANT.toString());
+        var snapshot = CampaignHash.sha256(CampaignHash.canonicalJson(json.convertValue(root, java.util.Map.class), json));
+        planRef.put("snapshotHash", snapshot);
+        var frozen = json.createObjectNode().put("bindingVersion", 1);
+        frozen.set("view", view);
+        frozen.putArray("rightIds").add(GRANT.toString());
+        seedListingReceiptPlan(task, content, expires);
+        jdbc.update("UPDATE marketing_publication_workflow SET frozen_state_json=? WHERE task_id=?", frozen.toString(), task);
+        jdbc.update("UPDATE marketing_publication_plan_image_ref SET plan_id=?,snapshot_hash=? WHERE task_id=?", plan, snapshot, task);
+        return snapshot;
     }
 
     @Test

@@ -63,6 +63,15 @@ public final class PublicationHandoffQueueLedger {
                 now.toEpochMilli(), leaseAt == null ? null : Timestamp.from(leaseAt), actor, department, platform, LIMIT + 1));
     }
 
+    static boolean currentWaitingPlan(JdbcTemplate jdbc, long actor, long department, Instant now, Item frozen) {
+        var target = frozen.target();
+        var fresh = groupRows(jdbc.query(RECEIPT_SQL, PublicationHandoffQueueLedger::row, actor, department,
+                target.platform(), now.toEpochMilli(), target.accountId(), target.contentId(), Timestamp.from(now),
+                actor, department, target.platform(), target.accountId(), target.contentId(), LIMIT + 1));
+        // 首次候选 SQL 已排除所有同目标原尝试，包括终态和不同任务号。
+        return fresh.equals(List.of(frozen));
+    }
+
     public static boolean canAcknowledgeAttempt(Item item) {
         if (item == null || item.attempt() == null || !VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(item.target().platform())) {
             return false;

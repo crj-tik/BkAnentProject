@@ -182,6 +182,10 @@ final class MarketingHandoffJointArchive {
         snapshot.payload().listingWork().stream().filter(row ->
                         PublicationHandoffQueueLedger.matchesCurrentReceiptAttempt(jdbc, outgoing, snapshot.ref().department(), row))
                 .forEach(row -> supported.add(MarketingHandoffReviewItems.listingReference(row)));
+        snapshot.payload().listingWork().stream().filter(row ->
+                        PublicationHandoffBeforeSend.matchesListingWaitingReceipt(jdbc, codec, outgoing,
+                                snapshot.ref().department(), row, false))
+                .forEach(row -> supported.add(MarketingHandoffReviewItems.listingReference(row)));
         snapshot.payload().caseWork().stream().filter(row ->
                         PublicationHandoffCaseLedger.matchesCurrentReceiptAttempt(jdbc, outgoing, snapshot.ref().department(), row))
                 .forEach(row -> supported.add(MarketingHandoffReviewItems.caseReference(row)));
@@ -258,6 +262,13 @@ final class MarketingHandoffJointArchive {
                     .orElseThrow(MarketingHandoffJointArchive::conflict);
             if (!item.equals(current)) throw conflict();
             return digest(encode(current, MAX_BYTES));
+        }
+        if (kind == MarketingHandoffItemReceipt.Kind.LISTING_WAIT) {
+            var matches = payload.listingWork().stream().filter(row ->
+                    PublicationHandoffBeforeSend.listingWaitingSubject(row).filter(subject::equals).isPresent()).toList();
+            if (matches.size() != 1 || !PublicationHandoffBeforeSend.matchesListingWaitingReceipt(jdbc, codec,
+                    pair.subject().outgoing(), ref.department(), matches.get(0), true)) throw conflict();
+            return digest(encode(matches.get(0), MAX_BYTES));
         }
         if (kind == MarketingHandoffItemReceipt.Kind.LISTING_MQ) {
             var frozen = payload.listingWork().stream().filter(PublicationHandoffQueueLedger::canAcknowledgeAttempt)

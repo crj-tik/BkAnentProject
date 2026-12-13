@@ -3889,3 +3889,11 @@
 **原因**：同目标可能有多份冻结计划，三类来源也不能相互借用。只读诊断重读两次授权快照，不能从索引、图数或无结果推定可发、可签或已办结。当前发布权限和用权仍以正式执行校验为准。
 
 **位置**：`MarketingHandoffJointArchive#diagnoseBeforeSend`、`PublicationHandoffBeforeSend`、`PublicationWaitingQuery#frozenQueuePlanMatches`、`PublicationHandoffCaseLedger#hasExactFrozenDecisionImages`、LR-425/426/430、KI-386、营销 4.7。
+
+## LR-432 在售发布前签收按原计划而非投递消息
+
+**结论**：待首次确认在售计划使用独立 `LISTING_WAIT` 收讫类型，标识实际计划 UUID。在原任务锁和可串行化事务中复核原冻结摘要、当前审批稿、原经办人委托、图版、原冻结用权、期限和目标无尝试。
+
+**原因**：冻结引用存在不表示仍可发；新许可不能替换原许可，同一目标已有任一尝试就不能兼记为发布前签收。收讫只保存原事项，不改变投递、归属、权限或期限。
+
+**位置**：`PublicationHandoffBeforeSend#matchesListingWaitingReceipt`、`MarketingHandoffJointArchive#verifyPendingReceiptItem`、受管迁移 2180、LR-425/431、KI-386、营销 4.7。

@@ -37,7 +37,10 @@ final class MarketingHandoffReviewItems {
 
     static String listingReference(com.bkanent.marketing.campaign.PublicationHandoffQueueLedger.Item row) {
         // 有尝试后用原消息键，保留原计划和结果状态在摘要中，不签候选号或重算消息键。
-        return row.attempt() == null ? "LISTING_MQ_PENDING:" + row.target().accountId() + ":" + row.target().contentId()
+        return row.attempt() == null
+                ? com.bkanent.marketing.campaign.PublicationHandoffBeforeSend.listingWaitingSubject(row)
+                    .map(plan -> "LISTING_WAIT:" + plan)
+                    .orElse("LISTING_MQ_PENDING:" + row.target().accountId() + ":" + row.target().contentId())
                 : "LISTING_MQ:" + row.attempt().messageKey();
     }
 
