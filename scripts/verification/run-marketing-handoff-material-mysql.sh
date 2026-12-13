@@ -133,6 +133,13 @@ if [[ "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
     printf '%s\n' HANDOFF_WAITING_LISTING_AND_LEGACY_MYSQL_COLD_OK
     exit 0
 fi
+if [[ "${BK_HANDOFF_LOSS_RECIPIENT_ONLY:-0}" == 1 ]]; then
+    "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+        "-Dtest=PublicationLossWorkerTest#localChannelRevocationDuringAuthStopsNoticeWithoutSilentlyUsingAnotherPermission" test \
+        > "$logs/native-loss-recipient.log" 2>&1
+    grep -Fx HANDOFF_LOSS_NOTICE_EXACT_GRANT_MYSQL_OK "$logs/native-loss-recipient.log"
+    exit 0
+fi
 if [[ "${BK_HANDOFF_CASE_AUTHORITY_ONLY:-0}" == 1 ]]; then
     TEST_CASE=beforeSendCaseAuthorityDistinguishesHistoricalTransferFromCurrentRights test_case "$@" \
         > "$logs/native-case-authority.log" 2>&1

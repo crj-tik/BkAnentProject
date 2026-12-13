@@ -88,22 +88,38 @@ class PublicationLossWorker {
     private void notifyEligible(Loss candidate, long recipient, PublicationLossNoticeSender sender, boolean transferred) {
         if (recipient < 1 || positions.acknowledged(candidate.lossId(), recipient)) return;
         var current = loss.revalidateActive(candidate.lossId(), Instant.now());
-        if (current.isEmpty() || !eligible(current.get().use(), recipient, transferred, sender)) return;
+        if (current.isEmpty() || !current.get().use().equals(candidate.use())) return;
+        var use = current.get().use();
+        var verified = verifyNoticePermission(use, recipient, transferred, sender);
+        if (verified == null) return;
         if (transferred) {
             var handoff = followUp.getIfUnique();
-            if (handoff == null || handoff.currentRecipient(current.get().use()).orElse(0) != recipient) return;
+            if (handoff == null || handoff.currentRecipient(use).orElse(0) != recipient) return;
         }
-        // 权限和交接查询期间可能恢复授权。签名前复核原失权事件，不跨 RPC 持有事务锁。
+        // 跨服务核验后复查同一失权事件和已核的渠道权限；不能临时换成另一项未核权限。
         var forNotice = loss.revalidateActive(candidate.lossId(), Instant.now());
-        if (forNotice.isEmpty()) return;
-        // 通知服务按原事件与收件人去重，成功应答后才推进本地确认。
+        if (forNotice.isEmpty() || !current.get().equals(forNotice.get())
+                || !activeNoticeGrants(use, recipient).contains(verified.name())) return;
+        // 发送仍由通知服务按原事件和收件人去重；不跨 RPC 持业务数据库锁。
         sender.send(forNotice.get(), recipient, Instant.now());
         positions.acknowledge(candidate.lossId(), recipient);
     }
 
-    private boolean eligible(ExactUse use, long actor, boolean transferred, PublicationLossNoticeSender sender) {
-        if (!transferred && actor != use.originalPublisherId()) return false;
-        var grants = jdbc.query("""
+    private DepartmentPublicationAuthority.Operation verifyNoticePermission(ExactUse use, long actor, boolean transferred,
+            PublicationLossNoticeSender sender) {
+        if (!transferred && actor != use.originalPublisherId()) return null;
+        var grants = activeNoticeGrants(use, actor);
+        if (grants.contains("PUBLISH") && sender.eligible(actor, use.departmentId(), CampaignAuthorizationService.PLAN_CONFIRM)) {
+            return DepartmentPublicationAuthority.Operation.PUBLISH;
+        }
+        if (grants.contains("MANAGE") && sender.eligible(actor, use.departmentId(), DepartmentPublicationAuthority.MANAGE)) {
+            return DepartmentPublicationAuthority.Operation.MANAGE;
+        }
+        return null;
+    }
+
+    private java.util.List<String> activeNoticeGrants(ExactUse use, long actor) {
+        return jdbc.query("""
                 SELECT g.operation,a.external_account_ref,c.external_user_id,a.platform FROM marketing_department_channel_grant g
                 JOIN marketing_department_channel c ON c.account_id=g.account_id AND c.binding_version=g.binding_version
                 JOIN marketing_campaign_account a ON a.id=c.account_id
@@ -112,8 +128,6 @@ class PublicationLossWorker {
                     AND g.operation IN ('PUBLISH','MANAGE')
                 """, (rs, n) -> java.util.Objects.equals(rs.getString(2), rs.getString(3)) && use.platform().equals(rs.getString(4))
                 ? rs.getString(1) : "", actor, use.accountId(), use.departmentId(), use.bindingVersion(), use.platform());
-        return (grants.contains("PUBLISH") && sender.eligible(actor, use.departmentId(), CampaignAuthorizationService.PLAN_CONFIRM))
-                || (grants.contains("MANAGE") && sender.eligible(actor, use.departmentId(), DepartmentPublicationAuthority.MANAGE));
     }
 
     void scanDue(Instant now) {

@@ -3905,3 +3905,11 @@
 **原因**：双图的短期原证明确认的是终审当时，并不是现在；单图即使原许可仍齐备也不能从标的引用反推过户。只读诊断不借原经办人的签名、不续期、不查询原始交易材料。
 
 **位置**：`PublicationHandoffBeforeSend`、`PublicationHandoffCaseAuthorityRead`、`TradeCaseGroupRightSubject#sourceHash`、LR-431/432、KI-386。
+
+## LR-434 失权通知最后复核原渠道的同一操作
+
+**结论**：在 Auth 和接任查询后、签发通知前，重新确认同一失权事件、原账号绑定和本轮已验的具体 `PUBLISH` 或 `MANAGE`。期间撤权不切换至未经核验的权限，也不确认已发。
+
+**原因**：跨服务验权回包只证明该次 Auth 操作；渠道账号的本地授权可以在等待期间变化。末次读之后不跨服务持数据库锁，网络重试继续由通知服务按事件和收件人去重。不会从签收推出新接任资格。
+
+**位置**：`PublicationLossWorker#notifyEligible`、`PublicationLossWorkerTest`、KI-381/388、营销 4.5。
