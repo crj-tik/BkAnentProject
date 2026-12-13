@@ -49,7 +49,8 @@ class LocalDraftMarketingFixture {
                 root.resolve("sql/migrations/20261203_marketing_workflow_drafts.sql"))).execute(db);
         var jdbc = new JdbcTemplate(db);
         if (java.nio.file.Files.exists(work.getParent().resolve("trade-preflight-only"))) {
-            for (String file : new String[]{"20261209_marketing_trade_draft.sql", "20261209_marketing_trade_draft_sale_origin.sql",
+            for (String file : new String[]{"20261209_marketing_trade_draft.sql",
+                    "20261213_marketing_trade_draft_original_scope.sql", "20261209_marketing_trade_draft_sale_origin.sql",
                     "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql",
                     "20261210_marketing_trade_draft_return_reason.sql",
                     "20261204_marketing_draft_image_candidates.sql", "20261204_marketing_draft_image_selection.sql",

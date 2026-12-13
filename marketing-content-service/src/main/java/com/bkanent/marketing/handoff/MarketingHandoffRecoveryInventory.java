@@ -13,6 +13,8 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.marketing.draft.MarketingSaveLineageReader;
 import com.bkanent.marketing.draft.MarketingReturnLineageReader;
+import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
+import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft;
 import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.Ref;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.security.PrivateKey;
@@ -112,9 +114,22 @@ final class MarketingHandoffRecoveryInventory {
     ClosureDiagnostic inspectClosure(long outgoing, Ref ref, RequestProof request, ResponseProof response) {
         // 两个账源各验本次权限和当前归档。先核对本地签收，再验 Agent 短期回执，任一缺证不作零。
         var receipts = new MarketingHandoffReceiptAudit(jdbc, clock).inspect(outgoing, ref);
+        var current = currentScope(outgoing, ref);
+        List<HandoffDraft> exactTradeDrafts;
+        try {
+            exactTradeDrafts = Objects.requireNonNull(reads.execute(tx -> {
+                var exact = TradeMarketingDraftRecoveryService.readScopedUnsubmittedOrReturned(jdbc, outgoing,
+                        current.scope().company(), current.scope().department(), 500);
+                // 证据只能补充本次归档中同一稿版和状态，不把随后新建的稿混进旧归档。
+                if (!archive.read(outgoing, ref).payload().tradeDrafts().containsAll(exact)) throw conflict();
+                return exact;
+            }));
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
         var recovery = inspect(outgoing, ref, request, response);
         // 恢复命令可能与营销稿有关，但两侧证据不是同一事务，也不能相加为全量待办。
-        return new ClosureDiagnostic(receipts, recovery, List.of(
+        return new ClosureDiagnostic(receipts, recovery, exactTradeDrafts, List.of(
                 ClosureGap.AGENT_LEGACY_ORIGINAL_SCOPE_UNPROVEN,
                 ClosureGap.OTHER_OPEN_WORK_SOURCES_UNPROVEN,
                 ClosureGap.SUCCESSOR_ACTION_AND_FORMAL_CLOSE_UNVERIFIED));
@@ -157,8 +172,9 @@ final class MarketingHandoffRecoveryInventory {
     }
 
     record ClosureDiagnostic(MarketingHandoffReceiptAudit.Result localReceipts, Result agentRecovery,
-                             List<ClosureGap> gaps) {
+                             List<HandoffDraft> exactTradeDrafts, List<ClosureGap> gaps) {
         ClosureDiagnostic {
+            exactTradeDrafts = List.copyOf(exactTradeDrafts);
             gaps = List.copyOf(gaps);
         }
     }

@@ -44,7 +44,8 @@ else
     start_sale_mysql > "$logs/manifest-probe.log"
 fi
 cat "$logs/manifest-probe.log"
-if [[ "${BK_HANDOFF_CUT_GROUP_QUEUE_LOSS_ONLY:-0}" == 1 || "${BK_HANDOFF_CUT_SINGLE_QUEUE_LOSS_ONLY:-0}" == 1 ]]; then
+if [[ "${BK_HANDOFF_CUT_GROUP_QUEUE_LOSS_ONLY:-0}" == 1 || "${BK_HANDOFF_CUT_SINGLE_QUEUE_LOSS_ONLY:-0}" == 1 \
+    || "${BK_HANDOFF_TRADE_ORIGINAL_SCOPE_ONLY:-0}" == 1 ]]; then
     case_test='signedGroupEvidenceRequiresExactWireAndDoesNotReuseSingleImageRoute'
     result_marker='HANDOFF_GROUP_QUEUE_LOSS_MYSQL_CONSISTENT_READ_OK'
     probe_log="$logs/native-group-queue-loss.log"
@@ -52,6 +53,11 @@ if [[ "${BK_HANDOFF_CUT_GROUP_QUEUE_LOSS_ONLY:-0}" == 1 || "${BK_HANDOFF_CUT_SIN
         case_test='singleCaseQueueHandoffUsesExactHistoricalImageAndOriginalRights'
         result_marker='HANDOFF_SINGLE_QUEUE_LOSS_MYSQL_EXACT_RECEIPTS_OK'
         probe_log="$logs/native-single-queue-loss.log"
+    fi
+    if [[ "${BK_HANDOFF_TRADE_ORIGINAL_SCOPE_ONLY:-0}" == 1 ]]; then
+        case_test='originalScopeCoversOnlyCurrentUnsubmittedAndReturnedDraftsFromSignedSaveChain'
+        result_marker='HANDOFF_TRADE_DRAFT_ORIGINAL_SCOPE_MYSQL_OK'
+        probe_log="$logs/native-trade-original-scope.log"
     fi
     # 签名夹具需撤回其临时补授；该账号只在专用本轮 MySQL 创建。
     probe_secret="$(openssl rand -hex 32)"
@@ -64,6 +70,18 @@ SQL
         "-Dtest=TradeMarketingDraftHttpTest#$case_test" test \
         > "$probe_log" 2>&1
     grep -Fx "$result_marker" "$probe_log"
+    if [[ "${BK_HANDOFF_TRADE_ORIGINAL_SCOPE_ONLY:-0}" == 1 ]]; then
+        scope_sql="SELECT o.draft_id,o.revision,o.actor_user_id,o.company_id,o.department_id,
+            HEX(o.content_digest),d.current_revision FROM marketing_trade_draft_original_scope o
+            JOIN marketing_trade_draft d ON d.draft_id=o.draft_id AND d.actor_user_id=o.actor_user_id
+            JOIN marketing_trade_draft_revision v ON v.draft_id=o.draft_id AND v.revision=o.revision
+                AND v.actor_user_id=o.actor_user_id AND v.content_digest=o.content_digest ORDER BY 1,2"
+        before="$(sale_mysql_root bk_marketing -e "$scope_sql")"
+        [[ -n "$before" && "$(printf '%s\n' "$before" | wc -l)" == 3 ]]
+        restart_sale_mysql
+        [[ "$(sale_mysql_root bk_marketing -e "$scope_sql")" == "$before" ]]
+        printf '%s\n' HANDOFF_TRADE_DRAFT_ORIGINAL_SCOPE_MYSQL_COLD_OK
+    fi
     exit 0
 fi
 # 管理清单已完成；生产库没有此探针用户、随机标记或写权限。

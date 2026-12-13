@@ -3865,3 +3865,11 @@
 **原因**：两个服务有不同事务，同一稿和该稿原恢复命令可能同时出现；已签、没有可签事项或已知命令为零都不等于全部待办为零。无法核实旧原组织只能留作覆盖缺口，不能用当前权限反推。
 
 **位置**：`MarketingHandoffRecoveryInventory#inspectClosure`、`MarketingRecoveryBridgeChecks`、LR-415/427、KI-385/386、营销 4.7。
+
+## LR-429 未结交易稿只认当次写入的原组织
+
+**结论**：受管迁移 2170 独立保存初版签名组织及确切稿版，后续只沿同一公司、部门和经办人、已证相邻版续记。旧稿和改店后另存不补猜；同号重放只复用原回执。
+
+**原因**：本人能编辑不等于任何现部门都是原归属。盘点按稿头、原组织、原作者与摘要交叉核对，只补已证未送审与退回，不能给旧版或他人代办；待审回执、发布和正式接任是独立状态和权限。
+
+**位置**：`TradeMarketingDraftService#recordOriginalScope`、`TradeMarketingDraftRecoveryService#readScopedUnsubmittedOrReturned`、`MarketingHandoffRecoveryInventory#inspectClosure`、LR-428、KI-386、营销 4.7。

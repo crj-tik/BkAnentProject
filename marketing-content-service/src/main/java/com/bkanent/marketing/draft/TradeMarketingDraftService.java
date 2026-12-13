@@ -1,6 +1,7 @@
 package com.bkanent.marketing.draft;
 
 import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthorizationContext;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
@@ -146,7 +147,7 @@ public class TradeMarketingDraftService {
             var candidate = candidates.findWorkflowShowcase(listing, lease);
             if (candidate != null) {
                 return save(new SaveRequest(key, null, 0L, candidate), origin, null, actor, authorize,
-                        exact -> candidates.checkWorkflowShowcase(exact, lease), hash);
+                        exact -> candidates.checkWorkflowShowcase(exact, lease), hash, lease.authorizationContext());
             }
             authorize.run();
             var committed = byRequest(actor, key);
@@ -182,12 +183,13 @@ public class TradeMarketingDraftService {
 
     private DraftView save(SaveRequest input, SaleOrigin origin, CorrectionContext remediation) {
         long actor = actor();
-        return save(input, origin, remediation, actor, () -> ensureActor(actor), this::checkCandidate, null);
+        return save(input, origin, remediation, actor, () -> ensureActor(actor), this::checkCandidate, null,
+                AuthzRequestScope.requireCurrent().context());
     }
 
     private DraftView save(SaveRequest input, SaleOrigin origin, CorrectionContext remediation, long actor,
                            Runnable authorize, java.util.function.Function<ListingMarketingCandidateCheckInput,
-                           ListingMarketingCandidatePage.Item> verifySource, byte[] commandHash) {
+                           ListingMarketingCandidatePage.Item> verifySource, byte[] commandHash, AuthorizationContext authority) {
         authorize.run();
         var correction = remediation == null ? null : remediation.source();
         if (input == null || input.candidate() == null || !validRequestId(input.requestId()) || input.expectedRevision() == null
@@ -267,6 +269,7 @@ public class TradeMarketingDraftService {
                         """, id, revision, actor, input.requestId(), hash, checked.listingRef().sourceSystem(),
                         checked.listingRef().sourceId(), checked.marketingUse(), checked.listingVersion(), checked.basisRef(),
                         template.title(), template.body(), bytes(content), now);
+                recordOriginalScope(id, revision, actor, bytes(content), authority);
                 if (origin != null) {
                     jdbc.update("""
                             INSERT INTO marketing_trade_draft_sale_origin
@@ -292,6 +295,24 @@ public class TradeMarketingDraftService {
             if (failure instanceof DuplicateKeyException) throw conflict();
             throw failure;
         }
+    }
+
+    private void recordOriginalScope(String draft, long revision, long actor, byte[] digest, AuthorizationContext auth) {
+        var company = auth.companyId();
+        var department = auth.departmentId();
+        if (company == null || department == null || company < 1 || department < 1) return;
+        // 只有已证同组织的上一修订才能延续来路；调店或旧稿改写不能给历史补造归属。
+        if (revision > 1 && !Integer.valueOf(1).equals(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM marketing_trade_draft_original_scope o
+                JOIN marketing_trade_draft_revision v ON v.draft_id=o.draft_id AND v.revision=o.revision
+                    AND v.actor_user_id=o.actor_user_id AND v.content_digest=o.content_digest
+                WHERE o.draft_id=? AND o.revision=? AND o.actor_user_id=? AND o.company_id=? AND o.department_id=?
+                """, Integer.class, draft, revision - 1, actor, company, department))) return;
+        jdbc.update("""
+                INSERT INTO marketing_trade_draft_original_scope
+                    (draft_id,revision,actor_user_id,company_id,department_id,content_digest)
+                VALUES (?,?,?,?,?,?)
+                """, draft, revision, actor, company, department, digest);
     }
 
     public DraftView read(String id, Long revision) {

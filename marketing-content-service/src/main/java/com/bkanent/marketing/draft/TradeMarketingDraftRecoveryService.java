@@ -65,7 +65,7 @@ public class TradeMarketingDraftRecoveryService {
         }
         try {
             // 只按稿头盘点，每稿一行。旧审核和旧退回保留历史，不成为新修订的待办。
-            var rows = jdbc.query(openDraftSql(false, false),
+            var rows = jdbc.query(openDraftSql(false, false, false),
                     (row, n) -> new OpenDraftItem(row.getString(1), row.getLong(2), "TRADE_MARKETING_DRAFT",
                             row.getString(3)), actor, actor, after == null ? "" : after, limit + 1);
             if (requireInventoryActor() != actor) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
@@ -79,7 +79,7 @@ public class TradeMarketingDraftRecoveryService {
         }
     }
 
-    private static String openDraftSql(boolean handoff, boolean exact) {
+    private static String openDraftSql(boolean handoff, boolean exact, boolean originalScope) {
         String evidenceFields = handoff ? """
                 CASE WHEN current_group.submission_id IS NOT NULL AND gd.submission_id IS NULL
                           AND gc.submission_id IS NULL THEN 'TRADE_IMAGE_GROUP'
@@ -112,6 +112,14 @@ public class TradeMarketingDraftRecoveryService {
                 """ + TradeMarketingImageGroupSubmissionLedger.CURRENT_EVIDENCE + """
                 ) current_group ON current_group.submission_id=g.submission_id
                 """ : "";
+        // 只查有确切原组织的当前稿；新版、历史缺证和别的部门在分页前排除。
+        String scoped = originalScope ? """
+                AND EXISTS (SELECT 1 FROM marketing_trade_draft_original_scope o
+                    WHERE o.draft_id=v.draft_id AND o.revision=v.revision AND o.actor_user_id=v.actor_user_id
+                      AND o.content_digest=v.content_digest AND o.company_id=? AND o.department_id=?)
+                """ : "";
+        String stateFilter = originalScope ? "draft_state IN ('UNSUBMITTED','CHANGES_REQUESTED')"
+                : "draft_state<>'INTERNALLY_CLOSED'";
         String headJoin = handoff ? "LEFT JOIN" : "JOIN";
         return """
             SELECT draft_id,revision,draft_state,content_digest,receipt_kind,receipt_ref,receipt_digest FROM (
@@ -151,9 +159,10 @@ public class TradeMarketingDraftRecoveryService {
               ) current_image ON current_image.packet_id=p.packet_id
               """ + groupJoin + """
               WHERE d.actor_user_id=? AND d.draft_id
-            """ + (exact ? "=?" : ">?") + """
+            """ + (exact ? "=?" : ">?") + " " + scoped + """
             ) draft_inventory
-            WHERE draft_state<>'INTERNALLY_CLOSED'
+            WHERE
+            """ + stateFilter + " " + """
             ORDER BY draft_id
             LIMIT ?
             """;
@@ -165,6 +174,15 @@ public class TradeMarketingDraftRecoveryService {
         return readHandoffDraftRows(jdbc, owner, "", bound, false);
     }
 
+    public static List<HandoffDraft> readScopedUnsubmittedOrReturned(JdbcTemplate jdbc, long owner,
+            long company, long department, int bound) {
+        if (owner < 1 || company < 1 || department < 1 || bound < 1 || bound > 500) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        return readHandoffRows(jdbc, openDraftSql(true, false, true), bound,
+                owner, owner, owner, "", company, department, bound + 1);
+    }
+
     /** 确切签收只复核同版正待审稿，不扫其他人的稿件或读取正文。 */
     public static java.util.Optional<HandoffDraft> readPendingReceiptDraft(JdbcTemplate jdbc, long owner, String draft) {
         return readHandoffDraftRows(jdbc, owner, draft, 1, true).stream().findFirst()
@@ -173,7 +191,11 @@ public class TradeMarketingDraftRecoveryService {
 
     private static List<HandoffDraft> readHandoffDraftRows(JdbcTemplate jdbc, long owner, String reference, int bound,
             boolean exact) {
-        var rows = jdbc.query(openDraftSql(true, exact), (row, n) -> {
+        return readHandoffRows(jdbc, openDraftSql(true, exact, false), bound, owner, owner, owner, reference, bound + 1);
+    }
+
+    private static List<HandoffDraft> readHandoffRows(JdbcTemplate jdbc, String sql, int bound, Object... args) {
+        var rows = jdbc.query(sql, (row, n) -> {
             var state = row.getString("draft_state");
             if ("MISSING_HEAD".equals(state)) throw unavailableHandoffSource();
             var pending = "PENDING_REVIEW".equals(state)
@@ -182,7 +204,7 @@ public class TradeMarketingDraftRecoveryService {
                     : null;
             return new HandoffDraft(row.getString("draft_id"), row.getLong("revision"),
                     HexFormat.of().formatHex(row.getBytes("content_digest")), state, pending);
-        }, owner, owner, owner, reference, bound + 1);
+        }, args);
         if (rows.size() > bound) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         String previous = "";
         for (var row : rows) {

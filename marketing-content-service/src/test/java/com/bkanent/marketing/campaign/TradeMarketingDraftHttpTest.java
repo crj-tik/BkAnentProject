@@ -136,6 +136,7 @@ class TradeMarketingDraftHttpTest {
                     "marketing_trade_image_group_decision")) assertEquals(0, count(table));
         }
         if (!nativeGroupProbe) for (String file : List.of("20261203_marketing_workflow_drafts.sql", "20261209_marketing_trade_draft.sql",
+                "20261213_marketing_trade_draft_original_scope.sql",
                 "20261209_marketing_trade_draft_sale_origin.sql", "20261209_marketing_trade_draft_review.sql",
                 "20261209_marketing_trade_draft_decision.sql", "20261210_marketing_trade_draft_return_reason.sql",
                 "20261204_marketing_draft_image_candidates.sql",
@@ -515,6 +516,44 @@ class TradeMarketingDraftHttpTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void originalScopeCoversOnlyCurrentUnsubmittedAndReturnedDraftsFromSignedSaveChain() throws Exception {
+        var legacy = saved(post(body("legacy-origin", null, 0, "SHOWCASE", "listing-v5"), "42", OPS));
+        var unsubmitted = saved(caseSigned(HttpMethod.POST, PATH,
+                body("scope-unsubmitted", null, 0, "SHOWCASE", "listing-v5"), "42", OPS, 8));
+        var returned = saved(caseSigned(HttpMethod.POST, PATH,
+                body("scope-returned", null, 0, "SHOWCASE", "listing-v5"), "42", OPS, 8));
+        String draft = returned.path("draftId").asText();
+        var review = saved(submit(draft, submitBody("scope-review", returned), "42", OPS));
+        assertEquals(1, scopedUnfinished(8).size());
+        saved(decide(draft, decisionBody("scope-return", review, "REQUEST_CHANGES"), "42", REVIEW_OPS));
+        assertEquals(java.util.Set.of("UNSUBMITTED", "CHANGES_REQUESTED"),
+                scopedUnfinished(8).stream().map(com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft::state)
+                        .collect(java.util.stream.Collectors.toSet()));
+        assertTrue(scopedUnfinished(9).isEmpty());
+        var edit = body("scope-edit", draft, 1, "COMPLETED_CASE", "listing-v6");
+        var second = saved(caseSigned(HttpMethod.POST, PATH, edit, "42", OPS, 8));
+        assertEquals(second, saved(caseSigned(HttpMethod.POST, PATH, edit, "42", OPS, 9)));
+        assertTrue(scopedUnfinished(8).stream().anyMatch(row -> row.draftId().equals(draft) && row.revision() == 2));
+        assertTrue(scopedUnfinished(9).isEmpty());
+        saved(caseSigned(HttpMethod.POST, PATH,
+                body("scope-unproven-edit", unsubmitted.path("draftId").asText(), 1,
+                        "COMPLETED_CASE", "listing-v6"), "42", OPS, 9));
+        saved(caseSigned(HttpMethod.POST, PATH,
+                body("legacy-scope-edit", legacy.path("draftId").asText(), 1,
+                        "COMPLETED_CASE", "listing-v6"), "42", OPS, 8));
+        assertEquals(List.of(draft), scopedUnfinished(8).stream()
+                .map(com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft::draftId).toList());
+        assertTrue(scopedUnfinished(9).isEmpty());
+        assertEquals(3, count("marketing_trade_draft_original_scope"));
+        if (nativeGroupProbe) System.out.println("HANDOFF_TRADE_DRAFT_ORIGINAL_SCOPE_MYSQL_OK");
+    }
+
+    private List<com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft> scopedUnfinished(long department) {
+        return com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService
+                .readScopedUnsubmittedOrReturned(jdbc, 42, 11, department, 20);
     }
 
     private String submitBody(String key, JsonNode draft) {
@@ -5218,7 +5257,7 @@ class TradeMarketingDraftHttpTest {
         var binding = new RequestBinding("gateway", "marketing-content-service", method.name(), path, path,
                 AuthzWireCodec.parseQuery(query), UUID.randomUUID().toString(), null, null, digest, digest, nonce, now, now + 60);
         var ids = department == null ? Map.of("BROKER", 41L) : Map.of("BROKER", 41L,
-                AuthzContract.DEPARTMENT_IDENTITY, department);
+                AuthzContract.DEPARTMENT_IDENTITY, department, AuthzContract.COMPANY_IDENTITY, 11L);
         var permissions = department == null ? ops : AuthzOperationPolicy.requiredPermissions(ops);
         var operations = department == null ? ops : AuthzOperationPolicy.contextOperations(ops);
         var snap = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, permissions, null, ids,
