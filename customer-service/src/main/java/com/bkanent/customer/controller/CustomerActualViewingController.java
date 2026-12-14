@@ -27,6 +27,13 @@ public class CustomerActualViewingController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(viewings.record(buyerId, request)));
     }
 
+    // POST 承载精确发生时间，不写记录，也不在 URL 里传业务时间。
+    @PostMapping("/anomaly-precheck")
+    public ResponseEntity<ApiResponse<CustomerActualViewingService.AnomalyPrecheck>> precheck(
+            @PathVariable(name = "buyerId") long buyerId, @RequestBody CustomerActualViewingService.PrecheckRequest request) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(viewings.precheck(buyerId, request)));
+    }
+
     @GetMapping
     public ResponseEntity<ApiResponse<CustomerActualViewingService.History>> history(
             @PathVariable(name = "buyerId") long buyerId,

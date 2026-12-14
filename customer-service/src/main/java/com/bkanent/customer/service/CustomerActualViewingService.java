@@ -76,6 +76,31 @@ public class CustomerActualViewingService {
         return transaction.execute(status -> save(buyerId, command, actor, broker, hash, checked, classifications));
     }
 
+    public AnomalyPrecheck precheck(long buyerId, PrecheckRequest request) {
+        AuthzRequestScope.requireOperation(WRITE);
+        if (request == null || request.inquiryId() <= 0 || !validTime(request.occurredAt(), Instant.now())) throw invalid();
+        long actor = AuthzRequestScope.actorId();
+        long broker = AuthzRequestScope.requireBrokerIdentity();
+        requireFormalBuyer(authorizeBuyer(buyerId, actor, broker, false));
+        var original = source(buyerId, actor, broker, request.inquiryId(), false);
+        ReasonStatus reasonStatus;
+        try {
+            var basis = listings.requireEligible(original.listingId(), request.occurredAt().toEpochMilli());
+            reasonStatus = basis == com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY
+                    ? ReasonStatus.REASON_REQUIRED : ReasonStatus.REASON_NOT_REQUIRED;
+        } catch (AuthzException unavailable) {
+            if (unavailable.code() != AuthzErrorCode.AUTHORIZATION_UNAVAILABLE) throw unavailable;
+            reasonStatus = ReasonStatus.UNDETERMINED;
+        }
+        // 跨服务查询不跨持 Customer 锁；回包前复核原档与询盘，实看提交时仍重新执行规则。
+        AuthzRequestScope.requireOperation(WRITE);
+        requireFormalBuyer(authorizeBuyer(buyerId, actor, broker, false));
+        if (!original.equals(source(buyerId, actor, broker, request.inquiryId(), false))) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        return new AnomalyPrecheck(reasonStatus);
+    }
+
     private Trip save(long buyerId, Registration request, long actor, long broker, byte[] hash,
                       List<Source> checked, List<com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition> classifications) {
         AuthzRequestScope.requireOperation(WRITE);
@@ -113,19 +138,23 @@ public class CustomerActualViewingService {
         var result = new ArrayList<Source>(entries.size());
         var listings = new HashSet<Long>();
         for (var item : entries) {
-            var sources = jdbc.query("""
-                    SELECT listing_id,checked_listing_version FROM customer_listing_inquiry
-                    WHERE id=? AND customer_id=? AND deleted=0 AND validation_state='CONFIRMED'
-                      AND checked_at IS NOT NULL AND checked_listing_version IS NOT NULL
-                      AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?))
-                    """ + (lock ? " FOR UPDATE" : ""), (row, n) -> new Source(row.getLong(1), row.getString(2)),
-                    item.inquiryId(), buyer, actor, broker);
-            if (sources.isEmpty() || sources.get(0).listingId() <= 0 || sources.get(0).version().isBlank()) throw denied();
-            var source = sources.get(0);
+            var source = source(buyer, actor, broker, item.inquiryId(), lock);
             if (!listings.add(source.listingId())) throw invalid();
             result.add(source);
         }
         return result;
+    }
+
+    private Source source(long buyer, long actor, long broker, long inquiry, boolean lock) {
+        var sources = jdbc.query("""
+                SELECT listing_id,checked_listing_version FROM customer_listing_inquiry
+                WHERE id=? AND customer_id=? AND deleted=0 AND validation_state='CONFIRMED'
+                  AND checked_at IS NOT NULL AND checked_listing_version IS NOT NULL
+                  AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?))
+                """ + (lock ? " FOR UPDATE" : ""), (row, n) -> new Source(row.getLong(1), row.getString(2)),
+                inquiry, buyer, actor, broker);
+        if (sources.isEmpty() || sources.get(0).listingId() <= 0 || sources.get(0).version().isBlank()) throw denied();
+        return sources.get(0);
     }
 
     private static void requireFormalBuyer(String profile) {
@@ -244,13 +273,15 @@ public class CustomerActualViewingService {
                 || req.items() == null || req.items().isEmpty() || req.items().size() > 20) throw invalid();
         var now = Instant.now();
         for (var item : req.items()) {
-            if (item == null || item.inquiryId() <= 0 || item.occurredAt() == null
-                    || !item.occurredAt().isAfter(Instant.EPOCH) || item.occurredAt().isAfter(now)
-                    || item.occurredAt().getNano() % 1_000_000 != 0
+            if (item == null || item.inquiryId() <= 0 || !validTime(item.occurredAt(), now)
                     || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
                     || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)
                     || item.anomalyReason() != null && (item.anomalyReason().isBlank() || tooLong(item.anomalyReason(), 1000))) throw invalid();
         }
+    }
+
+    private static boolean validTime(Instant at, Instant now) {
+        return at != null && at.isAfter(Instant.EPOCH) && !at.isAfter(now) && at.getNano() % 1_000_000 == 0;
     }
 
     private static boolean tooLong(String text, int max) { return text != null && text.length() > max; }
@@ -291,6 +322,10 @@ public class CustomerActualViewingService {
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
 
     public record Registration(String requestId, List<Entry> items) {}
+    public record PrecheckRequest(long inquiryId, Instant occurredAt) {}
+    public record AnomalyPrecheck(ReasonStatus reasonStatus) {}
+    public enum ReasonStatus { REASON_REQUIRED, REASON_NOT_REQUIRED, UNDETERMINED }
+
     public record Entry(long inquiryId, Instant occurredAt, String intention, String liked, String concerns,
                         String nextStep, String anomalyReason) {
         public Entry(long inquiryId, Instant occurredAt, String intention, String liked, String concerns, String nextStep) {
