@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS listing_delist_snapshot (
     UNIQUE KEY uk_listing_delist_version (listing_id, listing_version),
     CONSTRAINT fk_listing_delist_record FOREIGN KEY (delist_record_id) REFERENCES listing_status_record (id)
 );
+-- 与受管迁移 20261214_listing_relist_incomparable 保持同一事实边界。
 CREATE TABLE IF NOT EXISTS listing_application (
     application_id CHAR(36) NOT NULL,
     listing_id BIGINT NOT NULL,
@@ -148,6 +149,9 @@ CREATE TABLE IF NOT EXISTS listing_application (
     submitted_version BIGINT NOT NULL,
     delist_record_id BIGINT NULL,
     snapshot_version BIGINT NULL,
+    history_incomparable BOOLEAN NOT NULL DEFAULT FALSE,
+    incomparable_delist_record_id BIGINT NULL,
+    owner_identity_revision BIGINT NULL,
     actor_user_id BIGINT NOT NULL,
     request_id VARCHAR(128) NOT NULL,
     request_hash BINARY(32) NOT NULL,
@@ -165,9 +169,15 @@ CREATE TABLE IF NOT EXISTS listing_application (
     UNIQUE KEY uk_listing_application_pending (active_listing_id),
     CONSTRAINT fk_listing_application_listing FOREIGN KEY (listing_id) REFERENCES listing_info (id),
     CONSTRAINT fk_listing_application_delist FOREIGN KEY (delist_record_id) REFERENCES listing_delist_snapshot (delist_record_id),
+    CONSTRAINT fk_listing_application_observed_delist FOREIGN KEY (incomparable_delist_record_id) REFERENCES listing_status_record(id),
+    CONSTRAINT ck_listing_application_owner_identity CHECK (owner_identity_revision IS NULL OR owner_identity_revision>=0),
     CONSTRAINT ck_listing_application_baseline CHECK (
-        (type='FIRST' AND delist_record_id IS NULL AND snapshot_version IS NULL) OR
-        (type='RELIST' AND delist_record_id IS NOT NULL AND snapshot_version IS NOT NULL)
+        (type='FIRST' AND NOT history_incomparable AND delist_record_id IS NULL
+         AND snapshot_version IS NULL AND incomparable_delist_record_id IS NULL) OR
+        (type='RELIST' AND NOT history_incomparable AND delist_record_id IS NOT NULL
+         AND snapshot_version IS NOT NULL AND incomparable_delist_record_id IS NULL) OR
+        (type='RELIST' AND history_incomparable AND delist_record_id IS NULL
+         AND snapshot_version IS NULL AND owner_identity_revision IS NOT NULL)
     ),
     CONSTRAINT ck_listing_application_facts CHECK (submitted_version>=0 AND owner_customer_id>0 AND area>0 AND asking_price_yuan>0)
 );
@@ -207,6 +217,7 @@ CREATE TABLE IF NOT EXISTS listing_owner_binding_change (
     request_id VARCHAR(128) NOT NULL,
     listing_id BIGINT NOT NULL,
     delist_record_id BIGINT NULL,
+    incomparable_delist_record_id BIGINT NULL,
     previous_owner_customer_id BIGINT NULL,
     owner_customer_id BIGINT NULL,
     listing_status VARCHAR(32) NOT NULL,
@@ -219,6 +230,10 @@ CREATE TABLE IF NOT EXISTS listing_owner_binding_change (
     KEY idx_listing_owner_change_cycle (listing_id,delist_record_id,resulting_version),
     CONSTRAINT fk_listing_owner_change_listing FOREIGN KEY (listing_id) REFERENCES listing_info(id),
     CONSTRAINT fk_listing_owner_change_snapshot FOREIGN KEY (delist_record_id) REFERENCES listing_delist_snapshot(delist_record_id),
+    CONSTRAINT fk_listing_owner_change_observed_delist FOREIGN KEY (incomparable_delist_record_id) REFERENCES listing_status_record(id),
+    CONSTRAINT ck_listing_owner_change_observed_delist CHECK (
+        incomparable_delist_record_id IS NULL OR (delist_record_id IS NULL AND listing_status='OFFLINE')
+    ),
     CONSTRAINT ck_listing_owner_change_draft CHECK (
         listing_status IN ('PENDING_REVIEW','OFFLINE') AND (delist_record_id IS NULL OR listing_status='OFFLINE')
         AND expected_version>=0 AND resulting_version-1=expected_version
