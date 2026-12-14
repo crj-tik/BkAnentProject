@@ -25,6 +25,8 @@ import org.springframework.http.HttpMethod;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import com.bkanent.listing.service.ListingMybatisH2Fixture;
+
 import java.util.List;
 import java.time.Instant;
 import java.util.Base64;
@@ -40,12 +42,9 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
     private static final String CALLER_SECRET = "candidate-test-only-abcdef1234567890";
 
     @BeforeEach void prepareCandidateApi() {
-        for (String name : List.of("signing_approval", "transfer_submission", "transfer_completion")) {
-            var file = java.nio.file.Path.of("sql/migrations/20261209_listing_" + name + ".sql");
-            if (!java.nio.file.Files.isRegularFile(file)) file = java.nio.file.Path.of("..").resolve(file);
-            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
-                    new org.springframework.core.io.FileSystemResource(file)).execute(jdbc.getDataSource());
-        }
+        var root = java.nio.file.Files.isDirectory(java.nio.file.Path.of("sql/migrations"))
+                ? java.nio.file.Path.of(".") : java.nio.file.Path.of("..");
+        ListingMybatisH2Fixture.applyTradeMarketingMigrations(jdbc.getDataSource(), root);
         var cfg = new MybatisConfiguration();
         cfg.setEnvironment(new Environment("candidate-h2", new SpringManagedTransactionFactory(), jdbc.getDataSource()));
         cfg.addMapper(ListingMapper.class);

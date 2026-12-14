@@ -55,12 +55,7 @@ public final class ListingMybatisH2Fixture implements AutoCloseable {
         dataSource.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
         jdbc = new JdbcTemplate(dataSource);
         createTables();
-        for (String module : java.util.List.of("primary_signing", "signing_approval", "transfer_submission", "transfer_completion")) {
-            // 隔离子进程显式传仓库根，不依赖测试进程的工作目录。
-            var migration = root.resolve("sql/migrations/20261209_listing_" + module + ".sql");
-            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
-                    new org.springframework.core.io.FileSystemResource(migration)).execute(dataSource);
-        }
+        applyTradeMarketingMigrations(dataSource, root);
         MybatisConfiguration configuration = new MybatisConfiguration();
         configuration.setEnvironment(new Environment("listing-h2-test", new JdbcTransactionFactory(), dataSource));
         configuration.addMapper(ListingMapper.class);
@@ -71,6 +66,19 @@ public final class ListingMybatisH2Fixture implements AutoCloseable {
         listingMapper = session.getMapper(ListingMapper.class);
         assetMapper = session.getMapper(ListingAssetMapper.class);
         privateInfoMapper = session.getMapper(ListingPrivateInfoMapper.class);
+    }
+
+    public static void applyTradeMarketingMigrations(javax.sql.DataSource dataSource, java.nio.file.Path root) {
+        // 真实迁移包含候选排除的相反决定表；两处签名 HTTP 夹具使用同一结构。
+        for (String migration : java.util.List.of(
+                "20261209_listing_primary_signing", "20261209_listing_signing_approval",
+                "20261209_listing_signing_cancellation", "20261209_listing_transfer_submission",
+                "20261209_listing_transfer_completion", "20261210_listing_transfer_return",
+                "20261210_listing_transfer_termination")) {
+            var path = root.resolve("sql/migrations/" + migration + ".sql");
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                    new org.springframework.core.io.FileSystemResource(path)).execute(dataSource);
+        }
     }
 
     /**
