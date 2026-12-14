@@ -88,6 +88,54 @@ public class ListingAppointmentLifecycleService {
         return new HistoryPage(items, last.createdAt().toEpochMilli() + "~" + last.appointmentId());
     }
 
+    public CancellationNoticePage cancellationNotices(int limit, String after) {
+        long broker = authorize(READ);
+        long actor = AuthzRequestScope.actorId();
+        if (limit < 1 || limit > 25 || after == null || !after.isEmpty()
+                && !after.matches("[1-9][0-9]{0,17}~(FORMAL|TEMPORARY)~[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        var args = new ArrayList<Object>(List.of(actor, broker));
+        String scope = "";
+        if (!AuthzRequestScope.hasOperation("listing.read.all")) {
+            scope = " AND (l.owner_user_id=? OR (l.owner_user_id IS NULL AND l.broker_id=?)) ";
+            args.add(actor);
+            args.add(broker);
+        }
+        String cursor = "";
+        if (!after.isEmpty()) {
+            var fields = after.split("~", 3);
+            long time = Long.parseLong(fields[0]);
+            cursor = " AND (n.cancelled_ms<? OR (n.cancelled_ms=? AND (n.source_type<? "
+                    + "OR (n.source_type=? AND n.appointment_id<?)))) ";
+            args.addAll(List.of(time, time, fields[1], fields[1], fields[2]));
+        }
+        args.add(limit + 1);
+        // 只投影签约批准事务留下的本人取消凭据，先过滤原经办与现权限，再分页；不写送达状态。
+        var rows = jdbc.query("""
+                SELECT n.appointment_id,n.listing_id,n.source_type,n.planned_ms,n.cancelled_ms
+                FROM listing_signing_appointment_cancellation n
+                JOIN listing_info l ON l.id=n.listing_id AND l.deleted=0
+                JOIN listing_signing_approval a ON a.approval_id=n.approval_id AND a.listing_id=n.listing_id
+                LEFT JOIN listing_viewing_appointment f ON n.source_type='FORMAL' AND f.appointment_id=n.appointment_id
+                    AND f.listing_id=n.listing_id AND f.actor_user_id=n.appointment_actor_user_id AND f.broker_id=n.broker_id
+                    AND f.planned_ms=n.planned_ms AND f.status='CANCELLED'
+                LEFT JOIN listing_temporary_viewing_appointment t ON n.source_type='TEMPORARY' AND t.appointment_id=n.appointment_id
+                    AND t.listing_id=n.listing_id AND t.actor_user_id=n.appointment_actor_user_id AND t.broker_id=n.broker_id
+                    AND t.planned_ms=n.planned_ms AND t.status='CANCELLED'
+                WHERE n.appointment_actor_user_id=? AND n.broker_id=?
+                    AND (f.appointment_id IS NOT NULL OR t.appointment_id IS NOT NULL)
+                """ + scope + cursor + " ORDER BY n.cancelled_ms DESC,n.source_type DESC,n.appointment_id DESC LIMIT ?",
+                (r, n) -> new CancellationNotice(r.getString(1), r.getLong(2), Source.valueOf(r.getString(3)),
+                        at(r.getLong(4)), at(r.getLong(5)), "SIGNING_APPROVED_NEXT_DAY"), args.toArray());
+        authorize(READ);
+        var items = List.copyOf(rows.subList(0, Math.min(rows.size(), limit)));
+        if (rows.size() <= limit) return new CancellationNoticePage(items, null);
+        var last = items.get(items.size() - 1);
+        return new CancellationNoticePage(items,
+                last.cancelledAt().toEpochMilli() + "~" + last.source().name() + "~" + last.appointmentId());
+    }
+
     public Cancellation cancel(Source source, long listing, UUID appointment, CancelInput input) {
         long broker = authorize(CANCEL, listing);
         long actor = AuthzRequestScope.actorId();
@@ -192,6 +240,9 @@ public class ListingAppointmentLifecycleService {
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
+    public record CancellationNoticePage(List<CancellationNotice> items, String nextAfter) {}
+    public record CancellationNotice(String appointmentId, long listingId, Source source, Instant plannedAt,
+                                     Instant cancelledAt, String reasonCode) {}
     public record HistoryPage(List<Current> items, String nextAfter) {}
     public record CancelInput(String requestId, String reason) {}
     public record Current(String appointmentId, long listingId, Source source, String status,

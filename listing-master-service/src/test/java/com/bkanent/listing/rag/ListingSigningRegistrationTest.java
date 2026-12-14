@@ -1207,6 +1207,41 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(approved, accepted(signing.perform(signedAs(decision, APPROVE, Map.of(), approvalPath,
                 true, "775", HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
 
+        String notices = "/listings/viewing-appointment-cancellation-notices/v1";
+        var firstPage = accepted(signing.perform(signedAs(new byte[0], read, Map.of("BROKER", 41L),
+                notices, false, "123", HttpMethod.GET).param("limit", "1"))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        var firstNotice = firstPage.path("items").get(0);
+        assertEquals(futureTemp.toString(), firstNotice.path("appointmentId").asText());
+        assertEquals("SIGNING_APPROVED_NEXT_DAY", firstNotice.path("reasonCode").asText());
+        assertEquals(approvalTime, appointmentReceiptTime(firstNotice.path("cancelledAt")));
+        assertFalse(firstNotice.has("approvalId"));
+        assertFalse(firstNotice.has("recipientUserId"));
+        var secondPage = accepted(signing.perform(signedAs(new byte[0], read, Map.of("BROKER", 41L),
+                notices, false, "123", HttpMethod.GET).param("limit", "1").param("after", firstPage.path("nextAfter").asText()))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(exact.toString(), secondPage.path("items").get(0).path("appointmentId").asText());
+        assertTrue(secondPage.path("nextAfter").isNull());
+        var differentActor = accepted(signing.perform(signedAs(new byte[0], List.of("listing.read.all", ListingAppointmentLifecycleService.READ),
+                Map.of("BROKER", 41L), notices, false, "456", HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals(0, differentActor.path("items").size());
+        var differentBroker = accepted(signing.perform(signedAs(new byte[0], List.of("listing.read.all", ListingAppointmentLifecycleService.READ),
+                Map.of("BROKER", 42L), notices, false, "123", HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals(0, differentBroker.path("items").size());
+        signing.perform(signedAs(new byte[0], List.of("listing.read"), Map.of("BROKER", 41L),
+                notices, false, "123", HttpMethod.GET)).andExpect(status().isForbidden());
+        signing.perform(signedAs(new byte[0], read, Map.of("BROKER", 41L),
+                notices, false, "123", HttpMethod.GET).param("after", "invalid"))
+                .andExpect(status().isBadRequest());
+        jdbc.update("UPDATE listing_info SET owner_user_id=456 WHERE id=11");
+        var noLongerVisible = accepted(signing.perform(signedAs(new byte[0], read, Map.of("BROKER", 41L),
+                notices, false, "123", HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals(0, noLongerVisible.path("items").size());
+        jdbc.update("UPDATE listing_info SET owner_user_id=123 WHERE id=11");
+        assertEquals(firstPage, accepted(signing.perform(signedAs(new byte[0], read, Map.of("BROKER", 41L),
+                notices, false, "123", HttpMethod.GET).param("limit", "1"))
+                .andExpect(status().isOk()).andReturn()));
+
         var preserved = accepted(signing.perform(lifecycleRequest(path + today, null, null, "123", 41L, read))
                 .andExpect(status().isOk()).andReturn());
         assertEquals("SCHEDULED", preserved.path("status").asText());

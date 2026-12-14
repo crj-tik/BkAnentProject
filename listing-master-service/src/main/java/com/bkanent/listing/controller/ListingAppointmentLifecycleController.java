@@ -4,6 +4,7 @@ import com.bkanent.common.model.ApiResponse;
 import com.bkanent.listing.service.ListingAppointmentLifecycleService;
 import com.bkanent.listing.service.ListingAppointmentLifecycleService.CancelInput;
 import com.bkanent.listing.service.ListingAppointmentLifecycleService.Cancellation;
+import com.bkanent.listing.service.ListingAppointmentLifecycleService.CancellationNoticePage;
 import com.bkanent.listing.service.ListingAppointmentLifecycleService.Current;
 import com.bkanent.listing.service.ListingAppointmentLifecycleService.HistoryPage;
 import com.bkanent.listing.service.ListingAppointmentLifecycleService.Source;
@@ -40,6 +41,13 @@ public class ListingAppointmentLifecycleController {
             @RequestParam(name = "limit", defaultValue = "10") int limit,
             @RequestParam(name = "after", defaultValue = "") String after) {
         return privateResponse(service.temporaryHistory(buyerRef, limit, after));
+    }
+
+    @GetMapping("/viewing-appointment-cancellation-notices/v1")
+    public ResponseEntity<ApiResponse<CancellationNoticePage>> cancellationNotices(
+            @RequestParam(name = "limit", defaultValue = "10") int limit,
+            @RequestParam(name = "after", defaultValue = "") String after) {
+        return privateResponse(service.cancellationNotices(limit, after));
     }
 
     private static Source source(String kind) {
