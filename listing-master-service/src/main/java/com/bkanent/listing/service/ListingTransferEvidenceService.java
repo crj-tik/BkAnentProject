@@ -34,11 +34,22 @@ public class ListingTransferEvidenceService {
     }
 
     public Receipt submit(long listing, UUID signing, Submission in) {
+        return submit(listing, signing, in, false);
+    }
+
+    public Receipt correctReturned(long listing, UUID signing, Submission in) {
+        return submit(listing, signing, in, true);
+    }
+
+    private Receipt submit(long listing, UUID signing, Submission in, boolean exactReturn) {
         AuthzRequestScope.requireOperation(OPERATION);
         if (listing <= 0 || signing == null || in == null || in.approvalId() == null || in.holdId() == null
                 || in.expectedRegistrationRevision() == null || in.expectedRegistrationRevision() <= 0
                 || in.expectedEvidenceRevision() == null || in.expectedEvidenceRevision() < 0
-                || in.expectedEvidenceRevision() == Long.MAX_VALUE || in.reportedTransferredAt() == null
+                || in.expectedEvidenceRevision() == Long.MAX_VALUE
+                || exactReturn != (in.expectedReturnId() != null)
+                || exactReturn && in.expectedEvidenceRevision() == 0
+                || in.reportedTransferredAt() == null
                 || !in.reportedTransferredAt().isAfter(Instant.EPOCH)
                 || in.reportedTransferredAt().isAfter(Instant.ofEpochMilli(MAX_EVIDENCE_MS))
                 || in.reportedTransferredAt().getNano() % 1_000_000 != 0
@@ -57,7 +68,10 @@ public class ListingTransferEvidenceService {
         // Fixed-width hash of each free-text field prevents boundary ambiguity without returning submitted text.
         String material = digest(String.join("\n", "listing-transfer-material:v1", Long.toString(listing), id, approval,
                 hold, in.expectedRegistrationRevision().toString(), Long.toString(transferMs), digest(note), digest(reason)));
-        byte[] requestHash = bytes(digest("listing-transfer-submit:v1\n" + in.expectedEvidenceRevision() + "\n" + material));
+        // 旧主动补件继续使用原摘要；按退回补正的原键还绑定确切退回决定。
+        String hashInput = "listing-transfer-submit:v1\n" + in.expectedEvidenceRevision() + "\n" + material;
+        if (in.expectedReturnId() != null) hashInput += "\nreturned:" + in.expectedReturnId();
+        byte[] requestHash = bytes(digest(hashInput));
         return Objects.requireNonNull(transaction.execute(tx -> {
             var locked = requireOwnRegistration(listing, id);
             var binding = approvedInProgress(listing, id);
@@ -76,6 +90,10 @@ public class ListingTransferEvidenceService {
             long now = System.currentTimeMillis();
             if (transferMs < binding.signedMs() || transferMs > now) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
             if (in.expectedEvidenceRevision() != latestRevision(listing, id)) throw conflict();
+            if (in.expectedReturnId() != null) {
+                // 已锁房源，并核过最新材料版；显式补正不可借其他材料、主位或审批的退回。
+                requireCurrentReturn(listing, id, binding, in.expectedEvidenceRevision(), in.expectedReturnId());
+            }
             var receipt = new Receipt(UUID.randomUUID().toString(), listing, id, approval, hold, in.expectedEvidenceRevision() + 1,
                     Instant.ofEpochMilli(now), SUBMITTED);
             try {
@@ -91,6 +109,18 @@ public class ListingTransferEvidenceService {
             }
             return receipt;
         }));
+    }
+
+    private void requireCurrentReturn(long listing, String signing, Binding binding, long revision, UUID expectedReturnId) {
+        var matches = jdbc.queryForList("""
+                SELECT r.return_id FROM listing_transfer_return r
+                JOIN listing_transfer_submission s ON s.submission_id=r.submission_id AND s.listing_id=r.listing_id
+                    AND s.signing_id=r.signing_id AND s.evidence_revision=r.evidence_revision
+                WHERE s.listing_id=? AND s.signing_id=? AND s.approval_id=? AND s.hold_id=?
+                    AND s.signing_revision=? AND s.evidence_revision=? AND r.return_id=?
+                """, String.class, listing, signing, binding.approval(), binding.hold(), binding.revision(),
+                revision, expectedReturnId.toString());
+        if (!matches.equals(java.util.List.of(expectedReturnId.toString()))) throw conflict();
     }
 
     public Current current(long listing, UUID signing) {
@@ -113,22 +143,23 @@ public class ListingTransferEvidenceService {
                 ORDER BY evidence_revision DESC LIMIT 1
                 """, (r, n) -> new Current(listing, id, binding.approval(), binding.hold(), binding.revision(), r.getString(1), r.getLong(2),
                 Instant.ofEpochMilli(r.getLong(3)), r.getString(4), r.getString(5), Instant.ofEpochMilli(r.getLong(6)),
-                HexFormat.of().formatHex(r.getBytes(7)), completed ? "CONFIRMED" : SUBMITTED, null),
+                HexFormat.of().formatHex(r.getBytes(7)), completed ? "CONFIRMED" : SUBMITTED, null, false),
                 listing, id, binding.approval(), binding.hold(), binding.revision());
         if (completed && next.isEmpty()) throw conflict();
         if (next.isEmpty()) return new Current(listing, id, binding.approval(), binding.hold(), binding.revision(),
-                null, 0, null, null, null, null, null, "NOT_SUBMITTED", null);
+                null, 0, null, null, null, null, null, "NOT_SUBMITTED", null, false);
         var current = next.get(0);
         var returns = jdbc.query("""
-                SELECT return_id,actor_user_id,reason,returned_ms FROM listing_transfer_return WHERE submission_id=?
+                SELECT return_id,actor_user_id,reason,returned_ms FROM listing_transfer_return
+                WHERE submission_id=? AND listing_id=? AND signing_id=? AND evidence_revision=?
                 """, (r, n) -> new ReturnDetails(r.getString(1), r.getLong(2), r.getString(3),
-                        Instant.ofEpochMilli(r.getLong(4))), current.submissionId());
+                        Instant.ofEpochMilli(r.getLong(4))), current.submissionId(), listing, id, current.evidenceRevision());
         if (returns.isEmpty()) return current;
         if (completed) throw conflict();
         return new Current(current.listingId(), current.signingId(), current.approvalId(), current.holdId(),
                 current.registrationRevision(), current.submissionId(), current.evidenceRevision(),
                 current.reportedTransferredAt(), current.evidenceNote(), current.revisionReason(), current.submittedAt(),
-                current.contentDigest(), "RETURNED", returns.get(0));
+                current.contentDigest(), "RETURNED", returns.get(0), true);
     }
 
     /** Caller holds the listing lock and has already checked the exact own-transfer authority. */
@@ -214,12 +245,13 @@ public class ListingTransferEvidenceService {
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
     public record Submission(String requestId, UUID approvalId, UUID holdId, Long expectedRegistrationRevision,
-                             Long expectedEvidenceRevision, Instant reportedTransferredAt, String evidenceNote, String revisionReason) { }
+                             Long expectedEvidenceRevision, Instant reportedTransferredAt, String evidenceNote, String revisionReason,
+                             UUID expectedReturnId) { }
     public record Receipt(String submissionId, long listingId, String signingId, String approvalId, String holdId, long evidenceRevision,
                           Instant submittedAt, String originalStatus) { }
     public record Current(long listingId, String signingId, String approvalId, String holdId, long registrationRevision, String submissionId,
                           long evidenceRevision, Instant reportedTransferredAt, String evidenceNote, String revisionReason, Instant submittedAt,
-                          String contentDigest, String status, ReturnDetails returnDetails) { }
+                          String contentDigest, String status, ReturnDetails returnDetails, boolean canCorrectReturnedMaterial) { }
     public record ReturnDetails(String returnId, long returnedByUserId, String reason, Instant returnedAt) { }
     private record Binding(String approval, String hold, long revision, Long signedMs) { }
     private record Authenticated(long actor, long broker) { }

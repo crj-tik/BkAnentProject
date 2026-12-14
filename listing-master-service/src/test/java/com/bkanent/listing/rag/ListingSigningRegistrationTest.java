@@ -1501,13 +1501,44 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         transferScope.setGrants(List.of(new ListingTransferReviewScopeProperties.Grant(
                 774, 11, java.util.UUID.fromString(registration.path("signingId").asText()), 123L, null)));
         transferScope.setReturnEnabled(true);
-        signing.perform(returnTransfer(registration, current, "company-transfer-return", "supplement", "774", true, TRANSFER_RETURN))
-                .andExpect(status().isOk());
+        signing.perform(transfer(registration, approval, "fake-correction", 1, "synthetic edit", "supplement",
+                "2026-12-02T10:00:00Z", "123", TRANSFER, UUID.randomUUID().toString())).andExpect(status().isConflict());
+        var returned = accepted(signing.perform(returnTransfer(registration, current, "company-transfer-return",
+                "supplement", "774", true, TRANSFER_RETURN)).andExpect(status().isOk()).andReturn());
+        String originalReturnId = returned.path("returnId").asText();
+        var returnedCurrent = accepted(signing.perform(currentTransfer(registration, "123", TRANSFER))
+                .andExpect(status().isOk()).andReturn());
+        assertTrue(returnedCurrent.path("canCorrectReturnedMaterial").booleanValue());
+        assertEquals(originalReturnId, returnedCurrent.at("/returnDetails/returnId").asText());
+        signing.perform(transfer(registration, approval, "missing-return", 1, "synthetic replacement", "supplement",
+                "2026-12-02T10:00:00Z", "123", TRANSFER, null, true)).andExpect(status().isBadRequest());
+        signing.perform(transfer(registration, approval, "wrong-route", 1, "synthetic replacement", "supplement",
+                "2026-12-02T10:00:00Z", "123", TRANSFER, originalReturnId, false)).andExpect(status().isBadRequest());
+
         assertEquals(0, companyTransferQueue(reviewer, "774").path("items").size());
         signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, reviewer, detail, false, "774", HttpMethod.GET))
                 .andExpect(status().isForbidden());
-        var second = accepted(signing.perform(transfer(registration, approval, "company-transfer-v2", 1, "synthetic replacement",
-                        "supplement", "2026-12-02T10:00:00Z", "123", TRANSFER)).andExpect(status().isOk()).andReturn());
+        signing.perform(transfer(registration, approval, "other-return", 1, "synthetic replacement", "supplement",
+                "2026-12-02T10:00:00Z", "123", TRANSFER, UUID.randomUUID().toString())).andExpect(status().isConflict());
+        var correction = "company-transfer-v2";
+        var second = accepted(signing.perform(transfer(registration, approval, correction, 1, "synthetic replacement",
+                        "supplement", "2026-12-02T10:00:00Z", "123", TRANSFER, originalReturnId))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(second, accepted(signing.perform(transfer(registration, approval, correction, 1,
+                "synthetic replacement", "supplement", "2026-12-02T10:00:00Z", "123", TRANSFER, originalReturnId))
+                .andExpect(status().isOk()).andReturn()));
+        signing.perform(transfer(registration, approval, correction, 1, "synthetic replacement", "supplement",
+                "2026-12-02T10:00:00Z", "123", TRANSFER)).andExpect(status().isConflict());
+        signing.perform(transfer(registration, approval, correction, 1, "synthetic replacement", "supplement",
+                "2026-12-02T10:00:00Z", "123", TRANSFER, UUID.randomUUID().toString())).andExpect(status().isConflict());
+        signing.perform(transfer(registration, approval, "obsolete-return", 2, "synthetic replacement", "supplement",
+                "2026-12-02T10:00:00Z", "123", TRANSFER, originalReturnId)).andExpect(status().isConflict());
+        var correctedCurrent = accepted(signing.perform(currentTransfer(registration, "123", TRANSFER))
+                .andExpect(status().isOk()).andReturn());
+        assertTrue(correctedCurrent.path("canCorrectReturnedMaterial").isBoolean());
+        assertFalse(correctedCurrent.path("canCorrectReturnedMaterial").booleanValue());
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_return"));
         assertEquals(second.path("submissionId"), companyTransferQueue(reviewer, "774").at("/items/0/submissionId"));
         assertEquals(2, companyTransferQueue(reviewer, "774").at("/items/0/evidenceRevision").asInt());
         signing.perform(signedFor("listing-master-service", new byte[0], TRANSFER_REVIEW, reviewer, route, false, "774", HttpMethod.GET,
@@ -1879,10 +1910,27 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder transfer(JsonNode registration,
             JsonNode approval, String requestId, long expected, String note, String reason, String at, String actor,
             List<String> ops) throws Exception {
-        byte[] body = json.writeValueAsBytes(Map.of("requestId", requestId, "approvalId", approval.path("approvalId").asText(),
-                "holdId", approval.path("holdId").asText(), "expectedRegistrationRevision", approval.path("registrationRevision").asLong(),
-                "expectedEvidenceRevision", expected, "reportedTransferredAt", at, "evidenceNote", note, "revisionReason", reason));
-        return signedAs(body, ops, Map.of("BROKER", 41L), decisionPath(registration, "transfer-submissions"), false, actor, HttpMethod.POST);
+        return transfer(registration, approval, requestId, expected, note, reason, at, actor, ops, null);
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder transfer(JsonNode registration,
+            JsonNode approval, String requestId, long expected, String note, String reason, String at, String actor,
+            List<String> ops, String returnId) throws Exception {
+        return transfer(registration, approval, requestId, expected, note, reason, at, actor, ops, returnId, returnId != null);
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder transfer(JsonNode registration,
+            JsonNode approval, String requestId, long expected, String note, String reason, String at, String actor,
+            List<String> ops, String returnId, boolean exactReturn) throws Exception {
+        var input = json.createObjectNode().put("requestId", requestId)
+                .put("approvalId", approval.path("approvalId").asText()).put("holdId", approval.path("holdId").asText())
+                .put("expectedRegistrationRevision", approval.path("registrationRevision").asLong())
+                .put("expectedEvidenceRevision", expected).put("reportedTransferredAt", at).put("evidenceNote", note)
+                .put("revisionReason", reason);
+        if (returnId != null) input.put("expectedReturnId", returnId);
+        byte[] body = json.writeValueAsBytes(input);
+        String action = exactReturn ? "transfer-submissions/correct-returned" : "transfer-submissions";
+        return signedAs(body, ops, Map.of("BROKER", 41L), decisionPath(registration, action), false, actor, HttpMethod.POST);
     }
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder currentTransfer(JsonNode registration,
