@@ -646,6 +646,43 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     }
 
     @Test
+    void originalSellerCanReadExactPrepareVersionButCannotAssumeZeroOrWrite() throws Exception {
+        var c = registerForCorrection("prepare-qualification");
+        String path = c.collaboration() + "/correction-prepare-qualification";
+        http.perform(read(path, 123, 41, 101, PREPARE_CORRECTION, false)).andExpect(status().isConflict());
+        returnBySpecialist(c);
+        http.perform(read(path, 456, 42, 101, PREPARE_CORRECTION, false)).andExpect(status().isForbidden());
+        http.perform(read(path, 123, 41, 999, PREPARE_CORRECTION, false)).andExpect(status().isForbidden());
+        http.perform(read(path, 123, 41, 101, SELLER_RECONFIRM, false)).andExpect(status().isForbidden());
+        http.perform(read(path.replace("/11/", "/12/"), 123, 41, 101, PREPARE_CORRECTION, false))
+                .andExpect(status().isForbidden());
+        var initial = accepted(http.perform(read(path, 123, 41, 101, PREPARE_CORRECTION, false)).andReturn());
+        assertEquals(3, initial.size());
+        assertEquals(c.registration().substring(c.registration().lastIndexOf('/') + 1), initial.path("signingId").asText());
+        assertEquals(2, initial.path("registrationRevision").asInt());
+        assertTrue(initial.path("expectedProposalVersion").isIntegralNumber());
+        assertEquals(0, initial.path("expectedProposalVersion").asInt());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_collaboration_correction"));
+        accepted(http.perform(propose(c.path(), 123, 41, 101, 2, 0, "draft-v1", "310.61", PREPARE_CORRECTION)).andReturn());
+        assertEquals(1, accepted(http.perform(read(path, 123, 41, 101, PREPARE_CORRECTION, false))
+                .andReturn()).path("expectedProposalVersion").asInt());
+        accepted(http.perform(propose(c.path(), 123, 41, 101, 2, 1, "draft-v2", "310.62", PREPARE_CORRECTION)).andReturn());
+        assertEquals(2, accepted(http.perform(read(path, 123, 41, 101, PREPARE_CORRECTION, false))
+                .andReturn()).path("expectedProposalVersion").asInt());
+        jdbc.update("UPDATE listing_signing_collaboration_correction SET hold_id=? WHERE proposal_version=2", "10000000-0000-0000-0000-000000000001");
+        http.perform(read(path, 123, 41, 101, PREPARE_CORRECTION, false)).andExpect(status().isConflict());
+        jdbc.update("UPDATE listing_signing_collaboration_correction SET hold_id=? WHERE proposal_version=2", c.hold());
+        doAnswer(call -> {
+            jdbc.update("UPDATE listing_info SET owner_customer_id=999,version=6 WHERE id=11");
+            return qualificationGrant().receipt();
+        }).when(pair).check(any());
+        http.perform(read(path, 123, 41, 101, PREPARE_CORRECTION, false)).andExpect(status().isConflict());
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_signing_collaboration_correction"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_revision"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_collaboration_correction_confirm"));
+    }
+
+    @Test
     void discoversOnlyCurrentOwnCorrectionReferenceAndNeverWrites() throws Exception {
         var c = registerForCorrection("reference");
         String ref = c.collaboration() + "/correction-confirmation-reference";

@@ -22,6 +22,13 @@ public class ListingSigningCollaborationController {
         this.correction = correction;
     }
 
+    @GetMapping("/{collaborationId}/correction-prepare-qualification")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationCorrectionService.PrepareQualification>> correctionPrepareQualification(
+            @PathVariable(name = "id") long id, @PathVariable(name = "collaborationId") UUID collaborationId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
+                correction.prepareQualification(id, collaborationId)));
+    }
+
     @GetMapping("/{collaborationId}/correction-confirmation-reference")
     public ResponseEntity<ApiResponse<ListingSigningCollaborationCorrectionService.CorrectionReference>> correctionReference(
             @PathVariable(name = "id") long id, @PathVariable(name = "collaborationId") UUID collaborationId) {

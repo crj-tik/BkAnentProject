@@ -91,6 +91,31 @@ public class ListingSigningCollaborationCorrectionService {
         }));
     }
 
+    public PrepareQualification prepareQualification(long listing, UUID collaboration) {
+        requireOperation(SigningRegistrationQualification.PREPARE_CORRECTION);
+        if (listing <= 0 || collaboration == null) throw invalid();
+        var actor = actor();
+        var signing = linkedSigning(listing, collaboration, actor);
+        var check = checked(listing, signing, null, true, actor);
+        return Objects.requireNonNull(tx.execute(status -> {
+            lockAndRecheck(check, true);
+            if (!signing.equals(linkedSigning(listing, collaboration, actor))) throw conflict();
+            var state = check.state();
+            var proposal = latest(state);
+            // 只有退回和原主位已确认、且同锁内没有方案时，0 才代表首次准备。
+            Long preceding = jdbc.queryForObject("""
+                    SELECT MAX(proposal_version) FROM listing_signing_collaboration_correction
+                    WHERE signing_id=? AND base_registration_revision=?
+                    """, Long.class, signing.toString(), state.revision());
+            // 同修订下存在但失去原绑定的更高版本属于状态冲突，不能当成 0 或跳回较旧方案。
+            if (!Objects.equals(preceding, proposal == null ? null : proposal.version())) throw conflict();
+            if (proposal != null) frozenHash(state, proposal);
+            return new PrepareQualification(signing, state.revision(), proposal == null ? 0 : proposal.version());
+        }));
+    }
+
+    public record PrepareQualification(UUID signingId, long registrationRevision, long expectedProposalVersion) {}
+
     public ProposalView read(long listing, UUID signing, UUID proposal, long expectedRevision) {
         requireOperation(SigningRegistrationQualification.READ_CORRECTION);
         var check = check(listing, signing, expectedRevision, false);
