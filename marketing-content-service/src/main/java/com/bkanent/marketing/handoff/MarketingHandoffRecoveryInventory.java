@@ -20,9 +20,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import org.springframework.dao.DataAccessException;
@@ -86,7 +87,13 @@ final class MarketingHandoffRecoveryInventory {
         var original = MarketingRecoveryInventoryProof.verifyRequest(request, marketingKeyId, marketingKey, clock.instant());
         if (!scoped.scope().equals(original.scope())) throw conflict();
         var observed = MarketingRecoveryInventoryProof.verifyResponse(request, response, sourceKeyId, sourceKey, clock.instant());
-        Map<DraftVersion, List<LinkedSave>> groups = new LinkedHashMap<>();
+        Map<DraftVersion, List<LinkedCommand>> groups = new LinkedHashMap<>();
+        Map<DraftVersion, MarketingSaveLineage.Origin> archivedOrigins = new LinkedHashMap<>();
+        for (var saved : archivedSaves) {
+            var item = saved.outcome();
+            var key = new DraftVersion(item.content(), item.revision(), item.hash());
+            if (archivedOrigins.putIfAbsent(key, saved.origin()) != null) throw conflict();
+        }
         List<Pending> rows;
         try {
             // 两库不是同一快照；这里只以真实稿版和原回执做关联，不从缺键推断从未保存。
@@ -104,8 +111,7 @@ final class MarketingHandoffRecoveryInventory {
                     // 原范围、续办、原回执与归档现稿全部相同，才把待核命令挂到这份稿；不增加另一个事项。
                     var saved = originalSaved.outcome();
                     var key = new DraftVersion(saved.content(), saved.revision(), saved.hash());
-                    groups.computeIfAbsent(key, ignored -> new java.util.ArrayList<>())
-                            .add(new LinkedSave(pending, saved.receipt()));
+                    addLink(groups, key, new LinkedCommand(pending, Kind.SAVE, null, saved.receipt()));
                 }
                 return pending;
             }), observed.returns().stream().map(candidate -> {
@@ -115,7 +121,19 @@ final class MarketingHandoffRecoveryInventory {
                             : receipt.currentRevision() ? State.RETURNED_AWAITING_AGENT : State.HISTORICAL_RETURN_NOT_CURRENT)
                         : (receipt == null ? State.NO_TRUSTED_APPROVAL_RECEIPT
                             : receipt.currentRevision() ? State.APPROVED_AWAITING_AGENT : State.HISTORICAL_APPROVAL_NOT_CURRENT);
-                return new Pending(candidate.origin().run(), candidate.origin().request(), state);
+                var origin = candidate.origin();
+                var pending = new Pending(origin.run(), origin.request(), state);
+                if (receipt != null && receipt.currentRevision()) {
+                    var key = new DraftVersion(candidate.content(), candidate.revision(), candidate.contentHash());
+                    var archivedOrigin = archivedOrigins.get(key);
+                    // 审核和保存使用不同原请求；同流程、原组织和稿版均一致，且原决定回执已在营销域核实，才合并。
+                    if (sameWorkflowScope(archivedOrigin, origin)) {
+                        var kind = candidate.completion() == null ? Kind.RETURN
+                                : candidate.price() == null ? Kind.APPROVE : Kind.KEEP_DRAFT_PRICE;
+                        addLink(groups, key, new LinkedCommand(pending, kind, candidate.decision(), receipt.resultMessage()));
+                    }
+                }
+                return pending;
             })).toList()));
         } catch (DataAccessException | TransactionException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
@@ -126,6 +144,16 @@ final class MarketingHandoffRecoveryInventory {
                 Coverage.ORIGINAL_SCOPE_AND_OTHER_SOURCES_NOT_PROVEN_COMPLETE);
         return new Observed(recovery, groups.entrySet().stream()
                 .map(group -> new LinkedWorkflowDraft(group.getKey(), group.getValue())).toList());
+    }
+
+    private static boolean sameWorkflowScope(MarketingSaveLineage.Origin archived, MarketingSaveLineage.Origin decision) {
+        return archived != null && archived.company() == decision.company()
+                && archived.department() == decision.department() && archived.actor().equals(decision.actor())
+                && archived.run().equals(decision.run());
+    }
+
+    private static void addLink(Map<DraftVersion, List<LinkedCommand>> groups, DraftVersion draft, LinkedCommand command) {
+        groups.computeIfAbsent(draft, ignored -> new ArrayList<>()).add(command);
     }
 
     ClosureDiagnostic inspectClosure(long outgoing, Ref ref, RequestProof request, ResponseProof response) {
@@ -148,8 +176,8 @@ final class MarketingHandoffRecoveryInventory {
         var observed = inspect(outgoing, ref, request, response, archived.payload().workflowSaves());
         if (!current.equals(currentScope(outgoing, ref))) throw conflict();
         // 保留原命令审计视图；清单里每个确切稿版只占一行，其命令不再出现在独立待核项。
-        var associated = observed.linked().stream().flatMap(item -> item.saves().stream())
-                .map(LinkedSave::command).collect(java.util.stream.Collectors.toSet());
+        var associated = observed.linked().stream().flatMap(item -> item.commands().stream())
+                .map(LinkedCommand::command).collect(java.util.stream.Collectors.toSet());
         var unlinked = observed.recovery().certifiedOriginalCommands().stream()
                 .filter(command -> !associated.contains(command)).toList();
         return new ClosureDiagnostic(receipts, observed.recovery(), exactTradeDrafts, observed.linked(), unlinked, List.of(
@@ -196,10 +224,12 @@ final class MarketingHandoffRecoveryInventory {
 
     record DraftVersion(String contentId, long revision, String digest) { }
 
-    record LinkedSave(Pending command, String originalDomainReceipt) { }
+    enum Kind { SAVE, RETURN, APPROVE, KEEP_DRAFT_PRICE }
 
-    record LinkedWorkflowDraft(DraftVersion draft, List<LinkedSave> saves) {
-        LinkedWorkflowDraft { saves = List.copyOf(saves); }
+    record LinkedCommand(Pending command, Kind kind, String originalDecision, String originalDomainReceipt) { }
+
+    record LinkedWorkflowDraft(DraftVersion draft, List<LinkedCommand> commands) {
+        LinkedWorkflowDraft { commands = List.copyOf(commands); }
     }
 
     record ClosureDiagnostic(MarketingHandoffReceiptAudit.Result localReceipts, Result agentRecovery,

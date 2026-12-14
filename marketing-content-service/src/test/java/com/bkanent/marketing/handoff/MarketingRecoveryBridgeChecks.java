@@ -89,12 +89,47 @@ public final class MarketingRecoveryBridgeChecks {
             var exactSave = json.readValue(Files.readString(bridge.resolve("marketing-proof.json")),
                     com.bkanent.common.a2a.workflow.MarketingSaveLineage.MarketingSave.class);
             var savedOutcome = exactSave.outcome();
-            assertThat(closure.linkedWorkflowDrafts()).containsExactly(new MarketingHandoffRecoveryInventory.LinkedWorkflowDraft(
-                    new MarketingHandoffRecoveryInventory.DraftVersion(savedOutcome.content(), savedOutcome.revision(),
-                            savedOutcome.hash()),
-                    List.of(new MarketingHandoffRecoveryInventory.LinkedSave(
-                            result.certifiedOriginalCommands().get(0), savedOutcome.receipt()))));
-            assertThat(closure.unlinkedCommands()).containsExactlyElementsOf(result.certifiedOriginalCommands().subList(1, 5));
+            var commands = result.certifiedOriginalCommands();
+            assertThat(closure.linkedWorkflowDrafts()).containsExactly(
+                    new MarketingHandoffRecoveryInventory.LinkedWorkflowDraft(
+                            new MarketingHandoffRecoveryInventory.DraftVersion(savedOutcome.content(),
+                                    savedOutcome.revision(), savedOutcome.hash()),
+                            List.of(new MarketingHandoffRecoveryInventory.LinkedCommand(commands.get(0),
+                                    MarketingHandoffRecoveryInventory.Kind.SAVE, null, savedOutcome.receipt()))),
+                    decisionLink(bridge, json, "approve", 5, 7, commands.get(2), MarketingHandoffRecoveryInventory.Kind.APPROVE),
+                    decisionLink(bridge, json, "keep", 8, 10, commands.get(3), MarketingHandoffRecoveryInventory.Kind.KEEP_DRAFT_PRICE),
+                    decisionLink(bridge, json, "return", 5, 5, commands.get(4), MarketingHandoffRecoveryInventory.Kind.RETURN));
+            assertThat(closure.unlinkedCommands()).containsExactly(commands.get(1));
+
+            // 原决定真实但归档现稿的原组织不符，仍是待核，不借另一个组织的保存依据。
+            var returned = closure.linkedWorkflowDrafts().get(3).draft();
+            var moveSaveScope = "UPDATE marketing_workflow_draft_save_lineage SET department_id=? WHERE content_id=?";
+            assertThat(db.update(moveSaveScope, 9, returned.contentId())).isOne();
+            try {
+                assertThat(assertThrows(AuthzException.class, () -> service.inspectClosure(41, ref, request, reply)).code())
+                        .isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT);
+            } finally {
+                db.update(moveSaveScope, 8, returned.contentId());
+            }
+
+            // 稿版不变也不能用近似回执：受管请求摘要一改，就不能再关联原退回。
+            var returnedTask = json.readTree(bridge.resolve("return-in-5").toFile());
+            var task = returnedTask.at("/payload/agentTaskId").textValue();
+            var decision = returnedTask.path("messageId").textValue();
+            var readHash = "SELECT request_hash FROM marketing_workflow_draft_receipt WHERE task_id=? AND request_message_id=?";
+            var setHash = "UPDATE marketing_workflow_draft_receipt SET request_hash=? WHERE task_id=? AND request_message_id=?";
+            var hash = db.queryForObject(readHash, String.class, task, decision);
+            assertThat(db.update(setHash, "0".repeat(64), task, decision)).isOne();
+            try {
+                var withoutReceipt = service.inspectClosure(41, ref, request, reply);
+                assertThat(withoutReceipt.linkedWorkflowDrafts()).containsExactlyElementsOf(
+                        closure.linkedWorkflowDrafts().subList(0, 3));
+                assertThat(withoutReceipt.unlinkedCommands()).containsExactly(commands.get(1),
+                        new MarketingHandoffRecoveryInventory.Pending("handoff-return-bridge", "handoff-return-original",
+                                MarketingHandoffRecoveryInventory.State.NO_TRUSTED_RETURN_RECEIPT));
+            } finally {
+                db.update(setHash, hash, task, decision);
+            }
             assertThat(new MarketingHandoffJointArchive(db, clock).read(41, ref).payload().workflowSaves()).contains(exactSave);
             // 稿头一变，旧命令的原回执仍是历史，但不能据此继承这份归档。
             assertThat(db.update("UPDATE marketing_workflow_draft SET current_revision=? WHERE content_id=?",
@@ -138,6 +173,18 @@ public final class MarketingRecoveryBridgeChecks {
         System.out.println("HANDOFF_MARKETING_SIGNED_RECOVERY_INVENTORY_OK");
         System.out.println("HANDOFF_CLOSURE_DIAGNOSTIC_SEPARATE_SOURCES_OK");
         System.out.println("HANDOFF_AGENT_SAVE_LINKED_TO_ONE_ARCHIVED_WORKFLOW_DRAFT_OK");
+        System.out.println("HANDOFF_AGENT_THREE_DECISIONS_LINKED_TO_EXACT_ARCHIVED_DRAFTS_OK");
+    }
+
+    private static MarketingHandoffRecoveryInventory.LinkedWorkflowDraft decisionLink(Path bridge, ObjectMapper json,
+            String family, int decisionNumber, int receiptNumber, MarketingHandoffRecoveryInventory.Pending pending,
+            MarketingHandoffRecoveryInventory.Kind kind) throws Exception {
+        var draft = json.readTree(bridge.resolve(family + "-out-3").toFile()).at("/payload/ref");
+        var decision = json.readTree(bridge.resolve(family + "-in-" + decisionNumber).toFile()).path("messageId").textValue();
+        var receipt = json.readTree(bridge.resolve(family + "-out-" + receiptNumber).toFile()).path("messageId").textValue();
+        return new MarketingHandoffRecoveryInventory.LinkedWorkflowDraft(new MarketingHandoffRecoveryInventory.DraftVersion(
+                draft.path("contentId").textValue(), draft.path("revision").longValue(), draft.path("contentHash").textValue()),
+                List.of(new MarketingHandoffRecoveryInventory.LinkedCommand(pending, kind, decision, receipt)));
     }
 
     private static Path await(Path file) throws Exception {

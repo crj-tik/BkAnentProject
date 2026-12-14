@@ -4029,3 +4029,11 @@
 **根因**：在售工作流稿和交易转换稿是不同账源；同房、同运行或现任部门不能证明是同稿。回包丢失也不能推定域写入无效。只有当归档现稿与 Marketing 原回执相符且和 Agent 签名一致时才合并。
 
 **位置**：`MarketingSaveLineageReader#readCurrentArchiveFacts`、`MarketingHandoffRecoveryInventory#inspectClosure`、`MarketingHandoffJointArchive`。沿用受管表及部分覆盖，不新建交接入口。关联 LR-413/414/428/447，OpenSpec 4.7。
+
+## LR-449 原退回、通过与保留原稿按确切归档稿版合并
+
+**结论**：原审核命令与 SAVE 不复用请求键。域账核实原决定及回执后，才按同一工作流、原经办和公司部门、确切稿号/版本/摘要，挂到联合归档已证稿版。保留原稿与普通通过分别显示，不增加签收权；同一稿版只形成一个分组，原命令审计保留。
+
+**根因**：同稿上的审核、调价选择、完成回执有各自请求键；只拿稿号、复用 SAVE 请求，或把等待回执当成功，都会漏项或误关联。决定回执在盘点时读营销域核实，不是归档当时的新增权威截面。缺原稿归属或原回执继续待核，原稿变化须重新归档。
+
+**位置**：`MarketingHandoffRecoveryInventory#inspectClosure`、`MarketingReturnLineageReader#read`。关联 LR-448、OpenSpec 4.7。

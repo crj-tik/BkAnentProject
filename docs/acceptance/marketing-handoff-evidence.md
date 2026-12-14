@@ -468,3 +468,9 @@ Agent 未收到保存回包、Marketing 确实已保存时，用同一原经办�
 以 `BK_SIGNED_RECOVERY_INVENTORY_ONLY=1 bash scripts/verification/run-marketing-handoff-recovery-mysql.sh` 跑两套独立测试进程和隔离 MySQL 8.4.11。判据 `HANDOFF_AGENT_SAVE_LINKED_TO_ONE_ARCHIVED_WORKFLOW_DRAFT_OK`：同一合成保存命令只挂到一份确切归档稿，失去回包不触发重发，改稿头拒旧归档。MySQL 冷重启后，原 Agent 请求和 Marketing 原保存回执、确切稿版未变。
 
 本轮只合并原 SAVE 的可证事项。退回、已批准和保留原价的原决定继续保留可读证据，不冒充本轮已合并或获得办理权限。旧归档仍可按原样读；如果当前新增了可核实的稿版，需重新归档，不能沿用旧签收。部分清单仍拒办结，无正式 HTTP/RPC、发布、MQ、通知或目标部署。
+
+## 4.7 三种原决定关联确切归档稿版（2026-12-14）
+
+退回、审核通过、调价后保留原稿三类丢失回包的原命令，分别核对原决定、原回执及营销现行稿版；确切稿已在同一公司、部门、经办的本次联合归档且同一工作流，才挂入同一稿版分组。审批通过与保留原稿区分。归档冻结的是稿版，决定证据在诊断时读取并核对，不冒充已冻结的正式交接快照。缺回执单列待核；原稿改版、原组织变化或撤岗拒旧归档；不签收、不转移权限、不重试，且不发消息。
+
+隔离 MySQL 和 Agent / Marketing 两个独立进程用 `BK_SIGNED_RECOVERY_INVENTORY_ONLY=1 bash scripts/verification/run-marketing-handoff-recovery-mysql.sh` 复跑。验收标记 `HANDOFF_AGENT_THREE_DECISIONS_LINKED_TO_EXACT_ARCHIVED_DRAFTS_OK`，另核改稿、移出原属、回执请求摘要篡改与撤岗不能误合并。MySQL 冷启读取三种决定各自的原回执。清单覆盖仍不完整，保持 `INCOMPLETE_INVENTORY`，无目标环境验证。
