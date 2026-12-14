@@ -59,6 +59,9 @@ onsale_revoke_probe="${BK_ONSALE_REVOKE_BEFORE_CONFIRM:-0}"
 if [[ "$onsale_revoke_probe" != 0 ]]; then
     [[ "$onsale_revoke_probe" == 1 && "$onsale_mq_probe" == 1 ]] || exit 64
 fi
+if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then
+    [[ "$onsale_mq_probe" == 1 && "$onsale_revoke_probe" == 0 && -f "$BK_ONSALE_FRONTEND_DIR/src/api/marketingPublication.ts" ]] || exit 64
+fi
 approval_recovery_probe="${BK_DRAFT_APPROVAL_RECOVERY_PROBE:-0}"
 draft_resubmit_probe="${BK_DRAFT_RETURN_RESUBMIT_PROBE:-0}"
 expiry_probe="${BK_DRAFT_APPROVAL_EXPIRY_PROBE:-0}"
@@ -132,6 +135,37 @@ launch_packaged_app() {
     local -n stored="packaged_${name}_argv"
     "${stored[@]}" "$@" > "$logs/$name$app_stage.log" 2>&1 & app_pids["$name"]=$!
 }
+wait_frontend_mq_app_rpc() {
+    local name="$1" port
+    case "$name" in
+        auth) port="$authrpc" ;;
+        customer) port="$customerrpc" ;;
+        listing) port="$listingrpc" ;;
+        marketing) port="$marketingrpc" ;;
+        memory) port="$memoryrpc" ;;
+        agent) port="$agentrpc" ;;
+        *) return 0 ;;
+    esac
+    # 前端入队演习分段等端口，不改变生产 RPC 超时；业务前仍需 HTTP 与签名只读探活。
+    python3 - "$name" "$port" "${app_pids[$name]}" <<'PYWAIT'
+import os, socket, sys, time
+name, port, pid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+deadline = time.monotonic() + 180
+while time.monotonic() < deadline:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        sys.exit(f"隔离服务启动提前退出：{name}")
+    try:
+        with socket.create_connection(("::1", port), 1):
+            print(f"FRONTEND_ONSALE_LOCAL_RPC_READY {name}", flush=True)
+            break
+    except OSError:
+        time.sleep(1)
+else:
+    sys.exit(f"隔离服务分段启动未就绪：{name}")
+PYWAIT
+}
 register_packaged_app() {
     local name="$1"; shift
     [[ "$name" =~ ^[a-z]+$ ]]
@@ -140,6 +174,7 @@ register_packaged_app() {
     stored=("$@")
     app_names+=("$name")
     launch_packaged_app "$name"
+    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then wait_frontend_mq_app_rpc "$name"; fi
 }
 stop_packaged_apps() {
     local name
@@ -162,6 +197,10 @@ java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 java_env=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1)
 java_local=("${java_env[@]}" "$java_bin")
+if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then
+    # 仅限制并行隔离制品的资源占用，保留各层的正式超时与鉴权。
+    java_local+=(-Xmx512m -XX:ActiveProcessorCount=3 -XX:+UseSerialGC)
+fi
 authjar="$root/auth-service/target/auth-service-1.0.0-SNAPSHOT.jar"
 (cd "$w/lib"; "$jar_bin" xf "$authjar" BOOT-INF/lib)
 cp="$w/lib/BOOT-INF/lib/*"
@@ -348,6 +387,9 @@ $(cat "$w/auth-a2a.yaml")
 YML
 auth_configs="file:$w/auth.yml"
 if "$native_auth"; then auth_configs+=",file:$w/auth-db.yaml"; fi
+case_mq=false
+namesrv=
+topic=
 register_packaged_app auth "${java_local[@]}" -jar "$authjar" --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
   --spring.config.additional-location="$auth_configs"
@@ -499,79 +541,10 @@ boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "$
   "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.rpc.ListingSigningIdentityRpcService=dubbo://[::1]:$customerrpc/com.bkanent.common.rpc.ListingSigningIdentityRpcService?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
-image_props=()
-image_java=()
-if [[ "$mode" != --source-only ]]; then
-    font="$(realpath "${BK_REHEARSAL_CJK_FONT:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}")"
-    [[ -r "$font" && "$font" =~ ^/[A-Za-z0-9/_.-]+$ ]]
-    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/image.key" -out "$w/image.pem" -days 1 \
-      -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 > "$logs/image-cert.log" 2>&1
-    keytool_bin="${JAVA_HOME:+$JAVA_HOME/bin/}keytool"
-    "$keytool_bin" -importcert -storetype PKCS12 -keystore "$w/fixture-trust.p12" -storepass changeit \
-      -alias fixture-loopback -noprompt -file "$w/image.pem" >> "$logs/image-cert.log" 2>&1
-    python3 "$p/packaged-converted-case-fixture.py" serve "$w" > "$logs/image-http.log" 2>&1 & pids+=($!)
-    for attempt in $(seq 1 40); do [[ ! -s "$w/image-port" ]] || break; sleep .1; done
-    image_port="$(cat "$w/image-port")"
-    image_java=("-Djavax.net.ssl.trustStore=$w/fixture-trust.p12" "-Djavax.net.ssl.trustStorePassword=changeit" "-Djava.awt.headless=true")
-    image_props=( "--marketing.reviewed-images.endpoint=https://127.0.0.1:$image_port"
-                  --marketing.reviewed-images.bucket=case-fixtures
-                  "--marketing.reviewed-images.access-key=$(openssl rand -hex 12)"
-                  "--marketing.reviewed-images.secret-key=$(openssl rand -hex 32)"
-                  "--marketing.reviewed-images.font-file=$font" )
-fi
-case_mq=false
-namesrv=
-topic=
-if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
-    # 仅显式模式连接本轮新建的回环 Broker；默认用权模式无队列写入。
-    source "$p/marketing-case-loopback-broker.sh"
-    start_case_loopback_broker
-    case_mq=true
-    if [[ "$same_house_mq_probe" == 1 ]]; then
-        # 只把本轮的回环 Broker 只读探针交给业务链，用于对账后才进入下一次确认。
-        { printf 'exec '; printf '%q ' "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic"; printf '"$@"\n'; } \
-            > "$w/same-house-broker-check"
-    fi
-fi
-cat > "$w/marketing.yml" <<YML
-$(cat "$w/marketing-a2a.yaml")
-marketing:
-  listing-read:
-    key-id: marketing-rehearsal
-    signing-secret: $(cat "$w/marketing-shared")
-  authorization:
-    enabled: true
-    audience: marketing-content-service
-    authority-public-keys:
-      auth-rehearsal: $(cat "$w/auth.pub")
-  campaign:
-    dispatch-enabled: false
-    publication-mq:
-      enabled: $case_mq
-      namesrv-address: "$namesrv"
-      topic: "$topic"
-      producer-group: "$topic"
-    xiaohongshu:
-      login:
-        enabled: false
-      delivery:
-        enabled: false
-  publication-loss:
-    worker-enabled: false
-    notices-enabled: false
-a2a:
-  memory:
-    key-id: marketing-rehearsal
-    private-key-file: $w/gateway.pem
-YML
-mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
-name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
-boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" \
-  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}"
+boot_packaged_gateway() {
 agent_audience_yaml=
 agent_route_yaml=
 if "$live_sale"; then
-    boot_live_sale_agent_and_memory
     agent_audience_yaml='      agent-service: agent-service'
     agent_route_yaml="            - id: agent-service
               uri: http://127.0.0.1:$agentport
@@ -630,6 +603,85 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
   -jar "$root/gateway/target/gateway-1.0.0-SNAPSHOT.jar" --server.address=127.0.0.1 --server.port="$gwport" --spring.config.location="file:$w/gw.yml" \
   --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false --dubbo.application.name=gateway \
   --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwrpc"
+}
+if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then
+    # 先在四服务链完成唯一合成房源登记，再启动营销、记忆、Agent 和独占 Broker。
+    boot_packaged_gateway
+    [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_listing.listing_info')" == 0 ]]
+    python3 "$p/packaged_frontend_listing_registration.py" "$gwport" "$listingport" "$w/pass" "$w/frontend-registered.json" \
+        | tee "$logs/frontend-registration.log"
+    [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_listing.listing_info')" == 1 ]]
+fi
+
+image_props=()
+image_java=()
+if [[ "$mode" != --source-only ]]; then
+    font="$(realpath "${BK_REHEARSAL_CJK_FONT:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}")"
+    [[ -r "$font" && "$font" =~ ^/[A-Za-z0-9/_.-]+$ ]]
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/image.key" -out "$w/image.pem" -days 1 \
+      -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 > "$logs/image-cert.log" 2>&1
+    keytool_bin="${JAVA_HOME:+$JAVA_HOME/bin/}keytool"
+    "$keytool_bin" -importcert -storetype PKCS12 -keystore "$w/fixture-trust.p12" -storepass changeit \
+      -alias fixture-loopback -noprompt -file "$w/image.pem" >> "$logs/image-cert.log" 2>&1
+    python3 "$p/packaged-converted-case-fixture.py" serve "$w" > "$logs/image-http.log" 2>&1 & pids+=($!)
+    for attempt in $(seq 1 40); do [[ ! -s "$w/image-port" ]] || break; sleep .1; done
+    image_port="$(cat "$w/image-port")"
+    image_java=("-Djavax.net.ssl.trustStore=$w/fixture-trust.p12" "-Djavax.net.ssl.trustStorePassword=changeit" "-Djava.awt.headless=true")
+    image_props=( "--marketing.reviewed-images.endpoint=https://127.0.0.1:$image_port"
+                  --marketing.reviewed-images.bucket=case-fixtures
+                  "--marketing.reviewed-images.access-key=$(openssl rand -hex 12)"
+                  "--marketing.reviewed-images.secret-key=$(openssl rand -hex 32)"
+                  "--marketing.reviewed-images.font-file=$font" )
+fi
+if ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
+    # 仅显式模式连接本轮新建的回环 Broker；默认用权模式无队列写入。
+    source "$p/marketing-case-loopback-broker.sh"
+    start_case_loopback_broker
+    case_mq=true
+    if [[ "$same_house_mq_probe" == 1 ]]; then
+        # 只把本轮的回环 Broker 只读探针交给业务链，用于对账后才进入下一次确认。
+        { printf 'exec '; printf '%q ' "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic"; printf '"$@"\n'; } \
+            > "$w/same-house-broker-check"
+    fi
+fi
+cat > "$w/marketing.yml" <<YML
+$(cat "$w/marketing-a2a.yaml")
+marketing:
+  listing-read:
+    key-id: marketing-rehearsal
+    signing-secret: $(cat "$w/marketing-shared")
+  authorization:
+    enabled: true
+    audience: marketing-content-service
+    authority-public-keys:
+      auth-rehearsal: $(cat "$w/auth.pub")
+  campaign:
+    dispatch-enabled: false
+    publication-mq:
+      enabled: $case_mq
+      namesrv-address: "$namesrv"
+      topic: "$topic"
+      producer-group: "$topic"
+    xiaohongshu:
+      login:
+        enabled: false
+      delivery:
+        enabled: false
+  publication-loss:
+    worker-enabled: false
+    notices-enabled: false
+a2a:
+  memory:
+    key-id: marketing-rehearsal
+    private-key-file: $w/gateway.pem
+YML
+mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
+name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
+boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" \
+  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}"
+if "$live_sale"; then boot_live_sale_agent_and_memory; fi
+if [[ -z "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then boot_packaged_gateway; fi
+
 case_args=()
 [[ "$mode" == --source-only ]] || case_args=("$w/image-ref" "$w/case-result.json" "$mode")
 if "$live_sale"; then case_args+=("$agentport" "$w/save-result.json"); fi

@@ -1,6 +1,8 @@
 """经真实网关验一套合成在售房的图文终审与首版 MQ；不操作外部平台。"""
 import hashlib
 import json
+import os
+import subprocess
 import pathlib
 import urllib.request
 
@@ -61,7 +63,7 @@ def prepare(request, opener, gateway, owner, foreign, rights, sale, files):
     }), encoding="utf-8")
 
 
-def confirm(request, owner, foreign, files, revoker=None):
+def confirm(request, owner, foreign, files, revoker=None, gateway=None):
     frozen = json.loads((files / "onsale-prepared.json").read_text())
     route, plan, approval = (frozen[k] for k in ("route", "plan", "approval"))
     command = {"type": "PUBLISH", "sessionId": frozen["session"], "requestId": "onsale-explicit-publish",
@@ -83,15 +85,26 @@ def confirm(request, owner, foreign, files, revoker=None):
         assert original["status"] == "APPROVED" and original["draft"] == plan["approvedDraft"]["draft"]
         print("PACKAGED_ONSALE_REVOKED_PLAN_DURABLE_DENIAL_OK", flush=True)
         return
-    result = request("POST", route + "/commands", command, owner)
+    frontend = os.getenv("BK_ONSALE_FRONTEND_DIR")
+    if frontend:
+        # 前端首版路径只确认一次；未知结果不使用后端探针替它重发。
+        assert gateway is not None and os.getenv("BK_ONSALE_MQ_PROBE") == "1"
+        probe = pathlib.Path(__file__).with_name("frontend-onsale-mq-probe.mjs").resolve()
+        client = subprocess.run([os.getenv("NODE_BIN", "node"), str(probe), str(gateway), frontend],
+            input=json.dumps({"token": owner, "plan": plan, "route": route, "command": command}), text=True,
+            check=True, stdout=subprocess.PIPE, timeout=100)
+        result = json.loads(client.stdout)
+    else:
+        result = request("POST", route + "/commands", command, owner)
     assert result["status"] == "ENQUEUED", (result["status"], result.get("failureCode"))
     receipt = result["receipt"]
     assert receipt["queueMessageKey"] == receipt["attemptId"] and receipt["receiptId"]
     assert not receipt.get("externalPublishId") and not receipt.get("externalId")
-    assert request("POST", route + "/commands", command, owner)["receipt"] == receipt
-    request("POST", route + "/commands", {**command, "requestId": "onsale-do-not-send-again"}, owner, 409)
+    if not frontend:
+        assert request("POST", route + "/commands", command, owner)["receipt"] == receipt
+        request("POST", route + "/commands", {**command, "requestId": "onsale-do-not-send-again"}, owner, 409)
     assert request("GET", route, token=owner)["receipt"] == receipt
     (files / "onsale-receipt.json").write_text(json.dumps({
         "receipt": receipt, "plan": plan, "preview": frozen["preview"]
     }), encoding="utf-8")
-    print("PACKAGED_ONSALE_ACK_AND_REPLAY_OK", flush=True)
+    print("FRONTEND_ONSALE_EXPLICIT_QUEUE_CONFIRM_OK" if frontend else "PACKAGED_ONSALE_ACK_AND_REPLAY_OK", flush=True)

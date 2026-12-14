@@ -461,3 +461,11 @@ MySQL 复跑：在专用回环网中用 `BK_SITE_SIGNED_LOSS_ONLY=1 bash scripts
 使用冻结首版的 Auth、Gateway、Marketing 三个制品，在仅回环网络加载刚创建的合成台账。前端原有的 Vite 同源代理和失权客户端发起实际 HTTP 请求，不做响应替身：发布人可读两条原回执、原截止和各自 `IMAGE_REMOVED` / `PENDING` 状态；同门店、同发布权限和同渠道分派的另一经纪人，列表为空、直接取原详情返回 404。测试不是目标环境部署或真实浏览器验收。
 
 在专用回环网络中运行 `scripts/verification/run-marketing-gateway-auth-rehearsal.sh --site-loss`，指定 `BK_SITE_FRONTEND_DIR`（已安装依赖的前端目录）和 `BK_GATEWAY_REHEARSAL_ARTIFACT_ROOT`（制品目录），使用 JDK 17 和 Node 24。成功标记：`FRONTEND_REAL_GATEWAY_SITE_LOSS_OWNER_AND_PEER_OK`。隔离启动按服务就绪顺序执行，短时授权签发只以不存在的条目作只读冷启动探活；正式联验请求不重试，生产超时、鉴权和调度配置均不变。
+
+### 前端在售稿入队与 Broker 对账（2026-12-14）
+
+使用冻结候选 `c654fcf` 的七个 JAR（按首版放行单逐一核对 SHA-256），前端 HTTP 客户端及 Vite 代理取自 `59768cf`。在专用回环网先启动 Auth、Customer、Listing、Gateway，签名只读通过后仅提交一次合成房源登记，原详情可读且隔离 MySQL 恰一条。随后启动独占 RocketMQ、Marketing、Memory、Agent；同一房源继续审核、调价、保存和审核在售稿，计划冻结后独占主题仍为空。
+
+前端实际客户端经 Vite 和 Gateway 以原审批和请求键仅确认一次，返回 `ENQUEUED` 并重新读取得到同一回执；Broker 独立读回恰一条消息，消息键与回执、冻结计划相符。判据：`REGISTRATION_LOCAL_ONE_WRITE_READBACK_OK`、`FRONTEND_ONSALE_EXPLICIT_QUEUE_CONFIRM_OK` 和 `PACKAGED_ONSALE_MQ_ONLY_ONE_MATCHED_MESSAGE_OK`。
+
+在专用回环网用 `BK_ONSALE_MQ_PROBE=1 BK_ONSALE_FRONTEND_DIR=<已安装依赖的前端目录> bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full`，并按发布演习提供隔离 MySQL、Redis 和 RocketMQ。未做浏览器页面点验、目标部署或外部发布，本条不改变 OpenSpec 或首版 API 验收口径。

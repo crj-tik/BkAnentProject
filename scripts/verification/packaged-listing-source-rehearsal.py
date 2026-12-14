@@ -23,6 +23,7 @@ same_house_broker = pathlib.Path(sys.argv[4]).parent / "same-house-broker-check"
 image_resubmit = os.getenv("BK_DRAFT_IMAGE_RESUBMIT_PROBE") == "1"
 approval_expiry = os.getenv("BK_DRAFT_APPROVAL_EXPIRY_PROBE") == "1"
 approval_recovery = os.getenv("BK_DRAFT_APPROVAL_RECOVERY_PROBE") == "1"
+frontend_onsale = bool(os.getenv("BK_ONSALE_FRONTEND_DIR"))
 password = pathlib.Path(sys.argv[4]).read_text().strip()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -94,13 +95,14 @@ if sys.argv[-1] == "--confirm-onsale":
     from packaged_onsale_mq_probe import confirm
     assert os.getenv("BK_ONSALE_MQ_PROBE") == "1"
     confirm(request, login("pilot-agent"), login("pilot-other"), pathlib.Path(sys.argv[7]).parent,
-            revoker=login("pilot-case-rights") if os.getenv("BK_ONSALE_REVOKE_BEFORE_CONFIRM") == "1" else None)
+            revoker=login("pilot-case-rights") if os.getenv("BK_ONSALE_REVOKE_BEFORE_CONFIRM") == "1" else None,
+            gateway=gateway)
     raise SystemExit(0)
 
 def wait_signed_agent_reads(owner, foreign):
     # HTTP 健康不代表鉴权 RPC 已就绪。只探不存在的合成运行，不读原稿也不重试业务断言。
     probe = "/agent/supervisor/marketing-draft-runs/cold-readiness-probe-no-such-run"
-    until = time.monotonic() + (45 if approval_recovery or approval_expiry else 20)
+    until = time.monotonic() + (45 if approval_recovery or approval_expiry or frontend_onsale else 20)
     unavailable = 0
     while time.monotonic() < until:
         for token in (owner, foreign):
@@ -253,14 +255,18 @@ if cold_api:
 
 owner, reviewer, foreign = map(login, ("pilot-agent", "pilot-review", "pilot-other"))
 # 授权依赖要先通过真实签名读，不能用写请求试探它是否就绪。
-if approval_recovery or approval_expiry:
+if approval_recovery or approval_expiry or frontend_onsale:
     wait_signed_agent_reads(owner, foreign)
 base = "/listings/business/v1"
 candidates = base + "/marketing-candidates"
-registration = {"ownerCustomerId": 70001, "requestId": "pilot-fresh-one-listing",
-    "title": "隔离试验一号房", "address": "合成地址不对应门牌", "communityName": "合成小区",
-    "districtCode": "440106", "layout": "4室2厅", "area": 200, "totalPrice": 950}
-if same_house_broker.is_file() or image_resubmit or approval_expiry or approval_recovery:
+from packaged_frontend_listing_registration import REGISTRATION as registration
+
+if frontend_onsale:
+    # 从网关读回阶段一的原房源；后续审批继续原房源，不再调用登记 POST。
+    saved = json.loads((pathlib.Path(sys.argv[4]).parent / "frontend-registered.json").read_text())
+    created = request("GET", "/listings/" + str(saved["id"]), token=owner)
+    assert created["id"] == saved["id"] and created["version"] == saved["version"]
+elif same_house_broker.is_file() or image_resubmit or approval_expiry or approval_recovery:
     status, first = request("POST", "/listings", registration, owner, expected=(200, 503), raw=True, status_code=True)
     if status == 503 and first.get("code") == "DEPENDENCY_UNAVAILABLE":
         # 隔离冷启的档案核验可能迟到；只沿原登记键重放一次，任何发布确认均不走此路径。
@@ -277,7 +283,8 @@ else:
     created = request("POST", "/listings", registration, owner)
 ident = str(created["id"])
 assert str(created["version"]) == "0" and created["status"] == "PENDING_REVIEW"
-assert str(request("POST", "/listings", registration, owner)["id"]) == ident
+if not frontend_onsale:
+    assert str(request("POST", "/listings", registration, owner)["id"]) == ident
 assert not request("POST", candidates, {}, owner)["items"]
 print("LISTING_CREATED", ident, "version=0", flush=True)
 path = "/listings/" + ident

@@ -37,7 +37,11 @@ PY
     namesrv="127.0.0.1:$nsport"
     local broker_addr="127.0.0.1:$bkport"
     topic="bk-marketing-publication-it-case-$(basename "$w" | tr -cd 'A-Za-z0-9_-')"
-    mq_java=(env -i PATH="$PATH" HOME="$w/mq" ROCKETMQ_HOME="$rocket" LANG=C.UTF-8 "$java_bin" "-Duser.home=$w/mq" -cp "$rocket/conf:$rocket/lib/*")
+    local mq_vm=()
+    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then
+        mq_vm=(-XX:ActiveProcessorCount=3 -XX:+UseSerialGC)
+    fi
+    mq_java=(env -i PATH="$PATH" HOME="$w/mq" ROCKETMQ_HOME="$rocket" LANG=C.UTF-8 "$java_bin" "${mq_vm[@]}" "-Duser.home=$w/mq" -cp "$rocket/conf:$rocket/lib/*")
     cat > "$w/mq/namesrv.conf" <<CONFIG
 listenPort=$nsport
 bindAddress=127.0.0.1
@@ -78,11 +82,13 @@ CONFIG
 }
 
 wait_case_broker() {
-    local pid="$1" file="$2" pattern="$3" i
-    for ((i=0; i<35; i++)); do
+    local pid="$1" file="$2" pattern="$3" i budget=35
+    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then budget=120; fi
+    for ((i=0; i<budget; i++)); do
         kill -0 "$pid" 2>/dev/null || return 1
         grep -Fq "$pattern" "$file" && return 0
         sleep 1
     done
+    printf '隔离 MQ 冷启未就绪：%s\n' "${file##*/}" >&2
     return 1
 }
