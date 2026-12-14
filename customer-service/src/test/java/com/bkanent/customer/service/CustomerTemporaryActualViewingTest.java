@@ -74,6 +74,16 @@ class CustomerTemporaryActualViewingTest {
             if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
             new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
         }
+        Path timeBasis = Path.of("sql/migrations/20261214_customer_temporary_actual_viewing_time_basis.sql");
+        if (!Files.isRegularFile(timeBasis)) timeBasis = Path.of("..").resolve(timeBasis);
+        // MySQL 原子 ALTER 在 H2 夹具拆开，约束仍从同一受管迁移读取。
+        String sql = Files.readString(timeBasis)
+                .replace("MODIFY COLUMN time_basis VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL",
+                        "ALTER COLUMN time_basis VARCHAR(40) NOT NULL")
+                .replace(",\n    ADD", ";\nALTER TABLE customer_temporary_actual_viewing_item ADD")
+                .replace(",\n    DROP CHECK", ";\nALTER TABLE customer_temporary_actual_viewing_item DROP CONSTRAINT");
+        new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(
+                sql.getBytes(java.nio.charset.StandardCharsets.UTF_8))).execute(database);
         for (var ref : List.of(OWN, OTHER, SECOND)) {
             byte[] lookup = new byte[32];
             lookup[0] = (byte) ref.charAt(ref.length() - 1);
@@ -278,6 +288,46 @@ class CustomerTemporaryActualViewingTest {
     }
 
     @Test
+    void temporarySigningDayAndAnomalyKeepFactsWithoutCountingTheAnomalyOrRewritingHistory() throws Exception {
+        Instant occurred = Instant.now().minusSeconds(60).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var old = data(mvc.perform(signed("POST", path(OWN), command("old-no-class", item(12, 5, occurred)),
+                21, 41, WRITES)).andExpect(status().isOk()).andReturn());
+        String oldTrip = old.path("tripId").asText();
+        jdbc.update("UPDATE customer_temporary_actual_viewing_item SET business_count_eligible=NULL WHERE trip_id=?", oldTrip);
+        source = (request, envelope, auth) -> new com.bkanent.common.rpc.ListingActualViewingRpcService.Result(1,
+                request.requestId(), request.listingId(), request.expectedListingVersion(), request.occurredMs(),
+                request.listingId() == 11
+                        ? ListingActualViewingRpcService.Disposition.SIGNING_APPROVAL_DAY
+                        : ListingActualViewingRpcService.Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY);
+        mvc.perform(signed("POST", path(OWN), command("no-reason", item(12, 5, occurred)), 21, 41, WRITES))
+                .andExpect(status().isBadRequest());
+        assertThat(count("trip")).isOne();
+        var anomaly = new java.util.HashMap<>(item(12, 5, occurred));
+        anomaly.put("anomalyReason", "合成误按预约到场");
+        String report = command("qualified-vs-abnormal", item(11, 5, occurred), anomaly);
+        var saved = data(mvc.perform(signed("POST", path(OWN), report, 21, 41, WRITES))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].businessCountEligible").value(true))
+                .andExpect(jsonPath("$.data.items[1].businessCountEligible").value(false))
+                .andExpect(jsonPath("$.data.items[1].anomalyReason").value("合成误按预约到场")).andReturn());
+        source = (request, envelope, auth) -> { throw new IllegalStateException("精确回放不访问 Listing"); };
+        assertThat(data(mvc.perform(signed("POST", path(OWN), report, 21, 41, WRITES))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(saved);
+        assertThat(data(mvc.perform(signed("GET", path(OWN) + "/" + saved.path("tripId").asText(), "", 21, 41, READS))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(saved);
+        mvc.perform(signed("GET", path(OWN) + "/" + saved.path("tripId").asText(), "", 22, 42, READS))
+                .andExpect(status().isForbidden());
+        mvc.perform(signed("POST", path(OWN), report.replace("合成误按预约到场", "不同理由"), 21, 41, WRITES))
+                .andExpect(status().isConflict());
+        var historical = data(mvc.perform(signed("GET", path(OWN) + "/" + oldTrip, "", 21, 41, READS))
+                .andExpect(status().isOk()).andReturn());
+        assertThat(historical.at("/items/0/businessCountEligible").isNull()).isTrue();
+        assertThat(historical.at("/items/0/timeBasis")).isEqualTo(old.at("/items/0/timeBasis"));
+        assertThat(count("trip")).isEqualTo(2);
+        assertThat(count("item")).isEqualTo(3);
+    }
+
+    @Test
     @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "actualViewingDubboRehearsal", matches = "true")
     void temporaryBuyerUsesNativeListingSourceWithoutFormalProfileOrInquiry(
             @org.junit.jupiter.api.io.TempDir Path work) throws Exception {
@@ -293,8 +343,9 @@ class CustomerTemporaryActualViewingTest {
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].timeBasis").value("ON_SALE_AT_CHECK"));
             var approved = Instant.ofEpochMilli(authority.step("approve", "approved"));
             mvc.perform(signed("POST", path(OWN), command("cutoff", item(12, 5, early), item(11, 5, approved)),
-                    123, 41, WRITES)).andExpect(status().isConflict());
-            assertThat(count("trip")).isOne();
+                    123, 41, WRITES)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items[1].timeBasis").value("SIGNING_APPROVAL_DAY"));
+            assertThat(count("trip")).isEqualTo(2);
             assertThat(authority.step("transfer", "transferred")).isOne();
             String form = command("late-entry", item(11, 5, early));
             var recorded = mvc.perform(signed("POST", path(OWN), form, 123, 41, WRITES))
@@ -316,7 +367,7 @@ class CustomerTemporaryActualViewingTest {
             mvc.perform(signed("GET", item + "/history", "", 123, 41, READS))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].version").value(1))
                     .andExpect(jsonPath("$.data.items[1].version").value(0));
-            assertThat(count("trip")).isEqualTo(2);
+            assertThat(count("trip")).isEqualTo(3);
         }
         System.out.println("TEMPORARY_ACTUAL_VIEWING_DUBBO_REHEARSAL_OK");
         System.out.println("TEMPORARY_VIEWING_FEEDBACK_DUBBO_REHEARSAL_OK");

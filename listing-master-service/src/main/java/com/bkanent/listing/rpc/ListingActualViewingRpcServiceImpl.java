@@ -57,9 +57,9 @@ public class ListingActualViewingRpcServiceImpl implements ListingActualViewingR
         }
     }
     static Result checkLocked(ListingActualViewingEligibility eligibility, String requestId, long listingId,
-                              long occurredMs, RagAuthEnvelope envelope, boolean formal) {
+                              long occurredMs, RagAuthEnvelope envelope, boolean approvalDayPolicy) {
         long observedMs = System.currentTimeMillis();
-        var eligible = eligibility.check(listingId, occurredMs, formal);
+        var eligible = eligibility.check(listingId, occurredMs, approvalDayPolicy);
         // Approval can take this same lock in the very same millisecond.
         if (eligible.disposition() == ListingActualViewingEligibility.Disposition.ON_SALE_AT_CHECK
                 && occurredMs >= observedMs) throw new RagException(RagErrorCode.INVALID_ARGUMENT);

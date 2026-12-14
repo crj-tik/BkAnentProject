@@ -59,8 +59,9 @@ public class ListingDirectActualViewingRpcServiceImpl implements ListingDirectAc
                 if (row.version() != request.expectedListingVersion()) {
                     throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
                 }
+                // 临客复用签约自然日分类，但不跳过本人房源授权或确切版本核验。
                 var result = ListingActualViewingRpcServiceImpl.checkLocked(eligibility, request.requestId(),
-                        request.listingId(), request.occurredMs(), envelope, false);
+                        request.listingId(), request.occurredMs(), envelope, true);
                 AuthzRequestScope.requireUserOrLegacyBrokerOwnership(row.owner(), row.broker(),
                         "listing.read", "listing.read.all");
                 return result;

@@ -2515,9 +2515,8 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var directEvidence = viewingEvidence("customer-service", List.of(VIEWING_WRITE, "listing.read"),
                 Map.of("BROKER", 41L), "123");
         assertEquals("BEFORE_SIGNING_APPROVAL", directCheck(11, historical.listingVersion(), past, directEvidence).disposition().name());
-        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
-                assertThrows(com.bkanent.common.rag.RagException.class,
-                        () -> directCheck(11, historical.listingVersion(), approved, directEvidence)).code());
+        assertEquals("SIGNING_APPROVAL_DAY", directCheck(11, historical.listingVersion(), approved, directEvidence)
+                .disposition().name());
         var rpc = actualViewingRpc();
         var evidence = viewingEvidence("customer-service", List.of(VIEWING_WRITE), Map.of("BROKER", 54L));
         var request = viewingCheck(11, past, evidence);
@@ -2554,7 +2553,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     @Test
-    void formalActualViewingUsesBeijingMidnightAndOnlyTheAuthoritativeApproval() throws Exception {
+    void bothActualViewingSourcesUseBeijingMidnightAndOnlyTheAuthoritativeApproval() throws Exception {
         var original = submit("formal-viewing-signing-boundary", 9);
         confirmSigning(original, "formal-viewing-signing-boundary-decision");
         long cutoff = Instant.parse("2026-11-30T16:00:00Z").toEpochMilli();
@@ -2562,12 +2561,15 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         jdbc.update("UPDATE listing_signing_approval SET approved_ms=? WHERE listing_id=11", approved);
         var evidence = viewingEvidence("customer-service", List.of(VIEWING_WRITE), Map.of("BROKER", 54L));
         long[] occurred = {approved - 1, approved, cutoff - 1, cutoff};
+        var directEvidence = viewingEvidence("customer-service", List.of(VIEWING_WRITE, "listing.read"),
+                Map.of("BROKER", 41L), "123");
         String[] expected = {"BEFORE_SIGNING_APPROVAL", "SIGNING_APPROVAL_DAY", "SIGNING_APPROVAL_DAY",
                 "AFTER_SIGNING_APPROVAL_DAY_ANOMALY"};
         for (int i = 0; i < occurred.length; i++) {
             var request = viewingCheck(11, occurred[i], evidence);
             assertEquals(expected[i], actualViewingRpc().check(request,
                     viewingProof(request, "customer-service", "444"), evidence).disposition().name());
+            assertEquals(expected[i], directCheck(11, 5, occurred[i], directEvidence).disposition().name());
         }
     }
 

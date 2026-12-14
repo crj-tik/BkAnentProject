@@ -47,8 +47,13 @@ public class CustomerTemporaryActualViewingService {
         var evidence = new ArrayList<Disposition>(command.items().size());
         try {
             for (var entry : command.items()) {
-                evidence.add(listing.requireEligible(entry.listingId(), entry.expectedListingVersion(),
-                        entry.occurredAt().toEpochMilli()));
+                var timeBasis = listing.requireEligible(entry.listingId(), entry.expectedListingVersion(),
+                        entry.occurredAt().toEpochMilli());
+                // 次日起需真实异常原因并保留事实，其他类别不能借异常原因改变计数。
+                if ((timeBasis == Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY) != (entry.anomalyReason() != null)) {
+                    throw invalid();
+                }
+                evidence.add(timeBasis);
             }
         } catch (AuthzException rejected) {
             // The other copy of a concurrent request may already have committed.
@@ -83,9 +88,11 @@ public class CustomerTemporaryActualViewingService {
             var item = command.items().get(i);
             jdbc.update("""
                     INSERT INTO customer_temporary_actual_viewing_item(trip_id,ordinal_no,listing_id,verified_listing_version,
-                        occurred_ms,time_basis,intention,liked,concerns,next_step) VALUES (?,?,?,?,?,?,?,?,?,?)
+                        occurred_ms,time_basis,intention,liked,concerns,next_step,business_count_eligible,anomaly_reason)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                     """, trip, i + 1, item.listingId(), item.expectedListingVersion(), item.occurredAt().toEpochMilli(),
-                    evidence.get(i).name(), item.intention(), item.liked(), item.concerns(), item.nextStep());
+                    evidence.get(i).name(), item.intention(), item.liked(), item.concerns(), item.nextStep(),
+                    evidence.get(i) != Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY, item.anomalyReason());
         }
         owner(CustomerActualViewingService.WRITE);
         return load(accepted);
@@ -138,10 +145,10 @@ public class CustomerTemporaryActualViewingService {
 
     private Trip load(TripRow row) {
         var items = jdbc.query("""
-                SELECT listing_id,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step
+                SELECT listing_id,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step,business_count_eligible,anomaly_reason
                 FROM customer_temporary_actual_viewing_item WHERE trip_id=? ORDER BY ordinal_no
                 """, (r, n) -> new Viewed(r.getLong(1), r.getLong(2), Instant.ofEpochMilli(r.getLong(3)),
-                r.getString(4), r.getString(5), r.getString(6), r.getString(7), r.getString(8)), row.tripId());
+                r.getString(4), r.getString(5), r.getString(6), r.getString(7), r.getString(8), r.getObject(9, Boolean.class), r.getString(10)), row.tripId());
         if (items.isEmpty()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         return new Trip(row.tripId(), row.buyerRef(), row.actor(), Instant.ofEpochMilli(row.ms()), List.copyOf(items));
     }
@@ -161,7 +168,8 @@ public class CustomerTemporaryActualViewingService {
                     || item.occurredAt() == null || !item.occurredAt().isAfter(Instant.EPOCH) || item.occurredAt().isAfter(now)
                     || item.occurredAt().getNano() % 1_000_000 != 0
                     || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
-                    || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)) throw invalid();
+                    || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)
+                    || item.anomalyReason() != null && (item.anomalyReason().isBlank() || tooLong(item.anomalyReason(), 1000))) throw invalid();
         }
     }
 
@@ -180,6 +188,11 @@ public class CustomerTemporaryActualViewingService {
                 field(digest, item.liked());
                 field(digest, item.concerns());
                 field(digest, item.nextStep());
+            }
+            // 旧请求不含异常原因，保持原摘要与回执。
+            if (items.stream().anyMatch(item -> item.anomalyReason() != null)) {
+                field(digest, "anomaly-reason:v1");
+                for (var item : items) field(digest, item.anomalyReason());
             }
             return digest.digest();
         } catch (NoSuchAlgorithmException failure) {
@@ -200,10 +213,16 @@ public class CustomerTemporaryActualViewingService {
 
     public record Command(String requestId, List<Entry> items) {}
     public record Entry(long listingId, Long expectedListingVersion, Instant occurredAt, String intention,
-                        String liked, String concerns, String nextStep) {}
+                        String liked, String concerns, String nextStep, String anomalyReason) {
+        public Entry(long listingId, Long expectedListingVersion, Instant occurredAt, String intention,
+                     String liked, String concerns, String nextStep) {
+            this(listingId, expectedListingVersion, occurredAt, intention, liked, concerns, nextStep, null);
+        }
+    }
     public record Trip(String tripId, String temporaryBuyerRef, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
     public record Viewed(long listingId, long verifiedListingVersion, Instant occurredAt, String timeBasis,
-                         String intention, String liked, String concerns, String nextStep) {}
+                         String intention, String liked, String concerns, String nextStep,
+                         Boolean businessCountEligible, String anomalyReason) {}
     private record Owner(long actor, long broker) {}
     private record TripRow(String tripId, String buyerRef, long actor, long broker, long ms, byte[] hash) {}
 }

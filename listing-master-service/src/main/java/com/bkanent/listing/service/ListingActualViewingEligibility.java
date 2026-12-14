@@ -19,7 +19,7 @@ public final class ListingActualViewingEligibility {
         return check(listingId, occurredMs, false);
     }
 
-    public Result check(long listingId, long occurredMs, boolean formal) {
+    public Result check(long listingId, long occurredMs, boolean approvalDayPolicy) {
         if (listingId <= 0 || occurredMs <= 0 || occurredMs > System.currentTimeMillis()) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT);
         }
@@ -37,16 +37,16 @@ public final class ListingActualViewingEligibility {
             if (row.approvedMs() == null || row.approvedMs() <= 0) {
                 throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
             }
-            if (!formal && occurredMs >= row.approvedMs()) throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
+            if (!approvalDayPolicy && occurredMs >= row.approvedMs()) throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
             if (!"ON_SALE".equals(row.listingStatus()) && !"SOLD".equals(row.listingStatus())) {
                 throw new RagException(RagErrorCode.FORBIDDEN);
             }
             // 只用同一房源、同一占位的有效批准回执，不能把待审核、预约或当前状态当作签约事实。
             var approvalDay = chinaDay(row.approvedMs());
             var eventDay = chinaDay(occurredMs);
-            if (formal && occurredMs >= row.approvedMs() && eventDay.equals(approvalDay)) {
+            if (approvalDayPolicy && occurredMs >= row.approvedMs() && eventDay.equals(approvalDay)) {
                 disposition = Disposition.SIGNING_APPROVAL_DAY;
-            } else if (formal && eventDay.isAfter(approvalDay)) {
+            } else if (approvalDayPolicy && eventDay.isAfter(approvalDay)) {
                 disposition = Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY;
             } else {
                 disposition = Disposition.BEFORE_SIGNING_APPROVAL;

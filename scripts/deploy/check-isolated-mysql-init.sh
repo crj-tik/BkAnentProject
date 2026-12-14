@@ -1067,7 +1067,8 @@ INSERT INTO bk_customer.customer_temporary_buyer_person VALUES (@contact);
 INSERT INTO bk_customer.customer_temporary_buyer_owner VALUES (@buyer,@contact,21,41,50);
 INSERT INTO bk_customer.customer_temporary_actual_viewing_trip VALUES
     (@trip,@buyer,21,41,@trip,UNHEX(SHA2(@trip,256)),200);
-INSERT INTO bk_customer.customer_temporary_actual_viewing_item VALUES
+INSERT INTO bk_customer.customer_temporary_actual_viewing_item
+ (trip_id,ordinal_no,listing_id,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step) VALUES
     (@trip,1,71,3,100,'BEFORE_SIGNING_APPROVAL','original',NULL,NULL,NULL);
 INSERT INTO bk_customer.customer_temporary_actual_viewing_feedback VALUES
     (@rev,@trip,71,1,21,41,300,@cmd,NULL,'confirmed',NULL,NULL);
