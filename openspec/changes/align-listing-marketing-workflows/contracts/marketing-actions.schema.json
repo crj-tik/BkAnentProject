@@ -1582,6 +1582,441 @@
           ]
         }
       ]
+    },
+    "PlannedV2MaterialOrigin": {
+      "description": "规划 v2，未注册到 x-actions，当前不可执行。只有明确从业务资料提取时须保存来源引用及版本；独立创作和外部上传不猜测房源/衍生来源。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "BUSINESS_EXTRACT",
+            "INDEPENDENT_CREATION",
+            "EXTERNAL_UPLOAD"
+          ]
+        },
+        "businessSourceRef": {
+          "$ref": "#/$defs/Id"
+        },
+        "businessSourceVersion": {
+          "$ref": "#/$defs/Version"
+        }
+      },
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "BUSINESS_EXTRACT"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "businessSourceRef",
+          "businessSourceVersion"
+        ]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "businessSourceRef"
+              ]
+            },
+            {
+              "required": [
+                "businessSourceVersion"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "PlannedV2MaterialVersion": {
+      "description": "规划 v2，未注册到 x-actions，当前不可执行。materialId 为稳定作品身份，实际审核与投递固定本次确切版本；授权跨版不覆盖此历史。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "materialId",
+        "version",
+        "contentHash",
+        "origin"
+      ],
+      "properties": {
+        "materialId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        },
+        "contentHash": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "origin": {
+          "$ref": "#/$defs/PlannedV2MaterialOrigin"
+        }
+      }
+    },
+    "PlannedV2PublicationGrant": {
+      "description": "规划 v2，未注册到 x-actions，当前不可执行。授给具体用户并覆盖该作品后续版本，可多次使用；expiresAt=null 表示无固定期限。purposeNote 仅说明，不作为使用/发布核验条件。时间顺序及撤回状态由领域核验。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grantId",
+        "grantVersion",
+        "granteeUserId",
+        "materialId",
+        "channel",
+        "grantedAt",
+        "validFrom",
+        "expiresAt"
+      ],
+      "properties": {
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "grantVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "granteeUserId": {
+          "$ref": "#/$defs/Id"
+        },
+        "materialId": {
+          "$ref": "#/$defs/Id"
+        },
+        "channel": {
+          "const": "XIAOHONGSHU"
+        },
+        "grantedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "validFrom": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expiresAt": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "purposeNote": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "revokedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "PlannedV2AuthorizationEvidence": {
+      "description": "规划 v2，未注册到 x-actions，当前不可执行。服务端核验结果。个人自己的独立创作不需要自我申请；他人素材须取得明确授给申请人的许可。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "materialId",
+        "kind",
+        "checkedAt"
+      ],
+      "properties": {
+        "materialId": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "enum": [
+            "OWN_CREATION",
+            "USER_GRANT"
+          ]
+        },
+        "checkedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "grant": {
+          "$ref": "#/$defs/PlannedV2PublicationGrant"
+        }
+      },
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "USER_GRANT"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "grant"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "grant"
+          ]
+        }
+      }
+    },
+    "PlannedV2ExpiryWarning": {
+      "description": "规划 v2，未注册到 x-actions，当前不可执行。申请时有效且将在三天内到期的提醒；不阻断受理，边界按服务端核验时点计算。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grantId",
+        "materialId",
+        "expiresAt"
+      ],
+      "properties": {
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "materialId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "PlannedV2PublicationApplicationInput": {
+      "description": "规划 v2，未注册到 x-actions，当前不可执行。只接收业务引用，用户身份取可信上下文；不接受申请人自报已获权、审核通过或任意 MQ 目的地。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "draft",
+        "channel",
+        "targetRef"
+      ],
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "draft": {
+          "$ref": "#/$defs/DraftRevisionRef"
+        },
+        "channel": {
+          "const": "XIAOHONGSHU"
+        },
+        "targetRef": {
+          "$ref": "#/$defs/Id"
+        }
+      }
+    },
+    "PlannedV2AcceptedApplication": {
+      "description": "规划 v2，未注册到 x-actions，当前不可执行。全量授权在申请时点通过后持久化的受理证据，正文及图片均按素材引用列齐。身份、作品、渠道和稿件须与原申请一致；许可后来到期/撤回不阻断该申请后续发布，失权处置独立执行。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "applicationId",
+        "applicationVersion",
+        "applicantUserId",
+        "draft",
+        "materials",
+        "channel",
+        "targetRef",
+        "acceptedAt",
+        "authorizations",
+        "expiryWarnings"
+      ],
+      "properties": {
+        "applicationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "applicationVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "applicantUserId": {
+          "$ref": "#/$defs/Id"
+        },
+        "draft": {
+          "$ref": "#/$defs/DraftRevisionRef"
+        },
+        "materials": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/PlannedV2MaterialVersion"
+          }
+        },
+        "channel": {
+          "const": "XIAOHONGSHU"
+        },
+        "targetRef": {
+          "$ref": "#/$defs/Id"
+        },
+        "acceptedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "authorizations": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/PlannedV2AuthorizationEvidence"
+          }
+        },
+        "expiryWarnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PlannedV2ExpiryWarning"
+          }
+        }
+      }
+    },
+    "PlannedV2PublicationApplicationResult": {
+      "description": "规划 v2，未注册到 x-actions，当前不可执行。全部通过才受理；任一未通过回草稿，用户可去掉无权项或重新获权后再申请，不能部分受理。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "ACCEPTED",
+            "RETURNED_TO_DRAFT"
+          ]
+        },
+        "accepted": {
+          "$ref": "#/$defs/PlannedV2AcceptedApplication"
+        },
+        "unauthorizedMaterialIds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "state": {
+            "const": "ACCEPTED"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "accepted"
+        ],
+        "not": {
+          "required": [
+            "unauthorizedMaterialIds"
+          ]
+        }
+      },
+      "else": {
+        "required": [
+          "unauthorizedMaterialIds"
+        ],
+        "not": {
+          "required": [
+            "accepted"
+          ]
+        }
+      }
+    },
+    "PlannedV2LossDisposition": {
+      "description": "规划 v2，未注册到 x-actions，当前不可执行。到期/撤回后的独立处置。站内直接撤回；站外成功发出通知即办结通知处置，不表达外部已下架；先到失权事件应覆盖迟到发布回执。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lossEventId",
+        "applicationId",
+        "attemptId",
+        "targetRef",
+        "mode",
+        "status",
+        "recordedAt"
+      ],
+      "properties": {
+        "lossEventId": {
+          "$ref": "#/$defs/Id"
+        },
+        "applicationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "attemptId": {
+          "$ref": "#/$defs/Id"
+        },
+        "targetRef": {
+          "$ref": "#/$defs/Id"
+        },
+        "mode": {
+          "enum": [
+            "ON_SITE",
+            "EXTERNAL"
+          ]
+        },
+        "status": {
+          "enum": [
+            "PENDING",
+            "WITHDRAWN_ON_SITE",
+            "EXTERNAL_NOTICE_SENT"
+          ]
+        },
+        "recordedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "notificationReceiptId": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "ON_SITE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "PENDING",
+                  "WITHDRAWN_ON_SITE"
+                ]
+              }
+            },
+            "not": {
+              "required": [
+                "notificationReceiptId"
+              ]
+            }
+          },
+          "else": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "PENDING",
+                  "EXTERNAL_NOTICE_SENT"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "EXTERNAL_NOTICE_SENT"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "notificationReceiptId"
+            ]
+          }
+        }
+      ]
     }
   }
 }

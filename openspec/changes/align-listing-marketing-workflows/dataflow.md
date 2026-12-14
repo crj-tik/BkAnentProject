@@ -1,3 +1,5 @@
+**2026-12-12 已确认业务口径（LR-454、LR-455，实施差异见 KI-405）**：本轮更新的是目标设计和契约；历史测试、迁移和已勾任务只证明当时切片，不能证明新口径已实现。素材发布授权按用户及作品授予、覆盖后续版本；用途只作说明。发布申请时一次性核验全部授权，失败回草稿；三天内将到期只提醒。该申请受理后正常发布，授权后续失效的站内撤回/站外通知独立运行。
+
 # 房源登记、审核上架与营销发布数据流
 
 本图对应一期目标流程。房源域维护挂牌状态和价格，客户域提供受权业主档案，营销域维护内容与发布结果。Supervisor 保存任务和人工待办，经 A2A 传递业务请求与恢复决定。下文「现有字段」以受管 SQL 为依据，「目标记录」为设计字段，实际表名与迁移实现由实施确定。 [提案](proposal.md) · [受管初始化清单](../../../docker/mysql/init-manifest.tsv)
@@ -22,9 +24,8 @@ flowchart LR
     Supervisor <-->|A2A 房源候选与确认前复查| Listing
     Supervisor <-->|A2A 草稿、人工处理与发布任务| Marketing[营销 Agent]
     Marketing <-->|营销域工具| MDB[(草稿修订、审核记录、发布计划与尝试)]
-    Marketing -->|调用营销域发布工具| Publish[营销域 MCP 工具与渠道适配]
-    Publish <-->|登录探测、二维码、发布请求与回执| MCP[xiaohongshu-mcp]
-    MCP -->|使用部门会话发布| XHS[部门小红书账号]
+    Marketing -->|已受理申请和明确确认| Publish[营销域 MQ 投递适配]
+    Publish <-->|固定消息键、Broker ACK 或结果未知| MQ[RocketMQ 小红书伪渠道]
 ```
 
 ## 房源登记、上架、在售校正与下架后再次申请
@@ -194,62 +195,31 @@ sequenceDiagram
 
 同一方案可能同时命中多行，不能按整单状态更新。执行时仍须比对当前图片发布版和已确认的确切版本，不因事件延迟放行旧计划。保存素材草稿、收到更新通知、读过通知都不会向渠道发请求。
 
-## 发布确认、渠道登录和人工重发
+## 发布申请、首版 MQ 与失权处置
 
 ```mermaid
-sequenceDiagram
-    actor U as 发布确认人
-    actor A as 公共账号负责人
-    participant F as 前端
-    participant S as Supervisor
-    participant M as 营销 Agent 与本域发布工具
-    participant X as xiaohongshu-mcp
-    S->>M: A2A 从已确认快照准备发布
-    M-->>S: 计划编号、版本、快照摘要及目标账号
-    S-->>F: 展示最终文案、素材和目标账号
-    U->>F: 点击发布，确认当前计划版本
-    F->>S: 提交人工确认记录
-    S->>M: A2A 执行，携带计划版本和本次确认
-    M->>X: 核对部门会话与目标账号
-    alt 登录失效
-        X-->>M: 登录过期或待登录，返回二维码
-        M-->>S: 待登录与恢复指引
-        S-->>F: 保留计划并展示登录待办
-        A->>X: 扫码恢复部门账号登录
-        X-->>M: 部门会话已恢复
-        M-->>S: 登录恢复结果
-        alt 当前计划仍有效
-            S-->>F: 回到原计划确认页
-            U->>F: 核对后再次点击发布
-            F->>S: 提交新的人工确认记录
-            S->>M: A2A 执行并核对已选会话
-        else 图片已发布新版
-            S-->>F: 旧确认不能用，转新修订审核及新计划确认
-        end
-    end
-    alt 目标明确未发、图为当前发布版、计划确认及用权均有效
-        M->>X: 使用部门账号提交已审版本，不查询挂牌状态或价格
-        X-->>M: 明确成功、失败或结果待核实
-        M-->>S: A2A 返回已记录的发布尝试和回执
-        S-->>F: 展示本次发布状态
-    else 已发、结果待核实、图版过时或确认及用权不满足
-        M-->>S: 不向渠道提交，保留已有回执
-        S-->>F: 按目标显示已发提醒、核实原尝试或新图重审待办；用权未核实不放行
-    end
+flowchart TD
+    D[已审草稿与明确发布申请] --> C{申请时全部授权有效}
+    C -->|否| B[回草稿：移除无权项或重新获权]
+    C -->|是| A[保存不可变申请与全量授权证据]
+    A --> W[三天内将到期仅提醒]
+    W --> U[本人确认确切计划]
+    U --> Q[RocketMQ 原消息键投递]
+    Q --> K{可信 Broker ACK}
+    K -->|是| E[ENQUEUED：本期投递完成]
+    K -->|未知| X[保留原键与原回执待核实]
+    R[到期或主动撤回] --> P[定位真实使用及晚到发布回执]
+    P --> I[站内直接撤回受影响内容]
+    P --> O[站外通知发布人：通知成功即办结]
 ```
 
-执行前核对目标的实际尝试、图片当前发布版、计划及快照、确认记录、用权和目标账号会话，不重查房源价格或状态。部门账号与平台确认人分别记录。MCP 明确返回成功只办结对应目标的尝试，保存响应和实际返回的外部笔记 ID。登录恢复不替代计划确认；计划过时不能回到旧确认继续发。渠道返回不明确时，保留原尝试待核对。
+两条策略独立：申请时有效即可正常继续，不因同许可后到期/撤回阻断已受理申请；失权仍影响站内展示和站外通知，并覆盖事件之后才落账的结果。新申请、换稿/素材版本、换用户/渠道或重发申请重新全量核验；当前身份、账号范围、图文审核、冻结版本、业务事实和幂等仍单独检查。首版仅小红书伪渠道 MQ，无外部发帖/下架 API，不把 ENQUEUED 当外部实发。
 
-人工发现漏发时，原确认人、按离职交接规则有权接续的经纪人或相应部门发布管理员登记「确认未发布」，保存复核人、时间、原因和原尝试引用。操作人核对并明确确认重发后，创建新的发布尝试，关联原确认、原尝试及本次确认。同一次点击重复送达复用同一回执。原回执与人工复核记录可一起查看。 [现有请求、回执和尝试 SQL](../../../sql/migrations/20261026_marketing_campaign_lifecycle.sql#L90)
+明确来自房源、成交案例等资料的内容保存来源与版本；独立创作无此业务来源也可申请发布。发布许可按受授用户、作品 UUID、渠道管理，有效期可选并覆盖作品后续版本，用途只作说明。实际审核图文及消息继续固定确切版。库共享、站内衍生创作与对外发布许可分开，旧图版记录不补造为新许可。
 
-## 撤权通知、到期处置与离职交接
+失权草稿保留，新的无权申请回草稿；重新获权后不自动恢复已撤内容，由发布人重新确认申请。站内撤回保存实际结果，站外通知成功即完成本系统处置，不能宣称外部已下架。交易作废另行阻止新成功案例，对已发仅通知负责人、保留历史，不混作素材许可失权。
 
-**撤衍生许可**：记录撤回事件、直接源当前管理人、受授人、许可 ID/版本和生效时间 → 由该许可反查全部实际依赖的父子版本，逐层至叶节点。每个未发布衍生版本（含已发作品的新草稿）暂停加工、选用及首次素材发布，保留本人草稿和不可变历史；只有重新获准且整链覆盖才恢复。每个已发布的受影响素材版本，无论是否用于营销，都向对应有权办理人发成品提醒，不强改帖、不据此调用渠道。若有实际营销使用，按确切图版、用途、目标渠道另核发布权，仍有独立覆盖则继续展示，仅实际失权才走下述三天处置。按撤回事件、受影响版本或实际使用、收件人去重；办理前复核当前版本和所依赖许可，不以旧事件暂停已重授权版本。内部遍历结果不作为源作者的草稿列表或计数。
-
-1. 仅撤库共享 → 新方案不可再从该库选图 → 通知已发布者，不强改原帖；已发目标仍有独立有效发布权则继续展示，无三天处置。撤前已选而未发的目标不重新选库图：核实独立有效发布权是否同时覆盖本次精确用途、目标渠道和实际使用的当前发布版。齐备 → 依原流程跟版、送审并确认计划后发布；缺失、不匹配或无法核实 → 换图。入选不代表授权；跟版或换图后旧审核及旧计划确认均不能沿用。另有发布许可失效时，从该许可 → 实际依赖的方案及版本 → 图片 UUID/版本 → 实际尝试及渠道目标，逐项核对本次用途与独立许可；只有目标实际发布权失效才进入以下处置，立即禁该项新发、重发。
-2. 立即站内通知仍有权接收的该次实际发布人；已交接的待办送有权的现负责人，不依赖已停权账号接收。通知与处置记录逐项列明授权、方案及版本、图片 UUID/版本、渠道目标和同一截止时间；处置另记每项结果、证据、实际处理人和时间。已读、认领、转交不是办结。
-3. 截止时间 = 该目标实际发布授权失效时间 + 三天。届时复核当前展示，未处理的站内受影响项自动下架；仅当平台版本无法单图替换时，才下架并保留最小受影响发布版本。其他图片、版本及独立有效授权保留，不改冻结图文、房源事实或原回执。换图走新版重审、确认；旧待办不能撤新版。外部只通知手工处理、核实；无对应证据保留待处理或未知，不因到期调用外部强制下架。
-4. 正常离职申请 → 分别从全库和待办取清单（含未使用、未共享私图和全部未结业务）→ 指定同一名有权在岗经纪人 → 逐项核对动作、资源权限及本人接收记录 → 两份清单均交妥才办结。任一漏项、分给多人或默认管理员接管都不算办结。紧急停权独立执行。仅更新素材管理和待办责任人；保留 UUID、来源及实际源版本、作者、权利依赖和原共享范围，私图不入共享库。不移交原账号、凭据或私人会话；接手人以本人权限办理，各次实际发布人及原三天截止不变，交接和处置另记实际操作者及时间。
+离职交接保留全库与全部未结业务双清单、同一指定有权接手人及本人签收；发布许可授给人，不因交接复制原人的授权。交接不更改作者、实际源版、历史发布人、私有范围和回执，不延迟失权处置。
 
 ## 主要表与字段
 
@@ -257,14 +227,14 @@ sequenceDiagram
 | --- | --- | --- |
 | Listing 在售资料校正 | 当前资料与版本存于 `listing_info`，素材存于 `listing_asset`，价格变化有 `listing_price_record`。 | 字段级变更记录拟保存 `listing_id, from_version, to_version, changed_fields_json, operator_user_id, request_id, created_at`，按字段权限保留前后值。普通校正与当前资料原子提交，房源状态仍为 `ON_SALE`。敏感值沿用其保护方式。 |
 | Listing 更换业主 | `listing_info.id, owner_customer_id, version`。新业主指向 `customer_profile.id` 对应的有效业主档案。 | 拟在变更记录保存 `listing_id, delist_record_id, from_owner_customer_id, to_owner_customer_id, listing_version, operator_user_id, created_at`。当前关联和记录在同一事务写入。申请时核对本次下架周期的变更记录和当前有效关联。 |
-| Listing 下架草稿与再次申请 | 当前草稿沿用 `listing_info.id, owner_customer_id, title, address, layout, area, asking_price_yuan, status, version`。下架动作见 `listing_status_record`。 | 拟按下架流水关联不可变的 `listing_id, delist_record_id, listing_version, owner_customer_id, facts_json`。预检和提交均由服务端读取最近一次下架快照。按当前办理人的管理权限展示字段、原值及现值。 |
+| Listing 下架草稿与再次申请 | 当前草稿沿用 `listing_info.id, owner_customer_id, title, address, layout, area, asking_price_yuan, status, version`。下架动作见 `listing_status_record`。 | 拟按下架流水关联不可变的 `listing_id, delist_record_id, listing_version, owner_customer_id, facts_json`。有可核快照时提供差异；缺少旧快照仍按最新当前资料和有效业主档案走完整新申请，不额外预审。按当前办理人的管理权限展示字段、原值及现值。 |
 | Auth 和 Customer 提供可信身份、业主与部门关系 | `bk_auth.user_account.id`；`auth_user_business_identity.user_id, identity_type, identity_id`；`auth_org_membership.user_id, org_id, status, valid_from, valid_until`；`bk_customer.customer_profile.id, profile_type, owner_user_id`。 [用户和客户表](../../../sql/migrations/20261013_mysql_init_bootstrap.sql#L17) · [业务身份](../../../sql/migrations/20261026_auth_business_identity_mapping.sql#L4) · [组织](../../../sql/migrations/20261110_auth_organization.sql#L27) · [客户负责人](../../../sql/migrations/20261111_customer_user_owner.sql) | `actor_user_id` 取可信 Auth 主体，`broker_id` 取受信经纪人映射；`owner_customer_id` 引用客户域 `OWNER` 档案。发布管理员权限和部门范围用 Auth 事实核验。 |
 | Listing 房源及上架 | `listing_info.id, broker_id, owner_user_id, owner_customer_id, title, address, community_name, district_code, layout, area, floor_level, decoration, school_zone, traffic, total_price, asking_price_yuan, status, ocr_status, verification_status, verification_source, verification_remark, version, deleted`。主表还有历史 `owner_name, certificate_no, property_certificate_url, contract_url` 字段。关联 `listing_asset.listing_id, asset_type, storage_key, visibility, status` 和 `listing_private_info.listing_id, certificate_no_ciphertext, certificate_key_id`。 [房源表](../../../sql/migrations/20261013_mysql_init_bootstrap.sql#L71) · [扩展列和子表](../../../sql/migrations/20261105_listing_internal_business.sql#L5) · [房源负责人](../../../sql/migrations/20261111_listing_user_owner.sql#L4) | 上架申请记录包含 `application_id, application_type, listing_id, listing_version, submitted_by_user_id, submitted_at, status`。审核决定关联 `application_id` 和送审版本，并记录 `reviewer_user_id, decision, reviewed_at, return_reason`。上架流水引用本次申请及通过决定，生效后业务状态转入 `ON_SALE`。 |
 | Listing 价格、状态及写入回执 | `listing_price_record.listing_id, old_price_yuan, new_price_yuan, reason, operator_user_id, request_id, created_at`；`listing_status_record.listing_id, from_status, to_status, action, reason, operator_user_id, request_id, created_at`；`listing_command_receipt.actor_user_id, operation, request_id, request_hash, listing_id, status`。 [房源流水与回执](../../../sql/migrations/20261105_listing_internal_business.sql#L126) | 复用现有流水和操作归属。对外来源快照携带 `listingRef`、`revision`、`contentHash`、价格单位、挂牌状态及观察时间，供 Supervisor 交给营销确认流程。 |
 | Supervisor 任务暂停、待办与续接 | `agent_orchestration_run.run_id, user_id, request_json`；`agent_tool_invocation.run_id, call_id, capability_id, arguments_hash, status, result_json, remote_association_json`；`agent_workflow_checkpoint.task_id, session_id, trace_id, workflow_status, pending_approval_id, snapshot_json, checkpoint_version`；`agent_workflow_approval_claim.approval_id, task_id, approval_version, decision_status, result_json`。 [编排日志](../../../sql/migrations/20261004_supervisor_orchestration.sql#L3) · [暂停点与审批回执](../../../sql/migrations/20261013_mysql_init_bootstrap.sql#L761) | 待办关联 `runId`、原 A2A Agent 和子任务、`actionId`、动作与契约版本、业务对象和版本、办理人或授权范围、展示快照引用。续接记录携带决定标识与实际操作者；重复提交核对动作和内容摘要后复用结果。 |
 | Marketing 图片生成与选用 | 草稿中的 URL 或封面字段不能区分生成来源与草稿选用。 | 批次记录生成时的房源引用、可空的发起方案/草稿/修订；项记录图片 UUID、版本、尝试序号及结果。方案选用关系记目标草稿、稳定 `imageUuid`、选用时所见版本、选用人及时间；审核和发布快照另存确切版本及对应 AI 示意标识，不随当前发布版变化。 |
 | Marketing 作品、共享与衍生来源 | 不从方案、URL 或图片相似度推断作品归属。 | 作品记 UUID、原作者和现管理人，区分编辑草稿与当前发布版本；库共享关联作品和范围。申请记申请 ID、直接源 UUID、申请人、用途、重提所引用的原拒绝决定；决定另记审批人、结果、理由和时间。衍生许可记 ID/版本、受授人、作品及范围，不设到期字段；显式撤回另记事件、管理人及时间。每个衍生版本关联直接父 UUID/版本和各级实际依赖的许可 ID/版本，同一许可可被多件引用；重新获准追加授权关联，不覆盖旧链。源作者视图仅从站内发布记录取五项成品信息，不以草稿表生成列表或计数。 |
-| Marketing 用权、处置与责任交接 | 发布尝试可定位计划和渠道目标，不单凭回执推断图像权限或处置结果。 | 用权依赖关联授权、方案及版本、图片 UUID/版本、用途和渠道；处置项另关联发布尝试、目标、撤权生效时间、原截止时间、结果及依据。创建人、尝试的实际发布人、开放事项现负责人分开存，每次交接与处理留实际操作者及时间。 |
+| Marketing 用权、处置与责任交接 | 发布尝试可定位计划和渠道目标，不单凭回执推断图像权限或处置结果。 | 发布许可关联受授用户、作品 UUID、渠道和可选期限；申请保存全部许可的核验时证据与实际稿图版本，处置项关联发布尝试、目标、失权时点及站内撤回/站外通知结果。用途仅解释，不沿用旧三天截止。创建人、尝试的实际发布人、开放事项现负责人分开存，每次交接与处理留实际操作者及时间。 |
 | Marketing 草稿版本与人工内容审核 | `marketing_content.id, listing_id, owner_user_id, title, copywriting, asset_urls, cover_image_url, video_url, version_no, audit_status, status`；`marketing_campaign_content_revision.id, content_id, revision_no, content_hash, snapshot_json, data_mode, created_at`。 [草稿表](../../../sql/migrations/20261013_mysql_init_bootstrap.sql#L235) · [内容负责人](../../../sql/migrations/20261111_marketing_user_owner.sql#L4) · [内容修订表](../../../sql/migrations/20261026_marketing_campaign_lifecycle.sql#L2) | 保存草稿修订与素材摘要、原稿中的房源引用和来源版本。审核决策绑定该修订、审核人、时间、退回意见，并关联 Supervisor 决定。调价审计包含提醒编号、展示的新旧价格与单位、当前来源版本、用户选择和最终保留的草稿版本。 |
 | Marketing 发布计划与目标账号 | `marketing_campaign_plan.plan_id, owner_user_id, content_id, content_revision, content_hash, asset_hash, targets_hash, snapshot_hash, plan_version, status, content_snapshot_json, assets_snapshot_json`；`marketing_campaign_plan_target.plan_id, target_index, platform, account_id, account_revision, external_account_ref, arguments_hash`；`marketing_campaign_account.id, platform, external_account_ref, permission_code, revision_no, active`。 [账号、计划及目标](../../../sql/migrations/20261026_marketing_campaign_lifecycle.sql#L35) | 计划绑定已通过的草稿审核记录。平台用户的发布确认绑定 `plan_id`、`plan_version`、`snapshot_hash`、目标账号、本次确认人和时间；部门归属绑定共享渠道账号。会话凭据由渠道适配维护。 |
 | Marketing 执行、回执与人工重发 | `marketing_campaign_publish_request.plan_id, owner_user_id, request_id, body_hash, receipt_id`；`marketing_campaign_publish_receipt.receipt_id, plan_id, request_id, status, data_mode`；`marketing_campaign_publish_attempt.attempt_id, receipt_id, plan_id, target_index, account_id, status, external_publish_id, message, attempt_version`；`marketing_campaign_outbox.event_id, attempt_id, state`；`marketing_campaign_event.event_id, attempt_id, event_type, payload_json, created_at`。 [发布流水](../../../sql/migrations/20261026_marketing_campaign_lifecycle.sql#L90) | 本次执行与确认记录关联；重发增加原尝试引用和人工复核记录。现有请求表 `UNIQUE(plan_id)` 需要演进为可保留多次受确认发布请求的存储关系，继续对单次点击执行幂等。 |
@@ -284,6 +254,6 @@ sequenceDiagram
 | 甲 v2 保存、确认发布、重放通知 | 保存时仍用 v1；作者确认发布 v2 后，作者和共享范围内有权者均使用 v2，私图仍私有。未发方案不得用 v1 旧批准确认；重放不增加修订或渠道调用。 |
 | 同方案目标 A 已发、B 待发、C 超时 | A 仅通知，不改已发快照和帖子；B 就新图修订重审、确认后单独发。C 核实前不重发，按结果走已发或未发分支；旧房源事实不被改写。 |
 | 同作者编辑、获准用户站内另作两件、下载加工再上传 | 原作编辑同 UUID；两件衍生作品各用新 UUID、归创作者，记录实际源版本及同一有效许可，不扣次。只发布一件时源作者只见该成品，不知另一草稿是否存在；站外加工不追踪或推定来源。 |
-| 仅撤库共享，撤前已选的方案尚未发布 | 新方案不能从库选；原方案按当前发布版逐目标核验独立发布权，用途、渠道、版本均覆盖则可继续，否则换图；不跳过跟版、重审和计划确认。 |
-| 撤库共享、独立发布许可随后失效 | 已发布者先收通知，持证期间继续展示，不启动处置。只从实际发布权失效起计三天。 |
+| 仅撤库共享，撤前已选的方案尚未发布 | 新方案不能从库选；原方案发起申请时按用户、作品、渠道核验独立发布权，授权覆盖后续版本、用途不判定；不通过回草稿；不跳过跟版、重审和计划确认。 |
+| 撤库共享、独立发布许可随后失效 | 已发布者先收通知，持证期间继续展示，不启动处置。实际发布权失效后站内直接撤回，站外通知完成即办结。 |
 | 全库中仅剩一张从未使用、从未共享的私图 | 漏交不能办结；同一人接收私图管理责任和全部未结业务，不改来源、作者、权利和原范围，不得借交接进入原账号或私人会话。 |

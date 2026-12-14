@@ -267,6 +267,86 @@
           "additionalProperties": false
         }
       ]
+    },
+    "PlannedV2RelistCheckInput": {
+      "description": "规划 v2，未注册为动作。新老房源统一按当前要求准备新申请，不接收客户端伪造的历史相同声明。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "listingRef",
+        "expectedRevision"
+      ],
+      "properties": {
+        "listingRef": {
+          "$ref": "#/$defs/ListingRef"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "PlannedV2RelistCheckResult": {
+      "description": "规划 v2，未注册为动作。历史不可比不是阻断理由；READY_FOR_NEW_REVIEW 只表示当前资料完整，可提交正常新申请，绝非上架或审核通过。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "listingRef",
+        "currentRevision",
+        "historyComparison",
+        "state",
+        "missingCurrentFields"
+      ],
+      "properties": {
+        "listingRef": {
+          "$ref": "#/$defs/ListingRef"
+        },
+        "currentRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "historyComparison": {
+          "enum": [
+            "AVAILABLE",
+            "UNAVAILABLE"
+          ]
+        },
+        "state": {
+          "enum": [
+            "READY_FOR_NEW_REVIEW",
+            "MISSING_CURRENT_MATERIALS"
+          ]
+        },
+        "missingCurrentFields": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "state": {
+            "const": "READY_FOR_NEW_REVIEW"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "missingCurrentFields": {
+            "maxItems": 0
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "missingCurrentFields": {
+            "minItems": 1
+          }
+        }
+      }
     }
   }
 }

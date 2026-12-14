@@ -1,235 +1,1105 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:bkanent:domain:commission-facts:1.0",
-  "title": "佣金费用快照与逐笔确认事实草案",
-  "description": "共用 A2A 信封内可复用的领域数据定义，不定义新的信封或动作。费用快照按用户提供图片配置广州买方和卖方各 1.5% 的默认值，不声明当前市场统一或法定费率。default 仅为注释，不自动填充请求。身份授权、人工决定、金额公式、侧别归属、原记录关联及去重均由服务端核验。",
+  "$id": "urn:bkanent:domain:commission-facts:2.0",
+  "title": "交易完成生成佣金与经纪人确认契约草案",
+  "description": "2026-12-12 问答修订，2026-12-14 整理；LR-452、KI-404。纯规划、尚未注册或启用。替代1.0逐笔到账草案；根oneOf只校验服务端输出，写入须选择独立命令定义。使用现有共同A2A信封，身份/归属/当前状态/版本/计算/余额和幂等均由服务端核验。",
   "oneOf": [
-    { "$ref": "#/$defs/CommissionTerms" },
-    { "$ref": "#/$defs/PendingRateAdjustment" },
-    { "$ref": "#/$defs/ConfirmedRateAdjustment" },
-    { "$ref": "#/$defs/SubmittedVoidRefundRequest" },
-    { "$ref": "#/$defs/PendingEntry" },
-    { "$ref": "#/$defs/AdminConfirmedEntry" }
+    {
+      "$ref": "#/$defs/CommissionTerms"
+    },
+    {
+      "$ref": "#/$defs/RateAdjustmentReceipt"
+    },
+    {
+      "$ref": "#/$defs/RateDecisionReceipt"
+    },
+    {
+      "$ref": "#/$defs/GeneratedCommission"
+    },
+    {
+      "$ref": "#/$defs/ConfirmedCommission"
+    },
+    {
+      "$ref": "#/$defs/CommissionIssueReceipt"
+    },
+    {
+      "$ref": "#/$defs/SubmittedVoidRefundRequest"
+    },
+    {
+      "$ref": "#/$defs/RefundDecisionReceipt"
+    },
+    {
+      "$ref": "#/$defs/PendingActualRefund"
+    },
+    {
+      "$ref": "#/$defs/ConfirmedActualRefund"
+    }
   ],
   "$defs": {
-    "Id": { "$ref": "urn:bkanent:agent:supervised-workflow:1.0#/$defs/Id" },
-    "UserId": { "$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/Id" },
-    "Version": { "type": "integer", "minimum": 1 },
+    "Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "\\S"
+    },
+    "UserId": {
+      "$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/Id"
+    },
+    "Version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "Month": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$"
+    },
+    "Hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "pattern": "\\S"
+    },
+    "FeeSide": {
+      "enum": [
+        "BUYER",
+        "SELLER"
+      ]
+    },
+    "RateBps": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000,
+      "description": "基点；150 为 1.5%，具体允许值按政策及经理审批核验。"
+    },
+    "AmountYuan": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^(?:0|[1-9][0-9]*)\\.[0-9]{2}$"
+    },
     "PositiveAmountYuan": {
       "type": "string",
       "maxLength": 32,
-      "pattern": "^(?:[1-9][0-9]*\\.[0-9]{2}|0\\.(?:0[1-9]|[1-9][0-9]))$",
-      "description": "CNY 元的精确正金额，固定两位小数；不是浮点数。单笔金额为绝对值，退款/更正的汇总效果按已发布业务规则处理，不能仅把正字符串解释为收入增加。"
-    },
-    "NonNegativeAmountYuan": {
-      "type": "string", "maxLength": 32,
-      "pattern": "^(?:0|[1-9][0-9]*)\\.[0-9]{2}$",
-      "description": "更正候选允许零金额；不是实际到账或退款的正向金额。调整效果由原笔类型和明确业务规则决定。"
-    },
-    "Timestamp": { "type": "string", "format": "date-time" },
-    "Hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-    "FeeSide": { "enum": ["BUYER", "SELLER"] },
-    "RateBps": {
-      "type": "integer", "minimum": 0, "maximum": 10000,
-      "description": "费率基点，100 基点为 1%，150 基点为 1.5%；不表示经纪人的收入分配比例。允许的实际收费仍由当前费用政策和业务确认核验。"
-    },
-    "PolicyRef": {
-      "type": "object", "additionalProperties": false,
-      "required": ["policyId", "version"],
-      "properties": {
-        "policyId": { "$ref": "#/$defs/Id" },
-        "version": { "$ref": "#/$defs/Version" }
-      }
+      "pattern": "^(?:[1-9][0-9]*\\.[0-9]{2}|0\\.(?:0[1-9]|[1-9][0-9]))$"
     },
     "CommissionTerms": {
-      "type": "object", "additionalProperties": false,
-      "description": "服务端保存的成交费用及负责经纪人快照。两侧按各自实际到账归属；同一经纪人可以同时承担买卖两侧，不强制两个用户不同。费率默认值不能代替已保存的实际快照，也不能用于推造实收。",
-      "required": ["kind", "dealId", "version", "policyRef", "cityRef", "capturedAt", "baseDealAmountYuan", "currency", "unit", "buyerRateBps", "sellerRateBps", "buyerBrokerUserId", "sellerBrokerUserId", "buyerStoreId", "sellerStoreId"],
-      "properties": {
-        "kind": { "const": "COMMISSION_TERMS" },
-        "dealId": { "$ref": "#/$defs/Id" },
-        "version": { "$ref": "#/$defs/Version" },
-        "policyRef": { "$ref": "#/$defs/PolicyRef" },
-        "cityRef": { "$ref": "#/$defs/Id" },
-        "capturedAt": { "$ref": "#/$defs/Timestamp" },
-        "baseDealAmountYuan": { "$ref": "#/$defs/PositiveAmountYuan" },
-        "currency": { "const": "CNY" },
-        "unit": { "const": "YUAN" },
-        "buyerRateBps": { "$ref": "#/$defs/RateBps", "default": 150 },
-        "sellerRateBps": { "$ref": "#/$defs/RateBps", "default": 150 },
-        "buyerBrokerUserId": { "$ref": "#/$defs/UserId" },
-        "sellerBrokerUserId": { "$ref": "#/$defs/UserId" },
-        "buyerStoreId": { "$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/Id" },
-        "sellerStoreId": { "$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/Id" }
-      }
-    },
-    "Reason": { "type": "string", "minLength": 1, "pattern": "\\S" },
-    "RateAdjustmentFields": {
       "type": "object",
-      "required": ["dealId", "expectedTermsVersion", "feeSide", "proposedRateBps", "reason"],
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "dealId",
+        "version",
+        "policyId",
+        "policyVersion",
+        "baseDealAmountYuan",
+        "currency",
+        "unit",
+        "buyerRateBps",
+        "sellerRateBps",
+        "buyerBrokerUserId",
+        "sellerBrokerUserId",
+        "buyerStoreId",
+        "sellerStoreId",
+        "state",
+        "capturedAt",
+        "lockedAt"
+      ],
       "properties": {
-        "dealId": { "$ref": "#/$defs/Id" },
-        "expectedTermsVersion": { "$ref": "#/$defs/Version" },
-        "feeSide": { "$ref": "#/$defs/FeeSide" },
-        "proposedRateBps": { "$ref": "#/$defs/RateBps" },
-        "reason": { "$ref": "#/$defs/Reason" }
-      }
+        "kind": {
+          "const": "COMMISSION_TERMS"
+        },
+        "dealId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        },
+        "policyId": {
+          "$ref": "#/$defs/Id"
+        },
+        "policyVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "baseDealAmountYuan": {
+          "$ref": "#/$defs/PositiveAmountYuan"
+        },
+        "currency": {
+          "const": "CNY"
+        },
+        "unit": {
+          "const": "YUAN"
+        },
+        "buyerRateBps": {
+          "$ref": "#/$defs/RateBps",
+          "default": 150
+        },
+        "sellerRateBps": {
+          "$ref": "#/$defs/RateBps",
+          "default": 150
+        },
+        "buyerBrokerUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "sellerBrokerUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "buyerStoreId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sellerStoreId": {
+          "$ref": "#/$defs/Id"
+        },
+        "state": {
+          "enum": [
+            "PRE_SIGNING",
+            "LOCKED_AT_SIGNING"
+          ]
+        },
+        "capturedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "lockedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "服务端费用快照。正式发起签约冻结，此后费率不再调整；并非到账事实。",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "LOCKED_AT_SIGNING"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "properties": {
+              "lockedAt": {
+                "$ref": "#/$defs/Timestamp"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "lockedAt": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
     },
     "RateAdjustmentInput": {
-      "allOf": [{ "$ref": "#/$defs/RateAdjustmentFields" }],
-      "type": "object", "unevaluatedProperties": false,
-      "description": "经纪人提报单宗单侧费率；提报人来自可信上下文，不能用此输入修改全局默认。"
-    },
-    "RateAdjustmentData": {
-      "allOf": [{ "$ref": "#/$defs/RateAdjustmentFields" }],
       "type": "object",
-      "required": ["adjustmentId", "version", "proposedByUserId", "proposedAt"],
+      "additionalProperties": false,
+      "required": [
+        "dealId",
+        "expectedTermsVersion",
+        "feeSide",
+        "proposedRateBps",
+        "reason"
+      ],
       "properties": {
-        "adjustmentId": { "$ref": "#/$defs/Id" },
-        "version": { "$ref": "#/$defs/Version" },
-        "proposedByUserId": { "$ref": "#/$defs/UserId" },
-        "proposedAt": { "$ref": "#/$defs/Timestamp" }
+        "dealId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedTermsVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "proposedRateBps": {
+          "$ref": "#/$defs/RateBps"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        }
+      },
+      "description": "仅签约发起前按侧申请。每次上下调均审批，不接收操作者、审批结果或冻结时间。"
+    },
+    "RateAdjustmentReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "adjustmentId",
+        "version",
+        "dealId",
+        "expectedTermsVersion",
+        "feeSide",
+        "proposedRateBps",
+        "reason",
+        "proposedByUserId",
+        "proposedAt",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "const": "RATE_ADJUSTMENT_SUBMITTED"
+        },
+        "adjustmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        },
+        "dealId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedTermsVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "proposedRateBps": {
+          "$ref": "#/$defs/RateBps"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        },
+        "proposedByUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "proposedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "status": {
+          "const": "PENDING_STORE_MANAGER"
+        }
       }
     },
-    "PendingRateAdjustment": {
-      "allOf": [{ "$ref": "#/$defs/RateAdjustmentData" }],
-      "type": "object", "unevaluatedProperties": false,
-      "required": ["kind"],
-      "properties": { "kind": { "const": "RATE_ADJUSTMENT_PENDING" } }
-    },
-    "ConfirmedRateAdjustment": {
-      "allOf": [{ "$ref": "#/$defs/RateAdjustmentData" }],
-      "type": "object", "unevaluatedProperties": false,
-      "required": ["kind", "confirmationId", "reviewedVersion", "confirmedByUserId", "confirmedAt", "appliedTermsVersion"],
-      "properties": {
-        "kind": { "const": "RATE_ADJUSTMENT_CONFIRMED" },
-        "confirmationId": { "$ref": "#/$defs/Id" },
-        "reviewedVersion": { "$ref": "#/$defs/Version" },
-        "confirmedByUserId": { "$ref": "#/$defs/UserId" },
-        "confirmedAt": { "$ref": "#/$defs/Timestamp" },
-        "appliedTermsVersion": { "$ref": "#/$defs/Version" }
-      },
-      "description": "服务端确认回执，appliedTermsVersion 引用同宗成交的新费用快照；不是到账或退款事实。"
-    },
-    "VoidRefundRequestFields": {
+    "RateDecisionInput": {
       "type": "object",
-      "required": ["dealId", "feeSide", "originalEntryId", "reason"],
+      "additionalProperties": false,
+      "required": [
+        "adjustmentId",
+        "expectedVersion",
+        "expectedTermsVersion",
+        "decision"
+      ],
       "properties": {
-        "dealId": { "$ref": "#/$defs/Id" },
-        "feeSide": { "$ref": "#/$defs/FeeSide" },
-        "originalEntryId": { "$ref": "#/$defs/Id" },
-        "reason": { "$ref": "#/$defs/Reason" }
-      }
-    },
-    "VoidRefundRequestInput": {
-      "allOf": [{ "$ref": "#/$defs/VoidRefundRequestFields" }],
-      "type": "object", "unevaluatedProperties": false,
-      "description": "作废后例外退款申请；不接收实际退款发生字段或确认结果。申请角色及审批路径尚待确定。"
-    },
-    "SubmittedVoidRefundRequest": {
-      "allOf": [{ "$ref": "#/$defs/VoidRefundRequestFields" }],
-      "type": "object", "unevaluatedProperties": false,
-      "required": ["kind", "refundRequestId", "version", "requestedByUserId", "requestedAt"],
-      "properties": {
-        "kind": { "const": "VOID_REFUND_REQUEST_SUBMITTED" },
-        "refundRequestId": { "$ref": "#/$defs/Id" },
-        "version": { "$ref": "#/$defs/Version" },
-        "requestedByUserId": { "$ref": "#/$defs/UserId" },
-        "requestedAt": { "$ref": "#/$defs/Timestamp" }
-      },
-      "description": "服务端受理回执，不表示退款批准、完成或冲减业绩。"
-    },
-    "EntryFields": {
-      "type": "object",
-      "required": ["dealId", "termsVersion", "feeSide", "entryType", "amountYuan", "currency", "unit", "occurredAt"],
-      "properties": {
-        "dealId": { "$ref": "#/$defs/Id" },
-        "termsVersion": { "$ref": "#/$defs/Version" },
-        "feeSide": { "$ref": "#/$defs/FeeSide" },
-        "entryType": { "enum": ["RECEIPT", "REFUND", "CORRECTION"] },
-        "amountYuan": { "$ref": "#/$defs/NonNegativeAmountYuan" },
-        "currency": { "const": "CNY" },
-        "unit": { "const": "YUAN" },
-        "occurredAt": { "$ref": "#/$defs/Timestamp" },
-        "originalEntryId": { "$ref": "#/$defs/Id" },
-        "voidRefundRequestId": { "$ref": "#/$defs/Id" },
-        "evidenceRef": { "$ref": "#/$defs/Id" }
+        "adjustmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "expectedTermsVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "decision": {
+          "enum": [
+            "APPROVE",
+            "REJECT"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        }
       },
       "allOf": [
         {
-          "if": { "required": ["voidRefundRequestId"] },
-          "then": { "properties": { "entryType": { "const": "REFUND" } } }
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "REJECT"
+              }
+            },
+            "required": [
+              "decision"
+            ]
+          },
+          "then": {
+            "required": [
+              "reason"
+            ]
+          }
+        }
+      ]
+    },
+    "RateDecisionReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "decisionId",
+        "adjustmentId",
+        "reviewedVersion",
+        "dealId",
+        "feeSide",
+        "decision",
+        "resultingTermsVersion",
+        "decidedByUserId",
+        "decidedAt"
+      ],
+      "properties": {
+        "kind": {
+          "const": "RATE_ADJUSTMENT_DECIDED"
         },
-        {
-          "if": { "properties": { "entryType": { "enum": ["REFUND", "CORRECTION"] } }, "required": ["entryType"] },
-          "then": { "required": ["originalEntryId"] }
+        "decisionId": {
+          "$ref": "#/$defs/Id"
         },
+        "adjustmentId": {
+          "$ref": "#/$defs/Id"
+        },
+        "reviewedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "dealId": {
+          "$ref": "#/$defs/Id"
+        },
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "decision": {
+          "enum": [
+            "APPROVE",
+            "REJECT"
+          ]
+        },
+        "resultingTermsVersion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Version"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decidedByUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "decidedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        }
+      },
+      "allOf": [
         {
-          "if": { "properties": { "entryType": { "enum": ["RECEIPT", "REFUND"] } }, "required": ["entryType"] },
-          "then": { "properties": { "amountYuan": { "$ref": "#/$defs/PositiveAmountYuan" } } }
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "APPROVE"
+              }
+            },
+            "required": [
+              "decision"
+            ]
+          },
+          "then": {
+            "properties": {
+              "resultingTermsVersion": {
+                "$ref": "#/$defs/Version"
+              }
+            }
+          },
+          "else": {
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "resultingTermsVersion": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CommissionData": {
+      "type": "object",
+      "required": [
+        "commissionId",
+        "version",
+        "dealId",
+        "termsVersion",
+        "feeSide",
+        "completionRef",
+        "completionVersion",
+        "completedAt",
+        "performanceMonth",
+        "amountYuan",
+        "currency",
+        "unit",
+        "rateBps",
+        "baseDealAmountYuan",
+        "attributedBrokerUserId",
+        "attributedStoreId",
+        "generatedAt",
+        "commissionDataHash"
+      ],
+      "properties": {
+        "commissionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        },
+        "dealId": {
+          "$ref": "#/$defs/Id"
+        },
+        "termsVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "completionRef": {
+          "$ref": "#/$defs/Id"
+        },
+        "completionVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "completedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "performanceMonth": {
+          "$ref": "#/$defs/Month"
+        },
+        "amountYuan": {
+          "$ref": "#/$defs/AmountYuan"
+        },
+        "currency": {
+          "const": "CNY"
+        },
+        "unit": {
+          "const": "YUAN"
+        },
+        "rateBps": {
+          "$ref": "#/$defs/RateBps"
+        },
+        "baseDealAmountYuan": {
+          "$ref": "#/$defs/PositiveAmountYuan"
+        },
+        "attributedBrokerUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "attributedStoreId": {
+          "$ref": "#/$defs/Id"
+        },
+        "generatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "commissionDataHash": {
+          "$ref": "#/$defs/Hash"
+        }
+      },
+      "description": "系统完成后按交易/侧别唯一生成。金额、完成月及归属由服务端计算，不允许客户端手填收入。"
+    },
+    "GeneratedCommission": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/CommissionData"
         }
       ],
-      "description": "逐笔到账/退款/更正事实的共用业务字段。originalEntryId 必须由服务端验证为同一成交、同侧的有效关联，不能自引用；更正的替代或冲正含义及汇总规则仍需在执行契约中明确。"
-    },
-    "EntryRegistrationInput": {
-      "allOf": [{ "$ref": "#/$defs/EntryFields" }],
-      "type": "object", "unevaluatedProperties": false,
-      "description": "登记写入仅接受本定义，禁止把包含已确认输出的根 oneOf 用作写入口。操作者、笔号、记录时间和初始版本由服务端生成，操作去重沿用共同信封。"
-    },
-    "EntryData": {
-      "allOf": [{ "$ref": "#/$defs/EntryFields" }],
       "type": "object",
-      "required": ["entryId", "version", "recordedAt", "recordedByUserId"],
+      "unevaluatedProperties": false,
+      "required": [
+        "kind",
+        "status"
+      ],
       "properties": {
-        "entryId": { "$ref": "#/$defs/Id" },
-        "version": { "$ref": "#/$defs/Version" },
-        "recordedAt": { "$ref": "#/$defs/Timestamp" },
-        "recordedByUserId": { "$ref": "#/$defs/UserId" }
+        "kind": {
+          "const": "COMMISSION_GENERATED"
+        },
+        "status": {
+          "const": "PENDING_BROKER_CONFIRMATION"
+        }
       }
     },
-    "PendingEntry": {
-      "allOf": [{ "$ref": "#/$defs/EntryData" }],
-      "type": "object", "unevaluatedProperties": false,
-      "required": ["kind", "status"],
+    "CommissionConfirmationInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commissionId",
+        "expectedVersion",
+        "commissionDataHash",
+        "confirmDecision"
+      ],
       "properties": {
-        "kind": { "const": "COMMISSION_ENTRY_PENDING" },
-        "status": { "const": "PENDING_CONFIRMATION" }
+        "commissionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "commissionDataHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "confirmDecision": {
+          "const": true
+        }
       },
-      "description": "经纪人登记后的待管理员确认事实。该结构不能携带确认人或伪造确认结果，尚不计入已生效实收。登记主体和权限从可信上下文取得。"
+      "description": "对应侧经纪人明确确认；不接受客户端金额、确认人或业绩月份。"
     },
-    "AdminConfirmedEntry": {
-      "allOf": [{ "$ref": "#/$defs/EntryData" }],
-      "type": "object", "unevaluatedProperties": false,
-      "required": ["kind", "status", "confirmationSource", "confirmationId", "reviewedVersion", "entryDataHash", "confirmedByUserId", "confirmedAt", "attributedBrokerUserId"],
+    "CommissionIssueInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commissionId",
+        "expectedVersion",
+        "commissionDataHash",
+        "reason"
+      ],
       "properties": {
-        "kind": { "const": "COMMISSION_ENTRY_CONFIRMED" },
-        "status": { "const": "CONFIRMED" },
-        "confirmationSource": { "const": "ADMIN" },
-        "confirmationId": { "$ref": "#/$defs/Id" },
-        "reviewedVersion": { "$ref": "#/$defs/Version" },
-        "entryDataHash": { "$ref": "#/$defs/Hash" },
-        "confirmedByUserId": { "$ref": "#/$defs/UserId" },
-        "confirmedAt": { "$ref": "#/$defs/Timestamp" },
-        "attributedBrokerUserId": { "$ref": "#/$defs/UserId" }
+        "commissionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "commissionDataHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        }
       },
-      "description": "仅用于服务端输出。确认人来自已验证的管理员决定，归属人按费用快照及 feeSide 解析，不能用确认人或录入人代替；不能仅凭载荷声称 CONFIRMED 就入账。外部财务确认暂不属于本版本的生效记录分支。"
+      "description": "保持未确认，由经理核查原事实，不通过异议改变签约后费率。"
+    },
+    "ConfirmedCommission": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/CommissionData"
+        }
+      ],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": [
+        "kind",
+        "status",
+        "confirmationId",
+        "confirmedByUserId",
+        "confirmedAt"
+      ],
+      "properties": {
+        "kind": {
+          "const": "COMMISSION_CONFIRMED"
+        },
+        "status": {
+          "const": "CONFIRMED"
+        },
+        "confirmationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "confirmedByUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "confirmedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "description": "仅服务端输出；确认人须为对应侧当前获准负责经纪人，归交易完成月，不证明银行到账。"
+    },
+    "CommissionIssueReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "issueId",
+        "commissionId",
+        "reviewedVersion",
+        "reason",
+        "reportedByUserId",
+        "reportedAt",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "const": "COMMISSION_ISSUE_RECORDED"
+        },
+        "issueId": {
+          "$ref": "#/$defs/Id"
+        },
+        "commissionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "reviewedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        },
+        "reportedByUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "reportedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "status": {
+          "const": "PENDING_REVIEW"
+        }
+      }
+    },
+    "VoidRefundRequestInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dealId",
+        "commissionId",
+        "expectedCommissionVersion",
+        "feeSide",
+        "requestedAmountYuan",
+        "reason"
+      ],
+      "properties": {
+        "dealId": {
+          "$ref": "#/$defs/Id"
+        },
+        "commissionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedCommissionVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "requestedAmountYuan": {
+          "$ref": "#/$defs/PositiveAmountYuan"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        }
+      },
+      "description": "对应侧经纪人申请例外退款，关联原已确认佣金；本申请不代表审批、实退或业绩扣减。"
+    },
+    "SubmittedVoidRefundRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "refundRequestId",
+        "version",
+        "dealId",
+        "commissionId",
+        "feeSide",
+        "requestedAmountYuan",
+        "reason",
+        "requestedByUserId",
+        "requestedAt",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "const": "VOID_REFUND_REQUEST_SUBMITTED"
+        },
+        "refundRequestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        },
+        "dealId": {
+          "$ref": "#/$defs/Id"
+        },
+        "commissionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "requestedAmountYuan": {
+          "$ref": "#/$defs/PositiveAmountYuan"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        },
+        "requestedByUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "requestedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "status": {
+          "const": "PENDING_STORE_MANAGER"
+        }
+      }
+    },
+    "RefundDecisionInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "refundRequestId",
+        "expectedVersion",
+        "decision"
+      ],
+      "properties": {
+        "refundRequestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "decision": {
+          "enum": [
+            "APPROVE",
+            "REJECT"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "REJECT"
+              }
+            },
+            "required": [
+              "decision"
+            ]
+          },
+          "then": {
+            "required": [
+              "reason"
+            ]
+          }
+        }
+      ]
+    },
+    "RefundDecisionReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "decisionId",
+        "refundRequestId",
+        "reviewedVersion",
+        "decision",
+        "decidedByUserId",
+        "decidedAt"
+      ],
+      "properties": {
+        "kind": {
+          "const": "VOID_REFUND_REQUEST_DECIDED"
+        },
+        "decisionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "refundRequestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "reviewedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "decision": {
+          "enum": [
+            "APPROVE",
+            "REJECT"
+          ]
+        },
+        "decidedByUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "decidedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "REJECT"
+              }
+            },
+            "required": [
+              "decision"
+            ]
+          },
+          "then": {
+            "required": [
+              "reason"
+            ]
+          }
+        }
+      ]
+    },
+    "ActualRefundRegistrationInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "refundRequestId",
+        "refundApprovalId",
+        "commissionId",
+        "expectedCommissionVersion",
+        "amountYuan",
+        "refundedAt",
+        "evidenceRef"
+      ],
+      "properties": {
+        "refundRequestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "refundApprovalId": {
+          "$ref": "#/$defs/Id"
+        },
+        "commissionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedCommissionVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "amountYuan": {
+          "$ref": "#/$defs/PositiveAmountYuan"
+        },
+        "refundedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "evidenceRef": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "description": "只登记已实际退回的一笔金额；经理确认后才生效。不得用于逐笔收款、费率修改或自行确认。"
+    },
+    "ActualRefundData": {
+      "type": "object",
+      "required": [
+        "refundId",
+        "version",
+        "refundRequestId",
+        "refundApprovalId",
+        "dealId",
+        "commissionId",
+        "feeSide",
+        "amountYuan",
+        "refundedAt",
+        "registeredAt",
+        "registeredByUserId",
+        "evidenceRef",
+        "refundDataHash",
+        "performanceMonth"
+      ],
+      "properties": {
+        "refundId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        },
+        "refundRequestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "refundApprovalId": {
+          "$ref": "#/$defs/Id"
+        },
+        "dealId": {
+          "$ref": "#/$defs/Id"
+        },
+        "commissionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "amountYuan": {
+          "$ref": "#/$defs/PositiveAmountYuan"
+        },
+        "refundedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "registeredAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "registeredByUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "evidenceRef": {
+          "$ref": "#/$defs/Id"
+        },
+        "refundDataHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "performanceMonth": {
+          "$ref": "#/$defs/Month"
+        }
+      },
+      "description": "实退事实与登记时间分离，业绩月份解析自原佣金完成月，不是实退月。"
+    },
+    "PendingActualRefund": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/ActualRefundData"
+        }
+      ],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": [
+        "kind",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "const": "ACTUAL_REFUND_REGISTERED"
+        },
+        "status": {
+          "const": "PENDING_STORE_MANAGER_CONFIRMATION"
+        }
+      }
+    },
+    "ActualRefundConfirmationInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "refundId",
+        "expectedVersion",
+        "refundDataHash",
+        "confirmDecision"
+      ],
+      "properties": {
+        "refundId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "refundDataHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "confirmDecision": {
+          "const": true
+        }
+      }
+    },
+    "ConfirmedActualRefund": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/ActualRefundData"
+        }
+      ],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": [
+        "kind",
+        "status",
+        "confirmationId",
+        "confirmedByUserId",
+        "confirmedAt"
+      ],
+      "properties": {
+        "kind": {
+          "const": "ACTUAL_REFUND_CONFIRMED"
+        },
+        "status": {
+          "const": "CONFIRMED"
+        },
+        "confirmationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "confirmedByUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "confirmedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "description": "同侧门店经理确认并在锁内核累计余额；生成原完成月刷新事件，不在实退月重复扣减。"
+    },
+    "PerformanceReportMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reportId",
+        "version",
+        "period",
+        "calculatedAt",
+        "ruleVersion",
+        "sourceWatermark",
+        "previousReportId"
+      ],
+      "properties": {
+        "reportId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        },
+        "period": {
+          "$ref": "#/$defs/Month"
+        },
+        "calculatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "ruleVersion": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceWatermark": {
+          "$ref": "#/$defs/Id"
+        },
+        "previousReportId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "所有业绩报告均保留统计时点和版本；刷新新增报告版本而不覆盖旧版。"
     },
     "ExternalFinanceConfirmationCandidate": {
-      "type": "object", "additionalProperties": false,
-      "required": ["kind", "sourceSystem", "sourceRecordKey", "sourceEventId", "entryId", "expectedEntryVersion", "entryDataHash", "decision", "sourceOccurredAt", "evidenceRef"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceSystem",
+        "sourceRecordKey",
+        "sourceEventId",
+        "commissionId",
+        "expectedVersion",
+        "sourceOccurredAt"
+      ],
       "properties": {
-        "kind": { "const": "EXTERNAL_FINANCE_CONFIRMATION" },
-        "sourceSystem": { "$ref": "#/$defs/Id" },
-        "sourceRecordKey": { "$ref": "#/$defs/Id" },
-        "sourceEventId": { "$ref": "#/$defs/Id" },
-        "entryId": { "$ref": "#/$defs/Id" },
-        "expectedEntryVersion": { "$ref": "#/$defs/Version" },
-        "entryDataHash": { "$ref": "#/$defs/Hash" },
-        "decision": { "const": "CONFIRM" },
-        "sourceOccurredAt": { "$ref": "#/$defs/Timestamp" },
-        "evidenceRef": { "$ref": "#/$defs/Id" }
+        "sourceSystem": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceRecordKey": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceEventId": {
+          "$ref": "#/$defs/Id"
+        },
+        "commissionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "sourceOccurredAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
       },
-      "description": "外部财务扩展预留定义，不在根 oneOf 中，因此当前事实入口拒绝此种载荷。将来启用必须先登记可信来源、签名/防重放、事件去重、精确待确认版本和内容哈希绑定，并与管理员确认共用单一业务结果。Schema 存在不表示接口开放。"
+      "description": "仅扩展预留，不在根输出或任何本期写入口分支；不得据此宣称已确认到账。"
     }
   }
 }
