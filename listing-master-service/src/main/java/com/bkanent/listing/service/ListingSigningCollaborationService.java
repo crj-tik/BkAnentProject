@@ -145,6 +145,42 @@ public class ListingSigningCollaborationService {
         }));
     }
 
+    public java.util.Optional<CurrentRegistration> readRegistration(long listingId, UUID id) {
+        if (listingId <= 0 || id == null) throw invalid();
+        var actor = actor();
+        requireRegistrationCheck(true);
+        // 仅沿本人卖方协作的消费关联查原单，不从当前主位反向推定签约号。
+        var rows = jdbc.query("""
+                SELECT r.signing_id,r.registration_revision,r.status,
+                    CASE WHEN h.hold_id IS NOT NULL THEN TRUE ELSE FALSE END AS primary_active
+                FROM listing_signing_collaboration c
+                JOIN listing_info l ON l.id=c.listing_id AND l.deleted=0
+                    AND l.owner_user_id=c.seller_user_id AND l.owner_customer_id=c.seller_profile_id
+                LEFT JOIN listing_signing_collaboration_registration x
+                    ON x.collaboration_id=c.collaboration_id AND x.collaboration_version=?
+                LEFT JOIN listing_signing_registration r ON r.signing_id=x.signing_id AND r.actor_user_id=c.seller_user_id
+                    AND r.registered_company_id=c.company_id
+                    AND EXISTS (SELECT 1 FROM listing_signing_draft d WHERE d.draft_id=r.draft_id
+                        AND d.listing_id=c.listing_id AND d.actor_user_id=c.seller_user_id
+                        AND d.broker_id=c.seller_broker_id AND d.seller_profile_id=c.seller_profile_id)
+                LEFT JOIN listing_signing_primary_hold h ON h.listing_id=c.listing_id
+                    AND h.signing_id=r.signing_id AND h.hold_id=r.initial_hold_id
+                WHERE c.collaboration_id=? AND c.listing_id=? AND c.company_id=?
+                    AND c.seller_user_id=? AND c.seller_broker_id=?
+                """, (r, n) -> new CurrentRegistration(id, listingId, r.getString(1), r.getLong(2),
+                r.getString(3), r.getBoolean(4)), INVITATION_VERSION, id.toString(), listingId,
+                actor.company(), actor.user(), actor.broker());
+        requireRegistrationCheck(true);
+        if (rows.size() != 1) throw denied();
+        var registration = rows.get(0);
+        if (registration.signingId() == null) return java.util.Optional.empty();
+        // 已解除的旧单可读真实取消状态；丢失主位却仍标为审批的矛盾数据不作为现行结果。
+        if (registration.registrationRevision() <= 0 || registration.status() == null
+                || !java.util.Set.of("PENDING_REVIEW", "CORRECTION_REQUIRED", "APPROVED", "CANCELLED").contains(registration.status())
+                || registration.primaryHoldActive() == "CANCELLED".equals(registration.status())) throw conflict();
+        return java.util.Optional.of(registration);
+    }
+
     public FormalReceipt register(long listingId, UUID id, RegistrationInput input) {
         if (listingId <= 0 || id == null || input == null || input.expectedCollaborationVersion() == null
                 || input.expectedCollaborationVersion() <= 0) throw invalid();
@@ -444,6 +480,9 @@ public class ListingSigningCollaborationService {
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
     private static AuthzException expired() { return new AuthzException(AuthzErrorCode.EXPIRED); }
+
+    public record CurrentRegistration(UUID collaborationId, long listingId, String signingId,
+                                      long registrationRevision, String status, boolean primaryHoldActive) {}
 
     public record Invite(Long buyerUserId, Long expectedListingVersion, String requestId) {}
     public record View(UUID collaborationId, long listingId, long listingVersion, long collaborationVersion,

@@ -67,6 +67,15 @@ public class ListingSigningCollaborationController {
                 service.recheckRegistration(id, collaborationId, expectedCollaborationVersion)));
     }
 
+    @GetMapping("/{collaborationId}/registration")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationService.CurrentRegistration>> readRegistration(
+            @PathVariable(name = "id") long id,
+            @PathVariable(name = "collaborationId") UUID collaborationId) {
+        return service.readRegistration(id, collaborationId)
+                .map(view -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(view)))
+                .orElseGet(() -> ResponseEntity.status(404).cacheControl(CacheControl.noStore()).build());
+    }
+
     @PostMapping("/{collaborationId}/registration")
     public ResponseEntity<ApiResponse<ListingSigningCollaborationService.FormalReceipt>> register(
             @PathVariable(name = "id") long id, @PathVariable(name = "collaborationId") UUID collaborationId,

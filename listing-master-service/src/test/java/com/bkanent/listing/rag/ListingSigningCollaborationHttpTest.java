@@ -456,6 +456,55 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     }
 
     @Test
+    void sellerReadsOwnExactRegistrationStateWithoutLegacyWriteOrFollowingNewPrimaryHold() throws Exception {
+        var path = readyToRegister(11, "read-formal");
+        var other = readyToRegister(11, "next-formal");
+        enableRegistrationProof();
+        http.perform(readFormal(path, 123, 41, 101, REGISTER)).andExpect(status().isNotFound());
+        var receipt = accepted(http.perform(register(path, 123, 41, 101, "registered", true, "310.60", REGISTER)).andReturn());
+        assertEquals("PENDING_REVIEW", receipt.path("originalStatus").asText());
+        var initial = accepted(http.perform(readFormal(path, 123, 41, 101, REGISTER))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertKeys(initial, "collaborationId", "listingId", "signingId", "registrationRevision", "status", "primaryHoldActive");
+        assertEquals(receipt.path("signingId"), initial.path("signingId"));
+        assertEquals("PENDING_REVIEW", initial.path("status").asText());
+        assertTrue(initial.path("primaryHoldActive").booleanValue());
+        http.perform(readFormal(path, 456, 42, 101, REGISTER)).andExpect(status().isForbidden());
+        http.perform(readFormal(path, 987, 43, 101, REGISTER)).andExpect(status().isForbidden());
+        http.perform(readFormal(path, 123, 41, 102, REGISTER)).andExpect(status().isForbidden());
+        http.perform(readFormal(path, 123, 41, 101, SigningRegistrationQualification.SELLER_OPERATIONS))
+                .andExpect(status().isForbidden());
+        http.perform(readFormal(other, 123, 41, 101, REGISTER)).andExpect(status().isNotFound());
+
+        String signing = receipt.path("signingId").asText();
+        // 造确切状态机持久事实，证明 GET 返回当前修订，而非原受理文案或邀请阶段。
+        jdbc.update("UPDATE listing_signing_registration SET status='CORRECTION_REQUIRED',registration_revision=2 WHERE signing_id=?", signing);
+        var returned = accepted(http.perform(readFormal(path, 123, 41, 101, REGISTER)).andExpect(status().isOk()).andReturn());
+        assertEquals(2, returned.path("registrationRevision").asInt());
+        assertEquals("CORRECTION_REQUIRED", returned.path("status").asText());
+        assertTrue(returned.path("primaryHoldActive").booleanValue());
+        jdbc.update("UPDATE listing_signing_registration SET status='CANCELLED',registration_revision=3 WHERE signing_id=?", signing);
+        jdbc.update("DELETE FROM listing_signing_primary_hold WHERE signing_id=?", signing);
+        var next = accepted(http.perform(register(other, 123, 41, 101, "replacement", true, "310.60", REGISTER)).andReturn());
+        var historic = accepted(http.perform(readFormal(path, 123, 41, 101, REGISTER)).andExpect(status().isOk()).andReturn());
+        assertEquals(signing, historic.path("signingId").asText());
+        assertNotEquals(next.path("signingId"), historic.path("signingId"));
+        assertEquals(3, historic.path("registrationRevision").asInt());
+        assertEquals("CANCELLED", historic.path("status").asText());
+        assertFalse(historic.path("primaryHoldActive").booleanValue());
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_signing_registration"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+        verify(pair, times(2)).checkRegistration(any());
+        verify(identity, times(2)).verifyRegistrationQualification(any(), any());
+        jdbc.update("UPDATE listing_info SET owner_user_id=999 WHERE id=11");
+        http.perform(readFormal(path, 123, 41, 101, REGISTER)).andExpect(status().isForbidden());
+    }
+
+    private MockHttpServletRequestBuilder readFormal(String path, long actor, long broker, long company, List<String> ops) {
+        return signedAs(new byte[0], ops, ids(broker, company), path, false, Long.toString(actor), HttpMethod.GET);
+    }
+
+    @Test
     void concurrentDifferentCollaborationsCanOnlyRegisterOnePrimaryHold() throws Exception {
         var first = readyToRegister(11, "first-race");
         var second = readyToRegister(11, "second-race");
