@@ -80,6 +80,14 @@ class GatewayAuthProbe {
                 seedSql(c, s, migrated, "INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES(50,'PILOT','测试公司','COMPANY',NULL),(81,'MKT','营销一部','DEPARTMENT',50),(82,'ADV','营销二部','DEPARTMENT',50)");
                 seedSql(c, s, migrated, "INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES(101,50,1),(102,81,1),(103,81,1),(104,82,1)");
                 seedSql(c, s, migrated, "INSERT INTO auth_user_business_identity VALUES(103,'BROKER',401)");
+                if (args.length == 5 && "site-loss".equals(args[4]) && !migrated) {
+                    // 同门店、同发布角色、同渠道分派，仍不能读取其他发布人的失权记录。
+                    seedSql(c, s, false, "INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) SELECT 105,'pilot-site-peer',password_hash,'合成同店经纪','BROKER',tenant_code,0 FROM user_account WHERE id=103");
+                    seedSql(c, s, false, "INSERT INTO auth_user_authorization_state(user_id,status) VALUES(105,'ACTIVE')");
+                    seedSql(c, s, false, "INSERT INTO auth_user_role(user_id,role_id) VALUES(105,13)");
+                    seedSql(c, s, false, "INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES(105,81,1)");
+                    seedSql(c, s, false, "INSERT INTO auth_user_business_identity VALUES(105,'BROKER',403)");
+                }
                 if (args.length >= 5 && Set.of("listing-source", "listing-source-case").contains(args[4])) {
                     // 只扩展本轮合成角色，不影响原营销授权探针。
                     seedSql(c, s, migrated, "INSERT INTO auth_user_business_identity VALUES(104,'BROKER',402)");

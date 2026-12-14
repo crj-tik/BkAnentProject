@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 umask 077
 mode="${1:-probe}"
-[[ $# -le 1 && ( "$mode" == "probe" || "$mode" == "--case-rights" || "$mode" == "--case-mq" ) ]] || exit 2
+[[ $# -le 1 && ( "$mode" == "probe" || "$mode" == "--case-rights" || "$mode" == "--case-mq" || "$mode" == "--site-loss" ) ]] || exit 2
 root="$PWD"
 w="$(mktemp -d)"
 trap 'for pid in ${gw:-} ${auth:-} ${sink:-} ${marketing:-} ${broker:-} ${ns:-}; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; rm -rf -- "$w"' EXIT
@@ -15,8 +15,23 @@ java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 # 不继承真实 Spring、Auth、Dubbo、代理或其他连接配置。
 java_local=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1 "$java_bin")
-authjar="$root/auth-service/target/auth-service-1.0.0-SNAPSHOT.jar"
-gwjar="$root/gateway/target/gateway-1.0.0-SNAPSHOT.jar"
+artifact_root="${BK_GATEWAY_REHEARSAL_ARTIFACT_ROOT:-$root}"
+authjar="$artifact_root/auth-service/target/auth-service-1.0.0-SNAPSHOT.jar"
+gwjar="$artifact_root/gateway/target/gateway-1.0.0-SNAPSHOT.jar"
+seed_mode=()
+marketing_wait=60
+auth_wait=60
+gateway_wait=70
+if [[ "$mode" == "--site-loss" ]]; then
+    [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]] || exit 64
+    [[ -f "${BK_SITE_FRONTEND_DIR:?提供已核对的前端目录}/src/api/publicationLoss.ts" ]]
+    java_local+=(-Xmx512m -XX:ActiveProcessorCount=3 -XX:+UseSerialGC)
+    seed_mode=(site-loss)
+    # 冷启动先等站内服务就绪，再启 Auth 和 Gateway；只调整演习等待，不改变任何凭据有效期。
+    marketing_wait=180
+    auth_wait=240
+    gateway_wait=180
+fi
 openssl rand -hex 25 > "$w/pass"
 for type in auth gateway; do
     openssl genpkey -algorithm ED25519 -out "$w/$type.pem"
@@ -26,7 +41,7 @@ done
 cp="$w/lib/BOOT-INF/lib/*"
 probe="$root/scripts/verification/GatewayAuthProbe.java"
 db="jdbc:h2:file:$w/auth;MODE=MySQL;DATABASE_TO_UPPER=false"
-"${java_local[@]}" -cp "$cp" "$probe" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" > "$logs/seed.log" 2>&1
+"${java_local[@]}" -cp "$cp" "$probe" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "${seed_mode[@]}" > "$logs/seed.log" 2>&1
 read -r authport gwport rpcport gwmeta marketingport marketingmeta < <(python3 - <<'PY'
 import socket
 ss=[socket.socket(socket.AF_INET6 if i in {2,3,5} else socket.AF_INET) for i in range(6)]
@@ -36,10 +51,16 @@ PY
 )
 if [[ "$mode" != "probe" ]]; then
     mkdir "$w/fixture"
-    "${MAVEN_BIN:-mvn}" -B -pl marketing-content-service -am \
-        -Dsurefire.failIfNoSpecifiedTests=false \
-        -Dtest=TradeMarketingDraftHttpTest#exportSyntheticCaseForPackagedGatewayAuthRehearsal \
-        -DpackagedCaseFixtureDir="$w/fixture" test > "$logs/fixture.log" 2>&1
+    if [[ "$mode" == "--site-loss" ]]; then
+        "${MAVEN_BIN:-mvn}" -B -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+            "-Dtest=PublicationOnSiteDisplayTest#signedLossDetailAndDueWorkerReconcileTheSameDisplayAndReceipt" \
+            -DpackagedSiteLossFixtureDir="$w/fixture" test > "$logs/fixture.log" 2>&1
+    else
+        "${MAVEN_BIN:-mvn}" -B -pl marketing-content-service -am \
+            -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dtest=TradeMarketingDraftHttpTest#exportSyntheticCaseForPackagedGatewayAuthRehearsal \
+            -DpackagedCaseFixtureDir="$w/fixture" test > "$logs/fixture.log" 2>&1
+    fi
     marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
     "${java_local[@]}" -cp "$cp" org.h2.tools.RunScript -url "$marketingdb" -user sa -script "$w/fixture/fixture.sql"
     printf '%s\n' '{}' > "$w/marketing.yml"
@@ -61,7 +82,7 @@ if [[ "$mode" != "probe" ]]; then
         args+=("-D$name=dubbo://[::1]:1/$name?check=false&lazy=true")
     done
     "${java_local[@]}" "${args[@]}" "-Dloader.path=${h2[0]}" \
-        -cp "$root/marketing-content-service/target/marketing-content-service-1.0.0-SNAPSHOT.jar" \
+        -cp "$artifact_root/marketing-content-service/target/marketing-content-service-1.0.0-SNAPSHOT.jar" \
         org.springframework.boot.loader.launch.PropertiesLauncher \
         --spring.config.location="file:$w/marketing.yml" --server.address=127.0.0.1 --server.port="$marketingport" \
         --spring.application.name=marketing-content-service --spring.datasource.url="$marketingdb" \
@@ -99,13 +120,16 @@ auth:
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
         audiences: [marketing-content-service, auth-service]
 YML
-"${java_local[@]}" -jar "$authjar" \
-  --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
-  --dubbo.protocol.port="$rpcport" --spring.datasource.url="$db" --spring.sql.init.mode=never \
-  --spring.config.additional-location="file:$w/auth.yml" > "$logs/auth.log" 2>&1 & auth=$!
+start_auth() {
+    "${java_local[@]}" -jar "$authjar" \
+      --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
+      --dubbo.protocol.port="$rpcport" --spring.datasource.url="$db" --spring.sql.init.mode=never \
+      --spring.config.additional-location="file:$w/auth.yml" > "$logs/auth.log" 2>&1 & auth=$!
+}
+if [[ "$mode" != "--site-loss" ]]; then start_auth; fi
 if [[ "$mode" != "probe" ]]; then
     marketing_ready=false
-    for _ in $(seq 1 60); do
+    for _ in $(seq 1 "$marketing_wait"); do
         if curl --noproxy '*' --max-time 2 -fsS "http://127.0.0.1:$sinkport/marketing/health" > /dev/null 2>&1; then marketing_ready=true; break; fi
         kill -0 "$marketing" || exit 1
         sleep 1
@@ -119,6 +143,7 @@ else
     done
     sinkport=$(cat "$w/sink.port")
 fi
+if [[ "$mode" == "--site-loss" ]]; then start_auth; fi
 cat > "$w/gw.yml" <<YML
 gateway:
   authorization:
@@ -152,9 +177,9 @@ dubbo:
       url: "dubbo://[::1]:$rpcport/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
 YML
 # 等待 Auth 的原生 RPC 已监听，再启动真实网关，避免把首次重连窗口当权限拒绝。
-python3 - "$rpcport" <<'PYWAIT'
+python3 - "$rpcport" "$auth_wait" <<'PYWAIT'
 import socket, sys, time
-for _ in range(60):
+for _ in range(int(sys.argv[2])):
     try:
         with socket.create_connection(("::1",int(sys.argv[1])),.6):break
     except OSError:time.sleep(.5)
@@ -166,12 +191,17 @@ PYWAIT
   --dubbo.application.name=gateway --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwmeta" \
    > "$logs/gateway.log" 2>&1 & gw=$!
 http_ready=false
-for _ in $(seq 1 70); do
+for _ in $(seq 1 "$gateway_wait"); do
     if curl --noproxy "*" --max-time 2 -sSf "http://127.0.0.1:$gwport/auth/health" >/dev/null 2>&1; then http_ready=true; break; fi
     kill -0 "$auth" && kill -0 "$gw" || exit 1
     sleep 1
 done
 "$http_ready" || { echo "Gateway HTTP 未就绪" >&2; exit 1; }
+if [[ "$mode" == "--site-loss" ]]; then
+    env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 "${NODE_BIN:-node}" "$root/scripts/verification/frontend-site-loss-probe.mjs" \
+        "$gwport" "$w/pass" "$w/fixture/target.json" "$BK_SITE_FRONTEND_DIR" | tee "$logs/result.log"
+    exit 0
+fi
 if [[ "$mode" != "probe" ]]; then
     python3 "$root/scripts/verification/marketing-case-rights-rehearsal.py" \
         "$gwport" "$marketingport" "$w/pass" "$w/fixture/target.json" "$w/result.json" "$mode" | tee "$logs/result.log"

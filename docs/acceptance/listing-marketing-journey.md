@@ -455,3 +455,9 @@ BK_DRAFT_APPROVAL_EXPIRY_PROBE=1 BK_REHEARSAL_HEALTH_SECONDS=150 \
 验收用例：`PublicationOnSiteDisplayTest#signedLossDetailAndDueWorkerReconcileTheSameDisplayAndReceipt`。复用既有入口和签名过滤器，无真实前端、发布或外部调用。测试中的展示登记是合成数据，不代表目标环境已有可信展示登记源；4.6 不勾选。
 
 MySQL 复跑：在专用回环网中用 `BK_SITE_SIGNED_LOSS_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh`。签名详情与扫描验收标记为 `MARKETING_SITE_SIGNED_LOSS_DISPOSITION_MYSQL_OK`。MySQL 冷启动后比对两条原始发布回执、失权时间、截止和显示处置证据，已下架与未登记待处理仍区分，标记为 `MARKETING_SITE_SIGNED_LOSS_MYSQL_COLD_OK`。
+
+### 前端通过真实网关读取失权详情（2026-12-14）
+
+使用冻结首版的 Auth、Gateway、Marketing 三个制品，在仅回环网络加载刚创建的合成台账。前端原有的 Vite 同源代理和失权客户端发起实际 HTTP 请求，不做响应替身：发布人可读两条原回执、原截止和各自 `IMAGE_REMOVED` / `PENDING` 状态；同门店、同发布权限和同渠道分派的另一经纪人，列表为空、直接取原详情返回 404。测试不是目标环境部署或真实浏览器验收。
+
+在专用回环网络中运行 `scripts/verification/run-marketing-gateway-auth-rehearsal.sh --site-loss`，指定 `BK_SITE_FRONTEND_DIR`（已安装依赖的前端目录）和 `BK_GATEWAY_REHEARSAL_ARTIFACT_ROOT`（制品目录），使用 JDK 17 和 Node 24。成功标记：`FRONTEND_REAL_GATEWAY_SITE_LOSS_OWNER_AND_PEER_OK`。隔离启动按服务就绪顺序执行，短时授权签发只以不存在的条目作只读冷启动探活；正式联验请求不重试，生产超时、鉴权和调度配置均不变。

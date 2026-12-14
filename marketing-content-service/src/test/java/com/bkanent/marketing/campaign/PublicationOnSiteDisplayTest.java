@@ -239,6 +239,23 @@ class PublicationOnSiteDisplayTest {
         assertThat(use(original, OTHER_IMAGE)).isEqualTo(siblingUse);
         lossWorker.scanDue(DUE.plusSeconds(1));
         assertThat(readSignedLoss(mvc, json, keys, loss.lossId())).isEqualTo(after);
+        var export = System.getProperty("packagedSiteLossFixtureDir", "");
+        if (!export.isBlank()) {
+            var dir = Path.of(export);
+            org.junit.jupiter.api.Assertions.assertTrue(database != null && dir.isAbsolute() && Files.isDirectory(dir));
+            // 只导出刚创建的合成场景，映射到专用网关演习的两名同门店账号。
+            jdbc.update("UPDATE marketing_department_channel SET department_id=81 WHERE department_id=8");
+            jdbc.update("UPDATE marketing_publication_delivery_attempt SET actor_user_id=103,department_id=81 WHERE actor_user_id=17");
+            jdbc.update("UPDATE marketing_department_channel_grant SET actor_user_id=103 WHERE actor_user_id=17");
+            jdbc.update("UPDATE marketing_department_channel_grant SET actor_user_id=105 WHERE actor_user_id=18");
+            Files.writeString(dir.resolve("fixture.sql"), String.join("\n", jdbc.queryForList("SCRIPT", String.class)),
+                    java.nio.file.StandardOpenOption.CREATE_NEW);
+            var target = json.createObjectNode().put("accountId", ACCOUNT)
+                    .put("removed", loss.lossId()).put("pending", unconfirmed.lossId())
+                    .put("removedReceipt", original.receiptId()).put("pendingReceipt", noRegistration.receiptId())
+                    .put("deadline", loss.deadline().toString());
+            Files.writeString(dir.resolve("target.json"), target.toString(), java.nio.file.StandardOpenOption.CREATE_NEW);
+        }
         if (LOOPBACK_MYSQL) System.out.println("MARKETING_SITE_SIGNED_LOSS_DISPOSITION_MYSQL_OK");
     }
 
