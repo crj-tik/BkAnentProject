@@ -1,6 +1,9 @@
 package com.bkanent.marketing.handoff;
 
 import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.a2a.workflow.MarketingSaveLineage.MarketingSave;
+import com.bkanent.marketing.draft.MarketingSaveLineageReader;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.marketing.campaign.PublicationHandoffCaseLedger;
 import com.bkanent.marketing.campaign.PublicationHandoffQueueLedger;
@@ -35,6 +38,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 final class MarketingHandoffOpenWorkCut {
     private static final int DRAFT_LIMIT = 500;
     private final JdbcTemplate jdbc;
+    private final ObjectMapper lineageJson = new ObjectMapper();
     private final MarketingHandoffScope gate;
     private final PublicationRightsDispositionLedger losses;
     private final TransactionTemplate mysqlSnapshot;
@@ -60,7 +64,7 @@ final class MarketingHandoffOpenWorkCut {
             long department = MarketingHandoffScope.department();
             var authorized = Objects.requireNonNull(fresh.execute(tx -> new Authorized(gate.authorize(outgoing), snapshot())));
             long owner = authorized.scope().pair().subject().outgoing();
-            var rows = Objects.requireNonNull(authorized.snapshot().execute(tx -> readSources(owner, department)));
+            var rows = Objects.requireNonNull(authorized.snapshot().execute(tx -> readSources(owner, authorized.scope().pair().subject().company(), department)));
             // 业务快照结束后用独立事务读最新证据，不让旧快照掩盖改派或撤岗。
             fresh.executeWithoutResult(tx -> gate.recheck(authorized.scope()));
             if (department != MarketingHandoffScope.department()) throw conflict();
@@ -77,7 +81,7 @@ final class MarketingHandoffOpenWorkCut {
                 || !Integer.valueOf(TransactionDefinition.ISOLATION_SERIALIZABLE).equals(
                         TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
                 || MarketingHandoffScope.department() != department) throw conflict();
-        var rows = readSources(authorized.pair().subject().outgoing(), department);
+        var rows = readSources(authorized.pair().subject().outgoing(), authorized.pair().subject().company(), department);
         return new Observation(new Cut(authorized.pair(), department, rows.rows()), rows.asOf());
     }
 
@@ -101,7 +105,7 @@ final class MarketingHandoffOpenWorkCut {
         };
     }
 
-    private SourceRead readSources(long owner, long department) {
+    private SourceRead readSources(long owner, long company, long department) {
         var asOf = Objects.requireNonNull(jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", Timestamp.class)).toInstant();
         // 同一连接和事务快照读取全部账源，原期限也按同一个数据库时点分类。
         // 直接读素材账源，不拼已冻结的素材页，也不借用旧的素材快照号。
@@ -118,7 +122,8 @@ final class MarketingHandoffOpenWorkCut {
         var listingQueueLosses = PublicationHandoffListingQueueLossLedger.read(jdbc, owner, department, asOf);
         assertDistinctQueueLosses(groupQueueLosses, singleQueueLosses, listingQueueLosses);
         return new SourceRead(asOf, new Rows(materials, drafts, listings, cases, siteLosses, groupQueueLosses,
-                singleQueueLosses, listingQueueLosses));
+                singleQueueLosses, listingQueueLosses,
+                MarketingSaveLineageReader.readCurrentArchiveFacts(jdbc, lineageJson, owner, company, department, DRAFT_LIMIT)));
     }
 
     static void assertDistinctQueueLosses(List<GroupQueueLossView> groups,
@@ -163,7 +168,7 @@ final class MarketingHandoffOpenWorkCut {
                 List<PublicationHandoffQueueLedger.Item> listings, List<PublicationHandoffCaseLedger.Item> cases,
                 List<SiteHandoffTarget> siteLosses, List<GroupQueueLossView> groupQueueLosses,
                 List<PublicationHandoffSingleQueueLossLedger.Item> singleQueueLosses,
-                List<PublicationHandoffListingQueueLossLedger.Item> listingQueueLosses) {
+                List<PublicationHandoffListingQueueLossLedger.Item> listingQueueLosses, List<MarketingSave> workflowSaves) {
         Rows {
             materials = List.copyOf(materials);
             drafts = List.copyOf(drafts);
@@ -173,6 +178,7 @@ final class MarketingHandoffOpenWorkCut {
             groupQueueLosses = List.copyOf(groupQueueLosses);
             singleQueueLosses = List.copyOf(singleQueueLosses);
             listingQueueLosses = List.copyOf(listingQueueLosses);
+            workflowSaves = List.copyOf(workflowSaves);
         }
     }
 }

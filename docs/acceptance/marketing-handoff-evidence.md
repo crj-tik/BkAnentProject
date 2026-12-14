@@ -460,3 +460,11 @@ Auth 目录与 Marketing 交接回归共 57 项通过、3 项依环境跳过；�
 同一个签名请求列明同一归档、同一指定接任人的不同终审；Listing 分别核同次请求、各自的现行过户依据，独立签发短时证明。Marketing 在同一快照核对两份既有签收，返回前再查权利与证明。错接任人、重复终审、借用单项签名、任一图位撤权，都不能返回批成功。原单项协议不变；部分来源仍拒绝正式办结，且不新增签收、外发或发布。
 
 在签名 H2 和专用 MySQL 8.4.11 合成环境，通过 `HANDOFF_BATCH_WAIT_RECEIPT_AUDIT_H2_OK`、`HANDOFF_BATCH_WAIT_RECEIPT_AUDIT_MYSQL_OK`。停进程重启 MySQL 后原两份签收与终审一致、投递始终为零。复跑用 `BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY=1 BK_HANDOFF_GROUP_WAIT_RECEIPT=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh`。本轮没有开放正式入口：完整账源、提交边界和真实授权仍须补齐。
+
+## 4.7 原 SAVE 待恢复挂到同一归档稿（2026-12-14）
+
+Agent 未收到保存回包、Marketing 确实已保存时，用同一原经办、公司、部门、根命令、续办请求和保存回执核实已经归档的确切稿版。归档只保留窄引用，不抄正文、客户、会话或凭据。联合清单按稿号、版本、摘要合并，原 SAVE 回执挂在该稿下，不再单列重复事项；原命令仍保留在审计结果。没有可信保存回执的任务继续单列待核，旧命令缺原组织仍为覆盖缺口；现行稿头改变时原归档不再通过复核。
+
+以 `BK_SIGNED_RECOVERY_INVENTORY_ONLY=1 bash scripts/verification/run-marketing-handoff-recovery-mysql.sh` 跑两套独立测试进程和隔离 MySQL 8.4.11。判据 `HANDOFF_AGENT_SAVE_LINKED_TO_ONE_ARCHIVED_WORKFLOW_DRAFT_OK`：同一合成保存命令只挂到一份确切归档稿，失去回包不触发重发，改稿头拒旧归档。MySQL 冷重启后，原 Agent 请求和 Marketing 原保存回执、确切稿版未变。
+
+本轮只合并原 SAVE 的可证事项。退回、已批准和保留原价的原决定继续保留可读证据，不冒充本轮已合并或获得办理权限。旧归档仍可按原样读；如果当前新增了可核实的稿版，需重新归档，不能沿用旧签收。部分清单仍拒办结，无正式 HTTP/RPC、发布、MQ、通知或目标部署。

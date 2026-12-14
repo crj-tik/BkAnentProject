@@ -86,6 +86,26 @@ public final class MarketingRecoveryBridgeChecks {
             assertThat(closure.localReceipts().closureBlocker())
                     .isEqualTo(MarketingHandoffIntegrity.Review.INCOMPLETE_INVENTORY);
             assertThat(closure.agentRecovery()).isEqualTo(result);
+            var exactSave = json.readValue(Files.readString(bridge.resolve("marketing-proof.json")),
+                    com.bkanent.common.a2a.workflow.MarketingSaveLineage.MarketingSave.class);
+            var savedOutcome = exactSave.outcome();
+            assertThat(closure.linkedWorkflowDrafts()).containsExactly(new MarketingHandoffRecoveryInventory.LinkedWorkflowDraft(
+                    new MarketingHandoffRecoveryInventory.DraftVersion(savedOutcome.content(), savedOutcome.revision(),
+                            savedOutcome.hash()),
+                    List.of(new MarketingHandoffRecoveryInventory.LinkedSave(
+                            result.certifiedOriginalCommands().get(0), savedOutcome.receipt()))));
+            assertThat(closure.unlinkedCommands()).containsExactlyElementsOf(result.certifiedOriginalCommands().subList(1, 5));
+            assertThat(new MarketingHandoffJointArchive(db, clock).read(41, ref).payload().workflowSaves()).contains(exactSave);
+            // 稿头一变，旧命令的原回执仍是历史，但不能据此继承这份归档。
+            assertThat(db.update("UPDATE marketing_workflow_draft SET current_revision=? WHERE content_id=?",
+                    savedOutcome.revision() + 1, savedOutcome.content())).isOne();
+            try {
+                assertThat(assertThrows(AuthzException.class, () -> service.inspectClosure(41, ref, request, reply)).code())
+                        .isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT);
+            } finally {
+                db.update("UPDATE marketing_workflow_draft SET current_revision=? WHERE content_id=?",
+                        savedOutcome.revision(), savedOutcome.content());
+            }
             assertThat(closure.gaps()).containsExactlyInAnyOrder(MarketingHandoffRecoveryInventory.ClosureGap.values());
             assertThatThrownBy(() -> service.inspectClosure(41, ref, service.begin(41, ref), reply))
                     .isInstanceOf(AuthzException.class);
@@ -117,6 +137,7 @@ public final class MarketingRecoveryBridgeChecks {
         }
         System.out.println("HANDOFF_MARKETING_SIGNED_RECOVERY_INVENTORY_OK");
         System.out.println("HANDOFF_CLOSURE_DIAGNOSTIC_SEPARATE_SOURCES_OK");
+        System.out.println("HANDOFF_AGENT_SAVE_LINKED_TO_ONE_ARCHIVED_WORKFLOW_DRAFT_OK");
     }
 
     private static Path await(Path file) throws Exception {

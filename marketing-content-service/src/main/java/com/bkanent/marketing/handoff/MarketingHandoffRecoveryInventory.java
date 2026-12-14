@@ -20,6 +20,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.time.Clock;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -74,25 +76,38 @@ final class MarketingHandoffRecoveryInventory {
     }
 
     Result inspect(long outgoing, Ref ref, RequestProof request, ResponseProof response) {
+        return inspect(outgoing, ref, request, response, List.of()).recovery();
+    }
+
+    private Observed inspect(long outgoing, Ref ref, RequestProof request, ResponseProof response,
+            List<MarketingSaveLineage.MarketingSave> archivedSaves) {
         if (response == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         var scoped = currentScope(outgoing, ref);
         var original = MarketingRecoveryInventoryProof.verifyRequest(request, marketingKeyId, marketingKey, clock.instant());
         if (!scoped.scope().equals(original.scope())) throw conflict();
         var observed = MarketingRecoveryInventoryProof.verifyResponse(request, response, sourceKeyId, sourceKey, clock.instant());
+        Map<DraftVersion, List<LinkedSave>> groups = new LinkedHashMap<>();
         List<Pending> rows;
         try {
             // 两库不是同一快照；这里只以真实稿版和原回执做关联，不从缺键推断从未保存。
             rows = Objects.requireNonNull(reads.execute(tx -> java.util.stream.Stream.concat(
                     observed.candidates().stream().map(candidate -> {
-                var linked = MarketingSaveLineage.compare(candidate,
-                        MarketingSaveLineageReader.read(jdbc, mapper, candidate.origin()).orElse(null));
+                var originalSaved = MarketingSaveLineageReader.read(jdbc, mapper, candidate.origin()).orElse(null);
+                var linked = MarketingSaveLineage.compare(candidate, originalSaved);
                 var state = switch (linked) {
                     case SAVED_AGENT_OUTCOME_UNKNOWN -> State.SAVED_AWAITING_AGENT;
                     case HISTORICAL_ONLY -> State.HISTORICAL_SAVE_NOT_CURRENT;
                     default -> State.NO_TRUSTED_SAVED_REVISION;
                 };
-                // 即使域已保存也保留独立的原待恢复命令。结果不给恢复执行或办结资格。
-                return new Pending(candidate.origin().run(), candidate.origin().request(), state);
+                var pending = new Pending(candidate.origin().run(), candidate.origin().request(), state);
+                if (state == State.SAVED_AWAITING_AGENT && archivedSaves.contains(originalSaved)) {
+                    // 原范围、续办、原回执与归档现稿全部相同，才把待核命令挂到这份稿；不增加另一个事项。
+                    var saved = originalSaved.outcome();
+                    var key = new DraftVersion(saved.content(), saved.revision(), saved.hash());
+                    groups.computeIfAbsent(key, ignored -> new java.util.ArrayList<>())
+                            .add(new LinkedSave(pending, saved.receipt()));
+                }
+                return pending;
             }), observed.returns().stream().map(candidate -> {
                 var receipt = MarketingReturnLineageReader.read(jdbc, mapper, candidate).orElse(null);
                 var state = candidate.completion() == null
@@ -107,29 +122,37 @@ final class MarketingHandoffRecoveryInventory {
         }
         if (!scoped.equals(currentScope(outgoing, ref))) throw conflict();
         MarketingRecoveryInventoryProof.verifyResponse(request, response, sourceKeyId, sourceKey, clock.instant());
-        return new Result(rows, observed.notClassifiable(), observed.observedAt(),
+        var recovery = new Result(rows, observed.notClassifiable(), observed.observedAt(),
                 Coverage.ORIGINAL_SCOPE_AND_OTHER_SOURCES_NOT_PROVEN_COMPLETE);
+        return new Observed(recovery, groups.entrySet().stream()
+                .map(group -> new LinkedWorkflowDraft(group.getKey(), group.getValue())).toList());
     }
 
     ClosureDiagnostic inspectClosure(long outgoing, Ref ref, RequestProof request, ResponseProof response) {
         // 两个账源各验本次权限和当前归档。先核对本地签收，再验 Agent 短期回执，任一缺证不作零。
         var receipts = new MarketingHandoffReceiptAudit(jdbc, clock).inspect(outgoing, ref);
         var current = currentScope(outgoing, ref);
+        var archived = archive.read(outgoing, ref);
         List<HandoffDraft> exactTradeDrafts;
         try {
             exactTradeDrafts = Objects.requireNonNull(reads.execute(tx -> {
                 var exact = TradeMarketingDraftRecoveryService.readScopedUnsubmittedOrReturned(jdbc, outgoing,
                         current.scope().company(), current.scope().department(), 500);
                 // 证据只能补充本次归档中同一稿版和状态，不把随后新建的稿混进旧归档。
-                if (!archive.read(outgoing, ref).payload().tradeDrafts().containsAll(exact)) throw conflict();
+                if (!archived.payload().tradeDrafts().containsAll(exact)) throw conflict();
                 return exact;
             }));
         } catch (DataAccessException | TransactionException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
-        var recovery = inspect(outgoing, ref, request, response);
-        // 恢复命令可能与营销稿有关，但两侧证据不是同一事务，也不能相加为全量待办。
-        return new ClosureDiagnostic(receipts, recovery, exactTradeDrafts, List.of(
+        var observed = inspect(outgoing, ref, request, response, archived.payload().workflowSaves());
+        if (!current.equals(currentScope(outgoing, ref))) throw conflict();
+        // 保留原命令审计视图；清单里每个确切稿版只占一行，其命令不再出现在独立待核项。
+        var associated = observed.linked().stream().flatMap(item -> item.saves().stream())
+                .map(LinkedSave::command).collect(java.util.stream.Collectors.toSet());
+        var unlinked = observed.recovery().certifiedOriginalCommands().stream()
+                .filter(command -> !associated.contains(command)).toList();
+        return new ClosureDiagnostic(receipts, observed.recovery(), exactTradeDrafts, observed.linked(), unlinked, List.of(
                 ClosureGap.AGENT_LEGACY_ORIGINAL_SCOPE_UNPROVEN,
                 ClosureGap.OTHER_OPEN_WORK_SOURCES_UNPROVEN,
                 ClosureGap.SUCCESSOR_ACTION_AND_FORMAL_CLOSE_UNVERIFIED));
@@ -171,13 +194,26 @@ final class MarketingHandoffRecoveryInventory {
         SUCCESSOR_ACTION_AND_FORMAL_CLOSE_UNVERIFIED
     }
 
+    record DraftVersion(String contentId, long revision, String digest) { }
+
+    record LinkedSave(Pending command, String originalDomainReceipt) { }
+
+    record LinkedWorkflowDraft(DraftVersion draft, List<LinkedSave> saves) {
+        LinkedWorkflowDraft { saves = List.copyOf(saves); }
+    }
+
     record ClosureDiagnostic(MarketingHandoffReceiptAudit.Result localReceipts, Result agentRecovery,
-                             List<HandoffDraft> exactTradeDrafts, List<ClosureGap> gaps) {
+                             List<HandoffDraft> exactTradeDrafts, List<LinkedWorkflowDraft> linkedWorkflowDrafts,
+                             List<Pending> unlinkedCommands, List<ClosureGap> gaps) {
         ClosureDiagnostic {
             exactTradeDrafts = List.copyOf(exactTradeDrafts);
+            linkedWorkflowDrafts = List.copyOf(linkedWorkflowDrafts);
+            unlinkedCommands = List.copyOf(unlinkedCommands);
             gaps = List.copyOf(gaps);
         }
     }
+
+    private record Observed(Result recovery, List<LinkedWorkflowDraft> linked) { }
 
     private record Scoped(Scope scope, long until) { }
 }

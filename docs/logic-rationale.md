@@ -4021,3 +4021,11 @@
 **根因**：两次单项检查可能分别处在不同的稿件或授权状态，不能把各自通过的计数相加。单项原签名不能换成批签名，同房的单、双图终审也不能共用一张证明。只覆盖部分账源时仍然不允许办结。
 
 **位置**：`ListingHandoffTransferRequest.Batch`、`MarketingHandoffReceiptAudit#inspectWithTransfers`、`MarketingHandoffTransferCheck`；沿用原 Listing 短期签发和防重，不注册正式 HTTP/RPC、权限或通知。关联 LR-444/445、OpenSpec 4.7。
+
+## LR-448 Agent 保存待恢复只挂到同一归档的确切业务稿
+
+**结论**：Marketing 快照保存现稿版的可信 SAVE 原组织及确切域回执，与 Agent 本次签名的原命令核对。合并清单按稿号、版和摘要成组，关联的原命令不再作为独立清单项，仍保留原审计。未找到原域回执、已升版及缺原组织不是零，不写恢复、签收或办结。
+
+**根因**：在售工作流稿和交易转换稿是不同账源；同房、同运行或现任部门不能证明是同稿。回包丢失也不能推定域写入无效。只有当归档现稿与 Marketing 原回执相符且和 Agent 签名一致时才合并。
+
+**位置**：`MarketingSaveLineageReader#readCurrentArchiveFacts`、`MarketingHandoffRecoveryInventory#inspectClosure`、`MarketingHandoffJointArchive`。沿用受管表及部分覆盖，不新建交接入口。关联 LR-413/414/428/447，OpenSpec 4.7。

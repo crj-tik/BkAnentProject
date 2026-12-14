@@ -20,6 +20,8 @@ import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDra
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.EvidencePair;
 import com.bkanent.marketing.handoff.MarketingHandoffScope.Scope;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.bkanent.common.a2a.workflow.MarketingSaveLineage.MarketingSave;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -497,7 +499,7 @@ final class MarketingHandoffJointArchive {
     private static Payload project(MarketingHandoffOpenWorkCut.Rows rows) {
         return new Payload("PARTIAL_V1", rows.materials(), rows.drafts(), rows.listings(), rows.cases(),
                 rows.siteLosses().stream().map(MarketingHandoffJointArchive::site).toList(),
-                rows.groupQueueLosses(), rows.singleQueueLosses(), rows.listingQueueLosses());
+                rows.groupQueueLosses(), rows.singleQueueLosses(), rows.listingQueueLosses(), rows.workflowSaves());
     }
 
     private static SiteTarget site(SiteHandoffTarget target) {
@@ -533,7 +535,8 @@ final class MarketingHandoffJointArchive {
                    List<PublicationHandoffQueueLedger.Item> listingWork, List<PublicationHandoffCaseLedger.Item> caseWork,
                    List<SiteTarget> siteLoss, List<GroupQueueLossView> groupQueueLoss,
                    List<PublicationHandoffSingleQueueLossLedger.Item> singleQueueLoss,
-                   List<PublicationHandoffListingQueueLossLedger.Item> listingQueueLoss) {
+                   List<PublicationHandoffListingQueueLossLedger.Item> listingQueueLoss,
+                   @JsonInclude(JsonInclude.Include.NON_EMPTY) List<MarketingSave> workflowSaves) {
         Payload {
             if (!"PARTIAL_V1".equals(coverage)) throw unavailable();
             materials = List.copyOf(materials);
@@ -544,6 +547,8 @@ final class MarketingHandoffJointArchive {
             groupQueueLoss = List.copyOf(groupQueueLoss);
             singleQueueLoss = List.copyOf(singleQueueLoss);
             listingQueueLoss = List.copyOf(listingQueueLoss);
+            // 旧归档缺该字段不改原序列化；新账源出现则同版比对要求重新采集。
+            workflowSaves = workflowSaves == null ? List.of() : List.copyOf(workflowSaves);
         }
     }
 
