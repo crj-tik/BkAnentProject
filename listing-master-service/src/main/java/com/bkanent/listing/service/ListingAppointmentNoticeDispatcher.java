@@ -53,7 +53,8 @@ public class ListingAppointmentNoticeDispatcher {
     private final PrivateKey key;
     private final Sender sender;
     private Event cursor;
-    @DubboReference(check = false, init = false, timeout = 3000, retries = 0)
+    // 通知入参是 record，Hessian2 不能安全实例化；只给本引用选用收件端支持的 fastjson2。
+    @DubboReference(check = false, init = false, timeout = 3000, retries = 0, parameters = {"serialization=fastjson2"})
     private NotificationRpcService notifications;
 
     @Autowired

@@ -21,6 +21,8 @@ case_group_decide="${BK_CASE_SUPERVISOR_GROUP_DECIDE_PROBE:-0}"
 case_private_import="${BK_PRIVATE_IMAGE_IMPORT_PROBE:-0}"
 if [[ "$case_private_import" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; then exit 64; fi
 case_group_queue_loss="${BK_CASE_GROUP_QUEUE_LOSS_PROBE:-0}"
+appointment_inbox="${BK_LISTING_APPOINTMENT_INBOX_PROBE:-0}"
+[[ "$appointment_inbox" == 0 || ( "$appointment_inbox" == 1 && "$mode" == --actual-sale-mq-mysql-auth ) ]] || exit 64
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
 case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
 case_selection="${BK_CASE_SELECTION_PROBE:-0}"
@@ -141,6 +143,8 @@ wait_frontend_mq_app_rpc() {
         auth) port="$authrpc" ;;
         customer) port="$customerrpc" ;;
         listing) port="$listingrpc" ;;
+        notification) port="$notificationrpc" ;;
+        gateway) [[ "$appointment_inbox" == 1 ]] || return 0; port="$gwport" ;;
         marketing) port="$marketingrpc" ;;
         memory) port="$memoryrpc" ;;
         agent) port="$agentrpc" ;;
@@ -157,7 +161,7 @@ while time.monotonic() < deadline:
     except ProcessLookupError:
         sys.exit(f"隔离服务启动提前退出：{name}")
     try:
-        with socket.create_connection(("::1", port), 1):
+        with socket.create_connection(("127.0.0.1" if name == "gateway" else "::1", port), 1):
             print(f"FRONTEND_ONSALE_LOCAL_RPC_READY {name}", flush=True)
             break
     except OSError:
@@ -174,7 +178,7 @@ register_packaged_app() {
     stored=("$@")
     app_names+=("$name")
     launch_packaged_app "$name"
-    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then wait_frontend_mq_app_rpc "$name"; fi
+    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
 }
 stop_packaged_apps() {
     local name
@@ -197,7 +201,7 @@ java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 java_env=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1)
 java_local=("${java_env[@]}" "$java_bin")
-if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then
+if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 ]]; then
     # 仅限制并行隔离制品的资源占用，保留各层的正式超时与鉴权。
     java_local+=(-Xmx512m -XX:ActiveProcessorCount=3 -XX:+UseSerialGC)
 fi
@@ -209,6 +213,7 @@ openssl rand -hex 25 > "$w/pass"
 openssl rand -hex 32 > "$w/customer-shared"
 openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
+if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
 for type in "${key_types[@]}"; do
     openssl genpkey -algorithm ED25519 -out "$w/$type.pem"
@@ -318,7 +323,7 @@ INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id
 VALUES (70004,'OWNER','隔离另一经纪人的合成业主','00000000004',403,105,0);
 SQL
 fi
-if [[ "$appointment_probe" == 1 || "$case_selection" == 1 ]]; then
+if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
     # 只为隔离的经纪角色赋予已登记的预约、来源核验和咨询权限，不授全量读。
     sale_mysql_root bk_auth <<'SQL'
 INSERT INTO auth_role_permission(role_id,permission_code)
@@ -362,6 +367,15 @@ for fragment in auth-redis auth-agent-trust auth-a2a listing-a2a marketing-a2a; 
 if "$live_sale"; then start_live_sale_dependencies; prepare_live_sale_yaml; fi
 agent_audience=
 if "$live_sale"; then agent_audience=", agent-service"; fi
+notification_audience=
+notification_gateway_audience=
+notification_gateway_route=
+inbox_listing_yaml=
+notice_rpc_args=()
+if [[ "$appointment_inbox" == 1 ]]; then
+    source "$p/packaged-appointment-inbox-runtime.sh"
+    prepare_appointment_inbox
+fi
 cat > "$w/auth.yml" <<YML
 auth:
   authorization:
@@ -377,7 +391,7 @@ $(cat "$w/auth-agent-trust.yaml")
         service: gateway
         public-key: $(cat "$w/gateway.pub")
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
-        audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience]
+        audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience$notification_audience]
       listing-signing-rehearsal:
         service: listing-master-service
         public-key: $(cat "$w/listing.pub")
@@ -456,6 +470,7 @@ YML
 cat > "$w/listing.yml" <<YML
 $(cat "$w/listing-a2a.yaml")
 listing:
+$inbox_listing_yaml
   signing-review:
     approval-enabled: true
     queue-company-ids: [50]
@@ -513,7 +528,7 @@ names(){
 mapfile -t unused < <(names A2aBeaconRpcService AuthPermissionRpcService NotificationRpcService ListingMasterRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingComparisonReportVerifyRpcService ListingDirectActualViewingRpcService)
 case_appointment_rpcs=()
 inquiry_rpc=com.bkanent.common.rpc.ListingInquiryVerifyRpcService
-if [[ "$appointment_probe" == 1 || "$case_selection" == 1 ]]; then
+if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
     unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor")
     for service in ListingViewingAppointmentRpcService ListingTemporaryAppointmentRpcService; do
         endpoint="com.bkanent.common.rpc.$service"
@@ -531,13 +546,14 @@ beacon_port=1
 if "$live_sale"; then beacon_port="$authrpc"; fi
 beacon_override=("-Dcom.bkanent.common.rpc.A2aBeaconRpcService=dubbo://[::1]:$beacon_port/com.bkanent.common.rpc.A2aBeaconRpcService?serialization=fastjson2ctor")
 mapfile -t unused < <(names RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService)
-if [[ "$appointment_probe" == 1 || "$case_selection" == 1 ]]; then
+if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
     unused+=("${case_appointment_rpcs[@]}")
 else
     mapfile -O "${#unused[@]}" -t unused < <(names ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService)
 fi
+if [[ "$appointment_inbox" == 1 ]]; then boot_appointment_inbox; fi
 name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
-boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" "${beacon_override[@]}" \
+boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" "${beacon_override[@]}" "${notice_rpc_args[@]}" \
   "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.rpc.ListingSigningIdentityRpcService=dubbo://[::1]:$customerrpc/com.bkanent.common.rpc.ListingSigningIdentityRpcService?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
@@ -570,6 +586,7 @@ gateway:
       customer-service: customer-service
       marketing-content-service: marketing-content-service
 $agent_audience_yaml
+$notification_gateway_audience
       auth-service: auth-service
   rate-limit:
     enabled: false
@@ -589,6 +606,7 @@ spring:
               uri: http://127.0.0.1:$customerport
               predicates: [Path=/customers/**]
 $agent_route_yaml
+$notification_gateway_route
             - id: auth-service
               uri: http://127.0.0.1:$gateway_auth_port
               predicates: [Path=/auth/**]
@@ -604,6 +622,11 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
   --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false --dubbo.application.name=gateway \
   --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwrpc"
 }
+if [[ "$appointment_inbox" == 1 ]]; then
+    boot_packaged_gateway
+    verify_appointment_inbox
+    exit 0
+fi
 if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then
     # 先在四服务链完成唯一合成房源登记，再启动营销、记忆、Agent 和独占 Broker。
     boot_packaged_gateway
