@@ -1,6 +1,7 @@
 package com.bkanent.marketing.handoff;
 
 import static com.bkanent.common.authz.MarketingHandoffOperations.ASSIGN;
+import static com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT;
 import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT;
 import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT;
 import static com.bkanent.common.authz.MarketingHandoffOperations.READ_RECOVERY_SCOPE;
@@ -142,12 +143,18 @@ public final class MarketingRecoveryBridgeChecks {
                         savedOutcome.revision(), savedOutcome.content());
             }
             assertThat(closure.gaps()).containsExactlyInAnyOrder(MarketingHandoffRecoveryInventory.ClosureGap.values());
+        }
+        // 无回包是独立 HTTP 请求场景，重新签名，避免一长串反例耗光首个凭据窗口而掩盖断言。
+        try (var ignored = signed(auth, 8, closureOps)) {
+            var missingResponse = service.begin(41, ref);
+            assertThat(assertThrows(AuthzException.class, () -> service.inspectClosure(41, ref, missingResponse, null)).code())
+                    .isEqualTo(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            assertThat(assertThrows(AuthzException.class, () -> service.inspect(41, ref, missingResponse, null)).code())
+                    .isEqualTo(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        try (var ignored = signed(auth, 8, closureOps)) {
             assertThatThrownBy(() -> service.inspectClosure(41, ref, service.begin(41, ref), reply))
                     .isInstanceOf(AuthzException.class);
-            assertThat(assertThrows(AuthzException.class, () -> service.inspectClosure(41, ref, request, null)).code())
-                    .isEqualTo(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-            assertThat(assertThrows(AuthzException.class, () -> service.inspect(41, ref, request, null)).code())
-                    .isEqualTo(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
         try (var ignored = signed(auth, 9, closureOps)) {
             assertThatThrownBy(() -> service.inspectClosure(41, ref, request, reply)).isInstanceOf(AuthzException.class);
@@ -163,17 +170,123 @@ public final class MarketingRecoveryBridgeChecks {
             assertThat(assertThrows(AuthzException.class, () -> service.begin(41, ref)).code())
                     .isEqualTo(AuthzErrorCode.PERMISSION_DENIED);
         }
-        // 撤岗后已签发的旧 Agent 证明也不能读成新的有效交接盘点。
+        var last = exerciseSignedWorkflowReceipts(db, clock, auth, ref, closureOps, now.plusSeconds(220));
+        // 撤岗后旧回执和已签发的旧 Agent 证明都不能作为当前交接依据。
         var duty = MarketingHandoffEvidenceLedger.canonicalKey(DUTY, 11, 42);
         var old = station.latest(duty).orElseThrow();
         station.revoke(duty, old.version(), old.subject(), 99, "isolated-recovery-duty-revoked");
         try (var ignored = signed(auth, 8, closureOps)) {
             assertThatThrownBy(() -> service.inspectClosure(41, ref, request, reply)).isInstanceOf(AuthzException.class);
+            assertThatThrownBy(() -> new MarketingHandoffReceiptAudit(db, clock).inspect(41, ref))
+                    .isInstanceOf(AuthzException.class);
         }
+        assertThatThrownBy(() -> accept(auth, new MarketingHandoffItemReceipt(db, clock), 42, 142, last))
+                .isInstanceOf(AuthzException.class);
+        System.out.println("HANDOFF_WORKFLOW_DRAFT_TWO_REAL_RECEIPTS_AND_REVIEW_OK");
         System.out.println("HANDOFF_MARKETING_SIGNED_RECOVERY_INVENTORY_OK");
         System.out.println("HANDOFF_CLOSURE_DIAGNOSTIC_SEPARATE_SOURCES_OK");
         System.out.println("HANDOFF_AGENT_SAVE_LINKED_TO_ONE_ARCHIVED_WORKFLOW_DRAFT_OK");
         System.out.println("HANDOFF_AGENT_THREE_DECISIONS_LINKED_TO_EXACT_ARCHIVED_DRAFTS_OK");
+    }
+
+    private static MarketingHandoffItemReceipt.Intent exerciseSignedWorkflowReceipts(JdbcTemplate db, Clock clock,
+            KeyPair auth, MarketingHandoffJointArchive.Ref ref, List<String> closureOps, Instant end) {
+        var archive = new MarketingHandoffJointArchive(db, clock);
+        var service = new MarketingHandoffItemReceipt(db, clock);
+        var audit = new MarketingHandoffReceiptAudit(db, clock);
+        MarketingHandoffJointArchive.ReviewEvidence reviewed;
+        try (var ignored = signed(auth, 8, closureOps)) {
+            reviewed = archive.reviewEvidence(41, ref);
+            assertThat(audit.inspect(41, ref)).isEqualTo(new MarketingHandoffReceiptAudit.Result(
+                    0, 2, 0, 2, MarketingHandoffIntegrity.Review.INCOMPLETE_INVENTORY));
+        }
+        assertThat(reviewed.supportedReceiptRefs()).hasSize(2);
+        String credential = AuthzCanonicalHash.credentialDigest("isolated-inventory-token");
+        var receipts = new java.util.ArrayList<MarketingHandoffItemReceipt.Intent>();
+        for (var item : reviewed.frozen().items()) {
+            var subject = item.ref().substring("WORKFLOW_DRAFT:".length());
+            var target = new MarketingHandoffItemReceipt.Target(ref, 1, 1, 42,
+                    MarketingHandoffItemReceipt.Kind.WORKFLOW_DRAFT, subject, item.version());
+            var permit = UUID.randomUUID();
+            var issue = new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE,
+                    permit, target, end.getEpochSecond(), null);
+            var accept = new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.ACCEPT,
+                    permit, target, 0, "workflow-draft-receipt:" + subject);
+            var bound = new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+            assertThatThrownBy(() -> accept(auth, service, 42, 142, accept)).isInstanceOf(AuthzException.class);
+            var path = MarketingHandoffItemReceipt.WORK_PATH;
+            try (var ignored = signed(auth, 8, List.of(ASSIGN), 99, 0, path, issue.body(), bound::set)) {
+                assertThat(assertThrows(AuthzException.class, () -> service.authorize(issue, bound.get(), credential)).code())
+                        .isEqualTo(AuthzErrorCode.PERMISSION_DENIED);
+            }
+            try (var ignored = signed(auth, 8, List.of(AUTHORIZE_WORK_RECEIPT), 99, 0, path, issue.body(), bound::set)) {
+                if (!reviewed.supportedReceiptRefs().contains(item.ref())) {
+                    assertThat(assertThrows(AuthzException.class, () -> service.authorize(issue, bound.get(), credential)).code())
+                            .isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT);
+                    continue;
+                }
+                service.authorize(issue, bound.get(), credential);
+            }
+            assertThatThrownBy(() -> accept(auth, service, 43, 143, accept)).isInstanceOf(AuthzException.class);
+            assertThatThrownBy(() -> accept(auth, service, 42, 143, accept)).isInstanceOf(AuthzException.class);
+            var saved = accept(auth, service, 42, 142, accept);
+            assertThat(accept(auth, service, 42, 142, accept)).isEqualTo(saved);
+            receipts.add(accept);
+            try (var ignored = signed(auth, 8, closureOps)) {
+                assertThat(audit.inspect(41, ref)).isEqualTo(new MarketingHandoffReceiptAudit.Result(
+                        receipts.size(), 2 - receipts.size(), 0, 2, MarketingHandoffIntegrity.Review.INCOMPLETE_INVENTORY));
+            }
+        }
+        assertThat(receipts).hasSize(2);
+        var last = receipts.get(1);
+        var content = last.target().subject();
+        var revision = db.queryForObject("SELECT current_revision FROM marketing_workflow_draft WHERE content_id=?",
+                Long.class, content);
+        var edit = "UPDATE marketing_workflow_draft SET current_revision=? WHERE content_id=?";
+        db.update(edit, revision + 1, content);
+        try {
+            assertThatThrownBy(() -> accept(auth, service, 42, 142, last)).isInstanceOf(AuthzException.class);
+            try (var ignored = signed(auth, 8, closureOps)) {
+                assertThatThrownBy(() -> audit.inspect(41, ref)).isInstanceOf(AuthzException.class);
+            }
+        } finally {
+            db.update(edit, revision, content);
+        }
+        var reScope = "UPDATE marketing_workflow_draft_save_lineage SET department_id=? WHERE content_id=?";
+        assertThat(db.update(reScope, 9, content)).isOne();
+        try {
+            assertThatThrownBy(() -> accept(auth, service, 42, 142, last)).isInstanceOf(AuthzException.class);
+            try (var ignored = signed(auth, 8, closureOps)) {
+                assertThatThrownBy(() -> audit.inspect(41, ref)).isInstanceOf(AuthzException.class);
+            }
+        } finally {
+            db.update(reScope, 8, content);
+        }
+        // 送审不必改稿版；即使归档摘要未变，原签收也不能当成当前可签稿。
+        var setReview = "UPDATE marketing_workflow_draft SET active_review_task_id=?,review_expires_at=? WHERE content_id=?";
+        db.update(setReview, "isolated-fresh-review", java.sql.Timestamp.from(end), content);
+        try {
+            assertThatThrownBy(() -> accept(auth, service, 42, 142, last)).isInstanceOf(AuthzException.class);
+            try (var ignored = signed(auth, 8, closureOps)) {
+                assertThatThrownBy(() -> audit.inspect(41, ref)).isInstanceOf(AuthzException.class);
+            }
+        } finally {
+            db.update(setReview, null, null, content);
+        }
+        assertThat(db.queryForObject("""
+                SELECT COUNT(*) FROM marketing_handoff_work_receipt
+                WHERE item_kind='WORKFLOW_DRAFT' AND receiver_id=42 AND receipt_ref IS NOT NULL
+                """, Integer.class)).isEqualTo(2);
+        return last;
+    }
+
+    private static MarketingHandoffItemReceipt.Receipt accept(KeyPair auth, MarketingHandoffItemReceipt service,
+            long user, long broker, MarketingHandoffItemReceipt.Intent accept) {
+        var bound = new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var ignored = signed(auth, 8, List.of(ACCEPT_WORK_RECEIPT), user, broker,
+                MarketingHandoffItemReceipt.WORK_PATH, accept.body(), bound::set)) {
+            return service.accept(accept, bound.get(), AuthzCanonicalHash.credentialDigest("isolated-inventory-token"));
+        }
     }
 
     private static MarketingHandoffRecoveryInventory.LinkedWorkflowDraft decisionLink(Path bridge, ObjectMapper json,
@@ -199,19 +312,24 @@ public final class MarketingRecoveryBridgeChecks {
     }
 
     private static AuthzRequestScope.Scope signed(KeyPair key, long department, List<String> operations) {
-        String user = "99";
+        return signed(key, department, operations, 99, 0, "/internal-synthetic/handoff-recovery",
+                new byte[0], ignored -> { });
+    }
+
+    private static AuthzRequestScope.Scope signed(KeyPair key, long department, List<String> operations, long userId,
+            long broker, String path, byte[] body, java.util.function.Consumer<RequestBinding> capture) {
+        String user = Long.toString(userId);
         String service = "marketing-content-service";
         String token = "isolated-inventory-token";
         String keyId = "isolated-inventory-auth";
         var ops = operations.stream().sorted().toList();
-        var business = Map.of(AuthzContract.COMPANY_IDENTITY, 11L, AuthzContract.DEPARTMENT_IDENTITY, department);
+        var business = new java.util.HashMap<>(Map.of(AuthzContract.COMPANY_IDENTITY, 11L, AuthzContract.DEPARTMENT_IDENTITY, department));
+        if (broker > 0) business.put("BROKER", broker);
         var now = Instant.now();
         var seconds = now.getEpochSecond();
         var bytes = new byte[32];
         new java.security.SecureRandom().nextBytes(bytes);
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-        String path = "/internal-synthetic/handoff-recovery";
-        var body = new byte[0];
         String digest = AuthzCanonicalHash.bodyHash(body);
         var binding = new RequestBinding("gateway", service, "POST", path, path, List.of(), UUID.randomUUID().toString(),
                 null, null, digest, digest, nonce, seconds, seconds + 60);
@@ -223,6 +341,7 @@ public final class MarketingRecoveryBridgeChecks {
                 seconds + 60, business, AuthzContract.ALGORITHM, keyId, null), key.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness(user, 1, 0, AuthorizationStatus.ACTIVE, hash, seconds,
                 seconds + 30, nonce, AuthzContract.ALGORITHM, keyId, null), key.getPrivate());
+        capture.accept(binding);
         return AuthzRequestScope.verifyAndOpen(new AuthzResponse(snapshot, context, freshness), binding, token, service,
                 "POST", path, null, body, Map.of(keyId, key.getPublic()), now);
     }

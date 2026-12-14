@@ -108,6 +108,7 @@ final class MarketingHandoffReceiptAudit {
             archive.requireCurrent(outgoing, ref);
             return Objects.requireNonNull(fresh.execute(tx -> {
                 if (!initial.equals(authorize(outgoing, ref)) || !seen.rows().equals(readLedger(ref, decisions))) throw conflict();
+                archive.recheckWorkflowReceiptSupport(ref, initial, seen.evidence().supportedReceiptRefs());
                 for (var transfer : transfers) {
                     requireSelectedReceipt(outgoing, ref, transfer.selection(), transfer.proof(), seen.rows());
                 }
@@ -163,7 +164,7 @@ final class MarketingHandoffReceiptAudit {
     }
 
     private static Row row(ResultSet rs, String kind) throws SQLException {
-        if (!List.of("PRIVATE_IMAGE", "TRADE_DRAFT", "SITE_LOSS", "LISTING_MQ", "CASE_MQ", "QUEUE_LOSS", "LISTING_WAIT", "CASE_WAIT").contains(kind)) throw conflict();
+        if (!List.of("PRIVATE_IMAGE", "TRADE_DRAFT", "WORKFLOW_DRAFT", "SITE_LOSS", "LISTING_MQ", "CASE_MQ", "QUEUE_LOSS", "LISTING_WAIT", "CASE_WAIT").contains(kind)) throw conflict();
         return new Row(kind + ":" + rs.getString("subject"), rs.getLong("assignment_version"), rs.getLong("duty_version"),
                 rs.getLong("receiver_id"), rs.getString("item_digest"), rs.getLong("issued_by"),
                 instant(rs, "issued_at"), instant(rs, "expires_at"), instant(rs, "revoked_at"),

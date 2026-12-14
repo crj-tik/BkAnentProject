@@ -55,6 +55,25 @@ public final class MarketingSaveLineageReader {
         return java.util.List.copyOf(rows);
     }
 
+    public static boolean stillReceivable(JdbcTemplate jdbc, ObjectMapper mapper, MarketingSaveLineage.MarketingSave frozen,
+            long owner, long company, long department, boolean lock) {
+        var origin = frozen.origin();
+        var item = frozen.outcome();
+        if (!frozen.current() || item == null || !Long.toString(owner).equals(origin.actor())
+                || company != origin.company() || department != origin.department()) return false;
+        // 签收事务与送审共锁稿头；提交前只读复核也要求稿版未变、没有在审或已批准。
+        var heads = jdbc.query("""
+                SELECT current_revision,active_review_task_id FROM marketing_workflow_draft
+                WHERE content_id=? AND owner_user_id=?
+                """ + (lock ? " FOR UPDATE" : ""), (rs, n) ->
+                rs.getLong(1) == item.revision() && rs.getString(2) == null, item.content(), owner);
+        if (!heads.equals(java.util.List.of(true))) return false;
+        if (read(jdbc, mapper, origin).filter(frozen::equals).isEmpty()) return false;
+        return jdbc.queryForObject("""
+                SELECT COUNT(*) FROM marketing_workflow_draft_approval WHERE content_id=? AND revision_no=?
+                """, Integer.class, item.content(), item.revision()) == 0;
+    }
+
     private static MarketingSaveLineage.MarketingSave evidence(ObjectMapper mapper, MarketingSaveLineage.Origin expected,
             java.sql.ResultSet rs) throws java.sql.SQLException {
         String continuation = rs.getString("continuation_id");

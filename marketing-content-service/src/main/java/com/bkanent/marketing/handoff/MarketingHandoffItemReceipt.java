@@ -253,7 +253,7 @@ final class MarketingHandoffItemReceipt {
     enum Action { AUTHORIZE, ACCEPT, REVOKE }
 
     enum Kind {
-        PRIVATE_IMAGE, TRADE_DRAFT, SITE_LOSS, LISTING_MQ, CASE_MQ, QUEUE_LOSS, LISTING_WAIT, CASE_WAIT;
+        PRIVATE_IMAGE, TRADE_DRAFT, WORKFLOW_DRAFT, SITE_LOSS, LISTING_MQ, CASE_MQ, QUEUE_LOSS, LISTING_WAIT, CASE_WAIT;
 
         private String table() {
             return this == PRIVATE_IMAGE ? "marketing_handoff_private_receipt" : "marketing_handoff_work_receipt";
@@ -271,7 +271,7 @@ final class MarketingHandoffItemReceipt {
         Target {
             if (cut == null || cut.assignment() == null || cut.department() < 1 || cut.version() < 1
                     || assignmentVersion < 1 || dutyVersion < 1 || receiver < 1 || kind == null || subject == null
-                    || !subject.matches((kind == Kind.TRADE_DRAFT ? "mtd-" : kind == Kind.CASE_WAIT ? "(?:mgd-)?" : "") + UUID_RE
+                    || !subject.matches((kind == Kind.TRADE_DRAFT ? "mtd-" : kind == Kind.WORKFLOW_DRAFT ? "mwd-" : kind == Kind.CASE_WAIT ? "(?:mgd-)?" : "") + UUID_RE
                         + (kind == Kind.QUEUE_LOSS ? ":[1-9]" : ""))
                     || itemDigest == null || !itemDigest.matches("[a-f0-9]{64}")) {
                 throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);

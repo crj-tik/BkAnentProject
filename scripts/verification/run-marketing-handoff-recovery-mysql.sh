@@ -74,6 +74,7 @@ SQL
         grep -Fx HANDOFF_MARKETING_SIGNED_RECOVERY_INVENTORY_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_CLOSURE_DIAGNOSTIC_SEPARATE_SOURCES_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_AGENT_SAVE_LINKED_TO_ONE_ARCHIVED_WORKFLOW_DRAFT_OK "$logs/native-marketing-save-lineage.log"
+        grep -Fx HANDOFF_WORKFLOW_DRAFT_TWO_REAL_RECEIPTS_AND_REVIEW_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_AGENT_THREE_DECISIONS_LINKED_TO_EXACT_ARCHIVED_DRAFTS_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_AGENT_ORIGINAL_SCOPE_RECOVERY_INVENTORY_OK "$logs/native-agent-save-lineage.log"
         grep -Fx HANDOFF_AGENT_EXACT_RETURN_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
@@ -102,6 +103,11 @@ SQL
     before="$(sale_mysql_root -e "$exact_sql")"
     [[ -n "$before" && "$(printf '%s\n' "$before" | wc -l)" == 1 ]]
     if [[ "${BK_SIGNED_RECOVERY_INVENTORY_ONLY:-0}" == 1 ]]; then
+        workflow_receipt_sql="SELECT work_ref,cut_version,assignment_version,duty_version,receiver_id,item_digest,request_key,receipt_ref,received_at
+          FROM bk_marketing.marketing_handoff_work_receipt
+          WHERE item_kind='WORKFLOW_DRAFT' AND receiver_id=42 AND receipt_ref IS NOT NULL ORDER BY work_ref"
+        workflow_receipts_before="$(sale_mysql_root -e "$workflow_receipt_sql")"
+        [[ "$(printf '%s\n' "$workflow_receipts_before" | wc -l)" == 2 ]]
         review_sql="SELECT o.run_id,o.request_id,a.task_id,a.decision_id,a.approval_id,
                        JSON_UNQUOTE(JSON_EXTRACT(t.result_json,'$.messageId')),v.content_id,v.revision_no,v.content_hash
                     FROM bk_agent.agent_supervised_draft_command_origin o
@@ -166,6 +172,8 @@ SQL
         echo HANDOFF_EXACT_APPROVAL_RECEIPT_MYSQL_COLD_OK
         [[ "$(sale_mysql_root -e "$keep_sql")" == "$keep_before" ]]
         echo HANDOFF_EXACT_KEEP_RECEIPT_MYSQL_COLD_OK
+        [[ "$(sale_mysql_root -e "$workflow_receipt_sql")" == "$workflow_receipts_before" ]]
+        echo HANDOFF_WORKFLOW_DRAFT_RECEIPTS_MYSQL_COLD_OK
     fi
     exit 0
 fi

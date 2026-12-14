@@ -249,6 +249,10 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
                     MarketingSaveLineage.MarketingSave.class));
             throw new SupervisedWorkflowTransport.TransportException();
         });
+        // 两端都已启动才打开首个短时鉴权请求，编译与启动等待不占业务凭据窗口。
+        var ready = dir.resolve("marketing-bridge-ready");
+        for (int attempt = 0; attempt < 1800 && !Files.exists(ready); attempt++) Thread.sleep(200);
+        assertThat(json.readTree(ready.toFile()).textValue()).isEqualTo("ready");
         KeyPair key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var signed = sign(key, OWNER, 11L, 8L, READ_LISTING, WRITE);
         var input = json.readTree("""

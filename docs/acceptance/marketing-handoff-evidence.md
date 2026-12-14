@@ -474,3 +474,9 @@ Agent 未收到保存回包、Marketing 确实已保存时，用同一原经办�
 退回、审核通过、调价后保留原稿三类丢失回包的原命令，分别核对原决定、原回执及营销现行稿版；确切稿已在同一公司、部门、经办的本次联合归档且同一工作流，才挂入同一稿版分组。审批通过与保留原稿区分。归档冻结的是稿版，决定证据在诊断时读取并核对，不冒充已冻结的正式交接快照。缺回执单列待核；原稿改版、原组织变化或撤岗拒旧归档；不签收、不转移权限、不重试，且不发消息。
 
 隔离 MySQL 和 Agent / Marketing 两个独立进程用 `BK_SIGNED_RECOVERY_INVENTORY_ONLY=1 bash scripts/verification/run-marketing-handoff-recovery-mysql.sh` 复跑。验收标记 `HANDOFF_AGENT_THREE_DECISIONS_LINKED_TO_EXACT_ARCHIVED_DRAFTS_OK`，另核改稿、移出原属、回执请求摘要篡改与撤岗不能误合并。MySQL 冷启读取三种决定各自的原回执。清单覆盖仍不完整，保持 `INCOMPLETE_INVENTORY`，无目标环境验证。
+
+## 4.7 可编辑工作流稿同人签收到提交前复核（2026-12-14）
+
+在同一归档分别对原保存未送审稿和原退回稿，按授权人与接任人两次独立签名操作落两份仅签收回执。接任经纪身份、当前指派和在岗、许可、原经办和组织、确切稿号/版/摘要和保存回执逐项核对；重放原键只回原回执。换人、缺许可、改版、原组织不符或撤岗均拒；启动新审核时即使稿版不变也不能签。已批准稿不走可编辑稿签收通道。完成一项时另一项仍待签；全部已知样本签齐也保留 `INCOMPLETE_INVENTORY`，不推断覆盖所有业务。
+
+运行 `BK_SIGNED_RECOVERY_INVENTORY_ONLY=1 bash scripts/verification/run-marketing-handoff-recovery-mysql.sh`，验收 `HANDOFF_WORKFLOW_DRAFT_TWO_REAL_RECEIPTS_AND_REVIEW_OK`、`HANDOFF_WORKFLOW_DRAFT_RECEIPTS_MYSQL_COLD_OK`。受管迁移 2210 仅扩充签收类型，不改历史。合成鉴权、独立 Agent/Marketing 进程与隔离 MySQL；没有注册正式入口、授予角色、发送 MQ 或部署。

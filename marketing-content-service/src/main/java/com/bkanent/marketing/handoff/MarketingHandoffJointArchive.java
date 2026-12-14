@@ -14,6 +14,7 @@ import com.bkanent.marketing.campaign.PublicationHandoffSingleQueueLossLedger;
 import com.bkanent.marketing.campaign.PublicationRightsDispositionLedger.SiteHandoffTarget;
 import com.bkanent.marketing.campaign.PublicationVerificationQuery.GroupQueueLossView;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory;
+import com.bkanent.marketing.draft.MarketingSaveLineageReader;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
 import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService.HandoffDraft;
@@ -256,6 +257,7 @@ final class MarketingHandoffJointArchive {
             snapshot.payload().tradeDrafts().stream().filter(verified::contains)
                     .forEach(item -> supported.add("TRADE_DRAFT:" + item.draftId()));
         }
+        supported.addAll(receivableWorkflowRefs(snapshot, matched.stored().pair()));
         snapshot.payload().siteLoss().forEach(target -> target.affectedImages()
                 .forEach(image -> supported.add("SITE_LOSS:" + image.loss())));
         snapshot.payload().listingWork().stream().filter(row ->
@@ -314,6 +316,29 @@ final class MarketingHandoffJointArchive {
         return digest(encode(item, MAX_BYTES));
     }
 
+    void recheckWorkflowReceiptSupport(Ref ref, Scope scope, Set<String> support) {
+        var stored = load(scope, ref);
+        if (!stored.equals(latest(ref.assignment(), ref.department()))) throw conflict();
+        var currentRefs = receivableWorkflowRefs(stored.snapshot(), scope.pair());
+        var previousRefs = support.stream().filter(candidate -> candidate.startsWith("WORKFLOW_DRAFT:"))
+                .collect(java.util.stream.Collectors.toSet());
+        // 在审或通过状态可以在不改稿版时变化，不能只重读回执或比较归档摘要。
+        if (!currentRefs.equals(previousRefs)) throw conflict();
+    }
+
+    private Set<String> receivableWorkflowRefs(Snapshot snapshot, EvidencePair pair) {
+        return snapshot.payload().workflowSaves().stream()
+                .filter(row -> receivableWorkflow(row, snapshot.ref(), pair, false))
+                .map(row -> "WORKFLOW_DRAFT:" + row.outcome().content())
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    private boolean receivableWorkflow(MarketingSave row, Ref ref, EvidencePair pair, boolean lock) {
+        var subject = pair.subject();
+        return MarketingSaveLineageReader.stillReceivable(jdbc, codec, row, subject.outgoing(), subject.company(),
+                ref.department(), lock);
+    }
+
     private static boolean scopedDraftState(HandoffDraft draft) {
         return draft.pending() == null && ("UNSUBMITTED".equals(draft.state()) || "CHANGES_REQUESTED".equals(draft.state()));
     }
@@ -357,6 +382,13 @@ final class MarketingHandoffJointArchive {
                     .orElseThrow(MarketingHandoffJointArchive::conflict);
             if (!item.equals(current)) throw conflict();
             return digest(encode(current, MAX_BYTES));
+        }
+        if (kind == MarketingHandoffItemReceipt.Kind.WORKFLOW_DRAFT) {
+            var candidates = payload.workflowSaves().stream()
+                    .filter(row -> row.outcome().content().equals(subject)).toList();
+            // 缺原出处的稿不能补凭据；收讫仅证明指定人接收本版，不继承原审结论或 Agent 的办理权。
+            if (candidates.size() != 1 || !receivableWorkflow(candidates.get(0), ref, pair, true)) throw conflict();
+            return digest(encode(candidates.get(0), MAX_BYTES));
         }
         if (kind == MarketingHandoffItemReceipt.Kind.LISTING_WAIT) {
             var matches = payload.listingWork().stream().filter(row ->

@@ -20,6 +20,8 @@ final class MarketingHandoffReviewItems {
         payload.materials().forEach(row -> items.add(new Item(Kind.MATERIAL, row.ref(), digest.apply(row))));
         // 待审与同修订稿同算一项；摘要包含原审核回执，不拆成另一份事项。
         payload.tradeDrafts().forEach(row -> work(items, "TRADE_DRAFT:" + row.draftId(), row, digest));
+        // 保存和审核候选的原命令不加行；原稿在同次归档只使用一个引用。
+        payload.workflowSaves().forEach(row -> work(items, "WORKFLOW_DRAFT:" + row.outcome().content(), row, digest));
         payload.listingWork().forEach(row -> work(items, listingReference(row), row, digest));
         payload.caseWork().forEach(row -> work(items, caseReference(row), row, digest));
         // 站内截止按原失权事件绑定；同发布目标的不同失权事件必须各自可核对。

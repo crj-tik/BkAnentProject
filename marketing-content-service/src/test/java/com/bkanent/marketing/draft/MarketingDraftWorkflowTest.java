@@ -180,6 +180,8 @@ class MarketingDraftWorkflowTest {
         org.junit.jupiter.api.Assumptions.assumeTrue(bridge != null && System.getenv("BK_SAVE_LINEAGE_MYSQL_PORT") != null);
         var dir = Path.of(bridge);
         clock.now = Instant.parse("2026-12-12T08:00:00Z");
+        // 仅隔离联验同步启动，不延长任何请求或域凭据的有效期。
+        writeBridge(dir.resolve("marketing-bridge-ready"), json.getNodeFactory().textNode("ready"));
         var initial = awaitBridge(dir.resolve("root.json"));
         var origin = new MarketingSaveLineage.Origin("41", 11, 8, initial.path("workflowId").textValue(),
                 initial.path("idempotencyKey").textValue(), initial.path("messageId").textValue());
