@@ -3852,6 +3852,17 @@ class TradeMarketingDraftHttpTest {
         assertEquals(waiting.get(0).decisions(), done.get(0).decisions());
         if (nativeGroupProbe) System.out.println("HANDOFF_CASE_SINGLE_MYSQL_TRANSITION_OK");
         var rowsBefore = jdbc.queryForList("SELECT * FROM marketing_publication_delivery_attempt");
+        // Broker 未给确定 ACK：只读原号仍显示未知，不把 HTTP 200 当作已经入队。
+        String path = receiptPath(7, command.at("/target/draftId").asText());
+        String decision = command.path("decisionId").asText();
+        var original = saved(caseSigned(HttpMethod.GET, path, "", owner, PUBLISH, DEPARTMENT)
+                .param("expectedBindingVersion", "1").param("decisionId", decision));
+        assertEquals(previous.path("data"), original);
+        assertEquals("QUEUE_OUTCOME_UNKNOWN", original.path("status").asText());
+        assertFalse(original.path("externalPublished").asBoolean(true));
+        mvc.perform(caseSigned(HttpMethod.GET, path, "", owner, PUBLISH, DEPARTMENT)
+                .param("expectedBindingVersion", "1").param("decisionId", UUID.randomUUID().toString()))
+                .andExpect(status().isNotFound());
         try (var scope = caseInventoryScope(owner, DEPARTMENT)) {
             assertTrue(publicationInventory.unconfirmedCases(7, "", 10).items().isEmpty());
             var page = publicationInventory.unresolvedQueue(7, "", 10);
