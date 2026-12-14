@@ -110,7 +110,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var registration = new ListingSigningRegistrationService(jdbc, tx.getTransactionManager(), precheck);
         var controller = new ListingSigningRegistrationController(registration);
         returnScope.setGrants(List.of(new ListingSigningReturnScopeProperties.ScopeGrant(776, 11, 123L, null)));
-        var versions = new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope);
+        var versions = new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope, returnScope);
         var cancellation = new ListingSigningCancellationController(
                 new ListingSigningCancellationService(jdbc, tx.getTransactionManager(), cancelScope, versions));
         var revisions = new ListingSigningRevisionController(
@@ -1364,6 +1364,21 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         signing.perform(companyDecision(original, "return", "blocked", 1, ops, reviewer, "775"))
                 .andExpect(status().isForbidden());
         reviewScope.setQueueCompanyIds(java.util.Set.of(101L, 102L));
+        String detail = decisionPath(original, "return").replaceFirst("/return$", "");
+        for (var check : List.of(Map.entry(REVIEW, false), Map.entry(APPROVE, false), Map.entry(ops, true))) {
+            var detailView = accepted(signing.perform(signedAs(new byte[0], check.getKey(), reviewer, detail,
+                    false, "775", HttpMethod.GET)).andExpect(status().isOk())
+                    .andExpect(header().string("Cache-Control", "no-store")).andReturn());
+            assertEquals(check.getValue(), detailView.path("canReturn").booleanValue());
+        }
+        signing.perform(signedAs(new byte[0], ops, Map.of("COMPANY", 102L), detail, false, "775", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        var ownerView = accepted(signing.perform(signedAs(new byte[0], List.of(OPS.get(0), RETURN.get(0)),
+                Map.of("COMPANY", 101L, "BROKER", 41L), detail, false, "123", HttpMethod.GET))
+                .andExpect(status().isOk()).andReturn());
+        assertFalse(ownerView.path("canReturn").booleanValue());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_revision"));
+
         signing.perform(companyDecision(original, "return", "wrong-company", 1, ops, Map.of("COMPANY", 102L), "775"))
                 .andExpect(status().isForbidden());
         signing.perform(companyDecision(original, "return", "self", 1, ops, reviewer, "123"))
@@ -1375,10 +1390,17 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var result = accepted(signing.perform(companyDecision(original, "return", "original-return", 1, ops, reviewer, "775"))
                 .andExpect(status().isOk()).andReturn());
         assertEquals(2, result.path("registrationRevision").asInt());
+        var returnedDetail = accepted(signing.perform(signedAs(new byte[0], ops, reviewer, detail, false, "775",
+                HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertFalse(returnedDetail.path("canReturn").booleanValue());
         assertEquals(original.path("holdId").asText(), jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold", String.class));
         assertEquals(0, companySigningQueue(reviewer).size());
         signing.perform(resubmitRequest(original, "corrected", 2, "330.25", "123")).andExpect(status().isOk());
         assertEquals(3, companySigningQueue(reviewer).get(0).path("registrationRevision").asInt());
+        var correctedDetail = accepted(signing.perform(signedAs(new byte[0], ops, reviewer, detail, false, "775",
+                HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals(3, correctedDetail.path("registrationRevision").asInt());
+        assertTrue(correctedDetail.path("canReturn").booleanValue());
         signing.perform(companyDecision(original, "return", "stale", 1, ops, reviewer, "775")).andExpect(status().isConflict());
         assertEquals(result, accepted(signing.perform(companyDecision(original, "return", "original-return", 1, ops, reviewer, "775"))
                 .andExpect(status().isOk()).andReturn()));

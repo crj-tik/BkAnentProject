@@ -1035,7 +1035,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         var returnScope=new ListingSigningReturnScopeProperties();
         returnScope.setGrants(List.of(new ListingSigningReturnScopeProperties.ScopeGrant(123,11,123L,null),
                 new ListingSigningReturnScopeProperties.ScopeGrant(456,11,123L,null)));
-        var versions = new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope);
+        var versions = new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope, new com.bkanent.listing.config.ListingSigningReturnScopeProperties());
         var cancellation = new ListingSigningCancellationService(jdbc, tx.getTransactionManager(),
                 cancelScope, versions);
         var oldRegistration = new ListingSigningRegistrationService(jdbc, tx.getTransactionManager(),

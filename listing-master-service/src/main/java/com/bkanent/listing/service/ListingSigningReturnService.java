@@ -55,14 +55,21 @@ public class ListingSigningReturnService {
     private long authorizeLocked(long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
         requireAction();
         long actor = AuthzRequestScope.actorId();
-        if (versions.canReviewCompany(listing, signing)) return actor;
+        if (canReturnObject(versions, scope, listing, signing, owner)) return actor;
+        throw denied();
+    }
+
+    static boolean canReturnObject(ListingSigningCurrentVersionService versions, ListingSigningReturnScopeProperties scope,
+                                   long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
+        if (!AuthzRequestScope.hasOperation(OPERATION)) return false;
+        if (versions.canReviewCompany(listing, signing)) return true;
+        long actor = AuthzRequestScope.actorId();
         // 旧管理员仍需本动作的逐房授权，仍不能办理本人参与的双经纪签约。
-        if (AuthzRequestScope.businessAdmin() && scope.getGrants().stream().anyMatch(g ->
+        return AuthzRequestScope.businessAdmin() && scope.getGrants().stream().anyMatch(g ->
                 g.reviewerUserId() == actor && g.listingId() == listing
                 && (owner.user() != null ? owner.user().equals(g.expectedOwnerUserId())
                 : owner.broker() != null && owner.broker().equals(g.expectedLegacyBrokerId())))
-                && !versions.isCollaborationParticipant(listing, signing)) return actor;
-        throw denied();
+                && !versions.isCollaborationParticipant(listing, signing);
     }
 
     private void requireAction() {

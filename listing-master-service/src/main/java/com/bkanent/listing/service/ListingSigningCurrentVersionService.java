@@ -7,6 +7,7 @@ import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.AuthzContract;
 import java.util.List;
 import com.bkanent.listing.config.ListingSigningReviewScopeProperties;
+import com.bkanent.listing.config.ListingSigningReturnScopeProperties;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -24,12 +25,15 @@ public class ListingSigningCurrentVersionService {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final ListingSigningReviewScopeProperties scope;
+    private final ListingSigningReturnScopeProperties returnScope;
 
     public ListingSigningCurrentVersionService(JdbcTemplate jdbc, PlatformTransactionManager tx,
-                                               ListingSigningReviewScopeProperties scope) {
+                                               ListingSigningReviewScopeProperties scope,
+                                               ListingSigningReturnScopeProperties returnScope) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(tx);
         this.scope = scope;
+        this.returnScope = returnScope;
     }
 
     public Projection current(long listingId, UUID signingId) {
@@ -214,9 +218,13 @@ public class ListingSigningCurrentVersionService {
                 facts.price().toPlainString(), facts.buyerProof(), Long.toString(facts.buyerRevision()), facts.sellerProof(),
                 Long.toString(facts.sellerRevision()), facts.evidence());
         String versionDigest = AuthzCanonicalHash.bodyHash(content.getBytes(StandardCharsets.UTF_8));
+        // 仅提示本次看到的待审修订可退回；点击后仍由退回命令重新锁定核对。
+        boolean canReturn = active && ListingSigningRevisionJournal.PENDING.equals(row.status())
+                && row.revision() > 0 && row.revision() < Long.MAX_VALUE
+                && ListingSigningReturnService.canReturnObject(this, returnScope, listingId, signingId, owner);
         return new Projection(listingId, id, row.hold(), active, row.status(), row.revision(), facts.revision(),
                 facts.listingVersion(), owner.version(), owner.status(), bindingCurrent, Instant.ofEpochMilli(facts.signedMs()),
-                facts.price(), facts.evidence(), returnReason, versionDigest, termination, cancellation);
+                facts.price(), facts.evidence(), returnReason, versionDigest, termination, cancellation, canReturn);
     }
 
     private static Facts facts(java.sql.ResultSet r) throws java.sql.SQLException {
@@ -230,7 +238,7 @@ public class ListingSigningCurrentVersionService {
                              long registrationRevision, long factsRevision, long submittedListingVersion, Long currentListingVersion,
                              String currentListingStatus, boolean sourceBindingCurrent, Instant declaredSignedAt,
                              BigDecimal declaredPriceYuan, String evidenceNote, String returnReason, String versionDigest,
-                             TerminationSummary termination, CancellationSummary cancellation) { }
+                             TerminationSummary termination, CancellationSummary cancellation, boolean canReturn) { }
     public record CancellationSummary(String cancellationId, long cancelledByUserId, String reason, Instant cancelledAt) { }
     public record TerminationSummary(String terminationId, long terminatedByUserId, String reason, Instant terminatedAt) { }
     record LockedListing(Long user, Long broker, Long version, String status, Long seller) { }
