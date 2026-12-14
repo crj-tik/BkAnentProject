@@ -9,6 +9,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.time.YearMonth;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -19,6 +21,7 @@ import java.util.UUID;
 public class CustomerActualViewingFeedbackService {
     public static final String CONFIRM = "customer.viewing.feedback.confirm.own";
     public static final String CONFIRM_TEMPORARY = "customer.viewing.feedback.confirm.temporary.own";
+    private static final ZoneId BUSINESS_ZONE = ZoneId.of("Asia/Shanghai");
     private final JdbcTemplate jdbc;
 
     public CustomerActualViewingFeedbackService(JdbcTemplate jdbc) {
@@ -156,8 +159,9 @@ public class CustomerActualViewingFeedbackService {
                   AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?))
                 """ + (lock ? " FOR UPDATE" : ""), Long.class, buyer, caller.actor(), caller.broker());
         if (profiles.isEmpty()) throw denied();
-        return original("""
-                SELECT i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step,t.owner_user_id,t.recorded_ms
+        return original(Source.FORMAL, """
+                SELECT i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step,t.owner_user_id,t.recorded_ms,
+                       i.time_basis,i.anomaly_reason,NULL
                 FROM customer_actual_viewing_trip t JOIN customer_actual_viewing_item i ON i.trip_id=t.trip_id
                 WHERE t.trip_id=? AND t.buyer_id=? AND t.owner_user_id=? AND t.broker_id=? AND i.listing_id=?
                 """, buyer, trip, listing, caller, lock);
@@ -172,19 +176,29 @@ public class CustomerActualViewingFeedbackService {
                 """ + (lock ? " FOR UPDATE" : ""), String.class, buyer.toString(), caller.actor(), caller.broker());
         if (refs.size() != 1) throw denied();
         // An identity link or archive is not a grant to become the original broker.
-        return original("""
-                SELECT i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step,t.owner_user_id,t.recorded_ms
+        return original(Source.TEMPORARY, """
+                SELECT i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step,t.owner_user_id,t.recorded_ms,
+                       i.time_basis,i.anomaly_reason,i.business_count_eligible
                 FROM customer_temporary_actual_viewing_trip t
                 JOIN customer_temporary_actual_viewing_item i ON i.trip_id=t.trip_id
                 WHERE t.trip_id=? AND t.temporary_buyer_ref=? AND t.owner_user_id=? AND t.broker_id=? AND i.listing_id=?
                 """, buyer.toString(), trip, listing, caller, lock);
     }
 
-    private Original original(String sql, Object buyer, UUID trip, long listing, Caller caller, boolean lock) {
+    private Original original(Source source, String sql, Object buyer, UUID trip, long listing, Caller caller, boolean lock) {
         var items = jdbc.query(sql + (lock ? " FOR UPDATE" : ""),
-                (r, n) -> new Original(trip, listing, Instant.ofEpochMilli(r.getLong(1)),
-                        new Values(r.getString(2), r.getString(3), r.getString(4), r.getString(5)),
-                        r.getLong(6), Instant.ofEpochMilli(r.getLong(7))),
+                (r, n) -> {
+                    Instant occurred = Instant.ofEpochMilli(r.getLong(1));
+                    String timeBasis = r.getString(8);
+                    Boolean count = source == Source.FORMAL
+                            ? CustomerActualViewingService.businessCountEligible(timeBasis) : r.getObject(10, Boolean.class);
+                    // 月份按真实发生时间归属；计数资格只读原始事实，反馈变更或历史回放均不改。
+                    var context = new ViewingContext(YearMonth.from(occurred.atZone(BUSINESS_ZONE)).toString(),
+                            timeBasis, count, r.getString(9));
+                    return new Original(trip, listing, occurred,
+                            new Values(r.getString(2), r.getString(3), r.getString(4), r.getString(5)),
+                            r.getLong(6), Instant.ofEpochMilli(r.getLong(7)), context);
+                },
                 trip.toString(), buyer, caller.actor(), caller.broker(), listing);
 
         if (items.isEmpty()) throw denied();
@@ -216,19 +230,19 @@ public class CustomerActualViewingFeedbackService {
     private static Feedback feedback(long buyer, Original original, Revision revision) {
         if (revision == null) {
             return new Feedback(buyer, original.tripId(), original.listingId(), original.occurredAt(), 0,
-                    null, null, null, original.values());
+                    null, null, null, original.values(), original.context());
         }
         return new Feedback(buyer, original.tripId(), original.listingId(), original.occurredAt(), revision.version(),
-                revision.id(), revision.actor(), revision.confirmedAt(), revision.values());
+                revision.id(), revision.actor(), revision.confirmedAt(), revision.values(), original.context());
     }
 
     private static TemporaryFeedback temporaryFeedback(UUID buyer, Original original, Revision revision) {
         if (revision == null) {
             return new TemporaryFeedback(buyer, original.tripId(), original.listingId(), original.occurredAt(), 0,
-                    null, null, null, original.values());
+                    null, null, null, original.values(), original.context());
         }
         return new TemporaryFeedback(buyer, original.tripId(), original.listingId(), original.occurredAt(),
-                revision.version(), revision.id(), revision.actor(), revision.confirmedAt(), revision.values());
+                revision.version(), revision.id(), revision.actor(), revision.confirmedAt(), revision.values(), original.context());
     }
 
     private static Caller caller(String permission) {
@@ -257,12 +271,13 @@ public class CustomerActualViewingFeedbackService {
                                String concerns, String nextStep) {}
     public record Values(String intention, String liked, String concerns, String nextStep) {}
     public record Feedback(long buyerId, UUID tripId, long listingId, Instant occurredAt, long version, UUID revisionId,
-                           Long confirmedByUserId, Instant confirmedAt, Values values) {}
+                           Long confirmedByUserId, Instant confirmedAt, Values values, ViewingContext viewingContext) {}
     public record TemporaryFeedback(UUID buyerRef, UUID tripId, long listingId, Instant occurredAt, long version,
-                                    UUID revisionId, Long confirmedByUserId, Instant confirmedAt, Values values) {}
+                                    UUID revisionId, Long confirmedByUserId, Instant confirmedAt, Values values, ViewingContext viewingContext) {}
+    public record ViewingContext(String businessMonth, String timeBasis, Boolean businessCountEligible, String anomalyReason) {}
     public record History<T>(long recordedByUserId, Instant recordedAt, List<T> items, String nextBefore) {}
     private record Original(UUID tripId, long listingId, Instant occurredAt, Values values, long recordedBy,
-                            Instant recordedAt) {}
+                            Instant recordedAt, ViewingContext context) {}
     private enum Source {
         FORMAL("customer_actual_viewing_feedback", CONFIRM),
         TEMPORARY("customer_temporary_actual_viewing_feedback", CONFIRM_TEMPORARY);

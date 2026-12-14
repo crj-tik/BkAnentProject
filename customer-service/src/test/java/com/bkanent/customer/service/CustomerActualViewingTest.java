@@ -276,14 +276,14 @@ class CustomerActualViewingTest {
                 request.listingId(), 99, request.occurredMs(), request.listingId() == 77
                     ? ListingActualViewingRpcService.Disposition.SIGNING_APPROVAL_DAY
                     : ListingActualViewingRpcService.Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY);
-        Instant occurred = Instant.now().minusSeconds(60).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        Instant occurred = Instant.parse("2026-11-30T15:59:59.999Z");
         String noReason = timed("missing-anomaly-reason", occurred, "112");
         mvc.perform(signed("POST", PATH, noReason, 21, 41, WRITE)).andExpect(status().isBadRequest());
         assertThat(count("trip")).isZero();
         String body = """
                 {"requestId":"same-and-following-day","items":[{"inquiryId":111,"occurredAt":"%s"},
                     {"inquiryId":112,"occurredAt":"%s","anomalyReason":"隔离测试：误按原行程到场"}]}
-                """.formatted(occurred, occurred);
+                """.formatted(occurred, occurred.plusMillis(1));
         var initial = mvc.perform(signed("POST", PATH, body, 21, 41, WRITE)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.items[0].timeBasis").value("SIGNING_APPROVAL_DAY"))
                 .andExpect(jsonPath("$.data.items[0].businessCountEligible").value(true))
@@ -298,6 +298,27 @@ class CustomerActualViewingTest {
                 .andExpect(status().isOk()).andReturn())).isEqualTo(data(initial));
         mvc.perform(signed("POST", PATH, body.replace("误按原行程到场", "不同原因"), 21, 41, WRITE))
                 .andExpect(status().isConflict());
+        var sameDay = data(mvc.perform(signed("GET", feedbackPath(id, 77), "", 21, 41, READ))
+                .andExpect(status().isOk()).andReturn()).path("viewingContext");
+        assertThat(sameDay.path("businessMonth").asText()).isEqualTo("2026-11");
+        assertThat(sameDay.path("businessCountEligible").asBoolean()).isTrue();
+        String anomalyFeedback = feedbackPath(id, 88);
+        var abnormal = data(mvc.perform(signed("GET", anomalyFeedback, "", 21, 41, READ))
+                .andExpect(status().isOk()).andReturn()).path("viewingContext");
+        assertThat(abnormal.path("businessMonth").asText()).isEqualTo("2026-12");
+        assertThat(abnormal.path("timeBasis").asText()).isEqualTo("AFTER_SIGNING_APPROVAL_DAY_ANOMALY");
+        assertThat(abnormal.path("businessCountEligible").asBoolean()).isFalse();
+        assertThat(abnormal.path("anomalyReason").asText()).isEqualTo("隔离测试：误按原行程到场");
+        var confirmed = data(mvc.perform(signed("POST", anomalyFeedback, feedback("formal-anomaly-feedback", 0, "合成反馈"),
+                21, 41, CONFIRM)).andExpect(status().isOk()).andReturn());
+        assertThat(confirmed.path("version").asLong()).isEqualTo(1);
+        assertThat(confirmed.path("viewingContext")).isEqualTo(abnormal);
+        var history = data(mvc.perform(signed("GET", anomalyFeedback + "/history", "", 21, 41, READ))
+                .andExpect(status().isOk()).andReturn()).path("items");
+        assertThat(history.size()).isEqualTo(2);
+        assertThat(history.get(0).path("viewingContext")).isEqualTo(abnormal);
+        assertThat(history.get(1).path("viewingContext")).isEqualTo(abnormal);
+        mvc.perform(signed("GET", anomalyFeedback, "", 22, 42, READ)).andExpect(status().isForbidden());
         assertThat(count("trip")).isOne();
         assertThat(count("item")).isEqualTo(2);
     }

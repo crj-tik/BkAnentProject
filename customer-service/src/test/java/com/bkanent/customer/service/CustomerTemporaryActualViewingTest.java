@@ -289,7 +289,7 @@ class CustomerTemporaryActualViewingTest {
 
     @Test
     void temporarySigningDayAndAnomalyKeepFactsWithoutCountingTheAnomalyOrRewritingHistory() throws Exception {
-        Instant occurred = Instant.now().minusSeconds(60).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        Instant occurred = Instant.parse("2026-11-30T15:59:59.999Z");
         var old = data(mvc.perform(signed("POST", path(OWN), command("old-no-class", item(12, 5, occurred)),
                 21, 41, WRITES)).andExpect(status().isOk()).andReturn());
         String oldTrip = old.path("tripId").asText();
@@ -302,7 +302,7 @@ class CustomerTemporaryActualViewingTest {
         mvc.perform(signed("POST", path(OWN), command("no-reason", item(12, 5, occurred)), 21, 41, WRITES))
                 .andExpect(status().isBadRequest());
         assertThat(count("trip")).isOne();
-        var anomaly = new java.util.HashMap<>(item(12, 5, occurred));
+        var anomaly = new java.util.HashMap<>(item(12, 5, occurred.plusMillis(1)));
         anomaly.put("anomalyReason", "合成误按预约到场");
         String report = command("qualified-vs-abnormal", item(11, 5, occurred), anomaly);
         var saved = data(mvc.perform(signed("POST", path(OWN), report, 21, 41, WRITES))
@@ -323,6 +323,20 @@ class CustomerTemporaryActualViewingTest {
                 .andExpect(status().isOk()).andReturn());
         assertThat(historical.at("/items/0/businessCountEligible").isNull()).isTrue();
         assertThat(historical.at("/items/0/timeBasis")).isEqualTo(old.at("/items/0/timeBasis"));
+        String view = feedbackPath(OWN, saved.path("tripId").asText(), 12);
+        var classified = data(mvc.perform(signed("GET", view, "", 21, 41, READS))
+                .andExpect(status().isOk()).andReturn()).path("viewingContext");
+        assertThat(classified.path("businessMonth").asText()).isEqualTo("2026-12");
+        assertThat(classified.path("businessCountEligible").asBoolean()).isFalse();
+        assertThat(classified.path("anomalyReason").asText()).isEqualTo("合成误按预约到场");
+        var confirmed = data(mvc.perform(signed("POST", view, feedback("temporary-anomaly-feedback", 0, "临客反馈"),
+                21, 41, FEEDBACK)).andExpect(status().isOk()).andReturn());
+        assertThat(confirmed.path("viewingContext")).isEqualTo(classified);
+        var oldFeedback = data(mvc.perform(signed("GET", feedbackPath(OWN, oldTrip, 12), "", 21, 41, READS))
+                .andExpect(status().isOk()).andReturn()).path("viewingContext");
+        assertThat(oldFeedback.path("businessMonth").asText()).isEqualTo("2026-11");
+        assertThat(oldFeedback.path("businessCountEligible").isNull()).isTrue();
+        mvc.perform(signed("GET", view, "", 22, 42, READS)).andExpect(status().isForbidden());
         assertThat(count("trip")).isEqualTo(2);
         assertThat(count("item")).isEqualTo(3);
     }
