@@ -52,6 +52,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -70,6 +71,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private final ListingViewingAppointmentClient viewingSources = mock(ListingViewingAppointmentClient.class);
     private static final List<String> APPOINTMENT = List.of(ListingViewingAppointmentRequest.OPERATION,
             ListingViewingAppointmentRequest.CUSTOMER_OPERATION, "customer.read");
+    private Instant approvalTime;
     private final Instant plannedAt = Instant.now().plusSeconds(86400).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
     private final ListingSigningCancellationScopeProperties cancelScope = new ListingSigningCancellationScopeProperties();
     private final ListingSigningReturnScopeProperties returnScope = new ListingSigningReturnScopeProperties();
@@ -97,6 +99,8 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(jdbc.getDataSource());
         }
+        var disposition = Path.of("..", "sql", "migrations", "20261214_listing_signing_appointment_disposition.sql");
+        new ResourceDatabasePopulator(new FileSystemResource(disposition)).execute(jdbc.getDataSource());
         jdbc.execute("ALTER TABLE listing_signing_registration ADD COLUMN registered_company_id BIGINT");
         cancelScope.setGrants(List.of(new ListingSigningCancellationScopeProperties.ScopeGrant(777, 11, 123L, null)));
         var props = new ListingAuthorizationProperties();
@@ -114,7 +118,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         reviewScope.setGrants(List.of(new ListingSigningReviewScopeProperties.ScopeGrant(775, 11, 123L, null)));
         var currentVersion = new ListingSigningCurrentVersionController(versions);
         var approval = new ListingSigningApprovalController(
-                new ListingSigningApprovalService(jdbc, tx.getTransactionManager(), reviewScope, versions));
+                new ListingSigningApprovalService(jdbc, tx.getTransactionManager(), reviewScope, versions, new java.time.Clock() {
+                    @Override public java.time.ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+                    @Override public java.time.Clock withZone(java.time.ZoneId zone) { return java.time.Clock.fixed(instant(), zone); }
+                    @Override public Instant instant() { return approvalTime == null ? Instant.now() : approvalTime; }
+                }));
         var appointments = new ListingViewingAppointmentController(
                 new ListingViewingAppointmentService(jdbc, tx.getTransactionManager(), viewingSources));
         var transferService = new ListingTransferEvidenceService(jdbc, tx.getTransactionManager(), versions);
@@ -845,6 +853,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals("SCHEDULED", created.path("originalStatus").asText());
         assertEquals(temporaryRef.toString(), created.path("temporaryBuyerRef").asText());
 
+        approvalTime = plannedAt;
         confirmSigning(original, "temp-appointment-approval");
         var recovered = accepted(http.perform(temporaryAppointment(11, temporaryRef, 5, "temp-plan", "123", ops))
                 .andExpect(status().isOk()).andReturn());
@@ -1060,6 +1069,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         signing.perform(approve(original, snapshot, "decision", "verified contract", "775", true, APPROVE))
                 .andExpect(status().isForbidden());
         reviewScope.setApprovalEnabled(true);
+        approvalTime = plannedAt;
         var receipt = accepted(signing.perform(approve(original, snapshot, "decision", "verified contract", "775", true, APPROVE))
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
         assertEquals("APPROVED", receipt.path("originalStatus").asText());
@@ -1154,6 +1164,107 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 "expectedFactsRevision", snapshot.path("factsRevision").asLong(),
                 "versionDigest", snapshot.path("versionDigest").asText(), "reason", reason));
         return signedAs(body, ops, Map.of("BROKER", 41L), decisionPath(registration, "approve"), admin, actor, HttpMethod.POST);
+    }
+
+    @Test
+    void signingApprovalCancelsFollowingShanghaiDayPlansInSameTransactionAndKeepsHistoricalState() throws Exception {
+        insert(12);
+        var registration = submitForCompany("day-boundary-signing");
+        long cutoff = Instant.parse("2026-12-14T16:00:00Z").toEpochMilli();
+        approvalTime = Instant.ofEpochMilli(cutoff - 1);
+        var today = UUID.randomUUID();
+        var exact = UUID.randomUUID();
+        var futureTemp = UUID.randomUUID();
+        var other = UUID.randomUUID();
+        var manual = UUID.randomUUID();
+        seedFormalPlan(today, 11, cutoff - 1);
+        seedFormalPlan(exact, 11, cutoff);
+        seedFormalPlan(manual, 11, cutoff + 2);
+        seedFormalPlan(other, 12, cutoff);
+        String buyerRef = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO listing_temporary_viewing_appointment VALUES (?,?,?,?,?,?,?,?,?,?,'SCHEDULED')
+                """, futureTemp.toString(), 11, 5, buyerRef, 123, 41, "temp-" + futureTemp, new byte[32], cutoff + 1, cutoff - 5000);
+        var read = List.of("listing.read", ListingAppointmentLifecycleService.READ);
+        var cancel = List.of("listing.read", ListingAppointmentLifecycleService.CANCEL);
+        String path = "/listings/11/viewing-appointments/";
+        var oldCancel = accepted(signing.perform(lifecycleRequest(path + manual, "manual-before-approval", "合成手工取消",
+                "123", 41L, cancel)).andExpect(status().isOk()).andReturn());
+        assertEquals("SCHEDULED", accepted(signing.perform(lifecycleRequest(path + exact, null, null, "123", 41L, read))
+                .andExpect(status().isOk()).andReturn()).path("status").asText());
+
+        String approvalPath = decisionPath(registration, "approve");
+        var current = accepted(signing.perform(signedAs(new byte[0], REVIEW, Map.of(), DRAFT.substring(0, DRAFT.lastIndexOf('/')) + "/registrations/" + registration.path("signingId").asText(),
+                true, "775", HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        byte[] decision = json.writeValueAsBytes(Map.of("requestId", "approval-at-shanghai-boundary",
+                "holdId", registration.path("holdId").asText(), "expectedRegistrationRevision", 1,
+                "expectedFactsRevision", current.path("factsRevision").asLong(), "versionDigest", current.path("versionDigest").asText(),
+                "reason", "合成签约批准"));
+        reviewScope.setApprovalEnabled(true);
+        var approved = accepted(signing.perform(signedAs(decision, APPROVE, Map.of(), approvalPath,
+                true, "775", HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals(approvalTime, appointmentReceiptTime(approved.path("approvedAt")));
+        assertEquals(approved, accepted(signing.perform(signedAs(decision, APPROVE, Map.of(), approvalPath,
+                true, "775", HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+
+        var preserved = accepted(signing.perform(lifecycleRequest(path + today, null, null, "123", 41L, read))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("SCHEDULED", preserved.path("status").asText());
+        assertTrue(preserved.path("cancelledAt").isNull());
+        var autoFormal = accepted(signing.perform(lifecycleRequest(path + exact, null, null, "123", 41L, read))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("CANCELLED", autoFormal.path("status").asText());
+        assertEquals(approvalTime, appointmentReceiptTime(autoFormal.path("cancelledAt")));
+        var autoTemp = accepted(signing.perform(lifecycleRequest("/listings/11/temporary-viewing-appointments/" + futureTemp,
+                null, null, "123", 41L, read)).andExpect(status().isOk()).andReturn());
+        assertEquals("CANCELLED", autoTemp.path("status").asText());
+        assertEquals(approvalTime, appointmentReceiptTime(autoTemp.path("cancelledAt")));
+        var otherPlan = accepted(signing.perform(lifecycleRequest("/listings/12/viewing-appointments/" + other,
+                null, null, "123", 41L, read)).andExpect(status().isOk()).andReturn());
+        assertEquals("SCHEDULED", otherPlan.path("status").asText());
+        var manualPlan = accepted(signing.perform(lifecycleRequest(path + manual, null, null, "123", 41L, read))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(oldCancel.path("cancelledAt"), manualPlan.path("cancelledAt"));
+        assertEquals(oldCancel, accepted(signing.perform(lifecycleRequest(path + manual, "manual-before-approval", "合成手工取消",
+                "123", 41L, cancel)).andExpect(status().isOk()).andReturn()));
+        assertEquals(2, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM listing_signing_appointment_cancellation
+                WHERE approval_id=? AND listing_id=11 AND cutoff_ms=? AND appointment_actor_user_id=123 AND broker_id=41
+                    AND notice_status='PENDING'
+                """, Long.class, approved.path("approvalId").asText(), cutoff));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment_cancellation"));
+        assertEquals(1, count("approval"));
+        assertEquals(5, value("SELECT version FROM listing_info WHERE id=11"));
+        assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_transfer_completion"));
+    }
+
+    @Test
+    void appointmentEvidenceFailureRollsBackSigningApprovalAndLeavesPlanScheduled() throws Exception {
+        var registration = submitForCompany("appointment-atomic-rollback");
+        long cutoff = Instant.parse("2026-12-14T16:00:00Z").toEpochMilli();
+        approvalTime = Instant.ofEpochMilli(cutoff - 1);
+        UUID plan = UUID.randomUUID();
+        seedFormalPlan(plan, 11, cutoff);
+        jdbc.execute("ALTER TABLE listing_signing_appointment_cancellation ADD CONSTRAINT deny_pending_test CHECK (notice_status='DELIVERED')");
+        assertThrows(jakarta.servlet.ServletException.class, () -> confirmSigning(registration, "appointment-rollback"));
+        assertEquals(0, count("approval"));
+        assertEquals("PENDING_REVIEW", jdbc.queryForObject("SELECT status FROM listing_signing_registration", String.class));
+        assertEquals("SCHEDULED", jdbc.queryForObject("SELECT status FROM listing_viewing_appointment WHERE appointment_id=?",
+                String.class, plan.toString()));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_appointment_cancellation"));
+    }
+
+    private static Instant appointmentReceiptTime(JsonNode time) {
+        return time.isNumber() ? Instant.ofEpochMilli(time.decimalValue().movePointRight(3).longValueExact())
+                : Instant.parse(time.asText());
+    }
+
+    private void seedFormalPlan(UUID id, long listing, long plannedMs) {
+        jdbc.update("""
+                INSERT INTO listing_viewing_appointment VALUES (?,?,?,?,?,?,?,?,?,?,?,'SCHEDULED')
+                """, id.toString(), listing, 5, 901, 9, 123, 41, "formal-" + id,
+                new byte[32], plannedMs, plannedMs - 5000);
     }
 
     @Test

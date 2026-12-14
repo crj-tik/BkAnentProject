@@ -4187,3 +4187,11 @@
 **根因**：专项审核无需一般 `customer.read`。这不是跨域事务：在 Listing 写锁外取得最多五秒的只读证据，随后在锁内重查本次稿件、房源、权限、公司和证据期限。Customer 不返回档案事实，身份修订只覆盖其定义的身份字段，不宣称所有资料字段或两个存储的绝对同步。
 
 **位置**：`ListingApprovalOwnerCheckRequest`、`CustomerRpcIdentity`、`CustomerProfileVerifyRpcServiceImpl`、`ListingApplicationService`。关联 LR-455/460、KI-405、OpenSpec 6.7。
+
+## LR-462 签约批准在同一房源锁下取消北京时间次日起的预约
+
+**结论**：签约确定获批时，取这笔审批时间的北京时间下一日零点，在同一个 Listing 事务取消本房从该时点起仍为 `SCHEDULED` 的正式及临客预约。审批回执、自动取消原因来源、预约原经纪人及待通知证据一起提交；保留审批当日、已手工处理及其他房源记录，重放原批准不会追加处分。
+
+**根因**：只看签约草稿、待审占用或 UTC 日期会误取消。预约新建、手工取消和审批都先锁同一房源；审批未落或写入失败不留下取消记录，新预约在获批后仍走原有阻断。原预约读取显示真实取消时间，原新建/手工取消的回执不重写。
+
+**位置**：`ListingSigningApprovalService`、`ListingSigningAppointmentDisposition`、`ListingAppointmentLifecycleService`、2250 受管迁移。这里只留通知待办，没有接站外送达、旧审批追补、实看计数或统计。关联 LR-451、OpenSpec 6.8。

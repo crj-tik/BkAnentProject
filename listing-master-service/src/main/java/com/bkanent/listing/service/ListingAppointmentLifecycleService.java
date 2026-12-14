@@ -26,6 +26,7 @@ public class ListingAppointmentLifecycleService {
         FORMAL("listing_viewing_appointment"), TEMPORARY("listing_temporary_viewing_appointment");
         private final String table;
         Source(String table) { this.table = table; }
+        String table() { return table; }
     }
 
     private final JdbcTemplate jdbc;
@@ -68,11 +69,14 @@ public class ListingAppointmentLifecycleService {
         args.add(limit + 1);
         // Authorization precedes LIMIT; even an explicit listing-wide reader cannot see other brokers' appointments.
         var found = jdbc.query("""
-                SELECT a.appointment_id,a.listing_id,a.status,a.planned_ms,a.created_ms,c.cancelled_ms
+                SELECT a.appointment_id,a.listing_id,a.status,a.planned_ms,a.created_ms,COALESCE(c.cancelled_ms,sa.cancelled_ms)
                 FROM listing_temporary_viewing_appointment a JOIN listing_info l ON l.id=a.listing_id AND l.deleted=0
                 LEFT JOIN listing_viewing_appointment_cancellation c ON c.source_type='TEMPORARY'
                     AND c.appointment_id=a.appointment_id AND c.listing_id=a.listing_id
                     AND c.actor_user_id=a.actor_user_id AND c.broker_id=a.broker_id
+                LEFT JOIN listing_signing_appointment_cancellation sa ON sa.source_type='TEMPORARY'
+                    AND sa.appointment_id=a.appointment_id AND sa.listing_id=a.listing_id
+                    AND sa.appointment_actor_user_id=a.actor_user_id AND sa.broker_id=a.broker_id
                 WHERE a.temporary_buyer_ref=? AND a.actor_user_id=? AND a.broker_id=?
                 """ + scope + cursor + " ORDER BY a.created_ms DESC,a.appointment_id DESC LIMIT ?",
                 (r, n) -> new Current(r.getString(1), r.getLong(2), Source.TEMPORARY, r.getString(3), at(r.getLong(4)),
@@ -133,15 +137,18 @@ public class ListingAppointmentLifecycleService {
     private Row find(Source source, long listing, UUID appointment, long broker) {
         // The only interpolated identifier is the fixed enum table; request values are bound parameters.
         var rows = jdbc.query("""
-                SELECT a.status,a.planned_ms,a.created_ms,l.owner_user_id,l.broker_id,c.cancelled_ms
+                SELECT a.status,a.planned_ms,a.created_ms,l.owner_user_id,l.broker_id,COALESCE(c.cancelled_ms,sa.cancelled_ms)
                 FROM %s a JOIN listing_info l ON l.id=a.listing_id AND l.deleted=0
                 LEFT JOIN listing_viewing_appointment_cancellation c ON c.source_type=? AND c.appointment_id=a.appointment_id
                     AND c.listing_id=a.listing_id AND c.actor_user_id=a.actor_user_id AND c.broker_id=a.broker_id
+                LEFT JOIN listing_signing_appointment_cancellation sa ON sa.source_type=?
+                    AND sa.appointment_id=a.appointment_id AND sa.listing_id=a.listing_id
+                    AND sa.appointment_actor_user_id=a.actor_user_id AND sa.broker_id=a.broker_id
                 WHERE a.listing_id=? AND a.appointment_id=? AND a.actor_user_id=? AND a.broker_id=?
                 """.formatted(source.table), (r, n) ->
                 new Row(r.getString(1), r.getLong(2), r.getLong(3),
                         new ListingOwner(r.getObject(4, Long.class), r.getObject(5, Long.class)), r.getObject(6, Long.class)),
-                source.name(), listing, appointment.toString(), AuthzRequestScope.actorId(), broker);
+                source.name(), source.name(), listing, appointment.toString(), AuthzRequestScope.actorId(), broker);
         if (rows.size() != 1) throw denied();
         Row row = rows.get(0);
         requireListing(row.owner());

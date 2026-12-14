@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.listing.config.ListingSigningReviewScopeProperties;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -13,6 +14,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Objects;
@@ -27,14 +29,25 @@ public class ListingSigningApprovalService {
     private final ListingSigningReviewScopeProperties scope;
     private final ListingSigningCurrentVersionService versions;
     private final ListingSigningRevisionJournal journal;
+    private final ListingSigningAppointmentDisposition appointments;
+    private final Clock clock;
 
+    @Autowired
     public ListingSigningApprovalService(JdbcTemplate jdbc, PlatformTransactionManager tx,
                                          ListingSigningReviewScopeProperties scope, ListingSigningCurrentVersionService versions) {
+        this(jdbc, tx, scope, versions, Clock.systemUTC());
+    }
+
+    public ListingSigningApprovalService(JdbcTemplate jdbc, PlatformTransactionManager tx,
+                                         ListingSigningReviewScopeProperties scope, ListingSigningCurrentVersionService versions,
+                                         Clock clock) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(tx);
         this.scope = scope;
         this.versions = versions;
         this.journal = new ListingSigningRevisionJournal(jdbc);
+        this.appointments = new ListingSigningAppointmentDisposition(jdbc);
+        this.clock = Objects.requireNonNull(clock);
     }
 
     public Receipt approve(long listing, UUID signing, Decision in) {
@@ -74,7 +87,7 @@ public class ListingSigningApprovalService {
                 throw ListingSigningRevisionJournal.conflict();
             }
             journal.advance(listing, signingId, hold, expected, ListingSigningRevisionJournal.PENDING, APPROVED);
-            long now = System.currentTimeMillis();
+            long now = clock.millis();
             String approval = UUID.randomUUID().toString();
             try {
                 jdbc.update("""
@@ -86,6 +99,8 @@ public class ListingSigningApprovalService {
             } catch (DuplicateKeyException conflict) {
                 throw ListingSigningRevisionJournal.conflict();
             }
+            // 审批、预约状态和待通知证据同事务提交；重放已在前面返回。
+            appointments.cancelFromNextBusinessDay(listing, approval, Instant.ofEpochMilli(now));
             // 锁内提交前再核权限，撤权不应留下审批决定；获批不改挂牌主状态。
             authorize();
             if (!versions.canReview(listing, signing, currentListing)) throw denied();

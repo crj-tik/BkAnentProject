@@ -87,6 +87,9 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         apply("20261209_listing_signing_cancellation");
         apply("20261209_listing_signing_revision");
         apply("20261209_listing_signing_approval");
+        apply("20261209_listing_viewing_appointment");
+        apply("20261209_listing_temporary_appointment");
+        apply("20261214_listing_signing_appointment_disposition");
         apply("20261210_listing_signing_collaboration");
         apply("20261210_listing_signing_buyer_confirmation");
         apply("20261210_listing_signing_seller_confirmation");
