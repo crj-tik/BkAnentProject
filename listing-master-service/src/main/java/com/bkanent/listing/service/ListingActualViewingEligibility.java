@@ -16,6 +16,10 @@ public final class ListingActualViewingEligibility {
     }
 
     public Result check(long listingId, long occurredMs) {
+        return check(listingId, occurredMs, false);
+    }
+
+    public Result check(long listingId, long occurredMs, boolean formal) {
         if (listingId <= 0 || occurredMs <= 0 || occurredMs > System.currentTimeMillis()) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT);
         }
@@ -33,11 +37,20 @@ public final class ListingActualViewingEligibility {
             if (row.approvedMs() == null || row.approvedMs() <= 0) {
                 throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
             }
-            if (occurredMs >= row.approvedMs()) throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
+            if (!formal && occurredMs >= row.approvedMs()) throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
             if (!"ON_SALE".equals(row.listingStatus()) && !"SOLD".equals(row.listingStatus())) {
                 throw new RagException(RagErrorCode.FORBIDDEN);
             }
-            disposition = Disposition.BEFORE_SIGNING_APPROVAL;
+            // 只用同一房源、同一占位的有效批准回执，不能把待审核、预约或当前状态当作签约事实。
+            var approvalDay = chinaDay(row.approvedMs());
+            var eventDay = chinaDay(occurredMs);
+            if (formal && occurredMs >= row.approvedMs() && eventDay.equals(approvalDay)) {
+                disposition = Disposition.SIGNING_APPROVAL_DAY;
+            } else if (formal && eventDay.isAfter(approvalDay)) {
+                disposition = Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY;
+            } else {
+                disposition = Disposition.BEFORE_SIGNING_APPROVAL;
+            }
         } else {
             // Approved records without their matching active state cannot be treated as available.
             if (row.hasHistory() || row.hasHold() && !"PENDING_REVIEW".equals(row.signingStatus())
@@ -90,7 +103,13 @@ public final class ListingActualViewingEligibility {
         }
     }
 
-    public enum Disposition { ON_SALE_AT_CHECK, BEFORE_SIGNING_APPROVAL }
+    private static java.time.LocalDate chinaDay(long time) {
+        return java.time.Instant.ofEpochMilli(time).atZone(java.time.ZoneId.of("Asia/Shanghai")).toLocalDate();
+    }
+
+    public enum Disposition {
+        ON_SALE_AT_CHECK, BEFORE_SIGNING_APPROVAL, SIGNING_APPROVAL_DAY, AFTER_SIGNING_APPROVAL_DAY_ANOMALY
+    }
     public record Result(long listingId, long listingVersion, long occurredMs, Disposition disposition) { }
     private record Reading(String listingStatus, Long listingVersion, boolean hasHold, String signingStatus,
                            Long approvedMs, boolean hasHistory, boolean inTerminatedApproval) { }

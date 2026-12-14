@@ -51,12 +51,19 @@ public class CustomerActualViewingService {
             });
         }
         List<Source> checked;
+        var classifications = new ArrayList<com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition>();
         try {
             requireFormalBuyer(authorizeBuyer(buyerId, actor, broker, false));
             checked = sources(buyerId, actor, broker, command.items(), false);
             // No Customer database transaction/locks across Listing calls.
             for (int i = 0; i < checked.size(); i++) {
-                listings.requireEligible(checked.get(i).listingId(), command.items().get(i).occurredAt().toEpochMilli());
+                var item = command.items().get(i);
+                var timeBasis = listings.requireEligible(checked.get(i).listingId(), item.occurredAt().toEpochMilli());
+                // 次日起只能登记实际发生的异常；用独立原因字段，不把预约或普通反馈充当证据。
+                boolean anomaly = timeBasis == com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition
+                        .AFTER_SIGNING_APPROVAL_DAY_ANOMALY;
+                if (anomaly != (item.anomalyReason() != null)) throw invalid();
+                classifications.add(timeBasis);
             }
         } catch (AuthzException failure) {
             return transaction.execute(status -> {
@@ -66,10 +73,11 @@ public class CustomerActualViewingService {
                 throw failure;
             });
         }
-        return transaction.execute(status -> save(buyerId, command, actor, broker, hash, checked));
+        return transaction.execute(status -> save(buyerId, command, actor, broker, hash, checked, classifications));
     }
 
-    private Trip save(long buyerId, Registration request, long actor, long broker, byte[] hash, List<Source> checked) {
+    private Trip save(long buyerId, Registration request, long actor, long broker, byte[] hash,
+                      List<Source> checked, List<com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition> classifications) {
         AuthzRequestScope.requireOperation(WRITE);
         String profile = authorizeBuyer(buyerId, actor, broker, true);
         // Ordinary read after the Buyer lock; avoid a locking read on a missing unique key before insert.
@@ -93,9 +101,9 @@ public class CustomerActualViewingService {
             var source = current.get(i);
             jdbc.update("""
                     INSERT INTO customer_actual_viewing_item(trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,
-                      occurred_ms,intention,liked,concerns,next_step) VALUES (?,?,?,?,?,?,?,?,?,?)
+                      occurred_ms,intention,liked,concerns,next_step,time_basis,anomaly_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                     """, tripId, i + 1, source.listingId(), item.inquiryId(), source.version(),
-                    item.occurredAt().toEpochMilli(), item.intention(), item.liked(), item.concerns(), item.nextStep());
+                    item.occurredAt().toEpochMilli(), item.intention(), item.liked(), item.concerns(), item.nextStep(), classifications.get(i).name(), item.anomalyReason());
         }
         AuthzRequestScope.requireOperation(WRITE);
         return load(accepted);
@@ -163,7 +171,7 @@ public class CustomerActualViewingService {
         var byTrip = new HashMap<String, List<Viewed>>();
         var placeholders = String.join(",", java.util.Collections.nCopies(trips.length, "?"));
         jdbc.query("""
-                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id
+                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id,time_basis,anomaly_reason
                 FROM customer_actual_viewing_item WHERE trip_id IN (%s) ORDER BY trip_id,ordinal_no
                 """.formatted(placeholders), item -> {
             byTrip.computeIfAbsent(item.getString(9), ignore -> new ArrayList<>()).add(viewed(item));
@@ -211,7 +219,7 @@ public class CustomerActualViewingService {
 
     private Trip load(TripRow row) {
         var items = jdbc.query("""
-                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step
+                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id,time_basis,anomaly_reason
                 FROM customer_actual_viewing_item WHERE trip_id=? ORDER BY ordinal_no
                 """, (item, n) -> viewed(item), row.id());
         return trip(row, items);
@@ -219,7 +227,12 @@ public class CustomerActualViewingService {
 
     private static Viewed viewed(java.sql.ResultSet item) throws java.sql.SQLException {
         return new Viewed(item.getLong(1), item.getLong(2), item.getString(3), Instant.ofEpochMilli(item.getLong(4)),
-                item.getString(5), item.getString(6), item.getString(7), item.getString(8));
+                item.getString(5), item.getString(6), item.getString(7), item.getString(8), item.getString(10), businessCountEligible(item.getString(10)), item.getString(11));
+    }
+
+    static Boolean businessCountEligible(String timeBasis) {
+        // 旧事实无批准日期分类，不补造历史或把未知计为零。
+        return timeBasis == null ? null : !"AFTER_SIGNING_APPROVAL_DAY_ANOMALY".equals(timeBasis);
     }
 
     private static Trip trip(TripRow row, List<Viewed> items) {
@@ -235,7 +248,8 @@ public class CustomerActualViewingService {
                     || !item.occurredAt().isAfter(Instant.EPOCH) || item.occurredAt().isAfter(now)
                     || item.occurredAt().getNano() % 1_000_000 != 0
                     || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
-                    || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)) throw invalid();
+                    || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)
+                    || item.anomalyReason() != null && (item.anomalyReason().isBlank() || tooLong(item.anomalyReason(), 1000))) throw invalid();
         }
     }
 
@@ -253,6 +267,11 @@ public class CustomerActualViewingService {
                 field(sha, item.liked());
                 field(sha, item.concerns());
                 field(sha, item.nextStep());
+            }
+            // 无异常原因的请求保持旧摘要，已有幂等回执不受影响。
+            if (entries.stream().anyMatch(item -> item.anomalyReason() != null)) {
+                field(sha, "anomaly-reason:v1");
+                for (var item : entries) field(sha, item.anomalyReason());
             }
             return sha.digest();
         } catch (NoSuchAlgorithmException e) {
@@ -272,9 +291,15 @@ public class CustomerActualViewingService {
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
 
     public record Registration(String requestId, List<Entry> items) {}
-    public record Entry(long inquiryId, Instant occurredAt, String intention, String liked, String concerns, String nextStep) {}
+    public record Entry(long inquiryId, Instant occurredAt, String intention, String liked, String concerns,
+                        String nextStep, String anomalyReason) {
+        public Entry(long inquiryId, Instant occurredAt, String intention, String liked, String concerns, String nextStep) {
+            this(inquiryId, occurredAt, intention, liked, concerns, nextStep, null);
+        }
+    }
     public record Viewed(long listingId, long sourceInquiryId, String checkedListingVersion, Instant occurredAt,
-                         String intention, String liked, String concerns, String nextStep) {}
+                         String intention, String liked, String concerns, String nextStep,
+                         String timeBasis, Boolean businessCountEligible, String anomalyReason) {}
     public record Trip(String tripId, long buyerId, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
     public record History(List<Trip> items, String nextAfter) {}
     private record Cursor(long recorded, String id) {}

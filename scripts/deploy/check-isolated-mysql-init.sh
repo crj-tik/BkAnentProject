@@ -1097,7 +1097,9 @@ INSERT INTO bk_customer.customer_profile(profile_type,name,mobile,owner_user_id)
 SET @buyer = LAST_INSERT_ID();
 INSERT INTO bk_customer.customer_actual_viewing_trip VALUES
     (@trip,@buyer,21,41,@trip,UNHEX(SHA2(@trip,256)),200);
-INSERT INTO bk_customer.customer_actual_viewing_item VALUES (@trip,1,71,111,'3',100,'original',NULL,NULL,NULL);
+INSERT INTO bk_customer.customer_actual_viewing_item
+ (trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step)
+ VALUES (@trip,1,71,111,'3',100,'original',NULL,NULL,NULL);
 INSERT INTO bk_customer.customer_actual_viewing_feedback VALUES
     (@rev,@trip,71,1,21,41,300,@cmd,NULL,'confirmed',NULL,NULL);
 INSERT INTO bk_customer.customer_actual_viewing_feedback VALUES

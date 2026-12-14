@@ -60,7 +60,7 @@ public class ListingDirectActualViewingRpcServiceImpl implements ListingDirectAc
                     throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
                 }
                 var result = ListingActualViewingRpcServiceImpl.checkLocked(eligibility, request.requestId(),
-                        request.listingId(), request.occurredMs(), envelope);
+                        request.listingId(), request.occurredMs(), envelope, false);
                 AuthzRequestScope.requireUserOrLegacyBrokerOwnership(row.owner(), row.broker(),
                         "listing.read", "listing.read.all");
                 return result;

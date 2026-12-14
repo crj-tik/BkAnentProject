@@ -29,7 +29,7 @@ public class ListingActualViewingClient {
         this.secret = secret == null ? new byte[0] : secret.getBytes(StandardCharsets.UTF_8);
     }
 
-    public void requireEligible(long listingId, long occurredMs) {
+    public ListingActualViewingRpcService.Disposition requireEligible(long listingId, long occurredMs) {
         AuthzRequestScope.requireOperation(ListingActualViewingCheckRequest.CUSTOMER_OPERATION);
         var authorization = AuthzRequestScope.requireCurrent();
         var context = authorization.context();
@@ -67,6 +67,7 @@ public class ListingActualViewingClient {
                 || !request.requestId().equals(result.requestId()) || result.listingId() != listingId
                 || result.occurredMs() != occurredMs || result.listingVersion() < 0 || result.disposition() == null
                 || Instant.now().getEpochSecond() >= expires) throw unavailable();
+        return result.disposition();
     }
 
     private static AuthzException unavailable() { return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }

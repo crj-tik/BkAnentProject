@@ -151,11 +151,11 @@ public class CustomerActualViewingTimelineService {
         if (ids.length == 0) return result;
         String selection = rank == 1
                 ? """
-                    SELECT trip_id,listing_id,NULL,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step
+                    SELECT trip_id,listing_id,NULL,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step,NULL
                     FROM customer_temporary_actual_viewing_item
                     """
                 : """
-                    SELECT trip_id,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,NULL,intention,liked,concerns,next_step
+                    SELECT trip_id,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step,anomaly_reason
                     FROM customer_actual_viewing_item
                     """;
         String placeholders = String.join(",", Collections.nCopies(ids.length, "?"));
@@ -163,7 +163,7 @@ public class CustomerActualViewingTimelineService {
                 r -> {
                     var item = new Item(r.getLong(2), r.getObject(3, Long.class), r.getString(4),
                             Instant.ofEpochMilli(r.getLong(5)), r.getString(6), r.getString(7), r.getString(8),
-                            r.getString(9), r.getString(10));
+                            r.getString(9), r.getString(10), rank == 0 ? CustomerActualViewingService.businessCountEligible(r.getString(6)) : null, r.getString(11));
                     result.computeIfAbsent(r.getString(1), key -> new ArrayList<>()).add(item);
                 }, (Object[]) ids);
         return result;
@@ -188,7 +188,8 @@ public class CustomerActualViewingTimelineService {
     public record Page(List<Trip> items, String nextAfter) {}
     public record Trip(String tripId, String origin, long recordedByUserId, Instant recordedAt, List<Item> items) {}
     public record Item(long listingId, Long sourceInquiryId, String checkedListingVersion, Instant occurredAt,
-                       String timeBasis, String intention, String liked, String concerns, String nextStep) {}
+                       String timeBasis, String intention, String liked, String concerns, String nextStep,
+                       Boolean businessCountEligible, String anomalyReason) {}
     private record Header(String id, long actor, long ms, int rank) {}
     private record Cursor(long ms, int rank, String trip) {}
 }

@@ -79,6 +79,7 @@ class CustomerTemporaryBuyerLinkTest {
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(db);
         }
+        CustomerActualViewingTest.viewingTimeBasisFixture(db);
         // Real MySQL applies the version trigger; H2 exercises the consumers with the resulting revision values.
         jdbc.execute("""
                 CREATE TABLE customer_identity_attestation_history(attestation_id CHAR(36) PRIMARY KEY,profile_id BIGINT,

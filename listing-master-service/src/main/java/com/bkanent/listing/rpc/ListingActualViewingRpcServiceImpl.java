@@ -47,7 +47,7 @@ public class ListingActualViewingRpcServiceImpl implements ListingActualViewingR
                 if (jdbc.queryForList("SELECT id FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE",
                         Long.class, request.listingId()).isEmpty()) throw new RagException(RagErrorCode.FORBIDDEN);
                 requireLive(envelope);
-                return checkLocked(eligibility, request.requestId(), request.listingId(), request.occurredMs(), envelope);
+                return checkLocked(eligibility, request.requestId(), request.listingId(), request.occurredMs(), envelope, true);
             });
         } catch (AuthzException expired) {
             throw new RagException(expired.code() == AuthzErrorCode.EXPIRED
@@ -57,9 +57,9 @@ public class ListingActualViewingRpcServiceImpl implements ListingActualViewingR
         }
     }
     static Result checkLocked(ListingActualViewingEligibility eligibility, String requestId, long listingId,
-                              long occurredMs, RagAuthEnvelope envelope) {
+                              long occurredMs, RagAuthEnvelope envelope, boolean formal) {
         long observedMs = System.currentTimeMillis();
-        var eligible = eligibility.check(listingId, occurredMs);
+        var eligible = eligibility.check(listingId, occurredMs, formal);
         // Approval can take this same lock in the very same millisecond.
         if (eligible.disposition() == ListingActualViewingEligibility.Disposition.ON_SALE_AT_CHECK
                 && occurredMs >= observedMs) throw new RagException(RagErrorCode.INVALID_ARGUMENT);

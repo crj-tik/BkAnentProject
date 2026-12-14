@@ -2490,9 +2490,8 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var originalTime = rpc.check(request, proof, evidence);
         assertEquals("BEFORE_SIGNING_APPROVAL", originalTime.disposition().name());
         var equalTime = viewingCheck(11, approved, evidence);
-        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
-                assertThrows(com.bkanent.common.rag.RagException.class, () -> rpc.check(equalTime,
-                        viewingProof(equalTime, "customer-service", "444"), evidence)).code());
+        assertEquals("SIGNING_APPROVAL_DAY", rpc.check(equalTime,
+                viewingProof(equalTime, "customer-service", "444"), evidence).disposition().name());
         assertEquals(11, historical.listingId());
         assertEquals(past, historical.occurredMs());
         assertEquals(historical, eligibility.check(11, past));
@@ -2517,6 +2516,24 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(originalTime, rpc.check(request, viewingProof(request, "customer-service", "444"), evidence));
         assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment WHERE listing_id=11"));
         assertEquals("ON_SALE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+    }
+
+    @Test
+    void formalActualViewingUsesBeijingMidnightAndOnlyTheAuthoritativeApproval() throws Exception {
+        var original = submit("formal-viewing-signing-boundary", 9);
+        confirmSigning(original, "formal-viewing-signing-boundary-decision");
+        long cutoff = Instant.parse("2026-11-30T16:00:00Z").toEpochMilli();
+        long approved = cutoff - 1000;
+        jdbc.update("UPDATE listing_signing_approval SET approved_ms=? WHERE listing_id=11", approved);
+        var evidence = viewingEvidence("customer-service", List.of(VIEWING_WRITE), Map.of("BROKER", 54L));
+        long[] occurred = {approved - 1, approved, cutoff - 1, cutoff};
+        String[] expected = {"BEFORE_SIGNING_APPROVAL", "SIGNING_APPROVAL_DAY", "SIGNING_APPROVAL_DAY",
+                "AFTER_SIGNING_APPROVAL_DAY_ANOMALY"};
+        for (int i = 0; i < occurred.length; i++) {
+            var request = viewingCheck(11, occurred[i], evidence);
+            assertEquals(expected[i], actualViewingRpc().check(request,
+                    viewingProof(request, "customer-service", "444"), evidence).disposition().name());
+        }
     }
 
     @Test
@@ -2593,10 +2610,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
         assertEquals(902, value("SELECT buyer_id FROM listing_viewing_appointment WHERE listing_id=11"));
         long approvedAt = jdbc.queryForObject("SELECT approved_ms FROM listing_signing_approval WHERE listing_id=11", Long.class);
-        for (long boundary : List.of(approvedAt, approvedAt + 1)) {
-            assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
-                    assertThrows(com.bkanent.common.rag.RagException.class, () -> dualActualViewingAt(boundary)).code());
-        }
+        assertEquals("SIGNING_APPROVAL_DAY", dualActualViewingAt(approvedAt).disposition().name());
         var past = dualActualViewingAt(original.actualViewingMs());
         assertEquals(original.actualViewingMs(), past.occurredMs());
         assertEquals("BEFORE_SIGNING_APPROVAL", past.disposition().name());

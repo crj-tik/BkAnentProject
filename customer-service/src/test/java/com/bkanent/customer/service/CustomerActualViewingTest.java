@@ -54,6 +54,17 @@ class CustomerActualViewingTest {
     private static final String SECRET = "only-for-the-customer-viewing-rpc-test";
     private final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
 
+    static void viewingTimeBasisFixture(javax.sql.DataSource db) throws Exception {
+        Path path = Path.of("sql/migrations/20261214_customer_actual_viewing_time_basis.sql");
+        if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
+        // H2 不接受 MySQL 的原子多动作 ALTER，夹具逐步执行相同约束。
+        String sql = Files.readString(path)
+                .replace(",\n    ADD COLUMN", ";\nALTER TABLE customer_actual_viewing_item ADD COLUMN")
+                .replace(",\n    ADD CONSTRAINT", ";\nALTER TABLE customer_actual_viewing_item ADD CONSTRAINT");
+        new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(
+                sql.getBytes(java.nio.charset.StandardCharsets.UTF_8))).execute(db);
+    }
+
     @BeforeEach
     void setUp() throws Exception {
         database = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
@@ -69,6 +80,7 @@ class CustomerActualViewingTest {
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
         }
+        viewingTimeBasisFixture(database);
         jdbc.update("INSERT INTO customer_profile VALUES (9,'CUSTOMER',21,41,0),(10,'CUSTOMER',21,41,0)");
         jdbc.update("""
                 INSERT INTO customer_listing_inquiry VALUES
@@ -254,6 +266,38 @@ class CustomerActualViewingTest {
         assertThat(calls.get()).isEqualTo(originalCalls);
         mvc.perform(signed("POST", PATH, payload("new-during-outage", "111"), 21, 41, WRITE))
                 .andExpect(status().isServiceUnavailable());
+        assertThat(count("trip")).isOne();
+        assertThat(count("item")).isEqualTo(2);
+    }
+
+    @Test
+    void classifiedActualViewingWithAnomalyReasonRemainsDurableAndReplayable() throws Exception {
+        listingSource = (request, envelope, auth) -> new ListingActualViewingRpcService.Result(1, request.requestId(),
+                request.listingId(), 99, request.occurredMs(), request.listingId() == 77
+                    ? ListingActualViewingRpcService.Disposition.SIGNING_APPROVAL_DAY
+                    : ListingActualViewingRpcService.Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY);
+        Instant occurred = Instant.now().minusSeconds(60).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        String noReason = timed("missing-anomaly-reason", occurred, "112");
+        mvc.perform(signed("POST", PATH, noReason, 21, 41, WRITE)).andExpect(status().isBadRequest());
+        assertThat(count("trip")).isZero();
+        String body = """
+                {"requestId":"same-and-following-day","items":[{"inquiryId":111,"occurredAt":"%s"},
+                    {"inquiryId":112,"occurredAt":"%s","anomalyReason":"隔离测试：误按原行程到场"}]}
+                """.formatted(occurred, occurred);
+        var initial = mvc.perform(signed("POST", PATH, body, 21, 41, WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].timeBasis").value("SIGNING_APPROVAL_DAY"))
+                .andExpect(jsonPath("$.data.items[0].businessCountEligible").value(true))
+                .andExpect(jsonPath("$.data.items[1].timeBasis").value("AFTER_SIGNING_APPROVAL_DAY_ANOMALY"))
+                .andExpect(jsonPath("$.data.items[1].businessCountEligible").value(false))
+                .andExpect(jsonPath("$.data.items[1].anomalyReason").value("隔离测试：误按原行程到场")).andReturn();
+        var id = id(initial);
+        listingSource = (request, envelope, auth) -> { throw new IllegalStateException("回放不得访问房源服务"); };
+        assertThat(data(mvc.perform(signed("POST", PATH, body, 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(data(initial));
+        assertThat(data(mvc.perform(signed("GET", PATH + "/" + id, "", 21, 41, READ))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(data(initial));
+        mvc.perform(signed("POST", PATH, body.replace("误按原行程到场", "不同原因"), 21, 41, WRITE))
+                .andExpect(status().isConflict());
         assertThat(count("trip")).isOne();
         assertThat(count("item")).isEqualTo(2);
     }
@@ -447,9 +491,10 @@ class CustomerActualViewingTest {
             Instant approved = Instant.ofEpochMilli(authority.step("approve", "approved"));
             assertThat(approved).isAfter(earlier);
             mvc.perform(signed("POST", PATH, timed("at-approval", approved, "112,111"), 21, 41, WRITE))
-                    .andExpect(status().isConflict());
-            assertThat(count("trip")).isOne();
-            assertThat(count("item")).isOne();
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items[1].timeBasis").value("SIGNING_APPROVAL_DAY"));
+            assertThat(count("trip")).isEqualTo(2);
+            assertThat(count("item")).isEqualTo(3);
             var completionId = authority.receipt("transfer", "transferred");
             assertThat(completionId).isNotEqualTo(signingId).isNotEqualTo(java.util.UUID.fromString(firstId));
 
@@ -458,10 +503,11 @@ class CustomerActualViewingTest {
                     .andExpect(jsonPath("$.data.items[0].listingId").value(11))
                     .andExpect(jsonPath("$.data.items[1].listingId").value(12)).andReturn();
             String historicalId = id(saved);
-            mvc.perform(signed("POST", PATH, timed("too-late", approved.plusMillis(1), "111"), 21, 41, WRITE))
-                    .andExpect(status().isConflict());
-            assertThat(count("trip")).isEqualTo(2);
-            assertThat(count("item")).isEqualTo(3);
+            mvc.perform(signed("POST", PATH, timed("same-day-after-approval", approved, "111"), 21, 41, WRITE))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.items[0].businessCountEligible").value(true));
+            assertThat(count("trip")).isEqualTo(4);
+            assertThat(count("item")).isEqualTo(6);
 
             authority.stop();
             assertThat(id(mvc.perform(signed("POST", PATH, first, 21, 41, WRITE))
@@ -481,7 +527,7 @@ class CustomerActualViewingTest {
             assertThat(count("feedback")).isOne();
             mvc.perform(signed("POST", PATH, timed("not-written-on-outage", earlier, "111"), 21, 41, WRITE))
                     .andExpect(status().isServiceUnavailable());
-            assertThat(count("trip")).isEqualTo(2);
+            assertThat(count("trip")).isEqualTo(4);
         }
         System.out.println("ACTUAL_VIEWING_DUBBO_REHEARSAL_OK");
     }
