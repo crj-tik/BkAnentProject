@@ -2685,10 +2685,12 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         signing.perform(signedAs(new byte[0], List.of("listing.read.all", ListingAppointmentLifecycleService.READ),
                 Map.of("BROKER", 41L), historyPath, false, "123", HttpMethod.GET)).andExpect(status().isForbidden());
         assertEquals(appointmentId, history.path("appointmentId").asText());
-        assertEquals("SCHEDULED", history.path("status").asText());
+        // 原预约行仍可读；隔日预约须按当前签约处分规则取消。
+        assertEquals("CANCELLED", history.path("status").asText());
         assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
         assertEquals(902, value("SELECT buyer_id FROM listing_viewing_appointment WHERE listing_id=11"));
         long approvedAt = jdbc.queryForObject("SELECT approved_ms FROM listing_signing_approval WHERE listing_id=11", Long.class);
+        assertEquals(Instant.ofEpochMilli(approvedAt), appointmentReceiptTime(history.path("cancelledAt")));
         assertEquals("SIGNING_APPROVAL_DAY", dualActualViewingAt(approvedAt).disposition().name());
         var past = dualActualViewingAt(original.actualViewingMs());
         assertEquals(original.actualViewingMs(), past.occurredMs());

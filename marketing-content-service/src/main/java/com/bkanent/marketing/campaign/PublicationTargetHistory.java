@@ -35,6 +35,24 @@ class PublicationTargetHistory {
         return summarize(attempts);
     }
 
+    List<CaseQueueAttempt> caseQueueReceipt(long actor, long department, long account, long binding, String draft,
+                                           String decision, DepartmentPublicationDeliveryLedger.Key key) {
+        // 地址由当前查询权限与首发系列共同限定；这里不查现行稿头、审批内容或图片用权。
+        return jdbc.query("""
+                SELECT attempt_id,receipt_id,status,task_id,message_id,platform,content_id,plan_id,external_id
+                FROM marketing_publication_delivery_attempt
+                WHERE actor_user_id=? AND department_id=? AND account_id=? AND binding_version=?
+                  AND task_id=? AND message_id=? AND platform=? AND content_id=? AND plan_id=?
+                LIMIT 2
+                """, (r, n) -> new CaseQueueAttempt(r.getString(1), r.getString(2), r.getString(3),
+                        r.getString(4), r.getString(5), r.getString(6), r.getString(7), r.getString(8), r.getString(9)),
+                actor, department, account, binding, key.taskId(), key.messageId(),
+                VerifiedPublicationPort.Queue.LEDGER_PLATFORM, draft, decision);
+    }
+
+    record CaseQueueAttempt(String messageKey, String receiptId, String status, String taskId, String messageId,
+                            String platform, String draftId, String decisionId, String externalId) {}
+
     List<Unverified> unverified(long actor, long department, long account, long binding, String after, int limit) {
         return jdbc.query("""
                 SELECT a.attempt_id,a.receipt_id,a.attempt_version,a.plan_id,a.plan_version,a.content_id,

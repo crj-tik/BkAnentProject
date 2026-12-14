@@ -30,6 +30,48 @@ public class PublicationVerificationQuery {
         this.authority = authority;
     }
 
+    private static final String UUID = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
+
+    public Optional<CaseQueueReceipt> caseQueueReceipt(long accountId, long expectedBindingVersion,
+                                                        String draftId, String decisionId) {
+        var original = scope(accountId, "", 1);
+        if (expectedBindingVersion < 1 || draftId == null || !draftId.matches("mtd-" + UUID)
+                || decisionId == null || !decisionId.matches("(?:mgd-)?" + UUID)) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        if (original.channel().version() != expectedBindingVersion) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        var key = CasePublicationQueueWorkflow.firstSendKey(accountId, draftId);
+        try {
+            var rows = history.caseQueueReceipt(original.actor(), original.department(), accountId,
+                    original.channel().version(), draftId, decisionId, key);
+            if (!original.equals(scope(accountId, "", 1))) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            if (rows.isEmpty()) return Optional.empty();
+            if (rows.size() != 1) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            var row = rows.get(0);
+            // 避免数据库排序规则把不规范的系列、稿号或决定当成同一条；已经外发的其他台账不是 MQ 回执。
+            if (!key.taskId().equals(row.taskId()) || !key.messageId().equals(row.messageId())
+                    || !VerifiedPublicationPort.Queue.LEDGER_PLATFORM.equals(row.platform())
+                    || !draftId.equals(row.draftId()) || !decisionId.equals(row.decisionId()) || row.externalId() != null
+                    || row.messageKey() == null || !row.messageKey().matches(UUID)
+                    || row.receiptId() == null || !row.receiptId().matches(UUID) || row.status() == null) {
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
+            // 历史回执与本次素材权分开，未知结果只作核对，不赋予发送或补投权限。
+            String status = switch (row.status()) {
+                case "ENQUEUED", "FAILED" -> row.status();
+                case "PENDING", "CLAIMED", "OUTCOME_UNKNOWN" -> "QUEUE_OUTCOME_UNKNOWN";
+                default -> throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            };
+            return Optional.of(new CaseQueueReceipt(row.receiptId(), row.messageKey(), status, false));
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    public record CaseQueueReceipt(String receiptId, String queueMessageKey, String status, boolean externalPublished) {}
+
     public Page unverified(long accountId, String after, int limit) {
         var scope = scope(accountId, after, limit);
         var rows = history.unverified(scope.actor(), scope.department(), scope.channel().accountId(),

@@ -17,6 +17,16 @@ public class PublicationVerificationController {
         this.verification = verification;
     }
 
+    @GetMapping("/marketing/publication/channels/{accountId}/trade-cases/{draftId}/queue-receipt")
+    public ResponseEntity<ApiResponse<PublicationVerificationQuery.CaseQueueReceipt>> caseQueueReceipt(
+            @PathVariable(name = "accountId") long accountId, @PathVariable(name = "draftId") String draftId,
+            @RequestParam(name = "expectedBindingVersion") long expectedBindingVersion,
+            @RequestParam(name = "decisionId") String decisionId) {
+        return verification.caseQueueReceipt(accountId, expectedBindingVersion, draftId, decisionId)
+                .map(receipt -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(receipt)))
+                .orElseGet(() -> ResponseEntity.notFound().cacheControl(CacheControl.noStore()).build());
+    }
+
     @GetMapping("/marketing/publication/unverified-attempts")
     public ResponseEntity<ApiResponse<PublicationVerificationQuery.Page>> unverified(
             @RequestParam(name = "accountId") long accountId,

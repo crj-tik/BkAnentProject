@@ -3456,6 +3456,21 @@ class TradeMarketingDraftHttpTest {
         var revised = saved(post(body("single-loss-new-head", draft.path("draftId").asText(), 1, "COMPLETED_CASE", "listing-v6"), "42", OPS));
         assertEquals(2, revised.path("revision").asInt());
         assertEquals(both, readSingleQueueLoss(snapshot, 42, DEPARTMENT, later));
+        String originalDraft = draft.path("draftId").asText();
+        String queueLookup = receiptPath(7, originalDraft);
+        String decision = first.send().path("decisionId").asText();
+        var recovered = saved(caseSigned(HttpMethod.GET, queueLookup, "", "42", PUBLISH, DEPARTMENT)
+                .param("expectedBindingVersion", "1").param("decisionId", decision));
+        assertEquals(receipt, recovered);
+        assertEquals(4, recovered.size());
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (7,43,'PUBLISH',1,1,1)
+                """);
+        mvc.perform(caseSigned(HttpMethod.GET, queueLookup, "", "43", PUBLISH, DEPARTMENT)
+                .param("expectedBindingVersion", "1").param("decisionId", decision)).andExpect(status().isNotFound());
+        mvc.perform(caseSigned(HttpMethod.GET, receiptPath(8, originalDraft), "", "42", PUBLISH, DEPARTMENT)
+                .param("expectedBindingVersion", "1").param("decisionId", decision)).andExpect(status().isNotFound());
         jdbc.update("UPDATE marketing_publication_delivery_use SET image_version=2 WHERE attempt_id=?", one.queueMessageKey());
         assertEquals(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
                 assertThrows(com.bkanent.common.authz.AuthzException.class,
@@ -3465,6 +3480,8 @@ class TradeMarketingDraftHttpTest {
         assertEquals(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
                 assertThrows(com.bkanent.common.authz.AuthzException.class,
                         () -> readSingleQueueLoss(snapshot, 42, DEPARTMENT, later)).code());
+        mvc.perform(caseSigned(HttpMethod.GET, queueLookup, "", "42", PUBLISH, DEPARTMENT)
+                .param("expectedBindingVersion", "1").param("decisionId", decision)).andExpect(status().isForbidden());
         assertEquals(2, sends.get());
         assertEquals(2, count("marketing_publication_delivery_attempt"));
         if (nativeGroupProbe) System.out.println("HANDOFF_SINGLE_QUEUE_LOSS_MYSQL_EXACT_RECEIPTS_OK");
@@ -3674,7 +3691,7 @@ class TradeMarketingDraftHttpTest {
         var first = preparation.deepCopy().put("requestId", "first-case-send").put("confirmFirstSend", true);
         var firstDeliveries = checkCaseFirstSend(first, owner, extended, gateway, useLogin, useResend);
         if (Boolean.getBoolean("tradeCaseMqRehearsal") && "123".equals(owner)) {
-            checkCaseMq(first, owner, gateway);
+            checkCaseMq(first, owner, gateway, id);
         }
         if (extended && !useLogin && !useResend) {
             checkCaseMqUnknown(first, owner);
@@ -3706,7 +3723,9 @@ class TradeMarketingDraftHttpTest {
         String revokePath = "/marketing/publication/channels/7/rights/" + id + "/revoke";
         if (gateway == null) mvc.perform(caseSigned(HttpMethod.POST, revokePath, "",
                 "777", RIGHT_REVIEW, DEPARTMENT)).andExpect(status().isOk());
-        else gateway.expect("POST", revokePath, "", "case-rights-reviewer", 200);
+        else if (!Boolean.getBoolean("tradeCaseMqRehearsal") || !"123".equals(owner)) {
+            gateway.expect("POST", revokePath, "", "case-rights-reviewer", 200);
+        }
         mvc.perform(caseSigned(HttpMethod.POST, CASE_ADMISSION, admission.toString(), owner, PUBLISH, DEPARTMENT))
                 .andExpect(status().isForbidden());
         rejectCaseFinal(CASE_FINAL, finalRequest, 403);
@@ -3885,7 +3904,12 @@ class TradeMarketingDraftHttpTest {
                 path, null, new byte[0], Map.of("issuer", authority.getPublic()), Instant.now());
     }
 
-    private void checkCaseMq(com.fasterxml.jackson.databind.node.ObjectNode first, String owner, TradeGateway gateway) throws Exception {
+    private static String receiptPath(long account, String draft) {
+        return "/marketing/publication/channels/" + account + "/trade-cases/" + draft + "/queue-receipt";
+    }
+
+    private void checkCaseMq(com.fasterxml.jackson.databind.node.ObjectNode first, String owner, TradeGateway gateway,
+                             String originalImageRight) throws Exception {
         String namesrv = System.getProperty("publicationMqTestNamesrv", "");
         String topic = System.getProperty("publicationMqTestTopic", "");
         assertTrue(namesrv.matches("127[.]0[.]0[.]1:[0-9]{4,5}"));
@@ -3953,20 +3977,45 @@ class TradeMarketingDraftHttpTest {
             assertEquals(0, calls.get());
             assertEquals(0L, consumer.maxOffset(queue));
 
-            var receipt = gateway == null ? saved(caseSigned(HttpMethod.POST, CASE_MQ, command.toString(), owner, PUBLISH, DEPARTMENT))
-                    : gateway.ok("POST", CASE_MQ, command.toString(), "case-owner-publish");
-            assertEquals("ENQUEUED", receipt.path("status").asText());
-            assertFalse(receipt.path("externalPublished").asBoolean(true));
-            assertEquals(receipt, saved(caseSigned(HttpMethod.POST, CASE_MQ, command.toString(), owner, PUBLISH, DEPARTMENT)));
-            casePreparation(CASE_MQ, command.deepCopy().put("requestId", "case-mq-second-confirm"), owner, 409);
+            JsonNode receipt = null;
+            if (gateway == null) {
+                receipt = saved(caseSigned(HttpMethod.POST, CASE_MQ, command.toString(), owner, PUBLISH, DEPARTMENT));
+                assertEquals(receipt, saved(caseSigned(HttpMethod.POST, CASE_MQ, command.toString(), owner, PUBLISH, DEPARTMENT)));
+                casePreparation(CASE_MQ, command.deepCopy().put("requestId", "case-mq-second-confirm"), owner, 409);
+            } else {
+                // 仅确认 HTTP 完成并丢弃正文，客户端不知道消息键或服务端回执。
+                gateway.discardSuccess("POST", CASE_MQ, command.toString(), "case-owner-publish");
+            }
             assertEquals(1, calls.get());
             var found = consumer.pullBlockIfNotFound(queue, "*", 0, 10).getMsgFoundList();
             assertEquals(1, found.size());
             var message = found.get(0);
             assertEquals("CASE_PUBLICATION_REQUESTED", message.getTags());
-            assertEquals(receipt.path("queueMessageKey").asText(), message.getKeys());
             var payload = json.readTree(message.getBody());
             assertEquals("MARKETING_CASE_PUBLICATION_REQUESTED", payload.path("type").asText());
+            if (gateway != null) {
+                gateway.expect("POST", "/marketing/publication/channels/7/rights/" + originalImageRight + "/revoke",
+                        "", "case-rights-reviewer", 200);
+                gateway.expect("POST", CASE_MQ, command.toString(), "case-owner-publish", 403);
+                String read = receiptPath(7, draft);
+                String decision = command.path("decisionId").asText();
+                String lookup = read + "?expectedBindingVersion=1&decisionId=" + decision;
+                receipt = gateway.ok("GET", lookup, "", "case-owner-publish");
+                assertEquals(receipt, gateway.ok("GET", lookup, "", "case-owner-publish"));
+                gateway.expect("GET", lookup, "", "case-rights-reviewer", 403);
+                gateway.expect("GET", lookup, "", "owner-review", 403);
+                gateway.expect("GET", lookup.replace("expectedBindingVersion=1", "expectedBindingVersion=2"),
+                        "", "case-owner-publish", 403);
+                gateway.expect("GET", read + "?expectedBindingVersion=1&decisionId=" + UUID.randomUUID(),
+                        "", "case-owner-publish", 404);
+                gateway.expect("GET", lookup.replace("/7/", "/8/"), "", "case-owner-publish", 404);
+                assertEquals(4, receipt.size());
+                assertEquals(1, calls.get());
+                System.out.println("CASE_VIEW_LOST_HTTP_RESPONSE_AFTER_RIGHTS_REVOCATION_OK");
+            }
+            assertEquals("ENQUEUED", receipt.path("status").asText());
+            assertFalse(receipt.path("externalPublished").asBoolean(true));
+            assertEquals(receipt.path("queueMessageKey").asText(), message.getKeys());
             assertEquals(receipt.path("receiptId"), payload.path("receiptId"));
             assertEquals(command.path("decisionId"), payload.path("approvalId"));
             assertEquals(command.at("/target/draftId"), payload.at("/caseRef/draftId"));
@@ -5112,6 +5161,14 @@ class TradeMarketingDraftHttpTest {
             var response = expect(method, path, body, token, 200);
             assertEquals("no-store", response.headers().firstValue("Cache-Control").orElse(""));
             return json.readTree(response.body()).path("data");
+        }
+
+        void discardSuccess(String method, String path, String body, String token) throws Exception {
+            var request = HttpRequest.newBuilder(base.resolve(path)).timeout(Duration.ofSeconds(8))
+                    .method(method, HttpRequest.BodyPublishers.ofString(body))
+                    .header("Authorization", "Bearer " + token).header("Content-Type", "application/json");
+            var response = client.send(request.build(), HttpResponse.BodyHandlers.discarding());
+            assertEquals(200, response.statusCode(), () -> "Gateway receipt-body-loss fixture: " + fixtureLog(log));
         }
 
         HttpResponse<String> expect(String method, String path, String body, String token, int status) throws Exception {

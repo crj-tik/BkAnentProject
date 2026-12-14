@@ -105,7 +105,7 @@ public class CasePublicationQueueWorkflow {
         }, queue::enqueueGroup);
     }
 
-    private static Key firstSendKey(long account, String draft) {
+    static Key firstSendKey(long account, String draft) {
         // 单图与双图共用同账号同逻辑稿的首发防重键，换版本、模式或请求号都不是新的首发。
         return new Key("trade-case-mq:" + account + ":" + draft, "first-send");
     }
