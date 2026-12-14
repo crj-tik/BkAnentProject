@@ -1267,6 +1267,40 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 WHERE approval_id=? AND listing_id=11 AND cutoff_ms=? AND appointment_actor_user_id=123 AND broker_id=41
                     AND notice_status='PENDING'
                 """, Long.class, approved.path("approvalId").asText(), cutoff));
+        var receiptMigration = Path.of("..", "sql", "migrations", "20261215_listing_appointment_notice_receipt.sql");
+        var receiptDdl = Files.readString(receiptMigration).replace(",\n    ADD CONSTRAINT",
+                ";\nALTER TABLE listing_signing_appointment_cancellation ADD CONSTRAINT");
+        new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(
+                receiptDdl.getBytes(StandardCharsets.UTF_8))).execute(jdbc.getDataSource());
+        var key = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var delivered = new java.util.HashMap<String, Long>();
+        var calls = new java.util.ArrayList<String>();
+        var worker = new com.bkanent.listing.service.ListingAppointmentNoticeDispatcher(jdbc, java.time.Clock.systemUTC(),
+                "fixture-listing-notice", key.getPrivate(), permit -> {
+                    assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                    com.bkanent.common.rpc.AuthorizedNotificationPermitSignature.verify(permit, key.getPublic());
+                    assertTrue(permit.matchesListingAppointmentCancellationScope());
+                    assertEquals(123L, permit.recipientUserId());
+                    calls.add(permit.idempotencyKey());
+                    long inbox = delivered.computeIfAbsent(permit.idempotencyKey(), ignored -> 800L + delivered.size());
+                    // 模拟收件箱已落账但首次回包丢失；不能提前标记，次轮用原键找回。
+                    if (permit.idempotencyKey().contains(exact.toString()) && java.util.Collections.frequency(calls, permit.idempotencyKey()) == 1) {
+                        throw new IllegalStateException("fixture lost receipt");
+                    }
+                    return inbox;
+                });
+        jdbc.update("UPDATE listing_temporary_viewing_appointment SET broker_id=999 WHERE appointment_id=?", futureTemp.toString());
+        worker.dispatchPending();
+        assertEquals(1, calls.size());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_appointment_cancellation WHERE notice_status='DELIVERED'"));
+        jdbc.update("UPDATE listing_temporary_viewing_appointment SET broker_id=41 WHERE appointment_id=?", futureTemp.toString());
+        worker.dispatchPending();
+        worker.dispatchPending();
+        assertEquals(3, calls.size());
+        assertEquals(calls.get(0), calls.get(1));
+        assertEquals(2, delivered.size());
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_signing_appointment_cancellation WHERE notice_status='DELIVERED' AND notice_receipt_id IS NOT NULL"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_appointment_cancellation WHERE appointment_id='"+manual+"'"));
         assertEquals(1, value("SELECT COUNT(*) FROM listing_viewing_appointment_cancellation"));
         assertEquals(1, count("approval"));
         assertEquals(5, value("SELECT version FROM listing_info WHERE id=11"));
