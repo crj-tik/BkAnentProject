@@ -51,7 +51,6 @@ import static org.mockito.Mockito.when;
 
 class NotificationImageUpdateInboxTest {
     private static final String CALLER = "marketing-content-service";
-    private static final String KEY_ID = CALLER + "-current";
     private static final long RECIPIENT = 73L;
     private static final String PUBLICATION = "3a4c7871-927c-4b50-a91e-123456789abc";
     private static final String CONTENT = "请查看图片使用记录";
@@ -73,10 +72,10 @@ class NotificationImageUpdateInboxTest {
 
             var marketing = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             var caller = new NotificationAuthorizationProperties.TrustedSystemCaller();
-            caller.setCallerService(CALLER);
+            caller.setCallerService(reminder.caller());
             caller.setPublicKey(ServiceIdentityCrypto.encodePublicKey(marketing.getPublic()));
             var properties = new NotificationAuthorizationProperties();
-            properties.setTrustedSystemCallers(Map.of(KEY_ID, caller));
+            properties.setTrustedSystemCallers(Map.of(reminder.caller() + "-current", caller));
             properties.setMarketingImageUpdateEnabled(reminder == Reminder.IMAGE_UPDATE);
             properties.setMarketingLibraryShareWithdrawalEnabled(reminder == Reminder.LIBRARY_SHARE_WITHDRAWAL);
             var rpc = new NotificationRpcServiceImpl(new AuthorizedNotificationPermitVerifier(properties),
@@ -85,7 +84,8 @@ class NotificationImageUpdateInboxTest {
             when(auth.hasPermission(RECIPIENT, "notification.message.read.own")).thenReturn(true);
             ReflectionTestUtils.setField(rpc, "authPermissionRpcService", auth);
             String text = reminder == Reminder.DERIVATIVE
-                    ? AuthorizedNotificationPermit.derivativeWithdrawalContent(PUBLICATION) : CONTENT;
+                    ? AuthorizedNotificationPermit.derivativeWithdrawalContent(PUBLICATION)
+                    : reminder == Reminder.APPOINTMENT ? AuthorizedNotificationPermit.LISTING_APPOINTMENT_CANCEL_CONTENT : CONTENT;
             var original = permit(reminder, marketing.getPrivate(), Instant.now().minusSeconds(5), text);
             if (reminder == Reminder.DERIVATIVE) {
                 // Default closed, then require the user's current active Marketing permission as well as the inbox.
@@ -102,6 +102,38 @@ class NotificationImageUpdateInboxTest {
                                 error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.AUTHENTICATION_FAILED));
                 assertThat(jdbc.queryForList("SELECT * FROM notification_record")).isEmpty();
             }
+            if (reminder == Reminder.APPOINTMENT) {
+                assertThatThrownBy(() -> rpc.sendAuthorizedListingAppointmentCancellation(original))
+                        .isInstanceOfSatisfying(AuthzException.class,
+                                error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.AUTHENTICATION_FAILED));
+                properties.setListingAppointmentCancellationEnabled(true);
+                assertThatThrownBy(() -> rpc.sendAuthorizedReminder(original))
+                        .isInstanceOfSatisfying(AuthzException.class,
+                                error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.AUTHENTICATION_FAILED));
+                var forged = permit(reminder, KeyPairGenerator.getInstance("Ed25519").generateKeyPair().getPrivate(),
+                        Instant.now(), text);
+                var expired = permit(reminder, marketing.getPrivate(), Instant.now().minusSeconds(61), text);
+                for (var wrong : java.util.List.of(forged, expired)) {
+                    assertThatThrownBy(() -> rpc.sendAuthorizedListingAppointmentCancellation(wrong))
+                            .isInstanceOfSatisfying(AuthzException.class,
+                                    error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.AUTHENTICATION_FAILED));
+                }
+                assertThatThrownBy(() -> new AuthorizedNotificationPermit(reminder.caller(), reminder.caller()+"-current",
+                        reminder.operation, RECIPIENT + 1, reminder.scene, reminder.title, text, reminder.key,
+                        original.issuedAtEpochSecond(), original.expiresAtEpochSecond(), original.payloadHash(), null))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThatThrownBy(() -> new AuthorizedNotificationPermit(reminder.caller(), reminder.caller()+"-current",
+                        reminder.operation, RECIPIENT, "MARKETING_IMAGE_UPDATE", reminder.title, text, reminder.key,
+                        original.issuedAtEpochSecond(), original.expiresAtEpochSecond(), original.payloadHash(), null))
+                        .isInstanceOf(IllegalArgumentException.class);
+                when(auth.hasPermission(RECIPIENT, "notification.message.read.own")).thenReturn(false);
+                assertThatThrownBy(() -> rpc.sendAuthorizedListingAppointmentCancellation(original))
+                        .isInstanceOfSatisfying(AuthzException.class,
+                                error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.PERMISSION_DENIED));
+                assertThat(jdbc.queryForList("SELECT * FROM notification_record")).isEmpty();
+                when(auth.hasPermission(RECIPIENT, "notification.message.read.own")).thenReturn(true);
+            }
+
             var callers = Executors.newFixedThreadPool(2);
             try {
                 var firstReply = callers.submit(() -> deliver(rpc, reminder, original));
@@ -116,7 +148,7 @@ class NotificationImageUpdateInboxTest {
             var fresh = permit(reminder, marketing.getPrivate(), Instant.now(), text);
             assertThat(fresh.signature()).isNotEqualTo(original.signature());
             Long receipt = deliver(rpc, reminder, fresh);
-            if (reminder == Reminder.DERIVATIVE) {
+            if (reminder == Reminder.DERIVATIVE || reminder == Reminder.APPOINTMENT) {
                 assertThat(receipt).isEqualTo(jdbc.queryForObject("SELECT id FROM notification_record", Long.class));
                 assertThatThrownBy(() -> permit(reminder, marketing.getPrivate(), Instant.now(), "另一条通知正文"))
                         .isInstanceOf(IllegalArgumentException.class);
@@ -127,6 +159,12 @@ class NotificationImageUpdateInboxTest {
                                 error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.CONTEXT_CONFLICT));
             }
 
+            if (reminder == Reminder.APPOINTMENT) {
+                when(auth.hasPermission(RECIPIENT, "notification.message.read.own")).thenReturn(false);
+                assertThatThrownBy(() -> rpc.sendAuthorizedListingAppointmentCancellation(fresh))
+                        .isInstanceOfSatisfying(AuthzException.class,
+                                error -> assertThat(error.code()).isEqualTo(AuthzErrorCode.PERMISSION_DENIED));
+            }
             // No extra or replaced physical row, including soft-deleted rows, and the row is in the recipient's inbox.
             assertThat(jdbc.queryForList("SELECT * FROM notification_record")).containsExactly(committedRow);
             assertThat(records.listUserMessages(RECIPIENT, "STATION", "UNREAD")).singleElement().satisfies(row -> {
@@ -146,13 +184,14 @@ class NotificationImageUpdateInboxTest {
 
     private static Long deliver(NotificationRpcServiceImpl rpc, Reminder reminder, AuthorizedNotificationPermit permit) {
         if (reminder == Reminder.DERIVATIVE) return rpc.sendAuthorizedDerivativeWithdrawal(permit);
+        if (reminder == Reminder.APPOINTMENT) return rpc.sendAuthorizedListingAppointmentCancellation(permit);
         rpc.sendAuthorizedReminder(permit);
         return null;
     }
 
     private static AuthorizedNotificationPermit permit(Reminder reminder, PrivateKey key, Instant instant, String content) {
         long issued = instant.getEpochSecond();
-        var unsigned = new AuthorizedNotificationPermit(CALLER, KEY_ID, reminder.operation, RECIPIENT,
+        var unsigned = new AuthorizedNotificationPermit(reminder.caller(), reminder.caller() + "-current", reminder.operation, RECIPIENT,
                 reminder.scene, reminder.title, content, reminder.key, issued, issued + 60,
                 AuthorizedNotificationPermitSignature.payloadHash(reminder.scene, reminder.title, content), null);
         return AuthorizedNotificationPermitSignature.sign(unsigned, key);
@@ -165,7 +204,13 @@ class NotificationImageUpdateInboxTest {
                 "图片库共享已撤回", "marketing-library-share-withdrawal:3a4c7871-927c-4b50-a91e-123456789abc:73"),
         DERIVATIVE(AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_OPERATION, AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_SCENE,
                 AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_TITLE,
-                AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_IDEMPOTENCY_PREFIX + PUBLICATION + ":73");
+                AuthorizedNotificationPermit.DERIVATIVE_WITHDRAWAL_IDEMPOTENCY_PREFIX + PUBLICATION + ":73"),
+        APPOINTMENT(AuthorizedNotificationPermit.LISTING_APPOINTMENT_CANCEL_OPERATION,
+                AuthorizedNotificationPermit.LISTING_APPOINTMENT_CANCEL_SCENE,
+                AuthorizedNotificationPermit.LISTING_APPOINTMENT_CANCEL_TITLE,
+                AuthorizedNotificationPermit.LISTING_APPOINTMENT_CANCEL_PREFIX + "FORMAL:" + PUBLICATION + ":73");
+
+        String caller() { return this == APPOINTMENT ? "listing-master-service" : CALLER; }
 
         private final String operation;
         private final String scene;

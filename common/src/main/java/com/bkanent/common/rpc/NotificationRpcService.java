@@ -17,6 +17,12 @@ public interface NotificationRpcService {
                 com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
     }
 
+    /** 原预约取消的确切签名回执；重放同键返回已有站内消息编号。 */
+    default Long sendAuthorizedListingAppointmentCancellation(AuthorizedNotificationPermit permit) {
+        throw new com.bkanent.common.authz.AuthzException(
+                com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
+    }
+
     /**
      * 业务方法：sendStationMessage。
      */

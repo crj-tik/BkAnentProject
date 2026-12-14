@@ -40,6 +40,12 @@ public record AuthorizedNotificationPermit(
     public static String derivativeWithdrawalContent(String publication) {
         return "已发布衍生成品 " + publication + " 的上游创作授权已撤回，请查看本人撤权影响清单。此提醒不表示营销渠道已下架。";
     }
+    public static final String LISTING_APPOINTMENT_CANCEL_OPERATION = "notification.message.send.listing-appointment-cancel";
+    public static final String LISTING_APPOINTMENT_CANCEL_SCENE = "LISTING_APPOINTMENT_CANCELLED_BY_SIGNING";
+    public static final String LISTING_APPOINTMENT_CANCEL_PREFIX = "listing-appointment-cancel:";
+    public static final String LISTING_APPOINTMENT_CANCEL_TITLE = "带看预约因签约审核通过已取消";
+    public static final String LISTING_APPOINTMENT_CANCEL_CONTENT = "您经办的一条带看预约已自动取消。请在站内预约取消记录查看详情。";
+
     // Canonical UUID and recipient spellings keep one key per notice and recipient.
     private static final String NOTICE_RECIPIENT_SUFFIX = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:([1-9][0-9]{0,18})";
     private static final Pattern IMAGE_UPDATE_KEY = Pattern.compile(MARKETING_IMAGE_UPDATE_IDEMPOTENCY_PREFIX
@@ -49,6 +55,9 @@ public record AuthorizedNotificationPermit(
 
     private static final Pattern DERIVATIVE_WITHDRAWAL_KEY = Pattern.compile(
             DERIVATIVE_WITHDRAWAL_IDEMPOTENCY_PREFIX + NOTICE_RECIPIENT_SUFFIX);
+
+    private static final Pattern LISTING_APPOINTMENT_CANCEL_KEY = Pattern.compile(
+            LISTING_APPOINTMENT_CANCEL_PREFIX + "(?:FORMAL|TEMPORARY):" + NOTICE_RECIPIENT_SUFFIX);
 
     public AuthorizedNotificationPermit {
         if (callerService == null || !callerService.matches("[a-z][a-z0-9-]{0,63}")
@@ -63,6 +72,8 @@ public record AuthorizedNotificationPermit(
                         || marketingLibraryShareWithdrawalScope(callerService, operationCode, sceneCode,
                                 idempotencyKey, recipientUserId)
                         || derivativeWithdrawalScope(callerService, operationCode, sceneCode, idempotencyKey,
+                                recipientUserId, title, content)
+                        || listingAppointmentCancellationScope(callerService, operationCode, sceneCode, idempotencyKey,
                                 recipientUserId, title, content))
                 || issuedAtEpochSecond <= 0 || expiresAtEpochSecond <= issuedAtEpochSecond
                 || payloadHash == null || !payloadHash.matches("[a-f0-9]{64}")
@@ -76,7 +87,8 @@ public record AuthorizedNotificationPermit(
                 || matchesMarketingRightsLossScope()
                 || matchesMarketingImageUpdateScope()
                 || matchesMarketingLibraryShareWithdrawalScope()
-                || matchesDerivativeWithdrawalScope();
+                || matchesDerivativeWithdrawalScope()
+                || matchesListingAppointmentCancellationScope();
     }
 
     public boolean matchesMarketingImageUpdateScope() {
@@ -94,6 +106,20 @@ public record AuthorizedNotificationPermit(
 
     public boolean matchesDerivativeWithdrawalScope() {
         return derivativeWithdrawalScope(callerService, operationCode, sceneCode, idempotencyKey, recipientUserId, title, content);
+    }
+
+    public boolean matchesListingAppointmentCancellationScope() {
+        return listingAppointmentCancellationScope(callerService, operationCode, sceneCode, idempotencyKey,
+                recipientUserId, title, content);
+    }
+
+    private static boolean listingAppointmentCancellationScope(String caller, String operation, String scene,
+                                                                String key, long recipient, String title, String content) {
+        // 原预约来源及收件人固定在独立键，文案不包含任何客户或签约资料。
+        return "listing-master-service".equals(caller) && LISTING_APPOINTMENT_CANCEL_OPERATION.equals(operation)
+                && LISTING_APPOINTMENT_CANCEL_SCENE.equals(scene) && LISTING_APPOINTMENT_CANCEL_TITLE.equals(title)
+                && LISTING_APPOINTMENT_CANCEL_CONTENT.equals(content)
+                && matchesNoticeRecipient(LISTING_APPOINTMENT_CANCEL_KEY, key, recipient);
     }
 
     private static boolean derivativeWithdrawalScope(String caller, String operation, String scene, String key,
