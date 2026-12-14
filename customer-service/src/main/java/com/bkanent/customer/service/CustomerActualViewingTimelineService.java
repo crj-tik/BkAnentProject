@@ -151,19 +151,25 @@ public class CustomerActualViewingTimelineService {
         if (ids.length == 0) return result;
         String selection = rank == 1
                 ? """
-                    SELECT trip_id,listing_id,NULL,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step,NULL
+                    SELECT trip_id,listing_id,NULL,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step,anomaly_reason,business_count_eligible
                     FROM customer_temporary_actual_viewing_item
                     """
                 : """
-                    SELECT trip_id,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step,anomaly_reason
+                    SELECT trip_id,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step,anomaly_reason,NULL
                     FROM customer_actual_viewing_item
                     """;
         String placeholders = String.join(",", Collections.nCopies(ids.length, "?"));
         jdbc.query(selection + " WHERE trip_id IN (" + placeholders + ") ORDER BY trip_id,ordinal_no",
                 r -> {
-                    var item = new Item(r.getLong(2), r.getObject(3, Long.class), r.getString(4),
-                            Instant.ofEpochMilli(r.getLong(5)), r.getString(6), r.getString(7), r.getString(8),
-                            r.getString(9), r.getString(10), rank == 0 ? CustomerActualViewingService.businessCountEligible(r.getString(6)) : null, r.getString(11));
+                    Instant occurred = Instant.ofEpochMilli(r.getLong(5));
+                    String basis = r.getString(6);
+                    String anomaly = r.getString(11);
+                    // 合档不改历史：临客旧行没有计数资格，不能用其旧分类反推出 true。
+                    Boolean count = rank == 0 ? CustomerActualViewingService.businessCountEligible(basis)
+                            : r.getObject(12, Boolean.class);
+                    var item = new Item(r.getLong(2), r.getObject(3, Long.class), r.getString(4), occurred,
+                            basis, r.getString(7), r.getString(8), r.getString(9), r.getString(10), count, anomaly,
+                            CustomerActualViewingFeedbackService.viewingContext(occurred, basis, count, anomaly));
                     result.computeIfAbsent(r.getString(1), key -> new ArrayList<>()).add(item);
                 }, (Object[]) ids);
         return result;
@@ -189,7 +195,8 @@ public class CustomerActualViewingTimelineService {
     public record Trip(String tripId, String origin, long recordedByUserId, Instant recordedAt, List<Item> items) {}
     public record Item(long listingId, Long sourceInquiryId, String checkedListingVersion, Instant occurredAt,
                        String timeBasis, String intention, String liked, String concerns, String nextStep,
-                       Boolean businessCountEligible, String anomalyReason) {}
+                       Boolean businessCountEligible, String anomalyReason,
+                       CustomerActualViewingFeedbackService.ViewingContext viewingContext) {}
     private record Header(String id, long actor, long ms, int rank) {}
     private record Cursor(long ms, int rank, String trip) {}
 }

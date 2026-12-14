@@ -80,6 +80,7 @@ class CustomerTemporaryBuyerLinkTest {
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(db);
         }
         CustomerActualViewingTest.viewingTimeBasisFixture(db);
+        CustomerTemporaryActualViewingTest.temporaryViewingTimeBasisFixture(db);
         // Real MySQL applies the version trigger; H2 exercises the consumers with the resulting revision values.
         jdbc.execute("""
                 CREATE TABLE customer_identity_attestation_history(attestation_id CHAR(36) PRIMARY KEY,profile_id BIGINT,
@@ -229,6 +230,47 @@ class CustomerTemporaryBuyerLinkTest {
         assertThat(count("customer_actual_viewing_trip")).isOne();
         assertThat(count("customer_temporary_actual_viewing_trip")).isOne();
         assertThat(first.getResponse().getContentAsString()).doesNotContain(PHONE, DOCUMENT, "attestation", "proof", own);
+    }
+
+    @Test
+    void linkedTimelineKeepsTemporaryClassificationAndBeijingMonthWithoutInferringLegacyCounts() throws Exception {
+        formalTrip(TRIP, "formal-context", 21, 41, 100);
+        long lastMarch = java.time.Instant.parse("2026-03-31T15:59:59.999Z").toEpochMilli();
+        jdbc.update("""
+                UPDATE customer_actual_viewing_item SET occurred_ms=?,time_basis='SIGNING_APPROVAL_DAY' WHERE trip_id=?
+                """, lastMarch, TRIP);
+        jdbc.update("""
+                INSERT INTO customer_temporary_actual_viewing_item
+                    (trip_id,ordinal_no,listing_id,verified_listing_version,occurred_ms,time_basis,business_count_eligible,anomaly_reason)
+                VALUES (?,2,12,5,?,'SIGNING_APPROVAL_DAY',TRUE,NULL),
+                       (?,3,13,5,?,'AFTER_SIGNING_APPROVAL_DAY_ANOMALY',FALSE,'合成异常说明')
+                """, TRIP, lastMarch, TRIP, lastMarch + 1);
+        link(own, form("facts", NAME, PHONE, DOCUMENT, true, true), 21, 41, GRANTS).andExpect(status().isOk());
+
+        var body = read(TIMELINE, 21, 41, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items[0].origin").value("LINKED_TEMPORARY"))
+                .andExpect(jsonPath("$.data.items[0].items[0].viewingContext.timeBasis").value("ON_SALE_AT_CHECK"))
+                .andExpect(jsonPath("$.data.items[0].items[0].viewingContext.businessCountEligible").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].items[1].viewingContext.businessMonth").value("2026-03"))
+                .andExpect(jsonPath("$.data.items[0].items[1].viewingContext.businessCountEligible").value(true))
+                .andExpect(jsonPath("$.data.items[0].items[2].viewingContext.businessMonth").value("2026-04"))
+                .andExpect(jsonPath("$.data.items[0].items[2].viewingContext.timeBasis").value("AFTER_SIGNING_APPROVAL_DAY_ANOMALY"))
+                .andExpect(jsonPath("$.data.items[0].items[2].viewingContext.businessCountEligible").value(false))
+                .andExpect(jsonPath("$.data.items[0].items[2].viewingContext.anomalyReason").value("合成异常说明"))
+                .andExpect(jsonPath("$.data.items[0].items[2].businessCountEligible").value(false))
+                .andExpect(jsonPath("$.data.items[0].items[2].sourceInquiryId").doesNotExist())
+                .andExpect(jsonPath("$.data.items[1].origin").value("FORMAL"))
+                .andExpect(jsonPath("$.data.items[1].items[0].viewingContext.businessMonth").value("2026-03"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(body).doesNotContain(PHONE, DOCUMENT, own);
+        read(TIMELINE, 22, 42, TIMELINE_GRANTS).andExpect(status().isForbidden());
+        jdbc.update("UPDATE customer_profile SET identity_revision=1 WHERE id=9");
+        read(TIMELINE, 21, 41, TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].origin").value("FORMAL"));
+        assertThat(count("customer_temporary_actual_viewing_trip")).isOne();
+        assertThat(count("customer_temporary_actual_viewing_item")).isEqualTo(3);
     }
 
     @Test

@@ -193,8 +193,7 @@ public class CustomerActualViewingFeedbackService {
                     Boolean count = source == Source.FORMAL
                             ? CustomerActualViewingService.businessCountEligible(timeBasis) : r.getObject(10, Boolean.class);
                     // 月份按真实发生时间归属；计数资格只读原始事实，反馈变更或历史回放均不改。
-                    var context = new ViewingContext(YearMonth.from(occurred.atZone(BUSINESS_ZONE)).toString(),
-                            timeBasis, count, r.getString(9));
+                    var context = viewingContext(occurred, timeBasis, count, r.getString(9));
                     return new Original(trip, listing, occurred,
                             new Values(r.getString(2), r.getString(3), r.getString(4), r.getString(5)),
                             r.getLong(6), Instant.ofEpochMilli(r.getLong(7)), context);
@@ -274,6 +273,10 @@ public class CustomerActualViewingFeedbackService {
                            Long confirmedByUserId, Instant confirmedAt, Values values, ViewingContext viewingContext) {}
     public record TemporaryFeedback(UUID buyerRef, UUID tripId, long listingId, Instant occurredAt, long version,
                                     UUID revisionId, Long confirmedByUserId, Instant confirmedAt, Values values, ViewingContext viewingContext) {}
+    static ViewingContext viewingContext(Instant occurred, String timeBasis, Boolean count, String anomaly) {
+        return new ViewingContext(YearMonth.from(occurred.atZone(BUSINESS_ZONE)).toString(), timeBasis, count, anomaly);
+    }
+
     public record ViewingContext(String businessMonth, String timeBasis, Boolean businessCountEligible, String anomalyReason) {}
     public record History<T>(long recordedByUserId, Instant recordedAt, List<T> items, String nextBefore) {}
     private record Original(UUID tripId, long listingId, Instant occurredAt, Values values, long recordedBy,

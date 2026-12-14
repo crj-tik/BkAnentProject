@@ -62,6 +62,19 @@ class CustomerTemporaryActualViewingTest {
     private MockMvc mvc;
     private volatile ListingDirectActualViewingRpcService source;
 
+    static void temporaryViewingTimeBasisFixture(javax.sql.DataSource dataSource) throws java.io.IOException {
+        Path timeBasis = Path.of("sql/migrations/20261214_customer_temporary_actual_viewing_time_basis.sql");
+        if (!Files.isRegularFile(timeBasis)) timeBasis = Path.of("..").resolve(timeBasis);
+        // MySQL 原子 ALTER 在 H2 夹具拆开，约束仍从同一受管迁移读取。
+        String sql = Files.readString(timeBasis)
+                .replace("MODIFY COLUMN time_basis VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL",
+                        "ALTER COLUMN time_basis VARCHAR(40) NOT NULL")
+                .replace(",\n    ADD", ";\nALTER TABLE customer_temporary_actual_viewing_item ADD")
+                .replace(",\n    DROP CHECK", ";\nALTER TABLE customer_temporary_actual_viewing_item DROP CONSTRAINT");
+        new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(
+                sql.getBytes(java.nio.charset.StandardCharsets.UTF_8))).execute(dataSource);
+    }
+
     @BeforeEach
     void setUp() throws Exception {
         database = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
@@ -74,16 +87,7 @@ class CustomerTemporaryActualViewingTest {
             if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
             new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
         }
-        Path timeBasis = Path.of("sql/migrations/20261214_customer_temporary_actual_viewing_time_basis.sql");
-        if (!Files.isRegularFile(timeBasis)) timeBasis = Path.of("..").resolve(timeBasis);
-        // MySQL 原子 ALTER 在 H2 夹具拆开，约束仍从同一受管迁移读取。
-        String sql = Files.readString(timeBasis)
-                .replace("MODIFY COLUMN time_basis VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL",
-                        "ALTER COLUMN time_basis VARCHAR(40) NOT NULL")
-                .replace(",\n    ADD", ";\nALTER TABLE customer_temporary_actual_viewing_item ADD")
-                .replace(",\n    DROP CHECK", ";\nALTER TABLE customer_temporary_actual_viewing_item DROP CONSTRAINT");
-        new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(
-                sql.getBytes(java.nio.charset.StandardCharsets.UTF_8))).execute(database);
+        temporaryViewingTimeBasisFixture(database);
         for (var ref : List.of(OWN, OTHER, SECOND)) {
             byte[] lookup = new byte[32];
             lookup[0] = (byte) ref.charAt(ref.length() - 1);
