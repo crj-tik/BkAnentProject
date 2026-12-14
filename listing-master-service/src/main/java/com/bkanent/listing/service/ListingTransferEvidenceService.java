@@ -143,11 +143,11 @@ public class ListingTransferEvidenceService {
                 ORDER BY evidence_revision DESC LIMIT 1
                 """, (r, n) -> new Current(listing, id, binding.approval(), binding.hold(), binding.revision(), r.getString(1), r.getLong(2),
                 Instant.ofEpochMilli(r.getLong(3)), r.getString(4), r.getString(5), Instant.ofEpochMilli(r.getLong(6)),
-                HexFormat.of().formatHex(r.getBytes(7)), completed ? "CONFIRMED" : SUBMITTED, null, false),
+                HexFormat.of().formatHex(r.getBytes(7)), completed ? "CONFIRMED" : SUBMITTED, null, false, false),
                 listing, id, binding.approval(), binding.hold(), binding.revision());
         if (completed && next.isEmpty()) throw conflict();
         if (next.isEmpty()) return new Current(listing, id, binding.approval(), binding.hold(), binding.revision(),
-                null, 0, null, null, null, null, null, "NOT_SUBMITTED", null, false);
+                null, 0, null, null, null, null, null, "NOT_SUBMITTED", null, false, false);
         var current = next.get(0);
         var returns = jdbc.query("""
                 SELECT return_id,actor_user_id,reason,returned_ms FROM listing_transfer_return
@@ -159,7 +159,7 @@ public class ListingTransferEvidenceService {
         return new Current(current.listingId(), current.signingId(), current.approvalId(), current.holdId(),
                 current.registrationRevision(), current.submissionId(), current.evidenceRevision(),
                 current.reportedTransferredAt(), current.evidenceNote(), current.revisionReason(), current.submittedAt(),
-                current.contentDigest(), "RETURNED", returns.get(0), true);
+                current.contentDigest(), "RETURNED", returns.get(0), true, false);
     }
 
     /** Caller holds the listing lock and has already checked the exact own-transfer authority. */
@@ -251,7 +251,13 @@ public class ListingTransferEvidenceService {
                           Instant submittedAt, String originalStatus) { }
     public record Current(long listingId, String signingId, String approvalId, String holdId, long registrationRevision, String submissionId,
                           long evidenceRevision, Instant reportedTransferredAt, String evidenceNote, String revisionReason, Instant submittedAt,
-                          String contentDigest, String status, ReturnDetails returnDetails, boolean canCorrectReturnedMaterial) { }
+                          String contentDigest, String status, ReturnDetails returnDetails, boolean canCorrectReturnedMaterial, boolean canReturn) {
+        Current withReturnCapability(boolean available) {
+            return new Current(listingId, signingId, approvalId, holdId, registrationRevision, submissionId,
+                    evidenceRevision, reportedTransferredAt, evidenceNote, revisionReason, submittedAt,
+                    contentDigest, status, returnDetails, canCorrectReturnedMaterial, available);
+        }
+    }
     public record ReturnDetails(String returnId, long returnedByUserId, String reason, Instant returnedAt) { }
     private record Binding(String approval, String hold, long revision, Long signedMs) { }
     private record Authenticated(long actor, long broker) { }

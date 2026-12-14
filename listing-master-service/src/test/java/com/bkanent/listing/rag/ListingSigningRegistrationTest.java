@@ -1646,7 +1646,21 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 .andExpect(status().isOk()).andReturn());
         signing.perform(companyTransferDecision(registration, current, "disabled", reviewer, "774", TRANSFER_RETURN, "return"))
                 .andExpect(status().isForbidden());
+        var disabledDetail = accepted(signing.perform(signedAs(new byte[0], TRANSFER_RETURN,
+                reviewer, detail, false, "774", HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertTrue(disabledDetail.path("canReturn").isBoolean());
+        assertFalse(disabledDetail.path("canReturn").booleanValue());
         transferScope.setReturnEnabled(true);
+        for (var actions : List.of(TRANSFER_REVIEW, TRANSFER_CONFIRM, TRANSFER_RETURN)) {
+            var capability = accepted(signing.perform(signedAs(new byte[0], actions, reviewer, detail,
+                    false, "774", HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+            assertEquals(actions.equals(TRANSFER_RETURN), capability.path("canReturn").booleanValue());
+        }
+        signing.perform(signedAs(new byte[0], TRANSFER_RETURN, other, detail, false, "774", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        signing.perform(signedAs(new byte[0], TRANSFER_RETURN, reviewer, detail, false, "123", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_transfer_return"));
         for (var actions : List.of(TRANSFER_CONFIRM, TRANSFER_REVIEW, APPROVE)) {
             signing.perform(companyTransferDecision(registration, current, "not-returner", reviewer, "774", actions, "return"))
                     .andExpect(status().isForbidden());
@@ -1665,12 +1679,19 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(0, companyTransferQueue(reviewer, "774").path("items").size());
         var brokerView = accepted(signing.perform(currentTransfer(registration, "123", TRANSFER)).andExpect(status().isOk()).andReturn());
         assertEquals("RETURNED", brokerView.path("status").asText());
+        assertFalse(brokerView.path("canReturn").booleanValue());
+        signing.perform(signedAs(new byte[0], TRANSFER_RETURN, reviewer, detail, false, "774", HttpMethod.GET))
+                .andExpect(status().isForbidden());
         assertEquals(receipt.path("returnId"), brokerView.at("/returnDetails/returnId"));
         assertEquals(approval.path("holdId").asText(), jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold", String.class));
         var supplement = accepted(signing.perform(transfer(registration, approval, "company-return-supplement", 1, "synthetic supplement",
                 "corrected", "2026-12-02T10:00:00Z", "123", TRANSFER)).andExpect(status().isOk()).andReturn());
         assertEquals(supplement.path("submissionId"), companyTransferQueue(reviewer, "774").at("/items/0/submissionId"));
         assertEquals(2, companyTransferQueue(reviewer, "774").at("/items/0/evidenceRevision").asInt());
+        var revised = accepted(signing.perform(signedAs(new byte[0], TRANSFER_RETURN, reviewer, detail,
+                false, "774", HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertTrue(revised.path("canReturn").booleanValue());
+        assertEquals(supplement.path("submissionId"), revised.path("submissionId"));
         signing.perform(companyTransferDecision(registration, current, "stale-new-key", reviewer, "774", TRANSFER_RETURN, "return"))
                 .andExpect(status().isConflict());
         assertEquals(receipt, accepted(signing.perform(companyTransferDecision(registration, current, "send-back", reviewer, "774",

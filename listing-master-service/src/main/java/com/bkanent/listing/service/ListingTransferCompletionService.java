@@ -55,7 +55,15 @@ public class ListingTransferCompletionService {
             if (!companyRead) authorizeLegacy(listing, signing, owner);
             var current = evidence.currentUnderListingLock(listing, signing.toString());
             if (companyRead && (!"SUBMITTED".equals(current.status()) || !queue.canReadPending(listing, signing))) throw denied();
-            return current;
+            // 同一房源锁下的已审批主位与当前材料；显示提示并不授权后续命令。
+            boolean canReturn = scope.isReturnEnabled() && AuthzRequestScope.hasOperation(RETURN)
+                    && "SUBMITTED".equals(current.status()) && current.registrationRevision() > 0
+                    && current.evidenceRevision() > 0 && uuid(current.approvalId()) && uuid(current.holdId())
+                    && uuid(current.submissionId()) && current.contentDigest() != null
+                    && current.contentDigest().matches("[a-f0-9]{64}")
+                    // 旧逐笔管理员在读权限检查时已按原退回规则核过经办关系。
+                    && (!companyRead || queue.canReviewApproved(listing, signing));
+            return current.withReturnCapability(canReturn);
         }));
     }
 
@@ -319,6 +327,10 @@ public class ListingTransferCompletionService {
         if (!AuthzRequestScope.businessAdmin()) throw denied();
         return AuthzRequestScope.actorId();
     }
+    private static boolean uuid(String value) {
+        return value != null && value.matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
+    }
+
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
