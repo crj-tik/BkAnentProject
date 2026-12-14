@@ -952,12 +952,33 @@ class MarketingHandoffMaterialCutTest {
         var expected = new MarketingHandoffReceiptAudit.Result(base.validReceipts() + 1, base.awaitingReceipt(),
                 base.invalidPermit(), base.uncoveredItems() - 1, INCOMPLETE_INVENTORY);
         assertThat(inspectTransfer(audit, checker, group)).isEqualTo(expected);
+        var batch = new ListingHandoffTransferRequest.Batch(List.of(single, group));
+        assertThat(new ListingHandoffTransferRequest.Batch(List.of(group, single)).ingressBody())
+                .isEqualTo(batch.ingressBody());
+        assertFailure(AuthzErrorCode.INVALID_ARGUMENT, () -> new ListingHandoffTransferRequest.Batch(List.of(single, single)));
+        var otherReceiver = new ListingHandoffTransferRequest.Selection(group.outgoing(), group.receiver() + 1,
+                group.assignment(), group.department(), group.archiveVersion(), group.decisionId());
+        assertFailure(AuthzErrorCode.INVALID_ARGUMENT,
+                () -> new ListingHandoffTransferRequest.Batch(List.of(single, otherReceiver)));
+        var batchExpected = new MarketingHandoffReceiptAudit.Result(base.validReceipts() + 2, base.awaitingReceipt(),
+                base.invalidPermit(), base.uncoveredItems() - 2, INCOMPLETE_INVENTORY);
+        assertThat(inspectTransfers(audit, checker, batch)).isEqualTo(batchExpected);
+        // 单项原签名不能换成批签名；签收账本和已核素材都不改。
+        var wrongBinding = new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var ignored = signed(ADMIN, COMPANY, List.of(MarketingHandoffStation.ASSIGN,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT), 8L,
+                single.ingressBody(), ListingHandoffTransferRequest.PATH, wrongBinding::set)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> audit.inspectWithTransfers(batch,
+                    wrongBinding.get(), AuthzCanonicalHash.credentialDigest(TOKEN), checker));
+        }
         for (int position : List.of(1, 2)) {
             var live = runTransferCheck(checker, group, MarketingHandoffStation.ASSIGN);
             assertThat(jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=?,revoked_by=? WHERE right_id=?",
                     clock.instant().getEpochSecond(), ADMIN, groupRightId(position))).isOne();
             assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> acceptCaseWait(service, intent, live, RECEIVER, 8));
             assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> inspectTransfer(audit, checker, group));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT, () -> inspectTransfers(audit, checker, batch));
             assertThat(inspectTransfer(audit, checker, single)).isEqualTo(expected);
             jdbc.update("UPDATE marketing_trade_image_group_right SET revoked_epoch=NULL,revoked_by=NULL WHERE right_id=?",
                     groupRightId(position));
@@ -973,7 +994,20 @@ class MarketingHandoffMaterialCutTest {
                 group.decisionId())).containsExactly(receipt.ref().toString());
         assertThat(count("marketing_handoff_work_receipt")).isEqualTo(2);
         assertThat(count("marketing_publication_delivery_attempt")).isZero();
+        assertThat(inspectTransfers(audit, checker, batch)).isEqualTo(batchExpected);
+        System.out.println(nativeDb ? "HANDOFF_BATCH_WAIT_RECEIPT_AUDIT_MYSQL_OK" : "HANDOFF_BATCH_WAIT_RECEIPT_AUDIT_H2_OK");
         System.out.println(nativeDb ? "HANDOFF_GROUP_WAIT_RECEIPT_AUDIT_MYSQL_OK" : "HANDOFF_GROUP_WAIT_RECEIPT_AUDIT_H2_OK");
+    }
+
+    private MarketingHandoffReceiptAudit.Result inspectTransfers(MarketingHandoffReceiptAudit audit,
+            MarketingHandoffTransferCheck checker, ListingHandoffTransferRequest.Batch batch) {
+        var binding = new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var ignored = signed(ADMIN, COMPANY, List.of(MarketingHandoffStation.ASSIGN,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT), 8L,
+                batch.ingressBody(), ListingHandoffTransferRequest.Batch.PATH, binding::set)) {
+            return audit.inspectWithTransfers(batch, binding.get(), AuthzCanonicalHash.credentialDigest(TOKEN), checker);
+        }
     }
 
     private MarketingHandoffReceiptAudit.Result inspectTransfer(MarketingHandoffReceiptAudit audit,

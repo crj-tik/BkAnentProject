@@ -196,6 +196,7 @@ SQL
         expected=1
         if [[ "${BK_HANDOFF_GROUP_WAIT_RECEIPT:-0}" == 1 ]]; then
             grep -Fx HANDOFF_GROUP_WAIT_RECEIPT_AUDIT_MYSQL_OK "$logs/native-case-transfer-chain.log"
+            grep -Fx HANDOFF_BATCH_WAIT_RECEIPT_AUDIT_MYSQL_OK "$logs/native-case-transfer-chain.log"
             receipt_sql+=" UNION ALL SELECT r.receipt_ref,r.work_ref,r.item_digest,r.request_key,r.cut_version,r.receiver_id,r.received_at,
                 c.draft_id,c.revision,f.owner_user_id FROM marketing_handoff_work_receipt r
                 JOIN marketing_trade_image_group_final_approval f ON f.decision_id=r.work_ref

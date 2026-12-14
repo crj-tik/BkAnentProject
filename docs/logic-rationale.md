@@ -4013,3 +4013,11 @@
 **根因**：只从待处置行起查，会漏掉首次失权发生后、异步处置任务写账前的窗口。原成功回执和每图的用权历史在同一个域有据可查；这不等于知道其他渠道、旧绑定或全部业务来源。入队、被核实未发布和其他经办的目标不属于这一步。
 
 **位置**：`PublicationRightsDispositionLedger#requireFirstSiteLossRecorded`。盘点仍为部分覆盖；另见 LR-445、KI-397、OpenSpec 4.7。
+
+## LR-447 成交交接的多项签收必须在同一当次复核中成立
+
+**结论**：批签名固定原经办、指定接任人、部门、指派、归档版和一组不同的原终审。Listing 针对每项分别验同一个批签名并签发短期证明；Marketing 在同一个快照比对既有签收，并在返回前复核原事项和每张证明的时限。任一事项不成立就不返回可相加的部分结果。
+
+**根因**：两次单项检查可能分别处在不同的稿件或授权状态，不能把各自通过的计数相加。单项原签名不能换成批签名，同房的单、双图终审也不能共用一张证明。只覆盖部分账源时仍然不允许办结。
+
+**位置**：`ListingHandoffTransferRequest.Batch`、`MarketingHandoffReceiptAudit#inspectWithTransfers`、`MarketingHandoffTransferCheck`；沿用原 Listing 短期签发和防重，不注册正式 HTTP/RPC、权限或通知。关联 LR-444/445、OpenSpec 4.7。

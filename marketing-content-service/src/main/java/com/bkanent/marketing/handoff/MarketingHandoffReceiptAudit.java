@@ -6,6 +6,7 @@ import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.ListingHandoffTransferRequest.Batch;
 import com.bkanent.common.authz.ListingHandoffTransferRequest.Selection;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory;
@@ -57,33 +58,46 @@ final class MarketingHandoffReceiptAudit {
     }
 
     Result inspect(long outgoing, Ref ref) {
-        return inspect(outgoing, ref, null, null, null, null);
+        return inspect(outgoing, ref, List.of(), null, null, null, null);
     }
 
     Result inspectWithTransfer(Selection selection, RequestBinding original, String credentialDigest,
             MarketingHandoffTransferCheck checker) {
-        Objects.requireNonNull(selection);
-        return inspect(selection.outgoing(), new Ref(selection.assignment(), selection.department(), selection.archiveVersion()),
-                selection, original, credentialDigest, Objects.requireNonNull(checker));
+        return inspectTransfers(List.of(selection), null, original, credentialDigest, checker);
     }
 
-    private Result inspect(long outgoing, Ref ref, Selection selection, RequestBinding original,
+    Result inspectWithTransfers(Batch batch, RequestBinding original, String credentialDigest,
+            MarketingHandoffTransferCheck checker) {
+        return inspectTransfers(batch.selections(), batch, original, credentialDigest, checker);
+    }
+
+    private Result inspectTransfers(List<Selection> selections, Batch batch, RequestBinding original,
+            String credentialDigest, MarketingHandoffTransferCheck checker) {
+        var first = selections.get(0);
+        return inspect(first.outgoing(), new Ref(first.assignment(), first.department(), first.archiveVersion()),
+                selections, batch, original, credentialDigest, Objects.requireNonNull(checker));
+    }
+
+    private Result inspect(long outgoing, Ref ref, List<Selection> selections, Batch batch, RequestBinding original,
             String credentialDigest, MarketingHandoffTransferCheck checker) {
         try {
             // 授权据本次签名和最新指派；绝不接收旧结果、签收列表或客户端自报的全量标记。
             var initial = Objects.requireNonNull(fresh.execute(tx -> authorize(outgoing, ref)));
-            // 有明确签名事项才查 Listing，且远程核对发生在本地快照事务之外。
-            var transfer = selection == null ? null : checker.verify(selection, original, credentialDigest);
-            String decision = selection == null ? null : selection.decisionId();
+            // 每项向 Listing 单独取证明，但只对同一签名批次做一次联合复核。
+            var transfers = selections.stream().map(selection -> new CheckedTransfer(selection,
+                    checker.verify(selection, batch, original, credentialDigest))).toList();
+            var decisions = selections.stream().map(Selection::decisionId).toList();
             var seen = Objects.requireNonNull(snapshot.execute(tx -> {
                 var scoped = authorize(outgoing, ref);
                 if (!initial.equals(scoped)) throw conflict();
-                var rows = readLedger(ref, decision);
+                var rows = readLedger(ref, decisions);
                 var checked = archive.reviewEvidenceForReceiptAudit(outgoing, ref);
-                if (selection != null) {
-                    requireSelectedReceipt(outgoing, ref, selection, transfer, rows);
+                if (!transfers.isEmpty()) {
                     var supported = new HashSet<>(checked.supportedReceiptRefs());
-                    if (!supported.add("CASE_WAIT:" + decision)) throw conflict();
+                    for (var transfer : transfers) {
+                        requireSelectedReceipt(outgoing, ref, transfer.selection(), transfer.proof(), rows);
+                        if (!supported.add("CASE_WAIT:" + transfer.selection().decisionId())) throw conflict();
+                    }
                     checked = new ReviewEvidence(checked.pair(), checked.frozen(), checked.rechecked(), Set.copyOf(supported));
                 }
                 if (!checked.pair().equals(scoped.pair())) throw conflict();
@@ -93,10 +107,14 @@ final class MarketingHandoffReceiptAudit {
             // 冷读前后若有改派、撤岗、撤权或签收并发写入，旧样本不得充当新的复核。
             archive.requireCurrent(outgoing, ref);
             return Objects.requireNonNull(fresh.execute(tx -> {
-                if (!initial.equals(authorize(outgoing, ref)) || !seen.rows().equals(readLedger(ref, decision))) throw conflict();
-                if (selection != null) requireSelectedReceipt(outgoing, ref, selection, transfer, seen.rows());
+                if (!initial.equals(authorize(outgoing, ref)) || !seen.rows().equals(readLedger(ref, decisions))) throw conflict();
+                for (var transfer : transfers) {
+                    requireSelectedReceipt(outgoing, ref, transfer.selection(), transfer.proof(), seen.rows());
+                }
                 var result = evaluate(seen.evidence(), seen.rows());
-                if (transfer != null) transfer.requireLive(clock.instant());
+                // 最早到期的证明必须仍然有效，否则整批不返回部分成功。
+                var now = clock.instant();
+                for (var transfer : transfers) transfer.proof().requireLive(now);
                 return result;
             }));
         } catch (DataAccessException | TransactionException unavailable) {
@@ -124,16 +142,16 @@ final class MarketingHandoffReceiptAudit {
         archive.recheckWaitingCaseForAudit(outgoing, ref, selection.receiver(), selection.decisionId(), transfer);
     }
 
-    private List<Row> readLedger(Ref ref, String decision) {
+    private List<Row> readLedger(Ref ref, List<String> decisions) {
         var args = new Object[] {ref.assignment().toString(), ref.department(), ref.version(), LIMIT + 1};
         var rows = new ArrayList<>(jdbc.query("SELECT image_ref AS subject," + COLUMNS
                 + " FROM marketing_handoff_private_receipt" + SCOPE,
                 (rs, n) -> row(rs, "PRIVATE_IMAGE"), args));
-        // 默认忽略成交待确认历史签收；每次至多读取一项明确选择的原终审回执。
+        // 默认忽略成交待确认历史签收，只读本次明确选择的原终审回执。
         rows.addAll(jdbc.query("SELECT item_kind,work_ref AS subject," + COLUMNS
                 + " FROM marketing_handoff_work_receipt" + SCOPE.replace(" LIMIT", " AND item_kind<>'CASE_WAIT' LIMIT"),
                 (rs, n) -> row(rs, rs.getString("item_kind")), args));
-        if (decision != null) {
+        for (var decision : decisions) {
             rows.addAll(jdbc.query("SELECT item_kind,work_ref AS subject," + COLUMNS
                     + " FROM marketing_handoff_work_receipt"
                     + SCOPE.replace(" LIMIT", " AND item_kind='CASE_WAIT' AND work_ref=? LIMIT"),
@@ -222,6 +240,8 @@ final class MarketingHandoffReceiptAudit {
 
     record Result(int validReceipts, int awaitingReceipt, int invalidPermit, int uncoveredItems,
                   MarketingHandoffIntegrity.Review closureBlocker) { }
+
+    private record CheckedTransfer(Selection selection, MarketingHandoffTransferCheck.Verified proof) { }
 
     private record Inspection(List<Row> rows, ReviewEvidence evidence) { }
 

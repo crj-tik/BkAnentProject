@@ -41,17 +41,23 @@ final class MarketingHandoffTransferCheck {
     }
 
     Verified verify(ListingHandoffTransferRequest.Selection selection, RequestBinding original, String credentialDigest) {
+        return verify(selection, null, original, credentialDigest);
+    }
+
+    Verified verify(ListingHandoffTransferRequest.Selection selection, ListingHandoffTransferRequest.Batch batch,
+            RequestBinding original, String credentialDigest) {
         // 等待 Listing 不可占用签收事务与本地行锁。
         if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
         var ingress = AuthzRequestScope.requireCurrent();
-        selection.requireOriginal(original, credentialDigest, ingress, clock.instant());
+        if (batch == null) selection.requireOriginal(original, credentialDigest, ingress, clock.instant());
+        else batch.requireOriginal(original, credentialDigest, ingress, clock.instant());
         var ref = new MarketingHandoffJointArchive.Ref(selection.assignment(), selection.department(), selection.archiveVersion());
         var prepared = archive.prepareTransferCheck(selection.outgoing(), ref, selection.receiver(), selection.decisionId());
         var at = clock.instant();
         long expires = Math.min(prepared.until().getEpochSecond(), original.expiresAtEpochSecond());
-        var request = new ListingHandoffTransferRequest(selection, prepared.subject(), expires);
+        var request = new ListingHandoffTransferRequest(selection, prepared.subject(), expires, batch);
         request.requireOriginal(original, credentialDigest, ingress, at);
         byte[] random = new byte[32];
         RANDOM.nextBytes(random);

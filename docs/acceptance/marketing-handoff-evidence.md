@@ -454,3 +454,9 @@ Auth 目录与 Marketing 交接回归共 57 项通过、3 项依环境跳过；�
 | 正式办结 | 各来源都已核对且同一名指定在岗人逐项以现权办理，提交时独立复核。 | 只有部分来源或隔离回执，一律保持 `INCOMPLETE_INVENTORY`；未部署和未验目标身份不能算办结。 |
 
 复跑 `BK_HANDOFF_CUT_SITE_LOSS_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh`：隔离 MySQL 在首笔站内失权尚未落账时拒绝清单和归档；领域按原证据记账后才读出原期限，盘点本身不写处置。Agent 侧可用 `BK_SIGNED_RECOVERY_INVENTORY_ONLY=1 bash scripts/verification/run-marketing-handoff-recovery-mysql.sh` 核对原命令和回执；不给旧命令回填。
+
+## 4.7 同一归档的成交单、双图签收合并复核（2026-12-14）
+
+同一个签名请求列明同一归档、同一指定接任人的不同终审；Listing 分别核同次请求、各自的现行过户依据，独立签发短时证明。Marketing 在同一快照核对两份既有签收，返回前再查权利与证明。错接任人、重复终审、借用单项签名、任一图位撤权，都不能返回批成功。原单项协议不变；部分来源仍拒绝正式办结，且不新增签收、外发或发布。
+
+在签名 H2 和专用 MySQL 8.4.11 合成环境，通过 `HANDOFF_BATCH_WAIT_RECEIPT_AUDIT_H2_OK`、`HANDOFF_BATCH_WAIT_RECEIPT_AUDIT_MYSQL_OK`。停进程重启 MySQL 后原两份签收与终审一致、投递始终为零。复跑用 `BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY=1 BK_HANDOFF_GROUP_WAIT_RECEIPT=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh`。本轮没有开放正式入口：完整账源、提交边界和真实授权仍须补齐。
