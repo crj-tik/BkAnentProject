@@ -827,6 +827,37 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     }
 
     @Test
+    void resubmitQualificationIsSellerOnlyCurrentAndDoesNotWrite() throws Exception {
+        var c=registerForCorrection("resubmit-qualification");
+        returnBySpecialist(c);
+        enableCorrectionProof();
+        String path=newCorrection(c,0,"candidate");
+        enableResubmitProof();
+        var ops=SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS;
+        String precheck=path+"/resubmit-qualification";
+        http.perform(readReconfirm(precheck,123,41,101,2,1,ops)).andExpect(status().isConflict());
+        confirmBoth(path,1,"candidate");
+        http.perform(readReconfirm(precheck,456,42,101,2,1,ops)).andExpect(status().isForbidden());
+        http.perform(readReconfirm(precheck,123,41,999,2,1,ops)).andExpect(status().isForbidden());
+        http.perform(readReconfirm(precheck,123,41,101,2,1,SELLER_RECONFIRM)).andExpect(status().isForbidden());
+        http.perform(readReconfirm(precheck,123,41,101,2,3,ops)).andExpect(status().isConflict());
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(pair).checkCorrection(any());
+        http.perform(readReconfirm(precheck,123,41,101,2,1,ops)).andExpect(status().isForbidden());
+        enableResubmitProof();
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(identity).verifyCorrectionQualification(any(),any());
+        http.perform(readReconfirm(precheck,123,41,101,2,1,ops)).andExpect(status().isForbidden());
+        enableResubmitProof();
+        var qualified=accepted(http.perform(readReconfirm(precheck,123,41,101,2,1,ops)).andReturn());
+        assertEquals(1, qualified.size());
+        assertTrue(qualified.path("canResubmit").booleanValue());
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_revision WHERE action='RESUBMIT'"));
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_signing_collaboration_correction_confirm"));
+        accepted(http.perform(submit(path,123,41,2,1,"explicit",ops)).andReturn());
+        http.perform(readReconfirm(precheck,123,41,101,2,1,ops)).andExpect(status().isConflict());
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_revision WHERE action='RESUBMIT'"));
+    }
+
+    @Test
     void staleProposalRevocationAndChangeDuringResubmitNeverModifyTheOriginalHold() throws Exception {
         var c=registerForCorrection("resubmit-stale");
         returnBySpecialist(c);
@@ -951,7 +982,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     }
 
     private void enableResubmitProof() {
-        when(pair.checkCorrection(any())).thenAnswer(call -> {
+        doAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
             var request=call.<SigningRegistrationQualification.CorrectionRequest>getArgument(0);
             assertEquals(11L, request.listingId());
@@ -962,11 +993,11 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
             assertEquals(901L, request.seller().profileId());
             assertEquals(902L, request.buyer().profileId());
             return qualificationGrant();
-        });
-        when(identity.verifyCorrectionQualification(any(),any())).thenAnswer(call -> {
+        }).when(pair).checkCorrection(any());
+        doAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
             return Instant.now().getEpochSecond()+18;
-        });
+        }).when(identity).verifyCorrectionQualification(any(),any());
     }
 
     private MockHttpServletRequestBuilder submit(String path, long user, long broker, long base, long version,

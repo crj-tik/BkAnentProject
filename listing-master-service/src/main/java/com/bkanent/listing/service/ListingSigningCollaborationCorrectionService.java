@@ -193,17 +193,12 @@ public class ListingSigningCollaborationCorrectionService {
                 || !Boolean.TRUE.equals(in.submitConfirmed()) || in.requestId() == null
                 || !in.requestId().matches("[A-Za-z0-9._:-]{1,96}")) throw invalid();
         var actor = actor();
-        var before = resubmitScope(listing, signing, id, actor, in);
+        var before = resubmitScope(listing, signing, id, actor, in.expectedRegistrationRevision(), in.expectedProposalVersion());
         var state = before.state();
         var buyer = before.buyer();
         var seller = before.seller();
         var proposal = before.proposal();
-        var verification = new SigningRegistrationQualification.CorrectionRequest(listing, state.listingVersion(),
-                signing.toString(), state.hold(), in.expectedRegistrationRevision(), state.returnEvent(), id.toString(),
-                proposal.version(), before.digest(), state.buyer(), party(seller), party(buyer));
-        var grant = auth.checkCorrection(verification);
-        requireGrant(state, grant.receipt());
-        long expiresAt = identities.verifyCorrectionQualification(verification, grant);
+        var proof = verifyResubmit(before, id, in.expectedRegistrationRevision());
         byte[] hash = ListingSigningRevisionJournal.hash("COLLAB_RESUBMIT", listing, signing, UUID.fromString(state.hold()),
                 in.expectedRegistrationRevision(), HexFormat.of().parseHex(before.digest()), id.toString());
 
@@ -211,9 +206,9 @@ public class ListingSigningCollaborationCorrectionService {
             // 同一房源锁与专项退回、审核、取消串行；等锁后重读本版和两份确认。
             versions.lockListing(listing);
             requireResubmitOperations();
-            var current = resubmitScope(listing, signing, id, actor, in);
+            var current = resubmitScope(listing, signing, id, actor, in.expectedRegistrationRevision(), in.expectedProposalVersion());
             if (!sameFacts(before, current)) throw conflict();
-            requireResubmitProof(current.state(), grant.receipt(), expiresAt);
+            requireResubmitProof(current.state(), proof.grant().receipt(), proof.expiresAt());
             var existing = journal.replay(actor.user(), ListingSigningRevisionJournal.RESUBMIT, in.requestId(), hash);
             if (existing != null) {
                 // 仅当前待审版本可重试读取；旧请求不能恢复已取消、再退回或已获批的登记。
@@ -230,19 +225,51 @@ public class ListingSigningCollaborationCorrectionService {
             var result = journal.append(listing, signing.toString(), state.hold(), actor.user(), ListingSigningRevisionJournal.RESUBMIT,
                     in.requestId(), hash, proposal.reason(), in.expectedRegistrationRevision(), facts);
             requireResubmitOperations();
-            requireResubmitProof(current.state(), grant.receipt(), expiresAt);
+            requireResubmitProof(current.state(), proof.grant().receipt(), proof.expiresAt());
             return result;
         }));
     }
 
-    private ResubmitScope resubmitScope(long listing, UUID signing, UUID id, Actor actor, Resubmit in) {
-        long base = in.expectedRegistrationRevision();
+    public ResubmitQualification resubmitQualification(long listing, UUID signing, UUID id, long base, long version) {
+        requireResubmitOperations();
+        if (listing <= 0 || signing == null || id == null || base <= 0 || base == Long.MAX_VALUE || version <= 0) throw invalid();
+        var actor = actor();
+        var before = resubmitScope(listing, signing, id, actor, base, version);
+        // 只核查可发起的新重提，不能把已重提的原键恢复资格当成新写入许可。
+        requireCurrent(before.state(), base);
+        var proof = verifyResubmit(before, id, base);
+        return Objects.requireNonNull(tx.execute(status -> {
+            versions.lockListing(listing);
+            requireResubmitOperations();
+            var current = resubmitScope(listing, signing, id, actor, base, version);
+            requireCurrent(current.state(), base);
+            if (!sameFacts(before, current)) throw conflict();
+            requireResubmitProof(current.state(), proof.grant().receipt(), proof.expiresAt());
+            return new ResubmitQualification(true);
+        }));
+    }
+
+    public record ResubmitQualification(boolean canResubmit) {}
+
+    private record ResubmitProof(SigningRegistrationQualification.Grant grant, long expiresAt) {}
+
+    private ResubmitProof verifyResubmit(ResubmitScope scope, UUID id, long base) {
+        var state = scope.state();
+        var verification = new SigningRegistrationQualification.CorrectionRequest(state.listing(), state.listingVersion(),
+                state.signing().toString(), state.hold(), base, state.returnEvent(), id.toString(),
+                scope.proposal().version(), scope.digest(), state.buyer(), party(scope.seller()), party(scope.buyer()));
+        var grant = auth.checkCorrection(verification);
+        requireGrant(state, grant.receipt());
+        return new ResubmitProof(grant, identities.verifyCorrectionQualification(verification, grant));
+    }
+
+    private ResubmitScope resubmitScope(long listing, UUID signing, UUID id, Actor actor, long base, long version) {
         var state = state(listing, signing, actor, true, base);
         if (!state.bound() || !state.held() || state.returnEvent() == null
                 || !(state.revision() == base && ListingSigningRevisionJournal.CORRECTION.equals(state.status())
                 || state.revision() == base + 1 && ListingSigningRevisionJournal.PENDING.equals(state.status()))) throw conflict();
         var proposal = latest(state, base);
-        if (proposal == null || !proposal.id().equals(id) || proposal.version() != in.expectedProposalVersion()) throw conflict();
+        if (proposal == null || !proposal.id().equals(id) || proposal.version() != version) throw conflict();
         String digest = frozenHash(state, proposal, base);
         var seller = confirmationFor(id, "SELLER", state.seller());
         var buyer = confirmationFor(id, "BUYER", state.buyer());

@@ -54,6 +54,16 @@ public class ListingSigningCollaborationCorrectionController {
                 service.readConfirmation(id, signing, proposal, revision, version)));
     }
 
+    @GetMapping("/{proposalId}/resubmit-qualification")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationCorrectionService.ResubmitQualification>> resubmitQualification(
+            @PathVariable(name = "id") long id, @PathVariable(name = "signingId") UUID signing,
+            @PathVariable(name = "proposalId") UUID proposal,
+            @RequestParam(name = "expectedRegistrationRevision") long revision,
+            @RequestParam(name = "expectedProposalVersion") long version) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
+                service.resubmitQualification(id, signing, proposal, revision, version)));
+    }
+
     @PostMapping("/{proposalId}/resubmit")
     public ResponseEntity<ApiResponse<RevisionReceipt>> resubmit(
             @PathVariable(name = "id") long id, @PathVariable(name = "signingId") UUID signing,
