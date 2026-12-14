@@ -3,6 +3,7 @@ package com.bkanent.customer.rpc;
 import com.bkanent.common.authz.*;
 import com.bkanent.common.rag.*;
 import com.bkanent.common.rpc.ListingSubmissionOwnerVerifyReceipt;
+import com.bkanent.common.rpc.ListingApprovalOwnerCheckReceipt;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.bkanent.common.serialize.Fastjson2ConstructorSerialization;
 import com.bkanent.customer.config.CustomerAuthorizationProperties;
@@ -126,6 +127,48 @@ class ListingSubmissionOwnerVerifyProviderTest {
         out.writeObject(value);
         out.flushBuffer();
         return codec.deserialize(null, new ByteArrayInputStream(buf.toByteArray())).readObject(type);
+    }
+
+    @Test
+    void reviewerWithOnlyReviewPermissionGetsSignedMatchButWrongCompanyCannotRead() throws Exception {
+        var auth = entry(LISTING, false, List.of(ListingApprovalOwnerCheckRequest.REVIEW_OPERATION),
+                Map.of(AuthzContract.COMPANY_IDENTITY, 10L), now).auth();
+        var req = approvalOwnerCheck(auth, 10);
+        var bad = approvalOwnerCheck(auth, 11);
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> provider(LISTING)
+                .verifyForListingApprovalOwner(bad, approvalEnvelope(bad), auth)).code());
+        var outsider = entry(LISTING, false, List.of(READ),
+                Map.of(AuthzContract.COMPANY_IDENTITY, 10L), now).auth();
+        var wrongOperation = approvalOwnerCheck(outsider, 10);
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> provider(LISTING)
+                .verifyForListingApprovalOwner(wrongOperation, approvalEnvelope(wrongOperation), outsider)).code());
+        verifyNoInteractions(db);
+        when(db.count(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class))).thenReturn(1L, 0L);
+        var accepted = throughWire(provider(LISTING).verifyForListingApprovalOwner(throughWire(req, ListingApprovalOwnerCheckRequest.class),
+                throughWire(approvalEnvelope(req), RagAuthEnvelope.class), throughWire(auth, AuthzResponse.class)),
+                ListingApprovalOwnerCheckReceipt.class);
+        assertTrue(accepted.matches());
+        assertEquals(RagCanonicalHash.listingApprovalOwnerProofHash(RagCanonicalHash.requestHash(req), true),
+                accepted.proof().requestHash());
+        var stale = provider(LISTING).verifyForListingApprovalOwner(req, approvalEnvelope(req), auth);
+        assertFalse(stale.matches());
+        assertEquals(RagCanonicalHash.listingApprovalOwnerProofHash(RagCanonicalHash.requestHash(req), false),
+                stale.proof().requestHash());
+        assertNotEquals(accepted.proof().signature(), stale.proof().signature());
+        verify(db, times(2)).count(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class));
+        verifyNoMoreInteractions(db);
+    }
+
+    private ListingApprovalOwnerCheckRequest approvalOwnerCheck(AuthzResponse auth, long company) {
+        return new ListingApprovalOwnerCheckRequest(1, "approval-rpc", company, 5,
+                "08a6a607-ca59-4661-b761-29572dbc4f7c", 3, "approve-1", 9, 42,
+                AuthzCanonicalHash.signedResponseHash(auth));
+    }
+
+    private RagAuthEnvelope approvalEnvelope(ListingApprovalOwnerCheckRequest req) {
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, KEY, CUSTOMER, LISTING, RagOperation.READ, req.requestId(),
+                RagCanonicalHash.requestHash(req), RagActorMode.USER, "123", now, now + 5, null, null),
+                SECRET.getBytes(StandardCharsets.UTF_8));
     }
 
     @Test

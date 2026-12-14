@@ -5,6 +5,9 @@ import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzDeadlines;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
+import com.bkanent.common.rag.ListingApprovalOwnerCheckRequest;
+import com.bkanent.common.rag.RagSigningKey;
+import java.util.Set;
 import com.bkanent.common.rag.ListingRegistrationOwnerVerifyRequest;
 import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
 import com.bkanent.common.rag.RagCanonicalHash;
@@ -161,6 +164,58 @@ public class CustomerProfileVerifyClient {
             if (expiresAt <= 0 || ownerIdentityRevision < 0) throw new IllegalArgumentException("无效的业主身份修订证据");
         }
     }
+
+    public ApprovalOwnerEvidence verifyForListingApprovalOwner(long companyId, long listingId, String applicationId,
+            long submittedVersion, String reviewRequestId, long ownerCustomerId, long ownerIdentityRevision) {
+        if (customerProfileVerify == null || !StringUtils.hasText(keyId) || !StringUtils.hasText(secret)
+                || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        try {
+            var authorization = AuthzRequestScope.requireCurrent();
+            var context = authorization.context();
+            AuthzRequestScope.requireOperation(ListingApprovalOwnerCheckRequest.REVIEW_OPERATION);
+            if (!CALLER.equals(context.audience()) || context.runId() != null || context.sessionId() != null
+                    || context.companyId() == null || context.companyId() != companyId) {
+                throw new RagException(RagErrorCode.FORBIDDEN);
+            }
+            Instant now = Instant.now();
+            long start = now.getEpochSecond();
+            long deadline = AuthzDeadlines.effectiveDeadline(context, authorization.snapshot(), authorization.freshness());
+            long expiry = Math.min(start + ListingApprovalOwnerCheckRequest.MAX_PROOF_SECONDS, deadline - 1);
+            if (expiry <= start) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+            var rpc = new ListingApprovalOwnerCheckRequest(ListingApprovalOwnerCheckRequest.VERSION, UUID.randomUUID().toString(),
+                    companyId, listingId, applicationId, submittedVersion, reviewRequestId, ownerCustomerId,
+                    ownerIdentityRevision, AuthzCanonicalHash.signedResponseHash(authorization));
+            String hash = RagCanonicalHash.requestHash(rpc);
+            byte[] signingSecret = secret.getBytes(StandardCharsets.UTF_8);
+            var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, AUDIENCE, CALLER, RagOperation.READ,
+                    rpc.requestId(), hash, RagActorMode.USER, context.actorId(), start, expiry, null, null), signingSecret);
+            var receipt = customerProfileVerify.verifyForListingApprovalOwner(rpc, envelope, authorization);
+            if (receipt == null || receipt.proof() == null || receipt.proof().expiresAtEpochSecond() != expiry
+                    || receipt.proof().issuedAtEpochSecond() < start || receipt.proof().actorMode() != RagActorMode.USER
+                    || !context.actorId().equals(receipt.proof().actorId())) {
+                throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            }
+            var key = new RagSigningKey(keyId, AUDIENCE, null, Set.of(RagOperation.READ), signingSecret);
+            // 比对结果签名绑定同一命令摘要、操作者和期限；未签或过期均不能批准。
+            RagRequestSigner.verify(receipt.proof(), RagCanonicalHash.listingApprovalOwnerProofHash(hash, receipt.matches()),
+                    CALLER, RagOperation.READ, rpc.requestId(), null, key, Instant.now());
+            return new ApprovalOwnerEvidence(receipt.matches(), expiry);
+        } catch (RagException failure) {
+            throw failure;
+        } catch (AuthzException failure) {
+            throw new RagException(switch (failure.code()) {
+                case EXPIRED -> RagErrorCode.AUTHENTICATION_EXPIRED;
+                case PERMISSION_DENIED -> RagErrorCode.FORBIDDEN;
+                default -> RagErrorCode.AUTHENTICATION_FAILED;
+            });
+        } catch (RuntimeException unavailable) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+    }
+
+    public record ApprovalOwnerEvidence(boolean matches, long expiresAt) { }
 
     public long verifyForListingOwnerBinding(long listingId, long listingVersion, long ownerCustomerId,
                                              String changeRequestId) {

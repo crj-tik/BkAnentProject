@@ -73,6 +73,11 @@ final class ListingApplicationStore {
         return rows.get(0);
     }
 
+    Long submittedCompany(long listingId, String applicationId) {
+        return jdbc.queryForObject("SELECT submitted_company_id FROM listing_application WHERE listing_id=? AND application_id=?",
+                (rs, row) -> rs.getObject(1, Long.class), listingId, applicationId);
+    }
+
     private static final String QUEUE_SCOPE = """
             FROM listing_application a JOIN listing_info l ON l.id=a.listing_id
             WHERE a.submitted_company_id=? AND a.actor_user_id<>? AND a.binding_recorded=1

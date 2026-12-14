@@ -3,6 +3,9 @@ package com.bkanent.listing.rag;
 import com.bkanent.common.authz.*;
 import com.bkanent.listing.config.ListingApplicationReviewScopeProperties.ScopeGrant;
 import com.bkanent.listing.config.ListingAuthorizationProperties;
+import com.bkanent.listing.customer.CustomerProfileVerifyClient;
+
+import static org.mockito.Mockito.*;
 import com.bkanent.listing.controller.ListingApplicationController;
 import com.bkanent.listing.controller.ListingRagExceptionHandler;
 import com.bkanent.common.security.ServiceIdentityCrypto;
@@ -243,6 +246,53 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
         assertEquals("ON_SALE", decision.path("listingStatus").asText());
         assertEquals(0, value("SELECT COUNT(*) FROM listing_delist_snapshot"));
         assertEquals(1, value("SELECT COUNT(*) FROM listing_status_record"));
+    }
+
+    @Test void staleCustomerIdentityCannotApproveAndReturnAllowsFreshEvidence() throws Exception {
+        firstDraft();
+        var stale = application("old-owner-revision", 5, null);
+        String old = stale.path("applicationId").asText();
+        when(customer.verifyForListingApprovalOwner(100, 11, old, 5, "stale-owner", 901, 42))
+                .thenReturn(new CustomerProfileVerifyClient.ApprovalOwnerEvidence(false, freshUntil()));
+        review(old, "stale-owner", 5, "APPROVE", null).rejected(409, "OWNER_IDENTITY_CHANGED");
+        assertListingUnchanged("PENDING_REVIEW", 5, 0);
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_application_review"));
+
+        review(old, "return-stale-owner", 5, "RETURN", "业主档案已更新").accepted();
+        when(customer.verifyForListingSubmissionEvidence(11, 5, 901, "fresh-owner-revision"))
+                .thenReturn(new CustomerProfileVerifyClient.SubmissionOwnerEvidence(freshUntil(), 43));
+        var fresh = application("fresh-owner-revision", 5, null);
+        assertEquals("43", fresh.path("ownerIdentityRevision").asText());
+        String current = fresh.path("applicationId").asText();
+        assertNotEquals(old, current);
+        var success = review(current, "approve-owner-fresh", 5, "APPROVE", null).accepted();
+        assertEquals(success, review(current, "approve-owner-fresh", 5, "APPROVE", null).accepted());
+        verify(customer, times(1)).verifyForListingApprovalOwner(100, 11, current, 5, "approve-owner-fresh", 901, 43);
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_application_review"));
+    }
+
+    @Test void oldPendingWithoutOwnerRevisionCanReturnButCannotCreateNewApproval() throws Exception {
+        firstDraft();
+        String id = application("legacy-before-owner-version", 5, null).path("applicationId").asText();
+        jdbc.update("UPDATE listing_application SET owner_identity_revision=NULL WHERE application_id=?", id);
+        review(id, "legacy-no-proof", 5, "APPROVE", null).rejected(409, "OWNER_IDENTITY_EVIDENCE_UNAVAILABLE");
+        verify(customer, never()).verifyForListingApprovalOwner(anyLong(), anyLong(), anyString(),
+                anyLong(), anyString(), anyLong(), anyLong());
+        review(id, "legacy-return", 5, "RETURN", "重新核验业主").accepted();
+        assertListingUnchanged("PENDING_REVIEW", 5, 0);
+    }
+
+    @Test void expiredOrUnavailableOwnerProofCannotWriteNewApproval() throws Exception {
+        firstDraft();
+        String id = application("owner-proof-deadline", 5, null).path("applicationId").asText();
+        when(customer.verifyForListingApprovalOwner(100, 11, id, 5, "deadline-owner", 901, 42))
+                .thenReturn(new CustomerProfileVerifyClient.ApprovalOwnerEvidence(true, Instant.now().getEpochSecond()));
+        review(id, "deadline-owner", 5, "APPROVE", null).rejected(409, "OWNER_VERIFICATION_EXPIRED");
+        when(customer.verifyForListingApprovalOwner(100, 11, id, 5, "down-owner", 901, 42))
+                .thenThrow(new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE));
+        review(id, "down-owner", 5, "APPROVE", null).rejected(503, "DEPENDENCY_UNAVAILABLE");
+        assertListingUnchanged("PENDING_REVIEW", 5, 0);
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_application_review"));
     }
 
     @Test void unchangedRelistStillNeedsNewApprovalAndKeepsDelistSnapshot() throws Exception {
@@ -571,7 +621,7 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
 
     private static SignedRequest sign(KeyPair pair, long actor, boolean admin, List<String> operations,
                                       String method, String path, byte[] body) {
-        return sign(pair, actor, admin, operations, method, path, body, Map.of("BROKER", 41L, "STORE", 8L));
+        return sign(pair, actor, admin, operations, method, path, body, Map.of("BROKER", 41L, "STORE", 8L, "COMPANY", 100L));
     }
 
     private static SignedRequest sign(KeyPair pair, long actor, boolean admin, List<String> operations,

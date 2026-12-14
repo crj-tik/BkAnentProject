@@ -166,7 +166,7 @@ PUT 使用 [Schema 的 `BindInput`](listing-owner-change.schema.json)。解除�
 
 分页 `limit` 默认 20，范围 1–50；`after` 使用上次响应的 `nextAfter`，不得拼接他公司或未知申请。响应 `data.items` 只含 `applicationId,listingId,type,submittedVersion,submittedAt`，`data.nextAfter` 为空时无下一页，不缓存队列或送审事实。
 
-`POST /listings/{id}/listing-applications/{applicationId}/review` 对路径中的当次申请作真实性决定，首次与每次重新上架走同一入口。有权审核员先查询获准申请的冻结资料，再将其 `submittedVersion` 以 `expectedSubmittedVersion` 提交；不得用当前房源版本取代送审版本，也不得复用上一申请的批准。
+`POST /listings/{id}/listing-applications/{applicationId}/review` 对路径中的当次申请作真实性决定，首次与每次重新上架走同一入口。有权审核员先查询获准申请的冻结资料，再将其 `submittedVersion` 以 `expectedSubmittedVersion` 提交；不得用当前房源版本取代送审版本，也不得复用上一申请的批准。批准前仅对当次冻结的业主身份修订做 Customer 受限比对，不提供档案详情。档案缺失、删除或身份修订改变返回 `409 OWNER_IDENTITY_CHANGED`；旧待审缺身份修订返回 `409 OWNER_IDENTITY_EVIDENCE_UNAVAILABLE`，均可退回后重新送审。比对依赖失败或凭证过期不写批准，已完成的原请求仍只读返回历史回执。
 
 负责人或有权真实性审核员可用 `GET /listings/{id}/listing-applications/{applicationId}/review` 回看不可变决定和退回理由，响应复用 `ReviewSuccess`。负责人仍按管理读权限和当前归属校验。无决定时返回 `404 NOT_FOUND`，不能当成已批准或自动重提；是否待审由申请详情判断。
 

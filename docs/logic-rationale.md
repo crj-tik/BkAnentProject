@@ -4179,3 +4179,11 @@
 **根因**：流水和快照是不同的证据。基线缺失不能代替当前资料，也不该阻止经纪人补办关联或新送审；原真实性审核仍独立，不增加经理预审。身份修订是 Customer 已有的身份字段版本，不是用更新时间冒充，也不宣称覆盖所有联系方式编辑。审核绑定冻结身份修订并复核当前房源及关联，尚未重新读取提交后的 Customer 身份修订；不能当作审时档案新鲜度保障。
 
 **位置**：`ListingRelistComparison`、`ListingOwnerBindingService`、`ListingApplicationService`、2240 受管迁移。关联 LR-455、KI-405、OpenSpec 6.7。
+
+## LR-461 上架审核只比对冻结业主身份修订，不授予一般档案读
+
+**结论**：新批准先核本次待审申请、房源版本、当前审核范围及冻结公司，再向 Customer 发送绑定申请、审核命令、档案和身份修订的双签比对。只返回签名匹配结果，变化、删除、缺证或依赖不可用不写批准。旧已办结的同请求回放仍读原决定，不重查档案、不写状态；历史待审无修订只能退回重提。
+
+**根因**：专项审核无需一般 `customer.read`。这不是跨域事务：在 Listing 写锁外取得最多五秒的只读证据，随后在锁内重查本次稿件、房源、权限、公司和证据期限。Customer 不返回档案事实，身份修订只覆盖其定义的身份字段，不宣称所有资料字段或两个存储的绝对同步。
+
+**位置**：`ListingApprovalOwnerCheckRequest`、`CustomerRpcIdentity`、`CustomerProfileVerifyRpcServiceImpl`、`ListingApplicationService`。关联 LR-455/460、KI-405、OpenSpec 6.7。

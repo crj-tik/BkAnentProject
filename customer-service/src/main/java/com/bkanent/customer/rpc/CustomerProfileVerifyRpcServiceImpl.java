@@ -2,6 +2,8 @@ package com.bkanent.customer.rpc;
 
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
+import com.bkanent.common.rag.ListingApprovalOwnerCheckRequest;
+import com.bkanent.common.rpc.ListingApprovalOwnerCheckReceipt;
 import com.bkanent.common.rag.ListingRegistrationOwnerVerifyRequest;
 import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
 import com.bkanent.common.rag.RagCanonicalHash;
@@ -70,6 +72,24 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
         return verifyListingCommand(request.contractVersion(), request.requestId(), request.ownerCustomerId(),
                 request.authorizationEvidenceHash(), RagCanonicalHash.requestHash(request),
                 ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION, authentication, authorization);
+    }
+
+    @Override
+    public ListingApprovalOwnerCheckReceipt verifyForListingApprovalOwner(ListingApprovalOwnerCheckRequest request,
+                                                                           RagAuthEnvelope authentication,
+                                                                           AuthzResponse authorization) {
+        if (request == null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        identity.verifyListingApprovalOwnerCaller(request, authentication, authorization);
+        boolean matches;
+        try {
+            // 不加载档案字段；缺失、删除、身份修订不一致统一不匹配。
+            matches = customerDomainService.count(new QueryWrapper<CustomerEntity>()
+                    .eq("id", request.ownerCustomerId()).eq("profile_type", "OWNER")
+                    .eq("deleted", 0).eq("identity_revision", request.ownerIdentityRevision())) == 1;
+        } catch (RuntimeException unavailable) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        return new ListingApprovalOwnerCheckReceipt(matches, identity.signListingApprovalOwnerResult(authentication, matches));
     }
 
     @Override

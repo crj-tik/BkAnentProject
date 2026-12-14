@@ -15,7 +15,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /** No seeded listing facts: all business writes go through signed management HTTP on the same database. */
 public final class LocalListingMarketingJourney extends ListingRegistrationHttpFixture {
     private static final String OWNER = "42";
-    private static final Map<String, Long> IDENTITIES = Map.of("BROKER", 41L, "STORE", 8L);
+    private static final Map<String, Long> IDENTITIES = Map.of("BROKER", 41L, "STORE", 8L, "COMPANY", 100L);
     private final long id;
 
     public LocalListingMarketingJourney() throws Exception {
@@ -45,7 +45,7 @@ public final class LocalListingMarketingJourney extends ListingRegistrationHttpF
         reviewScopes.setGrants(List.of(new ScopeGrant(123L, id, Long.parseLong(OWNER), null)));
         var approved = accepted(registrationMvc.perform(signed(json.writeValueAsBytes(
                 Map.of("requestId", "journey-approve", "expectedSubmittedVersion", 0, "decision", "APPROVE")),
-                List.of("listing.application.review"), Map.of(), path + "/" + application.path("applicationId").asText() + "/review", true))
+                List.of("listing.application.review"), Map.of("COMPANY", 100L), path + "/" + application.path("applicationId").asText() + "/review", true))
                 .andReturn());
         assertEquals("APPROVED", approved.path("applicationStatus").asText());
         assertEquals("ON_SALE", approved.path("listingStatus").asText());
@@ -82,7 +82,7 @@ public final class LocalListingMarketingJourney extends ListingRegistrationHttpF
     }
 
     private long registerAndApproveReplacement(String key, String actor, long broker, String price) throws Exception {
-        var identity = Map.of("BROKER", broker, "STORE", 8L);
+        var identity = Map.of("BROKER", broker, "STORE", 8L, "COMPANY", 100L);
         var payload = new ListingUpsertRequest(broker, 901L, key + "-register", "广州联验房源 " + key,
                 "广州市天河区测试路 " + key, "测试小区 " + key, "440106", "2室1厅", new BigDecimal("62.50"),
                 new BigDecimal(price), "中层", "简装", "", "", "测试业主", null, null, null,
@@ -99,7 +99,7 @@ public final class LocalListingMarketingJourney extends ListingRegistrationHttpF
         reviewScopes.setGrants(List.of(new ScopeGrant(123L, replacement, Long.parseLong(actor), null)));
         var approved = accepted(registrationMvc.perform(signed(json.writeValueAsBytes(
                 Map.of("requestId", key + "-approve", "expectedSubmittedVersion", 0, "decision", "APPROVE")),
-                List.of("listing.application.review"), Map.of(),
+                List.of("listing.application.review"), Map.of("COMPANY", 100L),
                 path + "/" + submit.path("applicationId").asText() + "/review", true)).andReturn());
         assertEquals("ON_SALE", approved.path("listingStatus").asText());
         return replacement;

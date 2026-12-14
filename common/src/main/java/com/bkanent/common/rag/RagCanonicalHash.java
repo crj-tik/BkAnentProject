@@ -36,7 +36,7 @@ public final class RagCanonicalHash {
             RagContextAuthorizedListingAssetWriteRequest.class,
             RagListingIndexRequest.class, MemoryRagSearchRequest.class,
             RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
-            ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
+            ListingApprovalOwnerCheckRequest.class, ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
             ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
             RagFusionOptions.class, RagFilter.class, RagValue.class, RagDocument.class, RagIndexEvent.class,
@@ -56,6 +56,11 @@ public final class RagCanonicalHash {
 
     private RagCanonicalHash() { }
 
+    /** 签名结果绑定原命令摘要，不能把不匹配回执改成匹配。 */
+    public static String listingApprovalOwnerProofHash(String requestHash, boolean matches) {
+        return hash(encode("rag.listing-approval-owner-check-proof.v1", List.of(requestHash, matches), false));
+    }
+
     /** Search omission and explicit effective defaults share a hash; all explicit illegal values reject. */
     public static String requestHash(Object request) {
         RagContract.require(request != null && REQUESTS.contains(request.getClass()), "request");
@@ -63,6 +68,12 @@ public final class RagCanonicalHash {
         if (request instanceof ListingDirectInquiryVerifyRequest inquiry) {
             return hash(encode("rag.listing-direct-inquiry-verify.v1", List.of(inquiry.contractVersion(),
                     inquiry.requestId(), inquiry.listingId(), inquiry.authorizationEvidenceHash()), false));
+        }
+        if (request instanceof ListingApprovalOwnerCheckRequest approval) {
+            return hash(encode("rag.listing-approval-owner-check.v1", List.of(approval.contractVersion(),
+                    approval.requestId(), approval.companyId(), approval.listingId(), approval.applicationId(),
+                    approval.submittedVersion(), approval.reviewRequestId(), approval.ownerCustomerId(),
+                    approval.ownerIdentityRevision(), approval.authorizationEvidenceHash()), false));
         }
         if (request instanceof ListingSubmissionOwnerVerifyRequest submission) {
             return hash(encode("rag.listing-submission-owner-verify.v2", List.of(submission.contractVersion(),

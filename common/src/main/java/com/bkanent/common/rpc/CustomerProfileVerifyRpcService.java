@@ -2,6 +2,7 @@ package com.bkanent.common.rpc;
 
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
+import com.bkanent.common.rag.ListingApprovalOwnerCheckRequest;
 import com.bkanent.common.rag.ListingRegistrationOwnerVerifyRequest;
 import com.bkanent.common.rag.ListingSubmissionOwnerVerifyRequest;
 import com.bkanent.common.rag.RagAuthEnvelope;
@@ -18,6 +19,13 @@ public interface CustomerProfileVerifyRpcService {
     default ListingSubmissionOwnerVerifyReceipt verifyForListingSubmission(ListingSubmissionOwnerVerifyRequest request,
                                                                           RagAuthEnvelope authentication,
                                                                           AuthzResponse authorization) {
+        throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
+    /** 真实性审核专用的当前身份修订比对，不授予 Customer 通用读取能力。 */
+    default ListingApprovalOwnerCheckReceipt verifyForListingApprovalOwner(ListingApprovalOwnerCheckRequest request,
+                                                                            RagAuthEnvelope authentication,
+                                                                            AuthzResponse authorization) {
         throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
     }
 

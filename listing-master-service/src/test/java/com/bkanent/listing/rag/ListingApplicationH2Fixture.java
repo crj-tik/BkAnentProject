@@ -84,6 +84,11 @@ abstract class ListingApplicationH2Fixture extends ListingDelistH2Fixture {
                             .isActualTransactionActive(), "Customer RPC must run outside the listing transaction");
                     return ownerEvidence(freshUntil());
                 });
+        when(customer.verifyForListingApprovalOwner(anyLong(), anyLong(), anyString(), anyLong(),
+                anyString(), anyLong(), anyLong())).thenAnswer(call -> {
+            assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+            return new CustomerProfileVerifyClient.ApprovalOwnerEvidence(true, freshUntil());
+        });
     }
 
     static long freshUntil() { return Instant.now().plusSeconds(60).getEpochSecond(); }

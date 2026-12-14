@@ -12,6 +12,8 @@ import com.bkanent.common.authz.AuthorizationContext;
 import com.bkanent.common.authz.SigningRegistrationQualification;
 import com.bkanent.common.authz.SigningBrokerPair;
 import com.bkanent.common.rag.RagActorMode;
+import com.bkanent.common.rag.ListingApprovalOwnerCheckRequest;
+import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagContextAuthorizedCustomerProfileVerifyRequest;
 import com.bkanent.common.rag.RagErrorCode;
@@ -29,6 +31,7 @@ import java.security.PublicKey;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -136,6 +139,42 @@ public class CustomerRpcIdentity {
     VerifiedProfileCaller verifyListingCommandCaller(String requestId, String requestHash, String evidenceHash,
                                                      String operation, String additionallyRequiredOperation,
                                                      RagAuthEnvelope envelope, AuthzResponse authorization) {
+        return verifiedListingCommand(requestId, requestHash, evidenceHash, operation, envelope, authorization, () -> {
+            if (additionallyRequiredOperation != null) AuthzRequestScope.requireOperation(additionallyRequiredOperation);
+            boolean hasWideRead = AuthzRequestScope.hasOperation(BUSINESS_WIDE_OPERATION);
+            if (!hasWideRead) AuthzRequestScope.requireOperation(OWN_OPERATION);
+            return new VerifiedProfileCaller(AuthzRequestScope.actorId(), hasWideRead && AuthzRequestScope.businessAdmin(),
+                    AuthzRequestScope.businessIdentity("BROKER"));
+        });
+    }
+
+    void verifyListingApprovalOwnerCaller(ListingApprovalOwnerCheckRequest request, RagAuthEnvelope envelope,
+                                         AuthzResponse authorization) {
+        verifiedListingCommand(request.requestId(), RagCanonicalHash.requestHash(request), request.authorizationEvidenceHash(),
+                ListingApprovalOwnerCheckRequest.REVIEW_OPERATION, envelope, authorization, () -> {
+                    // 双签只授权确定公司内的这次审核比对；不转换为 Customer 的一般档案读。
+                    Long company = AuthzRequestScope.requireCurrent().context().companyId();
+                    if (company == null || company != request.companyId()
+                            || envelope.expiresAtEpochSecond() - envelope.issuedAtEpochSecond()
+                                > ListingApprovalOwnerCheckRequest.MAX_PROOF_SECONDS) {
+                        throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                    }
+                    return true;
+                });
+    }
+
+    RagAuthEnvelope signListingApprovalOwnerResult(RagAuthEnvelope envelope, boolean matches) {
+        long now = Instant.now().getEpochSecond();
+        if (now >= envelope.expiresAtEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, envelope.keyId(), envelope.callerService(), SERVICE,
+                RagOperation.READ, envelope.requestId(), RagCanonicalHash.listingApprovalOwnerProofHash(envelope.requestHash(), matches),
+                RagActorMode.USER, envelope.actorId(), now, envelope.expiresAtEpochSecond(), null, null),
+                trustedCaller(envelope).getSecret().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private <T> T verifiedListingCommand(String requestId, String requestHash, String evidenceHash,
+                                         String operation, RagAuthEnvelope envelope, AuthzResponse authorization,
+                                         Supplier<T> scope) {
         final String listing = "listing-master-service";
         try {
             if (envelope == null || authorization == null || envelope.keyId() == null) {
@@ -162,11 +201,7 @@ public class CustomerRpcIdentity {
                     throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
                 }
                 AuthzRequestScope.requireOperation(operation);
-                if (additionallyRequiredOperation != null) AuthzRequestScope.requireOperation(additionallyRequiredOperation);
-                boolean hasWideRead = AuthzRequestScope.hasOperation(BUSINESS_WIDE_OPERATION);
-                if (!hasWideRead) AuthzRequestScope.requireOperation(OWN_OPERATION);
-                return new VerifiedProfileCaller(AuthzRequestScope.actorId(), hasWideRead && AuthzRequestScope.businessAdmin(),
-                        AuthzRequestScope.businessIdentity("BROKER"));
+                return scope.get();
             }
         } catch (AuthzException failure) {
             throw toRagException(failure);

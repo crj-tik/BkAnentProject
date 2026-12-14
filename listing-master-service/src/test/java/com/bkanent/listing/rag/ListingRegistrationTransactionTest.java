@@ -71,7 +71,7 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
         String applicationPath = "/listings/" + id + "/listing-applications";
         byte[] submitBody = json.writeValueAsBytes(Map.of("requestId", "whole-flow-submit", "expectedVersion", 0));
         var application = accepted(registrationMvc.perform(signed(submitBody, List.of(OWN, READ, "customer.read"),
-                Map.of("BROKER", 41L, "STORE", 8L), applicationPath, false)).andReturn());
+                Map.of("BROKER", 41L, "STORE", 8L, "COMPANY", 100L), applicationPath, false)).andReturn());
         assertEquals("FIRST", application.path("type").asText());
         assertEquals("PENDING", application.path("status").asText());
         assertTrue(domain.searchOnSalePage(null).rows().isEmpty(), "受理申请仍不进入候选池");
@@ -81,7 +81,7 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
         byte[] reviewBody = json.writeValueAsBytes(Map.of("requestId", "whole-flow-approve",
                 "expectedSubmittedVersion", 0, "decision", "APPROVE"));
         var approved = accepted(registrationMvc.perform(signed(reviewBody, List.of("listing.application.review"),
-                Map.of(), applicationPath + "/" + applicationId + "/review", true)).andReturn());
+                Map.of("COMPANY", 100L), applicationPath + "/" + applicationId + "/review", true)).andReturn());
         assertEquals("APPROVED", approved.path("applicationStatus").asText());
         assertEquals("ON_SALE", approved.path("listingStatus").asText());
         assertEquals("1", approved.path("resultingVersion").asText());

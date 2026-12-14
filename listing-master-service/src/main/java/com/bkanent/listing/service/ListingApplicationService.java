@@ -105,7 +105,7 @@ public class ListingApplicationService {
                 Instant now = Instant.now();
                 requireLive(actor, proof.expiresAt(), now);
                 var accepted = store.insert(id, actor, request, prepared.hash(), type, current, now, proof.ownerIdentityRevision(),
-                        current.ownerUserId() == null ? null : AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY));
+                        AuthzRequestScope.requireCurrent().context().companyId());
                 // The unique-key insert itself can wait. Never commit after that wait with an expired proof.
                 requireLive(actor, proof.expiresAt(), Instant.now());
                 return accepted;
@@ -175,26 +175,49 @@ public class ListingApplicationService {
         }
         long actor = AuthzRequestScope.actorId();
         var requestIdentity = List.of(id, applicationId, request);
+        var approval = "APPROVE".equals(request.decision())
+                ? prepareApproval(id, applicationId, request, actor, requestIdentity) : null;
+        if (approval != null && approval.replay() != null) return approval.replay();
+        CustomerProfileVerifyClient.ApprovalOwnerEvidence proof = null;
+        if (approval != null) {
+            try {
+                // 外域比对不持有房源写锁；返回后还要重新核实本次审核和独占有效期。
+                var selected = approval.application();
+                proof = customers.verifyForListingApprovalOwner(approval.company(), id, applicationId,
+                        request.expectedSubmittedVersion(), request.requestId(), Long.parseLong(selected.facts().ownerCustomerId()),
+                        Long.parseLong(selected.ownerIdentityRevision()));
+                if (!proof.matches()) throw new ListingApplicationConflict("OWNER_IDENTITY_CHANGED");
+            } catch (RuntimeException failure) {
+                var saved = read.execute(tx -> {
+                    authorizeReview(id, applicationId, false);
+                    return reviews.replay(id, applicationId, actor, request.requestId(), approval.hash());
+                });
+                if (saved != null) return saved;
+                throw failure;
+            }
+        }
+        var verifiedOwner = proof;
         try {
             return write.execute(tx -> {
                 outbox.lock(id);
                 authorizeReview(id, applicationId, true);
-                byte[] hash = receipts.requestHash(requestIdentity);
+                byte[] hash = approval == null ? receipts.requestHash(requestIdentity) : approval.hash();
                 var previous = reviews.replay(id, applicationId, actor, request.requestId(), hash);
                 if (previous != null) return previous;
-                var application = store.get(id, applicationId, false);
-                if (!"PENDING".equals(application.status())) throw new ListingApplicationConflict("APPLICATION_ALREADY_REVIEWED");
-                if (!request.expectedSubmittedVersion().toString().equals(application.submittedVersion())) {
-                    throw new ListingApplicationConflict("APPLICATION_VERSION_CONFLICT");
-                }
+                var application = requirePendingApplication(id, applicationId, request);
                 var row = delists.readDraftFacts(id, (owner, broker) -> requireReviewScope(id, applicationId, owner, broker));
                 String reviewId = UUID.randomUUID().toString();
                 Long statusRecordId = null;
                 String eventId = null;
                 String status = row.status();
                 long version = row.version();
-                if ("APPROVE".equals(request.decision())) {
+                if (approval != null) {
                     requireCurrentSubmission(id, application, row);
+                    if (!application.equals(approval.application()) || !row.equals(approval.draft())
+                            || !Objects.equals(requireApprovalCompany(id, applicationId), approval.company())) {
+                        throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
+                    }
+                    requireLive(actor, verifiedOwner.expiresAt(), Instant.now());
                     int changed = jdbc.update("""
                             UPDATE listing_info SET status='ON_SALE',version=version+1,updated_at=CURRENT_TIMESTAMP
                             WHERE id=? AND version=? AND status=? AND deleted=0
@@ -219,6 +242,7 @@ public class ListingApplicationService {
                 var result = reviews.save(id, applicationId, reviewId, actor, request, hash, status, version,
                         statusRecordId, eventId);
                 requireReviewScope(id, applicationId, row.ownerUserId(), row.brokerId());
+                if (verifiedOwner != null) requireLive(actor, verifiedOwner.expiresAt(), Instant.now());
                 return result;
             });
         } catch (DuplicateKeyException conflict) {
@@ -230,6 +254,44 @@ public class ListingApplicationService {
             });
         }
     }
+
+    private ApprovalPreparation prepareApproval(long id, String applicationId, ListingApplicationReviewRequest request,
+                                                long actor, List<?> requestIdentity) {
+        return read.execute(tx -> {
+            authorizeReview(id, applicationId, false);
+            byte[] hash = receipts.requestHash(requestIdentity);
+            var prior = reviews.replay(id, applicationId, actor, request.requestId(), hash);
+            if (prior != null) return new ApprovalPreparation(prior, null, null, null, hash);
+            var application = requirePendingApplication(id, applicationId, request);
+            var row = delists.readDraftFacts(id, (owner, broker) -> requireReviewScope(id, applicationId, owner, broker));
+            requireCurrentSubmission(id, application, row);
+            if (application.ownerIdentityRevision() == null) {
+                throw new ListingApplicationConflict("OWNER_IDENTITY_EVIDENCE_UNAVAILABLE");
+            }
+            return new ApprovalPreparation(null, application, row, requireApprovalCompany(id, applicationId), hash);
+        });
+    }
+
+    private Long requireApprovalCompany(long id, String applicationId) {
+        Long company = AuthzRequestScope.requireCurrent().context().companyId();
+        if (company == null || !company.equals(store.submittedCompany(id, applicationId))) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        return company;
+    }
+
+    private ListingApplicationResponse requirePendingApplication(long id, String applicationId,
+                                                                 ListingApplicationReviewRequest request) {
+        var application = store.get(id, applicationId, false);
+        if (!"PENDING".equals(application.status())) throw new ListingApplicationConflict("APPLICATION_ALREADY_REVIEWED");
+        if (!request.expectedSubmittedVersion().toString().equals(application.submittedVersion())) {
+            throw new ListingApplicationConflict("APPLICATION_VERSION_CONFLICT");
+        }
+        return application;
+    }
+
+    private record ApprovalPreparation(ListingApplicationReviewResponse replay, ListingApplicationResponse application,
+                                       ManagedDraft draft, Long company, byte[] hash) { }
 
     private void authorizeReview(long id, String applicationId, boolean lock) {
         jdbc.query("SELECT owner_user_id,broker_id FROM listing_info WHERE id=? AND deleted=0" + (lock ? " FOR UPDATE" : ""), rs -> {

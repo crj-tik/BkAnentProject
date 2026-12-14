@@ -140,7 +140,7 @@ abstract class ListingDelistH2Fixture {
     @AfterEach void close() { db.close(); }
 
     static AuthzRequestScope.Scope scope(boolean admin, String... ops) {
-        return ListingAuthzScopeFixture.open(admin, List.of(ops), List.of(ops), Map.of("BROKER", 41L, "STORE", 8L));
+        return ListingAuthzScopeFixture.open(admin, List.of(ops), List.of(ops), Map.of("BROKER", 41L, "STORE", 8L, "COMPANY", 100L));
     }
 
     long value(String sql) { return jdbc.queryForObject(sql, Long.class); }
