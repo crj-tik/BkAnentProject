@@ -2266,11 +2266,18 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
 
         authorizeTransferReviewer(original);
         transferScope.setCompletionEnabled(true);
-        signing.perform(transfer(original, approval, "case-evidence", 0, "unique protected transfer material",
+        transferScope.setReturnEnabled(true);
+        signing.perform(transfer(original, approval, "case-evidence-first", 0, "unique protected transfer material",
                 "", "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var returning = transferReview(original);
+        signing.perform(returnTransfer(original, returning, "old-case-return", "合成退回旧材料",
+                "774", true, TRANSFER_RETURN)).andExpect(status().isOk());
         assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"COMPLETED_CASE\"}", "123", List.of("listing.read"))).isEmpty());
-        signing.perform(completeTransfer(original, transferReview(original), "case-confirmed", "verified", "774", true, TRANSFER_CONFIRM))
-                .andExpect(status().isOk());
+        signing.perform(transfer(original, approval, "case-evidence-corrected", 1, "unique protected transfer material",
+                "合成补齐", "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        var completedProof = transferReview(original);
+        var completed = accepted(signing.perform(completeTransfer(original, completedProof, "case-confirmed", "verified",
+                "774", true, TRANSFER_CONFIRM)).andExpect(status().isOk()).andReturn());
 
         String claims = "{\"marketingUse\":\"COMPLETED_CASE\",\"includeStatuses\":[\"ON_SALE\"],\"excludeStatuses\":[\"SOLD\"],\"pageSize\":1}";
         var cases = marketingCandidates(path, claims, "123", List.of("listing.read"));
@@ -2312,6 +2319,41 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertTrue(candidateRefs(marketingCandidates(path, claims, "123", List.of("listing.read"))).isEmpty());
 
         jdbc.update("UPDATE listing_info SET status='ON_SALE' WHERE id=11");
+        // 只在夹具复现互相冲突的已存记录；真实接口不允许把办结材料退回为作废。
+        jdbc.update("""
+                INSERT INTO listing_transfer_return(return_id,listing_id,signing_id,submission_id,evidence_revision,
+                    actor_user_id,request_id,request_hash,reason,returned_ms)
+                SELECT ?,listing_id,signing_id,submission_id,evidence_revision,774,'fixture-same-evidence-return',?,
+                       '合成冲突证据',confirmed_ms FROM listing_transfer_completion WHERE listing_id=11
+                """, UUID.randomUUID().toString(), new byte[32]);
+        assertTrue(candidateRefs(marketingCandidates(path, claims, "123", List.of("listing.read"))).isEmpty());
+        registrationMvc.perform(marketingPointRequest(path, cases.path("items").get(0), "123"))
+                .andExpect(status().isForbidden());
+        assertEquals(completed, accepted(signing.perform(completeTransfer(original, completedProof, "case-confirmed", "verified",
+                "774", true, TRANSFER_CONFIRM)).andExpect(status().isOk()).andReturn()));
+        jdbc.update("DELETE FROM listing_transfer_return WHERE request_id='fixture-same-evidence-return'");
+        jdbc.update("""
+                INSERT INTO listing_transfer_termination(termination_id,listing_id,signing_id,approval_id,released_hold_id,
+                    revision_before,revision_after,actor_user_id,request_id,request_hash,reason,terminated_ms)
+                SELECT ?,listing_id,signing_id,approval_id,hold_id,signing_revision,signing_revision+1,
+                       774,'fixture-terminated-evidence',?,'合成迁移冲突',confirmed_ms FROM listing_transfer_completion
+                       WHERE listing_id=11
+                """, UUID.randomUUID().toString(), new byte[32]);
+        assertTrue(candidateRefs(marketingCandidates(path, claims, "123", List.of("listing.read"))).isEmpty());
+        registrationMvc.perform(marketingPointRequest(path, cases.path("items").get(0), "123"))
+                .andExpect(status().isForbidden());
+        jdbc.update("DELETE FROM listing_transfer_termination WHERE request_id='fixture-terminated-evidence'");
+        jdbc.update("""
+                INSERT INTO listing_signing_cancellation(cancellation_id,listing_id,signing_id,released_hold_id,
+                    actor_user_id,request_id,request_hash,reason,revision_before,revision_after,cancelled_ms)
+                SELECT ?,listing_id,signing_id,hold_id,774,'fixture-cancelled-evidence',?,'合成迁移冲突',
+                       signing_revision-1,signing_revision,confirmed_ms FROM listing_transfer_completion WHERE listing_id=11
+                """, UUID.randomUUID().toString(), new byte[32]);
+        assertTrue(candidateRefs(marketingCandidates(path, claims, "123", List.of("listing.read"))).isEmpty());
+        registrationMvc.perform(marketingPointRequest(path, cases.path("items").get(0), "123"))
+                .andExpect(status().isForbidden());
+        jdbc.update("DELETE FROM listing_signing_cancellation WHERE request_id='fixture-cancelled-evidence'");
+        assertEquals(cases, marketingCandidates(path, claims, "123", List.of("listing.read")));
         jdbc.update("UPDATE listing_transfer_completion SET content_digest=? WHERE listing_id=11", new byte[32]);
         assertTrue(candidateRefs(marketingCandidates(path, claims, "123", List.of("listing.read"))).isEmpty());
         assertTrue(candidateRefs(marketingCandidates(path, "{\"marketingUse\":\"SHOWCASE\"}", "123", List.of("listing.read"))).isEmpty());

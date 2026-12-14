@@ -27,6 +27,7 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
                 .notExists(APPROVED_PRIMARY_SIGNING));
     }
 
+    // 成交候选的列表与确切复核都排除原交易的相反决定；不把退回或办结前终止称为办结后作废。
     @Select("""
             <script>
             SELECT l.id AS listingId, l.version AS listingVersion, l.status AS actualListingStatus, l.district_code AS districtCode,
@@ -60,6 +61,16 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
                     AND l.status IN ('ON_SALE','SOLD')
                     AND NOT EXISTS (SELECT 1 FROM listing_transfer_submission newer
                                     WHERE newer.signing_id=r.signing_id AND newer.evidence_revision &gt; c.evidence_revision)
+                    AND NOT EXISTS (SELECT 1 FROM listing_transfer_return t
+                                    WHERE t.listing_id=c.listing_id AND t.signing_id=c.signing_id
+                                      AND t.submission_id=c.submission_id AND t.evidence_revision=c.evidence_revision)
+                    AND NOT EXISTS (SELECT 1 FROM listing_transfer_termination t
+                                    WHERE t.listing_id=c.listing_id AND t.signing_id=c.signing_id
+                                      AND t.approval_id=c.approval_id AND t.released_hold_id=c.hold_id
+                                      AND t.revision_before=c.signing_revision)
+                    AND NOT EXISTS (SELECT 1 FROM listing_signing_cancellation t
+                                    WHERE t.listing_id=c.listing_id AND t.signing_id=c.signing_id
+                                      AND t.released_hold_id=c.hold_id)
                 </when>
                 <otherwise>
                     AND l.status='ON_SALE'
