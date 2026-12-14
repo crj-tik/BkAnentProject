@@ -447,3 +447,11 @@ BK_DRAFT_APPROVAL_EXPIRY_PROBE=1 BK_REHEARSAL_HEALTH_SECONDS=150 \
 实际 Gateway/Auth/Agent/Marketing 和隔离 MySQL。通过临时测试启动器替换 Supervisor 既有业务时钟，先正常创建两个不同的本人待办，再对照原始期限的前一毫秒与确切到期时点。不会改已存截止字段、账号、签名使用的时钟或应用制品。过期项新旧会话仍可读原稿和 `APPROVAL_EXPIRED`；列表和详情不再提供可操作项。原送审重放和原号恢复只回过期状态；旧决定按钮和恢复未接收的决定均不执行。另一项仍能读到完全相同的待办。
 
 停应用重启 MySQL，原两条待办记录仍在，旧决定未入账，零人工决定、零批准、零投递尝试；独占 Broker 主题仍为空。判据为 `PACKAGED_DRAFT_EXACT_EXPIRY_GATEWAY_CONTROL_UNCHANGED_OK` 与 `PACKAGED_DRAFT_EXACT_EXPIRY_TWO_ORIGINAL_ITEMS_ZERO_DECISIONS_COLD_OK`。演习只验证本人的真实 API 到期门禁；不接目标环境、不代替 Marketing 独立时钟、页面、SSE、正式代办或第三方渠道验收。
+
+## 站内图片失权满 72 小时的签名详情联验（4.6，2026-12-14）
+
+在同一隔离数据库里，由合成发布人通过既有签名失权详情 API 读取原回执、失权时间和处置截止；同时使用实际的站内展示读取器和处置扫描器。截止前一微秒仍待处理，确切到期只隐藏失权图片；同目标其他账号及同稿未失权图保持可见。详情显示 `IMAGE_REMOVED`，处置依据对应新的展示版本；原使用记录、回执、期限在扫描重放后不变。无展示登记的另一条记录保持 `PENDING`，不冒称已下架。同部门但非发布人不能读取本条详情。
+
+验收用例：`PublicationOnSiteDisplayTest#signedLossDetailAndDueWorkerReconcileTheSameDisplayAndReceipt`。复用既有入口和签名过滤器，无真实前端、发布或外部调用。测试中的展示登记是合成数据，不代表目标环境已有可信展示登记源；4.6 不勾选。
+
+MySQL 复跑：在专用回环网中用 `BK_SITE_SIGNED_LOSS_ONLY=1 bash scripts/verification/run-marketing-handoff-material-mysql.sh`。签名详情与扫描验收标记为 `MARKETING_SITE_SIGNED_LOSS_DISPOSITION_MYSQL_OK`。MySQL 冷启动后比对两条原始发布回执、失权时间、截止和显示处置证据，已下架与未登记待处理仍区分，标记为 `MARKETING_SITE_SIGNED_LOSS_MYSQL_COLD_OK`。

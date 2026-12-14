@@ -138,6 +138,27 @@ if [[ "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
     printf '%s\n' HANDOFF_WAITING_LISTING_AND_LEGACY_MYSQL_COLD_OK
     exit 0
 fi
+if [[ "${BK_SITE_SIGNED_LOSS_ONLY:-0}" == 1 ]]; then
+    "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+        -DisolatedSiteRaceMysql=true \
+        "-Dtest=PublicationOnSiteDisplayTest#signedLossDetailAndDueWorkerReconcileTheSameDisplayAndReceipt" test \
+        > "$logs/native-site-signed-loss.log" 2>&1
+    grep -Fx MARKETING_SITE_SIGNED_LOSS_DISPOSITION_MYSQL_OK "$logs/native-site-signed-loss.log"
+    # 冷启只读本轮合成站内回执、原截止和图片展示结果，不把缺登记的条目当成下架。
+    site_sql="SELECT d.external_id,d.receipt_id,x.image_uuid,x.loss_instant,x.deadline,x.status, x.disposition_evidence,
+        i.hidden_at,i.hide_evidence
+        FROM marketing_publication_right_loss x
+        JOIN marketing_publication_delivery_attempt d ON d.attempt_id=x.attempt_id
+        LEFT JOIN marketing_publication_site_image i ON i.attempt_id=x.attempt_id AND i.image_uuid=x.image_uuid
+        ORDER BY d.external_id,x.image_uuid"
+    before="$(sale_mysql_root bk_marketing -e "$site_sql")"
+    [[ "$(printf '%s\n' "$before" | wc -l)" == 2 ]]
+    [[ "$before" == *$'\tIMAGE_REMOVED\t'* && "$before" == *$'\tPENDING\t'* ]]
+    restart_sale_mysql
+    [[ "$(sale_mysql_root bk_marketing -e "$site_sql")" == "$before" ]]
+    printf '%s\n' MARKETING_SITE_SIGNED_LOSS_MYSQL_COLD_OK
+    exit 0
+fi
 if [[ "${BK_SITE_REPLACEMENT_RACE_ONLY:-0}" == 1 ]]; then
     "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         -DisolatedSiteRaceMysql=true \

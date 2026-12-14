@@ -316,11 +316,7 @@ class PublicationRightsDispositionLedgerTest {
 
     private PublicationLossWorker noticeWorker(Path temp, AuthPermissionRpcService auth, NotificationRpcService notices,
                                                java.security.PrivateKey key) throws Exception {
-        Path migration = Path.of("sql/migrations/20261204_marketing_publication_loss_notice.sql");
-        if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
-        // H2 只投影扫描台账结构，字符列的实际 MySQL 排序规则不改。
-        var ddl = Files.readString(migration).replace(" CHARACTER SET ascii COLLATE ascii_bin", "");
-        new ResourceDatabasePopulator(new ByteArrayResource(ddl.getBytes(java.nio.charset.StandardCharsets.UTF_8))).execute(database);
+        installH2LossScanSchema(database);
         String label = "PRIVATE KEY";
         var signingKey = Files.writeString(temp.resolve("isolated-ed25519"), "-----BEGIN " + label + "-----\n"
                 + Base64.getEncoder().encodeToString(key.getEncoded()) + "\n-----END " + label + "-----\n");
@@ -336,6 +332,14 @@ class PublicationRightsDispositionLedgerTest {
                 (PublicationRightsDispositionLedger) proxy.getProxy(), beans.getBeanProvider(PublicationLossNoticeSender.class),
                 beans.getBeanProvider(PublicationRightsDispositionLedger.OnSiteDisplay.class),
                 beans.getBeanProvider(PublicationLossWorker.ConfirmedFollowUp.class), jdbc);
+    }
+
+    static void installH2LossScanSchema(javax.sql.DataSource database) throws java.io.IOException {
+        Path migration = Path.of("sql/migrations/20261204_marketing_publication_loss_notice.sql");
+        if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+        // H2 只投影扫描台账结构，字符列的实际 MySQL 排序规则不改。
+        var ddl = Files.readString(migration).replace(" CHARACTER SET ascii COLLATE ascii_bin", "");
+        new ResourceDatabasePopulator(new ByteArrayResource(ddl.getBytes(java.nio.charset.StandardCharsets.UTF_8))).execute(database);
     }
 
     private void noticeGrant(long userId) {
@@ -890,7 +894,7 @@ class PublicationRightsDispositionLedgerTest {
                 """, id, IMAGE, IMAGE_HASH, CONTENT_HASH, EXTERNAL_ACCOUNT, "plan-" + id, "c".repeat(64));
     }
 
-    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signedRead(String url, long actor,
+    static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signedRead(String url, long actor,
             long department, java.security.KeyPair keys) {
         var uri = java.net.URI.create(url);
         String path = uri.getPath(), service = "marketing-content-service", token = "fixture-read", key = "fixture-auth";

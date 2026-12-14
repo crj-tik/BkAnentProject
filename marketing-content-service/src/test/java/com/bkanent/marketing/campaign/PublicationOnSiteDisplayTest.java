@@ -1,6 +1,19 @@
 package com.bkanent.marketing.campaign;
 
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzIngressFilter;
+import com.bkanent.common.authz.AuthzRestExceptionHandler;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.marketing.controller.PublicationLossController;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -159,6 +172,83 @@ class PublicationOnSiteDisplayTest {
                 .isEqualTo(new DisplayObservation(DisplayState.ALREADY_ABSENT, null, disposed.dispositionEvidence()));
         assertThat(tx(() -> display.register(old, Optional.empty()))).contains(current.revision());
         assertThat(visible(ACCOUNT, TARGET)).containsExactly(OTHER_IMAGE);
+    }
+
+    @Test
+    void signedLossDetailAndDueWorkerReconcileTheSameDisplayAndReceipt() throws Exception {
+        if (database != null) PublicationRightsDispositionLedgerTest.installH2LossScanSchema(database);
+        var original = success(ACCOUNT, ON_SITE, TARGET, PUBLISHED, 1, 7, IMAGE, OTHER_IMAGE);
+        var other = success(OTHER_SITE, ON_SITE, TARGET, PUBLISHED, 1, 7, IMAGE);
+        var noRegistration = success(ACCOUNT, ON_SITE, "unregistered-display", PUBLISHED, 2, 7, IMAGE);
+        register(original, IMAGE_ROWS);
+        register(other, IMAGE_ROWS);
+        var originalUse = use(original, IMAGE);
+        var siblingUse = use(original, OTHER_IMAGE);
+        revoke(originalUse);
+        revoke(use(noRegistration, IMAGE));
+        var loss = track(original, IMAGE);
+        var unconfirmed = track(noRegistration, IMAGE);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (?,17,'PUBLISH',1,1,1),(?,18,'PUBLISH',1,1,1)
+                """, ACCOUNT, ACCOUNT);
+
+        var beans = new StaticListableBeanFactory();
+        beans.addBean("registeredDisplay", display);
+        var proxy = new ProxyFactory(ledger);
+        proxy.setProxyTargetClass(true);
+        proxy.addAdvice(new TransactionInterceptor(new JdbcTransactionManager(jdbc.getDataSource()),
+                new AnnotationTransactionAttributeSource()));
+        var lossWorker = new PublicationLossWorker(new PublicationLossScanStore(jdbc), new PublicationRightsReviewLedger(jdbc),
+                (PublicationRightsDispositionLedger) proxy.getProxy(),
+                beans.getBeanProvider(PublicationLossNoticeSender.class), beans.getBeanProvider(OnSiteDisplay.class),
+                beans.getBeanProvider(PublicationLossWorker.ConfirmedFollowUp.class), jdbc);
+        var json = new ObjectMapper();
+        var query = new PublicationLossQuery(ledger, new DepartmentPublicationAuthority(jdbc, json),
+                beans.getBeanProvider(PublicationLossWorker.ConfirmedFollowUp.class));
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var filter = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                java.util.Map.of("fixture-auth", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        var mvc = MockMvcBuilders.standaloneSetup(new PublicationLossController(query))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
+        var path = "/marketing/publication/losses/" + loss.lossId();
+        var http = org.springframework.test.web.servlet.result.MockMvcResultMatchers.status();
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path)).andExpect(http.isUnauthorized());
+        mvc.perform(PublicationRightsDispositionLedgerTest.signedRead(path, 18, 8, keys)).andExpect(http.isNotFound());
+
+        // 处置时间由领域时钟决定；HTTP 仍走现时签名，不移动凭据时钟。
+        assertThat(loss.deadline()).isEqualTo(LOST.plusSeconds(72 * 3600));
+        lossWorker.scanDue(DUE.minusNanos(1000));
+        var before = readSignedLoss(mvc, json, keys, loss.lossId());
+        assertThat(before.path("status").asText()).isEqualTo("PENDING");
+        assertThat(before.path("receiptId").asText()).isEqualTo(original.receiptId());
+        assertThat(visible(ACCOUNT, TARGET)).containsExactlyInAnyOrder(IMAGE, OTHER_IMAGE);
+
+        lossWorker.scanDue(DUE);
+        var after = readSignedLoss(mvc, json, keys, loss.lossId());
+        assertThat(after.path("status").asText()).isEqualTo("IMAGE_REMOVED");
+        assertThat(after.path("evidence").asText()).isEqualTo(display.readRevision(ACCOUNT, TARGET).orElseThrow().token());
+        for (String key : List.of("lossId", "receiptId", "attemptId", "planId", "imageUuid", "lostAt", "deadline")) {
+            assertThat(after.path(key)).isEqualTo(before.path(key));
+        }
+        assertThat(readSignedLoss(mvc, json, keys, unconfirmed.lossId()).path("status").asText()).isEqualTo("PENDING");
+        assertThat(display.readCurrent(ACCOUNT, noRegistration.targetId())).isEmpty();
+        assertThat(visible(ACCOUNT, TARGET)).containsExactly(OTHER_IMAGE);
+        assertThat(visible(OTHER_SITE, TARGET)).containsExactly(IMAGE);
+        assertThat(use(original, IMAGE)).isEqualTo(originalUse);
+        assertThat(use(original, OTHER_IMAGE)).isEqualTo(siblingUse);
+        lossWorker.scanDue(DUE.plusSeconds(1));
+        assertThat(readSignedLoss(mvc, json, keys, loss.lossId())).isEqualTo(after);
+        if (LOOPBACK_MYSQL) System.out.println("MARKETING_SITE_SIGNED_LOSS_DISPOSITION_MYSQL_OK");
+    }
+
+    private JsonNode readSignedLoss(MockMvc mvc, ObjectMapper json, java.security.KeyPair keys, String id) throws Exception {
+        var result = mvc.perform(PublicationRightsDispositionLedgerTest.signedRead(
+                        "/marketing/publication/losses/" + id, 17, 8, keys))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Cache-Control", "no-store"))
+                .andReturn().getResponse();
+        return json.readTree(result.getContentAsString()).path("data");
     }
 
     /** Uses the same production readers and disposition ledger on H2 or the isolated MySQL runner. */
