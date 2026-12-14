@@ -138,17 +138,35 @@ public class CustomerProfileVerifyClient {
     /** Verify the current submission target; the caller must check the exclusive expiry again before writing. */
     public long verifyForListingSubmission(long listingId, long listingVersion, long ownerCustomerId,
                                            String submissionRequestId) {
+        return submissionReceipt(listingId, listingVersion, ownerCustomerId, submissionRequestId).expiresAtEpochSecond();
+    }
+
+    public SubmissionOwnerEvidence verifyForListingSubmissionEvidence(long listingId, long listingVersion,
+                                                                        long ownerCustomerId, String requestId) {
+        var receipt = submissionReceipt(listingId, listingVersion, ownerCustomerId, requestId);
+        if (receipt.ownerIdentityRevision() == null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        return new SubmissionOwnerEvidence(receipt.expiresAtEpochSecond(), receipt.ownerIdentityRevision());
+    }
+
+    private ListingSubmissionOwnerVerifyReceipt submissionReceipt(long listingId, long listingVersion,
+                                                                   long ownerCustomerId, String requestId) {
         return verifyForListingCommand(ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION,
                 (rpcId, evidenceHash) -> new ListingSubmissionOwnerVerifyRequest(ListingSubmissionOwnerVerifyRequest.VERSION,
-                        ListingSubmissionOwnerVerifyRequest.PURPOSE, rpcId, submissionRequestId, listingId,
+                        ListingSubmissionOwnerVerifyRequest.PURPOSE, rpcId, requestId, listingId,
                         listingVersion, ownerCustomerId, evidenceHash));
+    }
+
+    public record SubmissionOwnerEvidence(long expiresAt, long ownerIdentityRevision) {
+        public SubmissionOwnerEvidence {
+            if (expiresAt <= 0 || ownerIdentityRevision < 0) throw new IllegalArgumentException("无效的业主身份修订证据");
+        }
     }
 
     public long verifyForListingOwnerBinding(long listingId, long listingVersion, long ownerCustomerId,
                                              String changeRequestId) {
         return verifyForListingCommand(ListingOwnerBindingVerifyRequest.OPERATION,
                 (rpcId, evidenceHash) -> new ListingOwnerBindingVerifyRequest(ListingOwnerBindingVerifyRequest.VERSION,
-                        rpcId, changeRequestId, listingId, listingVersion, ownerCustomerId, evidenceHash));
+                        rpcId, changeRequestId, listingId, listingVersion, ownerCustomerId, evidenceHash)).expiresAtEpochSecond();
     }
 
     /** 登记前只核验命令绑定的业主；返回期限需要在登记写入前再次检查。 */
@@ -156,10 +174,10 @@ public class CustomerProfileVerifyClient {
                                             String registrationFactsHash) {
         return verifyForListingCommand(ListingRegistrationOwnerVerifyRequest.OPERATION,
                 (rpcId, evidenceHash) -> new ListingRegistrationOwnerVerifyRequest(ListingRegistrationOwnerVerifyRequest.VERSION,
-                        rpcId, registrationCommandId, registrationFactsHash, ownerCustomerId, evidenceHash));
+                        rpcId, registrationCommandId, registrationFactsHash, ownerCustomerId, evidenceHash)).expiresAtEpochSecond();
     }
 
-    private long verifyForListingCommand(String operation, BiFunction<String, String, Object> selector) {
+    private ListingSubmissionOwnerVerifyReceipt verifyForListingCommand(String operation, BiFunction<String, String, Object> selector) {
         if (customerProfileVerify == null || !StringUtils.hasText(keyId) || !StringUtils.hasText(secret)
                 || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
@@ -202,7 +220,7 @@ public class CustomerProfileVerifyClient {
                 throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
             }
             if (Instant.now().getEpochSecond() >= expires) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
-            return expires;
+            return receipt;
         } catch (RagException failure) {
             throw failure;
         } catch (AuthzException failure) {

@@ -239,6 +239,12 @@ public class ListingDelistService {
 
     record ManagedDraft(Long ownerUserId, Long brokerId, String status, Long version, Facts draft,
                         SnapshotResult snapshot, Long lastSaleRecordId, Long boundOwner, Long bindingVersion) {
+        // 只有当前真实下架流水能成为新的送审锚点；没有旧流水时不从草稿补造。
+        Long currentDelistRecordId() {
+            return "OFFLINE".equals(status) && lastSaleRecordId != null
+                    && lastSaleRecordId.equals(snapshot.delistRecordId()) ? snapshot.delistRecordId() : null;
+        }
+
         boolean relistCycleAvailable() {
             Long baseline = snapshot.listingVersion();
             return "OFFLINE".equals(status) && lastSaleRecordId != null && lastSaleRecordId.equals(snapshot.delistRecordId())

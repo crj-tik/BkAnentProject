@@ -49,12 +49,18 @@ abstract class ListingApplicationH2Fixture extends ListingDelistH2Fixture {
                   layout VARCHAR(32) NOT NULL, area DECIMAL(10,2) NOT NULL, asking_price_yuan DECIMAL(16,2) NOT NULL,
                   submitted_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP, status VARCHAR(24) NOT NULL,
                   submitted_owner_user_id BIGINT,submitted_broker_id BIGINT,submitted_company_id BIGINT,binding_recorded BOOLEAN NOT NULL DEFAULT FALSE,
+                  history_incomparable BOOLEAN NOT NULL DEFAULT FALSE,
+                  incomparable_delist_record_id BIGINT REFERENCES listing_status_record(id), owner_identity_revision BIGINT,
                   active_listing_id BIGINT GENERATED ALWAYS AS (CASE WHEN status='PENDING' THEN listing_id ELSE NULL END),
                   UNIQUE(actor_user_id, request_id), UNIQUE(active_listing_id),
                   FOREIGN KEY (listing_id) REFERENCES listing_info(id),
                   FOREIGN KEY (delist_record_id) REFERENCES listing_delist_snapshot(delist_record_id),
-                  CHECK ((type='FIRST' AND delist_record_id IS NULL AND snapshot_version IS NULL) OR
-                         (type='RELIST' AND delist_record_id IS NOT NULL AND snapshot_version IS NOT NULL)),
+                  CHECK ((type='FIRST' AND NOT history_incomparable AND delist_record_id IS NULL AND snapshot_version IS NULL
+                            AND incomparable_delist_record_id IS NULL) OR
+                         (type='RELIST' AND NOT history_incomparable AND delist_record_id IS NOT NULL AND snapshot_version IS NOT NULL
+                            AND incomparable_delist_record_id IS NULL) OR
+                         (type='RELIST' AND history_incomparable AND delist_record_id IS NULL AND snapshot_version IS NULL
+                            AND owner_identity_revision IS NOT NULL)),
                   CHECK (submitted_version>=0 AND owner_customer_id>0 AND area>0 AND asking_price_yuan>0))
                 """);
         jdbc.execute("""
@@ -72,15 +78,19 @@ abstract class ListingApplicationH2Fixture extends ListingDelistH2Fixture {
         mvc = MockMvcBuilders.standaloneSetup(new ListingApplicationController(applications),
                 new com.bkanent.listing.controller.ListingApplicationQueueController(applications))
                 .setControllerAdvice(new ListingRagExceptionHandler(), new AuthzRestExceptionHandler()).build();
-        when(customer.verifyForListingSubmission(anyLong(), anyLong(), anyLong(), anyString()))
+        when(customer.verifyForListingSubmissionEvidence(anyLong(), anyLong(), anyLong(), anyString()))
                 .thenAnswer(call -> {
                     assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager
                             .isActualTransactionActive(), "Customer RPC must run outside the listing transaction");
-                    return freshUntil();
+                    return ownerEvidence(freshUntil());
                 });
     }
 
     static long freshUntil() { return Instant.now().plusSeconds(60).getEpochSecond(); }
+
+    static CustomerProfileVerifyClient.SubmissionOwnerEvidence ownerEvidence(long expires) {
+        return new CustomerProfileVerifyClient.SubmissionOwnerEvidence(expires, 42);
+    }
 
     void assertApplications(int count) {
         assertEquals(count, value("SELECT COUNT(*) FROM listing_application"));

@@ -95,6 +95,7 @@ abstract class ListingDelistH2Fixture {
                 CREATE TABLE listing_owner_binding_change (id VARCHAR(36) PRIMARY KEY,actor_user_id BIGINT NOT NULL,
                   request_id VARCHAR(128) NOT NULL,listing_id BIGINT NOT NULL REFERENCES listing_info(id),
                   delist_record_id BIGINT REFERENCES listing_delist_snapshot(delist_record_id),
+                  incomparable_delist_record_id BIGINT REFERENCES listing_status_record(id),
                   previous_owner_customer_id BIGINT,owner_customer_id BIGINT,listing_status VARCHAR(32) NOT NULL,
                   expected_version BIGINT NOT NULL,resulting_version BIGINT NOT NULL,decided_at TIMESTAMP NOT NULL,
                   UNIQUE(actor_user_id,request_id),UNIQUE(listing_id,resulting_version),

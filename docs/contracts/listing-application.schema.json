@@ -37,11 +37,24 @@
         "snapshotVersion": { "anyOf": [{ "$ref": "#/$defs/Version" }, { "type": "null" }] },
         "actorUserId": { "$ref": "#/$defs/PositiveId" }, "requestId": { "$ref": "#/$defs/RequestKey" },
         "submittedAt": { "type": "string", "format": "date-time" }, "status": { "enum": ["PENDING", "APPROVED", "RETURNED"] },
-        "facts": { "$ref": "#/$defs/Facts" }
+        "facts": { "$ref": "#/$defs/Facts" },
+        "historyIncomparable": { "const": true },
+        "ownerIdentityRevision": { "$ref": "#/$defs/Version" }
       },
-      "if": { "properties": { "type": { "const": "FIRST" } } },
-      "then": { "properties": { "delistRecordId": { "type": "null" }, "snapshotVersion": { "type": "null" } } },
-      "else": { "properties": { "delistRecordId": { "$ref": "#/$defs/PositiveId" }, "snapshotVersion": { "$ref": "#/$defs/Version" } } }
+      "allOf": [
+        {
+          "if": { "required": ["historyIncomparable"] },
+          "then": {
+            "required": ["ownerIdentityRevision"],
+            "properties": { "type": { "const": "RELIST" }, "snapshotVersion": { "type": "null" } }
+          },
+          "else": {
+            "if": { "properties": { "type": { "const": "FIRST" } } },
+            "then": { "properties": { "delistRecordId": { "type": "null" }, "snapshotVersion": { "type": "null" } } },
+            "else": { "properties": { "delistRecordId": { "$ref": "#/$defs/PositiveId" }, "snapshotVersion": { "$ref": "#/$defs/Version" } } }
+          }
+        }
+      ]
     },
     "Success": {
       "type": "object", "additionalProperties": false, "required": ["success", "code", "message", "data"],

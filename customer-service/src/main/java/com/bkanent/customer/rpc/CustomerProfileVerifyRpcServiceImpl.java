@@ -13,6 +13,7 @@ import com.bkanent.common.rpc.CustomerProfileVerifyRpcService;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagContextAuthorizedCustomerProfileVerifyRequest;
 import com.bkanent.customer.entity.CustomerEntity;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.bkanent.customer.service.CustomerDomainService;
 import org.apache.dubbo.config.annotation.DubboService;
 
@@ -96,9 +97,13 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
             AuthzResponse authorization) {
         var caller = identity.verifyListingCommandCaller(requestId, requestHash, evidenceHash,
                 operation, authentication, authorization);
+        boolean submission = ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION.equals(operation);
         CustomerEntity profile;
         try {
-            profile = customerDomainService.getById(ownerId);
+            // 同一次权威档案读取返回身份修订和归属，不能用时间戳或者二次读取拼接版本。
+            profile = submission ? customerDomainService.getOne(new QueryWrapper<CustomerEntity>()
+                    .select("id", "profile_type", "owner_user_id", "broker_id", "deleted", "identity_revision")
+                    .eq("id", ownerId)) : customerDomainService.getById(ownerId);
         } catch (RuntimeException unavailable) {
             // Do not serialize SQL or profile diagnostics to the caller.
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
@@ -108,13 +113,17 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
                 && (caller.businessWide() || (profile.getOwnerUserId() != null
                     ? profile.getOwnerUserId().equals(caller.actorUserId())
                     : caller.brokerId() != null && caller.brokerId().equals(profile.getBrokerId())));
+        if (verified && submission && (profile.getIdentityRevision() == null || profile.getIdentityRevision() < 0)) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
         if (java.time.Instant.now().getEpochSecond() >= authentication.expiresAtEpochSecond()) {
             throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
         }
         return new ListingSubmissionOwnerVerifyReceipt(version, requestId,
                 authentication.requestHash(), verified ? ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED
                         : ListingSubmissionOwnerVerifyReceipt.Result.UNAVAILABLE,
-                verified ? authentication.expiresAtEpochSecond() : 0);
+                verified ? authentication.expiresAtEpochSecond() : 0,
+                verified && submission ? profile.getIdentityRevision() : null);
     }
 
     private static CustomerProfileVerifyResponse notVerified(

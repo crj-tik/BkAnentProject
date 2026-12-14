@@ -102,7 +102,7 @@ listing:
 | --- | --- |
 | `FIRST_APPLICATION_REQUIRED` | 应走首次申请，不是再次上架许可。仅有从待上架撤回到 `OFFLINE` 且无在售记录的历史也可能属此类。 |
 | `NOT_APPLICABLE` | 当前状态不适用此次预检，例如已在售或已成交。 |
-| `HISTORY_INSUFFICIENT` | 缺少或无法核实本周期的历史基线；不使用当前草稿或更早周期的快照补造。 |
+| `HISTORY_INSUFFICIENT` | 历史不可比；不使用当前草稿或更早周期的快照补造。已下架且当前资料有效时，仍可提交完整上架审核。 |
 | `OWNER_ADJUSTMENT_REQUIRED` | 当前业主关联缺失或与快照不一致，且无法验证本周期换绑；其他基础差异仍列出。 |
 | `OWNER_REBIND_VERIFIED` | 当前业主与下架快照不同，但有本周期可核实的变更记录且本次资料有效。仍展示业主前后差异，`issues` 为空；不是已申请或已批准。 |
 | `CURRENT_FACTS_INVALID` | 当前资料未满足比对要求，查看 `issues`。 |
@@ -120,10 +120,10 @@ listing:
 
 `POST /listings/{id}/listing-applications` 仅接受受权负责人的管理请求，要求 `listing.status.update.own` 和 Customer 对本次业主引用的核验；有 `.all` 或客户端自报角色不能代替两域授权。`GET /listings/{id}/listing-applications/{applicationId}` 返回该房源申请的送审事实：负责人仍按管理读和当前归属授权，真实性审核员须通过下节的专项权限与资源范围检查。两个入口均不开放给普通买方。库表需先经受管清单应用 820 及后续审核补充迁移，不能仅有原申请表就启用新代码。
 
-- 首次：`{"requestId":"submit-01","expectedVersion":5}`。重申：`{"requestId":"submit-02","expectedVersion":7,"expectedDelistRecordId":42}`。预检输出 ID、版本是十进制字符串；输入为 int64 整数，不要用有精度损失的数值转换。类型由服务端判定，不能带自报的提交人、审批状态、业主或资料快照。首次基线为空；重申必须绑定最近一次真实下架流水。
-- 受理成功：HTTP 200，`data.applicationId` 是本次申请 UUID，`type` 为 `FIRST` 或 `RELIST`，`status=PENDING`。`submittedVersion` 为申请时草稿版本；`facts` 是当时核过的业主档案引用、标题、地址、户型、面积（平方米）、挂牌价（元），不含产权证、联系方式或私有附件。受理不改房源状态、版本或索引。提交成功不表示已经上架或存在审核通过决定。
+- 首次：`{"requestId":"submit-01","expectedVersion":5}`。重申：`{"requestId":"submit-02","expectedVersion":7,"expectedDelistRecordId":42}`。预检输出 ID、版本是十进制字符串；输入为 int64 整数，不要用有精度损失的数值转换。类型由服务端判定，不能带自报的提交人、审批状态、业主或资料快照。首次基线为空；重申有当前真实下架流水时必须传其 ID，即使该流水没有快照。不存在真实流水时省略该字段。
+- 受理成功：HTTP 200，`data.applicationId` 是本次申请 UUID，`type` 为 `FIRST` 或 `RELIST`，`status=PENDING`。`submittedVersion` 为申请时草稿版本；`facts` 是当时核过的业主档案引用、标题、地址、户型、面积（平方米）、挂牌价（元），不含产权证、联系方式或私有附件。新受理返回 `ownerIdentityRevision`，冻结 Customer 本次核实的业主身份修订；历史不可比的重申另带 `historyIncomparable:true`、不会伪造快照版本。历史回执不补版本。受理不改房源状态、版本或索引。提交成功不表示已经上架或存在审核通过决定。
 - 查询当前申请：`GET` 的 `status` 为 `PENDING / APPROVED / RETURNED`，`facts` 仍为本次冻结资料，不换成最新草稿。原提交请求精确重放继续返回原 `PENDING` 受理回执，不能用它替代当前状态查询。
-- 重试须保持房源、请求键及预期版本、周期不变；同一操作者的精确重试可在权限仍有效时取原受理回执。不同操作遇同房源已有待审，返回 `409 LISTING_APPLICATION_PENDING`；同键异参为 `409 REQUEST_ID_CONFLICT`；草稿版本或下架周期过期分别为 `LISTING_VERSION_CONFLICT`、`DELIST_CYCLE_CONFLICT`。预检不适用、资料不全、历史不足、未证换绑或核验凭证在锁内过期，均不生成新申请。Customer 不可用或拒绝引用时不能降级为本地档案有效。
+- 重试须保持房源、请求键及预期版本、周期不变；同一操作者的精确重试可在权限仍有效时取原受理回执。不同操作遇同房源已有待审，返回 `409 LISTING_APPLICATION_PENDING`；同键异参为 `409 REQUEST_ID_CONFLICT`；草稿版本或下架周期过期分别为 `LISTING_VERSION_CONFLICT`、`DELIST_CYCLE_CONFLICT`。预检不适用、资料不全、可比较历史中的未证换绑、缺少可信业主身份修订或核验凭证在锁内过期，均不生成新申请。Customer 不可用或拒绝引用时不能降级为本地档案有效。
 - [申请及审核 Schema](listing-application.schema.json)：提交输入只用 `#/$defs/SubmitInput`，受理回执用 `#/$defs/SubmitSuccess`，查询成功用 `#/$defs/Success`。不能用根 `oneOf` 放行服务端输出。ID、金额及版本的输出用十进制字符串，时间使用带时区的 ISO-8601；字段结构不是身份、所有权或幂等凭据。
 
 ### 草稿业主绑定、换绑与解除关联
@@ -138,7 +138,7 @@ PUT 使用 [Schema 的 `BindInput`](listing-owner-change.schema.json)。解除�
 
 命令要求 Auth 签名的精确 `listing.update.own` 及当前负责人归属，`.all` 或真实性审核范围不能代替负责人的写授权。PUT 还核实当前目标人员档案是可用于本次操作的有效 `OWNER`，普通 HTTP 不伪造 run/session。第一次对相同目标业主的显式绑定也重新核实并记录，不因 ID 未变而免核验。DELETE 不调用 Customer；当前仍获准的精确重放也不重新调用 Customer，而是返回原不可变回执。
 
-仅允许 `PENDING_REVIEW` 或有可支持历史的 `OFFLINE` 草稿。真正下架后的草稿必须绑定当前可核实下架周期；从未在售、只从待上架撤回的草稿按首次规则处理。状态/周期/归属/版本和新业主事实在写入前复核，变更记录、原草稿更新和所需投影事件可靠提交。成功不自动创建上架申请，不改变房源编号、基础资料或挂牌状态；原下架快照继续保存旧业主。
+仅允许首次 `PENDING_REVIEW` 或 `OFFLINE` 草稿。已下架有本次真实流水时须用该流水作为版本锚点；无流水可补办现在的关联，不伪造旧快照；从未在售、只从待上架撤回的草稿按首次规则处理。状态/周期/归属/版本和新业主事实在写入前复核，变更记录、原草稿更新和所需投影事件可靠提交。成功不自动创建上架申请，不改变房源编号、基础资料或挂牌状态；原下架快照继续保存旧业主。
 
 成功 data 固定为 `listingId,requestId,changeId,delistRecordId,previousOwnerCustomerId,ownerCustomerId,listingStatus,resultingVersion`。`changeId` 是变更记录的 UUID，`delistRecordId` 首次草稿时可为 `null`。`previousOwnerCustomerId` 保留历史值，允许空值、零或负数。绑定成功的 `ownerCustomerId` 为正 ID，解除成功为 `null`。`listingStatus` 仍为 `PENDING_REVIEW` 或 `OFFLINE`。写入分别使用 `BindInput / UnbindQuery`，成功分别使用 `BindSuccess / UnbindSuccess`。
 
@@ -149,7 +149,7 @@ PUT 使用 [Schema 的 `BindInput`](listing-owner-change.schema.json)。解除�
 | `409 OWNER_CHANGE_REQUIRES_DELIST` | 房源仍在售，必须先下架；本次不换绑、不解除。 |
 | `409 OWNER_ASSOCIATION_COMMAND_REQUIRED` | 普通房源资料更新包含不同的业主档案 ID，整次更新被拒绝，请使用独立业主入口。 |
 | `409 OWNER_CHANGE_NOT_ALLOWED` | 当前其他业务状态不允许此草稿变更。 |
-| `409 HISTORY_INSUFFICIENT` | 已下架资源缺少可核实的当前周期历史，不补造当前事实或沿用更早完整快照。 |
+| `409 HISTORY_INSUFFICIENT` | 非首次 `PENDING_REVIEW` 草稿的周期不可核实；正常 `OFFLINE` 草稿缺历史不挡当前关联。 |
 | `409 LISTING_VERSION_CONFLICT / DELIST_CYCLE_CONFLICT` | 页面读取后资料或周期已变化，刷新后重新确认；旧请求不能修改新周期。 |
 | `409 REQUEST_ID_CONFLICT` | 同请求键对应不同参数或目标，不能覆盖原操作。 |
 | `409 OWNER_VERIFICATION_EXPIRED` | PUT 的目标核验证据在写入前过期，本次不生效。 |

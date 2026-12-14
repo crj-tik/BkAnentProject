@@ -113,7 +113,9 @@ class ListingSubmissionOwnerVerifyProviderTest {
         row.setProfileType("OWNER");
         row.setOwnerUserId(owner);
         row.setBrokerId(broker);
+        row.setIdentityRevision(42L);
         when(db.getById(9L)).thenReturn(row);
+        when(db.getOne(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class))).thenReturn(row);
         return row;
     }
 
@@ -141,7 +143,7 @@ class ListingSubmissionOwnerVerifyProviderTest {
             var receipt = provider(LISTING).verifyForListingSubmission(throughWire(request, ListingSubmissionOwnerVerifyRequest.class),
                     throughWire(envelope, RagAuthEnvelope.class), transported);
             assertEquals(new ListingSubmissionOwnerVerifyReceipt(2, request.requestId(), RagCanonicalHash.requestHash(request),
-                    VERIFIED, envelope.expiresAtEpochSecond()), throughWire(receipt, ListingSubmissionOwnerVerifyReceipt.class));
+                    VERIFIED, envelope.expiresAtEpochSecond(), 42L), throughWire(receipt, ListingSubmissionOwnerVerifyReceipt.class));
             assertSame(original, AuthzRequestScope.requireCurrent());
         }
         assertFalse(AuthzRequestScope.present());
@@ -224,7 +226,7 @@ class ListingSubmissionOwnerVerifyProviderTest {
         var row = profile(123L, 41L);
         var wallClock = new java.util.concurrent.atomic.AtomicReference<>(Instant.ofEpochSecond(now));
         Instant cutoff = Instant.ofEpochSecond(now + 20);
-        when(db.getById(9L)).thenAnswer(call -> { wallClock.set(cutoff); return row; });
+        when(db.getOne(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class))).thenAnswer(call -> { wallClock.set(cutoff); return row; });
         try (var time = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
             time.when(Instant::now).thenAnswer(call -> wallClock.get());
             assertEquals(RagErrorCode.AUTHENTICATION_EXPIRED, assertThrows(RagException.class, () -> check(auth)).code());

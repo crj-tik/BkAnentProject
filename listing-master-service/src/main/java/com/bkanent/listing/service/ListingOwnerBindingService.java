@@ -120,17 +120,19 @@ public class ListingOwnerBindingService {
         jdbc.update("""
                 INSERT INTO listing_owner_binding_change
                   (id,actor_user_id,request_id,listing_id,delist_record_id,previous_owner_customer_id,
-                   owner_customer_id,listing_status,expected_version,resulting_version,decided_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)
-                """, changeId, actor, request.requestId(), id, request.expectedDelistRecordId(), before,
-                request.ownerCustomerId(), draft.status(), draft.version(), version, Timestamp.from(Instant.now()));
+                   owner_customer_id,listing_status,expected_version,resulting_version,decided_at,incomparable_delist_record_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                """, changeId, actor, request.requestId(), id, draft.relistCycleAvailable() ? request.expectedDelistRecordId() : null, before,
+                request.ownerCustomerId(), draft.status(), draft.version(), version, Timestamp.from(Instant.now()),
+                draft.relistCycleAvailable() ? null : request.expectedDelistRecordId());
         return new Receipt(Long.toString(id), request.requestId(), changeId, decimal(request.expectedDelistRecordId()),
                 decimal(before), decimal(request.ownerCustomerId()), draft.status(), Long.toString(version));
     }
 
     private Receipt replay(long id, long actor, ListingOwnerConfirmRequest request) {
         return jdbc.query("""
-                SELECT id,listing_id,delist_record_id,previous_owner_customer_id,owner_customer_id,
+                SELECT id,listing_id,COALESCE(delist_record_id,incomparable_delist_record_id) AS delist_record_id,
+                       previous_owner_customer_id,owner_customer_id,
                        listing_status,expected_version,resulting_version
                 FROM listing_owner_binding_change WHERE actor_user_id=? AND request_id=?
                 """, rs -> {
@@ -167,11 +169,12 @@ public class ListingOwnerBindingService {
             throw OWNER_CHANGE_NOT_ALLOWED.failure();
         }
         if (!request.expectedVersion().equals(draft.version())) throw LISTING_VERSION_CONFLICT.failure();
-        if (!Objects.equals(request.expectedDelistRecordId(), draft.snapshot().delistRecordId())) {
+        if (!Objects.equals(request.expectedDelistRecordId(), draft.currentDelistRecordId())) {
             throw DELIST_CYCLE_CONFLICT.failure();
         }
         boolean firstDraft = draft.lastSaleRecordId() == null && "NO_DELIST_RECORDED".equals(draft.snapshot().status());
-        if (!firstDraft && !draft.relistCycleAvailable()) throw HISTORY_INSUFFICIENT.failure();
+        // 历史缺失的已下架草稿可依据现在真实存在的 Customer 档案补关联，仍不产生上架申请。
+        if (!firstDraft && !"OFFLINE".equals(draft.status())) throw HISTORY_INSUFFICIENT.failure();
     }
 
     private static void requireLiveProof(long proofExpiry) {

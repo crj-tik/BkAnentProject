@@ -41,25 +41,32 @@ final class ListingApplicationStore {
     }
 
     ListingApplicationResponse insert(long id, long actor, ListingApplicationRequest request, byte[] hash,
-                                      String type, ManagedDraft row, Instant submittedAt, Long submittedCompanyId) {
+                                      String type, ManagedDraft row, Instant submittedAt, long ownerIdentityRevision, Long submittedCompanyId) {
         var facts = row.draft();
         String uuid = UUID.randomUUID().toString();
+        boolean incomparable = "RELIST".equals(type) && !row.relistCycleAvailable();
+        Long observedCycle = row.currentDelistRecordId();
         int count = jdbc.update("""
                 INSERT INTO listing_application(application_id,listing_id,type,submitted_version,delist_record_id,
                     snapshot_version,actor_user_id,request_id,request_hash,owner_customer_id,title,address,layout,
-                    area,asking_price_yuan,submitted_at,status,submitted_owner_user_id,submitted_broker_id,binding_recorded,submitted_company_id)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING',?,?,1,?)
-                """, uuid, id, type, row.version(), row.snapshot().delistRecordId(), row.snapshot().listingVersion(),
+                    area,asking_price_yuan,submitted_at,status,submitted_owner_user_id,submitted_broker_id,binding_recorded,submitted_company_id,
+                    history_incomparable,incomparable_delist_record_id,owner_identity_revision)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING',?,?,1,?,?,?,?)
+                """, uuid, id, type, row.version(), incomparable ? null : observedCycle,
+                row.relistCycleAvailable() ? row.snapshot().listingVersion() : null,
                 actor, request.requestId(), hash, facts.ownerCustomerId(), facts.title(), facts.address(), facts.layout(),
-                facts.area(), facts.askingPriceYuan(), Timestamp.from(submittedAt), row.ownerUserId(), row.brokerId(), submittedCompanyId);
+                facts.area(), facts.askingPriceYuan(), Timestamp.from(submittedAt), row.ownerUserId(), row.brokerId(), submittedCompanyId, incomparable,
+                incomparable ? observedCycle : null, ownerIdentityRevision);
         if (count != 1) throw new IllegalStateException("Listing application was not inserted");
         return get(id, uuid, true); // Use the database's precision on both first delivery and replay.
     }
 
     ListingApplicationResponse get(long id, String uuid, boolean originalReceipt) {
         var rows = jdbc.query("""
-                SELECT application_id,listing_id,type,submitted_version,delist_record_id,snapshot_version,
-                       actor_user_id,request_id,submitted_at,status,owner_customer_id,title,address,layout,area,asking_price_yuan
+                SELECT application_id,listing_id,type,submitted_version,
+                       COALESCE(delist_record_id,incomparable_delist_record_id) AS delist_record_id,snapshot_version,
+                       actor_user_id,request_id,submitted_at,status,owner_customer_id,title,address,layout,area,asking_price_yuan,
+                       history_incomparable,owner_identity_revision
                 FROM listing_application WHERE listing_id=? AND application_id=?
                 """, (rs, n) -> response(rs, originalReceipt), id, uuid);
         if (rows.isEmpty()) throw new RagException(RagErrorCode.NOT_FOUND);
@@ -109,6 +116,7 @@ final class ListingApplicationStore {
         return new ListingApplicationResponse(rs.getString("application_id"), rs.getString("listing_id"),
                 rs.getString("type"), rs.getString("submitted_version"), rs.getString("delist_record_id"),
                 rs.getString("snapshot_version"), rs.getString("actor_user_id"), rs.getString("request_id"),
-                rs.getTimestamp("submitted_at").toInstant().toString(), originalReceipt ? "PENDING" : rs.getString("status"), facts);
+                rs.getTimestamp("submitted_at").toInstant().toString(), originalReceipt ? "PENDING" : rs.getString("status"), facts,
+                rs.getBoolean("history_incomparable") ? Boolean.TRUE : null, rs.getString("owner_identity_revision"));
     }
 }

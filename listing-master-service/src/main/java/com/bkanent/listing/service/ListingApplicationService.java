@@ -89,7 +89,7 @@ public class ListingApplicationService {
         });
         if (prepared.replay() != null) return prepared.replay();
 
-        long proofExpiry = customers.verifyForListingSubmission(id, prepared.row().version(),
+        var proof = customers.verifyForListingSubmissionEvidence(id, prepared.row().version(),
                 prepared.row().draft().ownerCustomerId(), request.requestId());
         try {
             return write.execute(tx -> {
@@ -103,11 +103,11 @@ public class ListingApplicationService {
                 String type = submissionType(id, request, current);
                 if (!current.equals(prepared.row())) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
                 Instant now = Instant.now();
-                requireLive(actor, proofExpiry, now);
-                var accepted = store.insert(id, actor, request, prepared.hash(), type, current, now,
+                requireLive(actor, proof.expiresAt(), now);
+                var accepted = store.insert(id, actor, request, prepared.hash(), type, current, now, proof.ownerIdentityRevision(),
                         current.ownerUserId() == null ? null : AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY));
                 // The unique-key insert itself can wait. Never commit after that wait with an expired proof.
-                requireLive(actor, proofExpiry, Instant.now());
+                requireLive(actor, proof.expiresAt(), Instant.now());
                 return accepted;
             });
         } catch (DuplicateKeyException duplicate) {
@@ -276,8 +276,11 @@ public class ListingApplicationService {
         }
         String type = submissionType(id, new ListingApplicationRequest("review", row.version(),
                 application.delistRecordId() == null ? null : Long.valueOf(application.delistRecordId())), row);
-        if (!application.type().equals(type) || !Objects.equals(application.snapshotVersion(),
-                row.snapshot().listingVersion() == null ? null : row.snapshot().listingVersion().toString())) {
+        boolean incomparable = "RELIST".equals(type) && !row.relistCycleAvailable();
+        Long comparableVersion = row.relistCycleAvailable() ? row.snapshot().listingVersion() : null;
+        // 审批只接受这次送审的比较状态、房源及版本；历史批准或之后找到的基线不能替代本次证据。
+        if (!application.type().equals(type) || Boolean.TRUE.equals(application.historyIncomparable()) != incomparable
+                || !Objects.equals(application.snapshotVersion(), comparableVersion == null ? null : comparableVersion.toString())) {
             throw new ListingApplicationConflict("DELIST_CYCLE_CONFLICT");
         }
     }
@@ -298,12 +301,17 @@ public class ListingApplicationService {
     private static String submissionType(long id, ListingApplicationRequest request, ManagedDraft row) {
         if (!request.expectedVersion().equals(row.version())) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
         var check = row.precheck(id);
-        if (!Objects.equals(request.expectedDelistRecordId(), row.snapshot().delistRecordId())) {
+        if (!Objects.equals(request.expectedDelistRecordId(), row.currentDelistRecordId())) {
             throw new ListingApplicationConflict("DELIST_CYCLE_CONFLICT");
         }
         String type = switch (check.result()) {
             case "FIRST_APPLICATION_REQUIRED" -> "FIRST";
             case "UNCHANGED", "BASIC_FACTS_CHANGED", "OWNER_REBIND_VERIFIED" -> "RELIST";
+            case "HISTORY_INSUFFICIENT" -> {
+                // 仅真实处于已下架的草稿可用现行资料直送；无历史不是批准，也不能跳过 Customer。
+                if (!"OFFLINE".equals(row.status())) throw new ListingApplicationConflict(check.result(), check.issues());
+                yield "RELIST";
+            }
             default -> throw new ListingApplicationConflict(check.result(), check.issues());
         };
         // FIRST_APPLICATION_REQUIRED classifies history, not eligibility: the same six fields must all be valid.

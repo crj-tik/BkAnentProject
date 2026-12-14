@@ -1,5 +1,7 @@
 package com.bkanent.customer.entity;
 
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.bkanent.common.model.BaseEntity;
 
@@ -65,6 +67,12 @@ public class CustomerEntity extends BaseEntity {
     private Long brokerId;
     /** Auth user who owns this assignment; null only for legacy rows pending evidence review. */
     private Long ownerUserId;
+    // 由数据库身份修订触发器维护；仅专门的送审核验查询会读取此字段。
+    @TableField(select = false, insertStrategy = FieldStrategy.NEVER, updateStrategy = FieldStrategy.NEVER)
+    private Long identityRevision;
+
+    public Long getIdentityRevision() { return identityRevision; }
+    public void setIdentityRevision(Long identityRevision) { this.identityRevision = identityRevision; }
     /**
      * 业务属性：sourceChannel。
      */

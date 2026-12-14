@@ -19,7 +19,7 @@ final class ListingRelistComparison {
         var comparison = new ListingRelistComparison();
         String result = comparison.evaluate(row);
         return new ListingRelistPrecheckResponse(Long.toString(id), row.status(), decimalId(row.version()),
-                decimalId(row.snapshot().delistRecordId()), decimalId(row.snapshot().listingVersion()), result,
+                decimalId(row.currentDelistRecordId()), decimalId(row.currentDelistRecordId() == null ? null : row.snapshot().listingVersion()), result,
                 comparison.differences, comparison.issues);
     }
 
@@ -29,9 +29,8 @@ final class ListingRelistComparison {
 
         var snapshot = row.snapshot();
         var draft = row.draft();
-        boolean currentCycle = !pending && row.lastSaleRecordId() != null
-                && row.lastSaleRecordId().equals(snapshot.delistRecordId());
-        Facts before = currentCycle ? snapshot.facts() : null;
+        // 历史不完整时只检查当前资料；不要输出可能误导为可比的部分差异。
+        Facts before = row.relistCycleAvailable() ? snapshot.facts() : null;
         boolean verified = row.currentOwnerBindingVerified();
         compareOwner(before == null ? null : before.ownerCustomerId(), draft.ownerCustomerId(), verified);
         compareText("title", before == null ? null : before.title(), draft.title());

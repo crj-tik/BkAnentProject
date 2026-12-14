@@ -94,7 +94,7 @@ class ListingOwnerBindingTest extends ListingApplicationH2Fixture {
         assertEquals(receipt, bind("new-owner", 7, cycle, 902).accepted());
         assertEquals(1, value("SELECT COUNT(*) FROM listing_owner_binding_change"));
         verify(customer).verifyForListingOwnerBinding(11, 7, 902, "new-owner");
-        verify(customer).verifyForListingSubmission(11, 8, 902, "relist-new-owner");
+        verify(customer).verifyForListingSubmissionEvidence(11, 8, 902, "relist-new-owner");
     }
 
     @Test void bothDirectAssociationWritesOnSaleFailWithoutDispatchOrMutation() throws Exception {
@@ -244,12 +244,18 @@ class ListingOwnerBindingTest extends ListingApplicationH2Fixture {
         assertApplications(0);
     }
 
-    @Test void unverifiableHistoricalOfflineAndSoldDoNotPermitAssociationWrites() throws Exception {
-        jdbc.update("UPDATE listing_info SET status='OFFLINE' WHERE id=11");
-        bind("missing-history", 5, null, 902).rejected(409, "HISTORY_INSUFFICIENT");
+    @Test void canBindCurrentOwnerWithoutFabricatingHistoryButSoldStillRejectsWrites() throws Exception {
+        jdbc.update("UPDATE listing_info SET status='OFFLINE',owner_customer_id=NULL WHERE id=11");
+        var bound = bind("missing-history", 5, null, 902).accepted();
+        assertTrue(bound.get("delistRecordId").isNull());
+        assertEquals("902", bound.get("ownerCustomerId").asText());
+        assertEquals("6", bound.get("resultingVersion").asText());
+        assertEquals(bound, bind("missing-history", 5, null, 902).accepted());
+        assertApplications(0);
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_delist_snapshot"));
         jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=11");
-        unbind("sold", 5, null).rejected(409, "OWNER_CHANGE_NOT_ALLOWED");
-        verifyNoInteractions(customer);
+        unbind("sold", 6, null).rejected(409, "OWNER_CHANGE_NOT_ALLOWED");
+        verify(customer, times(1)).verifyForListingOwnerBinding(11, 5, 902, "missing-history");
     }
 
     @ParameterizedTest @ValueSource(strings = {

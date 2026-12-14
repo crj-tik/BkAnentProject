@@ -92,7 +92,7 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
         assertEquals(2, count("listing_rag_outbox"));
         assertEquals(approved.path("indexEventId").asText(), jdbc.queryForObject(
                 "SELECT latest_event_id FROM listing_rag_revision WHERE listing_id=?", String.class, id));
-        verify(customer).verifyForListingSubmission(id, 0L, 901L, "whole-flow-submit");
+        verify(customer).verifyForListingSubmissionEvidence(id, 0L, 901L, "whole-flow-submit");
     }
 
     @Test void exactRetryReturnsOriginalWithoutReverificationOrAdditionalWrites() throws Exception {

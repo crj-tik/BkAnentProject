@@ -196,6 +196,55 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
                 "listing-master-service","GET",route,null,new byte[0],Map.of(KEY,pair.getPublic()),Instant.now());
     }
 
+    @Test void legacyMissingSnapshotStillRequiresFreshCompleteApplicationAndDirectReview() throws Exception {
+        firstDraft();
+        String oldId = application("old-application", 5, null).get("applicationId").asText();
+        var old = review(oldId, "old-approval", 5, "APPROVE", null).accepted();
+        long delistRecord;
+        try (var ignored = scope(false, OWN)) {
+            delistRecord = service.delist(11, new ListingDelistRequest("legacy-delist", 6L, null)).delistRecordId();
+        }
+        jdbc.update("DELETE FROM listing_delist_snapshot WHERE delist_record_id=?", delistRecord);
+
+        try (var ignored = submitScope()) {
+            call(submit(11, "wrong-cycle", 7)).rejected(409, "DELIST_CYCLE_CONFLICT");
+        }
+        var pending = application("legacy-relist", 7, delistRecord);
+        String newId = pending.get("applicationId").asText();
+        assertNotEquals(oldId, newId);
+        assertEquals("RELIST", pending.get("type").asText());
+        assertEquals("PENDING", pending.get("status").asText());
+        assertEquals("42", pending.get("ownerIdentityRevision").asText());
+        assertEquals(Long.toString(delistRecord), pending.get("delistRecordId").asText());
+        assertTrue(pending.get("snapshotVersion").isNull());
+        assertTrue(pending.get("historyIncomparable").asBoolean());
+        assertEquals("OFFLINE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+        assertEquals(old, review(oldId, "old-approval", 5, "APPROVE", null).accepted());
+        assertEquals("OFFLINE", jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11", String.class));
+
+        var approved = review(newId, "legacy-approve", 7, "APPROVE", null).accepted();
+        assertEquals("ON_SALE", approved.get("listingStatus").asText());
+        assertEquals("8", approved.get("resultingVersion").asText());
+        assertEquals(approved, review(newId, "legacy-approve", 7, "APPROVE", null).accepted());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_delist_snapshot"));
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_application_review"));
+        assertEquals(3, value("SELECT COUNT(*) FROM listing_status_record"));
+    }
+
+    @Test void legacyImportedOfflineWithoutAnyDelistRecordUsesCurrentFactsOnly() throws Exception {
+        jdbc.update("UPDATE listing_info SET status='OFFLINE' WHERE id=11");
+        var accepted = application("legacy-import", 5, null);
+        assertEquals("RELIST", accepted.path("type").asText());
+        assertTrue(accepted.path("historyIncomparable").asBoolean());
+        assertTrue(accepted.path("delistRecordId").isNull());
+        assertTrue(accepted.path("snapshotVersion").isNull());
+        assertEquals("42", accepted.path("ownerIdentityRevision").asText());
+        var decision = review(accepted.path("applicationId").asText(), "legacy-import-approve", 5, "APPROVE", null).accepted();
+        assertEquals("ON_SALE", decision.path("listingStatus").asText());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_delist_snapshot"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_status_record"));
+    }
+
     @Test void unchangedRelistStillNeedsNewApprovalAndKeepsDelistSnapshot() throws Exception {
         long cycle = delist();
         var accepted = application("relist", 6, cycle);

@@ -114,8 +114,8 @@ class ListingApplicationTransactionTest extends ListingApplicationH2Fixture {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
             entered.countDown();
             await(release);
-            return freshUntil();
-        }).when(customer).verifyForListingSubmission(anyLong(), anyLong(), anyLong(), anyString());
+            return ownerEvidence(freshUntil());
+        }).when(customer).verifyForListingSubmissionEvidence(anyLong(), anyLong(), anyLong(), anyString());
     }
 
     @Test void failureAtCommitRollsBackInsertedApplicationAndFreesTheExactRequestKey() throws Exception {
