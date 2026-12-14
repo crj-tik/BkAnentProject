@@ -4139,3 +4139,11 @@
 **设计/代码位置**：marketing change 的 listing-internal-management/spec.md、listing-actions.schema.json 和 design/tasks；ListingRelistComparison、ListingApplicationService 及申请审核面待调整，旧历史不足拒绝不等于新规则已实现。
 
 **关联**：LR-197/232/235，KI-291/294/405。
+
+## LR-456 新式作品授权独立记账，不从存量许可推断
+
+**结论**：V2 内部账本按公司、受授用户、稳定作品 UUID、确认渠道和指定授权记录核对有效性，可重复验证、不消耗次数。到启用时点才生效，到期边界不再有效；撤回只记第一次，重授权生成新标识，不使旧记录复活。
+
+**根因**：旧版确切图版、用途和申请足迹不能证明跨版授权。新授权说明不参与判定，实际使用的稿版也仍由后续申请证据固定。批准人管理权和当前身份须由可信调用方先校验；目前不注册新接口，也不切换既有发布路径。
+
+**位置**：`PublicationWorkGrantLedger`、2220 受管迁移。关联 LR-454、KI-405、OpenSpec 6.2/6.3。
