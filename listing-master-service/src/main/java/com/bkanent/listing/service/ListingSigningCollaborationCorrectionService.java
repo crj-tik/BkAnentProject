@@ -136,6 +136,40 @@ public class ListingSigningCollaborationCorrectionService {
         }));
     }
 
+    public CorrectionReference discoverConfirmation(long listing, UUID collaboration) {
+        requireConfirmationOperations();
+        if (listing <= 0 || collaboration == null) throw invalid();
+        var actor = actor();
+        var signing = linkedSigning(listing, collaboration, actor);
+        var check = checked(listing, signing, null, false, actor);
+        var proposal = latest(check.state());
+        if (proposal == null) throw conflict();
+        var scoped = confirmationScope(check, proposal);
+        var proof = verifyCurrentParty(scoped);
+        return Objects.requireNonNull(tx.execute(status -> {
+            lockConfirmation(scoped);
+            // 同一锁下重核原关联，不可拿其他协作或主位的方案引用。
+            if (!signing.equals(linkedSigning(listing, collaboration, actor))) throw conflict();
+            requireProof(scoped, proof);
+            return new CorrectionReference(signing, proposal.id(), check.state().revision(), proposal.version(), scoped.side());
+        }));
+    }
+
+    private UUID linkedSigning(long listing, UUID collaboration, Actor actor) {
+        var matches = jdbc.query("""
+                SELECT l.signing_id FROM listing_signing_collaboration_registration l
+                JOIN listing_signing_collaboration c ON c.collaboration_id=l.collaboration_id
+                WHERE c.collaboration_id=? AND c.listing_id=? AND c.company_id=?
+                  AND ((c.seller_user_id=? AND c.seller_broker_id=?) OR (c.buyer_user_id=? AND c.buyer_broker_id=?))
+                """, (r, n) -> UUID.fromString(r.getString(1)), collaboration.toString(), listing, actor.company(),
+                actor.user(), actor.broker(), actor.user(), actor.broker());
+        if (matches.size() != 1) throw denied();
+        return matches.get(0);
+    }
+
+    public record CorrectionReference(UUID signingId, UUID proposalId, long baseRegistrationRevision,
+                                      long proposalVersion, String side) {}
+
     public ConfirmationView readConfirmation(long listing, UUID signing, UUID proposal, long baseRevision, long proposalVersion) {
         var scoped = checkConfirmation(listing, signing, proposal, baseRevision, proposalVersion);
         var previous = confirmationFor(scoped);
@@ -251,6 +285,10 @@ public class ListingSigningCollaborationCorrectionService {
         var check = check(listing, signing, baseRevision, false);
         var proposal = latest(check.state());
         if (proposal == null || !proposal.id().equals(id) || proposal.version() != proposalVersion) throw conflict();
+        return confirmationScope(check, proposal);
+    }
+
+    private static ConfirmationScope confirmationScope(Check check, Proposal proposal) {
         boolean seller = check.state().seller() == check.actor().user();
         return new ConfirmationScope(check, proposal, frozenHash(check.state(), proposal),
                 seller ? "SELLER" : "BUYER", seller ? check.state().sellerProfile() : check.state().buyerProfile());
@@ -325,9 +363,12 @@ public class ListingSigningCollaborationCorrectionService {
 
     private Check check(long listing, UUID signing, Long revision, boolean write) {
         if (listing <= 0 || signing == null || revision == null || revision <= 0) throw invalid();
-        var actor = actor();
+        return checked(listing, signing, revision, write, actor());
+    }
+
+    private Check checked(long listing, UUID signing, Long revision, boolean write, Actor actor) {
         var state = state(listing, signing, actor, write);
-        requireCurrent(state, revision);
+        requireCurrent(state, revision == null ? state.revision() : revision);
         AuthzRequestScope.requireOperation(state.seller() == actor.user() ? SigningBrokerPair.INVITE : SigningBrokerPair.RECEIVE);
         var grant = auth.check(new SigningBrokerPair.Request(listing, state.listingVersion(),
                 state.seller() == actor.user() ? state.buyer() : state.seller(), state.seller() == actor.user()));

@@ -2,6 +2,7 @@ package com.bkanent.listing.controller;
 
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.listing.service.ListingSigningCollaborationService;
+import com.bkanent.listing.service.ListingSigningCollaborationCorrectionService;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -13,8 +14,19 @@ import java.util.UUID;
 public class ListingSigningCollaborationController {
     private final ListingSigningCollaborationService service;
 
-    public ListingSigningCollaborationController(ListingSigningCollaborationService service) {
+    private final ListingSigningCollaborationCorrectionService correction;
+
+    public ListingSigningCollaborationController(ListingSigningCollaborationService service,
+                                                  ListingSigningCollaborationCorrectionService correction) {
         this.service = service;
+        this.correction = correction;
+    }
+
+    @GetMapping("/{collaborationId}/correction-confirmation-reference")
+    public ResponseEntity<ApiResponse<ListingSigningCollaborationCorrectionService.CorrectionReference>> correctionReference(
+            @PathVariable(name = "id") long id, @PathVariable(name = "collaborationId") UUID collaborationId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(
+                correction.discoverConfirmation(id, collaborationId)));
     }
 
     @PostMapping

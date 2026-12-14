@@ -646,6 +646,42 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     }
 
     @Test
+    void discoversOnlyCurrentOwnCorrectionReferenceAndNeverWrites() throws Exception {
+        var c = registerForCorrection("reference");
+        String ref = c.collaboration() + "/correction-confirmation-reference";
+        http.perform(read(ref, 456, 42, 101, BUYER_RECONFIRM, false)).andExpect(status().isConflict());
+        returnBySpecialist(c);
+        http.perform(read(ref, 456, 42, 101, BUYER_RECONFIRM, false)).andExpect(status().isConflict());
+        var first = accepted(http.perform(propose(c.path(), 123, 41, 101, 2, 0, "reference-first",
+                "310.61", PREPARE_CORRECTION)).andReturn());
+        enableCorrectionProof();
+        var buyer = accepted(http.perform(read(ref, 456, 42, 101, BUYER_RECONFIRM, false)).andReturn());
+        var seller = accepted(http.perform(read(ref, 123, 41, 101, SELLER_RECONFIRM, false)).andReturn());
+        assertEquals(5, buyer.size());
+        assertEquals("BUYER", buyer.path("side").asText());
+        assertEquals("SELLER", seller.path("side").asText());
+        assertEquals(first.path("proposalId"), buyer.path("proposalId"));
+        assertEquals(buyer.path("signingId"), seller.path("signingId"));
+        assertEquals(2, buyer.path("baseRegistrationRevision").asInt());
+        assertEquals(1, buyer.path("proposalVersion").asInt());
+        http.perform(read(ref, 456, 42, 101, BUYER_CORRECTION_READ, false)).andExpect(status().isForbidden());
+        http.perform(read(ref, 456, 42, 999, BUYER_RECONFIRM, false)).andExpect(status().isForbidden());
+        http.perform(read(ref, 999, 42, 101, BUYER_RECONFIRM, false)).andExpect(status().isForbidden());
+        http.perform(read(ref.replace("/11/", "/12/"), 456, 42, 101, BUYER_RECONFIRM, false)).andExpect(status().isForbidden());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_collaboration_correction_confirm"));
+        var newer = accepted(http.perform(propose(c.path(), 123, 41, 101, 2, 1, "reference-next",
+                "310.62", PREPARE_CORRECTION)).andReturn());
+        assertEquals(newer.path("proposalId"), accepted(http.perform(read(ref, 456, 42, 101, BUYER_RECONFIRM, false))
+                .andReturn()).path("proposalId"));
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(identity)
+                .verifyCorrection(anyLong(),anyLong(),any(),anyLong(),any(),anyLong(),anyString(),anyBoolean(),anyLong());
+        http.perform(read(ref, 456, 42, 101, BUYER_RECONFIRM, false)).andExpect(status().isForbidden());
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(pair).check(any());
+        http.perform(read(ref, 123, 41, 101, SELLER_RECONFIRM, false)).andExpect(status().isForbidden());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_collaboration_correction_confirm"));
+    }
+
+    @Test
     void revokedReboundOrCancelledCorrectionCannotAddOrResurrectProposal() throws Exception {
         var context = registerForCorrection("closed");
         returnBySpecialist(context);
@@ -665,6 +701,8 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
                 ids(82,101), context.registration()+"/cancel", false, "779", HttpMethod.POST)).andReturn());
         http.perform(propose(context.path(), 123, 41, 101, 2, 0, "initial", "310.61", PREPARE_CORRECTION)).andExpect(status().isConflict());
         http.perform(readCorrection(context.path()+"/current", 456, 42, 101, 2, BUYER_CORRECTION_READ)).andExpect(status().isConflict());
+        http.perform(read(context.collaboration()+"/correction-confirmation-reference", 456, 42, 101,
+                BUYER_RECONFIRM, false)).andExpect(status().isConflict());
         assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_collaboration_correction"));
         assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
     }
@@ -974,7 +1012,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         enableRegistrationProof();
         var receipt=accepted(http.perform(register(path, 123, 41, 101, tag+"-register", true, "310.60", REGISTER)).andReturn());
         return new CorrectionCase("/listings/11/signing/registrations/" + receipt.path("signingId").asText(),
-                receipt.path("holdId").asText());
+                receipt.path("holdId").asText(), path.substring(0, path.lastIndexOf('/')));
     }
 
     private void returnBySpecialist(CorrectionCase context) throws Exception {
@@ -997,7 +1035,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
                 HttpMethod.GET, List.of(new RequestBinding.QueryParameter("expectedRegistrationRevision",Long.toString(base))));
     }
 
-    private record CorrectionCase(String registration, String hold) {
+    private record CorrectionCase(String registration, String hold, String collaboration) {
         String path() {return registration+"/collaboration-corrections";}
     }
 
@@ -1089,14 +1127,15 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
                 cancelScope, versions);
         var oldRegistration = new ListingSigningRegistrationService(jdbc, tx.getTransactionManager(),
                 new ListingSigningPrecheckService(domain, identity));
+        var corrections = new ListingSigningCollaborationCorrectionService(jdbc, tx.getTransactionManager(),
+                versions, pair, identity, enabled);
         return MockMvcBuilders.standaloneSetup(new ListingSigningCollaborationController(
-                        new ListingSigningCollaborationService(jdbc, tx.getTransactionManager(), pair, identity, enabled)),
+                        new ListingSigningCollaborationService(jdbc, tx.getTransactionManager(), pair, identity, enabled), corrections),
                 new ListingSigningCancellationController(cancellation), new ListingSigningCurrentVersionController(versions),
                 new ListingSigningApprovalController(new ListingSigningApprovalService(jdbc,tx.getTransactionManager(),reviewScope,versions)),
                 new ListingSigningRevisionController(new ListingSigningReturnService(jdbc, tx.getTransactionManager(),
                         returnScope, versions), oldRegistration),
-                new ListingSigningCollaborationCorrectionController(new ListingSigningCollaborationCorrectionService(jdbc,
-                        tx.getTransactionManager(), versions, pair, identity, enabled)))
+                new ListingSigningCollaborationCorrectionController(corrections))
                 .setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
     }
