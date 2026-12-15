@@ -40,6 +40,13 @@ class RootDerivativeGrantController {
         return ok(grants.revoke(id));
     }
 
+    @GetMapping("/mine")
+    ResponseEntity<ApiResponse<RootDerivativeGrantService.MinePage>> mine(
+            @RequestParam(name = "after", required = false) String after,
+            @RequestParam(name = "limit", defaultValue = "25") int limit) {
+        return ok(grants.mine(after, limit));
+    }
+
     @GetMapping("/{id}")
     ResponseEntity<ApiResponse<RootDerivativeGrantService.View>> get(@PathVariable(name = "id") UUID id) {
         return ok(grants.get(id));

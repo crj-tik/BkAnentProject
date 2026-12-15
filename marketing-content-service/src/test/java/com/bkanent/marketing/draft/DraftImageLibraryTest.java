@@ -113,6 +113,7 @@ class DraftImageLibraryTest {
         Path revoke = migration.resolveSibling("20261209_marketing_derivative_root_revocation.sql");
         new ResourceDatabasePopulator(new FileSystemResource(migration), new FileSystemResource(derivative),
                 new FileSystemResource(revoke),
+                new FileSystemResource(migration.resolveSibling("20261215_marketing_derivative_application_origin.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_draft.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_publication.sql")),
                 new FileSystemResource(migration.resolveSibling("20261209_marketing_root_derivative_edit.sql")),
@@ -576,6 +577,61 @@ class DraftImageLibraryTest {
                 request.put("sourceImageUuid", first.imageUuid().toString())).andExpect(status().isOk());
         assertThat(count("marketing_derivative_application")).isOne();
         assertThat(count("marketing_derivative_root_grant")).isZero();
+    }
+
+    @Test
+    void mineUsesOriginalSignedScopeBeforePagingAndNeverEnumeratesLegacyRows() throws Exception {
+        String base = "/marketing/draft-images/derivative-applications";
+        String path = BASE + "/" + first.imageUuid();
+        publish(path, first, OWNER).andExpect(status().isOk());
+        scope(path, "COMPANY", OWNER, STORE).andExpect(status().isOk());
+        var legacy = json.createObjectNode().put("sourceImageUuid", first.imageUuid().toString())
+                .put("requestedUse", "旧申请仍可凭原编号读取");
+        String original = responseText(derivativePut(base + "/requests/legacy-mine", MEMBER, STORE, legacy), "/data/applicationId");
+        var exact = legacy.deepCopy().put("expectedSourceVersion", 1).put("expectedSourceHash", first.contentHash());
+        derivativePut(base + "/requests/legacy-mine/exact", MEMBER, STORE, exact).andExpect(status().isOk());
+        assertThat(count("marketing_derivative_application_origin")).isZero();
+        get(base + "/" + original, MEMBER, STORE).andExpect(status().isOk());
+        get(base + "/mine", MEMBER, STORE).andExpect(jsonPath("$.data.items.length()").value(0));
+        String one = responseText(derivativePut(base + "/requests/mine-a/exact", MEMBER, STORE, exact), "/data/applicationId");
+        derivativePut(base + "/requests/mine-a/exact", MEMBER, STORE, exact).andExpect(status().isOk());
+        derivativePut(base + "/requests/mine-a/exact", MEMBER, OTHER_STORE, exact).andExpect(status().isForbidden());
+        String two = responseText(derivativePut(base + "/requests/mine-b/exact", MEMBER, STORE, exact), "/data/applicationId");
+        derivativePut(base + "/requests/mine-other/exact", 9L, STORE, exact).andExpect(status().isOk());
+        derivativePut(base + "/requests/mine-moved/exact", MEMBER, OTHER_STORE, exact).andExpect(status().isOk());
+        derivativePut(base + "/" + one + "/decision", OWNER, STORE,
+                json.createObjectNode().put("decision", "REJECT").put("reason", "仅本人详情才可读")).andExpect(status().isOk());
+        assertThat(count("marketing_derivative_application_origin")).isEqualTo(4);
+        var expected = java.util.stream.Stream.of(one, two).sorted().toList();
+        get(base + "/mine?limit=1", MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].applicationId").value(expected.get(0)))
+                .andExpect(jsonPath("$.data.items[0].sourceRevision").value(1))
+                .andExpect(jsonPath("$.data.items[0].sourceHash").value(first.contentHash()))
+                .andExpect(jsonPath("$.data.items[0].status").value(expected.get(0).equals(one) ? "REJECTED" : "PENDING"))
+                .andExpect(jsonPath("$.data.items[0].requestedUse").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].reason").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].decidedByUserId").doesNotExist())
+                .andExpect(jsonPath("$.data.nextCursor").value(expected.get(0)));
+        get(base + "/mine?limit=1&after=" + expected.get(0), MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].applicationId").value(expected.get(1)))
+                .andExpect(jsonPath("$.data.nextCursor").doesNotExist());
+        get(base + "/mine", MEMBER, OTHER_STORE).andExpect(jsonPath("$.data.items.length()").value(1));
+        get(base + "/" + one, MEMBER, OTHER_STORE).andExpect(status().isForbidden());
+        get(base + "/mine", 9L, STORE).andExpect(jsonPath("$.data.items.length()").value(1));
+        get(base + "/mine", OWNER, STORE).andExpect(jsonPath("$.data.items.length()").value(0));
+        get(base + "/mine", MEMBER, Map.of("COMPANY", 12L, "ORG_STORE", 111L))
+                .andExpect(jsonPath("$.data.items.length()").value(0));
+        get(base + "/mine", MEMBER, Map.of()).andExpect(status().isForbidden());
+        call("GET", base + "/mine", MEMBER, STORE, List.of(), MediaType.APPLICATION_JSON, EMPTY)
+                .andExpect(status().isForbidden());
+        get(base + "/mine?after=unknown", MEMBER, STORE).andExpect(status().isBadRequest());
+        get(base + "/mine?limit=51", MEMBER, STORE).andExpect(status().isBadRequest());
+        get(base + "/" + one, MEMBER, STORE)
+                .andExpect(jsonPath("$.data.outcome.decision.answer.reason").value("仅本人详情才可读"));
+        assertThat(count("marketing_derivative_application_origin")).isEqualTo(4);
     }
 
     @Test

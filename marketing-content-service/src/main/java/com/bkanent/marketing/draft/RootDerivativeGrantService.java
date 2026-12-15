@@ -76,11 +76,15 @@ public class RootDerivativeGrantService {
         if (parent != null) requireParentForNewChild(parent);
         var replay = byRequest(requester, requestId);
         if (replay != null) {
+            if (exact) verifyKnownOrigin(replay.applicationId(), requester, auth.companyId(), auth.orgStoreId());
             if (exact) requireExactSource(replay.sourceRevision(), replay.sourceHash(), expectedVersion, expectedHash);
             return exactReplay(replay, source, purpose, former, publication);
         }
         // 新申请在当前源锁内核对所见版；原键只对照持久原申请，不借新图覆盖。
-        if (exact) requireExactSource(root.version(), root.hash(), expectedVersion, expectedHash);
+        if (exact) {
+            requireExactSource(root.version(), root.hash(), expectedVersion, expectedHash);
+            if (!validScope(auth.companyId(), auth.orgStoreId())) throw denied();
+        }
         if (former != null) {
             var formerApplication = jdbc.query("""
                     SELECT a.application_id,a.requester_id,a.source_uuid,a.source_revision,a.source_hash,a.requested_use,
@@ -109,6 +113,7 @@ public class RootDerivativeGrantService {
         } catch (DuplicateKeyException collision) {
             replay = byRequest(requester, requestId);
             if (replay == null) throw conflict();
+            if (exact) verifyKnownOrigin(replay.applicationId(), requester, auth.companyId(), auth.orgStoreId());
             if (exact) requireExactSource(replay.sourceRevision(), replay.sourceHash(), expectedVersion, expectedHash);
             return exactReplay(replay, source, purpose, former, publication);
         }
@@ -118,8 +123,54 @@ public class RootDerivativeGrantService {
                     VALUES (?,?,?)
                     """, id, parent.publication().toString(), parent.grant().toString());
         }
+        // 仅原精确提交写范围。旧路径或任何重放都不能补造原组织。
+        if (exact) jdbc.update("""
+                INSERT INTO marketing_derivative_application_origin(application_id,requester_id,company_id,org_store_id)
+                VALUES (?,?,?,?)
+                """, id, requester, auth.companyId(), auth.orgStoreId());
         return application(id);
     }
+
+    private static boolean validScope(Long company, Long store) {
+        return company != null && company > 0 && store != null && store > 0;
+    }
+
+    private void verifyKnownOrigin(String id, long requester, Long company, Long store) {
+        var scopes = jdbc.query("""
+                SELECT requester_id,company_id,org_store_id FROM marketing_derivative_application_origin WHERE application_id=?
+                """, (rs, row) -> validScope(company, store) && rs.getLong(1) == requester
+                && rs.getLong(2) == company && rs.getLong(3) == store, id);
+        if (!scopes.isEmpty() && !scopes.get(0)) throw denied();
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.READ_COMMITTED)
+    public MinePage mine(String after, int limit) {
+        long requester = actor();
+        var auth = AuthzRequestScope.requireCurrent().context();
+        if (!validScope(auth.companyId(), auth.orgStoreId())) throw denied();
+        if (limit < 1 || limit > 50) throw invalid();
+        String cursor = after == null ? "" : uuid(after).toString();
+        // 先按签名本人和原公司门店限定，再分页；不查询拒绝理由或私人作品。
+        var items = jdbc.query("""
+                SELECT a.application_id,a.source_uuid,a.source_revision,a.source_hash,
+                       CASE WHEN r.grant_id IS NOT NULL THEN 'REVOKED'
+                            WHEN d.outcome='APPROVE' THEN 'APPROVED'
+                            WHEN d.outcome='REJECT' THEN 'REJECTED' ELSE 'PENDING' END AS application_status
+                FROM marketing_derivative_application_origin o
+                JOIN marketing_derivative_application a ON a.application_id=o.application_id AND a.requester_id=o.requester_id
+                LEFT JOIN marketing_derivative_decision d ON d.application_id=a.application_id
+                LEFT JOIN marketing_derivative_root_grant g ON g.decision_id=d.decision_id
+                LEFT JOIN marketing_derivative_root_revocation r ON r.grant_id=g.grant_id
+                WHERE o.requester_id=? AND o.company_id=? AND o.org_store_id=? AND o.application_id>?
+                ORDER BY o.application_id LIMIT ?
+                """, (rs, row) -> new MineItem(rs.getString(1), rs.getString(2), rs.getLong(3),
+                rs.getString(4), rs.getString(5)), requester, auth.companyId(), auth.orgStoreId(), cursor, limit + 1);
+        if (items.size() <= limit) return new MinePage(List.copyOf(items), null);
+        return new MinePage(List.copyOf(items.subList(0, limit)), items.get(limit - 1).applicationId());
+    }
+
+    public record MineItem(String applicationId, String sourceImageUuid, long sourceRevision, String sourceHash, String status) { }
+    public record MinePage(List<MineItem> items, String nextCursor) { }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Outcome decide(UUID applicationId, JsonNode input) {
@@ -193,6 +244,11 @@ public class RootDerivativeGrantService {
     public View get(UUID id) {
         long reader = actor();
         var application = application(id.toString());
+        if (reader == application.requesterUserId()) {
+            // 新发现的原范围也约束本人详情；旧来源不可证的逐条历史规则不变。
+            var scope = AuthzRequestScope.requireCurrent().context();
+            verifyKnownOrigin(application.applicationId(), reader, scope.companyId(), scope.orgStoreId());
+        }
         var parent = boundParent(application);
         Root source;
         try {
