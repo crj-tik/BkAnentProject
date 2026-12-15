@@ -194,6 +194,52 @@ public final class MarketingRecoveryBridgeChecks {
                     .isEqualTo(AuthzErrorCode.PERMISSION_DENIED);
         }
         var last = exerciseSignedWorkflowReceipts(db, clock, auth, ref, closureOps, now.plusSeconds(220));
+        if ("1".equals(System.getenv("BK_FULL_AGENT_INFLIGHT_ENUM"))) {
+            for (var phase:List.of("unknown","no-receipt","exact","receipt-drift","lease","empty")) {
+                try (var reviewer=signed(auth,8,finalizeOps,98,0,"/internal-synthetic/original-inflight-enum",new byte[0],ignored->{})) {
+                    var department=service.issueDepartmentCase(41,ref);
+                    var namespace="inflight-"+phase;
+                    var returned=json.readTree(bridge.resolve("return-in-5").toFile());
+                    String task=returned.at("/payload/agentTaskId").textValue();
+                    String decision=returned.path("messageId").textValue();
+                    var where="UPDATE marketing_workflow_draft_receipt SET request_hash=? WHERE task_id=? AND request_message_id=?";
+                    String before=db.queryForObject("SELECT request_hash FROM marketing_workflow_draft_receipt WHERE task_id=? AND request_message_id=?",
+                            String.class,task,decision);
+                    if (phase.equals("receipt-drift")) assertThat(db.update(where,"0".repeat(64),task,decision)).isOne();
+                    try {
+                        var board=service.inspectUnifiedWithAgentInFlight(41,ref,department,null,null,null,null,
+                                legacy->{
+                                    try {
+                                        write(bridge.resolve(namespace+".legacy-request"),json.writeValueAsString(legacy));
+                                        return json.readValue(await(bridge.resolve(namespace+".legacy-response")).toFile(),
+                                                MarketingRecoveryInventoryProof.ResponseProof.class);
+                                    } catch (Exception bad) { throw new IllegalStateException(bad); }
+                                },null,fresh->{
+                                    try {
+                                        write(bridge.resolve(namespace+".request"),json.writeValueAsString(fresh));
+                                        return json.readValue(await(bridge.resolve(namespace+".response")).toFile(),MarketingRecoveryInventoryProof.InFlightProof.class);
+                                    } catch (Exception bad) { throw new IllegalStateException(bad); }
+                                });
+                        var exact=board.sources().stream().filter(row->row.source().equals("AGENT_ORIGINAL_IN_FLIGHT")).findFirst().orElseThrow();
+                        assertThat(exact.coverage()).isEqualTo(switch(phase) {
+                            case "exact" -> MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS;
+                            case "empty" -> MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY;
+                            default -> MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN;
+                        });
+                        // 原保存已表示为本案同版稿，三类实际决定仍是三件独立待办。
+                        assertThat(exact.items()).hasSize(phase.equals("exact")?3:0);
+                        assertThat(exact.missingRefs()).hasSize(phase.equals("exact")?3:0);
+                        assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                        assertThat(board.sources().stream().filter(row->row.source().equals("MARKETING_WORKFLOW_DRAFTS"))
+                                .findFirst().orElseThrow().items()).isNotEmpty();
+                        assertThat(json.writeValueAsString(board)).doesNotContain("handoff-save","handoff-return","fixture-session");
+                    } finally {
+                        if (phase.equals("receipt-drift")) db.update(where,before,task,decision);
+                    }
+                }
+            }
+            System.out.println("HANDOFF_AGENT_INFLIGHT_NATIVE_RECEIPT_RECONCILED_PARTIAL_OK");
+        }
         // 撤岗后旧回执和已签发的旧 Agent 证明都不能作为当前交接依据。
         var duty = MarketingHandoffEvidenceLedger.canonicalKey(DUTY, 11, 42);
         var old = station.latest(duty).orElseThrow();

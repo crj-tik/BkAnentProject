@@ -142,6 +142,51 @@ final class SupervisedDraftStore {
                 now, limit);
     }
 
+    InFlightSlice inspectOriginalInFlight(String actor,long company,long department,long at,int limit) {
+        // LEFT JOIN 保留缺原属和矛盾行；受信原组织严格后置，旧账不可在 SQL 中被筛掉。
+        var matches=jdbc.query("""
+                SELECT w.run_id,w.active_request_id,w.lease_token,w.lease_until_ms,w.state_json,
+                       c.required_operation,c.result_json,c.input_hash,o.actor_id,o.company_id,o.department_id
+                FROM agent_supervised_draft_workflow w
+                LEFT JOIN agent_supervised_draft_command c ON c.run_id=w.run_id AND c.request_id=w.active_request_id
+                LEFT JOIN agent_supervised_draft_command_origin o ON o.run_id=w.run_id AND o.request_id=w.active_request_id
+                WHERE w.actor_id=? AND (w.active_request_id IS NOT NULL OR (w.lease_token IS NOT NULL AND w.lease_until_ms>?))
+                ORDER BY w.run_id LIMIT ?
+                """,(r,n)->new FlightRow(r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5),
+                r.getString(6),r.getString(7),r.getString(8),r.getString(9),r.getLong(10),r.getLong(11)),actor,at,limit+1);
+        if (matches.size()>limit) return InFlightSlice.unproven();
+        var result=new java.util.ArrayList<InFlightOrigin>();
+        for (var row:matches) {
+            if (row.lease()!=null && row.leaseUntil()>at || row.request()==null || !actor.equals(row.actor())
+                    || row.company()<=0 || row.department()<=0 || row.result()!=null || row.operation()==null
+                    || row.inputHash()==null || !row.inputHash().matches("[a-f0-9]{64}")) return InFlightSlice.unproven();
+            // 有组织正本可明确排除异部门；不会为它返回动作或数量。
+            if (row.company()!=company || row.department()!=department) continue;
+            final State state;
+            try { state=decode(row.state(),State.class); }
+            catch (RuntimeException bad) { return InFlightSlice.unproven(); }
+            if (state==null || state.status()==null || !java.util.Set.of("RECOVERY_REQUIRED","RUNNING").contains(state.status())) return InFlightSlice.unproven();
+            try {
+                var save=readSaveLineage(actor,company,department,row.run(),row.request()).orElse(null);
+                if (save!=null && save.accepted()==null) {
+                    result.add(new InFlightOrigin(save,null,row.inputHash()));
+                    continue;
+                }
+                var decision=readPendingReturn(actor,company,department,row.run(),row.request()).orElse(null);
+                if (decision==null) return InFlightSlice.unproven();
+                result.add(new InFlightOrigin(null,decision,row.inputHash()));
+            } catch (IllegalStateException malformed) { return InFlightSlice.unproven(); }
+        }
+        return new InFlightSlice(true,List.copyOf(result));
+    }
+
+    record InFlightSlice(boolean complete,List<InFlightOrigin> items) {
+        static InFlightSlice unproven() { return new InFlightSlice(false,List.of()); }
+    }
+    record InFlightOrigin(MarketingSaveLineage.AgentCommand save,MarketingReturnLineage.Pending decision,String admissionHash) { }
+    private record FlightRow(String run,String request,String lease,long leaseUntil,String state,String operation,String result,
+            String inputHash,String actor,long company,long department) { }
+
     record PendingOrigin(String run, String request) { }
 
     LiveReviewSlice liveReviewInventory(String actor,long company,long department,long at,long deadline,int limit) {

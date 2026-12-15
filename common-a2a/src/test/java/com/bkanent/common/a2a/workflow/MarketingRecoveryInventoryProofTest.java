@@ -13,6 +13,39 @@ import org.junit.jupiter.api.Test;
 
 class MarketingRecoveryInventoryProofTest {
     @Test
+    void inflightScopeAndChallengeCannotBeReusedByOldEvidences() throws Exception {
+        var now=Instant.parse("2026-12-15T10:30:00Z");
+        var keys=KeyPairGenerator.getInstance("Ed25519");
+        var market=keys.generateKeyPair();
+        var agent=keys.generateKeyPair();
+        var scope=new MarketingRecoveryInventoryProof.Scope(11,8,41,42,97,new UUID(11,41),1,2,3,"a".repeat(64));
+        var r=new MarketingRecoveryInventoryProof.Request(scope,UUID.randomUUID(),now.getEpochSecond(),now.plusSeconds(5).getEpochSecond());
+        var req=MarketingRecoveryInventoryProof.inFlightRequest(r,"m",market.getPrivate());
+        assertEquals(r,MarketingRecoveryInventoryProof.verifyInFlightRequest(req,"m",market.getPublic(),now));
+        assertThrows(AuthzException.class,()->MarketingRecoveryInventoryProof.verifyRequest(req,"m",market.getPublic(),now));
+        assertThrows(AuthzException.class,()->MarketingRecoveryInventoryProof.verifyReviewInventoryRequest(req,"m",market.getPublic(),now));
+        var origin=new MarketingSaveLineage.Origin("41",11,8,"private-run","private-original","private-root");
+        var save=new MarketingSaveLineage.AgentCommand(origin,"exact-resume",null);
+        var row=MarketingRecoveryInventoryProof.inFlightItem(r,save,null,"b".repeat(64),agent.getPrivate());
+        var decision=new MarketingReturnLineage.Pending(origin,"exact-return","original-wait","approval","d".repeat(64),
+                "mwd-01234567-0123-0123-0123-0123456789ab",7,"c".repeat(64));
+        var sameDraftDifferentWork=MarketingRecoveryInventoryProof.inFlightItem(r,null,decision,"b".repeat(64),agent.getPrivate());
+        org.junit.jupiter.api.Assertions.assertNotEquals(row.opaqueRef(),sameDraftDifferentWork.opaqueRef());
+        var result=MarketingRecoveryInventoryProof.inFlightResponse(req,MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS,
+                List.of(row),now,"a",agent.getPrivate());
+        assertEquals(List.of(row),MarketingRecoveryInventoryProof.verifyInFlightResponse(req,result,"a",agent.getPublic(),now).items());
+        org.junit.jupiter.api.Assertions.assertFalse(result.toString().contains("private-original"));
+        var next=new MarketingRecoveryInventoryProof.Request(scope,UUID.randomUUID(),r.issuedAt(),r.expiresAt());
+        org.junit.jupiter.api.Assertions.assertNotEquals(row.challengeJoin(),MarketingRecoveryInventoryProof.inFlightJoin(next,save,null));
+        assertThrows(AuthzException.class,()->MarketingRecoveryInventoryProof.verifyInFlightResponse(
+                MarketingRecoveryInventoryProof.inFlightRequest(next,"m",market.getPrivate()),result,"a",agent.getPublic(),now));
+        assertEquals(AuthzErrorCode.EXPIRED,assertThrows(AuthzException.class,()->MarketingRecoveryInventoryProof.verifyInFlightResponse(
+                req,result,"a",agent.getPublic(),now.plusSeconds(5))).code());
+        assertThrows(AuthzException.class,()->MarketingRecoveryInventoryProof.inFlightResponse(req,
+                MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS,List.of(row,row),now,"a",agent.getPrivate()));
+    }
+
+    @Test
     void liveReviewProofIsPurposeNonceVersionAndFreshnessBound() throws Exception {
         var now=Instant.parse("2026-12-15T10:30:00Z");
         var keys=KeyPairGenerator.getInstance("Ed25519");

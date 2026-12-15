@@ -83,6 +83,10 @@ SQL
         grep -Fx HANDOFF_AGENT_EXACT_KEEP_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"
         grep -Fx HANDOFF_MARKETING_EXACT_KEEP_RECEIPT_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_MARKETING_EXACT_RETURN_RECEIPT_OK "$logs/native-marketing-save-lineage.log"
+        if [[ "${BK_FULL_AGENT_INFLIGHT_ENUM:-0}" == 1 ]]; then
+            grep -Fx HANDOFF_AGENT_INFLIGHT_COMPLETE_SOURCE_EXACT_ANONYMOUS_OK "$logs/native-agent-save-lineage.log"
+            grep -Fx HANDOFF_AGENT_INFLIGHT_NATIVE_RECEIPT_RECONCILED_PARTIAL_OK "$logs/native-marketing-save-lineage.log"
+        fi
     fi
     # 冷读只导出确切引用和版本，不导出原命令或返回正文。
     exact_sql="SELECT m.task_id,m.request_id,m.company_id,m.department_id,m.continuation_id,

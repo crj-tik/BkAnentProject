@@ -995,6 +995,99 @@ final class MarketingHandoffRecoveryInventory {
         return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(result));
     }
 
+    MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedWithAgentInFlight(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
+            ListingEnumerationBoardInput listing,CustomerEnumerationBoardInput customer,
+            AgentBoardSource privateLegacy,AgentLiveReviewSource review,AgentInFlightSource inFlight) {
+        if (inFlight==null) return inspectUnifiedEnumeratedBusinessSources(outgoing,ref,department,authId,auth,listing,customer,privateLegacy,review);
+        if (privateLegacy==null || sourceKey.equals(marketingKey) || sourceKey.equals(auth)
+                || listing!=null && sourceKey.equals(listing.key()) || customer!=null && sourceKey.equals(customer.key())) throw unavailable();
+        AuthzRequestScope.requireOperation(READ_RECOVERY_SCOPE);
+        var current=finalizeScope(outgoing,ref);
+        var initial=inspectReadableCaseSources(outgoing,ref,department);
+        var ingress=AuthzRequestScope.requireCurrent();
+        long at=clock.instant().getEpochSecond();
+        long end=Math.min(Math.min(at+MarketingRecoveryInventoryProof.MAX_SECONDS,current.until()),
+                AuthzDeadlines.effectiveDeadline(ingress.context(),ingress.snapshot(),ingress.freshness()));
+        if (end<=at) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var originalRequest=new MarketingRecoveryInventoryProof.Request(current.scope(),UUID.randomUUID(),at,end);
+        var request=MarketingRecoveryInventoryProof.inFlightRequest(originalRequest,marketingKeyId,issuer);
+        final MarketingRecoveryInventoryProof.InFlightProof signed;
+        try { signed=inFlight.read(request); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var exact=MarketingRecoveryInventoryProof.verifyInFlightResponse(request,signed,sourceKeyId,sourceKey,clock.instant());
+        // 旧受限 lineage 只在原授权服务内部验真实营销原回执；新外形不增加任何原请求字段。
+        var legacy=observeAgentCaseSource(outgoing,ref,department,privateLegacy,initial);
+        var composite=inspectUnifiedEnumeratedBusinessSources(outgoing,ref,department,authId,auth,listing,customer,null,review);
+        if (!initial.equals(inspectReadableCaseSources(outgoing,ref,department)) || !current.equals(finalizeScope(outgoing,ref))
+                || !current.equals(legacy.scope())) throw conflict();
+        MarketingRecoveryInventoryProof.verifyInFlightResponse(request,signed,sourceKeyId,sourceKey,clock.instant());
+        var oldProof=MarketingRecoveryInventoryProof.verifyResponse(legacy.request(),legacy.response(),sourceKeyId,sourceKey,clock.instant());
+        var reconcile=matchOriginalInFlight(originalRequest,exact,oldProof,legacy);
+        var rows=new ArrayList<>(composite.sources());
+        rows.removeIf(row->"AGENT_RECOVERY".equals(row.source()) || "AGENT_ORIGINAL_IN_FLIGHT".equals(row.source()));
+        // 避免既有部分旧行和已确证全枚举的同工作显示两次；其它 Agent 活动仍未证。
+        rows.add(reconcile.complete()?new MarketingHandoffReceiptAudit.SourceItems("AGENT_RECOVERY",
+                MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,List.of(),List.of()):legacy.row());
+        rows.add(reconcile.row());
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(rows));
+    }
+
+    private EnumeratedFlight matchOriginalInFlight(MarketingRecoveryInventoryProof.Request request,
+            MarketingRecoveryInventoryProof.InFlightProof signed,MarketingRecoveryInventoryProof.Response old,
+            AgentBoardObservation legacy) {
+        if (signed.coverage()==MarketingRecoveryInventoryProof.ReviewCoverage.UNPROVEN) return unprovenInFlight();
+        var byJoin=new java.util.HashMap<String,LegacyFlight>();
+        var byOriginal=legacy.observed().recovery().certifiedOriginalCommands().stream().collect(
+                java.util.stream.Collectors.toUnmodifiableMap(item->List.of(item.originalRun(),item.originalRequest()),item->item));
+        for (var row:old.candidates()) {
+            var origin=row.origin();
+            var pending=byOriginal.get(List.of(origin.run(),origin.request()));
+            var join=MarketingRecoveryInventoryProof.inFlightJoin(request,row,null);
+            if (pending==null || byJoin.putIfAbsent(join,new LegacyFlight(MarketingRecoveryInventoryProof.InFlightAction.SAVE,pending))!=null)
+                return unprovenInFlight();
+        }
+        for (var row:old.returns()) {
+            var origin=row.origin();
+            var pending=byOriginal.get(List.of(origin.run(),origin.request()));
+            var action=row.completion()==null?MarketingRecoveryInventoryProof.InFlightAction.RETURN
+                    :row.price()==null?MarketingRecoveryInventoryProof.InFlightAction.APPROVE:MarketingRecoveryInventoryProof.InFlightAction.KEEP_PRICE;
+            var join=MarketingRecoveryInventoryProof.inFlightJoin(request,null,row);
+            if (pending==null || byJoin.putIfAbsent(join,new LegacyFlight(action,pending))!=null) return unprovenInFlight();
+        }
+        if (old.notClassifiable()>0 || byJoin.size()!=signed.items().size()) return unprovenInFlight();
+        var items=new ArrayList<MarketingHandoffReceiptAudit.SourceItem>();
+        for (var row:signed.items()) {
+            var prior=byJoin.remove(row.challengeJoin());
+            if (prior==null || prior.action()!=row.action()) return unprovenInFlight();
+            var state=prior.pending().state();
+            if (state!=State.SAVED_AWAITING_AGENT && state!=State.RETURNED_AWAITING_AGENT && state!=State.APPROVED_AWAITING_AGENT)
+                return unprovenInFlight();
+            // 只有同原保存、续办、受管回执及已出现在本案清单的当前稿版才合并；人工决定从不并入同稿。
+            if (row.action()==MarketingRecoveryInventoryProof.InFlightAction.SAVE && legacy.represented().contains(prior.pending())) continue;
+            items.add(new MarketingHandoffReceiptAudit.SourceItem(row.opaqueRef(),row.versionDigest(),false));
+        }
+        if (!byJoin.isEmpty()) return unprovenInFlight();
+        var coverage=signed.coverage()==MarketingRecoveryInventoryProof.ReviewCoverage.PROVEN_EMPTY
+                ?MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY:MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS;
+        return new EnumeratedFlight(true,new MarketingHandoffReceiptAudit.SourceItems("AGENT_ORIGINAL_IN_FLIGHT",coverage,
+                List.copyOf(items),items.stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList()));
+    }
+
+    private static EnumeratedFlight unprovenInFlight() {
+        return new EnumeratedFlight(false,new MarketingHandoffReceiptAudit.SourceItems("AGENT_ORIGINAL_IN_FLIGHT",
+                MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,List.of(),List.of()));
+    }
+
+    private record LegacyFlight(MarketingRecoveryInventoryProof.InFlightAction action,Pending pending) { }
+    private record EnumeratedFlight(boolean complete,MarketingHandoffReceiptAudit.SourceItems row) { }
+
+    @FunctionalInterface interface AgentInFlightSource {
+        MarketingRecoveryInventoryProof.InFlightProof read(RequestProof request);
+    }
+
     @FunctionalInterface interface AgentLiveReviewSource {
         MarketingRecoveryInventoryProof.ReviewInventoryProof read(RequestProof request);
     }
@@ -1416,11 +1509,11 @@ final class MarketingHandoffRecoveryInventory {
         // 活动占用、旧无原属和未分类仍未证；媒体和两个业务域的已有发现不受影响。
         return new AgentBoardObservation(current,request,response,new MarketingHandoffReceiptAudit.SourceItems(
                 "AGENT_RECOVERY",MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,
-                items,items.stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList()));
+                items,items.stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList()),observed,represented);
     }
 
     private record AgentBoardObservation(Scoped scope,RequestProof request,ResponseProof response,
-            MarketingHandoffReceiptAudit.SourceItems row) { }
+            MarketingHandoffReceiptAudit.SourceItems row,Observed observed,java.util.Set<Pending> represented) { }
 
     @FunctionalInterface interface AgentBoardSource { ResponseProof read(RequestProof request); }
 

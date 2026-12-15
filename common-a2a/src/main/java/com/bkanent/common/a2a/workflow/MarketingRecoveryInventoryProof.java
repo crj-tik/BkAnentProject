@@ -101,6 +101,109 @@ public final class MarketingRecoveryInventoryProof {
         return ascii(wire.toString());
     }
 
+    private static final String FLIGHT_REQUEST="bkanent:marketing-to-agent:handoff-original-inflight-enum:v1";
+    private static final String FLIGHT_RESPONSE="bkanent:agent-to-marketing:handoff-original-inflight-enum:v1";
+    private static final String FLIGHT_REF="bkanent:agent:handoff-original-inflight-ref:v1";
+    private static final String FLIGHT_VERSION="bkanent:agent:handoff-original-inflight-version:v1";
+
+    public enum InFlightAction { SAVE, RETURN, APPROVE, KEEP_PRICE }
+    public record InFlightItem(InFlightAction action,String opaqueRef,String versionDigest,String challengeJoin) {
+        public InFlightItem {
+            check(action!=null && digestText(opaqueRef) && digestText(versionDigest) && digestText(challengeJoin));
+        }
+    }
+
+    public record InFlightProof(String requestHash,long observedAt,ReviewCoverage coverage,List<InFlightItem> items,
+            String keyId,String signature) {
+        public InFlightProof { items=List.copyOf(items); }
+    }
+
+    public static RequestProof inFlightRequest(Request request,String keyId,PrivateKey key) {
+        return new RequestProof(request,keyId,sign(FLIGHT_REQUEST,requestBytes(request,keyId),key));
+    }
+
+    public static Request verifyInFlightRequest(RequestProof proof,String keyId,PublicKey key,Instant now) {
+        check(proof!=null && Objects.equals(keyId,proof.keyId()));
+        verify(FLIGHT_REQUEST,requestBytes(proof.request(),proof.keyId()),proof.signature(),key);
+        live(proof.request(),now);
+        return proof.request();
+    }
+
+    public static InFlightItem inFlightItem(Request original,MarketingSaveLineage.AgentCommand save,
+            MarketingReturnLineage.Pending decision,String admissionHash,PrivateKey key) {
+        check((save==null)!=(decision==null) && digestText(admissionHash));
+        var origin=save!=null?save.origin():decision.origin();
+        var scope=original.scope();
+        var action=inFlightAction(save,decision);
+        var work=frame(scope.assignment().toString(),Long.toString(scope.company()),Long.toString(scope.department()),
+                origin.actor(),origin.run(),origin.request(),action.name());
+        var material=inFlightMaterial(save,decision);
+        // 归属、版和命令只在签名源本地；一次性关联摘要不能跨案用于查原请求。
+        String opaque=AuthzCanonicalHash.bodyHash(ascii(sign(FLIGHT_REF,work.getBytes(StandardCharsets.UTF_8),key)));
+        String version=AuthzCanonicalHash.bodyHash(ascii(sign(FLIGHT_VERSION,frame(work,admissionHash,material)
+                .getBytes(StandardCharsets.UTF_8),key)));
+        return new InFlightItem(action,opaque,version,inFlightJoin(original,save,decision));
+    }
+
+    public static String inFlightJoin(Request original,MarketingSaveLineage.AgentCommand save,MarketingReturnLineage.Pending decision) {
+        check((save==null)!=(decision==null));
+        return AuthzCanonicalHash.bodyHash(frame("agent-recovery-join-v1",original.nonce().toString(),
+                original.scope().cutDigest(),inFlightMaterial(save,decision)).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static InFlightAction inFlightAction(MarketingSaveLineage.AgentCommand save,MarketingReturnLineage.Pending decision) {
+        if (save!=null) return InFlightAction.SAVE;
+        if (decision.completion()==null) return InFlightAction.RETURN;
+        return decision.price()==null?InFlightAction.APPROVE:InFlightAction.KEEP_PRICE;
+    }
+
+    private static String inFlightMaterial(MarketingSaveLineage.AgentCommand save,MarketingReturnLineage.Pending decision) {
+        var origin=save!=null?save.origin():decision.origin();
+        var head=frame(inFlightAction(save,decision).name(),origin.actor(),Long.toString(origin.company()),
+                Long.toString(origin.department()),origin.run(),origin.request(),origin.rootMessage());
+        if (save!=null) return frame(head,save.continuation()==null?"WAITING_CONTINUATION":save.continuation());
+        var continuation=decision.completion();
+        var price=decision.price();
+        var old=frame(head,decision.decision(),decision.waitMessage(),decision.approval(),decision.requestHash(),
+                decision.content(),Long.toString(decision.revision()),decision.contentHash());
+        if (continuation==null) return old;
+        var completed=frame(old,continuation.message(),continuation.waitMessage(),continuation.dependency(),continuation.observation(),continuation.hash());
+        return price==null?completed:frame(completed,price.originalApproval(),price.noticeHash());
+    }
+
+    public static InFlightProof inFlightResponse(RequestProof original,ReviewCoverage coverage,List<InFlightItem> rows,
+            Instant observed,String keyId,PrivateKey key) {
+        live(original.request(),observed);
+        var reply=new InFlightProof(requestHash(original),observed.getEpochSecond(),coverage,rows,keyId,null);
+        return new InFlightProof(reply.requestHash(),reply.observedAt(),coverage,rows,keyId,sign(FLIGHT_RESPONSE,inFlightBytes(reply),key));
+    }
+
+    public static InFlightProof verifyInFlightResponse(RequestProof original,InFlightProof proof,String keyId,PublicKey key,Instant now) {
+        check(proof!=null && Objects.equals(keyId,proof.keyId()));
+        live(original.request(),now);
+        verify(FLIGHT_RESPONSE,inFlightBytes(proof),proof.signature(),key);
+        check(requestHash(original).equals(proof.requestHash()) && proof.observedAt()>=original.request().issuedAt()
+                && proof.observedAt()<=now.getEpochSecond() && proof.observedAt()<original.request().expiresAt());
+        return proof;
+    }
+
+    private static byte[] inFlightBytes(InFlightProof proof) {
+        check(proof.coverage()!=null && proof.items().size()<=LIMIT
+                && (proof.coverage()==ReviewCoverage.EXACT_ITEMS)==!proof.items().isEmpty());
+        var wire=new StringBuilder(frame(proof.keyId(),proof.requestHash(),Long.toString(proof.observedAt()),proof.coverage().name(),
+                Integer.toString(proof.items().size())));
+        var joins=new java.util.HashSet<String>();
+        String last="";
+        for (var row:proof.items()) {
+            check(last.compareTo(row.opaqueRef())<0 && joins.add(row.challengeJoin()));
+            last=row.opaqueRef();
+            wire.append(frame(row.action().name(),row.opaqueRef(),row.versionDigest(),row.challengeJoin()));
+        }
+        return ascii(wire.toString());
+    }
+
+    private static boolean digestText(String value) { return value!=null && value.matches("[a-f0-9]{64}"); }
+
     private MarketingRecoveryInventoryProof() { }
 
     public static RequestProof request(Request request, String keyId, PrivateKey key) {

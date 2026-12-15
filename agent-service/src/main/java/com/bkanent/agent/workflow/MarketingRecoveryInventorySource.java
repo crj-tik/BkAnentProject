@@ -85,6 +85,27 @@ final class MarketingRecoveryInventorySource {
         }
     }
 
+    MarketingRecoveryInventoryProof.InFlightProof observeOriginalInFlight(RequestProof proof) {
+        var original=MarketingRecoveryInventoryProof.verifyInFlightRequest(proof,marketingKeyId,marketingKey,clock.instant());
+        var scope=original.scope();
+        try {
+            return Objects.requireNonNull(reads.execute(tx->{
+                var now=clock.instant();
+                var sample=store.inspectOriginalInFlight(Long.toString(scope.outgoing()),scope.company(),scope.department(),
+                        now.toEpochMilli(),MarketingRecoveryInventoryProof.LIMIT);
+                var rows=sample.items().stream().map(item->MarketingRecoveryInventoryProof.inFlightItem(original,item.save(),
+                        item.decision(),item.admissionHash(),sourceKey))
+                        .sorted(java.util.Comparator.comparing(MarketingRecoveryInventoryProof.InFlightItem::opaqueRef)).toList();
+                MarketingRecoveryInventoryProof.verifyInFlightRequest(proof,marketingKeyId,marketingKey,clock.instant());
+                var coverage=!sample.complete()?MarketingRecoveryInventoryProof.ReviewCoverage.UNPROVEN
+                        :rows.isEmpty()?MarketingRecoveryInventoryProof.ReviewCoverage.PROVEN_EMPTY:MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS;
+                return MarketingRecoveryInventoryProof.inFlightResponse(proof,coverage,rows,now,sourceKeyId,sourceKey);
+            }));
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
     ResponseProof observe(RequestProof proof) {
         var scope = MarketingRecoveryInventoryProof.verifyRequest(proof, marketingKeyId, marketingKey, clock.instant()).scope();
         var actor = Long.toString(scope.outgoing());

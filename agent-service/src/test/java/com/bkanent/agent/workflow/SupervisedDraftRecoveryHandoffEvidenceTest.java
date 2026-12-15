@@ -313,6 +313,54 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
             assertThat(boardObservation.response().candidates()).hasSize(2);
             assertThat(boardObservation.response().notClassifiable()).isOne();
             writeBridge(dir.resolve("recovery-board-response.json"),json.writeValueAsString(boardObservation));
+            if ("1".equals(System.getenv("BK_FULL_AGENT_INFLIGHT_ENUM"))) {
+                for (var phase:List.of("unknown","no-receipt","exact","receipt-drift","lease","empty")) {
+                    var scoped=json.readValue(awaitFile(dir.resolve("inflight-"+phase+".request")).toFile(),
+                            MarketingRecoveryInventoryProof.RequestProof.class);
+                    if (phase.equals("no-receipt")) jdbc.update("""
+                            UPDATE agent_supervised_draft_workflow SET active_request_id=NULL
+                            WHERE run_id IN ('handoff-legacy','handoff-scope-review')
+                            """);
+                    if (phase.equals("exact")) jdbc.update("""
+                            UPDATE agent_supervised_draft_workflow SET active_request_id=NULL WHERE run_id='handoff-save-no-result'
+                            """);
+                    if (phase.equals("lease")) jdbc.update("""
+                            UPDATE agent_supervised_draft_workflow SET lease_token=?,lease_until_ms=? WHERE run_id='handoff-save-bridge'
+                            """,java.util.UUID.randomUUID().toString(),System.currentTimeMillis()+60000);
+                    if (phase.equals("empty")) jdbc.update("""
+                            UPDATE agent_supervised_draft_workflow SET lease_token=NULL,lease_until_ms=0,active_request_id=NULL
+                            WHERE run_id IN ('handoff-save-bridge','handoff-approve-bridge','handoff-keep-bridge','handoff-return-bridge')
+                            """);
+                    var isolated=source.observeOriginalInFlight(scoped);
+                    assertThat(isolated.coverage()).isEqualTo(switch(phase) {
+                        case "unknown","lease" -> MarketingRecoveryInventoryProof.ReviewCoverage.UNPROVEN;
+                        case "empty" -> MarketingRecoveryInventoryProof.ReviewCoverage.PROVEN_EMPTY;
+                        default -> MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS;
+                    });
+                    if (phase.equals("exact")) assertThat(isolated.items()).extracting(MarketingRecoveryInventoryProof.InFlightItem::action)
+                            .containsExactlyInAnyOrder(MarketingRecoveryInventoryProof.InFlightAction.values());
+                    String wire=json.writeValueAsString(isolated);
+                    assertThat(wire).doesNotContain("handoff-save","handoff-return","fixture-session","handoff-approve","handoff-keep");
+                    writeBridge(dir.resolve("inflight-"+phase+".response"),wire);
+                    var exactPrivate=json.readValue(awaitFile(dir.resolve("inflight-"+phase+".legacy-request")).toFile(),
+                            MarketingRecoveryInventoryProof.RequestProof.class);
+                    writeBridge(dir.resolve("inflight-"+phase+".legacy-response"),json.writeValueAsString(source.observe(exactPrivate)));
+                }
+                // 仅合成夹具恢复原在途形态，供同一份真实MySQL的原有冷对账继续核实全部原事实。
+                jdbc.update("""
+                        UPDATE agent_supervised_draft_workflow SET active_request_id=CASE run_id
+                            WHEN 'handoff-legacy' THEN 'fixture-command-handoff-legacy'
+                            WHEN 'handoff-scope-review' THEN 'fixture-command-handoff-scope-review'
+                            WHEN 'handoff-save-no-result' THEN 'handoff-save-second'
+                            WHEN 'handoff-save-bridge' THEN 'handoff-save-original'
+                            WHEN 'handoff-approve-bridge' THEN 'handoff-approve-original'
+                            WHEN 'handoff-keep-bridge' THEN 'handoff-keep-original'
+                            WHEN 'handoff-return-bridge' THEN 'handoff-return-original' END
+                        WHERE run_id IN ('handoff-legacy','handoff-scope-review','handoff-save-no-result','handoff-save-bridge',
+                            'handoff-approve-bridge','handoff-keep-bridge','handoff-return-bridge')
+                        """);
+                System.out.println("HANDOFF_AGENT_INFLIGHT_COMPLETE_SOURCE_EXACT_ANONYMOUS_OK");
+            }
             assertThat(count(jdbc, "agent_supervised_draft_command")).isEqualTo(15);
             assertThat(count(jdbc, "agent_supervised_draft_exchange")).isEqualTo(21);
             System.out.println("HANDOFF_AGENT_ORIGINAL_SCOPE_RECOVERY_INVENTORY_OK");
