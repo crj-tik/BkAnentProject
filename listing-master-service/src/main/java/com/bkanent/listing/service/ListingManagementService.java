@@ -121,4 +121,9 @@ public interface ListingManagementService {
      * 输出前复核当前状态，非在售或不可读返回 null，不泄露受限详情。
      */
     ListingBuyerViewResponse getBuyerDetail(Long listingId);
+
+    TemporaryActualViewingSource temporaryActualViewingSource(long listingId);
+
+    record TemporaryActualViewingSource(String listingId, String listingVersion) {}
+
 }

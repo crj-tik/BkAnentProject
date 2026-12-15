@@ -136,6 +136,13 @@ public class ListingController {
                         minAskingPriceYuan, maxAskingPriceYuan, cursor, limit))));
     }
 
+    @GetMapping("/{listingId}/temporary-actual-viewing-source/v1")
+    public ResponseEntity<ApiResponse<ListingManagementService.TemporaryActualViewingSource>> temporaryActualViewingSource(
+            @PathVariable(name = "listingId") long listingId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(listingManagementService.temporaryActualViewingSource(listingId)));
+    }
+
     @GetMapping("/buyer/{id}")
     public ResponseEntity<ApiResponse<ListingBuyerViewResponse>> getBuyerDetail(@PathVariable(name = "id") Long id) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(listingManagementService.getBuyerDetail(id)));

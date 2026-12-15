@@ -1,7 +1,11 @@
 package com.bkanent.listing.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.rag.ListingActualViewingCheckRequest;
+import com.bkanent.common.rag.ListingAppointmentHistoryRequest;
 import com.bkanent.common.model.KnowledgeDocument;
 import com.bkanent.common.model.ListingDTO;
 import com.bkanent.common.model.ListingKeywordSearchRequest;
@@ -717,6 +721,32 @@ public class ListingManagementServiceImpl implements ListingManagementService {
             return null;
         }
         return toBuyerView(entity);
+    }
+
+    @Override
+    public TemporaryActualViewingSource temporaryActualViewingSource(long listingId) {
+        requireTemporaryActualViewingOperations();
+        if (listingId <= 0) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        var row = listingDomainService.getById(listingId);
+        // 与临客直查 RPC 共用在售主表和经办判定。签约已审的在售事实仍可能用于历史实看，
+        // 不能用公开买方检索作为来源，也不据版本给出可写结论。
+        if (row == null || !Integer.valueOf(0).equals(row.getDeleted())
+                || !ListingStatusEnum.ON_SALE.name().equals(row.getStatus())) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        AuthzRequestScope.requireUserOrLegacyBrokerOwnership(row.getOwnerUserId(), row.getBrokerId(),
+                "listing.read", "listing.read.all");
+        requireTemporaryActualViewingOperations();
+        if (row.getVersion() == null || row.getVersion() < 0) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        return new TemporaryActualViewingSource(Long.toString(listingId), Long.toString(row.getVersion()));
+    }
+
+    private static void requireTemporaryActualViewingOperations() {
+        AuthzRequestScope.requireOperation(ListingActualViewingCheckRequest.CUSTOMER_OPERATION);
+        AuthzRequestScope.requireOperation(ListingAppointmentHistoryRequest.TEMPORARY_READ);
+        AuthzRequestScope.requireBrokerIdentity();
     }
 
     @Override

@@ -2720,6 +2720,39 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     @Test
+    void temporaryViewingVersionDiscoveryUsesExactExistingListingScopeWithoutExposingPrivateDetail() throws Exception {
+        var grants = List.of(VIEWING_WRITE, "customer.temporary-buyer.read.own", "listing.read");
+        String path = "/listings/11/temporary-actual-viewing-source/v1";
+        // 老的 BROKER 值不能盖过新行的明确属人；才有独立广读能力者允许点查。
+        jdbc.update("UPDATE listing_info SET owner_user_id=123,broker_id=41,version=9007199254740993 WHERE id=11");
+        var result = accepted(registrationMvc.perform(signedAs(new byte[0], grants, Map.of("BROKER", 41L), path,
+                false, "123", HttpMethod.GET)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals(json.readTree("{\"listingId\":\"11\",\"listingVersion\":\"9007199254740993\"}"), result);
+        registrationMvc.perform(signedAs(new byte[0], grants, Map.of("BROKER", 41L), path, false, "124", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        registrationMvc.perform(signedAs(new byte[0], List.of(VIEWING_WRITE, "listing.read"), Map.of("BROKER", 41L),
+                path, false, "123", HttpMethod.GET)).andExpect(status().isForbidden());
+        registrationMvc.perform(signedAs(new byte[0], List.of("customer.temporary-buyer.read.own", "listing.read"),
+                Map.of("BROKER", 41L), path, false, "123", HttpMethod.GET)).andExpect(status().isForbidden());
+        registrationMvc.perform(signedAs(new byte[0], List.of(VIEWING_WRITE, "customer.temporary-buyer.read.own",
+                "listing.read.all"), Map.of("BROKER", 42L), path, false, "124", HttpMethod.GET)).andExpect(status().isOk());
+
+        jdbc.update("UPDATE listing_info SET owner_user_id=NULL,version=17 WHERE id=11");
+        var legacy = accepted(registrationMvc.perform(signedAs(new byte[0], grants, Map.of("BROKER", 41L), path,
+                false, "124", HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals("17", legacy.path("listingVersion").asText());
+        jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=11");
+        registrationMvc.perform(signedAs(new byte[0], grants, Map.of("BROKER", 41L), path, false, "124", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        jdbc.update("UPDATE listing_info SET status='ON_SALE',deleted=1 WHERE id=11");
+        registrationMvc.perform(signedAs(new byte[0], grants, Map.of("BROKER", 41L), path, false, "124", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        assertEquals(17L, jdbc.queryForObject("SELECT version FROM listing_info WHERE id=11", Long.class));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+    }
+
+    @Test
     void bothActualViewingSourcesUseBeijingMidnightAndOnlyTheAuthoritativeApproval() throws Exception {
         var original = submit("formal-viewing-signing-boundary", 9);
         confirmSigning(original, "formal-viewing-signing-boundary-decision");
