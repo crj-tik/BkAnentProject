@@ -149,6 +149,13 @@ SQL
                 WHERE r.signing_id='sign-correct'"
             expected_return="$(sale_mysql_root bk_listing -e "$returned_sql")"
             [[ "$expected_return" == sign-correct\|*\|CORRECTION_REQUIRED\|2\|sign-return\|* ]]
+            returned_transfer_sql="SELECT CONCAT_WS('|',r.return_id,s.submission_id,s.approval_id,s.hold_id,s.evidence_revision,
+                            HEX(s.content_digest),HEX(r.request_hash))
+                       FROM listing_transfer_return r JOIN listing_transfer_submission s ON s.submission_id=r.submission_id
+                       WHERE r.return_id='transfer-return'"
+            expected_transfer="$(sale_mysql_root bk_listing -e "$returned_transfer_sql")"
+            [[ "$expected_transfer" == transfer-return\|transfer-material\|* ]]
+            transfer_count="$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')"
             expected_draft="$(sale_mysql_root bk_listing -e "$local_sql")"
             [[ "$expected_draft" == draft-open\|5\|* ]]
             approvals="$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')"
@@ -169,6 +176,8 @@ SQL
                 mv "$BK_HANDOFF_REAL_CASE_BRIDGE/.marketing-probe-db" "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-probe-db"
             fi
             probe BRIDGE
+            [[ "$(sale_mysql_root bk_listing -e "$returned_transfer_sql")" == "$expected_transfer" ]]
+            [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')" == "$transfer_count" ]]
             [[ "$(sale_mysql_root bk_listing -e "$returned_sql")" == "$expected_return" ]]
             [[ "$(sale_mysql_root bk_listing -e "$local_sql")" == "$expected_draft" ]]
             [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == "$approvals" ]]

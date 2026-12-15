@@ -8,7 +8,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
-/** 同案五类共截点中的明确签约来源，只能证明脱敏来源，不能授权签收。 */
+/** 同案五类共截点中的明确签约或过户来源，只能证明脱敏来源，不能授权签收。 */
 public final class ListingDraftItemsEvidence {
     private static final String READ="bkanent:marketing:handoff-listing-unsubmitted-drafts-selected:v1";
     private static final String PROOF="bkanent:listing:handoff-listing-unsubmitted-drafts-partial:v1";
@@ -18,6 +18,10 @@ public final class ListingDraftItemsEvidence {
     private static final String RETURNED_READ="bkanent:marketing:handoff-listing-returned-signing-selected:v1";
     private static final String RETURNED_PROOF="bkanent:listing:handoff-listing-returned-signing-partial:v1";
     private static final String RETURNED_OPAQUE="bkanent:listing:handoff-listing-returned-signing-opaque:v1";
+    public static final String RETURNED_TRANSFER_KIND="LISTING_RETURNED_TRANSFER";
+    private static final String RETURNED_TRANSFER_READ="bkanent:marketing:handoff-listing-returned-transfer-selected:v1";
+    private static final String RETURNED_TRANSFER_PROOF="bkanent:listing:handoff-listing-returned-transfer-partial:v1";
+    private static final String RETURNED_TRANSFER_OPAQUE="bkanent:listing:handoff-listing-returned-transfer-opaque:v1";
     private ListingDraftItemsEvidence() { }
 
     public record Item(String opaqueRef,String versionDigest) {
@@ -43,6 +47,10 @@ public final class ListingDraftItemsEvidence {
         return issueRequest(permit,cutDigest,keyId,signer,RETURNED_KIND,RETURNED_READ);
     }
 
+    public static Request returnedTransferRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,String cutDigest,String keyId,PrivateKey signer) {
+        return issueRequest(permit,cutDigest,keyId,signer,RETURNED_TRANSFER_KIND,RETURNED_TRANSFER_READ);
+    }
+
     private static Request issueRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,String cutDigest,String keyId,
             PrivateKey signer,String kind,String domain) {
         AuthzContract.hash(cutDigest);
@@ -58,6 +66,10 @@ public final class ListingDraftItemsEvidence {
         checkRequest(permit,request,id,key,RETURNED_KIND,RETURNED_READ);
     }
 
+    public static void verifyReturnedTransferRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,Request request,String id,PublicKey key) {
+        checkRequest(permit,request,id,key,RETURNED_TRANSFER_KIND,RETURNED_TRANSFER_READ);
+    }
+
     private static void checkRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,Request request,String id,PublicKey key,
             String kind,String domain) {
         if (request==null || request.nonce()==null || !kind.equals(request.kind()) || id==null || !id.equals(request.keyId())
@@ -71,6 +83,10 @@ public final class ListingDraftItemsEvidence {
 
     public static Proof returnedProof(Request request,List<Item> items,String keyId,PrivateKey signer) {
         return issueProof(request,items,keyId,signer,RETURNED_KIND,RETURNED_PROOF);
+    }
+
+    public static Proof returnedTransferProof(Request request,List<Item> items,String keyId,PrivateKey signer) {
+        return issueProof(request,items,keyId,signer,RETURNED_TRANSFER_KIND,RETURNED_TRANSFER_PROOF);
     }
 
     private static Proof issueProof(Request request,List<Item> items,String keyId,PrivateKey signer,String kind,String domain) {
@@ -93,6 +109,13 @@ public final class ListingDraftItemsEvidence {
                 RETURNED_KIND,RETURNED_READ,RETURNED_PROOF);
     }
 
+    public static Proof verifyReturnedTransferProof(HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,Request request,Proof proof,String authId,PublicKey auth,
+            String marketingId,PublicKey marketing,String listingId,PublicKey listing,Instant now) {
+        return checkProof(department,permit,five,request,proof,authId,auth,marketingId,marketing,listingId,listing,now,
+                RETURNED_TRANSFER_KIND,RETURNED_TRANSFER_READ,RETURNED_TRANSFER_PROOF);
+    }
+
     private static Proof checkProof(HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
             HandoffFinalizeCaseEvidence.ListingFiveProof five,Request request,Proof proof,String authId,PublicKey auth,
             String marketingId,PublicKey marketing,String listingId,PublicKey listing,Instant now,String kind,String read,String evidence) {
@@ -112,6 +135,10 @@ public final class ListingDraftItemsEvidence {
 
     public static String returnedOpaque(HandoffFinalizeCaseEvidence.DepartmentProof department,String returnId,String keyId,PrivateKey signer) {
         return opaqueFor(department,returnId,keyId,signer,RETURNED_OPAQUE);
+    }
+
+    public static String returnedTransferOpaque(HandoffFinalizeCaseEvidence.DepartmentProof department,String returnId,String keyId,PrivateKey signer) {
+        return opaqueFor(department,returnId,keyId,signer,RETURNED_TRANSFER_OPAQUE);
     }
 
     private static String opaqueFor(HandoffFinalizeCaseEvidence.DepartmentProof department,String original,String keyId,

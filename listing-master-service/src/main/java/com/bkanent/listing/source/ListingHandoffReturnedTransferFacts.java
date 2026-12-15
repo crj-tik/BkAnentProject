@@ -24,7 +24,7 @@ final class ListingHandoffReturnedTransferFacts {
         if (scope == null || !scope.valid()) return incomplete();
         // 先按原经办枚举现退回，不按可信来源、店或版本提前过滤未知候选。
         var rows = jdbc.query("""
-                SELECT r.return_id,s.submission_id,s.listing_id,s.signing_id,s.evidence_revision,s.signing_revision,
+                SELECT r.return_id,s.submission_id,s.listing_id,s.signing_id,s.evidence_revision,s.signing_revision,s.approval_id,s.hold_id,
                        s.broker_id,s.content_digest,reg.registered_company_id,r.request_hash AS return_hash,
                        f.submission_id AS first_id,f.company_id AS first_company,f.business_date AS first_date,
                        f.attributed_store_org_id AS first_org,f.attributed_store_business_id AS first_store,
@@ -117,7 +117,8 @@ final class ListingHandoffReturnedTransferFacts {
                 && (!correction || Objects.equals(row.getString("returned_material_digest"), hex(row.getBytes("prior_digest"))));
         return new Candidate(row.getLong("broker_id"), exact, origin, new Item(row.getString("return_id"),
                 row.getString("submission_id"), row.getLong("listing_id"), row.getString("signing_id"),
-                row.getLong("signing_revision"), row.getLong("evidence_revision"), row.getObject(prefix + "_date", LocalDate.class),material,hex(row.getBytes("return_hash"))));
+                row.getLong("signing_revision"), row.getLong("evidence_revision"), row.getObject(prefix + "_date", LocalDate.class),material,hex(row.getBytes("return_hash")),row.getString("approval_id"),
+                row.getString("hold_id"),origin==null?0:origin.mapping(),correction));
     }
 
     private static String hex(byte[] digest) {
@@ -128,7 +129,8 @@ final class ListingHandoffReturnedTransferFacts {
 
     record Snapshot(boolean blocked, List<Item> items) { }
     record Item(String returnId, String submissionId, long listingId, String signingId, long signingRevision,
-                long evidenceRevision, LocalDate businessDate,String materialDigest,String returnDigest) { }
+                long evidenceRevision, LocalDate businessDate,String materialDigest,String returnDigest,
+                String approvalId,String holdId,long attributedMappingVersion,boolean correction) { }
 
     private record Origin(long company, long organization, long store,long mapping) { }
     private record Candidate(long broker, boolean exact, Origin origin, Item item) { }
