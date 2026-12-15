@@ -321,6 +321,49 @@ final class MarketingHandoffRecoveryInventory {
                 attempt,permit.expiresAt());
     }
 
+    SupplementalReceiptAuthority authorizeListingPendingSupplementReceipt(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest selected,
+            HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof original,String authId,PublicKey auth,
+            String listingId,PublicKey listing,ListingPendingItemReader source,SupplementalGrantCheck live,UUID attempt) {
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        if (attempt==null || source==null || live==null || auth==null || listing==null || auth.equals(listing)
+                || auth.equals(marketingKey) || listing.equals(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var prior=HandoffFinalizeCaseEvidence.verifyListingPendingSigningItemProof(department,permit,selected,original,
+                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        var fresh=selectPendingSigningEvidence(outgoing,ref,department,permit,five,selected.selection(),authId,auth,listingId,listing);
+        // 针对本次收讫挑战另取原生单项证；旧签名、预览或客户端选择都不能作为写入授权。
+        final HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof proof;
+        final HandoffFinalizeCaseEvidence.LiveCheck check;
+        try {
+            proof=source.read(fresh);
+            var mark=recheckDepartedListingFiveRead(outgoing,ref,department,permit,attempt,authId,auth);
+            check=live.confirm(attempt,mark);
+        } catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var current=HandoffFinalizeCaseEvidence.verifyListingPendingSigningItemProof(department,permit,fresh,proof,
+                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        if (!prior.opaqueRef().equals(current.opaqueRef()) || !prior.versionDigest().equals(current.versionDigest())) throw conflict();
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyListingFiveLiveAuth(permit,attempt,check,clock.instant(),authId,auth);
+        var item=new SupplementalItem(MarketingHandoffSupplementalReceipt.LISTING_PENDING_KIND,current.opaqueRef(),current.versionDigest());
+        return new SupplementalReceiptAuthority(department.scope(),listingPendingSupplementVersion(department.scope(),item),
+                item,attempt,permit.expiresAt());
+    }
+
+    static String listingPendingSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,SupplementalItem item) {
+        // 案卷版与本项版参与幂等；短票或活性挑战更新不改变同版原回执。
+        return AuthzCanonicalHash.bodyHash(("HANDOFF_LISTING_PENDING_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
+                +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()
+                +"\n"+item.opaqueRef()+"\n"+item.versionDigest()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    @FunctionalInterface interface ListingPendingItemReader {
+        HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof read(HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest request);
+    }
+
     /** 内部一次性能力不能由客户端的预览字段构造，且不携带 Customer 原咨询号。 */
     static final class SupplementalReceiptAuthority {
         final HandoffFinalizeCaseEvidence.Case scope;

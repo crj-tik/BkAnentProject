@@ -25,6 +25,19 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** 独立补充清单的收讫，不注册入口、不写旧档、不改变工作处理人或范围。 */
 final class MarketingHandoffSupplementalReceipt {
     static final String PATH="/internal/marketing/handoff/customer-supplement-receipt/v1";
+    static final String LISTING_PENDING_PATH="/internal/marketing/handoff/listing-pending-signing-supplement-receipt/v1";
+    static final String LISTING_PENDING_KIND="LISTING_PENDING_SIGNING";
+    private enum Lane {
+        CUSTOMER(PATH,"CUSTOMER_OPEN_INQUIRY","customer-supplement-receipt-v1","marketing_handoff_customer_supplement_receipt"),
+        LISTING_PENDING(LISTING_PENDING_PATH,LISTING_PENDING_KIND,"listing-pending-signing-supplement-receipt-v1",
+                "marketing_handoff_listing_supplement_receipt");
+
+        final String path,kind,domain,table;
+        Lane(String path,String kind,String domain,String table) {
+            this.path=path; this.kind=kind; this.domain=domain; this.table=table;
+        }
+    }
+
     private final JdbcTemplate jdbc;
     private final Clock clock;
     private final TransactionTemplate writes;
@@ -40,7 +53,15 @@ final class MarketingHandoffSupplementalReceipt {
     }
 
     Receipt accept(Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
-        var caller=require(intent,binding,credentialDigest);
+        return accept(Lane.CUSTOMER,intent,binding,credentialDigest,reviewer);
+    }
+
+    Receipt acceptListingPending(Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
+        return accept(Lane.LISTING_PENDING,intent,binding,credentialDigest,reviewer);
+    }
+
+    private Receipt accept(Lane lane,Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
+        var caller=require(lane,intent,binding,credentialDigest);
         if (reviewer==null) throw unavailable();
         try {
             return writes.execute(tx -> {
@@ -50,35 +71,20 @@ final class MarketingHandoffSupplementalReceipt {
                 try { approval=reviewer.recheck(challenge); }
                 catch (AuthzException denied) { throw denied; }
                 catch (RuntimeException failed) { throw unavailable(); }
-                if (!caller.equals(require(intent,binding,credentialDigest))) throw denied();
-                requireIndependentApproval(intent,caller,challenge,approval);
-                var digest=AuthzCanonicalHash.bodyHash(intent.body());
-                var old=jdbc.query("""
-                        SELECT command_digest,receipt_ref,received_at
-                        FROM marketing_handoff_customer_supplement_receipt
-                        WHERE company_id=? AND receiver_id=? AND request_key=? FOR UPDATE
-                        """,(rs,n)->new Recorded(rs.getString(1),new Receipt(UUID.fromString(rs.getString(2)),
-                        rs.getTimestamp(3).toInstant())),caller.company(),caller.actor(),intent.requestKey())
-                        .stream().findFirst().orElse(null);
+                if (!caller.equals(require(lane,intent,binding,credentialDigest))) throw denied();
+                requireIndependentApproval(lane,intent,caller,challenge,approval);
+                var digest=AuthzCanonicalHash.bodyHash(intent.body(lane));
+                var old=loadReceipt(lane,caller,intent.requestKey());
                 Receipt receipt;
                 if (old!=null) {
                     if (!digest.equals(old.commandDigest())) throw conflict();
                     receipt=old.receipt();
                 } else {
                     receipt=new Receipt(UUID.randomUUID(),clock.instant().truncatedTo(ChronoUnit.SECONDS));
-                    jdbc.update("""
-                            INSERT INTO marketing_handoff_customer_supplement_receipt(
-                                company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
-                                duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,
-                                request_key,command_digest,receipt_ref,received_at)
-                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                            """,caller.company(),approval.scope.department(),approval.scope.outgoing(),caller.actor(),approval.scope.reviewer(),
-                            approval.scope.assignment().toString(),approval.scope.assignmentVersion(),approval.scope.dutyVersion(),approval.scope.archiveVersion(),
-                            approval.scope.cutDigest(),intent.supplementVersion(),intent.itemRef(),intent.itemVersion(),
-                            intent.requestKey(),digest,receipt.ref().toString(),Timestamp.from(receipt.receivedAt()));
+                    appendReceipt(lane,intent,caller,approval,digest,receipt);
                 }
-                if (!caller.equals(require(intent,binding,credentialDigest))) throw denied();
-                requireIndependentApproval(intent,caller,challenge,approval);
+                if (!caller.equals(require(lane,intent,binding,credentialDigest))) throw denied();
+                requireIndependentApproval(lane,intent,caller,challenge,approval);
                 return receipt;
             });
         } catch (DuplicateKeyException duplicate) {
@@ -88,11 +94,40 @@ final class MarketingHandoffSupplementalReceipt {
         }
     }
 
-    private void requireIndependentApproval(Intent i,Caller caller,UUID challenge,SupplementalReceiptAuthority authority) {
+    private Recorded loadReceipt(Lane lane,Caller caller,String key) {
+        // 表名与类型只由内部枚举决定，不从收讫人输入读取。
+        var where=lane==Lane.CUSTOMER?"":" AND item_kind=?";
+        Object[] parameters=lane==Lane.CUSTOMER ? new Object[]{caller.company(),caller.actor(),key}
+                : new Object[]{caller.company(),caller.actor(),key,lane.kind};
+        return jdbc.query("""
+                SELECT command_digest,receipt_ref,received_at FROM %s
+                WHERE company_id=? AND receiver_id=? AND request_key=?%s FOR UPDATE
+                """.formatted(lane.table,where),(rs,n)->new Recorded(rs.getString(1),new Receipt(UUID.fromString(rs.getString(2)),
+                rs.getTimestamp(3).toInstant())),parameters).stream().findFirst().orElse(null);
+    }
+
+    private void appendReceipt(Lane lane,Intent intent,Caller caller,SupplementalReceiptAuthority approval,String digest,Receipt receipt) {
+        Object[] fields={caller.company(),approval.scope.department(),approval.scope.outgoing(),caller.actor(),approval.scope.reviewer(),
+                approval.scope.assignment().toString(),approval.scope.assignmentVersion(),approval.scope.dutyVersion(),approval.scope.archiveVersion(),
+                approval.scope.cutDigest(),intent.supplementVersion(),intent.itemRef(),intent.itemVersion(),
+                intent.requestKey(),digest,receipt.ref().toString(),Timestamp.from(receipt.receivedAt())};
+        if (lane!=Lane.CUSTOMER) {
+            fields=java.util.Arrays.copyOf(fields,fields.length+1);
+            fields[fields.length-1]=lane.kind;
+        }
+        jdbc.update("""
+                INSERT INTO %s(company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                    duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,
+                    request_key,command_digest,receipt_ref,received_at%s)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?%s)
+                """.formatted(lane.table,lane==Lane.CUSTOMER?"":",item_kind",lane==Lane.CUSTOMER?"":",?"),fields);
+    }
+
+    private void requireIndependentApproval(Lane lane,Intent i,Caller caller,UUID challenge,SupplementalReceiptAuthority authority) {
         if (authority==null || !challenge.equals(authority.challenge)
                 || clock.instant().getEpochSecond()>=authority.expiresAt) throw denied();
         var a=authority.scope;
-        if (a.company()!=caller.company() || a.department()!=caller.department() || a.receiver()!=caller.actor()
+        if (!lane.kind.equals(authority.item.kind()) || a.company()!=caller.company() || a.department()!=caller.department() || a.receiver()!=caller.actor()
                 || a.reviewer()==caller.actor() || a.reviewer()==a.outgoing() || a.reviewer()==a.assigner()
                 || !authority.version.equals(i.supplementVersion())
                 || !authority.item.opaqueRef().equals(i.itemRef()) || !authority.item.versionDigest().equals(i.itemVersion())) {
@@ -111,18 +146,18 @@ final class MarketingHandoffSupplementalReceipt {
         if (cut.version()!=a.archiveVersion() || !cut.digest().equals(a.cutDigest())) throw conflict();
     }
 
-    private Caller require(Intent intent,RequestBinding binding,String credentialDigest) {
+    private Caller require(Lane lane,Intent intent,RequestBinding binding,String credentialDigest) {
         AuthzRequestScope.requireOperation(MarketingHandoffOperations.ACCEPT_WORK_RECEIPT);
         var scope=AuthzRequestScope.requireCurrent().context();
         var company=AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
         if (intent==null || company==null || company<1
                 || binding==null || !"gateway".equals(binding.callerService()) || !"POST".equals(binding.method())
-                || !PATH.equals(binding.originalPath()) || !PATH.equals(binding.targetPath())
+                || !lane.path.equals(binding.originalPath()) || !lane.path.equals(binding.targetPath())
                 || !"marketing-content-service".equals(binding.audience()) || !binding.audience().equals(scope.audience())
                 || !binding.query().isEmpty() || binding.runId()!=null || binding.sessionId()!=null
                 || scope.runId()!=null || scope.sessionId()!=null || !binding.requestId().equals(scope.requestId())
                 || !binding.nonce().equals(scope.nonce()) || !binding.policyDigest().equals(scope.policyDigest())
-                || !binding.bodyHash().equals(AuthzCanonicalHash.bodyHash(intent.body()))
+                || !binding.bodyHash().equals(AuthzCanonicalHash.bodyHash(intent.body(lane)))
                 || credentialDigest==null || !credentialDigest.matches("[a-f0-9]{64}")
                 || !scope.requestHash().equals(AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest,binding))
                 || clock.instant().getEpochSecond()>=binding.expiresAtEpochSecond()) throw denied();
@@ -139,8 +174,10 @@ final class MarketingHandoffSupplementalReceipt {
             }
         }
         private static boolean hash(String value) { return value!=null && value.matches("[a-f0-9]{64}"); }
-        byte[] body() {
-            return String.join("\n","customer-supplement-receipt-v1",supplementVersion,itemRef,itemVersion,requestKey)
+        byte[] body() { return body(Lane.CUSTOMER); }
+        byte[] listingPendingBody() { return body(Lane.LISTING_PENDING); }
+        private byte[] body(Lane lane) {
+            return String.join("\n",lane.domain,supplementVersion,itemRef,itemVersion,requestKey)
                     .getBytes(StandardCharsets.US_ASCII);
         }
         @Override public String toString() { return "咨询补充事项收讫命令[受限]"; }

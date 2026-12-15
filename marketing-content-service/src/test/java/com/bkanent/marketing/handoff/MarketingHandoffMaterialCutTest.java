@@ -146,7 +146,7 @@ class MarketingHandoffMaterialCutTest {
                     "20261211_marketing_handoff_evidence.sql", "20261212_marketing_private_image_import.sql",
                     "20261212_marketing_handoff_material_cut.sql", "20261212_marketing_handoff_joint_cut.sql",
                     "20261212_marketing_handoff_private_receipt.sql", "20261212_marketing_handoff_work_receipt.sql",
-                    "20261215_marketing_handoff_customer_supplement_receipt.sql",
+                    "20261215_marketing_handoff_customer_supplement_receipt.sql", "20261215_marketing_handoff_listing_supplement_receipt.sql",
                     "20261209_marketing_trade_draft.sql", "20261213_marketing_trade_draft_original_scope.sql",
                     "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql",
                     "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql",
@@ -3001,6 +3001,117 @@ class MarketingHandoffMaterialCutTest {
                     com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.blockerResponse(request,true,clock.instant(),"agent",agent.getPrivate()));
             assertThat(blocked.blockers()).contains(MarketingHandoffRecoveryInventory.CaseBlocker.AGENT_CURRENT_BLOCKER);
             assertThat(count("marketing_handoff_work_receipt")).isZero();
+        }
+    }
+
+    @Test
+    void listingPendingSigningReceiptIsTypedFreshAndOwnOnly() throws Exception {
+        var clock=Clock.systemUTC();
+        var now=clock.instant();
+        var ledger=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        ledger.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"listing-receipt-assign",now.minusSeconds(3),now.plusSeconds(120));
+        ledger.recordCanonical(DUTY,0,ON_DUTY,ADMIN,"listing-receipt-duty",now.minusSeconds(3),now.plusSeconds(120));
+        var archive=new MarketingHandoffJointArchive(jdbc,clock);
+        MarketingHandoffJointArchive.Ref ref;
+        try (var scope=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { ref=archive.capture(OWNER).ref(); }
+        var cut=jdbc.queryForObject("SELECT item_hash FROM marketing_handoff_joint_cut",String.class);
+        var generator=KeyPairGenerator.getInstance("Ed25519");
+        var market=generator.generateKeyPair();
+        var auth=generator.generateKeyPair();
+        var listing=generator.generateKeyPair();
+        var inventory=new MarketingHandoffRecoveryInventory(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),clock,
+                "m",market.getPublic(),market.getPrivate(),"unused",generator.generateKeyPair().getPublic());
+        var receipts=new MarketingHandoffSupplementalReceipt(jdbc,clock);
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        var withdrawn=new java.util.concurrent.atomic.AtomicBoolean();
+        var replayedSource=new java.util.concurrent.atomic.AtomicBoolean();
+        MarketingHandoffSupplementalReceipt.Reviewer reviewer=attempt->{
+            var roles=List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,AUTHORIZE_WORK_RECEIPT);
+            try (var scope=signed(97,COMPANY,roles,8L,new byte[0],"/internal-synthetic/listing-receipt-review",b->{})) {
+                var dept=inventory.issueDepartmentCase(OWNER,ref);
+                long at=clock.instant().getEpochSecond();
+                var store=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.FrozenStore(101,501,7,14,"2026-12-15");
+                var permit=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveReadPermit(dept,store,UUID.randomUUID(),
+                        1,6,at,at+5,"a",auth.getPrivate());
+                var five=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveProof(permit,"1".repeat(64),
+                        "l",listing.getPrivate());
+                var selection=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection(
+                        "pending-test",991,"hold-test",1,5,"2".repeat(64),"2026-12-15",five.sameSnapshotDigest());
+                var original=inventory.selectPendingSigningEvidence(OWNER,ref,dept,permit,five,selection,
+                        "a",auth.getPublic(),"l",listing.getPublic());
+                var opaque=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.listingPendingSigningOpaqueRef(
+                        dept,selection.signingId(),"l",listing.getPrivate());
+                var proof=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingPendingSigningItemProof(
+                        original,opaque,selection.versionDigest(),"l",listing.getPrivate());
+                return inventory.authorizeListingPendingSupplementReceipt(OWNER,ref,dept,permit,five,original,proof,
+                        "a",auth.getPublic(),"l",listing.getPublic(),fresh->{
+                            calls.incrementAndGet();
+                            assertThat(fresh.requestNonce()).isNotEqualTo(original.requestNonce());
+                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyListingPendingSigningItemRequest(
+                                    permit,fresh,"m",market.getPublic());
+                            return replayedSource.get()?proof:com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingPendingSigningItemProof(
+                                    fresh,opaque,selection.versionDigest(),"l",listing.getPrivate());
+                        },(challenge,mark)->{
+                            if (withdrawn.get()) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                            var tick=clock.instant();
+                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyListingFiveLiveMarketing(
+                                    permit,challenge,mark,tick,"m",market.getPublic());
+                            return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestListingFiveAuthCurrent(
+                                    permit,challenge,tick,"a",auth.getPrivate());
+                        },attempt);
+            }
+        };
+        var opaque=reviewer.recheck(UUID.randomUUID());
+        var intent=new MarketingHandoffSupplementalReceipt.Intent(opaque.version,opaque.item.opaqueRef(),
+                opaque.item.versionDigest(),"listing-accepted-one");
+        var changed=new MarketingHandoffSupplementalReceipt.Intent(opaque.version,opaque.item.opaqueRef(),
+                "8".repeat(64),"listing-accepted-one");
+        var binding=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var scope=signed(RECEIVER,COMPANY,ACCEPT_WORK_RECEIPT,8L,intent.body(),MarketingHandoffSupplementalReceipt.PATH,binding::set)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->receipts.acceptListingPending(intent,binding.get(),
+                    AuthzCanonicalHash.credentialDigest(TOKEN),reviewer));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->receipts.accept(intent,binding.get(),
+                    AuthzCanonicalHash.credentialDigest(TOKEN),reviewer));
+        }
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptListingSupplement(receipts,intent,RECEIVER,MarketingHandoffStation.ASSIGN,reviewer));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptListingSupplement(receipts,intent,RECEIVER+1,ACCEPT_WORK_RECEIPT,reviewer));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptListingSupplement(receipts,intent,RECEIVER,ACCEPT_WORK_RECEIPT,c->opaque));
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->acceptListingSupplement(receipts,changed,RECEIVER,ACCEPT_WORK_RECEIPT,reviewer));
+        replayedSource.set(true);
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptListingSupplement(receipts,intent,RECEIVER,ACCEPT_WORK_RECEIPT,reviewer));
+        replayedSource.set(false);
+        assertThat(count("marketing_handoff_listing_supplement_receipt")).isZero();
+        var first=acceptListingSupplement(receipts,intent,RECEIVER,ACCEPT_WORK_RECEIPT,reviewer);
+        assertThat(acceptListingSupplement(receipts,intent,RECEIVER,ACCEPT_WORK_RECEIPT,reviewer)).isEqualTo(first);
+        assertThat(jdbc.queryForObject("SELECT item_kind FROM marketing_handoff_listing_supplement_receipt",String.class))
+                .isEqualTo(MarketingHandoffSupplementalReceipt.LISTING_PENDING_KIND);
+        var otherKey=new MarketingHandoffSupplementalReceipt.Intent(intent.supplementVersion(),intent.itemRef(),intent.itemVersion(),"listing-other-key");
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->acceptListingSupplement(receipts,otherKey,RECEIVER,ACCEPT_WORK_RECEIPT,reviewer));
+        var unknown=assertThrows(org.springframework.dao.DataAccessException.class,()->jdbc.update(
+                "UPDATE marketing_handoff_listing_supplement_receipt SET item_kind='UNKNOWN_LISTING_WORK'"));
+        var cause=(java.sql.SQLException)unknown.getMostSpecificCause();
+        assertThat(cause.getMessage()).containsIgnoringCase("chk_listing_supplement_kind");
+        if (nativeDb) assertThat(cause.getErrorCode()).isEqualTo(3819);
+        else assertThat(cause.getSQLState()).isEqualTo("23513");
+        withdrawn.set(true);
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptListingSupplement(receipts,intent,RECEIVER,ACCEPT_WORK_RECEIPT,reviewer));
+        withdrawn.set(false);
+        ledger.recordCanonical(ASSIGNMENT,1,new Subject(COMPANY,OWNER,RECEIVER+2,143),ADMIN,
+                "listing-supplement-reassigned",now.minusSeconds(2),now.plusSeconds(120));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptListingSupplement(receipts,intent,RECEIVER,ACCEPT_WORK_RECEIPT,reviewer));
+        assertThat(count("marketing_handoff_listing_supplement_receipt")).isEqualTo(1);
+        assertThat(count("marketing_handoff_customer_supplement_receipt")).isZero();
+        assertThat(count("marketing_handoff_work_receipt")).isZero();
+        assertThat(jdbc.queryForObject("SELECT item_hash FROM marketing_handoff_joint_cut",String.class)).isEqualTo(cut);
+        assertThat(calls.get()).isGreaterThan(3);
+        System.out.println("HANDOFF_LISTING_PENDING_TYPED_RECEIPT_ONLY_NO_APPROVAL_OK");
+    }
+
+    private MarketingHandoffSupplementalReceipt.Receipt acceptListingSupplement(MarketingHandoffSupplementalReceipt service,
+            MarketingHandoffSupplementalReceipt.Intent intent,long actor,String operation,MarketingHandoffSupplementalReceipt.Reviewer reviewer) {
+        var binding=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var scope=signed(actor,COMPANY,operation,8L,intent.listingPendingBody(),MarketingHandoffSupplementalReceipt.LISTING_PENDING_PATH,binding::set)) {
+            return service.acceptListingPending(intent,binding.get(),AuthzCanonicalHash.credentialDigest(TOKEN),reviewer);
         }
     }
 
