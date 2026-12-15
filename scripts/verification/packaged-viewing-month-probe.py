@@ -1,0 +1,154 @@
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from pathlib import Path
+import json, os, re, subprocess, sys, time, uuid
+from urllib import request, error
+
+gw, listing_api, passfile, phase = sys.argv[1:]
+assert os.environ.get("BK_LISTING_ORIGIN_LOCAL_TCP") == "1" or [x.split(":")[0].strip() for x in Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"]
+pw = Path(passfile).read_text().strip()
+opener = request.build_opener(request.ProxyHandler({}))
+
+def call(port, path, body=None, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token: headers["Authorization"] = "Bearer " + token
+    req = request.Request(f"http://127.0.0.1:{port}" + path, None if body is None else json.dumps(body).encode(), headers)
+    try:
+        with opener.open(req, timeout=18) as r: return r.status, json.load(r)
+    except error.HTTPError as e: return e.code, json.load(e)
+
+def ok(response):
+    status, body = response
+    assert status == 200 and body["success"], (status, body.get("code"), body.get("message"))
+    return body["data"]
+
+def get(path, token):
+    return ok(call(gw, path, token=token))
+
+def post(path, body, token=None):
+    return ok(call(gw, path, body, token))
+
+def mysql(statement):
+    env = os.environ
+    return subprocess.run([env["BK_RELIST_MYSQL"], "--no-defaults", "--protocol=TCP", "--host=127.0.0.1",
+        "--port=" + env["BK_RELIST_MYSQL_PORT"], "-uroot", "-NB", "bk_listing", "-e", statement],
+        env={**env, "MYSQL_PWD": env["BK_RELIST_MYSQL_PW"]}, check=True, text=True, capture_output=True).stdout.strip()
+
+deadline = time.monotonic()+180
+for port, path in [(gw,"/auth/health"),(listing_api,"/listings/health")]:
+    while True:
+        try:
+            if call(port,path)[0] == 200: break
+        except (OSError, ValueError): pass
+        assert time.monotonic()<deadline, path
+        time.sleep(0.5)
+
+owner = post("/auth/login", {"username":"pilot-agent","password":pw})["accessToken"]
+reviewer = post("/auth/login", {"username":"pilot-review","password":pw})["accessToken"]
+foreign = post("/auth/login", {"username":"pilot-other","password":pw})["accessToken"]
+deadline = time.monotonic()+45
+while True:
+    r = call(gw,"/listings",token=owner)
+    if r[0] == 200: break
+    assert r[0] == 503 and r[1].get("code") == "AUTHORIZATION_UNAVAILABLE" and time.monotonic()<deadline
+    time.sleep(0.5)
+
+def listing(key):
+    row = post("/listings", {"ownerCustomerId":70001,"requestId":key+"-register","title":"合成签约审批房源",
+        "address":"隔离合成地址","communityName":"合成小区","districtCode":"440106","layout":"4室2厅",
+        "area":200,"totalPrice":950}, owner)
+    ls = str(row["id"])
+    assert re.fullmatch(r"[1-9][0-9]*",ls)
+    apps=f"/listings/{ls}/listing-applications"
+    app=post(apps, {"requestId":key+"-application","expectedVersion":0},owner)
+    result=post(apps+f"/{app['applicationId']}/review", {"requestId":key+"-first-approve",
+        "expectedSubmittedVersion":0,"decision":"APPROVE"},reviewer)
+    assert result["listingStatus"]=="ON_SALE" and result["resultingVersion"]=="1"
+    return ls
+
+
+cache = Path(passfile).parent / "viewing-month.json"
+customer = "/customers/79999/actual-viewings"
+if phase == "cold":
+    records = json.loads(cache.read_text())
+    for original, body, fpath, feedback, fb, history in records:
+        assert post(customer, body, owner) == original
+        assert get(customer+"/"+original["tripId"],owner) == original
+        assert post(fpath,fb,owner) == feedback
+        assert get(fpath+"/history",owner) == history
+        assert call(gw,fpath,token=foreign)[0] == 403
+    print("VIEWING_BEIJING_MONTH_COLD_ORIGINAL_FACTS_AND_FEEDBACK_OK")
+    sys.exit(0)
+assert phase == "warm"
+one = listing("viewing-month")
+draft, signing, hold, buyer_proof, seller_proof = [str(uuid.uuid4()) for _ in range(5)]
+now = int(time.time()*1000)
+china = ZoneInfo("Asia/Shanghai")
+day = datetime.now(china).date().replace(day=1)
+cutoff = int(datetime.combine(day, datetime.min.time(), china).timestamp()*1000)
+assert cutoff + 1000 < now
+approved_ms = cutoff - 60_000
+# 仅为回溯分类准备独立历史件。真实审核角色调用批准；不接通知、不修改任何已运行实例。
+mysql(f"""
+INSERT INTO listing_signing_draft (draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,actor_user_id,
+    broker_id,request_id,created_ms) VALUES ('{draft}',{one},1,79999,70001,103,401,'fixture-viewing-month-draft',{approved_ms-1});
+INSERT INTO listing_signing_registration (signing_id,draft_id,initial_hold_id,actor_user_id,request_id,request_hash,
+    signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,seller_attestation_id,
+    seller_identity_revision,registered_ms,status,registration_revision,registered_company_id)
+VALUES ('{signing}','{draft}','{hold}',103,'fixture-viewing-month-registration',UNHEX(REPEAT('aa',32)),{approved_ms-1},9500000,
+    '隔离历史签约资料','{buyer_proof}',1,'{seller_proof}',1,{approved_ms-1},'PENDING_REVIEW',1,50);
+INSERT INTO listing_signing_primary_hold (listing_id,hold_id,signing_id,held_ms) VALUES ({one},'{hold}','{signing}',{approved_ms-1});
+""")
+sign_reviewer = post("/auth/login", {"username":"pilot-sign-review","password":pw})["accessToken"]
+rpath = f"/listings/{one}/signing/registrations/{signing}"
+s = get(rpath,sign_reviewer)
+assert s["status"] == "PENDING_REVIEW"
+approved = post(rpath+"/approve",{"requestId":"viewing-month-independent-approval","holdId":hold,
+    "expectedRegistrationRevision":s["registrationRevision"],"expectedFactsRevision":s["factsRevision"],
+    "versionDigest":s["versionDigest"],"reason":"隔离专项审核"},sign_reviewer)
+assert approved["originalStatus"] == "APPROVED"
+# 固定合成历史批准时刻，测试自然日/月界；分类只由真实签名 Customer → Listing 读取判定。
+mysql(f"UPDATE listing_signing_approval SET approved_ms={approved_ms} WHERE approval_id='{approved['approvalId']}'")
+mysql(f"""USE bk_customer;
+INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted)
+VALUES (79999,'CUSTOMER','隔离买方','10000009999',401,103,0);
+INSERT INTO customer_listing_inquiry(id,customer_id,listing_id,broker_id,owner_user_id,status,validation_state,
+    checked_listing_version,checked_at,deleted) VALUES (90001,79999,{one},401,103,'FOLLOWING','CONFIRMED','1',NOW(),0);
+""")
+when = lambda ms: datetime.fromtimestamp(ms/1000, timezone.utc).isoformat(timespec="milliseconds")
+records = []
+for tag, occurred, eligible in (("same",cutoff-1,True),("next",cutoff,False)):
+    event = {"inquiryId":90001,"occurredAt":when(occurred)}
+    expected_month = datetime.fromtimestamp(occurred/1000,china).strftime("%Y-%m")
+    reason = "隔离：客户次日仍按原路线到访"
+    assert post(customer+"/anomaly-precheck",event,owner)["reasonStatus"] == ("REASON_NOT_REQUIRED" if eligible else "REASON_REQUIRED")
+    if not eligible:
+        assert call(gw,customer,{"requestId":"viewing-month-no-reason","items":[event]},owner)[0] == 400
+        event["anomalyReason"] = reason
+    body = {"requestId":"viewing-month-"+tag,"items":[event]}
+    original = post(customer,body,owner)
+    assert original == post(customer,body,owner)
+    item, = original["items"]
+    assert item["businessCountEligible"] is eligible
+    assert item["timeBasis"] == ("SIGNING_APPROVAL_DAY" if eligible else "AFTER_SIGNING_APPROVAL_DAY_ANOMALY")
+    assert item["anomalyReason"] == (None if eligible else reason)
+    fpath = customer+"/"+original["tripId"]+"/items/"+one+"/feedback/v1"
+    current = get(fpath,owner)
+    check = current["viewingContext"]
+    assert check["businessMonth"] == expected_month and check["businessCountEligible"] is eligible
+    recorded_month = datetime.fromisoformat(original["recordedAt"].replace("Z","+00:00")).astimezone(china).strftime("%Y-%m")
+    if eligible:
+        assert recorded_month != expected_month
+    fb = {"requestId":"viewing-month-feedback-"+tag,"expectedVersion":0,"confirmed":True,"liked":"隔离后补反馈"}
+    feedback = post(fpath,fb,owner)
+    assert feedback["viewingContext"] == check and feedback["version"] == 1
+    if eligible:
+        assert datetime.fromisoformat(feedback["confirmedAt"].replace("Z","+00:00")).astimezone(china).strftime("%Y-%m") != expected_month
+    history = get(fpath+"/history",owner)
+    assert len(history["items"]) == 2 and all(row["viewingContext"] == check for row in history["items"])
+    assert call(gw,fpath,token=foreign)[0] == 403
+    assert call(gw,customer,{**body,"items":[{**event,"liked":"同键异体不覆盖"}]},owner)[0] == 409
+    records.append([original,body,fpath,feedback,fb,history])
+cache.write_text(json.dumps(records))
+print("VIEWING_BEIJING_MONTH_NATIVE_SIGNED_APPROVAL_DAY_COUNTS_NEXT_DAY_EXCLUDED_FEEDBACK_STAYS_OK")
+

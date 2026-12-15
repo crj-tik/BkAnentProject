@@ -5,6 +5,8 @@ mode="${1:---source-only}"
 cd "$(dirname "$0")/../.."
 umask 077
 registration_day_probe="${BK_LISTING_REGISTRATION_DAY_STORE_PROBE:-0}"
+viewing_month_probe="${BK_VIEWING_MONTH_PROBE:-0}"
+[[ "$viewing_month_probe" == 0 || ( "$viewing_month_probe" == 1 && "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 relist_owner_probe="${BK_RELIST_OWNER_REVISION_PROBE:-0}"
 [[ "$relist_owner_probe" == 0 || ( "$relist_owner_probe" == 1 && "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 inquiry_day_probe="${BK_CUSTOMER_INQUIRY_DAY_STORE_PROBE:-0}"
@@ -423,7 +425,7 @@ daily_auth_yaml=
 daily_listing_yaml=
 daily_directory_yaml=
 # 重新上架复用四服务启动器，不开启无关的登记归属门店试验。
-if [[ "$registration_day_probe" == 1 && "$relist_owner_probe" == 0 ]]; then
+if [[ "$registration_day_probe" == 1 && "$relist_owner_probe" == 0 && "$viewing_month_probe" == 0 ]]; then
     daily_auth_yaml="      listing-day-registration-rehearsal:
         service: listing-master-service
         public-key: $(cat "$w/listing-day-store.pub")
@@ -674,9 +676,17 @@ boot(){
       "${base[@]}" "${defaults[@]}" --spring.config.location="file:$w/$config.yml" --spring.application.name="$mod" \
       --server.port="$http" --dubbo.application.name="$mod" --dubbo.protocol.port="$rpc" --spring.datasource.url="$envdb" "$@"
 }
+viewing_month_customer_yaml=
+if [[ "$viewing_month_probe" == 1 ]]; then
+    # 仅在本轮隔离库配置 Customer 既有实看签入；Listing 沿用已有同一查询密钥信任。
+    viewing_month_customer_yaml="  listing-read:
+    key-id: inquiry-rehearsal
+    signing-secret: $(cat "$w/inquiry-shared")"
+fi
 cat > "$w/customer.yml" <<YML
 customer:
 $inquiry_day_customer_yaml
+$viewing_month_customer_yaml
   listing-inquiry-verify:
     key-id: inquiry-rehearsal
     signing-secret: $(cat "$w/inquiry-shared")
@@ -793,6 +803,10 @@ else
         unused+=("$(names ListingInquiryVerifyRpcService)")
     fi
 fi
+if [[ "$viewing_month_probe" == 1 ]]; then
+    endpoint=com.bkanent.common.rpc.ListingActualViewingRpcService
+    unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
+fi
 boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}"
 beacon_override=()
 beacon_port=1
@@ -881,7 +895,10 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
 }
 if [[ "$registration_day_probe" == 1 ]]; then
     boot_packaged_gateway
-    if [[ "$relist_owner_probe" == 1 ]]; then
+    if [[ "$viewing_month_probe" == 1 ]]; then
+        source "$p/packaged-viewing-month-runtime.sh"
+        verify_viewing_month
+    elif [[ "$relist_owner_probe" == 1 ]]; then
         source "$p/packaged-relist-owner-revision-runtime.sh"
         verify_relist_owner_revision
     elif [[ "$formal_appointment_day_probe" == 1 ]]; then
