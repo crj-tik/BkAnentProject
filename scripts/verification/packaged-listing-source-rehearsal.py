@@ -102,7 +102,7 @@ if sys.argv[-1] == "--confirm-onsale":
 def wait_signed_agent_reads(owner, foreign):
     # HTTP 健康不代表鉴权 RPC 已就绪。只探不存在的合成运行，不读原稿也不重试业务断言。
     probe = "/agent/supervisor/marketing-draft-runs/cold-readiness-probe-no-such-run"
-    until = time.monotonic() + (45 if approval_recovery or approval_expiry or frontend_onsale else 20)
+    until = time.monotonic() + (45 if approval_recovery or approval_expiry or frontend_onsale or same_house_broker.is_file() else 20)
     unavailable = 0
     while time.monotonic() < until:
         for token in (owner, foreign):
@@ -234,9 +234,18 @@ if cold_api:
     wait_signed_agent_reads(owner, foreign)
     route = "/agent/supervisor/marketing-draft-runs/" + original["runId"]
     reference = {field: original[field] for field in ("contentId", "revision", "contentHash")}
-    # 新进程重登不换业务会话、run 或请求号；先读，再精确重放原命令。
+    files = pathlib.Path(sys.argv[4]).parent
+    onsale = json.loads((files / "onsale-receipt.json").read_text()) if same_house_broker.is_file() else None
+    current_reference = reference
+    if onsale is not None:
+        # 送审后的当前头与最初保存的原回执不是一个版本，冷启两种结果都不能串读。
+        current_reference = onsale["plan"]["approvedDraft"]["draft"]["ref"]
+        assert current_reference["contentId"] == reference["contentId"]
+        assert current_reference["revision"] == reference["revision"] + 1
+        assert current_reference["contentHash"] != reference["contentHash"]
+    # 新进程重登不换业务会话、run 或请求号；先读当前，再精确重放原命令。
     read = request("GET", route, token=owner)
-    assert read["draft"]["ref"] == reference
+    assert read["draft"]["ref"] == current_reference
     request("GET", route, token=foreign, expected=404)
     original_command = original["operation"]
     assert original_command["sessionId"] == original["sessionId"]
@@ -251,11 +260,26 @@ if cold_api:
     assert request("GET", "/auth/me", token=revoked)["permissionRevision"] == saved_auth["permissionRevision"]
     request("POST", "/marketing/publication/channels/7/rights/trade-case-final", publication["finalCommand"], revoked, 403)
     print("PACKAGED_COLD_PUBLICATION_ORIGINAL_API_OK", flush=True)
+    if onsale is not None:
+        assert publication["sameHouseOnSale"] is True
+        frozen = json.loads((files / "onsale-prepared.json").read_text())
+        route = frozen["route"]
+        original_queue = request("GET", route, token=owner)
+        assert original_queue["status"] == "ENQUEUED"
+        assert original_queue["plan"] == onsale["plan"] and original_queue["receipt"] == onsale["receipt"]
+        # 本轮外部门身份在发布读取的独立权限边界被拒，不得读取冻结计划。
+        assert request("GET", route, token=foreign, expected=403) == "PERMISSION_DENIED"
+        # 同一个原确认号只能读回原入队凭据，不允许发第二条在售消息。
+        approval = frozen["approval"]
+        command = {"type": "PUBLISH", "sessionId": frozen["session"], "requestId": "onsale-explicit-publish",
+                   "approvalId": approval["approvalId"], "subject": approval["subject"]}
+        assert request("POST", route + "/commands", command, owner)["receipt"] == onsale["receipt"]
+        print("PACKAGED_SAME_HOUSE_COLD_ONSALE_ORIGINAL_API_OK", flush=True)
     raise SystemExit(0)
 
 owner, reviewer, foreign = map(login, ("pilot-agent", "pilot-review", "pilot-other"))
 # 授权依赖要先通过真实签名读，不能用写请求试探它是否就绪。
-if approval_recovery or approval_expiry or frontend_onsale:
+if approval_recovery or approval_expiry or frontend_onsale or same_house_broker.is_file():
     wait_signed_agent_reads(owner, foreign)
 base = "/listings/business/v1"
 candidates = base + "/marketing-candidates"

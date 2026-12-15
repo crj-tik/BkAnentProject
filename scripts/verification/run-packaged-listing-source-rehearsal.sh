@@ -103,7 +103,10 @@ if [[ "$mode" == --actual-sale-mq-mysql-rollback ]]; then
     source "$p/packaged-sale-readonly-rollback.sh"
     verify_sale_rollback_artifacts
 fi
-if [[ "$mode" == --actual-sale-mq-mysql-cold-api ]]; then cold_api=true; fi
+if [[ "$mode" == --actual-sale-mq-mysql-cold-api || "$same_house_mq_probe" == 1 ]]; then cold_api=true; fi
+if [[ -n "${BK_SAME_HOUSE_BROWSER_PROBE:-}" ]]; then
+    [[ "$same_house_mq_probe" == 1 ]] || exit 64
+fi
 if [[ "$mode" == --actual-sale-mq-mysql-full ]] || "$cold_api" || "$rollback_api"; then native_internal=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-auth ]] || "$native_internal"; then native_auth=true; fi
 if [[ "$mode" == --actual-sale-mq-mysql-business ]] || "$native_auth"; then native_customer=true; fi
@@ -841,6 +844,13 @@ if "$rollback_api"; then
     run_sale_readonly_rollback > >(tee -a "$logs/result.log")
 fi
 
+if [[ "$same_house_mq_probe" == 1 ]]; then
+    # 冷启前先独立保存两条真实消息，准备复核冷启前后两条完整字节。
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --same-house \
+        "$w/onsale-receipt.json" "$w/case-result.json" > "$logs/mq-before-cold.log" 2>&1
+    grep -Fx 'PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK' "$logs/mq-before-cold.log"
+fi
+
 # 停止实际应用后独立重开临时库，读取原房源和同一笔签约、过户凭据。
 stop_packaged_apps
 ledger_java=("${java_local[@]}")
@@ -862,7 +872,15 @@ if "$cold_api"; then
     for name in "${app_names[@]}"; do launch_packaged_app "$name"; done
     printf 'PACKAGED_COLD_RESTARTED_APPS %s\n' "${#app_names[@]}" | tee -a "$logs/result.log"
     python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" \
-        "${case_args[@]}" "$memoryport" --replay-cold | tee -a "$logs/result.log"
+        "${case_args[@]}" "$memoryport" "$redisport" --replay-cold | tee -a "$logs/result.log"
+    if [[ "$same_house_mq_probe" == 1 && -n "${BK_SAME_HOUSE_BROWSER_PROBE:-}" ]]; then
+        # 两条真实物理消息先对账，浏览器才只读在售原回执；最终仍独立再读 Broker。
+        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --same-house \
+            "$w/onsale-receipt.json" "$w/case-result.json" > "$logs/mq-before-browser.log" 2>&1
+        grep -Fx 'PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK' "$logs/mq-before-browser.log"
+        "${NODE_BIN:-node}" "$BK_SAME_HOUSE_BROWSER_PROBE" "$gwport" "$w/pass" "$w/onsale-receipt.json" \
+            "$logs/mq-before-browser.log" | tee -a "$logs/result.log"
+    fi
     stop_packaged_apps
 fi
 if "$live_sale"; then
@@ -908,6 +926,8 @@ if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
         diff -u <(sed -n '/^MQ_COLD_SNAPSHOT /s/ max=1 / max=2 /p' "$w/onsale-before-case.log") \
             <(grep '^MQ_COLD_SNAPSHOT .* offset=0 ' "$logs/mq-readback.log")
         printf 'PACKAGED_SAME_HOUSE_ORIGINAL_SALE_BYTES_UNCHANGED_OK\n'
+        diff -u <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-before-cold.log") <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-readback.log")
+        printf 'PACKAGED_SAME_HOUSE_BOTH_BROKER_SNAPSHOTS_UNCHANGED_OK\n'
     fi
     grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
     if [[ "$case_double_image" == 1 ]]; then
