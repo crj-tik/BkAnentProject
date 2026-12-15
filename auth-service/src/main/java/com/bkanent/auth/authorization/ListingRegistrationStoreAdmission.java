@@ -1,0 +1,112 @@
+package com.bkanent.auth.authorization;
+
+import static com.bkanent.common.authz.ListingRegistrationStoreReceipt.CALLER;
+import static com.bkanent.common.authz.ListingRegistrationStoreReceipt.OPERATION;
+
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzDeadlines;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzOperationPolicy;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.AuthzRpcOperation;
+import com.bkanent.common.authz.AuthzSignature;
+import com.bkanent.common.authz.CallerProof;
+import com.bkanent.common.authz.ListingRegistrationStoreReceipt;
+import com.bkanent.common.authz.RequestBinding;
+import java.nio.charset.StandardCharsets;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Map;
+import java.util.Set;
+
+/** 原挂牌作业门店的独立可信来源；本切片不安装正式传输、权限或默认服务密钥。 */
+final class ListingRegistrationStoreAdmission {
+    private final AuthorizationRepository repository;
+    private final Map<String, PublicKey> authorizationKeys;
+    private final Map<String, PublicKey> listingKeys;
+    private final Set<AuthzRpcOperation> listingAcl;
+    private final Clock clock;
+
+    ListingRegistrationStoreAdmission(AuthorizationRepository repository, Map<String, PublicKey> authorizationKeys,
+            Map<String, PublicKey> listingKeys, Set<AuthzRpcOperation> listingAcl, Clock clock) {
+        this.repository = repository;
+        this.authorizationKeys = Map.copyOf(authorizationKeys);
+        this.listingKeys = Map.copyOf(listingKeys);
+        this.listingAcl = Set.copyOf(listingAcl);
+        this.clock = clock;
+    }
+
+    ListingRegistrationStoreReceipt checkAndIssue(RequestBinding original, String credentialDigest, AuthzResponse ingress,
+            CallerProof proof, String keyId, PrivateKey key) {
+        if (original == null || credentialDigest == null || ingress == null || proof == null) throw denied();
+        Instant now = clock.instant();
+        AuthzSignature.verifyCallerProof(proof, CALLER, "auth-service", AuthzRpcOperation.CHECK_LISTING_REGISTRATION_STORE,
+                proof.requestId(), ListingRegistrationStoreReceipt.callerHash(ingress), proof.nonce(), listingAcl, listingKeys, now);
+        try (var ignored = AuthzRequestScope.verifyAndOpenForwarded(ingress, CALLER, authorizationKeys, now)) {
+            ListingRegistrationStoreReceipt.requireOriginal(ingress, original, credentialDigest, now);
+            AuthzRequestScope.requireOperation(OPERATION);
+            var context = ingress.context();
+            long actor = AuthzRequestScope.actorId();
+            long broker = AuthzRequestScope.requireBrokerIdentity();
+            Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+            if (company == null || proof.requestId().equals(original.requestId()) || proof.nonce().equals(original.nonce())
+                    || proof.issuedAtEpochSecond() < context.issuedAtEpochSecond()
+                    || proof.expiresAtEpochSecond() > Math.min(original.expiresAtEpochSecond(),
+                    AuthzDeadlines.effectiveDeadline(context, ingress.snapshot(), ingress.freshness()))) throw denied();
+            if (!repository.consumeNonce(CALLER, proof.keyId(), AuthzCanonicalHash.bodyHash(
+                    proof.nonce().getBytes(StandardCharsets.US_ASCII)), now, Instant.ofEpochSecond(proof.expiresAtEpochSecond()))) {
+                throw new AuthzException(AuthzErrorCode.REPLAY_DETECTED);
+            }
+            return repository.withWriterLock(() -> {
+                Instant observed = clock.instant();
+                var current = repository.snapshot(actor, observed).orElseThrow(ListingRegistrationStoreAdmission::denied);
+                if (!"ACTIVE".equals(current.status()) || current.permissionRevision() != context.permissionRevision()
+                        || current.credentialEpoch() != context.credentialEpoch()
+                        || !AuthzOperationPolicy.allows(OPERATION, AuthzOperationPolicy.contextOperations(current.permissions()),
+                        current.permissions())
+                        || !company.equals(current.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+                        || !Long.valueOf(broker).equals(current.businessIdentities().get("BROKER"))) throw denied();
+                var at = Timestamp.from(observed);
+                // 先数所有生效门店成员，再核唯一记录的有效父级和映射；不能预先按公司或主店过滤错店。
+                var stores = repository.jdbc().query("""
+                        SELECT o.id,o.store_business_id,m.valid_until,
+                               CASE WHEN p.org_type='COMPANY' AND p.status='ACTIVE' AND p.parent_id IS NULL
+                                    THEN p.id END company_id
+                        FROM auth_org_membership m JOIN auth_org_unit o ON o.id=m.org_id
+                        LEFT JOIN auth_org_unit p ON p.id=o.parent_id
+                        WHERE m.user_id=? AND m.status='ACTIVE' AND o.org_type='STORE' AND o.status='ACTIVE'
+                          AND (m.valid_from IS NULL OR m.valid_from<=?) AND (m.valid_until IS NULL OR m.valid_until>?)
+                        ORDER BY m.org_id LIMIT 2
+                        """, (rs, row) -> new Store(rs.getLong("id"), rs.getObject("store_business_id", Long.class),
+                        rs.getObject("company_id", Long.class), rs.getTimestamp("valid_until")), actor, at, at);
+                if (stores.size() != 1) throw denied();
+                var store = stores.get(0);
+                if (!company.equals(store.company()) || store.business() == null || store.business() < 1) throw denied();
+                var mapped = repository.jdbc().queryForObject("""
+                        SELECT COUNT(*) FROM auth_org_unit WHERE org_type='STORE' AND status='ACTIVE' AND store_business_id=?
+                        """, Long.class, store.business());
+                if (!Long.valueOf(1).equals(mapped)) throw denied();
+                var nextStore = repository.jdbc().queryForObject("""
+                        SELECT MIN(m.valid_from)
+                        FROM auth_org_membership m JOIN auth_org_unit o ON o.id=m.org_id
+                        WHERE m.user_id=? AND m.status='ACTIVE' AND o.org_type='STORE' AND o.status='ACTIVE'
+                          AND m.valid_from>?
+                        """, Timestamp.class, actor, at);
+                long deadline = Math.min(observed.plusSeconds(5).getEpochSecond(),
+                        Math.min(epoch(store.until()), epoch(nextStore)));
+                return ListingRegistrationStoreReceipt.issue(ingress, proof, actor, company, broker, store.org(),
+                        store.business(), clock.instant(), deadline, keyId, key);
+            });
+        }
+    }
+
+    private record Store(long org, Long business, Long company, Timestamp until) { }
+    private static long epoch(Timestamp at) { return at == null ? Long.MAX_VALUE : at.toInstant().getEpochSecond(); }
+    private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
+}
