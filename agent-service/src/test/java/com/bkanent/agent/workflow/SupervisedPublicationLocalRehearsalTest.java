@@ -111,6 +111,8 @@ class SupervisedPublicationLocalRehearsalTest {
             Files.write(processes.directory.resolve("native-prepare-fixture"), List.of(
                     port, Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_MYSQL_SECRET")),
                     Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_FIXTURE"))));
+            String proofPath=System.getenv("BK_PREPARE_ENUM_PROOF_FILE");
+            if (proofPath!=null) Files.writeString(processes.directory.resolve("prepare-enum-proof-path"),proofPath);
             processes.provider("publication", "marketing-content-service", System.getProperty("localPublicationRehearsalId"));
             var agent = processes.runAgent(Rehearsal.class.getName(), "native-prepare");
             boolean completed = agent.waitFor(55, TimeUnit.SECONDS);
@@ -189,6 +191,7 @@ class SupervisedPublicationLocalRehearsalTest {
                 wrong.withObject("/approvedDraft").put("contentHash", "b".repeat(64));
                 assertThatThrownBy(() -> rehearsal.command(RUN, "native-exact-prepare", wrong))
                         .isInstanceOf(IllegalStateException.class).hasMessage("PUBLICATION_REQUEST_CONFLICT");
+                if (Files.exists(work.resolve("prepare-enum-proof-path"))) verifyNativePrepareEnumeration(work,jdbc,rehearsal.json);
                 System.out.println("SIGNED_NATIVE_PREPARE_WAITING_ORIGINAL_OK");
                 return;
             }
@@ -220,6 +223,38 @@ class SupervisedPublicationLocalRehearsalTest {
             } finally {
                 database.shutdown();
             }
+        }
+
+        private static void verifyNativePrepareEnumeration(Path work,JdbcTemplate jdbc,ObjectMapper mapper) throws Exception {
+            var gen=KeyPairGenerator.getInstance("Ed25519");
+            var marketing=gen.generateKeyPair();
+            var agent=gen.generateKeyPair();
+            var source=new MarketingRecoveryInventorySource(jdbc,mapper,Clock.systemUTC(),"marketing-prepare",
+                    marketing.getPublic(),"agent-prepare",agent.getPrivate());
+            var scope=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Scope(
+                    11,17,42,43,44,new java.util.UUID(11,42),1,1,1,"a".repeat(64));
+            var now=java.time.Instant.now();
+            var request=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Request(
+                    scope,java.util.UUID.randomUUID(),now.getEpochSecond(),now.getEpochSecond()+20);
+            var signed=com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.prepareInventoryRequest(
+                    request,"marketing-prepare",marketing.getPrivate());
+            var result=source.observeOriginalPrepare(signed);
+            assertThat(result.coverage().name()).isEqualTo("EXACT_ITEMS");
+            assertThat(result.items()).hasSize(1);
+            var dao=new SupervisedPublicationStore(jdbc,mapper,new DataSourceTransactionManager(jdbc.getDataSource()));
+            long cutoff=java.time.Instant.ofEpochSecond(request.expiresAt()).toEpochMilli();
+            assertThat(dao.originalPendingPrepare("42",11,19,cutoff,64)).isEmpty();
+            assertThat(dao.originalPendingPrepare("42",11,17,cutoff,0)).isNull();
+            jdbc.update("UPDATE agent_supervised_publication_workflow SET lease_until_ms=? WHERE actor_id='42'",cutoff);
+            assertThat(dao.originalPendingPrepare("42",11,17,cutoff,64)).isNull();
+            jdbc.update("UPDATE agent_supervised_publication_workflow SET lease_until_ms=0 WHERE actor_id='42'");
+            String encoded=mapper.writeValueAsString(result);
+            assertThat(encoded).doesNotContain("offline-publication","mwd-publication","native-exact-prepare");
+            var target=Path.of(Files.readString(work.resolve("prepare-enum-proof-path")));
+            var wire=mapper.createObjectNode().put("key",ServiceIdentityCrypto.encodePublicKey(agent.getPublic()));
+            wire.set("request",mapper.valueToTree(signed));
+            wire.set("reply",mapper.valueToTree(result));
+            Files.writeString(target,wire.toString());
         }
 
         private void publishToQueue(Path work) throws Exception {

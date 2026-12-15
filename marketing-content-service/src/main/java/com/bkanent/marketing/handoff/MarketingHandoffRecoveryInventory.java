@@ -1035,6 +1035,54 @@ final class MarketingHandoffRecoveryInventory {
         return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(rows));
     }
 
+    MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedWithOriginalPrepare(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
+            ListingEnumerationBoardInput listing,CustomerEnumerationBoardInput customer,
+            AgentBoardSource privateLegacy,AgentLiveReviewSource review,AgentInFlightSource inFlight,AgentPrepareSource prepare) {
+        if (prepare==null) return inspectUnifiedWithAgentInFlight(outgoing,ref,department,authId,auth,listing,customer,
+                privateLegacy,review,inFlight);
+        if (sourceKey.equals(marketingKey) || sourceKey.equals(auth)
+                || listing!=null && sourceKey.equals(listing.key()) || customer!=null && sourceKey.equals(customer.key())) throw unavailable();
+        AuthzRequestScope.requireOperation(READ_RECOVERY_SCOPE);
+        var current=finalizeScope(outgoing,ref);
+        var initial=inspectReadableCaseSources(outgoing,ref,department);
+        var ingress=AuthzRequestScope.requireCurrent();
+        long at=clock.instant().getEpochSecond();
+        long end=Math.min(Math.min(at+MarketingRecoveryInventoryProof.MAX_SECONDS,current.until()),
+                AuthzDeadlines.effectiveDeadline(ingress.context(),ingress.snapshot(),ingress.freshness()));
+        if (end<=at) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var original=new MarketingRecoveryInventoryProof.Request(current.scope(),UUID.randomUUID(),at,end);
+        var request=MarketingRecoveryInventoryProof.prepareInventoryRequest(original,marketingKeyId,issuer);
+        var before=readPrepare(original);
+        final MarketingRecoveryInventoryProof.PrepareProof signed;
+        try { signed=prepare.read(request); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        MarketingRecoveryInventoryProof.verifyPrepareInventoryResponse(request,signed,sourceKeyId,sourceKey,clock.instant());
+        var composite=inspectUnifiedWithAgentInFlight(outgoing,ref,department,authId,auth,listing,customer,
+                privateLegacy,review,inFlight);
+        var after=readPrepare(original);
+        if (!initial.equals(inspectReadableCaseSources(outgoing,ref,department)) || !current.equals(finalizeScope(outgoing,ref))) throw conflict();
+        MarketingRecoveryInventoryProof.verifyPrepareInventoryResponse(request,signed,sourceKeyId,sourceKey,clock.instant());
+        var rows=new ArrayList<>(composite.sources());
+        rows.removeIf(row->"AGENT_PUBLICATION_PREPARE_WAIT".equals(row.source()));
+        var match=MarketingPrepareInventory.reconcile(original,before,after,signed);
+        rows.add(match);
+        rows.add(new MarketingHandoffReceiptAudit.SourceItems("AGENT_PUBLICATION_EXECUTION_AND_RESUME",
+                MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,List.of(),List.of()));
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(rows));
+    }
+
+    private List<MarketingRecoveryInventoryProof.PrepareAnchor> readPrepare(MarketingRecoveryInventoryProof.Request request) {
+        return reads.execute(tx->new MarketingPrepareInventory(jdbc,mapper).read(
+                request.scope(),java.time.Instant.ofEpochSecond(request.expiresAt()).toEpochMilli()));
+    }
+
+    @FunctionalInterface interface AgentPrepareSource {
+        MarketingRecoveryInventoryProof.PrepareProof read(RequestProof request);
+    }
+
     private EnumeratedFlight matchOriginalInFlight(MarketingRecoveryInventoryProof.Request request,
             MarketingRecoveryInventoryProof.InFlightProof signed,MarketingRecoveryInventoryProof.Response old,
             AgentBoardObservation legacy) {

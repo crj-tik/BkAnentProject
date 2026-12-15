@@ -4476,3 +4476,9 @@
 **结论**：Marketing 收到普通 PREPARE 时，仅有效签入公司部门和操作者可进入来源账，并锁定原稿引用、规范命令摘要、原域回执及真实等待计划；历史回放不补证。准备被否决时仅留下原失败回执，不推断计划或投递。
 
 **根因及位置**：`DepartmentPublicationHandler` 传既有独立授权上下文，`DepartmentPublicationWorkflow#admit` 将原准入与业务回执放在同一事务；2510 引用原回执。旧渠道未知、正式投递或重发不属该来源，不扩大访问或证明全量。关联 LR-431/LR-494/LR-506、4.7。
+
+## LR-508 发布准备盘点只承认双方确切原等待和零投递尝试
+
+**结论**：独立审核的现案以新用途和挑战获取 Agent 原经办人全候选；真实范围不明、未证、超限、原回执与当前稿版漂移、营业计划已有投递，均不能算空。营销同案双快照核对同一原命令、稿版、计划与回执；只输出匿名引用，把其它发布和外链继续视作未证。
+
+**根因及位置**：`MarketingRecoveryInventorySource#observeOriginalPrepare`、`MarketingPrepareInventory`、`MarketingHandoffRecoveryInventory#inspectUnifiedWithOriginalPrepare` 是不同数据库的只读取证，不拼成跨库事务或全域。关联 LR-506/LR-507、4.7。

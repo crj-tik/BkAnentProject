@@ -24,6 +24,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** Agent 权威账源的只读内部签名适配。无注册入口、无本人会话替代、无重试执行。 */
 final class MarketingRecoveryInventorySource {
     private final SupervisedDraftStore store;
+    private final SupervisedPublicationStore publications;
     private final Clock clock;
     private final String marketingKeyId;
     private final PublicKey marketingKey;
@@ -35,6 +36,7 @@ final class MarketingRecoveryInventorySource {
             PublicKey marketingKey, String sourceKeyId, PrivateKey sourceKey) {
         var transactions = new DataSourceTransactionManager(Objects.requireNonNull(db.getDataSource()));
         this.store = new SupervisedDraftStore(db, mapper, transactions);
+        this.publications = new SupervisedPublicationStore(db, mapper, transactions);
         this.clock = clock;
         this.marketingKeyId = marketingKeyId;
         this.marketingKey = marketingKey;
@@ -100,6 +102,27 @@ final class MarketingRecoveryInventorySource {
                 var coverage=!sample.complete()?MarketingRecoveryInventoryProof.ReviewCoverage.UNPROVEN
                         :rows.isEmpty()?MarketingRecoveryInventoryProof.ReviewCoverage.PROVEN_EMPTY:MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS;
                 return MarketingRecoveryInventoryProof.inFlightResponse(proof,coverage,rows,now,sourceKeyId,sourceKey);
+            }));
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    MarketingRecoveryInventoryProof.PrepareProof observeOriginalPrepare(RequestProof proof) {
+        var original=MarketingRecoveryInventoryProof.verifyPrepareInventoryRequest(proof,marketingKeyId,marketingKey,clock.instant());
+        var scope=original.scope();
+        try {
+            return Objects.requireNonNull(reads.execute(tx->{
+                var now=clock.instant();
+                var anchors=publications.originalPendingPrepare(Long.toString(scope.outgoing()),scope.company(),scope.department(),
+                        Instant.ofEpochSecond(original.expiresAt()).toEpochMilli(),MarketingRecoveryInventoryProof.LIMIT);
+                var rows=anchors==null?java.util.List.<MarketingRecoveryInventoryProof.PrepareItem>of():anchors.stream()
+                        .map(a->MarketingRecoveryInventoryProof.prepareItem(original,a,sourceKey))
+                        .sorted(java.util.Comparator.comparing(MarketingRecoveryInventoryProof.PrepareItem::opaqueRef)).toList();
+                MarketingRecoveryInventoryProof.verifyPrepareInventoryRequest(proof,marketingKeyId,marketingKey,clock.instant());
+                var coverage=anchors==null?MarketingRecoveryInventoryProof.ReviewCoverage.UNPROVEN
+                        :rows.isEmpty()?MarketingRecoveryInventoryProof.ReviewCoverage.PROVEN_EMPTY:MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS;
+                return MarketingRecoveryInventoryProof.prepareInventoryResponse(proof,coverage,rows,now,sourceKeyId,sourceKey);
             }));
         } catch (DataAccessException | TransactionException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);

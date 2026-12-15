@@ -1,5 +1,7 @@
 package com.bkanent.agent.workflow;
 
+import com.bkanent.agent.orchestration.OrchestrationStore;
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.PrepareAnchor;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -85,6 +87,72 @@ final class SupervisedPublicationStore {
         jdbc.update("UPDATE agent_supervised_publication_workflow SET lease_token=NULL,lease_until_ms=0 WHERE run_id=? AND lease_token=?",
                 run, token);
     }
+
+    java.util.List<PrepareAnchor> originalPendingPrepare(String actor,long company,long department,long cutoff,int limit) {
+        // 先读原经办人的全候选，再分原组织；缺证不能被正向过滤成空。null 表示未证。
+        var runs=jdbc.query("""
+                SELECT run_id,department_id,state_json,active_request_id,lease_until_ms
+                  FROM agent_supervised_publication_workflow WHERE actor_id=? ORDER BY run_id LIMIT ?
+                """,(rs,n)->new PrepareRun(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getString(4),rs.getLong(5)),
+                actor,limit+1);
+        if (runs.size()>limit) return null;
+        var hashes=new OrchestrationStore(jdbc,json);
+        var result=new java.util.ArrayList<PrepareAnchor>();
+        for(var run:runs) {
+            if (run.active()!=null || run.lease()>0) return null;
+            try {
+                var state=decode(run.state(),State.class);
+                var outcome=state.outcome();
+                if (outcome==null || !outcome.isObject()) return null;
+                String status=outcome.path("status").textValue();
+                if ("SUCCEEDED".equals(status) || "FAILED".equals(status)) continue;
+                if (!"WAITING_HUMAN".equals(status)) return null;
+                String action=outcome.path("action").textValue();
+                String human=outcome.at("/payload/humanAction").textValue();
+                if ("marketing.publish.republish".equals(action) || "marketing.restore-channel-login".equals(human)
+                        || "marketing.confirm-republish".equals(human)) continue;
+                if (!"marketing.publish.prepare".equals(action) || !"marketing.confirm-publish".equals(human)
+                        || state.expiresMs()==null || state.planExpiresMs()==null) return null;
+                if (Math.min(state.expiresMs(),state.planExpiresMs())<=cutoff) return null;
+                var commands=jdbc.query("""
+                        SELECT input_hash,outbound_json,response_json,prepare_company_id,prepare_department_id,
+                               prepare_actor_id,prepare_operation,prepare_outbound_hash
+                          FROM agent_supervised_publication_command WHERE run_id=? ORDER BY request_id LIMIT ?
+                        """,(rs,n)->new PrepareCommand(rs.getString(1),rs.getString(2),rs.getString(3),
+                        rs.getObject(4,Long.class),rs.getObject(5,Long.class),rs.getString(6),rs.getString(7),rs.getString(8)),
+                        run.run(),limit+1);
+                if(commands.size()>limit) return null;
+                var original=commands.stream().filter(command->state.rootMessage().equals(
+                        decode(command.outbound(),JsonNode.class).path("messageId").textValue())).toList();
+                if (original.size()!=1) return null;
+                var c=original.get(0);
+                if (c.company()==null || c.company()<1 || c.department()==null || c.department()!=run.department()
+                        || !actor.equals(c.actor()) || !"marketing.campaign.prepare".equals(c.operation())
+                        || c.hash()==null || !c.hash().matches("[a-f0-9]{64}")
+                        || !hashes.hash(c.outbound()).equals(c.outboundHash())) return null;
+                if (c.company()!=company || c.department()!=department) continue;
+                var originalResponse=decode(c.response(),JsonNode.class);
+                var outbound=decode(c.outbound(),JsonNode.class);
+                if (!"REQUEST".equals(outbound.path("kind").textValue()) || !action.equals(outbound.path("action").textValue())
+                        || !run.run().equals(outbound.path("workflowId").textValue())
+                        || originalResponse==null || !originalResponse.equals(outcome)
+                        || !state.rootMessage().equals(outcome.path("inReplyTo").textValue())
+                        || !run.run().equals(outcome.path("workflowId").textValue())
+                        || state.plan()==null || !state.plan().equals(outcome.at("/payload/view"))) return null;
+                var draft=outbound.at("/payload/approvedDraft");
+                if (!draft.equals(state.plan().at("/approvedDraft/draft/ref"))) return null;
+                var plan=state.plan().path("ref");
+                result.add(new PrepareAnchor(state.rootMessage(),c.outboundHash(),draft.path("contentId").textValue(),
+                        draft.path("revision").longValue(),draft.path("contentHash").textValue(),plan.path("planId").textValue(),
+                        plan.path("planVersion").longValue(),plan.path("snapshotHash").textValue(),outcome.path("messageId").textValue()));
+            } catch (IllegalArgumentException | IllegalStateException | NullPointerException invalid) { return null; }
+        }
+        return java.util.List.copyOf(result);
+    }
+
+    private record PrepareRun(String run,long department,String state,String active,long lease) { }
+    private record PrepareCommand(String hash,String outbound,String response,Long company,Long department,String actor,
+                                  String operation,String outboundHash) { }
 
     private String encode(Object value) {
         try { return json.writeValueAsString(value); }

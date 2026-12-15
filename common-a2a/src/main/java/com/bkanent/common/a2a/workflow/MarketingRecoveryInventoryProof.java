@@ -204,6 +204,95 @@ public final class MarketingRecoveryInventoryProof {
 
     private static boolean digestText(String value) { return value!=null && value.matches("[a-f0-9]{64}"); }
 
+    private static final String PREPARE_REQUEST="bkanent:marketing-to-agent:handoff-original-prepare:v1";
+    private static final String PREPARE_RESPONSE="bkanent:agent-to-marketing:handoff-original-prepare:v1";
+
+    // 只有本域 DAO 使用直接标识，跨域响应只输出匿名项、版摘要和挑战绑定的对账位。
+    public record PrepareAnchor(String task,String commandHash,String draft,long revision,String draftHash,
+            String plan,long planVersion,String snapshotHash,String result) {
+        public PrepareAnchor {
+            check(validId(task) && digestText(commandHash) && validId(draft) && revision>0 && digestText(draftHash)
+                    && validId(plan) && planVersion>0 && digestText(snapshotHash) && validId(result));
+        }
+        private String immutable() {
+            return frame(task,commandHash,draft,Long.toString(revision),draftHash,plan,
+                    Long.toString(planVersion),snapshotHash,result);
+        }
+    }
+
+    private static boolean validId(String value) {
+        return value!=null && value.matches("[A-Za-z0-9._:-]{1,128}");
+    }
+
+    public record PrepareItem(String opaqueRef,String versionDigest,String challengeJoin) {
+        public PrepareItem { check(digestText(opaqueRef) && digestText(versionDigest) && digestText(challengeJoin)); }
+    }
+
+    public record PrepareProof(String requestHash,long observedAt,ReviewCoverage coverage,List<PrepareItem> items,
+            String keyId,String signature) {
+        public PrepareProof { items=List.copyOf(items); }
+    }
+
+    public static RequestProof prepareInventoryRequest(Request request,String keyId,PrivateKey key) {
+        return new RequestProof(request,keyId,sign(PREPARE_REQUEST,requestBytes(request,keyId),key));
+    }
+
+    public static Request verifyPrepareInventoryRequest(RequestProof proof,String keyId,PublicKey key,Instant now) {
+        check(proof!=null && Objects.equals(keyId,proof.keyId()));
+        verify(PREPARE_REQUEST,requestBytes(proof.request(),proof.keyId()),proof.signature(),key);
+        live(proof.request(),now);
+        return proof.request();
+    }
+
+    public static String prepareJoin(Request request,PrepareAnchor anchor) {
+        var s=request.scope();
+        return AuthzCanonicalHash.bodyHash(ascii(frame(PREPARE_REQUEST,request.nonce().toString(),
+                s.assignment().toString(),Long.toString(s.company()),Long.toString(s.department()),
+                Long.toString(s.outgoing()),anchor.immutable())));
+    }
+
+    public static PrepareItem prepareItem(Request request,PrepareAnchor anchor,PrivateKey key) {
+        var s=request.scope();
+        var root=frame(s.assignment().toString(),Long.toString(s.company()),Long.toString(s.department()),
+                Long.toString(s.outgoing()),anchor.task());
+        return new PrepareItem(AuthzCanonicalHash.bodyHash(ascii(sign(PREPARE_RESPONSE+":ref",ascii(root),key))),
+                AuthzCanonicalHash.bodyHash(ascii(sign(PREPARE_RESPONSE+":version",ascii(frame(root,anchor.immutable())),key))),
+                prepareJoin(request,anchor));
+    }
+
+    public static PrepareProof prepareInventoryResponse(RequestProof request,ReviewCoverage coverage,List<PrepareItem> items,
+            Instant observed,String keyId,PrivateKey key) {
+        live(request.request(),observed);
+        var reply=new PrepareProof(requestHash(request),observed.getEpochSecond(),coverage,items,keyId,null);
+        return new PrepareProof(reply.requestHash(),reply.observedAt(),coverage,items,keyId,
+                sign(PREPARE_RESPONSE,prepareBytes(reply),key));
+    }
+
+    public static PrepareProof verifyPrepareInventoryResponse(RequestProof request,PrepareProof reply,String keyId,
+            PublicKey key,Instant now) {
+        check(reply!=null && Objects.equals(keyId,reply.keyId()));
+        live(request.request(),now);
+        verify(PREPARE_RESPONSE,prepareBytes(reply),reply.signature(),key);
+        check(requestHash(request).equals(reply.requestHash()) && reply.observedAt()>=request.request().issuedAt()
+                && reply.observedAt()<=now.getEpochSecond() && reply.observedAt()<request.request().expiresAt());
+        return reply;
+    }
+
+    private static byte[] prepareBytes(PrepareProof reply) {
+        check(reply.coverage()!=null && reply.items().size()<=LIMIT
+                && (reply.coverage()==ReviewCoverage.EXACT_ITEMS)==!reply.items().isEmpty());
+        var wire=new StringBuilder(frame(reply.keyId(),reply.requestHash(),Long.toString(reply.observedAt()),
+                reply.coverage().name(),Integer.toString(reply.items().size())));
+        var joins=new HashSet<String>();
+        String last="";
+        for (var item:reply.items()) {
+            check(last.compareTo(item.opaqueRef())<0 && joins.add(item.challengeJoin()));
+            last=item.opaqueRef();
+            wire.append(frame(item.opaqueRef(),item.versionDigest(),item.challengeJoin()));
+        }
+        return ascii(wire.toString());
+    }
+
     private MarketingRecoveryInventoryProof() { }
 
     public static RequestProof request(Request request, String keyId, PrivateKey key) {

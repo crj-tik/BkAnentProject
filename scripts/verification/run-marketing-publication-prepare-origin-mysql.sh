@@ -40,7 +40,7 @@ id="nativeprep-$$"
 mvn="${MAVEN_BIN:-mvn}"
 "$mvn" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
     -Dtest=LocalDraftProviderClasspathTest "-DlocalDraftRehearsalId=$id" test >"$logs/marketing-compile.log" 2>&1
-BK_PREPARE_ORIGIN_MYSQL_PORT="$mysql_port" BK_PREPARE_ORIGIN_MYSQL_SECRET="$password" BK_PREPARE_ORIGIN_FIXTURE="$marker" \
+BK_PREPARE_ORIGIN_MYSQL_PORT="$mysql_port" BK_PREPARE_ORIGIN_MYSQL_SECRET="$password" BK_PREPARE_ORIGIN_FIXTURE="$marker" BK_PREPARE_ENUM_PROOF_FILE="$w/prepare-proof.json" \
     "$mvn" -B -ntp "$@" -pl agent-service -am -Dsurefire.failIfNoSpecifiedTests=false \
     -Dtest=SupervisedPublicationLocalRehearsalTest#signedNativePrepareMatchesAgentAndMarketingReceipts \
     "-DlocalPublicationRehearsalId=$id" -DlocalNativePrepareOrigin=true test >"$logs/dual-test.log" 2>&1
@@ -70,5 +70,9 @@ before="$(sale_mysql_root -e "$check_sql")"
 restart_sale_mysql
 [[ "$(sale_mysql_root -e "$check_sql")" == "$before" ]]
 [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_publication_delivery_attempt')" == 0 ]]
+BK_PREPARE_ORIGIN_MYSQL_PORT="$mysql_port" BK_PREPARE_ORIGIN_MYSQL_SECRET="$password" BK_PREPARE_ORIGIN_FIXTURE="$marker" \
+    BK_PREPARE_ENUM_PROOF_FILE="$w/prepare-proof.json" "$mvn" -B -ntp "$@" -pl marketing-content-service -am \
+    -Dsurefire.failIfNoSpecifiedTests=false -Dtest=MarketingPrepareInventoryNativeTest test >"$logs/cold-enum.log" 2>&1
 echo HANDOFF_SIGNED_PUBLICATION_PREPARE_DUAL_NATIVE_COLD_OK
+echo HANDOFF_ORIGINAL_PREPARE_ENUM_RECONCILED_COLD_OK
 
