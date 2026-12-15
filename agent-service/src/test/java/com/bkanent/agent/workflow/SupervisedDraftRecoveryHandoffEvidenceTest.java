@@ -490,6 +490,60 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
         } finally { db.shutdown(); }
     }
 
+    @Test
+    void isolatedAgentVerifiesFinalizeBlockerAcrossProcesses() throws Exception {
+        String directory = System.getenv("BK_FINALIZE_BLOCKER_TEST_BRIDGE");
+        org.junit.jupiter.api.Assumptions.assumeTrue(directory != null);
+        var bridge = Path.of(directory);
+        var clock = Clock.systemUTC();
+        var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        try {
+            var jdbc = new JdbcTemplate(db);
+            var json = new ObjectMapper();
+            var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            writeBridge(bridge.resolve("agent-public"), com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(keys.getPublic()));
+            var marketing = com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
+                    java.nio.file.Files.readString(awaitFinalize(bridge.resolve("marketing-public"))));
+            var source = new MarketingRecoveryInventorySource(jdbc, json, clock, "marketing-finalize", marketing,
+                    "agent-finalize", keys.getPrivate());
+            for (var scenario : java.util.List.of("clear", "blocked", "old-purpose", "wrong-cut", "expired")) {
+                var request = json.readValue(awaitFinalize(bridge.resolve(scenario + ".request")).toFile(),
+                        MarketingRecoveryInventoryProof.RequestProof.class);
+                if ("blocked".equals(scenario)) {
+                    // 加入无原组织的旧工作，验证真实查询不会把它滤掉后当成空。
+                    jdbc.update("""
+                            INSERT INTO agent_supervised_draft_workflow
+                            (run_id,actor_id,session_id,state_json,active_request_id,lease_until_ms,updated_ms)
+                            VALUES ('fixture-unclear','41','fixture-private-session','{}','fixture-active',0,?)
+                            """, clock.millis());
+                }
+                if ("clear".equals(scenario) || "blocked".equals(scenario)) {
+                    var reply = source.observeBlocker(request);
+                    assertThat(reply.blocked()).isEqualTo("blocked".equals(scenario));
+                    var encoded = json.writeValueAsString(reply);
+                    assertThat(encoded).doesNotContain("fixture-private-session", "fixture-unclear", "fixture-active");
+                    writeBridge(bridge.resolve(scenario + ".response"), encoded);
+                } else {
+                    org.assertj.core.api.Assertions.assertThatThrownBy(() -> source.observeBlocker(request))
+                            .isInstanceOf(AuthzException.class);
+                    writeBridge(bridge.resolve(scenario + ".response"), "denied");
+                }
+            }
+            assertThat(count(jdbc, "agent_supervised_draft_workflow")).isOne();
+            assertThat(count(jdbc, "agent_supervised_draft_command")).isZero();
+            System.out.println("HANDOFF_FINALIZE_AGENT_CROSS_PROCESS_SOURCE_OK");
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    private static Path awaitFinalize(Path path) throws Exception {
+        for (int n = 0; n < 3600 && !java.nio.file.Files.exists(path); ++n) Thread.sleep(100);
+        if (!java.nio.file.Files.exists(path)) throw new IllegalStateException("隔离办结探针未收到信封");
+        return path;
+    }
+
     private static void seed(JdbcTemplate jdbc, String run, String owner, String operation, boolean finished,
                              String lease, long until) {
         String request = "fixture-command-" + run;

@@ -2668,6 +2668,98 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    void isolatedMarketingVerifiesFinalizeBlockerAcrossProcesses() throws Exception {
+        String directory = System.getenv("BK_FINALIZE_BLOCKER_TEST_BRIDGE");
+        org.junit.jupiter.api.Assumptions.assumeTrue(directory != null);
+        var bridge = java.nio.file.Path.of(directory);
+        var clock = Clock.systemUTC();
+        var at = clock.instant();
+        var ledger = new MarketingHandoffEvidenceLedger(jdbc, clock);
+        ledger.recordCanonical(ASSIGNMENT, 0, ASSIGNED, ADMIN, "fixture-process-assignment",
+                at.minusSeconds(20), at.plusSeconds(240));
+        ledger.recordCanonical(DUTY, 0, ON_DUTY, ADMIN, "fixture-process-duty",
+                at.minusSeconds(20), at.plusSeconds(240));
+        var archive = new MarketingHandoffJointArchive(jdbc, clock);
+        MarketingHandoffJointArchive.Ref ref;
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            ref = archive.capture(OWNER).ref();
+        }
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        writeFinalize(bridge.resolve("marketing-public"),
+                com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(keys.getPublic()));
+        var agent = com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
+                readFinalize(bridge.resolve("agent-public"), 3600));
+        var closure = new MarketingHandoffRecoveryInventory(jdbc, json, clock, "marketing-finalize",
+                keys.getPublic(), keys.getPrivate(), "agent-finalize", agent);
+        String finalize = com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE;
+        try (var ignored = signed(97, COMPANY, finalize, 9L)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> closure.inspectFinalize(OWNER, ref, request -> {
+                throw new AssertionError("异部门不得调用 Agent");
+            }));
+        }
+        try (var ignored = signed(97, COMPANY, finalize, 8L)) {
+            var clear = new java.util.concurrent.atomic.AtomicReference<com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.BlockerProof>();
+            var original = new java.util.concurrent.atomic.AtomicReference<com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.RequestProof>();
+            assertThat(closure.inspectFinalize(OWNER, ref, request -> {
+                var reply = exchangeFinalize(bridge, json, "clear", request);
+                clear.set(reply);
+                original.set(request);
+                return reply;
+            })).isEqualTo(INCOMPLETE_INVENTORY);
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> closure.inspectFinalize(OWNER, ref, request -> clear.get()));
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
+                    () -> closure.inspectFinalize(OWNER, ref, request -> exchangeFinalize(bridge, json, "blocked", request)));
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> closure.inspectFinalize(OWNER, ref, request -> null));
+            var actual = original.get().request();
+            var scope = actual.scope();
+            var proof = com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.request(
+                    actual, "marketing-finalize", keys.getPrivate());
+            writeFinalize(bridge.resolve("old-purpose.request"), json.writeValueAsString(proof));
+            assertThat(readFinalize(bridge.resolve("old-purpose.response"), 30)).isEqualTo("denied");
+            var otherCut = new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Scope(
+                    scope.company(), scope.department(), scope.outgoing(), scope.receiver(), scope.operator(),
+                    scope.assignment(), scope.assignmentVersion(), scope.dutyVersion(), scope.cutVersion() + 1, scope.cutDigest());
+            var altered = new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.RequestProof(
+                    new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Request(otherCut,
+                            actual.nonce(), actual.issuedAt(), actual.expiresAt()), original.get().keyId(), original.get().signature());
+            writeFinalize(bridge.resolve("wrong-cut.request"), json.writeValueAsString(altered));
+            assertThat(readFinalize(bridge.resolve("wrong-cut.response"), 30)).isEqualTo("denied");
+            long earlier = clock.instant().minusSeconds(20).getEpochSecond();
+            var expired = com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.blockerRequest(
+                    new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Request(scope,
+                            UUID.randomUUID(), earlier, earlier + 4), "marketing-finalize", keys.getPrivate());
+            writeFinalize(bridge.resolve("expired.request"), json.writeValueAsString(expired));
+            assertThat(readFinalize(bridge.resolve("expired.response"), 30)).isEqualTo("denied");
+        }
+        assertThat(count("marketing_handoff_work_receipt")).isZero();
+        System.out.println("HANDOFF_FINALIZE_MARKETING_CROSS_PROCESS_INCOMPLETE_OK");
+    }
+
+    private static com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.BlockerProof exchangeFinalize(
+            java.nio.file.Path bridge, com.fasterxml.jackson.databind.ObjectMapper json, String scenario,
+            com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.RequestProof request) {
+        try {
+            writeFinalize(bridge.resolve(scenario + ".request"), json.writeValueAsString(request));
+            return json.readValue(readFinalize(bridge.resolve(scenario + ".response"), 30),
+                    com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.BlockerProof.class);
+        } catch (Exception failure) {
+            throw new IllegalStateException("隔离办结签名回包未收到", failure);
+        }
+    }
+
+    private static String readFinalize(java.nio.file.Path path, int attempts) throws Exception {
+        for (int n = 0; n < attempts && !java.nio.file.Files.exists(path); ++n) Thread.sleep(100);
+        return java.nio.file.Files.readString(path);
+    }
+
+    private static void writeFinalize(java.nio.file.Path path, String content) throws Exception {
+        var temp = java.nio.file.Files.createTempFile(path.getParent(), "fixture-finalize-", ".tmp");
+        java.nio.file.Files.writeString(temp, content);
+        java.nio.file.Files.move(temp, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    @Test
     void minimalSignedHandoffUsesRealArchiveAndRealDeadlinesButPartialCoverageBlocksClosure() throws Exception {
         var actualClock = Clock.systemUTC();
         var at = actualClock.instant().truncatedTo(ChronoUnit.MICROS);
