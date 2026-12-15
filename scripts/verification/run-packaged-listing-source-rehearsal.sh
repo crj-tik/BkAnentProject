@@ -10,6 +10,8 @@ transfer_first_day_probe="${BK_TRANSFER_FIRST_DAY_STORE_PROBE:-0}"
 transfer_correction_day_probe="${BK_TRANSFER_CORRECTION_DAY_STORE_PROBE:-0}"
 single_signing_submit_day_probe="${BK_SINGLE_SIGNING_SUBMIT_DAY_STORE_PROBE:-0}"
 dual_registration_day_probe="${BK_DUAL_REGISTRATION_DAY_STORE_PROBE:-0}"
+single_resubmit_day_probe="${BK_SINGLE_RESUBMIT_DAY_STORE_PROBE:-0}"
+[[ "$single_resubmit_day_probe" == 0 || ( "$single_resubmit_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 && "$transfer_first_day_probe" == 0 && "$transfer_correction_day_probe" == 0 && "$single_signing_submit_day_probe" == 0 && "$dual_registration_day_probe" == 0 ) ]] || exit 64
 [[ "$dual_registration_day_probe" == 0 || ( "$dual_registration_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 && "$transfer_first_day_probe" == 0 && "$transfer_correction_day_probe" == 0 && "$single_signing_submit_day_probe" == 0 ) ]] || exit 64
 [[ "$single_signing_submit_day_probe" == 0 || ( "$single_signing_submit_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 && "$transfer_first_day_probe" == 0 && "$transfer_correction_day_probe" == 0 ) ]] || exit 64
 [[ "$transfer_correction_day_probe" == 0 || ( "$transfer_correction_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 && "$transfer_first_day_probe" == 0 ) ]] || exit 64
@@ -235,7 +237,8 @@ openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
 if [[ "$registration_day_probe" == 1 ]]; then key_types+=(listing-day-store); fi
 if [[ "$signing_draft_day_probe" == 1 || "$single_signing_submit_day_probe" == 1 ]]; then key_types+=(listing-draft-day-store); fi
-if [[ "$single_signing_submit_day_probe" == 1 || "$dual_registration_day_probe" == 1 ]]; then key_types+=(listing-single-sign-submit); fi
+if [[ "$single_signing_submit_day_probe" == 1 || "$dual_registration_day_probe" == 1 || "$single_resubmit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-submit); fi
+if [[ "$single_resubmit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-resubmit); fi
 if [[ "$dual_registration_day_probe" == 1 ]]; then key_types+=(listing-dual-registration); fi
 if [[ "$transfer_first_day_probe" == 1 || "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-first-store); fi
 if [[ "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-correction-store); fi
@@ -249,7 +252,7 @@ db="jdbc:h2:file:$w/auth;MODE=MySQL;DATABASE_TO_UPPER=false"
 listingdb="jdbc:h2:file:$w/listing;MODE=MySQL;DATABASE_TO_UPPER=false"
 customerdb="jdbc:h2:file:$w/customer;MODE=MySQL;DATABASE_TO_UPPER=false"
 auth_fixture=listing-source
-[[ "$mode" == --source-only && "$transfer_first_day_probe" == 0 && "$transfer_correction_day_probe" == 0 && "$dual_registration_day_probe" == 0 ]] || auth_fixture=listing-source-case
+[[ "$mode" == --source-only && "$transfer_first_day_probe" == 0 && "$transfer_correction_day_probe" == 0 && "$dual_registration_day_probe" == 0 && "$single_resubmit_day_probe" == 0 ]] || auth_fixture=listing-source-case
 auth_args=()
 if "$native_customer"; then auth_args=(customer-identity-updates); fi
 if "$live_sale"; then prepare_live_sale_schema; fi
@@ -474,7 +477,7 @@ fi
 single_submit_auth_yaml=
 single_submit_listing_yaml=
 single_submit_control_yaml=
-if [[ "$single_signing_submit_day_probe" == 1 ]]; then
+if [[ "$single_signing_submit_day_probe" == 1 || "$single_resubmit_day_probe" == 1 ]]; then
     # 真草稿以独立密钥先留证；正式提交另设作用与开关，不继承草稿。
     draft_day_listing_yaml="${draft_day_listing_yaml/false/true}"
     single_submit_control_yaml="    listing-single-signing-submission-day-store-enabled: true"
@@ -510,6 +513,24 @@ if [[ "$dual_registration_day_probe" == 1 ]]; then
     auth-key-id: listing-dual-registration-rehearsal
     auth-private-key-file: $w/listing-dual-registration.pem"
 fi
+single_resubmit_auth_yaml=
+single_resubmit_listing_yaml=
+single_resubmit_control_yaml=
+if [[ "$single_resubmit_day_probe" == 1 ]]; then
+    # 首次登记来源在隔离对照中启用；重提另从关闭态启用，不借首签用途。
+    daily_listing_yaml=
+    single_submit_listing_yaml="${single_submit_listing_yaml/false/true}"
+    single_resubmit_control_yaml="    listing-single-signing-resubmission-day-store-enabled: true"
+    single_resubmit_auth_yaml="      listing-single-sign-resubmit-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-single-sign-resubmit.pub")
+        operations: [CHECK_LISTING_SINGLE_SIGNING_RESUBMISSION_DAY_STORE]
+        audiences: [listing-master-service]"
+    single_resubmit_listing_yaml="  single-signing-resubmission-day-store:
+    enabled: false
+    auth-key-id: listing-single-sign-resubmit-rehearsal
+    auth-private-key-file: $w/listing-single-sign-resubmit.pem"
+fi
 cat > "$w/auth.yml" <<YML
 auth:
   authorization:
@@ -521,6 +542,7 @@ $transfer_day_control_yaml
 $correction_day_control_yaml
 $single_submit_control_yaml
 $dual_day_control_yaml
+$single_resubmit_control_yaml
     response-key-id: auth-rehearsal
     private-key-file: $w/auth.pem
     response-public-key: $(cat "$w/auth.pub")
@@ -538,6 +560,7 @@ $transfer_day_auth_yaml
 $correction_day_auth_yaml
 $single_submit_auth_yaml
 $dual_day_auth_yaml
+$single_resubmit_auth_yaml
       listing-signing-rehearsal:
         service: listing-master-service
         public-key: $(cat "$w/listing.pub")
@@ -622,6 +645,7 @@ $transfer_day_listing_yaml
 $correction_day_listing_yaml
 $single_submit_listing_yaml
 $dual_day_listing_yaml
+$single_resubmit_listing_yaml
 $inbox_listing_yaml
   signing-review:
     approval-enabled: true
@@ -776,7 +800,10 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
 }
 if [[ "$registration_day_probe" == 1 ]]; then
     boot_packaged_gateway
-    if [[ "$dual_registration_day_probe" == 1 ]]; then
+    if [[ "$single_resubmit_day_probe" == 1 ]]; then
+        source "$p/packaged-single-signing-resubmission-day-store-runtime.sh"
+        verify_single_signing_resubmission_day_store
+    elif [[ "$dual_registration_day_probe" == 1 ]]; then
         source "$p/packaged-collaboration-registration-day-store-runtime.sh"
         verify_collaboration_registration_day_store
     elif [[ "$single_signing_submit_day_probe" == 1 ]]; then
