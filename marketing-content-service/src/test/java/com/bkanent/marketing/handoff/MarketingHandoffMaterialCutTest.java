@@ -2487,14 +2487,45 @@ class MarketingHandoffMaterialCutTest {
                     permit.grantId(),permit.grantVersion(),permit.permissionRevision(),at,at+5,"a",auth.getPrivate());
             var freshCut=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveProof(freshPermit,
                     snapshot.sameSnapshotDigest(),"l",listing.getPrivate());
+            MarketingHandoffRecoveryInventory.ListingPendingTransferReader freshRead=request->
+                    new com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle(freshCut,guaranteedFive.read(request.five()),
+                            com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferProof(
+                                    request.pending(),List.of(transferItem),"l",listing.getPrivate()));
             var signedPending=inventory.inspectCaseListingPendingTransfers(OWNER,ref,domain,freshPermit,snapshot,"a",auth.getPublic(),
-                    "l",listing.getPublic(),request->new com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle(
-                            freshCut,guaranteedFive.read(request.five()),com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferProof(
-                                    request.pending(),List.of(transferItem),"l",listing.getPrivate())));
+                    "l",listing.getPublic(),freshRead);
             assertThat(materialSource(signedPending,transferKind).coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
             assertThat(materialSource(signedPending,transferKind).missingRefs()).containsExactly(transferItem.opaqueRef());
             assertThat(materialSource(signedPending,"LISTING_RETURNED_TRANSFER").missingRefs()).isEmpty();
             assertThat(signedPending.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            var sourceScope=domain.scope();
+            var exactItem=new MarketingHandoffRecoveryInventory.SupplementalItem(transferKind,transferItem.opaqueRef(),transferItem.versionDigest());
+            var oldItem=new MarketingHandoffRecoveryInventory.SupplementalItem(transferKind,transferItem.opaqueRef(),"d".repeat(64));
+            seedTransferBoardReceipt(sourceScope,exactItem,sourceScope.receiver()+2,"receipt-other");
+            seedTransferBoardReceipt(sourceScope,oldItem,sourceScope.receiver(),"receipt-old");
+            var wrong=inventory.inspectCaseListingPendingTransfers(OWNER,ref,domain,freshPermit,snapshot,"a",auth.getPublic(),
+                    "l",listing.getPublic(),freshRead);
+            assertThat(materialSource(wrong,transferKind).missingRefs()).containsExactly(transferItem.opaqueRef());
+            // 真实唯一键按同一精确项隔离；移除本测试只用于错接手人的样本，再模拟正式正确回执。
+            assertThat(jdbc.update("""
+                    DELETE FROM marketing_handoff_listing_supplement_receipt
+                    WHERE receiver_id=? AND item_kind=? AND assignment_ref=?
+                    """,sourceScope.receiver()+2,transferKind,sourceScope.assignment().toString())).isOne();
+            seedTransferBoardReceipt(sourceScope,exactItem,sourceScope.receiver(),"receipt-exact");
+            var confirmed=inventory.inspectCaseListingPendingTransfers(OWNER,ref,domain,freshPermit,snapshot,"a",auth.getPublic(),
+                    "l",listing.getPublic(),freshRead);
+            assertThat(materialSource(confirmed,transferKind).items()).containsExactly(
+                    new MarketingHandoffReceiptAudit.SourceItem(transferItem.opaqueRef(),transferItem.versionDigest(),true));
+            assertThat(materialSource(confirmed,transferKind).missingRefs()).isEmpty();
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,()->inventory.inspectCaseListingPendingTransfers(OWNER,ref,domain,
+                    freshPermit,snapshot,"a",auth.getPublic(),"l",listing.getPublic(),
+                    request->{throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.inspectCaseListingPendingTransfers(OWNER,ref,domain,
+                    freshPermit,snapshot,"a",auth.getPublic(),"l",listing.getPublic(),
+                    request->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}));
+            // 后续原五类并发用例的初始台账为空；只清本测试手工写入的两个待审过户样本。
+            assertThat(jdbc.update("""
+                    DELETE FROM marketing_handoff_listing_supplement_receipt WHERE assignment_ref=? AND item_kind=?
+                    """,sourceScope.assignment().toString(),transferKind)).isEqualTo(2);
             var staleRequest=com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferRequest(freshPermit,snapshot.sameSnapshotDigest(),
                     "m",marketing.getPrivate());
             var stale=com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferProof(staleRequest,List.of(transferItem),
@@ -4336,7 +4367,7 @@ class MarketingHandoffMaterialCutTest {
                                             com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
                                     assertThat(receiptPermit.store()).isEqualTo(renewed.store());
                                     assertThat(receiptPermit.nonce()).isNotEqualTo(renewed.nonce());
-                                    int first=n==1?5:n==2?8:11;
+                                    int first=n==1?5:n==2?8:"1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_NATIVE_REVIEW"))?13:11;
                                     return source.authorizeListingPendingTransferSupplement(1,exact,proof,receiptPermit,sealed,
                                             command.itemRef(),command.itemVersion(),attempt,"scope",auth,"fixture-listing-case",listing,
                                             selectedReceipt->{
@@ -4373,6 +4404,35 @@ class MarketingHandoffMaterialCutTest {
                                 var cred=AuthzCanonicalHash.credentialDigest(TOKEN);
                                 var ack=service.acceptListingPendingTransfer(command,binding.get(),cred,verify);
                                 assertThat(service.acceptListingPendingTransfer(command,binding.get(),cred,verify)).isEqualTo(ack);
+                            }
+                            if ("1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_NATIVE_REVIEW"))) {
+                                // 接手人写完后，独立审核人只读重验同一仍在案的原件和回执。
+                                writeFinalize(bridge.resolve("pending-transfer-read-review-renew"),"ready");
+                                var reviewPermit=json.readValue(readFinalize(bridge.resolve("pending-transfer-read-review-permit.json"),4),
+                                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
+                                var input=new MarketingHandoffRecoveryInventory.ListingEnumerationBoardInput(reviewPermit,sealed,
+                                        "fixture-listing-case",listing,oldRequest->{throw new AssertionError("不单独回用旧五类查询");},request->{
+                                            try {
+                                                writeFinalize(bridge.resolve("pending-transfer-read-review-request.json"),json.writeValueAsString(request));
+                                                for (int n=11;n<=12;n++) {
+                                                    var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+n),4));
+                                                    var live=source.recheckDepartedListingFiveRead(1,exact,proof,reviewPermit,challenge,"scope",auth);
+                                                    writeFinalize(bridge.resolve("read-marketing-"+n+".json"),json.writeValueAsString(live));
+                                                }
+                                                return decodePendingTransferFixture(json,readFinalize(bridge.resolve("pending-transfer-read-review-proof.json"),4),
+                                                        com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle.class);
+                                            } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                        });
+                                var reviewed=source.inspectUnifiedEnumeratedCaseSources(1,exact,proof,"scope",auth,input,null,null);
+                                var received=materialSource(reviewed,"LISTING_PENDING_TRANSFER");
+                                assertThat(received.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(
+                                        identified.opaqueRef(),identified.version(),true));
+                                assertThat(received.missingRefs()).isEmpty();
+                                assertThat(reviewed.sources().stream().filter(row->!row.source().equals(received.source())).toList())
+                                        .isEqualTo(result.sources().stream().filter(row->!row.source().equals(received.source())).toList());
+                                assertThat(reviewed.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                                assertThat(count("marketing_handoff_listing_supplement_receipt")).isEqualTo(1);
+                                System.out.println("HANDOFF_LISTING_PENDING_TRANSFER_READONLY_MATCHED_ONE_ACK_OK");
                             }
                             boolean drift="1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT"));
                             if (drift) {
@@ -5887,6 +5947,20 @@ class MarketingHandoffMaterialCutTest {
     private static <T> T decodePendingTransferFixture(com.fasterxml.jackson.databind.ObjectMapper json,String wire,Class<T> type) {
         try { return json.readValue(wire,type); }
         catch (java.io.IOException malformed) { throw new IllegalStateException(malformed); }
+    }
+
+    private void seedTransferBoardReceipt(com.bkanent.common.authz.HandoffFinalizeCaseEvidence.Case scope,
+            MarketingHandoffRecoveryInventory.SupplementalItem item,long receiver,String key) {
+        jdbc.update("""
+                INSERT INTO marketing_handoff_listing_supplement_receipt
+                (company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                 duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,request_key,command_digest,
+                 receipt_ref,received_at,item_kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,scope.company(),scope.department(),scope.outgoing(),receiver,scope.reviewer(),scope.assignment().toString(),
+                scope.assignmentVersion(),scope.dutyVersion(),scope.archiveVersion(),scope.cutDigest(),
+                MarketingHandoffRecoveryInventory.listingPendingTransferSupplementVersion(scope,item),
+                item.opaqueRef(),item.versionDigest(),key,"3".repeat(64),UUID.randomUUID().toString(),
+                java.sql.Timestamp.from(java.time.Instant.now()),item.kind());
     }
 
 }

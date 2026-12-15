@@ -4542,3 +4542,11 @@
 **根因**：现待审、现退回和已办结是不同事实；预览签名与其他类型收讫都不能复用。改派、撤权、材料漂移、一致性失败或授权过期拒绝整笔。收讫不授予任何过户读取、审批或办理权限，也不改变原案或正式办结。
 
 **位置**：`MarketingHandoffSupplementalReceipt` 和 `MarketingHandoffRecoveryInventory.authorizeListingPendingTransferSupplement`，受管 2560。关联 LR-515/516、OpenSpec 4.7。
+
+## LR-518 只读清单只消同案、同人和精确版本的待审过户缺签
+
+**结论**：本次独立审核的活源仍为现待审，且统一账中存在同原案/指派/在岗版本/接手人、同匿名项/来源版和补充版的 2560 回执，才显示已收讫。未证仍未证；受管枚举超限不截断，也不复用现退回或已变版本回执。
+
+**根因**：旧签收仅说明旧材料曾被收过，不能证明近况、正式过户办理权或全案办结。已收讫只消本案这一项；不碰原资料、审批权限、旧账及其他来源的缺签。
+
+**位置**：`MarketingHandoffRecoveryInventory.inspectCaseListingPendingTransfers`。关联 LR-515/516/517、OpenSpec 4.7。

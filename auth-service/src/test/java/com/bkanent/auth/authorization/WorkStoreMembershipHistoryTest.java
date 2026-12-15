@@ -1036,8 +1036,10 @@ class WorkStoreMembershipHistoryTest {
         java.util.UUID challenge=null;
         HandoffFinalizeCaseEvidence.LiveCheck mark=null;
         var livePermit=pre;
+        boolean receiptReview="1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_NATIVE_REVIEW"));
+        int endReceiptReads=("1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT"))?12:10)+(receiptReview?2:0);
         for (int i=1;i<=("1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_TRANSFER_BOARD"))?("1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_REAL_ACK"))
-                ?("1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT"))?12:10):4):pendingReview?11:pendingReceipt?10:pendingItem?7:five?("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))?("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_UNIFIED_ONLY"))?6:12):"1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))?("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))?11:5):11):additional?6:2);i++) {
+                ?endReceiptReads:4):pendingReview?11:pendingReceipt?10:pendingItem?7:five?("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))?("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_UNIFIED_ONLY"))?6:12):"1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))?("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))?11:5):11):additional?6:2);i++) {
             if (i==3 && "1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_TRANSFER_BOARD"))) {
                 waitCaseFile(bridge.resolve("pending-transfer-refresh"),4);
                 clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
@@ -1048,16 +1050,19 @@ class WorkStoreMembershipHistoryTest {
                 assertEquals(pre.permissionRevision(),livePermit.permissionRevision());
                 writeCaseProof(bridge.resolve("pending-transfer-fresh-permit.json"),json.writeValueAsString(livePermit));
             }
-            if ((i==5 || i==8 || i==11) && "1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_REAL_ACK"))) {
+            if ((i==5 || i==8 || i==11 || i==13 && receiptReview)
+                    && "1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_REAL_ACK"))) {
                 int round=i==5?1:i==8?2:3;
-                waitCaseFile(bridge.resolve("pending-transfer-ack-renew-"+round),10);
+                boolean separateReview=i==11 && receiptReview;
+                waitCaseFile(bridge.resolve(separateReview?"pending-transfer-read-review-renew":"pending-transfer-ack-renew-"+round),10);
                 clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
                 var prior=livePermit;
                 livePermit=select.preReadListingFive(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate());
                 assertNotEquals(prior.nonce(),livePermit.nonce());
                 assertEquals(prior.store(),livePermit.store());
                 assertEquals(prior.grantId(),livePermit.grantId());
-                writeCaseProof(bridge.resolve("pending-transfer-ack-permit-"+round+".json"),json.writeValueAsString(livePermit));
+                var name=separateReview?"pending-transfer-read-review-permit.json":"pending-transfer-ack-permit-"+round+".json";
+                writeCaseProof(bridge.resolve(name),json.writeValueAsString(livePermit));
             }
             challenge=java.util.UUID.fromString(Files.readString(waitCaseFile(bridge.resolve("read-challenge-"+i),4)));
             mark=json.readValue(waitCaseFile(bridge.resolve("read-marketing-"+i+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
@@ -1073,8 +1078,9 @@ class WorkStoreMembershipHistoryTest {
             var fiveProof=json.readValue(waitCaseFile(bridge.resolve("listing-case-proof.json"),4).toFile(),
                     HandoffFinalizeCaseEvidence.ListingFiveProof.class);
             if ("1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_TRANSFER_BOARD"))) {
-                var proofName="1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_REAL_ACK"))
-                        ?"pending-transfer-ack-proof-2.json":"pending-transfer-board-proof.json";
+                var proofName=receiptReview?"pending-transfer-read-review-proof.json":
+                        "1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_REAL_ACK"))
+                            ?"pending-transfer-ack-proof-2.json":"pending-transfer-board-proof.json";
                 var both=json.readValue(waitCaseFile(bridge.resolve(proofName),4).toFile(),
                         com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle.class);
                 boolean drift="1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT"));

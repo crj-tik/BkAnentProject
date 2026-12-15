@@ -961,12 +961,15 @@ final class MarketingHandoffRecoveryInventory {
         if (listing==null) return inspectUnifiedCaseSourceBoard(outgoing,ref,department,authId,auth,null,customer,agent);
         if (customer!=null && Objects.equals(listing.key(),customer.sourceKey())
                 || agent!=null && Objects.equals(listing.key(),sourceKey)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-        var baseline=inspectReadableCaseSources(outgoing,ref,department);
+        boolean hasOtherProvider=customer!=null || agent!=null;
+        var baseline=hasOtherProvider?inspectReadableCaseSources(outgoing,ref,department):null;
         var listingBoard=listing.pendingTransfer()==null
                 ?inspectCaseListingFiveItems(outgoing,ref,department,listing.permit(),listing.cut(),
                     authId,auth,listing.keyId(),listing.key(),listing.read())
                 :inspectCaseListingPendingTransfers(outgoing,ref,department,listing.permit(),listing.cut(),
                     authId,auth,listing.keyId(),listing.key(),listing.pendingTransfer());
+        // Listing 子流程已经在独立授权前后两读同一基础清单，不另接其它源时不重复读并耗尽短票。
+        if (!hasOtherProvider) return listingBoard;
         var composite=inspectUnifiedCaseSourceBoard(outgoing,ref,department,authId,auth,null,customer,agent);
         if (!baseline.equals(inspectReadableCaseSources(outgoing,ref,department))) throw conflict();
         var result=new ArrayList<>(composite.sources());
@@ -1381,16 +1384,20 @@ final class MarketingHandoffRecoveryInventory {
                 both.pending(),authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
         requireDepartmentCaseCurrent(outgoing,ref,department);
         var before=listingProofRows(department,current,liveReceipts,verifiedFive);
-        // 该签名由 Listing 在两次授权和原生快照一致时出具；这里不再重跑整个五类跨域查询。
-        var items=proof.items().stream().map(x->new MarketingHandoffReceiptAudit.SourceItem(
-                x.opaqueRef(),x.versionDigest(),false)).toList();
+        // 只用原案同一接手人的当前版本回执；旧稿、异类型收讫和权限漂移均不消掉缺签。
+        var items=proof.items().stream().map(x->{
+            var item=new SupplementalItem(proof.kind(),x.opaqueRef(),x.versionDigest());
+            var key=new ListingReceiptKey(proof.kind(),x.opaqueRef(),x.versionDigest(),
+                    listingPendingTransferSupplementVersion(department.scope(),item));
+            return new MarketingHandoffReceiptAudit.SourceItem(x.opaqueRef(),x.versionDigest(),liveReceipts.containsKey(key));
+        }).toList();
         var found=new MarketingHandoffReceiptAudit.SourceItems(proof.kind(),items.isEmpty()
                 ?MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY:MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS,
-                items,items.stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList());
+                items,items.stream().filter(x->!x.received()).map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList());
         var sources=new ArrayList<>(before.sources());
         sources.removeIf(row->proof.kind().equals(row.source()));
         sources.add(found);
-        // 本类型未开放收讫，全部列缺签；不能复用退回收讫或据此放行正式交接。
+        // 本条确认仅用于办结前只读清单；不把六类现证或签齐部分当成全域办结。
         HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
         return new MarketingHandoffReceiptAudit.SourceBoard(before.status(),List.copyOf(sources));
     }
@@ -1408,12 +1415,13 @@ final class MarketingHandoffRecoveryInventory {
                         FROM marketing_handoff_listing_supplement_receipt
                         WHERE company_id=? AND department_id=? AND outgoing_id=? AND receiver_id=?
                           AND assignment_ref=? AND assignment_version=? AND duty_version=? AND archive_version=? AND cut_digest=?
-                        ORDER BY item_kind,item_ref,item_version,supplement_version LIMIT 321
+                        ORDER BY item_kind,item_ref,item_version,supplement_version LIMIT 385
                         """,(rs,n)->java.util.Map.entry(new ListingReceiptKey(rs.getString(1),rs.getString(2),
                         rs.getString(3),rs.getString(4)),UUID.fromString(rs.getString(5))),scope.company(),scope.department(),
                         scope.outgoing(),scope.receiver(),scope.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),
                         scope.archiveVersion(),scope.cutDigest());
-                if (values.size()>320) throw unavailable();
+                // 六类各最多六十四项，超界只表示不能证明完整，不截断造成漏签。
+                if (values.size()>384) throw unavailable();
                 var result=new java.util.HashMap<ListingReceiptKey,UUID>();
                 for (var row:values) if (result.putIfAbsent(row.getKey(),row.getValue())!=null) throw conflict();
                 return java.util.Map.copyOf(result);

@@ -102,7 +102,8 @@ public final class PackagedOpenMaterialsInventory {
         ListingHandoffOpenMaterialsInventory.ReadLiveGate gate=challenge-> {
             int sequence=count.incrementAndGet();
             try {
-                if (sequence==12 && "1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT"))) {
+                int driftStep="1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_NATIVE_REVIEW"))?14:12;
+                if (sequence==driftStep && "1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT"))) {
                     writeCase(path.resolve("pending-transfer-ack-drift-ready"),"before");
                     waitCase(path.resolve("pending-transfer-ack-drift-mutated"),4);
                 }
@@ -190,6 +191,18 @@ public final class PackagedOpenMaterialsInventory {
                                 && paired.pending().items().equals(both.pending().items()),"收讫专签只查同一现待审项、原版");
                         writeCase(path.resolve("pending-transfer-ack-proof-"+i+".json"),json.writeValueAsString(paired));
                         count.incrementAndGet(); // 独立审核者再把 Auth 当前检查绑定本次接手写挑战。
+                    }
+                    if ("1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_NATIVE_REVIEW"))) {
+                        var confirm=json.readValue(waitCase(path.resolve("pending-transfer-read-review-request.json"),10).toFile(),
+                                com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferChallenges.class);
+                        var reviewPermit=json.readValue(waitCase(path.resolve("pending-transfer-read-review-permit.json"),4).toFile(),
+                                HandoffFinalizeCaseEvidence.ReadPermit.class);
+                        var review=source.proveDepartedPendingTransferItems(department,"fixture-marketing-case",authority,reviewPermit,
+                                confirm,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                        require(com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_TRANSFER_KIND.equals(review.pending().kind())
+                                && review.pending().items().equals(both.pending().items()),"独立只读核对现原件版不使用旧收讫证明");
+                        writeCase(path.resolve("pending-transfer-read-review-proof.json"),json.writeValueAsString(review));
+                        System.out.println("HANDOFF_LISTING_PENDING_TRANSFER_NEW_READONLY_REVIEW_SOURCE_OK");
                     }
                     if ("1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT"))) {
                         var changed=json.readValue(waitCase(path.resolve("pending-transfer-ack-request-3.json"),10).toFile(),
