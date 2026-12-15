@@ -31,6 +31,8 @@ import com.bkanent.customer.service.CustomerFavoriteListingDomainService;
 import com.bkanent.customer.service.CustomerFollowRecordDomainService;
 import com.bkanent.customer.service.CustomerListingInquiryDomainService;
 import com.bkanent.customer.service.CustomerManagementService;
+import com.bkanent.customer.service.CustomerProfileCreationOrigin;
+import org.springframework.beans.factory.annotation.Autowired;
 import com.bkanent.customer.service.OwnerEntrustRecordDomainService;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.slf4j.Logger;
@@ -76,6 +78,13 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         this.inquiryDomainService = inquiryDomainService;
     }
 
+    private CustomerProfileCreationOrigin profileCreationOrigin;
+
+    @Autowired
+    void bindProfileCreationOrigin(CustomerProfileCreationOrigin origin) {
+        this.profileCreationOrigin = origin;
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public CustomerProfileDTO createProfile(CustomerUpsertRequest request) {
@@ -88,6 +97,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         entity.setOwnerUserId(com.bkanent.common.authz.AuthzRequestScope.actorId());
         applyProfile(entity, request);
         customerDomainService.save(entity);
+        if (profileCreationOrigin != null) profileCreationOrigin.record(entity);
         log.info("新增客户档案成功，customerId={}，姓名={}", entity.getId(), entity.getName());
         return customerConverter.toProfile(entity);
     }

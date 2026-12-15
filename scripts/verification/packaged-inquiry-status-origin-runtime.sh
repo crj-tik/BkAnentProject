@@ -31,6 +31,35 @@ ORDER BY o.inquiry_id,o.occurred_ms"
         BK_SALE_CUSTOMER_APP_PW="$verification_customer_pw" "$java_bin" -cp "$verification_cp" \
             com.bkanent.customer.service.PackagedInquiryVerificationRace "$customerdb" "$1" | tee -a "$logs/result.log"
     }
+    local profile_expected=
+    profile_origin_snapshot() {
+        sale_mysql_root bk_customer -e "
+SELECT CONCAT_WS(':',o.profile_id,o.company_id,o.actor_user_id,o.responsible_broker_id,o.initial_identity_revision,
+ o.created_ms,o.ingress_binding_sha256,o.signed_scope_sha256)
+FROM customer_profile_creation_origin o JOIN customer_profile p ON p.id=o.profile_id
+WHERE p.owner_user_id=o.actor_user_id AND p.broker_id=o.responsible_broker_id
+ORDER BY o.profile_id"
+    }
+    if [[ "${BK_CUSTOMER_PROFILE_CREATION_ORIGIN_PROBE:-0}" == 1 ]]; then
+        sale_mysql_root bk_auth <<'SQL'
+INSERT IGNORE INTO auth_role_permission(role_id,permission_code)
+SELECT 13,permission_code FROM auth_permission WHERE permission_code='customer.create';
+SQL
+        [[ -z "$(profile_origin_snapshot)" ]]
+        local profile_before profile_id
+        profile_before="$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_profile')"
+        inquiry_status_stage profile-create
+        profile_id="$(cat "$w/created-profile-id")"
+        [[ "$profile_id" =~ ^[0-9]+$ && "$profile_id" != 70003 ]]
+        profile_expected="$(profile_origin_snapshot)"
+        [[ "$profile_expected" =~ ^$profile_id:50:103:401:0:[0-9]+:[0-9a-f]{64}:[0-9a-f]{64}$ ]]
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_profile_creation_origin WHERE profile_id=70003')" == 0 ]]
+        sale_mysql_root bk_customer -e "CREATE TRIGGER fixture_profile_origin_fail BEFORE INSERT ON customer_profile_creation_origin FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='isolated profile origin rollback'"
+        inquiry_status_stage profile-create-rollback
+        sale_mysql_root bk_customer -e 'DROP TRIGGER fixture_profile_origin_fail'
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_profile')" == "$((profile_before+1))" ]]
+        [[ "$(profile_origin_snapshot)" == "$profile_expected" ]]
+    fi
     inquiry_status_stage prepare
     if [[ "${BK_INQUIRY_VERIFICATION_CAS_PROBE:-0}" == 1 ]]; then
         [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_listing_inquiry WHERE verification_generation=1 AND validation_state="CONFIRMED"')" == 3 ]]
@@ -123,6 +152,11 @@ JOIN customer_inquiry_verification_origin o ON o.inquiry_id=r.inquiry_id AND o.g
         launch_packaged_app "$service"
         wait_frontend_mq_app_rpc "$service"
     done
+    if [[ "${BK_CUSTOMER_PROFILE_CREATION_ORIGIN_PROBE:-0}" == 1 ]]; then
+        [[ "$(profile_origin_snapshot)" == "$profile_expected" ]]
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_profile_creation_origin')" == 1 ]]
+        echo CUSTOMER_PROFILE_CREATION_ORIGIN_2660_NATIVE_COLD_OK | tee -a "$logs/result.log"
+    fi
     inquiry_status_stage cold
     if [[ "${BK_INQUIRY_VERIFICATION_CAS_PROBE:-0}" == 1 ]]; then
         inquiry_verification_race cold

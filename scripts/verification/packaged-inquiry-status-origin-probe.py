@@ -12,7 +12,15 @@ phase = sys.argv[2]
 cache = pathlib.Path(sys.argv[3]).parent / "inquiry-status-origin.json"
 wait_read()
 a, b = map(login, ("pilot-agent","pilot-buyer"))
-if phase == "prepare":
+if phase in ("profile-create", "profile-create-rollback"):
+    # 仅给本次隔离 API 生成必填占位；输出中不保留资料字段。
+    payload = {"profileType": "CUSTOMER", "name": "隔离占位", "mobile": str(900).zfill(11)}
+    if phase == "profile-create":
+        created = call("/customers", payload, a)
+        cache.with_name("created-profile-id").write_text(str(int(created["id"])))
+    else:
+        call("/customers", payload, a, expected=500)
+elif phase == "prepare":
     reviewer = login("pilot-review")
     house = call("/listings", {"ownerCustomerId":70001,"requestId":"inquiry-status-origin-listing",
         "title":"隔离咨询状态房源","address":"隔离地址","communityName":"隔离小区","districtCode":"440106",
