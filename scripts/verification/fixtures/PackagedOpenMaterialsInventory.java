@@ -111,7 +111,8 @@ public final class PackagedOpenMaterialsInventory {
                 throw new IllegalStateException(refused);
             }
         },java.time.Clock.systemUTC());
-        require(count.get()==2 && proof.store().originMembership()==1 && proof.store().mappingRevision()==1,"两个活性轮次及原冻结来源");
+        long member=Long.parseLong(System.getenv().getOrDefault("BK_JOINT_ORIGIN_MEMBERSHIP","1"));
+        require(count.get()==2 && proof.store().originMembership()==member && proof.store().mappingRevision()==1,"两个活性轮次及原冻结来源");
         try {
             source.proveDepartedCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
                     "fixture-listing-case",listing.getPrivate(),challenge->null,java.time.Clock.systemUTC());

@@ -28,22 +28,23 @@ final class PackagedCustomerHandoffInquiryCase {
             System.out.println("HANDOFF_CUSTOMER_UNPROVEN_ORIGIN_FAILS_CLOSED_OK");
             return;
         }
+        String prefix="1".equals(System.getenv("BK_HANDOFF_JOINT_CASE"))?"customer-":"";
         var json=new ObjectMapper();
         var keys=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         write(bridge.resolve("customer-case-public"),ServiceIdentityCrypto.encodePublicKey(keys.getPublic()));
         var market=ServiceIdentityCrypto.decodePublicKey(read(bridge.resolve("marketing-case-public"),200));
         var auth=ServiceIdentityCrypto.decodePublicKey(read(bridge.resolve("case-auth-public"),120));
         var department=json.readValue(read(bridge.resolve("marketing-case-proof.json"),15),HandoffFinalizeCaseEvidence.DepartmentProof.class);
-        var permit=json.readValue(read(bridge.resolve("case-read-permit.json"),5),HandoffFinalizeCaseEvidence.ReadPermit.class);
+        var permit=json.readValue(read(bridge.resolve(prefix+"case-read-permit.json"),5),HandoffFinalizeCaseEvidence.ReadPermit.class);
         var count=new AtomicInteger();
         var proof=source.inspectDeparted(department,permit,"fixture-marketing-case",market,"scope",auth,"fixture-customer-case",
                 keys.getPrivate(),challenge -> {
                     try {
                         int n=count.incrementAndGet();
-                        write(bridge.resolve("read-challenge-"+n),challenge.toString());
+                        write(bridge.resolve(prefix+"read-challenge-"+n),challenge.toString());
                         return new CustomerHandoffInquiryCase.Live(
-                                json.readValue(read(bridge.resolve("read-marketing-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class),
-                                json.readValue(read(bridge.resolve("read-auth-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class));
+                                json.readValue(read(bridge.resolve(prefix+"read-marketing-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class),
+                                json.readValue(read(bridge.resolve(prefix+"read-auth-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class));
                     } catch (Exception e) { throw new IllegalStateException("隔离同案实时签名失败",e); }
                 },Clock.systemUTC());
         if (count.get()!=2) throw new AssertionError("读前和读后分别要求活票");

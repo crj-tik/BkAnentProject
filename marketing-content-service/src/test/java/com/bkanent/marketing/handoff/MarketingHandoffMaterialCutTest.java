@@ -2826,17 +2826,21 @@ class MarketingHandoffMaterialCutTest {
             assertThat(proof.scope().archiveVersion()).isEqualTo(exact.version());
             assertThat(proof.scope().department()).isEqualTo(105L);
             writeFinalize(bridge.resolve("marketing-case-proof.json"),json.writeValueAsString(proof));
-            var auth=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(readFinalize(bridge.resolve("case-auth-public"),50));
-            var permit=json.readValue(readFinalize(bridge.resolve("case-read-permit.json"),50),
-                    com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
-            for (int i=1;i<=2;i++) {
-                var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),50));
-                var actual="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_CASE"))
-                        ? source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth)
-                        : source.recheckDepartedListingRead(1,exact,proof,permit,challenge,"scope",auth);
-                writeFinalize(bridge.resolve("read-marketing-"+i+".json"),json.writeValueAsString(actual));
-            }
+            if ("1".equals(System.getenv("BK_HANDOFF_JOINT_CASE"))) {
+                runRealJointBusinessCase(bridge,clock,source,exact,proof);
+            } else {
+                var auth=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(readFinalize(bridge.resolve("case-auth-public"),50));
+                var permit=json.readValue(readFinalize(bridge.resolve("case-read-permit.json"),50),
+                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
+                for (int i=1;i<=2;i++) {
+                    var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),50));
+                    var actual="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_CASE"))
+                            ? source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth)
+                            : source.recheckDepartedListingRead(1,exact,proof,permit,challenge,"scope",auth);
+                    writeFinalize(bridge.resolve("read-marketing-"+i+".json"),json.writeValueAsString(actual));
+                }
 
+            }
             assertThat(readFinalize(bridge.resolve("auth-case-complete"),30)).isEqualTo("范围通过，不办结");
             source.requireDepartmentCaseCurrent(1,exact,proof);
             assertThat(new MarketingHandoffReceiptAudit(jdbc,clock).inspectBeforeFinalize(1,exact)).isEqualTo(INCOMPLETE_INVENTORY);
@@ -2926,6 +2930,44 @@ class MarketingHandoffMaterialCutTest {
         } catch (Exception failure) {
             throw new IllegalStateException("隔离办结签名回包未收到", failure);
         }
+    }
+
+    private void runRealJointBusinessCase(java.nio.file.Path bridge,Clock clock,MarketingHandoffRecoveryInventory source,
+            MarketingHandoffJointArchive.Ref exact,com.bkanent.common.authz.HandoffFinalizeCaseEvidence.DepartmentProof dept) throws Exception {
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        var auth=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(readFinalize(bridge.resolve("case-auth-public"),50));
+        var listing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(readFinalize(bridge.resolve("listing-case-public"),50));
+        var customer=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(readFinalize(bridge.resolve("customer-case-public"),50));
+        var a=json.readValue(readFinalize(bridge.resolve("case-read-permit.json"),50),
+                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
+        var b=json.readValue(readFinalize(bridge.resolve("customer-case-read-permit.json"),50),
+                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
+        for (int i=1;i<=2;i++) {
+            for (String prefix:List.of("","customer-")) {
+                var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve(prefix+"read-challenge-"+i),35));
+                var actual=prefix.isEmpty()?source.recheckDepartedListingRead(1,exact,dept,a,challenge,"scope",auth)
+                        :source.recheckDepartedCustomerRead(1,exact,dept,b,challenge,"scope",auth);
+                writeFinalize(bridge.resolve(prefix+"read-marketing-"+i+".json"),json.writeValueAsString(actual));
+            }
+        }
+        var l=json.readValue(readFinalize(bridge.resolve("listing-case-proof.json"),35),
+                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingProof.class);
+        var c=json.readValue(readFinalize(bridge.resolve("customer-case-proof.json"),35),
+                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryProof.class);
+        var trust=new MarketingHandoffRecoveryInventory.BusinessTrust("scope",auth,"fixture-listing-case",listing,"fixture-customer-case",customer);
+        var merged=source.inspectBusinessEvidence(1,exact,dept,a,l,b,c,trust,(lc,lm,cc,cm)->{
+            try {
+                writeFinalize(bridge.resolve("joint-live-request.json"),json.writeValueAsString(Map.of(
+                        "listingChallenge",lc,"listingMarketing",lm,"customerChallenge",cc,"customerMarketing",cm)));
+                return json.readValue(readFinalize(bridge.resolve("joint-live-auth.json"),35),
+                        MarketingHandoffRecoveryInventory.BusinessLive.class);
+            } catch (Exception e1) { throw new IllegalStateException("真实双域确认超时",e1); }
+        });
+        assertThat(merged.coverage()).isEqualTo("PARTIAL_LISTING_THREE_AND_CUSTOMER_INQUIRY");
+        assertThat(merged.digest()).matches("[a-f0-9]{64}");
+        assertThat(new MarketingHandoffReceiptAudit(jdbc,clock).inspectBeforeFinalize(1,exact)).isEqualTo(INCOMPLETE_INVENTORY);
+        writeFinalize(bridge.resolve("joint-current-result.json"),json.writeValueAsString(merged));
+        System.out.println("HANDOFF_REAL_JOINT_LISTING_CUSTOMER_SOURCE_PARTIAL_NO_FINALIZATION_OK");
     }
 
     private static String readFinalize(java.nio.file.Path path, int attempts) throws Exception {

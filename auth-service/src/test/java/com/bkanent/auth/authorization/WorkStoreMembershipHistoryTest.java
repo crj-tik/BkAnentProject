@@ -1004,6 +1004,10 @@ class WorkStoreMembershipHistoryTest {
 
     private void runCaseBridge(Path bridge,HandoffFinalizeScopeSelection select,java.security.KeyPair ticket,long originMembership,
                                java.time.LocalDate businessDate) throws Exception {
+        if ("1".equals(System.getenv("BK_HANDOFF_JOINT_CASE"))) {
+            runCombinedExternalBusinessBridge(bridge,select,ticket,originMembership,businessDate);
+            return;
+        }
         if ("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_CASE"))) {
             runCustomerCaseBridge(bridge,select,ticket,originMembership,businessDate);
             return;
@@ -1111,6 +1115,58 @@ class WorkStoreMembershipHistoryTest {
         Files.writeString(bridge.resolve("auth-case-complete"),"范围通过，不办结");
         System.out.println("HANDOFF_REAL_AUTH_TWO_SIGNERS_EXACT_CASE_SCOPE_OK");
         System.out.println("HANDOFF_CUSTOMER_AUTH_TWO_SIGNERS_REVOKED_READ_SCOPE_OK");
+    }
+
+    private void runCombinedExternalBusinessBridge(Path bridge,HandoffFinalizeScopeSelection select,java.security.KeyPair ticket,
+            long membership,java.time.LocalDate day) throws Exception {
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        var marketing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(Files.readString(waitCaseFile(bridge.resolve("marketing-case-public"),3)));
+        writeCaseProof(bridge.resolve("customer-case-store-basis"),membership+" "+day+"\n");
+        var customer=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(Files.readString(waitCaseFile(bridge.resolve("customer-case-public"),12)));
+        var listing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(Files.readString(waitCaseFile(bridge.resolve("listing-case-public"),12)));
+        writeCaseProof(bridge.resolve("case-auth-public"),com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(ticket.getPublic()));
+        Files.writeString(bridge.resolve("auth-case-armed"),"ready");
+        var department=json.readValue(waitCaseFile(bridge.resolve("marketing-case-proof.json"),6).toFile(),HandoffFinalizeCaseEvidence.DepartmentProof.class);
+        clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+        var locator=new HandoffFinalizeCaseEvidence.FrozenStore(101,501,1,membership,day.toString());
+        var pa=select.preRead(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate());
+        var pb=select.preReadCustomer(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate());
+        writeCaseProof(bridge.resolve("case-read-permit.json"),json.writeValueAsString(pa));
+        writeCaseProof(bridge.resolve("customer-case-read-permit.json"),json.writeValueAsString(pb));
+        for (int i=1;i<=2;i++) {
+            for (String prefix:java.util.List.of("","customer-")) {
+                var challenge=java.util.UUID.fromString(Files.readString(waitCaseFile(bridge.resolve(prefix+"read-challenge-"+i),4)));
+                var mk=json.readValue(waitCaseFile(bridge.resolve(prefix+"read-marketing-"+i+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
+                clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+                var proof=prefix.isEmpty() ? select.recheckRead(department,"fixture-marketing-case",marketing,pa,challenge,mk,"scope",ticket.getPublic(),ticket.getPrivate())
+                        :select.recheckCustomerRead(department,"fixture-marketing-case",marketing,pb,challenge,mk,"scope",ticket.getPublic(),ticket.getPrivate());
+                writeCaseProof(bridge.resolve(prefix+"read-auth-"+i+".json"),json.writeValueAsString(proof));
+            }
+        }
+        var a=json.readValue(waitCaseFile(bridge.resolve("listing-case-proof.json"),4).toFile(),HandoffFinalizeCaseEvidence.ListingProof.class);
+        var b=json.readValue(waitCaseFile(bridge.resolve("customer-case-proof.json"),4).toFile(),HandoffFinalizeCaseEvidence.CustomerInquiryProof.class);
+        assertTrue(pa.store().matches(HandoffFinalizeCaseEvidence.verifyListing(department,a,"fixture-listing-case",listing)));
+        assertNotNull(HandoffFinalizeCaseEvidence.verifyCustomerInquiryProof(department,pb,b,"scope",ticket.getPublic(),
+                "fixture-customer-case",customer,clock.instant()));
+        var req=json.readTree(waitCaseFile(bridge.resolve("joint-live-request.json"),4).toFile());
+        var ac=java.util.UUID.fromString(req.path("listingChallenge").asText());
+        var bc=java.util.UUID.fromString(req.path("customerChallenge").asText());
+        var am=json.treeToValue(req.path("listingMarketing"),HandoffFinalizeCaseEvidence.LiveCheck.class);
+        var bm=json.treeToValue(req.path("customerMarketing"),HandoffFinalizeCaseEvidence.LiveCheck.class);
+        clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+        var al=select.recheckRead(department,"fixture-marketing-case",marketing,pa,ac,am,"scope",ticket.getPublic(),ticket.getPrivate());
+        var bl=select.recheckCustomerRead(department,"fixture-marketing-case",marketing,pb,bc,bm,"scope",ticket.getPublic(),ticket.getPrivate());
+        writeCaseProof(bridge.resolve("joint-live-auth.json"),json.writeValueAsString(java.util.Map.of("listing",al,"customer",bl)));
+        var merged=json.readTree(waitCaseFile(bridge.resolve("joint-current-result.json"),4).toFile());
+        assertEquals("PARTIAL_LISTING_THREE_AND_CUSTOMER_INQUIRY",merged.path("coverage").asText());
+        assertTrue(merged.path("digest").asText().matches("[a-f0-9]{64}"));
+        jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=?",Timestamp.from(clock.instant()));
+        assertThrows(AuthzException.class,()->select.recheckRead(department,"fixture-marketing-case",marketing,pa,ac,am,"scope",ticket.getPublic(),ticket.getPrivate()));
+        assertThrows(AuthzException.class,()->select.recheckCustomerRead(department,"fixture-marketing-case",marketing,pb,bc,bm,"scope",ticket.getPublic(),ticket.getPrivate()));
+        jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=NULL");
+        Files.writeString(bridge.resolve("auth-case-complete"),"范围通过，不办结");
+        System.out.println("HANDOFF_REAL_AUTH_TWO_SIGNERS_EXACT_CASE_SCOPE_OK");
+        System.out.println("HANDOFF_AUTH_REAL_DOUBLE_DOMAIN_PARTIAL_CURRENT_REVOKED_OK");
     }
 
     private static void writeCaseProof(Path path,String value) throws Exception {

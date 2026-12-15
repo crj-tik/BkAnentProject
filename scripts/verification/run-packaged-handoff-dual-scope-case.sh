@@ -23,7 +23,12 @@ trap stop EXIT
 maven="${MAVEN_BIN:-mvn}"
 selected=listing-master-service
 if [[ "${BK_HANDOFF_CUSTOMER_CASE:-0}" == 1 ]]; then selected=customer-service; fi
-"$maven" -B -ntp "$@" -pl "auth-service,$selected" -am -DskipTests package >"$log/package.log" 2>&1
+modules="auth-service,$selected"
+if [[ "${BK_HANDOFF_JOINT_CASE:-0}" == 1 ]]; then
+    [[ "$selected" == customer-service ]]
+    modules+=',listing-master-service'
+fi
+"$maven" -B -ntp "$@" -pl "$modules" -am -DskipTests package >"$log/package.log" 2>&1
 tar --exclude='./.git' --exclude='./.work' --exclude='./runtime-logs' --exclude='*/target' -cf "$w/source.tar" .
 tar -xf "$w/source.tar" -C "$w/auth"
 tar -xf "$w/source.tar" -C "$w/marketing"
