@@ -191,13 +191,17 @@ SQL
                 receipt="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
                 kind=LISTING_UNSUBMITTED_SIGNING_DRAFT
                 if [[ "${BK_HANDOFF_LISTING_RETURNED_SIGN_ITEMS:-0}" == 1 ]]; then kind=LISTING_RETURNED_SIGNING; fi
+                if [[ "${BK_HANDOFF_LISTING_RETURNED_TRANSFER_ITEMS:-0}" == 1 ]]; then kind=LISTING_RETURNED_TRANSFER; fi
                 [[ "$receipt" =~ ^[a-f0-9-]{36}\|6\|$kind\|[a-f0-9]{64}\|[a-f0-9]{64}$ ]]
                 restart_sale_mysql
                 [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$receipt" ]]
                 [[ "$(sale_mysql_root bk_listing -e "$local_sql")" == "$expected_draft" ]]
                 [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == "$approvals" ]]
                 [[ "$(sale_mysql_root bk_listing -e "$returned_sql")" == "$expected_return" ]]
-                if [[ "$kind" == LISTING_RETURNED_SIGNING ]]; then
+                if [[ "$kind" == LISTING_RETURNED_TRANSFER ]]; then
+                    [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')" == "$transfer_count" ]]
+                    echo 'HANDOFF_LISTING_RETURNED_TRANSFER_SINGLE_TYPED_RECEIPT_COLD_OK'
+                elif [[ "$kind" == LISTING_RETURNED_SIGNING ]]; then
                     echo 'HANDOFF_LISTING_RETURNED_SIGNING_SINGLE_TYPED_RECEIPT_COLD_OK'
                 else
                     echo 'HANDOFF_LISTING_UNSUBMITTED_DRAFT_SINGLE_2450_RECEIPT_COLD_OK'

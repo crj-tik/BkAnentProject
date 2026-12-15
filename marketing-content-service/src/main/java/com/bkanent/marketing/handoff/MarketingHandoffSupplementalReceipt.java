@@ -29,6 +29,7 @@ final class MarketingHandoffSupplementalReceipt {
     static final String LISTING_PENDING_KIND="LISTING_PENDING_SIGNING";
     static final String LISTING_DRAFT_PATH="/internal/marketing/handoff/listing-unsubmitted-draft-supplement-receipt/v1";
     static final String LISTING_RETURNED_PATH="/internal/marketing/handoff/listing-returned-signing-supplement-receipt/v1";
+    static final String LISTING_RETURNED_TRANSFER_PATH="/internal/marketing/handoff/listing-returned-transfer-supplement-receipt/v1";
     private enum Lane {
         CUSTOMER(PATH,"CUSTOMER_OPEN_INQUIRY","customer-supplement-receipt-v1","marketing_handoff_customer_supplement_receipt"),
         LISTING_PENDING(LISTING_PENDING_PATH,LISTING_PENDING_KIND,"listing-pending-signing-supplement-receipt-v1",
@@ -36,7 +37,9 @@ final class MarketingHandoffSupplementalReceipt {
         LISTING_DRAFT(LISTING_DRAFT_PATH,com.bkanent.common.authz.ListingDraftItemsEvidence.KIND,
                 "listing-unsubmitted-draft-supplement-receipt-v1","marketing_handoff_listing_supplement_receipt"),
         LISTING_RETURNED(LISTING_RETURNED_PATH,com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND,
-                "listing-returned-signing-supplement-receipt-v1","marketing_handoff_listing_supplement_receipt");
+                "listing-returned-signing-supplement-receipt-v1","marketing_handoff_listing_supplement_receipt"),
+        LISTING_RETURNED_TRANSFER(LISTING_RETURNED_TRANSFER_PATH,com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_TRANSFER_KIND,
+                "listing-returned-transfer-supplement-receipt-v1","marketing_handoff_listing_supplement_receipt");
 
         final String path,kind,domain,table;
         Lane(String path,String kind,String domain,String table) {
@@ -72,6 +75,10 @@ final class MarketingHandoffSupplementalReceipt {
 
     Receipt acceptListingReturned(Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
         return accept(Lane.LISTING_RETURNED,intent,binding,credentialDigest,reviewer);
+    }
+
+    Receipt acceptListingReturnedTransfer(Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
+        return accept(Lane.LISTING_RETURNED_TRANSFER,intent,binding,credentialDigest,reviewer);
     }
 
     private Receipt accept(Lane lane,Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
@@ -192,6 +199,7 @@ final class MarketingHandoffSupplementalReceipt {
         byte[] listingPendingBody() { return body(Lane.LISTING_PENDING); }
         byte[] listingDraftBody() { return body(Lane.LISTING_DRAFT); }
         byte[] listingReturnedBody() { return body(Lane.LISTING_RETURNED); }
+        byte[] listingReturnedTransferBody() { return body(Lane.LISTING_RETURNED_TRANSFER); }
         private byte[] body(Lane lane) {
             return String.join("\n",lane.domain,supplementVersion,itemRef,itemVersion,requestKey)
                     .getBytes(StandardCharsets.US_ASCII);
