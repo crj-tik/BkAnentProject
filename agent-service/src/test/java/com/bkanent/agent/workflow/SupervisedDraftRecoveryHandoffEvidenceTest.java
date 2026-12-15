@@ -305,6 +305,14 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
             assertThat(verified.response().returns().get(1).price()).isNotNull();
             assertThat(verified.response().returns().get(2).completion()).isNull();
             writeBridge(dir.resolve("recovery-response.json"), json.writeValueAsString(verified));
+            var boardRequest=json.readValue(awaitFile(dir.resolve("recovery-board-request.json")).toFile(),
+                    MarketingRecoveryInventoryProof.RequestProof.class);
+            assertThat(boardRequest.request().scope().operator()).isEqualTo(98);
+            assertThat(boardRequest.request().nonce()).isNotEqualTo(requestProof.request().nonce());
+            var boardObservation=source.observe(boardRequest);
+            assertThat(boardObservation.response().candidates()).hasSize(2);
+            assertThat(boardObservation.response().notClassifiable()).isOne();
+            writeBridge(dir.resolve("recovery-board-response.json"),json.writeValueAsString(boardObservation));
             assertThat(count(jdbc, "agent_supervised_draft_command")).isEqualTo(15);
             assertThat(count(jdbc, "agent_supervised_draft_exchange")).isEqualTo(21);
             System.out.println("HANDOFF_AGENT_ORIGINAL_SCOPE_RECOVERY_INVENTORY_OK");

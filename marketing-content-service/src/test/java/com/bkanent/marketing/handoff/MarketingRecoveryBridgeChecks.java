@@ -144,6 +144,29 @@ public final class MarketingRecoveryBridgeChecks {
             }
             assertThat(closure.gaps()).containsExactlyInAnyOrder(MarketingHandoffRecoveryInventory.ClosureGap.values());
         }
+        var finalizeOps=List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,READ_RECOVERY_SCOPE);
+        try (var reviewer=signed(auth,8,finalizeOps,98,0,"/internal-synthetic/recovery-board",new byte[0],ignored->{})) {
+            var department=service.issueDepartmentCase(41,ref);
+            var board=service.inspectAgentCaseSource(41,ref,department,boardRequest->{
+                try {
+                    write(bridge.resolve("recovery-board-request.json"),json.writeValueAsString(boardRequest));
+                    return json.readValue(await(bridge.resolve("recovery-board-response.json")).toFile(),
+                            MarketingRecoveryInventoryProof.ResponseProof.class);
+                } catch (Exception failed) { throw new IllegalStateException(failed); }
+            });
+            var marketing=board.sources().stream().filter(row->row.source().equals("MARKETING_WORKFLOW_DRAFTS")).findFirst().orElseThrow();
+            var agentRows=board.sources().stream().filter(row->row.source().equals("AGENT_RECOVERY")).findFirst().orElseThrow();
+            assertThat(marketing.items()).hasSize(2);
+            // 同案只有真正同版的 SAVE 并入可接原稿。无营销正本的 SAVE 和三种不同决定仍单列。
+            assertThat(agentRows.items()).hasSize(4).noneMatch(MarketingHandoffReceiptAudit.SourceItem::received);
+            assertThat(agentRows.missingRefs()).hasSize(4);
+            assertThat(agentRows.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+            assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            assertThat(json.writeValueAsString(board)).doesNotContain("handoff-save-bridge","handoff-save-original",
+                    "handoff-save-second","handoff-approve-bridge","handoff-return-original");
+            assertThatThrownBy(()->service.inspectAgentCaseSource(41,ref,department,other->reply)).isInstanceOf(AuthzException.class);
+            System.out.println("HANDOFF_AGENT_CASE_BOARD_DEDUP_EXACT_SAVE_ONLY_AND_UNKNOWN_OK");
+        }
         // 无回包是独立 HTTP 请求场景，重新签名，避免一长串反例耗光首个凭据窗口而掩盖断言。
         try (var ignored = signed(auth, 8, closureOps)) {
             var missingResponse = service.begin(41, ref);

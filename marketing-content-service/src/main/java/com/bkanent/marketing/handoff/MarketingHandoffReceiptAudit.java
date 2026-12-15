@@ -135,6 +135,15 @@ final class MarketingHandoffReceiptAudit {
                     items,items.stream().filter(x->!x.received()).map(SourceItem::opaqueRef).toList()));
         }
         sources.add(tradeDraftSource(frozen, scope, versions, review, audited.validRefs(), hide));
+        var workflowRows=frozen.payload().workflowSaves().stream()
+                .map(saved->"WORKFLOW_DRAFT:"+saved.outcome().content())
+                // 待审或已办结不能当作可接草稿，仍不证明全部营销稿。
+                .filter(raw->review.supportedReceiptRefs().contains(raw) && versions.containsKey(raw))
+                .map(raw->new SourceItem(hide.opaque("REF",raw),hide.opaque("VERSION",raw+"\n"+versions.get(raw)),
+                        audited.validRefs().contains(raw)))
+                .sorted(java.util.Comparator.comparing(SourceItem::opaqueRef)).toList();
+        sources.add(new SourceItems("MARKETING_WORKFLOW_DRAFTS",SourceCoverage.UNPROVEN,workflowRows,
+                workflowRows.stream().filter(item->!item.received()).map(SourceItem::opaqueRef).toList()));
         sources.add(siteLossSource(frozen, versions, review, audited.validRefs(), hide));
         // 尚无同案各源完整可枚举清单的义务，仍明确是未证；摘要或旧版物料签收不能冒充列表。
         for (var unknown:List.of("PUBLISHED_OR_SHARED_MATERIAL","MARKETING_PUBLICATION_AND_RIGHTS",

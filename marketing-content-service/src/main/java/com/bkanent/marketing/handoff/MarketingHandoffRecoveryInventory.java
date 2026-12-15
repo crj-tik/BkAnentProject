@@ -490,16 +490,18 @@ final class MarketingHandoffRecoveryInventory {
     MarketingHandoffReceiptAudit.SourceBoard inspectReadableCaseSources(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department) {
         requireDepartmentCaseCurrent(outgoing,ref,department);
-        var base=department.scope();
-        var salt=base.company()+":"+base.department()+":"+base.outgoing()+":"+base.receiver()+":"
-                +base.assignment()+":"+base.assignmentVersion()+":"+base.dutyVersion()+":"+base.archiveVersion()+":"+base.cutDigest();
-        // 不返回旧原图、客户资料或会话引用；匿名索引只在当前原案同版可关联。
-        var rows=new MarketingHandoffReceiptAudit(jdbc,clock).inspectCaseSources(outgoing,ref,(purpose,value)->
-                AuthzCanonicalHash.bodyHash(com.bkanent.common.security.ServiceIdentityCrypto.sign(
-                        "bkanent:marketing:handoff-source-board-opaque:v1",com.bkanent.common.authz.AuthzContract.ALGORITHM,
-                        (purpose+"\n"+salt+"\n"+value).getBytes(java.nio.charset.StandardCharsets.UTF_8),issuer)));
+        var rows=new MarketingHandoffReceiptAudit(jdbc,clock).inspectCaseSources(outgoing,ref,
+                (purpose,value)->sourceBoardOpaque(department.scope(),purpose,value));
         requireDepartmentCaseCurrent(outgoing,ref,department);
         return rows;
+    }
+
+    private String sourceBoardOpaque(HandoffFinalizeCaseEvidence.Case base,String purpose,String value) {
+        var salt=base.company()+":"+base.department()+":"+base.outgoing()+":"+base.receiver()+":"
+                +base.assignment()+":"+base.assignmentVersion()+":"+base.dutyVersion()+":"+base.archiveVersion()+":"+base.cutDigest();
+        return AuthzCanonicalHash.bodyHash(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                "bkanent:marketing:handoff-source-board-opaque:v1",com.bkanent.common.authz.AuthzContract.ALGORITHM,
+                (purpose+"\n"+salt+"\n"+value).getBytes(java.nio.charset.StandardCharsets.UTF_8),issuer));
     }
 
     MarketingHandoffReceiptAudit.SourceBoard inspectReadableCaseSourcesWithListingPending(long outgoing,Ref ref,
@@ -750,8 +752,13 @@ final class MarketingHandoffRecoveryInventory {
 
     private Observed inspect(long outgoing, Ref ref, RequestProof request, ResponseProof response,
             List<MarketingSaveLineage.MarketingSave> archivedSaves) {
+        return observeRecovery(request,response,archivedSaves,()->currentScope(outgoing,ref));
+    }
+
+    private Observed observeRecovery(RequestProof request,ResponseProof response,
+            List<MarketingSaveLineage.MarketingSave> archivedSaves,java.util.function.Supplier<Scoped> current) {
         if (response == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-        var scoped = currentScope(outgoing, ref);
+        var scoped = current.get();
         var original = MarketingRecoveryInventoryProof.verifyRequest(request, marketingKeyId, marketingKey, clock.instant());
         if (!scoped.scope().equals(original.scope())) throw conflict();
         var observed = MarketingRecoveryInventoryProof.verifyResponse(request, response, sourceKeyId, sourceKey, clock.instant());
@@ -806,13 +813,62 @@ final class MarketingHandoffRecoveryInventory {
         } catch (DataAccessException | TransactionException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
-        if (!scoped.equals(currentScope(outgoing, ref))) throw conflict();
+        if (!scoped.equals(current.get())) throw conflict();
         MarketingRecoveryInventoryProof.verifyResponse(request, response, sourceKeyId, sourceKey, clock.instant());
         var recovery = new Result(rows, observed.notClassifiable(), observed.observedAt(),
                 Coverage.ORIGINAL_SCOPE_AND_OTHER_SOURCES_NOT_PROVEN_COMPLETE);
         return new Observed(recovery, groups.entrySet().stream()
                 .map(group -> new LinkedWorkflowDraft(group.getKey(), group.getValue())).toList());
     }
+
+    MarketingHandoffReceiptAudit.SourceBoard inspectAgentCaseSource(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,AgentBoardSource source) {
+        AuthzRequestScope.requireOperation(READ_RECOVERY_SCOPE);
+        if (source==null) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var initial=inspectReadableCaseSources(outgoing,ref,department);
+        var current=finalizeScope(outgoing,ref);
+        var archived=Objects.requireNonNull(reads.execute(tx->archive.currentFinalizeCut(outgoing,ref,gate.authorizeFinalize(outgoing))));
+        var ingress=AuthzRequestScope.requireCurrent();
+        long issued=clock.instant().getEpochSecond();
+        long end=Math.min(Math.min(issued+MarketingRecoveryInventoryProof.MAX_SECONDS,current.until()),
+                AuthzDeadlines.effectiveDeadline(ingress.context(),ingress.snapshot(),ingress.freshness()));
+        if (end<=issued) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var request=MarketingRecoveryInventoryProof.request(new MarketingRecoveryInventoryProof.Request(
+                current.scope(),UUID.randomUUID(),issued,end),marketingKeyId,issuer);
+        final ResponseProof response;
+        try { response=source.read(request); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var observed=observeRecovery(request,response,archived.payload().workflowSaves(),()->finalizeScope(outgoing,ref));
+        var checked=inspectReadableCaseSources(outgoing,ref,department);
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        MarketingRecoveryInventoryProof.verifyResponse(request,response,sourceKeyId,sourceKey,clock.instant());
+        if (!initial.equals(checked) || !current.equals(finalizeScope(outgoing,ref))) throw conflict();
+        var base=department.scope();
+        var rows=checked.sources().stream().filter(row->"MARKETING_WORKFLOW_DRAFTS".equals(row.source()))
+                .flatMap(row->row.items().stream()).map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        // 仅可接稿已在同案清单且原 SAVE 因果已核实才去重；退回、批准与原价处理是不同动作。
+        var represented=observed.linked().stream()
+                .filter(link->rows.contains(sourceBoardOpaque(base,"REF","WORKFLOW_DRAFT:"+link.draft().contentId())))
+                .flatMap(link->link.commands().stream()).filter(link->link.kind()==Kind.SAVE).map(LinkedCommand::command)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var items=observed.recovery().certifiedOriginalCommands().stream().filter(command->!represented.contains(command))
+                .map(command->{
+                    var raw=command.originalRun()+"\n"+command.originalRequest();
+                    return new MarketingHandoffReceiptAudit.SourceItem(sourceBoardOpaque(base,"AGENT_REF",raw),
+                            sourceBoardOpaque(base,"AGENT_VERSION",raw+"\n"+command.state()),false);
+                }).sorted(java.util.Comparator.comparing(MarketingHandoffReceiptAudit.SourceItem::opaqueRef)).toList();
+        var sources=new ArrayList<>(checked.sources());
+        sources.removeIf(row->"AGENT_RECOVERY".equals(row.source()));
+        // 活动占用、旧无原属和未分类不因这份有限回证变成已证空。
+        sources.add(new MarketingHandoffReceiptAudit.SourceItems("AGENT_RECOVERY",MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,
+                items,items.stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList()));
+        return new MarketingHandoffReceiptAudit.SourceBoard(checked.status(),List.copyOf(sources));
+    }
+
+    @FunctionalInterface interface AgentBoardSource { ResponseProof read(RequestProof request); }
 
     private static boolean sameWorkflowScope(MarketingSaveLineage.Origin archived, MarketingSaveLineage.Origin decision) {
         return archived != null && archived.company() == decision.company()
