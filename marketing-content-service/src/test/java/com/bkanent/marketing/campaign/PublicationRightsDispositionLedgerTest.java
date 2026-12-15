@@ -132,12 +132,12 @@ class PublicationRightsDispositionLedgerTest {
         assertThat(tx(() -> restarted.trackFromHistory(attempt, IMAGE, endOfOverlap.plusSeconds(40)))).contains(loss);
         assertThat(restarted.listActiveAfter("", 1)).containsExactly(loss);
         assertThat(restarted.listActiveAfter(loss.lossId(), 1)).isEmpty();
-        assertThat(restarted.listDueAfter("", 1, loss.deadline().minusNanos(1000))).isEmpty();
-        assertThat(restarted.listDueAfter("", 1, loss.deadline())).containsExactly(loss);
+        assertThat(restarted.listDueAfter("", 1, loss.lossInstant().minusNanos(1000))).isEmpty();
+        assertThat(restarted.listDueAfter("", 1, loss.lossInstant())).containsExactly(loss);
     }
 
     @Test
-    void interruptedLossCreatesNewEpisodeAndOldDeadlineCannotMutate() {
+    void interruptedLossCreatesNewEpisodeWithoutReusingOldLoss() {
         String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
         String attempt = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant);
         var first = track(attempt, IMAGE, LOST);
@@ -153,9 +153,9 @@ class PublicationRightsDispositionLedgerTest {
         assertThat(second.lossId()).isNotEqualTo(first.lossId());
         assertThat(second.lossInstant()).isEqualTo(secondLoss);
         assertThat(second.deadline()).isEqualTo(secondLoss.plus(Duration.ofDays(3)));
-        assertThat(tx(() -> ledger.disposeDue(second.lossId(), secondLoss, display))).contains(second);
-        assertThat(display.inspections).isZero();
-        assertThat(ledger.listActiveAfter("", 100)).containsExactly(second);
+        assertThat(tx(() -> ledger.disposeDue(second.lossId(), secondLoss, display)).orElseThrow().status()).isEqualTo(IMAGE_REMOVED);
+        assertThat(display.inspections).isEqualTo(1);
+        assertThat(ledger.listActiveAfter("", 100)).isEmpty();
     }
 
     @Test
@@ -947,7 +947,7 @@ class PublicationRightsDispositionLedgerTest {
     }
 
     @Test
-    void deadlineIsThreeElapsedDaysAndOnlyExactAffectedItemOrIndivisibleVersionMayBeHidden() {
+    void historicalDeadlineDoesNotDelayExactSiteWithdrawal() {
         String grant = right(INTERNAL_ACCOUNT, IMAGE, APPROVED, LOST);
         String otherRight = right(INTERNAL_ACCOUNT, OTHER_IMAGE, APPROVED, null);
         String original = success(21, INTERNAL_ACCOUNT, "plan-a", 1, IMAGE, grant);
@@ -956,9 +956,9 @@ class PublicationRightsDispositionLedgerTest {
         var loss = track(original, IMAGE, LOST);
         var indivisibleLoss = track(indivisible, IMAGE, LOST);
         var display = new OnSiteStub(EXACT_IMAGE);
-        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), loss.deadline().minusNanos(1000), display))).contains(loss);
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), LOST.minusNanos(1000), display))).isEmpty();
         assertThat(display.inspections).isZero();
-        var removed = tx(() -> ledger.disposeDue(loss.lossId(), loss.deadline(), display)).orElseThrow();
+        var removed = tx(() -> ledger.disposeDue(loss.lossId(), LOST, display)).orElseThrow();
         assertThat(removed.status()).isEqualTo(IMAGE_REMOVED);
         assertThat(removed.dispositionEvidence()).isEqualTo("local-display-change");
         assertThat(display.removedUse).isEqualTo(loss.use());

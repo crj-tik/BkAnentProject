@@ -154,8 +154,12 @@ if [[ "${BK_SITE_SIGNED_LOSS_ONLY:-0}" == 1 ]]; then
     before="$(sale_mysql_root bk_marketing -e "$site_sql")"
     [[ "$(printf '%s\n' "$before" | wc -l)" == 2 ]]
     [[ "$before" == *$'\tIMAGE_REMOVED\t'* && "$before" == *$'\tPENDING\t'* ]]
+    site_time_sql="SELECT COUNT(*) FROM marketing_publication_right_loss
+        WHERE status='IMAGE_REMOVED' AND disposed_at=loss_instant AND disposed_at<deadline"
+    [[ "$(sale_mysql_root bk_marketing -e "$site_time_sql")" == 1 ]]
     restart_sale_mysql
     [[ "$(sale_mysql_root bk_marketing -e "$site_sql")" == "$before" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "$site_time_sql")" == 1 ]]
     printf '%s\n' MARKETING_SITE_SIGNED_LOSS_MYSQL_COLD_OK
     exit 0
 fi

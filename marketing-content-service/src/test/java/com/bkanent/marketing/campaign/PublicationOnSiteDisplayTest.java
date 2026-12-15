@@ -155,9 +155,9 @@ class PublicationOnSiteDisplayTest {
         revoke(lostImage);
         var loss = track(old, IMAGE);
 
-        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), DUE.minusNanos(1000), display))).contains(loss);
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), LOST.minusNanos(1000), display))).isEmpty();
         assertThat(visible(ACCOUNT, TARGET)).containsExactlyInAnyOrder(IMAGE, OTHER_IMAGE);
-        var disposed = tx(() -> ledger.disposeDue(loss.lossId(), DUE, display)).orElseThrow();
+        var disposed = tx(() -> ledger.disposeDue(loss.lossId(), LOST, display)).orElseThrow();
         assertThat(disposed.status()).isEqualTo(Status.IMAGE_REMOVED);
         var current = display.readCurrent(ACCOUNT, TARGET).orElseThrow();
         assertThat(current.revision().number()).isEqualTo(first.number() + 1);
@@ -218,13 +218,13 @@ class PublicationOnSiteDisplayTest {
 
         // 处置时间由领域时钟决定；HTTP 仍走现时签名，不移动凭据时钟。
         assertThat(loss.deadline()).isEqualTo(LOST.plusSeconds(72 * 3600));
-        lossWorker.scanDue(DUE.minusNanos(1000));
+        lossWorker.scanDue(LOST.minusNanos(1000));
         var before = readSignedLoss(mvc, json, keys, loss.lossId());
         assertThat(before.path("status").asText()).isEqualTo("PENDING");
         assertThat(before.path("receiptId").asText()).isEqualTo(original.receiptId());
         assertThat(visible(ACCOUNT, TARGET)).containsExactlyInAnyOrder(IMAGE, OTHER_IMAGE);
 
-        lossWorker.scanDue(DUE);
+        lossWorker.scanDue(LOST);
         var after = readSignedLoss(mvc, json, keys, loss.lossId());
         assertThat(after.path("status").asText()).isEqualTo("IMAGE_REMOVED");
         assertThat(after.path("evidence").asText()).isEqualTo(display.readRevision(ACCOUNT, TARGET).orElseThrow().token());
@@ -237,7 +237,10 @@ class PublicationOnSiteDisplayTest {
         assertThat(visible(OTHER_SITE, TARGET)).containsExactly(IMAGE);
         assertThat(use(original, IMAGE)).isEqualTo(originalUse);
         assertThat(use(original, OTHER_IMAGE)).isEqualTo(siblingUse);
+        // 新许可用于后续另行申请，不得复活已撤图片或改写原回执。
+        right(ACCOUNT, originalUse.contentRevision(), IMAGE, originalUse.imageVersion(), LOST.plusSeconds(1));
         lossWorker.scanDue(DUE.plusSeconds(1));
+        assertThat(visible(ACCOUNT, TARGET)).containsExactly(OTHER_IMAGE);
         assertThat(readSignedLoss(mvc, json, keys, loss.lossId())).isEqualTo(after);
         var export = System.getProperty("packagedSiteLossFixtureDir", "");
         if (!export.isBlank()) {
@@ -293,9 +296,9 @@ class PublicationOnSiteDisplayTest {
         assertThat(tx(() -> ledger.trackFromHistory(original.attemptId(), OTHER_IMAGE, LOST))).isEmpty();
         var loss = track(original, IMAGE);
         assertThat(loss.deadline()).isEqualTo(DUE);
-        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), DUE.minusNanos(1000), display))).contains(loss);
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), LOST.minusNanos(1000), display))).isEmpty();
         assertThat(visible(ACCOUNT, TARGET)).containsExactlyInAnyOrder(IMAGE, OTHER_IMAGE);
-        var disposed = tx(() -> ledger.disposeDue(loss.lossId(), DUE, display)).orElseThrow();
+        var disposed = tx(() -> ledger.disposeDue(loss.lossId(), LOST, display)).orElseThrow();
         assertThat(disposed.status()).isEqualTo(Status.IMAGE_REMOVED);
         assertThat(visible(ACCOUNT, TARGET)).containsExactly(OTHER_IMAGE);
         assertThat(visible(OTHER_SITE, TARGET)).containsExactly(IMAGE);
@@ -534,8 +537,8 @@ class PublicationOnSiteDisplayTest {
         var loss = tx(() -> ledger.trackFromHistory(original.attemptId(), IMAGE, actualLoss)).orElseThrow();
         assertThat(loss.lossInstant()).isEqualTo(actualLoss);
         assertThat(loss.deadline()).isEqualTo(actualLoss.plus(Duration.ofDays(3)));
-        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), loss.deadline().minusSeconds(1), display))).contains(loss);
-        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), loss.deadline(), display)).orElseThrow().status())
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), actualLoss.minusNanos(1000), display))).isEmpty();
+        assertThat(tx(() -> ledger.disposeDue(loss.lossId(), actualLoss, display)).orElseThrow().status())
                 .isEqualTo(Status.IMAGE_REMOVED);
         assertThat(use(original, IMAGE)).isEqualTo(exact);
     }

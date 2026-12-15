@@ -253,12 +253,12 @@ public class PublicationRightsDispositionLedger {
                 """, (rs, row) -> readLoss(rs), afterLossId, limit);
     }
 
-    /** Only on-site rows need an automatic due pass; external rows start and remain manual while uncovered. */
+    /** 仅扫描已经生效的站内失权；原账截止保留，不再延缓撤回。 */
     public List<Loss> listDueAfter(String afterLossId, int limit, Instant now) {
         requirePage(afterLossId, limit);
         Objects.requireNonNull(now);
         return jdbc.query(LOSS_SELECT + """
-                WHERE l.status='PENDING' AND l.deadline<=? AND l.loss_id>? ORDER BY l.loss_id LIMIT ?
+                WHERE l.status='PENDING' AND l.loss_instant<=? AND l.loss_id>? ORDER BY l.loss_id LIMIT ?
                 """, (rs, row) -> readLoss(rs), Timestamp.from(now), afterLossId, limit);
     }
 
@@ -268,12 +268,12 @@ public class PublicationRightsDispositionLedger {
         return withActive(lossId, observedAt, Optional::of);
     }
 
-    /** Never touch any display before its deadline or without current exact coverage and display checks. */
+    /** 只处理确定已失权的当前站内版本，仍须复核独立授权和展示围栏。 */
     @Transactional
     public Optional<Loss> disposeDue(String lossId, Instant now, OnSiteDisplay display) {
         return withActive(lossId, now, loss -> {
             // Check the immutable target, not a caller-provided classification. No external remove path exists.
-            if (!ON_SITE.equals(loss.use().platform()) || now.isBefore(loss.deadline()) || display == null) {
+            if (!ON_SITE.equals(loss.use().platform()) || display == null) {
                 return Optional.of(loss);
             }
             DisplayObservation observed = Objects.requireNonNull(display.inspect(loss.use()));
