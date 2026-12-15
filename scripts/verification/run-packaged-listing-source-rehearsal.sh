@@ -846,6 +846,9 @@ if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
         unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
     fi
 fi
+if [[ "${BK_INQUIRY_OWNER_APPOINTMENT_PROBE:-0}" == 1 ]]; then
+    [[ "${BK_INQUIRY_OWNER_VERIFICATION_PROBE:-0}" == 1 && "$inquiry_status_origin_probe" == 1 ]] || exit 64
+fi
 inquiry_owner_verification_args=()
 if [[ "${BK_INQUIRY_OWNER_VERIFICATION_PROBE:-0}" == 1 ]]; then
     [[ "$inquiry_status_origin_probe" == 1 && "${BK_INQUIRY_VERIFICATION_ORIGIN_PROBE:-0}" == 1 ]] || exit 64
@@ -859,7 +862,7 @@ beacon_override=("-Dcom.bkanent.common.rpc.A2aBeaconRpcService=dubbo://[::1]:$be
 mapfile -t unused < <(names RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService)
 if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
     unused+=("${case_appointment_rpcs[@]}")
-elif [[ "$formal_appointment_day_probe" == 1 ]]; then
+elif [[ "$formal_appointment_day_probe" == 1 || "${BK_INQUIRY_OWNER_APPOINTMENT_PROBE:-0}" == 1 ]]; then
     endpoint=com.bkanent.common.rpc.ListingViewingAppointmentRpcService
     unused+=("-D$endpoint=dubbo://[::1]:$customerrpc/$endpoint?serialization=fastjson2ctor"
              "$(names ListingTemporaryAppointmentRpcService)")

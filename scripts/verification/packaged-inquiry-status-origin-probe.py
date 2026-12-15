@@ -1,4 +1,5 @@
 """真实本人咨询状态变更及冷读；不改任何负责人或对外发通知。"""
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import pathlib
@@ -44,6 +45,7 @@ else:
         assert replay["checkedListingVersion"] == "1"
         call("/customers/70003/inquiries",payload,b,expected=403)
     elif phase in ("owner-verify","owner-verify-cold"):
+        test_appointment=os.environ.get("BK_INQUIRY_OWNER_APPOINTMENT_PROBE")=="1"
         proof_path=cache.with_name("owner-inquiry-verify.json")
         if phase == "owner-verify":
             rows=call("/customers/70003/inquiries",token=a)
@@ -55,13 +57,30 @@ else:
             assert offer["expectedCheckedListingVersion"]=="1" and offer["expectedListingVersion"]=="2"
             body={k:offer[k] for k in ("expectedGeneration","expectedCheckedListingVersion","expectedListingVersion")}
             body["requestId"]="owner-inquiry-verification-v1"
+            if test_appointment:
+                appt_path=f"/listings/{lid}/viewing-appointments"
+                appt_source=f"/listings/{lid}/viewing-appointment-source/v1?inquiryId={target['id']}"
+                planned=(datetime.now(timezone.utc)+timedelta(days=2)).isoformat(timespec="milliseconds")
+                appt={"inquiryId":target["id"],"expectedListingVersion":2,"plannedAt":planned,
+                      "requestId":"after-real-inquiry-recheck"}
+                call(appt_source,token=a,expected=403)
+                call(appt_path,appt,a,expected=403)
+                call(path,dict(body,expectedGeneration="9"),a,expected=409)
+                call(appt_path,appt,a,expected=403)
             call(path,body,b,expected=403)
             call(path,dict(body,expectedListingVersion="9"),a,expected=409)
             result=call(path,body,a)
             assert result["checkedListingVersion"]=="2" and int(result["verificationGeneration"])==int(offer["expectedGeneration"])+1
             call(path,dict(body,expectedCheckedListingVersion="7"),a,expected=409)
             assert call(path,body,a)==result
-            proof_path.write_text(json.dumps({"path":path,"body":body,"result":result}))
+            proof={"path":path,"body":body,"result":result}
+            if test_appointment:
+                qualification=call(appt_source,token=a)
+                assert qualification=={"listingId":str(lid),"listingVersion":"2","inquiryId":str(target["id"])}
+                scheduled=call(appt_path,appt,a)
+                assert scheduled["originalStatus"]=="SCHEDULED" and str(scheduled["inquiryId"])==str(target["id"])
+                proof.update({"appointmentPath":appt_path,"appointment":appt,"appointmentReceipt":scheduled})
+            proof_path.write_text(json.dumps(proof))
         else:
             proof=json.loads(proof_path.read_text())
             assert call(proof["path"],proof["body"],a)==proof["result"]
@@ -69,6 +88,11 @@ else:
             readback=[row for row in call("/customers/70003/inquiries",token=a) if str(row["id"])==proof["result"]["inquiryId"]]
             row,=readback
             assert row["validationState"]=="CONFIRMED" and row["checkedListingVersion"]=="2"
+            if test_appointment:
+                scheduled=proof["appointmentReceipt"]
+                assert call(proof["appointmentPath"],proof["appointment"],a)==scheduled
+                current=call(proof["appointmentPath"]+"/"+scheduled["appointmentId"],token=a)
+                assert current["status"]=="SCHEDULED" and current["source"]=="FORMAL"
     elif phase == "warm":
         call(positive,{"status":"FOLLOWING"},b,method="PUT",expected=403)
         f = call(positive,{"status":"FOLLOWING"},a,method="PUT")

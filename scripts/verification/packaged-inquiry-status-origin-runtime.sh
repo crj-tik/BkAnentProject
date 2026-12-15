@@ -4,6 +4,13 @@ INSERT IGNORE INTO auth_role_permission(role_id,permission_code)
 SELECT 13,permission_code FROM auth_permission
 WHERE permission_code IN ('customer.inquiry.write.own','customer.inquiry.read.own');
 SQL
+    if [[ "${BK_INQUIRY_OWNER_APPOINTMENT_PROBE:-0}" == 1 ]]; then
+        sale_mysql_root bk_auth <<'SQL'
+INSERT IGNORE INTO auth_role_permission(role_id,permission_code)
+SELECT 13,permission_code FROM auth_permission WHERE permission_code IN
+ ('listing.viewing.appointment.write.own','listing.viewing.appointment.read.own','customer.viewing.appointment.source.own');
+SQL
+    fi
     sale_mysql_root bk_customer <<'SQL'
 INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted) VALUES
     (70003,'CUSTOMER','合成咨询状态买方','00000000003',401,103,0);
@@ -135,6 +142,16 @@ JOIN customer_inquiry_verification_origin o ON o.inquiry_id=r.inquiry_id AND o.g
     fi
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_status_origin')" == 3 ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_actual_viewing_trip')" == 0 ]]
-    [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 0 ]]
+    if [[ "${BK_INQUIRY_OWNER_APPOINTMENT_PROBE:-0}" == 1 ]]; then
+        [[ "$(sale_mysql_root -e "
+SELECT COUNT(*) FROM bk_listing.listing_viewing_appointment a
+JOIN bk_customer.customer_inquiry_verification_receipt r ON r.inquiry_id=a.inquiry_id AND r.actor_user_id=a.actor_user_id
+   AND r.broker_id=a.broker_id AND r.listing_id=a.listing_id AND CAST(r.confirmed_version AS UNSIGNED)=a.listing_version
+WHERE a.request_id='after-real-inquiry-recheck' AND a.status='SCHEDULED'")" == 1 ]]
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 1 ]]
+        echo CUSTOMER_INQUIRY_2650_TO_FORMAL_APPOINTMENT_SIGNED_COLD_OK | tee -a "$logs/result.log"
+    else
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 0 ]]
+    fi
     echo 'CUSTOMER_INQUIRY_STATUS_2610_EXACT_OWNER_ATOMIC_ROLLBACK_NATIVE_COLD_OK' | tee -a "$logs/result.log"
 }
