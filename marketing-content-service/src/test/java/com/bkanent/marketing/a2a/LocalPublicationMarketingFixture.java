@@ -52,10 +52,45 @@ public class LocalPublicationMarketingFixture {
     @Bean
     ControlledChannel fixturePublicationChannel(JdbcTemplate jdbc, ApprovedPublicationContent approved,
             @Qualifier("rehearsalRoot") Path root, @Qualifier("rehearsalWork") Path work) throws Exception {
+        if (Files.isRegularFile(work.getParent().resolve("native-prepare-fixture"))) {
+            // 隔离原生库只有本条合成草稿和已明确允许的测试账号，渠道实现仍然不会发网。
+            jdbc.update("""
+                    INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                    VALUES (7,'XIAOHONGSHU','offline-user','fixture.prepare','REAL',1)
+                    """);
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id)
+                    VALUES ('3b648e15-ceb1-4d00-a375-14454bcfc100',41,21)
+                    """);
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
+                    VALUES ('3b648e15-ceb1-4d00-a375-14454bcfc100','3b648e15-ceb1-4d00-a375-14454bcfc101',?,3,?)
+                    """, IMAGE, IMAGE_HASH);
+            jdbc.update("""
+                    INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
+                    VALUES (?,3,?,41)
+                    """, IMAGE, IMAGE_HASH);
+            jdbc.update("""
+                    INSERT INTO marketing_department_channel
+                      (account_id,department_id,external_user_id,endpoint_key,binding_version,bound_by)
+                    VALUES (7,17,'offline-user','offline-channel',2,1)
+                    """);
+            jdbc.update("""
+                    INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,assigned_by)
+                    VALUES (7,42,'PUBLISH',2,1)
+                    """);
+            seedApprovedDraft(jdbc, "mwd-publication", "", RIGHT);
+            jdbc.update("""
+                    UPDATE marketing_workflow_draft_task SET action_name='marketing.draft.submit-with-licensed-images',
+                        initial_request_json=? WHERE task_id='draft-task'
+                    """, "{\"payload\":{\"publicationTarget\":{\"accountId\":\"7\",\"bindingVersion\":2}}}");
+            return new ControlledChannel(jdbc, approved, work);
+        }
         Path migrations = root.resolve("sql/migrations");
         new ResourceDatabasePopulator(
                 new FileSystemResource(migrations.resolve("20261204_campaign_department_authority.sql")),
                 new FileSystemResource(migrations.resolve("20261204_marketing_publication_workflow.sql")),
+                new FileSystemResource(migrations.resolve("20261215_marketing_publication_prepare_origin.sql")),
                 new FileSystemResource(migrations.resolve("20261204_marketing_publication_delivery.sql")),
                 new FileSystemResource(migrations.resolve("20261204_marketing_publication_review.sql")),
                 new FileSystemResource(migrations.resolve("20261205_marketing_publication_verification.sql")),

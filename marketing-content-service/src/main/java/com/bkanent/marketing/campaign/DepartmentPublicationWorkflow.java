@@ -81,6 +81,11 @@ public class DepartmentPublicationWorkflow {
     }
 
     public JsonNode apply(JsonNode request, long actor, long department, String run, String session, Runnable reauthorize) {
+        return apply(request, actor, department, run, session, null, reauthorize);
+    }
+
+    JsonNode apply(JsonNode request, long actor, long department, String run, String session, Long signedCompany,
+                   Runnable reauthorize) {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Publication commands must own their commit boundary");
         }
@@ -88,7 +93,7 @@ public class DepartmentPublicationWorkflow {
         Admission admitted;
         try {
             if (MARK.equals(action) || VERIFY.equals(action)) return mark(request, run, reauthorize);
-            admitted = transactions.execute(tx -> admit(request, actor, department, run, session, reauthorize));
+            admitted = transactions.execute(tx -> admit(request, actor, department, run, session, signedCompany, reauthorize));
         } catch (CampaignDomainException denied) {
             var failed = resultEnvelope(request, run);
             fail(failed, denied.code().name());
@@ -136,7 +141,8 @@ public class DepartmentPublicationWorkflow {
         return clock.millis() < frozen.expiresMs() ? png : null;
     }
 
-    private Admission admit(JsonNode request, long actor, long department, String run, String session, Runnable reauthorize) {
+    private Admission admit(JsonNode request, long actor, long department, String run, String session, Long signedCompany,
+                            Runnable reauthorize) {
         String action = request.path("action").textValue();
         boolean resend = RESEND.equals(action);
         if (!resend && !ACTION.equals(action)) throw invalid();
@@ -203,7 +209,27 @@ public class DepartmentPublicationWorkflow {
         }
         saveStage(taskId, next, "DONE".equals(next.stage()) ? null : result);
         saveReceipt(key, hash, result);
+        if (initial && !resend && signedCompany != null && signedCompany > 0) {
+            // 只记录本次通过签名准入的新 PREPARE；旧回放已返回，不补历史。与原计划、回执同事务。
+            recordPrepareOrigin(taskId, message, signedCompany, department, actor, hash, request, result);
+        }
         return new Admission(result, null);
+    }
+
+    private void recordPrepareOrigin(String taskId, String message, long company, long department, long actor,
+                                     String hash, JsonNode request, JsonNode result) {
+        var draft = request.at("/payload/approvedDraft");
+        var plan = result.at("/payload/view/ref");
+        jdbc.update("""
+                INSERT INTO marketing_publication_prepare_origin(task_id,message_id,company_id,department_id,
+                    actor_user_id,command_hash,content_id,content_revision,content_hash,result_message_id,
+                    plan_id,plan_version,snapshot_hash)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, taskId, message, company, department, actor, hash, draft.path("contentId").textValue(),
+                draft.path("revision").longValue(), draft.path("contentHash").textValue(),
+                result.path("messageId").textValue(), plan.path("planId").textValue(),
+                plan.has("planVersion") ? plan.path("planVersion").longValue() : null,
+                plan.path("snapshotHash").textValue());
     }
 
     private void recordResendOrigin(String taskId, JsonNode verified) {

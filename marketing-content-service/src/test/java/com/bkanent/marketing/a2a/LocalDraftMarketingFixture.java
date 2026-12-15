@@ -43,6 +43,18 @@ import static org.mockito.Mockito.mock;
 class LocalDraftMarketingFixture {
     @Bean
     JdbcTemplate rehearsalJdbc(@Qualifier("rehearsalRoot") Path root, @Qualifier("rehearsalWork") Path work) throws Exception {
+        var nativeFixture = work.getParent().resolve("native-prepare-fixture");
+        if (java.nio.file.Files.isRegularFile(nativeFixture)) {
+            var fixture = java.nio.file.Files.readAllLines(nativeFixture);
+            if (fixture.size() != 3 || !fixture.get(0).matches("[0-9]{1,5}")) throw new IllegalStateException();
+            var ds = new org.springframework.jdbc.datasource.DriverManagerDataSource("jdbc:mysql://127.0.0.1:" + fixture.get(0)
+                    + "/bk_marketing?sslMode=DISABLED&allowPublicKeyRetrieval=true", "bk_publication_marketing_probe", fixture.get(1));
+            var nativeJdbc = new JdbcTemplate(ds);
+            if (!fixture.get(2).equals(nativeJdbc.queryForObject("SELECT nonce FROM bk_publication_prepare_fixture", String.class))) {
+                throw new IllegalStateException("Incorrect native publication fixture");
+            }
+            return nativeJdbc;
+        }
         var db = new JdbcDataSource();
         db.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
         new ResourceDatabasePopulator(new FileSystemResource(

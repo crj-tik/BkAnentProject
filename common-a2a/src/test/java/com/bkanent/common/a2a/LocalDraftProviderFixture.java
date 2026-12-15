@@ -119,6 +119,11 @@ public final class LocalDraftProviderFixture {
     }
 
     private static A2aTaskAuthorizationStore createAuthorizationStore(JdbcTemplate jdbc) {
+        if (Boolean.TRUE.equals(jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Boolean>) connection ->
+                "MySQL".equals(connection.getMetaData().getDatabaseProductName())))) {
+            // 原生夹具严格使用受管权限表，不由测试应用创建。
+            return new JdbcA2aTaskAuthorizationStore(jdbc);
+        }
         // The JDBC store is the production implementation; only the DDL is adapted to H2 syntax.
         jdbc.execute("CREATE TABLE a2a_request_nonce (nonce CHAR(43) PRIMARY KEY, expires_at BIGINT NOT NULL)");
         jdbc.execute("CREATE TABLE a2a_task_owner (task_id VARCHAR(128) PRIMARY KEY, actor_id BIGINT NOT NULL, "

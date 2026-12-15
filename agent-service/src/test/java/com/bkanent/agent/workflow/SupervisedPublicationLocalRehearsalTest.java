@@ -98,6 +98,28 @@ class SupervisedPublicationLocalRehearsalTest {
         }
     }
 
+    @Test
+    @Timeout(value = 120, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    @EnabledIfSystemProperty(named = "localNativePrepareOrigin", matches = "true")
+    void signedNativePrepareMatchesAgentAndMarketingReceipts() throws Exception {
+        try (var processes = new LocalDraftProcesses()) {
+            processes.createTls();
+            var keygen = KeyPairGenerator.getInstance("Ed25519");
+            processes.keys(keygen.generateKeyPair(), keygen.generateKeyPair());
+            String port = Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_MYSQL_PORT"));
+            if (!port.matches("[0-9]{1,5}")) throw new IllegalArgumentException("Invalid loopback fixture");
+            Files.write(processes.directory.resolve("native-prepare-fixture"), List.of(
+                    port, Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_MYSQL_SECRET")),
+                    Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_FIXTURE"))));
+            processes.provider("publication", "marketing-content-service", System.getProperty("localPublicationRehearsalId"));
+            var agent = processes.runAgent(Rehearsal.class.getName(), "native-prepare");
+            boolean completed = agent.waitFor(55, TimeUnit.SECONDS);
+            assertThat(completed && agent.exitValue() == 0).withFailMessage("Agent:%n%s%nMarketing:%n%s",
+                    processes.log("agent"), processes.log("publication")).isTrue();
+            assertThat(processes.log("agent")).contains("SIGNED_NATIVE_PREPARE_WAITING_ORIGINAL_OK");
+        }
+    }
+
     /** TLS trust and direct endpoint configuration stay in the isolated Supervisor JVM. */
     public static final class Rehearsal {
         private static final long DEPARTMENT = 17;
@@ -149,6 +171,27 @@ class SupervisedPublicationLocalRehearsalTest {
 
         public static void main(String[] args) throws Exception {
             if (args.length != 2) throw new IllegalArgumentException("Expected fixture directory and Supervisor migration");
+            if ("native-prepare".equals(args[1])) {
+                Path work = Path.of(args[0]);
+                var fixture = Files.readAllLines(work.resolve("native-prepare-fixture"));
+                var source = new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                        "jdbc:mysql://127.0.0.1:" + fixture.get(0) + "/bk_agent?sslMode=DISABLED&allowPublicKeyRetrieval=true",
+                        "bk_publication_agent_probe", fixture.get(1));
+                var jdbc = new JdbcTemplate(source);
+                assertThat(jdbc.queryForObject("SELECT nonce FROM bk_publication_prepare_fixture", String.class))
+                        .isEqualTo(fixture.get(2));
+                var rehearsal = new Rehearsal(work, jdbc);
+                var prepare = rehearsal.prepare();
+                var waiting = rehearsal.command(RUN, "native-exact-prepare", prepare);
+                assertThat(waiting.path("status").textValue()).isEqualTo("WAITING_CONFIRMATION");
+                assertThat(rehearsal.command(RUN, "native-exact-prepare", prepare)).isEqualTo(waiting);
+                var wrong = rehearsal.prepare();
+                wrong.withObject("/approvedDraft").put("contentHash", "b".repeat(64));
+                assertThatThrownBy(() -> rehearsal.command(RUN, "native-exact-prepare", wrong))
+                        .isInstanceOf(IllegalStateException.class).hasMessage("PUBLICATION_REQUEST_CONFLICT");
+                System.out.println("SIGNED_NATIVE_PREPARE_WAITING_ORIGINAL_OK");
+                return;
+            }
             var database = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
             try {
                 var jdbc = new JdbcTemplate(database);
@@ -850,7 +893,7 @@ class SupervisedPublicationLocalRehearsalTest {
 
         private LocalDraftBoundAuthorization signedDepartment(long department) {
             return new LocalDraftBoundAuthorization(authority, ACTOR, SESSION, PERMISSIONS,
-                    Map.of(AuthzContract.DEPARTMENT_IDENTITY, department));
+                    Map.of(AuthzContract.DEPARTMENT_IDENTITY, department, AuthzContract.COMPANY_IDENTITY, 11L));
         }
 
         private JsonNode read(String run) throws Exception {

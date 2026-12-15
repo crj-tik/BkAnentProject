@@ -53,7 +53,7 @@ public class DepartmentPublicationHandler implements A2aTerminalAction {
             Long department = auth.departmentId();
             if (department == null || auth.runId() == null || auth.sessionId() == null) throw denied();
             return publication.apply(request, Long.parseLong(auth.actorId()), department,
-                    auth.runId(), auth.sessionId(), reauthorize);
+                    auth.runId(), auth.sessionId(), auth.companyId(), reauthorize);
         } catch (CampaignDomainException failure) {
             throw new A2aInputException(failure.code().name(), "Publication operation was not accepted");
         } catch (AuthzException failure) {

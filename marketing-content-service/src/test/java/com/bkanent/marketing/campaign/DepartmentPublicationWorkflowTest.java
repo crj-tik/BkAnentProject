@@ -58,12 +58,60 @@ class DepartmentPublicationWorkflowTest {
         jdbc.update("INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash) VALUES (?,?,?)",
                 IMAGE, 1, HASH);
         DepartmentPublicationDeliveryLedgerTest.loadSchema(database);
+        var migration = java.nio.file.Path.of("sql/migrations/20261215_marketing_publication_prepare_origin.sql");
+        if (!java.nio.file.Files.isRegularFile(migration)) migration = java.nio.file.Path.of("..").resolve(migration);
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.FileSystemResource(migration)).execute(database);
         transactions = new DataSourceTransactionManager(database);
         workflow = workflow(beans.getBeanProvider(VerifiedPublicationPort.class));
     }
 
     @AfterEach
     void cleanup() { if (database != null) database.shutdown(); }
+
+    @Test
+    void prepareOriginJoinsActualReceiptWithoutBackfillingLegacyOrChangingOriginalPlan() {
+        configureApprovedContent();
+        var old = initialRequest("legacy");
+        var legacy = send(old);
+        assertThat(workflow.apply(old, 42L, 8L, "legacy", "session", 11L, () -> { })).isEqualTo(legacy);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_prepare_origin", Integer.class)).isZero();
+
+        var request = initialRequest("run");
+        var result = workflow.apply(request, 42L, 8L, "run", "session", 11L, () -> { });
+        assertThat(result.path("status").asText()).isEqualTo("WAITING_HUMAN");
+        var plan = result.at("/payload/view/ref");
+        assertThat(jdbc.queryForMap("""
+                SELECT o.company_id,o.department_id,o.actor_user_id,o.content_revision,o.content_hash,
+                       o.plan_id,o.plan_version,o.snapshot_hash,o.result_message_id
+                  FROM marketing_publication_prepare_origin o
+                  JOIN marketing_publication_workflow_receipt r
+                    ON r.task_id=o.task_id AND r.message_id=o.message_id AND r.command_hash=o.command_hash
+                """)).containsEntry("COMPANY_ID",11L).containsEntry("DEPARTMENT_ID",8L)
+                .containsEntry("ACTOR_USER_ID",42L).containsEntry("CONTENT_REVISION",1L)
+                .containsEntry("CONTENT_HASH",HASH).containsEntry("PLAN_ID",plan.path("planId").textValue())
+                .containsEntry("PLAN_VERSION",plan.path("planVersion").longValue())
+                .containsEntry("SNAPSHOT_HASH",plan.path("snapshotHash").textValue())
+                .containsEntry("RESULT_MESSAGE_ID",result.path("messageId").textValue());
+        assertThat(workflow.apply(request, 42L, 8L, "run", "session", 11L, () -> { })).isEqualTo(result);
+        request.withObject("/payload/approvedDraft").put("contentHash", "b".repeat(64));
+        assertThatThrownBy(() -> workflow.apply(request, 42L, 8L, "run", "session", 11L, () -> { }))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(jdbc.queryForObject("SELECT company_id FROM marketing_publication_prepare_origin",Long.class)).isEqualTo(11L);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Integer.class)).isZero();
+        verify(channelPort, never()).login(any());
+    }
+
+    @Test
+    void originConstraintFailureRollsBackReceiptAndPlan() {
+        configureApprovedContent();
+        jdbc.execute("ALTER TABLE marketing_publication_prepare_origin ADD CHECK (company_id<>11)");
+        assertThatThrownBy(() -> workflow.apply(initialRequest("run"), 42L, 8L, "run", "session", 11L, () -> { }))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow_receipt",Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow",Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_plan_image_ref",Integer.class)).isZero();
+    }
 
     @Test
     void channelLoginCannotPublishAndReturnsSamePlanForFreshExplicitConfirmation() {
