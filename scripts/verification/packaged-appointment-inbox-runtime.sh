@@ -22,6 +22,13 @@ PY
     local endpoint=com.bkanent.common.rpc.NotificationRpcService
     # 通知服务在此 RPC 采用当前默认 fastjson2；不借 Auth/Listing 的专用 ctor 编解码。
     notice_rpc_args=("-D$endpoint=dubbo://[::1]:$notificationrpc/$endpoint?serialization=fastjson2")
+    local derivative_notice_yaml= derivative_caller_yaml=
+    if [[ "${BK_DERIVATIVE_INBOX_PROBE:-0}" == 1 ]]; then
+        derivative_notice_yaml="    derivative-withdrawal-enabled: true"
+        derivative_caller_yaml="      marketing-derivative-rehearsal:
+        caller-service: marketing-content-service
+        public-key: $(cat "$w/marketing-derivative.pub")"
+    fi
     local inbox_pw
     inbox_pw="$(openssl rand -hex 32)"
     sale_mysql_root <<SQL
@@ -61,9 +68,11 @@ notification:
   authorization:
     enabled: true
     listing-appointment-cancellation-enabled: true
+$derivative_notice_yaml
     authority-public-keys:
       auth-rehearsal: $(cat "$w/auth.pub")
     trusted-system-callers:
+$derivative_caller_yaml
       listing-appointment-rehearsal:
         caller-service: listing-master-service
         public-key: $(cat "$w/listing-notice.pub")
