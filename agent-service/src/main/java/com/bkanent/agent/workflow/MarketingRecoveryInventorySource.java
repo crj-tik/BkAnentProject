@@ -129,6 +129,27 @@ final class MarketingRecoveryInventorySource {
         }
     }
 
+    MarketingRecoveryInventoryProof.ClickProof observeOriginalClicks(RequestProof proof) {
+        var original=MarketingRecoveryInventoryProof.verifyClickInventoryRequest(proof,marketingKeyId,marketingKey,clock.instant());
+        var scope=original.scope();
+        try {
+            return Objects.requireNonNull(reads.execute(tx->{
+                var now=clock.instant();
+                var anchors=publications.originalPublicationClicks(Long.toString(scope.outgoing()),scope.company(),scope.department(),
+                        Instant.ofEpochSecond(original.expiresAt()).toEpochMilli(),MarketingRecoveryInventoryProof.LIMIT);
+                var rows=anchors==null?java.util.List.<MarketingRecoveryInventoryProof.ClickItem>of():anchors.stream()
+                        .map(a->MarketingRecoveryInventoryProof.clickItem(original,a,sourceKey))
+                        .sorted(java.util.Comparator.comparing(MarketingRecoveryInventoryProof.ClickItem::opaqueRef)).toList();
+                MarketingRecoveryInventoryProof.verifyClickInventoryRequest(proof,marketingKeyId,marketingKey,clock.instant());
+                var coverage=anchors==null?MarketingRecoveryInventoryProof.ReviewCoverage.UNPROVEN
+                        :rows.isEmpty()?MarketingRecoveryInventoryProof.ReviewCoverage.PROVEN_EMPTY:MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS;
+                return MarketingRecoveryInventoryProof.clickInventoryResponse(proof,coverage,rows,now,sourceKeyId,sourceKey);
+            }));
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
     ResponseProof observe(RequestProof proof) {
         var scope = MarketingRecoveryInventoryProof.verifyRequest(proof, marketingKeyId, marketingKey, clock.instant()).scope();
         var actor = Long.toString(scope.outgoing());

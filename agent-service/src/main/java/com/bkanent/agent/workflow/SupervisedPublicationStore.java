@@ -2,6 +2,8 @@ package com.bkanent.agent.workflow;
 
 import com.bkanent.agent.orchestration.OrchestrationStore;
 import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.PrepareAnchor;
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ClickAnchor;
+import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ClickState;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -165,6 +167,84 @@ final class SupervisedPublicationStore {
         }
         return java.util.List.copyOf(result);
     }
+
+    java.util.List<ClickAnchor> originalPublicationClicks(String actor,long company,long department,long cutoff,int limit) {
+        // 按原经办人的原命令全集取样；只有已认得的其它动作或已证异域能排除。
+        var candidates=jdbc.query("""
+                SELECT w.run_id,w.department_id,w.state_json,w.active_request_id,w.lease_until_ms,
+                       c.outbound_json,c.response_json,o.company_id,o.department_id,o.actor_id,o.operation,
+                       o.outbound_hash,o.task_id,o.message_id,o.wait_message_id,o.content_id,o.content_revision,
+                       o.content_hash,o.plan_id,o.plan_version,o.snapshot_hash
+                  FROM agent_supervised_publication_workflow w
+                  LEFT JOIN agent_supervised_publication_command c ON c.run_id=w.run_id
+                  LEFT JOIN agent_supervised_publication_click_origin o ON o.run_id=c.run_id AND o.request_id=c.request_id
+                 WHERE w.actor_id=? ORDER BY w.run_id,c.request_id LIMIT ?
+                """,(rs,n)->new ClickCandidate(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getString(4),rs.getLong(5),
+                rs.getString(6),rs.getString(7),rs.getObject(8,Long.class),rs.getObject(9,Long.class),rs.getString(10),
+                rs.getString(11),rs.getString(12),rs.getString(13),rs.getString(14),rs.getString(15),rs.getString(16),
+                rs.getLong(17),rs.getString(18),rs.getString(19),rs.getLong(20),rs.getString(21)),actor,limit+1);
+        if (candidates.size()>limit) return null;
+        var hashes=new OrchestrationStore(jdbc,json);
+        var result=new java.util.ArrayList<ClickAnchor>();
+        for(var c:candidates) {
+            try {
+                var wire=decode(c.outbound(),JsonNode.class);
+                if (wire==null || !c.run().equals(wire.path("workflowId").textValue())) return null;
+                String kind=wire.path("kind").textValue();
+                String action=wire.path("action").textValue();
+                if ("REQUEST".equals(kind) && java.util.Set.of("marketing.publish.prepare","marketing.publish.republish",
+                        "marketing.publish.mark-not-published","marketing.publish.mark-published").contains(action)) continue;
+                if (!"RESUME_HUMAN".equals(kind)) return null;
+                String decision=wire.at("/payload/decision").textValue();
+                if ("CHECK_LOGIN".equals(decision) || "REPUBLISH".equals(decision)) continue;
+                if (!"PUBLISH".equals(decision) || !"marketing.publish.prepare".equals(action)) return null;
+                if (c.company()==null || c.company()<1 || c.department()==null || c.department()!=c.workflowDept()
+                        || !actor.equals(c.actor()) || !"marketing.campaign.publish".equals(c.operation())
+                        || !hashes.hash(c.outbound()).equals(c.commandHash())
+                        || !wire.path("messageId").asText().equals(c.message()) || !wire.path("inReplyTo").asText().equals(c.waitMessage())
+                        || !wire.at("/payload/agentTaskId").asText().equals(c.task())) return null;
+                if (c.company()!=company || c.department()!=department) continue;
+                if (c.active()!=null || c.lease()>0) return null;
+                var state=decode(c.state(),State.class);
+                var response=decode(c.response(),JsonNode.class);
+                if (response==null || state.plan()==null || !c.task().equals(state.rootMessage())
+                        || !c.message().equals(response.path("inReplyTo").textValue())
+                        || !c.run().equals(response.path("workflowId").textValue())) return null;
+                var plan=state.plan().path("ref");
+                var draft=state.plan().at("/approvedDraft/draft/ref");
+                if (!c.plan().equals(plan.path("planId").textValue()) || c.planVersion()!=plan.path("planVersion").longValue()
+                        || !c.snapshot().equals(plan.path("snapshotHash").textValue()) || !c.draft().equals(draft.path("contentId").textValue())
+                        || c.revision()!=draft.path("revision").longValue() || !c.draftHash().equals(draft.path("contentHash").textValue())) return null;
+                String status=response.path("status").textValue();
+                ClickState current;
+                String attempt=null,receipt=null;
+                if ("WAITING_HUMAN".equals(status) && "marketing.restore-channel-login".equals(response.at("/payload/humanAction").textValue())) {
+                    // 新确认或其它已完成动作会替代旧等待，旧响应不再当成现待办。
+                    if (!response.equals(state.outcome())) continue;
+                    if (state.expiresMs()==null || state.expiresMs()<=cutoff || !plan.equals(response.at("/payload/view/plan"))) return null;
+                    current=ClickState.WAIT_LOGIN_NO_ATTEMPT;
+                } else if ("SUCCEEDED".equals(status) && "OUTCOME_UNKNOWN".equals(response.at("/payload/status").textValue())
+                        && plan.equals(response.at("/payload/plan"))) {
+                    attempt=response.at("/payload/attemptId").textValue();
+                    receipt=response.at("/payload/receiptId").textValue();
+                    if (receipt==null) return null;
+                    current=ClickState.OUTCOME_UNKNOWN;
+                } else if ("FAILED".equals(status)
+                        && "PUBLICATION_QUEUE_OUTCOME_UNKNOWN".equals(response.at("/payload/code").textValue())) {
+                    attempt=response.at("/payload/diagnosticId").textValue();
+                    current=ClickState.OUTCOME_UNKNOWN;
+                } else return null; // ENQUEUED 尚无本协议独立的物理消息证明，不算空或外发。
+                var original=new PrepareAnchor(c.task(),c.commandHash(),c.draft(),c.revision(),c.draftHash(),
+                        c.plan(),c.planVersion(),c.snapshot(),response.path("messageId").textValue());
+                result.add(new ClickAnchor(current,original,c.message(),c.waitMessage(),attempt,receipt));
+            } catch (IllegalArgumentException | IllegalStateException | NullPointerException malformed) { return null; }
+        }
+        return java.util.List.copyOf(result);
+    }
+
+    private record ClickCandidate(String run,long workflowDept,String state,String active,long lease,String outbound,
+            String response,Long company,Long department,String actor,String operation,String commandHash,String task,
+            String message,String waitMessage,String draft,long revision,String draftHash,String plan,long planVersion,String snapshot) { }
 
     private record PrepareRun(String run,long department,String state,String active,long lease) { }
     private record PrepareCommand(String hash,String outbound,String response,Long company,Long department,String actor,

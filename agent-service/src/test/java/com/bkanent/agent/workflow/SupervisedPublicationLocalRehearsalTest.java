@@ -116,6 +116,8 @@ class SupervisedPublicationLocalRehearsalTest {
                 if ("1".equals(System.getenv("BK_TEST_MARKETING_PUBLISH_UNKNOWN")))
                     Files.createFile(processes.directory.resolve("native-click-unknown"));
             }
+            String clickProofPath=System.getenv("BK_CLICK_ENUM_PROOF_FILE");
+            if (clickProofPath!=null) Files.writeString(processes.directory.resolve("native-click-enum-proof-path"),clickProofPath);
             String proofPath=System.getenv("BK_PREPARE_ENUM_PROOF_FILE");
             if (proofPath!=null) Files.writeString(processes.directory.resolve("prepare-enum-proof-path"),proofPath);
             processes.provider("publication", "marketing-content-service", System.getProperty("localPublicationRehearsalId"));
@@ -204,6 +206,12 @@ class SupervisedPublicationLocalRehearsalTest {
                     assertThat(rehearsal.command(RUN,"native-click-original",click)).isEqualTo(next);
                     System.out.println("SIGNED_NATIVE_EXPLICIT_CLICK_WAIT_LOGIN_NO_SEND_OK");
                     if (Files.exists(work.resolve("native-click-unknown"))) {
+                        if (Files.exists(work.resolve("native-click-enum-proof-path"))) {
+                            var more=rehearsal.command("native-wait-sibling","native-second-prepare",rehearsal.prepare("mwd-enum-wait"));
+                            assertThat(more.path("status").textValue()).isEqualTo("WAITING_CONFIRMATION");
+                            var pending=rehearsal.command("native-wait-sibling","native-second-click",rehearsal.decision("PUBLISH",more));
+                            assertThat(pending.path("status").textValue()).isEqualTo("WAITING_LOGIN");
+                        }
                         assertThat(rehearsal.evidence().path("sends").intValue()).isZero();
                         Files.createFile(rehearsal.provider.resolve("channel-ready"));
                         var current=rehearsal.command(RUN,"native-check-login",rehearsal.decision("CHECK_LOGIN",next));
@@ -215,6 +223,7 @@ class SupervisedPublicationLocalRehearsalTest {
                         assertThat(rehearsal.command(RUN,"native-click-unknown",fresh)).isEqualTo(unknown);
                         assertThat(rehearsal.evidence().path("sends").intValue()).isEqualTo(1);
                         assertThat(unknown.at("/receipt/externalPublishId").isMissingNode()).isTrue();
+                        if (Files.exists(work.resolve("native-click-enum-proof-path"))) exportNativeClickProof(work,jdbc,rehearsal.json);
                         System.out.println("SIGNED_NATIVE_EXPLICIT_CLICK_TIMEOUT_NOT_REDELIVERED_OK");
                     }
                 }
@@ -250,6 +259,33 @@ class SupervisedPublicationLocalRehearsalTest {
             } finally {
                 database.shutdown();
             }
+        }
+
+        private static void exportNativeClickProof(Path work,JdbcTemplate jdbc,ObjectMapper mapper) throws Exception {
+            var gen=KeyPairGenerator.getInstance("Ed25519");
+            var marketing=gen.generateKeyPair();
+            var agent=gen.generateKeyPair();
+            var source=new MarketingRecoveryInventorySource(jdbc,mapper,Clock.systemUTC(),"marketing-click",
+                    marketing.getPublic(),"agent-click",agent.getPrivate());
+            var scope=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Scope(
+                    11,17,42,43,44,new java.util.UUID(11,42),1,1,1,"a".repeat(64));
+            long at=java.time.Instant.now().getEpochSecond();
+            var request=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Request(
+                    scope,java.util.UUID.randomUUID(),at,at+20);
+            var signed=com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.clickInventoryRequest(
+                    request,"marketing-click",marketing.getPrivate());
+            var reply=source.observeOriginalClicks(signed);
+            assertThat(reply.coverage().name()).isEqualTo("EXACT_ITEMS");
+            assertThat(reply.items()).extracting(item->item.state().name())
+                    .containsExactlyInAnyOrder("WAIT_LOGIN_NO_ATTEMPT","OUTCOME_UNKNOWN");
+            var dao=new SupervisedPublicationStore(jdbc,mapper,new DataSourceTransactionManager(jdbc.getDataSource()));
+            assertThat(dao.originalPublicationClicks("42",11,99,(at+20)*1000,64)).isEmpty();
+            assertThat(dao.originalPublicationClicks("42",11,17,(at+20)*1000,1)).isNull();
+            assertThat(mapper.writeValueAsString(reply)).doesNotContain("mwd-publication","native-second-click");
+            var wire=mapper.createObjectNode().put("key",ServiceIdentityCrypto.encodePublicKey(agent.getPublic()));
+            wire.set("request",mapper.valueToTree(signed));
+            wire.set("reply",mapper.valueToTree(reply));
+            Files.writeString(Path.of(Files.readString(work.resolve("native-click-enum-proof-path"))),wire.toString());
         }
 
         private static void verifyNativePrepareEnumeration(Path work,JdbcTemplate jdbc,ObjectMapper mapper) throws Exception {

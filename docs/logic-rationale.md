@@ -4494,3 +4494,9 @@
 **结论**：新的明确 PUBLISH 已按原等待授权、材料和计划校验后，待登录记录同原域回执但不生成尝试；真正取得投递 claim 时与其一同固定原组织、稿版和原计划。确切尝试的 UNKNOWN 与已入队分开；原键读取原回执不补旧证、不重投。
 
 **根因及位置**：`DepartmentPublicationWorkflow#admit` 在交给发送端之前原事务写 2530；失败回滚原 claim，未授权、登录检查及重发不写此证。原结果从现有 `completeDelivery` 写原域回执，不另造状态或扩大权限。关联 LR-498/LR-509、4.7。
+
+## LR-511 人工发布原回执的待登录和结果未知分别盘点
+
+**结论**：按原经办候选扫描，并用同案新挑战对确切原稿、计划、指令及尝试交叉核验。只有当前待登录且本指令无尝试，或真实尝试仍 UNKNOWN 才显示匿名缺签；已替代等待、异组织不显示，缺源、改版、未接物理 Broker 证明不能算已发或空。未知不重投。
+
+**根因及位置**：`MarketingRecoveryInventorySource#observeOriginalClicks`、`MarketingClickInventory` 和 `inspectUnifiedWithOriginalClicks` 都只读，比较分库快照，不写全量收讫或办结。不涉及新渠道权限。关联 LR-508/509/510、4.7。

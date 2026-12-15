@@ -84,6 +84,13 @@ public class LocalPublicationMarketingFixture {
                     UPDATE marketing_workflow_draft_task SET action_name='marketing.draft.submit-with-licensed-images',
                         initial_request_json=? WHERE task_id='draft-task'
                     """, "{\"payload\":{\"publicationTarget\":{\"accountId\":\"7\",\"bindingVersion\":2}}}");
+            if (Files.isRegularFile(work.getParent().resolve("native-click-enum-proof-path"))) {
+                seedApprovedDraft(jdbc, "mwd-enum-wait", "-enum-wait", "70fef8ca-db9f-453e-a478-9309da43b700");
+                jdbc.update("""
+                        UPDATE marketing_workflow_draft_task SET action_name='marketing.draft.submit-with-licensed-images',
+                          initial_request_json=? WHERE task_id='draft-task-enum-wait'
+                        """, "{\"payload\":{\"publicationTarget\":{\"accountId\":\"7\",\"bindingVersion\":2}}}");
+            }
             return new ControlledChannel(jdbc, approved, work);
         }
         Path migrations = root.resolve("sql/migrations");

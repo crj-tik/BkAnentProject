@@ -293,6 +293,90 @@ public final class MarketingRecoveryInventoryProof {
         return ascii(wire.toString());
     }
 
+    private static final String CLICK_REQUEST="bkanent:marketing-to-agent:handoff-original-publish-click:v1";
+    private static final String CLICK_RESPONSE="bkanent:agent-to-marketing:handoff-original-publish-click:v1";
+
+    public enum ClickState { WAIT_LOGIN_NO_ATTEMPT, OUTCOME_UNKNOWN }
+
+    public record ClickAnchor(ClickState state,PrepareAnchor original,String click,String waitMessage,String attempt,String receipt) {
+        public ClickAnchor {
+            check(state!=null && original!=null && validId(click) && validId(waitMessage) && !click.equals(waitMessage)
+                    && (state==ClickState.WAIT_LOGIN_NO_ATTEMPT ? attempt==null && receipt==null : validId(attempt) && (receipt==null || validId(receipt))));
+        }
+        private String immutable() {
+            return frame(state.name(),original.immutable(),click,waitMessage,
+                    attempt==null?"NO_ATTEMPT":attempt,receipt==null?"NO_ATTEMPT_RECEIPT":receipt);
+        }
+    }
+
+    public record ClickItem(ClickState state,String opaqueRef,String versionDigest,String challengeJoin) {
+        public ClickItem { check(state!=null && digestText(opaqueRef) && digestText(versionDigest) && digestText(challengeJoin)); }
+    }
+
+    public record ClickProof(String requestHash,long observedAt,ReviewCoverage coverage,List<ClickItem> items,
+            String keyId,String signature) {
+        public ClickProof { items=List.copyOf(items); }
+    }
+
+    public static RequestProof clickInventoryRequest(Request request,String keyId,PrivateKey key) {
+        return new RequestProof(request,keyId,sign(CLICK_REQUEST,requestBytes(request,keyId),key));
+    }
+
+    public static Request verifyClickInventoryRequest(RequestProof proof,String keyId,PublicKey key,Instant now) {
+        check(proof!=null && Objects.equals(keyId,proof.keyId()));
+        verify(CLICK_REQUEST,requestBytes(proof.request(),proof.keyId()),proof.signature(),key);
+        live(proof.request(),now);
+        return proof.request();
+    }
+
+    public static String clickJoin(Request request,ClickAnchor anchor) {
+        var s=request.scope();
+        return AuthzCanonicalHash.bodyHash(ascii(frame(CLICK_REQUEST,request.nonce().toString(),s.assignment().toString(),
+                Long.toString(s.company()),Long.toString(s.department()),Long.toString(s.outgoing()),anchor.immutable())));
+    }
+
+    public static ClickItem clickItem(Request request,ClickAnchor anchor,PrivateKey key) {
+        var s=request.scope();
+        var root=frame(s.assignment().toString(),Long.toString(s.company()),Long.toString(s.department()),
+                Long.toString(s.outgoing()),anchor.original().task(),anchor.click());
+        return new ClickItem(anchor.state(),AuthzCanonicalHash.bodyHash(ascii(sign(CLICK_RESPONSE+":ref",ascii(root),key))),
+                AuthzCanonicalHash.bodyHash(ascii(sign(CLICK_RESPONSE+":version",ascii(frame(root,anchor.immutable())),key))),
+                clickJoin(request,anchor));
+    }
+
+    public static ClickProof clickInventoryResponse(RequestProof request,ReviewCoverage coverage,List<ClickItem> items,
+            Instant observed,String keyId,PrivateKey key) {
+        live(request.request(),observed);
+        var reply=new ClickProof(requestHash(request),observed.getEpochSecond(),coverage,items,keyId,null);
+        return new ClickProof(reply.requestHash(),reply.observedAt(),coverage,items,keyId,
+                sign(CLICK_RESPONSE,clickBytes(reply),key));
+    }
+
+    public static ClickProof verifyClickInventoryResponse(RequestProof request,ClickProof reply,String keyId,
+            PublicKey key,Instant now) {
+        check(reply!=null && Objects.equals(keyId,reply.keyId()));
+        live(request.request(),now);
+        verify(CLICK_RESPONSE,clickBytes(reply),reply.signature(),key);
+        check(requestHash(request).equals(reply.requestHash()) && reply.observedAt()>=request.request().issuedAt()
+                && reply.observedAt()<=now.getEpochSecond() && reply.observedAt()<request.request().expiresAt());
+        return reply;
+    }
+
+    private static byte[] clickBytes(ClickProof reply) {
+        check(reply.coverage()!=null && reply.items().size()<=LIMIT
+                && (reply.coverage()==ReviewCoverage.EXACT_ITEMS)==!reply.items().isEmpty());
+        var wire=new StringBuilder(frame(reply.keyId(),reply.requestHash(),Long.toString(reply.observedAt()),
+                reply.coverage().name(),Integer.toString(reply.items().size())));
+        var joins=new HashSet<String>();
+        String last="";
+        for (var item:reply.items()) {
+            check(last.compareTo(item.opaqueRef())<0 && joins.add(item.challengeJoin()));
+            last=item.opaqueRef();
+            wire.append(frame(item.state().name(),item.opaqueRef(),item.versionDigest(),item.challengeJoin()));
+        }
+        return ascii(wire.toString());
+    }
+
     private MarketingRecoveryInventoryProof() { }
 
     public static RequestProof request(Request request, String keyId, PrivateKey key) {

@@ -1074,6 +1074,53 @@ final class MarketingHandoffRecoveryInventory {
         return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(rows));
     }
 
+    MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedWithOriginalClicks(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
+            ListingEnumerationBoardInput listing,CustomerEnumerationBoardInput customer,
+            AgentBoardSource privateLegacy,AgentLiveReviewSource review,AgentInFlightSource inFlight,AgentPrepareSource prepare,AgentClickSource clicks) {
+        if (clicks==null) return inspectUnifiedWithOriginalPrepare(outgoing,ref,department,authId,auth,listing,customer,
+                privateLegacy,review,inFlight,prepare);
+        if (sourceKey.equals(marketingKey) || sourceKey.equals(auth)
+                || listing!=null && sourceKey.equals(listing.key()) || customer!=null && sourceKey.equals(customer.key())) throw unavailable();
+        AuthzRequestScope.requireOperation(READ_RECOVERY_SCOPE);
+        var current=finalizeScope(outgoing,ref);
+        var initial=inspectReadableCaseSources(outgoing,ref,department);
+        var ingress=AuthzRequestScope.requireCurrent();
+        long at=clock.instant().getEpochSecond();
+        long end=Math.min(Math.min(at+MarketingRecoveryInventoryProof.MAX_SECONDS,current.until()),
+                AuthzDeadlines.effectiveDeadline(ingress.context(),ingress.snapshot(),ingress.freshness()));
+        if (end<=at) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var original=new MarketingRecoveryInventoryProof.Request(current.scope(),UUID.randomUUID(),at,end);
+        var request=MarketingRecoveryInventoryProof.clickInventoryRequest(original,marketingKeyId,issuer);
+        var before=readClick(original);
+        final MarketingRecoveryInventoryProof.ClickProof signed;
+        try { signed=clicks.read(request); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        MarketingRecoveryInventoryProof.verifyClickInventoryResponse(request,signed,sourceKeyId,sourceKey,clock.instant());
+        var composite=inspectUnifiedWithOriginalPrepare(outgoing,ref,department,authId,auth,listing,customer,
+                privateLegacy,review,inFlight,prepare);
+        var after=readClick(original);
+        if (!initial.equals(inspectReadableCaseSources(outgoing,ref,department)) || !current.equals(finalizeScope(outgoing,ref))) throw conflict();
+        MarketingRecoveryInventoryProof.verifyClickInventoryResponse(request,signed,sourceKeyId,sourceKey,clock.instant());
+        var rows=new ArrayList<>(composite.sources());
+        rows.addAll(MarketingClickInventory.reconcile(original,before,after,signed));
+        // 入队物理证据、非人工恢复及历史站外，从未被这两个子类代替。
+        rows.add(new MarketingHandoffReceiptAudit.SourceItems("AGENT_PUBLICATION_BROKER_AND_RESUME",
+                MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,List.of(),List.of()));
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(rows));
+    }
+
+    private List<MarketingRecoveryInventoryProof.ClickAnchor> readClick(MarketingRecoveryInventoryProof.Request request) {
+        return reads.execute(tx->new MarketingClickInventory(jdbc,mapper).read(request.scope(),
+                java.time.Instant.ofEpochSecond(request.expiresAt()).toEpochMilli()));
+    }
+
+    @FunctionalInterface interface AgentClickSource {
+        MarketingRecoveryInventoryProof.ClickProof read(RequestProof request);
+    }
+
     private List<MarketingRecoveryInventoryProof.PrepareAnchor> readPrepare(MarketingRecoveryInventoryProof.Request request) {
         return reads.execute(tx->new MarketingPrepareInventory(jdbc,mapper).read(
                 request.scope(),java.time.Instant.ofEpochSecond(request.expiresAt()).toEpochMilli()));
