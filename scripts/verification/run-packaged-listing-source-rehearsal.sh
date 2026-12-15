@@ -5,6 +5,8 @@ mode="${1:---source-only}"
 cd "$(dirname "$0")/../.."
 umask 077
 registration_day_probe="${BK_LISTING_REGISTRATION_DAY_STORE_PROBE:-0}"
+inquiry_day_probe="${BK_CUSTOMER_INQUIRY_DAY_STORE_PROBE:-0}"
+[[ "$inquiry_day_probe" == 0 || ( "$inquiry_day_probe" == 1 && "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 signing_draft_day_probe="${BK_SIGNING_DRAFT_DAY_STORE_PROBE:-0}"
 transfer_first_day_probe="${BK_TRANSFER_FIRST_DAY_STORE_PROBE:-0}"
 transfer_correction_day_probe="${BK_TRANSFER_CORRECTION_DAY_STORE_PROBE:-0}"
@@ -238,6 +240,7 @@ openssl rand -hex 32 > "$w/customer-shared"
 openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
 if [[ "$registration_day_probe" == 1 ]]; then key_types+=(listing-day-store); fi
+if [[ "$inquiry_day_probe" == 1 ]]; then key_types+=(customer-inquiry-day); fi
 if [[ "$signing_draft_day_probe" == 1 || "$single_signing_submit_day_probe" == 1 ]]; then key_types+=(listing-draft-day-store); fi
 if [[ "$single_signing_submit_day_probe" == 1 || "$dual_registration_day_probe" == 1 || "$single_resubmit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-submit); fi
 if [[ "$single_resubmit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-resubmit); fi
@@ -426,6 +429,22 @@ if [[ "$registration_day_probe" == 1 ]]; then
     auth-key-id: listing-day-registration-rehearsal
     auth-private-key-file: $w/listing-day-store.pem"
 fi
+inquiry_day_auth_yaml=
+inquiry_day_customer_yaml=
+if [[ "$inquiry_day_probe" == 1 ]]; then
+    daily_listing_yaml=
+    daily_directory_yaml="$daily_directory_yaml
+    customer-inquiry-day-store-enabled: true"
+    inquiry_day_auth_yaml="      customer-inquiry-day-rehearsal:
+        service: customer-service
+        public-key: $(cat "$w/customer-inquiry-day.pub")
+        operations: [CHECK_CUSTOMER_INQUIRY_DAY_STORE]
+        audiences: [customer-service]"
+    inquiry_day_customer_yaml="  inquiry-day-store:
+    enabled: false
+    auth-key-id: customer-inquiry-day-rehearsal
+    auth-private-key-file: $w/customer-inquiry-day.pem"
+fi
 draft_day_auth_yaml=
 draft_day_listing_yaml=
 draft_day_control_yaml=
@@ -576,6 +595,7 @@ $(cat "$w/auth-agent-trust.yaml")
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
         audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience$notification_audience]
 $daily_auth_yaml
+$inquiry_day_auth_yaml
 $draft_day_auth_yaml
 $transfer_day_auth_yaml
 $correction_day_auth_yaml
@@ -632,6 +652,7 @@ boot(){
 }
 cat > "$w/customer.yml" <<YML
 customer:
+$inquiry_day_customer_yaml
   listing-inquiry-verify:
     key-id: inquiry-rehearsal
     signing-secret: $(cat "$w/inquiry-shared")
@@ -737,7 +758,13 @@ if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox
         printf 'isolated\n' > "$w/appointment-enabled"
     fi
 else
-    unused+=("$(names ListingInquiryVerifyRpcService)")
+    if [[ "$inquiry_day_probe" == 1 ]]; then
+        auth_rpc=com.bkanent.common.authz.AuthAuthorizationRpcService
+        unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor"
+                 "-D$auth_rpc=dubbo://[::1]:$authrpc/$auth_rpc?serialization=fastjson2ctor")
+    else
+        unused+=("$(names ListingInquiryVerifyRpcService)")
+    fi
 fi
 boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}"
 beacon_override=()
@@ -823,7 +850,10 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
 }
 if [[ "$registration_day_probe" == 1 ]]; then
     boot_packaged_gateway
-    if [[ "$single_resubmit_day_probe" == 1 ]]; then
+    if [[ "$inquiry_day_probe" == 1 ]]; then
+        source "$p/packaged-customer-inquiry-day-store-runtime.sh"
+        verify_customer_inquiry_day_store
+    elif [[ "$single_resubmit_day_probe" == 1 ]]; then
         source "$p/packaged-single-signing-resubmission-day-store-runtime.sh"
         verify_single_signing_resubmission_day_store
     elif [[ "$dual_resubmit_day_probe" == 1 ]]; then
