@@ -2225,6 +2225,78 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    void sourceBoardFiltersUnsharedPrivateItemsAndRejectsSplitOrDrift() throws Exception {
+        var clock=Clock.systemUTC();
+        var end=seedCurrentPrivatePair(clock);
+        var archive=new MarketingHandoffJointArchive(jdbc,clock);
+        var generator=KeyPairGenerator.getInstance("Ed25519");
+        var market=generator.generateKeyPair();
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        var review=new MarketingHandoffRecoveryInventory(jdbc,json,clock,"board",market.getPublic(),market.getPrivate(),
+                "unused-agent",generator.generateKeyPair().getPublic());
+        MarketingHandoffJointArchive.Ref zero;
+        try (var assigner=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { zero=archive.capture(OWNER).ref(); }
+        var start=readPrivateSourceBoard(review,zero);
+        assertThat(materialSource(start,"PRIVATE_ORIGINAL").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
+        assertThat(materialSource(start,"PRIVATE_DERIVATIVE").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
+        assertThat(materialSource(start,"PRIVATE_EXTERNAL_UPLOAD").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
+        assertThat(materialSource(start,"AGENT_RECOVERY").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+        original(UNUSED_ORIGINAL,OWNER);
+        privateImage(IMPORTED,OWNER,1);
+        var checked=privateCut(archive);
+        var original=privateTarget(checked,"ORIGINAL",UNUSED_ORIGINAL);
+        var imported=privateTarget(checked,"EXTERNAL_UPLOAD",IMPORTED);
+        var ref=original.cut();
+        assertThat(ref.assignment()).isEqualTo(zero.assignment());
+        assertThat(ref.version()).isGreaterThan(zero.version());
+        var receipts=new MarketingHandoffItemReceipt(jdbc,clock);
+        var first=authorizePrivate(receipts,original,end,"board-first");
+        var second=authorizePrivate(receipts,imported,end,"board-second");
+        acceptPrivate(receipts,first);
+        var incomplete=readPrivateSourceBoard(review,ref);
+        var confirmed=materialSource(incomplete,"PRIVATE_ORIGINAL");
+        var missing=materialSource(incomplete,"PRIVATE_EXTERNAL_UPLOAD");
+        assertThat(incomplete.status()).isEqualTo("INCOMPLETE_INVENTORY");
+        assertThat(confirmed.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
+        assertThat(confirmed.items()).hasSize(1).allMatch(MarketingHandoffReceiptAudit.SourceItem::received);
+        assertThat(confirmed.missingRefs()).isEmpty();
+        assertThat(missing.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
+        assertThat(missing.items()).hasSize(1).noneMatch(MarketingHandoffReceiptAudit.SourceItem::received);
+        assertThat(missing.missingRefs()).containsExactly(missing.items().get(0).opaqueRef());
+        assertThat(materialSource(incomplete,"PRIVATE_DERIVATIVE").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
+        assertThat(materialSource(incomplete,"LISTING_OPEN_WORK").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+        assertThat(json.writeValueAsString(incomplete)).doesNotContain(UNUSED_ORIGINAL.toString(),IMPORTED.toString(),HASH);
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->signedReceipt(RECEIVER+1,
+                com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_PRIVATE_RECEIPT,8,second,
+                binding->receipts.accept(second,binding,AuthzCanonicalHash.credentialDigest(TOKEN))));
+        acceptPrivate(receipts,second);
+        jdbc.update("UPDATE marketing_handoff_private_receipt SET receiver_id=? WHERE permit_ref=?",RECEIVER+1,second.permit().toString());
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->readPrivateSourceBoard(review,ref));
+        jdbc.update("UPDATE marketing_handoff_private_receipt SET receiver_id=? WHERE permit_ref=?",RECEIVER,second.permit().toString());
+        var repaired=readPrivateSourceBoard(review,ref);
+        assertThat(materialSource(repaired,"PRIVATE_EXTERNAL_UPLOAD").missingRefs()).isEmpty();
+        assertThat(repaired.status()).isEqualTo("INCOMPLETE_INVENTORY");
+        editUnusedOriginal();
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->readPrivateSourceBoard(review,ref));
+        assertThat(count("marketing_handoff_private_receipt")).isEqualTo(2);
+        assertThat(count("marketing_draft_image_publication")).isZero();
+        assertThat(count("marketing_draft_image_share")).isZero();
+        System.out.println("HANDOFF_MATERIAL_BOARD_EMPTY_EXACT_MISSING_SPLIT_DRIFT_OK");
+    }
+
+    private MarketingHandoffReceiptAudit.SourceBoard readPrivateSourceBoard(MarketingHandoffRecoveryInventory review,
+            MarketingHandoffJointArchive.Ref ref) {
+        try (var auditor=signed(97,COMPANY,com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,8L)) {
+            var dept=review.issueDepartmentCase(OWNER,ref);
+            return review.inspectReadableCaseSources(OWNER,ref,dept);
+        }
+    }
+
+    private static MarketingHandoffReceiptAudit.SourceItems materialSource(MarketingHandoffReceiptAudit.SourceBoard board,String source) {
+        return board.sources().stream().filter(x->x.source().equals(source)).findFirst().orElseThrow();
+    }
+
+    @Test
     void unusedOriginalAloneIsVisibleAndACollidingImportCannotBorrowItsPermit() throws Exception {
         var clock = Clock.systemUTC();
         var end = seedCurrentPrivatePair(clock);

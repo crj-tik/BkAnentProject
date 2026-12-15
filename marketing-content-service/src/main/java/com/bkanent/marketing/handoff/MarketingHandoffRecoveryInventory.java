@@ -487,6 +487,21 @@ final class MarketingHandoffRecoveryInventory {
         return new PartialBusinessEvidence("PARTIAL_LISTING_THREE_AND_CUSTOMER_INQUIRY",digest);
     }
 
+    MarketingHandoffReceiptAudit.SourceBoard inspectReadableCaseSources(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department) {
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var base=department.scope();
+        var salt=base.company()+":"+base.department()+":"+base.outgoing()+":"+base.receiver()+":"
+                +base.assignment()+":"+base.assignmentVersion()+":"+base.dutyVersion()+":"+base.archiveVersion()+":"+base.cutDigest();
+        // 不返回旧原图、客户资料或会话引用；匿名索引只在当前原案同版可关联。
+        var rows=new MarketingHandoffReceiptAudit(jdbc,clock).inspectCaseSources(outgoing,ref,(purpose,value)->
+                AuthzCanonicalHash.bodyHash(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                        "bkanent:marketing:handoff-source-board-opaque:v1",com.bkanent.common.authz.AuthzContract.ALGORITHM,
+                        (purpose+"\n"+salt+"\n"+value).getBytes(java.nio.charset.StandardCharsets.UTF_8),issuer)));
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return rows;
+    }
+
     /** 仅分列同一案的各域有限证据，不合成共同截点、可签清单或办结。 */
     CaseDomainDiagnostic diagnoseCaseDomains(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
             CaseDomainInputs inputs,BusinessTrust trust,DomainGrantCheck live,BlockerSource agent) {

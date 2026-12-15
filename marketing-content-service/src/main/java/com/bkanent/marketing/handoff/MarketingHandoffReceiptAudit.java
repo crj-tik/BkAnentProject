@@ -86,6 +86,68 @@ final class MarketingHandoffReceiptAudit {
         }
     }
 
+    /** 当前原案的来源板。只读已授权精确事项和缺签差集，绝不把未知读成空。 */
+    SourceBoard inspectCaseSources(long outgoing,Ref ref,MaterialReference hide) {
+        if (ref==null || hide==null || ref.department()!=MarketingHandoffScope.department()
+                || !"marketing-content-service".equals(AuthzRequestScope.requireCurrent().context().audience())) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        try {
+            var initial=Objects.requireNonNull(fresh.execute(tx->gate.authorizeFinalize(outgoing)));
+            var first=Objects.requireNonNull(snapshot.execute(tx->materialBoard(outgoing,ref,initial,hide)));
+            var checked=Objects.requireNonNull(snapshot.execute(tx->materialBoard(outgoing,ref,initial,hide)));
+            if (!first.equals(checked)) throw conflict();
+            return checked.board();
+        } catch (DataAccessException | TransactionException failed) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    private SourceSample materialBoard(long outgoing,Ref ref,MarketingHandoffScope.Scope initial,MaterialReference hide) {
+        var scope=gate.authorizeFinalize(outgoing);
+        if (!scope.equals(initial)) throw conflict();
+        var frozen=archive.currentFinalizeCut(outgoing,ref,scope);
+        var review=archive.reviewEvidenceForFinalize(outgoing,ref,scope);
+        var ledger=readLedger(ref,List.of());
+        var audited=auditRows(review,ledger);
+        var versions=new HashMap<String,String>();
+        for (var item:review.frozen().items()) {
+            if (versions.putIfAbsent(item.ref(),item.version())!=null) throw conflict();
+        }
+        var materials=frozen.payload().materials();
+        var sources=new ArrayList<SourceItems>();
+        for (var kind:List.of("ORIGINAL","DERIVATIVE","EXTERNAL_UPLOAD")) {
+            // 未用也要进入。只筛本人私有且未发布范围，不能借这个范围声称共享/发布素材全量已证。
+            var exact=materials.stream().filter(x->x.kind().equals(kind) && x.privateForReceipt()).toList();
+            if (!review.frozen().completeMaterialLibrary() || !review.rechecked().completeMaterialLibrary()
+                    || !exact.stream().allMatch(x->review.supportedReceiptRefs().contains(x.ref()) && versions.containsKey(x.ref()))) {
+                sources.add(new SourceItems("PRIVATE_"+kind,SourceCoverage.UNPROVEN,List.of(),List.of()));
+                continue;
+            }
+            var items=exact.stream().map(x->{
+                var raw=x.ref();
+                return new SourceItem(hide.opaque("REF",raw),hide.opaque("VERSION",raw+"\n"+versions.get(raw)),
+                        audited.validRefs().contains(raw));
+            }).sorted(java.util.Comparator.comparing(SourceItem::opaqueRef)).toList();
+            sources.add(new SourceItems("PRIVATE_"+kind,items.isEmpty()?SourceCoverage.PROVEN_EMPTY:SourceCoverage.EXACT_ITEMS,
+                    items,items.stream().filter(x->!x.received()).map(SourceItem::opaqueRef).toList()));
+        }
+        // 尚无同案各源完整可枚举清单的义务，仍明确是未证；摘要或旧版物料签收不能冒充列表。
+        for (var unknown:List.of("PUBLISHED_OR_SHARED_MATERIAL","MARKETING_PENDING_DRAFTS","MARKETING_PUBLICATION_AND_RIGHTS",
+                "LISTING_OPEN_WORK","CUSTOMER_OPEN_WORK","AGENT_RECOVERY")) {
+            sources.add(new SourceItems(unknown,SourceCoverage.UNPROVEN,List.of(),List.of()));
+        }
+        gate.recheck(scope);
+        return new SourceSample(frozen.digest(),ledger,new SourceBoard("INCOMPLETE_INVENTORY",List.copyOf(sources)));
+    }
+
+    enum SourceCoverage { PROVEN_EMPTY, EXACT_ITEMS, UNPROVEN }
+    record SourceItem(String opaqueRef,String version,boolean received) { }
+    record SourceItems(String source,SourceCoverage coverage,List<SourceItem> items,List<String> missingRefs) { }
+    record SourceBoard(String status,List<SourceItems> sources) { }
+    private record SourceSample(String cutDigest,List<Row> rows,SourceBoard board) { }
+    @FunctionalInterface interface MaterialReference { String opaque(String purpose,String internalValue); }
+
     Result inspect(long outgoing, Ref ref) {
         return inspect(outgoing, ref, List.of(), null, null, null, null);
     }
@@ -200,7 +262,9 @@ final class MarketingHandoffReceiptAudit {
                 rs.getString("request_key"), rs.getString("receipt_ref"), instant(rs, "received_at"));
     }
 
-    private Result evaluate(ReviewEvidence checked, List<Row> rows) {
+    private Result evaluate(ReviewEvidence checked,List<Row> rows) { return auditRows(checked,rows).result(); }
+
+    private AuditRows auditRows(ReviewEvidence checked, List<Row> rows) {
         var active = checked.pair();
         var frozen = checked.frozen();
         var inventory = checked.rechecked();
@@ -217,6 +281,7 @@ final class MarketingHandoffReceiptAudit {
                         java.util.function.Function.identity()));
         var distinct = new HashSet<String>();
         var seen = new HashSet<String>();
+        var accepted = new HashSet<String>();
         int valid = 0;
         int awaiting = supported.size();
         int invalid = 0;
@@ -242,11 +307,14 @@ final class MarketingHandoffReceiptAudit {
             } else if (row.receipt() != null) {
                 awaiting--;
                 valid++;
+                accepted.add(ref);
             }
         }
-        return new Result(valid, awaiting, invalid, expected.size() - supported.size(),
-                MarketingHandoffIntegrity.Review.INCOMPLETE_INVENTORY);
+        return new AuditRows(new Result(valid, awaiting, invalid, expected.size() - supported.size(),
+                MarketingHandoffIntegrity.Review.INCOMPLETE_INVENTORY),Set.copyOf(accepted));
     }
+
+    private record AuditRows(Result result,Set<String> validRefs) { }
 
     private static TransactionTemplate readOnly(DataSourceTransactionManager manager, int isolation) {
         var tx = new TransactionTemplate(manager);
