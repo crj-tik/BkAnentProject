@@ -9,6 +9,9 @@ viewing_month_probe="${BK_VIEWING_MONTH_PROBE:-0}"
 [[ "$viewing_month_probe" == 0 || ( "$viewing_month_probe" == 1 && "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 viewing_month_guard_probe="${BK_VIEWING_MONTH_GUARD_PROBE:-0}"
 [[ "$viewing_month_guard_probe" == 0 || ( "$viewing_month_guard_probe" == 1 && "$viewing_month_probe" == 1 && -r "${BK_VIEWING_MONTH_BASELINE_CUSTOMER_JAR:-}" ) ]] || exit 64
+own_viewing_month_probe="${BK_OWN_VIEWING_MONTH_PROBE:-0}"
+[[ "$own_viewing_month_probe" == 0 || ( "$own_viewing_month_probe" == 1 && "$viewing_month_probe" == 1
+    && "$viewing_month_guard_probe" == 0 ) ]] || exit 64
 relist_owner_probe="${BK_RELIST_OWNER_REVISION_PROBE:-0}"
 [[ "$relist_owner_probe" == 0 || ( "$relist_owner_probe" == 1 && "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 inquiry_day_probe="${BK_CUSTOMER_INQUIRY_DAY_STORE_PROBE:-0}"
@@ -810,7 +813,7 @@ fi
 if [[ "$viewing_month_probe" == 1 ]]; then
     endpoint=com.bkanent.common.rpc.ListingActualViewingRpcService
     unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
-    if [[ "$viewing_month_guard_probe" == 1 ]]; then
+    if [[ "$viewing_month_guard_probe" == 1 || "$own_viewing_month_probe" == 1 ]]; then
         endpoint=com.bkanent.common.rpc.ListingDirectActualViewingRpcService
         unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
     fi

@@ -106,6 +106,7 @@ class CustomerTemporaryBuyerLinkTest {
         mvc = MockMvcBuilders.standaloneSetup(new CustomerTemporaryBuyerLinkController(links),
                         new CustomerTemporaryBuyerController(temp), new CustomerIdentityAttestationController(official),
                         new CustomerActualViewingTimelineController(timeline),
+                        new com.bkanent.customer.controller.CustomerOwnViewingMonthController(new CustomerOwnViewingMonthService(jdbc)),
                         new com.bkanent.customer.controller.CustomerArchivedAppointmentController(timeline, listingClient),
                         new com.bkanent.customer.controller.CustomerArchivedTimelineController(
                                 new CustomerArchivedTimelineService(timeline, listingClient)),
@@ -199,6 +200,45 @@ class CustomerTemporaryBuyerLinkTest {
         assertThat(count("customer_temporary_buyer_link")).isOne();
         assertThat(count("customer_temporary_buyer_link_receipt")).isOne();
         assertThat(jdbc.queryForObject("SELECT identity_revision FROM customer_temporary_buyer_link", Long.class)).isZero();
+    }
+
+    @Test
+    void ownMonthCountsExactFactsNotArchiveCopiesAndKeepsUnknownSeparate() throws Exception {
+        var asOf = java.time.Instant.parse("2026-12-01T00:00:00Z");
+        long midnight = java.time.Instant.parse("2026-11-30T16:00:00Z").toEpochMilli();
+        long next = java.time.Instant.parse("2026-12-31T16:00:00Z").toEpochMilli();
+        formalTrip(TRIP, "official-month", 21, 41, next);
+        String foreign = "88888888-8888-4888-8888-888888888888";
+        formalTrip(foreign, "different-month", 22, 42, midnight);
+        jdbc.update("UPDATE customer_actual_viewing_item SET occurred_ms=?,time_basis='SIGNING_APPROVAL_DAY' WHERE trip_id=?", midnight, TRIP);
+        jdbc.update("UPDATE customer_actual_viewing_item SET occurred_ms=?,time_basis='SIGNING_APPROVAL_DAY' WHERE trip_id=?", midnight, foreign);
+        jdbc.update("UPDATE customer_temporary_actual_viewing_item SET occurred_ms=?,business_count_eligible=1 WHERE trip_id=?", midnight, TRIP);
+        jdbc.update("""
+                INSERT INTO customer_actual_viewing_item
+                   (trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,time_basis)
+                VALUES (?,2,81,52,'9',?,'BEFORE_SIGNING_APPROVAL'),(?,3,82,52,'9',?,'SIGNING_APPROVAL_DAY'),
+                       (?,4,83,52,'9',?,'SIGNING_APPROVAL_DAY'),(?,5,84,52,'9',?,NULL)
+                """, TRIP, midnight, TRIP, midnight-1, TRIP, next, TRIP, midnight);
+        jdbc.update("""
+                INSERT INTO customer_temporary_actual_viewing_item
+                   (trip_id,ordinal_no,listing_id,verified_listing_version,occurred_ms,time_basis,business_count_eligible,anomaly_reason)
+                VALUES (?,2,83,9,?,'AFTER_SIGNING_APPROVAL_DAY_ANOMALY',0,'次日异常'),
+                       (?,3,84,9,?,'ON_SALE_AT_CHECK',NULL,NULL)
+                """, TRIP, midnight, TRIP, midnight);
+        var monthly = new CustomerOwnViewingMonthService(jdbc);
+        var expected = new CustomerOwnViewingMonthService.Summary("2026-12", asOf, 2, 3, 1, 2);
+        assertThat(monthly.summarize(asOf,21,41)).isEqualTo(expected);
+        link(own, form("own-summary-link",NAME,PHONE,DOCUMENT,true,true),21,41,GRANTS).andExpect(status().isOk());
+        assertThat(monthly.summarize(asOf,21,41)).isEqualTo(expected);
+        assertThat(monthly.summarize(asOf,21,42).eligibleListings()).isZero();
+        String path = "/customers/actual-viewing-summary/mine/current-month/v1";
+        read(path,21,41,List.of(CustomerActualViewingService.READ)).andExpect(status().isForbidden());
+        read(path,21,41,List.of(CustomerTemporaryBuyerService.READ)).andExpect(status().isForbidden());
+        read(path,21,41,TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control","no-store"))
+                .andExpect(jsonPath("$.data.businessMonth").isString())
+                .andExpect(jsonPath("$.data.eligibleTrips").isNumber())
+                .andExpect(jsonPath("$.data.tripId").doesNotExist());
     }
 
     @Test

@@ -67,7 +67,20 @@ def listing(key):
     return ls
 
 
+summary_probe = os.environ.get("BK_OWN_VIEWING_MONTH_PROBE") == "1"
+summary_path = "/customers/actual-viewing-summary/mine/current-month/v1"
 cache = Path(passfile).parent / "viewing-month.json"
+
+def own_summary():
+    data = get(summary_path,owner)
+    as_of = datetime.fromisoformat(data.pop("calculatedAt").replace("Z","+00:00"))
+    assert data == {"businessMonth":as_of.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m"),
+                    "eligibleTrips":2,"eligibleListings":2,"anomalyListings":1,"unclassifiedListings":1}, data
+    assert call(gw,summary_path,token=foreign)[0]==403
+    assert call(gw,summary_path,token=reviewer)[0]==403
+    assert call(gw,summary_path)[0]==401
+    print("OWN_VIEWING_MONTH_NATIVE_" + phase.upper() + "_SIGNATURE_FACTS_NO_CROSS_SCOPE_OK")
+
 customer = "/customers/79999/actual-viewings"
 if phase == "registration-origin-rollback":
     case = json.loads(cache.with_name("viewing-month-guard.json").read_text())
@@ -101,6 +114,8 @@ if phase in ("guard", "guard-cold"):
     sys.exit(0)
 
 if phase == "cold":
+    if summary_probe:
+        own_summary()
     records = json.loads(cache.read_text())
     for original, body, fpath, feedback, fb, history in records:
         assert post(customer, body, owner) == original
@@ -115,7 +130,12 @@ one = listing("viewing-month")
 draft, signing, hold, buyer_proof, seller_proof = [str(uuid.uuid4()) for _ in range(5)]
 now = int(time.time()*1000)
 china = ZoneInfo("Asia/Shanghai")
-day = datetime.now(china).date().replace(day=1)
+day = datetime.now(china).date()
+if summary_probe:
+    # 两个事件跨批准日，但都在同一北京时间月。月首应另择日运行此隔离探针。
+    assert day.day > 1
+else:
+    day = day.replace(day=1)
 cutoff = int(datetime.combine(day, datetime.min.time(), china).timestamp()*1000)
 assert cutoff + 1000 < now
 approved_ms = cutoff - 60_000
@@ -168,19 +188,34 @@ for tag, occurred, eligible in (("same",cutoff-1,True),("next",cutoff,False)):
     check = current["viewingContext"]
     assert check["businessMonth"] == expected_month and check["businessCountEligible"] is eligible
     recorded_month = datetime.fromisoformat(original["recordedAt"].replace("Z","+00:00")).astimezone(china).strftime("%Y-%m")
-    if eligible:
-        assert recorded_month != expected_month
+    assert (recorded_month == expected_month) is (not eligible or summary_probe)
     fb = {"requestId":"viewing-month-feedback-"+tag,"expectedVersion":0,"confirmed":True,"liked":"隔离后补反馈"}
     feedback = post(fpath,fb,owner)
     assert feedback["viewingContext"] == check and feedback["version"] == 1
-    if eligible:
-        assert datetime.fromisoformat(feedback["confirmedAt"].replace("Z","+00:00")).astimezone(china).strftime("%Y-%m") != expected_month
+    feedback_month = datetime.fromisoformat(feedback["confirmedAt"].replace("Z","+00:00")).astimezone(china).strftime("%Y-%m")
+    assert (feedback_month == expected_month) is (not eligible or summary_probe)
     history = get(fpath+"/history",owner)
     assert len(history["items"]) == 2 and all(row["viewingContext"] == check for row in history["items"])
     assert call(gw,fpath,token=foreign)[0] == 403
     assert call(gw,customer,{**body,"items":[{**event,"liked":"同键异体不覆盖"}]},owner)[0] == 409
     records.append([original,body,fpath,feedback,fb,history])
 cache.write_text(json.dumps(records))
+
+if summary_probe:
+    real = get("/listings/"+one+"/temporary-actual-viewing-source/v1",owner)
+    ref = post("/customers/temporary-buyers",{"requestId":"own-summary-temp","name":"隔离临客",
+        "telephone":"13800000169","contactChecked":True},owner)["buyerRef"]
+    path = "/customers/temporary-buyers/"+ref+"/actual-viewings"
+    command = {"requestId":"own-summary-temp-counted","items":[{"listingId":one,
+        "expectedListingVersion":int(real["listingVersion"]),"occurredAt":when(cutoff-2)}]}
+    real_view = post(path,command,owner)
+    assert post(path,command,owner)==real_view and real_view["items"][0]["businessCountEligible"] is True
+    old = post(path,{**command,"requestId":"own-summary-temp-legacy"},owner)
+    # 合成数据库夹具复现老版本无计数位的真受管形状，不把它说成新接口创建的旧事实。
+    mysql(f"USE bk_customer; UPDATE customer_temporary_actual_viewing_item SET time_basis='BEFORE_SIGNING_APPROVAL',"
+          f"business_count_eligible=NULL WHERE trip_id='{old['tripId']}'")
+    own_summary()
+
 print("VIEWING_BEIJING_MONTH_NATIVE_SIGNED_APPROVAL_DAY_COUNTS_NEXT_DAY_EXCLUDED_FEEDBACK_STAYS_OK")
 
 

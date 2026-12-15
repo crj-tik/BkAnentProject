@@ -34,6 +34,10 @@ SQL
         wait_frontend_mq_app_rpc "$service"
     done
     viewing_stage cold
+    if [[ "${BK_OWN_VIEWING_MONTH_PROBE:-0}" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_temporary_actual_viewing_trip')" == 2 ]]
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_temporary_actual_viewing_item WHERE business_count_eligible IS NULL')" == 1 ]]
+    fi
     [[ "$(viewing_snapshot)" == "$expected" ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_actual_viewing_trip')" == 2 ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_actual_viewing_item')" == 2 ]]

@@ -4641,3 +4641,11 @@
 **根因**：原全实体更新会携带远程调用前的业务状态与负责人，还会用旧响覆盖更近的核验；`afterCommit` 不能借已提交连接当成独立的新写入。真实 `NOT_ACCESSIBLE` 仍按原阶段标待复查/拒绝；空、坏、票失效或依赖异常不当作业务拒绝，不更新核验状态。失败只占一次内部代次、不称已核完；不新增调度器或查询权限。
 
 **位置**：`CustomerInquiryVerificationStore`、`CustomerListingInquiryServiceImpl`、2620 受管增量。真四服原创建 afterCommit 和原生栅栏晚响应、关闭与来源变更，复用 2610 回环验证并明确加 `BK_INQUIRY_VERIFICATION_CAS_PROBE=1`。关联 LR-530、KI-275/403、OpenSpec 6.8。仍无正式历史补录/签字/封存，不改检查项或部署。
+
+## LR-532 本人当月实看进度只按原事实统计，不借旧经营指标或生成封存
+
+**结论**：`GET /customers/actual-viewing-summary/mine/current-month/v1` 以当次北京时间自然月和已验证的本人账号及经纪编号取快照，只允许同时持正式实看和临客本人读权限者。输出统计时间、明确合格的去重行程数和逐套次数、异常与未判定逐套次数；一个行程至少一套合格才入行程数。同客户同房的不同真实行程可分别计数。
+
+**根因**：正式和临客各有唯一的原事实；临客合档只是引用，不能再聚合一份。正式明确时序枚举和临客持久资格位才可计，旧分类缺证单列，不从登记、确认反馈或旧 KPI 补。查询不返回个人资料或待办，不审核补录、不封存、不提供其他人或旧月的统计。
+
+**位置**：`CustomerOwnViewingMonthController`、`CustomerOwnViewingMonthService`；关联 LR-451、KI-403、OpenSpec 6.8。隔离四服务、MySQL 冷验在月界 runner 加 `BK_OWN_VIEWING_MONTH_PROBE=1`（北京时间月首第二天起运行；旧版迁移模式不叠加）。
