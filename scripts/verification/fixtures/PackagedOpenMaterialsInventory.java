@@ -179,7 +179,8 @@ public final class PackagedOpenMaterialsInventory {
                 writeCase(path.resolve("pending-item-proof.json"),json.writeValueAsString(opaque));
                 System.out.println("HANDOFF_LISTING_PENDING_SIGNING_EXACT_ITEM_CURRENT_NATIVE_OK");
                 if (receipt) {
-                    for (int i=1;i<=2;i++) {
+                    boolean review="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_REVIEW"));
+                    for (int i=1;i<=(review?1:2);i++) {
                         var fresh=json.readValue(waitCase(path.resolve("pending-item-receipt-request-"+i+".json"),4).toFile(),
                                 HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest.class);
                         require(!fresh.requestNonce().equals(exact.requestNonce()),"每次收讫需要新原生单项证明");
@@ -191,8 +192,20 @@ public final class PackagedOpenMaterialsInventory {
                         // 两次域内活性之外的第三个挑战由 Marketing 收讫本身发给 Auth。
                         count.incrementAndGet();
                     }
-                    require(count.get()==10,"一次原证明和两次独立的收讫前真实原生重读");
-                    System.out.println("HANDOFF_LISTING_PENDING_SOURCE_RECHECKED_FOR_TWO_SIGNED_ACKS_OK");
+                    if (review) {
+                        var selectedForReview=json.readValue(waitCase(path.resolve("pending-item-review-request.json"),4).toFile(),
+                                HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest.class);
+                        require(!selectedForReview.requestNonce().equals(exact.requestNonce()),"必须新鲜原生单项");
+                        var latest=source.proveDepartedPendingSigningItem(department,"fixture-marketing-case",authority,
+                                permit,selectedForReview,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                        require(count.get()==9 && latest.opaqueRef().equals(opaque.opaqueRef())
+                                && latest.versionDigest().equals(opaque.versionDigest()),"终审原生快照应同一待审项");
+                        writeCase(path.resolve("pending-item-review-proof.json"),json.writeValueAsString(latest));
+                        System.out.println("HANDOFF_LISTING_PENDING_NATIVE_REVIEW_ITEM_FRESH_OK");
+                    } else {
+                        require(count.get()==10,"一次原证明和两次独立的收讫前真实原生重读");
+                        System.out.println("HANDOFF_LISTING_PENDING_SOURCE_RECHECKED_FOR_TWO_SIGNED_ACKS_OK");
+                    }
                 }
             }
             System.out.println("HANDOFF_REAL_LISTING_DATABASE_CASE_PROOF_NO_MATERIAL_OK");

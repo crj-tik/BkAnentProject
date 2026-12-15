@@ -353,6 +353,69 @@ final class MarketingHandoffRecoveryInventory {
                 item,attempt,permit.expiresAt());
     }
 
+    /** 独立终审仅实时核这一个原待审项的 Listing 附属收讫。 */
+    SupplementalReceiptReview reviewListingPendingSupplementReceipt(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest selected,
+            HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof original,String authId,PublicKey auth,
+            String listingId,PublicKey listing,ListingPendingItemReader source,SupplementalGrantCheck live) {
+        if (source==null || live==null || auth==null || listing==null || auth.equals(listing)
+                || auth.equals(marketingKey) || listing.equals(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var prior=HandoffFinalizeCaseEvidence.verifyListingPendingSigningItemProof(department,permit,selected,original,
+                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        var fresh=selectPendingSigningEvidence(outgoing,ref,department,permit,five,selected.selection(),authId,auth,listingId,listing);
+        final HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof proof;
+        try { proof=source.read(fresh); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var current=HandoffFinalizeCaseEvidence.verifyListingPendingSigningItemProof(department,permit,fresh,proof,
+                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        if (!prior.opaqueRef().equals(current.opaqueRef()) || !prior.versionDigest().equals(current.versionDigest())) throw conflict();
+        var item=new SupplementalItem(MarketingHandoffSupplementalReceipt.LISTING_PENDING_KIND,
+                current.opaqueRef(),current.versionDigest());
+        var version=listingPendingSupplementVersion(department.scope(),item);
+        // 原生来源重新核证后，两次独立活性与账本快照均须匹配本案同指定人、现值守和确切类型。
+        confirmListingPendingReview(outgoing,ref,department,permit,authId,auth,live);
+        var first=readListingPendingReceipt(department.scope(),version,item);
+        confirmListingPendingReview(outgoing,ref,department,permit,authId,auth,live);
+        var second=readListingPendingReceipt(department.scope(),version,item);
+        if (!first.equals(second)) throw conflict();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyListingPendingSigningItemProof(department,permit,fresh,proof,
+                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        return new SupplementalReceiptReview("PARTIAL",version,item,second.isEmpty()?"NOT_RECEIVED":"RECEIVED");
+    }
+
+    private void confirmListingPendingReview(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,PublicKey auth,SupplementalGrantCheck live) {
+        var challenge=UUID.randomUUID();
+        var mark=recheckDepartedListingFiveRead(outgoing,ref,department,permit,challenge,authId,auth);
+        final HandoffFinalizeCaseEvidence.LiveCheck check;
+        try { check=live.confirm(challenge,mark); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        HandoffFinalizeCaseEvidence.verifyListingFiveLiveAuth(permit,challenge,check,clock.instant(),authId,auth);
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+    }
+
+    private List<UUID> readListingPendingReceipt(HandoffFinalizeCaseEvidence.Case scope,String version,SupplementalItem item) {
+        try {
+            var refs=Objects.requireNonNull(reads.execute(tx->jdbc.query("""
+                    SELECT receipt_ref FROM marketing_handoff_listing_supplement_receipt
+                    WHERE company_id=? AND department_id=? AND outgoing_id=? AND receiver_id=? AND item_kind=?
+                      AND assignment_ref=? AND assignment_version=? AND duty_version=? AND archive_version=? AND cut_digest=?
+                      AND supplement_version=? AND item_ref=? AND item_version=?
+                    """,(rs,n)->UUID.fromString(rs.getString(1)),scope.company(),scope.department(),scope.outgoing(),scope.receiver(),
+                    item.kind(),scope.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),scope.archiveVersion(),
+                    scope.cutDigest(),version,item.opaqueRef(),item.versionDigest())));
+            if (refs.size()>1) throw unavailable();
+            return refs;
+        } catch (DataAccessException | TransactionException | IllegalArgumentException failed) {
+            throw unavailable();
+        }
+    }
+
     static String listingPendingSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,SupplementalItem item) {
         // 案卷版与本项版参与幂等；短票或活性挑战更新不改变同版原回执。
         return AuthzCanonicalHash.bodyHash(("HANDOFF_LISTING_PENDING_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
