@@ -1134,7 +1134,8 @@ class TradeMarketingDraftHttpTest {
     @Test
     void proposedCaseImageGroupBindsOrderedLabeledPreviewsAndDoesNotCreateAnApproval() throws Exception {
         caseAccounts("42");
-        var draft = saved(post(body("ordered-case", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var draft = saved(caseSigned(HttpMethod.POST, PATH,
+                body("ordered-case", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS, DEPARTMENT));
         String id = draft.path("draftId").asText();
         var first = candidateWithValidPng(draft, "ordered-one");
         // 两个预览必须真有不同的像素，才能证明调换预览字节会失败。
@@ -2236,6 +2237,13 @@ class TradeMarketingDraftHttpTest {
         var message = observed.get();
         assertEquals("CASE_GROUP_PUBLICATION_REQUESTED", message.getTags());
         assertEquals(original.at("/data/queueMessageKey").asText(), message.getKeys());
+        var groupReceiptPath = caseRevisionReceiptPath(command.at("/target/draftId").asText(),
+                command.at("/target/revision").asLong());
+        var recovered = saved(caseSigned(HttpMethod.GET, groupReceiptPath, "", "42", PUBLISH, DEPARTMENT));
+        assertEquals("QUEUE_OUTCOME_UNKNOWN", recovered.path("status").asText());
+        assertEquals(original.at("/data/queueMessageKey"), recovered.path("queueMessageKey"));
+        assertEquals(original.at("/data/receiptId"), recovered.path("receiptId"));
+        assertEquals(1, sends.get());
         var unknown = PublicationHandoffCaseLedger.read(jdbc, 42, DEPARTMENT);
         assertEquals(1, unknown.size());
         assertEquals(PublicationHandoffQueueLedger.State.QUEUE_OUTCOME_UNKNOWN, unknown.get(0).state());
@@ -3381,12 +3389,49 @@ class TradeMarketingDraftHttpTest {
                             new org.apache.rocketmq.common.message.MessageQueue(topic, "isolated-broker", 0), 0);
                 }));
         caseProbes.addBean("registeredCaseRightsVerifier", registeredCaseRights);
-        var draft = saved(post(body("single-loss-draft", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        var draft = saved(caseSigned(HttpMethod.POST, PATH,
+                body("single-loss-draft", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS, DEPARTMENT));
+        String lookup = caseRevisionReceiptPath(draft.path("draftId").asText(), 1);
+        mvc.perform(caseSigned(HttpMethod.GET, lookup, "", "42", PUBLISH, DEPARTMENT)).andExpect(status().isNotFound());
         var packet = freezeForFinding(draft, "single-loss-old-package");
         var first = approveReplacementCase(packet, "single-loss-a", null);
         var other = approveReplacementCase(packet, "single-loss-b", null, 8, false);
+        // 终审只说明候选可准备；仍没有任何 MQ 原尝试。
+        mvc.perform(caseSigned(HttpMethod.GET, lookup, "", "42", PUBLISH, DEPARTMENT)).andExpect(status().isNotFound());
         var receipt = saved(caseSigned(HttpMethod.POST, CASE_MQ, first.send().toString(), "42", PUBLISH, DEPARTMENT));
+        var beforeLocate = jdbc.queryForList("SELECT * FROM marketing_publication_delivery_attempt");
+        var located = saved(caseSigned(HttpMethod.GET, lookup, "", "42", PUBLISH, DEPARTMENT));
+        assertEquals(receipt, located);
+        assertEquals(4, located.size());
+        mvc.perform(caseSigned(HttpMethod.GET, lookup, "", "43", PUBLISH, DEPARTMENT)).andExpect(status().isNotFound());
+        mvc.perform(caseSigned(HttpMethod.GET, lookup, "", "42", PUBLISH, DEPARTMENT + 1)).andExpect(status().isNotFound());
+        mvc.perform(caseSigned(HttpMethod.GET, lookup, "", "42", OPS, DEPARTMENT)).andExpect(status().isForbidden());
+        mvc.perform(caseSigned(HttpMethod.GET, caseRevisionReceiptPath(draft.path("draftId").asText(), 2), "",
+                "42", PUBLISH, DEPARTMENT)).andExpect(status().isNotFound());
+
+        // 旧稿无已证原组织或原渠道已撤权都不能通过新的定位投影。
+        jdbc.update("UPDATE marketing_trade_draft_original_scope SET company_id=99 WHERE draft_id=?", draft.path("draftId").asText());
+        mvc.perform(caseSigned(HttpMethod.GET, lookup, "", "42", PUBLISH, DEPARTMENT)).andExpect(status().isNotFound());
+        jdbc.update("UPDATE marketing_trade_draft_original_scope SET company_id=11 WHERE draft_id=?", draft.path("draftId").asText());
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=0 WHERE account_id=7 AND actor_user_id=42 AND operation='PUBLISH'");
+        mvc.perform(caseSigned(HttpMethod.GET, lookup, "", "42", PUBLISH, DEPARTMENT)).andExpect(status().isForbidden());
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=1 WHERE account_id=7 AND actor_user_id=42 AND operation='PUBLISH'");
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=7");
+        mvc.perform(caseSigned(HttpMethod.GET, lookup, "", "42", PUBLISH, DEPARTMENT)).andExpect(status().isForbidden());
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=1 WHERE account_id=7");
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET status='OUTCOME_UNKNOWN' WHERE attempt_id=?",
+                receipt.path("queueMessageKey").asText());
+        var unknown = saved(caseSigned(HttpMethod.GET, lookup, "", "42", PUBLISH, DEPARTMENT));
+        assertEquals("QUEUE_OUTCOME_UNKNOWN", unknown.path("status").asText());
+        assertEquals(receipt.path("queueMessageKey"), unknown.path("queueMessageKey"));
+        assertFalse(unknown.path("externalPublished").asBoolean(true));
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET status='ENQUEUED' WHERE attempt_id=?",
+                receipt.path("queueMessageKey").asText());
+        assertEquals(beforeLocate, jdbc.queryForList("SELECT * FROM marketing_publication_delivery_attempt"));
+        assertEquals(1, sends.get());
         var control = saved(caseSigned(HttpMethod.POST, CASE_MQ.replace("/7/", "/8/"), other.send().toString(), "42", PUBLISH, DEPARTMENT));
+        // 同一稿版的两个真实原尝试不允许任选一个，旧精确 GET 各自仍可查。
+        mvc.perform(caseSigned(HttpMethod.GET, lookup, "", "42", PUBLISH, DEPARTMENT)).andExpect(status().isServiceUnavailable());
         assertEquals("ENQUEUED", receipt.path("status").asText());
         assertEquals("ENQUEUED", control.path("status").asText());
         assertFalse(receipt.path("externalPublished").asBoolean(true));
@@ -3913,6 +3958,10 @@ class TradeMarketingDraftHttpTest {
         var response = AuthzWireCodec.decodeResponse(request.getHeader(AuthzTransportHeaders.RESPONSE_HEADER));
         return AuthzRequestScope.verifyAndOpen(response, binding, TOKEN, "marketing-content-service", "GET",
                 path, null, new byte[0], Map.of("issuer", authority.getPublic()), Instant.now());
+    }
+
+    private static String caseRevisionReceiptPath(String draft, long revision) {
+        return "/marketing/publication/trade-cases/" + draft + "/revisions/" + revision + "/queue-receipt";
     }
 
     private static String receiptPath(long account, String draft) {

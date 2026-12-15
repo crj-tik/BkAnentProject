@@ -35,6 +35,24 @@ class PublicationTargetHistory {
         return summarize(attempts);
     }
 
+    List<CaseQueueLocator> locateCaseQueueReceipt(long actor, long company, long department, String draft, long revision) {
+        // 原稿版有独立组织证据才读，不能拿今天的归属给旧稿补证。账本中的冻结摘要不等同于正文摘要。
+        return jdbc.query("""
+                SELECT a.account_id,a.binding_version,a.plan_id,a.attempt_id,a.receipt_id
+                FROM marketing_publication_delivery_attempt a
+                JOIN marketing_trade_draft_original_scope o ON o.draft_id=a.content_id AND o.revision=a.content_revision
+                    AND o.actor_user_id=a.actor_user_id AND o.department_id=a.department_id
+                JOIN marketing_trade_draft_revision v ON v.draft_id=o.draft_id AND v.revision=o.revision
+                    AND v.actor_user_id=o.actor_user_id AND v.content_digest=o.content_digest AND v.marketing_use='COMPLETED_CASE'
+                WHERE a.actor_user_id=? AND o.company_id=? AND a.department_id=?
+                  AND a.content_id=? AND a.content_revision=? AND a.platform=?
+                ORDER BY a.attempt_id LIMIT 2
+                """, (r, n) -> new CaseQueueLocator(r.getLong(1), r.getLong(2), r.getString(3), r.getString(4), r.getString(5)),
+                actor, company, department, draft, revision, VerifiedPublicationPort.Queue.LEDGER_PLATFORM);
+    }
+
+    record CaseQueueLocator(long account, long binding, String decision, String messageKey, String receiptId) {}
+
     List<CaseQueueAttempt> caseQueueReceipt(long actor, long department, long account, long binding, String draft,
                                            String decision, DepartmentPublicationDeliveryLedger.Key key) {
         // 地址由当前查询权限与首发系列共同限定；这里不查现行稿头、审批内容或图片用权。

@@ -32,6 +32,41 @@ public class PublicationVerificationQuery {
 
     private static final String UUID = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
 
+    public Optional<CaseQueueReceipt> caseQueueReceiptForRevision(String draft, long revision) {
+        AuthzRequestScope.requireOperation(PLAN_CONFIRM);
+        var context = AuthzRequestScope.requireCurrent().context();
+        if (context.companyId() == null || context.departmentId() == null) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        if (draft == null || !draft.matches("mtd-" + UUID) || revision < 1) {
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        }
+        long actor = AuthzRequestScope.actorId(), company = context.companyId(), department = context.departmentId();
+        try {
+            var candidates = history.locateCaseQueueReceipt(actor, company, department, draft, revision);
+            if (candidates.isEmpty()) return Optional.empty();
+            if (candidates.size() != 1) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            var original = candidates.get(0);
+            if (original.account() < 1 || original.binding() < 1
+                    || original.decision() == null || !original.decision().matches("(?:mgd-)?" + UUID)) {
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
+            // 保留原精确查回规则：仍要当前本人渠道授权、原绑定以及原首投账本，不能凭稿状态造回执。
+            var receipt = caseQueueReceipt(original.account(), original.binding(), draft, original.decision())
+                    .orElseThrow(() -> new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE));
+            if (!receipt.queueMessageKey().equals(original.messageKey()) || !receipt.receiptId().equals(original.receiptId())
+                    || !candidates.equals(history.locateCaseQueueReceipt(actor, company, department, draft, revision))) {
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
+            if (scope(original.account(), "", 1).channel().version() != original.binding()) {
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }
+            return Optional.of(receipt);
+        } catch (DataAccessException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
     public Optional<CaseQueueReceipt> caseQueueReceipt(long accountId, long expectedBindingVersion,
                                                         String draftId, String decisionId) {
         var original = scope(accountId, "", 1);
