@@ -123,6 +123,14 @@ final class MarketingHandoffRecoveryInventory {
                 || !signed.cutDigest().equals(scope.cutDigest()) || signed.expiresAt()>current.until()) throw conflict();
     }
 
+    com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck recheckDepartedListingRead(long outgoing, Ref ref,
+            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.DepartmentProof department,
+            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit permit,UUID challenge,String authKeyId,PublicKey auth) {
+        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,authKeyId,auth,clock.instant());
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestMarketingCurrent(permit,challenge,clock.instant(),marketingKeyId,issuer);
+    }
+
     private Scoped finalizeScope(long outgoing, Ref ref) {
         if (!"marketing-content-service".equals(AuthzRequestScope.requireCurrent().context().audience())
                 || ref == null || ref.department() != MarketingHandoffScope.department()) {

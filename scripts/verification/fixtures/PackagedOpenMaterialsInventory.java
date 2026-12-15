@@ -73,12 +73,30 @@ public final class PackagedOpenMaterialsInventory {
         var authority=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(java.nio.file.Files.readString(
                 waitCase(path.resolve("marketing-case-public"),240)));
         var department=json.readValue(waitCase(path.resolve("marketing-case-proof.json"),240).toFile(),HandoffFinalizeCaseEvidence.DepartmentProof.class);
-        try (var signed=signedScope(1,101,501,true,100)) {
-            var proof=source.proveSourceCase(department,"fixture-marketing-case",authority,"fixture-listing-case",listing.getPrivate(),
-                    java.time.Clock.systemUTC());
-            require(proof.store().originMembership()==1 && proof.store().mappingRevision()==1,"冻结来源不符");
-            writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(proof));
-        }
+        var auth=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(java.nio.file.Files.readString(
+                waitCase(path.resolve("case-auth-public"),4)));
+        var permit=json.readValue(waitCase(path.resolve("case-read-permit.json"),4).toFile(),HandoffFinalizeCaseEvidence.ReadPermit.class);
+        if (AuthzRequestScope.present()) throw new AssertionError("不得借原经办登录");
+        var count=new java.util.concurrent.atomic.AtomicInteger();
+        var proof=source.proveDepartedCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                "fixture-listing-case",listing.getPrivate(),challenge-> {
+            int sequence=count.incrementAndGet();
+            try {
+                writeCase(path.resolve("read-challenge-"+sequence),challenge.toString());
+                var mark=json.readValue(waitCase(path.resolve("read-marketing-"+sequence+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
+                var checked=json.readValue(waitCase(path.resolve("read-auth-"+sequence+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
+                return new ListingHandoffOpenMaterialsInventory.ReadCurrent(mark,checked);
+            } catch (Exception refused) {
+                throw new IllegalStateException(refused);
+            }
+        },java.time.Clock.systemUTC());
+        require(count.get()==2 && proof.store().originMembership()==1 && proof.store().mappingRevision()==1,"两个活性轮次及原冻结来源");
+        try {
+            source.proveDepartedCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                    "fixture-listing-case",listing.getPrivate(),challenge->null,java.time.Clock.systemUTC());
+            throw new AssertionError("却接受了未实时核验的旧读许可");
+        } catch (AuthzException expected) { }
+        writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(proof));
         System.out.println("HANDOFF_REAL_LISTING_DATABASE_CASE_PROOF_NO_MATERIAL_OK");
     }
 

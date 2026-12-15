@@ -49,7 +49,48 @@ final class HandoffFinalizeScopeSelection {
         return issueBound(subject, null, keyId, signingKey);
     }
 
+    HandoffFinalizeCaseEvidence.ReadPermit preRead(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingId,PublicKey marketing,HandoffFinalizeCaseEvidence.FrozenStore locator,
+            long grantVersion,String keyId,PrivateKey key) {
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        var bound=eligible(subject(scope,locator,grantVersion),true,true);
+        return HandoffFinalizeCaseEvidence.issueReadPermit(department,locator,bound.id(),bound.version(),
+                bound.permissionRevision(),bound.issued(),bound.until(),keyId,key);
+    }
+
+    HandoffFinalizeCaseEvidence.LiveCheck recheckRead(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingId,PublicKey marketing,HandoffFinalizeCaseEvidence.ReadPermit pre,UUID challenge,
+            HandoffFinalizeCaseEvidence.LiveCheck marketLive,String keyId,PublicKey auth,PrivateKey key) {
+        if (marketing==null || marketing.equals(auth)) throw denied();
+        var now=clock.instant();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,now);
+        HandoffFinalizeCaseEvidence.verifyReadPermit(department,pre,keyId,auth,now);
+        HandoffFinalizeCaseEvidence.verifyLiveMarketing(pre,challenge,marketLive,now,marketingId,marketing);
+        var bound=eligible(subject(scope,pre.store(),pre.grantVersion()),true,true);
+        if (!bound.id().equals(pre.grantId()) || bound.permissionRevision()!=pre.permissionRevision()) throw denied();
+        HandoffFinalizeCaseEvidence.verifyReadPermit(department,pre,keyId,auth,clock.instant());
+        return HandoffFinalizeCaseEvidence.attestAuthCurrent(pre,challenge,clock.instant(),keyId,key);
+    }
+
+    private static Subject subject(HandoffFinalizeCaseEvidence.Case scope,HandoffFinalizeCaseEvidence.FrozenStore store,long version) {
+        if (store==null) throw denied();
+        return new Subject(scope.company(),scope.department(),store.organization(),store.business(),store.mappingRevision(),
+                store.originMembership(),LocalDate.parse(store.businessDate()),scope.outgoing(),scope.receiver(),scope.reviewer(),
+                scope.assigner(),scope.assignment(),scope.archiveVersion(),scope.assignmentVersion(),scope.dutyVersion(),
+                scope.cutDigest(),scope.expiresAt(),version,scope.nonce());
+    }
+
     private Proof issueBound(Subject subject, String inventoryDigest, String keyId, PrivateKey signingKey) {
+        var chosen=eligible(subject,inventoryDigest!=null,false);
+        var unsigned = new Proof(subject, chosen.id(), chosen.version(), chosen.permissionRevision(), chosen.issued(),
+                chosen.until(), keyId, inventoryDigest, null);
+        var signed = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+                ServiceIdentityCrypto.sign(DOMAIN, AuthzContract.ALGORITHM, unsigned.payload(), signingKey));
+        return new Proof(subject, chosen.id(), chosen.version(), chosen.permissionRevision(), chosen.issued(),
+                chosen.until(), keyId, inventoryDigest, signed);
+    }
+
+    private Eligible eligible(Subject subject,boolean requireReceiver,boolean requireDeparted) {
         AuthzRequestScope.requireOperation(MarketingHandoffOperations.FINALIZE);
         var ingress = AuthzRequestScope.requireCurrent();
         if (!"marketing-content-service".equals(ingress.context().audience()) || subject == null
@@ -65,12 +106,12 @@ final class HandoffFinalizeScopeSelection {
                     || live.permissionRevision() != context.permissionRevision() || live.credentialEpoch() != context.credentialEpoch()
                     || !Long.valueOf(subject.company()).equals(live.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
                     || !Long.valueOf(subject.department()).equals(live.businessIdentities().get(AuthzContract.DEPARTMENT_IDENTITY))) throw denied();
-            if (inventoryDigest != null) {
+            if (requireReceiver) {
                 var receiver = repository.snapshot(subject.receiver(), now).orElseThrow(HandoffFinalizeScopeSelection::denied);
                 if (!"ACTIVE".equals(receiver.status()) || !Long.valueOf(subject.company()).equals(
                         receiver.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))) throw denied();
             }
-            if (!historicalStore(subject, now)) throw denied();
+            if (!historicalStore(subject, now) || (requireDeparted && hasCurrentWorkStore(subject.outgoing(),now))) throw denied();
             var rows = repository.jdbc().query("""
                     SELECT g.grant_id,g.grant_version,g.valid_until
                     FROM auth_handoff_finalize_scope_grant g
@@ -105,12 +146,20 @@ final class HandoffFinalizeScopeSelection {
             long until = Math.min(Math.min(issued + 5, selected.until().getEpochSecond()), Math.min(subject.caseUntil(),
                     AuthzDeadlines.effectiveDeadline(context, ingress.snapshot(), ingress.freshness())));
             if (until <= issued || clock.instant().getEpochSecond() >= until) throw new AuthzException(AuthzErrorCode.EXPIRED);
-            var unsigned = new Proof(subject, selected.id(), selected.version(), context.permissionRevision(), issued, until, keyId, inventoryDigest, null);
-            var signed = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
-                    ServiceIdentityCrypto.sign(DOMAIN, AuthzContract.ALGORITHM, unsigned.payload(), signingKey));
-            return new Proof(subject, selected.id(), selected.version(), context.permissionRevision(), issued, until, keyId, inventoryDigest, signed);
+            return new Eligible(selected.id(),selected.version(),context.permissionRevision(),issued,until);
         });
     }
+
+    private boolean hasCurrentWorkStore(long actor,Instant now) {
+        var active=repository.jdbc().queryForObject("""
+                SELECT COUNT(*) FROM auth_org_membership m JOIN auth_org_unit o ON o.id=m.org_id AND o.org_type='STORE'
+                WHERE m.user_id=? AND m.status='ACTIVE' AND (m.valid_from IS NULL OR m.valid_from<=?)
+                  AND (m.valid_until IS NULL OR m.valid_until>?)
+                """,Integer.class,actor,Timestamp.from(now),Timestamp.from(now));
+        return !Integer.valueOf(0).equals(active);
+    }
+
+    private record Eligible(UUID id,long version,long permissionRevision,long issued,long until) { }
 
     private boolean historicalStore(Subject s, Instant now) {
         Instant from = ListingRegistrationDayStoreReceipt.dayStart(s.businessDate());

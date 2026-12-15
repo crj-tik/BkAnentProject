@@ -47,7 +47,60 @@ final class ListingHandoffOpenMaterialsInventory {
         var caseScope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingKeyId,marketing,clock.instant());
         if (!"listing-master-service".equals(AuthzRequestScope.requireCurrent().context().audience())
                 || caseScope.outgoing()!=AuthzRequestScope.actorId()) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-        var proof=readCurrent((scope,snapshot) -> {
+        var store=readCurrent((scope,snapshot) -> frozenStore(department,marketingKeyId,marketing,clock,scope,snapshot),null);
+        if (store==null) throw unavailable();
+        return HandoffFinalizeCaseEvidence.issueListing(department,store,keyId,signer);
+    }
+
+    HandoffFinalizeCaseEvidence.ListingProof proveDepartedCase(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingKeyId,java.security.PublicKey marketing,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            String authKeyId,java.security.PublicKey auth,String keyId,java.security.PrivateKey signer,
+            ReadLiveGate live,java.time.Clock clock) {
+        if (marketing==null || marketing.equals(auth) || live==null) throw unavailable();
+        var caseScope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingKeyId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,authKeyId,auth,clock.instant());
+        requireLive(permit,marketingKeyId,marketing,authKeyId,auth,live,clock);
+        var store=readScoped(() -> {
+            var locator=permit.store();
+            // 经办账号已离岗；不打开其身份，而从确切原草稿冻结来源定位原经纪号。
+            var brokers=jdbc.query("""
+                    SELECT o.broker_id FROM listing_signing_draft_day_store_origin o
+                    JOIN listing_signing_draft d ON d.draft_id=o.draft_id AND d.actor_user_id=o.actor_user_id
+                        AND d.broker_id=o.broker_id AND d.listing_id=o.listing_id AND d.listing_version=o.listing_version
+                        AND d.request_id=o.command_id
+                    WHERE o.actor_user_id=? AND o.company_id=? AND o.attributed_store_org_id=?
+                        AND o.attributed_store_business_id=? AND o.attributed_mapping_version=? AND o.attributed_membership_id=?
+                        AND o.business_date=?
+                    ORDER BY o.draft_id LIMIT 65
+                    """,(r,n)->r.getLong(1),caseScope.outgoing(),caseScope.company(),locator.organization(),locator.business(),
+                    locator.mappingRevision(),locator.originMembership(),java.sql.Date.valueOf(locator.businessDate()));
+            if (brokers.isEmpty() || brokers.size()>64 || brokers.get(0)<=0 || brokers.stream().distinct().count()!=1) return null;
+            return new ListingHandoffSigningDraftFacts.StoreScope(caseScope.company(),locator.organization(),locator.business(),
+                    caseScope.outgoing(),brokers.get(0));
+        },(scope,snapshot) -> frozenStore(department,marketingKeyId,marketing,clock,scope,snapshot),null);
+        if (!permit.store().matches(store)) throw unavailable();
+        // 读前、读后分别对原案和授权发不同挑战，上一份活性结论不能替代后来变更。
+        requireLive(permit,marketingKeyId,marketing,authKeyId,auth,live,clock);
+        HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,authKeyId,auth,clock.instant());
+        return HandoffFinalizeCaseEvidence.issueListing(department,store,keyId,signer);
+    }
+
+    private static void requireLive(HandoffFinalizeCaseEvidence.ReadPermit permit,String marketingId,java.security.PublicKey marketing,
+            String authId,java.security.PublicKey auth,ReadLiveGate gate,java.time.Clock clock) {
+        var challenge=java.util.UUID.randomUUID();
+        final ReadCurrent confirmation;
+        try { confirmation=gate.confirm(challenge); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        if (confirmation==null) throw unavailable();
+        var now=clock.instant();
+        HandoffFinalizeCaseEvidence.verifyLiveMarketing(permit,challenge,confirmation.marketing(),now,marketingId,marketing);
+        HandoffFinalizeCaseEvidence.verifyLiveAuth(permit,challenge,confirmation.auth(),now,authId,auth);
+    }
+
+    private HandoffFinalizeCaseEvidence.Store frozenStore(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingKeyId,java.security.PublicKey marketing,java.time.Clock clock,ListingHandoffSigningDraftFacts.StoreScope scope,Snapshot snapshot) {
+        var caseScope=department.scope();
             // 不把请求表面上的门店当证据，引用同截点实际存在、确切受信的原草稿冻结映射。
             if (scope.companyId()!=caseScope.company() || snapshot.drafts().size()!=1) return null;
             var draft=snapshot.drafts().get(0);
@@ -68,11 +121,15 @@ final class ListingHandoffOpenMaterialsInventory {
                     draft.attributedMappingVersion(),references.get(0),draft.businessDate().toString(),
                     AuthzCanonicalHash.bodyHash(String.join("\n",canonical).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
             HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingKeyId,marketing,clock.instant());
-            return HandoffFinalizeCaseEvidence.issueListing(department,store,keyId,signer);
-        },null);
-        if (proof==null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-        return proof;
+            return store;
     }
+
+    @FunctionalInterface
+    interface ReadLiveGate { ReadCurrent confirm(java.util.UUID challenge); }
+
+    record ReadCurrent(HandoffFinalizeCaseEvidence.LiveCheck marketing,HandoffFinalizeCaseEvidence.LiveCheck auth) { }
+
+    private static AuthzException unavailable() { return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
 
     private <T> T readCurrent(java.util.function.BiFunction<ListingHandoffSigningDraftFacts.StoreScope,Snapshot,T> project,T unavailable) {
         // 只接收已经验证的认证上下文；部门身份不能代替两个精确门店标识，别的经办也不能传入。
@@ -84,10 +141,19 @@ final class ListingHandoffOpenMaterialsInventory {
         Long store = AuthzRequestScope.businessIdentity("STORE");
         if (company == null || storeOrg == null || store == null) return unavailable;
         var scope = new ListingHandoffSigningDraftFacts.StoreScope(company, storeOrg, store, actor, broker);
+        var result=readScoped(()->scope,project,unavailable);
+        AuthzRequestScope.requireCurrent();
+        return result;
+    }
+
+    private <T> T readScoped(java.util.function.Supplier<ListingHandoffSigningDraftFacts.StoreScope> identify,
+            java.util.function.BiFunction<ListingHandoffSigningDraftFacts.StoreScope,Snapshot,T> project,T unavailable) {
         try {
             var result = read.execute(status -> {
                 // Connector/J 已在建事务时把 JDBC 只读传播到 MySQL；额外的 SET 会被只读连接拒绝。
                 if (!Boolean.TRUE.equals(jdbc.queryForObject("SELECT @@session.transaction_read_only", Boolean.class))) return unavailable;
+                var scope=identify.get();
+                if (scope==null || !scope.valid()) return unavailable;
                 // 同一数据库、同一个受限事务快照；任何源不全都不返回部分明细。
                 var draft = drafts.inspect(scope);
                 if (draft.blocked()) return unavailable;
@@ -97,7 +163,6 @@ final class ListingHandoffOpenMaterialsInventory {
                 if (transfer.blocked()) return unavailable;
                 return project.apply(scope,new Snapshot(false, draft.items(), signing.items(), transfer.items()));
             });
-            AuthzRequestScope.requireCurrent();
             return result == null ? unavailable : result;
         } catch (DataAccessException | TransactionException failed) {
             // 超时、隔离冲突或数据库不可达只表示未证，不能冒充空盘点。

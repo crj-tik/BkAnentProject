@@ -2699,6 +2699,15 @@ class MarketingHandoffMaterialCutTest {
             assertThat(proof.scope().archiveVersion()).isEqualTo(exact.version());
             assertThat(proof.scope().department()).isEqualTo(105L);
             writeFinalize(bridge.resolve("marketing-case-proof.json"),json.writeValueAsString(proof));
+            var auth=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(readFinalize(bridge.resolve("case-auth-public"),50));
+            var permit=json.readValue(readFinalize(bridge.resolve("case-read-permit.json"),50),
+                    com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
+            for (int i=1;i<=2;i++) {
+                var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),50));
+                var actual=source.recheckDepartedListingRead(1,exact,proof,permit,challenge,"scope",auth);
+                writeFinalize(bridge.resolve("read-marketing-"+i+".json"),json.writeValueAsString(actual));
+            }
+
             assertThat(readFinalize(bridge.resolve("auth-case-complete"),30)).isEqualTo("范围通过，不办结");
             source.requireDepartmentCaseCurrent(1,exact,proof);
             assertThat(new MarketingHandoffReceiptAudit(jdbc,clock).inspectBeforeFinalize(1,exact)).isEqualTo(INCOMPLETE_INVENTORY);

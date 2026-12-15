@@ -12,6 +12,9 @@ import java.util.UUID;
 public final class HandoffFinalizeCaseEvidence {
     private static final String DEPARTMENT = "bkanent:marketing:handoff-finalize-department-cut:v1";
     private static final String WORK_STORE = "bkanent:listing:handoff-finalize-work-store-cut:v1";
+    private static final String READ = "bkanent:auth:handoff-listing-departed-read-only:v1";
+    private static final String MARKETING_LIVE = "bkanent:marketing:handoff-listing-departed-cut-current:v1";
+    private static final String AUTH_LIVE = "bkanent:auth:handoff-listing-departed-grant-current:v1";
     private HandoffFinalizeCaseEvidence() { }
 
     public record Case(long company, long department, long outgoing, long receiver, long reviewer, long assigner,
@@ -50,6 +53,89 @@ public final class HandoffFinalizeCaseEvidence {
     }
 
     public record ListingProof(String departmentDigest, Store store, String keyId, String signature) { }
+
+    public record FrozenStore(long organization,long business,long mappingRevision,long originMembership,String businessDate) {
+        public FrozenStore {
+            AuthzContract.require(organization>0 && business>0 && mappingRevision>0 && originMembership>0
+                    && businessDate!=null && businessDate.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}"));
+        }
+
+        private String wire() {
+            return organization+":"+business+":"+mappingRevision+":"+originMembership+":"+businessDate;
+        }
+
+        public boolean matches(Store actual) {
+            return actual!=null && organization==actual.organization() && business==actual.business()
+                    && mappingRevision==actual.mappingRevision() && originMembership==actual.originMembership()
+                    && businessDate.equals(actual.businessDate());
+        }
+    }
+
+    /** 限 Listing 门店摘要读取，不能用于批准、查询正文或替代最终业务票。 */
+    public record ReadPermit(String departmentHash,FrozenStore store,UUID grantId,long grantVersion,long permissionRevision,
+                             UUID nonce,long issuedAt,long expiresAt,String keyId,String signature) {
+        private String body() {
+            return departmentHash+"\\n"+store.wire()+"\\n"+grantId+"\\n"+grantVersion+"\\n"+permissionRevision+"\\n"
+                    +nonce+"\\n"+issuedAt+"\\n"+expiresAt+"\\n"+keyId;
+        }
+    }
+
+    public record LiveCheck(String permitHash,UUID challenge,long checkedAt,String keyId,String signature) {
+        private String body() { return permitHash+"\\n"+challenge+"\\n"+checkedAt+"\\n"+keyId; }
+    }
+
+    public static ReadPermit issueReadPermit(DepartmentProof department,FrozenStore store,UUID grantId,long grantVersion,
+            long permissionRevision,long at,long until,String keyId,PrivateKey key) {
+        var body=new ReadPermit(departmentDigest(department),store,grantId,grantVersion,permissionRevision,
+                UUID.randomUUID(),at,until,keyId,null);
+        return new ReadPermit(body.departmentHash(),store,grantId,grantVersion,permissionRevision,body.nonce(),at,until,keyId,
+                sign(READ,body.body(),key));
+    }
+
+    public static void verifyReadPermit(DepartmentProof department,ReadPermit permit,String keyId,PublicKey key,Instant clock) {
+        if (permit==null || permit.store()==null || permit.nonce()==null || permit.grantId()==null || permit.grantVersion()<1
+                || permit.permissionRevision()<1 || keyId==null || !keyId.equals(permit.keyId())
+                || !departmentDigest(department).equals(permit.departmentHash())
+                || !verify(READ,permit.body(),permit.signature(),key)) throw denied();
+        long now=clock.getEpochSecond();
+        if (now<permit.issuedAt() || now>=permit.expiresAt() || permit.expiresAt()>department.scope().expiresAt()
+                || permit.expiresAt()-permit.issuedAt()>5) throw new AuthzException(AuthzErrorCode.EXPIRED);
+    }
+
+    public static LiveCheck attestMarketingCurrent(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key) {
+        return live(permit,challenge,at,kid,key,MARKETING_LIVE);
+    }
+
+    public static LiveCheck attestAuthCurrent(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key) {
+        return live(permit,challenge,at,kid,key,AUTH_LIVE);
+    }
+
+    public static void verifyLiveMarketing(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key) {
+        verifyLive(permit,challenge,check,now,kid,key,MARKETING_LIVE);
+    }
+
+    public static void verifyLiveAuth(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key) {
+        verifyLive(permit,challenge,check,now,kid,key,AUTH_LIVE);
+    }
+
+    private static LiveCheck live(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key,String domain) {
+        AuthzContract.require(permit!=null && challenge!=null && permit.signature()!=null);
+        var unsigned=new LiveCheck(permitHash(permit),challenge,at.getEpochSecond(),kid,null);
+        return new LiveCheck(unsigned.permitHash(),challenge,unsigned.checkedAt(),kid,sign(domain,unsigned.body(),key));
+    }
+
+    private static void verifyLive(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key,String domain) {
+        if (check==null || challenge==null || !challenge.equals(check.challenge()) || !permitHash(permit).equals(check.permitHash())
+                || !kid.equals(check.keyId()) || !verify(domain,check.body(),check.signature(),key)) throw denied();
+        long sec=now.getEpochSecond();
+        if (check.checkedAt()<permit.issuedAt() || check.checkedAt()>sec || sec-check.checkedAt()>2 || sec>=permit.expiresAt()) {
+            throw new AuthzException(AuthzErrorCode.EXPIRED);
+        }
+    }
+
+    private static String permitHash(ReadPermit permit) {
+        return AuthzCanonicalHash.bodyHash((permit.body()+"\\n"+permit.signature()).getBytes(StandardCharsets.US_ASCII));
+    }
 
     public static DepartmentProof issueDepartment(Case scope, String keyId, PrivateKey key) {
         return new DepartmentProof(scope,keyId,sign(DEPARTMENT,scope.canonical()+"\n"+keyId,key));

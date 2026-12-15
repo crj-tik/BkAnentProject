@@ -4386,3 +4386,9 @@
 **结论**：Marketing 从本版真实归档、指派、在岗和独立审核员签原部门寸口；Listing 只从原经办已验范围下能取证的同截点三类摘要及实际冻结门店，签本次原部门信封。不交私稿、会话和具体材料；两个短证用途不同、签发钥独立。Auth 才能择已独立复核的精确授权，核对原案各方、两个原授权域、接任人在岗及版本/时限，再把真实摘要和案卷 nonce 封住。
 
 **根因及位置**：`HandoffFinalizeCaseEvidence`、Marketing `issueDepartmentCase`、Listing `proveSourceCase` 和 Auth `issueForCase` 没有注册生产 RPC；原经办缺自身核验范围时本版证据仍不可取，不借历史门店或原 Agent 票给审核人扩权。没有全量保证、正式办结或代处理。关联 LR-480、LR-490/491、4.7。
+
+## LR-493 离岗原经办的 Listing 摘要不能通过模拟其登录取证
+
+**结论**：真实原案、双人授权及 Auth 已知的原门店历史可先得到独立只读许可，未有 Listing 摘要也能开始，不把许可当最终票。原经办无现行工作门店后，Listing 只从原冻结材料找原经纪号，在同截点获取三类摘要；读的前后分别以新随机挑战验明 Marketing 案卷与 Auth 专项授权仍有效。换案、换版、撤回、缺源或读期过时，不能用旧证明交付。
+
+**根因及位置**：`HandoffFinalizeCaseEvidence.ReadPermit`、Auth `preRead/recheckRead`、Marketing `recheckDepartedListingRead` 和 Listing `proveDepartedCase` 分离短权限、材料只读和正式核验。现只在隔离进程握手；没有原经办代登、跨库强事务、公开 RPC、权限授予、材料移交或办结。关联 LR-490/LR-491/LR-492、4.7。
