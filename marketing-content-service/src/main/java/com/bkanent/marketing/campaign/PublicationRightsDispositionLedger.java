@@ -289,6 +289,38 @@ public class PublicationRightsDispositionLedger {
         });
     }
 
+    // 只办结站内通知。原投递和实际外部下架状态不写。
+    @Transactional
+    public Optional<Loss> completeExternalNotice(Loss expected, long recipient, long notificationId,
+                                                 String operation, Instant now) {
+        if (!isExternalNoticeCandidate(expected) || recipient != expected.use().originalPublisherId()
+                || notificationId <= 0 || !List.of("PUBLISH", "MANAGE").contains(operation)) return Optional.empty();
+        return withActive(expected.lossId(), now, current -> {
+            if (!current.equals(expected)) return Optional.empty();
+            var use = current.use();
+            // 在同一渠道锁下复查原绑定和原发布人权限，不能用后继人代替。
+            boolean allowed = jdbc.query("""
+                    SELECT a.external_account_ref,c.external_user_id,a.platform FROM marketing_department_channel_grant g
+                    JOIN marketing_department_channel c ON c.account_id=g.account_id AND c.binding_version=g.binding_version
+                    JOIN marketing_campaign_account a ON a.id=c.account_id
+                    WHERE g.actor_user_id=? AND c.account_id=? AND c.department_id=? AND c.binding_version=?
+                      AND a.platform=? AND a.data_mode='REAL' AND a.active=1 AND c.active=1 AND g.active=1
+                      AND g.operation=? FOR UPDATE
+                    """, rs -> rs.next() && Objects.equals(rs.getString(1), rs.getString(2))
+                    && use.platform().equals(rs.getString(3)), recipient, use.accountId(), use.departmentId(),
+                    use.bindingVersion(), use.platform(), operation);
+            return allowed ? Optional.of(close(current, Status.NOTICE_COMPLETED, "station:" + notificationId, now))
+                    : Optional.empty();
+        });
+    }
+
+    static boolean isExternalNoticeCandidate(Loss loss) {
+        if (loss == null || loss.status() != Status.MANUAL_REQUIRED) return false;
+        var use = loss.use();
+        return "XIAOHONGSHU".equals(use.platform())
+                && use.externalId() != null && use.externalId().matches("[A-Za-z0-9_-]{1,128}");
+    }
+
     private Optional<Loss> withActive(String lossId, Instant observedAt, Function<Loss, Optional<Loss>> action) {
         requireWriteTransaction();
         requireId(lossId);
@@ -463,7 +495,7 @@ public class PublicationRightsDispositionLedger {
 
     public enum Status {
         PENDING, MANUAL_REQUIRED, COVERAGE_RESTORED, NOT_PUBLISHED, ALREADY_ABSENT, COMPLIANT_REPLACEMENT,
-        IMAGE_REMOVED, VERSION_RETAINED_HIDDEN;
+        IMAGE_REMOVED, VERSION_RETAINED_HIDDEN, NOTICE_COMPLETED;
 
         private boolean active() {
             return this == PENDING || this == MANUAL_REQUIRED;

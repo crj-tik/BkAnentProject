@@ -44,6 +44,18 @@ public class NotificationRpcServiceImpl implements NotificationRpcService {
     }
 
     @Override
+    public Long sendAuthorizedPublicationLossReceipt(AuthorizedNotificationPermit permit) {
+        verifyPermit(permit);
+        if (!permit.matchesMarketingRightsLossScope()
+                || !permit.idempotencyKey().matches("marketing-rights-loss:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:"
+                        + permit.recipientUserId())) {
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+        }
+        requireActiveInbox(permit.recipientUserId());
+        return notificationManagementService.sendAuthorizedReminder(permit);
+    }
+
+    @Override
     public Long sendAuthorizedDerivativeWithdrawal(AuthorizedNotificationPermit permit) {
         verifyPermit(permit);
         if (!permit.matchesDerivativeWithdrawalScope()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);

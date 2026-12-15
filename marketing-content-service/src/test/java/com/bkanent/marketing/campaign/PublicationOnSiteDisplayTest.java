@@ -262,6 +262,51 @@ class PublicationOnSiteDisplayTest {
         if (LOOPBACK_MYSQL) System.out.println("MARKETING_SITE_SIGNED_LOSS_DISPOSITION_MYSQL_OK");
     }
 
+    @Test
+    void externalNoticeCompletionKeepsOriginalPublishAndDoesNotClaimDown() throws Exception {
+        if (database != null) {
+            var path = Path.of("sql/migrations/20261216_marketing_external_loss_notice_completion.sql");
+            if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
+            for (var statement : Files.readString(path).split(";")) {
+                if (statement.contains("ALTER TABLE")) jdbc.execute(statement);
+            }
+        }
+        var original = success(EXTERNAL_ACCOUNT, EXTERNAL, TARGET, PUBLISHED, 1, 7, IMAGE);
+        var unverified = success(EXTERNAL_ACCOUNT, EXTERNAL, "unverified", PUBLISHED, 2, 7, IMAGE);
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET external_id=NULL WHERE attempt_id=?", unverified.attemptId());
+        var covered = success(EXTERNAL_ACCOUNT, EXTERNAL, "covered", PUBLISHED, 3, 7, IMAGE);
+        var use = use(original, IMAGE);
+        revoke(use);
+        revoke(use(unverified, IMAGE));
+        var coveredUse = use(covered, IMAGE);
+        revoke(coveredUse);
+        right(EXTERNAL_ACCOUNT, coveredUse.contentRevision(), IMAGE, 7, LOST.minusSeconds(1));
+        var loss = track(original, IMAGE);
+        var pending = track(unverified, IMAGE);
+        assertThat(tx(() -> ledger.trackFromHistory(covered.attemptId(), IMAGE, LOST))).isEmpty();
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (?,17,'PUBLISH',1,1,1),(?,18,'PUBLISH',1,1,1)
+                """, EXTERNAL_ACCOUNT, EXTERNAL_ACCOUNT);
+
+        assertThat(tx(() -> ledger.completeExternalNotice(loss, 18, 73, "PUBLISH", LOST))).isEmpty();
+        assertThat(tx(() -> ledger.completeExternalNotice(loss, 17, 0, "PUBLISH", LOST))).isEmpty();
+        assertThat(tx(() -> ledger.completeExternalNotice(pending, 17, 73, "PUBLISH", LOST))).isEmpty();
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=0 WHERE account_id=? AND actor_user_id=17", EXTERNAL_ACCOUNT);
+        assertThat(tx(() -> ledger.completeExternalNotice(loss, 17, 73, "PUBLISH", LOST))).isEmpty();
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=1 WHERE account_id=? AND actor_user_id=17", EXTERNAL_ACCOUNT);
+        var completion = tx(() -> ledger.completeExternalNotice(loss, 17, 73, "PUBLISH", LOST)).orElseThrow();
+        assertThat(completion.status()).isEqualTo(Status.NOTICE_COMPLETED);
+        assertThat(completion.dispositionEvidence()).isEqualTo("station:73");
+        assertThat(completion.disposedAt()).isBefore(completion.deadline());
+        assertThat(use(original, IMAGE)).isEqualTo(use);
+        assertThat(tx(() -> ledger.completeExternalNotice(loss, 17, 74, "PUBLISH", LOST))).isEmpty();
+        assertThat(ledger.find(loss.lossId())).contains(completion);
+        assertThat(ledger.find(pending.lossId()).orElseThrow().status()).isEqualTo(Status.MANUAL_REQUIRED);
+        assertThat(display.readCurrent(EXTERNAL_ACCOUNT, TARGET)).isEmpty();
+        if (LOOPBACK_MYSQL) System.out.println("MARKETING_EXTERNAL_NOTICE_COMPLETION_MYSQL_OK");
+    }
+
     private JsonNode readSignedLoss(MockMvc mvc, ObjectMapper json, java.security.KeyPair keys, String id) throws Exception {
         var result = mvc.perform(PublicationRightsDispositionLedgerTest.signedRead(
                         "/marketing/publication/losses/" + id, 17, 8, keys))

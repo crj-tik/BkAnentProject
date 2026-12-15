@@ -58,6 +58,13 @@ viewing_inbox_chain="${BK_VIEWING_INBOX_CHAIN_PROBE:-0}"
 [[ "$viewing_inbox_chain" == 0 || ( "$viewing_inbox_chain" == 1 && "$mode" == --source-only
     && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
 derivative_inbox="${BK_DERIVATIVE_INBOX_PROBE:-0}"
+external_loss_inbox="${BK_EXTERNAL_LOSS_INBOX_PROBE:-0}"
+if [[ "$external_loss_inbox" == 1 ]]; then
+    [[ "$derivative_inbox" == 0 ]] || exit 64
+    derivative_inbox=1
+else
+    [[ "$external_loss_inbox" == 0 ]] || exit 64
+fi
 [[ "$derivative_inbox" == 0 || ( "$derivative_inbox" == 1 && "$mode" == --source-only
     && "$viewing_inbox_chain" == 0 && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
 [[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
@@ -441,8 +448,13 @@ fi
 derivative_marketing_yaml=
 derivative_marketing_rpcs=()
 if [[ "$derivative_inbox" == 1 ]]; then
-    source "$p/packaged-derivative-inbox-runtime.sh"
-    prepare_derivative_inbox
+    if [[ "$external_loss_inbox" == 1 ]]; then
+        source "$p/packaged-external-loss-inbox-runtime.sh"
+        prepare_external_loss_inbox
+    else
+        source "$p/packaged-derivative-inbox-runtime.sh"
+        prepare_derivative_inbox
+    fi
 fi
 daily_auth_yaml=
 daily_listing_yaml=
@@ -1034,8 +1046,12 @@ $derivative_marketing_yaml
       delivery:
         enabled: false
   publication-loss:
-    worker-enabled: false
-    notices-enabled: false
+    worker-enabled: $([[ "$external_loss_inbox" == 1 ]] && echo true || echo false)
+    notices-enabled: $([[ "$external_loss_inbox" == 1 ]] && echo true || echo false)
+    external-notice-completion-enabled: $([[ "$external_loss_inbox" == 1 ]] && echo true || echo false)
+    scan-delay-ms: $([[ "$external_loss_inbox" == 1 ]] && echo 1000 || echo 30000)
+    notice-key-id: marketing-derivative-rehearsal
+    notice-private-key-file: $w/marketing-derivative.pem
 a2a:
   memory:
     key-id: marketing-rehearsal
@@ -1048,7 +1064,8 @@ boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marke
 if "$live_sale"; then boot_live_sale_agent_and_memory; fi
 if [[ "$derivative_inbox" == 1 ]]; then
     boot_packaged_gateway
-    verify_derivative_inbox
+    if [[ "$external_loss_inbox" == 1 ]]; then verify_external_loss_inbox
+    else verify_derivative_inbox; fi
     exit 0
 fi
 if [[ -z "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then boot_packaged_gateway; fi

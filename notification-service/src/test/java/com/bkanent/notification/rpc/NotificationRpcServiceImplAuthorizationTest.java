@@ -91,6 +91,25 @@ class NotificationRpcServiceImplAuthorizationTest {
         verify(management).sendAuthorizedReminder(customer);
     }
 
+    @Test
+    void onlyExactRightsLossPermitReturnsDurableInboxReceipt() {
+        ReflectionTestUtils.setField(service, "authPermissionRpcService", auth);
+        var exact = permit("marketing-content-service", AuthorizedNotificationPermit.MARKETING_RIGHTS_LOSS_OPERATION,
+                AuthorizedNotificationPermit.MARKETING_RIGHTS_LOSS_SCENE,
+                "marketing-rights-loss:3a4c7871-927c-4b50-a91e-123456789abc:73");
+        when(auth.hasPermission(73L, "notification.message.read.own")).thenReturn(true, true, false);
+        when(management.sendAuthorizedReminder(exact)).thenReturn(82L);
+        org.assertj.core.api.Assertions.assertThat(service.sendAuthorizedPublicationLossReceipt(exact)).isEqualTo(82L);
+        org.assertj.core.api.Assertions.assertThat(service.sendAuthorizedPublicationLossReceipt(exact)).isEqualTo(82L);
+        assertThatThrownBy(() -> service.sendAuthorizedPublicationLossReceipt(exact)).isInstanceOf(AuthzException.class);
+        assertThatThrownBy(() -> service.sendAuthorizedPublicationLossReceipt(marketingPermit(MarketingCapability.IMAGE_UPDATE)))
+                .isInstanceOf(AuthzException.class);
+        assertThatThrownBy(() -> service.sendAuthorizedPublicationLossReceipt(marketingPermit(MarketingCapability.RIGHTS_LOSS)))
+                .isInstanceOf(AuthzException.class);
+        verify(management, times(2)).sendAuthorizedReminder(exact);
+        verifyNoMoreInteractions(management);
+    }
+
     private void assertRejected(AuthorizedNotificationPermit permit, AuthzErrorCode expected) {
         assertThatThrownBy(() -> service.sendAuthorizedReminder(permit))
                 .isInstanceOf(AuthzException.class)

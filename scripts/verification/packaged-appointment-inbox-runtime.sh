@@ -23,8 +23,12 @@ PY
     # 通知服务在此 RPC 采用当前默认 fastjson2；不借 Auth/Listing 的专用 ctor 编解码。
     notice_rpc_args=("-D$endpoint=dubbo://[::1]:$notificationrpc/$endpoint?serialization=fastjson2")
     local derivative_notice_yaml= derivative_caller_yaml=
-    if [[ "${BK_DERIVATIVE_INBOX_PROBE:-0}" == 1 ]]; then
-        derivative_notice_yaml="    derivative-withdrawal-enabled: true"
+    if [[ "${BK_DERIVATIVE_INBOX_PROBE:-0}" == 1 || "${BK_EXTERNAL_LOSS_INBOX_PROBE:-0}" == 1 ]]; then
+        if [[ "${BK_EXTERNAL_LOSS_INBOX_PROBE:-0}" == 1 ]]; then
+            derivative_notice_yaml="    marketing-rights-loss-enabled: true"
+        else
+            derivative_notice_yaml="    derivative-withdrawal-enabled: true"
+        fi
         derivative_caller_yaml="      marketing-derivative-rehearsal:
         caller-service: marketing-content-service
         public-key: $(cat "$w/marketing-derivative.pub")"

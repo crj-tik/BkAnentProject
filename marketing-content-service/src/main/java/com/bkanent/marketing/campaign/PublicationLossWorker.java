@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -32,6 +33,8 @@ class PublicationLossWorker {
     private final ObjectProvider<OnSiteDisplay> display;
     private final ObjectProvider<ConfirmedFollowUp> followUp;
     private final JdbcTemplate jdbc;
+    @Value("${marketing.publication-loss.external-notice-completion-enabled:false}")
+    private boolean externalNoticeCompletionEnabled;
 
     PublicationLossWorker(PublicationLossScanStore positions, PublicationRightsReviewLedger rights,
                           PublicationRightsDispositionLedger loss, ObjectProvider<PublicationLossNoticeSender> notices,
@@ -87,6 +90,7 @@ class PublicationLossWorker {
 
     private void notifyEligible(Loss candidate, long recipient, PublicationLossNoticeSender sender, boolean transferred) {
         if (recipient < 1 || positions.acknowledged(candidate.lossId(), recipient)) return;
+        boolean completeExternal = externalNoticeCompletionEnabled && !transferred && isExternalNoticeCandidate(candidate);
         var current = loss.revalidateActive(candidate.lossId(), Instant.now());
         if (current.isEmpty() || !current.get().use().equals(candidate.use())) return;
         var use = current.get().use();
@@ -101,6 +105,14 @@ class PublicationLossWorker {
         if (forNotice.isEmpty() || !current.get().equals(forNotice.get())
                 || !activeNoticeGrants(use, recipient).contains(verified.name())) return;
         // 发送仍由通知服务按原事件和收件人去重；不跨 RPC 持业务数据库锁。
+        if (completeExternal) {
+            var notificationId = sender.sendForReceipt(forNotice.get(), recipient, Instant.now());
+            if (notificationId != null && notificationId > 0
+                    && verified == verifyNoticePermission(use, recipient, false, sender)) {
+                loss.completeExternalNotice(forNotice.get(), recipient, notificationId, verified.name(), Instant.now());
+            }
+            return;
+        }
         sender.send(forNotice.get(), recipient, Instant.now());
         positions.acknowledge(candidate.lossId(), recipient);
     }

@@ -44,6 +44,14 @@ class PublicationLossNoticeSender {
     }
 
     void send(Loss loss, long recipient, Instant now) {
+        notifications.sendAuthorizedReminder(permit(loss, recipient, now));
+    }
+
+    Long sendForReceipt(Loss loss, long recipient, Instant now) {
+        return notifications.sendAuthorizedPublicationLossReceipt(permit(loss, recipient, now));
+    }
+
+    private AuthorizedNotificationPermit permit(Loss loss, long recipient, Instant now) {
         var use = loss.use();
         // Sender and recipient are never inferred from the draft owner or channel account.
         String message = "许可 " + loss.lossRightId() + "；方案 " + use.planId() + " v" + use.planVersion()
@@ -57,6 +65,6 @@ class PublicationLossNoticeSender {
                 recipient, scene, TITLE, message, "marketing-rights-loss:" + loss.lossId() + ":" + recipient,
                 now.getEpochSecond(), now.plusSeconds(30).getEpochSecond(),
                 AuthorizedNotificationPermitSignature.payloadHash(scene, TITLE, message), null);
-        notifications.sendAuthorizedReminder(AuthorizedNotificationPermitSignature.sign(permit, key));
+        return AuthorizedNotificationPermitSignature.sign(permit, key);
     }
 }
