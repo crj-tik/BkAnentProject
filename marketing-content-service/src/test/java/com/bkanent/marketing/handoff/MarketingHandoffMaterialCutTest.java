@@ -3884,12 +3884,15 @@ class MarketingHandoffMaterialCutTest {
                     if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))) {
                         boolean returned="1".equals(System.getenv("BK_HANDOFF_LISTING_RETURNED_SIGN_ITEMS"));
                         boolean transfer="1".equals(System.getenv("BK_HANDOFF_LISTING_RETURNED_TRANSFER_ITEMS"));
-                        var wrong=transfer?com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferRequest(permit,"9".repeat(64),
+                        boolean appointment="1".equals(System.getenv("BK_HANDOFF_LISTING_FORMAL_APPOINTMENT_ITEMS"));
+                        var wrong=appointment?com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentRequest(permit,"9".repeat(64),
+                                "fixture-marketing-case",authority.getPrivate()):transfer?com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferRequest(permit,"9".repeat(64),
                                 "fixture-marketing-case",authority.getPrivate()):returned?com.bkanent.common.authz.ListingDraftItemsEvidence.returnedRequest(permit,"9".repeat(64),
                                 "fixture-marketing-case",authority.getPrivate())
                                 :com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,"9".repeat(64),
                                 "fixture-marketing-case",authority.getPrivate());
-                        var request=transfer?com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferRequest(permit,sealed.sameSnapshotDigest(),
+                        var request=appointment?com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentRequest(permit,sealed.sameSnapshotDigest(),
+                                "fixture-marketing-case",authority.getPrivate()):transfer?com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferRequest(permit,sealed.sameSnapshotDigest(),
                                 "fixture-marketing-case",authority.getPrivate()):returned?com.bkanent.common.authz.ListingDraftItemsEvidence.returnedRequest(permit,sealed.sameSnapshotDigest(),
                                 "fixture-marketing-case",authority.getPrivate())
                                 :com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,sealed.sameSnapshotDigest(),
@@ -3905,7 +3908,17 @@ class MarketingHandoffMaterialCutTest {
                         }
                         var rows=json.readValue(readFinalize(bridge.resolve("draft-items-proof.json"),4),
                                 com.bkanent.common.authz.ListingDraftItemsEvidence.Proof.class);
-                        if (transfer) {
+                        if (appointment) {
+                            assertThat(com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFormalAppointmentProof(proof,permit,sealed,request,rows,
+                                    "scope",auth,"fixture-marketing-case",authority.getPublic(),"fixture-listing-case",listing,clock.instant()).items()).hasSize(1);
+                            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->com.bkanent.common.authz.ListingDraftItemsEvidence.verifyReturnedTransferProof(
+                                    proof,permit,sealed,request,rows,"scope",auth,"fixture-marketing-case",authority.getPublic(),
+                                    "fixture-listing-case",listing,clock.instant()));
+                            assertFailure(AuthzErrorCode.EXPIRED,()->com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFormalAppointmentProof(
+                                    proof,permit,sealed,request,rows,"scope",auth,"fixture-marketing-case",authority.getPublic(),
+                                    "fixture-listing-case",listing,java.time.Instant.ofEpochSecond(permit.expiresAt())));
+                            System.out.println("HANDOFF_LISTING_FORMAL_APPOINTMENT_TYPED_PROOF_VERIFIED_OK");
+                        } else if (transfer) {
                             assertThat(com.bkanent.common.authz.ListingDraftItemsEvidence.verifyReturnedTransferProof(proof,permit,sealed,request,rows,
                                     "scope",auth,"fixture-marketing-case",authority.getPublic(),"fixture-listing-case",listing,clock.instant()).items()).hasSize(1);
                             assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->com.bkanent.common.authz.ListingDraftItemsEvidence.verifyReturnedProof(
@@ -3927,7 +3940,7 @@ class MarketingHandoffMaterialCutTest {
                                 "fixture-listing-case",listing,clock.instant()));
                         System.out.println("HANDOFF_LISTING_UNSUBMITTED_2330_TYPED_PROOF_VERIFIED_OK");
                         }
-                        if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
+                        if (!appointment && "1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
                             assertThat(nativeDb).isTrue();
                             var row=rows.items().get(0);
                             var typed=new MarketingHandoffRecoveryInventory.SupplementalItem(

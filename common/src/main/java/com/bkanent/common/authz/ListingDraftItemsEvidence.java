@@ -22,6 +22,10 @@ public final class ListingDraftItemsEvidence {
     private static final String RETURNED_TRANSFER_READ="bkanent:marketing:handoff-listing-returned-transfer-selected:v1";
     private static final String RETURNED_TRANSFER_PROOF="bkanent:listing:handoff-listing-returned-transfer-partial:v1";
     private static final String RETURNED_TRANSFER_OPAQUE="bkanent:listing:handoff-listing-returned-transfer-opaque:v1";
+    public static final String FORMAL_APPOINTMENT_KIND="LISTING_FUTURE_FORMAL_APPOINTMENT";
+    private static final String APPOINTMENT_READ="bkanent:marketing:handoff-listing-future-formal-appointment-selected:v1";
+    private static final String APPOINTMENT_PROOF="bkanent:listing:handoff-listing-future-formal-appointment-partial:v1";
+    private static final String APPOINTMENT_OPAQUE="bkanent:listing:handoff-listing-future-formal-appointment-opaque:v1";
     private ListingDraftItemsEvidence() { }
 
     public record Item(String opaqueRef,String versionDigest) {
@@ -51,6 +55,10 @@ public final class ListingDraftItemsEvidence {
         return issueRequest(permit,cutDigest,keyId,signer,RETURNED_TRANSFER_KIND,RETURNED_TRANSFER_READ);
     }
 
+    public static Request formalAppointmentRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,String cutDigest,String keyId,PrivateKey signer) {
+        return issueRequest(permit,cutDigest,keyId,signer,FORMAL_APPOINTMENT_KIND,APPOINTMENT_READ);
+    }
+
     private static Request issueRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,String cutDigest,String keyId,
             PrivateKey signer,String kind,String domain) {
         AuthzContract.hash(cutDigest);
@@ -70,6 +78,10 @@ public final class ListingDraftItemsEvidence {
         checkRequest(permit,request,id,key,RETURNED_TRANSFER_KIND,RETURNED_TRANSFER_READ);
     }
 
+    public static void verifyFormalAppointmentRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,Request request,String id,PublicKey key) {
+        checkRequest(permit,request,id,key,FORMAL_APPOINTMENT_KIND,APPOINTMENT_READ);
+    }
+
     private static void checkRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,Request request,String id,PublicKey key,
             String kind,String domain) {
         if (request==null || request.nonce()==null || !kind.equals(request.kind()) || id==null || !id.equals(request.keyId())
@@ -87,6 +99,10 @@ public final class ListingDraftItemsEvidence {
 
     public static Proof returnedTransferProof(Request request,List<Item> items,String keyId,PrivateKey signer) {
         return issueProof(request,items,keyId,signer,RETURNED_TRANSFER_KIND,RETURNED_TRANSFER_PROOF);
+    }
+
+    public static Proof formalAppointmentProof(Request request,List<Item> items,String keyId,PrivateKey signer) {
+        return issueProof(request,items,keyId,signer,FORMAL_APPOINTMENT_KIND,APPOINTMENT_PROOF);
     }
 
     private static Proof issueProof(Request request,List<Item> items,String keyId,PrivateKey signer,String kind,String domain) {
@@ -116,6 +132,13 @@ public final class ListingDraftItemsEvidence {
                 RETURNED_TRANSFER_KIND,RETURNED_TRANSFER_READ,RETURNED_TRANSFER_PROOF);
     }
 
+    public static Proof verifyFormalAppointmentProof(HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,Request request,Proof proof,String authId,PublicKey auth,
+            String marketingId,PublicKey marketing,String listingId,PublicKey listing,Instant now) {
+        return checkProof(department,permit,five,request,proof,authId,auth,marketingId,marketing,listingId,listing,now,
+                FORMAL_APPOINTMENT_KIND,APPOINTMENT_READ,APPOINTMENT_PROOF);
+    }
+
     private static Proof checkProof(HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
             HandoffFinalizeCaseEvidence.ListingFiveProof five,Request request,Proof proof,String authId,PublicKey auth,
             String marketingId,PublicKey marketing,String listingId,PublicKey listing,Instant now,String kind,String read,String evidence) {
@@ -139,6 +162,10 @@ public final class ListingDraftItemsEvidence {
 
     public static String returnedTransferOpaque(HandoffFinalizeCaseEvidence.DepartmentProof department,String returnId,String keyId,PrivateKey signer) {
         return opaqueFor(department,returnId,keyId,signer,RETURNED_TRANSFER_OPAQUE);
+    }
+
+    public static String formalAppointmentOpaque(HandoffFinalizeCaseEvidence.DepartmentProof department,String appointmentId,String keyId,PrivateKey signer) {
+        return opaqueFor(department,appointmentId,keyId,signer,APPOINTMENT_OPAQUE);
     }
 
     private static String opaqueFor(HandoffFinalizeCaseEvidence.DepartmentProof department,String original,String keyId,

@@ -267,6 +267,50 @@ final class ListingHandoffOpenMaterialsInventory {
 
     private record ReturnedTransferObservation(String cut,java.util.List<ListingHandoffReturnedTransferFacts.Item> items) { }
 
+    com.bkanent.common.authz.ListingDraftItemsEvidence.Proof proveDepartedFormalAppointmentItems(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,java.security.PublicKey marketing,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,com.bkanent.common.authz.ListingDraftItemsEvidence.Request request,
+            String authId,java.security.PublicKey auth,String keyId,java.security.PrivateKey signer,ReadLiveGate live,java.time.Clock clock) {
+        if (marketing==null || auth==null || marketing.equals(auth) || live==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFormalAppointmentRequest(permit,request,marketingId,marketing);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var observed=observeFiveFormalAppointments(department,marketingId,marketing,clock,scope,permit);
+        if (observed==null) throw unavailable();
+        if (!request.cutDigest().equals(observed.cut())) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        if (!observed.equals(observeFiveFormalAppointments(department,marketingId,marketing,clock,scope,permit))) throw unavailable();
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        // 整张短票不得跨越任何入证预约的计划时刻，且不在结果中披露具体时间。
+        requireAppointmentPermitBeforeOccurrence(permit,observed.items());
+        var rows=observed.items().stream().map(x->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentOpaque(department,x.appointmentId(),keyId,signer),
+                caseDigest("LISTING_FUTURE_FORMAL_APPOINTMENT",new java.util.UUID(0,0),java.util.List.of(
+                        frame(x.appointmentId(),x.listingId(),x.listingVersion(),x.plannedMs(),x.businessDate(),x.commandDigest())))))
+                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        return com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(request,rows,keyId,signer);
+    }
+
+    private FormalAppointmentObservation observeFiveFormalAppointments(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingId,java.security.PublicKey marketing,java.time.Clock clock,HandoffFinalizeCaseEvidence.Case scope,
+            HandoffFinalizeCaseEvidence.ReadPermit permit) {
+        return readScoped(()->departedAnchor(scope,permit.store()),(actor,snapshot)->{
+            var anchor=frozenStore(department,marketingId,marketing,clock,actor,snapshot);
+            if (!permit.store().matches(anchor) || !snapshot.formalAppointmentsChecked()) return null;
+            return new FormalAppointmentObservation(fiveDigest(scope,snapshot),snapshot.formalAppointments());
+        },null,true,permit.store().mappingRevision(),true);
+    }
+
+    private record FormalAppointmentObservation(String cut,java.util.List<ListingHandoffFormalAppointmentFacts.Item> items) { }
+
+    static void requireAppointmentPermitBeforeOccurrence(HandoffFinalizeCaseEvidence.ReadPermit permit,
+            java.util.List<ListingHandoffFormalAppointmentFacts.Item> appointments) {
+        if (appointments.stream().anyMatch(item->item.plannedMs()<Math.multiplyExact(permit.expiresAt(),1000L))) {
+            throw unavailable();
+        }
+    }
+
     private String observeFive(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,
             java.security.PublicKey marketing,java.time.Clock clock,HandoffFinalizeCaseEvidence.Case scope,
             HandoffFinalizeCaseEvidence.ReadPermit permit) {

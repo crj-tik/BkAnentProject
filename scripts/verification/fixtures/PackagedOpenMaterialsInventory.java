@@ -161,11 +161,24 @@ public final class PackagedOpenMaterialsInventory {
                 boolean review="1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_REVIEW"));
                 boolean returned="1".equals(System.getenv("BK_HANDOFF_LISTING_RETURNED_SIGN_ITEMS"));
                 boolean transfer="1".equals(System.getenv("BK_HANDOFF_LISTING_RETURNED_TRANSFER_ITEMS"));
+                boolean appointment="1".equals(System.getenv("BK_HANDOFF_LISTING_FORMAL_APPOINTMENT_ITEMS"));
+                if (appointment) {
+                    long deadline=java.time.Instant.ofEpochSecond(permit.expiresAt()).toEpochMilli();
+                    var edge=new ListingHandoffFormalAppointmentFacts.Item("boundary",91101,5,deadline,java.time.LocalDate.parse(day),"4".repeat(64));
+                    source.requireAppointmentPermitBeforeOccurrence(permit,java.util.List.of(edge));
+                    try {
+                        source.requireAppointmentPermitBeforeOccurrence(permit,java.util.List.of(new ListingHandoffFormalAppointmentFacts.Item(
+                                edge.appointmentId(),edge.listingId(),edge.listingVersion(),deadline-1,edge.businessDate(),edge.commandDigest())));
+                        throw new AssertionError("临界预约不允许持跨时刻短票");
+                    } catch (AuthzException rejected) { require(rejected.code()==AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,"边界必须关闭"); }
+                }
                 if (!review) {
                 var wrong=json.readValue(waitCase(path.resolve("draft-items-wrong.json"),4).toFile(),
                         com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
                 try {
-                    if (transfer) source.proveDepartedReturnedTransferItems(department,"fixture-marketing-case",authority,permit,wrong,
+                    if (appointment) source.proveDepartedFormalAppointmentItems(department,"fixture-marketing-case",authority,permit,wrong,
+                            "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                    else if (transfer) source.proveDepartedReturnedTransferItems(department,"fixture-marketing-case",authority,permit,wrong,
                             "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
                     else if (returned) source.proveDepartedReturnedSigningItems(department,"fixture-marketing-case",authority,permit,wrong,
                             "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
@@ -176,7 +189,7 @@ public final class PackagedOpenMaterialsInventory {
                 }
                 var drafts=json.readValue(waitCase(path.resolve("draft-items-request.json"),4).toFile(),
                         com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
-                if (transfer) {
+                if (transfer || appointment) {
                     try {
                         source.proveDepartedReturnedSigningItems(department,"fixture-marketing-case",authority,permit,drafts,
                                 "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
@@ -190,7 +203,9 @@ public final class PackagedOpenMaterialsInventory {
                         throw new AssertionError("退回专用签名不能借未提交用途");
                     } catch (AuthzException denied) { require(denied.code()==AuthzErrorCode.PERMISSION_DENIED,"应按签名用途拒"); }
                 }
-                var item=transfer?source.proveDepartedReturnedTransferItems(department,"fixture-marketing-case",authority,permit,drafts,
+                var item=appointment?source.proveDepartedFormalAppointmentItems(department,"fixture-marketing-case",authority,permit,drafts,
+                        "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)
+                        :transfer?source.proveDepartedReturnedTransferItems(department,"fixture-marketing-case",authority,permit,drafts,
                         "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)
                         :returned?source.proveDepartedReturnedSigningItems(department,"fixture-marketing-case",authority,permit,drafts,
                         "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)
@@ -198,7 +213,9 @@ public final class PackagedOpenMaterialsInventory {
                         "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
                 require(item.items().size()==1 && count.get()==(review?4:5),
                         "从同截点只导当前未提交，已提交和原退回草稿不能包含");
-                String expectedRef=transfer ? com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferOpaque(
+                String expectedRef=appointment ? com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentOpaque(
+                        department,"handoff-appt-next","fixture-listing-case",listing.getPrivate())
+                        :transfer ? com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferOpaque(
                         department,"transfer-return","fixture-listing-case",listing.getPrivate())
                         : returned ? com.bkanent.common.authz.ListingDraftItemsEvidence.returnedOpaque(
                         department,"sign-return","fixture-listing-case",listing.getPrivate())
@@ -210,12 +227,13 @@ public final class PackagedOpenMaterialsInventory {
                 if (returned) require(item.kind().equals(com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND),
                         "退回项不能变成待审或原草稿");
                 var wire=json.writeValueAsString(item);
-                require(!wire.contains("draft-open") && !wire.contains("sign-return") && !wire.contains("sign-correct") && !wire.contains("transfer-return") && !wire.contains("transfer-material") && !wire.contains("listingId") && !wire.contains("profile"),"不可披露原标识与档案");
+                require(!wire.contains("draft-open") && !wire.contains("sign-return") && !wire.contains("sign-correct") && !wire.contains("transfer-return") && !wire.contains("transfer-material") && !wire.contains("handoff-appt-next") && !wire.contains("plannedMs") && !wire.contains("listingId") && !wire.contains("profile"),"不可披露原标识与档案");
                 writeCase(path.resolve("draft-items-proof.json"),wire);
-                System.out.println(transfer?"HANDOFF_LISTING_TRANSFER_RETURN_EXACT_ITEM_FIVE_CUT_NATIVE_OK"
+                System.out.println(appointment?"HANDOFF_LISTING_FORMAL_APPOINTMENT_EXACT_ITEM_FIVE_CUT_NATIVE_OK"
+                        :transfer?"HANDOFF_LISTING_TRANSFER_RETURN_EXACT_ITEM_FIVE_CUT_NATIVE_OK"
                         :returned?"HANDOFF_LISTING_CURRENT_RETURN_EXACT_ITEM_FIVE_CUT_NATIVE_OK"
                         :"HANDOFF_LISTING_UNSUBMITTED_2330_EXACT_ITEM_FIVE_CUT_NO_ACTION_OK");
-                if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
+                if (!appointment && "1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
                     for (int i=1;i<=(review?1:2);i++) {
                         var fresh=json.readValue(waitCase(path.resolve("draft-receipt-request-"+i+".json"),4).toFile(),
                                 com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
