@@ -4633,3 +4633,11 @@
 **根因**：咨询创建和当前页同一个 owner 不证明两个时间点间的经办权连续，状态边界也不能替代真实换人或后台回查。现有客户编辑并不提供正式负责人改派，临客合档仅连引用，复查不在本凭证范围；不从当前库回填或扩大权限。不宣称覆盖所有复查并发，也不锁临时客户、调用外域或补造历史。
 
 **位置**：`CustomerListingInquiryServiceImpl.updateInquiryStatus`、`CustomerInquiryStatusOrigin`、2610 受管迁移。真实角色回环复跑 `BK_LISTING_REGISTRATION_DAY_STORE_PROBE=1 BK_CUSTOMER_INQUIRY_DAY_STORE_PROBE=1 BK_INQUIRY_STATUS_ORIGIN_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --source-only`。关联 LR-451/495/528/529、KI-403、OpenSpec 6.8。本条不实现补录、经理审核、转归、封存或报告。
+
+## LR-531 咨询复查只落本次代次的核验字段
+
+**结论**：创建后复查和既有补偿逻辑先在独立的短事务锁咨询、领取单调代次，然后释放资源走现有签名 Listing RPC。回包在另一个短事务复核同代次、同业务状态、同原客户/房源/负责人、同验证状态及同原核验版/时间；任何漂移、已关闭或更新的领取都拒。结果只写验证状态、核验房源版、核验时间，不重写业务字段。相同结果不再次写。
+
+**根因**：原全实体更新会携带远程调用前的业务状态与负责人，还会用旧响覆盖更近的核验；`afterCommit` 不能借已提交连接当成独立的新写入。真实 `NOT_ACCESSIBLE` 仍按原阶段标待复查/拒绝；空、坏、票失效或依赖异常不当作业务拒绝，不更新核验状态。失败只占一次内部代次、不称已核完；不新增调度器或查询权限。
+
+**位置**：`CustomerInquiryVerificationStore`、`CustomerListingInquiryServiceImpl`、2620 受管增量。真四服原创建 afterCommit 和原生栅栏晚响应、关闭与来源变更，复用 2610 回环验证并明确加 `BK_INQUIRY_VERIFICATION_CAS_PROBE=1`。关联 LR-530、KI-275/403、OpenSpec 6.8。仍无正式历史补录/签字/封存，不改检查项或部署。

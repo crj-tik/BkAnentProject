@@ -65,6 +65,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
     private final CustomerListingInquiryDomainService inquiryDomainService;
     private final CustomerInquiryCommandReceiptStore receiptStore;
     private final ListingInquiryVerifyClient listingInquiryVerifyClient;
+    private final com.bkanent.customer.service.CustomerInquiryVerificationStore verificationStore;
     private final CustomerInquiryComparisonDomainService comparisonDomainService;
     private final ListingComparisonReportVerifyClient comparisonReportVerifyClient;
 
@@ -73,13 +74,15 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
                                              CustomerInquiryCommandReceiptStore receiptStore,
                                              ListingInquiryVerifyClient listingInquiryVerifyClient,
                                              CustomerInquiryComparisonDomainService comparisonDomainService,
-                                             ListingComparisonReportVerifyClient comparisonReportVerifyClient) {
+                                             ListingComparisonReportVerifyClient comparisonReportVerifyClient,
+                                             com.bkanent.customer.service.CustomerInquiryVerificationStore verificationStore) {
         this.customerDomainService = customerDomainService;
         this.inquiryDomainService = inquiryDomainService;
         this.receiptStore = receiptStore;
         this.listingInquiryVerifyClient = listingInquiryVerifyClient;
         this.comparisonDomainService = comparisonDomainService;
         this.comparisonReportVerifyClient = comparisonReportVerifyClient;
+        this.verificationStore = verificationStore;
     }
 
     private com.bkanent.customer.service.CustomerInquiryDayStoreProvenance dayStoreOrigin;
@@ -261,71 +264,45 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
 
     @Override
     public void recheckAfterCreate(Long inquiryId) {
-        if (inquiryId == null || inquiryId <= 0) {
-            return;
-        }
-        CustomerListingInquiryEntity inquiry = inquiryDomainService.getById(inquiryId);
-        if (inquiry == null
-                || !InquiryValidationStateEnum.CONFIRMED.name().equals(inquiry.getValidationState())) {
-            return;
-        }
-        ListingInquiryVerifyResponse current;
-        try {
-            current = listingInquiryVerifyClient.verify(inquiry.getListingId());
-        } catch (RuntimeException failure) {
-            log.warn("咨询提交后复查依赖失败，保留原验证状态 inquiryId={}", inquiryId);
-            return;
-        }
-        if (current == null || !ListingInquiryVerifyResponse.ACCESSIBLE.equals(current.result())) {
-            markNeedsRecheck(inquiry, "房源在提交后复查时不可访问");
-            return;
-        }
-        if (current.listingVersion() != null
-                && !current.listingVersion().equals(inquiry.getCheckedListingVersion())) {
-            markNeedsRecheck(inquiry, "房源版本在提交后发生变化");
-        }
+        if (inquiryId != null && inquiryId > 0) recheck(inquiryId, true);
     }
 
     @Override
     public int recheckInquiries() {
-        List<CustomerListingInquiryEntity> pending = inquiryDomainService.listByValidationState(
-                InquiryValidationStateEnum.NEEDS_RECHECK.name());
         int updated = 0;
-        for (CustomerListingInquiryEntity inquiry : pending) {
-            ListingInquiryVerifyResponse current;
-            try {
-                current = listingInquiryVerifyClient.verify(inquiry.getListingId());
-            } catch (RuntimeException failure) {
-                log.warn("咨询补偿复查依赖失败，跳过 inquiryId={}", inquiry.getId());
-                continue;
-            }
-            if (current == null) {
-                continue;
-            }
-            if (ListingInquiryVerifyResponse.ACCESSIBLE.equals(current.result())) {
-                if (current.listingVersion() != null
-                        && current.listingVersion().equals(inquiry.getCheckedListingVersion())) {
-                    inquiry.setValidationState(InquiryValidationStateEnum.CONFIRMED.name());
-                } else {
-                    inquiry.setCheckedListingVersion(current.listingVersion());
-                }
-                inquiry.setCheckedAt(LocalDateTime.now());
-                inquiryDomainService.updateById(inquiry);
-                updated++;
-            } else {
-                inquiry.setValidationState(InquiryValidationStateEnum.REJECTED.name());
-                inquiry.setCheckedAt(LocalDateTime.now());
-                inquiryDomainService.updateById(inquiry);
-                updated++;
-            }
+        for (var item : inquiryDomainService.listByValidationState(InquiryValidationStateEnum.NEEDS_RECHECK.name())) {
+            if (recheck(item.getId(), false)) updated++;
         }
         return updated;
     }
 
-    private void markNeedsRecheck(CustomerListingInquiryEntity inquiry, String reason) {
-        inquiry.setValidationState(InquiryValidationStateEnum.NEEDS_RECHECK.name());
-        inquiryDomainService.updateById(inquiry);
-        log.warn("咨询标记待复查，inquiryId={}，原因={}", inquiry.getId(), reason);
+    private boolean recheck(long inquiryId, boolean afterCreate) {
+        String confirmed = InquiryValidationStateEnum.CONFIRMED.name();
+        String pending = InquiryValidationStateEnum.NEEDS_RECHECK.name();
+        var claim = verificationStore.claim(inquiryId, afterCreate ? confirmed : pending);
+        if (claim == null) return false;
+        ListingInquiryVerifyResponse current;
+        try {
+            // 现有 Listing 客户端核同一请求签名及房源；远程查验期间不持 Customer 锁。
+            current = listingInquiryVerifyClient.verify(claim.listingId());
+        } catch (RuntimeException unavailable) {
+            log.warn("咨询复查未取得可信结果，不改核验或业务状态 inquiryId={}", inquiryId);
+            return false;
+        }
+        if (current == null) return false;
+        boolean accessible = ListingInquiryVerifyResponse.ACCESSIBLE.equals(current.result());
+        if (accessible && (!Long.valueOf(claim.listingId()).equals(current.listingId())
+                || current.listingVersion() == null || current.listingVersion().isBlank())) return false;
+        if (!accessible && !ListingInquiryVerifyResponse.NOT_ACCESSIBLE.equals(current.result())) return false;
+        boolean sameVersion = accessible && current.listingVersion().equals(claim.version());
+        if (afterCreate && sameVersion) return false;
+        // 首次复查只标记需补偿，不把变化后的版本直接当原确认；补偿仍遵循原两步收敛规则。
+        var change = afterCreate
+                ? new com.bkanent.customer.service.CustomerInquiryVerificationStore.Change(pending, claim.version(), claim.checkedAt())
+                : new com.bkanent.customer.service.CustomerInquiryVerificationStore.Change(
+                    !accessible ? InquiryValidationStateEnum.REJECTED.name() : sameVersion ? confirmed : pending,
+                    !accessible || sameVersion ? claim.version() : current.listingVersion(), LocalDateTime.now());
+        return verificationStore.apply(claim, change);
     }
 
     /**

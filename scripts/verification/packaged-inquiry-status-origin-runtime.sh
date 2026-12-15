@@ -20,7 +20,24 @@ JOIN customer_listing_inquiry i ON i.id=o.inquiry_id AND i.owner_user_id=o.actor
   AND i.listing_id=o.listing_id AND BINARY i.checked_listing_version=BINARY o.checked_listing_version AND i.checked_at=o.checked_at
 ORDER BY o.inquiry_id,o.occurred_ms"
     }
+    inquiry_verification_race() {
+        BK_SALE_CUSTOMER_APP_PW="$verification_customer_pw" "$java_bin" -cp "$verification_cp" \
+            com.bkanent.customer.service.PackagedInquiryVerificationRace "$customerdb" "$1" | tee -a "$logs/result.log"
+    }
     inquiry_status_stage prepare
+    if [[ "${BK_INQUIRY_VERIFICATION_CAS_PROBE:-0}" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_listing_inquiry WHERE verification_generation=1 AND validation_state="CONFIRMED"')" == 3 ]]
+        ! grep -Eq '咨询复查未取得可信结果|咨询提交后复查失败' "$logs/customer.log"
+        # 仅从本次新起库的私有临时配置给测试进程实际连接，不回显或复用其它环境凭据。
+        local verification_customer_pw
+        verification_customer_pw="$(awk '$1=="password:"{print $2;exit}' "$w/customer-db.yaml")"
+        [[ "$verification_customer_pw" =~ ^[0-9a-f]{64}$ ]]
+        local verification_jar="$root/customer-service/target/customer-service-1.0.0-SNAPSHOT.jar"
+        mkdir -p "$w/verification-jar" "$w/verification-fixture"
+        (cd "$w/verification-jar"; "$jar_bin" xf "$verification_jar" BOOT-INF/classes BOOT-INF/lib)
+        local verification_cp="$w/verification-jar/BOOT-INF/classes:$w/verification-jar/BOOT-INF/lib/*:$w/verification-fixture"
+        "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$verification_cp" -d "$w/verification-fixture" "$p/fixtures/PackagedInquiryVerificationRace.java"
+    fi
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_status_origin')" == 0 ]]
     inquiry_status_stage warm
     # 模拟咨询已被重新核验至另一房源版后的确定性输入；状态入口不得沿用创建时旧版。
@@ -41,6 +58,9 @@ ORDER BY o.inquiry_id,o.occurred_ms"
     sale_mysql_root bk_customer -e 'DROP TRIGGER fixture_inquiry_status_origin_fail'
     [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_listing_inquiry WHERE status='OPEN'")" == 1 ]]
     [[ "$(inquiry_status_snapshot)" == "$expected" ]]
+    if [[ "${BK_INQUIRY_VERIFICATION_CAS_PROBE:-0}" == 1 ]]; then
+        inquiry_verification_race warm
+    fi
     stop_packaged_apps
     restart_sale_mysql
     for service in auth customer listing gateway; do
@@ -48,6 +68,9 @@ ORDER BY o.inquiry_id,o.occurred_ms"
         wait_frontend_mq_app_rpc "$service"
     done
     inquiry_status_stage cold
+    if [[ "${BK_INQUIRY_VERIFICATION_CAS_PROBE:-0}" == 1 ]]; then
+        inquiry_verification_race cold
+    fi
     [[ "$(inquiry_status_snapshot)" == "$expected" ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_status_origin')" == 3 ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_actual_viewing_trip')" == 0 ]]

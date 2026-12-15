@@ -45,7 +45,8 @@ class CustomerInquiryDayStoreHttpTest {
             jdbc.execute("INSERT INTO customer_profile VALUES (9,123,41,'CUSTOMER',0)");
             jdbc.execute("""
                     CREATE TABLE customer_listing_inquiry(id BIGINT PRIMARY KEY,customer_id BIGINT,listing_id BIGINT,broker_id BIGINT,
-                        owner_user_id BIGINT,status VARCHAR(32),validation_state VARCHAR(24),checked_listing_version VARCHAR(255),deleted INT NOT NULL DEFAULT 0)
+                        owner_user_id BIGINT,status VARCHAR(32),validation_state VARCHAR(24),checked_listing_version VARCHAR(255),
+                        checked_at TIMESTAMP,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,verification_generation BIGINT NOT NULL DEFAULT 0,deleted INT NOT NULL DEFAULT 0)
                     """);
             jdbc.execute("""
                     CREATE TABLE customer_inquiry_command_receipt(actor_user_id BIGINT,operation VARCHAR(64),request_id VARCHAR(128),
@@ -82,7 +83,8 @@ class CustomerInquiryDayStoreHttpTest {
             var verify=mock(ListingInquiryVerifyClient.class);
             when(verify.verify(77L)).thenReturn(new ListingInquiryVerifyResponse("fixture",ListingInquiryVerifyResponse.ACCESSIBLE,77L,"ON_SALE","5"));
             var service=new CustomerListingInquiryServiceImpl(domain,inquiries,new CustomerInquiryCommandReceiptStore(jdbc,json),verify,
-                    mock(CustomerInquiryComparisonDomainService.class),mock(ListingComparisonReportVerifyClient.class));
+                    mock(CustomerInquiryComparisonDomainService.class),mock(ListingComparisonReportVerifyClient.class),
+                    new CustomerInquiryVerificationStore(jdbc,tx));
             var proxy=new ProxyFactory(service);
             proxy.addAdvice(new TransactionInterceptor(tx,new AnnotationTransactionAttributeSource()));
             var gateway=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();

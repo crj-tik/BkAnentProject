@@ -1,5 +1,6 @@
 """真实本人咨询状态变更及冷读；不改任何负责人或对外发通知。"""
 import json
+import os
 import pathlib
 import runpy
 import sys
@@ -50,7 +51,9 @@ else:
         assert phase == "cold"
         values = call("/customers/70003/inquiries",token=a)
         assert isinstance(values,list)
-        states = {str(item["id"]):item for item in values}
+        states = {str(item["id"]):item for item in values
+                  if os.environ.get("BK_INQUIRY_VERIFICATION_CAS_PROBE") != "1"
+                  or str(item["id"]) in [str(fact[name]) for name in ("positive","rollback","drift")]}
         assert states[str(fact["positive"])]["status"] == "CLOSED"
         assert states[str(fact["rollback"])]["status"] == "OPEN"
         assert states[str(fact["drift"])]["status"] == "FOLLOWING"

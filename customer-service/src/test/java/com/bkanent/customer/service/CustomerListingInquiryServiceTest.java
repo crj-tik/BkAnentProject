@@ -51,9 +51,18 @@ class CustomerListingInquiryServiceTest {
     private final ListingComparisonReportVerifyClient comparisonVerifyClient =
             mock(ListingComparisonReportVerifyClient.class);
 
+    private final CustomerInquiryVerificationStore verificationStore = mock(CustomerInquiryVerificationStore.class);
+
+    private CustomerInquiryVerificationStore.Claim claim(long id,long listing,String validation,String version) {
+        var claim = new CustomerInquiryVerificationStore.Claim(id,CUSTOMER_ID,listing,ACTOR_ID,BROKER_ID,"OPEN",validation,version,null,1);
+        when(verificationStore.claim(id,validation)).thenReturn(claim);
+        when(verificationStore.apply(eq(claim),any())).thenReturn(true);
+        return claim;
+    }
+
     private CustomerListingInquiryServiceImpl service() {
         return new CustomerListingInquiryServiceImpl(customers, inquiries, receipts, verifyClient,
-                comparisons, comparisonVerifyClient);
+                comparisons, comparisonVerifyClient, verificationStore);
     }
 
     private CustomerEntity customer() {
@@ -218,6 +227,7 @@ class CustomerListingInquiryServiceTest {
         customer();
         when(receipts.requestHash(eq(CUSTOMER_ID), any())).thenReturn(REQUEST_HASH);
         when(receipts.find(anyLong(), any(), any())).thenReturn(Optional.empty());
+        var claimed = claim(1L,LISTING_ID,"CONFIRMED","v1");
         when(verifyClient.verify(LISTING_ID)).thenReturn(accessible("v1"), accessible("v2"));
         AtomicReference<CustomerListingInquiryEntity> saved = new AtomicReference<>();
         doAnswer(call -> {
@@ -233,16 +243,14 @@ class CustomerListingInquiryServiceTest {
             CustomerInquiryResponse response = service().createInquiry(CUSTOMER_ID, request());
             assertEquals("CONFIRMED", response.validationState());
         }
-        ArgumentCaptor<CustomerListingInquiryEntity> captor =
-                ArgumentCaptor.forClass(CustomerListingInquiryEntity.class);
-        verify(inquiries).updateById(captor.capture());
-        assertEquals("NEEDS_RECHECK", captor.getValue().getValidationState());
-        assertEquals("v1", captor.getValue().getCheckedListingVersion());
+        verify(verificationStore).apply(claimed,new CustomerInquiryVerificationStore.Change("NEEDS_RECHECK","v1",null));
+        verify(inquiries,never()).updateById(any());
     }
 
     @Test
     void postCommitNotAccessibleMarksNeedsRecheck() {
         customer();
+        var claimed = claim(1L,LISTING_ID,"CONFIRMED","v1");
         when(receipts.requestHash(eq(CUSTOMER_ID), any())).thenReturn(REQUEST_HASH);
         when(receipts.find(anyLong(), any(), any())).thenReturn(Optional.empty());
         when(verifyClient.verify(LISTING_ID)).thenReturn(accessible("v1"),
@@ -261,15 +269,14 @@ class CustomerListingInquiryServiceTest {
                 List.of("customer.inquiry.write.own"), Map.of("BROKER", BROKER_ID))) {
             service().createInquiry(CUSTOMER_ID, request());
         }
-        ArgumentCaptor<CustomerListingInquiryEntity> captor =
-                ArgumentCaptor.forClass(CustomerListingInquiryEntity.class);
-        verify(inquiries).updateById(captor.capture());
-        assertEquals("NEEDS_RECHECK", captor.getValue().getValidationState());
+        verify(verificationStore).apply(claimed,new CustomerInquiryVerificationStore.Change("NEEDS_RECHECK","v1",null));
+        verify(inquiries,never()).updateById(any());
     }
 
     @Test
     void postCommitDependencyFailureKeepsConfirmedState() {
         customer();
+        var claimed = claim(1L,LISTING_ID,"CONFIRMED","v1");
         when(receipts.requestHash(eq(CUSTOMER_ID), any())).thenReturn(REQUEST_HASH);
         when(receipts.find(anyLong(), any(), any())).thenReturn(Optional.empty());
         when(verifyClient.verify(LISTING_ID)).thenReturn(accessible("v1"))
@@ -287,6 +294,7 @@ class CustomerListingInquiryServiceTest {
                 List.of("customer.inquiry.write.own"), Map.of("BROKER", BROKER_ID))) {
             service().createInquiry(CUSTOMER_ID, request());
         }
+        verify(verificationStore,never()).apply(eq(claimed),any());
         verify(inquiries, never()).updateById(any());
     }
 
@@ -297,6 +305,9 @@ class CustomerListingInquiryServiceTest {
         CustomerListingInquiryEntity inaccessible = pendingInquiry(13L, 73L, "v1");
         when(inquiries.listByValidationState("NEEDS_RECHECK"))
                 .thenReturn(List.of(sameVersion, drifted, inaccessible));
+        var first = claim(11,71,"NEEDS_RECHECK","v1");
+        var second = claim(12,72,"NEEDS_RECHECK","v1");
+        var third = claim(13,73,"NEEDS_RECHECK","v1");
         when(verifyClient.verify(71L)).thenReturn(
                 new ListingInquiryVerifyResponse("verify-71", ListingInquiryVerifyResponse.ACCESSIBLE,
                         71L, "ON_SALE", "v1"));
@@ -309,14 +320,10 @@ class CustomerListingInquiryServiceTest {
 
         assertEquals(3, service().recheckInquiries());
 
-        assertEquals("CONFIRMED", sameVersion.getValidationState());
-        assertEquals("v1", sameVersion.getCheckedListingVersion());
-        assertEquals("NEEDS_RECHECK", drifted.getValidationState());
-        assertEquals("v2", drifted.getCheckedListingVersion());
-        assertEquals("REJECTED", inaccessible.getValidationState());
-        verify(inquiries).updateById(sameVersion);
-        verify(inquiries).updateById(drifted);
-        verify(inquiries).updateById(inaccessible);
+        verify(verificationStore).apply(eq(first),argThat(c -> "CONFIRMED".equals(c.validation()) && "v1".equals(c.version())));
+        verify(verificationStore).apply(eq(second),argThat(c -> "NEEDS_RECHECK".equals(c.validation()) && "v2".equals(c.version())));
+        verify(verificationStore).apply(eq(third),argThat(c -> "REJECTED".equals(c.validation()) && "v1".equals(c.version())));
+        verify(inquiries, never()).updateById(any());
     }
 
     @Test
@@ -324,14 +331,38 @@ class CustomerListingInquiryServiceTest {
         CustomerListingInquiryEntity first = pendingInquiry(11L, 71L, "v1");
         CustomerListingInquiryEntity second = pendingInquiry(12L, 72L, "v1");
         when(inquiries.listByValidationState("NEEDS_RECHECK")).thenReturn(List.of(first, second));
+        var noResponse = claim(11,71,"NEEDS_RECHECK","v1");
+        var reply = claim(12,72,"NEEDS_RECHECK","v1");
         when(verifyClient.verify(71L)).thenThrow(new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE));
         when(verifyClient.verify(72L)).thenReturn(
                 new ListingInquiryVerifyResponse("verify-72", ListingInquiryVerifyResponse.ACCESSIBLE,
                         72L, "ON_SALE", "v1"));
 
         assertEquals(1, service().recheckInquiries());
-        assertEquals("NEEDS_RECHECK", first.getValidationState());
-        assertEquals("CONFIRMED", second.getValidationState());
+        verify(verificationStore,never()).apply(eq(noResponse),any());
+        verify(verificationStore).apply(eq(reply),argThat(c -> "CONFIRMED".equals(c.validation())));
+        verify(inquiries, never()).updateById(any());
+    }
+
+    @Test
+    void recheckNeverConvertsUnknownOrMismatchedSourceIntoBusinessRejection() {
+        when(inquiries.listByValidationState("NEEDS_RECHECK")).thenReturn(List.of(
+                pendingInquiry(11L,71L,"v1"), pendingInquiry(12L,72L,"v1"), pendingInquiry(13L,73L,"v1")));
+        var unknown = claim(11,71,"NEEDS_RECHECK","v1");
+        var mismatched = claim(12,72,"NEEDS_RECHECK","v1");
+        var noVersion = claim(13,73,"NEEDS_RECHECK","v1");
+        var malformed = mock(ListingInquiryVerifyResponse.class);
+        when(malformed.result()).thenReturn("UNKNOWN");
+        when(verifyClient.verify(71L)).thenReturn(malformed);
+        when(verifyClient.verify(72L)).thenReturn(new ListingInquiryVerifyResponse("two",ListingInquiryVerifyResponse.ACCESSIBLE,999L,"ON_SALE","v2"));
+        var missingVersion = mock(ListingInquiryVerifyResponse.class);
+        when(missingVersion.result()).thenReturn(ListingInquiryVerifyResponse.ACCESSIBLE);
+        when(missingVersion.listingId()).thenReturn(73L);
+        when(verifyClient.verify(73L)).thenReturn(missingVersion);
+        assertEquals(0,service().recheckInquiries());
+        verify(verificationStore,never()).apply(eq(unknown),any());
+        verify(verificationStore,never()).apply(eq(mismatched),any());
+        verify(verificationStore,never()).apply(eq(noVersion),any());
     }
 
     @Test
