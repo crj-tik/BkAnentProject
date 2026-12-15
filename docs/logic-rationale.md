@@ -4482,3 +4482,9 @@
 **结论**：独立审核的现案以新用途和挑战获取 Agent 原经办人全候选；真实范围不明、未证、超限、原回执与当前稿版漂移、营业计划已有投递，均不能算空。营销同案双快照核对同一原命令、稿版、计划与回执；只输出匿名引用，把其它发布和外链继续视作未证。
 
 **根因及位置**：`MarketingRecoveryInventorySource#observeOriginalPrepare`、`MarketingPrepareInventory`、`MarketingHandoffRecoveryInventory#inspectUnifiedWithOriginalPrepare` 是不同数据库的只读取证，不拼成跨库事务或全域。关联 LR-506/LR-507、4.7。
+
+## LR-509 人工发布点击独立固定原准入而非靠现用账号倒推
+
+**结论**：新的 PUBLISH 只在操作签入、现人工等待挑战和确切计划验证都通过后，按同命令保存原公司、部门、本人、出站摘要、稿版和计划版。重复点击的原键继续读原回执，旧命令不补，登录检查和重发不冒充首次发布。
+
+**根因及位置**：`SupervisedPublicationCoordinator#admit` 的 2520 原证和新指令占用共事务；投递域原结果仍须从确切 Marketing 尝试及原回执对账，未知不算成功，MQ 确认不算外发。关联 LR-506/LR-507/LR-508、4.7。

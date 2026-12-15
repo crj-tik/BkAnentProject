@@ -111,6 +111,9 @@ class SupervisedPublicationLocalRehearsalTest {
             Files.write(processes.directory.resolve("native-prepare-fixture"), List.of(
                     port, Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_MYSQL_SECRET")),
                     Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_FIXTURE"))));
+            if ("1".equals(System.getenv("BK_TEST_MANUAL_PUBLISH_ORIGIN"))) {
+                Files.createFile(processes.directory.resolve("native-click-wait-login"));
+            }
             String proofPath=System.getenv("BK_PREPARE_ENUM_PROOF_FILE");
             if (proofPath!=null) Files.writeString(processes.directory.resolve("prepare-enum-proof-path"),proofPath);
             processes.provider("publication", "marketing-content-service", System.getProperty("localPublicationRehearsalId"));
@@ -192,6 +195,13 @@ class SupervisedPublicationLocalRehearsalTest {
                 assertThatThrownBy(() -> rehearsal.command(RUN, "native-exact-prepare", wrong))
                         .isInstanceOf(IllegalStateException.class).hasMessage("PUBLICATION_REQUEST_CONFLICT");
                 if (Files.exists(work.resolve("prepare-enum-proof-path"))) verifyNativePrepareEnumeration(work,jdbc,rehearsal.json);
+                if (Files.exists(work.resolve("native-click-wait-login"))) {
+                    var click=rehearsal.decision("PUBLISH",waiting);
+                    var next=rehearsal.command(RUN,"native-click-original",click);
+                    assertThat(next.path("status").textValue()).isEqualTo("WAITING_LOGIN");
+                    assertThat(rehearsal.command(RUN,"native-click-original",click)).isEqualTo(next);
+                    System.out.println("SIGNED_NATIVE_EXPLICIT_CLICK_WAIT_LOGIN_NO_SEND_OK");
+                }
                 System.out.println("SIGNED_NATIVE_PREPARE_WAITING_ORIGINAL_OK");
                 return;
             }
@@ -201,7 +211,8 @@ class SupervisedPublicationLocalRehearsalTest {
                 jdbc.execute("SET MODE MySQL");
                 new ResourceDatabasePopulator(new FileSystemResource(args[1])).execute(database);
                 new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
-                        new org.springframework.core.io.ClassPathResource("workflow/supervised-publication-origin-fixture.sql"))
+                        new org.springframework.core.io.ClassPathResource("workflow/supervised-publication-origin-fixture.sql"),
+                        new org.springframework.core.io.ClassPathResource("workflow/supervised-publication-click-fixture.sql"))
                         .execute(database);
                 var work = Path.of(args[0]);
                 var rehearsal = new Rehearsal(work, jdbc);

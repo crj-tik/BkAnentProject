@@ -64,10 +64,54 @@ class SupervisedPublicationCoordinatorTest {
                   prepare_operation VARCHAR(96), prepare_outbound_hash CHAR(64),
                   PRIMARY KEY(run_id,request_id))
                 """);
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.ClassPathResource("workflow/supervised-publication-click-fixture.sql"))
+                .execute(database);
         store = new SupervisedPublicationStore(jdbc, json, new DataSourceTransactionManager(database));
         hashes = new OrchestrationStore(jdbc, json);
         lane = restart(START);
         when(transport.publicationConfigured()).thenReturn(true);
+    }
+
+    @Test
+    void explicitPublishKeepsOriginalOriginAndUnknownReceiptWithoutBackfillingLegacy() throws Exception {
+        var jdbc=new JdbcTemplate(database);
+        when(transport.exchangePublication(eq(DEPARTMENT),anyString(),anyString(),eq(SESSION),any())).thenAnswer(call -> {
+            JsonNode wire=call.getArgument(4);
+            if ("REQUEST".equals(wire.path("kind").textValue())) return waitResult(wire,"original-click",false,plan(DEPARTMENT));
+            return receipt(wire,"OUTCOME_UNKNOWN");
+        });
+        var prepared=command("prepare-1",prepare());
+        var click=decision("PUBLISH",prepared);
+        var published=command("click-1",click);
+        assertThat(published.path("status").textValue()).isEqualTo("OUTCOME_UNKNOWN");
+        var command=store.command(RUN,"click-1");
+        assertThat(jdbc.queryForMap("SELECT company_id,department_id,actor_id,operation,outbound_hash,wait_message_id,"
+                +"content_revision,plan_id,plan_version,snapshot_hash FROM agent_supervised_publication_click_origin"))
+                .containsEntry("COMPANY_ID",11L).containsEntry("DEPARTMENT_ID",DEPARTMENT).containsEntry("ACTOR_ID",ACTOR)
+                .containsEntry("OPERATION",PUBLICATION_PUBLISH).containsEntry("OUTBOUND_HASH",hashes.hash(command.outbound().toString()))
+                .containsEntry("WAIT_MESSAGE_ID",command.outbound().path("inReplyTo").textValue())
+                .containsEntry("CONTENT_REVISION",3L).containsEntry("PLAN_ID","plan-1").containsEntry("PLAN_VERSION",1L)
+                .containsEntry("SNAPSHOT_HASH",HASH);
+        assertThat(command("click-1",click)).isEqualTo(published);
+        jdbc.update("DELETE FROM agent_supervised_publication_click_origin");
+        assertThat(command("click-1",click)).isEqualTo(published);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_supervised_publication_click_origin",Integer.class)).isZero();
+        verify(transport,times(2)).exchangePublication(eq(DEPARTMENT),anyString(),anyString(),eq(SESSION),any());
+    }
+
+    @Test
+    void failedPublishOriginLeavesNoClickAndNeverCallsSender() throws Exception {
+        var jdbc=new JdbcTemplate(database);
+        jdbc.execute("ALTER TABLE agent_supervised_publication_click_origin ADD CHECK(company_id<>11)");
+        when(transport.exchangePublication(eq(DEPARTMENT),anyString(),anyString(),eq(SESSION),any()))
+                .thenAnswer(call->waitResult(call.getArgument(4),"original-click",false,plan(DEPARTMENT)));
+        var prepared=command("prepare-1",prepare());
+        assertThatThrownBy(()->command("click-1",decision("PUBLISH",prepared)))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThat(store.command(RUN,"click-1")).isNull();
+        assertThat(store.find(RUN,ACTOR,DEPARTMENT,false).activeRequest()).isNull();
+        verify(transport,times(1)).exchangePublication(eq(DEPARTMENT),anyString(),anyString(),eq(SESSION),any());
     }
 
     @AfterEach

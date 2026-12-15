@@ -66,6 +66,22 @@ final class SupervisedPublicationStore {
                 company, department, actor, operation, outboundHash, run, request));
     }
 
+    void recordPublishOrigin(String run,String request,long company,long department,String actor,String operation,
+                             String outboundHash,JsonNode outbound,State state) {
+        // 新原指令、现等待快照和占用同一事务持久；原回执/最终投递结果仍写原命令账。
+        var plan=state.plan().path("ref");
+        var draft=state.plan().at("/approvedDraft/draft/ref");
+        one(jdbc.update("""
+                INSERT INTO agent_supervised_publication_click_origin(run_id,request_id,company_id,department_id,actor_id,
+                    operation,outbound_hash,task_id,message_id,wait_message_id,content_id,content_revision,content_hash,
+                    plan_id,plan_version,snapshot_hash)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,run,request,company,department,actor,operation,outboundHash,state.rootMessage(),
+                outbound.path("messageId").textValue(),outbound.path("inReplyTo").textValue(),draft.path("contentId").textValue(),
+                draft.path("revision").longValue(),draft.path("contentHash").textValue(),plan.path("planId").textValue(),
+                plan.path("planVersion").longValue(),plan.path("snapshotHash").textValue()));
+    }
+
     void claim(String run, String request, String token, State state, long now, long deadline) {
         one(jdbc.update("UPDATE agent_supervised_publication_workflow SET state_json=?,active_request_id=?,lease_token=?,lease_until_ms=?"
                         + " WHERE run_id=? AND (lease_token IS NULL OR lease_until_ms<=?)",
