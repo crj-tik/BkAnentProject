@@ -209,6 +209,19 @@ SQL
             else
                 [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == 0 ]]
             fi
+            if [[ "${BK_HANDOFF_LISTING_FORMAL_APPOINTMENT_ITEMS:-0}" == 1 ]]; then
+                appointment_sql="SELECT CONCAT_WS('|',a.appointment_id,a.status,a.planned_ms,a.listing_version,
+                                    HEX(a.request_hash),o.command_digest,o.business_date,o.attributed_mapping_version)
+                    FROM listing_viewing_appointment a JOIN listing_viewing_appointment_day_store_origin o ON o.appointment_id=a.appointment_id
+                    WHERE a.appointment_id='handoff-appt-next' AND a.planned_ms=o.planned_ms AND a.listing_version=o.listing_version"
+                appointment="$(sale_mysql_root bk_listing -e "$appointment_sql")"
+                [[ "$appointment" == handoff-appt-next\|SCHEDULED\|* ]]
+                restart_sale_mysql
+                [[ "$(sale_mysql_root bk_listing -e "$appointment_sql")" == "$appointment" ]]
+                [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 3 ]]
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == 0 ]]
+                echo 'HANDOFF_LISTING_FORMAL_APPOINTMENT_EXACT_NO_RECEIPT_COLD_OK'
+            fi
             echo 'HANDOFF_LISTING_UNSUBMITTED_2330_NATIVE_AFTER_COLD_OK'
             exit 0
         fi
