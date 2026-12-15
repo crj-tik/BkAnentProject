@@ -57,13 +57,10 @@ appointment_inbox="${BK_LISTING_APPOINTMENT_INBOX_PROBE:-0}"
 viewing_inbox_chain="${BK_VIEWING_INBOX_CHAIN_PROBE:-0}"
 [[ "$viewing_inbox_chain" == 0 || ( "$viewing_inbox_chain" == 1 && "$mode" == --source-only
     && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
-derivative_inbox="${BK_DERIVATIVE_INBOX_PROBE:-0}"
-[[ "$derivative_inbox" == 0 || ( "$derivative_inbox" == 1 && "$mode" == --source-only
-    && "$viewing_inbox_chain" == 0 && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
-[[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
+[[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
     || "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
 # 月内联验不启动营销、Broker 或第三方通道；只复用站内通知应用。
-if [[ "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ]]; then appointment_inbox=1; fi
+if [[ "$viewing_inbox_chain" == 1 ]]; then appointment_inbox=1; fi
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
 case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
 case_selection="${BK_CASE_SELECTION_PROBE:-0}"
@@ -157,7 +154,7 @@ if [[ "$mode" == --actual-sale-mq-mysql-marketing ]] || "$native_listing"; then
     mode=--actual-sale-mq
     source "$p/packaged-sale-native-mysql.sh"
 fi
-if [[ "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ]]; then
+if [[ "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
     native_auth=true; native_customer=true; native_listing=true; native_marketing=true
     source "$p/packaged-sale-native-mysql.sh"
 fi
@@ -273,7 +270,6 @@ if [[ "$dual_resubmit_day_probe" == 1 ]]; then key_types+=(listing-dual-resubmit
 if [[ "$transfer_first_day_probe" == 1 || "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-first-store); fi
 if [[ "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-correction-store); fi
 if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice); fi
-if [[ "$derivative_inbox" == 1 ]]; then key_types+=(marketing-derivative); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
 for type in "${key_types[@]}"; do
     openssl genpkey -algorithm ED25519 -out "$w/$type.pem"
@@ -322,7 +318,7 @@ marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
     start_sale_mysql
-    if [[ "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 ]]; then
+    if [[ "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 ]]; then
         BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" \
             BK_CASE_GROUP_REPLACEMENT_PROBE="$case_group_replacement" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
     fi
@@ -381,4 +377,921 @@ SQL
 fi
 if [[ "$case_alternatives" == 1 ]]; then
     sale_mysql_root bk_customer <<'SQL'
-INSERT INTO customer_profile(id,profile_type,name,m
+INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted)
+VALUES (70004,'OWNER','隔离另一经纪人的合成业主','00000000004',403,105,0);
+SQL
+fi
+if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
+    # 只为隔离的经纪角色赋予已登记的预约、来源核验和咨询权限，不授全量读。
+    sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_role_permission(role_id,permission_code)
+SELECT 13,permission_code FROM auth_permission WHERE permission_code IN
+ ('listing.viewing.appointment.write.own','customer.viewing.appointment.source.own',
+  'customer.temporary-buyer.appointment.source.own','customer.temporary-buyer.verify.own',
+  'customer.inquiry.write.own');
+SQL
+    if [[ "$case_selection" == 1 ]]; then
+        sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_role_permission(role_id,permission_code)
+SELECT 13,permission_code FROM auth_permission WHERE permission_code='customer.inquiry.read.own';
+SQL
+    fi
+    sale_mysql_root bk_customer <<'SQL'
+INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted)
+VALUES (70003,'CUSTOMER','隔离预约正式买方','00000000003',401,103,0);
+SQL
+fi
+
+schemas=()
+if ! "$native_customer"; then schemas+=(customer); fi
+if ! "$native_listing"; then schemas+=(listing); fi
+if ! "$native_marketing"; then schemas+=(marketing); fi
+if "$live_sale" && ! "$native_internal"; then
+    prepare_live_sale_databases
+    schemas+=(agent memory)
+fi
+for service in "${schemas[@]}"; do
+    target="${service}db"
+    "${java_local[@]}" -cp "$cp" org.h2.tools.RunScript -url "${!target}" -user sa -script "$w/$service.sql" >> "$logs/seed.log" 2>&1
+done
+read -r authport authrpc gwport gwrpc listingport listingrpc customerport customerrpc marketingport marketingrpc agentport agentrpc memoryport memoryrpc redisport spare < <(python3 - "$live_sale" <<'PY'
+import socket, sys
+ss=[socket.socket(socket.AF_INET6 if i%2 else socket.AF_INET) for i in range(16 if sys.argv[1] == "true" else 10)]
+for sock in ss:sock.bind(('::1' if sock.family==socket.AF_INET6 else '127.0.0.1',0))
+print(*(s.getsockname()[1] for s in ss))
+PY
+)
+for fragment in auth-redis auth-agent-trust auth-a2a listing-a2a marketing-a2a; do : > "$w/$fragment.yaml"; done
+if "$live_sale"; then start_live_sale_dependencies; prepare_live_sale_yaml; fi
+agent_audience=
+if "$live_sale"; then agent_audience=", agent-service"; fi
+notification_audience=
+notification_gateway_audience=
+notification_gateway_route=
+inbox_listing_yaml=
+notice_rpc_args=()
+if [[ "$appointment_inbox" == 1 ]]; then
+    source "$p/packaged-appointment-inbox-runtime.sh"
+    prepare_appointment_inbox
+fi
+daily_auth_yaml=
+daily_listing_yaml=
+daily_directory_yaml=
+# 重新上架复用四服务启动器，不开启无关的登记归属门店试验。
+if [[ "$registration_day_probe" == 1 && "$relist_owner_probe" == 0 && "$viewing_month_probe" == 0 ]]; then
+    daily_auth_yaml="      listing-day-registration-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-day-store.pub")
+        operations: [CHECK_LISTING_REGISTRATION_DAY_STORE]
+        audiences: [listing-master-service]"
+    daily_directory_yaml="    work-store-history-enabled: true
+    listing-registration-day-store-enabled: true"
+    daily_listing_yaml="  registration-day-store:
+    enabled: true
+    auth-key-id: listing-day-registration-rehearsal
+    auth-private-key-file: $w/listing-day-store.pem"
+fi
+inquiry_day_auth_yaml=
+inquiry_day_customer_yaml=
+if [[ "$inquiry_day_probe" == 1 ]]; then
+    daily_listing_yaml=
+    daily_directory_yaml="$daily_directory_yaml
+    customer-inquiry-day-store-enabled: true"
+    inquiry_day_auth_yaml="      customer-inquiry-day-rehearsal:
+        service: customer-service
+        public-key: $(cat "$w/customer-inquiry-day.pub")
+        operations: [CHECK_CUSTOMER_INQUIRY_DAY_STORE]
+        audiences: [customer-service]"
+    inquiry_day_customer_yaml="  inquiry-day-store:
+    enabled: false
+    auth-key-id: customer-inquiry-day-rehearsal
+    auth-private-key-file: $w/customer-inquiry-day.pem"
+fi
+formal_appointment_day_auth_yaml=
+formal_appointment_day_listing_yaml=
+if [[ "$formal_appointment_day_probe" == 1 ]]; then
+    daily_listing_yaml=
+    daily_directory_yaml="$daily_directory_yaml
+    listing-viewing-appointment-day-store-enabled: true"
+    formal_appointment_day_auth_yaml="      formal-appointment-day-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/formal-appointment-day.pub")
+        operations: [CHECK_LISTING_VIEWING_APPOINTMENT_DAY_STORE]
+        audiences: [listing-master-service]"
+    formal_appointment_day_listing_yaml="  viewing-appointment-day-store:
+    enabled: false
+    auth-key-id: formal-appointment-day-rehearsal
+    auth-private-key-file: $w/formal-appointment-day.pem"
+fi
+draft_day_auth_yaml=
+draft_day_listing_yaml=
+draft_day_control_yaml=
+if [[ "$signing_draft_day_probe" == 1 || "$single_signing_submit_day_probe" == 1 ]]; then
+    # 先走兼容真草稿并证无来源；随后单独开启草稿新功能，挂牌仍不启来源。
+    daily_listing_yaml=
+    draft_day_control_yaml="    listing-signing-draft-day-store-enabled: true"
+    draft_day_auth_yaml="      listing-draft-day-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-draft-day-store.pub")
+        operations: [CHECK_LISTING_SIGNING_DRAFT_DAY_STORE]
+        audiences: [listing-master-service]"
+    draft_day_listing_yaml="  signing-draft-day-store:
+    enabled: false
+    auth-key-id: listing-draft-day-rehearsal
+    auth-private-key-file: $w/listing-draft-day-store.pem"
+fi
+transfer_day_auth_yaml=
+transfer_day_listing_yaml=
+transfer_day_control_yaml=
+if [[ "$transfer_first_day_probe" == 1 || "$transfer_correction_day_probe" == 1 ]]; then
+    # 只为合成四服务开启首次材料来源；旧挂牌与草稿日票都不是本用途。
+    daily_listing_yaml=
+    transfer_day_control_yaml="    listing-transfer-first-day-store-enabled: true"
+    transfer_day_auth_yaml="      listing-transfer-first-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-transfer-first-store.pub")
+        operations: [CHECK_LISTING_TRANSFER_FIRST_DAY_STORE]
+        audiences: [listing-master-service]"
+    transfer_day_listing_yaml="  transfer-first-day-store:
+    enabled: false
+    auth-key-id: listing-transfer-first-rehearsal
+    auth-private-key-file: $w/listing-transfer-first-store.pem"
+fi
+correction_day_auth_yaml=
+correction_day_listing_yaml=
+correction_day_control_yaml=
+if [[ "$transfer_correction_day_probe" == 1 ]]; then
+    # 先开首材留痕对照，补正来源从兼容旧件的关闭态到独立开关，不共享签名用途。
+    transfer_day_listing_yaml="${transfer_day_listing_yaml/false/true}"
+    correction_day_control_yaml="    listing-transfer-correction-day-store-enabled: true"
+    correction_day_auth_yaml="      listing-transfer-correction-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-transfer-correction-store.pub")
+        operations: [CHECK_LISTING_TRANSFER_CORRECTION_DAY_STORE]
+        audiences: [listing-master-service]"
+    correction_day_listing_yaml="  transfer-correction-day-store:
+    enabled: false
+    auth-key-id: listing-transfer-correction-rehearsal
+    auth-private-key-file: $w/listing-transfer-correction-store.pem"
+fi
+single_submit_auth_yaml=
+single_submit_listing_yaml=
+single_submit_control_yaml=
+if [[ "$single_signing_submit_day_probe" == 1 || "$single_resubmit_day_probe" == 1 ]]; then
+    # 真草稿以独立密钥先留证；正式提交另设作用与开关，不继承草稿。
+    draft_day_listing_yaml="${draft_day_listing_yaml/false/true}"
+    single_submit_control_yaml="    listing-single-signing-submission-day-store-enabled: true"
+    single_submit_auth_yaml="      listing-single-sign-submit-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-single-sign-submit.pub")
+        operations: [CHECK_LISTING_SINGLE_SIGNING_SUBMISSION_DAY_STORE]
+        audiences: [listing-master-service]"
+    single_submit_listing_yaml="  single-signing-submission-day-store:
+    enabled: false
+    auth-key-id: listing-single-sign-submit-rehearsal
+    auth-private-key-file: $w/listing-single-sign-submit.pem"
+fi
+dual_day_auth_yaml=
+dual_day_listing_yaml=
+dual_day_control_yaml=
+if [[ "$dual_registration_day_probe" == 1 ]]; then
+    daily_listing_yaml=
+    # 旧单经纪专用钥确实在独立信任表，但不能消费双经纪用途；不启单经纪写路由的附加来源。
+    single_submit_auth_yaml="      listing-single-sign-submit-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-single-sign-submit.pub")
+        operations: [CHECK_LISTING_SINGLE_SIGNING_SUBMISSION_DAY_STORE]
+        audiences: [listing-master-service]"
+    dual_day_control_yaml="    listing-collaboration-registration-day-store-enabled: true"
+    dual_day_auth_yaml="      listing-dual-registration-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-dual-registration.pub")
+        operations: [CHECK_LISTING_COLLABORATION_REGISTRATION_DAY_STORE]
+        audiences: [listing-master-service]"
+    dual_day_listing_yaml="  collaboration-registration-day-store:
+    enabled: false
+    auth-key-id: listing-dual-registration-rehearsal
+    auth-private-key-file: $w/listing-dual-registration.pem"
+fi
+single_resubmit_auth_yaml=
+single_resubmit_listing_yaml=
+single_resubmit_control_yaml=
+if [[ "$single_resubmit_day_probe" == 1 ]]; then
+    # 首次登记来源在隔离对照中启用；重提另从关闭态启用，不借首签用途。
+    daily_listing_yaml=
+    single_submit_listing_yaml="${single_submit_listing_yaml/false/true}"
+    single_resubmit_control_yaml="    listing-single-signing-resubmission-day-store-enabled: true"
+    single_resubmit_auth_yaml="      listing-single-sign-resubmit-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-single-sign-resubmit.pub")
+        operations: [CHECK_LISTING_SINGLE_SIGNING_RESUBMISSION_DAY_STORE]
+        audiences: [listing-master-service]"
+    single_resubmit_listing_yaml="  single-signing-resubmission-day-store:
+    enabled: false
+    auth-key-id: listing-single-sign-resubmit-rehearsal
+    auth-private-key-file: $w/listing-single-sign-resubmit.pem"
+fi
+dual_resubmit_auth_yaml=
+dual_resubmit_listing_yaml=
+dual_resubmit_control_yaml=
+if [[ "$dual_resubmit_day_probe" == 1 ]]; then
+    dual_resubmit_control_yaml="    listing-collaboration-resubmission-day-store-enabled: true"
+    dual_resubmit_auth_yaml="      listing-dual-resubmit-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-dual-resubmit.pub")
+        operations: [CHECK_LISTING_COLLABORATION_RESUBMISSION_DAY_STORE]
+        audiences: [listing-master-service]"
+    dual_resubmit_listing_yaml="  collaboration-resubmission-day-store:
+    enabled: false
+    auth-key-id: listing-dual-resubmit-rehearsal
+    auth-private-key-file: $w/listing-dual-resubmit.pem"
+fi
+correction_pair_operation=
+if [[ "$dual_resubmit_day_probe" == 1 ]]; then correction_pair_operation=", CHECK_SIGNING_CORRECTION_PAIR"; fi
+cat > "$w/auth.yml" <<YML
+auth:
+  authorization:
+    enabled: true
+    library-org-identities-enabled: true
+$daily_directory_yaml
+$draft_day_control_yaml
+$transfer_day_control_yaml
+$correction_day_control_yaml
+$single_submit_control_yaml
+$dual_day_control_yaml
+$single_resubmit_control_yaml
+$dual_resubmit_control_yaml
+    response-key-id: auth-rehearsal
+    private-key-file: $w/auth.pem
+    response-public-key: $(cat "$w/auth.pub")
+$(cat "$w/auth-redis.yaml")
+    trusted-callers:
+$(cat "$w/auth-agent-trust.yaml")
+      gateway-rehearsal:
+        service: gateway
+        public-key: $(cat "$w/gateway.pub")
+        operations: [RESOLVE_REQUEST_AUTHORIZATION]
+        audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience$notification_audience]
+$daily_auth_yaml
+$inquiry_day_auth_yaml
+$formal_appointment_day_auth_yaml
+$draft_day_auth_yaml
+$transfer_day_auth_yaml
+$correction_day_auth_yaml
+$single_submit_auth_yaml
+$dual_day_auth_yaml
+$single_resubmit_auth_yaml
+$dual_resubmit_auth_yaml
+      listing-signing-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing.pub")
+        operations: [CHECK_SIGNING_BROKER_PAIR, CHECK_SIGNING_REGISTRATION_PAIR${correction_pair_operation}]
+        audiences: [listing-master-service]
+$(cat "$w/auth-a2a.yaml")
+YML
+auth_configs="file:$w/auth.yml"
+if "$native_auth"; then auth_configs+=",file:$w/auth-db.yaml"; fi
+case_mq=false
+namesrv=
+topic=
+register_packaged_app auth "${java_local[@]}" -jar "$authjar" --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
+  --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
+  --spring.config.additional-location="$auth_configs"
+base=(--server.address=127.0.0.1 --spring.sql.init.mode=never
+    --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false
+    --spring.cloud.nacos.config.import-check.enabled=false --spring.cloud.service-registry.auto-registration.enabled=false
+    --spring.autoconfigure.exclude=com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aRegistryAutoConfiguration,com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aDiscoveryAutoConfiguration
+    --dubbo.registry.address=N/A --dubbo.consumer.check=false --dubbo.consumer.lazy=true --dubbo.application.qos-enable=false
+    --spring.ai.deepseek.api-key=synthetic-loopback --spring.ai.deepseek.base-url=http://127.0.0.1:1
+    --management.health.elasticsearch.enabled=false)
+boot(){
+    local mod="$1" config="$2" envdb="$3" http="$4" rpc="$5"; shift 5
+    local args=()
+    local loader="${h2[0]}"
+    if [[ "$config" == agent && "$expiry_probe" == 1 ]]; then
+        local initializer="com.bkanent.agent.workflow.PackagedDraftExpiryClock"
+        local compiled="$w/expiry-class"
+        mkdir -p "$compiled" "$w/expiry-agent-lib"
+        (cd "$w/expiry-agent-lib"; "$jar_bin" xf "$root/agent-service/target/agent-service-1.0.0-SNAPSHOT.jar" BOOT-INF/lib BOOT-INF/classes)
+        "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$w/expiry-agent-lib/BOOT-INF/classes:$w/expiry-agent-lib/BOOT-INF/lib/*" \
+            -d "$compiled" "$p/fixtures/PackagedDraftExpiryClock.java"
+        "$jar_bin" cf "$w/isolated-expiry-clock.jar" -C "$compiled" .
+        printf 'SYSTEM\n' > "$w/draft-approval-clock"
+        loader+=",$w/isolated-expiry-clock.jar"
+        args+=("-Dbk.rehearsal.draft.clock.file=$w/draft-approval-clock" "-Dloader.main=$initializer")
+    fi
+    local defaults=(--spring.datasource.username=sa --spring.datasource.password=)
+    # MySQL 配置只由本次临时实例生成，不允许沿用 H2 凭据或现有部署配置。
+    if [[ -s "$w/$config-db.yaml" ]]; then defaults=(--spring.config.additional-location="file:$w/$config-db.yaml"); fi
+    while [[ "${1:-}" == -D* ]]; do args+=("$1"); shift; done
+    register_packaged_app "$config" "${java_local[@]}" "${args[@]}" "-Dloader.path=$loader" \
+      -cp "$root/$mod/target/$mod-1.0.0-SNAPSHOT.jar" org.springframework.boot.loader.launch.PropertiesLauncher \
+      "${base[@]}" "${defaults[@]}" --spring.config.location="file:$w/$config.yml" --spring.application.name="$mod" \
+      --server.port="$http" --dubbo.application.name="$mod" --dubbo.protocol.port="$rpc" --spring.datasource.url="$envdb" "$@"
+}
+viewing_month_customer_yaml=
+if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
+    # 仅在本轮隔离库配置 Customer 既有实看签入；Listing 沿用已有同一查询密钥信任。
+    viewing_month_customer_yaml="  listing-read:
+    key-id: inquiry-rehearsal
+    signing-secret: $(cat "$w/inquiry-shared")"
+fi
+cat > "$w/customer.yml" <<YML
+customer:
+$inquiry_day_customer_yaml
+$viewing_month_customer_yaml
+  listing-inquiry-verify:
+    key-id: inquiry-rehearsal
+    signing-secret: $(cat "$w/inquiry-shared")
+  identity:
+    lookup-key-base64: $(cat "$w/identity-hmac")
+  profile-verify:
+    trusted-callers:
+      listing-rehearsal:
+        caller-service: listing-master-service
+        secret: $(cat "$w/customer-shared")
+  authorization:
+    enabled: true
+    authority-public-keys:
+      auth-rehearsal: $(cat "$w/auth.pub")
+service:
+  identity:
+    key-id: customer-rehearsal
+    private-key-file: $w/customer.pem
+a2a:
+  auth:
+    response-key-id: auth-rehearsal
+    response-public-key: $(cat "$w/auth.pub")
+  memory:
+    key-id: customer-rehearsal
+    private-key-file: $w/customer.pem
+YML
+cat > "$w/listing.yml" <<YML
+$(cat "$w/listing-a2a.yaml")
+listing:
+$daily_listing_yaml
+$formal_appointment_day_listing_yaml
+$draft_day_listing_yaml
+$transfer_day_listing_yaml
+$correction_day_listing_yaml
+$single_submit_listing_yaml
+$dual_day_listing_yaml
+$single_resubmit_listing_yaml
+$dual_resubmit_listing_yaml
+$inbox_listing_yaml
+  signing-review:
+    approval-enabled: true
+    queue-company-ids: [50]
+  transfer-review:
+    completion-enabled: true
+    return-enabled: true
+    queue-company-ids: [50]
+  signing-collaboration:
+    enabled: true
+    auth-key-id: listing-signing-rehearsal
+    auth-private-key-file: $w/listing.pem
+  authorization:
+    enabled: true
+    authority-public-keys:
+      auth-rehearsal: $(cat "$w/auth.pub")
+  source:
+    provider: legacy-local
+    dataset-id: legacy-local
+  customer-verify:
+    key-id: listing-rehearsal
+    signing-secret: $(cat "$w/customer-shared")
+  application-review:
+    queue-company-ids: [50]
+  rag:
+    dispatcher-enabled: false
+    trusted-callers:
+      inquiry-rehearsal:
+        caller-service: customer-service
+        secret: $(cat "$w/inquiry-shared")
+      marketing-rehearsal:
+        caller-service: marketing-content-service
+        secret: $(cat "$w/marketing-shared")
+  comparison:
+    report:
+      storage-dir: $w/reports
+a2a:
+  auth:
+    response-key-id: auth-rehearsal
+    response-public-key: $(cat "$w/auth.pub")
+  memory:
+    key-id: listing-rehearsal
+    private-key-file: $w/listing.pem
+service:
+  identity:
+    key-id: listing-rehearsal
+    private-key-file: $w/listing.pem
+YML
+names(){
+    local name
+    for name in "$@"; do
+        [[ "$name" == com.bkanent.* ]] || name="com.bkanent.common.rpc.$name"
+        printf '%s\n' "-D$name=dubbo://[::1]:1/$name?check=false&lazy=true"
+    done
+}
+mapfile -t unused < <(names A2aBeaconRpcService AuthPermissionRpcService NotificationRpcService ListingMasterRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingComparisonReportVerifyRpcService ListingDirectActualViewingRpcService)
+case_appointment_rpcs=()
+inquiry_rpc=com.bkanent.common.rpc.ListingInquiryVerifyRpcService
+if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
+    unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor")
+    for service in ListingViewingAppointmentRpcService ListingTemporaryAppointmentRpcService; do
+        endpoint="com.bkanent.common.rpc.$service"
+        case_appointment_rpcs+=("-D$endpoint=dubbo://[::1]:$customerrpc/$endpoint?serialization=fastjson2ctor")
+    done
+    if [[ "$appointment_probe" == 1 ]]; then
+        printf 'isolated\n' > "$w/appointment-enabled"
+    fi
+else
+    if [[ "$inquiry_day_probe" == 1 ]]; then
+        auth_rpc=com.bkanent.common.authz.AuthAuthorizationRpcService
+        unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor"
+                 "-D$auth_rpc=dubbo://[::1]:$authrpc/$auth_rpc?serialization=fastjson2ctor")
+    elif [[ "$formal_appointment_day_probe" == 1 ]]; then
+        unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor")
+    else
+        unused+=("$(names ListingInquiryVerifyRpcService)")
+    fi
+fi
+if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
+    endpoint=com.bkanent.common.rpc.ListingActualViewingRpcService
+    unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
+    if [[ "$viewing_month_guard_probe" == 1 || "$own_viewing_month_probe" == 1 ]]; then
+        endpoint=com.bkanent.common.rpc.ListingDirectActualViewingRpcService
+        unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
+    fi
+fi
+boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}"
+beacon_override=()
+beacon_port=1
+if "$live_sale"; then beacon_port="$authrpc"; fi
+beacon_override=("-Dcom.bkanent.common.rpc.A2aBeaconRpcService=dubbo://[::1]:$beacon_port/com.bkanent.common.rpc.A2aBeaconRpcService?serialization=fastjson2ctor")
+mapfile -t unused < <(names RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService)
+if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
+    unused+=("${case_appointment_rpcs[@]}")
+elif [[ "$formal_appointment_day_probe" == 1 ]]; then
+    endpoint=com.bkanent.common.rpc.ListingViewingAppointmentRpcService
+    unused+=("-D$endpoint=dubbo://[::1]:$customerrpc/$endpoint?serialization=fastjson2ctor"
+             "$(names ListingTemporaryAppointmentRpcService)")
+else
+    mapfile -O "${#unused[@]}" -t unused < <(names ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService)
+fi
+if [[ "$appointment_inbox" == 1 ]]; then boot_appointment_inbox; fi
+name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
+boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" "${beacon_override[@]}" "${notice_rpc_args[@]}" \
+  "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor" \
+  "-Dcom.bkanent.common.rpc.ListingSigningIdentityRpcService=dubbo://[::1]:$customerrpc/com.bkanent.common.rpc.ListingSigningIdentityRpcService?serialization=fastjson2ctor" \
+  "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
+boot_packaged_gateway() {
+agent_audience_yaml=
+agent_route_yaml=
+if "$live_sale"; then
+    agent_audience_yaml='      agent-service: agent-service'
+    agent_route_yaml="            - id: agent-service
+              uri: http://127.0.0.1:$agentport
+              predicates: [Path=/agent/**]"
+fi
+gateway_auth_port="$authport"
+if "$native_auth" && [[ "${BK_SALE_MEASURE_AUTH_HEADERS:-0}" == 1 ]]; then
+    python3 "$p/packaged-auth-header-meter.py" "$authport" "$w/auth-meter-port" > "$logs/auth-header-size.log" 2>&1 & pids+=($!)
+    for attempt in $(seq 1 40); do [[ ! -s "$w/auth-meter-port" ]] || break; sleep .1; done
+    gateway_auth_port="$(cat "$w/auth-meter-port")"
+    [[ "$gateway_auth_port" =~ ^[0-9]{1,5}$ ]]
+fi
+cat > "$w/gw.yml" <<YML
+gateway:
+  authorization:
+    enabled: true
+    key-id: gateway-rehearsal
+    private-key-path: $w/gateway.pem
+    authority-public-keys:
+      auth-rehearsal: $(cat "$w/auth.pub")
+    route-audiences:
+      listing-master-service: listing-master-service
+      customer-service: customer-service
+      marketing-content-service: marketing-content-service
+$agent_audience_yaml
+$notification_gateway_audience
+      auth-service: auth-service
+  rate-limit:
+    enabled: false
+spring:
+  cloud:
+    gateway:
+      server:
+        webflux:
+          routes:
+            - id: listing-master-service
+              uri: http://127.0.0.1:$listingport
+              predicates: [Path=/listings/**]
+            - id: marketing-content-service
+              uri: http://127.0.0.1:$marketingport
+              predicates: [Path=/marketing/**]
+            - id: customer-service
+              uri: http://127.0.0.1:$customerport
+              predicates: [Path=/customers/**]
+$agent_route_yaml
+$notification_gateway_route
+            - id: auth-service
+              uri: http://127.0.0.1:$gateway_auth_port
+              predicates: [Path=/auth/**]
+dubbo:
+  reference:
+    com.bkanent.common.rpc.AuthPermissionRpcService:
+      url: "dubbo://[::1]:$authrpc/com.bkanent.common.rpc.AuthPermissionRpcService"
+    com.bkanent.common.authz.AuthAuthorizationRpcService:
+      url: "dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
+YML
+register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" \
+  -jar "$root/gateway/target/gateway-1.0.0-SNAPSHOT.jar" --server.address=127.0.0.1 --server.port="$gwport" --spring.config.location="file:$w/gw.yml" \
+  --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false --dubbo.application.name=gateway \
+  --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwrpc"
+}
+if [[ "$registration_day_probe" == 1 ]]; then
+    boot_packaged_gateway
+    if [[ "$inquiry_status_origin_probe" == 1 ]]; then
+        source "$p/packaged-inquiry-status-origin-runtime.sh"
+        verify_inquiry_status_origin
+    elif [[ "$viewing_month_probe" == 1 ]]; then
+        source "$p/packaged-viewing-month-runtime.sh"
+        verify_viewing_month
+    elif [[ "$relist_owner_probe" == 1 ]]; then
+        source "$p/packaged-relist-owner-revision-runtime.sh"
+        verify_relist_owner_revision
+    elif [[ "$formal_appointment_day_probe" == 1 ]]; then
+        source "$p/packaged-formal-appointment-day-store-runtime.sh"
+        verify_formal_appointment_day_store
+    elif [[ "$inquiry_day_probe" == 1 ]]; then
+        source "$p/packaged-customer-inquiry-day-store-runtime.sh"
+        verify_customer_inquiry_day_store
+    elif [[ "$single_resubmit_day_probe" == 1 ]]; then
+        source "$p/packaged-single-signing-resubmission-day-store-runtime.sh"
+        verify_single_signing_resubmission_day_store
+    elif [[ "$dual_resubmit_day_probe" == 1 ]]; then
+        source "$p/packaged-collaboration-resubmission-day-store-runtime.sh"
+        verify_collaboration_resubmission_day_store
+    elif [[ "$dual_registration_day_probe" == 1 ]]; then
+        source "$p/packaged-collaboration-registration-day-store-runtime.sh"
+        verify_collaboration_registration_day_store
+    elif [[ "$single_signing_submit_day_probe" == 1 ]]; then
+        source "$p/packaged-single-signing-submission-day-store-runtime.sh"
+        verify_single_signing_submission_day_store
+    elif [[ "$transfer_correction_day_probe" == 1 ]]; then
+        source "$p/packaged-transfer-correction-day-store-runtime.sh"
+        verify_transfer_correction_day_store
+    elif [[ "$transfer_first_day_probe" == 1 ]]; then
+        source "$p/packaged-transfer-first-day-store-runtime.sh"
+        verify_transfer_first_day_store
+    elif [[ "$signing_draft_day_probe" == 1 ]]; then
+        source "$p/packaged-signing-draft-day-store-runtime.sh"
+        verify_signing_draft_day_store
+    else
+        source "$p/packaged-registration-day-store-runtime.sh"
+        verify_registration_day_store
+    fi
+    exit 0
+fi
+if [[ "$appointment_inbox" == 1 ]]; then
+    boot_packaged_gateway
+    verify_appointment_inbox
+    exit 0
+fi
+if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then
+    # 先在四服务链完成唯一合成房源登记，再启动营销、记忆、Agent 和独占 Broker。
+    boot_packaged_gateway
+    [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_listing.listing_info')" == 0 ]]
+    python3 "$p/packaged_frontend_listing_registration.py" "$gwport" "$listingport" "$w/pass" "$w/frontend-registered.json" \
+        | tee "$logs/frontend-registration.log"
+    [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_listing.listing_info')" == 1 ]]
+fi
+
+image_props=()
+image_java=()
+if [[ "$mode" != --source-only ]]; then
+    font="$(realpath "${BK_REHEARSAL_CJK_FONT:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}")"
+    [[ -r "$font" && "$font" =~ ^/[A-Za-z0-9/_.-]+$ ]]
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/image.key" -out "$w/image.pem" -days 1 \
+      -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 > "$logs/image-cert.log" 2>&1
+    keytool_bin="${JAVA_HOME:+$JAVA_HOME/bin/}keytool"
+    "$keytool_bin" -importcert -storetype PKCS12 -keystore "$w/fixture-trust.p12" -storepass changeit \
+      -alias fixture-loopback -noprompt -file "$w/image.pem" >> "$logs/image-cert.log" 2>&1
+    python3 "$p/packaged-converted-case-fixture.py" serve "$w" > "$logs/image-http.log" 2>&1 & pids+=($!)
+    for attempt in $(seq 1 40); do [[ ! -s "$w/image-port" ]] || break; sleep .1; done
+    image_port="$(cat "$w/image-port")"
+    image_java=("-Djavax.net.ssl.trustStore=$w/fixture-trust.p12" "-Djavax.net.ssl.trustStorePassword=changeit" "-Djava.awt.headless=true")
+    image_props=( "--marketing.reviewed-images.endpoint=https://127.0.0.1:$image_port"
+                  --marketing.reviewed-images.bucket=case-fixtures
+                  "--marketing.reviewed-images.access-key=$(openssl rand -hex 12)"
+                  "--marketing.reviewed-images.secret-key=$(openssl rand -hex 32)"
+                  "--marketing.reviewed-images.font-file=$font" )
+fi
+if ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
+    # 仅显式模式连接本轮新建的回环 Broker；默认用权模式无队列写入。
+    source "$p/marketing-case-loopback-broker.sh"
+    start_case_loopback_broker
+    case_mq=true
+    if [[ "$same_house_mq_probe" == 1 ]]; then
+        # 只把本轮的回环 Broker 只读探针交给业务链，用于对账后才进入下一次确认。
+        { printf 'exec '; printf '%q ' "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic"; printf '"$@"\n'; } \
+            > "$w/same-house-broker-check"
+    fi
+fi
+cat > "$w/marketing.yml" <<YML
+$(cat "$w/marketing-a2a.yaml")
+marketing:
+  listing-read:
+    key-id: marketing-rehearsal
+    signing-secret: $(cat "$w/marketing-shared")
+  authorization:
+    enabled: true
+    audience: marketing-content-service
+    authority-public-keys:
+      auth-rehearsal: $(cat "$w/auth.pub")
+  campaign:
+    dispatch-enabled: false
+    publication-mq:
+      enabled: $case_mq
+      namesrv-address: "$namesrv"
+      topic: "$topic"
+      producer-group: "$topic"
+    xiaohongshu:
+      login:
+        enabled: false
+      delivery:
+        enabled: false
+  publication-loss:
+    worker-enabled: false
+    notices-enabled: false
+a2a:
+  memory:
+    key-id: marketing-rehearsal
+    private-key-file: $w/gateway.pem
+YML
+mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
+name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
+boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" \
+  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}"
+if "$live_sale"; then boot_live_sale_agent_and_memory; fi
+if [[ -z "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then boot_packaged_gateway; fi
+
+case_args=()
+[[ "$mode" == --source-only ]] || case_args=("$w/image-ref" "$w/case-result.json" "$mode")
+if "$live_sale"; then case_args+=("$agentport" "$w/save-result.json"); fi
+if "$native_customer"; then case_args+=("$w/customer-result.json"); fi
+if "$native_auth"; then case_args+=("$w/auth-result.json" "$authport"); fi
+python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" "${case_args[@]}" | tee "$logs/result.log"
+
+if [[ "$expiry_probe" == 1 ]]; then
+    grep -Fx 'PACKAGED_DRAFT_EXPIRY_COORDINATOR_CLOCK_ACTIVE' "$logs/agent.log"
+    grep -Fx 'PACKAGED_DRAFT_EXACT_EXPIRY_GATEWAY_CONTROL_UNCHANGED_OK' "$logs/result.log"
+    stop_packaged_apps
+    restart_sale_mysql >> "$logs/result.log"
+    # 只读核实两条原待办及准确期限都保留，旧操作没有落任何新的审核决定。
+    expiry_ledger="$(sale_mysql_root <<'SQL'
+START TRANSACTION READ ONLY;
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_workflow
+  WHERE run_id IN ('packaged-original-sale','packaged-approval-expiry-control') AND approval_id IS NOT NULL AND approval_expires_ms IS NOT NULL;
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command WHERE request_id='expired-decision';
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_audit WHERE event_kind='HUMAN_DECISION';
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval;
+SELECT COUNT(*) FROM bk_marketing.marketing_publication_delivery_attempt;
+COMMIT;
+SQL
+)"
+    [[ "$expiry_ledger" == $'2\n0\n0\n0\n0' ]]
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/expiry-cold-empty.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/expiry-cold-empty.log"
+    printf 'PACKAGED_DRAFT_EXACT_EXPIRY_TWO_ORIGINAL_ITEMS_ZERO_DECISIONS_COLD_OK\n' | tee -a "$logs/result.log"
+    exit 0
+fi
+if [[ "$draft_resubmit_probe" == 1 ]]; then
+    grep -Fx 'PACKAGED_MANUAL_DRAFT_RETURN_RESUBMIT_CURRENT_ONLY_OK' "$logs/result.log"
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/draft-resubmit-empty.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/draft-resubmit-empty.log"
+    stop_packaged_apps
+    restart_sale_mysql >> "$logs/result.log"
+    if [[ "$image_resubmit_probe" == 1 ]]; then
+        grep -Fx 'PACKAGED_MANUAL_IMAGE_DRAFT_RETURN_AND_REPLACE_API_OK' "$logs/result.log"
+        "${java_env[@]}" BK_SALE_AGENT_MYSQL_READ_PW="$agent_read_pw" BK_SALE_MYSQL_READ_PW="$marketing_read_pw" \
+            "$java_bin" -cp "$cp" "$p/PackagedImageResubmitLedger.java" "$w/image-resubmit-proof.json" "$agentdb" "$marketingdb" \
+            | tee -a "$logs/result.log"
+        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/image-resubmit-cold-empty.log" 2>&1
+        grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/image-resubmit-cold-empty.log"
+        exit 0
+    fi
+    # 两域账本同时确认旧决定与新批准分属两次送审，历史请求不写第三份决定。
+    resubmit_ledger="$(sale_mysql_root <<'SQL'
+START TRANSACTION READ ONLY;
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command
+  WHERE run_id='packaged-original-sale' AND request_id='resubmit-original-return'
+    AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.failure.code'))='DRAFT_RETURNED'
+    AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.draft.ref.revision'))='1';
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command
+  WHERE run_id='packaged-original-sale' AND request_id='resubmit-current-approve'
+    AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.status'))='APPROVED'
+    AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.draft.ref.revision'))='2';
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_audit a
+  JOIN bk_marketing.marketing_workflow_draft_task t ON t.task_id=a.task_id
+  WHERE t.run_id='packaged-original-sale' AND a.event_kind='HUMAN_DECISION';
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval p
+  JOIN bk_marketing.marketing_workflow_draft_task t ON t.task_id=p.task_id
+  WHERE t.run_id='packaged-original-sale' AND p.revision_no=2 AND p.owner_user_id=103;
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval;
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_revision;
+SELECT COUNT(*) FROM bk_marketing.marketing_publication_delivery_attempt;
+COMMIT;
+SQL
+)"
+    [[ "$resubmit_ledger" == $'1\n1\n2\n1\n1\n2\n0' ]]
+    printf 'PACKAGED_MANUAL_DRAFT_TWO_REVISIONS_TWO_DECISIONS_MYSQL_COLD_OK\n' | tee -a "$logs/result.log"
+    exit 0
+fi
+if [[ "$approval_recovery_probe" == 1 ]]; then
+    grep -Fx 'PACKAGED_DRAFT_APPROVAL_RECOVERED_AND_REVOKED_AT_GATEWAY_OK' "$logs/result.log"
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/approval-recovery-empty.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/approval-recovery-empty.log"
+    stop_packaged_apps
+    restart_sale_mysql >> "$logs/result.log"
+    approval_ledger="$(sale_mysql_root <<'SQL'
+START TRANSACTION READ ONLY;
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command
+  WHERE run_id='packaged-original-sale' AND request_id='pilot-approval-decision'
+    AND required_operation='marketing.draft.review.own' AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.status'))='APPROVED';
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command
+  WHERE run_id='packaged-approval-revoke-control' AND required_operation='marketing.draft.review.own';
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_workflow
+  WHERE run_id='packaged-approval-revoke-control' AND approval_id IS NOT NULL;
+SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval WHERE owner_user_id=103;
+SELECT COUNT(*) FROM bk_marketing.marketing_publication_delivery_attempt;
+COMMIT;
+SQL
+)"
+    [[ "$approval_ledger" == $'1\n0\n1\n1\n0' ]]
+    printf 'PACKAGED_DRAFT_APPROVAL_ONE_DECISION_AND_PENDING_MYSQL_COLD_OK\n' | tee -a "$logs/result.log"
+    exit 0
+fi
+if [[ "$onsale_mq_probe" == 1 ]]; then
+    # PREPARE 后必须还是空 Broker；缺这次检查就不送 PUBLISH。
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/onsale-before.log" 2>&1
+    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/onsale-before.log"
+    python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" \
+        "${case_args[@]}" --confirm-onsale | tee -a "$logs/result.log"
+    if [[ "$onsale_revoke_probe" == 1 ]]; then
+        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/onsale-after-revoke.log" 2>&1
+        grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/onsale-after-revoke.log"
+        # 失败命令有工作流回执，但从未进入投递台账。只读独立核对本次固定合成范围。
+        revoke_check="$(sale_mysql_root bk_marketing <<'SQL'
+START TRANSACTION READ ONLY;
+SELECT COUNT(*) FROM marketing_publication_delivery_attempt;
+SELECT COUNT(*) FROM marketing_publication_right WHERE evidence_ref='isolated-onsale-image-right'
+  AND purpose='SALES_PROMOTION' AND approved_by=108 AND revoked_by=108 AND revoked_at IS NOT NULL;
+SELECT COUNT(*) FROM marketing_publication_workflow w
+  JOIN marketing_publication_workflow_receipt r ON w.task_id=r.task_id
+  WHERE w.run_id='packaged-direct-onsale' AND w.stage='DONE'
+    AND JSON_UNQUOTE(JSON_EXTRACT(r.result_json,'$.status'))='FAILED'
+    AND JSON_UNQUOTE(JSON_EXTRACT(r.result_json,'$.payload.code'))='PERMISSION_DENIED';
+COMMIT;
+SQL
+)"
+        [[ "$revoke_check" == $'0\n1\n1' ]]
+        printf 'PACKAGED_ONSALE_REVOKED_RIGHT_NO_DELIVERY_ATTEMPT_OK\n'
+        exit 0
+    fi
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --onsale "$w/onsale-receipt.json" > "$logs/onsale-readback.log" 2>&1
+    grep -Fx 'PACKAGED_ONSALE_MQ_ONLY_ONE_MATCHED_MESSAGE_OK' "$logs/onsale-readback.log"
+    exit 0
+fi
+
+if [[ "$shared_draft" == 1 ]]; then
+    python3 "$p/packaged-shared-draft-upgrade.py" "$gwport" "$w/pass" "$w/shared-draft.json" | tee -a "$logs/result.log"
+fi
+
+if "$rollback_api"; then
+    run_sale_readonly_rollback > >(tee -a "$logs/result.log")
+fi
+
+if [[ "$same_house_mq_probe" == 1 ]]; then
+    # 冷启前先独立保存两条真实消息，准备复核冷启前后两条完整字节。
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --same-house \
+        "$w/onsale-receipt.json" "$w/case-result.json" > "$logs/mq-before-cold.log" 2>&1
+    grep -Fx 'PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK' "$logs/mq-before-cold.log"
+fi
+
+# 停止实际应用后独立重开临时库，读取原房源和同一笔签约、过户凭据。
+stop_packaged_apps
+ledger_java=("${java_local[@]}")
+if "$native_marketing"; then
+    restart_sale_mysql >> "$logs/result.log"
+    ledger_java=( "${java_env[@]}" BK_SALE_MYSQL_READ_PW="$marketing_read_pw"
+        BK_SALE_LISTING_MYSQL_READ_PW="${listing_read_pw:-}" BK_SALE_CUSTOMER_MYSQL_READ_PW="${customer_read_pw:-}"
+        BK_SALE_AUTH_MYSQL_READ_PW="${auth_read_pw:-}"
+        BK_SALE_AGENT_MYSQL_READ_PW="${agent_read_pw:-}" BK_SALE_MEMORY_MYSQL_READ_PW="${memory_read_pw:-}" "$java_bin" )
+fi
+if "$cold_api"; then
+    # 不保留任何业务 JVM 或 Redis 缓存；Broker 和回环传输夹具保持原实例，仅查原回执。
+    kill "$redis_pid"
+    wait "$redis_pid" || true
+    redis_pid=
+    [[ ! -e "$w/dump.rdb" && ! -e "$w/appendonlydir" ]]
+    start_sale_redis cold
+    app_stage=-cold
+    for name in "${app_names[@]}"; do launch_packaged_app "$name"; done
+    printf 'PACKAGED_COLD_RESTARTED_APPS %s\n' "${#app_names[@]}" | tee -a "$logs/result.log"
+    python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" \
+        "${case_args[@]}" "$memoryport" "$redisport" --replay-cold | tee -a "$logs/result.log"
+    if [[ "$same_house_mq_probe" == 1 && -n "${BK_SAME_HOUSE_BROWSER_PROBE:-}" ]]; then
+        # 两条真实物理消息先对账，浏览器才只读在售原回执；最终仍独立再读 Broker。
+        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --same-house \
+            "$w/onsale-receipt.json" "$w/case-result.json" > "$logs/mq-before-browser.log" 2>&1
+        grep -Fx 'PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK' "$logs/mq-before-browser.log"
+        "${NODE_BIN:-node}" "$BK_SAME_HOUSE_BROWSER_PROBE" "$gwport" "$w/pass" "$w/onsale-receipt.json" \
+            "$logs/mq-before-browser.log" "$w/case-result.json" | tee -a "$logs/result.log"
+    fi
+    stop_packaged_apps
+fi
+if "$live_sale"; then
+    sale_ledger_args=()
+    if [[ "$same_house_mq_probe" == 1 ]]; then sale_ledger_args=("$w/onsale-receipt.json"); fi
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedSavedSaleLedger.java" "$w/save-result.json" "$marketingdb" "$agentdb" "$memorydb" \
+        "${sale_ledger_args[@]}" | tee -a "$logs/result.log"
+fi
+if "$native_auth"; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedNativeAuthLedger.java" "$db" "$w/auth-result.json" | tee -a "$logs/result.log"
+fi
+if "$native_customer"; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedCustomerIdentityLedger.java" "$customerdb" "$listingdb" "$w/customer-result.json" | tee -a "$logs/result.log"
+fi
+restore_write_evidence=()
+if [[ "$restore_write_probe" == 1 ]]; then restore_write_evidence=("$w/restore-write.json"); fi
+"${ledger_java[@]}" -cp "$cp" "$p/PackagedListingSourceLedger.java" "$listingdb" "$logs/result.log" "$marketingdb" \
+    "${restore_write_evidence[@]}" | tee -a "$logs/result.log"
+if [[ "$shared_draft" == 1 ]]; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedSharedDraftUpgradeLedger.java" "$marketingdb" "$w/shared-draft.json" | tee -a "$logs/result.log"
+fi
+if [[ "$appointment_probe" == 1 ]]; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedCaseAppointmentLedger.java" "$listingdb" "$customerdb" "$w/appointment-result.json" | tee -a "$logs/result.log"
+fi
+if [[ "$case_selection" == 1 ]]; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedCaseAppointmentLedger.java" "$listingdb" "$customerdb" "$w/selection-result.json" | tee -a "$logs/result.log"
+fi
+case_read_evidence="$w/case-result.json"
+if [[ "$restore_mq_probe" == 1 ]]; then case_read_evidence="$w/restored-mq.json"; fi
+if [[ "$mode" != --source-only ]]; then
+    "${ledger_java[@]}" -cp "$cp" "$p/PackagedConvertedCaseRightsLedger.java" "$marketingdb" "$case_read_evidence" \
+        "${restore_write_evidence[@]}" | tee -a "$logs/result.log"
+fi
+if [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
+    mq_read_args=("$case_read_evidence")
+    if [[ "$same_house_mq_probe" == 1 ]]; then
+        mq_read_args=(--same-house "$w/onsale-receipt.json" "$case_read_evidence")
+    fi
+    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" "${mq_read_args[@]}" > "$logs/mq-readback.log" 2>&1
+    if [[ "$same_house_mq_probe" == 1 ]]; then
+        grep -Fx 'PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK' "$logs/mq-readback.log"
+        # max 从 1 变 2 属正常；第一条的原键、位点、回执和实际字节仍须逐项相等。
+        diff -u <(sed -n '/^MQ_COLD_SNAPSHOT /s/ max=1 / max=2 /p' "$w/onsale-before-case.log") \
+            <(grep '^MQ_COLD_SNAPSHOT .* offset=0 ' "$logs/mq-readback.log")
+        printf 'PACKAGED_SAME_HOUSE_ORIGINAL_SALE_BYTES_UNCHANGED_OK\n'
+        diff -u <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-before-cold.log") <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-readback.log")
+        printf 'PACKAGED_SAME_HOUSE_BOTH_BROKER_SNAPSHOTS_UNCHANGED_OK\n'
+    fi
+    grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
+    if [[ "$case_double_image" == 1 ]]; then
+        grep -Fx 'PACKAGED_CASE_GROUP_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
+    fi
+    if [[ "$case_group_pending" == 1 ]]; then
+        grep -Fx 'PACKAGED_SUPERVISOR_GROUP_PENDING_EXPLICIT_SUBMIT_AND_CLOSE_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_SUPERVISOR_GROUP_PENDING_HISTORICAL_SUPPRESSED_OK' "$logs/result.log"
+    fi
+    if [[ "$case_group_submit" == 1 ]]; then
+        grep -Fx 'PACKAGED_SUPERVISOR_EXPLICIT_GROUP_SUBMIT_SAME_LEDGER_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_SUPERVISOR_EXPLICIT_GROUP_SUBMIT_HISTORY_ONLY_OK' "$logs/result.log"
+    fi
+    if [[ "$case_group_decide" == 1 ]]; then
+        grep -Fx 'PACKAGED_SUPERVISOR_GROUP_CONFIRMATION_SAME_LEDGER_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_SUPERVISOR_GROUP_RETURN_SAME_LEDGER_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_SUPERVISOR_GROUP_DECISION_HISTORY_ONLY_OK' "$logs/result.log"
+    fi
+    if [[ "$case_group_queue_loss" == 1 ]]; then
+        grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_EXACT_IMAGE_LOSS_ONLY_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_LOSS_PRESERVES_ORIGINAL_RECEIPT_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_LOSS_NATIVE_LEDGER_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_PAGED_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_CASE_GROUP_QUEUE_LOSS_TWO_DRAFTS_NATIVE_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_CASE_GROUP_LOSS_SECOND_MQ_READBACK_OK' "$logs/mq-readback.log"
+    fi
+    if [[ "$case_private_import" == 1 ]]; then
+        grep -Fx 'PACKAGED_PRIVATE_IMAGE_IMPORT_AUTH_SCOPE_NO_PROVENANCE_OK' "$logs/result.log"
+        grep -Fx 'PACKAGED_PRIVATE_IMAGE_IMPORT_NATIVE_LEDGER_OK' "$logs/result.log"
+    fi
+    case "$case_group_replacement" in
+        1) grep -Fxq 'PACKAGED_CASE_GROUP_REPLACED_BEFORE_FIRST_SEND_ACK' "$logs/result.log" ;;
+        2) grep -Fxq 'PACKAGED_CASE_GROUP_REPLACED_AFTER_FIRST_SEND_BLOCKED' "$logs/result.log" ;;
+    esac
+    if [[ "$case_group_replacement" != 0 ]]; then
+        grep -Fxq 'PACKAGED_CASE_GROUP_REPLACEMENT_NATIVE_LEDGER_OK' "$logs/result.log"
+    fi
+fi
