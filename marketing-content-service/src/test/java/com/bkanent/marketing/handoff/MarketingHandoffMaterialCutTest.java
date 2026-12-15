@@ -3401,14 +3401,15 @@ class MarketingHandoffMaterialCutTest {
 
     @Test
     void supplementalReceiptReadIgnoresWrongItemVersionAndOtherRecipient() throws Exception {
-        var clock=Clock.systemUTC();
-        var now=clock.instant();
-        var evidence=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        var captureClock=Clock.systemUTC();
+        var now=captureClock.instant();
+        var evidence=new MarketingHandoffEvidenceLedger(jdbc,captureClock);
         evidence.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"supplement-read-assign",now.minusSeconds(4),now.plusSeconds(120));
         evidence.recordCanonical(DUTY,0,ON_DUTY,ADMIN,"supplement-read-duty",now.minusSeconds(4),now.plusSeconds(120));
-        var journal=new MarketingHandoffJointArchive(jdbc,clock);
+        var journal=new MarketingHandoffJointArchive(jdbc,captureClock);
         MarketingHandoffJointArchive.Ref ref;
         try (var scope=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { ref=journal.capture(OWNER).ref(); }
+        var clock=Clock.fixed(Instant.now(),java.time.ZoneOffset.UTC);
         var k=KeyPairGenerator.getInstance("Ed25519");
         var market=k.generateKeyPair();
         var auth=k.generateKeyPair();
@@ -3454,9 +3455,36 @@ class MarketingHandoffMaterialCutTest {
                         item.opaqueRef(),item.versionDigest(),"c",customer.getPrivate());
             };
             int prior=calls.get();
-            var review=inventory.reviewCustomerSupplementReceipt(OWNER,ref,dept,ticket,selected,item,"a",auth.getPublic(),"c",customer.getPublic(),live,freshSource);
-            assertThat(review.coverage()).isEqualTo("PARTIAL");
-            assertThat(review.receiptState()).isEqualTo("NOT_RECEIVED");
+            var listing=k.generateKeyPair();
+            var listingPermit=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveReadPermit(dept,frozen,
+                    UUID.randomUUID(),1,6,at,at+5,"a",auth.getPrivate());
+            var five=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveProof(listingPermit,"a".repeat(64),"l",listing.getPrivate());
+            var lp=inventory.selectPendingSigningEvidence(OWNER,ref,dept,listingPermit,five,
+                    new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection(
+                            "fixture-pending",991,"fixture-hold",1,5,"b".repeat(64),"2026-12-15","a".repeat(64)),
+                    "a",auth.getPublic(),"l",listing.getPublic());
+            var pendingOriginal=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingPendingSigningItemProof(lp,
+                    "e".repeat(64),lp.selection().versionDigest(),"l",listing.getPrivate());
+            var listingInput=new MarketingHandoffRecoveryInventory.ListingBoardInput(listingPermit,five,lp,pendingOriginal,
+                    "l",listing.getPublic(),request->com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingPendingSigningItemProof(
+                            request,pendingOriginal.opaqueRef(),pendingOriginal.versionDigest(),"l",listing.getPrivate()),
+                    (challenge,mark)->{
+                        var tick=clock.instant();
+                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyListingFiveLiveMarketing(
+                                listingPermit,challenge,mark,tick,"m",market.getPublic());
+                        return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestListingFiveAuthCurrent(
+                                listingPermit,challenge,tick,"a",auth.getPrivate());
+                    });
+            var customerInput=new MarketingHandoffRecoveryInventory.CustomerBoardInput(ticket,selected,item,"c",customer.getPublic(),freshSource,live);
+            var base=inventory.inspectReadableCaseSources(OWNER,ref,dept);
+            var board=inventory.inspectCaseSourceSupplements(OWNER,ref,dept,"a",auth.getPublic(),listingInput,customerInput);
+            assertThat(board.sources()).containsAll(base.sources());
+            assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            assertThat(materialSource(board,"LISTING_PENDING_SIGNING").missingRefs()).containsExactly(pendingOriginal.opaqueRef());
+            var result=materialSource(board,"CUSTOMER_OPEN_INQUIRY");
+            assertThat(result.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+            assertThat(result.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(item.opaqueRef(),item.versionDigest(),false));
+            assertThat(result.missingRefs()).containsExactly(item.opaqueRef());
             assertThat(calls).hasValue(prior+2);
             assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewCustomerSupplementReceipt(
                     OWNER,ref,dept,ticket,selected,item,"a",auth.getPublic(),"c",customer.getPublic(),(fresh,mark)->{
@@ -3811,15 +3839,18 @@ class MarketingHandoffMaterialCutTest {
                                         com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemProof.class);
                             } catch (Exception failed) { throw new IllegalStateException(failed); }
                         };
-                        var review=source.reviewCustomerSupplementReceipt(1,exact,proof,permit,exactItem,picked,"scope",auth,
-                                "fixture-customer-case",customer,actualLive,refresh);
-                        assertThat(review.coverage()).isEqualTo("PARTIAL");
-                        assertThat(review.receiptState()).isEqualTo("RECEIVED");
-                        assertThat(review.version()).isEqualTo(view.version());
-                        assertThat(review.item()).isEqualTo(view.items().get(0));
-                        var bodyFields=new java.util.HashSet<String>();
-                        json.valueToTree(review).fieldNames().forEachRemaining(bodyFields::add);
-                        assertThat(bodyFields).containsExactlyInAnyOrder("coverage","version","item","receiptState");
+                        var board=source.inspectCaseSourceSupplements(1,exact,proof,"scope",auth,null,
+                                new MarketingHandoffRecoveryInventory.CustomerBoardInput(permit,exactItem,picked,
+                                        "fixture-customer-case",customer,refresh,actualLive));
+                        var customerRow=materialSource(board,"CUSTOMER_OPEN_INQUIRY");
+                        assertThat(customerRow.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+                        assertThat(customerRow.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(
+                                view.items().get(0).opaqueRef(),view.items().get(0).versionDigest(),true));
+                        assertThat(customerRow.missingRefs()).isEmpty();
+                        assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                        assertThat(materialSource(board,"CUSTOMER_OPEN_WORK").items()).isEmpty();
+                        assertThat(materialSource(board,"LISTING_OPEN_WORK").items()).isEmpty();
+                        System.out.println("HANDOFF_CUSTOMER_OPEN_INQUIRY_CASE_BOARD_REAL_RECEIPT_PARTIAL_OK");
                         assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.reviewCustomerSupplementReceipt(
                                 1,exact,proof,permit,exactItem,picked,"scope",auth,"fixture-customer-case",isolated.getPublic(),actualLive,refresh));
                         approve.set(false);

@@ -507,21 +507,51 @@ final class MarketingHandoffRecoveryInventory {
             HandoffFinalizeCaseEvidence.ListingFiveProof five,HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest selected,
             HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof original,String authId,PublicKey auth,
             String listingId,PublicKey listing,ListingPendingItemReader source,SupplementalGrantCheck live) {
+        return inspectCaseSourceSupplements(outgoing,ref,department,authId,auth,
+                new ListingBoardInput(permit,five,selected,original,listingId,listing,source,live),null);
+    }
+
+    MarketingHandoffReceiptAudit.SourceBoard inspectCaseSourceSupplements(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
+            ListingBoardInput listing,CustomerBoardInput customer) {
         var initial=inspectReadableCaseSources(outgoing,ref,department);
-        var listingItem=reviewListingPendingSupplementReceipt(outgoing,ref,department,permit,five,selected,original,
-                authId,auth,listingId,listing,source,live);
+        // 两域只各自使用明确用途的现行短票和原签名，不能传任意已复核对象或互借回执。
+        var listingItem=listing==null?null:reviewListingPendingSupplementReceipt(outgoing,ref,department,
+                listing.permit(),listing.five(),listing.selected(),listing.original(),authId,auth,
+                listing.sourceKeyId(),listing.sourceKey(),listing.source(),listing.live());
+        var customerItem=customer==null?null:reviewCustomerSupplementReceipt(outgoing,ref,department,
+                customer.permit(),customer.selected(),customer.original(),authId,auth,customer.sourceKeyId(),
+                customer.sourceKey(),customer.live(),customer.source());
         var current=inspectReadableCaseSources(outgoing,ref,department);
         if (!initial.equals(current)) throw conflict();
-        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
-        // 只并入同案现行一项和其精确 2450 原回执；双域活核不是共享数据库截点或全量证明。
-        var item=new MarketingHandoffReceiptAudit.SourceItem(listingItem.item().opaqueRef(),listingItem.item().versionDigest(),
-                "RECEIVED".equals(listingItem.receiptState()));
+        var now=clock.instant();
         var sources=new ArrayList<>(current.sources());
-        sources.add(new MarketingHandoffReceiptAudit.SourceItems("LISTING_PENDING_SIGNING",
-                MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,List.of(item),
-                item.received()?List.of():List.of(item.opaqueRef())));
+        if (listingItem!=null) {
+            HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,listing.permit(),authId,auth,now);
+            sources.add(supplementBoardRow(listingItem,"LISTING_PENDING_SIGNING"));
+        }
+        if (customerItem!=null) {
+            HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,customer.permit(),authId,auth,now);
+            sources.add(supplementBoardRow(customerItem,"CUSTOMER_OPEN_INQUIRY"));
+        }
+        // 仅给这两条精确项和各自缺签；不是共享数据库截点或全量证明，保留原清单和其它阻断。
         return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(sources));
     }
+
+    private static MarketingHandoffReceiptAudit.SourceItems supplementBoardRow(SupplementalReceiptReview verified,String source) {
+        var item=new MarketingHandoffReceiptAudit.SourceItem(verified.item().opaqueRef(),verified.item().versionDigest(),
+                "RECEIVED".equals(verified.receiptState()));
+        return new MarketingHandoffReceiptAudit.SourceItems(source,MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,
+                List.of(item),item.received()?List.of():List.of(item.opaqueRef()));
+    }
+
+    record ListingBoardInput(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingFiveProof five,
+            HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest selected,
+            HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof original,String sourceKeyId,PublicKey sourceKey,
+            ListingPendingItemReader source,SupplementalGrantCheck live) { }
+    record CustomerBoardInput(HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest selected,HandoffFinalizeCaseEvidence.CustomerInquiryItemProof original,
+            String sourceKeyId,PublicKey sourceKey,SupplementalItemReader source,SupplementalGrantCheck live) { }
 
     /** 仅分列同一案的各域有限证据，不合成共同截点、可签清单或办结。 */
     CaseDomainDiagnostic diagnoseCaseDomains(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
