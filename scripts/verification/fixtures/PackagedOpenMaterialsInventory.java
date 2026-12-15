@@ -1,0 +1,88 @@
+package com.bkanent.listing.source;
+
+import com.bkanent.common.authz.*;
+import java.security.KeyPairGenerator;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.jdbc.datasource.DataSourceUtils;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+/** 同一真实 MySQL 盘点三类合成原账；只读账号无写权限。 */
+public final class PackagedOpenMaterialsInventory {
+    public static void main(String[] args) throws Exception {
+        var ds = new DriverManagerDataSource("jdbc:mysql://127.0.0.1:" + args[0]
+                + "/bk_listing?allowPublicKeyRetrieval=true&useSSL=false", "open_inventory_reader",
+                System.getenv("BK_OPEN_INVENTORY_DB_PASSWORD"));
+        var observed = new ArrayList<java.sql.Connection>();
+        var jdbc = new JdbcTemplate(ds) {
+            @Override public <T> List<T> query(String sql, RowMapper<T> mapper, Object... params) {
+                require(TransactionSynchronizationManager.isActualTransactionActive(), "没有事务");
+                require(TransactionSynchronizationManager.isCurrentTransactionReadOnly(), "非只读");
+                require(Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),
+                        java.sql.Connection.TRANSACTION_SERIALIZABLE), "非串行化截点");
+                var connection = DataSourceUtils.getConnection(ds);
+                observed.add(connection);
+                try { return super.query(sql, mapper, params); }
+                finally { DataSourceUtils.releaseConnection(connection, ds); }
+            }
+        };
+        var source = new ListingHandoffOpenMaterialsInventory(jdbc);
+        var stage = args[1];
+        try (var signed = signedScope(123, 881, 1881, true)) {
+            var result = source.inspectCurrentBroker();
+            if ("BLOCKED".equals(stage)) {
+                require(result.blocked() && result.drafts().isEmpty() && result.returnedSignings().isEmpty()
+                        && result.returnedTransfers().isEmpty(), "错误盘点泄露部分");
+            } else {
+                require(!result.blocked() && result.drafts().size() == 1 && result.returnedSignings().size() == 1
+                        && result.returnedTransfers().size() == 1, "三类没有同时命中");
+                require("draft-open".equals(result.drafts().get(0).draftId()), "正式登记重复算草稿");
+                require("sign-return".equals(result.returnedSignings().get(0).returnId()), "不是签约退回");
+                require("transfer-return".equals(result.returnedTransfers().get(0).returnId()), "不是过户退回");
+                require(observed.size() == 3 && observed.stream().allMatch(c -> c == observed.get(0)), "并非同一数据库截点");
+            }
+        }
+        try (var signed = signedScope(123, 881, 1882, true)) {
+            var outside = source.inspectCurrentBroker();
+            require(outside.blocked() && outside.drafts().isEmpty() && outside.returnedSignings().isEmpty()
+                    && outside.returnedTransfers().isEmpty(), "门店错配暴露");
+        }
+        try (var signed = signedScope(123, 881, 1881, false)) {
+            try { source.inspectCurrentBroker(); throw new AssertionError("无权限读"); }
+            catch (AuthzException denied) { require(denied.code() == AuthzErrorCode.PERMISSION_DENIED, "拒绝原因不符"); }
+        }
+        System.out.println("HANDOFF_LISTING_THREE_KINDS_ONE_READONLY_CUT_" + stage + "_OK");
+    }
+
+    private static AuthzRequestScope.Scope signedScope(long actor, long storeOrg, long store, boolean permitted) throws Exception {
+        var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var name = Long.toString(actor);
+        var now = Instant.now();
+        long sec = now.getEpochSecond();
+        String audience = ListingRegistrationStoreReceipt.CALLER;
+        String hash = "1".repeat(64);
+        String request = java.util.UUID.randomUUID().toString();
+        String nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        var scopes = List.of(permitted ? "listing.read" : "listing.write");
+        var ids = Map.of("COMPANY", 101L, "BROKER", 41L, "ORG_STORE", storeOrg, "STORE", store);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(name, 1, 1, false, scopes,
+                null, ids, AuthzContract.ALGORITHM, "auth", null), key.getPrivate());
+        var signedHash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext(name, 1, 1, signedHash, scopes, audience,
+                request, null, null, hash, hash, nonce, sec, sec+30, sec+30, ids, AuthzContract.ALGORITHM, "auth", null), key.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(name, 1, 1, AuthorizationStatus.ACTIVE,
+                signedHash, sec, sec+25, nonce, AuthzContract.ALGORITHM, "auth", null), key.getPrivate());
+        return AuthzRequestScope.verifyAndOpenForwarded(new AuthzResponse(snapshot, context, freshness),
+                audience, Map.of("auth", key.getPublic()), now);
+    }
+
+    private static void require(boolean matched, String message) {
+        if (!matched) throw new AssertionError(message);
+    }
+}
