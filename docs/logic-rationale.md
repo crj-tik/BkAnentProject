@@ -4500,3 +4500,9 @@
 **结论**：按原经办候选扫描，并用同案新挑战对确切原稿、计划、指令及尝试交叉核验。只有当前待登录且本指令无尝试，或真实尝试仍 UNKNOWN 才显示匿名缺签；已替代等待、异组织不显示，缺源、改版、未接物理 Broker 证明不能算已发或空。未知不重投。
 
 **根因及位置**：`MarketingRecoveryInventorySource#observeOriginalClicks`、`MarketingClickInventory` 和 `inspectUnifiedWithOriginalClicks` 都只读，比较分库快照，不写全量收讫或办结。不涉及新渠道权限。关联 LR-508/509/510、4.7。
+
+## LR-512 Broker 物理原件只给确切原消息的入队证明
+
+**结论**：独立只读签发者仅能按同案新挑战，从受信 Broker 范围/主题的确切物理消息核对原键、计划、稿版及真实原回执；其响应只保留队列/偏移/物理标识/原字节摘要。Marketing 比较两次同案、当前权限和真实 ENQUEUED 原账，缺原件、越权、旧签、错摘要或范围都不算已证。
+
+**根因及位置**：`PublicationBrokerReadProof` 绑定独立签发用途与物理证据，`MarketingBrokerPublicationSource` 只对账已存在的原点击及尝试。当前只在可复跑的隔离真实 Broker 读证明，无生产 Broker provider、consumer、外发、重投或正式办结，不用历史数据倒推。关联 LR-510/LR-511、4.7。

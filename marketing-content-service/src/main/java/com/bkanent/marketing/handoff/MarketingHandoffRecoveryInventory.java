@@ -1112,6 +1112,43 @@ final class MarketingHandoffRecoveryInventory {
         return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(rows));
     }
 
+    /** 仅给可信内部调用查确切一项；不开放 Broker 拉取给终审人，也不出消费者或任务办理能力。 */
+    boolean verifyOriginalBrokerEnqueue(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
+            PublicKey auth,String attempt,com.bkanent.common.a2a.workflow.PublicationBrokerReadProof.Channel channel,
+            String brokerKeyId,PublicKey brokerKey,BrokerReadSource provider) {
+        if (provider==null || brokerKey==null || brokerKey.equals(auth) || brokerKey.equals(marketingKey)
+                || brokerKey.equals(sourceKey)) return false;
+        AuthzRequestScope.requireOperation(READ_RECOVERY_SCOPE);
+        var current=finalizeScope(outgoing,ref);
+        var first=inspectReadableCaseSources(outgoing,ref,department);
+        var ingress=AuthzRequestScope.requireCurrent();
+        long at=clock.instant().getEpochSecond();
+        long end=Math.min(Math.min(at+MarketingRecoveryInventoryProof.MAX_SECONDS,current.until()),
+                AuthzDeadlines.effectiveDeadline(ingress.context(),ingress.snapshot(),ingress.freshness()));
+        if(end<=at) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var originalSource=new MarketingBrokerPublicationSource(jdbc,mapper);
+        var original=reads.execute(tx->originalSource.read(current.scope(),attempt));
+        if(original==null) return false;
+        var originalCase=new MarketingRecoveryInventoryProof.Request(current.scope(),UUID.randomUUID(),at,end);
+        var request=com.bkanent.common.a2a.workflow.PublicationBrokerReadProof.request(
+                new com.bkanent.common.a2a.workflow.PublicationBrokerReadProof.Request(originalCase,channel,original),
+                marketingKeyId,issuer,clock.instant());
+        var proof=provider.read(request);
+        if(proof==null) return false;
+        com.bkanent.common.a2a.workflow.PublicationBrokerReadProof.verifyResponse(request,proof,brokerKeyId,brokerKey,clock.instant());
+        var latest=reads.execute(tx->originalSource.read(current.scope(),attempt));
+        if(!original.equals(latest) || !first.equals(inspectReadableCaseSources(outgoing,ref,department))
+                || !current.equals(finalizeScope(outgoing,ref))) throw conflict();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        com.bkanent.common.a2a.workflow.PublicationBrokerReadProof.verifyResponse(request,proof,brokerKeyId,brokerKey,clock.instant());
+        return true; // 只验证该物理消息存在，不表示消费、外发或全案可办结。
+    }
+
+    @FunctionalInterface interface BrokerReadSource {
+        com.bkanent.common.a2a.workflow.PublicationBrokerReadProof.Response read(
+                com.bkanent.common.a2a.workflow.PublicationBrokerReadProof.RequestProof request);
+    }
+
     private List<MarketingRecoveryInventoryProof.ClickAnchor> readClick(MarketingRecoveryInventoryProof.Request request) {
         return reads.execute(tx->new MarketingClickInventory(jdbc,mapper).read(request.scope(),
                 java.time.Instant.ofEpochSecond(request.expiresAt()).toEpochMilli()));

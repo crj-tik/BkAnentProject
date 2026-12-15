@@ -19,7 +19,8 @@ class MarketingMqRecoveryProbe {
     private static final String UUID_TEXT = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
     public static void main(String[] args) throws Exception {
-        boolean onsale = args.length == 4 && "--onsale".equals(args[2]);
+        boolean physicalProof = args.length == 5 && "--onsale-proof".equals(args[2]);
+        boolean onsale = physicalProof || args.length == 4 && "--onsale".equals(args[2]);
         boolean sameHouse = args.length == 5 && "--same-house".equals(args[2]);
         if ((args.length != 2 && args.length != 3 && !onsale && !sameHouse) || !args[0].matches("127[.]0[.]0[.]1:[0-9]{4,5}")
                 || !args[1].matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) {
@@ -113,6 +114,19 @@ class MarketingMqRecoveryProbe {
             if (onsale) {
                 var verified = JSON.parseObject(Files.readString(Path.of(args[3])));
                 verifyOnSale(args[1], queue, singleOffset, message, parsed, verified);
+                if (physicalProof) {
+                    // 实际 Broker 按物理偏移读取的原字节只交给同一私有隔离验收，不提交消费位点。
+                    var record=new JSONObject();
+                    record.put("topic",message.getTopic());
+                    record.put("broker",queue.getBrokerName());
+                    record.put("queue",message.getQueueId());
+                    record.put("offset",message.getQueueOffset());
+                    record.put("id",message.getMsgId());
+                    record.put("key",message.getKeys());
+                    record.put("tag",message.getTags());
+                    record.put("bytes",java.util.Base64.getEncoder().encodeToString(message.getBody()));
+                    Files.writeString(Path.of(args[4]),record.toJSONString(),java.nio.file.StandardOpenOption.CREATE_NEW);
+                }
                 System.out.println("PACKAGED_ONSALE_MQ_ONLY_ONE_MATCHED_MESSAGE_OK");
             }
             printSnapshot(args[1], queue, from, to, message, key, receipt);
