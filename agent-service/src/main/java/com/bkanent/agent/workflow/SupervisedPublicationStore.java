@@ -84,6 +84,36 @@ final class SupervisedPublicationStore {
                 plan.path("planVersion").longValue(),plan.path("snapshotHash").textValue()));
     }
 
+    void recordFirstLoginCheckOrigin(String run,String request,long company,long department,String actor,String operation,
+                                     String digest,JsonNode outbound,State state) {
+        // 只证实原发布点击的确切待登录及同版计划；刷新过的等待或历史无原准入不倒推。
+        var parents=jdbc.query("""
+                SELECT o.request_id,c.response_json,o.plan_id,o.plan_version,o.snapshot_hash,
+                       o.content_id,o.content_revision,o.content_hash FROM agent_supervised_publication_click_origin o
+                JOIN agent_supervised_publication_command c ON c.run_id=o.run_id AND c.request_id=o.request_id
+                WHERE o.run_id=? AND o.company_id=? AND o.department_id=? AND o.actor_id=? AND o.task_id=?
+                ORDER BY o.request_id LIMIT 65
+                """,(rs,n)->new LoginParent(rs.getString(1),rs.getString(2),rs.getString(3),rs.getLong(4),rs.getString(5),
+                rs.getString(6),rs.getLong(7),rs.getString(8)),run,company,department,actor,state.rootMessage());
+        if(parents.size()>64) return;
+        var plan=state.plan().path("ref");
+        var draft=state.plan().at("/approvedDraft/draft/ref");
+        var exact=parents.stream().filter(p->p.response()!=null && state.outcome().equals(decode(p.response(),JsonNode.class))
+                && p.plan().equals(plan.path("planId").textValue()) && p.planVersion()==plan.path("planVersion").longValue()
+                && p.snapshot().equals(plan.path("snapshotHash").textValue()) && p.draft().equals(draft.path("contentId").textValue())
+                && p.revision()==draft.path("revision").longValue() && p.draftHash().equals(draft.path("contentHash").textValue())).toList();
+        if (exact.size()!=1) return;
+        one(jdbc.update("""
+                INSERT INTO agent_supervised_publication_login_origin(run_id,request_id,publish_request_id,company_id,
+                   department_id,actor_id,operation,message_id,wait_message_id,outbound_hash)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,run,request,exact.get(0).request(),company,department,actor,operation,outbound.path("messageId").textValue(),
+                outbound.path("inReplyTo").textValue(),digest));
+    }
+
+    private record LoginParent(String request,String response,String plan,long planVersion,String snapshot,
+                               String draft,long revision,String draftHash) { }
+
     void claim(String run, String request, String token, State state, long now, long deadline) {
         one(jdbc.update("UPDATE agent_supervised_publication_workflow SET state_json=?,active_request_id=?,lease_token=?,lease_until_ms=?"
                         + " WHERE run_id=? AND (lease_token IS NULL OR lease_until_ms<=?)",

@@ -113,6 +113,9 @@ class SupervisedPublicationLocalRehearsalTest {
                     Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_FIXTURE"))));
             if ("1".equals(System.getenv("BK_TEST_MANUAL_PUBLISH_ORIGIN"))) {
                 Files.createFile(processes.directory.resolve("native-click-wait-login"));
+                if ("1".equals(System.getenv("BK_TEST_NATIVE_LOGIN_ORIGIN"))) {
+                    Files.createFile(processes.directory.resolve("native-login-origin"));
+                }
                 if ("1".equals(System.getenv("BK_TEST_MARKETING_PUBLISH_UNKNOWN")))
                     Files.createFile(processes.directory.resolve("native-click-unknown"));
             }
@@ -232,6 +235,19 @@ class SupervisedPublicationLocalRehearsalTest {
                     assertThat(next.path("status").textValue()).isEqualTo("WAITING_LOGIN");
                     assertThat(rehearsal.command(RUN,"native-click-original",click)).isEqualTo(next);
                     System.out.println("SIGNED_NATIVE_EXPLICIT_CLICK_WAIT_LOGIN_NO_SEND_OK");
+                    if (Files.exists(work.resolve("native-login-origin"))) {
+                        assertThat(rehearsal.evidence().path("sends").intValue()).isZero();
+                        Files.createFile(rehearsal.provider.resolve("channel-ready"));
+                        var check=rehearsal.decision("CHECK_LOGIN",next);
+                        var ready=rehearsal.command(RUN,"native-check-login",check);
+                        assertThat(ready.path("status").textValue()).isEqualTo("WAITING_CONFIRMATION");
+                        assertThat(ready.at("/plan/ref")).isEqualTo(waiting.at("/plan/ref"));
+                        assertThat(rehearsal.command(RUN,"native-check-login",check)).isEqualTo(ready);
+                        assertThatThrownBy(()->rehearsal.command(RUN,"native-stale-wait",check))
+                                .isInstanceOf(IllegalStateException.class).hasMessage("PUBLICATION_APPROVAL_NOT_CURRENT");
+                        assertThat(rehearsal.evidence().path("sends").intValue()).isZero();
+                        System.out.println("SIGNED_NATIVE_CHECK_LOGIN_SEPARATE_FROM_PUBLISH_OK");
+                    }
                     if (Files.exists(work.resolve("native-click-unknown"))) {
                         if (Files.exists(work.resolve("native-click-enum-proof-path"))) {
                             var more=rehearsal.command("native-wait-sibling","native-second-prepare",rehearsal.prepare("mwd-enum-wait"));

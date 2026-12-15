@@ -59,6 +59,7 @@ class LocalJourneyMarketingFixture {
                 "20261204_campaign_department_authority.sql", "20261204_marketing_publication_workflow.sql",
                 "20261215_marketing_publication_prepare_origin.sql",
                 "20261204_marketing_publication_delivery.sql", "20261215_marketing_publication_click_origin.sql",
+                "20261215_marketing_publication_login_origin.sql",
                 "20261204_marketing_publication_review.sql",
                 "20261205_marketing_publication_verification.sql", "20261205_marketing_publication_image_update.sql",
                 "20261209_marketing_publication_resend_origin.sql"}) {

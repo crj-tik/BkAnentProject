@@ -218,12 +218,51 @@ public class DepartmentPublicationWorkflow {
         if (captureClick && "WAITING_LOGIN".equals(next.stage())) {
             recordClickOrigin(key,signedCompany,department,actor,hash,request,task,null);
         }
+        if (!initial && !resend && signedCompany!=null && signedCompany>0 && "WAITING_LOGIN".equals(task.stage())
+                && "CHECK_LOGIN".equals(request.at("/payload/decision").textValue())
+                && ("WAITING_LOGIN".equals(next.stage()) || "WAITING_CONFIRM".equals(next.stage()))) {
+            recordFirstLoginCheckOrigin(key,signedCompany,department,actor,hash,request,task);
+        }
         if (initial && !resend && signedCompany != null && signedCompany > 0) {
             // 只记录本次通过签名准入的新 PREPARE；旧回放已返回，不补历史。与原计划、回执同事务。
             recordPrepareOrigin(taskId, message, signedCompany, department, actor, hash, request, result);
         }
         return new Admission(result, null);
     }
+
+    private void recordFirstLoginCheckOrigin(DepartmentPublicationDeliveryLedger.Key key,long company,long department,long actor,
+            String hash,JsonNode request,Task prior) {
+        // 只接受原人工发布返回且仍准确的待登录回执；不能从登录刷新或同一计划推断原点击。
+        var parents=jdbc.query("""
+                SELECT o.message_id,r.result_json,o.plan_id,o.plan_version,o.snapshot_hash,o.content_id,
+                       o.content_revision,o.content_hash
+                  FROM marketing_publication_click_origin o JOIN marketing_publication_workflow_receipt r
+                    ON r.task_id=o.task_id AND r.message_id=o.message_id AND r.command_hash=o.command_hash
+                 WHERE o.task_id=? AND o.company_id=? AND o.department_id=? AND o.actor_user_id=?
+                   AND o.admission_kind='WAIT_LOGIN' AND o.attempt_id IS NULL AND o.attempt_receipt_id IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM marketing_publication_delivery_attempt d
+                                   WHERE d.task_id=o.task_id AND d.message_id=o.message_id)
+                 ORDER BY o.message_id LIMIT 65
+                """,(rs,n)->new LoginParent(rs.getString(1),rs.getString(2),rs.getString(3),rs.getLong(4),rs.getString(5),
+                rs.getString(6),rs.getLong(7),rs.getString(8)),key.taskId(),company,department,actor);
+        if (parents.size()>64) return;
+        var plan=prior.plan().at("/view/ref");
+        var draft=prior.plan().at("/view/approvedDraft/draft/ref");
+        var exact=parents.stream().filter(p->prior.waitResult().equals(read(p.response()))
+                && p.plan().equals(plan.path("planId").textValue()) && p.planVersion()==plan.path("planVersion").longValue()
+                && p.snapshot().equals(plan.path("snapshotHash").textValue()) && p.draft().equals(draft.path("contentId").textValue())
+                && p.revision()==draft.path("revision").longValue() && p.draftHash().equals(draft.path("contentHash").textValue())).toList();
+        if (exact.size()!=1) return;
+        jdbc.update("""
+                INSERT INTO marketing_publication_login_origin(task_id,message_id,publish_message_id,company_id,department_id,
+                    actor_user_id,operation,wait_message_id,command_hash)
+                VALUES (?,?,?,?,?,?,?,?,?)
+                """,key.taskId(),key.messageId(),exact.get(0).key(),company,department,actor,
+                CampaignAuthorizationService.PLAN_CONFIRM,request.path("inReplyTo").textValue(),hash);
+    }
+
+    private record LoginParent(String key,String response,String plan,long planVersion,String snapshot,
+                               String draft,long revision,String draftHash) { }
 
     private void recordClickOrigin(DepartmentPublicationDeliveryLedger.Key key,long company,long department,long actor,
             String hash,JsonNode request,Task prior,DepartmentPublicationDeliveryLedger.Attempt attempt) {

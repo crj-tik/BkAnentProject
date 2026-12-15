@@ -62,7 +62,8 @@ class DepartmentPublicationWorkflowTest {
         if (!java.nio.file.Files.isRegularFile(migration)) migration = java.nio.file.Path.of("..").resolve(migration);
         new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
                 new org.springframework.core.io.FileSystemResource(migration),
-                new org.springframework.core.io.FileSystemResource(migration.resolveSibling("20261215_marketing_publication_click_origin.sql")))
+                new org.springframework.core.io.FileSystemResource(migration.resolveSibling("20261215_marketing_publication_click_origin.sql")),
+                new org.springframework.core.io.FileSystemResource(migration.resolveSibling("20261215_marketing_publication_login_origin.sql")))
                 .execute(database);
         transactions = new DataSourceTransactionManager(database);
         workflow = workflow(beans.getBeanProvider(VerifiedPublicationPort.class));
@@ -70,6 +71,29 @@ class DepartmentPublicationWorkflowTest {
 
     @AfterEach
     void cleanup() { if (database != null) database.shutdown(); }
+
+    @Test
+    void loginCheckAnchorsExactlyOneOriginalWaitButNeverCreatesDelivery() {
+        configureApprovedContent();
+        when(channelPort.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.SIGNED_OUT,VerifiedPublicationPort.LoginState.READY);
+        givenQr(30);
+        var publication=decision("publish-1",prepare(),"PUBLISH");
+        var pending=workflow.apply(publication,42L,8L,"run","session",11L,()->{ });
+        var check=decision("one-check",pending,"CHECK_LOGIN");
+        var ready=workflow.apply(check,42L,8L,"run","session",11L,()->{ });
+        assertThat(ready.at("/payload/humanAction").textValue()).isEqualTo("marketing.confirm-publish");
+        assertThat(workflow.apply(check,42L,8L,"run","session",11L,()->{ })).isEqualTo(ready);
+        assertThat(jdbc.queryForMap("""
+                SELECT l.publish_message_id,l.wait_message_id,l.company_id,l.message_id
+                 FROM marketing_publication_login_origin l
+                 JOIN marketing_publication_click_origin c ON c.task_id=l.task_id AND c.message_id=l.publish_message_id
+                 JOIN marketing_publication_workflow_receipt r ON r.task_id=l.task_id AND r.message_id=l.message_id
+                     AND r.command_hash=l.command_hash
+                 WHERE c.admission_kind='WAIT_LOGIN' AND c.attempt_id IS NULL
+                """)).containsEntry("PUBLISH_MESSAGE_ID","publish-1").containsEntry("MESSAGE_ID","one-check")
+                .containsEntry("WAIT_MESSAGE_ID",pending.path("messageId").textValue()).containsEntry("COMPANY_ID",11L);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Integer.class)).isZero();
+    }
 
     @Test
     void explicitClickWaitsForLoginWithNoAttemptAndReplayKeepsSameOrigin() {

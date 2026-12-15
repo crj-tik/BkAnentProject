@@ -164,7 +164,7 @@ public final class SupervisedPublicationCoordinator {
                 outbound = humanDecision(run, input, action, state);
             }
             store.insert(run, request, hash, outbound);
-            if (action == Action.PREPARE || action == Action.PUBLISH) {
+            if (action == Action.PREPARE || action == Action.PUBLISH || action == Action.CHECK_LOGIN) {
                 var context = AgentAuthorizationScope.current().session().context();
                 Long company = context.companyId();
                 // 只使用已经绑定此执行摘要的原签名准入；不凭本人现属关系补公司。
@@ -172,10 +172,13 @@ public final class SupervisedPublicationCoordinator {
                     String digest = hashes.hash(outbound.toString());
                     if (action == Action.PREPARE) {
                         store.recordPrepareOrigin(run, request, company, department, actor, action.operation(), digest);
-                    } else {
+                    } else if (action == Action.PUBLISH) {
                         // 手工发布点击有独立原指令，只取刚通过当前等待校验的计划和稿版。
                         store.recordPublishOrigin(run, request, company, department, actor, action.operation(), digest,
                                 outbound, state);
+                    } else {
+                        store.recordFirstLoginCheckOrigin(run,request,company,department,actor,action.operation(),
+                                digest,outbound,state);
                     }
                 }
             }
