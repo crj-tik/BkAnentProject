@@ -65,8 +65,33 @@ verify_viewing_month_guard() {
         wait_frontend_mq_app_rpc "$service"
     done
     viewing_stage cold
+    local origin=""
+    if [[ "${BK_VIEWING_INQUIRY_ORIGIN_PROBE:-0}" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_formal_viewing_registration_origin')" == 0 ]]
+    fi
     viewing_stage guard
     local current; current="$(viewing_snapshot)"
+    if [[ "${BK_VIEWING_INQUIRY_ORIGIN_PROBE:-0}" == 1 ]]; then
+        origin="$(read_viewing_registration_origin)"
+        [[ "$origin" =~ ^[0-9a-f-]+:90002:1:50:103:401:[0-9a-f]{64}:[0-9a-f]{64}$ ]]
+        local body_digest
+        body_digest="$(python3 - "$w/viewing-month-guard.json" <<'PYHASH'
+import hashlib,json,sys
+with open(sys.argv[1]) as stream:
+    body = json.load(stream)["current"][0][2]
+    print(hashlib.sha256(json.dumps(body).encode()).hexdigest())
+PYHASH
+)"
+        [[ "$origin" == *":$body_digest:"* ]]
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_formal_viewing_registration_origin')" == 1 ]]
+        # 隔离库刻意让来源行写失败：原行程和逐套事实必须同事务回滚。
+        sale_mysql_root bk_customer -e "CREATE TRIGGER fixture_viewing_origin_failure BEFORE INSERT ON customer_formal_viewing_registration_origin FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture origin write must roll back'"
+        viewing_stage registration-origin-rollback
+        sale_mysql_root bk_customer -e "DROP TRIGGER fixture_viewing_origin_failure"
+        [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_actual_viewing_trip WHERE request_id='viewing-origin-atomic-write-failure'")" == 0 ]]
+        [[ "$(read_viewing_registration_origin)" == "$origin" ]]
+        echo 'FORMAL_VIEWING_SIGNED_REGISTRATION_ORIGIN_EXACT_SINGLE_ATOMIC_ROLLBACK_OK'
+    fi
     [[ "$current" == "$old" ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_actual_viewing_trip')" == 3 ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_temporary_actual_viewing_trip')" == 2 ]]
@@ -83,6 +108,25 @@ verify_viewing_month_guard() {
         wait_frontend_mq_app_rpc "$service"
     done
     viewing_stage guard-cold
+    if [[ "${BK_VIEWING_INQUIRY_ORIGIN_PROBE:-0}" == 1 ]]; then
+        [[ "$(read_viewing_registration_origin)" == "$origin" ]]
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_formal_viewing_registration_origin')" == 1 ]]
+        echo 'FORMAL_VIEWING_SIGNED_REGISTRATION_ORIGIN_COLD_EXACT_NO_LEGACY_BACKFILL_OK'
+    fi
     [[ "$(viewing_snapshot)" == "$old" ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT (SELECT COUNT(*) FROM customer_actual_viewing_trip)+(SELECT COUNT(*) FROM customer_temporary_actual_viewing_trip)')" == 5 ]]
+}
+
+read_viewing_registration_origin() {
+    sale_mysql_root bk_customer -e "
+SELECT CONCAT_WS(':',o.trip_id,o.inquiry_id,o.inquiry_listing_version,o.company_id,o.actor_user_id,o.broker_id,
+ o.ingress_body_sha256,o.signed_scope_sha256)
+FROM customer_formal_viewing_registration_origin o
+JOIN customer_actual_viewing_trip t ON t.trip_id=o.trip_id AND t.owner_user_id=o.actor_user_id
+  AND t.broker_id=o.broker_id AND t.recorded_ms=o.recorded_ms AND t.request_hash=o.request_digest
+JOIN customer_actual_viewing_item i ON i.trip_id=o.trip_id AND i.listing_id=o.listing_id
+  AND i.source_inquiry_id=o.inquiry_id AND BINARY i.checked_listing_version=BINARY o.inquiry_listing_version AND i.occurred_ms=o.occurred_claim_ms
+JOIN customer_listing_inquiry q ON q.id=o.inquiry_id AND q.checked_at=o.inquiry_checked_at
+  AND q.customer_id=t.buyer_id AND q.owner_user_id=o.actor_user_id AND q.broker_id=o.broker_id
+WHERE t.request_id='month-guard-formal-valid'"
 }

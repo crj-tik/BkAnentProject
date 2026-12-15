@@ -69,6 +69,13 @@ def listing(key):
 
 cache = Path(passfile).parent / "viewing-month.json"
 customer = "/customers/79999/actual-viewings"
+if phase == "registration-origin-rollback":
+    case = json.loads(cache.with_name("viewing-month-guard.json").read_text())
+    root, original, command = case["current"][0]
+    response, _ = call(gw, root, {**command,"requestId":"viewing-origin-atomic-write-failure"}, owner)
+    assert response == 500
+    assert post(root,command,owner) == original
+    sys.exit(0)
 if phase in ("guard", "guard-cold"):
     fact = json.loads(cache.with_name("viewing-month-guard.json").read_text())
     actual_path = fact["temporary"]

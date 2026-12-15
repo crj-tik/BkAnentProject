@@ -1,5 +1,7 @@
 package com.bkanent.customer.service;
 
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
@@ -14,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -98,7 +101,7 @@ public class CustomerActualViewingService {
         // 跨服务查询不跨持 Customer 锁；回包前复核原档与询盘，实看提交时仍重新执行规则。
         AuthzRequestScope.requireOperation(WRITE);
         requireFormalBuyer(authorizeBuyer(buyerId, actor, broker, false));
-        if (!original.equals(source(buyerId, actor, broker, request.inquiryId(), false))) {
+        if (!original.sameEligibility(source(buyerId, actor, broker, request.inquiryId(), false))) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
         return new AnomalyPrecheck(reasonStatus);
@@ -125,7 +128,11 @@ public class CustomerActualViewingService {
         if (accepted == null) throw new IllegalStateException("Viewing receipt missing");
         if (!tripId.equals(accepted.id())) return replay(accepted, hash);
         var current = sources(buyerId, actor, broker, request.items(), true);
-        if (!checked.equals(current)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        for (int i = 0; i < current.size(); i++) {
+            if (!checked.get(i).sameEligibility(current.get(i))) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        // 同房同咨询版但归属/核验时刻漂移时，保留旧登记规则，只是不签原来源。
+        var registration = checked.equals(current) ? signedRegistration(buyerId, actor, broker, current) : null;
         for (int i = 0; i < current.size(); i++) {
             var item = request.items().get(i);
             var source = current.get(i);
@@ -134,9 +141,43 @@ public class CustomerActualViewingService {
                       occurred_ms,intention,liked,concerns,next_step,time_basis,anomaly_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                     """, tripId, i + 1, source.listingId(), item.inquiryId(), source.version(),
                     item.occurredAt().toEpochMilli(), item.intention(), item.liked(), item.concerns(), item.nextStep(), classifications.get(i).name(), item.anomalyReason());
+            if (registration != null) {
+                jdbc.update("""
+                        INSERT INTO customer_formal_viewing_registration_origin
+                            (trip_id,listing_id,inquiry_id,inquiry_listing_version,inquiry_checked_at,company_id,
+                             actor_user_id,broker_id,recorded_ms,occurred_claim_ms,request_digest,ingress_body_sha256,signed_scope_sha256)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """, tripId, source.listingId(), item.inquiryId(), source.version(), source.checkedAt(), registration.company(),
+                        actor, broker, recorded, item.occurredAt().toEpochMilli(), hash, registration.bodyDigest(), registration.scopeDigest());
+            }
         }
         AuthzRequestScope.requireOperation(WRITE);
         return load(accepted);
+    }
+
+    private RegistrationOrigin signedRegistration(long buyer, long actor, long broker, List<Source> current) {
+        var auth = AuthzRequestScope.requireCurrent();
+        Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+        if (company == null || company <= 0 || current.stream().anyMatch(source ->
+                !Long.valueOf(actor).equals(source.owner()) || !Long.valueOf(broker).equals(source.broker()))) return null;
+        // 旧按 broker 兜底仍可按原规则登记，但不能冒充已验的原本人咨询/档案。
+        var owns = jdbc.queryForObject("""
+                SELECT COUNT(*) FROM customer_profile WHERE id=? AND owner_user_id=? AND broker_id=?
+                    AND profile_type='CUSTOMER' AND deleted=0
+                """, Integer.class, buyer, actor, broker);
+        if (owns == null || owns != 1) return null;
+        final com.bkanent.common.authz.RequestBinding binding;
+        try {
+            binding = AuthzRequestScope.requireOriginalIngress().binding();
+        } catch (AuthzException unavailable) {
+            if (unavailable.code() != AuthzErrorCode.PERMISSION_DENIED) throw unavailable;
+            return null;
+        }
+        // 仅引用本次 Gateway 已验登记请求；不保存凭据、私人资料、正文或会话。
+        if (!"gateway".equals(binding.callerService()) || !"customer-service".equals(binding.audience())
+                || !"POST".equals(binding.method()) || !binding.query().isEmpty()
+                || !("/customers/" + buyer + "/actual-viewings").equals(binding.targetPath())) return null;
+        return new RegistrationOrigin(company, binding.bodyHash(), AuthzCanonicalHash.signedResponseHash(auth));
     }
 
     private List<Source> sources(long buyer, long actor, long broker, List<Entry> entries, boolean lock) {
@@ -152,11 +193,12 @@ public class CustomerActualViewingService {
 
     private Source source(long buyer, long actor, long broker, long inquiry, boolean lock) {
         var sources = jdbc.query("""
-                SELECT listing_id,checked_listing_version FROM customer_listing_inquiry
+                SELECT listing_id,checked_listing_version,owner_user_id,broker_id,checked_at FROM customer_listing_inquiry
                 WHERE id=? AND customer_id=? AND deleted=0 AND validation_state='CONFIRMED'
                   AND checked_at IS NOT NULL AND checked_listing_version IS NOT NULL
                   AND (owner_user_id=? OR (owner_user_id IS NULL AND broker_id=?))
-                """ + (lock ? " FOR UPDATE" : ""), (row, n) -> new Source(row.getLong(1), row.getString(2)),
+                """ + (lock ? " FOR UPDATE" : ""), (row, n) -> new Source(row.getLong(1), row.getString(2),
+                        row.getObject(3, Long.class), row.getObject(4, Long.class), row.getObject(5, LocalDateTime.class)),
                 inquiry, buyer, actor, broker);
         if (sources.isEmpty() || sources.get(0).listingId() <= 0 || sources.get(0).version().isBlank()) throw denied();
         return sources.get(0);
@@ -344,5 +386,8 @@ public class CustomerActualViewingService {
     public record History(List<Trip> items, String nextAfter) {}
     private record Cursor(long recorded, String id) {}
     private record TripRow(String id, long buyerId, long actor, long recorded, byte[] hash) {}
-    private record Source(long listingId, String version) {}
+    private record RegistrationOrigin(long company, String bodyDigest, String scopeDigest) {}
+    private record Source(long listingId, String version, Long owner, Long broker, LocalDateTime checkedAt) {
+        boolean sameEligibility(Source other) { return listingId == other.listingId && version.equals(other.version); }
+    }
 }
