@@ -217,6 +217,31 @@ class DraftImageCandidateLedgerTest {
     }
 
     @Test
+    void signedListingProofCannotAttachToAnIndependentReservationWithoutBusinessSource() throws Exception {
+        var batch = UUID.randomUUID();
+        var worker = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var producer = new DraftImageCandidateLedger(jdbc, drafts, Clock.fixed(NOW, ZoneOffset.UTC),
+                "media-test", worker.getPublic());
+        var fromListing = workerProof(batch, worker);
+        assertThat(fromListing.verify(worker.getPublic())).isTrue();
+        var zeroListing = new com.bkanent.common.model.MediaImageEvidence(batch.toString(), Long.toString(OWNER),
+                0, NOW.toEpochMilli(), fromListing.image(), "media-test", fromListing.signature());
+        assertThat(zeroListing.verify(worker.getPublic())).isFalse();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> zeroListing.sign(worker.getPrivate()))
+                .isInstanceOf(IllegalArgumentException.class);
+        try (var ignored = signed(OWNER, WRITE)) {
+            // 此入口只预约独立批次；不能借合法的房源签名或伪造空房源签名填入原生出图事实。
+            var reservation = ledger.startIndependent(batch, null);
+            assertThat(reservation.listingId()).isNull();
+            assertThat(reservation.draft()).isNull();
+            rejected(AuthzErrorCode.CONTEXT_CONFLICT, () -> tx.execute(status -> producer.acceptEvidence(fromListing)));
+            rejected(AuthzErrorCode.PERMISSION_DENIED, () -> tx.execute(status -> producer.acceptEvidence(zeroListing)));
+        }
+        assertThat(count("marketing_draft_image_success")).isZero();
+        assertThat(count("marketing_draft_image_selection")).isZero();
+    }
+
+    @Test
     void missingAuthorizationWrongOwnerOrInexactDraftCannotStartOrRead() {
         var a = createDraft(OWNER);
         var fakeHash = new DraftRef(a.contentId(), a.revision(), OTHER_HASH);

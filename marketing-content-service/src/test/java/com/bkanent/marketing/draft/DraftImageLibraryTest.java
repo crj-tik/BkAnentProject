@@ -424,6 +424,10 @@ class DraftImageLibraryTest {
         String ordinary = BASE + "/" + ref.imageUuid();
         get(ordinary, MEMBER, STORE).andExpect(status().isNotFound());
         get(ordinary + "/draft", MEMBER, STORE).andExpect(status().isForbidden());
+        // 外部上传持有同摘要的私有字节，也不是平台原生草稿，不能借原生精确读或编辑历史。
+        get(exact(ordinary + "/draft", ref), MEMBER, STORE).andExpect(status().isForbidden());
+        save(ordinary, ref, png(0x778899), MEMBER).andExpect(status().isForbidden());
+        assertThat(count("marketing_draft_image_edit")).isZero();
         publish(ordinary, ref, MEMBER).andExpect(status().isForbidden());
         scope(ordinary, "STORE", MEMBER, STORE).andExpect(status().isForbidden());
         derivativePut("/marketing/draft-images/derivative-applications/requests/imported-is-not-native",
