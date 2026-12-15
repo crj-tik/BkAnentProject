@@ -340,7 +340,8 @@ class A2aExecutionServiceTest {
         RegisteredAgentDescriptor descriptor = descriptor(false, false);
         AgentTaskInvokeRequest request = request(false);
         when(client.invoke(eq(descriptor), eq(request))).thenAnswer(invocation -> {
-            Thread.sleep(1_000L);
+            // 即使开始执行，也保持未完成直至调用截止；测试自身不无限等待。
+            new CountDownLatch(1).await(1, TimeUnit.SECONDS);
             return response("too late");
         });
         DistributedAgentProperties properties = new DistributedAgentProperties();
@@ -351,7 +352,8 @@ class A2aExecutionServiceTest {
                 .isInstanceOf(A2aTaskDeadlineExceededException.class)
                 .hasMessageContaining("A2A child invocation");
 
-        verify(client, timeout(500)).invoke(descriptor, request);
+        // 截止也包含排队时间；如果任务尚未获调度，合法地不会调用客户端。
+        verify(permissionService).assertCanInvokeChildAgent(descriptor, request);
     }
 
     @Test
@@ -362,7 +364,8 @@ class A2aExecutionServiceTest {
         RegisteredAgentDescriptor descriptor = descriptor(false, false);
         AgentTaskInvokeRequest request = request(false);
         when(client.invoke(eq(descriptor), eq(request))).thenAnswer(invocation -> {
-            Thread.sleep(1_000L);
+            // 即使开始执行，也保持未完成直至调用截止；测试自身不无限等待。
+            new CountDownLatch(1).await(1, TimeUnit.SECONDS);
             return response("too late");
         });
         DistributedAgentProperties properties = new DistributedAgentProperties();
@@ -374,7 +377,23 @@ class A2aExecutionServiceTest {
                 .hasMessageContaining("A2A child invocation");
 
         verify(permissionService).assertCanInvokeChildAgent(descriptor, request);
-        verify(client, timeout(500)).invoke(descriptor, request);
+    }
+
+    @Test
+    void dispatchesSynchronousInvocationsAndReturnsTheResponseWithNormalBudget() {
+        A2aAgentClient client = mock(A2aAgentClient.class);
+        AgentPermissionService permissionService = mock(AgentPermissionService.class);
+        RegisteredAgentDescriptor descriptor = descriptor(false, false);
+        AgentTaskInvokeRequest request = request(false);
+        AgentTaskInvokeResponse returned = response("completed");
+        when(client.invoke(descriptor, request)).thenReturn(returned);
+        A2aExecutionService service = new A2aExecutionService(client, mock(SessionStreamService.class),
+                permissionService, new DistributedAgentProperties());
+
+        assertThat(service.execute(descriptor, request, "test", Map.of())).isSameAs(returned);
+        assertThat(service.invokeChildSynchronously(descriptor, request)).isSameAs(returned);
+        verify(permissionService, times(2)).assertCanInvokeChildAgent(descriptor, request);
+        verify(client, times(2)).invoke(descriptor, request);
     }
 
     @Test
