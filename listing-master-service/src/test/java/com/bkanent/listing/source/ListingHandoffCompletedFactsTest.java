@@ -28,7 +28,7 @@ class ListingHandoffCompletedFactsTest {
         if (port == null) {
             try (var h2 = new ListingMybatisH2Fixture()) {
                 var root = Files.isDirectory(Path.of("sql/migrations")) ? Path.of(".") : Path.of("..");
-                for (String file : new String[]{"20261209_listing_signing_cancellation",
+                for (String file : new String[]{"20261209_listing_signing_revision", "20261209_listing_signing_cancellation",
                         "20261210_listing_transfer_return", "20261210_listing_transfer_termination"}) {
                     new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/" + file + ".sql")))
                             .execute(Objects.requireNonNull(h2.jdbc.getDataSource()));
@@ -58,6 +58,8 @@ class ListingHandoffCompletedFactsTest {
         byte[] hash = new byte[32], changed = new byte[32];
         changed[0] = 3;
         String draft = id(), signing = id(), hold = id(), approval = id(), submission = id(), completion = id();
+        String basis = ListingCompletedTransferBasis.of(LISTING, VERSION, completion, TRANSFERRED);
+        var exact = subject(LISTING, VERSION, OWNER, basis);
         db.update("""
                 INSERT INTO listing_info(id,broker_id,owner_user_id,owner_customer_id,title,address,layout,area,total_price,status,version)
                 VALUES (11,41,123,901,'合成房源一','合成地址','四室',200,900,'ON_SALE',5),
@@ -67,6 +69,8 @@ class ListingHandoffCompletedFactsTest {
                 INSERT INTO listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,
                   actor_user_id,broker_id,request_id,created_ms) VALUES (?,11,5,9,901,123,41,'fixture-draft',1)
                 """, draft);
+        // 权威草稿存在，但没有正式登记；同一房源、原经纪和猜中的引用也不是接收凭据。
+        assertThat(facts.matches(exact)).isFalse();
         db.update("""
                 INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,
                   request_hash,signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
@@ -80,9 +84,11 @@ class ListingHandoffCompletedFactsTest {
                 VALUES (?,11,?,?,775,'fixture-approve',?,1,2,1,5,?,'合成内部审核',1234)
                 """, approval, signing, hold, hash, hash);
         addSubmission(db, submission, signing, approval, hold, 2, "fixture-transfer", hash);
-        String basis = ListingCompletedTransferBasis.of(LISTING, VERSION, completion, TRANSFERRED);
-        var exact = subject(LISTING, VERSION, OWNER, basis);
         assertThat(facts.matches(exact)).isFalse();
+        String firstReturn = addReturn(db, submission, signing, hash, "pre-completion-return");
+        // 专项已退回的材料确实存在，但不应成为可用于交接的完成证明。
+        assertThat(facts.matches(exact)).isFalse();
+        db.update("DELETE FROM listing_transfer_return WHERE return_id=?", firstReturn);
         db.update("""
                 INSERT INTO listing_transfer_completion(completion_id,listing_id,signing_id,approval_id,hold_id,signing_revision,
                   submission_id,evidence_revision,content_digest,actor_user_id,request_id,request_hash,reason,transferred_ms,confirmed_ms)
@@ -93,6 +99,18 @@ class ListingHandoffCompletedFactsTest {
         assertThat(facts.matches(subject(LISTING, VERSION - 1, OWNER, basis))).isFalse();
         assertThat(facts.matches(subject(LISTING, VERSION, OWNER + 1, basis))).isFalse();
         assertThat(facts.matches(subject(LISTING, VERSION, OWNER, "transfer-completion:" + ZERO_HASH))).isFalse();
+
+        // 合成历史重叠：已经存在旧完成行时，状态推进到确切的退回修订仍不能复用它。
+        db.update("UPDATE listing_signing_registration SET status='CORRECTION_REQUIRED',registration_revision=3 WHERE signing_id=?", signing);
+        db.update("""
+                INSERT INTO listing_signing_revision(signing_id,revision_after,event_id,listing_id,hold_id,actor_user_id,
+                  action,request_id,request_hash,reason,recorded_ms)
+                VALUES (?,3,?,11,?,775,'RETURN','fixture-return-signing',?,'合成签约退回',5683)
+                """, signing, id(), hold, hash);
+        assertThat(facts.matches(exact)).isFalse();
+        db.update("DELETE FROM listing_signing_revision WHERE signing_id=? AND revision_after=3", signing);
+        db.update("UPDATE listing_signing_registration SET status='APPROVED',registration_revision=2 WHERE signing_id=?", signing);
+        assertThat(facts.matches(exact)).isTrue();
 
         db.update("UPDATE listing_transfer_submission SET content_digest=? WHERE submission_id=?", changed, submission);
         assertThat(facts.matches(exact)).isFalse();
@@ -105,11 +123,7 @@ class ListingHandoffCompletedFactsTest {
         db.update("UPDATE listing_info SET version=6 WHERE id=11");
         assertThat(facts.matches(exact)).isFalse();
         db.update("UPDATE listing_info SET version=5 WHERE id=11");
-        db.update("""
-                INSERT INTO listing_transfer_return(return_id,listing_id,signing_id,submission_id,evidence_revision,
-                  actor_user_id,request_id,request_hash,reason,returned_ms)
-                VALUES (?,11,?,?,2,776,'fixture-return',?,'合成退回',5683)
-                """, id(), signing, submission, hash);
+        addReturn(db, submission, signing, hash, "fixture-return");
         assertThat(facts.matches(exact)).isFalse();
         db.update("DELETE FROM listing_transfer_return WHERE submission_id=?", submission);
         assertThat(facts.matches(exact)).isTrue();
@@ -120,6 +134,16 @@ class ListingHandoffCompletedFactsTest {
                 """, id(), signing, approval, hold, hash);
         assertThat(facts.matches(exact)).isFalse();
         assertThat(reader.queryForObject("SELECT COUNT(*) FROM listing_transfer_completion", Integer.class)).isOne();
+    }
+
+    private static String addReturn(JdbcTemplate db, String submission, String signing, byte[] hash, String request) {
+        String id = id();
+        db.update("""
+                INSERT INTO listing_transfer_return(return_id,listing_id,signing_id,submission_id,evidence_revision,
+                  actor_user_id,request_id,request_hash,reason,returned_ms)
+                VALUES (?,11,?,?,2,776,?,?,'合成退回',5683)
+                """, id, signing, submission, request, hash);
+        return id;
     }
 
     private static void addSubmission(JdbcTemplate db, String submission, String signing, String approval,
