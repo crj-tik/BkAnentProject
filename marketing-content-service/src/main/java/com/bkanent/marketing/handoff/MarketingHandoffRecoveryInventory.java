@@ -94,6 +94,35 @@ final class MarketingHandoffRecoveryInventory {
         return result;
     }
 
+    com.bkanent.common.authz.HandoffFinalizeCaseEvidence.DepartmentProof issueDepartmentCase(long outgoing, Ref ref) {
+        var verified = finalizeScope(outgoing, ref);
+        var ingress = AuthzRequestScope.requireCurrent();
+        long now = clock.instant().getEpochSecond();
+        long until = Math.min(Math.min(now + 15, verified.until()),
+                AuthzDeadlines.effectiveDeadline(ingress.context(), ingress.snapshot(), ingress.freshness()));
+        if (until <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var scope = verified.scope();
+        // 用不同用途签真实原 Department 案卷；旧 Agent blocker 不是办结或门店授权票。
+        return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueDepartment(
+                new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.Case(scope.company(), scope.department(),
+                        scope.outgoing(), scope.receiver(), scope.operator(), verified.assigner(), scope.assignment(),
+                        scope.assignmentVersion(), scope.dutyVersion(), scope.cutVersion(), scope.cutDigest(),
+                        UUID.randomUUID(), now, until),marketingKeyId,issuer);
+    }
+
+    void requireDepartmentCaseCurrent(long outgoing, Ref ref,
+            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.DepartmentProof proof) {
+        var signed = com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyDepartment(
+                proof,marketingKeyId,marketingKey,clock.instant());
+        var current = finalizeScope(outgoing, ref);
+        var scope=current.scope();
+        if (signed.company()!=scope.company() || signed.department()!=scope.department() || signed.outgoing()!=scope.outgoing()
+                || signed.receiver()!=scope.receiver() || signed.reviewer()!=scope.operator() || signed.assigner()!=current.assigner()
+                || !signed.assignment().equals(scope.assignment()) || signed.assignmentVersion()!=scope.assignmentVersion()
+                || signed.dutyVersion()!=scope.dutyVersion() || signed.archiveVersion()!=scope.cutVersion()
+                || !signed.cutDigest().equals(scope.cutDigest()) || signed.expiresAt()>current.until()) throw conflict();
+    }
+
     private Scoped finalizeScope(long outgoing, Ref ref) {
         if (!"marketing-content-service".equals(AuthzRequestScope.requireCurrent().context().audience())
                 || ref == null || ref.department() != MarketingHandoffScope.department()) {
@@ -106,7 +135,7 @@ final class MarketingHandoffRecoveryInventory {
             var who = pair.subject();
             return new Scoped(new Scope(who.company(), ref.department(), who.outgoing(), who.receiver(),
                     AuthzRequestScope.actorId(), ref.assignment(), pair.assignment().version(), pair.duty().version(),
-                    ref.version(), cut.digest()), gate.recheck(current).getEpochSecond());
+                    ref.version(), cut.digest()), gate.recheck(current).getEpochSecond(), gate.assignmentAdministrator(current));
         }));
     }
 
@@ -294,5 +323,7 @@ final class MarketingHandoffRecoveryInventory {
 
     private record Observed(Result recovery, List<LinkedWorkflowDraft> linked) { }
 
-    private record Scoped(Scope scope, long until) { }
+    private record Scoped(Scope scope, long until, long assigner) {
+        private Scoped(Scope scope,long until) { this(scope,until,0); }
+    }
 }

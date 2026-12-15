@@ -34,6 +34,10 @@ public final class PackagedOpenMaterialsInventory {
         };
         var source = new ListingHandoffOpenMaterialsInventory(jdbc);
         var stage = args[1];
+        if ("BRIDGE".equals(stage)) {
+            proveCase(source);
+            return;
+        }
         try (var signed = signedScope(123, 881, 1881, true)) {
             var result = source.inspectCurrentBroker();
             if ("BLOCKED".equals(stage)) {
@@ -60,7 +64,42 @@ public final class PackagedOpenMaterialsInventory {
         System.out.println("HANDOFF_LISTING_THREE_KINDS_ONE_READONLY_CUT_" + stage + "_OK");
     }
 
+    private static void proveCase(ListingHandoffOpenMaterialsInventory source) throws Exception {
+        var path=java.nio.file.Path.of(System.getenv("BK_HANDOFF_REAL_CASE_BRIDGE"));
+        var generator=KeyPairGenerator.getInstance("Ed25519");
+        var listing=generator.generateKeyPair();
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        writeCase(path.resolve("listing-case-public"),com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(listing.getPublic()));
+        var authority=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(java.nio.file.Files.readString(
+                waitCase(path.resolve("marketing-case-public"),240)));
+        var department=json.readValue(waitCase(path.resolve("marketing-case-proof.json"),240).toFile(),HandoffFinalizeCaseEvidence.DepartmentProof.class);
+        try (var signed=signedScope(1,101,501,true,100)) {
+            var proof=source.proveSourceCase(department,"fixture-marketing-case",authority,"fixture-listing-case",listing.getPrivate(),
+                    java.time.Clock.systemUTC());
+            require(proof.store().originMembership()==1 && proof.store().mappingRevision()==1,"冻结来源不符");
+            writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(proof));
+        }
+        System.out.println("HANDOFF_REAL_LISTING_DATABASE_CASE_PROOF_NO_MATERIAL_OK");
+    }
+
+    private static java.nio.file.Path waitCase(java.nio.file.Path path,int seconds) throws Exception {
+        long end=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(seconds);
+        while (!java.nio.file.Files.isRegularFile(path) && System.nanoTime()<end) Thread.sleep(25);
+        if (!java.nio.file.Files.isRegularFile(path)) throw new AssertionError("案卷门店握手逾期："+path.getFileName());
+        return path;
+    }
+
+    private static void writeCase(java.nio.file.Path path,String value) throws Exception {
+        var tmp=path.resolveSibling(path.getFileName()+".tmp");
+        java.nio.file.Files.writeString(tmp,value);
+        java.nio.file.Files.move(tmp,path,java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
     private static AuthzRequestScope.Scope signedScope(long actor, long storeOrg, long store, boolean permitted) throws Exception {
+        return signedScope(actor,storeOrg,store,permitted,101);
+    }
+
+    private static AuthzRequestScope.Scope signedScope(long actor,long storeOrg,long store,boolean permitted,long company) throws Exception {
         var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var name = Long.toString(actor);
         var now = Instant.now();
@@ -70,7 +109,7 @@ public final class PackagedOpenMaterialsInventory {
         String request = java.util.UUID.randomUUID().toString();
         String nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         var scopes = List.of(permitted ? "listing.read" : "listing.write");
-        var ids = Map.of("COMPANY", 101L, "BROKER", 41L, "ORG_STORE", storeOrg, "STORE", store);
+        var ids = Map.of("COMPANY", company, "BROKER", 41L, "ORG_STORE", storeOrg, "STORE", store);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(name, 1, 1, false, scopes,
                 null, ids, AuthzContract.ALGORITHM, "auth", null), key.getPrivate());
         var signedHash = AuthzCanonicalHash.snapshotHash(snapshot);

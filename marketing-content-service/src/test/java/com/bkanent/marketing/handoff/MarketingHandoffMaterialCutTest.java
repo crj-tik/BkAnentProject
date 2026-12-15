@@ -2668,6 +2668,48 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    void isolatedMarketingIssuesActualDepartmentCutForFinalizeScope() throws Exception {
+        String directory=System.getenv("BK_HANDOFF_REAL_CASE_BRIDGE");
+        org.junit.jupiter.api.Assumptions.assumeTrue(directory!=null);
+        var bridge=java.nio.file.Path.of(directory);
+        var clock=Clock.systemUTC();
+        var now=clock.instant();
+        var ledger=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        ledger.recordCanonical(ASSIGNMENT,0,new MarketingHandoffEvidenceLedger.Subject(100,1,6,406),3,
+                "fixture-case-assignment",now.minusSeconds(10),now.plusSeconds(240));
+        ledger.recordCanonical(DUTY,0,new MarketingHandoffEvidenceLedger.Subject(100,0,6,406),3,
+                "fixture-case-duty",now.minusSeconds(10),now.plusSeconds(240));
+        var journal=new MarketingHandoffJointArchive(jdbc,clock);
+        MarketingHandoffJointArchive.Ref exact;
+        try (var ignored=signed(3,100,MarketingHandoffStation.ASSIGN,105L)) { exact=journal.capture(1).ref(); }
+        var authority=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var isolated=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        var source=new MarketingHandoffRecoveryInventory(jdbc,json,clock,"fixture-marketing-case",authority.getPublic(),
+                authority.getPrivate(),"unused-agent",isolated.getPublic());
+        String finalize=com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE;
+        try (var ignored=signed(2,100,finalize,106L)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.issueDepartmentCase(1,exact));
+        }
+        writeFinalize(bridge.resolve("marketing-case-public"),
+                com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(authority.getPublic()));
+        readFinalize(bridge.resolve("auth-case-armed"),2400);
+        try (var ignored=signed(2,100,finalize,105L)) {
+            var proof=source.issueDepartmentCase(1,exact);
+            assertThat(proof.scope().archiveVersion()).isEqualTo(exact.version());
+            assertThat(proof.scope().department()).isEqualTo(105L);
+            writeFinalize(bridge.resolve("marketing-case-proof.json"),json.writeValueAsString(proof));
+            assertThat(readFinalize(bridge.resolve("auth-case-complete"),30)).isEqualTo("范围通过，不办结");
+            source.requireDepartmentCaseCurrent(1,exact,proof);
+            assertThat(new MarketingHandoffReceiptAudit(jdbc,clock).inspectBeforeFinalize(1,exact)).isEqualTo(INCOMPLETE_INVENTORY);
+            ledger.recordCanonical(ASSIGNMENT,proof.scope().assignmentVersion(),new MarketingHandoffEvidenceLedger.Subject(100,1,6,406),3,
+                    "fixture-case-reassigned",now.minusSeconds(5),now.plusSeconds(200));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->source.requireDepartmentCaseCurrent(1,exact,proof));
+        }
+        System.out.println("HANDOFF_REAL_MARKETING_DEPARTMENT_CUT_NO_FINALIZATION_OK");
+    }
+
+    @Test
     void isolatedMarketingVerifiesFinalizeBlockerAcrossProcesses() throws Exception {
         String directory = System.getenv("BK_FINALIZE_BLOCKER_TEST_BRIDGE");
         org.junit.jupiter.api.Assumptions.assumeTrue(directory != null);

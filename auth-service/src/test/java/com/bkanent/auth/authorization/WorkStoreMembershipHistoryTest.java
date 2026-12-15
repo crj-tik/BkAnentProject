@@ -749,6 +749,12 @@ class WorkStoreMembershipHistoryTest {
         jdbc.execute(Files.readString(Path.of("../sql/migrations/20261215_auth_handoff_finalize_scope_grant.sql"))
                 .replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
         jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES (105,'D105','合成部门','DEPARTMENT',100)");
+        String bridgeDir=System.getenv("BK_HANDOFF_REAL_CASE_BRIDGE");
+        java.nio.file.Path bridge=bridgeDir==null?null:java.nio.file.Path.of(bridgeDir);
+        if (bridge!=null) {
+            waitCaseFile(bridge.resolve("marketing-case-public"),240);
+            waitCaseFile(bridge.resolve("listing-case-public"),240);
+        }
         var actual = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
         var day = ListingRegistrationDayStoreReceipt.businessDate(actual);
         var start = ListingRegistrationDayStoreReceipt.dayStart(day);
@@ -777,6 +783,11 @@ class WorkStoreMembershipHistoryTest {
         jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(3,61,1),(4,62,1)");
         org.addPrimaryMember(admin,105,3);
         org.addPrimaryMember(admin,105,4);
+        if (bridge!=null) {
+            jdbc.update("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) VALUES (6,'scope-receiver-fixture','test-only','test','UNKNOWN','test',0)");
+            jdbc.update("INSERT INTO auth_user_authorization_state(user_id,permission_revision,credential_epoch,status) VALUES (6,1,1,'ACTIVE')");
+            org.addPrimaryMember(admin,102,6);
+        }
         long membership = jdbc.queryForObject("SELECT membership_id FROM auth_work_store_membership_event WHERE user_id=1 AND store_org_id=101 AND event_slot='OPEN'",Long.class);
         var id = java.util.UUID.randomUUID();
         var nonce = java.util.UUID.randomUUID();
@@ -815,6 +826,9 @@ class WorkStoreMembershipHistoryTest {
         }
         assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM auth_handoff_finalize_scope_grant",Integer.class));
         try (var ingress = finalizeIngress(authority, actual, 2, "marketing-content-service", List.of(MarketingHandoffOperations.FINALIZE))) {
+            if (bridge!=null) {
+                runCaseBridge(bridge,select,ticket);
+            }
             var proof = select.issue(subject,"scope",ticket.getPrivate());
             select.verifyCurrent(subject,proof,"scope",ticket.getPublic(),ticket.getPrivate());
             var other = new HandoffFinalizeScopeSelection.Subject(100,105,101,501,1,membership,day,1,6,2,3,
@@ -836,6 +850,53 @@ class WorkStoreMembershipHistoryTest {
             jdbc.update("UPDATE auth_org_unit SET revision=2 WHERE id=101");
             assertThrows(AuthzException.class, () -> select.issue(subject,"scope",ticket.getPrivate()));
         }
+    }
+
+    private void runCaseBridge(Path bridge,HandoffFinalizeScopeSelection select,java.security.KeyPair ticket) throws Exception {
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        var marketing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
+                Files.readString(waitCaseFile(bridge.resolve("marketing-case-public"),2)));
+        var listing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
+                Files.readString(waitCaseFile(bridge.resolve("listing-case-public"),2)));
+        Files.writeString(bridge.resolve("auth-case-armed"),"ready");
+        var department=json.readValue(waitCaseFile(bridge.resolve("marketing-case-proof.json"),12).toFile(),HandoffFinalizeCaseEvidence.DepartmentProof.class);
+        var materials=json.readValue(waitCaseFile(bridge.resolve("listing-case-proof.json"),10).toFile(),HandoffFinalizeCaseEvidence.ListingProof.class);
+        clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+        var proof=select.issueForCase(department,"fixture-marketing-case",marketing,materials,"fixture-listing-case",listing,1,"scope",ticket.getPrivate());
+        assertEquals(department.scope().cutDigest(),proof.subject().cutDigest());
+        assertEquals(department.scope().nonce(),proof.subject().nonce());
+        assertEquals(materials.store().threeKindsDigest(),proof.inventoryDigest());
+        assertEquals(101,proof.subject().storeOrg());
+        assertEquals(105,proof.subject().department());
+        assertThrows(AuthzException.class,()->select.issueForCase(department,"fixture-marketing-case",marketing,materials,
+                "other-key",listing,1,"scope",ticket.getPrivate()));
+        assertThrows(AuthzException.class,()->select.issueForCase(department,"fixture-marketing-case",marketing,materials,
+                "fixture-listing-case",listing,2,"scope",ticket.getPrivate()));
+        var scope=department.scope();
+        var altered=new HandoffFinalizeCaseEvidence.DepartmentProof(new HandoffFinalizeCaseEvidence.Case(scope.company(),
+                scope.department(),scope.outgoing(),scope.receiver(),scope.reviewer(),scope.assigner(),scope.assignment(),
+                scope.assignmentVersion(),scope.dutyVersion(),scope.archiveVersion()+1,scope.cutDigest(),scope.nonce(),
+                scope.issuedAt(),scope.expiresAt()),department.keyId(),department.signature());
+        assertThrows(AuthzException.class,()->select.issueForCase(altered,"fixture-marketing-case",marketing,materials,
+                "fixture-listing-case",listing,1,"scope",ticket.getPrivate()));
+        var wrongStore=new HandoffFinalizeCaseEvidence.Store(materials.store().organization(),materials.store().business()+1,
+                materials.store().mappingRevision(),materials.store().originMembership(),materials.store().businessDate(),materials.store().threeKindsDigest());
+        var alteredStore=new HandoffFinalizeCaseEvidence.ListingProof(materials.departmentDigest(),wrongStore,materials.keyId(),materials.signature());
+        assertThrows(AuthzException.class,()->select.issueForCase(department,"fixture-marketing-case",marketing,alteredStore,
+                "fixture-listing-case",listing,1,"scope",ticket.getPrivate()));
+        jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=?",Timestamp.from(clock.instant()));
+        assertThrows(AuthzException.class,()->select.issueForCase(department,"fixture-marketing-case",marketing,materials,
+                "fixture-listing-case",listing,1,"scope",ticket.getPrivate()));
+        jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=NULL");
+        Files.writeString(bridge.resolve("auth-case-complete"),"范围通过，不办结");
+        System.out.println("HANDOFF_REAL_AUTH_TWO_SIGNERS_EXACT_CASE_SCOPE_OK");
+    }
+
+    private static Path waitCaseFile(Path file,int seconds) throws Exception {
+        long end=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(seconds);
+        while (!Files.isRegularFile(file) && System.nanoTime()<end) Thread.sleep(25);
+        if (!Files.isRegularFile(file)) throw new AssertionError("案卷签名握手逾期："+file.getFileName());
+        return file;
     }
 
     private AuthzRequestScope.Scope finalizeIngress(java.security.KeyPair key, Instant at, long actor, String audience, List<String> operations) {

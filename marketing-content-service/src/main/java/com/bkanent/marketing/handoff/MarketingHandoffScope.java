@@ -47,6 +47,15 @@ final class MarketingHandoffScope {
         return a.until().isBefore(d.until()) ? a.until() : d.until();
     }
 
+    long assignmentAdministrator(Scope scope) {
+        if (!MarketingHandoffOperations.FINALIZE.equals(scope.operation())) throw denied();
+        recheck(scope);
+        var version=scope.pair().assignment();
+        var actual=evidence.latest(version.key()).orElseThrow(MarketingHandoffScope::conflict);
+        if (actual.version()!=version.version()) throw conflict();
+        return actual.administrator();
+    }
+
     static long department() {
         var department = AuthzRequestScope.businessIdentity(AuthzContract.DEPARTMENT_IDENTITY);
         if (department == null || department < 1) throw denied();

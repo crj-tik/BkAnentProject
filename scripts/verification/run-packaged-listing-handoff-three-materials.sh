@@ -63,6 +63,26 @@ probe() {
     BK_OPEN_INVENTORY_DB_PASSWORD="$pass" "${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$cp" \
         com.bkanent.listing.source.PackagedOpenMaterialsInventory "$mysql_port" "$1"
 }
+if [[ -n "${BK_HANDOFF_REAL_CASE_BRIDGE:-}" ]]; then
+    day="$(TZ=Asia/Shanghai date +%F)"
+    sale_mysql_root bk_listing <<SQL
+UPDATE listing_info SET owner_user_id=1 WHERE id IN (91101,91102,91103);
+UPDATE listing_signing_draft SET actor_user_id=1 WHERE actor_user_id=123;
+UPDATE listing_signing_registration SET actor_user_id=1,registered_company_id=100 WHERE actor_user_id=123;
+UPDATE listing_transfer_submission SET actor_user_id=1 WHERE actor_user_id=123;
+UPDATE listing_signing_draft_day_store_origin
+    SET actor_user_id=1,company_id=100,attributed_store_org_id=101,attributed_store_business_id=501,
+        attributed_mapping_version=1,attributed_membership_id=1,business_date='$day' WHERE actor_user_id=123;
+UPDATE listing_signing_single_submission_day_store_origin
+    SET actor_user_id=1,company_id=100,attributed_store_org_id=101,attributed_store_business_id=501,
+        attributed_mapping_version=1,attributed_membership_id=1,business_date='$day' WHERE actor_user_id=123;
+UPDATE listing_transfer_first_day_store_origin
+    SET actor_user_id=1,company_id=100,attributed_store_org_id=101,attributed_store_business_id=501,
+        attributed_mapping_version=1,attributed_membership_id=1,business_date='$day' WHERE actor_user_id=123;
+SQL
+    probe BRIDGE
+    exit 0
+fi
 probe WARM
 sale_mysql_root bk_listing -e "UPDATE listing_info SET version=6 WHERE id=91102"
 probe BLOCKED

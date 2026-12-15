@@ -6,6 +6,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.ListingRegistrationDayStoreReceipt;
+import com.bkanent.common.authz.HandoffFinalizeCaseEvidence;
 import com.bkanent.common.authz.MarketingHandoffOperations;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import java.nio.charset.StandardCharsets;
@@ -29,7 +30,26 @@ final class HandoffFinalizeScopeSelection {
         this.clock = Objects.requireNonNull(clock);
     }
 
+    Proof issueForCase(HandoffFinalizeCaseEvidence.DepartmentProof department, String marketingKeyId, PublicKey marketing,
+            HandoffFinalizeCaseEvidence.ListingProof listing, String listingKeyId, PublicKey listingAuthority,
+            long expectedGrantVersion, String keyId, PrivateKey signingKey) {
+        if (marketing == null || marketing.equals(listingAuthority)) throw denied();
+        var caseScope = HandoffFinalizeCaseEvidence.verifyDepartment(department, marketingKeyId, marketing, clock.instant());
+        var store = HandoffFinalizeCaseEvidence.verifyListing(department, listing, listingKeyId, listingAuthority);
+        var exact = new Subject(caseScope.company(), caseScope.department(), store.organization(), store.business(),
+                store.mappingRevision(), store.originMembership(), LocalDate.parse(store.businessDate()), caseScope.outgoing(),
+                caseScope.receiver(), caseScope.reviewer(), caseScope.assigner(), caseScope.assignment(), caseScope.archiveVersion(),
+                caseScope.assignmentVersion(),caseScope.dutyVersion(), caseScope.cutDigest(), caseScope.expiresAt(), expectedGrantVersion,
+                caseScope.nonce());
+        return issueBound(exact, store.threeKindsDigest(), keyId, signingKey);
+    }
+
     Proof issue(Subject subject, String keyId, PrivateKey signingKey) {
+        // 仅内部单范围测试使用；真实案卷入口另验两个来源并签入 Listing 快照摘要。
+        return issueBound(subject, null, keyId, signingKey);
+    }
+
+    private Proof issueBound(Subject subject, String inventoryDigest, String keyId, PrivateKey signingKey) {
         AuthzRequestScope.requireOperation(MarketingHandoffOperations.FINALIZE);
         var ingress = AuthzRequestScope.requireCurrent();
         if (!"marketing-content-service".equals(ingress.context().audience()) || subject == null
@@ -45,6 +65,11 @@ final class HandoffFinalizeScopeSelection {
                     || live.permissionRevision() != context.permissionRevision() || live.credentialEpoch() != context.credentialEpoch()
                     || !Long.valueOf(subject.company()).equals(live.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
                     || !Long.valueOf(subject.department()).equals(live.businessIdentities().get(AuthzContract.DEPARTMENT_IDENTITY))) throw denied();
+            if (inventoryDigest != null) {
+                var receiver = repository.snapshot(subject.receiver(), now).orElseThrow(HandoffFinalizeScopeSelection::denied);
+                if (!"ACTIVE".equals(receiver.status()) || !Long.valueOf(subject.company()).equals(
+                        receiver.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))) throw denied();
+            }
             if (!historicalStore(subject, now)) throw denied();
             var rows = repository.jdbc().query("""
                     SELECT g.grant_id,g.grant_version,g.valid_until
@@ -80,10 +105,10 @@ final class HandoffFinalizeScopeSelection {
             long until = Math.min(Math.min(issued + 5, selected.until().getEpochSecond()), Math.min(subject.caseUntil(),
                     AuthzDeadlines.effectiveDeadline(context, ingress.snapshot(), ingress.freshness())));
             if (until <= issued || clock.instant().getEpochSecond() >= until) throw new AuthzException(AuthzErrorCode.EXPIRED);
-            var unsigned = new Proof(subject, selected.id(), selected.version(), context.permissionRevision(), issued, until, keyId, null);
+            var unsigned = new Proof(subject, selected.id(), selected.version(), context.permissionRevision(), issued, until, keyId, inventoryDigest, null);
             var signed = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
                     ServiceIdentityCrypto.sign(DOMAIN, AuthzContract.ALGORITHM, unsigned.payload(), signingKey));
-            return new Proof(subject, selected.id(), selected.version(), context.permissionRevision(), issued, until, keyId, signed);
+            return new Proof(subject, selected.id(), selected.version(), context.permissionRevision(), issued, until, keyId, inventoryDigest, signed);
         });
     }
 
@@ -125,6 +150,7 @@ final class HandoffFinalizeScopeSelection {
     void verifyCurrent(Subject expected, Proof proof, String key, PublicKey authority, PrivateKey signer) {
         verifySignature(expected, proof, key, authority, clock.instant());
         // 落入撤回、换版或实时资格失效的旧短票也不能继续；这里只核验，不消费或生效。
+        if (proof.inventoryDigest() != null) throw denied();
         var current = issue(expected, key, signer);
         if (!current.grantId().equals(proof.grantId()) || current.permissionRevision() != proof.permissionRevision()) throw denied();
     }
@@ -172,10 +198,10 @@ final class HandoffFinalizeScopeSelection {
     }
 
     record Proof(Subject subject, UUID grantId, long grantVersion, long permissionRevision, long issuedAt,
-                 long expiresAt, String keyId, String signature) {
+                 long expiresAt, String keyId, String inventoryDigest, String signature) {
         byte[] payload() {
             return (subject.canonical() + "\n" + grantId + "\n" + grantVersion + "\n" + permissionRevision + "\n"
-                    + issuedAt + "\n" + expiresAt + "\n" + keyId).getBytes(StandardCharsets.US_ASCII);
+                    + issuedAt + "\n" + expiresAt + "\n" + keyId + "\n" + (inventoryDigest == null ? "" : inventoryDigest)).getBytes(StandardCharsets.US_ASCII);
         }
     }
 
