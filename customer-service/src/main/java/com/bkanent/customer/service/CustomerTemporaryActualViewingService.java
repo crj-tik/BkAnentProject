@@ -62,6 +62,31 @@ public class CustomerTemporaryActualViewingService {
         return transaction.execute(status -> persist(buyer, owner, command, fingerprint, evidence));
     }
 
+    public CustomerActualViewingService.AnomalyPrecheck precheck(UUID buyerRef, PrecheckRequest input) {
+        var original = owner(CustomerActualViewingService.WRITE);
+        if (buyerRef == null || input == null || !validSource(input.listingId(), input.expectedListingVersion(),
+                input.occurredAt(), Instant.now())) throw invalid();
+        String buyer = buyerRef.toString();
+        requireOwned(buyer, original, false);
+        CustomerActualViewingService.ReasonStatus result;
+        try {
+            var basis = listing.requireEligible(input.listingId(), input.expectedListingVersion(),
+                    input.occurredAt().toEpochMilli());
+            result = basis == Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY
+                    ? CustomerActualViewingService.ReasonStatus.REASON_REQUIRED
+                    : CustomerActualViewingService.ReasonStatus.REASON_NOT_REQUIRED;
+        } catch (AuthzException unavailable) {
+            if (unavailable.code() != AuthzErrorCode.AUTHORIZATION_UNAVAILABLE) throw unavailable;
+            result = CustomerActualViewingService.ReasonStatus.UNDETERMINED;
+        }
+        // 不跨服务持锁：响应前重核原经办与权限，正式写入仍独立查当前房源。
+        var current = owner(CustomerActualViewingService.WRITE);
+        if (!original.equals(current)) throw denied();
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all") ? "listing.read.all" : "listing.read");
+        requireOwned(buyer, current, false);
+        return new CustomerActualViewingService.AnomalyPrecheck(result);
+    }
+
     private Trip recover(String buyer, Owner owner, String requestId, byte[] hash, AuthzException original) {
         return transaction.execute(status -> {
             requireOwned(buyer, owner, true);
@@ -163,14 +188,17 @@ public class CustomerTemporaryActualViewingService {
         var seen = new HashSet<Long>();
         Instant now = Instant.now();
         for (Entry item : input.items()) {
-            if (item == null || item.listingId() <= 0 || item.expectedListingVersion() == null
-                    || item.expectedListingVersion() < 0 || !seen.add(item.listingId())
-                    || item.occurredAt() == null || !item.occurredAt().isAfter(Instant.EPOCH) || item.occurredAt().isAfter(now)
-                    || item.occurredAt().getNano() % 1_000_000 != 0
+            if (item == null || !validSource(item.listingId(), item.expectedListingVersion(), item.occurredAt(), now)
+                    || !seen.add(item.listingId())
                     || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
                     || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)
                     || item.anomalyReason() != null && (item.anomalyReason().isBlank() || tooLong(item.anomalyReason(), 1000))) throw invalid();
         }
+    }
+
+    private static boolean validSource(long listing, Long version, Instant occurredAt, Instant now) {
+        return listing > 0 && version != null && version >= 0 && occurredAt != null
+                && occurredAt.isAfter(Instant.EPOCH) && !occurredAt.isAfter(now) && occurredAt.getNano() % 1_000_000 == 0;
     }
 
     private static boolean tooLong(String value, int max) { return value != null && value.length() > max; }
@@ -211,6 +239,7 @@ public class CustomerTemporaryActualViewingService {
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
 
+    public record PrecheckRequest(long listingId, Long expectedListingVersion, Instant occurredAt) {}
     public record Command(String requestId, List<Entry> items) {}
     public record Entry(long listingId, Long expectedListingVersion, Instant occurredAt, String intention,
                         String liked, String concerns, String nextStep, String anomalyReason) {

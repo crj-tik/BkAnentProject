@@ -1,6 +1,7 @@
 package com.bkanent.customer.controller;
 
 import com.bkanent.common.model.ApiResponse;
+import com.bkanent.customer.service.CustomerActualViewingService.AnomalyPrecheck;
 import com.bkanent.customer.service.CustomerTemporaryActualViewingService;
 import com.bkanent.customer.service.CustomerTemporaryActualViewingService.Command;
 import com.bkanent.customer.service.CustomerTemporaryActualViewingService.Trip;
@@ -23,6 +24,13 @@ public class CustomerTemporaryActualViewingController {
     public ResponseEntity<ApiResponse<Trip>> record(@PathVariable(name = "buyerRef") UUID buyer,
                                                     @RequestBody Command command) {
         return response(viewings.record(buyer, command));
+    }
+
+    // 精确时间走请求体；仅核实异常说明，不写实看或待办。
+    @PostMapping("/anomaly-precheck")
+    public ResponseEntity<ApiResponse<AnomalyPrecheck>> precheck(@PathVariable(name = "buyerRef") UUID buyer,
+            @RequestBody CustomerTemporaryActualViewingService.PrecheckRequest request) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(viewings.precheck(buyer, request)));
     }
 
     @GetMapping("/{tripId}")

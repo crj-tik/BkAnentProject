@@ -131,6 +131,50 @@ class CustomerTemporaryActualViewingTest {
     void close() { if (database != null) database.shutdown(); }
 
     @Test
+    void precheckUsesExactSignedSourceAndNeverCreatesViewing() throws Exception {
+        String url = path(OWN) + "/anomaly-precheck";
+        var cutoff = Instant.parse("2026-12-01T16:00:00Z");
+        long cutoffMs = cutoff.toEpochMilli();
+        source = (request, envelope, authorization) -> {
+            assertThat(request.listingId()).isEqualTo(11);
+            if (request.expectedListingVersion() != 5) throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
+            var basis = request.occurredMs() < cutoffMs
+                    ? ListingActualViewingRpcService.Disposition.SIGNING_APPROVAL_DAY
+                    : ListingActualViewingRpcService.Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY;
+            return new ListingActualViewingRpcService.Result(1, request.requestId(), request.listingId(), 5,
+                    request.occurredMs(), basis);
+        };
+        String after = precheckBody(11, 5, cutoff);
+        mvc.perform(signed("POST", url, after, 22, 42, WRITES)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", url, after, 21, 42, WRITES)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", url, after, 21, 41, List.of(WRITE, "listing.read"))).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", url, after, 21, 41, List.of(TEMP, "listing.read"))).andExpect(status().isForbidden());
+        mvc.perform(signed("POST", url, precheckBody(11, 5, cutoff.plusNanos(1)), 21, 41, WRITES))
+                .andExpect(status().isBadRequest());
+        assertThat(calls.get()).isZero();
+
+        assertThat(data(mvc.perform(signed("POST", url, after, 21, 41, WRITES))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn()))
+                .isEqualTo(json.readTree("{\"reasonStatus\":\"REASON_REQUIRED\"}"));
+        mvc.perform(signed("POST", url, precheckBody(11, 5, cutoff.minusMillis(1)), 21, 41, WRITES))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.reasonStatus").value("REASON_NOT_REQUIRED"));
+        mvc.perform(signed("POST", url, precheckBody(11, 4, cutoff), 21, 41, WRITES)).andExpect(status().isConflict());
+
+        source = (request, envelope, authorization) -> { throw new RagException(RagErrorCode.FORBIDDEN); };
+        mvc.perform(signed("POST", url, after, 21, 41, WRITES)).andExpect(status().isForbidden());
+        source = (request, envelope, authorization) -> accepted(request, 6);
+        mvc.perform(signed("POST", url, after, 21, 41, WRITES))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.reasonStatus").value("UNDETERMINED"));
+        source = (request, envelope, authorization) -> {
+            jdbc.update("UPDATE customer_temporary_buyer_owner SET owner_user_id=23 WHERE buyer_ref=?", OWN);
+            return accepted(request, 5);
+        };
+        mvc.perform(signed("POST", url, after, 21, 41, WRITES)).andExpect(status().isForbidden());
+        assertThat(count("trip")).isZero();
+        assertThat(count("item")).isZero();
+    }
+
+    @Test
     void persistsMultiListingBeforeApprovalEvidenceAndRetainsExactReceiptWhenListingStops() throws Exception {
         String command = command("first", item(11, 5, EARLIER), item(12, 9, EARLIER));
         var created = mvc.perform(signed("POST", path(OWN), command, 21, 41, WRITES))
@@ -394,6 +438,12 @@ class CustomerTemporaryActualViewingTest {
     private static ListingActualViewingRpcService.Result accepted(ListingDirectActualViewingCheckRequest request, long version) {
         return new ListingActualViewingRpcService.Result(1, request.requestId(), request.listingId(), version,
                 request.occurredMs(), ListingActualViewingRpcService.Disposition.BEFORE_SIGNING_APPROVAL);
+    }
+
+    private String precheckBody(long listing, long revision, Instant occurred) throws Exception {
+        // 使用十进制字符串避免浏览器丢失大整数。
+        return json.writeValueAsString(Map.of("listingId", Long.toString(listing), "expectedListingVersion",
+                Long.toString(revision), "occurredAt", occurred.toString()));
     }
 
     private static String path(String buyer) { return "/customers/temporary-buyers/" + buyer + "/actual-viewings"; }
