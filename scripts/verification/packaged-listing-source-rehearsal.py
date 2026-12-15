@@ -275,6 +275,11 @@ if cold_api:
                    "approvalId": approval["approvalId"], "subject": approval["subject"]}
         assert request("POST", route + "/commands", command, owner)["receipt"] == onsale["receipt"]
         print("PACKAGED_SAME_HOUSE_COLD_ONSALE_ORIGINAL_API_OK", flush=True)
+        case_ref = f"/marketing/publication/trade-cases/{publication['draftId']}/revisions/{publication['revision']}/queue-receipt"
+        # 真实成交稿的确切历史版能找回原台账；前端不应猜账号、绑定版本或终审号。
+        assert request("GET", case_ref, token=owner) == publication["queueReceipt"]
+        request("GET", case_ref, token=foreign, expected=(403, 404))
+        print("PACKAGED_SAME_HOUSE_COLD_CASE_ORIGINAL_RECEIPT_BY_REVISION_OK", flush=True)
     raise SystemExit(0)
 
 owner, reviewer, foreign = map(login, ("pilot-agent", "pilot-review", "pilot-other"))

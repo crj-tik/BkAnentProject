@@ -879,7 +879,7 @@ if "$cold_api"; then
             "$w/onsale-receipt.json" "$w/case-result.json" > "$logs/mq-before-browser.log" 2>&1
         grep -Fx 'PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK' "$logs/mq-before-browser.log"
         "${NODE_BIN:-node}" "$BK_SAME_HOUSE_BROWSER_PROBE" "$gwport" "$w/pass" "$w/onsale-receipt.json" \
-            "$logs/mq-before-browser.log" | tee -a "$logs/result.log"
+            "$logs/mq-before-browser.log" "$w/case-result.json" | tee -a "$logs/result.log"
     fi
     stop_packaged_apps
 fi
