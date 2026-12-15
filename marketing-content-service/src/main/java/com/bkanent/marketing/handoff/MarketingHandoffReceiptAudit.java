@@ -90,6 +90,14 @@ final class MarketingHandoffReceiptAudit {
 
     /** 当前原案的来源板。只读已授权精确事项和缺签差集，绝不把未知读成空。 */
     SourceBoard inspectCaseSources(long outgoing,Ref ref,MaterialReference hide) {
+        return inspectSourceSample(outgoing,ref,hide).board();
+    }
+
+    List<ExternalJoin> exactExternalUnknownForDedup(long outgoing,Ref ref,MaterialReference hide) {
+        return inspectSourceSample(outgoing,ref,hide).externalUnknown();
+    }
+
+    private SourceSample inspectSourceSample(long outgoing,Ref ref,MaterialReference hide) {
         if (ref==null || hide==null || ref.department()!=MarketingHandoffScope.department()
                 || !"marketing-content-service".equals(AuthzRequestScope.requireCurrent().context().audience())) {
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
@@ -99,7 +107,7 @@ final class MarketingHandoffReceiptAudit {
             var first=Objects.requireNonNull(snapshot.execute(tx->materialBoard(outgoing,ref,initial,hide)));
             var checked=Objects.requireNonNull(snapshot.execute(tx->materialBoard(outgoing,ref,initial,hide)));
             if (!first.equals(checked)) throw conflict();
-            return checked.board();
+            return checked;
         } catch (DataAccessException | TransactionException failed) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
@@ -145,13 +153,45 @@ final class MarketingHandoffReceiptAudit {
         sources.add(new SourceItems("MARKETING_WORKFLOW_DRAFTS",SourceCoverage.UNPROVEN,workflowRows,
                 workflowRows.stream().filter(item->!item.received()).map(SourceItem::opaqueRef).toList()));
         sources.add(siteLossSource(frozen, versions, review, audited.validRefs(), hide));
+        var external=externalSources(frozen,scope,versions,review,audited.validRefs(),hide);
+        sources.addAll(external.sources());
         // 尚无同案各源完整可枚举清单的义务，仍明确是未证；摘要或旧版物料签收不能冒充列表。
         for (var unknown:List.of("PUBLISHED_OR_SHARED_MATERIAL","MARKETING_PUBLICATION_AND_RIGHTS",
                 "LISTING_OPEN_WORK","CUSTOMER_OPEN_WORK","AGENT_RECOVERY")) {
             sources.add(new SourceItems(unknown,SourceCoverage.UNPROVEN,List.of(),List.of()));
         }
         gate.recheck(scope);
-        return new SourceSample(frozen.digest(),ledger,new SourceBoard("INCOMPLETE_INVENTORY",List.copyOf(sources)));
+        return new SourceSample(frozen.digest(),ledger,new SourceBoard("INCOMPLETE_INVENTORY",List.copyOf(sources)),external.unknown());
+    }
+
+    private ExternalSources externalSources(MarketingHandoffJointArchive.Snapshot frozen,MarketingHandoffScope.Scope scope,
+            Map<String,String> versions,ReviewEvidence review,Set<String> received,MaterialReference hide) {
+        var subject=scope.pair().subject();
+        var exact=MarketingExternalScopeSource.read(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),subject.company(),
+                frozen.ref().department(),subject.outgoing(),subject.receiver(),clock.instant(),frozen.payload().externalResolution());
+        var result=new ArrayList<SourceItems>();
+        var unknown=new ArrayList<ExternalJoin>();
+        for (var state:MarketingHandoffExternalResolution.State.values()) {
+            var items=new ArrayList<SourceItem>();
+            boolean unproven=!exact.complete();
+            for (var work:exact.items()) {
+                if(work.item().state()!=state) continue;
+                var raw=MarketingHandoffReviewItems.externalReference(work.item());
+                String version=versions.get(raw);
+                if(version==null) { unproven=true; continue; }
+                // 待新确认没有收讫合同，不继承原待核 ACK 或发布权限；原待核还要求现指定人的真实原渠道版。
+                boolean valid=state==MarketingHandoffExternalResolution.State.NEEDS_RESULT_VERIFICATION
+                        && work.currentManager() && review.supportedReceiptRefs().contains(raw) && received.contains(raw);
+                items.add(new SourceItem(hide.opaque("REF",raw),hide.opaque("VERSION",raw+"\n"+version),valid));
+                if (state==MarketingHandoffExternalResolution.State.NEEDS_RESULT_VERIFICATION)
+                    unknown.add(new ExternalJoin(work.item().attemptId(),work.receipt()));
+            }
+            items.sort(java.util.Comparator.comparing(SourceItem::opaqueRef));
+            result.add(new SourceItems("MARKETING_EXTERNAL_"+state.name(),unproven?SourceCoverage.UNPROVEN
+                    :items.isEmpty()?SourceCoverage.PROVEN_EMPTY:SourceCoverage.EXACT_ITEMS,List.copyOf(items),
+                    items.stream().filter(item->!item.received()).map(SourceItem::opaqueRef).toList()));
+        }
+        return new ExternalSources(List.copyOf(result),List.copyOf(unknown));
     }
 
     private SourceItems tradeDraftSource(MarketingHandoffJointArchive.Snapshot frozen, MarketingHandoffScope.Scope scope,
@@ -216,7 +256,9 @@ final class MarketingHandoffReceiptAudit {
     }
     record SourceItems(String source,SourceCoverage coverage,List<SourceItem> items,List<String> missingRefs) { }
     record SourceBoard(String status,List<SourceItems> sources) { }
-    private record SourceSample(String cutDigest,List<Row> rows,SourceBoard board) { }
+    private record SourceSample(String cutDigest,List<Row> rows,SourceBoard board,List<ExternalJoin> externalUnknown) { }
+    record ExternalJoin(String attempt,String receipt) { }
+    private record ExternalSources(List<SourceItems> sources,List<ExternalJoin> unknown) { }
     @FunctionalInterface interface MaterialReference { String opaque(String purpose,String internalValue); }
 
     Result inspect(long outgoing, Ref ref) {

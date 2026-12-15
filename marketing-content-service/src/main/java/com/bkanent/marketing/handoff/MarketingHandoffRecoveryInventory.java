@@ -1093,6 +1093,8 @@ final class MarketingHandoffRecoveryInventory {
         var original=new MarketingRecoveryInventoryProof.Request(current.scope(),UUID.randomUUID(),at,end);
         var request=MarketingRecoveryInventoryProof.clickInventoryRequest(original,marketingKeyId,issuer);
         var before=readClick(original);
+        var audit=new MarketingHandoffReceiptAudit(jdbc,clock);
+        var externalBefore=audit.exactExternalUnknownForDedup(outgoing,ref,(purpose,material)->sourceBoardOpaque(department.scope(),purpose,material));
         final MarketingRecoveryInventoryProof.ClickProof signed;
         try { signed=clicks.read(request); }
         catch (AuthzException denied) { throw denied; }
@@ -1101,10 +1103,13 @@ final class MarketingHandoffRecoveryInventory {
         var composite=inspectUnifiedWithOriginalPrepare(outgoing,ref,department,authId,auth,listing,customer,
                 privateLegacy,review,inFlight,prepare);
         var after=readClick(original);
+        var externalAfter=audit.exactExternalUnknownForDedup(outgoing,ref,(purpose,material)->sourceBoardOpaque(department.scope(),purpose,material));
+        if (!externalBefore.equals(externalAfter)) throw conflict();
         if (!initial.equals(inspectReadableCaseSources(outgoing,ref,department)) || !current.equals(finalizeScope(outgoing,ref))) throw conflict();
         MarketingRecoveryInventoryProof.verifyClickInventoryResponse(request,signed,sourceKeyId,sourceKey,clock.instant());
         var rows=new ArrayList<>(composite.sources());
-        rows.addAll(MarketingClickInventory.reconcile(original,before,after,signed));
+        rows.addAll(MarketingClickInventory.withoutExternalDuplicates(original,after,signed,
+                MarketingClickInventory.reconcile(original,before,after,signed),externalAfter));
         // 入队物理证据、非人工恢复及历史站外，从未被这两个子类代替。
         rows.add(new MarketingHandoffReceiptAudit.SourceItems("AGENT_PUBLICATION_BROKER_AND_RESUME",
                 MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,List.of(),List.of()));

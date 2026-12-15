@@ -142,6 +142,26 @@ final class MarketingClickInventory {
         return List.copyOf(result);
     }
 
+    static List<MarketingHandoffReceiptAudit.SourceItems> withoutExternalDuplicates(MarketingRecoveryInventoryProof.Request scope,
+            List<ClickAnchor> local,MarketingRecoveryInventoryProof.ClickProof signed,
+            List<MarketingHandoffReceiptAudit.SourceItems> rows,List<MarketingHandoffReceiptAudit.ExternalJoin> external) {
+        if (local==null || external.isEmpty()) return rows;
+        var joins=local.stream().filter(a->a.state()==ClickState.OUTCOME_UNKNOWN && a.receipt()!=null
+                && external.contains(new MarketingHandoffReceiptAudit.ExternalJoin(a.attempt(),a.receipt())))
+                .map(a->MarketingRecoveryInventoryProof.clickJoin(scope,a)).collect(java.util.stream.Collectors.toSet());
+        var duplicateRefs=signed.items().stream().filter(i->joins.contains(i.challengeJoin()))
+                .map(MarketingRecoveryInventoryProof.ClickItem::opaqueRef).collect(java.util.stream.Collectors.toSet());
+        // 两端已证同一原尝试及原回执时，只保留真正可以收讫的待核业务项，不能重复积累缺签。
+        return rows.stream().map(row->{
+            if (!"AGENT_PUBLICATION_OUTCOME_UNKNOWN".equals(row.source())
+                    || row.coverage()!=MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS) return row;
+            var items=row.items().stream().filter(i->!duplicateRefs.contains(i.opaqueRef())).toList();
+            return new MarketingHandoffReceiptAudit.SourceItems(row.source(),items.isEmpty()
+                    ?MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY:row.coverage(),items,
+                    row.missingRefs().stream().filter(i->!duplicateRefs.contains(i)).toList());
+        }).toList();
+    }
+
     private record Candidate(String task,long workflowDept,String stage,String waitJson,String frozen,long until,String message,
             String resultHash,String result,Long company,Long department,Long actor,String operation,String commandHash,String waitMessage,
             String draft,long revision,String draftHash,String plan,long planVersion,String snapshot,String kind,String originAttempt,

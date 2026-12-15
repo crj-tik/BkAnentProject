@@ -1920,6 +1920,17 @@ class MarketingHandoffMaterialCutTest {
         var service=new MarketingHandoffItemReceipt(jdbc,clock);
         var attempt=new UUID(0,3941).toString();
         putExternalUnknown(attempt,OWNER,8,now);
+        if (!nativeDb) {
+            var migration=java.nio.file.Path.of("sql/migrations/20261215_marketing_publication_click_origin.sql");
+            if (!java.nio.file.Files.isRegularFile(migration)) migration=java.nio.file.Path.of("..").resolve(migration);
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                    new org.springframework.core.io.FileSystemResource(migration)).execute(jdbc.getDataSource());
+        }
+        seedExactExternalOrigin(attempt,COMPANY);
+        var keygen=KeyPairGenerator.getInstance("Ed25519");
+        var key=keygen.generateKeyPair();
+        var boardService=new MarketingHandoffRecoveryInventory(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),
+                clock,"external-source-board",key.getPublic(),key.getPrivate(),"agent-unused",keygen.generateKeyPair().getPublic());
         // 人工核实合同读原权利使用明细；合成真实形态，不放宽缺原账的拒绝。
         jdbc.update("""
                 INSERT INTO marketing_publication_delivery_use(attempt_id,image_uuid,image_version,image_hash,purpose,right_id)
@@ -1939,6 +1950,12 @@ class MarketingHandoffMaterialCutTest {
         var digest=frozen.frozen().items().stream().filter(x->x.ref().equals(ref)).findFirst().orElseThrow().version();
         MarketingHandoffJointArchive.Ref cut;
         try (var signed=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { cut=archive.capture(OWNER).ref(); }
+        var pendingBoard=readPrivateSourceBoard(boardService,cut);
+        var pendingRow=materialSource(pendingBoard,"MARKETING_EXTERNAL_NEEDS_RESULT_VERIFICATION");
+        assertThat(pendingRow.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
+        assertThat(pendingRow.items()).hasSize(1);
+        assertThat(pendingRow.missingRefs()).containsExactly(pendingRow.items().get(0).opaqueRef());
+        assertThat(pendingBoard.toString()).doesNotContain(attempt,"private-session","synthetic-receipt-manager");
         var target=new MarketingHandoffItemReceipt.Target(cut,pair.assignment().version(),pair.duty().version(),RECEIVER,
                 MarketingHandoffItemReceipt.Kind.EXTERNAL_RESULT,attempt,digest);
         var accept=authorizeListingReceipt(service,target,now.plusSeconds(60),"external-result-receive");
@@ -1972,7 +1989,29 @@ class MarketingHandoffMaterialCutTest {
             assertThat(service.accept(accept,binding.get(),secret)).isEqualTo(acknowledged.get());
         }
         assertThat(acknowledged.get().target().receiver()).isEqualTo(RECEIVER);
+        var completedRow=materialSource(readPrivateSourceBoard(boardService,cut),"MARKETING_EXTERNAL_NEEDS_RESULT_VERIFICATION");
+        assertThat(completedRow.items()).singleElement().satisfies(item->assertThat(item.received()).isTrue());
+        assertThat(completedRow.missingRefs()).isEmpty();
+        // 同原尝试和同业务回执的 Agent 只读证明不得让这一条外部工作又缺一次签。
+        var request=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Request(
+                new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Scope(COMPANY,8,OWNER,RECEIVER,44,
+                        new UUID(COMPANY,OWNER),1,1,1,HASH),UUID.randomUUID(),now.getEpochSecond(),now.getEpochSecond()+20);
+        String receipt=jdbc.queryForObject("SELECT receipt_id FROM marketing_publication_delivery_attempt WHERE attempt_id=?",String.class,attempt);
+        var anchor=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ClickAnchor(
+                com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ClickState.OUTCOME_UNKNOWN,
+                new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.PrepareAnchor(
+                        "test-task",HASH,"test-draft",1,HASH,"test-plan",1,HASH,"test-result"),
+                "test-click","test-wait",attempt,receipt);
+        var item=com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.clickItem(request,anchor,key.getPrivate());
+        var response=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ClickProof(HASH,now.getEpochSecond(),
+                com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS,List.of(item),"fixture",null);
+        var rows=MarketingClickInventory.reconcile(request,List.of(anchor),List.of(anchor),response);
+        assertThat(MarketingClickInventory.withoutExternalDuplicates(request,List.of(anchor),response,rows,
+                List.of(new MarketingHandoffReceiptAudit.ExternalJoin(attempt,receipt))).stream()
+                .filter(row->row.source().endsWith("OUTCOME_UNKNOWN")).findFirst().orElseThrow().items()).isEmpty();
         jdbc.update("UPDATE marketing_department_channel_grant SET active=0 WHERE account_id=71 AND actor_user_id=?",RECEIVER);
+        assertThat(materialSource(readPrivateSourceBoard(boardService,cut),"MARKETING_EXTERNAL_NEEDS_RESULT_VERIFICATION")
+                .missingRefs()).hasSize(1);
         try (var signed=signed(RECEIVER,COMPANY,List.of(acceptOp,manager),8L,accept.body(),MarketingHandoffItemReceipt.WORK_PATH,binding::set)) {
             assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->service.accept(accept,binding.get(),secret));
         }
@@ -1993,6 +2032,37 @@ class MarketingHandoffMaterialCutTest {
         assertThat(count("marketing_publication_delivery_verification")).isZero();
         assertThat(count("marketing_publication_delivery_resend")).isZero();
         if (nativeDb) System.out.println("HANDOFF_EXTERNAL_RESULT_MANAGER_RECEIPT_NO_SEND_MYSQL_OK");
+        if (nativeDb) System.out.println("HANDOFF_EXTERNAL_RESULT_SOURCE_BOARD_SAME_RECEIVER_DIFF_OK");
+    }
+
+    private void seedExactExternalOrigin(String attempt,long company) {
+        // 独占夹具复用实际 2530 与原域回执形状，权限和接手人仍由真实验签流程校验。
+        var a=jdbc.queryForMap("""
+                SELECT task_id,message_id,receipt_id,department_id,actor_user_id,plan_id,plan_version,snapshot_hash,
+                       content_id,content_revision,content_hash FROM marketing_publication_delivery_attempt WHERE attempt_id=?
+                """,attempt);
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        var plan=json.createObjectNode().put("planId",a.get("PLAN_ID").toString()).put("planVersion",1).put("snapshotHash","a".repeat(64));
+        var prior=json.createObjectNode().put("bindingVersion",1);
+        var view=prior.putObject("view");
+        view.set("ref",plan);
+        view.putObject("target").put("accountId","71").put("departmentId",a.get("DEPARTMENT_ID").toString());
+        view.putObject("approvedDraft").putObject("draft").putObject("ref").put("contentId",a.get("CONTENT_ID").toString())
+                .put("revision",1).put("contentHash","b".repeat(64));
+        jdbc.update("UPDATE marketing_publication_workflow SET frozen_state_json=? WHERE task_id=?",prior.toString(),a.get("TASK_ID"));
+        var result=json.createObjectNode().put("action","marketing.publish.prepare").put("status","SUCCEEDED")
+                .put("inReplyTo",a.get("MESSAGE_ID").toString());
+        result.putObject("payload").put("status","OUTCOME_UNKNOWN").put("attemptId",attempt)
+                .put("receiptId",a.get("RECEIPT_ID").toString()).put("attemptVersion",3).set("plan",plan);
+        jdbc.update("INSERT INTO marketing_publication_workflow_receipt(task_id,message_id,command_hash,result_json) VALUES (?,?,?,?)",
+                a.get("TASK_ID"),a.get("MESSAGE_ID"),HASH,result.toString());
+        jdbc.update("""
+                INSERT INTO marketing_publication_click_origin(task_id,message_id,company_id,department_id,actor_user_id,
+                   operation,command_hash,wait_message_id,content_id,content_revision,content_hash,plan_id,plan_version,
+                   snapshot_hash,admission_kind,attempt_id,attempt_receipt_id)
+                VALUES (?,?,?,?,?,'marketing.campaign.publish',?,'fixture-wait',?,?,?,?,?,?,'ATTEMPT_CLAIM',?,?)
+                """,a.get("TASK_ID"),a.get("MESSAGE_ID"),company,a.get("DEPARTMENT_ID"),a.get("ACTOR_USER_ID"),HASH,
+                a.get("CONTENT_ID"),1,"b".repeat(64),a.get("PLAN_ID"),1,"a".repeat(64),attempt,a.get("RECEIPT_ID"));
     }
 
     private void putExternalUnknown(String id,long actor,long department,Instant now) {
