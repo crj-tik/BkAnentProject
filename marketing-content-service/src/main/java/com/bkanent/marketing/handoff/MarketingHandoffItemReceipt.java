@@ -35,6 +35,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 final class MarketingHandoffItemReceipt {
     static final String PATH = "/internal/marketing/handoff/private-receipt";
     static final String WORK_PATH = "/internal/marketing/handoff/work-receipt";
+    static final String PENDING_REVIEW_PATH = "/internal/marketing/handoff/pending-review-receipt";
     private static final String AUDIENCE = "marketing-content-service";
     private final JdbcTemplate jdbc;
     private final Clock clock;
@@ -172,10 +173,20 @@ final class MarketingHandoffItemReceipt {
                 || pair.duty().version() != target.dutyVersion() || pair.subject().receiver() != target.receiver()
                 || pair.subject().company() != company) throw denied();
         if (recipient && AuthzRequestScope.requireBrokerIdentity() != pair.subject().broker()) throw denied();
+        Instant itemUntil=null;
+        if (target.kind()==Kind.PENDING_REVIEW) {
+            if (!recipient) {
+                // 独立审核者才可签发；收讫本人不继承终审权限。
+                var scope=new MarketingHandoffScope(evidence).authorizeFinalize(pair.subject().outgoing());
+                if (!scope.pair().equals(pair)) throw conflict();
+            }
+            itemUntil=archive.verifyPendingWorkflowReviewReceipt(cut,pair,target.subject(),target.itemDigest(),now());
+        }
         // 使用真实最新指派、在岗、归档和作者图版，不信任外来可签集合或管理员角色标志。
         var actualDigest = target.kind() == Kind.PRIVATE_IMAGE
                 ? archive.verifyPrivateReceiptItem(cut, pair, UUID.fromString(target.subject()))
                 : target.kind() == Kind.CASE_WAIT ? archive.verifyWaitingCaseReceipt(cut, pair, target.subject(), transfer)
+                : target.kind() == Kind.PENDING_REVIEW ? target.itemDigest()
                 : archive.verifyPendingReceiptItem(cut, pair, target.kind(), target.subject(), now());
         if (!target.itemDigest().equals(actualDigest)) throw conflict();
         if (recipient && target.kind()==Kind.EXTERNAL_RESULT) {
@@ -186,7 +197,8 @@ final class MarketingHandoffItemReceipt {
         var duty = evidence.latest(pair.duty().key()).orElseThrow(MarketingHandoffItemReceipt::denied);
         if (duty.version() != pair.duty().version() || !evidence.matchesCurrentPair(pair.assignment(), pair.duty(),
                 pair.subject())) throw conflict();
-        return assignment.until().isBefore(duty.until()) ? assignment.until() : duty.until();
+        var activeUntil=assignment.until().isBefore(duty.until()) ? assignment.until() : duty.until();
+        return itemUntil!=null && itemUntil.isBefore(activeUntil) ? itemUntil : activeUntil;
     }
 
     private long require(Intent intent, Action action, RequestBinding b, String credentialDigest) {
@@ -195,7 +207,11 @@ final class MarketingHandoffItemReceipt {
         AuthzRequestScope.requireOperation(action == Action.ACCEPT
                 ? (privateImage ? ACCEPT_PRIVATE_RECEIPT : ACCEPT_WORK_RECEIPT)
                 : (privateImage ? AUTHORIZE_PRIVATE_RECEIPT : AUTHORIZE_WORK_RECEIPT));
-        String path = privateImage ? PATH : WORK_PATH;
+        boolean pending=intent.target().kind()==Kind.PENDING_REVIEW;
+        if (pending && action!=Action.ACCEPT) {
+            AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE);
+        }
+        String path = privateImage ? PATH : pending ? PENDING_REVIEW_PATH : WORK_PATH;
         var c = AuthzRequestScope.requireCurrent().context();
         // 同一已验签身份不能把别的请求换成签收；变更项、版本、动作或键都会改变原始摘要。
         if (b == null || !"gateway".equals(b.callerService()) || !AUDIENCE.equals(b.audience())
@@ -262,7 +278,7 @@ final class MarketingHandoffItemReceipt {
     enum Action { AUTHORIZE, ACCEPT, REVOKE }
 
     enum Kind {
-        PRIVATE_IMAGE, TRADE_DRAFT, WORKFLOW_DRAFT, SITE_LOSS, LISTING_MQ, CASE_MQ, QUEUE_LOSS, LISTING_WAIT, CASE_WAIT, EXTERNAL_RESULT;
+        PRIVATE_IMAGE, TRADE_DRAFT, WORKFLOW_DRAFT, SITE_LOSS, LISTING_MQ, CASE_MQ, QUEUE_LOSS, LISTING_WAIT, CASE_WAIT, EXTERNAL_RESULT, PENDING_REVIEW;
 
         private String table() {
             return this == PRIVATE_IMAGE ? "marketing_handoff_private_receipt" : "marketing_handoff_work_receipt";

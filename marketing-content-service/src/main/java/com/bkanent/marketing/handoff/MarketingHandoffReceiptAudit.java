@@ -160,18 +160,15 @@ final class MarketingHandoffReceiptAudit {
         sources.add(new SourceItems("MARKETING_WORKFLOW_DRAFTS",!complete?SourceCoverage.UNPROVEN
                 :workflowRows.isEmpty()?SourceCoverage.PROVEN_EMPTY:SourceCoverage.EXACT_ITEMS,workflowRows,
                 workflowRows.stream().filter(item->!item.received()).map(SourceItem::opaqueRef).toList()));
-        var pending=com.bkanent.marketing.draft.MarketingPendingReviewReader.read(jdbc,
-                new com.fasterxml.jackson.databind.ObjectMapper(),owner.outgoing(),owner.company(),ref.department(),
-                clock.instant(),500);
-        var pendingRows=pending.items().stream().map(item->{
-            var raw="MARKETING_PENDING_REVIEW:"+item.content()+":"+item.waitMessage();
-            return new SourceItem(hide.opaque("REF",raw),
-                    hide.opaque("VERSION",raw+"\n"+item.revision()+"\n"+item.hash()+"\n"+item.challenge()),false);
-        }).sorted(java.util.Comparator.comparing(SourceItem::opaqueRef)).toList();
-        // 旧可编辑稿签收不适用于在审挑战；没有专用的同版签收时保留缺签。
+        var pending=MarketingPendingReviewReceiptSource.read(jdbc,ref,scope.pair(),clock.instant());
+        var pendingReceipts=readPendingReviewReceipts(ref);
+        long assigner=pendingReceipts.isEmpty()?0:gate.assignmentAdministrator(scope);
+        var pendingRows=pending.items().stream().map(item->new SourceItem(item.opaqueRef(),item.version(),
+                pendingReceipts.stream().anyMatch(row->validPendingReceipt(row,item,review,assigner))))
+                .sorted(java.util.Comparator.comparing(SourceItem::opaqueRef)).toList();
         sources.add(new SourceItems("MARKETING_PENDING_REVIEW",pending.blocked()?SourceCoverage.UNPROVEN
                 :pendingRows.isEmpty()?SourceCoverage.PROVEN_EMPTY:SourceCoverage.EXACT_ITEMS,pendingRows,
-                pendingRows.stream().map(SourceItem::opaqueRef).toList()));
+                pendingRows.stream().filter(item->!item.received()).map(SourceItem::opaqueRef).toList()));
         sources.add(siteLossSource(frozen, versions, review, audited.validRefs(), hide));
         var external=externalSources(frozen,scope,versions,review,audited.validRefs(),hide);
         sources.addAll(external.sources());
@@ -182,7 +179,9 @@ final class MarketingHandoffReceiptAudit {
             sources.add(new SourceItems(unknown,SourceCoverage.UNPROVEN,List.of(),List.of()));
         }
         gate.recheck(scope);
-        return new SourceSample(frozen.digest(),ledger,new SourceBoard("INCOMPLETE_INVENTORY",List.copyOf(sources)),external.unknown());
+        var allRows=new ArrayList<>(ledger);
+        allRows.addAll(pendingReceipts);
+        return new SourceSample(frozen.digest(),List.copyOf(allRows),new SourceBoard("INCOMPLETE_INVENTORY",List.copyOf(sources)),external.unknown());
     }
 
     private ExternalSources externalSources(MarketingHandoffJointArchive.Snapshot frozen,MarketingHandoffScope.Scope scope,
@@ -368,6 +367,30 @@ final class MarketingHandoffReceiptAudit {
         archive.recheckWaitingCaseForAudit(outgoing, ref, selection.receiver(), selection.decisionId(), transfer);
     }
 
+    private List<Row> readPendingReviewReceipts(Ref ref) {
+        var rows=jdbc.query("SELECT work_ref AS subject,"+COLUMNS+" FROM marketing_handoff_work_receipt"
+                +SCOPE.replace(" LIMIT"," AND item_kind='PENDING_REVIEW' LIMIT"),
+                (rs,n)->row(rs,"PENDING_REVIEW"),ref.assignment().toString(),ref.department(),ref.version(),501);
+        if (rows.size()>500) throw conflict();
+        return rows.stream().sorted(java.util.Comparator.comparing(Row::ref)).toList();
+    }
+
+    private boolean validPendingReceipt(Row row,MarketingPendingReviewReceiptSource.Item item,ReviewEvidence review,long assigner) {
+        var pair=review.pair();
+        var now=clock.instant();
+        // 专项账只匹配现行准确事项；旧回执、别的接手人和 revoked 不能清本项缺签。
+        return row.ref().equals("PENDING_REVIEW:"+item.opaqueRef()) && row.digest().equals(item.version())
+                && row.assignmentVersion()==pair.assignment().version() && row.dutyVersion()==pair.duty().version()
+                && row.receiver()==pair.subject().receiver() && row.issuer()>0 && row.issuer()!=assigner
+                && row.issuer()!=pair.subject().receiver() && row.issuer()!=pair.subject().outgoing()
+                && row.issuedAt()!=null && !row.issuedAt().isAfter(now)
+                && row.expiresAt()!=null && !row.expiresAt().isAfter(item.until())
+                && row.issuedAt().isBefore(row.expiresAt()) && now.isBefore(row.expiresAt())
+                && row.revokedAt()==null && row.receivedAt()!=null && !row.receivedAt().isAfter(now)
+                && !row.receivedAt().isBefore(row.issuedAt()) && row.receivedAt().isBefore(row.expiresAt())
+                && row.requestKey()!=null && row.receipt()!=null && canonicalUuid(row.receipt());
+    }
+
     private List<Row> readLedger(Ref ref, List<String> decisions) {
         var args = new Object[] {ref.assignment().toString(), ref.department(), ref.version(), LIMIT + 1};
         var rows = new ArrayList<>(jdbc.query("SELECT image_ref AS subject," + COLUMNS
@@ -375,7 +398,7 @@ final class MarketingHandoffReceiptAudit {
                 (rs, n) -> row(rs, "PRIVATE_IMAGE"), args));
         // 默认忽略成交待确认历史签收，只读本次明确选择的原终审回执。
         rows.addAll(jdbc.query("SELECT item_kind,work_ref AS subject," + COLUMNS
-                + " FROM marketing_handoff_work_receipt" + SCOPE.replace(" LIMIT", " AND item_kind<>'CASE_WAIT' LIMIT"),
+                + " FROM marketing_handoff_work_receipt" + SCOPE.replace(" LIMIT", " AND item_kind NOT IN ('CASE_WAIT','PENDING_REVIEW') LIMIT"),
                 (rs, n) -> row(rs, rs.getString("item_kind")), args));
         for (var decision : decisions) {
             rows.addAll(jdbc.query("SELECT item_kind,work_ref AS subject," + COLUMNS
@@ -389,7 +412,7 @@ final class MarketingHandoffReceiptAudit {
     }
 
     private static Row row(ResultSet rs, String kind) throws SQLException {
-        if (!List.of("PRIVATE_IMAGE", "TRADE_DRAFT", "WORKFLOW_DRAFT", "SITE_LOSS", "LISTING_MQ", "CASE_MQ", "QUEUE_LOSS", "LISTING_WAIT", "CASE_WAIT", "EXTERNAL_RESULT").contains(kind)) throw conflict();
+        if (!List.of("PRIVATE_IMAGE", "TRADE_DRAFT", "WORKFLOW_DRAFT", "SITE_LOSS", "LISTING_MQ", "CASE_MQ", "QUEUE_LOSS", "LISTING_WAIT", "CASE_WAIT", "EXTERNAL_RESULT", "PENDING_REVIEW").contains(kind)) throw conflict();
         return new Row(kind + ":" + rs.getString("subject"), rs.getLong("assignment_version"), rs.getLong("duty_version"),
                 rs.getLong("receiver_id"), rs.getString("item_digest"), rs.getLong("issued_by"),
                 instant(rs, "issued_at"), instant(rs, "expires_at"), instant(rs, "revoked_at"),

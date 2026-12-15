@@ -80,10 +80,13 @@ public final class MarketingRecoveryBridgeChecks {
             var department=service.issueDepartmentCase(51,ref);
             var board=service.inspectReadableCaseSources(51,ref,department);
             var pending=board.sources().stream().filter(row->"MARKETING_PENDING_REVIEW".equals(row.source())).findFirst().orElseThrow();
+            if (warm) {
+                assertThat(pending.items()).hasSize(2).noneMatch(MarketingHandoffReceiptAudit.SourceItem::received);
+                assertThat(pending.missingRefs()).hasSize(2);
+                System.out.println("HANDOFF_MARKETING_PENDING_REVIEW_TRUE_CASE_WARM_MISSING_ACK_OK");
+            }
             assertThat(pending.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
-            assertThat(pending.items()).hasSize(2).noneMatch(MarketingHandoffReceiptAudit.SourceItem::received);
-            assertThat(pending.missingRefs()).containsExactlyElementsOf(
-                    pending.items().stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList());
+            assertThat(pending.items()).hasSize(2);
             assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
             var pendingWire=json.readTree(bridge.resolve("pending-wait.json").toFile());
             var body=json.writeValueAsString(board);
@@ -91,10 +94,84 @@ public final class MarketingRecoveryBridgeChecks {
                     pendingWire.at("/payload/challengeId").textValue(),
                     pendingWire.at("/payload/view/draft/ref/contentId").textValue(),"fixture-session");
             var snapshot=bridge.resolve("pending-case-board.json");
-            if (warm) write(snapshot,body);
-            else assertThat(json.readTree(body)).isEqualTo(json.readTree(snapshot.toFile()));
+            if (warm) {
+                var receipt=exercisePendingReceipt(db,clock,marker,ref,pending);
+                var after=service.inspectReadableCaseSources(51,ref,department);
+                var afterPending=after.sources().stream().filter(row->"MARKETING_PENDING_REVIEW".equals(row.source())).findFirst().orElseThrow();
+                assertThat(afterPending.items()).filteredOn(MarketingHandoffReceiptAudit.SourceItem::received)
+                        .singleElement().satisfies(item->assertThat(item.opaqueRef()).isEqualTo(receipt.target().subject()));
+                assertThat(afterPending.missingRefs()).hasSize(1).doesNotContain(receipt.target().subject());
+                assertThat(after.sources().stream().filter(row->!row.source().equals("MARKETING_PENDING_REVIEW")).toList())
+                        .isEqualTo(board.sources().stream().filter(row->!row.source().equals("MARKETING_PENDING_REVIEW")).toList());
+                assertThat(after.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                write(snapshot,json.writeValueAsString(after));
+                write(bridge.resolve("pending-original-receipt"),receipt.ref().toString());
+                System.out.println("HANDOFF_MARKETING_PENDING_REVIEW_EXACT_RECEIVER_ONLY_ONE_ACK_OK");
+            } else {
+                assertThat(json.readTree(body)).isEqualTo(json.readTree(snapshot.toFile()));
+                assertThat(db.queryForList("""
+                        SELECT receipt_ref FROM marketing_handoff_work_receipt
+                        WHERE item_kind='PENDING_REVIEW' AND receiver_id=52 AND receipt_ref IS NOT NULL
+                        """,String.class)).containsExactly(Files.readString(bridge.resolve("pending-original-receipt")));
+                System.out.println("HANDOFF_MARKETING_PENDING_REVIEW_SAME_RECEIPT_MYSQL_COLD_OK");
+            }
         }
-        if (warm) System.out.println("HANDOFF_MARKETING_PENDING_REVIEW_TRUE_CASE_WARM_MISSING_ACK_OK");
+    }
+
+    private static MarketingHandoffItemReceipt.Receipt exercisePendingReceipt(JdbcTemplate db,Clock clock,KeyPair marker,
+            MarketingHandoffJointArchive.Ref ref,MarketingHandoffReceiptAudit.SourceItems pending) {
+        var pair=new MarketingHandoffEvidenceLedger(db,clock).findCanonicalPair(11,51).orElseThrow();
+        var item=pending.items().get(0);
+        var target=new MarketingHandoffItemReceipt.Target(ref,pair.assignment().version(),pair.duty().version(),52,
+                MarketingHandoffItemReceipt.Kind.PENDING_REVIEW,item.opaqueRef(),item.version());
+        var ledger=new MarketingHandoffItemReceipt(db,clock);
+        var expires=clock.instant().plusSeconds(240).getEpochSecond();
+        var permit=UUID.randomUUID();
+        var issue=new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE,permit,target,expires,null);
+        var scopeOps=List.of(AUTHORIZE_WORK_RECEIPT,com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE);
+        var path=MarketingHandoffItemReceipt.PENDING_REVIEW_PATH;
+        var tokenDigest=AuthzCanonicalHash.credentialDigest("isolated-inventory-token");
+        var bound=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var scope=signed(marker,8,scopeOps,99,0,path,issue.body(),bound::set)) {
+            assertThatThrownBy(()->ledger.authorize(issue,bound.get(),tokenDigest)).isInstanceOf(AuthzException.class);
+        }
+        try (var scope=signed(marker,8,List.of(AUTHORIZE_WORK_RECEIPT),98,0,path,issue.body(),bound::set)) {
+            assertThatThrownBy(()->ledger.authorize(issue,bound.get(),tokenDigest)).isInstanceOf(AuthzException.class);
+        }
+        try (var scope=signed(marker,8,scopeOps,98,0,MarketingHandoffItemReceipt.WORK_PATH,issue.body(),bound::set)) {
+            assertThatThrownBy(()->ledger.authorize(issue,bound.get(),tokenDigest)).isInstanceOf(AuthzException.class);
+        }
+        try (var scope=signed(marker,8,scopeOps,98,0,path,issue.body(),bound::set)) {
+            ledger.authorize(issue,bound.get(),tokenDigest);
+        }
+        var accept=new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.ACCEPT,permit,target,0,"pending-original-once");
+        try (var wrong=signed(marker,8,List.of(ACCEPT_WORK_RECEIPT),53,153,path,accept.body(),bound::set)) {
+            assertThatThrownBy(()->ledger.accept(accept,bound.get(),tokenDigest)).isInstanceOf(AuthzException.class);
+        }
+        MarketingHandoffItemReceipt.Receipt receipt;
+        try (var owner=signed(marker,8,List.of(ACCEPT_WORK_RECEIPT),52,152,path,accept.body(),bound::set)) {
+            receipt=ledger.accept(accept,bound.get(),tokenDigest);
+        }
+        try (var owner=signed(marker,8,List.of(ACCEPT_WORK_RECEIPT),52,152,path,accept.body(),bound::set)) {
+            assertThat(ledger.accept(accept,bound.get(),tokenDigest)).isEqualTo(receipt);
+        }
+        var altered=new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.ACCEPT,permit,target,0,"pending-wrong-key");
+        try (var owner=signed(marker,8,List.of(ACCEPT_WORK_RECEIPT),52,152,path,altered.body(),bound::set)) {
+            assertThatThrownBy(()->ledger.accept(altered,bound.get(),tokenDigest)).isInstanceOf(AuthzException.class);
+        }
+        // 历史回执保留，稿头/挑战变化时即使仍在许可期也不得再次签收。
+        var drifted=db.queryForList("SELECT content_id FROM marketing_workflow_draft WHERE owner_user_id=51",String.class);
+        assertThat(drifted).hasSize(2);
+        assertThat(db.update("UPDATE marketing_workflow_draft SET current_revision=current_revision+100 WHERE owner_user_id=51")).isEqualTo(2);
+        try {
+            assertThat(MarketingPendingReviewReceiptSource.read(db,ref,pair,clock.instant()).items()).isEmpty();
+            try (var owner=signed(marker,8,List.of(ACCEPT_WORK_RECEIPT),52,152,path,accept.body(),bound::set)) {
+                assertThatThrownBy(()->ledger.accept(accept,bound.get(),tokenDigest)).isInstanceOf(AuthzException.class);
+            }
+        } finally {
+            db.update("UPDATE marketing_workflow_draft SET current_revision=current_revision-100 WHERE owner_user_id=51");
+        }
+        return receipt;
     }
 
     public static void exercise(JdbcTemplate db, ObjectMapper json, Path bridge) throws Exception {

@@ -376,6 +376,19 @@ final class MarketingHandoffJointArchive {
         return digest(encode(frozen.get(0), MAX_BYTES));
     }
 
+    Instant verifyPendingWorkflowReviewReceipt(Ref ref,EvidencePair pair,String opaque,String digest,Instant now) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw unavailable();
+        }
+        var head=latest(ref.assignment(),ref.department());
+        if (head==null || !head.snapshot().ref().equals(ref) || !head.pair().equals(pair)) throw conflict();
+        var checked=MarketingPendingReviewReceiptSource.read(jdbc,ref,pair,now).items().stream()
+                .filter(item->opaque.equals(item.opaqueRef()) && digest.equals(item.version())).toList();
+        if (checked.size()!=1) throw conflict();
+        // 原到期、已退回、重提新挑战或稿版漂移都不能沿用历史签收。
+        return checked.get(0).until();
+    }
+
     String verifyPendingReceiptItem(Ref ref, EvidencePair pair, MarketingHandoffItemReceipt.Kind kind, String subject,
             Instant now) {
         if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {

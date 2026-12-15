@@ -189,6 +189,8 @@ SQL
         grep -Fx HANDOFF_MARKETING_PENDING_REVIEW_TRUE_CASE_MYSQL_COLD_OK "$logs/native-marketing-pending-review-cold.log"
         grep -Fx HANDOFF_MARKETING_PENDING_IMAGE_SIGNED_SELECTION_AND_DERIVATION_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_MARKETING_PENDING_IMAGE_ORIGINAL_DERIVATION_MYSQL_COLD_OK "$logs/native-marketing-pending-review-cold.log"
+        grep -Fx HANDOFF_MARKETING_PENDING_REVIEW_EXACT_RECEIVER_ONLY_ONE_ACK_OK "$logs/native-marketing-save-lineage.log"
+        grep -Fx HANDOFF_MARKETING_PENDING_REVIEW_SAME_RECEIPT_MYSQL_COLD_OK "$logs/native-marketing-pending-review-cold.log"
     fi
     exit 0
 fi
