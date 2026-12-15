@@ -23,16 +23,27 @@ public class OrganizationManagementService {
     private final AuthTokenService tokens;
     private final AuthorizationRepository repository;
     private final Clock clock;
+    private final WorkStoreMembershipHistory storeHistory;
 
     @Autowired
+    public OrganizationManagementService(AuthTokenService tokens, AuthorizationRepository repository,
+            @org.springframework.beans.factory.annotation.Value("${auth.authorization.work-store-history-enabled:false}") boolean historyEnabled) {
+        this(tokens, repository, Clock.systemUTC(), historyEnabled);
+    }
+
     public OrganizationManagementService(AuthTokenService tokens, AuthorizationRepository repository) {
-        this(tokens, repository, Clock.systemUTC());
+        this(tokens, repository, Clock.systemUTC(), false);
     }
 
     OrganizationManagementService(AuthTokenService tokens, AuthorizationRepository repository, Clock clock) {
+        this(tokens, repository, clock, false);
+    }
+
+    OrganizationManagementService(AuthTokenService tokens, AuthorizationRepository repository, Clock clock, boolean historyEnabled) {
         this.tokens = tokens;
         this.repository = repository;
         this.clock = clock;
+        this.storeHistory = historyEnabled ? new WorkStoreMembershipHistory(repository.jdbc()) : null;
     }
 
     public List<OrgUnit> list(String token) {
@@ -242,8 +253,8 @@ public class OrganizationManagementService {
             if (primary && !legacyStoreIds.isEmpty() && !retireLegacyStore) {
                 throw error(HttpStatus.CONFLICT, "Existing store scope requires a verified matching organization mapping");
             }
+            var key = new GeneratedKeyHolder();
             var result = repository.mutateUsers(List.of(userId), "ORG_MEMBERSHIP_ADDED", false, jdbc -> {
-                var key = new GeneratedKeyHolder();
                 jdbc.update(connection -> {
                     var statement = connection.prepareStatement("INSERT INTO auth_org_membership"
                             + "(user_id,org_id,is_primary,status,valid_from,valid_until) VALUES (?,?,?,'ACTIVE',?,?)",
@@ -263,6 +274,10 @@ public class OrganizationManagementService {
                             userId, targetStoreIds.get(0));
                 }
             });
+            if (storeHistory != null) {
+                storeHistory.open(java.util.Objects.requireNonNull(key.getKey()).longValue(), actor.userId(),
+                        result.eventId(), now, validFrom.isAfter(now) ? "ADD_SCHEDULED" : "ADD_EFFECTIVE");
+            }
             repository.jdbc().update("INSERT INTO auth_authorization_audit"
                             + "(audit_id,actor_id,actor_revision,action,target_type,target_id,event_id) VALUES (?,?,?,?,?,?,?)",
                     UUID.randomUUID().toString(), actor.userId(), actor.permissionRevision(),
@@ -328,6 +343,9 @@ public class OrganizationManagementService {
                     jdbc.update("DELETE FROM auth_user_store_identity WHERE user_id=?", userId);
                 }
             });
+            if (storeHistory != null) {
+                storeHistory.close(membership.id(), actor.userId(), result.eventId(), now, started ? "END" : "CANCEL");
+            }
             repository.jdbc().update("INSERT INTO auth_authorization_audit"
                             + "(audit_id,actor_id,actor_revision,action,target_type,target_id,event_id) VALUES (?,?,?,?,?,?,?)",
                     UUID.randomUUID().toString(), actor.userId(), actor.permissionRevision(),
@@ -356,10 +374,11 @@ public class OrganizationManagementService {
                             + "WHERE u.id=? AND u.deleted=0 AND u.account_status='ACTIVE' AND s.status='ACTIVE'",
                     Integer.class, userId) != 1) throw error(HttpStatus.NOT_FOUND, "Active user not found");
             var now = clock.instant().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
-            var starts = repository.jdbc().query("SELECT valid_from FROM auth_org_membership "
+            var starts = repository.jdbc().query("SELECT id,valid_from FROM auth_org_membership "
                             + "WHERE org_id=? AND user_id=? AND status='ACTIVE' AND is_primary=1 "
                             + "AND (valid_from IS NULL OR valid_from<=?) AND (valid_until IS NULL OR valid_until>?)",
-                    (rs, row) -> rs.getTimestamp(1), fromOrgId, userId, Timestamp.from(now), Timestamp.from(now));
+                    (rs, row) -> new ActiveMembership(rs.getLong(1), rs.getTimestamp(2)),
+                    fromOrgId, userId, Timestamp.from(now), Timestamp.from(now));
             if (starts.size() != 1 || repository.jdbc().queryForObject(
                     "SELECT COUNT(*) FROM auth_org_membership WHERE user_id=? AND status='ACTIVE' AND is_primary=1 "
                             + "AND (valid_from IS NULL OR valid_from<=?) AND (valid_until IS NULL OR valid_until>?)",
@@ -381,11 +400,11 @@ public class OrganizationManagementService {
             if (!legacyStoreIds.isEmpty() && !retireLegacyStore) {
                 throw error(HttpStatus.CONFLICT, "Existing store scope requires a verified matching organization mapping");
             }
+            var key = new GeneratedKeyHolder();
             var result = repository.mutateUsers(List.of(userId), "ORG_MEMBERSHIP_MOVED", false, jdbc -> {
                 if (jdbc.update("UPDATE auth_org_membership SET status='ENDED',valid_until=? "
                                 + "WHERE org_id=? AND user_id=? AND status='ACTIVE' AND is_primary=1",
                         Timestamp.from(now), fromOrgId, userId) != 1) throw error(HttpStatus.CONFLICT, "Membership changed");
-                var key = new GeneratedKeyHolder();
                 jdbc.update(connection -> {
                     var statement = connection.prepareStatement("INSERT INTO auth_org_membership"
                             + "(user_id,org_id,is_primary,status,valid_from) VALUES (?,?,1,'ACTIVE',?)",
@@ -399,6 +418,12 @@ public class OrganizationManagementService {
                         java.util.Objects.requireNonNull(key.getKey()).longValue(), "START", now, now);
                 if (retireLegacyStore) jdbc.update("DELETE FROM auth_user_store_identity WHERE user_id=?", userId);
             });
+            if (storeHistory != null) {
+                // 同一真实调动事件衔接两边；若旧关系从未有权威起点，不从当前映射补旧方。
+                storeHistory.close(starts.get(0).id(), actor.userId(), result.eventId(), now, "MOVE_OUT");
+                storeHistory.open(java.util.Objects.requireNonNull(key.getKey()).longValue(), actor.userId(),
+                        result.eventId(), now, "MOVE_IN");
+            }
             repository.jdbc().update("INSERT INTO auth_authorization_audit"
                             + "(audit_id,actor_id,actor_revision,action,target_type,target_id,event_id) VALUES (?,?,?,?,?,?,?)",
                     UUID.randomUUID().toString(), actor.userId(), actor.permissionRevision(),
