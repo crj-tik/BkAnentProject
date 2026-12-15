@@ -41,8 +41,20 @@ export BK_LISTING_HANDOFF_LOGDIR="$log/mysql"
 "$maven" -B -ntp "$@" -f "$w/auth/pom.xml" -pl auth-service -am -Dsurefire.failIfNoSpecifiedTests=false \
     -Dtest='WorkStoreMembershipHistoryTest#finalizeScopeUsesAnExactAuditedGrantAndNeverBorrowsAnOldCase' test >"$log/auth.log" 2>&1 &
 auth_pid=$!
-"$maven" -B -ntp "$@" -f "$w/marketing/pom.xml" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
-    -Dtest='MarketingHandoffMaterialCutTest#isolatedMarketingIssuesActualDepartmentCutForFinalizeScope' test >"$log/marketing.log" 2>&1 &
+(
+    if [[ "${BK_HANDOFF_CUSTOMER_RECEIPT:-0}" == 1 ]]; then
+        for _ in $(seq 1 1200); do
+            [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-probe-db" ]] || break
+            sleep .1
+        done
+        read -r BK_HANDOFF_MATERIAL_TEST_PORT BK_HANDOFF_MATERIAL_TEST_SECRET BK_HANDOFF_MATERIAL_TEST_MARKER \
+            < "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-probe-db"
+        rm -f -- "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-probe-db"
+        export BK_HANDOFF_MATERIAL_TEST_PORT BK_HANDOFF_MATERIAL_TEST_SECRET BK_HANDOFF_MATERIAL_TEST_MARKER
+    fi
+    "$maven" -B -ntp "$@" -f "$w/marketing/pom.xml" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+        -Dtest='MarketingHandoffMaterialCutTest#isolatedMarketingIssuesActualDepartmentCutForFinalizeScope' test
+) >"$log/marketing.log" 2>&1 &
 marketing_pid=$!
 status=0
 # 原生库保留在当前运行前台，两个独立签名 JVM 在后台候证。
@@ -73,4 +85,7 @@ if [[ "${BK_HANDOFF_CASE_PARTICIPANTS_ONLY:-0}" != 1 ]]; then
     else
         grep -F HANDOFF_REAL_LISTING_DATABASE_CASE_PROOF_NO_MATERIAL_OK "$log/listing.log"
     fi
+fi
+if [[ "${BK_HANDOFF_CUSTOMER_RECEIPT:-0}" == 1 ]]; then
+    grep -Fx HANDOFF_CUSTOMER_SUPPLEMENT_ACTUAL_REVIEWER_RECEIVER_RECEIPT_OK "$log/marketing.log"
 fi

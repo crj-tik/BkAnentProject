@@ -26,6 +26,20 @@ native_listing=false; native_customer=true; native_auth=false; native_internal=f
 if [[ "$joint" == 1 ]]; then native_listing=true; fi
 source "$p/packaged-sale-native-mysql.sh"
 start_sale_mysql
+ack="${BK_HANDOFF_CUSTOMER_RECEIPT:-0}"
+if [[ "$ack" == 1 ]]; then
+    [[ "${BK_HANDOFF_CUSTOMER_ITEM:-0}" == 1 && "$joint" == 0 ]]
+    probe_password="$(openssl rand -hex 32)"
+    probe_marker="$(openssl rand -hex 32)"
+    sale_mysql_root bk_marketing <<SQL
+CREATE USER 'bk_handoff_material_probe'@'127.0.0.1' IDENTIFIED BY '$probe_password';
+GRANT SELECT, INSERT, UPDATE ON bk_marketing.* TO 'bk_handoff_material_probe'@'127.0.0.1';
+CREATE TABLE bk_handoff_material_probe_marker(nonce CHAR(64) PRIMARY KEY);
+INSERT INTO bk_handoff_material_probe_marker VALUES ('$probe_marker');
+SQL
+    printf '%s %s %s\n' "$mysql_port" "$probe_password" "$probe_marker" >"$bridge/.marketing-probe-db"
+    mv "$bridge/.marketing-probe-db" "$bridge/marketing-probe-db"
+fi
 jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 jar="$PWD/customer-service/target/customer-service-1.0.0-SNAPSHOT.jar"
@@ -36,6 +50,14 @@ mkdir "$w/classes"
 if [[ "$joint" == 1 ]]; then
     listingCp="$w/classes:$root/listing-master-service/target/classes:$w/BOOT-INF/lib/*"
     "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$listingCp" -d "$w/classes" "$p/fixtures/PackagedOpenMaterialsInventory.java"
+fi
+if [[ "$ack" == 1 ]]; then
+    # 等 Marketing 原生案卷就绪后才开始 Auth 短时握手，编译不占用票据有效期。
+    for _ in $(seq 1 1500); do
+        [[ ! -f "$bridge/marketing-case-public" ]] || break
+        sleep .1
+    done
+    [[ -f "$bridge/marketing-case-public" ]]
 fi
 printf "%s\n" ready > "$bridge/customer-case-mysql-ready"
 for _ in $(seq 1 1200); do
@@ -102,3 +124,21 @@ run_customer prove
 if [[ -n "$listing_reader_pid" ]]; then wait "$listing_reader_pid"; listing_reader_pid=; fi
 [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_day_store_origin')" == 1 ]]
 [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_command_receipt')" == 1 ]]
+if [[ "$ack" == 1 ]]; then
+    for _ in $(seq 1 600); do
+        [[ ! -f "$bridge/customer-supplement-receipt-complete" ]] || break
+        sleep .1
+    done
+    [[ -f "$bridge/customer-supplement-receipt-complete" ]]
+    sql='SELECT CONCAT_WS("|",receipt_ref,received_at,supplement_version,item_ref,item_version,command_digest)
+        FROM marketing_handoff_customer_supplement_receipt'
+    before="$(sale_mysql_root bk_marketing -e "$sql")"
+    [[ "$before" =~ ^[a-f0-9-]{36}\| && "$(printf '%s\n' "$before" | wc -l)" == 1 ]]
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_work_receipt')" == 0 ]]
+    archive="$(sale_mysql_root bk_marketing -e 'SELECT CONCAT_WS("|",cut_version,item_hash,item_json) FROM marketing_handoff_joint_cut')"
+    restart_sale_mysql
+    [[ "$(sale_mysql_root bk_marketing -e "$sql")" == "$before" ]]
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT CONCAT_WS("|",cut_version,item_hash,item_json) FROM marketing_handoff_joint_cut')" == "$archive" ]]
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_day_store_origin')" == 1 ]]
+    echo HANDOFF_NATIVE_CUSTOMER_MARKETING_SUPPLEMENT_RECEIPT_SINGLE_COLD_OK
+fi

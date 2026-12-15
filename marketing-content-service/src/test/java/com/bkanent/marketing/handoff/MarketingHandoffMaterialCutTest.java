@@ -2990,6 +2990,7 @@ class MarketingHandoffMaterialCutTest {
         writeFinalize(bridge.resolve("marketing-case-public"),
                 com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(authority.getPublic()));
         readFinalize(bridge.resolve("auth-case-armed"),2400);
+        Runnable trueSupplementAfterReassign=null;
         try (var ignored=signed(2,100,finalize,105L)) {
             var proof=source.issueDepartmentCase(1,exact);
             assertThat(proof.scope().archiveVersion()).isEqualTo(exact.version());
@@ -3045,6 +3046,48 @@ class MarketingHandoffMaterialCutTest {
                             exactItem,picked,"scope",auth,"fixture-customer-case",isolated.getPublic(),(a,b)->{
                                 throw new AssertionError("伪造来源不能触发实时复核");
                             }));
+                    if ("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_RECEIPT"))) {
+                        assertThat(nativeDb).isTrue();
+                        var ack=new MarketingHandoffSupplementalReceipt(jdbc,clock);
+                        var command=new MarketingHandoffSupplementalReceipt.Intent(view.version(),picked.opaqueRef(),
+                                picked.versionDigest(),"real-case-supplement");
+                        var changed=new MarketingHandoffSupplementalReceipt.Intent(view.version(),picked.opaqueRef(),
+                                "3".repeat(64),"real-case-supplement");
+                        var next=new java.util.concurrent.atomic.AtomicInteger(4);
+                        var approve=new java.util.concurrent.atomic.AtomicBoolean(true);
+                        MarketingHandoffSupplementalReceipt.Reviewer sourceNow=attempt->{
+                            try (var reviewer=signed(2,100,List.of(finalize,AUTHORIZE_WORK_RECEIPT),105L,new byte[0],
+                                    "/internal-synthetic/supplement-review",b->{})) {
+                                return source.authorizeCustomerSupplementReceipt(1,exact,proof,permit,exactItem,picked,"scope",auth,
+                                        "fixture-customer-case",customer,(challenge,mark)->{
+                                            if (!approve.get()) throw new AssertionError("旧案不得打开跨域查询");
+                                            int sequence=next.incrementAndGet();
+                                            try {
+                                                writeFinalize(bridge.resolve("read-challenge-"+sequence),challenge.toString());
+                                                writeFinalize(bridge.resolve("read-marketing-"+sequence+".json"),json.writeValueAsString(mark));
+                                                return json.readValue(readFinalize(bridge.resolve("read-auth-"+sequence+".json"),4),
+                                                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
+                                            } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                        },attempt);
+                            }
+                        };
+                        var unusable=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+                        try (var receiver=signed(6,100,ACCEPT_WORK_RECEIPT,105L,command.body(),
+                                MarketingHandoffSupplementalReceipt.PATH,unusable::set)) {
+                            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,()->ack.accept(command,unusable.get(),
+                                    AuthzCanonicalHash.credentialDigest(TOKEN),null));
+                            assertThat(count("marketing_handoff_customer_supplement_receipt")).isZero();
+                        }
+                        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->acceptTrueCaseSupplement(ack,changed,sourceNow));
+                        var receipt=acceptTrueCaseSupplement(ack,command,sourceNow);
+                        assertThat(acceptTrueCaseSupplement(ack,command,sourceNow)).isEqualTo(receipt);
+                        assertThat(count("marketing_handoff_customer_supplement_receipt")).isEqualTo(1);
+                        assertThat(count("marketing_handoff_work_receipt")).isZero();
+                        approve.set(false);
+                        // 留给尾段真改派复核：旧版必须在任何源调用前拒绝。
+                        trueSupplementAfterReassign=()->assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,
+                                ()->acceptTrueCaseSupplement(ack,command,sourceNow));
+                    }
                     System.out.println("HANDOFF_CUSTOMER_SUPPLEMENT_PARTIAL_PREVIEW_LIVE_NO_FINALIZATION_OK");
                 }
 
@@ -3055,8 +3098,22 @@ class MarketingHandoffMaterialCutTest {
             ledger.recordCanonical(ASSIGNMENT,proof.scope().assignmentVersion(),new MarketingHandoffEvidenceLedger.Subject(100,1,6,406),3,
                     "fixture-case-reassigned",now.minusSeconds(5),now.plusSeconds(200));
             assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->source.requireDepartmentCaseCurrent(1,exact,proof));
+            if (trueSupplementAfterReassign!=null) {
+                trueSupplementAfterReassign.run();
+                assertThat(count("marketing_handoff_customer_supplement_receipt")).isEqualTo(1);
+                writeFinalize(bridge.resolve("customer-supplement-receipt-complete"),"已收讫，未办结");
+                System.out.println("HANDOFF_CUSTOMER_SUPPLEMENT_ACTUAL_REVIEWER_RECEIVER_RECEIPT_OK");
+            }
         }
         System.out.println("HANDOFF_REAL_MARKETING_DEPARTMENT_CUT_NO_FINALIZATION_OK");
+    }
+
+    private MarketingHandoffSupplementalReceipt.Receipt acceptTrueCaseSupplement(MarketingHandoffSupplementalReceipt service,
+            MarketingHandoffSupplementalReceipt.Intent intent,MarketingHandoffSupplementalReceipt.Reviewer reviewer) {
+        var binding=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var scope=signed(6,100,ACCEPT_WORK_RECEIPT,105L,intent.body(),MarketingHandoffSupplementalReceipt.PATH,binding::set)) {
+            return service.accept(intent,binding.get(),AuthzCanonicalHash.credentialDigest(TOKEN),reviewer);
+        }
     }
 
     @Test
@@ -3944,6 +4001,7 @@ class MarketingHandoffMaterialCutTest {
         identities.put(AuthzContract.COMPANY_IDENTITY, company);
         if (department != null) identities.put(AuthzContract.DEPARTMENT_IDENTITY, department);
         if (user == RECEIVER) identities.put("BROKER", ASSIGNED.broker());
+        if (user==6 && company==100 && MarketingHandoffSupplementalReceipt.PATH.equals(path)) identities.put("BROKER",406L);
         var digest = AuthzCanonicalHash.bodyHash(body);
         byte[] random = new byte[32];
         new SecureRandom().nextBytes(random);
