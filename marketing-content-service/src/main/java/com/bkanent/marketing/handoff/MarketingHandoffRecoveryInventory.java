@@ -516,14 +516,26 @@ final class MarketingHandoffRecoveryInventory {
     MarketingHandoffReceiptAudit.SourceBoard inspectCaseSourceSupplements(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
             ListingBoardInput listing,CustomerBoardInput customer) {
+        return inspectUnifiedCaseSourceBoard(outgoing,ref,department,authId,auth,listing,customer,null);
+    }
+
+    MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedCaseSourceBoard(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
+            ListingBoardInput listing,CustomerBoardInput customer,AgentBoardSource agent) {
+        if ((listing!=null && customer!=null && Objects.equals(listing.sourceKey(),customer.sourceKey()))
+                || (agent!=null && (sourceKey.equals(marketingKey) || sourceKey.equals(auth)
+                    || listing!=null && sourceKey.equals(listing.sourceKey()) || customer!=null && sourceKey.equals(customer.sourceKey())))) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        if (agent!=null) AuthzRequestScope.requireOperation(READ_RECOVERY_SCOPE);
         var initial=inspectReadableCaseSources(outgoing,ref,department);
-        // 两域只各自使用明确用途的现行短票和原签名，不能传任意已复核对象或互借回执。
         var listingItem=listing==null?null:reviewListingPendingSupplementReceipt(outgoing,ref,department,
                 listing.permit(),listing.five(),listing.selected(),listing.original(),authId,auth,
                 listing.sourceKeyId(),listing.sourceKey(),listing.source(),listing.live());
         var customerItem=customer==null?null:reviewCustomerSupplementReceipt(outgoing,ref,department,
                 customer.permit(),customer.selected(),customer.original(),authId,auth,customer.sourceKeyId(),
                 customer.sourceKey(),customer.live(),customer.source());
+        var verifiedAgent=agent==null?null:observeAgentCaseSource(outgoing,ref,department,agent,initial);
         var current=inspectReadableCaseSources(outgoing,ref,department);
         if (!initial.equals(current)) throw conflict();
         var now=clock.instant();
@@ -536,7 +548,15 @@ final class MarketingHandoffRecoveryInventory {
             HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,customer.permit(),authId,auth,now);
             sources.add(supplementBoardRow(customerItem,"CUSTOMER_OPEN_INQUIRY"));
         }
-        // 仅给这两条精确项和各自缺签；不是共享数据库截点或全量证明，保留原清单和其它阻断。
+        if (verifiedAgent!=null) {
+            MarketingRecoveryInventoryProof.verifyResponse(verifiedAgent.request(),verifiedAgent.response(),sourceKeyId,sourceKey,now);
+            if (!verifiedAgent.scope().equals(finalizeScope(outgoing,ref))) throw conflict();
+            // 仅替换同名 Agent 未证行，绝不覆盖别域的确切事项或缺签。
+            sources.removeIf(row->"AGENT_RECOVERY".equals(row.source()));
+            sources.add(verifiedAgent.row());
+        }
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        // 双次本地检查、各域分别活核，不是跨库共同截点、全量证明或办结授权。
         return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(sources));
     }
 
@@ -823,10 +843,13 @@ final class MarketingHandoffRecoveryInventory {
 
     MarketingHandoffReceiptAudit.SourceBoard inspectAgentCaseSource(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,AgentBoardSource source) {
-        AuthzRequestScope.requireOperation(READ_RECOVERY_SCOPE);
         if (source==null) throw unavailable();
-        requireDepartmentCaseCurrent(outgoing,ref,department);
-        var initial=inspectReadableCaseSources(outgoing,ref,department);
+        return inspectUnifiedCaseSourceBoard(outgoing,ref,department,null,null,null,null,source);
+    }
+
+    private AgentBoardObservation observeAgentCaseSource(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,AgentBoardSource source,
+            MarketingHandoffReceiptAudit.SourceBoard local) {
         var current=finalizeScope(outgoing,ref);
         var archived=Objects.requireNonNull(reads.execute(tx->archive.currentFinalizeCut(outgoing,ref,gate.authorizeFinalize(outgoing))));
         var ingress=AuthzRequestScope.requireCurrent();
@@ -841,12 +864,8 @@ final class MarketingHandoffRecoveryInventory {
         catch (AuthzException denied) { throw denied; }
         catch (RuntimeException failed) { throw unavailable(); }
         var observed=observeRecovery(request,response,archived.payload().workflowSaves(),()->finalizeScope(outgoing,ref));
-        var checked=inspectReadableCaseSources(outgoing,ref,department);
-        requireDepartmentCaseCurrent(outgoing,ref,department);
-        MarketingRecoveryInventoryProof.verifyResponse(request,response,sourceKeyId,sourceKey,clock.instant());
-        if (!initial.equals(checked) || !current.equals(finalizeScope(outgoing,ref))) throw conflict();
         var base=department.scope();
-        var rows=checked.sources().stream().filter(row->"MARKETING_WORKFLOW_DRAFTS".equals(row.source()))
+        var rows=local.sources().stream().filter(row->"MARKETING_WORKFLOW_DRAFTS".equals(row.source()))
                 .flatMap(row->row.items().stream()).map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef)
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
         // 仅可接稿已在同案清单且原 SAVE 因果已核实才去重；退回、批准与原价处理是不同动作。
@@ -860,13 +879,14 @@ final class MarketingHandoffRecoveryInventory {
                     return new MarketingHandoffReceiptAudit.SourceItem(sourceBoardOpaque(base,"AGENT_REF",raw),
                             sourceBoardOpaque(base,"AGENT_VERSION",raw+"\n"+command.state()),false);
                 }).sorted(java.util.Comparator.comparing(MarketingHandoffReceiptAudit.SourceItem::opaqueRef)).toList();
-        var sources=new ArrayList<>(checked.sources());
-        sources.removeIf(row->"AGENT_RECOVERY".equals(row.source()));
-        // 活动占用、旧无原属和未分类不因这份有限回证变成已证空。
-        sources.add(new MarketingHandoffReceiptAudit.SourceItems("AGENT_RECOVERY",MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,
+        // 活动占用、旧无原属和未分类仍未证；媒体和两个业务域的已有发现不受影响。
+        return new AgentBoardObservation(current,request,response,new MarketingHandoffReceiptAudit.SourceItems(
+                "AGENT_RECOVERY",MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,
                 items,items.stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList()));
-        return new MarketingHandoffReceiptAudit.SourceBoard(checked.status(),List.copyOf(sources));
     }
+
+    private record AgentBoardObservation(Scoped scope,RequestProof request,ResponseProof response,
+            MarketingHandoffReceiptAudit.SourceItems row) { }
 
     @FunctionalInterface interface AgentBoardSource { ResponseProof read(RequestProof request); }
 

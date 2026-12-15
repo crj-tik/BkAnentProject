@@ -3406,6 +3406,7 @@ class MarketingHandoffMaterialCutTest {
         var evidence=new MarketingHandoffEvidenceLedger(jdbc,captureClock);
         evidence.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"supplement-read-assign",now.minusSeconds(4),now.plusSeconds(120));
         evidence.recordCanonical(DUTY,0,ON_DUTY,ADMIN,"supplement-read-duty",now.minusSeconds(4),now.plusSeconds(120));
+        privateImage(IMPORTED,OWNER,1);
         var journal=new MarketingHandoffJointArchive(jdbc,captureClock);
         MarketingHandoffJointArchive.Ref ref;
         try (var scope=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { ref=journal.capture(OWNER).ref(); }
@@ -3414,9 +3415,11 @@ class MarketingHandoffMaterialCutTest {
         var market=k.generateKeyPair();
         var auth=k.generateKeyPair();
         var customer=k.generateKeyPair();
+        var agent=k.generateKeyPair();
         var inventory=new MarketingHandoffRecoveryInventory(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),clock,"m",
-                market.getPublic(),market.getPrivate(),"unused",k.generateKeyPair().getPublic());
-        try (var scope=signed(97,COMPANY,com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,8L)) {
+                market.getPublic(),market.getPrivate(),"agent-board",agent.getPublic());
+        try (var scope=signed(97,COMPANY,List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,
+                com.bkanent.common.authz.MarketingHandoffOperations.READ_RECOVERY_SCOPE),8L,new byte[0],"/internal-synthetic/combined-board",ignored->{})) {
             var dept=inventory.issueDepartmentCase(OWNER,ref);
             long at=clock.instant().getEpochSecond();
             var frozen=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.FrozenStore(101,501,7,14,"2026-12-15");
@@ -3477,7 +3480,17 @@ class MarketingHandoffMaterialCutTest {
                     });
             var customerInput=new MarketingHandoffRecoveryInventory.CustomerBoardInput(ticket,selected,item,"c",customer.getPublic(),freshSource,live);
             var base=inventory.inspectReadableCaseSources(OWNER,ref,dept);
-            var board=inventory.inspectCaseSourceSupplements(OWNER,ref,dept,"a",auth.getPublic(),listingInput,customerInput);
+            var board=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),listingInput,customerInput,request->{
+                var bound=com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.verifyRequest(request,"m",market.getPublic(),clock.instant());
+                assertThat(bound.scope().operator()).isEqualTo(97);
+                assertThat(bound.scope().receiver()).isEqualTo(RECEIVER);
+                return com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.response(request,List.of(),List.of(),
+                        1,clock.instant(),"agent-board",agent.getPrivate());
+            });
+            assertThat(materialSource(board,"AGENT_RECOVERY").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+            assertThat(materialSource(board,"AGENT_RECOVERY").items()).isEmpty();
+            assertThat(materialSource(board,"PRIVATE_EXTERNAL_UPLOAD").missingRefs()).hasSize(1);
+            assertThat(materialSource(board,"MARKETING_RECORDED_SITE_LOSS")).isEqualTo(materialSource(base,"MARKETING_RECORDED_SITE_LOSS"));
             assertThat(board.sources()).containsAll(base.sources());
             assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
             assertThat(materialSource(board,"LISTING_PENDING_SIGNING").missingRefs()).containsExactly(pendingOriginal.opaqueRef());
@@ -3486,6 +3499,10 @@ class MarketingHandoffMaterialCutTest {
             assertThat(result.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(item.opaqueRef(),item.versionDigest(),false));
             assertThat(result.missingRefs()).containsExactly(item.opaqueRef());
             assertThat(calls).hasValue(prior+2);
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.inspectUnifiedCaseSourceBoard(
+                    OWNER,ref,dept,"a",auth.getPublic(),listingInput,
+                    new MarketingHandoffRecoveryInventory.CustomerBoardInput(ticket,selected,item,"l",listing.getPublic(),
+                            request->{throw new AssertionError("同一密钥不可跨域访问");},live),null));
             assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewCustomerSupplementReceipt(
                     OWNER,ref,dept,ticket,selected,item,"a",auth.getPublic(),"c",customer.getPublic(),(fresh,mark)->{
                         if (calls.get()==prior+3) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
