@@ -6,7 +6,7 @@ import java.util.Map;
 
 /** One already verified HTTP request scope. It performs no Auth RPC and is never inherited by worker threads. */
 public final class AuthzRequestScope {
-    private static final ThreadLocal<AuthzResponse> CURRENT = new ThreadLocal<>();
+    private static final ThreadLocal<Frame> CURRENT = new ThreadLocal<>();
 
     private AuthzRequestScope() { }
 
@@ -15,9 +15,7 @@ public final class AuthzRequestScope {
                                       byte[] body, Map<String, PublicKey> authorityKeys, Instant now) {
         AuthzWireCodec.verifyIngress(response, binding, token, audience, method,
                 AuthzWireCodec.validatePath(path), AuthzWireCodec.parseQuery(rawQuery), body, authorityKeys, now);
-        AuthzResponse previous = CURRENT.get();
-        CURRENT.set(response);
-        return () -> { if (previous == null) CURRENT.remove(); else CURRENT.set(previous); };
+        return open(response, new OriginalIngress(binding, AuthzCanonicalHash.credentialDigest(token)));
     }
 
     /**
@@ -30,16 +28,35 @@ public final class AuthzRequestScope {
         AuthorizationContext context = response.context();
         AuthzSignature.verifyResponse(response, expectedCallerService, context.requestId(),
                 context.requestHash(), context.nonce(), authorityKeys, now);
-        AuthzResponse previous = CURRENT.get();
-        CURRENT.set(response);
+        return open(response, null);
+    }
+
+    private static Scope open(AuthzResponse response, OriginalIngress ingress) {
+        Frame previous = CURRENT.get();
+        CURRENT.set(new Frame(response, ingress));
         return () -> { if (previous == null) CURRENT.remove(); else CURRENT.set(previous); };
     }
+
+    /** 只保留本进程已验的原请求绑定和凭据摘要，不存储或转交原 bearer。 */
+    public static OriginalIngress requireOriginalIngress() {
+        requireCurrent();
+        var ingress = CURRENT.get().ingress();
+        AuthzContract.check(ingress != null, AuthzErrorCode.PERMISSION_DENIED);
+        return ingress;
+    }
+
+    public record OriginalIngress(RequestBinding binding, String credentialDigest) {
+        @Override public String toString() { return "OriginalIngress[受限]"; }
+    }
+
+    private record Frame(AuthzResponse response, OriginalIngress ingress) { }
 
     public static boolean present() { return CURRENT.get() != null; }
 
     public static AuthzResponse requireCurrent() {
-        AuthzResponse response = CURRENT.get();
-        if (response == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        var frame = CURRENT.get();
+        if (frame == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        var response = frame.response();
         requireLive(response, Instant.now());
         return response;
     }

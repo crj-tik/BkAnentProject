@@ -1,0 +1,161 @@
+package com.bkanent.listing.rag;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.bkanent.common.authz.*;
+import com.bkanent.listing.service.ListingRegistrationStoreProvenance;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixture {
+    private static final Map<String, Long> IDENTITIES = Map.of("BROKER", 41L, "COMPANY", 100L, "DEPARTMENT", 88L);
+    private final AtomicInteger calls = new AtomicInteger();
+    private final AtomicLong store = new AtomicLong(800);
+    private final AtomicReference<ListingRegistrationStoreReceipt> originalTicket = new AtomicReference<>();
+    private KeyPair listingKey;
+    private KeyPair authKey;
+
+    @BeforeEach void storeFixture() throws Exception {
+        // 使用同一受管迁移，仅去掉 H2 不支持的字符集和引擎选项。
+        String migration = Files.readString(Path.of("../sql/migrations/20261215_listing_registration_store_origin.sql"));
+        jdbc.execute(migration.replaceAll(" CHARACTER SET (ascii|utf8mb4) COLLATE (ascii|utf8mb4)_bin", "")
+                .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+        var keys = KeyPairGenerator.getInstance("Ed25519");
+        listingKey = keys.generateKeyPair();
+        authKey = keys.generateKeyPair();
+    }
+
+    @Test void verifiedStoreAndActualBodyAreFrozenInOriginalRegistrationAndMoveDoesNotRewrite() throws Exception {
+        install(this::issue, Clock.systemUTC());
+        var request = request("fixture-original-store", null);
+        byte[] body = json.writeValueAsBytes(request);
+        var first = accepted(send(body));
+        long listing = first.path("id").asLong();
+        assertEquals(0L, first.path("version").asLong());
+        var fact = jdbc.queryForMap("""
+                SELECT listing_version,company_id,actor_user_id,broker_id,store_org_id,store_business_id,
+                       command_id,ingress_body_hash,receipt_digest
+                FROM listing_registration_store_origin WHERE listing_id=?
+                """, listing);
+        assertEquals(0L, fact.get("listing_version"));
+        assertEquals(100L, fact.get("company_id"));
+        assertEquals(123L, fact.get("actor_user_id"));
+        assertEquals(41L, fact.get("broker_id"));
+        assertEquals(800L, fact.get("store_org_id"));
+        assertEquals(1800L, fact.get("store_business_id"));
+        assertEquals("fixture-original-store", fact.get("command_id"));
+        assertEquals(AuthzCanonicalHash.bodyHash(body), fact.get("ingress_body_hash"));
+        assertTrue(((String) fact.get("receipt_digest")).matches("[a-f0-9]{64}"));
+        assertFalse(first.has("storeOrgId"), "不扩大原房源响应数据范围");
+
+        store.set(801);
+        assertEquals(first, accepted(send(body)));
+        assertEquals(1, calls.get(), "旧键不得在当前门店重核或回填");
+        var second = accepted(send(json.writeValueAsBytes(request("fixture-after-store-move", null))));
+        assertNotEquals(listing, second.path("id").asLong());
+        assertEquals(800L, jdbc.queryForObject("SELECT store_org_id FROM listing_registration_store_origin WHERE listing_id=?",
+                Long.class, listing));
+        assertEquals(801L, jdbc.queryForObject("SELECT store_org_id FROM listing_registration_store_origin WHERE listing_id=?",
+                Long.class, second.path("id").asLong()));
+        assertEquals(2, calls.get());
+    }
+
+    @Test void oldRegistrationReplayAfterEnablingDoesNotBackfill() throws Exception {
+        byte[] body = json.writeValueAsBytes(request("fixture-legacy-no-store", null));
+        var old = accepted(send(body));
+        install(this::issue, Clock.systemUTC());
+        assertEquals(old, accepted(send(body)));
+        assertEquals(0, count("listing_registration_store_origin"));
+        assertEquals(0, calls.get());
+    }
+
+    @Test void wrongMaterialWrongActorAndUnavailableProofNeverWrite() throws Exception {
+        install(this::issue, Clock.systemUTC());
+        accepted(send(json.writeValueAsBytes(request("fixture-original-ticket", null))));
+        var firstTicket = originalTicket.get();
+        install((binding, digest, ingress, proof) -> firstTicket, Clock.systemUTC());
+        assertEquals(403, send(json.writeValueAsBytes(request("fixture-different-body", null))).getResponse().getStatus());
+        var other = registrationMvc.perform(signedAs(json.writeValueAsBytes(request("fixture-other-actor", null)),
+                List.of(CREATE), IDENTITIES, PATH, false, "321", org.springframework.http.HttpMethod.POST)).andReturn();
+        assertEquals(403, other.getResponse().getStatus());
+        install((binding, digest, ingress, proof) -> null, Clock.systemUTC());
+        assertEquals(503, send(json.writeValueAsBytes(request("fixture-store-unavailable", null))).getResponse().getStatus());
+        assertEquals(1, count("listing_info"));
+        assertEquals(1, count("listing_registration_store_origin"));
+        assertEquals(1, count("listing_command_receipt"));
+    }
+
+    @Test void expiryAtLocalWriteAndLedgerFailureRollBackEveryWrite() throws Exception {
+        var now = Instant.now();
+        var counter = new AtomicInteger();
+        var accelerated = new Clock() {
+            @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(java.time.ZoneId zone) { throw new UnsupportedOperationException(); }
+            @Override public Instant instant() { return counter.incrementAndGet() <= 2 ? now : now.plusSeconds(6); }
+        };
+        install(this::issue, accelerated);
+        var expired = send(json.writeValueAsBytes(request("fixture-expired-in-transaction", null)));
+        assertEquals(AuthzErrorCode.EXPIRED.httpStatus(), expired.getResponse().getStatus());
+        assertEmpty();
+
+        install(this::issue, Clock.systemUTC());
+        jdbc.execute("ALTER TABLE listing_registration_store_origin ADD CONSTRAINT fixture_store_unavailable CHECK (store_org_id < 1)");
+        assertThrows(Exception.class, () -> send(json.writeValueAsBytes(request("fixture-durable-write-failed", null))));
+        assertEmpty();
+    }
+
+    private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }
+
+    private void assertEmpty() {
+        for (var table : List.of("listing_info", "listing_registration_store_origin", "listing_status_record",
+                "listing_command_receipt", "listing_asset", "listing_rag_outbox")) assertEquals(0, count(table), table);
+    }
+
+    private void install(ListingRegistrationStoreProvenance.Source provider, Clock clock) {
+        management.setRegistrationStoreProvenance(new ListingRegistrationStoreProvenance(jdbc, provider, "listing",
+                listingKey.getPrivate(), Map.of("store-auth", authKey.getPublic()), clock));
+    }
+
+    private MvcResult send(byte[] body) throws Exception {
+        return registrationMvc.perform(signed(body, List.of(CREATE, "customer.read"), IDENTITIES)).andReturn();
+    }
+
+    private ListingRegistrationStoreReceipt issue(RequestBinding binding, String digest, AuthzResponse ingress, CallerProof proof) {
+        calls.incrementAndGet();
+        assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+        assertEquals(AuthzCanonicalHash.credentialDigest(TOKEN), digest);
+        assertNotEquals(TOKEN, digest);
+        var now = Instant.ofEpochSecond(proof.issuedAtEpochSecond());
+        // 转发 scope 即使有同一原签名，也不能借外层已验入口的原命令绑定。
+        try (var ignored = AuthzRequestScope.verifyAndOpenForwarded(ingress, "listing-master-service",
+                Map.of(KEY_ID, authority.getPublic()), now)) {
+            assertEquals(AuthzErrorCode.PERMISSION_DENIED,
+                    assertThrows(AuthzException.class, AuthzRequestScope::requireOriginalIngress).code());
+        }
+        assertEquals(binding, AuthzRequestScope.requireOriginalIngress().binding());
+        AuthzSignature.verifyCallerProof(proof, "listing-master-service", "auth-service",
+                AuthzRpcOperation.CHECK_LISTING_REGISTRATION_STORE, proof.requestId(), ListingRegistrationStoreReceipt.callerHash(ingress),
+                proof.nonce(), java.util.Set.of(AuthzRpcOperation.CHECK_LISTING_REGISTRATION_STORE),
+                Map.of("listing", listingKey.getPublic()), now);
+        ListingRegistrationStoreReceipt.requireOriginal(ingress, binding, digest, now);
+        var ticket = ListingRegistrationStoreReceipt.issue(ingress, proof, Long.parseLong(ingress.context().actorId()), 100L,
+                41L, store.get(), store.get() + 1000, now, now.plusSeconds(4).getEpochSecond(), "store-auth",
+                authKey.getPrivate());
+        originalTicket.compareAndSet(null, ticket);
+        return ticket;
+    }
+}

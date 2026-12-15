@@ -44,6 +44,7 @@ import com.bkanent.listing.service.ListingDelistConflict;
 import com.bkanent.listing.service.ListingDomainService;
 import com.bkanent.listing.service.ListingManagementService;
 import com.bkanent.listing.service.ListingPrivateInfoService;
+import com.bkanent.listing.service.ListingRegistrationStoreProvenance;
 import com.bkanent.listing.service.ListingSearchService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -154,6 +155,13 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     private final TransactionTemplate registrationRead;
     private final TransactionTemplate registrationWrite;
     private final ListingCorrectionRecordMapper correctionHistory;
+    private ListingRegistrationStoreProvenance storeProvenance;
+
+    // 没有独立受信的传输配置时不安装能力，沿用旧登记且不伪造门店事实。
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setRegistrationStoreProvenance(ListingRegistrationStoreProvenance storeProvenance) {
+        this.storeProvenance = storeProvenance;
+    }
 
     /**
      * 构造 ListingManagementServiceImpl 实例。
@@ -219,12 +227,13 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         if (prepared.replay() != null) return prepared.replay();
 
         long proofExpiry = verifyRegistrationOwner(request.ownerCustomerId(), commandId, prepared.hash());
+        var origin = storeProvenance == null ? null : storeProvenance.prepare();
         try {
             return registrationWrite.execute(tx -> {
                 requireRegistrationProof(actorUserId, brokerId, proofExpiry);
                 var replay = replayRegistration(actorUserId, requestId, prepared.hash());
                 if (replay != null) return replay;
-                var detail = persistRegistration(request, actorUserId, brokerId, commandId, requestId, prepared.hash());
+                var detail = persistRegistration(request, actorUserId, brokerId, commandId, requestId, prepared.hash(), origin);
                 requireRegistrationProof(actorUserId, brokerId, proofExpiry);
                 return detail;
             });
@@ -273,7 +282,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     }
 
     private ListingDetailResponse persistRegistration(ListingUpsertRequest request, long actorUserId, long brokerId,
-                                                       String commandId, String requestId, byte[] requestHash) {
+                                                       String commandId, String requestId, byte[] requestHash, ListingRegistrationStoreProvenance.Prepared origin) {
         ListingEntity entity = new ListingEntity();
         entity.setBrokerId(brokerId);
         entity.setOwnerUserId(actorUserId);
@@ -318,6 +327,10 @@ public class ListingManagementServiceImpl implements ListingManagementService {
                 buyerAssetItems(request.imageUrls(), request.floorPlanUrls(), request.videoUrls()),
                 BUYER_ASSET_TYPES, actorUserId);
         outbox.publishCurrent(entity.getId());
+        if (origin != null) {
+            storeProvenance.recordInRegistration(origin, entity.getId(), entity.getVersion(), actorUserId, brokerId,
+                    commandId, requestHash);
+        }
         log.info("新增房源成功，listingId={}", entity.getId());
         return toDetail(entity);
     }
