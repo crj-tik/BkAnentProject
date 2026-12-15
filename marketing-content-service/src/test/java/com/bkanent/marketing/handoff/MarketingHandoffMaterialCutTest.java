@@ -2924,6 +2924,9 @@ class MarketingHandoffMaterialCutTest {
             var addition=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingAdditionalProof(extra,
                     "2".repeat(64),"3".repeat(64),"l",listing.getPrivate());
             var inquiry=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerInquiryProof(buyers,"4".repeat(64),"c",customer.getPrivate());
+            var sameCut=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveReadPermit(dept,location,grant,1,6,
+                    at,at+5,"a",auth.getPrivate());
+            var five=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveProof(sameCut,"5".repeat(64),"l",listing.getPrivate());
             var inputs=new MarketingHandoffRecoveryInventory.CaseDomainInputs(new MarketingHandoffRecoveryInventory.DiagnosticListing(old,proof),
                     new MarketingHandoffRecoveryInventory.DiagnosticAdditional(extra,addition),new MarketingHandoffRecoveryInventory.DiagnosticCustomer(buyers,inquiry));
             var nonce=new java.util.HashSet<UUID>();
@@ -2943,6 +2946,10 @@ class MarketingHandoffMaterialCutTest {
                         com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyCustomerLiveMarketing(buyers,challenge,mark,tick,"m",market.getPublic());
                         yield com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestCustomerAuthCurrent(buyers,challenge,tick,"a",auth.getPrivate());
                     }
+                    case LISTING_FIVE_COMMON_CUT -> {
+                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyListingFiveLiveMarketing(sameCut,challenge,mark,tick,"m",market.getPublic());
+                        yield com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestListingFiveAuthCurrent(sameCut,challenge,tick,"a",auth.getPrivate());
+                    }
                     case AGENT_BLOCKER_SCAN -> throw new AssertionError("Agent 不得沿用业务读票");
                 };
             };
@@ -2958,6 +2965,35 @@ class MarketingHandoffMaterialCutTest {
                     MarketingHandoffRecoveryInventory.CaseBlocker.ALL_OPEN_WORK_SOURCES_UNPROVEN,
                     MarketingHandoffRecoveryInventory.CaseBlocker.COMPLETE_ITEMIZED_RECEIPTS_UNPROVEN,
                     MarketingHandoffRecoveryInventory.CaseBlocker.FORMAL_SUCCESSION_UNVERIFIED);
+            var withFive=new MarketingHandoffRecoveryInventory.CaseDomainInputs(inputs.listing(),inputs.additional(),
+                    inputs.customer(),new MarketingHandoffRecoveryInventory.DiagnosticFive(sameCut,five));
+            var accepted=source.diagnoseCaseDomains(OWNER,cut,dept,withFive,trust,live,request->
+                    com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.blockerResponse(request,false,
+                            clock.instant(),"agent",agent.getPrivate()));
+            assertThat(accepted.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            assertThat(accepted.domains()).containsEntry(MarketingHandoffRecoveryInventory.CaseDomain.LISTING_FIVE_COMMON_CUT,
+                    MarketingHandoffRecoveryInventory.DomainState.VERIFIED_PARTIAL);
+            assertThat(accepted.blockers()).containsExactlyElementsOf(result.blockers().stream()
+                    .filter(b->b!=MarketingHandoffRecoveryInventory.CaseBlocker.LISTING_COMMON_SNAPSHOT_UNPROVEN).toList());
+            var copiedPermit=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveReadPermit(dept,location,grant,1,6,
+                    at,at+5,"a",auth.getPrivate());
+            var copied=new MarketingHandoffRecoveryInventory.CaseDomainInputs(null,null,null,
+                    new MarketingHandoffRecoveryInventory.DiagnosticFive(copiedPermit,five));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.diagnoseCaseDomains(OWNER,cut,dept,copied,trust,live,null));
+            var tampered=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingFiveProof(five.permitHash(),"0".repeat(64),
+                    five.keyId(),five.signature());
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.diagnoseCaseDomains(OWNER,cut,dept,
+                    new MarketingHandoffRecoveryInventory.CaseDomainInputs(null,null,null,
+                            new MarketingHandoffRecoveryInventory.DiagnosticFive(sameCut,tampered)),trust,live,null));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.diagnoseCaseDomains(OWNER,cut,source.issueDepartmentCase(OWNER,cut),
+                    withFive,trust,live,null));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.diagnoseCaseDomains(OWNER,cut,dept,withFive,trust,
+                    (domain,challenge,mark)->{
+                        if (domain==MarketingHandoffRecoveryInventory.CaseDomain.LISTING_FIVE_COMMON_CUT) {
+                            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                        }
+                        return live.confirm(domain,challenge,mark);
+                    },null));
             var invalid=new MarketingHandoffRecoveryInventory.CaseDomainInputs(null,
                     new MarketingHandoffRecoveryInventory.DiagnosticAdditional(old,addition),null);
             assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.diagnoseCaseDomains(OWNER,cut,dept,invalid,trust,live,null));
@@ -3187,18 +3223,29 @@ class MarketingHandoffMaterialCutTest {
                             com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingFiveProof.class);
                     assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.recheckDepartedListingAdditionalRead(1,exact,proof,
                             permit,UUID.randomUUID(),"scope",auth));
-                    var result=source.inspectListingFiveEvidence(1,exact,proof,permit,sealed,"scope",auth,"fixture-listing-case",listing,
-                            (challenge,mark)->{
+                    // 本轮直达诊断消费，独立 proof 消费已另验；不串跑两个消费以延长真实短票。
+                    var customerKey=isolated.getPublic();
+                    var diag=source.diagnoseCaseDomains(1,exact,proof,
+                            new MarketingHandoffRecoveryInventory.CaseDomainInputs(null,null,null,
+                                    new MarketingHandoffRecoveryInventory.DiagnosticFive(permit,sealed)),
+                            new MarketingHandoffRecoveryInventory.BusinessTrust("scope",auth,"fixture-listing-case",listing,
+                                    "unused-customer",customerKey),(domain,challenge,mark)->{
+                                assertThat(domain).isEqualTo(MarketingHandoffRecoveryInventory.CaseDomain.LISTING_FIVE_COMMON_CUT);
                                 try {
                                     writeFinalize(bridge.resolve("read-challenge-11"),challenge.toString());
                                     writeFinalize(bridge.resolve("read-marketing-11.json"),json.writeValueAsString(mark));
                                     return json.readValue(readFinalize(bridge.resolve("read-auth-11.json"),4),
                                             com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
                                 } catch (Exception failed) { throw new IllegalStateException(failed); }
-                            });
-                    assertThat(result.coverage()).isEqualTo("PARTIAL_LISTING_FIVE_ONE_NATIVE_SNAPSHOT");
-                    assertThat(result.digest()).matches("[a-f0-9]{64}");
-                    System.out.println("HANDOFF_LISTING_MARKETING_FIVE_SAME_CUT_PARTIAL_ONLY_OK");
+                            },null);
+                    assertThat(diag.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                    assertThat(diag.domains()).containsEntry(MarketingHandoffRecoveryInventory.CaseDomain.LISTING_FIVE_COMMON_CUT,
+                            MarketingHandoffRecoveryInventory.DomainState.VERIFIED_PARTIAL);
+                    assertThat(diag.blockers()).doesNotContain(MarketingHandoffRecoveryInventory.CaseBlocker.LISTING_COMMON_SNAPSHOT_UNPROVEN)
+                            .contains(MarketingHandoffRecoveryInventory.CaseBlocker.ALL_OPEN_WORK_SOURCES_UNPROVEN,
+                                    MarketingHandoffRecoveryInventory.CaseBlocker.COMPLETE_ITEMIZED_RECEIPTS_UNPROVEN,
+                                    MarketingHandoffRecoveryInventory.CaseBlocker.FORMAL_SUCCESSION_UNVERIFIED);
+                    System.out.println("HANDOFF_LISTING_FIVE_ONLY_RELIEVES_LOCAL_CUT_BLOCKER_OK");
                 }
                 if (additional) {
                     var listing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
@@ -3238,7 +3285,8 @@ class MarketingHandoffMaterialCutTest {
                             MarketingHandoffRecoveryInventory.DomainState.VERIFIED_PARTIAL);
                     assertThat(domains.domains().values()).containsExactlyInAnyOrder(
                             MarketingHandoffRecoveryInventory.DomainState.VERIFIED_PARTIAL,MarketingHandoffRecoveryInventory.DomainState.UNPROVEN,
-                            MarketingHandoffRecoveryInventory.DomainState.UNPROVEN,MarketingHandoffRecoveryInventory.DomainState.UNPROVEN);
+                            MarketingHandoffRecoveryInventory.DomainState.UNPROVEN,MarketingHandoffRecoveryInventory.DomainState.UNPROVEN,
+                            MarketingHandoffRecoveryInventory.DomainState.UNPROVEN);
                     assertThat(domains.blockers()).contains(MarketingHandoffRecoveryInventory.CaseBlocker.LISTING_COMMON_SNAPSHOT_UNPROVEN,
                             MarketingHandoffRecoveryInventory.CaseBlocker.COMPLETE_ITEMIZED_RECEIPTS_UNPROVEN,
                             MarketingHandoffRecoveryInventory.CaseBlocker.FORMAL_SUCCESSION_UNVERIFIED);

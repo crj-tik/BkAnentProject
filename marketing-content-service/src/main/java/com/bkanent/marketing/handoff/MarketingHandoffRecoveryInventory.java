@@ -381,6 +381,7 @@ final class MarketingHandoffRecoveryInventory {
             if (inputs.listing()!=null) permits.put(CaseDomain.LISTING_BASE_THREE,inputs.listing().permit());
             if (inputs.additional()!=null) permits.put(CaseDomain.LISTING_ADDITIONAL_TWO,inputs.additional().permit());
             if (inputs.customer()!=null) permits.put(CaseDomain.CUSTOMER_OPEN_INQUIRY,inputs.customer().permit());
+            if (inputs.five()!=null) permits.put(CaseDomain.LISTING_FIVE_COMMON_CUT,inputs.five().permit());
         }
         if (!permits.isEmpty()) {
             if (trust==null || live==null || !trust.distinctFrom(marketingKey)) throw unavailable();
@@ -405,6 +406,9 @@ final class MarketingHandoffRecoveryInventory {
             if (inputs.customer()!=null) HandoffFinalizeCaseEvidence.verifyCustomerInquiryProof(
                     department,inputs.customer().permit(),inputs.customer().proof(),trust.authId(),trust.auth(),
                     trust.customerId(),trust.customer(),clock.instant());
+            if (inputs.five()!=null) HandoffFinalizeCaseEvidence.verifyListingFiveProof(
+                    department,inputs.five().permit(),inputs.five().proof(),trust.authId(),trust.auth(),
+                    trust.listingId(),trust.listing(),clock.instant());
             for (var entry:permits.entrySet()) {
                 confirmDiagnosticDomain(outgoing,ref,department,entry.getKey(),entry.getValue(),trust,live);
                 rows.put(entry.getKey(),DomainState.VERIFIED_PARTIAL);
@@ -444,7 +448,11 @@ final class MarketingHandoffRecoveryInventory {
         var agentState=rows.get(CaseDomain.AGENT_BLOCKER_SCAN);
         if (agentState==DomainState.UNPROVEN) blockers.add(CaseBlocker.AGENT_SCAN_UNPROVEN);
         if (agentState==DomainState.BLOCKER_PRESENT) blockers.add(CaseBlocker.AGENT_CURRENT_BLOCKER);
-        blockers.addAll(List.of(CaseBlocker.LISTING_COMMON_SNAPSHOT_UNPROVEN,CaseBlocker.ALL_OPEN_WORK_SOURCES_UNPROVEN,
+        // 只有 Listing 当前同截点正本消除此码；旧两份答证不合并，其他办结条件也不随之解除。
+        if (rows.get(CaseDomain.LISTING_FIVE_COMMON_CUT)!=DomainState.VERIFIED_PARTIAL) {
+            blockers.add(CaseBlocker.LISTING_COMMON_SNAPSHOT_UNPROVEN);
+        }
+        blockers.addAll(List.of(CaseBlocker.ALL_OPEN_WORK_SOURCES_UNPROVEN,
                 CaseBlocker.COMPLETE_ITEMIZED_RECEIPTS_UNPROVEN,CaseBlocker.FORMAL_SUCCESSION_UNVERIFIED));
         return new CaseDomainDiagnostic("INCOMPLETE_INVENTORY",Map.copyOf(rows),List.copyOf(blockers));
     }
@@ -455,6 +463,7 @@ final class MarketingHandoffRecoveryInventory {
         switch (domain) {
             case LISTING_BASE_THREE -> HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,trust.authId(),trust.auth(),now);
             case LISTING_ADDITIONAL_TWO -> HandoffFinalizeCaseEvidence.verifyListingAdditionalReadPermit(department,permit,trust.authId(),trust.auth(),now);
+            case LISTING_FIVE_COMMON_CUT -> HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,trust.authId(),trust.auth(),now);
             case CUSTOMER_OPEN_INQUIRY -> HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,trust.authId(),trust.auth(),now);
             case AGENT_BLOCKER_SCAN -> throw conflict();
         }
@@ -466,6 +475,7 @@ final class MarketingHandoffRecoveryInventory {
         var mark=switch (domain) {
             case LISTING_BASE_THREE -> recheckDepartedListingRead(outgoing,ref,department,permit,challenge,trust.authId(),trust.auth());
             case LISTING_ADDITIONAL_TWO -> recheckDepartedListingAdditionalRead(outgoing,ref,department,permit,challenge,trust.authId(),trust.auth());
+            case LISTING_FIVE_COMMON_CUT -> recheckDepartedListingFiveRead(outgoing,ref,department,permit,challenge,trust.authId(),trust.auth());
             case CUSTOMER_OPEN_INQUIRY -> recheckDepartedCustomerRead(outgoing,ref,department,permit,challenge,trust.authId(),trust.auth());
             case AGENT_BLOCKER_SCAN -> throw conflict();
         };
@@ -477,12 +487,13 @@ final class MarketingHandoffRecoveryInventory {
         switch (domain) {
             case LISTING_BASE_THREE -> HandoffFinalizeCaseEvidence.verifyLiveAuth(permit,challenge,checked,now,trust.authId(),trust.auth());
             case LISTING_ADDITIONAL_TWO -> HandoffFinalizeCaseEvidence.verifyListingAdditionalLiveAuth(permit,challenge,checked,now,trust.authId(),trust.auth());
+            case LISTING_FIVE_COMMON_CUT -> HandoffFinalizeCaseEvidence.verifyListingFiveLiveAuth(permit,challenge,checked,now,trust.authId(),trust.auth());
             case CUSTOMER_OPEN_INQUIRY -> HandoffFinalizeCaseEvidence.verifyCustomerLiveAuth(permit,challenge,checked,now,trust.authId(),trust.auth());
             case AGENT_BLOCKER_SCAN -> throw conflict();
         }
     }
 
-    enum CaseDomain { LISTING_BASE_THREE, LISTING_ADDITIONAL_TWO, CUSTOMER_OPEN_INQUIRY, AGENT_BLOCKER_SCAN }
+    enum CaseDomain { LISTING_BASE_THREE, LISTING_ADDITIONAL_TWO, LISTING_FIVE_COMMON_CUT, CUSTOMER_OPEN_INQUIRY, AGENT_BLOCKER_SCAN }
     enum DomainState { UNPROVEN, VERIFIED_PARTIAL, NO_BLOCKER_IN_CHECKED_SLICE, BLOCKER_PRESENT }
     enum CaseBlocker {
         LISTING_BASE_UNPROVEN, LISTING_ADDITIONAL_UNPROVEN, CUSTOMER_INQUIRY_UNPROVEN, AGENT_SCAN_UNPROVEN, AGENT_CURRENT_BLOCKER,
@@ -491,7 +502,12 @@ final class MarketingHandoffRecoveryInventory {
     record DiagnosticListing(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingProof proof) { }
     record DiagnosticAdditional(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingAdditionalProof proof) { }
     record DiagnosticCustomer(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.CustomerInquiryProof proof) { }
-    record CaseDomainInputs(DiagnosticListing listing,DiagnosticAdditional additional,DiagnosticCustomer customer) { }
+    record DiagnosticFive(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingFiveProof proof) { }
+    record CaseDomainInputs(DiagnosticListing listing,DiagnosticAdditional additional,DiagnosticCustomer customer,DiagnosticFive five) {
+        CaseDomainInputs(DiagnosticListing listing,DiagnosticAdditional additional,DiagnosticCustomer customer) {
+            this(listing,additional,customer,null);
+        }
+    }
     record CaseDomainDiagnostic(String status,Map<CaseDomain,DomainState> domains,List<CaseBlocker> blockers) { }
     @FunctionalInterface interface DomainGrantCheck {
         HandoffFinalizeCaseEvidence.LiveCheck confirm(CaseDomain domain,UUID challenge,HandoffFinalizeCaseEvidence.LiveCheck marketing);
