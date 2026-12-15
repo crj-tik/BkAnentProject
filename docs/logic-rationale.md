@@ -1817,9 +1817,12 @@
 
 **关联**：LR-196、KI-276、KI-283、KI-289、KI-290 至 KI-293、KI-329 至 KI-331。
 
-**5.2 切换边界（2026-12-09）**：[迁移与回退验收清单](acceptance/listing-marketing-cutover.md)要求旧库升级、重启、旧制品回退及再次启用后读回同一记录；回退制品不撤销已发生的数据库业务事实，不重新发送既有回执。当前仅验证受管清单和 fresh/upgrade dry-run，未在真实 MySQL 或目标环境验收。
+**5.2 切换与冷读（隔离证据，非目标验收）**：[切换验收清单](acceptance/listing-marketing-cutover.md)要求升级可恢复的历史库、冷重启、回退和重新启用后读回同一记录；不降级 SQL、不重发原回执。[真实旧库升级 CI](https://github.com/crj-tik/BkAnentProject/actions/runs/48263235236)在合成旧库上验证 24 项增量、115 条历史迁移台账和重启后原草稿读回；[隔离应用包回退 CI](https://github.com/crj-tik/BkAnentProject/actions/runs/48288266804/job/148248627935)另核对 28 项增量及真实 Marketing 应用包切换。首版同案演习使用原生 MySQL 8.4.11、实际 Gateway/Auth 和隔离 RocketMQ；以原稿版本、回执、消息键、位点和字节摘要核对冷读与回切，已确认入队、结果待核对和旧渠道已发是不同事实，不将旧页面的“成功”当成实际发帖。见 LR-355 及[同房源回切后恢复首版 MQ 投递](acceptance/listing-marketing-cutover.md#同房源回切后恢复首版-mq-投递)。
 
-**MQ 冷启动与只读回退（2026-12-11）**：旧外发成功、MQ 确认入队及 MQ 结果未知各自为独立事实。回退前关闭所有发布写入口和投递模式；不降级 SQL、不重放消息、不把旧界面展示的通用“成功”误当实际发帖。临时文件库的实际包切换验证原回执与原键、旧渠道投影和发布禁用；隔离 MySQL 单独检查受管迁移和重启后回执字节摘要。目标 Gateway、Supervisor/Studio 与完整回退仍需独立验收。见 LR-355 和 [5.2 清单](acceptance/listing-marketing-cutover.md)。
+**局部只读兼容（KI-376、LR-364）**：历史 `decd957` Agent 即使关闭异步，任务与工作流的两个 `@PostConstruct` 仍分别尝试更新 `agent_async_task` 与 `agent_async_workflow`；旧启动在隔离 MySQL 的 SELECT-only 账号上被拒，不能把历史原二进制列为可用回退制品。隔离已验证的局部路径是：有双启动守卫的**候选** Agent 关闭异步，和旧 Marketing 分别以各自单库 SELECT 起服，关闭发布、调度和通知，配套 Gateway 读同一原运行、在售稿、成交稿，跨账号拒绝；回执与 Broker 仍按原账本核对。不为旧版补写权限，不将该组合等同整栈回退。
+
+**仍待目标验证（5.2 保持未完成）**：尚无获批的目标试点入口、匹配 Auth/Gateway 签发与合成角色读权限、可恢复的旧库克隆、独占 MQ 主题、封签候选与明确可用的回退制品，以及停写、回退和恢复窗口。需在真实目标按[试点就绪判据](acceptance/listing-marketing-cutover.md#冷启动接流量前检查签名链)验证两合成账号经 Gateway 能完成授权读取，再测原记录和旧前端／Supervisor/Studio、完整停机回退和重新启用。不将隔离结果冒充目标部署；旧制品不能安全启动时停写并保留原数据。
+
 
 ## LR-198 下架时保留原房源，按当次下架资料核对再次上架申请
 
