@@ -3,6 +3,7 @@ package com.bkanent.auth.authorization;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.bkanent.auth.config.AuthTokenProperties;
+import com.bkanent.common.authz.*;
 import com.bkanent.auth.entity.UserAccountEntity;
 import com.bkanent.auth.service.AuthTokenService;
 import com.bkanent.auth.service.InMemoryTokenRevocationStore;
@@ -15,6 +16,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -121,6 +123,150 @@ class WorkStoreMembershipHistoryTest {
         assertThrows(DataIntegrityViolationException.class, () -> org.addPrimaryMember(admin, 103, 2));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM auth_org_membership WHERE user_id=2 AND org_id=103", Integer.class));
         assertEquals(1, total());
+    }
+
+    @Test void middayAndRepeatedMovesKeepFirstStoreButMidnightStartsTheNewDayInNewStore() {
+        org.addPrimaryMember(admin, 101, 1);
+        clock.set(at("2026-12-15T12:00:00+08:00"));
+        org.movePrimaryMember(admin, 101, 1, 102);
+        var noon = attribution(1, clock.instant());
+        assertEquals(501L, noon.attributed().business());
+        assertEquals(502L, noon.current().business());
+        clock.set(at("2026-12-15T17:00:00+08:00"));
+        org.movePrimaryMember(admin, 102, 1, 103);
+        var evening = attribution(1, clock.instant());
+        assertEquals(501L, evening.attributed().business());
+        assertEquals(503L, evening.current().business());
+        clock.set(at("2026-12-16T00:00:00+08:00"));
+        org.movePrimaryMember(admin, 103, 1, 102);
+        var midnight = attribution(1, clock.instant());
+        assertEquals("2026-12-16", midnight.day().toString());
+        assertEquals(502L, midnight.attributed().business());
+        assertEquals(502L, midnight.current().business());
+        var wrongDay = assertThrows(AuthzException.class,
+                () -> attribution(1, clock.instant().minusSeconds(1)));
+        assertEquals(AuthzErrorCode.EXPIRED, wrongDay.code());
+    }
+
+    @Test void firstNewMembershipCountsAndOnlyConfirmedCancellationCanBeIgnored() {
+        var planned = at("2026-12-15T10:00:00+08:00");
+        org.addMembership(admin, 102, new OrganizationManagementService.MembershipRequest(
+                1L, true, planned, planned.plusSeconds(7200)));
+        org.endPrimaryMember(admin, 102, 1);
+        clock.set(at("2026-12-15T11:30:00+08:00"));
+        org.addPrimaryMember(admin, 101, 1);
+        assertEquals(501L, attribution(1, clock.instant()).attributed().business());
+        // 未确认取消不能因状态为 ENDED 被直接滤掉；此处保留与今日相交的计划区间。
+        jdbc.update("""
+                DELETE FROM auth_work_store_membership_event
+                WHERE user_id=1 AND action_code='CANCEL'
+                """);
+        unavailable(1);
+    }
+
+    @Test void activeOverlapLegacyBeforeMoveCrossCompanyAndMappingDriftDoNotProduceAttribution() {
+        org.addPrimaryMember(admin, 101, 1);
+        org.addMembership(admin, 102, new OrganizationManagementService.MembershipRequest(1L, false, null, null));
+        unavailable(1);
+        jdbc.update("UPDATE auth_org_membership SET status='ENDED' WHERE user_id=1 AND org_id=102");
+        unavailable(1);
+
+        jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary,valid_from) VALUES (2,101,1,?)",
+                Timestamp.from(clock.instant().minusSeconds(30)));
+        clock.set(at("2026-12-15T12:00:00+08:00"));
+        org.movePrimaryMember(admin, 101, 2, 103);
+        unavailable(2);
+        clock.set(at("2026-12-16T00:00:00+08:00"));
+        assertEquals(503L, attribution(2, clock.instant()).attributed().business());
+        org.setStoreBusinessId(admin, 103, 603L);
+        unavailable(2);
+
+        jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id) VALUES "
+                + "(200,'FOREIGN','外司','COMPANY',NULL,NULL),(201,'OUT','外店','STORE',200,701)");
+        org.addMembership(admin, 201, new OrganizationManagementService.MembershipRequest(1L, false, null, null));
+        unavailable(1);
+        unavailable(3);
+    }
+
+    @Test void realSignedGatewayCommandGetsDistinctStoresAndRejectsOldPurposeOrChangedBody() throws Exception {
+        Instant actual = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        // 避开时钟正好在测试转店秒内，确保两段均落在真实请求所属北京时间日。
+        var localStart = ListingRegistrationDayStoreReceipt.dayStart(ListingRegistrationDayStoreReceipt.businessDate(actual));
+        Assumptions.assumeTrue(actual.isAfter(localStart.plusSeconds(1)));
+        orgClockForSignedFixture(localStart);
+        jdbc.update("INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES (1,'BROKER',901)");
+        clock.set(actual);
+        var state = repository.snapshot(1, actual).orElseThrow();
+        var identities = state.businessIdentities();
+        var generator = java.security.KeyPairGenerator.getInstance("Ed25519");
+        var gatewayAuthority = generator.generateKeyPair();
+        var listing = generator.generateKeyPair();
+        var receipts = generator.generateKeyPair();
+        long now = actual.getEpochSecond();
+        var operation = AuthzRpcOperation.CHECK_LISTING_REGISTRATION_DAY_STORE;
+        var audience = ListingRegistrationStoreReceipt.CALLER;
+        var digest = AuthzCanonicalHash.credentialDigest("isolated-day-command");
+        var body = AuthzCanonicalHash.bodyHash("fixture-day-body".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        var binding = new RequestBinding("gateway", audience, "POST", "/listings", "/listings", List.of(),
+                "fixture-day-command", null, null, body, body, nonce(), now, now + 30);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("1", state.permissionRevision(), 5, true,
+                state.permissions(), null, identities, AuthzContract.ALGORITHM, "auth", null), gatewayAuthority.getPrivate());
+        var hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext("1", state.permissionRevision(), state.credentialEpoch(),
+                hash, List.of("listing.create"), audience, binding.requestId(), null, null, body,
+                AuthzCanonicalHash.resolveRequestHashFromDigest(digest, binding), binding.nonce(), now, now + 30, now + 30,
+                identities, AuthzContract.ALGORITHM, "auth", null), gatewayAuthority.getPrivate());
+        var fresh = AuthzSignature.sign(new AuthzFreshness("1", state.permissionRevision(), state.credentialEpoch(),
+                AuthorizationStatus.ACTIVE, hash, now, now+25, binding.nonce(), AuthzContract.ALGORITHM, "auth", null),
+                gatewayAuthority.getPrivate());
+        var ingress = new AuthzResponse(snapshot, context, fresh);
+        var holder = serviceProof(ingress, binding, operation, listing);
+        var source = new ListingRegistrationStoreAdmission(repository, java.util.Map.of("auth", gatewayAuthority.getPublic()),
+                java.util.Map.of("listing", listing.getPublic()), java.util.Set.of(operation), clock);
+        var receipt = source.checkAndIssueDaily(binding, digest, ingress, holder, "receipt", receipts.getPrivate());
+        receipt.verify(ingress, binding, digest, holder, java.util.Map.of("receipt", receipts.getPublic()), actual);
+        assertEquals(501L, receipt.attributed().business());
+        assertEquals(502L, receipt.current().business());
+        assertEquals(1L, receipt.attributed().mappingVersion());
+        var oldPurpose = serviceProof(ingress, binding, AuthzRpcOperation.CHECK_LISTING_REGISTRATION_STORE, listing);
+        assertThrows(AuthzException.class, () -> source.checkAndIssueDaily(binding, digest, ingress, oldPurpose,
+                "receipt", receipts.getPrivate()));
+        var changed = new RequestBinding("gateway", audience, "POST", "/listings", "/listings", List.of(),
+                binding.requestId(), null, null, "0".repeat(64), body, binding.nonce(), now, now+30);
+        assertThrows(AuthzException.class, () -> receipt.verify(ingress, changed, digest, holder,
+                java.util.Map.of("receipt", receipts.getPublic()), actual));
+        assertEquals(AuthzErrorCode.REPLAY_DETECTED, assertThrows(AuthzException.class,
+                () -> source.checkAndIssueDaily(binding, digest, ingress, holder, "receipt", receipts.getPrivate())).code());
+    }
+
+    private void orgClockForSignedFixture(Instant dayStart) {
+        clock.set(dayStart.minusSeconds(120));
+        org.addPrimaryMember(admin, 101, 1);
+        clock.set(dayStart.plusSeconds(1));
+        org.movePrimaryMember(admin, 101, 1, 102);
+    }
+
+    private CallerProof serviceProof(AuthzResponse ingress, RequestBinding binding, AuthzRpcOperation op,
+            java.security.KeyPair listing) {
+        long now = clock.instant().getEpochSecond();
+        return AuthzSignature.sign(new CallerProof(ListingRegistrationStoreReceipt.CALLER, "auth-service", op,
+                java.util.UUID.randomUUID().toString(), ListingRegistrationDayStoreReceipt.callerHash(ingress, binding),
+                nonce(), now, now + 15, AuthzContract.ALGORITHM, "listing", null), listing.getPrivate());
+    }
+
+    private static String nonce() {
+        byte[] bytes = new byte[32];
+        new java.security.SecureRandom().nextBytes(bytes);
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    private WorkStoreDayAttribution.Result attribution(long user, Instant command) {
+        return repository.withWriterLock(() -> new WorkStoreDayAttribution(repository).read(user, 100, command, clock.instant()));
+    }
+
+    private void unavailable(long actor) {
+        assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
+                assertThrows(AuthzException.class, () -> attribution(actor, clock.instant())).code());
     }
 
     private Instant point(String event, String action) {

@@ -15,6 +15,7 @@ import com.bkanent.common.authz.AuthzRpcOperation;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.CallerProof;
 import com.bkanent.common.authz.ListingRegistrationStoreReceipt;
+import com.bkanent.common.authz.ListingRegistrationDayStoreReceipt;
 import com.bkanent.common.authz.RequestBinding;
 import java.nio.charset.StandardCharsets;
 import java.security.PrivateKey;
@@ -102,6 +103,50 @@ final class ListingRegistrationStoreAdmission {
                         Math.min(epoch(store.until()), epoch(nextStore)));
                 return ListingRegistrationStoreReceipt.issue(ingress, proof, actor, company, broker, store.org(),
                         store.business(), clock.instant(), deadline, keyId, key);
+            });
+        }
+    }
+
+
+    ListingRegistrationDayStoreReceipt checkAndIssueDaily(RequestBinding original, String credentialDigest,
+            AuthzResponse ingress, CallerProof proof, String keyId, PrivateKey key) {
+        if (original == null || credentialDigest == null || ingress == null || proof == null) throw denied();
+        Instant now = clock.instant();
+        AuthzSignature.verifyCallerProof(proof, CALLER, "auth-service", AuthzRpcOperation.CHECK_LISTING_REGISTRATION_DAY_STORE,
+                proof.requestId(), ListingRegistrationDayStoreReceipt.callerHash(ingress, original), proof.nonce(),
+                listingAcl, listingKeys, now);
+        try (var ignored = AuthzRequestScope.verifyAndOpenForwarded(ingress, CALLER, authorizationKeys, now)) {
+            ListingRegistrationStoreReceipt.requireOriginal(ingress, original, credentialDigest, now);
+            AuthzRequestScope.requireOperation(OPERATION);
+            var context = ingress.context();
+            long actor = AuthzRequestScope.actorId();
+            long broker = AuthzRequestScope.requireBrokerIdentity();
+            Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+            if (company == null || proof.requestId().equals(original.requestId()) || proof.nonce().equals(original.nonce())
+                    || proof.issuedAtEpochSecond() < context.issuedAtEpochSecond()
+                    || proof.expiresAtEpochSecond() > Math.min(original.expiresAtEpochSecond(),
+                    AuthzDeadlines.effectiveDeadline(context, ingress.snapshot(), ingress.freshness()))) throw denied();
+            if (!repository.consumeNonce(CALLER, proof.keyId(), AuthzCanonicalHash.bodyHash(
+                    proof.nonce().getBytes(StandardCharsets.US_ASCII)), now, Instant.ofEpochSecond(proof.expiresAtEpochSecond()))) {
+                throw new AuthzException(AuthzErrorCode.REPLAY_DETECTED);
+            }
+            return repository.withWriterLock(() -> {
+                Instant observed = clock.instant();
+                var current = repository.snapshot(actor, observed).orElseThrow(ListingRegistrationStoreAdmission::denied);
+                if (!"ACTIVE".equals(current.status()) || current.permissionRevision() != context.permissionRevision()
+                        || current.credentialEpoch() != context.credentialEpoch()
+                        || !AuthzOperationPolicy.allows(OPERATION, AuthzOperationPolicy.contextOperations(current.permissions()),
+                        current.permissions())
+                        || !company.equals(current.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+                        || !Long.valueOf(broker).equals(current.businessIdentities().get("BROKER"))) throw denied();
+                var result = new WorkStoreDayAttribution(repository).read(actor, company,
+                        Instant.ofEpochSecond(original.issuedAtEpochSecond()), observed);
+                // 不从归属推定授权，也不能借当下 Auth 的不同门店范围为本次操作放行。
+                Long activeStore = current.businessIdentities().get("STORE");
+                if (activeStore != null && activeStore != result.current().business()) throw denied();
+                return ListingRegistrationDayStoreReceipt.issue(ingress, original, proof, actor, company, broker,
+                        result.day(), result.attributed(), result.current(), clock.instant(),
+                        Math.min(result.until(), observed.plusSeconds(5).getEpochSecond()), keyId, key);
             });
         }
     }
