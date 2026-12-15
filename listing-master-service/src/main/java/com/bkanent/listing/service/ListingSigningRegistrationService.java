@@ -5,6 +5,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.ListingSigningDraftDayStoreReceipt;
+import com.bkanent.common.authz.ListingSingleSigningSubmissionDayStoreReceipt;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -31,6 +32,12 @@ public class ListingSigningRegistrationService {
     private final ListingSigningPrecheckService identities;
     private final ListingSigningRevisionJournal journal;
     private ListingSigningDraftDayStoreProvenance draftDayStore;
+    private ListingSingleSigningSubmissionDayStoreProvenance submissionDayStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setSingleSigningSubmissionDayStore(ListingSingleSigningSubmissionDayStoreProvenance source) {
+        this.submissionDayStore = source;
+    }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setSigningDraftDayStore(ListingSigningDraftDayStoreProvenance source) { this.draftDayStore = source; }
@@ -96,16 +103,38 @@ public class ListingSigningRegistrationService {
 
         // The HTTP preview isn't authority: request fresh verified parties for this very submission.
         var proof = identities.check(listing, new ListingSigningPrecheckService.Input(draft.buyer(), draft.version(), in.requestId()));
+        var source = submissionDayStore;
+        UUID signingId = UUID.randomUUID();
+        UUID holdId = UUID.randomUUID();
+        ListingSingleSigningSubmissionDayStoreReceipt.Target target = null;
+        ListingSingleSigningSubmissionDayStoreProvenance.Prepared prepared = null;
+        if (source != null) {
+            var replay = transaction.execute(status -> {
+                var current = lockListing(listing, actor);
+                var repeated = signingByRequest(actor.user(), in.requestId());
+                if (repeated != null) return replaySubmit(repeated, draft, facts.hash());
+                verifySingleSubmission(current, proof, draft, actor, listing);
+                return null;
+            });
+            if (replay != null) return replay;
+            // 草稿和当前双方核验摘要随这份独立请求签发；不传原档案内容。
+            target = singleSubmissionTarget(listing, draftId, draft, facts, proof, signingId, holdId);
+            prepared = source.prepare(target);
+        }
+        var dayTarget = target;
+        var dayProof = prepared;
         return Objects.requireNonNull(transaction.execute(status -> {
             var current = lockListing(listing, actor);
             var repeated = signingByRequest(actor.user(), in.requestId());
             if (repeated != null) return replaySubmit(repeated, draft, facts.hash());
-            if (draft.version() != current.version() || draft.seller() != current.seller()) throw conflict();
-            ensureProof(current, proof, draft.buyer());
-            if (Boolean.TRUE.equals(jdbc.queryForObject("""
-                    SELECT EXISTS(SELECT 1 FROM listing_signing_primary_hold WHERE listing_id=?)
-                       OR EXISTS(SELECT 1 FROM listing_signing_registration WHERE draft_id=?)
-                    """, Boolean.class, listing, draft.id()))) throw conflict();
+            if (dayProof == null) verifySubmission(current, proof, draft, listing);
+            else {
+                verifySingleSubmission(current, proof, draft, actor, listing);
+                var lockedDraft = requireDraft(listing, draft.id(), actor.user());
+                if (!dayTarget.equals(singleSubmissionTarget(listing, draftId, lockedDraft, facts, proof, signingId, holdId))) {
+                    throw conflict();
+                }
+            }
             var pair = proof.receipt();
             // 只冻结正式发起时的签名公司；旧经纪号归属不自动进入公司队列。
             Long company = Boolean.TRUE.equals(jdbc.queryForObject("""
@@ -114,17 +143,58 @@ public class ListingSigningRegistrationService {
                     ? AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY) : null;
             var row = persistPrimary(jdbc, listing, draft.id(), actor.user(), in.requestId(), facts,
                     pair.buyer().attestationId(), pair.buyer().identityRevision(), pair.seller().attestationId(),
-                    pair.seller().identityRevision(), company);
+                    pair.seller().identityRevision(), company, signingId.toString(), holdId.toString());
+            if (dayProof != null) {
+                source.recordInRegistration(dayProof, dayTarget, actor.user(), actor.broker(), company, in.requestId());
+                ensureProof(current, proof, draft.buyer());
+            }
             return signingReceipt(row, draft);
         }));
+    }
+
+    private void verifySubmission(ListingSigningPrecheckService.Binding current,
+            ListingSigningPrecheckService.CheckedIdentity proof, Draft draft, long listing) {
+        if (draft.version() != current.version() || draft.seller() != current.seller()) throw conflict();
+        ensureProof(current, proof, draft.buyer());
+        if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM listing_signing_primary_hold WHERE listing_id=?)
+                   OR EXISTS(SELECT 1 FROM listing_signing_registration WHERE draft_id=?)
+                """, Boolean.class, listing, draft.id()))) throw conflict();
+    }
+
+    private void verifySingleSubmission(ListingSigningPrecheckService.Binding current,
+            ListingSigningPrecheckService.CheckedIdentity proof, Draft draft, Actor actor, long listing) {
+        verifySubmission(current, proof, draft, listing);
+        if (!trustedDraftOwner(listing, draft.version(), actor)
+                || AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY) == null) throw denied();
+    }
+
+    private static ListingSingleSigningSubmissionDayStoreReceipt.Target singleSubmissionTarget(long listing, UUID draftId,
+            Draft draft, Facts facts, ListingSigningPrecheckService.CheckedIdentity proof, UUID signingId, UUID holdId) {
+        var pair = proof.receipt();
+        var draftDigest = AuthzCanonicalHash.bodyHash(("single-signing-draft:v1\n" + draft.id() + ":" + draft.listing() + ":"
+                + draft.version() + ":" + draft.buyer() + ":" + draft.seller() + ":" + draft.actor() + ":" + draft.created())
+                .getBytes(StandardCharsets.US_ASCII));
+        var partyProofDigest = AuthzCanonicalHash.bodyHash(("single-signing-party-proof:v1\n"
+                + pair.buyer().attestationId() + ":" + pair.buyer().identityRevision() + ":" + pair.buyer().profileId() + "\n"
+                + pair.seller().attestationId() + ":" + pair.seller().identityRevision() + ":" + pair.seller().profileId())
+                .getBytes(StandardCharsets.US_ASCII));
+        return new ListingSingleSigningSubmissionDayStoreReceipt.Target(listing, draft.version(), draftId, signingId, holdId,
+                draftDigest, HexFormat.of().formatHex(facts.hash()), partyProofDigest);
     }
 
     static Signing persistPrimary(JdbcTemplate jdbc, long listing, String draft, long actor, String requestId,
                                   Facts facts, String buyerAttestation, long buyerRevision, String sellerAttestation,
                                   long sellerRevision, Long company) {
+        return persistPrimary(jdbc, listing, draft, actor, requestId, facts, buyerAttestation, buyerRevision,
+                sellerAttestation, sellerRevision, company, UUID.randomUUID().toString(), UUID.randomUUID().toString());
+    }
+
+    private static Signing persistPrimary(JdbcTemplate jdbc, long listing, String draft, long actor, String requestId,
+            Facts facts, String buyerAttestation, long buyerRevision, String sellerAttestation, long sellerRevision,
+            Long company, String signing, String hold) {
         // 调用方必须持挂牌锁；数据库唯一约束仍是跨请求占主位的兜底。
-        var row = new Signing(UUID.randomUUID().toString(), draft, UUID.randomUUID().toString(),
-                facts.hash(), System.currentTimeMillis());
+        var row = new Signing(signing, draft, hold, facts.hash(), System.currentTimeMillis());
         try {
             jdbc.update("""
                     INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,request_hash,

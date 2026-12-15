@@ -48,6 +48,11 @@ public interface AuthAuthorizationRpcService {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
+    default ListingSingleSigningSubmissionDayStoreReceipt checkListingSingleSigningSubmissionDayStore(ListingSingleSigningSubmissionDayStoreReceipt.Target target,
+            RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     default ListingTransferFirstDayStoreReceipt checkListingTransferFirstDayStore(ListingTransferFirstDayStoreReceipt.Target target,
             RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);

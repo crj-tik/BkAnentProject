@@ -288,6 +288,30 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     }
 
     @Override
+    public ListingSingleSigningSubmissionDayStoreReceipt checkListingSingleSigningSubmissionDayStore(
+            ListingSingleSigningSubmissionDayStoreReceipt.Target target, RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) {
+        try {
+            require(properties.isListingSingleSigningSubmissionDayStoreEnabled(), AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            require(proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var caller = properties.getTrustedCallers().get(proof.keyId());
+            var operation = AuthzRpcOperation.CHECK_LISTING_SINGLE_SIGNING_SUBMISSION_DAY_STORE;
+            // 挂牌、正式签约和网关权限不能借用；只接受独立配置的正式提交内部调用。
+            require(caller != null && ListingRegistrationStoreReceipt.CALLER.equals(caller.getService())
+                    && caller.getAudiences().contains(ListingRegistrationStoreReceipt.CALLER)
+                    && caller.getOperations().contains(operation.name()), AuthzErrorCode.PERMISSION_DENIED);
+            PublicKey callerKey = ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey());
+            require(!authorityKeys.containsValue(callerKey), AuthzErrorCode.PERMISSION_DENIED);
+            return new ListingRegistrationStoreAdmission(repository, authorityKeys,
+                    Map.of(proof.keyId(), callerKey), Set.of(operation), clock)
+                    .checkAndIssueSingleSigningSubmission(target, original, credentialDigest, ingress, proof, properties.getResponseKeyId(), signingKey);
+        } catch (AuthzException failure) {
+            throw failure;
+        } catch (RuntimeException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    @Override
     public ListingTransferFirstDayStoreReceipt checkListingTransferFirstDayStore(
             ListingTransferFirstDayStoreReceipt.Target target, RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) {
         try {

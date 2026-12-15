@@ -15,6 +15,10 @@ public class AuthAuthorizationProperties {
     private boolean libraryOrgIdentitiesEnabled;
     private boolean listingRegistrationDayStoreEnabled;
     private boolean listingSigningDraftDayStoreEnabled;
+    private boolean listingSingleSigningSubmissionDayStoreEnabled;
+
+    public boolean isListingSingleSigningSubmissionDayStoreEnabled() { return listingSingleSigningSubmissionDayStoreEnabled; }
+    public void setListingSingleSigningSubmissionDayStoreEnabled(boolean enabled) { this.listingSingleSigningSubmissionDayStoreEnabled = enabled; }
     private boolean listingTransferFirstDayStoreEnabled;
     private boolean listingTransferCorrectionDayStoreEnabled;
 

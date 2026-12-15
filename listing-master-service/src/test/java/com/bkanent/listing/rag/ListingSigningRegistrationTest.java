@@ -195,6 +195,87 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     @Test
+    void singleSubmissionFreezesItsOwnDayAndRollsBackRegistrationAndHoldIfProvenanceFails() throws Exception {
+        installSingleSubmissionStore();
+        String draft = draft("submitted-draft", 9);
+        var ids = Map.of("BROKER", 41L, "COMPANY", 101L, "STORE", 1882L);
+        var path = DRAFT + "/" + draft + "/submit";
+        var listingKeys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var receiptKeys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        registrationForDraftStore.setSingleSigningSubmissionDayStore(new com.bkanent.listing.service.ListingSingleSigningSubmissionDayStoreProvenance(jdbc,
+                (target, original, digest, ingress, proof) -> {
+                    assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                    assertEquals(draft, target.draft().toString());
+                    assertEquals(5, target.version());
+                    attempts.incrementAndGet();
+                    var now = Instant.now();
+                    return com.bkanent.common.authz.ListingSingleSigningSubmissionDayStoreReceipt.issue(target, ingress, original,
+                            proof, 123, 101, 41, ListingRegistrationDayStoreReceipt.businessDate(now),
+                            new ListingRegistrationDayStoreReceipt.Store(71, 881, 1881, 9),
+                            new ListingRegistrationDayStoreReceipt.Store(72, 882, 1882, 4),
+                            now, now.plusSeconds(5).getEpochSecond(), "receipt", receiptKeys.getPrivate());
+                }, "listing", listingKeys.getPrivate(), Map.of("receipt", receiptKeys.getPublic()), java.time.Clock.systemUTC()));
+        byte[] body = declaration("single-day-submit", "320.25").getBytes(StandardCharsets.UTF_8);
+        signing.perform(signedAs(body, OPS, ids, path, false, "321", HttpMethod.POST)).andExpect(status().isForbidden());
+        jdbc.update("UPDATE listing_info SET version=6 WHERE id=11");
+        signing.perform(signedAs(body, OPS, ids, path, false, "123", HttpMethod.POST)).andExpect(status().isConflict());
+        assertEquals(0, attempts.get());
+        jdbc.update("UPDATE listing_info SET version=5 WHERE id=11");
+        jdbc.execute("ALTER TABLE listing_signing_single_submission_day_store_origin ADD CONSTRAINT deny_single_day CHECK (company_id<>101)");
+        assertThrows(Exception.class, () -> signing.perform(signedAs(body, OPS, ids, path, false, "123", HttpMethod.POST)));
+        assertEquals(0, count("registration"));
+        assertEquals(0, count("primary_hold"));
+        jdbc.execute("ALTER TABLE listing_signing_single_submission_day_store_origin DROP CONSTRAINT deny_single_day");
+        var registered = accepted(signing.perform(signedAs(body, OPS, ids, path, false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(registered, accepted(signing.perform(signedAs(body, OPS, ids, path, false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn()));
+        byte[] changed = declaration("single-day-submit", "322.25").getBytes(StandardCharsets.UTF_8);
+        signing.perform(signedAs(changed, OPS, ids, path, false, "123", HttpMethod.POST)).andExpect(status().isConflict());
+        assertEquals(2, attempts.get());
+        var snapshot = jdbc.queryForMap("""
+                SELECT o.attributed_store_business_id,o.current_store_business_id,o.party_proof_digest
+                FROM listing_signing_single_submission_day_store_origin o
+                JOIN listing_signing_registration r ON r.signing_id=o.signing_id AND r.initial_hold_id=o.hold_id
+                    AND r.draft_id=o.draft_id AND LOWER(RAWTOHEX(r.request_hash))=o.declaration_digest
+                JOIN listing_signing_primary_hold h ON h.signing_id=r.signing_id AND h.hold_id=o.hold_id AND h.listing_id=o.listing_id
+                WHERE o.signing_id=? AND o.actor_user_id=123 AND o.broker_id=41 AND r.status='PENDING_REVIEW'
+                """, registered.path("signingId").asText());
+        assertEquals(1881L, snapshot.get("attributed_store_business_id"));
+        assertEquals(1882L, snapshot.get("current_store_business_id"));
+        assertTrue(((String) snapshot.get("party_proof_digest")).matches("[a-f0-9]{64}"));
+        assertEquals(1, count("registration"));
+        assertEquals(1, count("primary_hold"));
+        assertEquals(0, count("approval"));
+        assertEquals(0, completionCount());
+    }
+
+    @Test
+    void oldFormalRegistrationReplayDoesNotCreateSingleSubmissionDayEvidence() throws Exception {
+        installSingleSubmissionStore();
+        var old = submitForCompany("legacy-single-day");
+        var listingKeys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var receiptKeys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        registrationForDraftStore.setSingleSigningSubmissionDayStore(new com.bkanent.listing.service.ListingSingleSigningSubmissionDayStoreProvenance(jdbc,
+                (target, binding, digest, ingress, proof) -> { throw new AssertionError("旧回执不取票"); },
+                "listing", listingKeys.getPrivate(), Map.of("receipt", receiptKeys.getPublic()), java.time.Clock.systemUTC()));
+        var replay = signedAs(declaration("legacy-single-day", "320.25").getBytes(StandardCharsets.UTF_8),
+                OPS, Map.of("BROKER", 41L, "STORE", 1882L, "COMPANY", 101L),
+                DRAFT + "/" + old.path("draftId").asText() + "/submit", false, "123", HttpMethod.POST);
+        assertEquals(old, accepted(signing.perform(replay).andExpect(status().isOk()).andReturn()));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_single_submission_day_store_origin"));
+        assertEquals(1, count("registration"));
+        assertEquals(1, count("primary_hold"));
+    }
+
+    private void installSingleSubmissionStore() throws Exception {
+        jdbc.update("UPDATE listing_info SET owner_user_id=123 WHERE id=11");
+        String ddl = java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261215_listing_signing_single_submission_day_store_origin.sql"));
+        jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+    }
+
+    @Test
     void draftStoreProofCannotBeBorrowedAndLedgerFailureDoesNotLeaveAnUntrackedNewDraft() throws Exception {
         installDraftStoreTable();
         var issued = new java.util.concurrent.atomic.AtomicInteger();
