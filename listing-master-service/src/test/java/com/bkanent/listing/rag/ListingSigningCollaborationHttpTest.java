@@ -78,6 +78,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     private final ListingSigningIdentityClient identity = mock(ListingSigningIdentityClient.class);
     private final ListingSigningBrokerPairClient pair = mock(ListingSigningBrokerPairClient.class);
     private MockMvc http;
+    private ListingSigningCollaborationService collaborationForDayStore;
 
     @BeforeEach
     void setupCollaboration() throws Exception {
@@ -427,6 +428,63 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_buyer_confirmation"));
         assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_seller_confirmation"));
         assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+    }
+
+    @Test
+    void ownedDualRegistrationFreezesSellerDayAndRollsBackBothBoundConfirmationsStayUnchanged() throws Exception {
+        apply("20261215_listing_signing_collab_registration_day_store_origin");
+        var path = readyToRegister(11, "day-primary");
+        enableRegistrationProof();
+        var issuer = new java.util.concurrent.atomic.AtomicInteger();
+        var svc = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var auth = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        collaborationForDayStore.setCollaborationRegistrationDayStore(
+                new com.bkanent.listing.service.ListingCollaborationRegistrationDayStoreProvenance(jdbc,
+                        (target, binding, digest, context, proof) -> {
+                            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                            assertTrue(path.contains(target.collaboration().toString()));
+                            assertEquals(1, target.collaborationVersion());
+                            assertEquals(5, target.version());
+                            assertEquals("123", context.context().actorId());
+                            issuer.incrementAndGet();
+                            var now = Instant.now();
+                            return com.bkanent.common.authz.ListingCollaborationRegistrationDayStoreReceipt.issue(target,
+                                    context, binding, proof, 123, 101, 41,
+                                    com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.businessDate(now),
+                                    new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(71, 881, 1881, 9),
+                                    new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(72, 882, 8, 4),
+                                    now, now.plusSeconds(5).getEpochSecond(), "receipt", auth.getPrivate());
+                        }, "listing", svc.getPrivate(), Map.of("receipt", auth.getPublic()), java.time.Clock.systemUTC()));
+        http.perform(register(path, 456, 42, 101, "buyer-cannot-file", true, "310.60", REGISTER)).andExpect(status().isForbidden());
+        http.perform(register(path, 123, 41, 101, "no-write", true, "310.60", SigningRegistrationQualification.SELLER_OPERATIONS))
+                .andExpect(status().isForbidden());
+        assertEquals(0, issuer.get());
+        jdbc.execute("ALTER TABLE listing_signing_collab_registration_day_store_origin ADD CONSTRAINT fixture_day_fail CHECK(company_id<>101)");
+        assertThrows(Exception.class, () -> http.perform(register(path, 123, 41, 101, "dual-day", true, "310.60", REGISTER)));
+        assertWriteCounts(0);
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_buyer_confirmation WHERE buyer_user_id=456"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_seller_confirmation WHERE seller_user_id=123"));
+        jdbc.execute("ALTER TABLE listing_signing_collab_registration_day_store_origin DROP CONSTRAINT fixture_day_fail");
+        var result = accepted(http.perform(register(path, 123, 41, 101, "dual-day", true, "310.60", REGISTER))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(result, accepted(http.perform(register(path, 123, 41, 101, "dual-day", true, "310.60", REGISTER))
+                .andExpect(status().isOk()).andReturn()));
+        http.perform(register(path, 123, 41, 101, "dual-day", true, "310.61", REGISTER)).andExpect(status().isConflict());
+        assertEquals(2, issuer.get(), "仅新写尝试取票；原键回读和改体不取新票");
+        assertWriteCounts(1);
+        var stored = jdbc.queryForMap("""
+                SELECT o.attributed_store_business_id,o.current_store_business_id,o.party_proof_digest
+                FROM listing_signing_collab_registration_day_store_origin o JOIN listing_signing_collaboration_registration c
+                    ON c.collaboration_id=o.collaboration_id AND c.signing_id=o.signing_id AND c.collaboration_version=o.collaboration_version
+                JOIN listing_signing_registration r ON r.signing_id=o.signing_id AND r.draft_id=o.draft_id AND r.initial_hold_id=o.hold_id
+                    AND LOWER(RAWTOHEX(r.request_hash))=o.declaration_digest AND r.actor_user_id=o.actor_user_id
+                JOIN listing_signing_primary_hold h ON h.signing_id=o.signing_id AND h.hold_id=o.hold_id AND h.listing_id=o.listing_id
+                WHERE o.signing_id=? AND o.actor_user_id=123 AND o.broker_id=41 AND r.status='PENDING_REVIEW'
+                """, result.path("signingId").asText());
+        assertEquals(1881L, stored.get("attributed_store_business_id"));
+        assertEquals(8L, stored.get("current_store_business_id"));
+        assertTrue(((String) stored.get("party_proof_digest")).matches("[a-f0-9]{64}"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_approval"));
     }
 
     @Test
@@ -1197,8 +1255,9 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
                 new ListingSigningPrecheckService(domain, identity));
         var corrections = new ListingSigningCollaborationCorrectionService(jdbc, tx.getTransactionManager(),
                 versions, pair, identity, enabled);
+        collaborationForDayStore = new ListingSigningCollaborationService(jdbc, tx.getTransactionManager(), pair, identity, enabled);
         return MockMvcBuilders.standaloneSetup(new ListingSigningCollaborationController(
-                        new ListingSigningCollaborationService(jdbc, tx.getTransactionManager(), pair, identity, enabled), corrections),
+                        collaborationForDayStore, corrections),
                 new ListingSigningCancellationController(cancellation), new ListingSigningCurrentVersionController(versions),
                 new ListingSigningApprovalController(new ListingSigningApprovalService(jdbc,tx.getTransactionManager(),reviewScope,versions)),
                 new ListingSigningRevisionController(new ListingSigningReturnService(jdbc, tx.getTransactionManager(),

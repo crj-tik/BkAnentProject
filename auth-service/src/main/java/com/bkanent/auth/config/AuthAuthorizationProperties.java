@@ -16,6 +16,10 @@ public class AuthAuthorizationProperties {
     private boolean listingRegistrationDayStoreEnabled;
     private boolean listingSigningDraftDayStoreEnabled;
     private boolean listingSingleSigningSubmissionDayStoreEnabled;
+    private boolean listingCollaborationRegistrationDayStoreEnabled;
+
+    public boolean isListingCollaborationRegistrationDayStoreEnabled() { return listingCollaborationRegistrationDayStoreEnabled; }
+    public void setListingCollaborationRegistrationDayStoreEnabled(boolean enabled) { this.listingCollaborationRegistrationDayStoreEnabled = enabled; }
 
     public boolean isListingSingleSigningSubmissionDayStoreEnabled() { return listingSingleSigningSubmissionDayStoreEnabled; }
     public void setListingSingleSigningSubmissionDayStoreEnabled(boolean enabled) { this.listingSingleSigningSubmissionDayStoreEnabled = enabled; }

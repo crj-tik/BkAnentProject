@@ -190,7 +190,7 @@ public class ListingSigningRegistrationService {
                 sellerAttestation, sellerRevision, company, UUID.randomUUID().toString(), UUID.randomUUID().toString());
     }
 
-    private static Signing persistPrimary(JdbcTemplate jdbc, long listing, String draft, long actor, String requestId,
+    static Signing persistPrimary(JdbcTemplate jdbc, long listing, String draft, long actor, String requestId,
             Facts facts, String buyerAttestation, long buyerRevision, String sellerAttestation, long sellerRevision,
             Long company, String signing, String hold) {
         // 调用方必须持挂牌锁；数据库唯一约束仍是跨请求占主位的兜底。

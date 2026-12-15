@@ -312,6 +312,30 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     }
 
     @Override
+    public ListingCollaborationRegistrationDayStoreReceipt checkListingCollaborationRegistrationDayStore(
+            ListingCollaborationRegistrationDayStoreReceipt.Target target, RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) {
+        try {
+            require(properties.isListingCollaborationRegistrationDayStoreEnabled(), AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            require(proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var caller = properties.getTrustedCallers().get(proof.keyId());
+            var operation = AuthzRpcOperation.CHECK_LISTING_COLLABORATION_REGISTRATION_DAY_STORE;
+            // 单经纪、挂牌或过户签名均不能作本次双经纪登记用途。
+            require(caller != null && ListingRegistrationStoreReceipt.CALLER.equals(caller.getService())
+                    && caller.getAudiences().contains(ListingRegistrationStoreReceipt.CALLER)
+                    && caller.getOperations().contains(operation.name()), AuthzErrorCode.PERMISSION_DENIED);
+            PublicKey callerKey = ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey());
+            require(!authorityKeys.containsValue(callerKey), AuthzErrorCode.PERMISSION_DENIED);
+            return new ListingRegistrationStoreAdmission(repository, authorityKeys,
+                    Map.of(proof.keyId(), callerKey), Set.of(operation), clock)
+                    .checkAndIssueCollaborationRegistration(target, original, credentialDigest, ingress, proof, properties.getResponseKeyId(), signingKey);
+        } catch (AuthzException failure) {
+            throw failure;
+        } catch (RuntimeException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    @Override
     public ListingTransferFirstDayStoreReceipt checkListingTransferFirstDayStore(
             ListingTransferFirstDayStoreReceipt.Target target, RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) {
         try {

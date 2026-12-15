@@ -15,6 +15,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -31,6 +33,12 @@ public class ListingSigningCollaborationService {
     private final ListingSigningIdentityClient identities;
     private final Clock clock;
     private final boolean enabled;
+    private ListingCollaborationRegistrationDayStoreProvenance registrationDayStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCollaborationRegistrationDayStore(ListingCollaborationRegistrationDayStoreProvenance source) {
+        this.registrationDayStore = source;
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public ListingSigningCollaborationService(JdbcTemplate jdbc, PlatformTransactionManager tx, ListingSigningBrokerPairClient auth,
@@ -190,18 +198,30 @@ public class ListingSigningCollaborationService {
                 "listing-signing-collaboration:v1", id + "\n" + input.expectedCollaborationVersion());
         // 复核必须发生在本次写请求；另一次 GET 的成功状态不构成登记凭据。
         var check = prepareRegistration(listingId, id, input.expectedCollaborationVersion(), true);
+        var source = registrationDayStore;
+        UUID draftId = UUID.randomUUID();
+        UUID signingId = UUID.randomUUID();
+        UUID holdId = UUID.randomUUID();
+        ListingCollaborationRegistrationDayStoreReceipt.Target target = null;
+        ListingCollaborationRegistrationDayStoreProvenance.Prepared prepared = null;
+        if (source != null) {
+            var previous = tx.execute(status -> {
+                lockRegistration(check, true);
+                return replayOrAssertNew(check.row(), input.requestId(), facts.hash());
+            });
+            if (previous != null) return previous;
+            // 日票只属于卖方这次提交；既有资格与两侧本人确切确认始终独立复核。
+            target = dayTarget(check, facts, draftId, signingId, holdId);
+            prepared = source.prepare(target);
+        }
+        var dayProof = prepared;
+        var frozenTarget = target;
         return Objects.requireNonNull(tx.execute(status -> {
             lockRegistration(check, true);
-            var old = registrationFor(check.row());
-            if (old != null) {
-                // 本笔已消费；只允许同请求同内容回原回执，不恢复已释放的主位。
-                if (!old.request().equals(input.requestId()) || !MessageDigest.isEqual(old.hash(), facts.hash())) throw conflict();
-                return new FormalReceipt(id, listingId, old.signing(), old.hold(), 1, Instant.ofEpochMilli(old.at()), "PENDING_REVIEW");
-            }
-            if (Boolean.TRUE.equals(jdbc.queryForObject(
-                    "SELECT EXISTS(SELECT 1 FROM listing_signing_primary_hold WHERE listing_id=?)", Boolean.class, listingId))) throw conflict();
+            var old = replayOrAssertNew(check.row(), input.requestId(), facts.hash());
+            if (old != null) return old;
             var row = check.row();
-            String draft = UUID.randomUUID().toString();
+            String draft = draftId.toString();
             try {
                 // 内部草稿仅兼容既有审核和签约读模型，在本事务里与登记、主位同时出现。
                 jdbc.update("""
@@ -211,11 +231,15 @@ public class ListingSigningCollaborationService {
                         row.seller(), row.sellerBroker(), "@collab:" + draft, clock.millis());
                 var signing = ListingSigningRegistrationService.persistPrimary(jdbc, listingId, draft, row.seller(),
                         input.requestId(), facts, check.buyer().attestation(), check.buyer().revision(), check.seller().attestation(),
-                        check.seller().revision(), check.grant().receipt().companyId());
+                        check.seller().revision(), check.grant().receipt().companyId(), signingId.toString(), holdId.toString());
                 jdbc.update("""
                         INSERT INTO listing_signing_collaboration_registration(collaboration_id,signing_id,collaboration_version)
                         VALUES (?,?,?)
                         """, id.toString(), signing.id(), INVITATION_VERSION);
+                if (dayProof != null) {
+                    source.recordInRegistration(dayProof, frozenTarget, row.seller(), row.sellerBroker(),
+                            check.grant().receipt().companyId(), input.requestId());
+                }
                 // 写入耗时过长时回滚，不留下内部草稿、登记或主位中的任一部分。
                 requireRegistrationCheck(true);
                 checkPair(check.grant().receipt(), check.actor(), true);
@@ -226,6 +250,40 @@ public class ListingSigningCollaborationService {
                 throw conflict();
             }
         }));
+    }
+
+    private FormalReceipt replayOrAssertNew(Collaboration row, String request, byte[] hash) {
+        var old = registrationFor(row);
+        if (old != null) {
+            // 已消费的同一原件回旧回执，既不新取日票也不恢复已释放的主位。
+            if (!old.request().equals(request) || !MessageDigest.isEqual(old.hash(), hash)) throw conflict();
+            return new FormalReceipt(row.id(), row.listing(), old.signing(), old.hold(), 1,
+                    Instant.ofEpochMilli(old.at()), "PENDING_REVIEW");
+        }
+        if (Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM listing_signing_primary_hold WHERE listing_id=?)", Boolean.class, row.listing()))) throw conflict();
+        return null;
+    }
+
+    private static ListingCollaborationRegistrationDayStoreReceipt.Target dayTarget(RegistrationCheck checked,
+            ListingSigningRegistrationService.Facts facts, UUID draft, UUID signing, UUID hold) {
+        var row = checked.row();
+        String invitation = hash("dual-registration-invitation:v1\n" + row.id() + ":" + row.listing() + ":"
+                + row.listingVersion() + ":" + row.seller() + ":" + row.buyer() + ":" + row.sellerBroker() + ":"
+                + row.buyerBroker() + ":" + row.company() + ":" + row.created() + ":" + row.expires());
+        String confirmations = hash("dual-registration-party-confirmations:v1\n" + confirmationDigest(checked.seller())
+                + "\n" + confirmationDigest(checked.buyer()));
+        return new ListingCollaborationRegistrationDayStoreReceipt.Target(row.listing(), row.listingVersion(), row.id(),
+                INVITATION_VERSION, draft, signing, hold, invitation, HexFormat.of().formatHex(facts.hash()), confirmations);
+    }
+
+    private static String confirmationDigest(Confirmed party) {
+        return hash(party.profile() + ":" + party.attestation() + ":" + party.revision() + ":"
+                + party.request() + ":" + party.confirmed());
+    }
+
+    private static String hash(String data) {
+        return AuthzCanonicalHash.bodyHash(data.getBytes(StandardCharsets.US_ASCII));
     }
 
     private RegistrationCheck prepareRegistration(long listingId, UUID id, long expectedVersion, boolean write) {
