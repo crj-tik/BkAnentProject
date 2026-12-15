@@ -148,6 +148,38 @@ class WorkStoreMembershipHistoryTest {
         assertEquals(AuthzErrorCode.EXPIRED, wrongDay.code());
     }
 
+    @Test void historicalOccurrenceKeepsEarliestStoreButRequiresActualMembershipAtTheTime() {
+        var first = org.addPrimaryMember(admin, 101, 1);
+        clock.set(at("2026-12-15T12:00:00+08:00"));
+        org.movePrimaryMember(admin, 101, 1, 102);
+        clock.set(at("2026-12-16T00:00:00+08:00"));
+        org.movePrimaryMember(admin, 102, 1, 103);
+        clock.set(at("2026-12-16T18:00:00+08:00"));
+        org.endPrimaryMember(admin, 103, 1);
+        clock.set(at("2027-01-01T00:00:00+08:00"));
+
+        var afterNoon = historical(at("2026-12-15T14:00:00+08:00"), 100);
+        assertEquals("2026-12-15", afterNoon.day().toString());
+        assertEquals(501, afterNoon.attributed().business());
+        assertEquals(502, afterNoon.workingAtOccurrence().business());
+        var midnight = historical(at("2026-12-16T00:00:00+08:00"), 100);
+        assertEquals(503, midnight.attributed().business());
+        assertEquals(503, midnight.workingAtOccurrence().business());
+        assertNull(repository.snapshot(1, clock.instant()).orElseThrow().businessIdentities().get("STORE"));
+
+        for (var invalid : List.of(at("2026-12-15T08:59:59+08:00"), at("2026-12-16T18:00:00+08:00"), clock.instant())) {
+            assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
+                    assertThrows(AuthzException.class, () -> historical(invalid, 100)).code());
+        }
+        assertThrows(AuthzException.class, () -> historical(at("2026-12-15T14:00:00+08:00"), 200));
+        jdbc.update("DELETE FROM auth_authorization_audit WHERE event_id=?", first.eventId());
+        assertThrows(AuthzException.class, () -> historical(at("2026-12-15T14:00:00+08:00"), 100));
+    }
+
+    private WorkStoreDayAttribution.HistoricalDay historical(Instant occurred, long company) {
+        return repository.withWriterLock(() -> new WorkStoreDayAttribution(repository).readHistorical(1, company, occurred, clock.instant()));
+    }
+
     @Test void firstNewMembershipCountsAndOnlyConfirmedCancellationCanBeIgnored() {
         var planned = at("2026-12-15T10:00:00+08:00");
         org.addMembership(admin, 102, new OrganizationManagementService.MembershipRequest(

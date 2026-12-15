@@ -20,31 +20,12 @@ final class WorkStoreDayAttribution {
     WorkStoreDayAttribution(AuthorizationRepository repository) { this.repository = repository; }
 
     Result read(long actor, long company, Instant command, Instant observed) {
-        if (!TransactionSynchronizationManager.isActualTransactionActive()
-                || !TransactionSynchronizationManager.hasResource(repository.jdbc().getDataSource())) {
-            throw new IllegalStateException("日归属必须在 Auth 目录写锁内核实");
-        }
+        requireDirectoryTransaction();
         LocalDate day = ListingRegistrationDayStoreReceipt.businessDate(command);
         if (command.isAfter(observed) || !day.equals(ListingRegistrationDayStoreReceipt.businessDate(observed))) {
             throw new AuthzException(AuthzErrorCode.EXPIRED);
         }
-        var start = ListingRegistrationDayStoreReceipt.dayStart(day);
-        // 先枚举完整候选；异公司、停用、旧行不能先被筛掉并变成假空。
-        var members = repository.jdbc().query("""
-                SELECT m.id,m.org_id,m.status,m.valid_from,m.valid_until,
-                       o.parent_id,o.store_business_id,o.revision,o.status AS org_status,
-                       c.status AS company_status,c.org_type AS company_type,c.parent_id AS root_parent
-                FROM auth_org_membership m JOIN auth_org_unit o ON o.id=m.org_id
-                LEFT JOIN auth_org_unit c ON c.id=o.parent_id
-                WHERE m.user_id=? AND o.org_type='STORE'
-                  AND (m.valid_from IS NULL OR m.valid_from<=?) AND (m.valid_until IS NULL OR m.valid_until>?)
-                ORDER BY m.valid_from,m.id LIMIT ?
-                """, (rs, n) -> new Member(rs.getLong("id"), rs.getLong("org_id"), rs.getString("status"),
-                        time(rs, "valid_from"), time(rs, "valid_until"), rs.getLong("parent_id"),
-                        rs.getLong("store_business_id"), rs.getLong("revision"), rs.getString("org_status"),
-                        rs.getString("company_status"), rs.getString("company_type"), rs.getObject("root_parent") == null),
-                actor, Timestamp.from(observed), Timestamp.from(start), LIMIT + 1);
-        if (members.size() > LIMIT) throw unavailable();
+        var members = membersBetween(actor, ListingRegistrationDayStoreReceipt.dayStart(day), observed, true);
         Interval prior = null, first = null, current = null;
         for (var member : members) {
             var value = classify(member, actor, company, observed);
@@ -67,6 +48,59 @@ final class WorkStoreDayAttribution {
                 current.until() == null ? Long.MAX_VALUE : current.until().getEpochSecond());
         if (future != null) until = Math.min(until, future.toInstant().getEpochSecond());
         return new Result(day, first.cited(), current.cited(), until);
+    }
+
+
+    // 只证 2310 下实际发生日的 Auth 任职，不证明旧经纪业务编号、实际到访、现授权或经理身份。
+    HistoricalDay readHistorical(long actor, long company, Instant occurred, Instant observed) {
+        requireDirectoryTransaction();
+        var day = ListingRegistrationDayStoreReceipt.businessDate(occurred);
+        var currentDay = ListingRegistrationDayStoreReceipt.businessDate(observed);
+        if (!java.time.YearMonth.from(day).isBefore(java.time.YearMonth.from(currentDay))) throw unavailable();
+        var start = ListingRegistrationDayStoreReceipt.dayStart(day);
+        var end = ListingRegistrationDayStoreReceipt.dayStart(day.plusDays(1));
+        Interval prior = null, first = null, atOccurrence = null;
+        for (var member : membersBetween(actor, start, end, false)) {
+            var value = classify(member, actor, company, observed);
+            if (value == null) continue;
+            // 整日有可信重叠或其它未证记录时拒绝，即使该条晚于实际发生时刻。
+            if (prior != null && (prior.until() == null || prior.until().isAfter(value.from()))) throw unavailable();
+            if (first == null) first = value;
+            if (!value.from().isAfter(occurred) && (value.until() == null || value.until().isAfter(occurred))) {
+                atOccurrence = value;
+            }
+            prior = value;
+        }
+        // 只要当天有旧店则当日归旧；实际时刻仍需要真实在岗，不能用第一家店填补空档。
+        if (first == null || atOccurrence == null) throw unavailable();
+        return new HistoricalDay(day, first.cited(), atOccurrence.cited());
+    }
+
+    private void requireDirectoryTransaction() {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()
+                || !TransactionSynchronizationManager.hasResource(repository.jdbc().getDataSource())) {
+            throw new IllegalStateException("日归属必须在 Auth 目录锁内核实");
+        }
+    }
+
+    private List<Member> membersBetween(long actor, Instant start, Instant end, boolean inclusiveEnd) {
+        // 先枚举完整候选；异公司、停用、旧行不能先被筛掉并变成假空。
+        var members = repository.jdbc().query("""
+                SELECT m.id,m.org_id,m.status,m.valid_from,m.valid_until,
+                       o.parent_id,o.store_business_id,o.revision,o.status AS org_status,
+                       c.status AS company_status,c.org_type AS company_type,c.parent_id AS root_parent
+                FROM auth_org_membership m JOIN auth_org_unit o ON o.id=m.org_id
+                LEFT JOIN auth_org_unit c ON c.id=o.parent_id
+                WHERE m.user_id=? AND o.org_type='STORE'
+                  AND (m.valid_from IS NULL OR m.valid_from%s?) AND (m.valid_until IS NULL OR m.valid_until>?)
+                ORDER BY m.valid_from,m.id LIMIT ?
+                """.formatted(inclusiveEnd ? "<=" : "<"), (rs, n) -> new Member(rs.getLong("id"), rs.getLong("org_id"), rs.getString("status"),
+                        time(rs, "valid_from"), time(rs, "valid_until"), rs.getLong("parent_id"),
+                        rs.getLong("store_business_id"), rs.getLong("revision"), rs.getString("org_status"),
+                        rs.getString("company_status"), rs.getString("company_type"), rs.getObject("root_parent") == null),
+                actor, Timestamp.from(end), Timestamp.from(start), LIMIT + 1);
+        if (members.size() > LIMIT) throw unavailable();
+        return members;
     }
 
     private Interval classify(Member member, long actor, long company, Instant observed) {
@@ -131,6 +165,8 @@ final class WorkStoreDayAttribution {
         }
     }
     private record Interval(Instant from, Instant until, ListingRegistrationDayStoreReceipt.Store cited) { }
+    record HistoricalDay(LocalDate day, ListingRegistrationDayStoreReceipt.Store attributed,
+                         ListingRegistrationDayStoreReceipt.Store workingAtOccurrence) { }
     record Result(LocalDate day, ListingRegistrationDayStoreReceipt.Store attributed,
                   ListingRegistrationDayStoreReceipt.Store current, long until) { }
 }
