@@ -187,6 +187,9 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, count("draft"));
         assertEquals(0, count("registration"));
         assertEquals(0, count("primary_hold"));
+        com.bkanent.listing.source.SigningDraftInventoryAssertions.check(jdbc, draft);
+        signing.perform(signedSubmission(draft, declaration("draft-store-submit", "320.25"))).andExpect(status().isOk());
+        com.bkanent.listing.source.SigningDraftInventoryAssertions.checkSubmitted(jdbc);
     }
 
     @Test
