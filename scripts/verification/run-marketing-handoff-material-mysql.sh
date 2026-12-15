@@ -23,7 +23,9 @@ native_customer=false
 native_auth=false
 native_internal=false
 source "$p/packaged-sale-native-mysql.sh"
-if [[ "${BK_HANDOFF_LISTING_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_CASE_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 \
+v1_history="${BK_V1_HISTORY_MIGRATION:-0}"
+[[ "$v1_history" == 0 || ( "$v1_history" == 1 && "${BK_SITE_SIGNED_LOSS_ONLY:-0}" == 1 ) ]] || exit 64
+if [[ "$v1_history" == 1 || "${BK_HANDOFF_LISTING_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_CASE_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 \
     || "${BK_HANDOFF_QUEUE_LOSS_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 \
     || "${BK_HANDOFF_CASE_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
     cutoff=2130
@@ -34,6 +36,7 @@ if [[ "${BK_HANDOFF_LISTING_MQ_ATTEMPT_RECEIPT_ONLY:-0}" == 1 || "${BK_HANDOFF_C
         cutoff=2190
         if [[ "${BK_HANDOFF_GROUP_WAIT_RECEIPT:-0}" == 1 ]]; then cutoff=2200; fi
     fi
+    if [[ "$v1_history" == 1 ]]; then cutoff=2220; fi
     # 在未升级的管理清单上先写旧回执；真实升级再运行当前清单，不改历史文件或校验值。
     prior_root="$w/before-listing-receipts"
     mkdir -p "$prior_root/docker/mysql"
@@ -139,6 +142,7 @@ if [[ "${BK_HANDOFF_LISTING_WAIT_RECEIPT_ONLY:-0}" == 1 ]]; then
     exit 0
 fi
 if [[ "${BK_SITE_SIGNED_LOSS_ONLY:-0}" == 1 ]]; then
+    if [[ "$v1_history" == 1 ]]; then export BK_V1_ORIGINAL_HISTORICAL_JSON="$w/v1-history.json"; fi
     "$maven" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
         -DisolatedSiteRaceMysql=true \
         "-Dtest=PublicationOnSiteDisplayTest#signedLossDetailAndDueWorkerReconcileTheSameDisplayAndReceipt" test \
@@ -157,7 +161,24 @@ if [[ "${BK_SITE_SIGNED_LOSS_ONLY:-0}" == 1 ]]; then
     site_time_sql="SELECT COUNT(*) FROM marketing_publication_right_loss
         WHERE status='IMAGE_REMOVED' AND disposed_at=loss_instant AND disposed_at<deadline"
     [[ "$(sale_mysql_root bk_marketing -e "$site_time_sql")" == 1 ]]
+    if [[ "$v1_history" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='bk_marketing' AND table_name IN ('marketing_publication_work_grant','marketing_v2_publication_application')")" == 0 ]]
+        env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio" \
+            BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$root" \
+            MYSQL_ROOT_PASSWORD="$mysql_root_pw" PLATFORM_OPERATIONS_DB_PASSWORD="$(openssl rand -hex 32)" \
+            PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD="$(openssl rand -hex 32)" \
+            bash "$root/scripts/deploy/run-init-manifest.sh" --mode upgrade > "$logs/v1-managed-upgrade.log" 2>&1
+        grep -Fx 'Verified marketing-publication-work-grant-20261214-v1' "$logs/v1-managed-upgrade.log"
+        grep -Fx 'Verified marketing-v2-publication-application-20261214-v1' "$logs/v1-managed-upgrade.log"
+    fi
     restart_sale_mysql
+    if [[ "$v1_history" == 1 ]]; then
+        BK_V1_COLD_AUTH_READ=1 "$maven" -B -ntp "$@" -pl marketing-content-service -am \
+            -Dsurefire.failIfNoSpecifiedTests=false -DisolatedSiteRaceMysql=true \
+            "-Dtest=PublicationOnSiteDisplayTest#existingV1ReceiptIsReadOnlyAfterV2Migration" test \
+            > "$logs/v1-signed-cold.log" 2>&1
+        grep -Fx V1_HISTORY_SIGNED_COLD_NO_V2_CREDENTIAL_OK "$logs/v1-signed-cold.log"
+    fi
     [[ "$(sale_mysql_root bk_marketing -e "$site_sql")" == "$before" ]]
     [[ "$(sale_mysql_root bk_marketing -e "$site_time_sql")" == 1 ]]
     printf '%s\n' MARKETING_SITE_SIGNED_LOSS_MYSQL_COLD_OK

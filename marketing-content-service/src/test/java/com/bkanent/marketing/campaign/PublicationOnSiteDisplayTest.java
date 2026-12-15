@@ -83,8 +83,12 @@ class PublicationOnSiteDisplayTest {
             assertThat(jdbc.queryForObject("SELECT VERSION()", String.class)).startsWith("8.4.");
             assertThat(jdbc.queryForObject("SELECT nonce FROM bk_handoff_material_probe_marker", String.class))
                     .isEqualTo(java.util.Objects.requireNonNull(System.getenv("BK_HANDOFF_MATERIAL_TEST_MARKER")));
-            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_account", Integer.class)).isZero();
             transaction = new TransactionTemplate(new JdbcTransactionManager(source));
+            if ("1".equals(System.getenv("BK_V1_COLD_AUTH_READ"))) {
+                ledger = new PublicationRightsDispositionLedger(jdbc);
+                return;
+            }
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_account", Integer.class)).isZero();
             initializeScenario();
             return;
         }
@@ -242,6 +246,13 @@ class PublicationOnSiteDisplayTest {
         lossWorker.scanDue(DUE.plusSeconds(1));
         assertThat(visible(ACCOUNT, TARGET)).containsExactly(OTHER_IMAGE);
         assertThat(readSignedLoss(mvc, json, keys, loss.lossId())).isEqualTo(after);
+        var historyExport = System.getenv("BK_V1_ORIGINAL_HISTORICAL_JSON");
+        if (LOOPBACK_MYSQL && historyExport != null) {
+            // 记录迁移前签名详情的完整数据形状，与冷启后的只读数据比较。
+            Files.writeString(Path.of(historyExport), json.createArrayNode()
+                    .add(after).add(readSignedLoss(mvc, json, keys, unconfirmed.lossId())).toString(),
+                    java.nio.file.StandardOpenOption.CREATE_NEW);
+        }
         var export = System.getProperty("packagedSiteLossFixtureDir", "");
         if (!export.isBlank()) {
             var dir = Path.of(export);
@@ -305,6 +316,33 @@ class PublicationOnSiteDisplayTest {
         assertThat(ledger.find(pending.lossId()).orElseThrow().status()).isEqualTo(Status.MANUAL_REQUIRED);
         assertThat(display.readCurrent(EXTERNAL_ACCOUNT, TARGET)).isEmpty();
         if (LOOPBACK_MYSQL) System.out.println("MARKETING_EXTERNAL_NOTICE_COMPLETION_MYSQL_OK");
+    }
+
+    @Test
+    void existingV1ReceiptIsReadOnlyAfterV2Migration() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(LOOPBACK_MYSQL && "1".equals(System.getenv("BK_V1_COLD_AUTH_READ")));
+        var json = new ObjectMapper();
+        var originals = json.readTree(Files.readString(Path.of(System.getenv("BK_V1_ORIGINAL_HISTORICAL_JSON"))));
+        assertThat(originals.size()).isEqualTo(2);
+        var beans = new StaticListableBeanFactory();
+        var query = new PublicationLossQuery(ledger, new DepartmentPublicationAuthority(jdbc, json),
+                beans.getBeanProvider(PublicationLossWorker.ConfirmedFollowUp.class));
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var filter = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                java.util.Map.of("fixture-auth", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        var mvc = MockMvcBuilders.standaloneSetup(new PublicationLossController(query))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
+        for (var original : originals) {
+            String id = original.path("lossId").asText();
+            assertThat(readSignedLoss(mvc, json, keys, id).toString()).isEqualTo(original.toString());
+            mvc.perform(PublicationRightsDispositionLedgerTest.signedRead(
+                    "/marketing/publication/losses/" + id, 18, 8, keys))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound());
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_right", Integer.class)).isPositive();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_work_grant", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_v2_publication_application", Integer.class)).isZero();
+        System.out.println("V1_HISTORY_SIGNED_COLD_NO_V2_CREDENTIAL_OK");
     }
 
     private JsonNode readSignedLoss(MockMvc mvc, ObjectMapper json, java.security.KeyPair keys, String id) throws Exception {
