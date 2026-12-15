@@ -30,6 +30,8 @@ final class MarketingHandoffReviewItems {
                         new SiteReference(target.attempt(), target.receipt(), target.account(), image), digest)));
         // 已入队的失权按原图位单列，不把同图组所有项合成一张许可。
         MarketingHandoffQueueLossReceiptEvidence.project(payload).forEach(row -> work(items, row.ref(), row, digest));
+        // 未知结果、待重新确认与已挂接未结束要分别入清单；后两类不冒充此次允许签收的结果核实。
+        payload.externalResolution().forEach(row -> work(items,externalReference(row),row,digest));
         var keys = new HashSet<ItemKey>();
         for (Item item : items) {
             if (!keys.add(new ItemKey(item.kind(), item.ref()))) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
@@ -52,6 +54,15 @@ final class MarketingHandoffReviewItems {
                     .map(decision -> "CASE_WAIT:" + decision)
                     .orElse("CASE_MQ_PENDING:" + row.target().accountId() + ":" + row.target().contentId())
                 : "CASE_MQ:" + row.attempt().messageKey();
+    }
+
+    static String externalReference(MarketingHandoffExternalResolution.Item item) {
+        String kind=switch(item.state()) {
+            case NEEDS_RESULT_VERIFICATION -> "EXTERNAL_RESULT";
+            case NEEDS_NEW_RESEND_CONFIRMATION -> "EXTERNAL_RESEND_WAIT";
+            case RESEND_LINKED_UNRESOLVED -> "EXTERNAL_RESEND_LINKED";
+        };
+        return kind+":"+item.attemptId();
     }
 
     private static void work(List<Item> items, String reference, Object row, Function<Object, String> digest) {

@@ -286,6 +286,9 @@ final class MarketingHandoffJointArchive {
                 .forEach(row -> supported.add(MarketingHandoffReviewItems.caseReference(row)));
         MarketingHandoffQueueLossReceiptEvidence.project(snapshot.payload()).stream()
                 .filter(MarketingHandoffQueueLossReceiptEvidence.Episode::signable).forEach(row -> supported.add(row.ref()));
+        snapshot.payload().externalResolution().stream()
+                .filter(row -> row.state()==MarketingHandoffExternalResolution.State.NEEDS_RESULT_VERIFICATION)
+                .forEach(row -> supported.add(MarketingHandoffReviewItems.externalReference(row)));
         return new ReviewEvidence(matched.stored().pair(), frozen, rechecked, Set.copyOf(supported));
     }
 
@@ -435,6 +438,9 @@ final class MarketingHandoffJointArchive {
                     ref.department(), frozen.get(0));
             return digest(encode(exact, MAX_BYTES));
         }
+        if (kind==MarketingHandoffItemReceipt.Kind.EXTERNAL_RESULT) {
+            return digest(encode(verifyExternalResult(ref,pair,subject,now),MAX_BYTES));
+        }
         if (kind != MarketingHandoffItemReceipt.Kind.SITE_LOSS) throw conflict();
         var frozen = siteReferences(payload.siteLoss(), subject);
         var current = siteReferences(new com.bkanent.marketing.campaign.PublicationRightsDispositionLedger(jdbc)
@@ -442,6 +448,23 @@ final class MarketingHandoffJointArchive {
                 .map(MarketingHandoffJointArchive::site).toList(), subject);
         if (frozen.size() != 1 || current.size() != 1 || !frozen.get(0).sameEpisode(current.get(0))) throw conflict();
         return digest(encode(frozen.get(0), MAX_BYTES));
+    }
+
+    MarketingHandoffExternalResolution.Item verifyExternalResult(Ref ref,EvidencePair pair,String subject,Instant now) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) throw unavailable();
+        var head=latest(ref.assignment(),ref.department());
+        if (head==null || !head.snapshot().ref().equals(ref) || !head.pair().equals(pair)) throw conflict();
+        var items=head.snapshot().payload().externalResolution().stream()
+                .filter(row -> row.attemptId().equals(subject)
+                        && row.state()==MarketingHandoffExternalResolution.State.NEEDS_RESULT_VERIFICATION).toList();
+        // 与真的结果核实共用原尝试锁，不能签收已核实、已纠正或者换代的结果。
+        var locked=jdbc.queryForList("""
+                SELECT attempt_id FROM marketing_publication_delivery_attempt
+                WHERE attempt_id=? AND actor_user_id=? AND department_id=? FOR UPDATE
+                """,String.class,subject,pair.subject().outgoing(),ref.department());
+        if (items.size()!=1 || locked.size()!=1 || !MarketingHandoffExternalResolution.read(jdbc,pair.subject().outgoing(),
+                ref.department(),now).contains(items.get(0))) throw conflict();
+        return items.get(0);
     }
 
     private static List<MarketingHandoffReviewItems.SiteReference> siteReferences(List<SiteTarget> targets, String loss) {

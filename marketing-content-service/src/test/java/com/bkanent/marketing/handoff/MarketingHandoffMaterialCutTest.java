@@ -1899,6 +1899,96 @@ class MarketingHandoffMaterialCutTest {
         System.out.println("HANDOFF_HISTORICAL_EXTERNAL_SCOPE_CUT_NO_SEND_OK");
     }
 
+    @Test
+    void externalUnknownIsReceivedByTheSameExistingAccountManagerOnlyWithoutRecordingAnOutcome() throws Exception {
+        var clock=Clock.systemUTC();
+        var now=clock.instant();
+        if (!nativeDb) {
+            jdbc.execute("ALTER TABLE marketing_handoff_work_receipt DROP CONSTRAINT ck_mhwr_receipt_kind_v6");
+            jdbc.execute("ALTER TABLE marketing_handoff_work_receipt ADD CHECK (item_kind='EXTERNAL_RESULT')");
+        }
+        seedCurrentPrivatePair(clock);
+        var ledger=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        var pair=ledger.findCanonicalPair(COMPANY,OWNER).orElseThrow();
+        var archive=new MarketingHandoffJointArchive(jdbc,clock);
+        var service=new MarketingHandoffItemReceipt(jdbc,clock);
+        var attempt=new UUID(0,3941).toString();
+        putExternalUnknown(attempt,OWNER,8,now);
+        // 人工核实合同读原权利使用明细；合成真实形态，不放宽缺原账的拒绝。
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_use(attempt_id,image_uuid,image_version,image_hash,purpose,right_id)
+                VALUES (?,?,1,?,'SALES_PROMOTION',?)
+                """,attempt,new UUID(0,3942).toString(),HASH,new UUID(0,3943).toString());
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (71,'XIAOHONGSHU','synthetic-receipt-manager','fake-no-channel','REAL',1)
+                """);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (71,8,'synthetic-receipt-manager','not-configured-for-dispatch',?)
+                """,ADMIN);
+        var frozen=privateCut(archive);
+        String ref="EXTERNAL_RESULT:"+attempt;
+        assertThat(frozen.supportedReceiptRefs()).contains(ref);
+        var digest=frozen.frozen().items().stream().filter(x->x.ref().equals(ref)).findFirst().orElseThrow().version();
+        MarketingHandoffJointArchive.Ref cut;
+        try (var signed=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { cut=archive.capture(OWNER).ref(); }
+        var target=new MarketingHandoffItemReceipt.Target(cut,pair.assignment().version(),pair.duty().version(),RECEIVER,
+                MarketingHandoffItemReceipt.Kind.EXTERNAL_RESULT,attempt,digest);
+        var accept=authorizeListingReceipt(service,target,now.plusSeconds(60),"external-result-receive");
+        var acceptOp=com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT;
+        var manager="marketing.campaign.publish.manage";
+        var binding=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        var secret=AuthzCanonicalHash.credentialDigest(TOKEN);
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptListingReceipt(service,accept,RECEIVER,8));
+        try (var signed=signed(RECEIVER,COMPANY,List.of(acceptOp,manager),8L,accept.body(),MarketingHandoffItemReceipt.WORK_PATH,binding::set)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->service.accept(accept,binding.get(),secret));
+        }
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (71,?,'MANAGE',1,1,?)
+                """,RECEIVER,ADMIN);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (71,43,'MANAGE',1,1,?)
+                """,ADMIN);
+        try (var signed=signed(43,COMPANY,List.of(acceptOp,manager),8L,accept.body(),MarketingHandoffItemReceipt.WORK_PATH,binding::set)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->service.accept(accept,binding.get(),secret));
+        }
+        var acknowledged=new java.util.concurrent.atomic.AtomicReference<MarketingHandoffItemReceipt.Receipt>();
+        try (var signed=signed(RECEIVER,COMPANY,List.of(acceptOp,manager),8L,accept.body(),MarketingHandoffItemReceipt.WORK_PATH,binding::set)) {
+            var eligibility=new com.bkanent.marketing.campaign.DepartmentPublicationReviewService(jdbc,
+                    new com.bkanent.marketing.campaign.DepartmentPublicationAuthority(jdbc,new com.fasterxml.jackson.databind.ObjectMapper()),
+                    new com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger(jdbc));
+            var tx=new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+            tx.executeWithoutResult(status->eligibility.requireHandoffVerification(attempt,3));
+            acknowledged.set(service.accept(accept,binding.get(),secret));
+            assertThat(service.accept(accept,binding.get(),secret)).isEqualTo(acknowledged.get());
+        }
+        assertThat(acknowledged.get().target().receiver()).isEqualTo(RECEIVER);
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=0 WHERE account_id=71 AND actor_user_id=?",RECEIVER);
+        try (var signed=signed(RECEIVER,COMPANY,List.of(acceptOp,manager),8L,accept.body(),MarketingHandoffItemReceipt.WORK_PATH,binding::set)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->service.accept(accept,binding.get(),secret));
+        }
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=1 WHERE account_id=71 AND actor_user_id=?",RECEIVER);
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=2 WHERE account_id=71");
+        try (var signed=signed(RECEIVER,COMPANY,List.of(acceptOp,manager),8L,accept.body(),MarketingHandoffItemReceipt.WORK_PATH,binding::set)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->service.accept(accept,binding.get(),secret));
+        }
+        jdbc.update("UPDATE marketing_department_channel SET binding_version=1 WHERE account_id=71");
+        jdbc.update("UPDATE marketing_publication_delivery_attempt SET snapshot_hash=? WHERE attempt_id=?","f".repeat(64),attempt);
+        try (var signed=signed(RECEIVER,COMPANY,List.of(acceptOp,manager),8L,accept.body(),MarketingHandoffItemReceipt.WORK_PATH,binding::set)) {
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->service.accept(accept,binding.get(),secret));
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_work_receipt WHERE item_kind='EXTERNAL_RESULT' AND receipt_ref IS NOT NULL",Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT status FROM marketing_publication_delivery_attempt WHERE attempt_id=?",String.class,attempt))
+                .isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(count("marketing_publication_delivery_correction")).isZero();
+        assertThat(count("marketing_publication_delivery_verification")).isZero();
+        assertThat(count("marketing_publication_delivery_resend")).isZero();
+        if (nativeDb) System.out.println("HANDOFF_EXTERNAL_RESULT_MANAGER_RECEIPT_NO_SEND_MYSQL_OK");
+    }
+
     private void putExternalUnknown(String id,long actor,long department,Instant now) {
         var task="external-task-"+id;
         jdbc.update("""

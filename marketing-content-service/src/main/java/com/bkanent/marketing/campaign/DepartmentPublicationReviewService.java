@@ -127,6 +127,19 @@ public class DepartmentPublicationReviewService {
         return verification;
     }
 
+    /** 仅验证签收该确切待核项的接手人原本就能核实，不登记结论、不触发外部渠道。 */
+    public void requireHandoffVerification(String attemptId,long expectedVersion) {
+        requireId(attemptId);
+        var verifier=actor();
+        if (!verifier.manage()) throw forbidden();
+        var original=lockOriginal(attemptId);
+        requireExactReviewBinding(original,authorizeReview(verifier,original));
+        if (original.facts().actorUserId()==verifier.id() || original.status()!=Status.OUTCOME_UNKNOWN
+                || original.recordedAt()==null || original.attemptVersion()!=expectedVersion
+                || readReview("WHERE attempt_id=? AND attempt_version=? FOR UPDATE",attemptId,expectedVersion)!=null
+                || readVerification(original)!=null || !verifier.equals(actor())) throw forbidden();
+    }
+
     private Verification readVerification(Attempt original) {
         return jdbc.query("""
                 SELECT verification_id,operator_user_id,task_id,message_id,reason,external_publish_id,recorded_at

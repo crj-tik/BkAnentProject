@@ -41,12 +41,16 @@ final class MarketingHandoffItemReceipt {
     private final MarketingHandoffEvidenceLedger evidence;
     private final MarketingHandoffJointArchive archive;
     private final TransactionTemplate writer;
+    private final com.bkanent.marketing.campaign.DepartmentPublicationReviewService review;
 
     MarketingHandoffItemReceipt(JdbcTemplate jdbc, Clock clock) {
         this.jdbc = Objects.requireNonNull(jdbc);
         this.clock = Objects.requireNonNull(clock);
         this.evidence = new MarketingHandoffEvidenceLedger(jdbc, clock);
         this.archive = new MarketingHandoffJointArchive(jdbc, clock);
+        this.review=new com.bkanent.marketing.campaign.DepartmentPublicationReviewService(jdbc,
+                new com.bkanent.marketing.campaign.DepartmentPublicationAuthority(jdbc,new com.fasterxml.jackson.databind.ObjectMapper()),
+                new com.bkanent.marketing.campaign.DepartmentPublicationDeliveryLedger(jdbc));
         writer = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
         writer.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         writer.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
@@ -174,6 +178,11 @@ final class MarketingHandoffItemReceipt {
                 : target.kind() == Kind.CASE_WAIT ? archive.verifyWaitingCaseReceipt(cut, pair, target.subject(), transfer)
                 : archive.verifyPendingReceiptItem(cut, pair, target.kind(), target.subject(), now());
         if (!target.itemDigest().equals(actualDigest)) throw conflict();
+        if (recipient && target.kind()==Kind.EXTERNAL_RESULT) {
+            var pending=archive.verifyExternalResult(cut,pair,target.subject(),now());
+            try { review.requireHandoffVerification(pending.attemptId(),pending.attemptVersion()); }
+            catch (com.bkanent.marketing.campaign.CampaignDomainException notAuthorized) { throw denied(); }
+        }
         var duty = evidence.latest(pair.duty().key()).orElseThrow(MarketingHandoffItemReceipt::denied);
         if (duty.version() != pair.duty().version() || !evidence.matchesCurrentPair(pair.assignment(), pair.duty(),
                 pair.subject())) throw conflict();
@@ -253,7 +262,7 @@ final class MarketingHandoffItemReceipt {
     enum Action { AUTHORIZE, ACCEPT, REVOKE }
 
     enum Kind {
-        PRIVATE_IMAGE, TRADE_DRAFT, WORKFLOW_DRAFT, SITE_LOSS, LISTING_MQ, CASE_MQ, QUEUE_LOSS, LISTING_WAIT, CASE_WAIT;
+        PRIVATE_IMAGE, TRADE_DRAFT, WORKFLOW_DRAFT, SITE_LOSS, LISTING_MQ, CASE_MQ, QUEUE_LOSS, LISTING_WAIT, CASE_WAIT, EXTERNAL_RESULT;
 
         private String table() {
             return this == PRIVATE_IMAGE ? "marketing_handoff_private_receipt" : "marketing_handoff_work_receipt";
