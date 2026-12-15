@@ -93,6 +93,8 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private static final List<String> CANCEL = List.of(ListingSigningCancellationService.OPERATION);
     private static final String WRONG = "00000000-0000-4000-8000-000000000001";
 
+    private ListingTransferEvidenceService transferService;
+
     @BeforeEach
     void setupSigning() {
         insert(11);
@@ -130,7 +132,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 }));
         var appointments = new ListingViewingAppointmentController(
                 new ListingViewingAppointmentService(jdbc, tx.getTransactionManager(), viewingSources));
-        var transferService = new ListingTransferEvidenceService(jdbc, tx.getTransactionManager(), versions);
+        transferService = new ListingTransferEvidenceService(jdbc, tx.getTransactionManager(), versions);
         var transferEvidence = new ListingTransferEvidenceController(transferService);
         var transferQueue = new ListingTransferReviewQueueService(jdbc, transferScope);
         var transferCompletion = new ListingTransferCompletionController(new ListingTransferCompletionService(
@@ -2009,6 +2011,62 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         return accepted(signing.perform(signedAs(new byte[0], TRANSFER_REVIEW, identities, "/listings/transfer-review/queue",
                 false, actor, HttpMethod.GET)).andExpect(status().isOk())
                 .andExpect(header().string("Cache-Control", "no-store")).andReturn());
+    }
+
+    @Test
+    void firstTransferDayStoreProofAndMaterialCommitTogetherWithoutReissuingOnReplay() throws Exception {
+        String ddl = java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261215_listing_transfer_first_day_store_origin.sql"));
+        jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+        var registration = submitForCompany("day-store-transfer");
+        var approval = confirmSigning(registration, "day-store-transfer-approve");
+        var listingKeys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var receiptKeys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        transferService.setTransferFirstDayStore(new com.bkanent.listing.service.ListingTransferFirstDayStoreProvenance(jdbc,
+                (target, original, digest, ingress, proof) -> {
+                    assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                    attempts.incrementAndGet();
+                    var now = Instant.now();
+                    return com.bkanent.common.authz.ListingTransferFirstDayStoreReceipt.issue(target, ingress, original,
+                            proof, 123, 101, 41, ListingRegistrationDayStoreReceipt.businessDate(now),
+                            new ListingRegistrationDayStoreReceipt.Store(71, 881, 1881, 9),
+                            new ListingRegistrationDayStoreReceipt.Store(72, 882, 1882, 4),
+                            now, now.plusSeconds(5).getEpochSecond(), "receipt", receiptKeys.getPrivate());
+                }, "listing", listingKeys.getPrivate(), Map.of("receipt", receiptKeys.getPublic()), java.time.Clock.systemUTC()));
+
+        var signedPayload = json.createObjectNode().put("requestId", "materials-first")
+                .put("approvalId", approval.path("approvalId").asText()).put("holdId", approval.path("holdId").asText())
+                .put("expectedRegistrationRevision", approval.path("registrationRevision").asLong())
+                .put("expectedEvidenceRevision", 0).put("reportedTransferredAt", "2026-12-02T09:00:00Z")
+                .put("evidenceNote", "synthetic materials");
+        var ids = Map.of("BROKER", 41L, "COMPANY", 101L, "STORE", 1882L);
+        var path = decisionPath(registration, "transfer-submissions");
+        byte[] body = json.writeValueAsBytes(signedPayload);
+        jdbc.execute("ALTER TABLE listing_transfer_first_day_store_origin ADD CONSTRAINT fixture_reject CHECK (company_id<>101)");
+        assertThrows(Exception.class, () -> signing.perform(signedAs(body, TRANSFER, ids, path, false, "123", HttpMethod.POST)));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        jdbc.execute("ALTER TABLE listing_transfer_first_day_store_origin DROP CONSTRAINT fixture_reject");
+        var first = accepted(signing.perform(signedAs(body, TRANSFER, ids, path, false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(first, accepted(signing.perform(signedAs(body, TRANSFER, ids, path, false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn()));
+        signedPayload.put("evidenceNote", "changed content");
+        signing.perform(signedAs(json.writeValueAsBytes(signedPayload), TRANSFER, ids, path, false, "123", HttpMethod.POST))
+                .andExpect(status().isConflict());
+        assertEquals(2, attempts.get(), "旧键与冲突不得重新签发门店凭据");
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_first_day_store_origin"));
+        var stores = jdbc.queryForMap("""
+                SELECT o.attributed_store_business_id,o.current_store_business_id
+                FROM listing_transfer_first_day_store_origin o JOIN listing_transfer_submission s
+                    ON s.submission_id=o.submission_id AND s.listing_id=o.listing_id AND s.signing_id=o.signing_id
+                    AND s.hold_id=o.hold_id AND s.approval_id=o.approval_id AND s.signing_revision=o.signing_revision
+                    AND s.evidence_revision=o.evidence_revision AND LOWER(RAWTOHEX(s.content_digest))=o.material_digest
+                WHERE s.submission_id=?
+                """, first.path("submissionId").asText());
+        assertEquals(1881L, stores.get("attributed_store_business_id"));
+        assertEquals(1882L, stores.get("current_store_business_id"));
+        assertEquals(0, completionCount());
     }
 
     @Test

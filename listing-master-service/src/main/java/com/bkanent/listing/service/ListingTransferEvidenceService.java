@@ -4,6 +4,8 @@ import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.ListingTransferFirstDayStoreReceipt;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -25,6 +27,11 @@ public class ListingTransferEvidenceService {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final ListingSigningCurrentVersionService versions;
+
+    private ListingTransferFirstDayStoreProvenance firstDayStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setTransferFirstDayStore(ListingTransferFirstDayStoreProvenance source) { this.firstDayStore = source; }
 
     public ListingTransferEvidenceService(JdbcTemplate jdbc, PlatformTransactionManager tx,
                                           ListingSigningCurrentVersionService versions) {
@@ -72,20 +79,34 @@ public class ListingTransferEvidenceService {
         String hashInput = "listing-transfer-submit:v1\n" + in.expectedEvidenceRevision() + "\n" + material;
         if (in.expectedReturnId() != null) hashInput += "\nreturned:" + in.expectedReturnId();
         byte[] requestHash = bytes(digest(hashInput));
+        var source = !exactReturn && in.expectedEvidenceRevision() == 0 ? firstDayStore : null;
+        var submission = UUID.randomUUID();
+        var target = source == null ? null : new ListingTransferFirstDayStoreReceipt.Target(listing, signing,
+                in.approvalId(), in.holdId(), in.expectedRegistrationRevision(), submission, 1, material);
+        ListingTransferFirstDayStoreProvenance.Prepared prepared = null;
+        if (target != null) {
+            // 先在原权威锁内检查旧键和当前确切前序；远程取票不得占 Listing 写锁。
+            var replay = transaction.execute(tx -> {
+                var locked = requireOwnRegistration(listing, id);
+                var binding = approvedInProgress(listing, id);
+                requireBinding(binding, approval, hold, in.expectedRegistrationRevision());
+                var previous = originalReceipt(locked.actor(), in.requestId(), requestHash);
+                if (previous != null) return previous;
+                trustedCompany(listing, id);
+                if (completed(listing, id) || latestRevision(listing, id) != 0) throw conflict();
+                return null;
+            });
+            if (replay != null) return replay;
+            prepared = source.prepare(target);
+        }
+        var proof = prepared;
         return Objects.requireNonNull(transaction.execute(tx -> {
             var locked = requireOwnRegistration(listing, id);
             var binding = approvedInProgress(listing, id);
-            if (!approval.equals(binding.approval()) || !hold.equals(binding.hold())
-                    || binding.revision() != in.expectedRegistrationRevision()) throw conflict();
-            var previous = jdbc.query("""
-                    SELECT submission_id,listing_id,signing_id,approval_id,hold_id,evidence_revision,submitted_ms,request_hash
-                    FROM listing_transfer_submission WHERE actor_user_id=? AND request_id=?
-                    """, (r, n) -> {
-                        if (!MessageDigest.isEqual(requestHash, r.getBytes(8))) throw conflict();
-                        return new Receipt(r.getString(1), r.getLong(2), r.getString(3), r.getString(4), r.getString(5),
-                                r.getLong(6), Instant.ofEpochMilli(r.getLong(7)), SUBMITTED);
-                    }, locked.actor(), in.requestId());
-            if (!previous.isEmpty()) return previous.get(0);
+            requireBinding(binding, approval, hold, in.expectedRegistrationRevision());
+            var previous = originalReceipt(locked.actor(), in.requestId(), requestHash);
+            if (previous != null) return previous;
+            Long company = proof == null ? null : trustedCompany(listing, id);
             if (completed(listing, id)) throw conflict();
             long now = System.currentTimeMillis();
             if (transferMs < binding.signedMs() || transferMs > now) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
@@ -94,7 +115,7 @@ public class ListingTransferEvidenceService {
                 // 已锁房源，并核过最新材料版；显式补正不可借其他材料、主位或审批的退回。
                 requireCurrentReturn(listing, id, binding, in.expectedEvidenceRevision(), in.expectedReturnId());
             }
-            var receipt = new Receipt(UUID.randomUUID().toString(), listing, id, approval, hold, in.expectedEvidenceRevision() + 1,
+            var receipt = new Receipt(submission.toString(), listing, id, approval, hold, in.expectedEvidenceRevision() + 1,
                     Instant.ofEpochMilli(now), SUBMITTED);
             try {
                 jdbc.update("""
@@ -107,8 +128,34 @@ public class ListingTransferEvidenceService {
             } catch (DuplicateKeyException race) {
                 throw conflict();
             }
+            if (proof != null) source.recordInSubmission(proof, target, locked.actor(), locked.broker(), company, in.requestId());
             return receipt;
         }));
+    }
+
+    private static void requireBinding(Binding binding, String approval, String hold, long revision) {
+        if (!approval.equals(binding.approval()) || !hold.equals(binding.hold()) || binding.revision() != revision) throw conflict();
+    }
+
+    private Receipt originalReceipt(long actor, String request, byte[] requestHash) {
+        var previous = jdbc.query("""
+                SELECT submission_id,listing_id,signing_id,approval_id,hold_id,evidence_revision,submitted_ms,request_hash
+                FROM listing_transfer_submission WHERE actor_user_id=? AND request_id=?
+                """, (r, n) -> {
+                    if (!MessageDigest.isEqual(requestHash, r.getBytes(8))) throw conflict();
+                    return new Receipt(r.getString(1), r.getLong(2), r.getString(3), r.getString(4), r.getString(5),
+                            r.getLong(6), Instant.ofEpochMilli(r.getLong(7)), SUBMITTED);
+                }, actor, request);
+        return previous.isEmpty() ? null : previous.get(0);
+    }
+
+    private long trustedCompany(long listing, String signing) {
+        var company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+        if (company == null || !Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM listing_signing_registration r JOIN listing_info l ON l.id=?
+                    WHERE r.signing_id=? AND r.registered_company_id=? AND r.actor_user_id=l.owner_user_id)
+                """, Boolean.class, listing, signing, company))) throw denied();
+        return company;
     }
 
     private void requireCurrentReturn(long listing, String signing, Binding binding, long revision, UUID expectedReturnId) {

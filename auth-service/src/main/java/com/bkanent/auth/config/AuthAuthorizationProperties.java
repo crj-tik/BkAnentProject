@@ -15,6 +15,10 @@ public class AuthAuthorizationProperties {
     private boolean libraryOrgIdentitiesEnabled;
     private boolean listingRegistrationDayStoreEnabled;
     private boolean listingSigningDraftDayStoreEnabled;
+    private boolean listingTransferFirstDayStoreEnabled;
+
+    public boolean isListingTransferFirstDayStoreEnabled() { return listingTransferFirstDayStoreEnabled; }
+    public void setListingTransferFirstDayStoreEnabled(boolean enabled) { this.listingTransferFirstDayStoreEnabled = enabled; }
     private String responseKeyId = "auth-service-current";
     private String privateKeyFile = "";
     private String responsePublicKey = "";
