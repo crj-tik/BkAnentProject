@@ -21,7 +21,9 @@ stop() {
 }
 trap stop EXIT
 maven="${MAVEN_BIN:-mvn}"
-"$maven" -B -ntp "$@" -pl auth-service,listing-master-service -am -DskipTests package >"$log/package.log" 2>&1
+selected=listing-master-service
+if [[ "${BK_HANDOFF_CUSTOMER_CASE:-0}" == 1 ]]; then selected=customer-service; fi
+"$maven" -B -ntp "$@" -pl "auth-service,$selected" -am -DskipTests package >"$log/package.log" 2>&1
 tar --exclude='./.git' --exclude='./.work' --exclude='./runtime-logs' --exclude='*/target' -cf "$w/source.tar" .
 tar -xf "$w/source.tar" -C "$w/auth"
 tar -xf "$w/source.tar" -C "$w/marketing"
@@ -40,7 +42,11 @@ marketing_pid=$!
 status=0
 # 原生库保留在当前运行前台，两个独立签名 JVM 在后台候证。
 if [[ "${BK_HANDOFF_CASE_PARTICIPANTS_ONLY:-0}" != 1 ]]; then
-    bash scripts/verification/run-packaged-listing-handoff-three-materials.sh >"$log/listing.log" 2>&1 || status=1
+    if [[ "$selected" == customer-service ]]; then
+        BK_INQUIRY_ORIGIN_LOGDIR="$log/mysql" bash scripts/verification/run-packaged-customer-inquiry-case-cold.sh >"$log/customer.log" 2>&1 || status=1
+    else
+        bash scripts/verification/run-packaged-listing-handoff-three-materials.sh >"$log/listing.log" 2>&1 || status=1
+    fi
 fi
 if (( status != 0 )); then
     for pid in "$auth_pid" "$marketing_pid"; do kill "$pid" 2>/dev/null || true; done
@@ -50,11 +56,16 @@ marketing_pid=
 wait "$auth_pid" || status=1
 auth_pid=
 if (( status != 0 )); then
-    tail -n 40 "$log/auth.log" "$log/marketing.log" "$log/listing.log" 2>/dev/null || true
+    tail -n 40 "$log/auth.log" "$log/marketing.log" "$log/listing.log" "$log/customer.log" 2>/dev/null || true
     exit "$status"
 fi
 grep -F HANDOFF_REAL_MARKETING_DEPARTMENT_CUT_NO_FINALIZATION_OK "$log/marketing.log"
 grep -F HANDOFF_REAL_AUTH_TWO_SIGNERS_EXACT_CASE_SCOPE_OK "$log/auth.log"
 if [[ "${BK_HANDOFF_CASE_PARTICIPANTS_ONLY:-0}" != 1 ]]; then
-    grep -F HANDOFF_REAL_LISTING_DATABASE_CASE_PROOF_NO_MATERIAL_OK "$log/listing.log"
+    if [[ "$selected" == customer-service ]]; then
+        grep -Fx HANDOFF_CUSTOMER_REAL_COLD_OPEN_INQUIRY_CASE_PROOF_OK "$log/customer.log"
+        grep -Fx HANDOFF_CUSTOMER_UNPROVEN_ORIGIN_FAILS_CLOSED_OK "$log/customer.log"
+    else
+        grep -F HANDOFF_REAL_LISTING_DATABASE_CASE_PROOF_NO_MATERIAL_OK "$log/listing.log"
+    fi
 fi

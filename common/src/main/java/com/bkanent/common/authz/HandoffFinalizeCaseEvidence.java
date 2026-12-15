@@ -15,6 +15,10 @@ public final class HandoffFinalizeCaseEvidence {
     private static final String READ = "bkanent:auth:handoff-listing-departed-read-only:v1";
     private static final String MARKETING_LIVE = "bkanent:marketing:handoff-listing-departed-cut-current:v1";
     private static final String AUTH_LIVE = "bkanent:auth:handoff-listing-departed-grant-current:v1";
+    private static final String CUSTOMER_READ = "bkanent:auth:handoff-customer-inquiry-read-only:v1";
+    private static final String CUSTOMER_MARKETING_LIVE = "bkanent:marketing:handoff-customer-inquiry-cut-current:v1";
+    private static final String CUSTOMER_AUTH_LIVE = "bkanent:auth:handoff-customer-inquiry-grant-current:v1";
+    private static final String CUSTOMER_INQUIRIES = "bkanent:customer:handoff-open-inquiries-partial:v1";
     private HandoffFinalizeCaseEvidence() { }
 
     public record Case(long company, long department, long outgoing, long receiver, long reviewer, long assigner,
@@ -86,17 +90,35 @@ public final class HandoffFinalizeCaseEvidence {
 
     public static ReadPermit issueReadPermit(DepartmentProof department,FrozenStore store,UUID grantId,long grantVersion,
             long permissionRevision,long at,long until,String keyId,PrivateKey key) {
+        return issueReadPermit(department,store,grantId,grantVersion,permissionRevision,at,until,keyId,key,READ);
+    }
+
+    public static ReadPermit issueCustomerReadPermit(DepartmentProof department,FrozenStore store,UUID grantId,long grantVersion,
+            long permissionRevision,long at,long until,String keyId,PrivateKey key) {
+        return issueReadPermit(department,store,grantId,grantVersion,permissionRevision,at,until,keyId,key,CUSTOMER_READ);
+    }
+
+    private static ReadPermit issueReadPermit(DepartmentProof department,FrozenStore store,UUID grantId,long grantVersion,
+            long permissionRevision,long at,long until,String keyId,PrivateKey key,String domain) {
         var body=new ReadPermit(departmentDigest(department),store,grantId,grantVersion,permissionRevision,
                 UUID.randomUUID(),at,until,keyId,null);
         return new ReadPermit(body.departmentHash(),store,grantId,grantVersion,permissionRevision,body.nonce(),at,until,keyId,
-                sign(READ,body.body(),key));
+                sign(domain,body.body(),key));
     }
 
     public static void verifyReadPermit(DepartmentProof department,ReadPermit permit,String keyId,PublicKey key,Instant clock) {
+        verifyReadPermit(department,permit,keyId,key,clock,READ);
+    }
+
+    public static void verifyCustomerReadPermit(DepartmentProof department,ReadPermit permit,String keyId,PublicKey key,Instant clock) {
+        verifyReadPermit(department,permit,keyId,key,clock,CUSTOMER_READ);
+    }
+
+    private static void verifyReadPermit(DepartmentProof department,ReadPermit permit,String keyId,PublicKey key,Instant clock,String domain) {
         if (permit==null || permit.store()==null || permit.nonce()==null || permit.grantId()==null || permit.grantVersion()<1
                 || permit.permissionRevision()<1 || keyId==null || !keyId.equals(permit.keyId())
                 || !departmentDigest(department).equals(permit.departmentHash())
-                || !verify(READ,permit.body(),permit.signature(),key)) throw denied();
+                || !verify(domain,permit.body(),permit.signature(),key)) throw denied();
         long now=clock.getEpochSecond();
         if (now<permit.issuedAt() || now>=permit.expiresAt() || permit.expiresAt()>department.scope().expiresAt()
                 || permit.expiresAt()-permit.issuedAt()>5) throw new AuthzException(AuthzErrorCode.EXPIRED);
@@ -116,6 +138,42 @@ public final class HandoffFinalizeCaseEvidence {
 
     public static void verifyLiveAuth(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key) {
         verifyLive(permit,challenge,check,now,kid,key,AUTH_LIVE);
+    }
+
+    /** Customer 独立签名用途：不得拿 Listing 读票/挑战作为 Customer 准入。 */
+    public static LiveCheck attestCustomerMarketingCurrent(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key) {
+        return live(permit,challenge,at,kid,key,CUSTOMER_MARKETING_LIVE);
+    }
+
+    public static LiveCheck attestCustomerAuthCurrent(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key) {
+        return live(permit,challenge,at,kid,key,CUSTOMER_AUTH_LIVE);
+    }
+
+    public static void verifyCustomerLiveMarketing(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key) {
+        verifyLive(permit,challenge,check,now,kid,key,CUSTOMER_MARKETING_LIVE);
+    }
+
+    public static void verifyCustomerLiveAuth(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key) {
+        verifyLive(permit,challenge,check,now,kid,key,CUSTOMER_AUTH_LIVE);
+    }
+
+    /** 仅这份同案、同票、即时双活核验下的 Customer 咨询切片，不包含逐项内容或全集声明。 */
+    public record CustomerInquiryProof(String permitHash,String inquiryDigest,String keyId,String signature) { }
+
+    public static CustomerInquiryProof issueCustomerInquiryProof(ReadPermit permit,String digest,String kid,PrivateKey key) {
+        AuthzContract.hash(digest);
+        var hash=permitHash(permit);
+        return new CustomerInquiryProof(hash,digest,kid,sign(CUSTOMER_INQUIRIES,hash+"\n"+digest+"\n"+kid,key));
+    }
+
+    public static String verifyCustomerInquiryProof(DepartmentProof department,ReadPermit permit,CustomerInquiryProof proof,
+            String authId,PublicKey auth,String customerId,PublicKey customer,Instant now) {
+        verifyCustomerReadPermit(department,permit,authId,auth,now);
+        if (proof==null || auth.equals(customer) || customerId==null || !customerId.equals(proof.keyId())
+                || !permitHash(permit).equals(proof.permitHash())) throw denied();
+        AuthzContract.hash(proof.inquiryDigest());
+        if (!verify(CUSTOMER_INQUIRIES,proof.permitHash()+"\n"+proof.inquiryDigest()+"\n"+proof.keyId(),proof.signature(),customer)) throw denied();
+        return proof.inquiryDigest();
     }
 
     private static LiveCheck live(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key,String domain) {

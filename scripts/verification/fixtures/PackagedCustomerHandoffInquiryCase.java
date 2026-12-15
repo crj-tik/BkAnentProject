@@ -1,0 +1,71 @@
+package com.bkanent.customer.service;
+
+import com.bkanent.common.authz.HandoffFinalizeCaseEvidence;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.KeyPairGenerator;
+import java.time.Clock;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+
+/** 仅启动隔离桥的 Customer Reader；真实库用户只能 SELECT，文件只含短期签名摘要。 */
+final class PackagedCustomerHandoffInquiryCase {
+    public static void main(String[] args) throws Exception {
+        var bridge=Path.of(args[0]);
+        var db=new DriverManagerDataSource(args[1],"bk_sale_customer_reader",System.getenv("BK_CASE_CUSTOMER_READ_PW"));
+        var jdbc=new JdbcTemplate(db);
+        var source=new CustomerHandoffInquiryCase(jdbc);
+        if ("blocked".equals(args[2])) {
+            var facts=new CustomerInquiryHandoffFacts(jdbc);
+            if (!facts.inspect(new CustomerInquiryHandoffFacts.StoreScope(100,101,501,1,41)).blocked())
+                throw new AssertionError("历史未证咨询不能形成空或部分签发");
+            System.out.println("HANDOFF_CUSTOMER_UNPROVEN_ORIGIN_FAILS_CLOSED_OK");
+            return;
+        }
+        var json=new ObjectMapper();
+        var keys=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        write(bridge.resolve("customer-case-public"),ServiceIdentityCrypto.encodePublicKey(keys.getPublic()));
+        var market=ServiceIdentityCrypto.decodePublicKey(read(bridge.resolve("marketing-case-public"),200));
+        var auth=ServiceIdentityCrypto.decodePublicKey(read(bridge.resolve("case-auth-public"),120));
+        var department=json.readValue(read(bridge.resolve("marketing-case-proof.json"),15),HandoffFinalizeCaseEvidence.DepartmentProof.class);
+        var permit=json.readValue(read(bridge.resolve("case-read-permit.json"),5),HandoffFinalizeCaseEvidence.ReadPermit.class);
+        var count=new AtomicInteger();
+        var proof=source.inspectDeparted(department,permit,"fixture-marketing-case",market,"scope",auth,"fixture-customer-case",
+                keys.getPrivate(),challenge -> {
+                    try {
+                        int n=count.incrementAndGet();
+                        write(bridge.resolve("read-challenge-"+n),challenge.toString());
+                        return new CustomerHandoffInquiryCase.Live(
+                                json.readValue(read(bridge.resolve("read-marketing-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class),
+                                json.readValue(read(bridge.resolve("read-auth-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class));
+                    } catch (Exception e) { throw new IllegalStateException("隔离同案实时签名失败",e); }
+                },Clock.systemUTC());
+        if (count.get()!=2) throw new AssertionError("读前和读后分别要求活票");
+        var wire=json.writeValueAsString(proof);
+        var fields=new HashSet<String>();
+        json.readTree(wire).fieldNames().forEachRemaining(fields::add);
+        if (!fields.equals(Set.of("permitHash","inquiryDigest","keyId","signature"))
+                || !proof.inquiryDigest().matches("[a-f0-9]{64}")) throw new AssertionError("摘要不可携个案明细");
+        write(bridge.resolve("customer-case-proof.json"),wire);
+        System.out.println("HANDOFF_CUSTOMER_REAL_COLD_OPEN_INQUIRY_CASE_PROOF_OK");
+    }
+
+    private static void write(Path file,String value) throws Exception {
+        var tmp=Files.createTempFile(file.getParent(),"inquiry-proof-",".tmp");
+        Files.writeString(tmp,value);
+        Files.move(tmp,file,StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static String read(Path file,int seconds) throws Exception {
+        long end=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(seconds);
+        while (!Files.isRegularFile(file) && System.nanoTime()<end) Thread.sleep(20);
+        if (!Files.isRegularFile(file)) throw new AssertionError("真实同案桥接未取得："+file.getFileName());
+        return Files.readString(file);
+    }
+}

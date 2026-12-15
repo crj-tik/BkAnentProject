@@ -20,6 +20,7 @@ final class CustomerInquiryHandoffFacts {
         var rows=jdbc.query("""
                 SELECT i.id,i.listing_id,i.checked_listing_version,i.status,i.broker_id,o.company_id,
                        o.attributed_store_org_id,o.attributed_store_business_id,o.business_date,o.command_digest,
+                       o.attributed_mapping_version,
                        r.request_hash,o.command_id,r.request_id AS receipt_command,
                        CASE WHEN i.owner_user_id=o.actor_user_id AND i.broker_id=o.broker_id
                               AND i.listing_id=o.listing_id AND i.checked_listing_version=o.listing_version
@@ -37,13 +38,13 @@ final class CustomerInquiryHandoffFacts {
                 """,(r,n)->new Candidate(r.getLong("company_id"),r.getLong("attributed_store_org_id"),r.getLong("attributed_store_business_id"),
                 r.getLong("broker_id"),r.getBoolean("exact") && Objects.equals(r.getString("command_id"),r.getString("receipt_command")),r.getString("command_digest"),r.getBytes("request_hash"),
                 new Item(r.getLong("id"),r.getLong("listing_id"),r.getString("checked_listing_version"),r.getString("status"),
-                        r.getObject("business_date",LocalDate.class))),scope.actor(),scope.broker());
+                        r.getObject("business_date",LocalDate.class),r.getLong("attributed_mapping_version"),r.getString("command_digest"))),scope.actor(),scope.broker());
         if (rows.size()>LIMIT) return blocked();
         var matches=new ArrayList<Item>();
         var seen=new java.util.HashSet<Long>();
         for (var row:rows) {
             if (!List.of("OPEN","FOLLOWING").contains(row.item().phase()) || !row.exact() || row.digest()==null || row.hash()==null || row.hash().length!=32
-                    || !row.digest().equals(HexFormat.of().formatHex(row.hash())) || row.item().businessDate()==null
+                    || !row.digest().equals(HexFormat.of().formatHex(row.hash())) || row.item().businessDate()==null || row.item().mappingRevision()<=0
                     || row.company()<=0 || row.org()<=0 || row.store()<=0 || !seen.add(row.item().inquiryId())) return blocked();
             if (row.company()!=scope.company()) continue;
             if ((row.org()==scope.storeOrg())!=(row.store()==scope.storeBusiness())) return blocked();
@@ -61,6 +62,6 @@ final class CustomerInquiryHandoffFacts {
     }
 
     record Snapshot(boolean blocked,List<Item> items) { }
-    record Item(long inquiryId,long listingId,String lastVerifiedListingVersion,String phase,LocalDate businessDate) { }
+    record Item(long inquiryId,long listingId,String lastVerifiedListingVersion,String phase,LocalDate businessDate,long mappingRevision,String originDigest) { }
     private record Candidate(long company,long org,long store,long broker,boolean exact,String digest,byte[] hash,Item item) { }
 }

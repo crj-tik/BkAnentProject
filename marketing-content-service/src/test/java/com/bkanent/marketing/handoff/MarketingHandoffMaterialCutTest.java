@@ -2770,7 +2770,9 @@ class MarketingHandoffMaterialCutTest {
                     com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
             for (int i=1;i<=2;i++) {
                 var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),50));
-                var actual=source.recheckDepartedListingRead(1,exact,proof,permit,challenge,"scope",auth);
+                var actual="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_CASE"))
+                        ? source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth)
+                        : source.recheckDepartedListingRead(1,exact,proof,permit,challenge,"scope",auth);
                 writeFinalize(bridge.resolve("read-marketing-"+i+".json"),json.writeValueAsString(actual));
             }
 
