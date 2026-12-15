@@ -59,6 +59,10 @@ class AuthorizationRepositoryTest {
                 + "boundary_kind VARCHAR(8) NOT NULL, boundary_at TIMESTAMP NOT NULL, processed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
                 + "PRIMARY KEY(membership_id,boundary_kind,boundary_at))");
         jdbc.execute("CREATE TABLE auth_authorization_policy (policy_id INT PRIMARY KEY, role_only_mode INT NOT NULL DEFAULT 0, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+        var brokerHistory = Files.readString(Path.of("../sql/migrations/20261216_auth_broker_identity_history.sql"));
+        jdbc.execute(brokerHistory.replace(" CHARACTER SET ascii COLLATE ascii_bin", "")
+                .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci", "")
+                .replace("UNIQUE KEY uk_auth_broker_history_subject_revision", "CONSTRAINT uk_auth_broker_history_subject_revision UNIQUE"));
         jdbc.update("INSERT INTO auth_authorization_policy(policy_id,role_only_mode) VALUES (1,0)");
         jdbc.update("INSERT INTO auth_authorization_writer_lock VALUES (1)");
         repository = new AuthorizationRepository(jdbc, new DataSourceTransactionManager(dataSource));

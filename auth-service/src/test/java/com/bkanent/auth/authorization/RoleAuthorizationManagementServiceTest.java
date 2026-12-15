@@ -256,6 +256,28 @@ class RoleAuthorizationManagementServiceTest {
     }
 
     @Test
+    void brokerHistoryNeverBackfillsLegacyAndRollsBackTheWholeChange() {
+        fixture.jdbc.update("INSERT INTO auth_user_business_identity VALUES (1,'BROKER',8111)");
+        assertEquals(0, fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_broker_identity_history", Integer.class));
+        var replaced = service.setBrokerIdentity(admin, 1, 8112L);
+        assertEquals("REPLACE",fixture.jdbc.queryForObject(
+                "SELECT action_code FROM auth_broker_identity_history WHERE event_id=?", String.class,replaced.eventId()));
+        assertNull(fixture.jdbc.queryForObject("SELECT subject_company_id FROM auth_broker_identity_history", Long.class));
+        assertEquals(8111L,fixture.jdbc.queryForObject("SELECT broker_before FROM auth_broker_identity_history", Long.class));
+        assertNull(service.setBrokerIdentity(admin, 1, 8112L).eventId());
+        fixture.jdbc.execute("ALTER TABLE auth_broker_identity_history ADD CONSTRAINT test_history_failure CHECK (broker_after<>8113)");
+        assertThrows(org.springframework.dao.DataAccessException.class, () -> service.setBrokerIdentity(admin,1,8113L));
+        assertEquals(8112L,fixture.repository.snapshot(1,now).orElseThrow().businessIdentities().get("BROKER"));
+        assertEquals(2L,fixture.repository.currentVersion(1).orElseThrow().permissionRevision());
+        assertEquals(1,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_outbox", Integer.class));
+        assertEquals(2,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_audit", Integer.class));
+        var revoked = service.setBrokerIdentity(admin,1,null);
+        assertEquals("REVOKE",fixture.jdbc.queryForObject(
+                "SELECT action_code FROM auth_broker_identity_history WHERE event_id=?",String.class,revoked.eventId()));
+        assertNull(fixture.repository.snapshot(1,now).orElseThrow().businessIdentities().get("BROKER"));
+    }
+
+    @Test
     void storeIdentitySupportsSharedStoreAndRevocationWithVersionedAudit() {
         var first = service.setStoreIdentity(admin, 1, 23L);
         var second = service.setStoreIdentity(admin, 2, 23L);

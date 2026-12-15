@@ -285,6 +285,10 @@ public class RoleAuthorizationManagementService {
                     """, Integer.class, brokerId, userId) != 0) {
                 throw error(HttpStatus.CONFLICT, "Broker identity is already assigned");
             }
+            Instant effectiveAt = clock.instant();
+            // 快照先处理到期的目录边界；由同一个快照冻结真正紧邻改号之前的权限修订及目标用户公司。
+            var previous = repository.snapshot(userId, effectiveAt).orElseThrow();
+            Long company = previous.businessIdentities().get(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY);
             var result = repository.mutateUsers(List.of(userId), "BUSINESS_IDENTITY_CHANGED", false, jdbc -> {
                 jdbc.update("DELETE FROM auth_user_business_identity WHERE user_id=? AND identity_type='BROKER'", userId);
                 if (brokerId != null) jdbc.update("""
@@ -294,6 +298,16 @@ public class RoleAuthorizationManagementService {
             });
             if (oldBrokerId != null) auditIdentity(actor, userId, oldBrokerId, "BROKER_IDENTITY_REMOVED", result.eventId());
             if (brokerId != null) auditIdentity(actor, userId, brokerId, "BROKER_IDENTITY_ASSIGNED", result.eventId());
+            // 同一次管理事务保存原变更和权限版本，未知的旧任职起点不补；来源写失败则整笔回滚。
+            repository.jdbc().update("""
+                    INSERT INTO auth_broker_identity_history
+                        (event_id,subject_user_id,subject_company_id,operator_user_id,operator_revision,action_code,
+                         broker_before,broker_after,revision_before,revision_after,effective_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                    """, result.eventId(), userId, company, actor.userId(), actor.permissionRevision(),
+                    oldBrokerId == null ? "ASSIGN" : brokerId == null ? "REVOKE" : "REPLACE",
+                    oldBrokerId, brokerId, previous.permissionRevision(), result.versions().get(0).permissionRevision(),
+                    timestamp(effectiveAt));
             return new BusinessIdentityChange(userId, brokerId, result.eventId(), result.versions());
         });
     }
