@@ -1,6 +1,15 @@
 package com.bkanent.customer.service;
 
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.util.HexFormat;
 import java.time.LocalDateTime;
 import java.util.Objects;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -35,6 +44,10 @@ public final class CustomerInquiryVerificationStore {
     }
 
     public boolean apply(Claim claim, Change change) {
+        return apply(claim, change, null);
+    }
+
+    public boolean apply(Claim claim, Change change, Observation observation) {
         return Boolean.TRUE.equals(writes.execute(ignored -> {
             var current = lock(claim.inquiryId());
             // 不同代次、业务状态、归属、咨询或核验版任意漂移，迟到回包不可写入。
@@ -42,13 +55,67 @@ public final class CustomerInquiryVerificationStore {
             authorize(current);
             if (Objects.equals(current.validation(),change.validation()) && Objects.equals(current.version(),change.version())
                     && Objects.equals(current.checkedAt(),change.checkedAt())) return false;
-            return jdbc.update("""
+            boolean updated = jdbc.update("""
                     UPDATE customer_listing_inquiry
                     SET validation_state=?, checked_listing_version=?, checked_at=?
                     WHERE id=? AND verification_generation=? AND status<>'CLOSED' AND deleted=0
                     """, change.validation(), change.version(), change.checkedAt(), current.inquiryId(), current.generation()) == 1;
+            if (updated && observation != null) recordOwnPostCreate(current, change, observation);
+            return updated;
         }));
     }
+
+    private void recordOwnPostCreate(Claim row, Change change, Observation observation) {
+        // 只认创建后的原签动作降级；观察到的新版不是新确认。
+        if (!AuthzRequestScope.present() || !"CONFIRMED".equals(row.validation())
+                || !"NEEDS_RECHECK".equals(change.validation()) || row.version()==null || row.checkedAt()==null
+                || !row.version().equals(change.version()) || !row.checkedAt().equals(change.checkedAt())
+                || row.version().equals(observation.version())
+                || observation.requestId()==null || observation.requestId().isBlank()) return;
+        var auth = AuthzRequestScope.requireCurrent();
+        Long actor=AuthzRequestScope.actorId(), broker=AuthzRequestScope.businessIdentity("BROKER"),
+                company=AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+        if (company==null || company<=0 || broker==null || broker<=0 || !actor.equals(row.owner())
+                || !broker.equals(row.broker()) || !AuthzRequestScope.hasOperation("customer.inquiry.write.own")) return;
+        final com.bkanent.common.authz.RequestBinding binding;
+        try {
+            binding=AuthzRequestScope.requireOriginalIngress().binding();
+        } catch (AuthzException unsigned) {
+            if (unsigned.code()!=AuthzErrorCode.PERMISSION_DENIED) throw unsigned;
+            return;
+        }
+        if (!"gateway".equals(binding.callerService()) || !"customer-service".equals(binding.audience())
+                || !"POST".equals(binding.method()) || !binding.query().isEmpty()
+                || !("/customers/" + row.customerId() + "/inquiries").equals(binding.targetPath())) return;
+        // 原创建回执不可变；此处只读匹配并继续持有咨询行锁，避免锁顺序反转。
+        boolean original = jdbc.query("""
+                SELECT request_id FROM customer_inquiry_command_receipt
+                WHERE actor_user_id=? AND inquiry_id=? AND request_id=?
+                  AND operation='customer.inquiry.create' AND status='COMPLETED'
+                """, r -> r.next() && observation.createKey().equals(r.getString(1)),
+                actor,row.inquiryId(),observation.createKey());
+        if (!original) return;
+        jdbc.update("""
+                INSERT INTO customer_inquiry_verification_origin(inquiry_id,generation,company_id,actor_user_id,
+                    responsible_broker_id,listing_id,business_status,previous_version,previous_checked_at,observed_version,
+                    verification_request_sha256,verification_result_sha256,ingress_body_sha256,signed_scope_sha256,occurred_ms)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,row.inquiryId(),row.generation(),company,actor,broker,row.listingId(),row.status(),row.version(),
+                row.checkedAt(),observation.version(),digest(observation.requestId()),
+                digest(observation.requestId()+"\n"+row.listingId()+"\nACCESSIBLE\n"+observation.listingStatus()+"\n"+observation.version()),
+                binding.bodyHash(),AuthzCanonicalHash.signedResponseHash(auth),Instant.now().toEpochMilli());
+        AuthzRequestScope.requireOperation("customer.inquiry.write.own");
+    }
+
+    private static String digest(String text) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("咨询核验摘要不可用", unavailable);
+        }
+    }
+
+    public record Observation(String createKey,String requestId,String listingStatus,String version) { }
 
     private static void authorize(Claim row) {
         if (AuthzRequestScope.present()) {

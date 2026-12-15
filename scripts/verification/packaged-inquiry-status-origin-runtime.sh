@@ -61,6 +61,38 @@ ORDER BY o.inquiry_id,o.occurred_ms"
     if [[ "${BK_INQUIRY_VERIFICATION_CAS_PROBE:-0}" == 1 ]]; then
         inquiry_verification_race warm
     fi
+    local recheck_expected=
+    inquiry_recheck_snapshot() {
+        sale_mysql_root bk_customer -e "
+SELECT CONCAT_WS(':',o.inquiry_id,o.generation,o.company_id,o.actor_user_id,o.responsible_broker_id,
+ o.listing_id,o.business_status,o.previous_version,o.observed_version,o.verification_request_sha256,
+ o.verification_result_sha256,o.ingress_body_sha256,o.signed_scope_sha256,o.occurred_ms)
+FROM customer_inquiry_verification_origin o
+JOIN customer_listing_inquiry i ON i.id=o.inquiry_id AND i.verification_generation=o.generation
+ AND i.validation_state='NEEDS_RECHECK' AND i.checked_at=o.previous_checked_at
+ AND BINARY i.checked_listing_version=BINARY o.previous_version
+JOIN customer_inquiry_command_receipt r ON r.inquiry_id=i.id AND r.request_id='inquiry-verification-native-drift';"
+    }
+    if [[ "${BK_INQUIRY_VERIFICATION_ORIGIN_PROBE:-0}" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_verification_origin')" == 0 ]]
+        # 只在隔离库定位首次核验与 afterCommit 二次核验之间的改版时点。两次实际 Listing RPC 都验签、读真行。
+        sale_mysql_root bk_customer <<'SQL'
+DELIMITER //
+CREATE TRIGGER fixture_inquiry_verification_drift AFTER INSERT ON customer_inquiry_command_receipt FOR EACH ROW
+BEGIN
+    IF NEW.request_id='inquiry-verification-native-drift' THEN
+        UPDATE bk_listing.listing_info l JOIN customer_listing_inquiry i ON l.id=i.listing_id
+           SET l.version=l.version+1 WHERE i.id=NEW.inquiry_id AND l.version=1;
+    END IF;
+END//
+DELIMITER ;
+SQL
+        inquiry_status_stage verification
+        sale_mysql_root bk_customer -e 'DROP TRIGGER fixture_inquiry_verification_drift'
+        recheck_expected="$(inquiry_recheck_snapshot)"
+        [[ "$recheck_expected" =~ ^[0-9]+:1:50:103:401:[0-9]+:OPEN:1:2:[0-9a-f]{64}:[0-9a-f]{64}:[0-9a-f]{64}:[0-9a-f]{64}:[0-9]+$ ]]
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_verification_origin')" == 1 ]]
+    fi
     stop_packaged_apps
     restart_sale_mysql
     for service in auth customer listing gateway; do
@@ -72,6 +104,11 @@ ORDER BY o.inquiry_id,o.occurred_ms"
         inquiry_verification_race cold
     fi
     [[ "$(inquiry_status_snapshot)" == "$expected" ]]
+    if [[ "${BK_INQUIRY_VERIFICATION_ORIGIN_PROBE:-0}" == 1 ]]; then
+        [[ "$(inquiry_recheck_snapshot)" == "$recheck_expected" ]]
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_verification_origin')" == 1 ]]
+        echo CUSTOMER_INQUIRY_VERIFICATION_ORIGIN_2640_NATIVE_COLD_OK | tee -a "$logs/result.log"
+    fi
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_status_origin')" == 3 ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_actual_viewing_trip')" == 0 ]]
     [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 0 ]]

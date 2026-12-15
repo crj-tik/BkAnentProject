@@ -35,7 +35,15 @@ else:
     lid = fact["listing"]
     positive = "/customers/inquiries/"+str(fact["positive"])+"/status"
     rollback = "/customers/inquiries/"+str(fact["rollback"])+"/status"
-    if phase == "warm":
+    if phase == "verification":
+        payload={"listingId":int(lid),"requestId":"inquiry-verification-native-drift","inquiryChannel":"OTHER"}
+        first=call("/customers/70003/inquiries",payload,a)
+        assert first["validationState"] == "CONFIRMED" and first["checkedListingVersion"] == "1"
+        replay=call("/customers/70003/inquiries",payload,a)
+        assert replay["id"] == first["id"] and replay["validationState"] == "NEEDS_RECHECK"
+        assert replay["checkedListingVersion"] == "1"
+        call("/customers/70003/inquiries",payload,b,expected=403)
+    elif phase == "warm":
         call(positive,{"status":"FOLLOWING"},b,method="PUT",expected=403)
         f = call(positive,{"status":"FOLLOWING"},a,method="PUT")
         assert f["status"] == "FOLLOWING" and f["checkedListingVersion"] == "1"

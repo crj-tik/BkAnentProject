@@ -168,7 +168,10 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         log.info("登记买方房源咨询成功，customerId={}，inquiryId={}，listingId={}",
                 customerId, entity.getId(), request.listingId());
         CustomerInquiryResponse response = toResponse(entity);
-        registerRecheckAfterCreate(entity.getId());
+        // 管理代录不能伪装成实际客户经办人的核验事件。
+        String ownCreateKey = Long.valueOf(actorId).equals(customer.getOwnerUserId())
+                && Long.valueOf(brokerId).equals(customer.getBrokerId()) ? request.requestId() : null;
+        registerRecheckAfterCreate(entity.getId(), ownCreateKey);
         return response;
     }
 
@@ -264,19 +267,19 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
 
     @Override
     public void recheckAfterCreate(Long inquiryId) {
-        if (inquiryId != null && inquiryId > 0) recheck(inquiryId, true);
+        if (inquiryId != null && inquiryId > 0) recheck(inquiryId, true, null);
     }
 
     @Override
     public int recheckInquiries() {
         int updated = 0;
         for (var item : inquiryDomainService.listByValidationState(InquiryValidationStateEnum.NEEDS_RECHECK.name())) {
-            if (recheck(item.getId(), false)) updated++;
+            if (recheck(item.getId(), false, null)) updated++;
         }
         return updated;
     }
 
-    private boolean recheck(long inquiryId, boolean afterCreate) {
+    private boolean recheck(long inquiryId, boolean afterCreate, String createKey) {
         String confirmed = InquiryValidationStateEnum.CONFIRMED.name();
         String pending = InquiryValidationStateEnum.NEEDS_RECHECK.name();
         var claim = verificationStore.claim(inquiryId, afterCreate ? confirmed : pending);
@@ -302,22 +305,27 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
                 : new com.bkanent.customer.service.CustomerInquiryVerificationStore.Change(
                     !accessible ? InquiryValidationStateEnum.REJECTED.name() : sameVersion ? confirmed : pending,
                     !accessible || sameVersion ? claim.version() : current.listingVersion(), LocalDateTime.now());
+        if (afterCreate && accessible && createKey != null) {
+            return verificationStore.apply(claim, change,
+                    new com.bkanent.customer.service.CustomerInquiryVerificationStore.Observation(
+                            createKey,current.requestId(),current.status(),current.listingVersion()));
+        }
         return verificationStore.apply(claim, change);
     }
 
     /**
      * 创建事务提交后触发复查；无事务同步时（如单测）直接执行，失败不影响已创建记录。
      */
-    private void registerRecheckAfterCreate(Long inquiryId) {
+    private void registerRecheckAfterCreate(Long inquiryId, String createKey) {
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
-            recheckAfterCreate(inquiryId);
+            recheck(inquiryId, true, createKey);
             return;
         }
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
                 try {
-                    recheckAfterCreate(inquiryId);
+                    recheck(inquiryId, true, createKey);
                 } catch (RuntimeException failure) {
                     log.warn("咨询提交后复查失败，保留当前验证状态 inquiryId={}", inquiryId, failure);
                 }
