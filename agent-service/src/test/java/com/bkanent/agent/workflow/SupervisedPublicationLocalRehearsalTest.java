@@ -113,6 +113,8 @@ class SupervisedPublicationLocalRehearsalTest {
                     Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_FIXTURE"))));
             if ("1".equals(System.getenv("BK_TEST_MANUAL_PUBLISH_ORIGIN"))) {
                 Files.createFile(processes.directory.resolve("native-click-wait-login"));
+                if ("1".equals(System.getenv("BK_TEST_MARKETING_PUBLISH_UNKNOWN")))
+                    Files.createFile(processes.directory.resolve("native-click-unknown"));
             }
             String proofPath=System.getenv("BK_PREPARE_ENUM_PROOF_FILE");
             if (proofPath!=null) Files.writeString(processes.directory.resolve("prepare-enum-proof-path"),proofPath);
@@ -201,6 +203,20 @@ class SupervisedPublicationLocalRehearsalTest {
                     assertThat(next.path("status").textValue()).isEqualTo("WAITING_LOGIN");
                     assertThat(rehearsal.command(RUN,"native-click-original",click)).isEqualTo(next);
                     System.out.println("SIGNED_NATIVE_EXPLICIT_CLICK_WAIT_LOGIN_NO_SEND_OK");
+                    if (Files.exists(work.resolve("native-click-unknown"))) {
+                        assertThat(rehearsal.evidence().path("sends").intValue()).isZero();
+                        Files.createFile(rehearsal.provider.resolve("channel-ready"));
+                        var current=rehearsal.command(RUN,"native-check-login",rehearsal.decision("CHECK_LOGIN",next));
+                        assertThat(current.path("status").textValue()).isEqualTo("WAITING_CONFIRMATION");
+                        Files.createFile(rehearsal.provider.resolve("channel-timeout"));
+                        var fresh=rehearsal.decision("PUBLISH",current);
+                        var unknown=rehearsal.command(RUN,"native-click-unknown",fresh);
+                        assertThat(unknown.path("status").textValue()).isEqualTo("OUTCOME_UNKNOWN");
+                        assertThat(rehearsal.command(RUN,"native-click-unknown",fresh)).isEqualTo(unknown);
+                        assertThat(rehearsal.evidence().path("sends").intValue()).isEqualTo(1);
+                        assertThat(unknown.at("/receipt/externalPublishId").isMissingNode()).isTrue();
+                        System.out.println("SIGNED_NATIVE_EXPLICIT_CLICK_TIMEOUT_NOT_REDELIVERED_OK");
+                    }
                 }
                 System.out.println("SIGNED_NATIVE_PREPARE_WAITING_ORIGINAL_OK");
                 return;

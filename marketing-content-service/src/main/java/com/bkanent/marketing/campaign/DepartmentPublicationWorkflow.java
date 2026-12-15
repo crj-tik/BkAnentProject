@@ -198,7 +198,12 @@ public class DepartmentPublicationWorkflow {
             }
         }
         reauthorize.run();
+        boolean captureClick=!initial && !resend && signedCompany!=null && signedCompany>0
+                && "WAITING_CONFIRM".equals(task.stage()) && "PUBLISH".equals(request.at("/payload/decision").textValue());
         if (next.dispatch() != null) {
+            // 原 claim 已在本事务取得。保存失败必须连同 claim 和原计划回滚，不能先调发送端。
+            if (captureClick) recordClickOrigin(key,signedCompany,department,actor,hash,request,task,
+                    delivery.find(key).orElseThrow(DepartmentPublicationWorkflow::invalid));
             saveStage(taskId, next, task.waitResult());
             return new Admission(null, next.dispatch());
         }
@@ -209,11 +214,32 @@ public class DepartmentPublicationWorkflow {
         }
         saveStage(taskId, next, "DONE".equals(next.stage()) ? null : result);
         saveReceipt(key, hash, result);
+        // 待登入同样是本次确切 PUBLISH 的原业务回执，但没有投递尝试。
+        if (captureClick && "WAITING_LOGIN".equals(next.stage())) {
+            recordClickOrigin(key,signedCompany,department,actor,hash,request,task,null);
+        }
         if (initial && !resend && signedCompany != null && signedCompany > 0) {
             // 只记录本次通过签名准入的新 PREPARE；旧回放已返回，不补历史。与原计划、回执同事务。
             recordPrepareOrigin(taskId, message, signedCompany, department, actor, hash, request, result);
         }
         return new Admission(result, null);
+    }
+
+    private void recordClickOrigin(DepartmentPublicationDeliveryLedger.Key key,long company,long department,long actor,
+            String hash,JsonNode request,Task prior,DepartmentPublicationDeliveryLedger.Attempt attempt) {
+        var plan=prior.plan().at("/view/ref");
+        var draft=prior.plan().at("/view/approvedDraft/draft/ref");
+        jdbc.update("""
+                INSERT INTO marketing_publication_click_origin(task_id,message_id,company_id,department_id,actor_user_id,
+                    operation,command_hash,wait_message_id,content_id,content_revision,content_hash,plan_id,plan_version,
+                    snapshot_hash,admission_kind,attempt_id,attempt_receipt_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,key.taskId(),key.messageId(),company,department,actor,CampaignAuthorizationService.PLAN_CONFIRM,
+                hash,request.path("inReplyTo").textValue(),draft.path("contentId").textValue(),
+                draft.path("revision").longValue(),draft.path("contentHash").textValue(),plan.path("planId").textValue(),
+                plan.path("planVersion").longValue(),plan.path("snapshotHash").textValue(),
+                attempt==null?"WAIT_LOGIN":"ATTEMPT_CLAIM",attempt==null?null:attempt.attemptId(),
+                attempt==null?null:attempt.receiptId());
     }
 
     private void recordPrepareOrigin(String taskId, String message, long company, long department, long actor,

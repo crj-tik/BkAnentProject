@@ -61,13 +61,52 @@ class DepartmentPublicationWorkflowTest {
         var migration = java.nio.file.Path.of("sql/migrations/20261215_marketing_publication_prepare_origin.sql");
         if (!java.nio.file.Files.isRegularFile(migration)) migration = java.nio.file.Path.of("..").resolve(migration);
         new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
-                new org.springframework.core.io.FileSystemResource(migration)).execute(database);
+                new org.springframework.core.io.FileSystemResource(migration),
+                new org.springframework.core.io.FileSystemResource(migration.resolveSibling("20261215_marketing_publication_click_origin.sql")))
+                .execute(database);
         transactions = new DataSourceTransactionManager(database);
         workflow = workflow(beans.getBeanProvider(VerifiedPublicationPort.class));
     }
 
     @AfterEach
     void cleanup() { if (database != null) database.shutdown(); }
+
+    @Test
+    void explicitClickWaitsForLoginWithNoAttemptAndReplayKeepsSameOrigin() {
+        configureApprovedContent();
+        when(channelPort.login(channel)).thenReturn(VerifiedPublicationPort.LoginState.SIGNED_OUT);
+        givenQr(30);
+        var confirm=prepare();
+        var request=decision("direct-publish",confirm,"PUBLISH");
+        var result=workflow.apply(request,42L,8L,"run","session",11L,()->{ });
+        assertThat(result.at("/payload/humanAction").textValue()).isEqualTo("marketing.restore-channel-login");
+        assertThat(workflow.apply(request,42L,8L,"run","session",11L,()->{ })).isEqualTo(result);
+        assertThat(jdbc.queryForMap("""
+                SELECT o.admission_kind,o.company_id,o.wait_message_id,o.attempt_id,o.attempt_receipt_id
+                  FROM marketing_publication_click_origin o
+                  JOIN marketing_publication_workflow_receipt r
+                    ON r.task_id=o.task_id AND r.message_id=o.message_id AND r.command_hash=o.command_hash
+                """)).containsEntry("ADMISSION_KIND","WAIT_LOGIN").containsEntry("COMPANY_ID",11L)
+                .containsEntry("WAIT_MESSAGE_ID",confirm.path("messageId").textValue())
+                .containsEntry("ATTEMPT_ID",null).containsEntry("ATTEMPT_RECEIPT_ID",null);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Integer.class)).isZero();
+    }
+
+    @Test
+    void clickOriginFailureRollsBackClaimBeforeQueueAdapterCanRun() throws Exception {
+        applyMqMigration();
+        var producer=mock(VerifiedPublicationPort.Queue.class);
+        configureApprovedContent(producer);
+        configureQueue(producer);
+        var confirm=prepare();
+        var click=decision("rollback-click",confirm,"PUBLISH");
+        jdbc.execute("ALTER TABLE marketing_publication_click_origin ADD CHECK(company_id<>11)");
+        assertThatThrownBy(()->workflow.apply(click,42L,8L,"run","session",11L,()->{ }))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT stage FROM marketing_publication_workflow",String.class)).isEqualTo("WAITING_CONFIRM");
+        verify(producer,never()).enqueue(any(),any(),any());
+    }
 
     @Test
     void prepareOriginJoinsActualReceiptWithoutBackfillingLegacyOrChangingOriginalPlan() {
@@ -556,7 +595,16 @@ class DepartmentPublicationWorkflowTest {
         var plan = prepare();
         prepare("same-target-pending");
         var command = decision("queue-no-ack", plan, "PUBLISH");
-        var failed = send(command);
+        var failed = workflow.apply(command,42L,8L,"run","session",11L,()->{ });
+        assertThat(jdbc.queryForMap("""
+                SELECT o.admission_kind,o.company_id,o.attempt_id,o.attempt_receipt_id
+                  FROM marketing_publication_click_origin o
+                  JOIN marketing_publication_delivery_attempt a ON a.attempt_id=o.attempt_id
+                     AND a.receipt_id=o.attempt_receipt_id AND a.task_id=o.task_id AND a.message_id=o.message_id
+                  JOIN marketing_publication_workflow_receipt r
+                     ON r.task_id=o.task_id AND r.message_id=o.message_id AND r.command_hash=o.command_hash
+                """)).containsEntry("ADMISSION_KIND","ATTEMPT_CLAIM").containsEntry("COMPANY_ID",11L)
+                .containsEntry("ATTEMPT_ID",failed.at("/payload/diagnosticId").textValue());
         assertThat(failed.path("status").asText()).isEqualTo("FAILED");
         assertThat(failed.at("/payload/code").asText()).isEqualTo("PUBLICATION_QUEUE_OUTCOME_UNKNOWN");
         assertThat(send(command)).isEqualTo(failed);

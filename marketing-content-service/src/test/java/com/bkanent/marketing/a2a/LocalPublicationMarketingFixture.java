@@ -92,6 +92,7 @@ public class LocalPublicationMarketingFixture {
                 new FileSystemResource(migrations.resolve("20261204_marketing_publication_workflow.sql")),
                 new FileSystemResource(migrations.resolve("20261215_marketing_publication_prepare_origin.sql")),
                 new FileSystemResource(migrations.resolve("20261204_marketing_publication_delivery.sql")),
+                new FileSystemResource(migrations.resolve("20261215_marketing_publication_click_origin.sql")),
                 new FileSystemResource(migrations.resolve("20261204_marketing_publication_review.sql")),
                 new FileSystemResource(migrations.resolve("20261205_marketing_publication_verification.sql")),
                 new FileSystemResource(migrations.resolve("20261205_marketing_publication_image_update.sql")),
