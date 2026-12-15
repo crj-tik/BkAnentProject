@@ -1152,8 +1152,9 @@ class WorkStoreMembershipHistoryTest {
         boolean selected="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ITEM"));
         java.util.UUID challenge=null;
         HandoffFinalizeCaseEvidence.LiveCheck mark=null;
+        boolean enumerate="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_OPEN_ENUM"));
         boolean acknowledged="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_RECEIPT"));
-        for (int i=1;i<=(acknowledged?11:selected?4:2);i++) {
+        for (int i=1;i<=(enumerate?7:acknowledged?11:selected?4:2);i++) {
             challenge=java.util.UUID.fromString(Files.readString(waitCaseFile(bridge.resolve("read-challenge-"+i),4)));
             mark=json.readValue(waitCaseFile(bridge.resolve("read-marketing-"+i+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
             clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
@@ -1161,7 +1162,14 @@ class WorkStoreMembershipHistoryTest {
                     "scope",ticket.getPublic(),ticket.getPrivate());
             writeCaseProof(bridge.resolve("read-auth-"+i+".json"),json.writeValueAsString(actual));
         }
-        if (selected) {
+        if (enumerate) {
+            var request=json.readValue(waitCaseFile(bridge.resolve("customer-open-request-3.json"),4).toFile(),
+                    HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest.class);
+            var proof=json.readValue(waitCaseFile(bridge.resolve("customer-open-proof-3.json"),4).toFile(),
+                    HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof.class);
+            assertTrue(HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryProof(department,permit,request,proof,
+                    "scope",ticket.getPublic(),"fixture-marketing-case",marketing,"fixture-customer-case",customer,clock.instant()).items().isEmpty());
+        } else if (selected) {
             var selection=json.readValue(waitCaseFile(bridge.resolve("customer-selected-request.json"),4).toFile(),
                     HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest.class);
             var picked=json.readValue(waitCaseFile(bridge.resolve("customer-case-proof.json"),4).toFile(),

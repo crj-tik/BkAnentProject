@@ -356,6 +356,67 @@ public final class HandoffFinalizeCaseEvidence {
     }
 
     /** 窄单项查询，要求 Marketing 以本案客户只读票签入已知的原记录与确切版本。 */
+    private static final String CUSTOMER_OPEN_ENUM_READ="bkanent:marketing:handoff-customer-open-inquiries-bounded-read:v1";
+    private static final String CUSTOMER_OPEN_ENUM_PROOF="bkanent:customer:handoff-customer-open-inquiries-bounded-proof:v1";
+
+    public record CustomerOpenInquiryRequest(String permitHash,UUID nonce,String keyId,String signature) {
+        private String body() { return permitHash+"\n"+nonce+"\n"+keyId; }
+    }
+
+    public record CustomerOpenInquiryProof(String requestHash,java.util.List<ListingDraftItemsEvidence.Item> items,
+                                           String keyId,String signature) {
+        public CustomerOpenInquiryProof { items=java.util.List.copyOf(items); }
+        private String body() {
+            var out=new StringBuilder(requestHash+"\n"+keyId+"\n"+items.size());
+            items.forEach(item->out.append('\n').append(item.opaqueRef()).append('\n').append(item.versionDigest()));
+            return out.toString();
+        }
+    }
+
+    public static CustomerOpenInquiryRequest issueCustomerOpenInquiryRequest(ReadPermit permit,String keyId,PrivateKey key) {
+        var unsigned=new CustomerOpenInquiryRequest(permitHash(permit),UUID.randomUUID(),keyId,null);
+        return new CustomerOpenInquiryRequest(unsigned.permitHash(),unsigned.nonce(),keyId,
+                sign(CUSTOMER_OPEN_ENUM_READ,unsigned.body(),key));
+    }
+
+    public static void verifyCustomerOpenInquiryRequest(ReadPermit permit,CustomerOpenInquiryRequest req,String keyId,PublicKey key) {
+        if (req==null || req.nonce()==null || keyId==null || !keyId.equals(req.keyId()) || !permitHash(permit).equals(req.permitHash())
+                || !verify(CUSTOMER_OPEN_ENUM_READ,req.body(),req.signature(),key)) throw denied();
+    }
+
+    public static CustomerOpenInquiryProof issueCustomerOpenInquiryProof(CustomerOpenInquiryRequest req,
+            java.util.List<ListingDraftItemsEvidence.Item> items,String keyId,PrivateKey key) {
+        requireCustomerOpenItems(items);
+        var draft=new CustomerOpenInquiryProof(customerOpenRequestHash(req),items,keyId,null);
+        return new CustomerOpenInquiryProof(draft.requestHash(),items,keyId,sign(CUSTOMER_OPEN_ENUM_PROOF,draft.body(),key));
+    }
+
+    public static CustomerOpenInquiryProof verifyCustomerOpenInquiryProof(DepartmentProof department,ReadPermit permit,
+            CustomerOpenInquiryRequest req,CustomerOpenInquiryProof proof,String authId,PublicKey auth,String marketingId,
+            PublicKey marketing,String customerId,PublicKey customer,Instant now) {
+        verifyCustomerReadPermit(department,permit,authId,auth,now);
+        verifyCustomerOpenInquiryRequest(permit,req,marketingId,marketing);
+        if (proof==null || customer==null || auth.equals(customer) || marketing.equals(customer) || customerId==null
+                || !customerId.equals(proof.keyId()) || !customerOpenRequestHash(req).equals(proof.requestHash())) throw denied();
+        requireCustomerOpenItems(proof.items());
+        if (!verify(CUSTOMER_OPEN_ENUM_PROOF,proof.body(),proof.signature(),customer)) throw denied();
+        return proof;
+    }
+
+    private static String customerOpenRequestHash(CustomerOpenInquiryRequest req) {
+        if (req==null || req.signature()==null) throw denied();
+        return AuthzCanonicalHash.bodyHash((req.body()+"\n"+req.signature()).getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private static void requireCustomerOpenItems(java.util.List<ListingDraftItemsEvidence.Item> items) {
+        if (items==null || items.size()>64) throw denied();
+        String previous="";
+        for (var item:items) {
+            if (item==null || previous.compareTo(item.opaqueRef())>=0) throw denied();
+            previous=item.opaqueRef();
+        }
+    }
+
     public record CustomerInquiryItemSelection(long inquiry,long listing,String listingVersion,String phase,String businessDate,String commandDigest) {
         public CustomerInquiryItemSelection {
             AuthzContract.require(inquiry>0 && listing>0 && listingVersion!=null && listingVersion.matches("0|[1-9][0-9]{0,18}")

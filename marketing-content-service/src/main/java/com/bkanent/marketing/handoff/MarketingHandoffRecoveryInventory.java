@@ -246,11 +246,81 @@ final class MarketingHandoffRecoveryInventory {
         HandoffFinalizeCaseEvidence.verifyCustomerLiveAuth(permit,challenge,current,clock.instant(),authId,auth);
         // 补充清单独立于原版；未证来源不得被单项正本转为已齐。
         var scope=department.scope();
-        var version=AuthzCanonicalHash.bodyHash(("HANDOFF_CUSTOMER_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
-                +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()
-                +"\n"+item.opaqueRef()+"\n"+item.versionDigest()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        var version=customerSupplementVersion(scope,item.opaqueRef(),item.versionDigest());
         return new SupplementalPreview("PARTIAL",version,List.of(new SupplementalItem("CUSTOMER_OPEN_INQUIRY",
                 item.opaqueRef(),item.versionDigest())));
+    }
+
+    static String customerSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,String opaque,String digest) {
+        return AuthzCanonicalHash.bodyHash(("HANDOFF_CUSTOMER_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
+                +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()
+                +"\n"+opaque+"\n"+digest).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    MarketingHandoffReceiptAudit.SourceBoard inspectCaseCustomerOpenInquiries(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,
+            PublicKey auth,String customerId,PublicKey customer,CustomerEnumerationReader reader) {
+        if (reader==null || auth==null || customer==null || auth.equals(customer) || auth.equals(marketingKey)
+                || customer.equals(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        var baseline=inspectReadableCaseSources(outgoing,ref,department);
+        var first=readAllCustomerInquiryReceipts(department.scope());
+        var request=HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryRequest(permit,marketingKeyId,issuer);
+        final HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof proved;
+        try { proved=reader.read(request); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var current=inspectReadableCaseSources(outgoing,ref,department);
+        var latest=readAllCustomerInquiryReceipts(department.scope());
+        if (!first.equals(latest) || !baseline.equals(current)) throw conflict();
+        var exact=HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryProof(department,permit,request,proved,
+                authId,auth,marketingKeyId,marketingKey,customerId,customer,clock.instant());
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var rows=new ArrayList<MarketingHandoffReceiptAudit.SourceItem>();
+        var missing=new ArrayList<String>();
+        for (var item:exact.items()) {
+            String version=customerSupplementVersion(department.scope(),item.opaqueRef(),item.versionDigest());
+            boolean received=latest.containsKey(new CustomerReceiptKey(item.opaqueRef(),item.versionDigest(),version));
+            rows.add(new MarketingHandoffReceiptAudit.SourceItem(item.opaqueRef(),item.versionDigest(),received));
+            if (!received) missing.add(item.opaqueRef());
+        }
+        var result=new ArrayList<>(current.sources());
+        result.removeIf(row->"CUSTOMER_OPEN_INQUIRY".equals(row.source()));
+        result.add(new MarketingHandoffReceiptAudit.SourceItems("CUSTOMER_OPEN_INQUIRY",rows.isEmpty()
+                ?MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY:MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS,
+                List.copyOf(rows),List.copyOf(missing)));
+        // 仅开放咨询已确证；不存在全 Customer 或跨库全量凭证，也不动旧卷及签收。
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(result));
+    }
+
+    private java.util.Map<CustomerReceiptKey,UUID> readAllCustomerInquiryReceipts(HandoffFinalizeCaseEvidence.Case scope) {
+        try {
+            return Objects.requireNonNull(reads.execute(tx->{
+                var rows=jdbc.query("""
+                        SELECT item_ref,item_version,supplement_version,receipt_ref
+                        FROM marketing_handoff_customer_supplement_receipt
+                        WHERE company_id=? AND department_id=? AND outgoing_id=? AND receiver_id=?
+                          AND assignment_ref=? AND assignment_version=? AND duty_version=? AND archive_version=? AND cut_digest=?
+                        ORDER BY item_ref,item_version,supplement_version LIMIT 65
+                        """,(rs,n)->java.util.Map.entry(new CustomerReceiptKey(rs.getString(1),rs.getString(2),rs.getString(3)),
+                        UUID.fromString(rs.getString(4))),scope.company(),scope.department(),scope.outgoing(),scope.receiver(),
+                        scope.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),scope.archiveVersion(),scope.cutDigest());
+                if (rows.size()>64) throw unavailable();
+                var values=new java.util.HashMap<CustomerReceiptKey,UUID>();
+                for (var row:rows) if (values.putIfAbsent(row.getKey(),row.getValue())!=null) throw conflict();
+                return java.util.Map.copyOf(values);
+            }));
+        } catch (DataAccessException | TransactionException | IllegalArgumentException failed) {
+            throw unavailable();
+        }
+    }
+
+    private record CustomerReceiptKey(String ref,String version,String supplement) { }
+
+    @FunctionalInterface interface CustomerEnumerationReader {
+        HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof read(HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest request);
     }
 
     /** 只核当前源项的独立补充账；不把旧簿或一项收讫算成完整交接。 */
@@ -861,6 +931,32 @@ final class MarketingHandoffRecoveryInventory {
         requireDepartmentCaseCurrent(outgoing,ref,department);
         return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(result));
     }
+
+    MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedEnumeratedBusinessSources(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
+            ListingEnumerationBoardInput listing,CustomerEnumerationBoardInput customer,AgentBoardSource agent) {
+        if (customer==null) return inspectUnifiedEnumeratedCaseSources(outgoing,ref,department,authId,auth,listing,null,agent);
+        if (listing!=null && Objects.equals(customer.key(),listing.key())
+                || agent!=null && Objects.equals(customer.key(),sourceKey)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var baseline=inspectReadableCaseSources(outgoing,ref,department);
+        var customerBoard=inspectCaseCustomerOpenInquiries(outgoing,ref,department,customer.permit(),authId,auth,
+                customer.keyId(),customer.key(),customer.read());
+        var composite=inspectUnifiedEnumeratedCaseSources(outgoing,ref,department,authId,auth,listing,null,agent);
+        if (!baseline.equals(inspectReadableCaseSources(outgoing,ref,department))) throw conflict();
+        var customerGroup=customerBoard.sources().stream().filter(row->"CUSTOMER_OPEN_INQUIRY".equals(row.source())).findFirst()
+                .orElseThrow(MarketingHandoffRecoveryInventory::conflict);
+        var result=new ArrayList<>(composite.sources());
+        result.removeIf(row->row.source().equals(customerGroup.source()));
+        result.add(customerGroup);
+        if (listing!=null) HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,listing.permit(),authId,auth,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,customer.permit(),authId,auth,clock.instant());
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        // 两域证据各自新鲜，只扩准确的来源类别，仍不宣称跨库统一截点或完整交接。
+        return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(result));
+    }
+
+    record CustomerEnumerationBoardInput(HandoffFinalizeCaseEvidence.ReadPermit permit,String keyId,PublicKey key,
+            CustomerEnumerationReader read) { }
 
     private static final java.util.Set<String> LISTING_ENUMERATED_KINDS=java.util.Set.of(
             com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_KIND,com.bkanent.common.authz.ListingDraftItemsEvidence.KIND,

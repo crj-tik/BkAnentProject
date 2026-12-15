@@ -27,8 +27,10 @@ if [[ "$joint" == 1 ]]; then native_listing=true; fi
 source "$p/packaged-sale-native-mysql.sh"
 start_sale_mysql
 ack="${BK_HANDOFF_CUSTOMER_RECEIPT:-0}"
+enumerate="${BK_HANDOFF_CUSTOMER_OPEN_ENUM:-0}"
+expected_origins=1
 if [[ "$ack" == 1 ]]; then
-    [[ "${BK_HANDOFF_CUSTOMER_ITEM:-0}" == 1 && "$joint" == 0 ]]
+    [[ ( "${BK_HANDOFF_CUSTOMER_ITEM:-0}" == 1 || "$enumerate" == 1 ) && "$joint" == 0 ]]
     probe_password="$(openssl rand -hex 32)"
     probe_marker="$(openssl rand -hex 32)"
     sale_mysql_root bk_marketing <<SQL
@@ -92,6 +94,27 @@ run_customer() {
 run_customer blocked
 # 仅明确合成未结夹具换成已终止的场景，旧原来源不做补写。
 sale_mysql_root bk_customer -e "UPDATE customer_listing_inquiry SET status='CLOSED' WHERE id=99102"
+if [[ "$enumerate" == 1 ]]; then
+    expected_origins=3
+    sale_mysql_root bk_customer <<SQL
+START TRANSACTION;
+INSERT INTO customer_listing_inquiry(id,customer_id,listing_id,broker_id,owner_user_id,status,validation_state,checked_listing_version,deleted)
+VALUES (99104,90001,92004,41,1,'FOLLOWING','CONFIRMED','9',0),(99105,90002,92005,41,1,'OPEN','CONFIRMED','3',0);
+INSERT INTO customer_inquiry_command_receipt(actor_user_id,operation,request_id,request_hash,inquiry_id,status) VALUES
+(1,'customer.inquiry.create','following-enum-fixture',UNHEX(REPEAT('22',32)),99104,'COMPLETED'),
+(1,'customer.inquiry.create','other-store-enum-fixture',UNHEX(REPEAT('33',32)),99105,'COMPLETED');
+INSERT INTO customer_inquiry_day_store_origin
+  (inquiry_id,listing_id,listing_version,command_digest,business_date,company_id,actor_user_id,broker_id,
+   attributed_membership_id,attributed_store_org_id,attributed_store_business_id,attributed_mapping_version,
+   current_membership_id,current_store_org_id,current_store_business_id,current_mapping_version,
+   command_id,operation_digest,ingress_body_hash,receipt_digest,verified_at_epoch)
+VALUES (99104,92004,'9',REPEAT('22',32),'$day',100,1,41,$membership,101,501,1,72,102,502,1,
+ 'following-enum-fixture',REPEAT('22',32),REPEAT('33',32),REPEAT('44',32),5),
+(99105,92005,'3',REPEAT('33',32),'$day',100,1,41,72,102,502,1,72,102,502,1,
+ 'other-store-enum-fixture',REPEAT('22',32),REPEAT('33',32),REPEAT('44',32),5);
+COMMIT;
+SQL
+fi
 if [[ "$joint" == 1 ]]; then
     # 同一 MySQL，两个域分别只有自己的 SELECT 账号。
     sale_mysql_root bk_listing < "$p/fixtures/listing-handoff-three-case-basis.sql"
@@ -120,10 +143,32 @@ if [[ "$joint" == 1 ]]; then
         com.bkanent.listing.source.PackagedOpenMaterialsInventory "$mysql_port" BRIDGE &
     listing_reader_pid=$!
 fi
-run_customer prove
+if [[ "$enumerate" == 1 ]]; then
+    run_customer prove & listing_reader_pid=$!
+    for _ in $(seq 1 700); do
+        [[ ! -f "$bridge/customer-open-candidate-close" ]] || break
+        kill -0 "$listing_reader_pid" 2>/dev/null || { wait "$listing_reader_pid"; exit 1; }; sleep .05
+    done
+    [[ -f "$bridge/customer-open-candidate-close" ]]
+    sale_mysql_root bk_customer -e "UPDATE customer_listing_inquiry SET status='CLOSED' WHERE id IN (99101,99104)"
+    printf '%s\n' done >"$bridge/customer-open-candidate-closed"
+    for _ in $(seq 1 300); do
+        [[ ! -f "$bridge/customer-open-legacy-ready" ]] || break
+        kill -0 "$listing_reader_pid" 2>/dev/null || { wait "$listing_reader_pid"; exit 1; }; sleep .02
+    done
+    [[ -f "$bridge/customer-open-legacy-ready" ]]
+    sale_mysql_root bk_customer -e "UPDATE customer_listing_inquiry SET status='OPEN' WHERE id=99102"
+    printf '%s\n' done >"$bridge/customer-open-legacy-restored"
+    wait "$listing_reader_pid"; listing_reader_pid=
+    sale_mysql_root bk_customer -e "UPDATE customer_listing_inquiry SET status='CLOSED' WHERE id=99102;
+        UPDATE customer_listing_inquiry SET status='OPEN' WHERE id=99101;
+        UPDATE customer_listing_inquiry SET status='FOLLOWING' WHERE id=99104"
+else
+    run_customer prove
+fi
 if [[ -n "$listing_reader_pid" ]]; then wait "$listing_reader_pid"; listing_reader_pid=; fi
-[[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_day_store_origin')" == 1 ]]
-[[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_command_receipt')" == 1 ]]
+[[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_day_store_origin')" == "$expected_origins" ]]
+[[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_command_receipt')" == "$expected_origins" ]]
 if [[ "$ack" == 1 ]]; then
     for _ in $(seq 1 600); do
         [[ ! -f "$bridge/customer-supplement-receipt-complete" ]] || break
@@ -133,12 +178,18 @@ if [[ "$ack" == 1 ]]; then
     sql='SELECT CONCAT_WS("|",receipt_ref,received_at,supplement_version,item_ref,item_version,command_digest)
         FROM marketing_handoff_customer_supplement_receipt'
     before="$(sale_mysql_root bk_marketing -e "$sql")"
-    [[ "$before" =~ ^[a-f0-9-]{36}\| && "$(printf '%s\n' "$before" | wc -l)" == 1 ]]
+    expected_receipts=1; if [[ "$enumerate" == 1 ]]; then expected_receipts=2; fi
+    [[ "$before" =~ ^[a-f0-9-]{36}\| && "$(printf '%s\n' "$before" | wc -l)" == "$expected_receipts" ]]
     [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_work_receipt')" == 0 ]]
     archive="$(sale_mysql_root bk_marketing -e 'SELECT CONCAT_WS("|",cut_version,item_hash,item_json) FROM marketing_handoff_joint_cut')"
     restart_sale_mysql
     [[ "$(sale_mysql_root bk_marketing -e "$sql")" == "$before" ]]
     [[ "$(sale_mysql_root bk_marketing -e 'SELECT CONCAT_WS("|",cut_version,item_hash,item_json) FROM marketing_handoff_joint_cut')" == "$archive" ]]
-    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_day_store_origin')" == 1 ]]
-    echo HANDOFF_NATIVE_CUSTOMER_MARKETING_SUPPLEMENT_RECEIPT_SINGLE_COLD_OK
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_day_store_origin')" == "$expected_origins" ]]
+    if [[ "$enumerate" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_customer -e "SELECT GROUP_CONCAT(status ORDER BY id SEPARATOR ',') FROM customer_listing_inquiry WHERE id IN (99101,99102,99104,99105)")" == OPEN,CLOSED,FOLLOWING,OPEN ]]
+        echo HANDOFF_NATIVE_CUSTOMER_OPEN_ENUM_EXACT_DIFF_COLD_OK
+    else
+        echo HANDOFF_NATIVE_CUSTOMER_MARKETING_SUPPLEMENT_RECEIPT_SINGLE_COLD_OK
+    fi
 fi

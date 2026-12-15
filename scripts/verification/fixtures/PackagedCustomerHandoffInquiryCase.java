@@ -47,6 +47,38 @@ final class PackagedCustomerHandoffInquiryCase {
                         json.readValue(read(bridge.resolve(prefix+"read-auth-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class));
             } catch (Exception e) { throw new IllegalStateException("隔离同案实时签名失败",e); }
         };
+        if ("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_OPEN_ENUM"))) {
+            for (int round=1;round<=3;round++) {
+                var request=json.readValue(read(bridge.resolve("customer-open-request-"+round+".json"),5),
+                        HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest.class);
+                var proof=source.enumerateDepartedOpen(department,permit,request,"fixture-marketing-case",market,"scope",auth,
+                        "fixture-customer-case",keys.getPrivate(),gate,Clock.systemUTC());
+                if (proof.items().size()!=(round==3?0:2)) throw new AssertionError("仅本店当前开放与跟进，旧其他店不可露");
+                String safe=json.writeValueAsString(proof);
+                if (safe.contains("99101") || safe.contains("99104") || safe.contains("profile") || safe.contains("listingId"))
+                    throw new AssertionError("开户及咨询原号不得披露");
+                write(bridge.resolve("customer-open-proof-"+round+".json"),safe);
+                if (round==2) {
+                    write(bridge.resolve("customer-open-candidate-close"),"ready");
+                    read(bridge.resolve("customer-open-candidate-closed"),4);
+                }
+            }
+            write(bridge.resolve("customer-open-legacy-ready"),"ready");
+            read(bridge.resolve("customer-open-legacy-restored"),4);
+            var stale=json.readValue(read(bridge.resolve("customer-open-invalid-request.json"),5),
+                    HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest.class);
+            try {
+                source.enumerateDepartedOpen(department,permit,stale,"fixture-marketing-case",market,"scope",auth,
+                        "fixture-customer-case",keys.getPrivate(),gate,Clock.systemUTC());
+                throw new AssertionError("历史缺证开放不能被误算为空");
+            } catch (AuthzException rejected) {
+                if (rejected.code()!=com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE) throw rejected;
+                write(bridge.resolve("customer-open-invalid-denied"),rejected.code().name());
+            }
+            if (count.get()!=7) throw new AssertionError("开放全量需双重真实活复核");
+            System.out.println("HANDOFF_CUSTOMER_ENUM_TWO_CURRENT_EMPTY_LEGACY_BLOCKED_NATIVE_OK");
+            return;
+        }
         String wire;
         if ("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ITEM"))) {
             var selected=json.readValue(read(bridge.resolve("customer-selected-request.json"),5),HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest.class);

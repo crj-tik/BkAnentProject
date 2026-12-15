@@ -3889,6 +3889,7 @@ class MarketingHandoffMaterialCutTest {
                 var auth=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(readFinalize(bridge.resolve("case-auth-public"),50));
                 var permit=json.readValue(readFinalize(bridge.resolve("case-read-permit.json"),50),
                         com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
+                boolean enumerateCustomer="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_OPEN_ENUM"));
                 boolean selected="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ITEM"));
                 com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest exactRead=null;
                 if (selected) {
@@ -3905,7 +3906,7 @@ class MarketingHandoffMaterialCutTest {
                 boolean pendingItem="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_ITEM"));
                 boolean pendingReceipt="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_RECEIPT"));
                 boolean additional="1".equals(System.getenv("BK_HANDOFF_LISTING_ADDITIONAL"));
-                for (int i=1;i<=(pendingItem?2:five?("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))?2:10):additional?4:selected?3:2);i++) {
+                for (int i=1;i<=(enumerateCustomer?0:pendingItem?2:five?("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))?2:10):additional?4:selected?3:2);i++) {
                     var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),50));
                     var actual="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_CASE"))
                             ? source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth)
@@ -4391,7 +4392,66 @@ class MarketingHandoffMaterialCutTest {
                             MarketingHandoffRecoveryInventory.CaseBlocker.FORMAL_SUCCESSION_UNVERIFIED);
                     System.out.println("HANDOFF_REAL_PARTIAL_DIAGNOSTIC_DOES_NOT_MERGE_CUTS_OK");
                 }
-                if (selected) {
+                if (enumerateCustomer) {
+                    assertThat(nativeDb).isTrue();
+                    var customerKey=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
+                            readFinalize(bridge.resolve("customer-case-public"),4));
+                    var rounds=new java.util.concurrent.atomic.AtomicInteger();
+                    MarketingHandoffRecoveryInventory.CustomerEnumerationReader nativeRead=request->{
+                        int currentRound=rounds.incrementAndGet();
+                        try {
+                            writeFinalize(bridge.resolve("customer-open-request-"+currentRound+".json"),json.writeValueAsString(request));
+                            for (int step=currentRound*2-1;step<=currentRound*2;step++) {
+                                var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+step),16));
+                                var checked=source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth);
+                                writeFinalize(bridge.resolve("read-marketing-"+step+".json"),json.writeValueAsString(checked));
+                            }
+                            return json.readValue(readFinalize(bridge.resolve("customer-open-proof-"+currentRound+".json"),16),
+                                    com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof.class);
+                        } catch (Exception failed) { throw new IllegalStateException(failed); }
+                    };
+                    var input=new MarketingHandoffRecoveryInventory.CustomerEnumerationBoardInput(permit,"fixture-customer-case",customerKey,nativeRead);
+                    var open=source.inspectUnifiedEnumeratedBusinessSources(1,exact,proof,"scope",auth,null,input,null);
+                    var group=materialSource(open,"CUSTOMER_OPEN_INQUIRY");
+                    assertThat(group.items()).hasSize(2);
+                    assertThat(group.missingRefs()).hasSize(2);
+                    var scope=proof.scope();
+                    for (int j=0;j<2;j++) {
+                        var item=group.items().get(j);
+                        String fingerprint=MarketingHandoffRecoveryInventory.customerSupplementVersion(scope,item.opaqueRef(),item.version());
+                        jdbc.update("""
+                                INSERT INTO marketing_handoff_customer_supplement_receipt
+                                (company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                                 duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,request_key,command_digest,
+                                 receipt_ref,received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                """,scope.company(),scope.department(),scope.outgoing(),j==0?scope.receiver():scope.receiver()+2,scope.reviewer(),
+                                scope.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),scope.archiveVersion(),scope.cutDigest(),
+                                fingerprint,item.opaqueRef(),item.version(),"customer-open-enum-fixture-"+j,"8".repeat(64),UUID.randomUUID().toString(),
+                                java.sql.Timestamp.from(clock.instant()));
+                    }
+                    var received=source.inspectUnifiedEnumeratedBusinessSources(1,exact,proof,"scope",auth,null,input,null);
+                    assertThat(materialSource(received,"CUSTOMER_OPEN_INQUIRY").missingRefs()).containsExactly(group.items().get(1).opaqueRef());
+                    var empty=source.inspectCaseCustomerOpenInquiries(1,exact,proof,permit,"scope",auth,"fixture-customer-case",customerKey,nativeRead);
+                    assertThat(materialSource(empty,"CUSTOMER_OPEN_INQUIRY").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
+                    assertThat(materialSource(empty,"CUSTOMER_OPEN_INQUIRY").items()).isEmpty();
+                    assertThat(empty.sources().stream().filter(row->!"CUSTOMER_OPEN_INQUIRY".equals(row.source())).toList())
+                            .isEqualTo(open.sources().stream().filter(row->!"CUSTOMER_OPEN_INQUIRY".equals(row.source())).toList());
+                    assertThat(empty.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                    assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,()->source.inspectCaseCustomerOpenInquiries(1,exact,proof,permit,
+                            "scope",auth,"fixture-customer-case",customerKey,request->{
+                                try {
+                                    writeFinalize(bridge.resolve("customer-open-invalid-request.json"),json.writeValueAsString(request));
+                                    var mark=UUID.fromString(readFinalize(bridge.resolve("read-challenge-7"),16));
+                                    var checked=source.recheckDepartedCustomerRead(1,exact,proof,permit,mark,"scope",auth);
+                                    writeFinalize(bridge.resolve("read-marketing-7.json"),json.writeValueAsString(checked));
+                                    assertThat(readFinalize(bridge.resolve("customer-open-invalid-denied"),16)).isEqualTo("AUTHORIZATION_UNAVAILABLE");
+                                } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                            }));
+                    trueSupplementAfterReassign=()->assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->source.inspectCaseCustomerOpenInquiries(1,exact,proof,
+                            permit,"scope",auth,"fixture-customer-case",customerKey,request->{throw new AssertionError("旧案不可触达Customer");}));
+                    System.out.println("HANDOFF_CUSTOMER_OPEN_ENUM_EXACT_DIFF_AND_PROVEN_EMPTY_OK");
+                } else if (selected) {
                     var picked=json.readValue(readFinalize(bridge.resolve("customer-case-proof.json"),4),
                             com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemProof.class);
                     var customer=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
@@ -4515,7 +4575,8 @@ class MarketingHandoffMaterialCutTest {
             }
             if (trueSupplementAfterReassign!=null) {
                 trueSupplementAfterReassign.run();
-                assertThat(count("marketing_handoff_customer_supplement_receipt")).isEqualTo(1);
+                assertThat(count("marketing_handoff_customer_supplement_receipt"))
+                        .isEqualTo("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_OPEN_ENUM"))?2:1);
                 writeFinalize(bridge.resolve("customer-supplement-receipt-complete"),"已收讫，未办结");
                 System.out.println("HANDOFF_CUSTOMER_SUPPLEMENT_ACTUAL_REVIEWER_RECEIVER_RECEIPT_OK");
             }

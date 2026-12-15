@@ -57,6 +57,53 @@ final class CustomerHandoffInquiryCase {
         return HandoffFinalizeCaseEvidence.issueCustomerInquiryItemProof(selection,opaque,digest,customerId,customer);
     }
 
+    HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof enumerateDepartedOpen(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest request,String marketingId,PublicKey marketing,String authId,
+            PublicKey auth,String customerId,PrivateKey customer,Gate gate,Clock clock) {
+        if (marketing==null || auth==null || marketing.equals(auth) || gate==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryRequest(permit,request,marketingId,marketing);
+        live(permit,marketingId,marketing,authId,auth,gate,clock);
+        var first=readOpenItems(scope,permit);
+        if (first==null) throw unavailable();
+        live(permit,marketingId,marketing,authId,auth,gate,clock);
+        var latest=readOpenItems(scope,permit);
+        if (!first.equals(latest)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        // 关闭的原咨询仍可锁定历史所属，但永不进入开放组；确证零项与无可信锚分开。
+        var anonymized=latest.stream().map(item->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                HandoffFinalizeCaseEvidence.customerInquiryOpaqueRef(department,item.inquiryId(),customerId,customer),
+                itemVersion(scope,permit.store(),item))).sorted(java.util.Comparator.comparing(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        return HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryProof(request,anonymized,customerId,customer);
+    }
+
+    private java.util.List<CustomerInquiryHandoffFacts.Item> readOpenItems(HandoffFinalizeCaseEvidence.Case scope,
+            HandoffFinalizeCaseEvidence.ReadPermit permit) {
+        try {
+            return transaction.execute(status->{
+                if (!Boolean.TRUE.equals(jdbc.queryForObject("SELECT @@session.transaction_read_only",Boolean.class))) return null;
+                var store=permit.store();
+                var broker=findOriginalBroker(scope,store,true);
+                if (broker==null) return null;
+                var snapshot=facts.inspect(new CustomerInquiryHandoffFacts.StoreScope(scope.company(),store.organization(),
+                        store.business(),scope.outgoing(),broker));
+                if (snapshot.blocked() || snapshot.items().stream().anyMatch(item->item.mappingRevision()!=store.mappingRevision()
+                        || item.originDigest()==null)) return null;
+                return snapshot.items();
+            });
+        } catch (DataAccessException | TransactionException invalid) { throw unavailable(); }
+    }
+
+    private static String itemVersion(HandoffFinalizeCaseEvidence.Case scope,HandoffFinalizeCaseEvidence.FrozenStore store,
+            CustomerInquiryHandoffFacts.Item item) {
+        return AuthzCanonicalHash.bodyHash((scope.cutDigest()+"\n"+store.mappingRevision()+"\n"+item.inquiryId()+"\n"
+                +item.listingId()+"\n"+item.lastVerifiedListingVersion()+"\n"+item.phase()+"\n"
+                +item.businessDate()+"\n"+item.originDigest()).getBytes(StandardCharsets.US_ASCII));
+    }
+
     private String project(HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
             String marketingId,PublicKey marketing,String authId,PublicKey auth,Gate gate,Clock clock,
             HandoffFinalizeCaseEvidence.CustomerInquiryItemSelection selected) {
@@ -83,22 +130,10 @@ final class CustomerHandoffInquiryCase {
                 if (!Boolean.TRUE.equals(jdbc.queryForObject("SELECT @@session.transaction_read_only",Boolean.class))) return null;
                 var store=permit.store();
                 // 已离岗不能借原身份；从原本域真实冻结记录定位唯一经纪号。无定位证据不签空。
-                var brokers=jdbc.query("""
-                        SELECT o.broker_id FROM customer_inquiry_day_store_origin o
-                        JOIN customer_listing_inquiry i ON i.id=o.inquiry_id AND i.owner_user_id=o.actor_user_id
-                            AND i.broker_id=o.broker_id AND i.listing_id=o.listing_id
-                        JOIN customer_inquiry_command_receipt r ON r.inquiry_id=i.id AND r.actor_user_id=i.owner_user_id
-                            AND r.operation='customer.inquiry.create' AND r.status='COMPLETED'
-                            AND BINARY r.request_id=BINARY o.command_id AND LOWER(HEX(r.request_hash))=o.command_digest
-                        WHERE o.actor_user_id=? AND o.company_id=? AND o.attributed_store_org_id=?
-                            AND o.attributed_store_business_id=? AND o.attributed_mapping_version=?
-                            AND o.attributed_membership_id=?
-                        ORDER BY o.inquiry_id LIMIT 65
-                        """,(r,n)->new Anchor(r.getLong(1)),scope.outgoing(),scope.company(),store.organization(),
-                        store.business(),store.mappingRevision(),store.originMembership());
-                if (brokers.isEmpty() || brokers.size()>64 || brokers.get(0).broker()<=0 || brokers.stream().distinct().count()!=1) return null;
+                var broker=findOriginalBroker(scope,store,false);
+                if (broker==null) return null;
                 var snapshot=facts.inspect(new CustomerInquiryHandoffFacts.StoreScope(scope.company(),store.organization(),
-                        store.business(),scope.outgoing(),brokers.get(0).broker()));
+                        store.business(),scope.outgoing(),broker));
                 if (snapshot.blocked() || snapshot.items().isEmpty()) return null;
                 if (selected!=null) {
                     var exact=snapshot.items().stream().filter(item -> item.inquiryId()==selected.inquiry()).toList();
@@ -109,9 +144,7 @@ final class CustomerHandoffInquiryCase {
                             || !item.phase().equals(selected.phase()) || !item.businessDate().toString().equals(selected.businessDate())
                             || !item.originDigest().equals(selected.commandDigest())) return null;
                     // 版本摘要与本次短票无关；任一原项或来源版变动都不能继续被证明。
-                    return AuthzCanonicalHash.bodyHash((scope.cutDigest()+"\n"+store.mappingRevision()+"\n"+item.inquiryId()+"\n"
-                            +item.listingId()+"\n"+item.lastVerifiedListingVersion()+"\n"+item.phase()+"\n"
-                            +item.businessDate()+"\n"+item.originDigest()).getBytes(StandardCharsets.US_ASCII));
+                    return itemVersion(scope,store,item);
                 }
                 var rows=new ArrayList<String>();
                 for (var item:snapshot.items()) {
@@ -125,6 +158,25 @@ final class CustomerHandoffInquiryCase {
         } catch (DataAccessException | TransactionException e) {
             throw unavailable();
         }
+    }
+
+    private Long findOriginalBroker(HandoffFinalizeCaseEvidence.Case scope,HandoffFinalizeCaseEvidence.FrozenStore store,
+            boolean requireDate) {
+        var brokers=jdbc.query("""
+                        SELECT o.broker_id FROM customer_inquiry_day_store_origin o
+                        JOIN customer_listing_inquiry i ON i.id=o.inquiry_id AND i.owner_user_id=o.actor_user_id
+                            AND i.broker_id=o.broker_id AND i.listing_id=o.listing_id
+                        JOIN customer_inquiry_command_receipt r ON r.inquiry_id=i.id AND r.actor_user_id=i.owner_user_id
+                            AND r.operation='customer.inquiry.create' AND r.status='COMPLETED'
+                            AND BINARY r.request_id=BINARY o.command_id AND LOWER(HEX(r.request_hash))=o.command_digest
+                        WHERE o.actor_user_id=? AND o.company_id=? AND o.attributed_store_org_id=?
+                            AND o.attributed_store_business_id=? AND o.attributed_mapping_version=?
+                            AND o.attributed_membership_id=? AND (?=FALSE OR o.business_date=?)
+                        ORDER BY o.inquiry_id LIMIT 65
+                        """,(r,n)->new Anchor(r.getLong(1)),scope.outgoing(),scope.company(),store.organization(),
+                        store.business(),store.mappingRevision(),store.originMembership(),requireDate,java.sql.Date.valueOf(store.businessDate()));
+        if (brokers.isEmpty() || brokers.size()>64 || brokers.get(0).broker()<=0 || brokers.stream().distinct().count()!=1) return null;
+        return brokers.get(0).broker();
     }
 
     static String archiveDigest(UUID authorizedReadNonce,List<String> rows) {
