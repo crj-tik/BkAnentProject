@@ -546,6 +546,11 @@ final class MarketingHandoffRecoveryInventory {
         return reviewListingCaseItem(outgoing,ref,department,authId,auth,input,ListingReceiptSource.RETURNED_TRANSFER);
     }
 
+    SupplementalReceiptReview reviewListingFormalAppointmentSupplementReceipt(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,ListingDraftBoardInput input) {
+        return reviewListingCaseItem(outgoing,ref,department,authId,auth,input,ListingReceiptSource.FORMAL_APPOINTMENT);
+    }
+
     private SupplementalReceiptReview reviewListingCaseItem(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,ListingDraftBoardInput input,ListingReceiptSource kind) {
         if (input==null || input.source()==null || input.live()==null || auth==null || input.sourceKey()==null
@@ -741,6 +746,22 @@ final class MarketingHandoffRecoveryInventory {
             HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,ListingBoardInput listing,
             CustomerBoardInput customer,AgentBoardSource agent,ListingDraftBoardInput draft,ListingDraftBoardInput returned,
             ListingDraftBoardInput transfer) {
+        return inspectUnifiedCaseSourceBoard(outgoing,ref,department,authId,auth,listing,customer,agent,draft,returned,transfer,null);
+    }
+
+    MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedCaseSourceBoard(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,ListingBoardInput listing,
+            CustomerBoardInput customer,AgentBoardSource agent,ListingDraftBoardInput draft,ListingDraftBoardInput returned,
+            ListingDraftBoardInput transfer,ListingDraftBoardInput appointment) {
+        // 本次活证只可由同案 Listing 信任源签发，不能用其它域或旧回执替代。
+        if (appointment!=null && ((listing!=null && !Objects.equals(appointment.sourceKey(),listing.sourceKey()))
+                || (draft!=null && !Objects.equals(appointment.sourceKey(),draft.sourceKey()))
+                || (returned!=null && !Objects.equals(appointment.sourceKey(),returned.sourceKey()))
+                || (transfer!=null && !Objects.equals(appointment.sourceKey(),transfer.sourceKey()))
+                || (customer!=null && Objects.equals(appointment.sourceKey(),customer.sourceKey()))
+                || (agent!=null && Objects.equals(appointment.sourceKey(),sourceKey)))) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
         // 过户退回只接受本案同一 Listing 信任源，不复用其他域的验签身份。
         if (transfer!=null && ((listing!=null && !Objects.equals(transfer.sourceKey(),listing.sourceKey()))
                 || (draft!=null && !Objects.equals(transfer.sourceKey(),draft.sourceKey()))
@@ -776,6 +797,7 @@ final class MarketingHandoffRecoveryInventory {
         var draftItem=draft==null?null:reviewListingDraftSupplementReceipt(outgoing,ref,department,authId,auth,draft);
         var returnedItem=returned==null?null:reviewListingReturnedSupplementReceipt(outgoing,ref,department,authId,auth,returned);
         var transferItem=transfer==null?null:reviewListingReturnedTransferSupplementReceipt(outgoing,ref,department,authId,auth,transfer);
+        var appointmentItem=appointment==null?null:reviewListingFormalAppointmentSupplementReceipt(outgoing,ref,department,authId,auth,appointment);
         var verifiedAgent=agent==null?null:observeAgentCaseSource(outgoing,ref,department,agent,initial);
         var current=inspectReadableCaseSources(outgoing,ref,department);
         if (!initial.equals(current)) throw conflict();
@@ -800,6 +822,10 @@ final class MarketingHandoffRecoveryInventory {
         if (transferItem!=null) {
             HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,transfer.permit(),authId,auth,now);
             sources.add(supplementBoardRow(transferItem,com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_TRANSFER_KIND));
+        }
+        if (appointmentItem!=null) {
+            HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,appointment.permit(),authId,auth,now);
+            sources.add(supplementBoardRow(appointmentItem,com.bkanent.common.authz.ListingDraftItemsEvidence.FORMAL_APPOINTMENT_KIND));
         }
         if (verifiedAgent!=null) {
             MarketingRecoveryInventoryProof.verifyResponse(verifiedAgent.request(),verifiedAgent.response(),sourceKeyId,sourceKey,now);

@@ -253,7 +253,9 @@ public final class PackagedOpenMaterialsInventory {
                     if (review) {
                         var selectedReview=json.readValue(waitCase(path.resolve("draft-review-request.json"),4).toFile(),
                                 com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
-                        var currentReview=transfer?source.proveDepartedReturnedTransferItems(department,"fixture-marketing-case",authority,
+                        var currentReview=appointment?source.proveDepartedFormalAppointmentItems(department,"fixture-marketing-case",authority,
+                                permit,selectedReview,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)
+                                :transfer?source.proveDepartedReturnedTransferItems(department,"fixture-marketing-case",authority,
                                 permit,selectedReview,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)
                                 :returned?source.proveDepartedReturnedSigningItems(department,"fixture-marketing-case",authority,
                                 permit,selectedReview,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)

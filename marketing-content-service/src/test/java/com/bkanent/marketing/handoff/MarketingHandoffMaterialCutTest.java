@@ -3464,44 +3464,97 @@ class MarketingHandoffMaterialCutTest {
             var kindAppt=com.bkanent.common.authz.ListingDraftItemsEvidence.FORMAL_APPOINTMENT_KIND;
             var apptRequest=com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentRequest(permit,five.sameSnapshotDigest(),"m",market.getPrivate());
             var apptProof=com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(apptRequest,List.of(appt),"l",listing.getPrivate());
-            var changedSource=new java.util.concurrent.atomic.AtomicInteger();
-            MarketingHandoffSupplementalReceipt.Reviewer resolveAppt=challenge->{
-                try (var specialist=signed(97,COMPANY,List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,AUTHORIZE_WORK_RECEIPT),
-                        8L,new byte[0],"/internal-synthetic/listing-formal-appointment-review",ignored->{})) {
-                    return inventory.authorizeListingFormalAppointmentSupplement(OWNER,ref,dept,permit,five,
-                            apptRequest,apptProof,appt.opaqueRef(),"a",auth.getPublic(),"l",listing.getPublic(),fresh->{
-                                if (changedSource.get()==2) throw new AuthzException(AuthzErrorCode.EXPIRED);
-                                return com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(
-                                        fresh,changedSource.get()==1?List.of():List.of(appt),"l",listing.getPrivate());
-                            },(nonce,mark)->{
-                                if (changedSource.get()==3) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-                                return live.confirm(nonce,mark);
-                            },challenge);
+            var apptBoardInput=new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,apptRequest,apptProof,
+                    appt.opaqueRef(),"l",listing.getPublic(),fresh->
+                    com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(fresh,List.of(appt),"l",listing.getPrivate()),live);
+            // 各场景重取真实签名请求，避免整个聚焦测试串跑导致外层请求先过期。
+            try (var apptReviewer=signed(97,COMPANY,com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,8L)) {
+                var beforeAppt=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput,apptBoardInput);
+                assertThat(materialSource(beforeAppt,kindAppt).missingRefs()).containsExactly(appt.opaqueRef());
+                var testApptVersion=MarketingHandoffRecoveryInventory.listingFormalAppointmentSupplementVersion(scope,
+                        new MarketingHandoffRecoveryInventory.SupplementalItem(kindAppt,appt.opaqueRef(),appt.versionDigest()));
+                jdbc.update("""
+                        INSERT INTO marketing_handoff_listing_supplement_receipt
+                            (company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                             duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,request_key,command_digest,
+                             receipt_ref,received_at,item_kind)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,COMPANY,8,OWNER,RECEIVER+1,97,ref.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),
+                        scope.archiveVersion(),scope.cutDigest(),testApptVersion,appt.opaqueRef(),appt.versionDigest(),
+                        "read-only-appt-fixture","9".repeat(64),UUID.randomUUID().toString(),java.sql.Timestamp.from(now),kindAppt);
+                assertThat(inventory.reviewListingFormalAppointmentSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),apptBoardInput).receiptState())
+                        .isEqualTo("NOT_RECEIVED");
+                jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=?,item_version=? WHERE item_kind=?",
+                        RECEIVER,"9".repeat(64),kindAppt);
+                assertThat(inventory.reviewListingFormalAppointmentSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),apptBoardInput).receiptState())
+                        .isEqualTo("NOT_RECEIVED");
+                jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET item_version=? WHERE item_kind=?",
+                        appt.versionDigest(),kindAppt);
+                var afterAppt=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput,apptBoardInput);
+                assertThat(afterAppt.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                assertThat(materialSource(afterAppt,kindAppt).missingRefs()).isEmpty();
+                assertThat(afterAppt.sources().stream().filter(row->!row.source().equals(kindAppt)).toList())
+                        .isEqualTo(beforeAppt.sources().stream().filter(row->!row.source().equals(kindAppt)).toList());
+                assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingFormalAppointmentSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
+                        new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,apptRequest,apptProof,
+                                appt.opaqueRef(),"l",listing.getPublic(),fresh->
+                                        com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(fresh,List.of(),"l",listing.getPrivate()),live)));
+                assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewListingFormalAppointmentSupplementReceipt(
+                        OWNER,ref,dept,"a",auth.getPublic(),new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(
+                        permit,five,apptRequest,apptProof,appt.opaqueRef(),"l",listing.getPublic(),apptBoardInput.source(),
+                        (q,m)->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);})));
+
+                assertFailure(AuthzErrorCode.EXPIRED,()->inventory.reviewListingFormalAppointmentSupplementReceipt(
+                        OWNER,ref,dept,"a",auth.getPublic(),new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(
+                        permit,five,apptRequest,apptProof,appt.opaqueRef(),"l",listing.getPublic(),
+                        fresh->{throw new AuthzException(AuthzErrorCode.EXPIRED);},live)));
+                assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingFormalAppointmentSupplementReceipt(
+                        OWNER,ref,dept,"a",auth.getPublic(),new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(
+                        permit,five,apptRequest,apptProof,appt.opaqueRef(),"l",listing.getPublic(),
+                        fresh->com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(fresh,List.of(
+                                new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(appt.opaqueRef(),"6".repeat(64))),
+                                "l",listing.getPrivate()),live)));
+                // 撤掉仅用于错接手人与错版的原生测试夹具，再让原写入场景自己建账。
+                assertThat(jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",kindAppt)).isOne();
+                var changedSource=new java.util.concurrent.atomic.AtomicInteger();
+                MarketingHandoffSupplementalReceipt.Reviewer resolveAppt=challenge->{
+                    try (var specialist=signed(97,COMPANY,List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,AUTHORIZE_WORK_RECEIPT),
+                            8L,new byte[0],"/internal-synthetic/listing-formal-appointment-review",ignored->{})) {
+                        return inventory.authorizeListingFormalAppointmentSupplement(OWNER,ref,dept,permit,five,
+                                apptRequest,apptProof,appt.opaqueRef(),"a",auth.getPublic(),"l",listing.getPublic(),fresh->{
+                                    if (changedSource.get()==2) throw new AuthzException(AuthzErrorCode.EXPIRED);
+                                    return com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(
+                                            fresh,changedSource.get()==1?List.of():List.of(appt),"l",listing.getPrivate());
+                                },(nonce,mark)->{
+                                    if (changedSource.get()==3) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                                    return live.confirm(nonce,mark);
+                                },challenge);
+                    }
+                };
+                var apptVersion=MarketingHandoffRecoveryInventory.listingFormalAppointmentSupplementVersion(dept.scope(),
+                        new MarketingHandoffRecoveryInventory.SupplementalItem(kindAppt,appt.opaqueRef(),appt.versionDigest()));
+                var originalAppt=new MarketingHandoffSupplementalReceipt.Intent(apptVersion,appt.opaqueRef(),appt.versionDigest(),"formal-same-key");
+                var changedAppt=new MarketingHandoffSupplementalReceipt.Intent(apptVersion,appt.opaqueRef(),"c".repeat(64),"formal-same-key");
+                var deterministicReceipts=new MarketingHandoffSupplementalReceipt(jdbc,clock);
+                try (var act=signed(RECEIVER,COMPANY,ACCEPT_WORK_RECEIPT,8L,originalAppt.listingFormalAppointmentBody(),
+                        MarketingHandoffSupplementalReceipt.LISTING_FORMAL_APPOINTMENT_PATH,binding::set)) {
+                    var credential=AuthzCanonicalHash.credentialDigest(TOKEN);
+                    var stored=deterministicReceipts.acceptListingFormalAppointment(originalAppt,binding.get(),credential,resolveAppt);
+                    assertThat(deterministicReceipts.acceptListingFormalAppointment(originalAppt,binding.get(),credential,resolveAppt)).isEqualTo(stored);
+                    var failures=List.of(AuthzErrorCode.CONTEXT_CONFLICT,AuthzErrorCode.EXPIRED,AuthzErrorCode.PERMISSION_DENIED);
+                    for (int i=0;i<failures.size();i++) {
+                        changedSource.set(i+1);
+                        assertFailure(failures.get(i),()->deterministicReceipts.acceptListingFormalAppointment(originalAppt,binding.get(),credential,resolveAppt));
+                    }
                 }
-            };
-            var apptVersion=MarketingHandoffRecoveryInventory.listingFormalAppointmentSupplementVersion(dept.scope(),
-                    new MarketingHandoffRecoveryInventory.SupplementalItem(kindAppt,appt.opaqueRef(),appt.versionDigest()));
-            var originalAppt=new MarketingHandoffSupplementalReceipt.Intent(apptVersion,appt.opaqueRef(),appt.versionDigest(),"formal-same-key");
-            var changedAppt=new MarketingHandoffSupplementalReceipt.Intent(apptVersion,appt.opaqueRef(),"c".repeat(64),"formal-same-key");
-            var deterministicReceipts=new MarketingHandoffSupplementalReceipt(jdbc,clock);
-            try (var act=signed(RECEIVER,COMPANY,ACCEPT_WORK_RECEIPT,8L,originalAppt.listingFormalAppointmentBody(),
-                    MarketingHandoffSupplementalReceipt.LISTING_FORMAL_APPOINTMENT_PATH,binding::set)) {
-                var credential=AuthzCanonicalHash.credentialDigest(TOKEN);
-                var stored=deterministicReceipts.acceptListingFormalAppointment(originalAppt,binding.get(),credential,resolveAppt);
-                assertThat(deterministicReceipts.acceptListingFormalAppointment(originalAppt,binding.get(),credential,resolveAppt)).isEqualTo(stored);
-                var failures=List.of(AuthzErrorCode.CONTEXT_CONFLICT,AuthzErrorCode.EXPIRED,AuthzErrorCode.PERMISSION_DENIED);
-                for (int i=0;i<failures.size();i++) {
-                    changedSource.set(i+1);
-                    assertFailure(failures.get(i),()->deterministicReceipts.acceptListingFormalAppointment(originalAppt,binding.get(),credential,resolveAppt));
+                changedSource.set(0);
+                try (var act=signed(RECEIVER,COMPANY,ACCEPT_WORK_RECEIPT,8L,changedAppt.listingFormalAppointmentBody(),
+                        MarketingHandoffSupplementalReceipt.LISTING_FORMAL_APPOINTMENT_PATH,binding::set)) {
+                    assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->deterministicReceipts.acceptListingFormalAppointment(
+                            changedAppt,binding.get(),AuthzCanonicalHash.credentialDigest(TOKEN),resolveAppt));
                 }
+                assertThat(jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",kindAppt)).isOne();
             }
-            changedSource.set(0);
-            try (var act=signed(RECEIVER,COMPANY,ACCEPT_WORK_RECEIPT,8L,changedAppt.listingFormalAppointmentBody(),
-                    MarketingHandoffSupplementalReceipt.LISTING_FORMAL_APPOINTMENT_PATH,binding::set)) {
-                assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->deterministicReceipts.acceptListingFormalAppointment(
-                        changedAppt,binding.get(),AuthzCanonicalHash.credentialDigest(TOKEN),resolveAppt));
-            }
-            assertThat(jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",kindAppt)).isOne();
             jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",transferKind);
             jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",returnedKind);
             jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",kind);
@@ -4058,7 +4111,7 @@ class MarketingHandoffMaterialCutTest {
                                                     } catch (Exception failed) { throw new IllegalStateException(failed); }
                                                 });
                                 var reviewed=source.inspectUnifiedCaseSourceBoard(1,exact,proof,"scope",auth,null,null,null,
-                                        returned||transfer?null:input,returned?input:null,transfer?input:null);
+                                        returned||transfer||appointment?null:input,returned?input:null,transfer?input:null,appointment?input:null);
                                 var draftRow=materialSource(reviewed,typed.kind());
                                 assertThat(draftRow.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(
                                         row.opaqueRef(),row.versionDigest(),true));
@@ -4066,7 +4119,8 @@ class MarketingHandoffMaterialCutTest {
                                 assertThat(draftRow.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
                                 assertThat(reviewed.status()).isEqualTo("INCOMPLETE_INVENTORY");
                                 assertThat(counter).hasValue(1);
-                                System.out.println(transfer?"HANDOFF_LISTING_TRANSFER_RETURN_FRESH_REVIEW_SINGLE_2480_BOARD_PARTIAL_OK"
+                                System.out.println(appointment?"HANDOFF_LISTING_FORMAL_APPOINTMENT_FRESH_REVIEW_SINGLE_2490_BOARD_PARTIAL_OK"
+                                        :transfer?"HANDOFF_LISTING_TRANSFER_RETURN_FRESH_REVIEW_SINGLE_2480_BOARD_PARTIAL_OK"
                                         :returned?"HANDOFF_LISTING_RETURN_FRESH_REVIEW_SINGLE_2470_BOARD_PARTIAL_OK"
                                         :"HANDOFF_LISTING_DRAFT_FRESH_REVIEW_SINGLE_2450_BOARD_PARTIAL_OK");
                             }
