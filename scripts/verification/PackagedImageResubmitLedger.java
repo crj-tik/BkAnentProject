@@ -21,8 +21,8 @@ class PackagedImageResubmitLedger {
                 var marketing = DriverManager.getConnection(args[2], "bk_sale_reader", System.getenv("BK_SALE_MYSQL_READ_PW"))) {
             agent.setReadOnly(true);
             marketing.setReadOnly(true);
-            verifyDecision(agent, "resubmit-original-return", "FAILED", old, proof.path("reason").asText());
-            verifyDecision(agent, "resubmit-current-approve", "APPROVED", current, null);
+            verifyDecision(agent, requestKey(proof, "returnRequest", "resubmit-original-return"), "FAILED", old, proof.path("reason").asText());
+            verifyDecision(agent, requestKey(proof, "approveRequest", "resubmit-current-approve"), "APPROVED", current, null);
             // 实际带标 HTTP 响应的摘要、冷读字节和当次图版逐一对应，不能把新版预览归给旧审核。
             verifyEdition(marketing, proof, old, proof.path("assets").get(0), "oldPreview");
             verifyEdition(marketing, proof, current, proof.path("assets").get(1), "newPreview");
@@ -41,6 +41,12 @@ class PackagedImageResubmitLedger {
             exact(marketing, 0, "SELECT COUNT(*) FROM marketing_publication_delivery_attempt");
         }
         System.out.println("PACKAGED_MANUAL_IMAGE_DRAFT_TWO_EXACT_PREVIEWS_COLD_OK");
+    }
+
+    private static String requestKey(JsonNode proof, String field, String fallback) {
+        String key = proof.path(field).asText(fallback);
+        if (!key.matches("[A-Za-z0-9._:-]{1,96}")) throw new AssertionError("决定请求号不合法");
+        return key;
     }
 
     private static void verifyDecision(Connection db, String key, String state, JsonNode ref, String reason) throws Exception {

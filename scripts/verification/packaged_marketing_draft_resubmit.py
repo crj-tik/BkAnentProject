@@ -1,6 +1,9 @@
 """隔离验证在售手工草稿的退回和明确重提。"""
 import hashlib
 import json
+import os
+import subprocess
+from pathlib import Path
 import urllib.request
 
 
@@ -69,6 +72,41 @@ def verify(request, owner, foreign, sale, image_context=None):
     reason = "补充合成房源的房型说明"
     original_return = {"type": "DECIDE", "requestId": "resubmit-original-return", "approvalId": old_id,
                        "subject": old_detail["subject"], "decision": "RETURN_FOR_CHANGES", "answers": {"reason": reason}}
+    # 真实浏览器从已建待审开始；其请求号与之后冷读的两次决定逐笔对应。
+    if image_context and os.getenv("BK_IMAGE_DRAFT_FRONTEND_DIST"):
+        state = files / "browser-draft-actions.json"
+        state.write_text(json.dumps({"oldRef": first_review, "assets": assets, "oldId": old_id, "reason": reason}))
+        hook = Path(__file__).resolve().with_name("marketing-draft-return-browser.mjs")
+        subprocess.run(["node", str(hook), str(gateway), str(files / "pass"),
+                        str(files / "save-result.json"), str(state)], check=True, timeout=120)
+        browser = json.loads(state.read_text())
+        browser_commands = browser["commands"]
+        assert [c["type"] for c in browser_commands] == ["DECIDE", "SAVE", "SUBMIT_WITH_IMAGES", "DECIDE"]
+        returned = send(browser_commands[0])
+        assert returned == browser["returned"]
+        assert returned["failure"] == {"code": "DRAFT_RETURNED", "returnReason": reason}
+        assert returned["draft"]["ref"] == first_review
+        next_id = browser["pending"]["approvalId"]
+        assert old_id != next_id
+        approved = send(browser_commands[3])
+        assert approved == browser["approved"]
+        second_review = approved["draft"]["ref"]
+        assert second_review["revision"] == first_review["revision"] + 2
+        assert approved["draft"]["assetRefs"] == [assets[1]]
+        assert browser["saved"]["draft"]["assetRefs"] == [] and "approvalId" not in browser["saved"]
+        assert send(original_return, expected=409) == "DRAFT_APPROVAL_NOT_CURRENT"
+        read_approval(old_id, expected=404)
+        assert pending() == [] and request("GET", route, token=owner) == approved
+        new_preview = browser["previewHash"]
+        assert len(new_preview) == 64 and new_preview != assets[1]["contentHash"]
+        assert old_preview != new_preview
+        (files / "image-resubmit-proof.json").write_text(json.dumps(
+            {"reviewOne": first_review, "reviewTwo": second_review, "assets": assets, "oldPreview": old_preview,
+             "newPreview": new_preview, "reason": reason, "listing": sale["operation"]["listingRef"],
+             "returnRequest": browser_commands[0]["requestId"], "approveRequest": browser_commands[3]["requestId"]}))
+        print("PACKAGED_MANUAL_IMAGE_DRAFT_RETURN_AND_REPLACE_API_OK", flush=True)
+        print("PACKAGED_MANUAL_DRAFT_RETURN_RESUBMIT_CURRENT_ONLY_OK", flush=True)
+        return
     send({**original_return, "answers": {"reason": " "}}, expected=400)
     returned = send(original_return)
     assert returned["status"] == "FAILED" and returned["draft"]["ref"] == first_review
