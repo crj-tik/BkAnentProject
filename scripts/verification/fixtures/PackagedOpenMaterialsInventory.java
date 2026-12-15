@@ -233,12 +233,14 @@ public final class PackagedOpenMaterialsInventory {
                         :transfer?"HANDOFF_LISTING_TRANSFER_RETURN_EXACT_ITEM_FIVE_CUT_NATIVE_OK"
                         :returned?"HANDOFF_LISTING_CURRENT_RETURN_EXACT_ITEM_FIVE_CUT_NATIVE_OK"
                         :"HANDOFF_LISTING_UNSUBMITTED_2330_EXACT_ITEM_FIVE_CUT_NO_ACTION_OK");
-                if (!appointment && "1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
+                if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
                     for (int i=1;i<=(review?1:2);i++) {
                         var fresh=json.readValue(waitCase(path.resolve("draft-receipt-request-"+i+".json"),4).toFile(),
                                 com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
                         require(!fresh.nonce().equals(drafts.nonce()),"签收必须重拿新的冻结店原生来源");
-                        var during=transfer?source.proveDepartedReturnedTransferItems(department,"fixture-marketing-case",authority,permit,
+                        var during=appointment?source.proveDepartedFormalAppointmentItems(department,"fixture-marketing-case",authority,permit,
+                                fresh,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)
+                                :transfer?source.proveDepartedReturnedTransferItems(department,"fixture-marketing-case",authority,permit,
                                 fresh,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)
                                 :returned?source.proveDepartedReturnedSigningItems(department,"fixture-marketing-case",authority,permit,
                                 fresh,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)

@@ -192,6 +192,7 @@ SQL
                 kind=LISTING_UNSUBMITTED_SIGNING_DRAFT
                 if [[ "${BK_HANDOFF_LISTING_RETURNED_SIGN_ITEMS:-0}" == 1 ]]; then kind=LISTING_RETURNED_SIGNING; fi
                 if [[ "${BK_HANDOFF_LISTING_RETURNED_TRANSFER_ITEMS:-0}" == 1 ]]; then kind=LISTING_RETURNED_TRANSFER; fi
+                if [[ "${BK_HANDOFF_LISTING_FORMAL_APPOINTMENT_ITEMS:-0}" == 1 ]]; then kind=LISTING_FUTURE_FORMAL_APPOINTMENT; fi
                 [[ "$receipt" =~ ^[a-f0-9-]{36}\|6\|$kind\|[a-f0-9]{64}\|[a-f0-9]{64}$ ]]
                 restart_sale_mysql
                 [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$receipt" ]]
@@ -201,6 +202,9 @@ SQL
                 if [[ "$kind" == LISTING_RETURNED_TRANSFER ]]; then
                     [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')" == "$transfer_count" ]]
                     echo 'HANDOFF_LISTING_RETURNED_TRANSFER_SINGLE_TYPED_RECEIPT_COLD_OK'
+                elif [[ "$kind" == LISTING_FUTURE_FORMAL_APPOINTMENT ]]; then
+                    [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')" == "$transfer_count" ]]
+                    echo 'HANDOFF_LISTING_FORMAL_APPOINTMENT_SINGLE_TYPED_RECEIPT_COLD_OK'
                 elif [[ "$kind" == LISTING_RETURNED_SIGNING ]]; then
                     echo 'HANDOFF_LISTING_RETURNED_SIGNING_SINGLE_TYPED_RECEIPT_COLD_OK'
                 else
@@ -219,8 +223,8 @@ SQL
                 restart_sale_mysql
                 [[ "$(sale_mysql_root bk_listing -e "$appointment_sql")" == "$appointment" ]]
                 [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 3 ]]
-                [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == 0 ]]
-                echo 'HANDOFF_LISTING_FORMAL_APPOINTMENT_EXACT_NO_RECEIPT_COLD_OK'
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == "$draft_ack" ]]
+                echo 'HANDOFF_LISTING_FORMAL_APPOINTMENT_ORIGINAL_AND_SCOPE_COLD_OK'
             fi
             echo 'HANDOFF_LISTING_UNSUBMITTED_2330_NATIVE_AFTER_COLD_OK'
             exit 0

@@ -380,6 +380,15 @@ final class MarketingHandoffRecoveryInventory {
                 listingId,listing,source,live,attempt,ListingReceiptSource.RETURNED_TRANSFER);
     }
 
+    SupplementalReceiptAuthority authorizeListingFormalAppointmentSupplement(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,com.bkanent.common.authz.ListingDraftItemsEvidence.Request selected,
+            com.bkanent.common.authz.ListingDraftItemsEvidence.Proof original,String opaqueRef,
+            String authId,PublicKey auth,String listingId,PublicKey listing,DraftItemsReader source,SupplementalGrantCheck live,UUID attempt) {
+        return authorizeListingCaseSupplement(outgoing,ref,department,permit,five,selected,original,opaqueRef,authId,auth,
+                listingId,listing,source,live,attempt,ListingReceiptSource.FORMAL_APPOINTMENT);
+    }
+
     private SupplementalReceiptAuthority authorizeListingCaseSupplement(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
             HandoffFinalizeCaseEvidence.ListingFiveProof five,com.bkanent.common.authz.ListingDraftItemsEvidence.Request selected,
@@ -397,6 +406,8 @@ final class MarketingHandoffRecoveryInventory {
             case RETURNED_SIGNING -> com.bkanent.common.authz.ListingDraftItemsEvidence.returnedRequest(
                     permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
             case RETURNED_TRANSFER -> com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferRequest(
+                    permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
+            case FORMAL_APPOINTMENT -> com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentRequest(
                     permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
         };
         final com.bkanent.common.authz.ListingDraftItemsEvidence.Proof signature;
@@ -418,6 +429,7 @@ final class MarketingHandoffRecoveryInventory {
             case DRAFT -> listingDraftSupplementVersion(department.scope(),item);
             case RETURNED_SIGNING -> listingReturnedSupplementVersion(department.scope(),item);
             case RETURNED_TRANSFER -> listingReturnedTransferSupplementVersion(department.scope(),item);
+            case FORMAL_APPOINTMENT -> listingFormalAppointmentSupplementVersion(department.scope(),item);
         };
         return new SupplementalReceiptAuthority(department.scope(),version,item,attempt,permit.expiresAt());
     }
@@ -443,12 +455,15 @@ final class MarketingHandoffRecoveryInventory {
                     authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
             case RETURNED_TRANSFER -> com.bkanent.common.authz.ListingDraftItemsEvidence.verifyReturnedTransferProof(department,permit,five,request,proof,
                     authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+            case FORMAL_APPOINTMENT -> com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFormalAppointmentProof(department,permit,five,request,proof,
+                    authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
         };
     }
 
     private enum ListingReceiptSource {
         DRAFT(com.bkanent.common.authz.ListingDraftItemsEvidence.KIND),
         RETURNED_SIGNING(com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND),
+        FORMAL_APPOINTMENT(com.bkanent.common.authz.ListingDraftItemsEvidence.FORMAL_APPOINTMENT_KIND),
         RETURNED_TRANSFER(com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_TRANSFER_KIND);
         private final String kind;
         ListingReceiptSource(String kind) { this.kind=kind; }
@@ -456,6 +471,12 @@ final class MarketingHandoffRecoveryInventory {
 
     static String listingReturnedTransferSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,SupplementalItem item) {
         return AuthzCanonicalHash.bodyHash(("HANDOFF_LISTING_RETURNED_TRANSFER_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
+                +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()
+                +"\n"+item.opaqueRef()+"\n"+item.versionDigest()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    static String listingFormalAppointmentSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,SupplementalItem item) {
+        return AuthzCanonicalHash.bodyHash(("HANDOFF_LISTING_FORMAL_APPOINTMENT_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
                 +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()
                 +"\n"+item.opaqueRef()+"\n"+item.versionDigest()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
     }
@@ -540,6 +561,7 @@ final class MarketingHandoffRecoveryInventory {
             case DRAFT -> com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
             case RETURNED_SIGNING -> com.bkanent.common.authz.ListingDraftItemsEvidence.returnedRequest(permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
             case RETURNED_TRANSFER -> com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferRequest(permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
+            case FORMAL_APPOINTMENT -> com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentRequest(permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
         };
         final com.bkanent.common.authz.ListingDraftItemsEvidence.Proof recent;
         try { recent=input.source().read(fresh); }
@@ -553,6 +575,7 @@ final class MarketingHandoffRecoveryInventory {
             case DRAFT -> listingDraftSupplementVersion(department.scope(),typed);
             case RETURNED_SIGNING -> listingReturnedSupplementVersion(department.scope(),typed);
             case RETURNED_TRANSFER -> listingReturnedTransferSupplementVersion(department.scope(),typed);
+            case FORMAL_APPOINTMENT -> listingFormalAppointmentSupplementVersion(department.scope(),typed);
         };
         confirmListingItemReview(outgoing,ref,department,permit,authId,auth,input.live());
         var first=readListingTypedReceipt(department.scope(),version,typed);
