@@ -13,6 +13,16 @@ verify_sale_rollback_artifacts() {
     ! cmp -s "$old_agent" "$root/agent-service/target/agent-service-1.0.0-SNAPSHOT.jar"
     ! cmp -s "$old_marketing" "$root/marketing-content-service/target/marketing-content-service-1.0.0-SNAPSHOT.jar"
     printf 'PACKAGED_ROLLBACK_BASELINE_ARTIFACTS_OK decd95759fc440807716d710626f7c105e17155a\n'
+    readonly compat_agent="${BK_SALE_COMPAT_AGENT_JAR:-}"
+    if [[ -n "$compat_agent" ]]; then
+        local compat_sha="${BK_SALE_COMPAT_AGENT_SHA256:?回退兼容包须提供独立封签}"
+        [[ "$compat_sha" =~ ^[0-9a-f]{64}$ && -f "$compat_agent" ]]
+        printf '%s  %s\n' "$compat_sha" "$compat_agent" | sha256sum --check --status
+        ! cmp -s "$compat_agent" "$old_agent"
+        ! cmp -s "$compat_agent" "$root/agent-service/target/agent-service-1.0.0-SNAPSHOT.jar"
+        printf 'PACKAGED_ROLLBACK_SEPARATE_COMPAT_ARTIFACT_OK\n'
+    fi
+
 }
 
 launch_readonly_sale_app() {
@@ -97,6 +107,9 @@ run_sale_readonly_rollback() {
         sale_rollback_read --read-current
     fi
     sale_receipt_read before-rollback
+    if [[ -n "$compat_agent" ]]; then
+        [[ -s "$w/compat-pending-original.json" ]]
+    fi
     printf 'spring:\n  datasource:\n    username: bk_sale_agent_reader\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' \
         "$agent_read_pw" > "$w/agent-rollback-db.yaml"
     printf 'spring:\n  datasource:\n    username: bk_sale_reader\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' \
@@ -111,6 +124,18 @@ run_sale_readonly_rollback() {
     sale_rollback_read --read-baseline
     sale_fallback_agent_ledger
     sale_receipt_read during-rollback
+
+    if [[ -n "$compat_agent" ]]; then
+        # 原包的启动拒绝必须先真实出现；随后只切换新衍生包，不给历史 Agent 增加任何权限。
+        launch_readonly_sale_app agent "$compat_agent" compat-readonly --agent.distributed.async-runtime.enabled=false
+        sale_readonly_sql_proof
+        sale_rollback_read --read-compatible
+        sale_fallback_agent_ledger
+        sale_receipt_read compat-readonly
+        diff -u <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-before-rollback.log") \
+            <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-compat-readonly.log")
+        stop_packaged_apps agent
+    fi
 
     # 保持旧 Marketing 和同一数据库；只让修正后的新 Agent 用原只读账号启动。
     launch_readonly_sale_app agent "$root/agent-service/target/agent-service-1.0.0-SNAPSHOT.jar" readonly-candidate \

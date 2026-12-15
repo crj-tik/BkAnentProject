@@ -133,3 +133,11 @@ BK_SALE_ROLLBACK_RESTORE_MQ_PROBE=1 \
 第二阶段重启实际七应用、MySQL 和 Redis，不重启同一隔离 Broker；经 Gateway 读在售原冻结计划、以原键复查两分支，再独立核对唯一主题的两条物理消息、顺序、原键、原回执和两条原消息在重启前后的字节；数据库冷读同时核对历史。冷启后还经真实 Gateway 按成交稿号和确切修订读取唯一原回执，确认和办结后保存的原入队决定完全相同，无权身份不得读出。可选只读浏览器程序通过 `BK_SAME_HOUSE_BROWSER_PROBE` 提供，接收 Gateway 端口、该轮合成口令文件、在售原回执、经 Broker 核对的证据文件和成交结果。浏览器可从确切在售稿版读取原同源转换、核对成交版和第二条 Broker 原回执，不得触发发布或越出隔离网络。
 
 部署仍需真实目标的入口和签发配置、现场测试权限、可还原的历史数据克隆以及独占目标 MQ 主题；冻结候选和匹配回退制品后还需约定停写、回退及实际接流验证窗口。该脚本只给隔离证据，不勾选 5.1 或 5.2。
+
+### 从历史 Agent 源码构建独立只读兼容包
+
+试验使用 `decd95759fc440807716d710626f7c105e17155a` 固定源码，运行 `bash scripts/verification/build-decd957-readonly-compat-agent.sh <隔离空目录> [Maven 参数...]`。只给两个 Agent 启动复位方法加既有异步开关判定；默认运行行为和异步调度开关不变。构建输出新名称、SHA-256 与原源码版本，不覆盖历史封签包，不保留任何部署配置，不作为历史官方制品。
+
+在隔离且七包已封签的 `--actual-sale-mq-mysql-rollback` 演练给出 `BK_SALE_COMPAT_AGENT_JAR`、`BK_SALE_COMPAT_AGENT_SHA256` 和原 `BK_SALE_ROLLBACK_BASELINE`，以及 `BK_SALE_ROLLBACK_RESTORE_MQ_PROBE=1`。旧原包先在单库 SELECT-only 上被拒；才用衍生包与原 Marketing 读取本人既有原稿和独立原待办，旁人拒绝或不见条目，原待办不作决定。回退期以真实 MySQL 原回执和隔离 RocketMQ 的原键、位点及字节核对零新投递；回切后仅合成另一份稿的明确新确认可产生一条新消息。旧 Agent 不获得任何 SQL 写权，旧站外、发布和相关调度关闭。未配置生产/目标路由，不承诺旧版可继续办理，不改 5.2 勾选。目标匹配 Auth/Gateway、旧库克隆、专用主题及批准停写与回退窗口仍必验。
+
+**2026-12-16 隔离实证（北京时间）**：候选使用既有封签 `7977cf3` 的七份应用包（不代表后续 dev-fix 制品）；MySQL 8.4.11 走了 223 项受管迁移，实际基线仍是原 `decd957` 的两个未替换 JAR。兼容 Agent 本轮 SHA-256 为 `3a97c06392a0d4743c622bc571e8e6cf8c31d2c6a6cde834c62495dbc1090f95`。实际原包启动的 UPDATE 被单库 SELECT-only 拒绝；同一权限下衍生包与原 Marketing 起服，通过 Gateway/Auth 查看原在售稿、成交稿和同一原待办，校验其稿版、审核 subject、原截止时间，另一个账号不得取得该事项。回退前、衍生兼容时、新候选只读时与恢复后物理原入队均为同一条；回切后同原键回原收据、不补投，另一份稿明确确认后真实主题从一条增至两条，第一条的键／位置／字节不变。验证标记：`PACKAGED_ROLLBACK_HISTORICAL_AGENT_READONLY_BOOT_BLOCKED`、`PACKAGED_ROLLBACK_HISTORICAL_COMPAT_AGENT_READONLY_API_OK`、`PACKAGED_ROLLBACK_COMPAT_PENDING_ORIGINAL_READ_OK`、`PACKAGED_ROLLBACK_MQ_TWO_EXACT_MESSAGES_OK`。目标环境与旧官方整栈回退均未验。

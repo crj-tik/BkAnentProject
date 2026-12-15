@@ -17,7 +17,9 @@ class PackagedSavedSaleLedger {
         String run = target.path("runId").asText();
         String session = target.path("sessionId").asText();
         var alternate = target.path("alternate");
-        int runs = alternate.isObject() ? 2 : 1;
+        var pendingPath = Path.of(args[0]).resolveSibling("compat-pending-original.json");
+        var pending = java.nio.file.Files.isRegularFile(pendingPath) ? JSON.readTree(pendingPath.toFile()) : null;
+        int runs = (alternate.isObject() ? 2 : 1) + (pending == null ? 0 : 1);
         var publication = args.length == 5 ? JSON.readTree(Path.of(args[4]).toFile()) : null;
         long currentRevision = publication == null ? 1 : 2;
         try (var marketing = open(args[1], "bk_sale_reader", "BK_SALE_MYSQL_READ_PW");
@@ -52,7 +54,7 @@ class PackagedSavedSaleLedger {
                     WHERE run_id=? AND actor_id='103' AND session_id=?
                     """, run, session);
             if (publication == null) {
-                expect(agent, runs, "SELECT COUNT(*) FROM agent_supervised_draft_command");
+                expect(agent, runs + (pending == null ? 0 : 1), "SELECT COUNT(*) FROM agent_supervised_draft_command");
             } else {
                 var approved = publication.at("/plan/approvedDraft");
                 var ref = approved.at("/draft/ref");
@@ -114,6 +116,25 @@ class PackagedSavedSaleLedger {
                         SELECT COUNT(*) FROM agent_supervised_draft_command WHERE run_id=?
                           AND request_id=? AND result_json LIKE ? AND result_json LIKE ?
                         """, alternateRun, alternate.path("requestId").asText(), "%" + alternateDraft + "%", "%" + alternateHash + "%");
+            }
+            if (pending != null) {
+                // 独立真实待办不能放过额外写入；只容许夹具明确建立的这一个稿头和原待办。
+                var pendingDraft = pending.path("draft");
+                expect(marketing, 1, """
+                        SELECT COUNT(*) FROM marketing_workflow_draft d
+                        JOIN marketing_workflow_draft_revision v ON v.content_id=d.content_id AND v.revision_no=d.current_revision
+                        JOIN marketing_workflow_draft_task t ON t.task_id=d.active_review_task_id AND t.owner_user_id=d.owner_user_id
+                        WHERE d.content_id=? AND d.owner_user_id=103 AND d.current_revision=? AND v.content_hash=?
+                          AND t.stage='REVIEW'
+                        """,pendingDraft.path("contentId").asText(),pendingDraft.path("revision").asLong(),
+                        pendingDraft.path("contentHash").asText());
+                expect(agent,1,"""
+                        SELECT COUNT(*) FROM agent_supervised_draft_command c
+                        JOIN agent_supervised_draft_workflow r ON r.run_id=c.run_id
+                        WHERE r.run_id='compat-rollback-pending' AND r.actor_id='103' AND r.session_id=?
+                          AND c.request_id='compat-pending-submit' AND c.result_json LIKE ?
+                        """,session,"%"+pending.path("id").asText()+"%");
+                System.out.println("PACKAGED_ROLLBACK_COMPAT_PENDING_LEDGER_OK");
             }
             expect(memory, 1, "SELECT COUNT(*) FROM session_shared_memory");
             expect(memory, 1, "SELECT COUNT(*) FROM session_shared_memory WHERE session_id=? AND user_id='103' AND deleted=0", session);

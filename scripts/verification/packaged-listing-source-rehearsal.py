@@ -18,7 +18,7 @@ gateway, listing, customer_rpc = map(int, sys.argv[1:4])
 marketing = int(sys.argv[5])
 live_sale = len(sys.argv) > 9
 cold_api = sys.argv[-1] == "--replay-cold"
-rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-baseline", "--read-candidate-readonly", "--read-restored", "--write-restored", "--enqueue-restored") else None
+rollback_phase = sys.argv[-1] if sys.argv[-1] in ("--read-current", "--read-baseline", "--read-candidate-readonly", "--read-restored", "--write-restored", "--enqueue-restored", "--read-compatible") else None
 same_house_broker = pathlib.Path(sys.argv[4]).parent / "same-house-broker-check"
 image_resubmit = os.getenv("BK_DRAFT_IMAGE_RESUBMIT_PROBE") == "1"
 approval_expiry = os.getenv("BK_DRAFT_APPROVAL_EXPIRY_PROBE") == "1"
@@ -120,10 +120,46 @@ def wait_signed_agent_reads(owner, foreign):
         time.sleep(max(0, min(0.5, until - time.monotonic())))
     raise AssertionError(("冷重启后签名只读未在预算内就绪", unavailable))
 
+def seed_compat_pending(owner, original, pending_file):
+    pending_run = "/agent/supervisor/marketing-draft-runs/compat-rollback-pending"
+    approvals = "/agent/studio/v1/marketing-draft-approvals"
+    saved = request("POST", pending_run + "/commands", {
+        "type": "SAVE", "sessionId": original["sessionId"], "requestId": "compat-pending-save",
+        "listingRef": original["operation"]["listingRef"], "title": "兼容回退独立待办", "body": "仅用于隔离验收。"
+    }, owner)
+    assert saved["status"] == "SAVED"
+    waiting = request("POST", pending_run + "/commands", {
+        "type": "SUBMIT", "sessionId": original["sessionId"], "requestId": "compat-pending-submit",
+        "draft": saved["draft"]["ref"], "selectedAssets": []
+    }, owner)
+    assert waiting["status"] == "WAITING_HUMAN"
+    detail = request("GET", approvals + "/" + waiting["approvalId"], token=owner)
+    assert detail["view"]["draft"]["ref"] == saved["draft"]["ref"]
+    pending_file.write_text(json.dumps({"id":waiting["approvalId"],"draft":saved["draft"]["ref"],
+                                       "subject":detail["subject"],"expiresAt":detail["expiresAt"]}),encoding="utf-8")
+    print("PACKAGED_ROLLBACK_COMPAT_PENDING_BEFORE_OK",flush=True)
+
 if rollback_phase:
     original = json.loads(pathlib.Path(sys.argv[10]).read_text())
     publication = json.loads(pathlib.Path(sys.argv[7]).read_text())
     owner, foreign = map(login, ("pilot-agent", "pilot-other"))
+    pending_file = pathlib.Path(sys.argv[4]).parent / "compat-pending-original.json"
+    pending_run = "/agent/supervisor/marketing-draft-runs/compat-rollback-pending"
+    approvals = "/agent/studio/v1/marketing-draft-approvals"
+    if rollback_phase in ("--read-compatible", "--read-restored") and pending_file.is_file():
+        wait_signed_agent_reads(owner,foreign)
+        pending = json.loads(pending_file.read_text(encoding="utf-8"))
+        route = approvals + "/" + pending["id"]
+        detail = request("GET",route, token=owner)
+        assert detail["view"]["draft"]["ref"] == pending["draft"]
+        assert detail["subject"] == pending["subject"] and detail["expiresAt"] == pending["expiresAt"]
+        assert [item["approvalId"] for item in request("GET",approvals,token=owner)["items"]].count(pending["id"]) == 1
+        foreign_status, foreign_rows = request("GET", approvals, token=foreign, expected=(200,403), status_code=True,raw=True)
+        if foreign_status == 200:
+            assert foreign_rows["success"] and all(item["approvalId"] != pending["id"] for item in foreign_rows["data"]["items"])
+        request("GET",route,token=foreign, expected=(403,404))
+        request("GET",pending_run,token=foreign,expected=404)
+        print("PACKAGED_ROLLBACK_COMPAT_PENDING_ORIGINAL_READ_OK",flush=True)
     if rollback_phase != "--read-baseline":
         run_path = "/agent/supervisor/marketing-draft-runs/" + original["runId"]
         reference = {field: original[field] for field in ("contentId", "revision", "contentHash")}
@@ -138,7 +174,7 @@ if rollback_phase:
     loss_page = publication.get("groupQueueLossPage")
     if loss_page is not None:
         assert len(loss_page) == 2
-        old_marketing = rollback_phase in ("--read-baseline", "--read-candidate-readonly")
+        old_marketing = rollback_phase in ("--read-baseline", "--read-candidate-readonly", "--read-compatible")
         for receipt in loss_page:
             route = f"/marketing/drafts/v2/trade/{receipt['draftId']}/revisions/{receipt['revision']}"
             old_draft = request("GET", route, token=owner)
@@ -221,6 +257,7 @@ if rollback_phase:
         "--read-current": "PACKAGED_ROLLBACK_BEFORE_API_OK",
         "--read-baseline": "PACKAGED_ROLLBACK_BASELINE_MARKETING_API_OK",
         "--read-candidate-readonly": "PACKAGED_ROLLBACK_CANDIDATE_AGENT_READONLY_API_OK",
+        "--read-compatible": "PACKAGED_ROLLBACK_HISTORICAL_COMPAT_AGENT_READONLY_API_OK",
         "--read-restored": "PACKAGED_ROLLBACK_RESTORED_API_OK",
     }
     print(markers[rollback_phase], flush=True)
@@ -377,6 +414,11 @@ print("REAL_LISTING_FOR_SALE_SOURCE_OK", ident, "row_versions=0/1/2", "old=" + o
       "current=" + new["listingVersion"], "price=9600000.01", flush=True)
 
 sale_origin = save(request, owner, foreign, new["listingRef"], sys.argv[10]) if live_sale else None
+if live_sale and os.getenv("BK_SALE_COMPAT_AGENT_JAR"):
+    # 独立待办在同房真正售前取源，回退阶段只读，不能等房源已售再造待办。
+    sale_file = pathlib.Path(sys.argv[10])
+    seed_compat_pending(owner,json.loads(sale_file.read_text()),sale_file.parent / "compat-pending-original.json")
+
 if approval_expiry:
     from packaged_marketing_approval_expiry import verify
     assert sale_origin is not None
