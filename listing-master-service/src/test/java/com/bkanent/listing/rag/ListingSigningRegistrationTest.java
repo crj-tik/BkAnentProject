@@ -1075,6 +1075,70 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     @Test
+    void formalAppointmentOwnDayTicketRollsBackAndNeverBackfillsAnOriginalReplay() throws Exception {
+        var migration=Path.of("..","sql","migrations","20261215_listing_viewing_appointment_day_store_origin.sql");
+        jdbc.execute(Files.readString(migration).replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",""));
+        var appointment=new ListingViewingAppointmentService(jdbc,tx.getTransactionManager(),viewingSources);
+        var props=new ListingAuthorizationProperties();
+        props.setEnabled(true);
+        props.setAuthorityPublicKeys(Map.of(KEY_ID,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        var http=MockMvcBuilders.standaloneSetup(new ListingViewingAppointmentController(appointment))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(props)).build();
+        var who=Map.of("BROKER",54L,"COMPANY",100L,"STORE",1882L,"ORG_STORE",882L);
+        String path="/listings/11/viewing-appointments";
+        var payload=Map.of("expectedListingVersion",5,"inquiryId",18,"plannedAt",plannedAt.toString(),"requestId","old-formal");
+        byte[] original=json.writeValueAsBytes(payload);
+        var legacy=accepted(http.perform(signedAs(original,APPOINTMENT,who,path,false,"444",HttpMethod.POST)).andReturn());
+
+        var keygen=java.security.KeyPairGenerator.getInstance("Ed25519");
+        var client=keygen.generateKeyPair();
+        var signer=keygen.generateKeyPair();
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        appointment.setDayStore(new com.bkanent.listing.service.ListingViewingAppointmentDayStoreProvenance(jdbc,
+                (target,binding,digest,ingress,proof) -> {
+                    assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                    assertEquals(18,target.inquiry());
+                    assertEquals(plannedAt.toEpochMilli(),target.plannedMs());
+                    assertTrue(target.customerEvidenceHash().matches("[a-f0-9]{64}"));
+                    var now=Instant.ofEpochSecond(proof.issuedAtEpochSecond());
+                    calls.incrementAndGet();
+                    return com.bkanent.common.authz.ListingViewingAppointmentDayStoreReceipt.issue(target,ingress,binding,proof,
+                            444,100,54,ListingRegistrationDayStoreReceipt.businessDate(now),
+                            new ListingRegistrationDayStoreReceipt.Store(71,881,1881,9),
+                            new ListingRegistrationDayStoreReceipt.Store(72,882,1882,4),now,now.plusSeconds(5).getEpochSecond(),
+                            "receipt",signer.getPrivate());
+                },"listing",client.getPrivate(),Map.of("receipt",signer.getPublic()),java.time.Clock.systemUTC()));
+        assertEquals(legacy,accepted(http.perform(signedAs(original,APPOINTMENT,who,path,false,"444",HttpMethod.POST)).andReturn()));
+        assertEquals(0,calls.get());
+        byte[] next=json.writeValueAsBytes(Map.of("expectedListingVersion",5,"inquiryId",18,
+                "plannedAt",plannedAt.toString(),"requestId","new-formal"));
+        jdbc.execute("ALTER TABLE listing_viewing_appointment_day_store_origin ADD CONSTRAINT fixture_no_day_origin CHECK (company_id<>100)");
+        assertThrows(Exception.class,()->http.perform(signedAs(next,APPOINTMENT,who,path,false,"444",HttpMethod.POST)));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_viewing_appointment_day_store_origin"));
+        jdbc.execute("ALTER TABLE listing_viewing_appointment_day_store_origin DROP CONSTRAINT fixture_no_day_origin");
+        var receipt=accepted(http.perform(signedAs(next,APPOINTMENT,who,path,false,"444",HttpMethod.POST)).andReturn());
+        assertEquals(receipt,accepted(http.perform(signedAs(next,APPOINTMENT,who,path,false,"444",HttpMethod.POST)).andReturn()));
+        assertEquals(2,calls.get());
+        byte[] changed=json.writeValueAsBytes(Map.of("expectedListingVersion",5,"inquiryId",18,
+                "plannedAt",plannedAt.plusSeconds(60).toString(),"requestId","new-formal"));
+        http.perform(signedAs(changed,APPOINTMENT,who,path,false,"444",HttpMethod.POST)).andExpect(status().isConflict());
+        http.perform(signedAs(next,List.of(ListingViewingAppointmentRequest.OPERATION),who,path,false,"444",HttpMethod.POST))
+                .andExpect(status().isForbidden());
+        assertEquals(2,calls.get());
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        assertEquals(1,value("""
+                SELECT COUNT(*) FROM listing_viewing_appointment_day_store_origin o
+                JOIN listing_viewing_appointment a ON a.appointment_id=o.appointment_id AND a.inquiry_id=o.inquiry_id AND a.planned_ms=o.planned_ms
+                WHERE o.listing_version=a.listing_version AND o.actor_user_id=a.actor_user_id
+                    AND o.attributed_store_business_id=1881 AND o.current_store_business_id=1882 AND o.command_id='new-formal'
+                """));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment"));
+        assertEquals(0,count("registration"));
+    }
+
+    @Test
     void temporaryAppointmentUsesItsOwnSignedCustomerProofAndApprovalGate() throws Exception {
         insert(12);
         String secret = "synthetic-only-for-temporary-appointment-proofs";
