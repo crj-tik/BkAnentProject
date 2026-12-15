@@ -204,7 +204,49 @@ class MarketingDraftWorkflowTest {
             exerciseApproval(dir);
             exerciseRetainedPrice(dir);
             com.bkanent.marketing.handoff.MarketingRecoveryBridgeChecks.exercise(jdbc, json, dir);
+            prepareColdPendingReview(dir);
         }
+    }
+
+    private JsonNode sendForColdReview(JsonNode envelope) {
+        var operation="RESUME_HUMAN".equals(envelope.path("kind").asText())?REVIEW:WRITE;
+        return asWorkflowActor(operation,"51",envelope.path("workflowId").textValue(),"fixture-session",11L,8L,
+                ()->handler.handle(context(envelope)));
+    }
+
+    private void prepareColdPendingReview(Path dir) throws Exception {
+        clock.now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        var root=saveRequest(null);
+        var saved=sendForColdReview(source(root,sendForColdReview(root),available("21","v1","3200000.00","2BR")));
+        assertThat(saved.path("status").textValue()).isEqualTo("SUCCEEDED");
+        var start=submit(saved.at("/payload/ref"));
+        var pending=sendForColdReview(start);
+        assertThat(pending.path("status").textValue()).isEqualTo("WAITING_HUMAN");
+        writeBridge(dir.resolve("pending-submit.json"),start);
+        writeBridge(dir.resolve("pending-wait.json"),pending);
+        com.bkanent.marketing.handoff.MarketingRecoveryBridgeChecks.pendingCase(jdbc,json,dir,true);
+    }
+
+    @Test
+    void nativePendingReviewCaseSurvivesColdRestartWithoutReceipt() throws Exception {
+        String bridge=System.getenv("BK_SAVE_LINEAGE_BRIDGE_DIR");
+        org.junit.jupiter.api.Assumptions.assumeTrue(bridge!=null && System.getenv("BK_SAVE_LINEAGE_MYSQL_PORT")!=null);
+        var dir=Path.of(bridge);
+        com.bkanent.marketing.handoff.MarketingRecoveryBridgeChecks.pendingCase(jdbc,json,dir,false);
+        var request=awaitBridge(dir.resolve("pending-submit.json"));
+        var wait=awaitBridge(dir.resolve("pending-wait.json"));
+        var at=Instant.parse(wait.path("sentAt").textValue());
+        assertThat(MarketingPendingReviewReader.read(jdbc,json,51,11,8,at,500).items())
+                .singleElement().satisfies(item->{
+                    assertThat(item.waitMessage()).isEqualTo(wait.path("messageId").textValue());
+                    assertThat(item.challenge()).isEqualTo(wait.at("/payload/challengeId").textValue());
+                    assertThat(item.hash()).isEqualTo(request.at("/payload/draft/contentHash").textValue());
+                    assertThat(item.revision()).isEqualTo(request.at("/payload/draft/revision").longValue());
+                });
+        assertThat(MarketingPendingReviewReader.read(jdbc,json,51,11,8,
+                Instant.parse(wait.at("/payload/expiresAt").textValue()),500))
+                .isEqualTo(new MarketingPendingReviewReader.Coverage(false,List.of()));
+        System.out.println("HANDOFF_MARKETING_PENDING_REVIEW_TRUE_CASE_MYSQL_COLD_OK");
     }
 
     private void exerciseReturn(Path dir) throws Exception {

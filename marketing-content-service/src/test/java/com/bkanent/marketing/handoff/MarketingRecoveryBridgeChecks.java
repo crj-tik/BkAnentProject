@@ -43,6 +43,57 @@ import org.springframework.jdbc.core.JdbcTemplate;
 public final class MarketingRecoveryBridgeChecks {
     private MarketingRecoveryBridgeChecks() { }
 
+    public static void pendingCase(JdbcTemplate db,ObjectMapper json,Path bridge,boolean warm) throws Exception {
+        var clock=Clock.systemUTC();
+        var keyFile=bridge.resolve("pending-probe-key.json");
+        final KeyPair marker;
+        if (warm) {
+            var ledger=new MarketingHandoffEvidenceLedger(db,clock);
+            var now=clock.instant();
+            ledger.recordCanonical(ASSIGNMENT,0,new MarketingHandoffEvidenceLedger.Subject(11,51,52,152),
+                    99,"isolated-pending-assignment",now.minusSeconds(30),now.plusSeconds(600));
+            ledger.recordCanonical(DUTY,0,new MarketingHandoffEvidenceLedger.Subject(11,0,52,152),
+                    99,"isolated-pending-duty",now.minusSeconds(30),now.plusSeconds(600));
+            marker=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            // 只在一次性隔离夹具内保存临时签名器，使两次启动可比较同案不透明标识；不输出私钥。
+            write(keyFile,json.writeValueAsString(Map.of("public",ServiceIdentityCrypto.encodePublicKey(marker.getPublic()),
+                    "private",Base64.getEncoder().encodeToString(marker.getPrivate().getEncoded()))));
+            try (var ignored=signed(marker,8,List.of(ASSIGN,READ_RECOVERY_SCOPE,AUTHORIZE_PRIVATE_RECEIPT,AUTHORIZE_WORK_RECEIPT))) {
+                var ref=new MarketingHandoffJointArchive(db,clock).capture(51).ref();
+                write(bridge.resolve("pending-case-ref.json"),json.writeValueAsString(ref));
+            }
+        } else {
+            var stored=json.readTree(keyFile.toFile());
+            marker=new KeyPair(ServiceIdentityCrypto.decodePublicKey(stored.path("public").textValue()),
+                    java.security.KeyFactory.getInstance("Ed25519").generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(
+                            Base64.getDecoder().decode(stored.path("private").textValue()))));
+        }
+        var ref=json.readValue(bridge.resolve("pending-case-ref.json").toFile(),MarketingHandoffJointArchive.Ref.class);
+        var service=new MarketingHandoffRecoveryInventory(db,json,clock,"pending-isolated",marker.getPublic(),
+                marker.getPrivate(),"unused-agent",marker.getPublic());
+        var finalized=List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,READ_RECOVERY_SCOPE);
+        try (var signed=signed(marker,8,finalized,98,0,"/internal-synthetic/pending-review-board",new byte[0],ignored->{})) {
+            var department=service.issueDepartmentCase(51,ref);
+            var board=service.inspectReadableCaseSources(51,ref,department);
+            var pending=board.sources().stream().filter(row->"MARKETING_PENDING_REVIEW".equals(row.source())).findFirst().orElseThrow();
+            assertThat(pending.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
+            assertThat(pending.items()).singleElement().satisfies(item->{
+                assertThat(item.received()).isFalse();
+                assertThat(pending.missingRefs()).containsExactly(item.opaqueRef());
+            });
+            assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            var pendingWire=json.readTree(bridge.resolve("pending-wait.json").toFile());
+            var body=json.writeValueAsString(board);
+            assertThat(body).doesNotContain(pendingWire.path("messageId").textValue(),
+                    pendingWire.at("/payload/challengeId").textValue(),
+                    pendingWire.at("/payload/view/draft/ref/contentId").textValue(),"fixture-session");
+            var snapshot=bridge.resolve("pending-case-board.json");
+            if (warm) write(snapshot,body);
+            else assertThat(json.readTree(body)).isEqualTo(json.readTree(snapshot.toFile()));
+        }
+        if (warm) System.out.println("HANDOFF_MARKETING_PENDING_REVIEW_TRUE_CASE_WARM_MISSING_ACK_OK");
+    }
+
     public static void exercise(JdbcTemplate db, ObjectMapper json, Path bridge) throws Exception {
         var clock = Clock.systemUTC();
         var now = clock.instant();

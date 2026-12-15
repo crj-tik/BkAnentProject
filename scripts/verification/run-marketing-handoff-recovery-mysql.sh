@@ -179,6 +179,12 @@ SQL
         echo HANDOFF_EXACT_KEEP_RECEIPT_MYSQL_COLD_OK
         [[ "$(sale_mysql_root -e "$workflow_receipt_sql")" == "$workflow_receipts_before" ]]
         echo HANDOFF_WORKFLOW_DRAFT_RECEIPTS_MYSQL_COLD_OK
+        grep -Fx HANDOFF_MARKETING_PENDING_REVIEW_TRUE_CASE_WARM_MISSING_ACK_OK "$logs/native-marketing-save-lineage.log"
+        "${MAVEN_BIN:-mvn}" -B -ntp "$@" -f "$w/marketing-src/pom.xml" -pl marketing-content-service -am \
+            -Dsurefire.failIfNoSpecifiedTests=false \
+            "-Dtest=MarketingDraftWorkflowTest#nativePendingReviewCaseSurvivesColdRestartWithoutReceipt" \
+            test > "$logs/native-marketing-pending-review-cold.log" 2>&1
+        grep -Fx HANDOFF_MARKETING_PENDING_REVIEW_TRUE_CASE_MYSQL_COLD_OK "$logs/native-marketing-pending-review-cold.log"
     fi
     exit 0
 fi
