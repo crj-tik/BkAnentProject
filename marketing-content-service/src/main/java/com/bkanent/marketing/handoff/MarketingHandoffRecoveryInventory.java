@@ -755,13 +755,19 @@ final class MarketingHandoffRecoveryInventory {
         final SupplementalItem item;
         final UUID challenge;
         final long expiresAt;
+        final Runnable sourceRecheck;
         private SupplementalReceiptAuthority(HandoffFinalizeCaseEvidence.Case scope,String version,SupplementalItem item,
                 UUID challenge,long expiresAt) {
+            this(scope,version,item,challenge,expiresAt,()->{});
+        }
+        private SupplementalReceiptAuthority(HandoffFinalizeCaseEvidence.Case scope,String version,SupplementalItem item,
+                UUID challenge,long expiresAt,Runnable sourceRecheck) {
             this.scope=scope;
             this.version=version;
             this.item=item;
             this.challenge=challenge;
             this.expiresAt=expiresAt;
+            this.sourceRecheck=sourceRecheck;
         }
     }
 
@@ -1121,7 +1127,11 @@ final class MarketingHandoffRecoveryInventory {
         var rows=new ArrayList<>(composite.sources());
         rows.removeIf(row->"AGENT_PUBLICATION_PREPARE_WAIT".equals(row.source()));
         var match=MarketingPrepareInventory.reconcile(original,before,after,signed);
-        rows.add(match);
+        var receipts=reads.execute(tx->prepareReceipts(department.scope(),match));
+        if (!receipts.equals(reads.execute(tx->prepareReceipts(department.scope(),match)))) throw conflict();
+        if (!Objects.equals(after,readPrepare(original))) throw conflict();
+        MarketingRecoveryInventoryProof.verifyPrepareInventoryResponse(request,signed,sourceKeyId,sourceKey,clock.instant());
+        rows.add(receipts);
         rows.add(new MarketingHandoffReceiptAudit.SourceItems("AGENT_PUBLICATION_EXECUTION_AND_RESUME",
                 MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,List.of(),List.of()));
         requireDepartmentCaseCurrent(outgoing,ref,department);
@@ -1224,29 +1234,18 @@ final class MarketingHandoffRecoveryInventory {
 
     static final String PREPARE_RECEIPT_PATH="/internal/marketing/handoff/prepare-receipt/v1";
 
-    record PrepareReceiptIntent(String itemRef,String version,String requestKey) {
-        PrepareReceiptIntent {
-            if (itemRef==null || !itemRef.matches("[a-f0-9]{64}") || version==null || !version.matches("[a-f0-9]{64}")
-                    || requestKey==null || !requestKey.matches("[A-Za-z0-9._:-]{1,96}")) throw conflict();
-        }
-        byte[] body() {
-            return ("marketing-prepare-receipt:v1\n"+itemRef+"\n"+version+"\n"+requestKey)
-                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-        }
-    }
-
     static final class VerifiedPrepareReceiver {
         private final long company,department,actor,broker,expires;
         private final String command;
-        private final PrepareReceiptIntent intent;
+        private final MarketingHandoffSupplementalReceipt.Intent intent;
 
-        private VerifiedPrepareReceiver(long company,long department,long actor,long broker,long expires,String command,PrepareReceiptIntent intent) {
+        private VerifiedPrepareReceiver(long company,long department,long actor,long broker,long expires,String command,MarketingHandoffSupplementalReceipt.Intent intent) {
             this.company=company;this.department=department;this.actor=actor;this.broker=broker;this.expires=expires;
             this.command=command;this.intent=intent;
         }
     }
 
-    static VerifiedPrepareReceiver capturePrepareReceiver(PrepareReceiptIntent intent) {
+    static VerifiedPrepareReceiver capturePrepareReceiver(MarketingHandoffSupplementalReceipt.Intent intent) {
         AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT);
         var verified=AuthzRequestScope.requireCurrent();
         var c=verified.context();
@@ -1258,15 +1257,15 @@ final class MarketingHandoffRecoveryInventory {
                 || !"POST".equals(binding.method()) || !PREPARE_RECEIPT_PATH.equals(binding.originalPath())
                 || !PREPARE_RECEIPT_PATH.equals(binding.targetPath()) || !binding.query().isEmpty()
                 || c.runId()!=null || c.sessionId()!=null || binding.runId()!=null || binding.sessionId()!=null
-                || !binding.bodyHash().equals(AuthzCanonicalHash.bodyHash(intent.body()))) throw conflict();
+                || !binding.bodyHash().equals(AuthzCanonicalHash.bodyHash(intent.prepareBody()))) throw conflict();
         // 摘要包含本次已验证的接手人原请求绑定，旧读板/重放请求不能借签。
         return new VerifiedPrepareReceiver(company,MarketingHandoffScope.department(),AuthzRequestScope.actorId(),
                 AuthzRequestScope.requireBrokerIdentity(),Math.min(binding.expiresAtEpochSecond(),
                         AuthzDeadlines.effectiveDeadline(c,verified.snapshot(),verified.freshness())),c.requestHash(),intent);
     }
 
-    /** 仅核本次已验接手命令的源；不发放许可、不写收讫，不注册外部入口。 */
-    void verifyPrepareReceiptSource(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
+    /** 仅返回本次命令精确内部能力；没有真实 Agent 活回调时无法写收讫。 */
+    SupplementalReceiptAuthority verifyPrepareReceiptSource(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
             VerifiedPrepareReceiver receiver,UUID attempt,AgentPrepareReceiptSource source) {
         if (receiver==null || attempt==null || source==null || sourceKey==null || sourceKey.equals(marketingKey)) throw unavailable();
         AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
@@ -1283,7 +1282,7 @@ final class MarketingHandoffRecoveryInventory {
         if (end<=at) throw new AuthzException(AuthzErrorCode.EXPIRED);
         var original=new MarketingRecoveryInventoryProof.Request(currentScope,attempt,at,end);
         var selection=new MarketingRecoveryInventoryProof.PrepareReceiptSelection(original,receiver.intent.itemRef(),
-                receiver.intent.version(),receiver.command);
+                receiver.intent.itemVersion(),receiver.command);
         var request=MarketingRecoveryInventoryProof.prepareReceiptRequest(selection,marketingKeyId,issuer);
         var before=readPrepare(original);
         final MarketingRecoveryInventoryProof.PrepareReceiptProof response;
@@ -1297,6 +1296,41 @@ final class MarketingHandoffRecoveryInventory {
         if (!current.equals(finalizeScope(outgoing,ref))) throw conflict();
         AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
         MarketingRecoveryInventoryProof.verifyPrepareReceiptProof(request,response,sourceKeyId,sourceKey,clock.instant());
+        var supplement=new SupplementalItem(MarketingHandoffSupplementalReceipt.PREPARE_KIND,item.opaqueRef(),item.versionDigest());
+        var version=prepareSupplementVersion(department.scope(),supplement.opaqueRef(),supplement.versionDigest());
+        if (!version.equals(receiver.intent.supplementVersion())) throw conflict();
+        return new SupplementalReceiptAuthority(department.scope(),version,supplement,attempt,end,()->{
+            // 由营销写事务在同一本库重新读原计划及原账号；不会把跨域取证说成一个分布式事务。
+            var latest=new MarketingPrepareInventory(jdbc,mapper).read(original.scope(),
+                    java.time.Instant.ofEpochSecond(original.expiresAt()).toEpochMilli());
+            MarketingPrepareInventory.requirePrepareReceiptMatch(original,before,latest,item);
+            MarketingRecoveryInventoryProof.verifyPrepareReceiptProof(request,response,sourceKeyId,sourceKey,clock.instant());
+        });
+    }
+
+    static String prepareSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,String ref,String version) {
+        return AuthzCanonicalHash.bodyHash(("HANDOFF_PREPARE_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
+                +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()
+                +"\n"+ref+"\n"+version).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    private MarketingHandoffReceiptAudit.SourceItems prepareReceipts(HandoffFinalizeCaseEvidence.Case scope,
+            MarketingHandoffReceiptAudit.SourceItems row) {
+        var items=row.items().stream().map(item->{
+            var version=prepareSupplementVersion(scope,item.opaqueRef(),item.version());
+            Integer present=jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM marketing_handoff_prepare_supplement_receipt
+                    WHERE item_kind='PREPARE_WAIT' AND company_id=? AND department_id=? AND outgoing_id=? AND receiver_id=?
+                      AND assignment_ref=? AND assignment_version=? AND duty_version=? AND archive_version=? AND cut_digest=?
+                      AND supplement_version=? AND item_ref=? AND item_version=?
+                      AND reviewer_id NOT IN (outgoing_id,receiver_id,?)
+                    """,Integer.class,scope.company(),scope.department(),scope.outgoing(),scope.receiver(),scope.assignment().toString(),
+                    scope.assignmentVersion(),scope.dutyVersion(),scope.archiveVersion(),scope.cutDigest(),version,item.opaqueRef(),
+                    item.version(),scope.assigner());
+            return new MarketingHandoffReceiptAudit.SourceItem(item.opaqueRef(),item.version(),Integer.valueOf(1).equals(present));
+        }).toList();
+        return new MarketingHandoffReceiptAudit.SourceItems(row.source(),row.coverage(),items,
+                items.stream().filter(item->!item.received()).map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList());
     }
 
     @FunctionalInterface interface AgentPrepareReceiptSource {

@@ -40,7 +40,7 @@ id="nativeprep-$$"
 mvn="${MAVEN_BIN:-mvn}"
 "$mvn" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
     -Dtest=LocalDraftProviderClasspathTest "-DlocalDraftRehearsalId=$id" test >"$logs/marketing-compile.log" 2>&1
-BK_PREPARE_ORIGIN_MYSQL_PORT="$mysql_port" BK_PREPARE_ORIGIN_MYSQL_SECRET="$password" BK_PREPARE_ORIGIN_FIXTURE="$marker" BK_PREPARE_ENUM_PROOF_FILE="$w/prepare-proof.json" \
+BK_PREPARE_ORIGIN_MYSQL_PORT="$mysql_port" BK_PREPARE_ORIGIN_MYSQL_SECRET="$password" BK_PREPARE_ORIGIN_FIXTURE="$marker" BK_PREPARE_ENUM_PROOF_FILE="$w/prepare-proof.json" BK_PREPARE_LIVE_RECEIPT=1 \
     "$mvn" -B -ntp "$@" -pl agent-service -am -Dsurefire.failIfNoSpecifiedTests=false \
     -Dtest=SupervisedPublicationLocalRehearsalTest#signedNativePrepareMatchesAgentAndMarketingReceipts \
     "-DlocalPublicationRehearsalId=$id" -DlocalNativePrepareOrigin=true test >"$logs/dual-test.log" 2>&1
@@ -76,5 +76,6 @@ BK_PREPARE_ORIGIN_MYSQL_PORT="$mysql_port" BK_PREPARE_ORIGIN_MYSQL_SECRET="$pass
 echo HANDOFF_SIGNED_PUBLICATION_PREPARE_DUAL_NATIVE_COLD_OK
 grep -Fx HANDOFF_PREPARE_CURRENT_ORIGINAL_BINDING_AND_GRANT_COLD_OK "$logs/cold-enum.log"
 grep -Fx HANDOFF_PREPARE_RECEIPT_NEW_DUAL_CHALLENGE_COLD_NO_ACK_OK "$logs/cold-enum.log"
+grep -Fx HANDOFF_PREPARE_NATIVE_LIVE_CASE_SAME_ACK_MYSQL_COLD_OK "$logs/cold-enum.log"
 echo HANDOFF_ORIGINAL_PREPARE_ENUM_RECONCILED_COLD_OK
 

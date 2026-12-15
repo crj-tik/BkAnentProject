@@ -32,7 +32,10 @@ final class MarketingHandoffSupplementalReceipt {
     static final String LISTING_RETURNED_TRANSFER_PATH="/internal/marketing/handoff/listing-returned-transfer-supplement-receipt/v1";
     static final String LISTING_FORMAL_APPOINTMENT_PATH="/internal/marketing/handoff/listing-formal-appointment-supplement-receipt/v1";
     static final String LISTING_PENDING_TRANSFER_PATH="/internal/marketing/handoff/listing-pending-transfer-supplement-receipt/v1";
+    static final String PREPARE_KIND="PREPARE_WAIT";
     private enum Lane {
+        PREPARE(MarketingHandoffRecoveryInventory.PREPARE_RECEIPT_PATH,PREPARE_KIND,"marketing-prepare-receipt:v1",
+                "marketing_handoff_prepare_supplement_receipt"),
         CUSTOMER(PATH,"CUSTOMER_OPEN_INQUIRY","customer-supplement-receipt-v1","marketing_handoff_customer_supplement_receipt"),
         LISTING_PENDING(LISTING_PENDING_PATH,LISTING_PENDING_KIND,"listing-pending-signing-supplement-receipt-v1",
                 "marketing_handoff_listing_supplement_receipt"),
@@ -93,6 +96,11 @@ final class MarketingHandoffSupplementalReceipt {
 
     Receipt acceptListingPendingTransfer(Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
         return accept(Lane.LISTING_PENDING_TRANSFER,intent,binding,credentialDigest,reviewer);
+    }
+
+    Receipt acceptPrepare(Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
+        // 此类型的审核回调必须返回本次原签和原计划的专用新挑战；没有回调不写。
+        return accept(Lane.PREPARE,intent,binding,credentialDigest,reviewer);
     }
 
     private Receipt accept(Lane lane,Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
@@ -179,6 +187,7 @@ final class MarketingHandoffSupplementalReceipt {
                 """,(rs,n)->new Cut(rs.getLong(1),rs.getString(2)),a.assignment().toString(),a.department())
                 .stream().findFirst().orElseThrow(MarketingHandoffSupplementalReceipt::denied);
         if (cut.version()!=a.archiveVersion() || !cut.digest().equals(a.cutDigest())) throw conflict();
+        if (lane==Lane.PREPARE) authority.sourceRecheck.run();
     }
 
     private Caller require(Lane lane,Intent intent,RequestBinding binding,String credentialDigest) {
@@ -210,6 +219,7 @@ final class MarketingHandoffSupplementalReceipt {
         }
         private static boolean hash(String value) { return value!=null && value.matches("[a-f0-9]{64}"); }
         byte[] body() { return body(Lane.CUSTOMER); }
+        byte[] prepareBody() { return body(Lane.PREPARE); }
         byte[] listingPendingBody() { return body(Lane.LISTING_PENDING); }
         byte[] listingDraftBody() { return body(Lane.LISTING_DRAFT); }
         byte[] listingReturnedBody() { return body(Lane.LISTING_RETURNED); }

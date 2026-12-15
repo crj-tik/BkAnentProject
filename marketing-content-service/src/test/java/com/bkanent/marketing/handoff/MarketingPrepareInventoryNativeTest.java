@@ -111,6 +111,16 @@ class MarketingPrepareInventoryNativeTest {
             jdbc.update(changeGrant,1,binding,scope.outgoing());
         }
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_work_receipt",Integer.class)).isZero();
+        var live=Path.of(file).resolveSibling("prepare-live-original-receipt");
+        if (Files.isRegularFile(live)) {
+            assertThat(jdbc.queryForList("""
+                    SELECT receipt_ref FROM marketing_handoff_prepare_supplement_receipt
+                    WHERE item_kind='PREPARE_WAIT' AND outgoing_id=42 AND receiver_id=43 AND reviewer_id=44
+                    """,String.class)).containsExactly(Files.readString(live));
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_prepare_supplement_receipt",Integer.class)).isOne();
+            System.out.println("HANDOFF_PREPARE_NATIVE_LIVE_CASE_SAME_ACK_MYSQL_COLD_OK");
+        }
+
         System.out.println("HANDOFF_PREPARE_RECEIPT_NEW_DUAL_CHALLENGE_COLD_NO_ACK_OK");
         System.out.println("HANDOFF_PREPARE_CURRENT_ORIGINAL_BINDING_AND_GRANT_COLD_OK");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Integer.class)).isZero();

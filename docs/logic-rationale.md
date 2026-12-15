@@ -4589,3 +4589,9 @@
 **结论**：旧读板证明不是签收许可；Marketing 从本人验签的原接收请求取得摘要，由有专项权限的独立终审另即时签发单项源挑战。Agent 仅凭同案短窗和查得到的未确认原指令、计划与稿版答一项，Marketing 再对原待确认、零尝试、当前绑版及原权限做双快照对账。
 
 **根因及位置**：`MarketingRecoveryInventoryProof`、`MarketingRecoveryInventorySource` 和 `MarketingHandoffRecoveryInventory`。此切片只核真源，不注册路由，不发许可、写收讫或启用正式接任；源漂移、失权、过期或换挑战拒。关联 4.7、LR-523。
+
+## LR-525 待人工发布确认只收讫，不消费发布确认
+
+**结论**：附属账只记录本案现指定人在岗经纪对应精确计划和原版的收讫。审核侧必须用接手人本次原签另发 Agent 专项挑战；营销事务前后重核当前原稿、零尝试、原账户绑版权和案卷。原键原样恢复只返原收讫。已启确认、失权、换版或改派不能以旧签写入。
+
+**根因及位置**：`MarketingHandoffSupplementalReceipt` 的 PREPARE 独立类型、`MarketingHandoffRecoveryInventory` 同案清单差集。跨库短窗证明不是全局事务；未接生产权限时不注册入口、不查询站外、不确认、不入队，不授发布权限或正式接任。

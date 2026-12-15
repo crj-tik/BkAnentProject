@@ -91,6 +91,7 @@ public class LocalPublicationMarketingFixture {
                           initial_request_json=? WHERE task_id='draft-task-enum-wait'
                         """, "{\"payload\":{\"publicationTarget\":{\"accountId\":\"7\",\"bindingVersion\":2}}}");
             }
+            com.bkanent.marketing.handoff.NativePrepareLiveReceiptFixture.start(jdbc,work.getParent());
             return new ControlledChannel(jdbc, approved, work);
         }
         Path migrations = root.resolve("sql/migrations");

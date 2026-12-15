@@ -552,7 +552,7 @@ public final class MarketingRecoveryBridgeChecks {
                 new byte[0], ignored -> { });
     }
 
-    private static AuthzRequestScope.Scope signed(KeyPair key, long department, List<String> operations, long userId,
+    static AuthzRequestScope.Scope signed(KeyPair key, long department, List<String> operations, long userId,
             long broker, String path, byte[] body, java.util.function.Consumer<RequestBinding> capture) {
         String user = Long.toString(userId);
         String service = "marketing-content-service";

@@ -121,6 +121,7 @@ class SupervisedPublicationLocalRehearsalTest {
             }
             String clickProofPath=System.getenv("BK_CLICK_ENUM_PROOF_FILE");
             if (clickProofPath!=null) Files.writeString(processes.directory.resolve("native-click-enum-proof-path"),clickProofPath);
+            if ("1".equals(System.getenv("BK_PREPARE_LIVE_RECEIPT"))) Files.createFile(processes.directory.resolve("prepare-live-enabled"));
             String proofPath=System.getenv("BK_PREPARE_ENUM_PROOF_FILE");
             if (proofPath!=null) Files.writeString(processes.directory.resolve("prepare-enum-proof-path"),proofPath);
             String mqNamesrv=System.getenv("BK_NATIVE_SINGLE_BROKER_NAMESRV");
@@ -397,6 +398,45 @@ class SupervisedPublicationLocalRehearsalTest {
             wire.set("receiptProof",mapper.valueToTree(exact));
             wire.put("marketingKey",ServiceIdentityCrypto.encodePublicKey(marketing.getPublic()));
             Files.writeString(target,wire.toString());
+            if (Files.isRegularFile(work.resolve("prepare-live-enabled"))) exercisePrepareLiveCase(work,jdbc,mapper,agent,target);
+        }
+
+        private static void exercisePrepareLiveCase(Path work,JdbcTemplate jdbc,ObjectMapper mapper,
+                java.security.KeyPair agent,Path target) throws Exception {
+            var key=work.resolve("prepare-live-marketing-key");
+            var done=work.resolve("prepare-live-result");
+            var failed=work.resolve("prepare-live-failed");
+            long until=System.nanoTime()+java.time.Duration.ofSeconds(34).toNanos();
+            while (!Files.isRegularFile(key) && System.nanoTime()<until) Thread.sleep(20);
+            var source=new MarketingRecoveryInventorySource(jdbc,mapper,Clock.systemUTC(),"marketing-live",
+                    ServiceIdentityCrypto.decodePublicKey(Files.readString(key)),"agent-prepare",agent.getPrivate());
+            publishLive(work.resolve("prepare-live-agent-key"),ServiceIdentityCrypto.encodePublicKey(agent.getPublic()));
+            for (int index=1;System.nanoTime()<until && !Files.isRegularFile(done);) {
+                assertThat(Files.isRegularFile(failed)).as("Marketing native same-case receipt did not complete").isFalse();
+                var input=work.resolve("prepare-live-request-"+index);
+                if (!Files.isRegularFile(input)) { Thread.sleep(20); continue; }
+                var request=mapper.readTree(input.toFile());
+                Object result;
+                try {
+                    result=request.has("selection")?source.observePrepareReceipt(mapper.treeToValue(request,
+                            com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.PrepareReceiptRequest.class)):
+                            source.observeOriginalPrepare(mapper.treeToValue(request,
+                                    com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.RequestProof.class));
+                } catch (com.bkanent.common.authz.AuthzException denied) {
+                    result=java.util.Map.of("denied",true);
+                }
+                publishLive(work.resolve("prepare-live-reply-"+index),mapper.writeValueAsString(result));
+                index++;
+            }
+            assertThat(Files.isRegularFile(done)).isTrue();
+            Files.writeString(target.resolveSibling("prepare-live-original-receipt"),Files.readString(done));
+            System.out.println("HANDOFF_PREPARE_NATIVE_LIVE_CASE_AGENT_CALLBACK_FINISHED_OK");
+        }
+
+        private static void publishLive(Path target,String contents) throws Exception {
+            var tmp=Files.createTempFile(target.getParent(),"prepare-live-agent-",".tmp");
+            Files.writeString(tmp,contents);
+            Files.move(tmp,target,java.nio.file.StandardCopyOption.ATOMIC_MOVE);
         }
 
         private void publishToQueue(Path work) throws Exception {
