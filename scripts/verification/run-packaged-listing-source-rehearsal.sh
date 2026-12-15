@@ -8,6 +8,8 @@ registration_day_probe="${BK_LISTING_REGISTRATION_DAY_STORE_PROBE:-0}"
 signing_draft_day_probe="${BK_SIGNING_DRAFT_DAY_STORE_PROBE:-0}"
 transfer_first_day_probe="${BK_TRANSFER_FIRST_DAY_STORE_PROBE:-0}"
 transfer_correction_day_probe="${BK_TRANSFER_CORRECTION_DAY_STORE_PROBE:-0}"
+single_signing_submit_day_probe="${BK_SINGLE_SIGNING_SUBMIT_DAY_STORE_PROBE:-0}"
+[[ "$single_signing_submit_day_probe" == 0 || ( "$single_signing_submit_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 && "$transfer_first_day_probe" == 0 && "$transfer_correction_day_probe" == 0 ) ]] || exit 64
 [[ "$transfer_correction_day_probe" == 0 || ( "$transfer_correction_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 && "$transfer_first_day_probe" == 0 ) ]] || exit 64
 [[ "$transfer_first_day_probe" == 0 || ( "$transfer_first_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 ) ]] || exit 64
 [[ "$signing_draft_day_probe" == 0 || ( "$signing_draft_day_probe" == 1 && "$registration_day_probe" == 1 ) ]] || exit 64
@@ -230,7 +232,8 @@ openssl rand -hex 32 > "$w/customer-shared"
 openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
 if [[ "$registration_day_probe" == 1 ]]; then key_types+=(listing-day-store); fi
-if [[ "$signing_draft_day_probe" == 1 ]]; then key_types+=(listing-draft-day-store); fi
+if [[ "$signing_draft_day_probe" == 1 || "$single_signing_submit_day_probe" == 1 ]]; then key_types+=(listing-draft-day-store); fi
+if [[ "$single_signing_submit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-submit); fi
 if [[ "$transfer_first_day_probe" == 1 || "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-first-store); fi
 if [[ "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-correction-store); fi
 if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice); fi
@@ -417,7 +420,7 @@ fi
 draft_day_auth_yaml=
 draft_day_listing_yaml=
 draft_day_control_yaml=
-if [[ "$signing_draft_day_probe" == 1 ]]; then
+if [[ "$signing_draft_day_probe" == 1 || "$single_signing_submit_day_probe" == 1 ]]; then
     # 先走兼容真草稿并证无来源；随后单独开启草稿新功能，挂牌仍不启来源。
     daily_listing_yaml=
     draft_day_control_yaml="    listing-signing-draft-day-store-enabled: true"
@@ -465,6 +468,23 @@ if [[ "$transfer_correction_day_probe" == 1 ]]; then
     auth-key-id: listing-transfer-correction-rehearsal
     auth-private-key-file: $w/listing-transfer-correction-store.pem"
 fi
+single_submit_auth_yaml=
+single_submit_listing_yaml=
+single_submit_control_yaml=
+if [[ "$single_signing_submit_day_probe" == 1 ]]; then
+    # 真草稿以独立密钥先留证；正式提交另设作用与开关，不继承草稿。
+    draft_day_listing_yaml="${draft_day_listing_yaml/false/true}"
+    single_submit_control_yaml="    listing-single-signing-submission-day-store-enabled: true"
+    single_submit_auth_yaml="      listing-single-sign-submit-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-single-sign-submit.pub")
+        operations: [CHECK_LISTING_SINGLE_SIGNING_SUBMISSION_DAY_STORE]
+        audiences: [listing-master-service]"
+    single_submit_listing_yaml="  single-signing-submission-day-store:
+    enabled: false
+    auth-key-id: listing-single-sign-submit-rehearsal
+    auth-private-key-file: $w/listing-single-sign-submit.pem"
+fi
 cat > "$w/auth.yml" <<YML
 auth:
   authorization:
@@ -474,6 +494,7 @@ $daily_directory_yaml
 $draft_day_control_yaml
 $transfer_day_control_yaml
 $correction_day_control_yaml
+$single_submit_control_yaml
     response-key-id: auth-rehearsal
     private-key-file: $w/auth.pem
     response-public-key: $(cat "$w/auth.pub")
@@ -489,6 +510,7 @@ $daily_auth_yaml
 $draft_day_auth_yaml
 $transfer_day_auth_yaml
 $correction_day_auth_yaml
+$single_submit_auth_yaml
       listing-signing-rehearsal:
         service: listing-master-service
         public-key: $(cat "$w/listing.pub")
@@ -571,6 +593,7 @@ $daily_listing_yaml
 $draft_day_listing_yaml
 $transfer_day_listing_yaml
 $correction_day_listing_yaml
+$single_submit_listing_yaml
 $inbox_listing_yaml
   signing-review:
     approval-enabled: true
@@ -725,7 +748,10 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
 }
 if [[ "$registration_day_probe" == 1 ]]; then
     boot_packaged_gateway
-    if [[ "$transfer_correction_day_probe" == 1 ]]; then
+    if [[ "$single_signing_submit_day_probe" == 1 ]]; then
+        source "$p/packaged-single-signing-submission-day-store-runtime.sh"
+        verify_single_signing_submission_day_store
+    elif [[ "$transfer_correction_day_probe" == 1 ]]; then
         source "$p/packaged-transfer-correction-day-store-runtime.sh"
         verify_transfer_correction_day_store
     elif [[ "$transfer_first_day_probe" == 1 ]]; then
