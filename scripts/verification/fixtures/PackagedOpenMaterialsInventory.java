@@ -118,7 +118,8 @@ public final class PackagedOpenMaterialsInventory {
                 throw new AssertionError("五类票不能借旧追加两类");
             } catch (AuthzException denied) { require(denied.code()==AuthzErrorCode.PERMISSION_DENIED,"须按票据独立用途拒绝"); }
             boolean selected="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_ITEM"));
-            var negative=selected?java.util.List.<String>of()
+            boolean draftMode="1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"));
+            var negative=(selected || draftMode)?java.util.List.<String>of()
                     :java.util.List.of("formal","pending","returned-signing","returned-transfer","draft","cross-store","drift");
             for (var kind:negative) {
                 try {
@@ -141,7 +142,7 @@ public final class PackagedOpenMaterialsInventory {
             }
             var five=source.proveDepartedFiveCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
                     "fixture-listing-case",listing.getPrivate(),gate,clock);
-            require(count.get()==(selected?2:10),"各缺证、双活查到漂移、双活正例");
+            require(count.get()==(selected || draftMode?2:10),"各缺证、双活查到漂移、双活正例");
             var day=permit.store().businessDate();
             long planned=Long.parseLong(java.nio.file.Files.readString(waitCase(path.resolve("listing-additional-fixture-planned"),4)).strip());
             var expected=java.util.List.of(
@@ -156,6 +157,27 @@ public final class PackagedOpenMaterialsInventory {
             require(five.sameSnapshotDigest().equals(ListingHandoffOpenMaterialsInventory.caseDigest("LISTING_FIVE_ONE_NATIVE_CUT",
                     department.scope().nonce(),expected)),"五类须各含精确事项，不能把过去或取消预约算进来");
             writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(five));
+            if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))) {
+                var wrong=json.readValue(waitCase(path.resolve("draft-items-wrong.json"),4).toFile(),
+                        com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
+                try {
+                    source.proveDepartedSigningDraftItems(department,"fixture-marketing-case",authority,permit,wrong,
+                            "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                    throw new AssertionError("不能凭错五类截点取得未提交草稿");
+                } catch (AuthzException denied) { require(denied.code()==AuthzErrorCode.CONTEXT_CONFLICT,"应按不一致原生截点拒"); }
+                var drafts=json.readValue(waitCase(path.resolve("draft-items-request.json"),4).toFile(),
+                        com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
+                var item=source.proveDepartedSigningDraftItems(department,"fixture-marketing-case",authority,permit,drafts,
+                        "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                require(item.items().size()==1 && count.get()==5,
+                        "从同截点只导当前未提交，已提交和原退回草稿不能包含");
+                require(item.items().get(0).opaqueRef().equals(com.bkanent.common.authz.ListingDraftItemsEvidence.opaque(
+                        department,"draft-open","fixture-listing-case",listing.getPrivate())), "必须是实库存续的那份草稿");
+                var wire=json.writeValueAsString(item);
+                require(!wire.contains("draft-open") && !wire.contains("listingId") && !wire.contains("profile"),"不可披露原标识与档案");
+                writeCase(path.resolve("draft-items-proof.json"),wire);
+                System.out.println("HANDOFF_LISTING_UNSUBMITTED_2330_EXACT_ITEM_FIVE_CUT_NO_ACTION_OK");
+            }
             if (selected) {
                 boolean receipt="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_RECEIPT"));
                 var wrongSelections=receipt?java.util.List.<String>of():java.util.List.of("wrong-revision","returned","other-store");

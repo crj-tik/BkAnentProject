@@ -3574,7 +3574,7 @@ class MarketingHandoffMaterialCutTest {
                 boolean pendingItem="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_ITEM"));
                 boolean pendingReceipt="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_RECEIPT"));
                 boolean additional="1".equals(System.getenv("BK_HANDOFF_LISTING_ADDITIONAL"));
-                for (int i=1;i<=(pendingItem?2:five?10:additional?4:selected?3:2);i++) {
+                for (int i=1;i<=(pendingItem?2:five?("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))?2:10):additional?4:selected?3:2);i++) {
                     var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),50));
                     var actual="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_CASE"))
                             ? source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth)
@@ -3710,6 +3710,27 @@ class MarketingHandoffMaterialCutTest {
                             com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingFiveProof.class);
                     assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.recheckDepartedListingAdditionalRead(1,exact,proof,
                             permit,UUID.randomUUID(),"scope",auth));
+                    if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))) {
+                        var wrong=com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,"9".repeat(64),
+                                "fixture-marketing-case",authority.getPrivate());
+                        var request=com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,sealed.sameSnapshotDigest(),
+                                "fixture-marketing-case",authority.getPrivate());
+                        writeFinalize(bridge.resolve("draft-items-wrong.json"),json.writeValueAsString(wrong));
+                        writeFinalize(bridge.resolve("draft-items-request.json"),json.writeValueAsString(request));
+                        for (int sequence=3;sequence<=5;sequence++) {
+                            var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+sequence),4));
+                            var live=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                            writeFinalize(bridge.resolve("read-marketing-"+sequence+".json"),json.writeValueAsString(live));
+                        }
+                        var rows=json.readValue(readFinalize(bridge.resolve("draft-items-proof.json"),4),
+                                com.bkanent.common.authz.ListingDraftItemsEvidence.Proof.class);
+                        assertThat(com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(proof,permit,sealed,request,rows,
+                                "scope",auth,"fixture-marketing-case",authority.getPublic(),"fixture-listing-case",listing,clock.instant()).items()).hasSize(1);
+                        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(
+                                proof,permit,sealed,wrong,rows,"scope",auth,"fixture-marketing-case",authority.getPublic(),
+                                "fixture-listing-case",listing,clock.instant()));
+                        System.out.println("HANDOFF_LISTING_UNSUBMITTED_2330_TYPED_PROOF_VERIFIED_OK");
+                    } else {
                     // 本轮直达诊断消费，独立 proof 消费已另验；不串跑两个消费以延长真实短票。
                     var customerKey=isolated.getPublic();
                     var diag=source.diagnoseCaseDomains(1,exact,proof,
@@ -3733,6 +3754,7 @@ class MarketingHandoffMaterialCutTest {
                                     MarketingHandoffRecoveryInventory.CaseBlocker.COMPLETE_ITEMIZED_RECEIPTS_UNPROVEN,
                                     MarketingHandoffRecoveryInventory.CaseBlocker.FORMAL_SUCCESSION_UNVERIFIED);
                     System.out.println("HANDOFF_LISTING_FIVE_ONLY_RELIEVES_LOCAL_CUT_BLOCKER_OK");
+                    }
                 }
                 if (additional) {
                     var listing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(

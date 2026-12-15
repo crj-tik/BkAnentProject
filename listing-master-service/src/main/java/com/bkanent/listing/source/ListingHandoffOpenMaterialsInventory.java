@@ -153,6 +153,45 @@ final class ListingHandoffOpenMaterialsInventory {
         return HandoffFinalizeCaseEvidence.issueListingPendingSigningItemProof(requested,opaque,exact.versionDigest(),keyId,signer);
     }
 
+    com.bkanent.common.authz.ListingDraftItemsEvidence.Proof proveDepartedSigningDraftItems(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,java.security.PublicKey marketing,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,com.bkanent.common.authz.ListingDraftItemsEvidence.Request request,
+            String authId,java.security.PublicKey auth,String keyId,java.security.PrivateKey signer,ReadLiveGate live,java.time.Clock clock) {
+        if (marketing==null || auth==null || marketing.equals(auth) || live==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        com.bkanent.common.authz.ListingDraftItemsEvidence.verifyRequest(permit,request,marketingId,marketing);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var observed=observeFiveDraftItems(department,marketingId,marketing,clock,scope,permit);
+        if (observed==null) throw unavailable();
+        if (!request.cutDigest().equals(observed.cut())) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        if (!observed.equals(observeFiveDraftItems(department,marketingId,marketing,clock,scope,permit))) throw unavailable();
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        // 名称/原编号/客户正文留在 Listing，接手侧只得到同案稳定匿名引用和不可变命令的独立版摘要。
+        var rows=observed.drafts().stream().map(d->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.opaque(department,d.draftId(),keyId,signer),
+                caseDigest("LISTING_UNSUBMITTED_SIGNING_DRAFT_2330",new java.util.UUID(0,0),java.util.List.of(
+                        frame(d.draftId(),d.listingId(),d.listingVersion(),d.businessDate(),d.attributedMappingVersion(),
+                                d.receiptDigest(),d.operationDigest(),d.requestDigest())))))
+                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        return com.bkanent.common.authz.ListingDraftItemsEvidence.proof(request,rows,keyId,signer);
+    }
+
+    private DraftObservation observeFiveDraftItems(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,
+            java.security.PublicKey marketing,java.time.Clock clock,HandoffFinalizeCaseEvidence.Case scope,
+            HandoffFinalizeCaseEvidence.ReadPermit permit) {
+        return readScoped(()->departedAnchor(scope,permit.store()),(actor,snapshot)->{
+            var anchor=frozenStore(department,marketingId,marketing,clock,actor,snapshot);
+            if (!permit.store().matches(anchor) || !snapshot.formalAppointmentsChecked()
+                    || snapshot.drafts().stream().anyMatch(d->d.operationDigest()==null || !d.operationDigest().matches("[a-f0-9]{64}")
+                            || d.requestDigest()==null || !d.requestDigest().matches("[a-f0-9]{64}"))) return null;
+            return new DraftObservation(fiveDigest(scope,snapshot),snapshot.drafts());
+        },null,true,permit.store().mappingRevision(),true);
+    }
+
+    private record DraftObservation(String cut,java.util.List<ListingHandoffSigningDraftFacts.Item> drafts) { }
+
     private String observeFive(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,
             java.security.PublicKey marketing,java.time.Clock clock,HandoffFinalizeCaseEvidence.Case scope,
             HandoffFinalizeCaseEvidence.ReadPermit permit) {
@@ -170,7 +209,12 @@ final class ListingHandoffOpenMaterialsInventory {
                     && x.registrationRevision()==selected.registrationRevision() && x.listingVersion()==selected.listingVersion()
                     && x.materialDigest().equals(selected.materialDigest()) && x.businessDate().toString().equals(selected.businessDate()))
                     .count()!=1) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-            // 五类都取自同一个原生事务，绝不拼接既有的三类与两类答证。
+            return fiveDigest(scope,snapshot);
+        },null,true,permit.store().mappingRevision(),true);
+    }
+
+    private static String fiveDigest(HandoffFinalizeCaseEvidence.Case scope,Snapshot snapshot) {
+        // 五类来自同一个原生事务，旧版摘要定义保持不变。
             return caseDigest("LISTING_FIVE_ONE_NATIVE_CUT",scope.nonce(),java.util.stream.Stream.of(
                     snapshot.drafts().stream().map(x->frame("DRAFT",x.draftId(),x.listingId(),x.listingVersion(),x.businessDate(),
                             x.attributedMappingVersion(),x.receiptDigest())),
@@ -183,7 +227,6 @@ final class ListingHandoffOpenMaterialsInventory {
                     snapshot.formalAppointments().stream().map(x->frame("FUTURE_FORMAL_APPOINTMENT",x.appointmentId(),x.listingId(),
                             x.listingVersion(),x.plannedMs(),x.businessDate(),x.commandDigest())))
                     .flatMap(x->x).sorted().toList());
-        },null,true,permit.store().mappingRevision(),true);
     }
 
     private Additional observeAdditional(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,

@@ -137,6 +137,23 @@ SQL
             echo 'HANDOFF_LISTING_NATIVE_PENDING_SIGNING_OPAQUE_SOURCE_NO_ACTION_OK'
             exit 0
         fi
+        if [[ "${BK_HANDOFF_LISTING_DRAFT_ITEMS:-0}" == 1 ]]; then
+            # 签名定向草稿与全量缺证压力用例分开，不重用一张 5 秒真实短票跑两轮。
+            sale_mysql_root bk_listing -e "INSERT INTO listing_viewing_appointment_day_store_origin SELECT * FROM isolated_formal_origin"
+            local_sql="SELECT CONCAT_WS('|',d.draft_id,d.listing_version,o.receipt_digest,o.operation_digest,o.ingress_body_hash)
+                FROM listing_signing_draft d JOIN listing_signing_draft_day_store_origin o ON o.draft_id=d.draft_id
+                WHERE d.draft_id='draft-open' AND NOT EXISTS(SELECT 1 FROM listing_signing_registration r WHERE r.draft_id=d.draft_id)"
+            expected_draft="$(sale_mysql_root bk_listing -e "$local_sql")"
+            [[ "$expected_draft" == draft-open\|5\|* ]]
+            approvals="$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')"
+            restart_sale_mysql
+            probe BRIDGE
+            [[ "$(sale_mysql_root bk_listing -e "$local_sql")" == "$expected_draft" ]]
+            [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == "$approvals" ]]
+            [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == 0 ]]
+            echo 'HANDOFF_LISTING_UNSUBMITTED_2330_NATIVE_AFTER_COLD_OK'
+            exit 0
+        fi
         restart_sale_mysql
         probe BRIDGE &
         reader=$!

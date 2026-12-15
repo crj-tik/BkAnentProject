@@ -29,7 +29,7 @@ final class ListingHandoffSigningDraftFacts {
                         AND o.listing_version=d.listing_version AND o.command_id=d.request_id THEN 1 ELSE 0 END AS proof,
                     CASE WHEN l.version=d.listing_version AND l.owner_user_id=d.actor_user_id AND l.broker_id=d.broker_id
                         AND l.deleted=0 AND l.status='ON_SALE' THEN 1 ELSE 0 END AS current_listing,
-                    CASE WHEN r.signing_id IS NULL THEN 0 WHEN r.actor_user_id=d.actor_user_id THEN 1 ELSE 2 END AS registered,o.receipt_digest
+                    CASE WHEN r.signing_id IS NULL THEN 0 WHEN r.actor_user_id=d.actor_user_id THEN 1 ELSE 2 END AS registered,o.receipt_digest,o.operation_digest,o.ingress_body_hash
                 FROM listing_signing_draft d
                 LEFT JOIN listing_signing_draft_day_store_origin o ON o.draft_id=d.draft_id
                 LEFT JOIN listing_info l ON l.id=d.listing_id
@@ -39,7 +39,7 @@ final class ListingHandoffSigningDraftFacts {
                 """, (rs, index) -> new Candidate(rs.getLong(4), rs.getLong(5), rs.getLong(6), rs.getLong(7),
                 rs.getBoolean(13), rs.getBoolean(14), rs.getInt(15),
                 new Item(rs.getString(1), rs.getLong(2), rs.getLong(3), rs.getObject(8, LocalDate.class),
-                        rs.getLong(9), rs.getLong(10), rs.getLong(11), rs.getLong(12),rs.getString(16))), scope.actorId());
+                        rs.getLong(9), rs.getLong(10), rs.getLong(11), rs.getLong(12),rs.getString(16),rs.getString(17),rs.getString(18))), scope.actorId());
         if (rows.size() > LIMIT) return incomplete();
         var items = new ArrayList<Item>();
         for (var row : rows) {
@@ -72,7 +72,7 @@ final class ListingHandoffSigningDraftFacts {
 
     record Item(String draftId, long listingId, long listingVersion, LocalDate businessDate,
                 long attributedMappingVersion, long currentStoreOrgId, long currentStoreBusinessId,
-                long currentMappingVersion,String receiptDigest) { }
+                long currentMappingVersion,String receiptDigest,String operationDigest,String requestDigest) { }
 
     private record Candidate(long brokerId, long companyId, long storeOrgId, long storeBusinessId,
                              boolean proven, boolean currentListing, int registered, Item item) { }
