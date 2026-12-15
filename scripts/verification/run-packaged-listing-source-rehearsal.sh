@@ -6,6 +6,9 @@ cd "$(dirname "$0")/../.."
 umask 077
 registration_day_probe="${BK_LISTING_REGISTRATION_DAY_STORE_PROBE:-0}"
 inquiry_day_probe="${BK_CUSTOMER_INQUIRY_DAY_STORE_PROBE:-0}"
+formal_appointment_day_probe="${BK_FORMAL_APPOINTMENT_DAY_STORE_PROBE:-0}"
+[[ "$formal_appointment_day_probe" == 0 || ( "$formal_appointment_day_probe" == 1 && "$registration_day_probe" == 1
+     && "$inquiry_day_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
 [[ "$inquiry_day_probe" == 0 || ( "$inquiry_day_probe" == 1 && "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 signing_draft_day_probe="${BK_SIGNING_DRAFT_DAY_STORE_PROBE:-0}"
 transfer_first_day_probe="${BK_TRANSFER_FIRST_DAY_STORE_PROBE:-0}"
@@ -241,6 +244,7 @@ openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
 if [[ "$registration_day_probe" == 1 ]]; then key_types+=(listing-day-store); fi
 if [[ "$inquiry_day_probe" == 1 ]]; then key_types+=(customer-inquiry-day); fi
+if [[ "$formal_appointment_day_probe" == 1 ]]; then key_types+=(formal-appointment-day); fi
 if [[ "$signing_draft_day_probe" == 1 || "$single_signing_submit_day_probe" == 1 ]]; then key_types+=(listing-draft-day-store); fi
 if [[ "$single_signing_submit_day_probe" == 1 || "$dual_registration_day_probe" == 1 || "$single_resubmit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-submit); fi
 if [[ "$single_resubmit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-resubmit); fi
@@ -445,6 +449,22 @@ if [[ "$inquiry_day_probe" == 1 ]]; then
     auth-key-id: customer-inquiry-day-rehearsal
     auth-private-key-file: $w/customer-inquiry-day.pem"
 fi
+formal_appointment_day_auth_yaml=
+formal_appointment_day_listing_yaml=
+if [[ "$formal_appointment_day_probe" == 1 ]]; then
+    daily_listing_yaml=
+    daily_directory_yaml="$daily_directory_yaml
+    listing-viewing-appointment-day-store-enabled: true"
+    formal_appointment_day_auth_yaml="      formal-appointment-day-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/formal-appointment-day.pub")
+        operations: [CHECK_LISTING_VIEWING_APPOINTMENT_DAY_STORE]
+        audiences: [listing-master-service]"
+    formal_appointment_day_listing_yaml="  viewing-appointment-day-store:
+    enabled: false
+    auth-key-id: formal-appointment-day-rehearsal
+    auth-private-key-file: $w/formal-appointment-day.pem"
+fi
 draft_day_auth_yaml=
 draft_day_listing_yaml=
 draft_day_control_yaml=
@@ -596,6 +616,7 @@ $(cat "$w/auth-agent-trust.yaml")
         audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience$notification_audience]
 $daily_auth_yaml
 $inquiry_day_auth_yaml
+$formal_appointment_day_auth_yaml
 $draft_day_auth_yaml
 $transfer_day_auth_yaml
 $correction_day_auth_yaml
@@ -683,6 +704,7 @@ cat > "$w/listing.yml" <<YML
 $(cat "$w/listing-a2a.yaml")
 listing:
 $daily_listing_yaml
+$formal_appointment_day_listing_yaml
 $draft_day_listing_yaml
 $transfer_day_listing_yaml
 $correction_day_listing_yaml
@@ -762,6 +784,8 @@ else
         auth_rpc=com.bkanent.common.authz.AuthAuthorizationRpcService
         unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor"
                  "-D$auth_rpc=dubbo://[::1]:$authrpc/$auth_rpc?serialization=fastjson2ctor")
+    elif [[ "$formal_appointment_day_probe" == 1 ]]; then
+        unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor")
     else
         unused+=("$(names ListingInquiryVerifyRpcService)")
     fi
@@ -774,6 +798,10 @@ beacon_override=("-Dcom.bkanent.common.rpc.A2aBeaconRpcService=dubbo://[::1]:$be
 mapfile -t unused < <(names RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService)
 if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
     unused+=("${case_appointment_rpcs[@]}")
+elif [[ "$formal_appointment_day_probe" == 1 ]]; then
+    endpoint=com.bkanent.common.rpc.ListingViewingAppointmentRpcService
+    unused+=("-D$endpoint=dubbo://[::1]:$customerrpc/$endpoint?serialization=fastjson2ctor"
+             "$(names ListingTemporaryAppointmentRpcService)")
 else
     mapfile -O "${#unused[@]}" -t unused < <(names ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService)
 fi
@@ -850,7 +878,10 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
 }
 if [[ "$registration_day_probe" == 1 ]]; then
     boot_packaged_gateway
-    if [[ "$inquiry_day_probe" == 1 ]]; then
+    if [[ "$formal_appointment_day_probe" == 1 ]]; then
+        source "$p/packaged-formal-appointment-day-store-runtime.sh"
+        verify_formal_appointment_day_store
+    elif [[ "$inquiry_day_probe" == 1 ]]; then
         source "$p/packaged-customer-inquiry-day-store-runtime.sh"
         verify_customer_inquiry_day_store
     elif [[ "$single_resubmit_day_probe" == 1 ]]; then
