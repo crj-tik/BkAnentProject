@@ -13,7 +13,7 @@ import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** 同一真实 MySQL 盘点三类合成原账；只读账号无写权限。 */
+/** 同一真实 MySQL 盘点四类合成原账；只读账号无写权限。 */
 public final class PackagedOpenMaterialsInventory {
     public static void main(String[] args) throws Exception {
         var ds = new DriverManagerDataSource("jdbc:mysql://127.0.0.1:" + args[0]
@@ -42,26 +42,38 @@ public final class PackagedOpenMaterialsInventory {
             var result = source.inspectCurrentBroker();
             if ("BLOCKED".equals(stage)) {
                 require(result.blocked() && result.drafts().isEmpty() && result.returnedSignings().isEmpty()
-                        && result.returnedTransfers().isEmpty(), "错误盘点泄露部分");
+                        && result.returnedTransfers().isEmpty() && result.pendingSignings().isEmpty(), "错误盘点泄露部分");
             } else {
                 require(!result.blocked() && result.drafts().size() == 1 && result.returnedSignings().size() == 1
-                        && result.returnedTransfers().size() == 1, "三类没有同时命中");
+                        && result.returnedTransfers().size() == 1 && result.pendingSignings().size()==4, "四类没有同时命中");
                 require("draft-open".equals(result.drafts().get(0).draftId()), "正式登记重复算草稿");
                 require("sign-return".equals(result.returnedSignings().get(0).returnId()), "不是签约退回");
                 require("transfer-return".equals(result.returnedTransfers().get(0).returnId()), "不是过户退回");
-                require(observed.size() == 3 && observed.stream().allMatch(c -> c == observed.get(0)), "并非同一数据库截点");
+                require(result.pendingSignings().stream().map(ListingHandoffPendingSigningFacts.Item::signingId).toList()
+                        .equals(List.of("pending-di","pending-dr","pending-si","pending-sr")), "首次、重提或独立双方待审缺失");
+                require(result.pendingSignings().stream().allMatch(item -> item.registrationRevision()==(item.signingId().endsWith("r")?3:1)),
+                        "历史材料参与当前待审");
+                require(observed.size() == 4 && observed.stream().allMatch(c -> c == observed.get(0)), "并非同一数据库截点");
+            }
+        }
+        if (!"BLOCKED".equals(stage)) {
+            try (var signed = signedScope(123,881,1881,true,102)) {
+                require(source.inspectCurrentBroker().pendingSignings().isEmpty(), "已证别企业个案泄露");
+            }
+            try (var signed = signedScope(127,881,1881,true)) {
+                require(source.inspectCurrentBroker().pendingSignings().isEmpty(), "已证别经办个案泄露");
             }
         }
         try (var signed = signedScope(123, 881, 1882, true)) {
             var outside = source.inspectCurrentBroker();
             require(outside.blocked() && outside.drafts().isEmpty() && outside.returnedSignings().isEmpty()
-                    && outside.returnedTransfers().isEmpty(), "门店错配暴露");
+                    && outside.returnedTransfers().isEmpty() && outside.pendingSignings().isEmpty(), "门店错配暴露");
         }
         try (var signed = signedScope(123, 881, 1881, false)) {
             try { source.inspectCurrentBroker(); throw new AssertionError("无权限读"); }
             catch (AuthzException denied) { require(denied.code() == AuthzErrorCode.PERMISSION_DENIED, "拒绝原因不符"); }
         }
-        System.out.println("HANDOFF_LISTING_THREE_KINDS_ONE_READONLY_CUT_" + stage + "_OK");
+        System.out.println("HANDOFF_LISTING_FOUR_KINDS_ONE_READONLY_CUT_" + stage + "_OK");
     }
 
     private static void proveCase(ListingHandoffOpenMaterialsInventory source) throws Exception {

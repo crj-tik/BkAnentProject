@@ -15,12 +15,13 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** 三类 Listing 只读证据，不是 Listing 全量证明，也不授予旁人或正式办结权限。 */
+/** Listing 基础未结切片的只读证据，不是 Listing 全量证明，也不授予旁人或正式办结权限。 */
 final class ListingHandoffOpenMaterialsInventory {
     private final JdbcTemplate jdbc;
     private final ListingHandoffSigningDraftFacts drafts;
     private final ListingHandoffReturnedSigningFacts signings;
     private final ListingHandoffReturnedTransferFacts transfers;
+    private final ListingHandoffPendingSigningFacts pendingSignings;
     private final TransactionTemplate read;
 
     ListingHandoffOpenMaterialsInventory(JdbcTemplate jdbc) {
@@ -35,6 +36,7 @@ final class ListingHandoffOpenMaterialsInventory {
         this.drafts = new ListingHandoffSigningDraftFacts(jdbc);
         this.signings = new ListingHandoffReturnedSigningFacts(jdbc);
         this.transfers = new ListingHandoffReturnedTransferFacts(jdbc);
+        this.pendingSignings = new ListingHandoffPendingSigningFacts(jdbc);
     }
 
     Snapshot inspectCurrentBroker() {
@@ -116,6 +118,7 @@ final class ListingHandoffOpenMaterialsInventory {
             for (var d:snapshot.drafts()) canonical.add("D:"+d.draftId()+":"+d.listingId()+":"+d.listingVersion()+":"+d.businessDate());
             for (var r:snapshot.returnedSignings()) canonical.add("S:"+r.signingId()+":"+r.returnId()+":"+r.materialRevision()+":"+r.digest());
             for (var t:snapshot.returnedTransfers()) canonical.add("T:"+t.signingId()+":"+t.returnId()+":"+t.submissionId()+":"+t.evidenceRevision());
+            // 保留旧信封 threeKindsDigest 的三个类；本地同快照新份另列，不冒充旧信封已证明第四类。
             canonical.sort(String::compareTo);
             var store=new HandoffFinalizeCaseEvidence.Store(scope.storeOrgId(),scope.storeBusinessId(),
                     draft.attributedMappingVersion(),references.get(0),draft.businessDate().toString(),
@@ -161,7 +164,9 @@ final class ListingHandoffOpenMaterialsInventory {
                 if (signing.blocked()) return unavailable;
                 var transfer = transfers.inspect(scope);
                 if (transfer.blocked()) return unavailable;
-                return project.apply(scope,new Snapshot(false, draft.items(), signing.items(), transfer.items()));
+                var pending=pendingSignings.inspect(scope);
+                if (pending.blocked()) return unavailable;
+                return project.apply(scope,new Snapshot(false,draft.items(),signing.items(),transfer.items(),pending.items()));
             });
             return result == null ? unavailable : result;
         } catch (DataAccessException | TransactionException failed) {
@@ -170,9 +175,10 @@ final class ListingHandoffOpenMaterialsInventory {
         }
     }
 
-    private static Snapshot blocked() { return new Snapshot(true, List.of(), List.of(), List.of()); }
+    private static Snapshot blocked() { return new Snapshot(true,List.of(),List.of(),List.of(),List.of()); }
 
     record Snapshot(boolean blocked, List<ListingHandoffSigningDraftFacts.Item> drafts,
                     List<ListingHandoffReturnedSigningFacts.Item> returnedSignings,
-                    List<ListingHandoffReturnedTransferFacts.Item> returnedTransfers) { }
+                    List<ListingHandoffReturnedTransferFacts.Item> returnedTransfers,
+                    List<ListingHandoffPendingSigningFacts.Item> pendingSignings) { }
 }

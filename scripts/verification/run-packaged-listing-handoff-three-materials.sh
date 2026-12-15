@@ -83,7 +83,17 @@ SQL
     probe BRIDGE
     exit 0
 fi
+sale_mysql_root bk_listing < "$p/fixtures/listing-handoff-pending-signing.sql"
 probe WARM
+sale_mysql_root bk_listing -e "UPDATE listing_signing_collaboration_correction_confirm SET snapshot_hash=REPEAT('55',32) WHERE proposal_id='proposal-dr' AND side='BUYER'"
+probe BLOCKED
+sale_mysql_root bk_listing -e "UPDATE listing_signing_collaboration_correction_confirm SET snapshot_hash=REPEAT('44',32) WHERE proposal_id='proposal-dr' AND side='BUYER'"
+sale_mysql_root bk_listing -e "UPDATE listing_info SET version=6 WHERE id=91104"
+probe BLOCKED
+sale_mysql_root bk_listing -e "UPDATE listing_info SET version=5 WHERE id=91104"
+sale_mysql_root bk_listing -e "UPDATE listing_signing_registration SET registration_revision=4 WHERE signing_id='pending-sr'"
+probe BLOCKED
+sale_mysql_root bk_listing -e "UPDATE listing_signing_registration SET registration_revision=3 WHERE signing_id='pending-sr'"
 sale_mysql_root bk_listing -e "UPDATE listing_info SET version=6 WHERE id=91102"
 probe BLOCKED
 sale_mysql_root bk_listing -e "UPDATE listing_info SET version=5 WHERE id=91102"
@@ -93,4 +103,4 @@ sale_mysql_root bk_listing -e "INSERT INTO listing_signing_single_submission_day
 restart_sale_mysql
 probe COLD
 [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')" == 0 ]]
-echo 'HANDOFF_LISTING_COMBINED_SIGNED_NATIVE_COMPLETE_WITHIN_THREE_KINDS_ONLY'
+echo 'HANDOFF_LISTING_COMBINED_SIGNED_NATIVE_WITH_FOURTH_KIND_PENDING_REVIEW_ONLY'
