@@ -10,6 +10,8 @@ import com.bkanent.common.authz.ListingHandoffTransferRequest.Batch;
 import com.bkanent.common.authz.ListingHandoffTransferRequest.Selection;
 import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.marketing.draft.MarketingOwnedMaterialInventory;
+import com.bkanent.marketing.draft.TradeMarketingDraftRecoveryService;
+import java.util.HexFormat;
 import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.Ref;
 import com.bkanent.marketing.handoff.MarketingHandoffJointArchive.ReviewEvidence;
 import java.sql.ResultSet;
@@ -132,14 +134,51 @@ final class MarketingHandoffReceiptAudit {
             sources.add(new SourceItems("PRIVATE_"+kind,items.isEmpty()?SourceCoverage.PROVEN_EMPTY:SourceCoverage.EXACT_ITEMS,
                     items,items.stream().filter(x->!x.received()).map(SourceItem::opaqueRef).toList()));
         }
+        sources.add(tradeDraftSource(frozen, scope, versions, review, audited.validRefs(), hide));
         // 尚无同案各源完整可枚举清单的义务，仍明确是未证；摘要或旧版物料签收不能冒充列表。
-        for (var unknown:List.of("PUBLISHED_OR_SHARED_MATERIAL","MARKETING_PENDING_DRAFTS","MARKETING_PUBLICATION_AND_RIGHTS",
+        for (var unknown:List.of("PUBLISHED_OR_SHARED_MATERIAL","MARKETING_PUBLICATION_AND_RIGHTS",
                 "LISTING_OPEN_WORK","CUSTOMER_OPEN_WORK","AGENT_RECOVERY")) {
             sources.add(new SourceItems(unknown,SourceCoverage.UNPROVEN,List.of(),List.of()));
         }
         gate.recheck(scope);
         return new SourceSample(frozen.digest(),ledger,new SourceBoard("INCOMPLETE_INVENTORY",List.copyOf(sources)));
     }
+
+    private SourceItems tradeDraftSource(MarketingHandoffJointArchive.Snapshot frozen, MarketingHandoffScope.Scope scope,
+            Map<String,String> versions, ReviewEvidence review, Set<String> received, MaterialReference hide) {
+        boolean unproven=!TradeMarketingDraftRecoveryService.scopedReceiptSourceInstalled(jdbc);
+        var items=new ArrayList<SourceItem>();
+        if (!unproven) {
+            // 归档中的候选来自原经办整人有界扫描，不能拿按部门过滤后的空集证明无未结。
+            for (var draft:frozen.payload().tradeDrafts()) {
+                var origin=jdbc.query("""
+                        SELECT company_id,department_id FROM marketing_trade_draft_original_scope
+                        WHERE draft_id=? AND revision=? AND actor_user_id=? AND content_digest=?
+                        """,(row,n)->new DraftOrganization(row.getLong(1),row.getLong(2)),
+                        draft.draftId(),draft.revision(),scope.pair().subject().outgoing(),
+                        HexFormat.of().parseHex(draft.contentDigest()));
+                if (origin.size()!=1 || origin.get(0).company()<1 || origin.get(0).department()<1) {
+                    unproven=true;
+                    continue;
+                }
+                var claimed=origin.get(0);
+                if (claimed.company()!=scope.pair().subject().company() || claimed.department()!=frozen.ref().department()) continue;
+                var raw="TRADE_DRAFT:"+draft.draftId();
+                var version=versions.get(raw);
+                if (version==null || !review.supportedReceiptRefs().contains(raw)) {
+                    unproven=true;
+                    continue;
+                }
+                items.add(new SourceItem(hide.opaque("REF",raw),hide.opaque("VERSION",raw+"\n"+version),received.contains(raw)));
+            }
+        }
+        items.sort(java.util.Comparator.comparing(SourceItem::opaqueRef));
+        return new SourceItems("MARKETING_TRADE_DRAFTS",
+                unproven?SourceCoverage.UNPROVEN:items.isEmpty()?SourceCoverage.PROVEN_EMPTY:SourceCoverage.EXACT_ITEMS,
+                List.copyOf(items),items.stream().filter(item->!item.received()).map(SourceItem::opaqueRef).toList());
+    }
+
+    private record DraftOrganization(long company,long department) { }
 
     enum SourceCoverage { PROVEN_EMPTY, EXACT_ITEMS, UNPROVEN }
     record SourceItem(String opaqueRef,String version,boolean received) { }

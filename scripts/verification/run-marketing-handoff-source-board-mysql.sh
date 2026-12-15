@@ -42,7 +42,17 @@ before_archive="$(sale_mysql_root bk_marketing -e "$cut")"
 before_receipts="$(sale_mysql_root bk_marketing -e "$receipts")"
 [[ -n "$before_archive" && "$(printf '%s\n' "$before_archive" | wc -l)" == 2 ]]
 [[ -n "$before_receipts" && "$(printf '%s\n' "$before_receipts" | wc -l)" == 2 ]]
+draft_origins="SELECT CONCAT_WS('|',d.draft_id,d.current_revision,COALESCE(o.company_id,0),COALESCE(o.department_id,0),
+                        HEX(v.content_digest),COALESCE(HEX(o.content_digest),'-'))
+               FROM marketing_trade_draft d
+               JOIN marketing_trade_draft_revision v ON v.draft_id=d.draft_id AND v.revision=d.current_revision
+               LEFT JOIN marketing_trade_draft_original_scope o ON o.draft_id=d.draft_id AND o.revision=v.revision
+               ORDER BY d.draft_id"
+before_drafts="$(sale_mysql_root bk_marketing -e "$draft_origins")"
+[[ "$(printf '%s\n' "$before_drafts" | wc -l)" == 3 ]]
+[[ "$(printf '%s\n' "$before_drafts" | grep -cF '|1|0|0|')" == 1 ]]
 restart_sale_mysql
+[[ "$(sale_mysql_root bk_marketing -e "$draft_origins")" == "$before_drafts" ]]
 [[ "$(sale_mysql_root bk_marketing -e "$cut")" == "$before_archive" ]]
 [[ "$(sale_mysql_root bk_marketing -e "$receipts")" == "$before_receipts" ]]
 [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_work_receipt')" == 0 ]]

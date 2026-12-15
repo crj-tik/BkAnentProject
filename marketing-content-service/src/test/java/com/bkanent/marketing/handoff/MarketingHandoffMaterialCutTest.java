@@ -2241,6 +2241,24 @@ class MarketingHandoffMaterialCutTest {
         assertThat(materialSource(start,"PRIVATE_DERIVATIVE").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
         assertThat(materialSource(start,"PRIVATE_EXTERNAL_UPLOAD").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
         assertThat(materialSource(start,"AGENT_RECOVERY").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+        assertThat(materialSource(start,"MARKETING_TRADE_DRAFTS").coverage())
+                .isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
+        var knownDraft="mtd-"+new UUID(0,811);
+        var foreignDraft="mtd-"+new UUID(0,812);
+        var legacyDraft="mtd-"+new UUID(0,813);
+        for (String draft : List.of(knownDraft,foreignDraft,legacyDraft)) {
+            jdbc.update("""
+                    INSERT INTO marketing_trade_draft(draft_id,actor_user_id,source_system,source_id,marketing_use,current_revision)
+                    VALUES (?,?,'legacy-local','1','SHOWCASE',1)
+                    """,draft,OWNER);
+            byte[] digest=java.util.HexFormat.of().parseHex(HASH);
+            seedTradeRevision(draft,OWNER,1,digest);
+            if (!legacyDraft.equals(draft)) jdbc.update("""
+                    INSERT INTO marketing_trade_draft_original_scope
+                        (draft_id,revision,actor_user_id,company_id,department_id,content_digest)
+                    VALUES (?,1,?,?,?,?)
+                    """,draft,OWNER,COMPANY,foreignDraft.equals(draft)?9:8,digest);
+        }
         original(UNUSED_ORIGINAL,OWNER);
         privateImage(IMPORTED,OWNER,1);
         var checked=privateCut(archive);
@@ -2255,6 +2273,11 @@ class MarketingHandoffMaterialCutTest {
         acceptPrivate(receipts,first);
         var incomplete=readPrivateSourceBoard(review,ref);
         var confirmed=materialSource(incomplete,"PRIVATE_ORIGINAL");
+        var drafts=materialSource(incomplete,"MARKETING_TRADE_DRAFTS");
+        assertThat(drafts.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+        assertThat(drafts.items()).hasSize(1).noneMatch(MarketingHandoffReceiptAudit.SourceItem::received);
+        assertThat(drafts.missingRefs()).containsExactly(drafts.items().get(0).opaqueRef());
+        assertThat(json.writeValueAsString(drafts)).doesNotContain(knownDraft,foreignDraft,legacyDraft,HASH);
         var missing=materialSource(incomplete,"PRIVATE_EXTERNAL_UPLOAD");
         assertThat(incomplete.status()).isEqualTo("INCOMPLETE_INVENTORY");
         assertThat(confirmed.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
