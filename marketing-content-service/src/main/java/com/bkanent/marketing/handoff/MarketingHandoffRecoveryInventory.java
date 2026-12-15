@@ -178,6 +178,37 @@ final class MarketingHandoffRecoveryInventory {
                 item.opaqueRef(),item.versionDigest())));
     }
 
+    // 以接手命令的一次性挑战绑定审核；只读 FINALIZE 或旧工作许可都不能单独签发。
+    SupplementalReceiptAuthority authorizeCustomerSupplementReceipt(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest selected,HandoffFinalizeCaseEvidence.CustomerInquiryItemProof proof,
+            String authId,PublicKey auth,String customerId,PublicKey customer,SupplementalGrantCheck live,UUID attempt) {
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        if (attempt==null) throw conflict();
+        var preview=previewCustomerSupplement(outgoing,ref,department,permit,selected,proof,authId,auth,customerId,customer,live);
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return new SupplementalReceiptAuthority(department.scope(),preview.version(),preview.items().get(0),
+                attempt,permit.expiresAt());
+    }
+
+    /** 内部一次性能力不能由客户端的预览字段构造，且不携带 Customer 原咨询号。 */
+    static final class SupplementalReceiptAuthority {
+        final HandoffFinalizeCaseEvidence.Case scope;
+        final String version;
+        final SupplementalItem item;
+        final UUID challenge;
+        final long expiresAt;
+        private SupplementalReceiptAuthority(HandoffFinalizeCaseEvidence.Case scope,String version,SupplementalItem item,
+                UUID challenge,long expiresAt) {
+            this.scope=scope;
+            this.version=version;
+            this.item=item;
+            this.challenge=challenge;
+            this.expiresAt=expiresAt;
+        }
+    }
+
     @FunctionalInterface interface SupplementalGrantCheck {
         HandoffFinalizeCaseEvidence.LiveCheck confirm(UUID challenge,HandoffFinalizeCaseEvidence.LiveCheck marketing);
     }

@@ -1,4 +1,6 @@
 package com.bkanent.marketing.handoff;
+import static com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT;
+import static com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT;
 
 import static com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Kind.ASSIGNMENT;
 import static com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.Kind.DUTY;
@@ -144,6 +146,7 @@ class MarketingHandoffMaterialCutTest {
                     "20261211_marketing_handoff_evidence.sql", "20261212_marketing_private_image_import.sql",
                     "20261212_marketing_handoff_material_cut.sql", "20261212_marketing_handoff_joint_cut.sql",
                     "20261212_marketing_handoff_private_receipt.sql", "20261212_marketing_handoff_work_receipt.sql",
+                    "20261215_marketing_handoff_customer_supplement_receipt.sql",
                     "20261209_marketing_trade_draft.sql", "20261213_marketing_trade_draft_original_scope.sql",
                     "20261209_marketing_trade_draft_review.sql", "20261209_marketing_trade_draft_decision.sql",
                     "20261209_marketing_trade_image_candidate.sql", "20261209_marketing_trade_image_review_packet.sql",
@@ -2881,6 +2884,82 @@ class MarketingHandoffMaterialCutTest {
                         "case-partial-reallocated",now.minusSeconds(2),now.plusSeconds(100));
                 return proofs;
             }));
+        }
+    }
+
+    @Test
+    void supplementOnlyAcceptsOpaqueItemFromIndependentReviewerAndOriginalReceiver() throws Exception {
+        var clock=Clock.systemUTC();
+        var now=clock.instant();
+        var evidence=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        evidence.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"supplement-assign",now.minusSeconds(10),now.plusSeconds(180));
+        evidence.recordCanonical(DUTY,0,ON_DUTY,ADMIN,"supplement-duty",now.minusSeconds(10),now.plusSeconds(180));
+        var archive=new MarketingHandoffJointArchive(jdbc,clock);
+        MarketingHandoffJointArchive.Ref ref;
+        try (var scope=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { ref=archive.capture(OWNER).ref(); }
+        String cut=jdbc.queryForObject("SELECT item_hash FROM marketing_handoff_joint_cut",String.class);
+        var keys=KeyPairGenerator.getInstance("Ed25519");
+        var market=keys.generateKeyPair();
+        var auth=keys.generateKeyPair();
+        var customer=keys.generateKeyPair();
+        var inventory=new MarketingHandoffRecoveryInventory(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),clock,
+                "m",market.getPublic(),market.getPrivate(),"unused",keys.generateKeyPair().getPublic());
+        var service=new MarketingHandoffSupplementalReceipt(jdbc,clock);
+        var allow=List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,AUTHORIZE_WORK_RECEIPT);
+        long reviewer=97;
+        var operations=new java.util.concurrent.atomic.AtomicInteger();
+        var revoked=new java.util.concurrent.atomic.AtomicBoolean();
+        MarketingHandoffSupplementalReceipt.Reviewer approval=challenge->{
+            operations.incrementAndGet();
+            try (var scope=signed(reviewer,COMPANY,allow,8L,new byte[0],"/internal-synthetic/supplement-review",b->{})) {
+                var dept=inventory.issueDepartmentCase(OWNER,ref);
+                long at=clock.instant().getEpochSecond();
+                var frozen=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.FrozenStore(101,501,7,14,"2026-12-15");
+                var ticket=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerReadPermit(dept,frozen,UUID.randomUUID(),1,6,
+                        at,at+5,"a",auth.getPrivate());
+                var selected=inventory.selectCustomerInquiryEvidence(OWNER,ref,dept,ticket,
+                        new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemSelection(
+                                9901,9101,"5","OPEN","2026-12-15","1".repeat(64)),"a",auth.getPublic());
+                var item=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerInquiryItemProof(selected,
+                        "2".repeat(64),"3".repeat(64),"c",customer.getPrivate());
+                return inventory.authorizeCustomerSupplementReceipt(OWNER,ref,dept,ticket,selected,item,"a",auth.getPublic(),
+                        "c",customer.getPublic(),(fresh,mark)->{
+                            var tick=clock.instant();
+                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyCustomerLiveMarketing(ticket,fresh,mark,tick,"m",market.getPublic());
+                            if (revoked.get()) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                            return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestCustomerAuthCurrent(ticket,fresh,tick,"a",auth.getPrivate());
+                        },challenge);
+            }
+        };
+        var exact=approval.recheck(UUID.randomUUID());
+        var body=new MarketingHandoffSupplementalReceipt.Intent(exact.version,exact.item.opaqueRef(),exact.item.versionDigest(),"accepted-one");
+        var wrong=new MarketingHandoffSupplementalReceipt.Intent(exact.version,exact.item.opaqueRef(),"4".repeat(64),"accepted-one");
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptSupplement(service,body,RECEIVER,MarketingHandoffStation.ASSIGN,approval));
+        assertThat(operations).hasValue(1);
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->acceptSupplement(service,wrong,RECEIVER,ACCEPT_WORK_RECEIPT,approval));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptSupplement(service,body,RECEIVER,ACCEPT_WORK_RECEIPT,nonce->exact));
+        assertThat(count("marketing_handoff_customer_supplement_receipt")).isZero();
+        var first=acceptSupplement(service,body,RECEIVER,ACCEPT_WORK_RECEIPT,approval);
+        assertThat(acceptSupplement(service,body,RECEIVER,ACCEPT_WORK_RECEIPT,approval)).isEqualTo(first);
+        var secondKey=new MarketingHandoffSupplementalReceipt.Intent(exact.version,exact.item.opaqueRef(),exact.item.versionDigest(),"different-key");
+        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->acceptSupplement(service,secondKey,RECEIVER,ACCEPT_WORK_RECEIPT,approval));
+        revoked.set(true);
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptSupplement(service,body,RECEIVER,ACCEPT_WORK_RECEIPT,approval));
+        revoked.set(false);
+        evidence.recordCanonical(ASSIGNMENT,1,new Subject(COMPANY,OWNER,RECEIVER+2,143),ADMIN,
+                "supplement-reassigned",now.minusSeconds(5),now.plusSeconds(150));
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->acceptSupplement(service,body,RECEIVER,ACCEPT_WORK_RECEIPT,approval));
+        assertThat(count("marketing_handoff_customer_supplement_receipt")).isEqualTo(1);
+        assertThat(count("marketing_handoff_work_receipt")).isZero();
+        assertThat(jdbc.queryForObject("SELECT item_hash FROM marketing_handoff_joint_cut",String.class)).isEqualTo(cut);
+        System.out.println("HANDOFF_CUSTOMER_SUPPLEMENT_OPAQUE_RECEIPT_NO_EFFECT_OK");
+    }
+
+    private MarketingHandoffSupplementalReceipt.Receipt acceptSupplement(MarketingHandoffSupplementalReceipt service,
+            MarketingHandoffSupplementalReceipt.Intent intent,long actor,String operation,MarketingHandoffSupplementalReceipt.Reviewer reviewer) {
+        var binding=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var scope=signed(actor,COMPANY,operation,8L,intent.body(),MarketingHandoffSupplementalReceipt.PATH,binding::set)) {
+            return service.accept(intent,binding.get(),AuthzCanonicalHash.credentialDigest(TOKEN),reviewer);
         }
     }
 
