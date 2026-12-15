@@ -502,6 +502,27 @@ final class MarketingHandoffRecoveryInventory {
         return rows;
     }
 
+    MarketingHandoffReceiptAudit.SourceBoard inspectReadableCaseSourcesWithListingPending(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest selected,
+            HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof original,String authId,PublicKey auth,
+            String listingId,PublicKey listing,ListingPendingItemReader source,SupplementalGrantCheck live) {
+        var initial=inspectReadableCaseSources(outgoing,ref,department);
+        var listingItem=reviewListingPendingSupplementReceipt(outgoing,ref,department,permit,five,selected,original,
+                authId,auth,listingId,listing,source,live);
+        var current=inspectReadableCaseSources(outgoing,ref,department);
+        if (!initial.equals(current)) throw conflict();
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        // 只并入同案现行一项和其精确 2450 原回执；双域活核不是共享数据库截点或全量证明。
+        var item=new MarketingHandoffReceiptAudit.SourceItem(listingItem.item().opaqueRef(),listingItem.item().versionDigest(),
+                "RECEIVED".equals(listingItem.receiptState()));
+        var sources=new ArrayList<>(current.sources());
+        sources.add(new MarketingHandoffReceiptAudit.SourceItems("LISTING_PENDING_SIGNING",
+                MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,List.of(item),
+                item.received()?List.of():List.of(item.opaqueRef())));
+        return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(sources));
+    }
+
     /** 仅分列同一案的各域有限证据，不合成共同截点、可签清单或办结。 */
     CaseDomainDiagnostic diagnoseCaseDomains(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
             CaseDomainInputs inputs,BusinessTrust trust,DomainGrantCheck live,BlockerSource agent) {

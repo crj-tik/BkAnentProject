@@ -3158,15 +3158,16 @@ class MarketingHandoffMaterialCutTest {
 
     @Test
     void listingPendingSigningReceiptIsTypedFreshAndOwnOnly() throws Exception {
-        var clock=Clock.systemUTC();
-        var now=clock.instant();
-        var ledger=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        var captureClock=Clock.systemUTC();
+        var now=captureClock.instant();
+        var ledger=new MarketingHandoffEvidenceLedger(jdbc,captureClock);
         ledger.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"listing-receipt-assign",now.minusSeconds(3),now.plusSeconds(120));
         ledger.recordCanonical(DUTY,0,ON_DUTY,ADMIN,"listing-receipt-duty",now.minusSeconds(3),now.plusSeconds(120));
-        var archive=new MarketingHandoffJointArchive(jdbc,clock);
+        var archive=new MarketingHandoffJointArchive(jdbc,captureClock);
         MarketingHandoffJointArchive.Ref ref;
         try (var scope=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { ref=archive.capture(OWNER).ref(); }
         var cut=jdbc.queryForObject("SELECT item_hash FROM marketing_handoff_joint_cut",String.class);
+        var clock=Clock.fixed(Instant.now(),java.time.ZoneOffset.UTC);
         var generator=KeyPairGenerator.getInstance("Ed25519");
         var market=generator.generateKeyPair();
         var auth=generator.generateKeyPair();
@@ -3262,14 +3263,19 @@ class MarketingHandoffMaterialCutTest {
                 com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyListingFiveLiveMarketing(permit,challenge,mark,tick,"m",market.getPublic());
                 return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestListingFiveAuthCurrent(permit,challenge,tick,"a",auth.getPrivate());
             };
-            var result=inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,five,selected,proof,
+            var board=inventory.inspectReadableCaseSourcesWithListingPending(OWNER,ref,dept,permit,five,selected,proof,
                     "a",auth.getPublic(),"l",listing.getPublic(),current,live);
-            assertThat(result.coverage()).isEqualTo("PARTIAL");
-            assertThat(result.receiptState()).isEqualTo("RECEIVED");
+            var sign=materialSource(board,"LISTING_PENDING_SIGNING");
+            assertThat(sign.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(intent.itemRef(),intent.itemVersion(),true));
+            assertThat(sign.missingRefs()).isEmpty();
+            assertThat(sign.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+            assertThat(materialSource(board,"LISTING_OPEN_WORK").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+            assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
             assertThat(count).hasValue(2);
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=?",RECEIVER+2);
-            assertThat(inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,five,selected,proof,
-                    "a",auth.getPublic(),"l",listing.getPublic(),current,live).receiptState()).isEqualTo("NOT_RECEIVED");
+            var missing=inventory.inspectReadableCaseSourcesWithListingPending(OWNER,ref,dept,permit,five,selected,proof,
+                    "a",auth.getPublic(),"l",listing.getPublic(),current,live);
+            assertThat(materialSource(missing,"LISTING_PENDING_SIGNING").missingRefs()).containsExactly(intent.itemRef());
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=?,item_version=?",RECEIVER,"8".repeat(64));
             assertThat(inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,five,selected,proof,
                     "a",auth.getPublic(),"l",listing.getPublic(),current,live).receiptState()).isEqualTo("NOT_RECEIVED");
@@ -3608,7 +3614,7 @@ class MarketingHandoffMaterialCutTest {
                         var first=acceptTrueListingCaseSupplement(service,command,readSource);
                         if ("1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_REVIEW"))) {
                             var next=new java.util.concurrent.atomic.AtomicInteger(9);
-                            var result=source.reviewListingPendingSupplementReceipt(1,exact,proof,permit,total,original,item,
+                            var board=source.inspectReadableCaseSourcesWithListingPending(1,exact,proof,permit,total,original,item,
                                     "scope",auth,"fixture-listing-case",listing,fresh->{
                                         try {
                                             writeFinalize(bridge.resolve("pending-item-review-request.json"),json.writeValueAsString(fresh));
@@ -3629,16 +3635,20 @@ class MarketingHandoffMaterialCutTest {
                                                     com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
                                         } catch (Exception failed) { throw new IllegalStateException(failed); }
                                     });
-                            assertThat(result.receiptState()).isEqualTo("RECEIVED");
-                            assertThat(result.coverage()).isEqualTo("PARTIAL");
-                            assertThat(result.version()).isEqualTo(command.supplementVersion());
-                            assertThat(result.item()).isEqualTo(inputItem);
+                            var listingBoard=materialSource(board,"LISTING_PENDING_SIGNING");
+                            assertThat(listingBoard.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(
+                                    inputItem.opaqueRef(),inputItem.versionDigest(),true));
+                            assertThat(listingBoard.missingRefs()).isEmpty();
+                            assertThat(listingBoard.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+                            assertThat(materialSource(board,"LISTING_OPEN_WORK").items()).isEmpty();
+                            assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
                             assertThat(attemptNumber).hasValue(1);
                             trueListingReviewAfterReassign=()->assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,
                                     ()->source.reviewListingPendingSupplementReceipt(1,exact,proof,permit,total,original,item,
                                             "scope",auth,"fixture-listing-case",listing,q->{throw new AssertionError("改派不得触达 Listing");},
                                             (q,m)->{throw new AssertionError("改派不得触达 Auth");}));
                             System.out.println("HANDOFF_LISTING_PENDING_INDEPENDENT_RECEIPT_REVIEW_PARTIAL_OK");
+                            System.out.println("HANDOFF_LISTING_PENDING_CASE_BOARD_REAL_RECEIPT_PARTIAL_OK");
                         } else {
                             assertThat(acceptTrueListingCaseSupplement(service,command,readSource)).isEqualTo(first);
                             assertThat(attemptNumber).hasValue(2);
