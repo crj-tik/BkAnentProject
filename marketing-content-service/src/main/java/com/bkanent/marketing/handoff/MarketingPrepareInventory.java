@@ -56,6 +56,9 @@ final class MarketingPrepareInventory {
                         || row.revision()!=draft.path("revision").longValue() || !row.draftHash().equals(draft.path("contentHash").textValue())
                         || !row.plan().equals(plan.path("planId").textValue()) || row.planVersion()!=plan.path("planVersion").longValue()
                         || !row.snapshot().equals(plan.path("snapshotHash").textValue())) return null;
+                // 原计划绑定被收回或换版后，不再证明仍可交接的有效待确认项。
+                // 只核原经办当次绑定，不要求接手人拥有发布权限，也不读取渠道凭据或建立外部连接。
+                if (!currentOriginalBinding(scope,frozen,view.path("target"))) return null;
                 var approved=view.path("approvedDraft");
                 Integer heads=jdbc.queryForObject("""
                         SELECT COUNT(*) FROM marketing_workflow_draft d JOIN marketing_workflow_draft_revision v
@@ -71,6 +74,24 @@ final class MarketingPrepareInventory {
             }
         }
         return List.copyOf(result);
+    }
+
+    private boolean currentOriginalBinding(MarketingRecoveryInventoryProof.Scope scope,JsonNode frozen,JsonNode target) {
+        long binding=frozen.path("bindingVersion").longValue();
+        String account=target.path("accountId").asText();
+        if (binding<1 || !account.matches("[1-9][0-9]{0,18}")
+                || !Long.toString(scope.department()).equals(target.path("departmentId").asText())
+                || !"XIAOHONGSHU".equals(target.path("platform").textValue())) return false;
+        var current=jdbc.queryForObject("""
+                SELECT COUNT(*) FROM marketing_department_channel c
+                JOIN marketing_campaign_account a ON a.id=c.account_id
+                JOIN marketing_department_channel_grant g ON g.account_id=c.account_id AND g.binding_version=c.binding_version
+                WHERE c.account_id=? AND c.department_id=? AND c.binding_version=? AND c.active=1
+                    AND a.active=1 AND a.platform='XIAOHONGSHU' AND a.data_mode='REAL'
+                    AND c.external_user_id=a.external_account_ref
+                    AND g.actor_user_id=? AND g.operation='PUBLISH' AND g.active=1
+                """,Integer.class,Long.parseLong(account),scope.department(),binding,scope.outgoing());
+        return Integer.valueOf(1).equals(current);
     }
 
     static MarketingHandoffReceiptAudit.SourceItems reconcile(MarketingRecoveryInventoryProof.Request request,

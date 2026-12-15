@@ -62,6 +62,32 @@ class MarketingPrepareInventoryNativeTest {
         } finally {
             jdbc.update("UPDATE marketing_publication_prepare_origin SET command_hash=?",hash);
         }
+        var binding=jdbc.queryForObject("SELECT account_id FROM marketing_department_channel WHERE department_id=?",
+                Long.class,scope.department());
+        String changeGrant="""
+                UPDATE marketing_department_channel_grant SET active=?
+                WHERE account_id=? AND actor_user_id=? AND operation='PUBLISH'
+                """;
+        assertThat(jdbc.update(changeGrant,0,binding,scope.outgoing())).isOne();
+        try {
+            var noGrant=tx.execute(ignored->service.read(scope,cutoff));
+            assertThat((Object)noGrant).isNull();
+            assertThat(MarketingPrepareInventory.reconcile(request.request(),before,noGrant,verified).coverage())
+                    .isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+        } finally {
+            jdbc.update(changeGrant,1,binding,scope.outgoing());
+        }
+        // 同一原计划与已存待确认回执不能跨渠道绑版；真实恢复不补投。
+        var changeBinding="UPDATE marketing_department_channel SET binding_version=binding_version+? WHERE account_id=?";
+        assertThat(jdbc.update(changeBinding,1,binding)).isOne();
+        try {
+            var rebound=tx.execute(ignored->service.read(scope,cutoff));
+            assertThat((Object)rebound).isNull();
+        } finally {
+            jdbc.update(changeBinding,-1,binding);
+        }
+        assertThat((Object)tx.execute(ignored->service.read(scope,cutoff))).isEqualTo(before);
+        System.out.println("HANDOFF_PREPARE_CURRENT_ORIGINAL_BINDING_AND_GRANT_COLD_OK");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Integer.class)).isZero();
     }
 

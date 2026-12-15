@@ -74,5 +74,6 @@ BK_PREPARE_ORIGIN_MYSQL_PORT="$mysql_port" BK_PREPARE_ORIGIN_MYSQL_SECRET="$pass
     BK_PREPARE_ENUM_PROOF_FILE="$w/prepare-proof.json" "$mvn" -B -ntp "$@" -pl marketing-content-service -am \
     -Dsurefire.failIfNoSpecifiedTests=false -Dtest=MarketingPrepareInventoryNativeTest test >"$logs/cold-enum.log" 2>&1
 echo HANDOFF_SIGNED_PUBLICATION_PREPARE_DUAL_NATIVE_COLD_OK
+grep -Fx HANDOFF_PREPARE_CURRENT_ORIGINAL_BINDING_AND_GRANT_COLD_OK "$logs/cold-enum.log"
 echo HANDOFF_ORIGINAL_PREPARE_ENUM_RECONCILED_COLD_OK
 
