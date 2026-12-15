@@ -114,6 +114,7 @@ PY
     [[ "$(ledger)" == "$expected" ]]
     echo TRANSFER_CORRECTION_DAY_TRUE_DUBBO_2350_COLD_NO_COMPLETION_OK | tee -a "$logs/result.log"
     if [[ "${BK_TRANSFER_RETURN_HANDOFF_INVENTORY_PROBE:-0}" == 1 ]]; then
+        inventory_stage pending-cold
         correction_stage return-again
         inventory_stage corrected-cold
         [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_return')" == 4 ]]

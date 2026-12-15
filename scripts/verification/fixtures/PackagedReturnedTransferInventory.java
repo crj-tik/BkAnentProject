@@ -8,7 +8,31 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 public final class PackagedReturnedTransferInventory {
     public static void main(String[] args) {
         var ds = new DriverManagerDataSource(args[0], "bk_sale_listing_reader", System.getenv("BK_TEST_LISTING_READ_PW"));
-        var source = new ListingHandoffReturnedTransferFacts(new JdbcTemplate(ds));
+        var jdbc = new JdbcTemplate(ds);
+        var source = new ListingHandoffReturnedTransferFacts(jdbc);
+        if ("pending-cold".equals(args[1])) {
+            // 本轮实际 Auth 签发、冷库仍保存的映射版；另用不同版本证明拒绝。
+            var mappings = jdbc.queryForList("""
+                    SELECT attributed_mapping_version FROM listing_transfer_correction_day_store_origin
+                    WHERE actor_user_id=105 AND attributed_store_org_id=882 AND attributed_store_business_id=1882
+                    """, Long.class);
+            if (mappings.size()!=1) throw new AssertionError("隔离新店只有一份真实补正来源");
+            long mapping=mappings.get(0);
+            var currentScope = new ListingHandoffSigningDraftFacts.StoreScope(50,882,1882,105,403);
+            var current = source.inspectPending(currentScope,mapping);
+            var legacy = source.inspectPending(new ListingHandoffSigningDraftFacts.StoreScope(50,881,1881,103,401),mapping);
+            if (current.blocked() || current.items().size()!=1 || !legacy.blocked() || !legacy.items().isEmpty()
+                    || !source.inspectPending(currentScope,mapping+1).blocked()) {
+                throw new AssertionError("现待审补正和旧无证材料不可混为已知空");
+            }
+            var item=current.items().get(0);
+            if (!item.correction() || item.evidenceRevision()!=2 || !LocalDate.parse(args[2]).equals(item.businessDate())
+                    || !source.inspect(currentScope).items().isEmpty()) {
+                throw new AssertionError("待审补正必须是本站现有确切版而非现退回");
+            }
+            System.out.println("TRANSFER_PENDING_HANDOFF_NATIVE_COLD_NO_REVIEW_OK");
+            return;
+        }
         var base = switch (args[1]) {
             case "first-before" -> new ListingHandoffSigningDraftFacts.StoreScope(50, 882, 1882, 105, 403);
             case "corrected-cold" -> new ListingHandoffSigningDraftFacts.StoreScope(50, 881, 1881, 103, 401);

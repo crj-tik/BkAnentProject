@@ -2348,11 +2348,13 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(3, value("SELECT COUNT(*) FROM listing_transfer_submission"));
         assertEquals(0, completionCount());
         com.bkanent.listing.source.ReturnedTransferInventoryAssertions.none(jdbc);
+        com.bkanent.listing.source.ReturnedTransferInventoryAssertions.pending(jdbc, corrected.path("submissionId").asText(), 3);
         var replacement = accepted(signing.perform(currentTransfer(registration, "123", TRANSFER)).andReturn());
         var secondReturn = accepted(signing.perform(returnTransfer(registration, replacement, "corrected-returned",
                 "synthetic second return", "774", true, TRANSFER_RETURN)).andExpect(status().isOk()).andReturn());
         var item = corrected.path("submissionId").asText();
         com.bkanent.listing.source.ReturnedTransferInventoryAssertions.exact(jdbc, secondReturn.path("returnId").asText(), item, 3);
+        com.bkanent.listing.source.ReturnedTransferInventoryAssertions.pending(jdbc, null, 0);
         jdbc.update("UPDATE listing_transfer_correction_day_store_origin SET returned_material_digest=? WHERE submission_id=?", "0".repeat(64), item);
         com.bkanent.listing.source.ReturnedTransferInventoryAssertions.blocked(jdbc);
         jdbc.update("UPDATE listing_transfer_correction_day_store_origin SET returned_material_digest=? WHERE submission_id=?",
@@ -2416,6 +2418,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1882L, stores.get("current_store_business_id"));
         assertEquals(0, completionCount());
         var detail = accepted(signing.perform(currentTransfer(registration, "123", TRANSFER)).andReturn());
+        com.bkanent.listing.source.ReturnedTransferInventoryAssertions.pending(jdbc, first.path("submissionId").asText(), 1);
         transferScope.setReturnEnabled(true);
         var signId = java.util.UUID.fromString(registration.path("signingId").asText());
         transferScope.setQueueCompanyIds(java.util.Set.of(101L));
