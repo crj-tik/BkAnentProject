@@ -120,7 +120,18 @@ class SupervisedPublicationLocalRehearsalTest {
             if (clickProofPath!=null) Files.writeString(processes.directory.resolve("native-click-enum-proof-path"),clickProofPath);
             String proofPath=System.getenv("BK_PREPARE_ENUM_PROOF_FILE");
             if (proofPath!=null) Files.writeString(processes.directory.resolve("prepare-enum-proof-path"),proofPath);
-            processes.provider("publication", "marketing-content-service", System.getProperty("localPublicationRehearsalId"));
+            String mqNamesrv=System.getenv("BK_NATIVE_SINGLE_BROKER_NAMESRV");
+            if (mqNamesrv!=null) {
+                String mqTopic=Objects.requireNonNull(System.getenv("BK_NATIVE_SINGLE_BROKER_TOPIC"));
+                if (!mqNamesrv.matches("127[.]0[.]0[.]1:[0-9]{4,5}")
+                        || !mqTopic.matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) throw new IllegalArgumentException();
+                Files.writeString(processes.directory.resolve("mq-namesrv"),mqNamesrv);
+                Files.writeString(processes.directory.resolve("mq-topic"),mqTopic);
+                Files.writeString(processes.directory.resolve("native-single-broker-output"),
+                        Objects.requireNonNull(System.getenv("BK_NATIVE_SINGLE_BROKER_OUTPUT")));
+            }
+            processes.provider(mqNamesrv==null?"publication":"publication-mq", "marketing-content-service",
+                    System.getProperty("localPublicationRehearsalId"));
             var agent = processes.runAgent(Rehearsal.class.getName(), "native-prepare");
             boolean completed = agent.waitFor(55, TimeUnit.SECONDS);
             assertThat(completed && agent.exitValue() == 0).withFailMessage("Agent:%n%s%nMarketing:%n%s",
@@ -199,6 +210,22 @@ class SupervisedPublicationLocalRehearsalTest {
                 assertThatThrownBy(() -> rehearsal.command(RUN, "native-exact-prepare", wrong))
                         .isInstanceOf(IllegalStateException.class).hasMessage("PUBLICATION_REQUEST_CONFLICT");
                 if (Files.exists(work.resolve("prepare-enum-proof-path"))) verifyNativePrepareEnumeration(work,jdbc,rehearsal.json);
+                if (Files.exists(work.resolve("native-single-broker-output"))) {
+                    assertThat(waiting.at("/plan/deliveryMode").textValue()).isEqualTo("ROCKETMQ");
+                    var click=rehearsal.decision("PUBLISH",waiting);
+                    var queued=rehearsal.command(RUN,"native-broker-publish",click);
+                    assertThat(queued.path("status").textValue()).isEqualTo("ENQUEUED");
+                    assertThat(queued.at("/receipt/externalPublishId").isMissingNode()).isTrue();
+                    assertThat(rehearsal.command(RUN,"native-broker-publish",click)).isEqualTo(queued);
+                    var inventory=new SupervisedPublicationStore(jdbc,rehearsal.json,new DataSourceTransactionManager(source));
+                    // 还没有独立 Broker 原证接入盘点；已入队不会被归为未发、UNKNOWN 或可重投。
+                    assertThat(inventory.originalPublicationClicks("42",11,17,System.currentTimeMillis()+20000,64)).isNull();
+                    var expected=rehearsal.json.createObjectNode().put("preview","c".repeat(64));
+                    expected.set("receipt",queued.path("receipt"));
+                    expected.set("plan",waiting.path("plan"));
+                    Files.writeString(Path.of(Files.readString(work.resolve("native-single-broker-output"))),expected.toString());
+                    System.out.println("SIGNED_NATIVE_SINGLE_BROKER_ENQUEUED_NOT_EXTERNAL_OK");
+                }
                 if (Files.exists(work.resolve("native-click-wait-login"))) {
                     var click=rehearsal.decision("PUBLISH",waiting);
                     var next=rehearsal.command(RUN,"native-click-original",click);

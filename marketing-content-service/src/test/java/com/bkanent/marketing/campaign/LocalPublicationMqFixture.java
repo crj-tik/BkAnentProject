@@ -60,8 +60,10 @@ public class LocalPublicationMqFixture {
     public static VerifiedPublicationPort.Queue queue(DefaultMQProducer producer, JdbcTemplate jdbc,
             ApprovedPublicationContent approved, ReviewedImageArtifacts artifacts, ObjectMapper json, Path work, Path root)
             throws Exception {
-        new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/20261211_marketing_publication_mq.sql")))
-                .execute(jdbc.getDataSource());
+        if (!Files.isRegularFile(work.getParent().resolve("native-prepare-fixture"))) {
+            new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/20261211_marketing_publication_mq.sql")))
+                    .execute(jdbc.getDataSource());
+        }
         String topic = Files.readString(work.getParent().resolve("mq-topic"));
         if (!topic.matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) throw new IllegalArgumentException("需使用隔离测试主题");
         boolean loseAck = Files.isRegularFile(work.getParent().resolve("mq-drop-ack"));
