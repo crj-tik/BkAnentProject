@@ -4056,7 +4056,10 @@ class MarketingHandoffMaterialCutTest {
                                         com.bkanent.common.authz.ListingDraftItemsEvidence.FiveItemsProof.class);
                             } catch (Exception failed) { throw new IllegalStateException(failed); }
                         };
-                        var before=source.inspectCaseListingFiveItems(1,exact,proof,permit,sealed,"scope",auth,"fixture-listing-case",listing,read);
+                        var enumerated=new MarketingHandoffRecoveryInventory.ListingEnumerationBoardInput(permit,sealed,"fixture-listing-case",listing,read);
+                        var before=source.inspectUnifiedEnumeratedCaseSources(1,exact,proof,"scope",auth,enumerated,null,null);
+                        assertThat(materialSource(before,"AGENT_RECOVERY").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+                        assertThat(materialSource(before,"LISTING_OPEN_WORK").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
                         var kinds=List.of("LISTING_PENDING_SIGNING","LISTING_UNSUBMITTED_SIGNING_DRAFT","LISTING_RETURNED_SIGNING",
                                 "LISTING_RETURNED_TRANSFER","LISTING_FUTURE_FORMAL_APPOINTMENT");
                         for (var kind:kinds) {
@@ -4086,50 +4089,52 @@ class MarketingHandoffMaterialCutTest {
                                     domain.archiveVersion(),domain.cutDigest(),bound,row.opaqueRef(),n==2?"7".repeat(64):row.version(),
                                     "five-test-ledger-"+n,"8".repeat(64),UUID.randomUUID().toString(),java.sql.Timestamp.from(clock.instant()),kind);
                         }
-                        var after=source.inspectCaseListingFiveItems(1,exact,proof,permit,sealed,"scope",auth,"fixture-listing-case",listing,read);
+                        var after=source.inspectUnifiedEnumeratedCaseSources(1,exact,proof,"scope",auth,enumerated,null,null);
                         assertThat(materialSource(after,kinds.get(0)).missingRefs()).isEmpty();
                         assertThat(after.sources().stream().filter(row->!row.source().equals(kinds.get(0))).toList())
                                 .isEqualTo(before.sources().stream().filter(row->!row.source().equals(kinds.get(0))).toList());
                         assertThat(after.status()).isEqualTo("INCOMPLETE_INVENTORY");
                         assertThat(overall).hasValue(2);
-                        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->source.inspectCaseListingFiveItems(1,exact,proof,permit,sealed,
-                                "scope",auth,"fixture-listing-case",listing,request->{
-                            try {
-                                writeFinalize(bridge.resolve("all-five-drift-request.json"),json.writeValueAsString(request));
-                                var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-7"),4));
-                                var current=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
-                                writeFinalize(bridge.resolve("read-marketing-7.json"),json.writeValueAsString(current));
-                                assertThat(readFinalize(bridge.resolve("all-five-drift-denied"),4)).isEqualTo("CONTEXT_CONFLICT");
-                            } catch (Exception failed) { throw new IllegalStateException(failed); }
-                            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-                        }));
-                        for (int n=8;n<=9;n++) {
-                            var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+n),4));
-                            var current=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
-                            writeFinalize(bridge.resolve("read-marketing-"+n+".json"),json.writeValueAsString(current));
-                        }
-                        var emptyCut=json.readValue(readFinalize(bridge.resolve("all-five-empty-cut.json"),4),
-                                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingFiveProof.class);
-                        var afterEmpty=source.inspectCaseListingFiveItems(1,exact,proof,permit,emptyCut,"scope",auth,"fixture-listing-case",listing,request->{
-                            try {
-                                writeFinalize(bridge.resolve("all-five-empty-request.json"),json.writeValueAsString(request));
-                                for (int n=10;n<=11;n++) {
-                                    var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+n),4));
+                        if (!"1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_UNIFIED_ONLY"))) {
+                            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->source.inspectCaseListingFiveItems(1,exact,proof,permit,sealed,
+                                    "scope",auth,"fixture-listing-case",listing,request->{
+                                try {
+                                    writeFinalize(bridge.resolve("all-five-drift-request.json"),json.writeValueAsString(request));
+                                    var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-7"),4));
                                     var current=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
-                                    writeFinalize(bridge.resolve("read-marketing-"+n+".json"),json.writeValueAsString(current));
-                                }
-                                return json.readValue(readFinalize(bridge.resolve("all-five-empty-proof.json"),4),
-                                        com.bkanent.common.authz.ListingDraftItemsEvidence.FiveItemsProof.class);
-                            } catch (Exception failed) { throw new IllegalStateException(failed); }
-                        });
-                        assertThat(materialSource(afterEmpty,kinds.get(1)).coverage())
-                                .isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
-                        assertThat(afterEmpty.sources().stream().filter(row->!row.source().equals(kinds.get(1))).toList())
-                                .isEqualTo(after.sources().stream().filter(row->!row.source().equals(kinds.get(1))).toList());
-                        var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-12"),4));
-                        var stillAuthorized=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
-                        writeFinalize(bridge.resolve("read-marketing-12.json"),json.writeValueAsString(stillAuthorized));
-                        assertThat(readFinalize(bridge.resolve("all-five-cross-store-denied"),4)).isEqualTo("AUTHORIZATION_UNAVAILABLE");
+                                    writeFinalize(bridge.resolve("read-marketing-7.json"),json.writeValueAsString(current));
+                                    assertThat(readFinalize(bridge.resolve("all-five-drift-denied"),4)).isEqualTo("CONTEXT_CONFLICT");
+                                } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                            }));
+                            for (int n=8;n<=9;n++) {
+                                var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+n),4));
+                                var current=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                                writeFinalize(bridge.resolve("read-marketing-"+n+".json"),json.writeValueAsString(current));
+                            }
+                            var emptyCut=json.readValue(readFinalize(bridge.resolve("all-five-empty-cut.json"),4),
+                                    com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingFiveProof.class);
+                            var afterEmpty=source.inspectCaseListingFiveItems(1,exact,proof,permit,emptyCut,"scope",auth,"fixture-listing-case",listing,request->{
+                                try {
+                                    writeFinalize(bridge.resolve("all-five-empty-request.json"),json.writeValueAsString(request));
+                                    for (int n=10;n<=11;n++) {
+                                        var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+n),4));
+                                        var current=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                                        writeFinalize(bridge.resolve("read-marketing-"+n+".json"),json.writeValueAsString(current));
+                                    }
+                                    return json.readValue(readFinalize(bridge.resolve("all-five-empty-proof.json"),4),
+                                            com.bkanent.common.authz.ListingDraftItemsEvidence.FiveItemsProof.class);
+                                } catch (Exception failed) { throw new IllegalStateException(failed); }
+                            });
+                            assertThat(materialSource(afterEmpty,kinds.get(1)).coverage())
+                                    .isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
+                            assertThat(afterEmpty.sources().stream().filter(row->!row.source().equals(kinds.get(1))).toList())
+                                    .isEqualTo(after.sources().stream().filter(row->!row.source().equals(kinds.get(1))).toList());
+                            var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-12"),4));
+                            var stillAuthorized=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                            writeFinalize(bridge.resolve("read-marketing-12.json"),json.writeValueAsString(stillAuthorized));
+                            assertThat(readFinalize(bridge.resolve("all-five-cross-store-denied"),4)).isEqualTo("AUTHORIZATION_UNAVAILABLE");
+                        }
                         assertThat(count("marketing_handoff_listing_supplement_receipt")).isEqualTo(3);
                         trueListingReviewAfterReassign=()->{
                             assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->source.inspectCaseListingFiveItems(1,exact,proof,permit,sealed,

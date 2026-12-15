@@ -174,43 +174,47 @@ public final class PackagedOpenMaterialsInventory {
                     writeCase(path.resolve("all-five-proof-"+run+".json"),wire);
                 }
                 require(count.get()==6,"两次整组读取均独立两重真签核验");
-                writeCase(path.resolve("five-fixture-drift-ready"),"ready");
-                waitCase(path.resolve("five-fixture-drift-mutated"),4);
-                var drifted=json.readValue(waitCase(path.resolve("all-five-drift-request.json"),4).toFile(),
-                        com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
-                try {
-                    source.proveDepartedFiveItems(department,"fixture-marketing-case",authority,permit,drifted,
-                            "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
-                    throw new AssertionError("预约真实改期不能复用先前五类截点");
-                } catch (AuthzException denied) {
-                    require(denied.code()==AuthzErrorCode.CONTEXT_CONFLICT,"应按真实共同截点漂移拒绝");
-                    writeCase(path.resolve("all-five-drift-denied"),denied.code().name());
-                }
-                writeCase(path.resolve("five-fixture-zero-ready"),"ready");
-                waitCase(path.resolve("five-fixture-zero-mutated"),4);
-                var emptyCut=source.proveDepartedFiveEnumerationCut(department,"fixture-marketing-case",authority,permit,"scope",auth,
-                        "fixture-listing-case",listing.getPrivate(),gate,clock);
-                writeCase(path.resolve("all-five-empty-cut.json"),json.writeValueAsString(emptyCut));
-                var emptyRequest=json.readValue(waitCase(path.resolve("all-five-empty-request.json"),4).toFile(),
-                        com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
-                var emptyResult=source.proveDepartedFiveItems(department,"fixture-marketing-case",authority,permit,emptyRequest,
-                        "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
-                require(emptyResult.groups().get(1).items().isEmpty()
-                        && emptyResult.groups().stream().mapToInt(group->group.items().size()).sum()==4,
-                        "旧已提交原件可定位门店，但不能将它当成待提交；其余四组独立保持现状");
-                writeCase(path.resolve("all-five-empty-proof.json"),json.writeValueAsString(emptyResult));
-                writeCase(path.resolve("five-fixture-cross-store-ready"),"ready");
-                waitCase(path.resolve("five-fixture-cross-store-mutated"),4);
-                try {
-                    source.proveDepartedFiveEnumerationCut(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                // 组合板专项只跑两次真实整组读；变项/空组专场仍独立跑，不延长5秒短票。
+                if (!"1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_UNIFIED_ONLY"))) {
+                    writeCase(path.resolve("five-fixture-drift-ready"),"ready");
+                    waitCase(path.resolve("five-fixture-drift-mutated"),4);
+                    var drifted=json.readValue(waitCase(path.resolve("all-five-drift-request.json"),4).toFile(),
+                            com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
+                    try {
+                        source.proveDepartedFiveItems(department,"fixture-marketing-case",authority,permit,drifted,
+                                "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                        throw new AssertionError("预约真实改期不能复用先前五类截点");
+                    } catch (AuthzException denied) {
+                        require(denied.code()==AuthzErrorCode.CONTEXT_CONFLICT,"应按真实共同截点漂移拒绝");
+                        writeCase(path.resolve("all-five-drift-denied"),denied.code().name());
+                    }
+                    writeCase(path.resolve("five-fixture-zero-ready"),"ready");
+                    waitCase(path.resolve("five-fixture-zero-mutated"),4);
+                    var emptyCut=source.proveDepartedFiveEnumerationCut(department,"fixture-marketing-case",authority,permit,"scope",auth,
                             "fixture-listing-case",listing.getPrivate(),gate,clock);
-                    throw new AssertionError("原店标识冲突不能借已经通过的原案");
-                } catch (AuthzException denied) {
-                    require(denied.code()==AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,"原店证据冲突必须阻断，不能误报空");
-                    writeCase(path.resolve("all-five-cross-store-denied"),denied.code().name());
+                    writeCase(path.resolve("all-five-empty-cut.json"),json.writeValueAsString(emptyCut));
+                    var emptyRequest=json.readValue(waitCase(path.resolve("all-five-empty-request.json"),4).toFile(),
+                            com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
+                    var emptyResult=source.proveDepartedFiveItems(department,"fixture-marketing-case",authority,permit,emptyRequest,
+                            "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                    require(emptyResult.groups().get(1).items().isEmpty()
+                            && emptyResult.groups().stream().mapToInt(group->group.items().size()).sum()==4,
+                            "旧已提交原件可定位门店，但不能将它当成待提交；其余四组独立保持现状");
+                    writeCase(path.resolve("all-five-empty-proof.json"),json.writeValueAsString(emptyResult));
+                    writeCase(path.resolve("five-fixture-cross-store-ready"),"ready");
+                    waitCase(path.resolve("five-fixture-cross-store-mutated"),4);
+                    try {
+                        source.proveDepartedFiveEnumerationCut(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                                "fixture-listing-case",listing.getPrivate(),gate,clock);
+                        throw new AssertionError("原店标识冲突不能借已经通过的原案");
+                    } catch (AuthzException denied) {
+                        require(denied.code()==AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,"原店证据冲突必须阻断，不能误报空");
+                        writeCase(path.resolve("all-five-cross-store-denied"),denied.code().name());
+                    }
                 }
                 System.out.println("HANDOFF_LISTING_ENUMERATES_FIVE_ITEMS_IN_ONE_NATIVE_CUT");
-                System.out.println("HANDOFF_LISTING_EXACT_EMPTY_ANCHORED_AND_CROSS_STORE_BLOCKED");
+                if (!"1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_UNIFIED_ONLY")))
+                    System.out.println("HANDOFF_LISTING_EXACT_EMPTY_ANCHORED_AND_CROSS_STORE_BLOCKED");
             } else if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))) {
                 boolean review="1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_REVIEW"));
                 boolean returned="1".equals(System.getenv("BK_HANDOFF_LISTING_RETURNED_SIGN_ITEMS"));

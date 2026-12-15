@@ -175,7 +175,7 @@ SQL
                 printf '%s %s %s\n' "$mysql_port" "$probe_password" "$probe_marker" >"$BK_HANDOFF_REAL_CASE_BRIDGE/.marketing-probe-db"
                 mv "$BK_HANDOFF_REAL_CASE_BRIDGE/.marketing-probe-db" "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-probe-db"
             fi
-            if [[ "${BK_HANDOFF_LISTING_FIVE_ITEMS:-0}" == 1 ]]; then
+            if [[ "${BK_HANDOFF_LISTING_FIVE_ITEMS:-0}" == 1 && "${BK_HANDOFF_LISTING_FIVE_UNIFIED_ONLY:-0}" != 1 ]]; then
                 probe BRIDGE & reader=$!
                 for _ in $(seq 1 900); do
                     [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/five-fixture-drift-ready" ]] || break

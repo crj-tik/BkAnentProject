@@ -839,6 +839,37 @@ final class MarketingHandoffRecoveryInventory {
         return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(sources));
     }
 
+    MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedEnumeratedCaseSources(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
+            ListingEnumerationBoardInput listing,CustomerBoardInput customer,AgentBoardSource agent) {
+        if (listing==null) return inspectUnifiedCaseSourceBoard(outgoing,ref,department,authId,auth,null,customer,agent);
+        if (customer!=null && Objects.equals(listing.key(),customer.sourceKey())
+                || agent!=null && Objects.equals(listing.key(),sourceKey)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var baseline=inspectReadableCaseSources(outgoing,ref,department);
+        var listingBoard=inspectCaseListingFiveItems(outgoing,ref,department,listing.permit(),listing.cut(),
+                authId,auth,listing.keyId(),listing.key(),listing.read());
+        var composite=inspectUnifiedCaseSourceBoard(outgoing,ref,department,authId,auth,null,customer,agent);
+        if (!baseline.equals(inspectReadableCaseSources(outgoing,ref,department))) throw conflict();
+        var result=new ArrayList<>(composite.sources());
+        for (var row:listingBoard.sources()) {
+            if (!LISTING_ENUMERATED_KINDS.contains(row.source())) continue;
+            result.removeIf(old->old.source().equals(row.source()));
+            result.add(row);
+        }
+        // 只替换已经确证的五个同名类型；其它 Listing、Agent、Customer 和外链未知继续保留。
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,listing.permit(),authId,auth,clock.instant());
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(result));
+    }
+
+    private static final java.util.Set<String> LISTING_ENUMERATED_KINDS=java.util.Set.of(
+            com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_KIND,com.bkanent.common.authz.ListingDraftItemsEvidence.KIND,
+            com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND,com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_TRANSFER_KIND,
+            com.bkanent.common.authz.ListingDraftItemsEvidence.FORMAL_APPOINTMENT_KIND);
+
+    record ListingEnumerationBoardInput(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingFiveProof cut,
+            String keyId,PublicKey key,ListingFiveItemsReader read) { }
+
     MarketingHandoffReceiptAudit.SourceBoard inspectCaseListingFiveItems(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
             HandoffFinalizeCaseEvidence.ListingFiveProof five,String authId,PublicKey auth,String listingId,PublicKey listing,
