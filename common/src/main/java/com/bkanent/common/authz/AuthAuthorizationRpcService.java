@@ -52,4 +52,9 @@ public interface AuthAuthorizationRpcService {
             RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
+
+    default ListingTransferCorrectionDayStoreReceipt checkListingTransferCorrectionDayStore(ListingTransferCorrectionDayStoreReceipt.Target target,
+            RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
 }

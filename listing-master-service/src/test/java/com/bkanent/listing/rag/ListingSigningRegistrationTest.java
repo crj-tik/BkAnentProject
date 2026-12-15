@@ -2014,6 +2014,82 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     @Test
+    void formalReturnedTransferDayStoreProofBindsOriginalReturnMaterialsAndDoesNotAffectOldReplay() throws Exception {
+        String ddl = java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261215_listing_transfer_correction_day_store_origin.sql"));
+        jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+        var registration = submitForCompany("correction-day-store");
+        var approval = confirmSigning(registration, "correction-day-store-approve");
+        var signId = java.util.UUID.fromString(registration.path("signingId").asText());
+        var listingKeys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var receiptKeys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        transferService.setTransferCorrectionDayStore(new com.bkanent.listing.service.ListingTransferCorrectionDayStoreProvenance(jdbc,
+                (target, original, digest, ingress, proof) -> {
+                    assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                    attempts.incrementAndGet();
+                    var now = Instant.now();
+                    return com.bkanent.common.authz.ListingTransferCorrectionDayStoreReceipt.issue(target, ingress, original,
+                            proof, 123, 101, 41, ListingRegistrationDayStoreReceipt.businessDate(now),
+                            new ListingRegistrationDayStoreReceipt.Store(71, 881, 1881, 9),
+                            new ListingRegistrationDayStoreReceipt.Store(72, 882, 1882, 4),
+                            now, now.plusSeconds(5).getEpochSecond(), "receipt", receiptKeys.getPrivate());
+                }, "listing", listingKeys.getPrivate(), Map.of("receipt", receiptKeys.getPublic()), java.time.Clock.systemUTC()));
+
+        signing.perform(transfer(registration, approval, "initial", 0, "synthetic initial", "",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        signing.perform(transfer(registration, approval, "active-supplement", 1, "synthetic supplement", "manual",
+                "2026-12-02T09:00:00Z", "123", TRANSFER)).andExpect(status().isOk());
+        assertEquals(0, attempts.get());
+        var original = accepted(signing.perform(currentTransfer(registration, "123", TRANSFER)).andReturn());
+        transferScope.setReturnEnabled(true);
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L));
+        transferScope.setGrants(List.of(new ListingTransferReviewScopeProperties.Grant(774, 11, signId, 123L, null)));
+        var returned = accepted(signing.perform(returnTransfer(registration, original, "exact-return",
+                "synthetic return", "774", true, TRANSFER_RETURN)).andExpect(status().isOk()).andReturn());
+        var body = json.createObjectNode().put("requestId", "exact-correction").put("approvalId", approval.path("approvalId").asText())
+                .put("holdId", approval.path("holdId").asText()).put("expectedRegistrationRevision", approval.path("registrationRevision").asLong())
+                .put("expectedEvidenceRevision", 2).put("reportedTransferredAt", "2026-12-02T10:00:00Z")
+                .put("evidenceNote", "synthetic revised").put("revisionReason", "explicit")
+                .put("expectedReturnId", returned.path("returnId").asText());
+        var ids = Map.of("BROKER", 41L, "COMPANY", 101L, "STORE", 1882L);
+        var path = decisionPath(registration, "transfer-submissions/correct-returned");
+        byte[] exact = json.writeValueAsBytes(body);
+        signing.perform(signedAs(exact, TRANSFER, ids, path, false, "321", HttpMethod.POST)).andExpect(status().isForbidden());
+        signing.perform(signedAs(json.writeValueAsBytes(body.deepCopy().put("expectedReturnId", java.util.UUID.randomUUID().toString())),
+                TRANSFER, ids, path, false, "123", HttpMethod.POST)).andExpect(status().isConflict());
+        signing.perform(signedAs(json.writeValueAsBytes(body.deepCopy().put("expectedEvidenceRevision", 1)),
+                TRANSFER, ids, path, false, "123", HttpMethod.POST)).andExpect(status().isConflict());
+        assertEquals(0, attempts.get());
+        jdbc.execute("ALTER TABLE listing_transfer_correction_day_store_origin ADD CONSTRAINT fixture_reject_correction CHECK (company_id<>101)");
+        assertThrows(Exception.class, () -> signing.perform(signedAs(exact, TRANSFER, ids, path, false, "123", HttpMethod.POST)));
+        assertEquals(2, value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        jdbc.execute("ALTER TABLE listing_transfer_correction_day_store_origin DROP CONSTRAINT fixture_reject_correction");
+        var corrected = accepted(signing.perform(signedAs(exact, TRANSFER, ids, path, false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(corrected, accepted(signing.perform(signedAs(exact, TRANSFER, ids, path, false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn()));
+        signing.perform(signedAs(json.writeValueAsBytes(body.deepCopy().put("evidenceNote", "changed")),
+                TRANSFER, ids, path, false, "123", HttpMethod.POST)).andExpect(status().isConflict());
+        assertEquals(2, attempts.get(), "旧键和输入冲突不得重新取票");
+        var ledger = jdbc.queryForMap("""
+                SELECT o.attributed_store_business_id,o.current_store_business_id
+                FROM listing_transfer_correction_day_store_origin o
+                JOIN listing_transfer_submission s ON s.submission_id=o.submission_id AND s.evidence_revision=o.evidence_revision
+                    AND s.signing_revision=o.signing_revision AND LOWER(RAWTOHEX(s.content_digest))=o.material_digest
+                JOIN listing_transfer_submission prior ON prior.submission_id=o.returned_submission_id
+                    AND prior.evidence_revision=o.returned_evidence_revision AND LOWER(RAWTOHEX(prior.content_digest))=o.returned_material_digest
+                JOIN listing_transfer_return r ON r.return_id=o.return_id AND r.submission_id=prior.submission_id
+                    AND r.evidence_revision=prior.evidence_revision
+                WHERE s.submission_id=? AND o.return_id=? AND o.returned_submission_id=?
+                """, corrected.path("submissionId").asText(), returned.path("returnId").asText(), original.path("submissionId").asText());
+        assertEquals(1881L, ledger.get("attributed_store_business_id"));
+        assertEquals(1882L, ledger.get("current_store_business_id"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_correction_day_store_origin"));
+        assertEquals(3, value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        assertEquals(0, completionCount());
+    }
+
+    @Test
     void firstTransferDayStoreProofAndMaterialCommitTogetherWithoutReissuingOnReplay() throws Exception {
         String ddl = java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261215_listing_transfer_first_day_store_origin.sql"));
         jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));

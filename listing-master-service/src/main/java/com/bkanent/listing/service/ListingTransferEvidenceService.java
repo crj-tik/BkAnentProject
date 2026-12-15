@@ -6,6 +6,7 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.ListingTransferFirstDayStoreReceipt;
+import com.bkanent.common.authz.ListingTransferCorrectionDayStoreReceipt;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -29,6 +30,10 @@ public class ListingTransferEvidenceService {
     private final ListingSigningCurrentVersionService versions;
 
     private ListingTransferFirstDayStoreProvenance firstDayStore;
+    private ListingTransferCorrectionDayStoreProvenance correctionDayStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setTransferCorrectionDayStore(ListingTransferCorrectionDayStoreProvenance source) { this.correctionDayStore = source; }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setTransferFirstDayStore(ListingTransferFirstDayStoreProvenance source) { this.firstDayStore = source; }
@@ -99,6 +104,32 @@ public class ListingTransferEvidenceService {
             if (replay != null) return replay;
             prepared = source.prepare(target);
         }
+        var correctionSource = exactReturn ? correctionDayStore : null;
+        ListingTransferCorrectionDayStoreReceipt.Target correctionTarget = null;
+        ListingTransferCorrectionDayStoreProvenance.Prepared correctionPrepared = null;
+        if (correctionSource != null) {
+            var preview = Objects.requireNonNull(transaction.execute(tx -> {
+                var locked = requireOwnRegistration(listing, id);
+                var binding = approvedInProgress(listing, id);
+                requireBinding(binding, approval, hold, in.expectedRegistrationRevision());
+                var previous = originalReceipt(locked.actor(), in.requestId(), requestHash);
+                if (previous != null) return new CorrectionPreview(previous, null);
+                trustedCompany(listing, id);
+                if (completed(listing, id) || latestRevision(listing, id) != in.expectedEvidenceRevision()) throw conflict();
+                var previousMaterial = requireCurrentReturn(listing, id, binding, in.expectedEvidenceRevision(), in.expectedReturnId());
+                previousMaterial.requireOwner(locked);
+                return new CorrectionPreview(null, previousMaterial);
+            }));
+            if (preview.replay() != null) return preview.replay();
+            correctionTarget = new ListingTransferCorrectionDayStoreReceipt.Target(listing, signing,
+                    in.approvalId(), in.holdId(), in.expectedRegistrationRevision(), submission,
+                    in.expectedEvidenceRevision() + 1, material, in.expectedReturnId(),
+                    UUID.fromString(preview.returned().submission()), in.expectedEvidenceRevision(), preview.returned().digest());
+            // 只对正式退回的当前材料取独立凭据；不把首次、主动补件或审核员当本次经办。
+            correctionPrepared = correctionSource.prepare(correctionTarget);
+        }
+        var correctionProof = correctionPrepared;
+        var finalCorrectionTarget = correctionTarget;
         var proof = prepared;
         return Objects.requireNonNull(transaction.execute(tx -> {
             var locked = requireOwnRegistration(listing, id);
@@ -106,14 +137,19 @@ public class ListingTransferEvidenceService {
             requireBinding(binding, approval, hold, in.expectedRegistrationRevision());
             var previous = originalReceipt(locked.actor(), in.requestId(), requestHash);
             if (previous != null) return previous;
-            Long company = proof == null ? null : trustedCompany(listing, id);
+            Long company = proof == null && correctionProof == null ? null : trustedCompany(listing, id);
             if (completed(listing, id)) throw conflict();
             long now = System.currentTimeMillis();
             if (transferMs < binding.signedMs() || transferMs > now) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
             if (in.expectedEvidenceRevision() != latestRevision(listing, id)) throw conflict();
             if (in.expectedReturnId() != null) {
                 // 已锁房源，并核过最新材料版；显式补正不可借其他材料、主位或审批的退回。
-                requireCurrentReturn(listing, id, binding, in.expectedEvidenceRevision(), in.expectedReturnId());
+                var previousMaterial = requireCurrentReturn(listing, id, binding, in.expectedEvidenceRevision(), in.expectedReturnId());
+                if (finalCorrectionTarget != null) {
+                    previousMaterial.requireOwner(locked);
+                    if (!previousMaterial.submission().equals(finalCorrectionTarget.returnedSubmission().toString())
+                            || !previousMaterial.digest().equals(finalCorrectionTarget.returnedMaterialDigest())) throw conflict();
+                }
             }
             var receipt = new Receipt(submission.toString(), listing, id, approval, hold, in.expectedEvidenceRevision() + 1,
                     Instant.ofEpochMilli(now), SUBMITTED);
@@ -129,6 +165,8 @@ public class ListingTransferEvidenceService {
                 throw conflict();
             }
             if (proof != null) source.recordInSubmission(proof, target, locked.actor(), locked.broker(), company, in.requestId());
+            if (correctionProof != null) correctionSource.recordInSubmission(correctionProof, finalCorrectionTarget,
+                    locked.actor(), locked.broker(), company, in.requestId());
             return receipt;
         }));
     }
@@ -158,16 +196,18 @@ public class ListingTransferEvidenceService {
         return company;
     }
 
-    private void requireCurrentReturn(long listing, String signing, Binding binding, long revision, UUID expectedReturnId) {
-        var matches = jdbc.queryForList("""
-                SELECT r.return_id FROM listing_transfer_return r
+    private ReturnedMaterial requireCurrentReturn(long listing, String signing, Binding binding, long revision, UUID expectedReturnId) {
+        var matches = jdbc.query("""
+                SELECT s.submission_id,s.content_digest,s.actor_user_id,s.broker_id FROM listing_transfer_return r
                 JOIN listing_transfer_submission s ON s.submission_id=r.submission_id AND s.listing_id=r.listing_id
                     AND s.signing_id=r.signing_id AND s.evidence_revision=r.evidence_revision
                 WHERE s.listing_id=? AND s.signing_id=? AND s.approval_id=? AND s.hold_id=?
                     AND s.signing_revision=? AND s.evidence_revision=? AND r.return_id=?
-                """, String.class, listing, signing, binding.approval(), binding.hold(), binding.revision(),
+                """, (r, n) -> new ReturnedMaterial(r.getString(1), HexFormat.of().formatHex(r.getBytes(2)),
+                r.getLong(3), r.getLong(4)), listing, signing, binding.approval(), binding.hold(), binding.revision(),
                 revision, expectedReturnId.toString());
-        if (!matches.equals(java.util.List.of(expectedReturnId.toString()))) throw conflict();
+        if (matches.size() != 1) throw conflict();
+        return matches.get(0);
     }
 
     public Current current(long listing, UUID signing) {
@@ -306,6 +346,12 @@ public class ListingTransferEvidenceService {
         }
     }
     public record ReturnDetails(String returnId, long returnedByUserId, String reason, Instant returnedAt) { }
+    private record CorrectionPreview(Receipt replay, ReturnedMaterial returned) { }
+    private record ReturnedMaterial(String submission, String digest, long actor, long broker) {
+        void requireOwner(Authenticated owner) {
+            if (actor != owner.actor() || broker != owner.broker()) throw denied();
+        }
+    }
     private record Binding(String approval, String hold, long revision, Long signedMs) { }
     private record Authenticated(long actor, long broker) { }
     private record Source(long reporter, long draftReporter, long broker, long seller) { }

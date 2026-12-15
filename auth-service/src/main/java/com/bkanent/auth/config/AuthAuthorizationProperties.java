@@ -16,6 +16,10 @@ public class AuthAuthorizationProperties {
     private boolean listingRegistrationDayStoreEnabled;
     private boolean listingSigningDraftDayStoreEnabled;
     private boolean listingTransferFirstDayStoreEnabled;
+    private boolean listingTransferCorrectionDayStoreEnabled;
+
+    public boolean isListingTransferCorrectionDayStoreEnabled() { return listingTransferCorrectionDayStoreEnabled; }
+    public void setListingTransferCorrectionDayStoreEnabled(boolean enabled) { this.listingTransferCorrectionDayStoreEnabled = enabled; }
 
     public boolean isListingTransferFirstDayStoreEnabled() { return listingTransferFirstDayStoreEnabled; }
     public void setListingTransferFirstDayStoreEnabled(boolean enabled) { this.listingTransferFirstDayStoreEnabled = enabled; }
