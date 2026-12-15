@@ -838,6 +838,20 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 .addFilters(new ListingAuthorizationIngressFilter(auth)).build();
         var ops = List.of(ListingViewingAppointmentRequest.OPERATION,
                 com.bkanent.common.rag.ListingTemporaryAppointmentRequest.CUSTOMER_OPERATION, "customer.read", "listing.read");
+        String source = "/listings/11/temporary-viewing-appointment-source/v1";
+        var viewingOps = List.of(VIEWING_WRITE, "customer.temporary-buyer.read.own", "listing.read");
+        var found = accepted(http.perform(signedAs(new byte[0], ops, Map.of("BROKER", 41L), source, false, "123", HttpMethod.GET))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn());
+        assertEquals(json.readTree("{\"listingId\":\"11\",\"listingVersion\":\"5\"}"), found);
+        http.perform(signedAs(new byte[0], ops, Map.of("BROKER", 41L), source, false, "444", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        http.perform(signedAs(new byte[0], APPOINTMENT, Map.of("BROKER", 41L), source, false, "123", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        http.perform(signedAs(new byte[0], viewingOps, Map.of("BROKER", 41L), source, false, "123", HttpMethod.GET))
+                .andExpect(status().isForbidden());
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment"));
+        verifyNoInteractions(provider);
+
         var original = submit("temp-appointment-signing", 9);
         http.perform(temporaryAppointment(11, temporaryRef, 5, "no-temp-right", "123", APPOINTMENT))
                 .andExpect(status().isForbidden());
@@ -855,6 +869,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
 
         approvalTime = plannedAt;
         confirmSigning(original, "temp-appointment-approval");
+        http.perform(signedAs(new byte[0], ops, Map.of("BROKER", 41L), source, false, "123", HttpMethod.GET))
+                .andExpect(status().isConflict());
+        var actualSource = "/listings/11/temporary-actual-viewing-source/v1";
+        registrationMvc.perform(signedAs(new byte[0], viewingOps, Map.of("BROKER", 41L), actualSource, false, "123", HttpMethod.GET))
+                .andExpect(status().isOk());
         var recovered = accepted(http.perform(temporaryAppointment(11, temporaryRef, 5, "temp-plan", "123", ops))
                 .andExpect(status().isOk()).andReturn());
         assertEquals(created, recovered);
@@ -864,6 +883,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 .andExpect(status().isConflict());
         http.perform(temporaryAppointment(12, temporaryRef, 5, "other-listing", "123", ops))
                 .andExpect(status().isOk());
+        jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=12");
+        http.perform(signedAs(new byte[0], ops, Map.of("BROKER", 41L),
+                "/listings/12/temporary-viewing-appointment-source/v1", false, "123", HttpMethod.GET))
+                .andExpect(status().isConflict());
+        jdbc.update("UPDATE listing_info SET status='ON_SALE' WHERE id=12");
         var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
         try {
             var gate = new java.util.concurrent.CyclicBarrier(2);
@@ -916,6 +940,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, count("primary_hold"));
         assertEquals(1, count("approval"));
         assertEquals(0, value("SELECT COUNT(*) FROM listing_transfer_completion"));
+        // 主位缺失的旧审批仍是阻断事实，预约发现不能回退到公开在售。
+        assertEquals(1, jdbc.update("DELETE FROM listing_signing_primary_hold WHERE listing_id=11"));
+        http.perform(signedAs(new byte[0], ops, Map.of("BROKER", 41L), source, false, "123", HttpMethod.GET))
+                .andExpect(status().isConflict());
+        assertEquals(3, value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment"));
     }
 
     @Test

@@ -46,14 +46,7 @@ public class ListingTemporaryAppointmentService {
                 .getBytes(StandardCharsets.UTF_8)));
         var proof = customers.verify(in.requestId(), listing, in.expectedListingVersion(), in.temporaryBuyerRef(), planned);
         return transaction.execute(ignored -> {
-            var rows = jdbc.query("""
-                    SELECT owner_user_id,broker_id,status,version FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE
-                    """, (r, n) -> new Listing(r.getObject(1, Long.class), r.getObject(2, Long.class),
-                    r.getString(3), r.getObject(4, Long.class)), listing);
-            if (rows.size() != 1) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-            authorize();
-            Listing locked = rows.get(0);
-            AuthzRequestScope.requireUserOrLegacyBrokerOwnership(locked.owner(), locked.broker(), "listing.read", "listing.read.all");
+            Listing locked = loadAuthorizedSource(listing);
             long now = System.currentTimeMillis();
             if (now / 1000 >= proof.expiresAtEpochSecond()) throw new AuthzException(AuthzErrorCode.EXPIRED);
             Entry prior = find(actor, in.requestId(), false);
@@ -78,6 +71,34 @@ public class ListingTemporaryAppointmentService {
         });
     }
 
+    public SourceVersion sourceVersion(long listing) {
+        authorize();
+        AuthzRequestScope.requireBrokerIdentity();
+        if (listing <= 0) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        return transaction.execute(ignored -> {
+            var source = loadAuthorizedSource(listing);
+            // 与预约写入共用房源锁和阻断事实；旧审批缺主位不能使房源重新可约。
+            if (!"ON_SALE".equals(source.status()) || blocked(listing)) throw conflict();
+            if (source.version() == null || source.version() < 0) {
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
+            authorize();
+            return new SourceVersion(Long.toString(listing), Long.toString(source.version()));
+        });
+    }
+
+    private Listing loadAuthorizedSource(long listing) {
+        var rows = jdbc.query("""
+                SELECT owner_user_id,broker_id,status,version FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE
+                """, (r, n) -> new Listing(r.getObject(1, Long.class), r.getObject(2, Long.class),
+                r.getString(3), r.getObject(4, Long.class)), listing);
+        if (rows.size() != 1) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        authorize();
+        var row = rows.get(0);
+        AuthzRequestScope.requireUserOrLegacyBrokerOwnership(row.owner(), row.broker(), "listing.read", "listing.read.all");
+        return row;
+    }
+
     private Entry find(long actor, String id, boolean lock) {
         var rows = jdbc.query("""
                 SELECT appointment_id,listing_id,temporary_buyer_ref,broker_id,planned_ms,created_ms,request_hash
@@ -89,7 +110,7 @@ public class ListingTemporaryAppointmentService {
     }
 
     private boolean blocked(long listing) {
-        // Hold/approval are serialized by the Listing row. Missing active links cannot hide an older approval.
+        // 签约与预约共用房源行锁；缺失现主位不能掩盖原审批。
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS (
                     SELECT 1 FROM listing_signing_primary_hold h
@@ -115,6 +136,7 @@ public class ListingTemporaryAppointmentService {
 
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
+    public record SourceVersion(String listingId, String listingVersion) {}
     public record Input(UUID temporaryBuyerRef, Long expectedListingVersion, Instant plannedAt, String requestId) {}
     public record Receipt(String appointmentId, long listingId, String temporaryBuyerRef, Instant plannedAt,
                           Instant createdAt, String originalStatus) {}
