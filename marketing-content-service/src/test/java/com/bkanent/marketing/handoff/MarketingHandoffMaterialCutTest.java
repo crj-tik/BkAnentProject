@@ -2754,6 +2754,24 @@ class MarketingHandoffMaterialCutTest {
         assertThat(rights.find(loss.lossId())).contains(loss);
         assertThat(count("bk_handoff_fixture_acceptance")).isZero();
 
+        String finalize = com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE;
+        var closure = new MarketingHandoffReceiptAudit(jdbc, actualClock);
+        try (var ignored = signed(ADMIN, COMPANY, MarketingHandoffStation.ASSIGN, 8L)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> closure.inspectBeforeFinalize(OWNER, captured.ref()));
+        }
+        for (long user : List.of(ADMIN, OWNER, RECEIVER)) {
+            try (var ignored = signed(user, COMPANY, finalize, 8L)) {
+                assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> closure.inspectBeforeFinalize(OWNER, captured.ref()));
+            }
+        }
+        try (var ignored = signed(97, COMPANY, finalize, 9L)) {
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> closure.inspectBeforeFinalize(OWNER, captured.ref()));
+        }
+        try (var ignored = signed(97, COMPANY, finalize, 8L)) {
+            assertThat(closure.inspectBeforeFinalize(OWNER, captured.ref())).isEqualTo(INCOMPLETE_INVENTORY);
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> archive.reviewEvidence(OWNER, captured.ref()));
+        }
+
         var allowed = Set.copyOf(items);
         var picture = items.get(0);
         assertFailure(AuthzErrorCode.PERMISSION_DENIED, () ->

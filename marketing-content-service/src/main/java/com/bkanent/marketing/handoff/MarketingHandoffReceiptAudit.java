@@ -57,6 +57,35 @@ final class MarketingHandoffReceiptAudit {
         fresh = readOnly(transactions, TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
 
+    MarketingHandoffIntegrity.Review inspectBeforeFinalize(long outgoing, Ref ref) {
+        try {
+            if (ref == null || ref.department() != MarketingHandoffScope.department()) {
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }
+            var initial = Objects.requireNonNull(fresh.execute(tx -> gate.authorizeFinalize(outgoing)));
+            var seen = Objects.requireNonNull(snapshot.execute(tx -> {
+                var now = gate.authorizeFinalize(outgoing);
+                if (!initial.equals(now)) throw conflict();
+                var checked = archive.reviewEvidenceForFinalize(outgoing, ref, now);
+                var rows = readLedger(ref, List.of());
+                evaluate(checked, rows);
+                return new Inspection(rows, checked);
+            }));
+            // 第二份独立快照同时核对源、归档版本及签收，撤岗和漂移不能复用此前结果。
+            return Objects.requireNonNull(snapshot.execute(tx -> {
+                var now = gate.authorizeFinalize(outgoing);
+                if (!initial.equals(now)) throw conflict();
+                var checked = archive.reviewEvidenceForFinalize(outgoing, ref, now);
+                var rows = readLedger(ref, List.of());
+                if (!seen.rows().equals(rows) || !seen.evidence().frozen().equals(checked.frozen())
+                        || !seen.evidence().supportedReceiptRefs().equals(checked.supportedReceiptRefs())) throw conflict();
+                return evaluate(checked, rows).closureBlocker();
+            }));
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
     Result inspect(long outgoing, Ref ref) {
         return inspect(outgoing, ref, List.of(), null, null, null, null);
     }

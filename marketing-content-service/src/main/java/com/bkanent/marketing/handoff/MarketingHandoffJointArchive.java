@@ -139,6 +139,12 @@ final class MarketingHandoffJointArchive {
         return evidence(outgoing, matchCurrent(scope, stored, ref, current.observeForReceiptAudit(scope, ref.department())));
     }
 
+    ReviewEvidence reviewEvidenceForFinalize(long outgoing, Ref ref, Scope scope) {
+        if (!com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE.equals(scope.operation())) throw failure(AuthzErrorCode.PERMISSION_DENIED);
+        var stored = load(scope, ref);
+        return evidence(outgoing, matchCurrent(scope, stored, ref, current.observeForReceiptAudit(scope, ref.department())));
+    }
+
     List<PublicationHandoffBeforeSend.Item> diagnoseBeforeSend(long outgoing, Ref ref) {
         return guarded(() -> {
             var first = beforeSendSample(outgoing, ref);

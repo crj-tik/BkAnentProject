@@ -4,6 +4,7 @@ import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.MarketingHandoffOperations;
 import com.bkanent.marketing.handoff.MarketingHandoffEvidenceLedger.EvidencePair;
 import java.time.Instant;
 
@@ -15,20 +16,34 @@ final class MarketingHandoffScope {
     }
 
     Scope authorize(long outgoing) {
-        var caller = administrator();
+        return authorize(outgoing, MarketingHandoffStation.ASSIGN);
+    }
+
+    Scope authorizeFinalize(long outgoing) {
+        return authorize(outgoing, MarketingHandoffOperations.FINALIZE);
+    }
+
+    private Scope authorize(long outgoing, String operation) {
+        var caller = administrator(operation);
         if (outgoing < 1) throw invalid();
         var pair = evidence.findCanonicalPair(caller.company(), outgoing).orElseThrow(MarketingHandoffScope::denied);
         if (pair.subject().receiver() == caller.actor()) throw denied();
-        return new Scope(caller, pair);
+        var scope = new Scope(caller, pair, operation);
+        if (MarketingHandoffOperations.FINALIZE.equals(operation)) recheck(scope);
+        return scope;
     }
 
     Instant recheck(Scope scope) {
-        if (!scope.admin().equals(administrator())) throw denied();
+        if (!scope.admin().equals(administrator(scope.operation()))) throw denied();
         var pair = scope.pair();
         var a = evidence.latest(pair.assignment().key()).orElseThrow(MarketingHandoffScope::conflict);
         var d = evidence.latest(pair.duty().key()).orElseThrow(MarketingHandoffScope::conflict);
         if (a.version() != pair.assignment().version() || d.version() != pair.duty().version()
                 || !evidence.matchesCurrentPair(pair.assignment(), pair.duty(), pair.subject())) throw conflict();
+        // 办结审核不能由本笔指派人、原经办或接任人兼任。
+        if (MarketingHandoffOperations.FINALIZE.equals(scope.operation())
+                && (scope.admin().actor() == a.administrator() || scope.admin().actor() == pair.subject().outgoing()
+                    || scope.admin().actor() == pair.subject().receiver())) throw denied();
         return a.until().isBefore(d.until()) ? a.until() : d.until();
     }
 
@@ -38,8 +53,8 @@ final class MarketingHandoffScope {
         return department;
     }
 
-    private static Admin administrator() {
-        AuthzRequestScope.requireOperation(MarketingHandoffStation.ASSIGN);
+    private static Admin administrator(String operation) {
+        AuthzRequestScope.requireOperation(operation);
         Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
         long actor = AuthzRequestScope.actorId();
         if (actor < 1 || company == null || company < 1) throw denied();
@@ -51,5 +66,5 @@ final class MarketingHandoffScope {
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
     private record Admin(long actor, long company) { }
-    record Scope(Admin admin, EvidencePair pair) { }
+    record Scope(Admin admin, EvidencePair pair, String operation) { }
 }
