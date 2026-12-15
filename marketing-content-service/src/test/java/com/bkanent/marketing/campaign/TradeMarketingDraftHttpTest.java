@@ -1341,7 +1341,9 @@ class TradeMarketingDraftHttpTest {
 
     @Test
     void signedGroupEvidenceRequiresExactWireAndDoesNotReuseSingleImageRoute() throws Exception {
-        var draft = saved(post(body("group-http-contract", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS));
+        // 原稿按真实组织签名建立；后续回执查询不回填未记载的原组织。
+        var draft = saved(caseSigned(HttpMethod.POST, PATH,
+                body("group-http-contract", null, 0, "COMPLETED_CASE", "listing-v6"), "42", OPS, DEPARTMENT));
         String id = draft.path("draftId").asText();
         String path = PATH + "/" + id + "/image-group-evidence";
         var first = candidateWithValidPng(draft, "group-http-first");
@@ -2239,6 +2241,8 @@ class TradeMarketingDraftHttpTest {
         assertEquals(original.at("/data/queueMessageKey").asText(), message.getKeys());
         var groupReceiptPath = caseRevisionReceiptPath(command.at("/target/draftId").asText(),
                 command.at("/target/revision").asLong());
+        mvc.perform(caseSigned(HttpMethod.GET, groupReceiptPath, "", "42", PUBLISH, DEPARTMENT + 1))
+                .andExpect(status().isNotFound());
         var recovered = saved(caseSigned(HttpMethod.GET, groupReceiptPath, "", "42", PUBLISH, DEPARTMENT));
         assertEquals("QUEUE_OUTCOME_UNKNOWN", recovered.path("status").asText());
         assertEquals(original.at("/data/queueMessageKey"), recovered.path("queueMessageKey"));
