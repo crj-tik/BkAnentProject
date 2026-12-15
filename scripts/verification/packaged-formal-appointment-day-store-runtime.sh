@@ -6,7 +6,7 @@ INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business
     (881,'DAY_STORE_A','合成原店','STORE',50,1881),(882,'DAY_STORE_B','合成新店','STORE',50,1882);
 INSERT IGNORE INTO auth_role_permission(role_id,permission_code)
 SELECT 13,permission_code FROM auth_permission WHERE permission_code IN
- ('customer.inquiry.write.own','listing.viewing.appointment.write.own','listing.viewing.appointment.read.own','customer.viewing.appointment.source.own');
+ ('customer.inquiry.write.own','customer.inquiry.read.own','listing.viewing.appointment.write.own','listing.viewing.appointment.read.own','customer.viewing.appointment.source.own');
 SQL
     sale_mysql_root bk_customer <<'SQL'
 INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted) VALUES
@@ -48,6 +48,12 @@ ORDER BY o.command_id"
     sleep 2
     prepare_stage prepare
     appointment_stage prepare
+    if [[ "${BK_FORMAL_APPOINTMENT_ELIGIBILITY_PROBE:-0}" == 1 ]]; then
+        appointment_stage qualify
+        appointment_stage advance-and-qualify
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 0 ]]
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment_cancellation')" == 0 ]]
+    fi
     appointment_stage legacy
     [[ -z "$(appointment_snapshot)" ]]
     prepare_stage move

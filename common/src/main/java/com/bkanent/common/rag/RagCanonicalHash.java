@@ -37,6 +37,7 @@ public final class RagCanonicalHash {
             RagListingIndexRequest.class, MemoryRagSearchRequest.class,
             RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
             ListingApprovalOwnerCheckRequest.class, ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
+            ListingViewingAppointmentEligibilityRequest.class,
             ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
             RagFusionOptions.class, RagFilter.class, RagValue.class, RagDocument.class, RagIndexEvent.class,
@@ -128,6 +129,10 @@ public final class RagCanonicalHash {
             return hash(encode("rag.listing-temporary-appointment.v1", List.of(appointment.contractVersion(),
                     appointment.requestId(), appointment.commandId(), appointment.listingId(), appointment.expectedListingVersion(),
                     appointment.temporaryBuyerRef(), appointment.plannedMs(), appointment.authorizationEvidenceHash()), false));
+        }
+        if (request instanceof ListingViewingAppointmentEligibilityRequest eligible) {
+            return hash(encode("rag.formal-viewing-appointment-eligibility.v1",List.of(eligible.contractVersion(),
+                    eligible.requestId(),eligible.listingId(),eligible.inquiryId(),eligible.authorizationEvidenceHash()),false));
         }
         if (request instanceof ListingViewingAppointmentRequest appointment) {
             return hash(encode("rag.listing-viewing-appointment.v1", List.of(appointment.contractVersion(), appointment.requestId(),

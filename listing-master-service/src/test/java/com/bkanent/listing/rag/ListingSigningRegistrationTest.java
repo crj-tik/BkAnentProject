@@ -1075,6 +1075,44 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     @Test
+    void formalAppointmentSourceReturnsExactCurrentVersionOnlyToAuthorizedBrokerAndNeverWrites() throws Exception {
+        var rights=List.of(ListingViewingAppointmentRequest.OPERATION,ListingViewingAppointmentRequest.CUSTOMER_OPERATION,
+                ListingAppointmentLifecycleService.READ,"listing.read");
+        String path="/listings/11/viewing-appointment-source/v1";
+        var q=List.of(new com.bkanent.common.authz.RequestBinding.QueryParameter("inquiryId","18"));
+        var ids=Map.of("BROKER",41L);
+        jdbc.update("UPDATE listing_info SET version=9007199254740993 WHERE id=11");
+        signing.perform(signedFor("listing-master-service",new byte[0],rights.subList(0,2),ids,path,false,"123",HttpMethod.GET,q))
+                .andExpect(status().isForbidden());
+        signing.perform(signedFor("listing-master-service",new byte[0],rights,ids,path,false,"444",HttpMethod.GET,q))
+                .andExpect(status().isForbidden());
+        verify(viewingSources,never()).verifyEligibility(anyLong(),anyLong());
+        when(viewingSources.verifyEligibility(11,18)).thenReturn(new com.bkanent.common.rpc.ListingViewingAppointmentRpcService.Eligibility(
+                1,"mock","e".repeat(64),Instant.now().plusSeconds(10).getEpochSecond()));
+        var good=signing.perform(signedFor("listing-master-service",new byte[0],rights,ids,path,false,"123",HttpMethod.GET,q))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control","no-store")).andReturn();
+        var authorized=accepted(good);
+        assertEquals("9007199254740993",authorized.path("listingVersion").asText());
+        assertTrue(authorized.path("listingVersion").isTextual());
+        assertEquals("11",authorized.path("listingId").asText());
+        assertEquals("18",authorized.path("inquiryId").asText());
+        assertEquals(3,authorized.size(),"不得泄露挂牌业主、客户或签约时间");
+        when(viewingSources.verifyEligibility(11,18)).thenAnswer(req->{
+            jdbc.update("UPDATE listing_info SET version=9007199254740994 WHERE id=11");
+            return new com.bkanent.common.rpc.ListingViewingAppointmentRpcService.Eligibility(
+                    1,"mock","f".repeat(64),Instant.now().plusSeconds(10).getEpochSecond());
+        });
+        signing.perform(signedFor("listing-master-service",new byte[0],rights,ids,path,false,"123",HttpMethod.GET,q))
+                .andExpect(status().isConflict());
+        jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=11");
+        signing.perform(signedFor("listing-master-service",new byte[0],rights,ids,path,false,"123",HttpMethod.GET,q))
+                .andExpect(status().isConflict());
+        verify(viewingSources,times(2)).verifyEligibility(11,18);
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_viewing_appointment_cancellation"));
+    }
+
+    @Test
     void formalAppointmentOwnDayTicketRollsBackAndNeverBackfillsAnOriginalReplay() throws Exception {
         var migration=Path.of("..","sql","migrations","20261215_listing_viewing_appointment_day_store_origin.sql");
         jdbc.execute(Files.readString(migration).replace(" CHARACTER SET ascii COLLATE ascii_bin","")

@@ -2,6 +2,7 @@ package com.bkanent.customer.rpc;
 
 import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.rag.ListingViewingAppointmentRequest;
+import com.bkanent.common.rag.ListingViewingAppointmentEligibilityRequest;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagErrorCode;
@@ -53,5 +54,33 @@ public class ListingViewingAppointmentRpcServiceImpl implements ListingViewingAp
         }
         return new ListingViewingAppointmentSource(ListingViewingAppointmentRequest.VERSION, request.requestId(), hash,
                 envelope.expiresAtEpochSecond(), buyers.get(0));
+    }
+
+    @Override
+    public Eligibility confirmEligibility(ListingViewingAppointmentEligibilityRequest request,RagAuthEnvelope envelope,
+                                          AuthzResponse authorization) {
+        if (request==null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var hash=RagCanonicalHash.requestHash(request);
+        var caller=identity.verifyListingCommandCaller(request.requestId(),hash,request.authorizationEvidenceHash(),
+                ListingViewingAppointmentRequest.OPERATION,ListingViewingAppointmentRequest.CUSTOMER_OPERATION,envelope,authorization);
+        if (caller.brokerId()==null || caller.brokerId()<=0 || !com.bkanent.common.authz.AuthzOperationPolicy.allows(
+                ListingViewingAppointmentEligibilityRequest.APPOINTMENT_READ,authorization.context().allowedOperations(),
+                authorization.snapshot().permissions())) throw new RagException(RagErrorCode.FORBIDDEN);
+        final Integer matches;
+        try {
+            // 只证仍开放的本人正式咨询。已确认的是历史核验，不在此决定 Listing 现版。
+            matches=jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM customer_listing_inquiry i JOIN customer_profile p ON p.id=i.customer_id
+                    WHERE i.id=? AND i.listing_id=? AND i.deleted=0 AND i.status IN ('OPEN','FOLLOWING')
+                        AND i.validation_state='CONFIRMED' AND i.checked_at IS NOT NULL AND TRIM(i.checked_listing_version)<>''
+                        AND i.owner_user_id=? AND i.broker_id=? AND p.owner_user_id=i.owner_user_id AND p.broker_id=i.broker_id
+                        AND p.profile_type='CUSTOMER' AND p.deleted=0
+                    """,Integer.class,request.inquiryId(),request.listingId(),caller.actorUserId(),caller.brokerId());
+        } catch (org.springframework.dao.DataAccessException unavailable) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        if (!Integer.valueOf(1).equals(matches)) throw new RagException(RagErrorCode.FORBIDDEN);
+        if (Instant.now().getEpochSecond()>=envelope.expiresAtEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        return new Eligibility(ListingViewingAppointmentEligibilityRequest.VERSION,request.requestId(),hash,envelope.expiresAtEpochSecond());
     }
 }

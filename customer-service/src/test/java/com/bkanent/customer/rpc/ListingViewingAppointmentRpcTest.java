@@ -54,10 +54,10 @@ class ListingViewingAppointmentRpcTest {
         jdbc.execute("""
                 CREATE TABLE customer_listing_inquiry(id BIGINT PRIMARY KEY, customer_id BIGINT, listing_id BIGINT, deleted INT,
                      validation_state VARCHAR(32), checked_at TIMESTAMP, checked_listing_version VARCHAR(40),
-                     owner_user_id BIGINT, broker_id BIGINT)
+                     owner_user_id BIGINT, broker_id BIGINT, status VARCHAR(32))
                 """);
         jdbc.update("INSERT INTO customer_profile VALUES (9,'CUSTOMER',0,21,41)");
-        jdbc.update("INSERT INTO customer_listing_inquiry VALUES (18,9,77,0,'CONFIRMED',CURRENT_TIMESTAMP,'v4',21,41)");
+        jdbc.update("INSERT INTO customer_listing_inquiry VALUES (18,9,77,0,'CONFIRMED',CURRENT_TIMESTAMP,'v4',21,41,'OPEN')");
         var identity = new CustomerRpcIdentity(trusted, authorization);
         rpc = new ListingViewingAppointmentRpcServiceImpl(identity, jdbc);
         jdbc.execute("""
@@ -133,6 +133,32 @@ class ListingViewingAppointmentRpcTest {
         jdbc.update("UPDATE customer_temporary_buyer_owner SET owner_user_id=21,broker_id=42");
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
                 () -> temporary.confirmSource(input, signed, auth)).code());
+    }
+
+    @Test void eligibilityChecksExactOwnedOpenInquiryWithoutPlanOrBuyerData() {
+        var auth=evidence(List.of(OPS.get(0),OPS.get(1),ListingViewingAppointmentEligibilityRequest.APPOINTMENT_READ),LISTING);
+        var noRead=evidence(OPS,LISTING);
+        var lacksRead=new ListingViewingAppointmentEligibilityRequest(1,"eligibility-denied",77,18,AuthzCanonicalHash.signedResponseHash(noRead));
+        assertEquals(RagErrorCode.FORBIDDEN,assertThrows(RagException.class,
+                ()->rpc.confirmEligibility(lacksRead,envelope(lacksRead,lacksRead.requestId(),SECRET),noRead)).code());
+        var req=new ListingViewingAppointmentEligibilityRequest(1,"eligibility",77,18,AuthzCanonicalHash.signedResponseHash(auth));
+        var signed=envelope(req,req.requestId(),SECRET);
+        var reply=rpc.confirmEligibility(req,signed,auth);
+        assertEquals(signed.expiresAtEpochSecond(),reply.expiresAtEpochSecond());
+        assertEquals(RagCanonicalHash.requestHash(req),reply.requestHash());
+        var wrong=new ListingViewingAppointmentEligibilityRequest(1,"eligibility",78,18,req.authorizationEvidenceHash());
+        assertThrows(RagException.class,()->rpc.confirmEligibility(wrong,signed,auth));
+        assertEquals(RagErrorCode.FORBIDDEN,assertThrows(RagException.class,
+                ()->rpc.confirmEligibility(wrong,envelope(wrong,wrong.requestId(),SECRET),auth)).code());
+        assertThrows(RagException.class,()->rpc.confirmSource(request(auth,77,18),signed,auth));
+        jdbc.update("UPDATE customer_listing_inquiry SET status='CLOSED' WHERE id=18");
+        assertEquals(RagErrorCode.FORBIDDEN,assertThrows(RagException.class,()->rpc.confirmEligibility(req,signed,auth)).code());
+        jdbc.update("UPDATE customer_listing_inquiry SET status='FOLLOWING',validation_state='NEEDS_RECHECK' WHERE id=18");
+        assertThrows(RagException.class,()->rpc.confirmEligibility(req,signed,auth));
+        jdbc.update("UPDATE customer_listing_inquiry SET validation_state='CONFIRMED' WHERE id=18");
+        jdbc.update("UPDATE customer_profile SET owner_user_id=24 WHERE id=9");
+        assertThrows(RagException.class,()->rpc.confirmEligibility(req,signed,auth));
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_listing_inquiry",Integer.class));
     }
 
     private static ListingTemporaryAppointmentRequest temporaryRequest(AuthzResponse authorization, long listing,

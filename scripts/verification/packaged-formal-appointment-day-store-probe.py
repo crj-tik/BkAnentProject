@@ -48,7 +48,31 @@ else:
             assert current["status"]=="SCHEDULED" and current["appointmentId"]==result["appointmentId"]
             assert current["source"]=="FORMAL"
 
-    if stage in {"legacy","after","next"}:
+    if stage=="qualify":
+        for key in ("after","next"):
+            item=items[key]
+            token=a if key=="after" else b
+            path=f"/listings/{item['listing']}/viewing-appointment-source/v1?inquiryId={item['inquiry']}"
+            result=call(path,token=token)
+            assert result=={"listingId":str(item["listing"]),"listingVersion":str(item["version"]),"inquiryId":str(item["inquiry"])}
+        for own,other,owner in (("after","next",a),("next","after",b)):
+            path=f"/listings/{items[own]['listing']}/viewing-appointment-source/v1?inquiryId={items[other]['inquiry']}"
+            call(path,token=owner,expected=403)
+    elif stage=="advance-and-qualify":
+        item=items["after"]
+        old=item["version"]
+        changed=call(f"/listings/{item['listing']}",{"expectedVersion":old,"askingPriceYuan":125},a,method="PUT")
+        current=int(changed["version"])
+        assert current>old
+        path=f"/listings/{item['listing']}/viewing-appointment-source/v1?inquiryId={item['inquiry']}"
+        result=call(path,token=a)
+        assert result=={"listingId":str(item["listing"]),"listingVersion":str(current),"inquiryId":str(item["inquiry"])}
+        existing=call("/customers/70003/inquiries",token=a)
+        assert any(str(inq["id"])==str(item["inquiry"]) and int(inq["checkedListingVersion"])==old for inq in existing)
+        # 不使用旧版继续提交；旧原咨询版本与新房源资格版并存。
+        for key in ("after","legacy"):
+            items[key]["version"]=current
+    elif stage in {"legacy","after","next"}:
         check(stage,False)
     elif stage in {"replay","cold"}:
         for key in ("legacy","after","next"):

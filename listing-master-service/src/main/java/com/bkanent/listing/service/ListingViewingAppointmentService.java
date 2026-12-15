@@ -111,6 +111,45 @@ public class ListingViewingAppointmentService {
         }));
     }
 
+    public SourceVersion sourceVersion(long listingId,long inquiryId) {
+        if (listingId<=0 || inquiryId<=0) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        var first=authorizedSource(listingId);
+        // 不造预约时间、预约号或写请求；准确咨询只由当前 Customer 本人来源确认。
+        var proof=customers.verifyEligibility(listingId,inquiryId);
+        if (proof==null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        var current=authorizedSource(listingId);
+        if (!first.equals(current)) throw conflict();
+        if (Instant.now().getEpochSecond()>=proof.expiresAtEpochSecond()) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        return new SourceVersion(Long.toString(listingId),Long.toString(current.version()),Long.toString(inquiryId));
+    }
+
+    private AuthorizedSource authorizedSource(long id) {
+        authorize();
+        AuthzRequestScope.requireOperation(ListingAppointmentLifecycleService.READ);
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all")?"listing.read.all":"listing.read");
+        AuthzRequestScope.requireBrokerIdentity();
+        var rows=jdbc.query("""
+                SELECT l.version,l.status,l.owner_user_id,l.broker_id,
+                       CASE WHEN EXISTS (SELECT 1 FROM listing_signing_registration r
+                           JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=l.id
+                           WHERE r.status='APPROVED')
+                       OR EXISTS (SELECT 1 FROM listing_transfer_completion t WHERE t.listing_id=l.id)
+                       THEN 1 ELSE 0 END
+                FROM listing_info l WHERE l.id=? AND l.deleted=0
+                """,(r,n) -> new AuthorizedSource(r.getObject(1,Long.class),r.getString(2),r.getObject(3,Long.class),
+                        r.getObject(4,Long.class),r.getBoolean(5)),id);
+        if (rows.size()!=1) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var row=rows.get(0);
+        // 保持正式预约现状入口的可读范围；已签约或有办结证据不得经发现入口开放。
+        AuthzRequestScope.requireUserOrLegacyBrokerOwnership(row.owner(),row.broker(),"listing.read","listing.read.all");
+        if (!"ON_SALE".equals(row.status()) || row.blocked()) throw conflict();
+        if (row.version()==null || row.version()<0) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        return row;
+    }
+
+    public record SourceVersion(String listingId,String listingVersion,String inquiryId) { }
+    private record AuthorizedSource(Long version,String status,Long owner,Long broker,boolean blocked) { }
+
     private boolean approved(long listingId) {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM listing_signing_primary_hold h
