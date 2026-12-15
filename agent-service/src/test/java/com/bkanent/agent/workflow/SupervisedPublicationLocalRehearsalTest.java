@@ -111,6 +111,9 @@ class SupervisedPublicationLocalRehearsalTest {
             Files.write(processes.directory.resolve("native-prepare-fixture"), List.of(
                     port, Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_MYSQL_SECRET")),
                     Objects.requireNonNull(System.getenv("BK_PREPARE_ORIGIN_FIXTURE"))));
+            if ("1".equals(System.getenv("BK_TEST_LOGIN_IMAGE_UPGRADE"))) {
+                Files.createFile(processes.directory.resolve("native-login-image-upgrade"));
+            }
             if ("1".equals(System.getenv("BK_TEST_MANUAL_PUBLISH_ORIGIN"))) {
                 Files.createFile(processes.directory.resolve("native-click-wait-login"));
                 if ("1".equals(System.getenv("BK_TEST_NATIVE_LOGIN_ORIGIN"))) {
@@ -206,6 +209,11 @@ class SupervisedPublicationLocalRehearsalTest {
                 assertThat(jdbc.queryForObject("SELECT nonce FROM bk_publication_prepare_fixture", String.class))
                         .isEqualTo(fixture.get(2));
                 var rehearsal = new Rehearsal(work, jdbc);
+                if (Files.isRegularFile(work.resolve("native-login-image-upgrade"))) {
+                    rehearsal.nativeOldLoginAfterGalleryUpgrade();
+                    System.out.println("SIGNED_NATIVE_PREPARE_WAITING_ORIGINAL_OK");
+                    return;
+                }
                 var prepare = rehearsal.prepare();
                 var waiting = rehearsal.command(RUN, "native-exact-prepare", prepare);
                 assertThat(waiting.path("status").textValue()).isEqualTo("WAITING_CONFIRMATION");
@@ -483,6 +491,46 @@ class SupervisedPublicationLocalRehearsalTest {
             } finally {
                 consumer.shutdown();
             }
+        }
+
+        private void nativeOldLoginAfterGalleryUpgrade() throws Exception {
+            Files.createFile(provider.resolve("real-test-library-share"));
+            var authorPlan=commandAs(41,"native-upgrade-owner","prepare",prepare("mwd-shared-owner"));
+            var memberPlan=commandAs(42,"native-upgrade-member","prepare",prepare("mwd-shared-member"));
+            assertStatus(authorPlan,"WAITING_CONFIRMATION");
+            assertStatus(memberPlan,"WAITING_CONFIRMATION");
+            var authorClick=decision("PUBLISH",authorPlan);
+            var memberClick=decision("PUBLISH",memberPlan);
+            var authorWait=commandAs(41,"native-upgrade-owner","original-click",authorClick);
+            var memberWait=commandAs(42,"native-upgrade-member","original-click",memberClick);
+            assertStatus(authorWait,"WAITING_LOGIN");
+            assertStatus(memberWait,"WAITING_LOGIN");
+            var authorOriginal=storedCommand("native-upgrade-owner","original-click").response().deepCopy();
+            var memberOriginal=storedCommand("native-upgrade-member","original-click").response().deepCopy();
+            var before=evidence();
+            assertThat(before.path("loginChecks").intValue()).isEqualTo(2);
+            assertThat(before.path("qrRequests").intValue()).isEqualTo(2);
+            assertThat(before.path("sends").intValue()).isZero();
+            Files.createFile(provider.resolve("real-test-library-upgrade"));
+            Files.createFile(provider.resolve("channel-ready"));
+            var authorCheck=decision("CHECK_LOGIN",authorWait);
+            var memberCheck=decision("CHECK_LOGIN",memberWait);
+            var authorRejected=commandAs(41,"native-upgrade-owner","late-restore",authorCheck);
+            var memberRejected=commandAs(42,"native-upgrade-member","late-restore",memberCheck);
+            for (var result: List.of(authorRejected,memberRejected)) {
+                assertThat(result.path("failureCode").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
+            }
+            assertThat(commandAs(41,"native-upgrade-owner","late-restore",authorCheck)).isEqualTo(authorRejected);
+            assertThat(commandAs(42,"native-upgrade-member","late-restore",memberCheck)).isEqualTo(memberRejected);
+            // 历史确认重放只确认原命令存在，不复活失效的登录等待；原正式回执依旧不改。
+            assertStatus(commandAs(41,"native-upgrade-owner","original-click",authorClick),"COMMAND_RECORDED");
+            assertStatus(commandAs(42,"native-upgrade-member","original-click",memberClick),"COMMAND_RECORDED");
+            assertThat(storedCommand("native-upgrade-owner","original-click").response()).isEqualTo(authorOriginal);
+            assertThat(storedCommand("native-upgrade-member","original-click").response()).isEqualTo(memberOriginal);
+            assertThat(evidence().path("sends").intValue()).isZero();
+            assertThat(evidence().path("loginChecks")).isEqualTo(before.path("loginChecks"));
+            assertThat(evidence().path("qrRequests")).isEqualTo(before.path("qrRequests"));
+            System.out.println("NATIVE_TWO_ACTORS_OLD_WAIT_LOGIN_STOPS_BEFORE_CHANNEL_OK");
         }
 
         private void sharedImageUpgradeQueuesOnlyTheStillLicensedPlan(Path work) throws Exception {
@@ -1033,7 +1081,9 @@ class SupervisedPublicationLocalRehearsalTest {
         private JsonNode commandAs(long actor, String run, String request, ObjectNode input) throws Exception {
             String id = Long.toString(actor);
             var issuer = new LocalDraftBoundAuthorization(authority, id, SESSION, PERMISSIONS,
-                    Map.of(AuthzContract.DEPARTMENT_IDENTITY, DEPARTMENT));
+                    Files.isRegularFile(provider.getParent().resolve("native-login-image-upgrade"))
+                            ? Map.of(AuthzContract.DEPARTMENT_IDENTITY, DEPARTMENT, AuthzContract.COMPANY_IDENTITY, 11L)
+                            : Map.of(AuthzContract.DEPARTMENT_IDENTITY, DEPARTMENT));
             var action = SupervisedPublicationCoordinator.Action.valueOf(input.path("type").asText());
             String hash = AgentExecutionBindingCoordinator.publicationExecutionHash(hashes, id, DEPARTMENT, run, SESSION, request, input);
             try (var ignored = issuer.open(run, request, hash, List.of(action.operation()))) {

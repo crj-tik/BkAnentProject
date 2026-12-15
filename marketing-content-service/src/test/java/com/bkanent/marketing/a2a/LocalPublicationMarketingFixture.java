@@ -49,6 +49,22 @@ public class LocalPublicationMarketingFixture {
     private static final String SHARED_MEMBER_V3_RIGHT = "70fef8ca-db9f-453e-a478-9309da43b7c6";
     private static final String SHARED_MEMBER_V2_RIGHT = "70fef8ca-db9f-453e-a478-9309da43b7c4";
 
+    private static boolean oldLoginUpgrade(Path work) {
+        return Files.isRegularFile(work.getParent().resolve("native-login-image-upgrade"));
+    }
+
+    private static byte[] oldLoginPng(int rgb) throws java.io.IOException {
+        var image = new java.awt.image.BufferedImage(32,32,java.awt.image.BufferedImage.TYPE_INT_RGB);
+        image.setRGB(4,4,rgb);
+        var bytes = new java.io.ByteArrayOutputStream();
+        if (!javax.imageio.ImageIO.write(image,"png",bytes)) throw new IllegalStateException("缺 PNG");
+        return bytes.toByteArray();
+    }
+
+    private static String oldLoginHash() throws java.io.IOException {
+        return com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(oldLoginPng(0x221144));
+    }
+
     @Bean
     ControlledChannel fixturePublicationChannel(JdbcTemplate jdbc, ApprovedPublicationContent approved,
             @Qualifier("rehearsalRoot") Path root, @Qualifier("rehearsalWork") Path work) throws Exception {
@@ -64,12 +80,12 @@ public class LocalPublicationMarketingFixture {
                     """);
             jdbc.update("""
                     INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
-                    VALUES ('3b648e15-ceb1-4d00-a375-14454bcfc100','3b648e15-ceb1-4d00-a375-14454bcfc101',?,3,?)
-                    """, IMAGE, IMAGE_HASH);
+                    VALUES ('3b648e15-ceb1-4d00-a375-14454bcfc100','3b648e15-ceb1-4d00-a375-14454bcfc101',?,?,?)
+                    """, IMAGE, oldLoginUpgrade(work) ? 1 : 3, oldLoginUpgrade(work) ? oldLoginHash() : IMAGE_HASH);
             jdbc.update("""
                     INSERT INTO marketing_draft_image_publication(image_uuid,image_revision,image_hash,owner_user_id)
-                    VALUES (?,3,?,41)
-                    """, IMAGE, IMAGE_HASH);
+                    VALUES (?,?,?,41)
+                    """, IMAGE, oldLoginUpgrade(work) ? 1 : 3, oldLoginUpgrade(work) ? oldLoginHash() : IMAGE_HASH);
             jdbc.update("""
                     INSERT INTO marketing_department_channel
                       (account_id,department_id,external_user_id,endpoint_key,binding_version,bound_by)
@@ -90,6 +106,17 @@ public class LocalPublicationMarketingFixture {
                         UPDATE marketing_workflow_draft_task SET action_name='marketing.draft.submit-with-licensed-images',
                           initial_request_json=? WHERE task_id='draft-task-enum-wait'
                         """, "{\"payload\":{\"publicationTarget\":{\"accountId\":\"7\",\"bindingVersion\":2}}}");
+            }
+            if (oldLoginUpgrade(work)) {
+                jdbc.update("""
+                        INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,assigned_by)
+                        VALUES (7,41,'PUBLISH',2,1)
+                        """);
+                seedApprovedRevision(jdbc,SHARED_OWNER,"-shared-owner","70fef8ca-db9f-453e-a478-9309da43b7c1",
+                        1,CONTENT_HASH,1,oldLoginHash());
+                seedApprovedRevision(jdbc,SHARED_MEMBER,"-shared-member","70fef8ca-db9f-453e-a478-9309da43b7c2",
+                        1,CONTENT_HASH,1,oldLoginHash());
+                setSharedMemberOwner(jdbc,"-shared-member");
             }
             com.bkanent.marketing.handoff.NativePrepareLiveReceiptFixture.start(jdbc,work.getParent());
             com.bkanent.marketing.handoff.NativePrepareLiveReceiptFixture.startExternal(jdbc,work.getParent());
@@ -234,8 +261,75 @@ public class LocalPublicationMarketingFixture {
     }
 
     @Bean
-    Runnable rehearsalBeforeRequest(ControlledChannel port) {
-        return port::advanceFixtureRevision;
+    Runnable rehearsalBeforeRequest(ControlledChannel port, com.bkanent.marketing.draft.DraftImageLibraryService library,
+                                     @Qualifier("rehearsalWork") Path work) {
+        return () -> {
+            try {
+                if (oldLoginUpgrade(work) && Files.deleteIfExists(work.resolve("real-test-library-share"))) {
+                    // 只有签名作者可共享；这里只跑域内入口，不替代线上的身份发行服务。
+                    try (var ignored = authorScope(work,"/marketing/draft-images/library/"+IMAGE+"/share",new byte[0])) {
+                        library.setScope(java.util.UUID.fromString(IMAGE),
+                                com.bkanent.marketing.draft.DraftImageLibraryService.ShareScope.COMPANY);
+                    }
+                }
+                if (oldLoginUpgrade(work) && Files.deleteIfExists(work.resolve("real-test-library-upgrade"))) {
+                    var png = oldLoginPng(0x117733);
+                    var old = new com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef(
+                            java.util.UUID.fromString(IMAGE),1,oldLoginHash());
+                    com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef edited;
+                    try (var ignored = authorScope(work,"/marketing/draft-images/library/"+IMAGE+"/edits",png)) {
+                        edited = library.saveEdited(old,png);
+                    }
+                    try (var ignored = authorScope(work,"/marketing/draft-images/library/"+IMAGE+"/publish",
+                            edited.contentHash().getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
+                        if (edited.version()!=2 || !edited.imageUuid().equals(old.imageUuid())
+                                || !library.publish(edited).equals(edited) || !library.publish(edited).equals(edited)) {
+                            throw new IllegalStateException("正式图库未按原 UUID 只升一版");
+                        }
+                    }
+                }
+            } catch (java.io.IOException failed) {
+                throw new java.io.UncheckedIOException(failed);
+            } catch (com.bkanent.common.authz.AuthzException failed) {
+                System.err.println("受控图库签名校验失败: " + failed.code());
+                throw failed;
+            }
+            port.advanceFixtureRevision();
+        };
+    }
+
+    private static com.bkanent.common.authz.AuthzRequestScope.Scope authorScope(Path work,String path,byte[] body)
+            throws java.io.IOException {
+        var now = Instant.now();
+        long seconds = now.getEpochSecond();
+        String issuer="fixture-auth", target="marketing-content-service", token="only-fixture-library-author";
+        var crypto=new java.security.KeyPair(
+                com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(Files.readString(work.getParent().resolve("authority.pub"))),
+                com.bkanent.common.security.ServiceIdentityCrypto.loadPrivateKey(work.getParent().resolve("authority.pem")));
+        var rights=java.util.List.of("marketing.draft.write.own");
+        var identities=java.util.Map.of(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY,11L,
+                com.bkanent.common.authz.AuthzContract.DEPARTMENT_IDENTITY,17L);
+        var bytes=new byte[32];
+        new java.security.SecureRandom().nextBytes(bytes);
+        String nonce=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+        String digest=com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(body);
+        var binding=new com.bkanent.common.authz.RequestBinding("gateway",target,"POST",path,path,
+                com.bkanent.common.authz.AuthzWireCodec.parseQuery(null),java.util.UUID.randomUUID().toString(),
+                null,null,digest,digest,nonce,seconds,seconds+25);
+        var sign=com.bkanent.common.authz.AuthzContract.ALGORITHM;
+        var snapshot=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationSnapshot(
+                "41",1,1,false,rights,null,identities,sign,issuer,null),crypto.getPrivate());
+        String snapshotHash=com.bkanent.common.authz.AuthzCanonicalHash.snapshotHash(snapshot);
+        var context=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationContext(
+                "41",1,0,snapshotHash,rights,target,binding.requestId(),null,null,digest,
+                com.bkanent.common.authz.AuthzCanonicalHash.resolveRequestHash(token,binding),nonce,
+                seconds,seconds+25,seconds+30,identities,sign,issuer,null),crypto.getPrivate());
+        var freshness=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthzFreshness(
+                "41",1,0,com.bkanent.common.authz.AuthorizationStatus.ACTIVE,snapshotHash,seconds,seconds+25,nonce,
+                sign,issuer,null),crypto.getPrivate());
+        return com.bkanent.common.authz.AuthzRequestScope.verifyAndOpen(
+                new com.bkanent.common.authz.AuthzResponse(snapshot,context,freshness),binding,token,target,"POST",path,null,
+                body,java.util.Map.of(issuer,crypto.getPublic()),now);
     }
 
     @Bean
@@ -382,7 +476,8 @@ public class LocalPublicationMarketingFixture {
 
         @Override public LoginReference loginReference(Channel channel, long actor, long expiresMs) {
             requireFixtureAccount(channel);
-            if (actor != channel.accountId() + 35) throw new AssertionError("Unexpected QR viewer");
+            if (actor != channel.accountId() + 35 && !(oldLoginUpgrade(work) && channel.accountId()==7L && actor==41L))
+                throw new AssertionError("Unexpected QR viewer");
             qrRequests.incrementAndGet();
             return new LoginReference("offline-opaque-qr", Math.min(expiresMs, Instant.now().plusSeconds(120).toEpochMilli()));
         }

@@ -469,3 +469,9 @@ MySQL 复跑：在专用回环网中用 `BK_SITE_SIGNED_LOSS_ONLY=1 bash scripts
 前端实际客户端经 Vite 和 Gateway 以原审批和请求键仅确认一次，返回 `ENQUEUED` 并重新读取得到同一回执；Broker 独立读回恰一条消息，消息键与回执、冻结计划相符。判据：`REGISTRATION_LOCAL_ONE_WRITE_READBACK_OK`、`FRONTEND_ONSALE_EXPLICIT_QUEUE_CONFIRM_OK` 和 `PACKAGED_ONSALE_MQ_ONLY_ONE_MATCHED_MESSAGE_OK`。
 
 在专用回环网用 `BK_ONSALE_MQ_PROBE=1 BK_ONSALE_FRONTEND_DIR=<已安装依赖的前端目录> bash scripts/verification/run-packaged-listing-source-rehearsal.sh --actual-sale-mq-mysql-full`，并按发布演习提供隔离 MySQL、Redis 和 RocketMQ。未做浏览器页面点验、目标部署或外部发布，本条不改变 OpenSpec 或首版 API 验收口径。
+
+#### 3.9：已确认但未发送的旧登录等待，图库升版后不得恢复
+
+`bash scripts/verification/run-old-login-image-upgrade-mysql.sh` 使用隔离 MySQL、真实 Agent→Marketing 签名 HTTPS、同组织两个独立申请人与各自冻结审批。受控本地登录端口只让两份旧计划先等待登录，不会连接真实渠道。合成图 v1 保留真实 PNG 摘要，由作者在经验签的本域事务中共享、另存同 UUID v2 并实际调用图库发布；旧两份独立稿依旧保留 v1 和原房源事实。
+
+升版后原 `CHECK_LOGIN` 均须在登录探查、取二维码引用和创建投递尝试之前返回 `PLAN_VERSION_CONFLICT`。旧 `PUBLISH` 原键的等待回执仍原样留账；旧按钮重放仅返回 `COMMAND_RECORDED` 不复活登录等待，恢复拒绝重放仍返回原拒绝；冷启 MySQL 后从真实双域账本核对两组原键、稿版、计划、图库历史及零尝试。不创建新审核/新确认，不接 Broker、真实扫码或外发，不代表全量自动跟版或正式环境验收。
