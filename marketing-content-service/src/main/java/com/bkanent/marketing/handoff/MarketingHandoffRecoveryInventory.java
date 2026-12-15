@@ -7,7 +7,9 @@ import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.RequestPr
 import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ResponseProof;
 import com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Scope;
 import com.bkanent.common.a2a.workflow.MarketingSaveLineage;
+import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzDeadlines;
+import com.bkanent.common.authz.HandoffFinalizeCaseEvidence;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
@@ -138,6 +140,59 @@ final class MarketingHandoffRecoveryInventory {
         requireDepartmentCaseCurrent(outgoing,ref,department);
         return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestCustomerMarketingCurrent(permit,challenge,clock.instant(),marketingKeyId,issuer);
     }
+
+    /** 同案双域只读校验；不写正式办结、不声称四/五项或任何业务全集。 */
+    PartialBusinessEvidence inspectBusinessEvidence(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,
+            HandoffFinalizeCaseEvidence.ReadPermit listingPermit,HandoffFinalizeCaseEvidence.ListingProof listing,
+            HandoffFinalizeCaseEvidence.ReadPermit customerPermit,HandoffFinalizeCaseEvidence.CustomerInquiryProof customer,
+            BusinessTrust trust,BusinessGrantCheck live) {
+        if (trust==null || live==null || !trust.distinctFrom(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var before=clock.instant();
+        HandoffFinalizeCaseEvidence.verifyReadPermit(department,listingPermit,trust.authId(),trust.auth(),before);
+        var store=HandoffFinalizeCaseEvidence.verifyListing(department,listing,trust.listingId(),trust.listing());
+        var customerDigest=HandoffFinalizeCaseEvidence.verifyCustomerInquiryProof(department,customerPermit,customer,
+                trust.authId(),trust.auth(),trust.customerId(),trust.customer(),before);
+        if (!listingPermit.store().matches(store) || !customerPermit.store().equals(listingPermit.store())
+                || !listingPermit.grantId().equals(customerPermit.grantId())
+                || listingPermit.grantVersion()!=customerPermit.grantVersion()
+                || listingPermit.permissionRevision()!=customerPermit.permissionRevision()
+                || listingPermit.nonce().equals(customerPermit.nonce())) throw conflict();
+        // 两种不同许可分别以新的挑战复核授权；任何一个被撤、过期或重新指派都不留部分成功。
+        var a=UUID.randomUUID();
+        var b=UUID.randomUUID();
+        var lm=recheckDepartedListingRead(outgoing,ref,department,listingPermit,a,trust.authId(),trust.auth());
+        var cm=recheckDepartedCustomerRead(outgoing,ref,department,customerPermit,b,trust.authId(),trust.auth());
+        final BusinessLive reply;
+        try { reply=live.confirm(a,lm,b,cm); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        if (reply==null) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var after=clock.instant();
+        HandoffFinalizeCaseEvidence.verifyLiveAuth(listingPermit,a,reply.listing(),after,trust.authId(),trust.auth());
+        HandoffFinalizeCaseEvidence.verifyCustomerLiveAuth(customerPermit,b,reply.customer(),after,trust.authId(),trust.auth());
+        var digest=AuthzCanonicalHash.bodyHash((department.scope().nonce()+"\n"+department.scope().cutDigest()+"\n"
+                +store.threeKindsDigest()+"\n"+customerDigest).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        return new PartialBusinessEvidence("PARTIAL_LISTING_THREE_AND_CUSTOMER_INQUIRY",digest);
+    }
+
+    private static AuthzException unavailable() { return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
+
+    record BusinessTrust(String authId,PublicKey auth,String listingId,PublicKey listing,String customerId,PublicKey customer) {
+        boolean distinctFrom(PublicKey marketing) {
+            return authId!=null && listingId!=null && customerId!=null && auth!=null && listing!=null && customer!=null
+                    && !auth.equals(listing) && !auth.equals(customer) && !listing.equals(customer)
+                    && !auth.equals(marketing) && !listing.equals(marketing) && !customer.equals(marketing);
+        }
+    }
+    @FunctionalInterface interface BusinessGrantCheck {
+        BusinessLive confirm(UUID listingChallenge,HandoffFinalizeCaseEvidence.LiveCheck marketingForListing,
+                             UUID customerChallenge,HandoffFinalizeCaseEvidence.LiveCheck marketingForCustomer);
+    }
+    record BusinessLive(HandoffFinalizeCaseEvidence.LiveCheck listing,HandoffFinalizeCaseEvidence.LiveCheck customer) { }
+    record PartialBusinessEvidence(String coverage,String digest) { }
 
     private Scoped finalizeScope(long outgoing, Ref ref) {
         if (!"marketing-content-service".equals(AuthzRequestScope.requireCurrent().context().audience())

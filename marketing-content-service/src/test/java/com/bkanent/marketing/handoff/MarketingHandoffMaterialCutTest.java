@@ -2734,6 +2734,67 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    void partialBusinessEvidenceNeedsTheSameExactArchiveTwoDomainGrantsAndNewLiveChallenges() throws Exception {
+        var clock=Clock.systemUTC();
+        var now=clock.instant();
+        var ledger=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        ledger.recordCanonical(ASSIGNMENT,0,new MarketingHandoffEvidenceLedger.Subject(100,1,6,406),3,
+                "case-partial-assign",now.minusSeconds(5),now.plusSeconds(90));
+        ledger.recordCanonical(DUTY,0,new MarketingHandoffEvidenceLedger.Subject(100,0,6,406),3,
+                "case-partial-duty",now.minusSeconds(5),now.plusSeconds(90));
+        var journal=new MarketingHandoffJointArchive(jdbc,clock);
+        MarketingHandoffJointArchive.Ref ref;
+        try (var signed=signed(3,100,MarketingHandoffStation.ASSIGN,105L)) { ref=journal.capture(1).ref(); }
+        var k=java.security.KeyPairGenerator.getInstance("Ed25519");
+        var market=k.generateKeyPair();
+        var auth=k.generateKeyPair();
+        var listing=k.generateKeyPair();
+        var customer=k.generateKeyPair();
+        var e=new MarketingHandoffRecoveryInventory(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),clock,
+                "m",market.getPublic(),market.getPrivate(),"unused",k.generateKeyPair().getPublic());
+        var trust=new MarketingHandoffRecoveryInventory.BusinessTrust("a",auth.getPublic(),"l",listing.getPublic(),"c",customer.getPublic());
+        try (var signed=signed(2,100,com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,105L)) {
+            var dept=e.issueDepartmentCase(1,ref);
+            long at=clock.instant().getEpochSecond();
+            var frozen=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.FrozenStore(101,501,7,14,"2026-12-15");
+            var observed=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.Store(101,501,7,14,"2026-12-15","1".repeat(64));
+            var id=java.util.UUID.randomUUID();
+            var a=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueReadPermit(dept,frozen,id,1,6,at,at+5,"a",auth.getPrivate());
+            var b=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerReadPermit(dept,frozen,id,1,6,at,at+5,"a",auth.getPrivate());
+            var l=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListing(dept,observed,"l",listing.getPrivate());
+            var c=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerInquiryProof(b,"2".repeat(64),"c",customer.getPrivate());
+            java.util.concurrent.atomic.AtomicInteger calls=new java.util.concurrent.atomic.AtomicInteger();
+            MarketingHandoffRecoveryInventory.BusinessGrantCheck live=(la,lm,ca,cm)->{
+                calls.incrementAndGet();
+                assertThat(la).isNotEqualTo(ca);
+                var tick=clock.instant();
+                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyLiveMarketing(a,la,lm,tick,"m",market.getPublic());
+                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyCustomerLiveMarketing(b,ca,cm,tick,"m",market.getPublic());
+                return new MarketingHandoffRecoveryInventory.BusinessLive(
+                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestAuthCurrent(a,la,tick,"a",auth.getPrivate()),
+                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestCustomerAuthCurrent(b,ca,tick,"a",auth.getPrivate()));
+            };
+            var verified=e.inspectBusinessEvidence(1,ref,dept,a,l,b,c,trust,live);
+            assertThat(verified.coverage()).isEqualTo("PARTIAL_LISTING_THREE_AND_CUSTOMER_INQUIRY");
+            assertThat(verified.digest()).matches("[a-f0-9]{64}");
+            var another=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerReadPermit(dept,frozen,java.util.UUID.randomUUID(),
+                    1,6,at,at+5,"a",auth.getPrivate());
+            var wrongGrant=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerInquiryProof(another,"2".repeat(64),"c",customer.getPrivate());
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->e.inspectBusinessEvidence(1,ref,dept,a,l,another,wrongGrant,trust,live));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->e.inspectBusinessEvidence(1,ref,e.issueDepartmentCase(1,ref),a,l,b,c,trust,live));
+            assertThat(calls).hasValue(1);
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,()->e.inspectBusinessEvidence(1,ref,dept,a,l,b,c,trust,
+                    (x,m,y,n)->null));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->e.inspectBusinessEvidence(1,ref,dept,a,l,b,c,trust,(x,m,y,n)->{
+                var proofs=live.confirm(x,m,y,n);
+                ledger.recordCanonical(ASSIGNMENT,dept.scope().assignmentVersion(),new MarketingHandoffEvidenceLedger.Subject(100,1,6,406),3,
+                        "case-partial-reallocated",now.minusSeconds(2),now.plusSeconds(100));
+                return proofs;
+            }));
+        }
+    }
+
+    @Test
     void isolatedMarketingIssuesActualDepartmentCutForFinalizeScope() throws Exception {
         String directory=System.getenv("BK_HANDOFF_REAL_CASE_BRIDGE");
         org.junit.jupiter.api.Assumptions.assumeTrue(directory!=null);
