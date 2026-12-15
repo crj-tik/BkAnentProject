@@ -144,6 +144,67 @@ final class SupervisedDraftStore {
 
     record PendingOrigin(String run, String request) { }
 
+    LiveReviewSlice liveReviewInventory(String actor,long company,long department,long at,long deadline,int limit) {
+        // 先界定原经办全部运行态，不能先按原组织或只看可证行再将缺失历史误算为空。
+        var all=jdbc.query("""
+                SELECT run_id,active_request_id,approval_id,approval_expires_ms,lease_token,lease_until_ms,state_json
+                FROM agent_supervised_draft_workflow WHERE actor_id=? ORDER BY run_id LIMIT ?
+                """,(rs,n)->new ReviewRun(rs.getString(1),rs.getString(2),rs.getString(3),rs.getObject(4,Long.class),
+                rs.getString(5),rs.getLong(6),rs.getString(7)),actor,limit+1);
+        if (all.size()>limit) return LiveReviewSlice.unproven();
+        var items=new java.util.ArrayList<ReviewOpenItem>();
+        int remaining=limit;
+        for (var workflow:all) {
+            if (workflow.lease()!=null && workflow.leaseUntil()>at) return LiveReviewSlice.unproven();
+            final State state;
+            try { state=decode(workflow.state(),State.class); }
+            catch (RuntimeException malformed) { return LiveReviewSlice.unproven(); }
+            if (state==null || state.status()==null) return LiveReviewSlice.unproven();
+            boolean waiting="WAITING_HUMAN".equals(state.status());
+            if (!waiting && workflow.approval()==null) continue;
+            if (!waiting || workflow.approval()==null || workflow.expires()==null
+                    || !workflow.approval().equals(state.approval())) return LiveReviewSlice.unproven();
+            // 到期任务不是仍待审，但未确认的在途决定仍属于其它未证恢复域。
+            if (workflow.expires()<=at) continue;
+            if (workflow.active()!=null || workflow.expires()<deadline) return LiveReviewSlice.unproven();
+            var submitted=jdbc.query("""
+                    SELECT c.request_id,c.result_json,o.actor_id,o.company_id,o.department_id
+                    FROM agent_supervised_draft_command c
+                    LEFT JOIN agent_supervised_draft_command_origin o ON o.run_id=c.run_id AND o.request_id=c.request_id
+                    WHERE c.run_id=? AND c.required_operation IN ('marketing.draft.submit','marketing.draft.submit-with-images',
+                        'marketing.draft.submit-with-licensed-images') ORDER BY c.request_id LIMIT ?
+                    """,(rs,n)->new ReviewSubmit(rs.getString(1),rs.getString(2),rs.getString(3),rs.getLong(4),rs.getLong(5)),
+                    workflow.run(),remaining+1);
+            if (submitted.size()>remaining) return LiveReviewSlice.unproven();
+            remaining-=submitted.size();
+            ReviewSubmit matched=null;
+            for (var candidate:submitted) {
+                if (candidate.result()==null) continue;
+                final JsonNode result;
+                try { result=decode(candidate.result(),JsonNode.class); }
+                catch (RuntimeException malformed) { return LiveReviewSlice.unproven(); }
+                if (result==null || !workflow.approval().equals(result.path("approvalId").asText())) continue;
+                if (matched!=null || !actor.equals(candidate.actor()) || candidate.company()<=0 || candidate.department()<=0
+                        || !"WAITING_HUMAN".equals(result.path("status").asText())) return LiveReviewSlice.unproven();
+                matched=candidate;
+            }
+            if (matched==null) return LiveReviewSlice.unproven();
+            // 已确定归属另一原部门时仍核对稿版和结果，仅不输出该项。
+            var exact=readHandoffApproval(actor,matched.company(),matched.department(),workflow.run(),matched.request(),
+                    workflow.approval(),at);
+            if (exact.isEmpty()) return LiveReviewSlice.unproven();
+            if (matched.company()==company && matched.department()==department) items.add(new ReviewOpenItem(matched.request(),exact.get()));
+        }
+        return new LiveReviewSlice(true,List.copyOf(items));
+    }
+
+    record LiveReviewSlice(boolean complete,List<ReviewOpenItem> items) {
+        static LiveReviewSlice unproven() { return new LiveReviewSlice(false,List.of()); }
+    }
+    record ReviewOpenItem(String request,HandoffApproval approval) { }
+    private record ReviewRun(String run,String active,String approval,Long expires,String lease,long leaseUntil,String state) { }
+    private record ReviewSubmit(String request,String result,String actor,long company,long department) { }
+
     // 必须在同一只读串行快照中先枚举原经办全部现行任务，再核对证据；不能先按签名组织过滤。
     boolean hasUnverifiedHandoffWorkflow(String actor, long company, long department, long now, int limit) {
         var candidates = jdbc.query("""

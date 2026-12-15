@@ -955,6 +955,50 @@ final class MarketingHandoffRecoveryInventory {
         return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(result));
     }
 
+    MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedEnumeratedBusinessSources(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
+            ListingEnumerationBoardInput listing,CustomerEnumerationBoardInput customer,AgentBoardSource agent,
+            AgentLiveReviewSource reviewSource) {
+        if (reviewSource==null) return inspectUnifiedEnumeratedBusinessSources(outgoing,ref,department,authId,auth,listing,customer,agent);
+        if (listing!=null && sourceKey.equals(listing.key()) || customer!=null && sourceKey.equals(customer.key())
+                || sourceKey.equals(marketingKey) || sourceKey.equals(auth)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var before=inspectReadableCaseSources(outgoing,ref,department);
+        var scoped=finalizeScope(outgoing,ref);
+        var ingress=AuthzRequestScope.requireCurrent();
+        long now=clock.instant().getEpochSecond();
+        long until=Math.min(Math.min(now+MarketingRecoveryInventoryProof.MAX_SECONDS,scoped.until()),
+                AuthzDeadlines.effectiveDeadline(ingress.context(),ingress.snapshot(),ingress.freshness()));
+        if (until<=now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        AuthzRequestScope.requireOperation(READ_RECOVERY_SCOPE);
+        var request=MarketingRecoveryInventoryProof.reviewInventoryRequest(new MarketingRecoveryInventoryProof.Request(
+                scoped.scope(),UUID.randomUUID(),now,until),marketingKeyId,issuer);
+        final MarketingRecoveryInventoryProof.ReviewInventoryProof signed;
+        try { signed=reviewSource.read(request); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var composite=inspectUnifiedEnumeratedBusinessSources(outgoing,ref,department,authId,auth,listing,customer,agent);
+        if (!scoped.equals(finalizeScope(outgoing,ref)) || !before.equals(inspectReadableCaseSources(outgoing,ref,department))) throw conflict();
+        var checked=MarketingRecoveryInventoryProof.verifyReviewInventoryResponse(request,signed,sourceKeyId,sourceKey,clock.instant());
+        var state=switch(checked.coverage()) {
+            case UNPROVEN -> MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN;
+            case PROVEN_EMPTY -> MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY;
+            case EXACT_ITEMS -> MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS;
+        };
+        var items=checked.items().stream().map(row->new MarketingHandoffReceiptAudit.SourceItem(
+                row.opaqueRef(),row.versionDigest(),false)).toList();
+        var result=new ArrayList<>(composite.sources());
+        // 只替换可证明的待审动作类别，保留 SAVE/退回/续办/发布等其它恢复不全；不把同稿多个业务动作强制去重。
+        result.removeIf(row->"AGENT_ORIGINAL_PENDING_REVIEW".equals(row.source()));
+        result.add(new MarketingHandoffReceiptAudit.SourceItems("AGENT_ORIGINAL_PENDING_REVIEW",state,items,
+                items.stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList()));
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(result));
+    }
+
+    @FunctionalInterface interface AgentLiveReviewSource {
+        MarketingRecoveryInventoryProof.ReviewInventoryProof read(RequestProof request);
+    }
+
     record CustomerEnumerationBoardInput(HandoffFinalizeCaseEvidence.ReadPermit permit,String keyId,PublicKey key,
             CustomerEnumerationReader read) { }
 

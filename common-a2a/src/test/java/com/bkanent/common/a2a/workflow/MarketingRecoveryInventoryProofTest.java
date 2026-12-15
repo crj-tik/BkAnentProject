@@ -13,6 +13,37 @@ import org.junit.jupiter.api.Test;
 
 class MarketingRecoveryInventoryProofTest {
     @Test
+    void liveReviewProofIsPurposeNonceVersionAndFreshnessBound() throws Exception {
+        var now=Instant.parse("2026-12-15T10:30:00Z");
+        var keys=KeyPairGenerator.getInstance("Ed25519");
+        var market=keys.generateKeyPair();
+        var agent=keys.generateKeyPair();
+        var scope=new MarketingRecoveryInventoryProof.Scope(11,8,41,42,97,new UUID(11,41),1,2,3,"a".repeat(64));
+        var r=new MarketingRecoveryInventoryProof.Request(scope,UUID.randomUUID(),now.getEpochSecond(),now.plusSeconds(5).getEpochSecond());
+        var req=MarketingRecoveryInventoryProof.reviewInventoryRequest(r,"m",market.getPrivate());
+        assertEquals(r,MarketingRecoveryInventoryProof.verifyReviewInventoryRequest(req,"m",market.getPublic(),now));
+        assertThrows(AuthzException.class,()->MarketingRecoveryInventoryProof.verifyBlockerRequest(req,"m",market.getPublic(),now));
+        assertThrows(AuthzException.class,()->MarketingRecoveryInventoryProof.verifyRequest(req,"m",market.getPublic(),now));
+        var row=MarketingRecoveryInventoryProof.reviewItem(scope,"private-run","private-command","private-approval","mwd-hidden",3,"b".repeat(64),agent.getPrivate());
+        var drift=MarketingRecoveryInventoryProof.reviewItem(scope,"private-run","private-command","private-approval","mwd-hidden",4,"b".repeat(64),agent.getPrivate());
+        assertEquals(row.opaqueRef(),drift.opaqueRef());
+        org.junit.jupiter.api.Assertions.assertNotEquals(row.versionDigest(),drift.versionDigest());
+        var exact=MarketingRecoveryInventoryProof.reviewInventoryResponse(req,MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS,
+                List.of(row),now,"a",agent.getPrivate());
+        assertEquals(List.of(row),MarketingRecoveryInventoryProof.verifyReviewInventoryResponse(req,exact,"a",agent.getPublic(),now).items());
+        var another=MarketingRecoveryInventoryProof.reviewInventoryRequest(new MarketingRecoveryInventoryProof.Request(scope,
+                UUID.randomUUID(),r.issuedAt(),r.expiresAt()),"m",market.getPrivate());
+        assertThrows(AuthzException.class,()->MarketingRecoveryInventoryProof.verifyReviewInventoryResponse(another,exact,"a",agent.getPublic(),now));
+        assertEquals(AuthzErrorCode.EXPIRED,assertThrows(AuthzException.class,()->
+                MarketingRecoveryInventoryProof.verifyReviewInventoryResponse(req,exact,"a",agent.getPublic(),now.plusSeconds(5))).code());
+        var forged=new MarketingRecoveryInventoryProof.ReviewInventoryProof(exact.requestHash(),exact.observedAt(),
+                MarketingRecoveryInventoryProof.ReviewCoverage.PROVEN_EMPTY,List.of(),exact.keyId(),exact.signature());
+        assertThrows(AuthzException.class,()->MarketingRecoveryInventoryProof.verifyReviewInventoryResponse(req,forged,"a",agent.getPublic(),now));
+        assertThrows(AuthzException.class,()->MarketingRecoveryInventoryProof.reviewInventoryResponse(req,
+                MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS,List.of(row,row),now,"a",agent.getPrivate()));
+    }
+
+    @Test
     void signedInventoryIsBoundToOriginalDepartmentVersionAndNonce() throws Exception {
         var now = Instant.parse("2026-12-12T10:30:00Z");
         var generator = KeyPairGenerator.getInstance("Ed25519");

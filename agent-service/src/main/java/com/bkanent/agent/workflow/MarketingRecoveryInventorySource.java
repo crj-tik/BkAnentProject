@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Objects;
 import org.springframework.dao.DataAccessException;
@@ -55,6 +56,29 @@ final class MarketingRecoveryInventorySource {
                         scope.company(), scope.department(), at.toEpochMilli(), MarketingRecoveryInventoryProof.LIMIT);
                 MarketingRecoveryInventoryProof.verifyBlockerRequest(proof, marketingKeyId, marketingKey, clock.instant());
                 return MarketingRecoveryInventoryProof.blockerResponse(proof, blocked, at, sourceKeyId, sourceKey);
+            }));
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    MarketingRecoveryInventoryProof.ReviewInventoryProof observeLiveReviewInventory(RequestProof proof) {
+        var original=MarketingRecoveryInventoryProof.verifyReviewInventoryRequest(proof,marketingKeyId,marketingKey,clock.instant());
+        var scope=original.scope();
+        try {
+            return Objects.requireNonNull(reads.execute(tx->{
+                var at=clock.instant();
+                var sample=store.liveReviewInventory(Long.toString(scope.outgoing()),scope.company(),scope.department(),
+                        at.toEpochMilli(),Instant.ofEpochSecond(original.expiresAt()).toEpochMilli(),MarketingRecoveryInventoryProof.LIMIT);
+                var rows=sample.items().stream().map(item->{
+                    var review=item.approval();
+                    return MarketingRecoveryInventoryProof.reviewItem(scope,review.runId(),item.request(),review.approvalId(),
+                            review.contentId(),review.revision(),review.contentHash(),sourceKey);
+                }).sorted(java.util.Comparator.comparing(MarketingRecoveryInventoryProof.ReviewItem::opaqueRef)).toList();
+                MarketingRecoveryInventoryProof.verifyReviewInventoryRequest(proof,marketingKeyId,marketingKey,clock.instant());
+                var coverage=!sample.complete()?MarketingRecoveryInventoryProof.ReviewCoverage.UNPROVEN
+                        :rows.isEmpty()?MarketingRecoveryInventoryProof.ReviewCoverage.PROVEN_EMPTY:MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS;
+                return MarketingRecoveryInventoryProof.reviewInventoryResponse(proof,coverage,rows,at,sourceKeyId,sourceKey);
             }));
         } catch (DataAccessException | TransactionException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);

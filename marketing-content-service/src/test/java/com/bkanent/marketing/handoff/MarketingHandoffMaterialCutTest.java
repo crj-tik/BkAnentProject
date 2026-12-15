@@ -2228,6 +2228,53 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    void nativeAgentWaitingInventoryPreservesUnprovenAndLocalPrivateImages() throws Exception {
+        String directory=System.getenv("BK_AGENT_WAITING_ENUM_BRIDGE");
+        org.junit.jupiter.api.Assumptions.assumeTrue(directory!=null && nativeDb);
+        var bridge=java.nio.file.Path.of(directory);
+        var clock=Clock.systemUTC();
+        var now=clock.instant();
+        var ledger=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        ledger.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"agent-wait-assign",now.minusSeconds(5),now.plusSeconds(180));
+        ledger.recordCanonical(DUTY,0,ON_DUTY,ADMIN,"agent-wait-duty",now.minusSeconds(5),now.plusSeconds(180));
+        original(UNUSED_ORIGINAL,OWNER);
+        var archive=new MarketingHandoffJointArchive(jdbc,clock);
+        MarketingHandoffJointArchive.Ref exact;
+        try (var actor=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { exact=archive.capture(OWNER).ref(); }
+        var keys=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var crypto=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(readFinalize(bridge.resolve("wait-agent-pub"),1400));
+        writeFinalize(bridge.resolve("wait-marketing-pub"),com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(keys.getPublic()));
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        var inventory=new MarketingHandoffRecoveryInventory(jdbc,json,clock,"wait-marketing",keys.getPublic(),keys.getPrivate(),"wait-agent",crypto);
+        for (var stage:List.of("exact","legacy","lease","version","empty")) {
+            try (var reviewer=signed(97,COMPANY,List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,
+                    com.bkanent.common.authz.MarketingHandoffOperations.READ_RECOVERY_SCOPE),8L,new byte[0],"/internal-synthetic/agent-inventory",ignored->{})) {
+                var domain=inventory.issueDepartmentCase(OWNER,exact);
+                var board=inventory.inspectUnifiedEnumeratedBusinessSources(OWNER,exact,domain,null,null,null,null,null,request->{
+                    try {
+                        writeFinalize(bridge.resolve("review-"+stage+".request"),json.writeValueAsString(request));
+                        return json.readValue(readFinalize(bridge.resolve("review-"+stage+".response"),30),
+                                com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.ReviewInventoryProof.class);
+                    } catch (Exception invalid) { throw new IllegalStateException(invalid); }
+                });
+                var row=materialSource(board,"AGENT_ORIGINAL_PENDING_REVIEW");
+                assertThat(row.coverage()).isEqualTo(switch(stage){
+                    case "exact" -> MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS;
+                    case "empty" -> MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY;
+                    default -> MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN;
+                });
+                if (stage.equals("exact")) assertThat(row.missingRefs()).containsExactly(row.items().get(0).opaqueRef());
+                else assertThat(row.items()).isEmpty();
+                assertThat(materialSource(board,"AGENT_RECOVERY").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+                assertThat(materialSource(board,"PRIVATE_ORIGINAL").missingRefs()).hasSize(1);
+                assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            }
+        }
+        assertThat(count("marketing_handoff_work_receipt")).isZero();
+        System.out.println("HANDOFF_AGENT_LIVE_REVIEW_REAL_BOARD_PARTIAL_OK");
+    }
+
+    @Test
     void listingFiveDistinguishesSignedEmptyFromMissingAndRejectsDrift() throws Exception {
         var captureClock=Clock.systemUTC();
         var now=captureClock.instant();

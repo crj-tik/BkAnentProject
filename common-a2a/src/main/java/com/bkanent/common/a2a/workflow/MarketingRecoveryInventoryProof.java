@@ -20,6 +20,87 @@ public final class MarketingRecoveryInventoryProof {
     private static final String REQUEST = "bkanent:marketing-to-agent:handoff-recovery:v1";
     private static final String RESPONSE = "bkanent:agent-to-marketing:handoff-recovery:v1";
 
+    private static final String REVIEW_REQUEST = "bkanent:marketing-to-agent:handoff-live-review-inventory:v1";
+    private static final String REVIEW_RESPONSE = "bkanent:agent-to-marketing:handoff-live-review-inventory:v1";
+    private static final String REVIEW_OPAQUE = "bkanent:agent:handoff-live-review-item:v1";
+    private static final String REVIEW_VERSION = "bkanent:agent:handoff-live-review-version:v1";
+
+    public enum ReviewCoverage { UNPROVEN, PROVEN_EMPTY, EXACT_ITEMS }
+
+    public record ReviewItem(String opaqueRef,String versionDigest) {
+        public ReviewItem {
+            check(opaqueRef!=null && opaqueRef.matches("[a-f0-9]{64}")
+                    && versionDigest!=null && versionDigest.matches("[a-f0-9]{64}"));
+        }
+    }
+
+    public record ReviewInventoryProof(String requestHash,long observedAt,ReviewCoverage coverage,
+            List<ReviewItem> items,String keyId,String signature) {
+        public ReviewInventoryProof { items=List.copyOf(items); }
+    }
+
+    public static RequestProof reviewInventoryRequest(Request request,String keyId,PrivateKey key) {
+        return new RequestProof(request,keyId,sign(REVIEW_REQUEST,requestBytes(request,keyId),key));
+    }
+
+    public static Request verifyReviewInventoryRequest(RequestProof proof,String keyId,PublicKey key,Instant now) {
+        check(proof!=null && Objects.equals(keyId,proof.keyId()));
+        verify(REVIEW_REQUEST,requestBytes(proof.request(),proof.keyId()),proof.signature(),key);
+        live(proof.request(),now);
+        return proof.request();
+    }
+
+    public static ReviewItem reviewItem(Scope scope,String run,String originalSubmit,String approval,
+            String ownedDraft,long revision,String hash,PrivateKey key) {
+        // 私有标识只参与源端不可逆签名，不进入跨服证明或操作日志。
+        String root=frame(scope.assignment().toString(),Long.toString(scope.company()),Long.toString(scope.department()),
+                Long.toString(scope.outgoing()),run,originalSubmit,approval);
+        return new ReviewItem(AuthzCanonicalHash.bodyHash(ascii(sign(REVIEW_OPAQUE,root.getBytes(StandardCharsets.UTF_8),key))),
+                AuthzCanonicalHash.bodyHash(ascii(sign(REVIEW_VERSION,
+                        frame(root,ownedDraft,Long.toString(revision),hash).getBytes(StandardCharsets.UTF_8),key))));
+    }
+
+    private static String frame(String... strings) {
+        var wire=new StringBuilder();
+        for (String field:strings) {
+            check(field!=null && !field.isBlank());
+            wire.append(field.length()).append(':').append(field);
+        }
+        return wire.toString();
+    }
+
+    public static ReviewInventoryProof reviewInventoryResponse(RequestProof request,ReviewCoverage coverage,
+            List<ReviewItem> items,Instant observed,String keyId,PrivateKey key) {
+        live(request.request(),observed);
+        var unsigned=new ReviewInventoryProof(requestHash(request),observed.getEpochSecond(),coverage,items,keyId,null);
+        return new ReviewInventoryProof(unsigned.requestHash(),unsigned.observedAt(),coverage,items,keyId,
+                sign(REVIEW_RESPONSE,reviewInventoryBytes(unsigned),key));
+    }
+
+    public static ReviewInventoryProof verifyReviewInventoryResponse(RequestProof original,ReviewInventoryProof reply,String keyId,
+            PublicKey key,Instant now) {
+        check(reply!=null && Objects.equals(keyId,reply.keyId()));
+        live(original.request(),now);
+        verify(REVIEW_RESPONSE,reviewInventoryBytes(reply),reply.signature(),key);
+        check(requestHash(original).equals(reply.requestHash()) && reply.observedAt()>=original.request().issuedAt()
+                && reply.observedAt()<=now.getEpochSecond() && reply.observedAt()<original.request().expiresAt());
+        return reply;
+    }
+
+    private static byte[] reviewInventoryBytes(ReviewInventoryProof proof) {
+        check(proof.coverage()!=null && proof.items().size()<=LIMIT
+                && (proof.coverage()==ReviewCoverage.EXACT_ITEMS)==!proof.items().isEmpty());
+        var wire=new StringBuilder(frame(proof.keyId(),proof.requestHash(),Long.toString(proof.observedAt()),
+                proof.coverage().name(),Integer.toString(proof.items().size())));
+        String last="";
+        for (var item:proof.items()) {
+            check(last.compareTo(item.opaqueRef())<0);
+            last=item.opaqueRef();
+            wire.append(frame(item.opaqueRef(),item.versionDigest()));
+        }
+        return ascii(wire.toString());
+    }
+
     private MarketingRecoveryInventoryProof() { }
 
     public static RequestProof request(Request request, String keyId, PrivateKey key) {

@@ -546,6 +546,74 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
         }
     }
 
+    @Test
+    void liveReviewEnumerationUsesIndependentSignedOriginalRows() throws Exception {
+        String bridgePath=System.getenv("BK_AGENT_WAITING_ENUM_BRIDGE");
+        org.junit.jupiter.api.Assumptions.assumeTrue(bridgePath!=null);
+        var bridge=Path.of(bridgePath);
+        var data=isolatedMysql(System.getenv("BK_RECOVERY_EVIDENCE_MYSQL_PORT"));
+        var jdbc=new JdbcTemplate(data);
+        assertThat(jdbc.queryForObject("SELECT nonce FROM bk_recovery_evidence_probe",String.class))
+                .isEqualTo(System.getenv("BK_RECOVERY_EVIDENCE_MYSQL_MARKER"));
+        var json=new ObjectMapper();
+        var stored=new SupervisedDraftStore(jdbc,json,new DataSourceTransactionManager(data));
+        var clock=Clock.systemUTC();
+        long expires=clock.millis()+600000;
+        for (int n=1;n<=3;n++) {
+            String run="test-private-waiting-"+n;
+            String request="fixture-command-"+run;
+            String approval="test-private-approval-"+n;
+            seed(jdbc,run,OWNER,n==2?"marketing.draft.submit-with-images":"marketing.draft.submit",true,null,0);
+            var state=json.createObjectNode().put("status","WAITING_HUMAN").put("approval",approval).put("expiresMs",expires);
+            state.putObject("draft").put("body","sample-private-draft")
+                    .putObject("ref").put("contentId","mwd-handoff-"+n).put("revision",n).put("contentHash",HASH);
+            var original=state.deepCopy().put("approvalId",approval).put("runId",run).put("sessionId","sample-private-session");
+            jdbc.update("UPDATE agent_supervised_draft_workflow SET active_request_id=NULL,state_json=?,approval_id=?,approval_expires_ms=? WHERE run_id=?",
+                    state.toString(),approval,expires,run);
+            jdbc.update("UPDATE agent_supervised_draft_command SET result_json=? WHERE run_id=?",original.toString(),run);
+            if (n!=3) stored.insertCommandOrigin(stored.find(OWNER,run,false),request,11,n==1?8:9,1,0,clock.millis()-10);
+        }
+        var keys=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        java.nio.file.Files.writeString(bridge.resolve("wait-agent-pub"),com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(keys.getPublic()));
+        var marketing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(java.nio.file.Files.readString(
+                awaitFinalize(bridge.resolve("wait-marketing-pub"))));
+        var source=new MarketingRecoveryInventorySource(jdbc,json,clock,"wait-marketing",marketing,"wait-agent",keys.getPrivate());
+        // 先让仅本测试库的旧缺证件不处在有效期；随后逐项模拟现状态变化，不执行商业命令。
+        jdbc.update("UPDATE agent_supervised_draft_workflow SET approval_expires_ms=? WHERE run_id='test-private-waiting-3'",clock.millis()-20);
+        for (var phase:List.of("exact","legacy","lease","version","empty")) {
+            var request=json.readValue(awaitFinalize(bridge.resolve("review-"+phase+".request")).toFile(),
+                    MarketingRecoveryInventoryProof.RequestProof.class);
+            if (phase.equals("legacy")) jdbc.update("UPDATE agent_supervised_draft_workflow SET approval_expires_ms=? WHERE run_id='test-private-waiting-3'",expires);
+            if (phase.equals("lease")) {
+                jdbc.update("UPDATE agent_supervised_draft_workflow SET approval_expires_ms=? WHERE run_id='test-private-waiting-3'",clock.millis()-20);
+                jdbc.update("UPDATE agent_supervised_draft_workflow SET lease_token=?,lease_until_ms=? WHERE run_id='test-private-waiting-1'",
+                        java.util.UUID.randomUUID().toString(),expires);
+            }
+            String intake=null;
+            if (phase.equals("version")) {
+                jdbc.update("UPDATE agent_supervised_draft_workflow SET lease_token=NULL,lease_until_ms=0 WHERE run_id='test-private-waiting-1'");
+                intake=jdbc.queryForObject("SELECT state_json FROM agent_supervised_draft_workflow WHERE run_id='test-private-waiting-1'",String.class);
+                var altered=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(intake);
+                ((com.fasterxml.jackson.databind.node.ObjectNode)altered.at("/draft/ref")).put("revision",51);
+                jdbc.update("UPDATE agent_supervised_draft_workflow SET state_json=? WHERE run_id='test-private-waiting-1'",altered.toString());
+            }
+            if (phase.equals("empty")) jdbc.update("UPDATE agent_supervised_draft_workflow SET approval_expires_ms=? WHERE run_id='test-private-waiting-1'",clock.millis()-20);
+            var reply=source.observeLiveReviewInventory(request);
+            if (intake!=null) jdbc.update("UPDATE agent_supervised_draft_workflow SET state_json=? WHERE run_id='test-private-waiting-1'",intake);
+            assertThat(reply.coverage()).isEqualTo(switch(phase){
+                case "exact" -> MarketingRecoveryInventoryProof.ReviewCoverage.EXACT_ITEMS;
+                case "empty" -> MarketingRecoveryInventoryProof.ReviewCoverage.PROVEN_EMPTY;
+                default -> MarketingRecoveryInventoryProof.ReviewCoverage.UNPROVEN;
+            });
+            var payload=json.writeValueAsString(reply);
+            assertThat(payload).doesNotContain("test-private","fixture-command","sample-private","mwd-handoff");
+            writeBridge(bridge.resolve("review-"+phase+".response"),json.readTree(payload));
+        }
+        assertThat(count(jdbc,"agent_supervised_draft_command_origin")).isEqualTo(2);
+        assertThat(count(jdbc,"agent_supervised_draft_exchange")).isZero();
+        System.out.println("HANDOFF_AGENT_LIVE_REVIEW_NATIVE_SCOPE_AND_PRIVACY_OK");
+    }
+
     private static Path awaitFinalize(Path path) throws Exception {
         for (int n = 0; n < 3600 && !java.nio.file.Files.exists(path); ++n) Thread.sleep(100);
         if (!java.nio.file.Files.exists(path)) throw new IllegalStateException("隔离办结探针未收到信封");
