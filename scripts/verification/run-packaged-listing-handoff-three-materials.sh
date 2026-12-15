@@ -9,7 +9,9 @@ chmod 700 "$w"
 logs="${BK_LISTING_HANDOFF_LOGDIR:-$w/logs}"
 mkdir -p "$logs"
 sale_mysql_pid=
+reader=
 cleanup() {
+    if [[ -n "$reader" ]]; then kill "$reader" 2>/dev/null || true; wait "$reader" || true; fi
     if [[ -n "$sale_mysql_pid" ]]; then
         "${mysql_env[@]}" MYSQL_PWD="$mysql_root_pw" "$mysql_base/bin/mysqladmin" --no-defaults --protocol=TCP --host=127.0.0.1 --port="$mysql_port" -uroot shutdown >/dev/null 2>&1 || kill "$sale_mysql_pid" 2>/dev/null || true
         wait "$sale_mysql_pid" || true
@@ -50,7 +52,59 @@ UPDATE listing_transfer_first_day_store_origin
     SET actor_user_id=1,company_id=100,attributed_store_org_id=101,attributed_store_business_id=501,
         attributed_mapping_version=1,attributed_membership_id=1,business_date='$day' WHERE actor_user_id=123;
 SQL
-    probe BRIDGE
+    if [[ "${BK_HANDOFF_LISTING_ADDITIONAL:-0}" == 1 ]]; then
+        sale_mysql_root bk_listing < "$p/fixtures/listing-handoff-pending-signing.sql"
+        sale_mysql_root bk_listing < "$p/fixtures/listing-handoff-formal-appointment.sql"
+        sale_mysql_root bk_listing <<SQL
+UPDATE listing_info SET owner_user_id=1 WHERE id=91104;
+UPDATE listing_signing_draft SET actor_user_id=1 WHERE draft_id='draft-si';
+UPDATE listing_signing_registration SET actor_user_id=1,registered_company_id=100 WHERE signing_id='pending-si';
+UPDATE listing_signing_single_submission_day_store_origin
+ SET actor_user_id=1,company_id=100,attributed_store_org_id=101,attributed_store_business_id=501,
+     attributed_mapping_version=1,attributed_membership_id=1,business_date='$day' WHERE signing_id='pending-si';
+UPDATE listing_viewing_appointment SET actor_user_id=1;
+UPDATE listing_viewing_appointment_cancellation SET actor_user_id=1;
+UPDATE listing_viewing_appointment_day_store_origin
+ SET actor_user_id=1,company_id=100,attributed_store_org_id=101,attributed_store_business_id=501,
+     attributed_mapping_version=1,attributed_membership_id=1,business_date='$day';
+CREATE TABLE isolated_formal_origin AS SELECT * FROM listing_viewing_appointment_day_store_origin
+ WHERE appointment_id='handoff-appt-next';
+CREATE TABLE isolated_pending_origin AS SELECT * FROM listing_signing_single_submission_day_store_origin
+ WHERE signing_id='pending-si';
+DELETE FROM listing_viewing_appointment_day_store_origin WHERE appointment_id='handoff-appt-next';
+SQL
+        before="$(sale_mysql_root bk_listing -e "SELECT planned_ms FROM listing_viewing_appointment WHERE appointment_id='handoff-appt-next'")"
+        [[ "$before" =~ ^[0-9]+$ ]]
+        printf '%s\n' "$before" >"$BK_HANDOFF_REAL_CASE_BRIDGE/listing-additional-fixture-planned"
+        restart_sale_mysql
+        probe BRIDGE &
+        reader=$!
+        for phase in formal pending; do
+            for _ in $(seq 1 1600); do
+                [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/listing-additional-blocked-$phase" ]] || break
+                kill -0 "$reader" 2>/dev/null || break
+                sleep .1
+            done
+            if [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/listing-additional-blocked-$phase" ]]; then
+                wait "$reader" || true
+                exit 1
+            fi
+            if [[ "$phase" == formal ]]; then
+                sale_mysql_root bk_listing -e "START TRANSACTION; INSERT INTO listing_viewing_appointment_day_store_origin SELECT * FROM isolated_formal_origin;
+                 DELETE FROM listing_signing_single_submission_day_store_origin WHERE signing_id='pending-si'; COMMIT"
+            else
+                sale_mysql_root bk_listing -e 'INSERT INTO listing_signing_single_submission_day_store_origin SELECT * FROM isolated_pending_origin'
+            fi
+            printf '%s\n' ready >"$BK_HANDOFF_REAL_CASE_BRIDGE/listing-additional-restored-$phase"
+        done
+        wait "$reader"
+        reader=
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == 1 ]]
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 3 ]]
+        echo 'HANDOFF_LISTING_NATIVE_ADDITIONAL_LEGACY_BLOCKERS_AND_POSITIVE_COLD_OK'
+    else
+        probe BRIDGE
+    fi
     exit 0
 fi
 sale_mysql_root bk_listing < "$p/fixtures/listing-handoff-pending-signing.sql"

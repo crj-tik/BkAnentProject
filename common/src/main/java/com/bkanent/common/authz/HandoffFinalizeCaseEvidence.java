@@ -15,6 +15,10 @@ public final class HandoffFinalizeCaseEvidence {
     private static final String READ = "bkanent:auth:handoff-listing-departed-read-only:v1";
     private static final String MARKETING_LIVE = "bkanent:marketing:handoff-listing-departed-cut-current:v1";
     private static final String AUTH_LIVE = "bkanent:auth:handoff-listing-departed-grant-current:v1";
+    private static final String LISTING_ADDITIONAL_READ = "bkanent:auth:handoff-listing-additional-read-only:v1";
+    private static final String LISTING_ADDITIONAL_MARKETING_LIVE = "bkanent:marketing:handoff-listing-additional-cut-current:v1";
+    private static final String LISTING_ADDITIONAL_AUTH_LIVE = "bkanent:auth:handoff-listing-additional-grant-current:v1";
+    private static final String LISTING_ADDITIONAL_PROOF = "bkanent:listing:handoff-pending-signing-and-formal-appointment-partial:v1";
     private static final String CUSTOMER_READ = "bkanent:auth:handoff-customer-inquiry-read-only:v1";
     private static final String CUSTOMER_MARKETING_LIVE = "bkanent:marketing:handoff-customer-inquiry-cut-current:v1";
     private static final String CUSTOMER_AUTH_LIVE = "bkanent:auth:handoff-customer-inquiry-grant-current:v1";
@@ -141,6 +145,54 @@ public final class HandoffFinalizeCaseEvidence {
 
     public static void verifyLiveAuth(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key) {
         verifyLive(permit,challenge,check,now,kid,key,AUTH_LIVE);
+    }
+
+    /** 追加两类使用独立读权信封、活性挑战和摘要用途，不能替代旧三类或正式办结。 */
+    public static ReadPermit issueListingAdditionalReadPermit(DepartmentProof department,FrozenStore store,UUID grantId,
+            long grantVersion,long permissionRevision,long at,long until,String keyId,PrivateKey key) {
+        return issueReadPermit(department,store,grantId,grantVersion,permissionRevision,at,until,keyId,key,LISTING_ADDITIONAL_READ);
+    }
+
+    public static void verifyListingAdditionalReadPermit(DepartmentProof department,ReadPermit permit,String keyId,PublicKey key,Instant now) {
+        verifyReadPermit(department,permit,keyId,key,now,LISTING_ADDITIONAL_READ);
+    }
+
+    public static LiveCheck attestListingAdditionalMarketingCurrent(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key) {
+        return live(permit,challenge,at,kid,key,LISTING_ADDITIONAL_MARKETING_LIVE);
+    }
+
+    public static LiveCheck attestListingAdditionalAuthCurrent(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key) {
+        return live(permit,challenge,at,kid,key,LISTING_ADDITIONAL_AUTH_LIVE);
+    }
+
+    public static void verifyListingAdditionalLiveMarketing(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key) {
+        verifyLive(permit,challenge,check,now,kid,key,LISTING_ADDITIONAL_MARKETING_LIVE);
+    }
+
+    public static void verifyListingAdditionalLiveAuth(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key) {
+        verifyLive(permit,challenge,check,now,kid,key,LISTING_ADDITIONAL_AUTH_LIVE);
+    }
+
+    public record ListingAdditionalProof(String permitHash,String pendingSigningDigest,String formalAppointmentDigest,String keyId,String signature) {
+        private String body() { return permitHash+"\n"+pendingSigningDigest+"\n"+formalAppointmentDigest+"\n"+keyId; }
+    }
+
+    public static ListingAdditionalProof issueListingAdditionalProof(ReadPermit permit,String pending,String formal,String kid,PrivateKey key) {
+        AuthzContract.hash(pending);
+        AuthzContract.hash(formal);
+        var body=new ListingAdditionalProof(permitHash(permit),pending,formal,kid,null);
+        return new ListingAdditionalProof(body.permitHash(),pending,formal,kid,sign(LISTING_ADDITIONAL_PROOF,body.body(),key));
+    }
+
+    public static ListingAdditionalProof verifyListingAdditionalProof(DepartmentProof department,ReadPermit permit,ListingAdditionalProof proof,
+            String authId,PublicKey auth,String listingId,PublicKey listing,Instant now) {
+        verifyListingAdditionalReadPermit(department,permit,authId,auth,now);
+        if (proof==null || listing==null || auth.equals(listing) || listingId==null || !listingId.equals(proof.keyId())
+                || !permitHash(permit).equals(proof.permitHash())
+                || !verify(LISTING_ADDITIONAL_PROOF,proof.body(),proof.signature(),listing)) throw denied();
+        AuthzContract.hash(proof.pendingSigningDigest());
+        AuthzContract.hash(proof.formalAppointmentDigest());
+        return proof;
     }
 
     /** Customer 独立签名用途：不得拿 Listing 读票/挑战作为 Customer 准入。 */

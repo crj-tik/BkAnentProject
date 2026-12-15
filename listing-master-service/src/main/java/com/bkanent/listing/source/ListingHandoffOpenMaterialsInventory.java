@@ -73,8 +73,16 @@ final class ListingHandoffOpenMaterialsInventory {
         var caseScope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingKeyId,marketing,clock.instant());
         HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,authKeyId,auth,clock.instant());
         requireLive(permit,marketingKeyId,marketing,authKeyId,auth,live,clock);
-        var store=readScoped(() -> {
-            var locator=permit.store();
+        var store=readScoped(() -> departedAnchor(caseScope,permit.store()),(scope,snapshot) -> frozenStore(department,marketingKeyId,marketing,clock,scope,snapshot),null,false);
+        if (!permit.store().matches(store)) throw unavailable();
+        // 读前、读后分别对原案和授权发不同挑战，上一份活性结论不能替代后来变更。
+        requireLive(permit,marketingKeyId,marketing,authKeyId,auth,live,clock);
+        HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,authKeyId,auth,clock.instant());
+        return HandoffFinalizeCaseEvidence.issueListing(department,store,keyId,signer);
+    }
+
+    private ListingHandoffSigningDraftFacts.StoreScope departedAnchor(HandoffFinalizeCaseEvidence.Case caseScope,
+            HandoffFinalizeCaseEvidence.FrozenStore locator) {
             // 经办账号已离岗；不打开其身份，而从确切原草稿冻结来源定位原经纪号。
             var brokers=jdbc.query("""
                     SELECT o.broker_id FROM listing_signing_draft_day_store_origin o
@@ -90,16 +98,62 @@ final class ListingHandoffOpenMaterialsInventory {
             if (brokers.isEmpty() || brokers.size()>64 || brokers.get(0)<=0 || brokers.stream().distinct().count()!=1) return null;
             return new ListingHandoffSigningDraftFacts.StoreScope(caseScope.company(),locator.organization(),locator.business(),
                     caseScope.outgoing(),brokers.get(0));
-        },(scope,snapshot) -> frozenStore(department,marketingKeyId,marketing,clock,scope,snapshot),null,false);
-        if (!permit.store().matches(store)) throw unavailable();
-        // 读前、读后分别对原案和授权发不同挑战，上一份活性结论不能替代后来变更。
-        requireLive(permit,marketingKeyId,marketing,authKeyId,auth,live,clock);
-        HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,authKeyId,auth,clock.instant());
-        return HandoffFinalizeCaseEvidence.issueListing(department,store,keyId,signer);
     }
+
+    HandoffFinalizeCaseEvidence.ListingAdditionalProof proveDepartedAdditionalCase(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,java.security.PublicKey marketing,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,java.security.PublicKey auth,String keyId,
+            java.security.PrivateKey signer,ReadLiveGate live,java.time.Clock clock) {
+        if (marketing==null || auth==null || marketing.equals(auth) || live==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyListingAdditionalReadPermit(department,permit,authId,auth,clock.instant());
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,true);
+        var observed=observeAdditional(department,marketingId,marketing,clock,scope,permit);
+        if (observed==null) throw unavailable();
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,true);
+        // 读后再取独立本域快照；临界预约过期、被审核或材料换版都不能继续沿用。
+        if (!observed.equals(observeAdditional(department,marketingId,marketing,clock,scope,permit))) throw unavailable();
+        HandoffFinalizeCaseEvidence.verifyListingAdditionalReadPermit(department,permit,authId,auth,clock.instant());
+        return HandoffFinalizeCaseEvidence.issueListingAdditionalProof(permit,observed.pending(),observed.formal(),keyId,signer);
+    }
+
+    private Additional observeAdditional(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,
+            java.security.PublicKey marketing,java.time.Clock clock,HandoffFinalizeCaseEvidence.Case scope,
+            HandoffFinalizeCaseEvidence.ReadPermit permit) {
+        return readScoped(()->departedAnchor(scope,permit.store()),(actor,snapshot)->{
+            var frozen=frozenStore(department,marketingId,marketing,clock,actor,snapshot);
+            if (!permit.store().matches(frozen) || !snapshot.formalAppointmentsChecked()) return null;
+            var pending=snapshot.pendingSignings().stream().map(x->frame(x.signingId(),x.listingId(),x.holdId(),
+                    x.registrationRevision(),x.listingVersion(),x.materialDigest(),x.businessDate())).sorted().toList();
+            var formal=snapshot.formalAppointments().stream().map(x->frame(x.appointmentId(),x.listingId(),x.listingVersion(),
+                    x.plannedMs(),x.businessDate(),x.commandDigest())).sorted().toList();
+            return new Additional(caseDigest("PENDING_SIGNING",scope.nonce(),pending),
+                    caseDigest("FUTURE_FORMAL_APPOINTMENT",scope.nonce(),formal));
+        },null,true,permit.store().mappingRevision());
+    }
+
+    static String caseDigest(String domain,java.util.UUID nonce,List<String> items) {
+        return AuthzCanonicalHash.bodyHash(frame(domain,nonce,String.join("",items)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    static String frame(Object... fields) {
+        var wire=new StringBuilder();
+        for (var field:fields) {
+            String value=field.toString();
+            wire.append(value.length()).append(':').append(value);
+        }
+        return wire.toString();
+    }
+
+    private record Additional(String pending,String formal) { }
 
     private static void requireLive(HandoffFinalizeCaseEvidence.ReadPermit permit,String marketingId,java.security.PublicKey marketing,
             String authId,java.security.PublicKey auth,ReadLiveGate gate,java.time.Clock clock) {
+        requireLive(permit,marketingId,marketing,authId,auth,gate,clock,false);
+    }
+
+    private static void requireLive(HandoffFinalizeCaseEvidence.ReadPermit permit,String marketingId,java.security.PublicKey marketing,
+            String authId,java.security.PublicKey auth,ReadLiveGate gate,java.time.Clock clock,boolean additional) {
         var challenge=java.util.UUID.randomUUID();
         final ReadCurrent confirmation;
         try { confirmation=gate.confirm(challenge); }
@@ -107,8 +161,13 @@ final class ListingHandoffOpenMaterialsInventory {
         catch (RuntimeException failed) { throw unavailable(); }
         if (confirmation==null) throw unavailable();
         var now=clock.instant();
-        HandoffFinalizeCaseEvidence.verifyLiveMarketing(permit,challenge,confirmation.marketing(),now,marketingId,marketing);
-        HandoffFinalizeCaseEvidence.verifyLiveAuth(permit,challenge,confirmation.auth(),now,authId,auth);
+        if (additional) {
+            HandoffFinalizeCaseEvidence.verifyListingAdditionalLiveMarketing(permit,challenge,confirmation.marketing(),now,marketingId,marketing);
+            HandoffFinalizeCaseEvidence.verifyListingAdditionalLiveAuth(permit,challenge,confirmation.auth(),now,authId,auth);
+        } else {
+            HandoffFinalizeCaseEvidence.verifyLiveMarketing(permit,challenge,confirmation.marketing(),now,marketingId,marketing);
+            HandoffFinalizeCaseEvidence.verifyLiveAuth(permit,challenge,confirmation.auth(),now,authId,auth);
+        }
     }
 
     private HandoffFinalizeCaseEvidence.Store frozenStore(HandoffFinalizeCaseEvidence.DepartmentProof department,
@@ -162,6 +221,12 @@ final class ListingHandoffOpenMaterialsInventory {
 
     private <T> T readScoped(java.util.function.Supplier<ListingHandoffSigningDraftFacts.StoreScope> identify,
             java.util.function.BiFunction<ListingHandoffSigningDraftFacts.StoreScope,Snapshot,T> project,T unavailable,boolean includeFormal) {
+        return readScoped(identify,project,unavailable,includeFormal,0);
+    }
+
+    private <T> T readScoped(java.util.function.Supplier<ListingHandoffSigningDraftFacts.StoreScope> identify,
+            java.util.function.BiFunction<ListingHandoffSigningDraftFacts.StoreScope,Snapshot,T> project,T unavailable,boolean includeFormal,
+            long requiredAdditionalMapping) {
         try {
             var result = read.execute(status -> {
                 // Connector/J 已在建事务时把 JDBC 只读传播到 MySQL；额外的 SET 会被只读连接拒绝。
@@ -175,9 +240,9 @@ final class ListingHandoffOpenMaterialsInventory {
                 if (signing.blocked()) return unavailable;
                 var transfer = transfers.inspect(scope);
                 if (transfer.blocked()) return unavailable;
-                var pending=pendingSignings.inspect(scope);
+                var pending=pendingSignings.inspect(scope,requiredAdditionalMapping);
                 if (pending.blocked()) return unavailable;
-                var appointments=includeFormal?formalAppointments.inspect(scope):null;
+                var appointments=includeFormal?formalAppointments.inspect(scope,requiredAdditionalMapping):null;
                 if (appointments!=null && appointments.blocked()) return unavailable;
                 return project.apply(scope,new Snapshot(false,draft.items(),signing.items(),transfer.items(),pending.items(),
                         appointments!=null,appointments==null?List.of():appointments.items()));

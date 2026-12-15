@@ -16,6 +16,10 @@ final class ListingHandoffPendingSigningFacts {
     ListingHandoffPendingSigningFacts(JdbcTemplate jdbc) { this.jdbc=Objects.requireNonNull(jdbc); }
 
     Snapshot inspect(ListingHandoffSigningDraftFacts.StoreScope scope) {
+        return inspect(scope,0);
+    }
+
+    Snapshot inspect(ListingHandoffSigningDraftFacts.StoreScope scope,long requiredMapping) {
         if (scope==null || !scope.valid()) return blocked();
         // 先纳入原经办的全部待审登记，外联准确当前版本；不能先按门店过滤旧缺源。
         var rows=jdbc.query("""
@@ -139,7 +143,7 @@ final class ListingHandoffPendingSigningFacts {
             if (row.company()!=scope.companyId()) continue;
             if ((row.storeOrg()==scope.storeOrgId())!=(row.store()==scope.storeBusinessId())) return blocked();
             if (row.storeOrg()!=scope.storeOrgId()) continue;
-            if (row.broker()!=scope.brokerId()) return blocked();
+            if (row.broker()!=scope.brokerId() || (requiredMapping>0 && row.mappingRevision()!=requiredMapping)) return blocked();
             items.add(item);
         }
         return new Snapshot(false,List.copyOf(items));

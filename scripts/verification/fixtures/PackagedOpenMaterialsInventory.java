@@ -99,8 +99,7 @@ public final class PackagedOpenMaterialsInventory {
         var permit=json.readValue(waitCase(path.resolve("case-read-permit.json"),4).toFile(),HandoffFinalizeCaseEvidence.ReadPermit.class);
         if (AuthzRequestScope.present()) throw new AssertionError("不得借原经办登录");
         var count=new java.util.concurrent.atomic.AtomicInteger();
-        var proof=source.proveDepartedCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
-                "fixture-listing-case",listing.getPrivate(),challenge-> {
+        ListingHandoffOpenMaterialsInventory.ReadLiveGate gate=challenge-> {
             int sequence=count.incrementAndGet();
             try {
                 writeCase(path.resolve("read-challenge-"+sequence),challenge.toString());
@@ -110,7 +109,41 @@ public final class PackagedOpenMaterialsInventory {
             } catch (Exception refused) {
                 throw new IllegalStateException(refused);
             }
-        },java.time.Clock.systemUTC());
+        };
+        if ("1".equals(System.getenv("BK_HANDOFF_LISTING_ADDITIONAL"))) {
+            var clock=java.time.Clock.systemUTC();
+            try {
+                source.proveDepartedCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                        "fixture-listing-case",listing.getPrivate(),gate,clock);
+                throw new AssertionError("新增票不得借旧三类用途");
+            } catch (AuthzException denied) { require(denied.code()==AuthzErrorCode.PERMISSION_DENIED,"须按独立票用途拒绝"); }
+            for (var kind:java.util.List.of("formal","pending")) {
+                try {
+                    source.proveDepartedAdditionalCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                            "fixture-listing-case",listing.getPrivate(),gate,clock);
+                    throw new AssertionError("缺本次确切权威来源仍签发了 "+kind);
+                } catch (AuthzException denied) { require(denied.code()==AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,"须按原生来源缺失阻断"); }
+                writeCase(path.resolve("listing-additional-blocked-"+kind),"已阻断");
+                waitCase(path.resolve("listing-additional-restored-"+kind),4);
+            }
+            var extra=source.proveDepartedAdditionalCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                    "fixture-listing-case",listing.getPrivate(),gate,clock);
+            require(count.get()==4,"两个缺源阻断和成功分别应触发真实案卷/授权挑战");
+            var day=permit.store().businessDate();
+            long planned=Long.parseLong(java.nio.file.Files.readString(
+                    waitCase(path.resolve("listing-additional-fixture-planned"),4)).strip());
+            require(extra.pendingSigningDigest().equals(ListingHandoffOpenMaterialsInventory.caseDigest("PENDING_SIGNING",
+                    department.scope().nonce(),java.util.List.of(ListingHandoffOpenMaterialsInventory.frame(
+                            "pending-si",91104,"hold-si",1,5,"1".repeat(64),day)))),"待审核签约精确同版摘要不能缺项");
+            require(extra.formalAppointmentDigest().equals(ListingHandoffOpenMaterialsInventory.caseDigest("FUTURE_FORMAL_APPOINTMENT",
+                    department.scope().nonce(),java.util.List.of(ListingHandoffOpenMaterialsInventory.frame(
+                            "handoff-appt-next",91101,5,planned,day,"4".repeat(64))))),"须仅包含真未来正式预约，不含过期或取消");
+            writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(extra));
+            System.out.println("HANDOFF_REAL_LISTING_DATABASE_CASE_PROOF_NO_MATERIAL_OK");
+            return;
+        }
+        var proof=source.proveDepartedCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                "fixture-listing-case",listing.getPrivate(),gate,java.time.Clock.systemUTC());
         long member=Long.parseLong(System.getenv().getOrDefault("BK_JOINT_ORIGIN_MEMBERSHIP","1"));
         require(count.get()==2 && proof.store().originMembership()==member && proof.store().mappingRevision()==1,"两个活性轮次及原冻结来源");
         try {

@@ -16,6 +16,10 @@ final class ListingHandoffFormalAppointmentFacts {
     ListingHandoffFormalAppointmentFacts(JdbcTemplate jdbc) { this.jdbc=Objects.requireNonNull(jdbc); }
 
     Snapshot inspect(ListingHandoffSigningDraftFacts.StoreScope scope) {
+        return inspect(scope,0);
+    }
+
+    Snapshot inspect(ListingHandoffSigningDraftFacts.StoreScope scope,long requiredMapping) {
         if (scope==null || !scope.valid()) return blocked();
         // 只问当前未来正式预约；逾预约时间不表示有实际带看，取消也留在原历史不交接。
         // 尚未证明来源的未来预约要阻断，不能先按门店内联再把漏项伪装为空。
@@ -70,7 +74,7 @@ final class ListingHandoffFormalAppointmentFacts {
             if (row.company()!=scope.companyId()) continue;
             if ((row.org()==scope.storeOrgId())!=(row.store()==scope.storeBusinessId())) return blocked();
             if (row.org()!=scope.storeOrgId()) continue;
-            if (row.broker()!=scope.brokerId()) return blocked();
+            if (row.broker()!=scope.brokerId() || (requiredMapping>0 && row.mappingVersion()!=requiredMapping)) return blocked();
             matches.add(item);
         }
         return new Snapshot(false,List.copyOf(matches));
