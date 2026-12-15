@@ -36,4 +36,9 @@ public interface AuthAuthorizationRpcService {
 
     SigningBrokerPair.Receipt checkSigningRegistrationPair(SigningRegistrationQualification.Request request,
                                                           AuthzResponse actor, CallerProof proof) throws AuthzException;
+    /** 挂牌原命令的北京日归属；旧 Auth 不支持时保持依赖不可用，不回退即时店。 */
+    default ListingRegistrationDayStoreReceipt checkListingRegistrationDayStore(RequestBinding original,
+            String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
 }

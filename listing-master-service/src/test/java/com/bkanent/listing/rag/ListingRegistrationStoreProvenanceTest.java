@@ -3,7 +3,7 @@ package com.bkanent.listing.rag;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.bkanent.common.authz.*;
-import com.bkanent.listing.service.ListingRegistrationStoreProvenance;
+import com.bkanent.listing.service.ListingRegistrationDayStoreProvenance;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPair;
@@ -25,13 +25,13 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
     private static final Map<String, Long> IDENTITIES = Map.of("BROKER", 41L, "COMPANY", 100L, "DEPARTMENT", 88L);
     private final AtomicInteger calls = new AtomicInteger();
     private final AtomicLong store = new AtomicLong(800);
-    private final AtomicReference<ListingRegistrationStoreReceipt> originalTicket = new AtomicReference<>();
+    private final AtomicReference<ListingRegistrationDayStoreReceipt> originalTicket = new AtomicReference<>();
     private KeyPair listingKey;
     private KeyPair authKey;
 
     @BeforeEach void storeFixture() throws Exception {
         // 使用同一受管迁移，仅去掉 H2 不支持的字符集和引擎选项。
-        String migration = Files.readString(Path.of("../sql/migrations/20261215_listing_registration_store_origin.sql"));
+        String migration = Files.readString(Path.of("../sql/migrations/20261215_listing_registration_day_store_origin.sql"));
         jdbc.execute(migration.replaceAll(" CHARACTER SET (ascii|utf8mb4) COLLATE (ascii|utf8mb4)_bin", "")
                 .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
         var keys = KeyPairGenerator.getInstance("Ed25519");
@@ -47,29 +47,38 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
         long listing = first.path("id").asLong();
         assertEquals(0L, first.path("version").asLong());
         var fact = jdbc.queryForMap("""
-                SELECT listing_version,company_id,actor_user_id,broker_id,store_org_id,store_business_id,
-                       command_id,ingress_body_hash,receipt_digest
-                FROM listing_registration_store_origin WHERE listing_id=?
+                SELECT listing_version,company_id,actor_user_id,broker_id,attributed_store_org_id,attributed_store_business_id,
+                       command_id,ingress_body_hash,receipt_digest,business_date,attributed_mapping_version,current_store_org_id,
+                       current_store_business_id,current_mapping_version
+                FROM listing_registration_day_store_origin WHERE listing_id=?
                 """, listing);
         assertEquals(0L, fact.get("listing_version"));
         assertEquals(100L, fact.get("company_id"));
         assertEquals(123L, fact.get("actor_user_id"));
         assertEquals(41L, fact.get("broker_id"));
-        assertEquals(800L, fact.get("store_org_id"));
-        assertEquals(1800L, fact.get("store_business_id"));
+        assertEquals(800L, fact.get("attributed_store_org_id"));
+        assertEquals(1800L, fact.get("attributed_store_business_id"));
+        assertEquals(900L, fact.get("current_store_org_id"));
+        assertEquals(1900L, fact.get("current_store_business_id"));
+        assertEquals(6L, fact.get("current_mapping_version"));
+        assertEquals(4L, fact.get("attributed_mapping_version"));
+        assertEquals(ListingRegistrationDayStoreReceipt.businessDate(Instant.now()).toString(), fact.get("business_date").toString());
         assertEquals("fixture-original-store", fact.get("command_id"));
         assertEquals(AuthzCanonicalHash.bodyHash(body), fact.get("ingress_body_hash"));
         assertTrue(((String) fact.get("receipt_digest")).matches("[a-f0-9]{64}"));
         assertFalse(first.has("storeOrgId"), "不扩大原房源响应数据范围");
 
         store.set(801);
+        // 归属核验时钟已跨天；原成功键先读取旧记录，不能向 Auth 重取新日票据。
+        install(this::issue, Clock.offset(Clock.systemUTC(), java.time.Duration.ofDays(1)));
         assertEquals(first, accepted(send(body)));
         assertEquals(1, calls.get(), "旧键不得在当前门店重核或回填");
+        install(this::issue, Clock.systemUTC());
         var second = accepted(send(json.writeValueAsBytes(request("fixture-after-store-move", null))));
         assertNotEquals(listing, second.path("id").asLong());
-        assertEquals(800L, jdbc.queryForObject("SELECT store_org_id FROM listing_registration_store_origin WHERE listing_id=?",
+        assertEquals(800L, jdbc.queryForObject("SELECT attributed_store_org_id FROM listing_registration_day_store_origin WHERE listing_id=?",
                 Long.class, listing));
-        assertEquals(801L, jdbc.queryForObject("SELECT store_org_id FROM listing_registration_store_origin WHERE listing_id=?",
+        assertEquals(801L, jdbc.queryForObject("SELECT attributed_store_org_id FROM listing_registration_day_store_origin WHERE listing_id=?",
                 Long.class, second.path("id").asLong()));
         assertEquals(2, calls.get());
     }
@@ -79,7 +88,7 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
         var old = accepted(send(body));
         install(this::issue, Clock.systemUTC());
         assertEquals(old, accepted(send(body)));
-        assertEquals(0, count("listing_registration_store_origin"));
+        assertEquals(0, count("listing_registration_day_store_origin"));
         assertEquals(0, calls.get());
     }
 
@@ -95,7 +104,7 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
         install((binding, digest, ingress, proof) -> null, Clock.systemUTC());
         assertEquals(503, send(json.writeValueAsBytes(request("fixture-store-unavailable", null))).getResponse().getStatus());
         assertEquals(1, count("listing_info"));
-        assertEquals(1, count("listing_registration_store_origin"));
+        assertEquals(1, count("listing_registration_day_store_origin"));
         assertEquals(1, count("listing_command_receipt"));
     }
 
@@ -113,7 +122,7 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
         assertEmpty();
 
         install(this::issue, Clock.systemUTC());
-        jdbc.execute("ALTER TABLE listing_registration_store_origin ADD CONSTRAINT fixture_store_unavailable CHECK (store_org_id < 1)");
+        jdbc.execute("ALTER TABLE listing_registration_day_store_origin ADD CONSTRAINT fixture_store_unavailable CHECK (attributed_store_org_id < 1)");
         assertThrows(Exception.class, () -> send(json.writeValueAsBytes(request("fixture-durable-write-failed", null))));
         assertEmpty();
     }
@@ -121,12 +130,12 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
     private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }
 
     private void assertEmpty() {
-        for (var table : List.of("listing_info", "listing_registration_store_origin", "listing_status_record",
+        for (var table : List.of("listing_info", "listing_registration_day_store_origin", "listing_status_record",
                 "listing_command_receipt", "listing_asset", "listing_rag_outbox")) assertEquals(0, count(table), table);
     }
 
-    private void install(ListingRegistrationStoreProvenance.Source provider, Clock clock) {
-        management.setRegistrationStoreProvenance(new ListingRegistrationStoreProvenance(jdbc, provider, "listing",
+    private void install(ListingRegistrationDayStoreProvenance.Source provider, Clock clock) {
+        management.setRegistrationDayStoreProvenance(new ListingRegistrationDayStoreProvenance(jdbc, provider, "listing",
                 listingKey.getPrivate(), Map.of("store-auth", authKey.getPublic()), clock));
     }
 
@@ -134,7 +143,7 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
         return registrationMvc.perform(signed(body, List.of(CREATE, "customer.read"), IDENTITIES)).andReturn();
     }
 
-    private ListingRegistrationStoreReceipt issue(RequestBinding binding, String digest, AuthzResponse ingress, CallerProof proof) {
+    private ListingRegistrationDayStoreReceipt issue(RequestBinding binding, String digest, AuthzResponse ingress, CallerProof proof) {
         calls.incrementAndGet();
         assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
         assertEquals(AuthzCanonicalHash.credentialDigest(TOKEN), digest);
@@ -148,13 +157,16 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
         }
         assertEquals(binding, AuthzRequestScope.requireOriginalIngress().binding());
         AuthzSignature.verifyCallerProof(proof, "listing-master-service", "auth-service",
-                AuthzRpcOperation.CHECK_LISTING_REGISTRATION_STORE, proof.requestId(), ListingRegistrationStoreReceipt.callerHash(ingress),
-                proof.nonce(), java.util.Set.of(AuthzRpcOperation.CHECK_LISTING_REGISTRATION_STORE),
+                AuthzRpcOperation.CHECK_LISTING_REGISTRATION_DAY_STORE, proof.requestId(), ListingRegistrationDayStoreReceipt.callerHash(ingress, binding),
+                proof.nonce(), java.util.Set.of(AuthzRpcOperation.CHECK_LISTING_REGISTRATION_DAY_STORE),
                 Map.of("listing", listingKey.getPublic()), now);
         ListingRegistrationStoreReceipt.requireOriginal(ingress, binding, digest, now);
-        var ticket = ListingRegistrationStoreReceipt.issue(ingress, proof, Long.parseLong(ingress.context().actorId()), 100L,
-                41L, store.get(), store.get() + 1000, now, now.plusSeconds(4).getEpochSecond(), "store-auth",
-                authKey.getPrivate());
+        var attributed = new ListingRegistrationDayStoreReceipt.Store(71L, store.get(), store.get() + 1000, 4L);
+        var actual = new ListingRegistrationDayStoreReceipt.Store(72L, 900L, 1900L, 6L);
+        var ticket = ListingRegistrationDayStoreReceipt.issue(ingress, binding, proof,
+                Long.parseLong(ingress.context().actorId()), 100L, 41L,
+                ListingRegistrationDayStoreReceipt.businessDate(java.time.Instant.ofEpochSecond(binding.issuedAtEpochSecond())),
+                attributed, actual, now, now.plusSeconds(4).getEpochSecond(), "store-auth", authKey.getPrivate());
         originalTicket.compareAndSet(null, ticket);
         return ticket;
     }

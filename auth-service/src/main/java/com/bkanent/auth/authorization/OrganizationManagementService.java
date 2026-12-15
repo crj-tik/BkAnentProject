@@ -230,16 +230,23 @@ public class OrganizationManagementService {
                     Integer.class, userId) != 1) {
                 throw error(HttpStatus.NOT_FOUND, "Active user not found");
             }
-            String overlap = " AND (valid_until IS NULL OR valid_until>?) AND (valid_from IS NULL OR valid_from<?)";
-            Object untilProbe = validUntil == null ? Timestamp.valueOf("9999-12-31 23:59:59") : Timestamp.from(validUntil);
+            // 无结束时间没有上界；不能用 9999 年哨兵，经 JDBC 时区转换会变成 MySQL 不可表示的 10000 年。
+            String overlap = " AND (valid_until IS NULL OR valid_until>?)"
+                    + (validUntil == null ? "" : " AND (valid_from IS NULL OR valid_from<?)");
+            var memberArgs = new java.util.ArrayList<Object>(List.of(userId, orgId, Timestamp.from(validFrom)));
+            var primaryArgs = new java.util.ArrayList<Object>(List.of(userId, Timestamp.from(validFrom)));
+            if (validUntil != null) {
+                memberArgs.add(Timestamp.from(validUntil));
+                primaryArgs.add(Timestamp.from(validUntil));
+            }
             int duplicateMembership = repository.jdbc().queryForObject("SELECT COUNT(*) FROM auth_org_membership "
                             + "WHERE user_id=? AND org_id=? AND status='ACTIVE'" + overlap,
-                    Integer.class, userId, orgId, Timestamp.from(validFrom), untilProbe);
+                    Integer.class, memberArgs.toArray());
             if (duplicateMembership != 0) throw error(HttpStatus.CONFLICT, "Overlapping membership already exists");
             if (primary) {
                 int overlappingPrimary = repository.jdbc().queryForObject("SELECT COUNT(*) FROM auth_org_membership "
                                 + "WHERE user_id=? AND status='ACTIVE' AND is_primary=1" + overlap,
-                        Integer.class, userId, Timestamp.from(validFrom), untilProbe);
+                        Integer.class, primaryArgs.toArray());
                 if (overlappingPrimary != 0) throw error(HttpStatus.CONFLICT, "Overlapping primary membership already exists");
             }
             // Retire the legacy identity only when this explicit organization mapping proves the same store.

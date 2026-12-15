@@ -27,14 +27,14 @@ import java.util.Map;
 import java.util.Set;
 
 /** 原挂牌作业门店的独立可信来源；本切片不安装正式传输、权限或默认服务密钥。 */
-final class ListingRegistrationStoreAdmission {
+public final class ListingRegistrationStoreAdmission {
     private final AuthorizationRepository repository;
     private final Map<String, PublicKey> authorizationKeys;
     private final Map<String, PublicKey> listingKeys;
     private final Set<AuthzRpcOperation> listingAcl;
     private final Clock clock;
 
-    ListingRegistrationStoreAdmission(AuthorizationRepository repository, Map<String, PublicKey> authorizationKeys,
+    public ListingRegistrationStoreAdmission(AuthorizationRepository repository, Map<String, PublicKey> authorizationKeys,
             Map<String, PublicKey> listingKeys, Set<AuthzRpcOperation> listingAcl, Clock clock) {
         this.repository = repository;
         this.authorizationKeys = Map.copyOf(authorizationKeys);
@@ -108,7 +108,7 @@ final class ListingRegistrationStoreAdmission {
     }
 
 
-    ListingRegistrationDayStoreReceipt checkAndIssueDaily(RequestBinding original, String credentialDigest,
+    public ListingRegistrationDayStoreReceipt checkAndIssueDaily(RequestBinding original, String credentialDigest,
             AuthzResponse ingress, CallerProof proof, String keyId, PrivateKey key) {
         if (original == null || credentialDigest == null || ingress == null || proof == null) throw denied();
         Instant now = clock.instant();

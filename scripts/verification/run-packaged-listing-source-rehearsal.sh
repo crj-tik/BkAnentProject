@@ -4,7 +4,9 @@ mode="${1:---source-only}"
 [[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business || "$mode" == --actual-sale-mq-mysql-auth || "$mode" == --actual-sale-mq-mysql-full || "$mode" == --actual-sale-mq-mysql-cold-api || "$mode" == --actual-sale-mq-mysql-rollback ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
-[[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
+registration_day_probe="${BK_LISTING_REGISTRATION_DAY_STORE_PROBE:-0}"
+[[ "$registration_day_probe" == 0 || ( "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
+[[ ( "$registration_day_probe" == 1 && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 ) || "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
 root="$PWD"
 p="$root/scripts/verification"
 native_marketing=false
@@ -116,6 +118,10 @@ if [[ "$mode" == --actual-sale-mq-mysql-marketing ]] || "$native_listing"; then
     mode=--actual-sale-mq
     source "$p/packaged-sale-native-mysql.sh"
 fi
+if [[ "$registration_day_probe" == 1 ]]; then
+    native_auth=true; native_customer=true; native_listing=true; native_marketing=true
+    source "$p/packaged-sale-native-mysql.sh"
+fi
 live_sale=false
 if [[ "$mode" == --actual-sale-mq ]]; then
     live_sale=true
@@ -181,7 +187,7 @@ register_packaged_app() {
     stored=("$@")
     app_names+=("$name")
     launch_packaged_app "$name"
-    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
+    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
 }
 stop_packaged_apps() {
     local name
@@ -204,18 +210,20 @@ java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 java_env=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1)
 java_local=("${java_env[@]}" "$java_bin")
-if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 ]]; then
+if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 ]]; then
     # 仅限制并行隔离制品的资源占用，保留各层的正式超时与鉴权。
     java_local+=(-Xmx512m -XX:ActiveProcessorCount=3 -XX:+UseSerialGC)
 fi
 authjar="$root/auth-service/target/auth-service-1.0.0-SNAPSHOT.jar"
 (cd "$w/lib"; "$jar_bin" xf "$authjar" BOOT-INF/lib)
+if [[ "$registration_day_probe" == 1 ]]; then (cd "$w/lib"; "$jar_bin" xf "$authjar" BOOT-INF/classes); fi
 cp="$w/lib/BOOT-INF/lib/*"
 h2=( "$w"/lib/BOOT-INF/lib/h2-*.jar )
 openssl rand -hex 25 > "$w/pass"
 openssl rand -hex 32 > "$w/customer-shared"
 openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
+if [[ "$registration_day_probe" == 1 ]]; then key_types+=(listing-day-store); fi
 if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
 for type in "${key_types[@]}"; do
@@ -265,8 +273,10 @@ marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
     start_sale_mysql
-    BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" \
-        BK_CASE_GROUP_REPLACEMENT_PROBE="$case_group_replacement" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
+    if [[ "$registration_day_probe" == 0 ]]; then
+        BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" \
+            BK_CASE_GROUP_REPLACEMENT_PROBE="$case_group_replacement" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
+    fi
 else
 for migration in 20261203_marketing_workflow_drafts 20261209_marketing_trade_draft \
     20261209_marketing_trade_draft_sale_origin 20261204_marketing_draft_image_candidates \
@@ -379,11 +389,28 @@ if [[ "$appointment_inbox" == 1 ]]; then
     source "$p/packaged-appointment-inbox-runtime.sh"
     prepare_appointment_inbox
 fi
+daily_auth_yaml=
+daily_listing_yaml=
+daily_directory_yaml=
+if [[ "$registration_day_probe" == 1 ]]; then
+    daily_auth_yaml="      listing-day-registration-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-day-store.pub")
+        operations: [CHECK_LISTING_REGISTRATION_DAY_STORE]
+        audiences: [listing-master-service]"
+    daily_directory_yaml="    work-store-history-enabled: true
+    listing-registration-day-store-enabled: true"
+    daily_listing_yaml="  registration-day-store:
+    enabled: true
+    auth-key-id: listing-day-registration-rehearsal
+    auth-private-key-file: $w/listing-day-store.pem"
+fi
 cat > "$w/auth.yml" <<YML
 auth:
   authorization:
     enabled: true
     library-org-identities-enabled: true
+$daily_directory_yaml
     response-key-id: auth-rehearsal
     private-key-file: $w/auth.pem
     response-public-key: $(cat "$w/auth.pub")
@@ -395,6 +422,7 @@ $(cat "$w/auth-agent-trust.yaml")
         public-key: $(cat "$w/gateway.pub")
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
         audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience$notification_audience]
+$daily_auth_yaml
       listing-signing-rehearsal:
         service: listing-master-service
         public-key: $(cat "$w/listing.pub")
@@ -473,6 +501,7 @@ YML
 cat > "$w/listing.yml" <<YML
 $(cat "$w/listing-a2a.yaml")
 listing:
+$daily_listing_yaml
 $inbox_listing_yaml
   signing-review:
     approval-enabled: true
@@ -625,6 +654,12 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
   --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false --dubbo.application.name=gateway \
   --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwrpc"
 }
+if [[ "$registration_day_probe" == 1 ]]; then
+    boot_packaged_gateway
+    source "$p/packaged-registration-day-store-runtime.sh"
+    verify_registration_day_store
+    exit 0
+fi
 if [[ "$appointment_inbox" == 1 ]]; then
     boot_packaged_gateway
     verify_appointment_inbox

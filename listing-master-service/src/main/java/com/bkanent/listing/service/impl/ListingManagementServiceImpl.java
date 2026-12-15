@@ -44,7 +44,7 @@ import com.bkanent.listing.service.ListingDelistConflict;
 import com.bkanent.listing.service.ListingDomainService;
 import com.bkanent.listing.service.ListingManagementService;
 import com.bkanent.listing.service.ListingPrivateInfoService;
-import com.bkanent.listing.service.ListingRegistrationStoreProvenance;
+import com.bkanent.listing.service.ListingRegistrationDayStoreProvenance;
 import com.bkanent.listing.service.ListingSearchService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -155,11 +155,11 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     private final TransactionTemplate registrationRead;
     private final TransactionTemplate registrationWrite;
     private final ListingCorrectionRecordMapper correctionHistory;
-    private ListingRegistrationStoreProvenance storeProvenance;
+    private ListingRegistrationDayStoreProvenance storeProvenance;
 
     // 没有独立受信的传输配置时不安装能力，沿用旧登记且不伪造门店事实。
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setRegistrationStoreProvenance(ListingRegistrationStoreProvenance storeProvenance) {
+    public void setRegistrationDayStoreProvenance(ListingRegistrationDayStoreProvenance storeProvenance) {
         this.storeProvenance = storeProvenance;
     }
 
@@ -282,7 +282,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     }
 
     private ListingDetailResponse persistRegistration(ListingUpsertRequest request, long actorUserId, long brokerId,
-                                                       String commandId, String requestId, byte[] requestHash, ListingRegistrationStoreProvenance.Prepared origin) {
+                                                       String commandId, String requestId, byte[] requestHash, ListingRegistrationDayStoreProvenance.Prepared origin) {
         ListingEntity entity = new ListingEntity();
         entity.setBrokerId(brokerId);
         entity.setOwnerUserId(actorUserId);

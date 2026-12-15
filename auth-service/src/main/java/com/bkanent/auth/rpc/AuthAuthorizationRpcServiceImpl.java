@@ -2,6 +2,7 @@ package com.bkanent.auth.rpc;
 
 import com.bkanent.auth.authorization.AuthorizationRepository;
 import com.bkanent.auth.authorization.EffectivePermissionService;
+import com.bkanent.auth.authorization.ListingRegistrationStoreAdmission;
 import com.bkanent.auth.config.AuthAuthorizationProperties;
 import com.bkanent.auth.service.AuthTokenService;
 import com.bkanent.common.authz.*;
@@ -234,6 +235,30 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
         } catch (AuthzException exception) {
             throw exception;
         } catch (RuntimeException exception) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    @Override
+    public ListingRegistrationDayStoreReceipt checkListingRegistrationDayStore(RequestBinding original,
+            String credentialDigest, AuthzResponse ingress, CallerProof proof) {
+        try {
+            require(properties.isListingRegistrationDayStoreEnabled(), AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            require(proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var caller = properties.getTrustedCallers().get(proof.keyId());
+            var operation = AuthzRpcOperation.CHECK_LISTING_REGISTRATION_DAY_STORE;
+            // 网关、签约或旧即时门店的服务权限均不能借用于北京日归属。
+            require(caller != null && ListingRegistrationStoreReceipt.CALLER.equals(caller.getService())
+                    && caller.getAudiences().contains(ListingRegistrationStoreReceipt.CALLER)
+                    && caller.getOperations().contains(operation.name()), AuthzErrorCode.PERMISSION_DENIED);
+            PublicKey callerKey = ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey());
+            require(!authorityKeys.containsValue(callerKey), AuthzErrorCode.PERMISSION_DENIED);
+            return new ListingRegistrationStoreAdmission(repository, authorityKeys,
+                    Map.of(proof.keyId(), callerKey), Set.of(operation), clock)
+                    .checkAndIssueDaily(original, credentialDigest, ingress, proof, properties.getResponseKeyId(), signingKey);
+        } catch (AuthzException failure) {
+            throw failure;
+        } catch (RuntimeException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
     }
