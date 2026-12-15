@@ -3,6 +3,7 @@ package com.bkanent.marketing.draft;
 import com.bkanent.common.a2a.workflow.MarketingReturnLineage;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.JsonNode;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -41,7 +42,7 @@ public final class MarketingPendingReviewReader {
             if (row.expires()!=null && !row.expires().isAfter(now)) continue;
             if (row.stage()!=null && List.of("REVIEW_SOURCE","PRICE","PRICE_SOURCE","DONE").contains(row.stage())) continue;
             if (!"REVIEW".equals(row.stage()) || row.original()==null || row.expires()==null
-                    || !MarketingReturnLineage.ACTION.equals(row.action()) || !row.run().equals(row.workflow())
+                    || !isSupportedAction(row.action()) || !row.run().equals(row.workflow())
                     || row.hash()==null || !row.hash().matches("[a-f0-9]{64}")) {
                 unknown=true;
                 continue;
@@ -78,7 +79,7 @@ public final class MarketingPendingReviewReader {
                         || !"marketing-agent".equals(outcome.path("sourceAgent").textValue())
                         || !row.action().equals(outcome.path("action").textValue())
                         || !row.expires().toString().equals(outcome.at("/payload/expiresAt").textValue())
-                        || !ref.equals(request.at("/payload/draft"))
+                        || !validRevision(jdbc,row,original,request,outcome.at("/payload/view/draft"))
                         || !received.hash().equals(MarketingReturnLineage.requestHash(request))
                         || !ref.equals(outcome.at("/payload/view/draft/ref"))) { unknown=true; continue; }
                 items.add(new Item(row.content(),row.revision(),row.hash(),wait,challenge));
@@ -87,5 +88,45 @@ public final class MarketingPendingReviewReader {
             }
         }
         return new Coverage(unknown,List.copyOf(items));
+    }
+
+    private static boolean isSupportedAction(String action) {
+        return MarketingReturnLineage.ACTION.equals(action) || MarketingDraftWorkflowHandler.SUBMIT_WITH_IMAGES.equals(action);
+    }
+
+    private static boolean validRevision(JdbcTemplate jdbc,Head head,JsonNode original,JsonNode request,JsonNode draft) {
+        var originalRef=request.at("/payload/draft");
+        if (MarketingReturnLineage.ACTION.equals(head.action())) return original.path("draft").equals(originalRef);
+
+        // 先核真实原选择版和派生新版；普通图不使用授权图的独立许可或发布能力。
+        var selection=original.path("selectionDraft");
+        var assets=original.path("selectedAssets");
+        String manifest=original.path("renderedManifest").asText();
+        if (!selection.equals(originalRef) || head.revision()<2
+                || !head.content().equals(selection.path("contentId").textValue())
+                || head.revision()-1!=selection.path("revision").longValue()
+                || !assets.isArray() || assets.isEmpty() || assets.size()>9
+                || !assets.equals(request.at("/payload/selectedAssets")) || !assets.equals(draft.path("assetRefs"))
+                || !manifest.matches("[a-f0-9]{64}") || !manifest.equals(draft.path("assetHash").textValue())) return false;
+        var hasOriginal=jdbc.queryForObject("""
+                SELECT COUNT(*) FROM marketing_workflow_draft_revision
+                WHERE content_id=? AND revision_no=? AND content_hash=?
+                """,Integer.class,head.content(),head.revision()-1,selection.path("contentHash").textValue());
+        if (!Integer.valueOf(1).equals(hasOriginal)) return false;
+        var hashes=new ArrayList<String>();
+        var distinct=new java.util.HashSet<String>();
+        for (var image:assets) {
+            var id=image.path("assetId").asText();
+            var version=image.path("version").longValue();
+            var digest=image.path("contentHash").asText();
+            if (id.isBlank() || !distinct.add(id) || version<1 || !digest.matches("[a-f0-9]{64}")) return false;
+            var rendered=jdbc.queryForList("""
+                    SELECT rendered_hash FROM marketing_reviewed_image_artifact
+                    WHERE content_id=? AND draft_revision=? AND image_uuid=? AND image_version=? AND source_hash=?
+                    """,String.class,head.content(),head.revision(),id,version,digest);
+            if (rendered.size()!=1 || !rendered.get(0).matches("[a-f0-9]{64}") || rendered.get(0).equals(digest)) return false;
+            hashes.add(rendered.get(0));
+        }
+        return manifest.equals(ReviewedImageArtifacts.manifestHash(assets,hashes));
     }
 }

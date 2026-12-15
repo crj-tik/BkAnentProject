@@ -43,6 +43,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
 public final class MarketingRecoveryBridgeChecks {
     private MarketingRecoveryBridgeChecks() { }
 
+    public static AuthzRequestScope.Scope signedFixtureImageWriter(KeyPair key,long user,String operation) {
+        return signed(key,8,List.of(operation),user,0,"/internal-synthetic/pending-image-choose",new byte[0],ignored->{});
+    }
+
     public static void pendingCase(JdbcTemplate db,ObjectMapper json,Path bridge,boolean warm) throws Exception {
         var clock=Clock.systemUTC();
         var keyFile=bridge.resolve("pending-probe-key.json");
@@ -77,10 +81,9 @@ public final class MarketingRecoveryBridgeChecks {
             var board=service.inspectReadableCaseSources(51,ref,department);
             var pending=board.sources().stream().filter(row->"MARKETING_PENDING_REVIEW".equals(row.source())).findFirst().orElseThrow();
             assertThat(pending.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
-            assertThat(pending.items()).singleElement().satisfies(item->{
-                assertThat(item.received()).isFalse();
-                assertThat(pending.missingRefs()).containsExactly(item.opaqueRef());
-            });
+            assertThat(pending.items()).hasSize(2).noneMatch(MarketingHandoffReceiptAudit.SourceItem::received);
+            assertThat(pending.missingRefs()).containsExactlyElementsOf(
+                    pending.items().stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList());
             assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
             var pendingWire=json.readTree(bridge.resolve("pending-wait.json").toFile());
             var body=json.writeValueAsString(board);

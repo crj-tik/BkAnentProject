@@ -208,6 +208,131 @@ class MarketingDraftWorkflowTest {
         }
     }
 
+    private final class NativeSignedMarketingDispatch {
+        private final java.security.KeyPair issuer;
+        private final java.security.KeyPair caller;
+        private final com.bkanent.common.a2a.A2aAuthenticatedRequestGuard guard;
+
+        NativeSignedMarketingDispatch() throws Exception {
+            var keys=java.security.KeyPairGenerator.getInstance("Ed25519");
+            issuer=keys.generateKeyPair();
+            caller=keys.generateKeyPair();
+            var props=new com.bkanent.common.a2a.A2aAuthorizationProperties();
+            props.setEnabled(true);
+            props.setAuthorityPublicKeys(Map.of("fixture-authority",
+                    com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(issuer.getPublic())));
+            props.setTrustedCallerPublicKeys(Map.of("fixture-agent",
+                    com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(caller.getPublic())));
+            var store=new com.bkanent.common.a2a.JdbcA2aTaskAuthorizationStore(jdbc);
+            store.verifySchema();
+            var verifier=new com.bkanent.common.a2a.A2aAuthorizationVerifier("marketing-content-service",props,
+                    Clock.systemUTC(),store);
+            guard=new com.bkanent.common.a2a.A2aAuthenticatedRequestGuard(null,verifier);
+        }
+
+        JsonNode send(JsonNode command) throws Exception {
+            return send(command,false);
+        }
+
+        JsonNode send(JsonNode command,boolean wrongBody) throws Exception {
+            var now=Instant.now().getEpochSecond();
+            var nonce=java.util.Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(new java.security.SecureRandom().generateSeed(32));
+            var freshNonce=java.util.Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(new java.security.SecureRandom().generateSeed(32));
+            var requestId=UUID.randomUUID().toString();
+            var taskId=UUID.randomUUID().toString();
+            var rpc=json.createObjectNode().put("jsonrpc","2.0").put("method","message/send").put("id",requestId);
+            var message=rpc.putObject("params").putObject("message")
+                    .put("taskId",taskId).put("contextId","native-img-origin").put("role","user");
+            message.putArray("parts").addObject().put("kind","data").set("data",command);
+            String bytes=rpc.toString();
+            var ids=Map.of(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY,11L,
+                    com.bkanent.common.authz.AuthzContract.DEPARTMENT_IDENTITY,8L);
+            var c=com.bkanent.common.authz.AuthzSignature.sign(new AuthorizationContext("51",1,0,FACT_HASH,List.of(WRITE),
+                    "agent-service","synthetic-entry",command.path("workflowId").asText(),"fixture-session",
+                    FACT_HASH,FACT_HASH,nonce,now,now+120,now+120,ids,"Ed25519","fixture-authority",null),
+                    issuer.getPrivate());
+            var fresh=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthzFreshness("51",1,0,
+                    com.bkanent.common.authz.AuthorizationStatus.ACTIVE,FACT_HASH,now,now+20,nonce,
+                    "Ed25519","fixture-authority",null),issuer.getPrivate());
+            var binding=new com.bkanent.common.authz.DelegationBinding("agent-service","marketing-content-service","51",
+                    List.of(WRITE),c.runId(),taskId,requestId,
+                    com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(bytes.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                    c.policyDigest(),freshNonce,now,now+14);
+            var proof=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.CallerProof(
+                    "agent-service","marketing-content-service",com.bkanent.common.authz.AuthzRpcOperation.VALIDATE_DELEGATION,
+                    requestId,com.bkanent.common.authz.AuthzCanonicalHash.delegationRequestHash(c,binding),
+                    freshNonce,now,now+14,"Ed25519","fixture-agent",null),caller.getPrivate());
+            var signed=com.bkanent.common.authz.AuthzWireCodec.encodeDelegatedAuthorizationRequest(
+                    new com.bkanent.common.authz.DelegatedAuthorizationRequest(c,fresh,binding,proof));
+            var headers=mock(org.springframework.web.servlet.function.ServerRequest.Headers.class);
+            when(headers.header(com.bkanent.common.a2a.BeaconA2aHttpClient.AUTHORIZATION_HEADER)).thenReturn(List.of(signed));
+            // 只替身 Servlet 容器；由实际守卫验签、检验请求正文、消费持久 nonce 并锁真实任务所有权。
+            String wire=wrongBody?bytes+" ":bytes;
+            var actual=json.readTree(wire).at("/params/message/parts/0/data");
+            return (JsonNode)guard.handle(wire,headers,()->tx.execute(status->handler.handle(context(actual))));
+        }
+    }
+
+    private void preparePendingImageReview(Path dir) throws Exception {
+        var signed=new NativeSignedMarketingDispatch();
+        var root=saveRequest(null);
+        var saved=signed.send(source(root,signed.send(root),available("21","v1","3200000.00","2BR")));
+        assertThat(saved.path("status").textValue()).isEqualTo("SUCCEEDED");
+        var original=saved.at("/payload/ref");
+        var image=success(51,SOURCE_HASH); // 隔离样本：素材工人已验的合成 PNG，实际使用渲染器读取并验哈希。
+        var keys=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        try (var scope=com.bkanent.marketing.handoff.MarketingRecoveryBridgeChecks.signedFixtureImageWriter(keys,51,WRITE)) {
+            tx.executeWithoutResult(status->{
+                assertThat(selection.publishPrivate(image)).isEqualTo(image);
+                assertThat(selection.select(new DraftRef(original.path("contentId").asText(),
+                        original.path("revision").asLong(),original.path("contentHash").asText()),image)).isEqualTo(image);
+            });
+        }
+        var wrong=imageSubmit(original,new ImageRef(image.imageUuid(),image.version(),FACT_HASH));
+        assertThat(signed.send(wrong).at("/payload/code").textValue()).isEqualTo("DRAFT_IMAGE_SELECTION_CHANGED");
+        var request=imageSubmit(original,image);
+        assertThatThrownBy(()->signed.send(request,true)).isInstanceOf(com.bkanent.common.rag.RagException.class);
+        var wait=signed.send(request);
+        assertThat(wait.path("status").textValue()).isEqualTo("WAITING_HUMAN");
+        var review=wait.at("/payload/view/draft");
+        assertThat(review.at("/ref/revision").longValue()).isEqualTo(original.path("revision").longValue()+1);
+        assertThat(review.at("/ref/contentHash").textValue()).isNotEqualTo(original.path("contentHash").textValue());
+        assertThat(artifacts.verifiedRenderedHashes(original.path("contentId").asText(),review.at("/ref/revision").longValue(),review))
+                .singleElement().isNotEqualTo(SOURCE_HASH);
+        assertThat(signed.send(request)).isEqualTo(wait);
+        writeBridge(dir.resolve("pending-image-submit.json"),request);
+        writeBridge(dir.resolve("pending-image-wait.json"),wait);
+        var read=MarketingPendingReviewReader.read(jdbc,json,51,11,8,clock.instant(),500);
+        assertThat(read.blocked()).isFalse();
+        assertThat(read.items()).hasSize(2);
+        var hint="UPDATE marketing_workflow_draft SET current_revision=? WHERE content_id=?";
+        assertThat(jdbc.update(hint,original.path("revision").longValue(),original.path("contentId").textValue())).isOne();
+        try {
+            var changed=MarketingPendingReviewReader.read(jdbc,json,51,11,8,clock.instant(),500);
+            assertThat(changed.blocked()).isTrue();
+            assertThat(changed.items()).noneMatch(item->item.content().equals(original.path("contentId").textValue()));
+        } finally {
+            jdbc.update(hint,review.at("/ref/revision").longValue(),original.path("contentId").textValue());
+        }
+        var archive="SELECT details_json FROM marketing_workflow_draft_audit WHERE task_id=? AND event_kind='AUTHENTICATED_REVIEW_OPENED'";
+        var edit="UPDATE marketing_workflow_draft_audit SET details_json=? WHERE task_id=? AND event_kind='AUTHENTICATED_REVIEW_OPENED'";
+        var task=request.path("messageId").textValue();
+        var proof=jdbc.queryForObject(archive,String.class,task);
+        assertThat(jdbc.update(edit,"{}",task)).isOne();
+        try {
+            assertThat(signed.send(request)).isEqualTo(wait);
+            assertThat(jdbc.queryForObject(archive,String.class,task)).isEqualTo("{}");
+            var legacy=MarketingPendingReviewReader.read(jdbc,json,51,11,8,clock.instant(),500);
+            assertThat(legacy.blocked()).isTrue();
+            assertThat(legacy.items()).noneMatch(item->item.content().equals(original.path("contentId").textValue()));
+        } finally {
+            jdbc.update(edit,proof,task);
+        }
+        System.out.println("HANDOFF_MARKETING_PENDING_IMAGE_SIGNED_SELECTION_AND_DERIVATION_OK");
+    }
+
     private JsonNode sendForColdReview(JsonNode envelope) {
         var operation="RESUME_HUMAN".equals(envelope.path("kind").asText())?REVIEW:WRITE;
         return asWorkflowActor(operation,"51",envelope.path("workflowId").textValue(),"fixture-session",11L,8L,
@@ -224,6 +349,7 @@ class MarketingDraftWorkflowTest {
         assertThat(pending.path("status").textValue()).isEqualTo("WAITING_HUMAN");
         writeBridge(dir.resolve("pending-submit.json"),start);
         writeBridge(dir.resolve("pending-wait.json"),pending);
+        preparePendingImageReview(dir);
         com.bkanent.marketing.handoff.MarketingRecoveryBridgeChecks.pendingCase(jdbc,json,dir,true);
     }
 
@@ -237,15 +363,30 @@ class MarketingDraftWorkflowTest {
         var wait=awaitBridge(dir.resolve("pending-wait.json"));
         var at=Instant.parse(wait.path("sentAt").textValue());
         assertThat(MarketingPendingReviewReader.read(jdbc,json,51,11,8,at,500).items())
+                .filteredOn(item->item.waitMessage().equals(wait.path("messageId").textValue()))
                 .singleElement().satisfies(item->{
                     assertThat(item.waitMessage()).isEqualTo(wait.path("messageId").textValue());
                     assertThat(item.challenge()).isEqualTo(wait.at("/payload/challengeId").textValue());
                     assertThat(item.hash()).isEqualTo(request.at("/payload/draft/contentHash").textValue());
                     assertThat(item.revision()).isEqualTo(request.at("/payload/draft/revision").longValue());
                 });
+        var imageWait=awaitBridge(dir.resolve("pending-image-wait.json"));
+        var imageDraft=imageWait.at("/payload/view/draft");
+        var imageRef=imageDraft.path("ref");
+        var imageOpen=Instant.parse(imageWait.path("sentAt").textValue());
+        assertThat(MarketingPendingReviewReader.read(jdbc,json,51,11,8,imageOpen,500).items())
+                .filteredOn(item->item.waitMessage().equals(imageWait.path("messageId").textValue()))
+                .singleElement().satisfies(item->{
+                    assertThat(item.challenge()).isEqualTo(imageWait.at("/payload/challengeId").textValue());
+                    assertThat(item.revision()).isEqualTo(imageRef.path("revision").longValue());
+                    assertThat(item.hash()).isEqualTo(imageRef.path("contentHash").textValue());
+                });
+        assertThat(artifacts.verifiedRenderedHashes(imageRef.path("contentId").textValue(),imageRef.path("revision").longValue(),imageDraft))
+                .singleElement().isNotEqualTo(SOURCE_HASH);
         assertThat(MarketingPendingReviewReader.read(jdbc,json,51,11,8,
-                Instant.parse(wait.at("/payload/expiresAt").textValue()),500))
+                Instant.parse(imageWait.at("/payload/expiresAt").textValue()),500))
                 .isEqualTo(new MarketingPendingReviewReader.Coverage(false,List.of()));
+        System.out.println("HANDOFF_MARKETING_PENDING_IMAGE_ORIGINAL_DERIVATION_MYSQL_COLD_OK");
         System.out.println("HANDOFF_MARKETING_PENDING_REVIEW_TRUE_CASE_MYSQL_COLD_OK");
     }
 

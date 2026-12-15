@@ -143,7 +143,8 @@ public class MarketingDraftWorkflowService {
         contracts.validateResponse(AGENT, action, VERSION, request, result);
         store.checkpoint(task, next.stage(), next.state(), result);
         store.receipt(task, messageId, hash, result);
-        if (initial && MarketingReturnLineage.ACTION.equals(action) && next.stage() == Stage.REVIEW
+        if (initial && (MarketingReturnLineage.ACTION.equals(action) || SUBMIT_WITH_IMAGES.equals(action))
+                && next.stage() == Stage.REVIEW
                 && actor.hasOriginalOrganization() && actor.run().equals(workflowId)) {
             // 冻结实际进入待审的签入组织与回执；历史同键恢复在此前返回，不能补写来源。
             var original = mapper.createObjectNode().put("company", actor.company()).put("department", actor.department())
@@ -151,6 +152,12 @@ public class MarketingDraftWorkflowService {
                     .put("challenge", result.at("/payload/challengeId").textValue())
                     .put("expiresAt", result.at("/payload/expiresAt").textValue());
             original.set("draft", next.state().path("draft"));
+            if (SUBMIT_WITH_IMAGES.equals(action)) {
+                // 正式送审冻结的是渲染派生稿；原请求只证明选择依据，不能充当实际新稿版。
+                original.set("selectionDraft", request.at("/payload/draft"));
+                original.set("selectedAssets", request.at("/payload/selectedAssets"));
+                original.put("renderedManifest", result.at("/payload/view/draft/assetHash").textValue());
+            }
             audit(task, request, "AUTHENTICATED_REVIEW_OPENED", null, null, null, original, now);
         }
         boolean keptPrice = task.stage() == Stage.PRICE_SOURCE

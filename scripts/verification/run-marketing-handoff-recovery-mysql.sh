@@ -40,6 +40,8 @@ if [[ "${BK_SAVE_LINEAGE_BRIDGE_ONLY:-0}" == 1 || "${BK_SIGNED_RECOVERY_INVENTOR
     sale_mysql_root bk_marketing <<SQL
 CREATE USER 'bk_save_lineage_probe'@'127.0.0.1' IDENTIFIED BY '$password';
 GRANT SELECT,INSERT,UPDATE ON bk_marketing.* TO 'bk_save_lineage_probe'@'127.0.0.1';
+GRANT DELETE ON bk_marketing.a2a_request_nonce TO 'bk_save_lineage_probe'@'127.0.0.1';
+GRANT DELETE ON bk_marketing.a2a_task_execution_reservation TO 'bk_save_lineage_probe'@'127.0.0.1';
 CREATE TABLE bk_save_lineage_probe(nonce CHAR(64) PRIMARY KEY);
 INSERT INTO bk_save_lineage_probe VALUES ('$marker');
 SQL
@@ -185,6 +187,8 @@ SQL
             "-Dtest=MarketingDraftWorkflowTest#nativePendingReviewCaseSurvivesColdRestartWithoutReceipt" \
             test > "$logs/native-marketing-pending-review-cold.log" 2>&1
         grep -Fx HANDOFF_MARKETING_PENDING_REVIEW_TRUE_CASE_MYSQL_COLD_OK "$logs/native-marketing-pending-review-cold.log"
+        grep -Fx HANDOFF_MARKETING_PENDING_IMAGE_SIGNED_SELECTION_AND_DERIVATION_OK "$logs/native-marketing-save-lineage.log"
+        grep -Fx HANDOFF_MARKETING_PENDING_IMAGE_ORIGINAL_DERIVATION_MYSQL_COLD_OK "$logs/native-marketing-pending-review-cold.log"
     fi
     exit 0
 fi
