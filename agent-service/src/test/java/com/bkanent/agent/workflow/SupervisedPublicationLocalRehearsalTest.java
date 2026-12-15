@@ -154,6 +154,9 @@ class SupervisedPublicationLocalRehearsalTest {
                 var jdbc = new JdbcTemplate(database);
                 jdbc.execute("SET MODE MySQL");
                 new ResourceDatabasePopulator(new FileSystemResource(args[1])).execute(database);
+                new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                        new org.springframework.core.io.ClassPathResource("workflow/supervised-publication-origin-fixture.sql"))
+                        .execute(database);
                 var work = Path.of(args[0]);
                 var rehearsal = new Rehearsal(work, jdbc);
                 if (Files.isRegularFile(work.resolve("mq-topic"))) {

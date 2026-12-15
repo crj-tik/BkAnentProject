@@ -568,6 +568,9 @@ public class SupervisedDraftLocalRehearsalTest {
             jdbc.execute("SET MODE MySQL");
             new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
                     new org.springframework.core.io.FileSystemResource(migration)).execute(jdbc.getDataSource());
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                    new org.springframework.core.io.ClassPathResource("workflow/supervised-publication-origin-fixture.sql"))
+                    .execute(jdbc.getDataSource());
             var publishStore = new SupervisedPublicationStore(jdbc, json, new DataSourceTransactionManager(jdbc.getDataSource()));
             var publication = new SupervisedPublicationCoordinator(publishStore, canonical, json, transport, Clock.systemUTC());
             var publisher = new LocalDraftBoundAuthorization(authority, ACTOR, SESSION,

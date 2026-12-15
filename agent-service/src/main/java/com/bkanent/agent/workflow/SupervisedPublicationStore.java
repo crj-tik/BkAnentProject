@@ -55,6 +55,15 @@ final class SupervisedPublicationStore {
                 run, request, hash, encode(outbound));
     }
 
+    void recordPrepareOrigin(String run, String request, long company, long department,
+                             String actor, String operation, String outboundHash) {
+        // 只为同一次新增命令写入原准入，已存在的旧命令和原回执永不补写。
+        one(jdbc.update("UPDATE agent_supervised_publication_command SET prepare_company_id=?,prepare_department_id=?,"
+                        + "prepare_actor_id=?,prepare_operation=?,prepare_outbound_hash=?"
+                        + " WHERE run_id=? AND request_id=? AND prepare_company_id IS NULL AND response_json IS NULL",
+                company, department, actor, operation, outboundHash, run, request));
+    }
+
     void claim(String run, String request, String token, State state, long now, long deadline) {
         one(jdbc.update("UPDATE agent_supervised_publication_workflow SET state_json=?,active_request_id=?,lease_token=?,lease_until_ms=?"
                         + " WHERE run_id=? AND (lease_token IS NULL OR lease_until_ms<=?)",

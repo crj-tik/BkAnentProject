@@ -164,6 +164,15 @@ public final class SupervisedPublicationCoordinator {
                 outbound = humanDecision(run, input, action, state);
             }
             store.insert(run, request, hash, outbound);
+            if (action == Action.PREPARE) {
+                var context = AgentAuthorizationScope.current().session().context();
+                Long company = context.companyId();
+                // 只使用已经绑定此执行摘要的原签名准入；不凭本人现属关系补公司。
+                if (company != null && company > 0) {
+                    store.recordPrepareOrigin(run, request, company, department, actor,
+                            action.operation(), hashes.hash(outbound.toString()));
+                }
+            }
         }
         String token = id();
         store.claim(run, request, token, state, now, now + LEASE_MS);

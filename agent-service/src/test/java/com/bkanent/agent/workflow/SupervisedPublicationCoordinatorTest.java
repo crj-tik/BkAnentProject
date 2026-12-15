@@ -60,6 +60,8 @@ class SupervisedPublicationCoordinatorTest {
                 CREATE TABLE agent_supervised_publication_command (
                   run_id VARCHAR(128) REFERENCES agent_supervised_publication_workflow(run_id), request_id VARCHAR(128),
                   input_hash CHAR(64) NOT NULL, outbound_json CLOB NOT NULL, response_json CLOB,
+                  prepare_company_id BIGINT, prepare_department_id BIGINT, prepare_actor_id VARCHAR(64),
+                  prepare_operation VARCHAR(96), prepare_outbound_hash CHAR(64),
                   PRIMARY KEY(run_id,request_id))
                 """);
         store = new SupervisedPublicationStore(jdbc, json, new DataSourceTransactionManager(database));
@@ -70,6 +72,66 @@ class SupervisedPublicationCoordinatorTest {
 
     @AfterEach
     void cleanup() { if (database != null) database.shutdown(); }
+
+    @Test
+    void prepareKeepsOriginalAdmissionAndSavedPlanWithoutBackfillingLegacyReplay() throws Exception {
+        var jdbc = new JdbcTemplate(database);
+        when(transport.exchangePublication(eq(DEPARTMENT), anyString(), anyString(), eq(SESSION), any()))
+                .thenAnswer(call -> waitResult(call.getArgument(4), "original", false, plan(DEPARTMENT)));
+        var prepared = command("prepare-1", prepare());
+        var original = store.command(RUN, "prepare-1");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_supervised_publication_command WHERE run_id=?"
+                + " AND request_id=? AND prepare_company_id=11 AND prepare_department_id=? AND prepare_actor_id=?"
+                + " AND prepare_operation=? AND prepare_outbound_hash=?",
+                Integer.class, RUN, "prepare-1", DEPARTMENT, ACTOR, PUBLICATION_PREPARE,
+                hashes.hash(original.outbound().toString()))).isEqualTo(1);
+        assertThat(original.outbound().at("/payload/approvedDraft/revision").longValue()).isEqualTo(3L);
+        assertThat(original.response()).isNotNull();
+        lane = restart(START);
+        assertThat(command("prepare-1", prepare())).isEqualTo(prepared);
+        jdbc.update("UPDATE agent_supervised_publication_command SET prepare_company_id=NULL,prepare_department_id=NULL,"
+                + "prepare_actor_id=NULL,prepare_operation=NULL,prepare_outbound_hash=NULL");
+        assertThat(command("prepare-1", prepare())).isEqualTo(prepared);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_supervised_publication_command"
+                + " WHERE prepare_company_id IS NOT NULL", Integer.class)).isZero();
+    }
+
+    @Test
+    void nativePreparePersistsOriginalAdmissionAndPlan() throws Exception {
+        String port = System.getenv("BK_PREPARE_ORIGIN_MYSQL_PORT");
+        org.junit.jupiter.api.Assumptions.assumeTrue(port != null);
+        assertThat(port).matches("[0-9]{1,5}");
+        var nativeSource = new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                "jdbc:mysql://127.0.0.1:" + port + "/bk_agent?sslMode=DISABLED&allowPublicKeyRetrieval=true",
+                "bk_prepare_origin_probe", System.getenv("BK_PREPARE_ORIGIN_MYSQL_SECRET"));
+        var jdbc = new JdbcTemplate(nativeSource);
+        assertThat(jdbc.queryForObject("SELECT nonce FROM bk_prepare_origin_fixture", String.class))
+                .isEqualTo(System.getenv("BK_PREPARE_ORIGIN_FIXTURE"));
+        store = new SupervisedPublicationStore(jdbc, json, new DataSourceTransactionManager(nativeSource));
+        hashes = new OrchestrationStore(jdbc, json);
+        lane = restart(START);
+        when(transport.exchangePublication(eq(DEPARTMENT), anyString(), anyString(), eq(SESSION), any()))
+                .thenAnswer(call -> waitResult(call.getArgument(4), "native", false, plan(DEPARTMENT)));
+        var prepared = command("prepare-1", prepare());
+        assertThat(prepared.path("status").asText()).isEqualTo("WAITING_CONFIRMATION");
+        var original = store.command(RUN, "prepare-1");
+        assertThat(jdbc.queryForObject("SELECT prepare_outbound_hash FROM agent_supervised_publication_command"
+                + " WHERE run_id=? AND request_id=?", String.class, RUN, "prepare-1"))
+                .isEqualTo(hashes.hash(original.outbound().toString()));
+        lane = restart(START);
+        assertThat(command("prepare-1", prepare())).isEqualTo(prepared);
+        verify(transport, times(1)).exchangePublication(eq(DEPARTMENT), anyString(), anyString(), eq(SESSION), any());
+    }
+
+    @Test
+    void prepareRollsBackWorkflowAndCommandIfAdmissionCannotBeSaved() {
+        var jdbc = new JdbcTemplate(database);
+        jdbc.execute("ALTER TABLE agent_supervised_publication_command ADD CONSTRAINT fixture_origin_failure"
+                + " CHECK (prepare_company_id IS NULL)");
+        assertThatThrownBy(() -> command("prepare-1", prepare())).isInstanceOf(RuntimeException.class);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_supervised_publication_workflow", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_supervised_publication_command", Integer.class)).isZero();
+    }
 
     @Test
     void persistsFrozenPlanAndRequiresFreshOriginalActorClickAfterLogin() throws Exception {
@@ -401,6 +463,7 @@ class SupervisedPublicationCoordinatorTest {
         when(entry.executionBinding()).thenReturn(binding);
         when(session.context()).thenReturn(context);
         when(context.departmentId()).thenReturn(department);
+        when(context.companyId()).thenReturn(11L);
         when(context.runId()).thenReturn(run);
         when(context.sessionId()).thenReturn(SESSION);
         when(context.allowedOperations()).thenReturn(operations);
