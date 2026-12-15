@@ -3422,6 +3422,45 @@ class MarketingHandoffMaterialCutTest {
             }
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",
                     Long.class,com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_TRANSFER_KIND)).isZero();
+            var transferKind=com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_TRANSFER_KIND;
+            var transferInput=new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,transfer,transferProof,
+                    transferItem.opaqueRef(),"l",listing.getPublic(),fresh->
+                    com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferProof(fresh,List.of(transferItem),"l",listing.getPrivate()),live);
+            var beforeTransfer=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput);
+            assertThat(materialSource(beforeTransfer,transferKind).missingRefs()).containsExactly(transferItem.opaqueRef());
+            var transferVersion=MarketingHandoffRecoveryInventory.listingReturnedTransferSupplementVersion(scope,
+                    new MarketingHandoffRecoveryInventory.SupplementalItem(transferKind,transferItem.opaqueRef(),transferItem.versionDigest()));
+            jdbc.update("""
+                    INSERT INTO marketing_handoff_listing_supplement_receipt
+                        (company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                         duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,request_key,command_digest,
+                         receipt_ref,received_at,item_kind)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,COMPANY,8,OWNER,RECEIVER+1,97,ref.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),
+                    scope.archiveVersion(),scope.cutDigest(),transferVersion,transferItem.opaqueRef(),transferItem.versionDigest(),
+                    "read-only-transfer-fixture","9".repeat(64),UUID.randomUUID().toString(),java.sql.Timestamp.from(now),transferKind);
+            assertThat(inventory.reviewListingReturnedTransferSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),transferInput).receiptState())
+                    .isEqualTo("NOT_RECEIVED");
+            jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=?,item_version=? WHERE item_kind=?",
+                    RECEIVER,"9".repeat(64),transferKind);
+            assertThat(inventory.reviewListingReturnedTransferSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),transferInput).receiptState())
+                    .isEqualTo("NOT_RECEIVED");
+            jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET item_version=? WHERE item_kind=?",
+                    transferItem.versionDigest(),transferKind);
+            var afterTransfer=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput);
+            assertThat(afterTransfer.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            assertThat(materialSource(afterTransfer,transferKind).missingRefs()).isEmpty();
+            assertThat(afterTransfer.sources().stream().filter(row->!row.source().equals(transferKind)).toList())
+                    .isEqualTo(beforeTransfer.sources().stream().filter(row->!row.source().equals(transferKind)).toList());
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingReturnedTransferSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
+                    new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,transfer,transferProof,
+                            transferItem.opaqueRef(),"l",listing.getPublic(),fresh->
+                                    com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferProof(fresh,List.of(),"l",listing.getPrivate()),live)));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewListingReturnedTransferSupplementReceipt(
+                    OWNER,ref,dept,"a",auth.getPublic(),new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(
+                    permit,five,transfer,transferProof,transferItem.opaqueRef(),"l",listing.getPublic(),transferInput.source(),
+                    (q,m)->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);})));
+            jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",transferKind);
             jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",returnedKind);
             jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",kind);
         }
@@ -3963,7 +4002,7 @@ class MarketingHandoffMaterialCutTest {
                                                     } catch (Exception failed) { throw new IllegalStateException(failed); }
                                                 });
                                 var reviewed=source.inspectUnifiedCaseSourceBoard(1,exact,proof,"scope",auth,null,null,null,
-                                        returned?null:input,returned?input:null);
+                                        returned||transfer?null:input,returned?input:null,transfer?input:null);
                                 var draftRow=materialSource(reviewed,typed.kind());
                                 assertThat(draftRow.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(
                                         row.opaqueRef(),row.versionDigest(),true));
@@ -3971,7 +4010,8 @@ class MarketingHandoffMaterialCutTest {
                                 assertThat(draftRow.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
                                 assertThat(reviewed.status()).isEqualTo("INCOMPLETE_INVENTORY");
                                 assertThat(counter).hasValue(1);
-                                System.out.println(returned?"HANDOFF_LISTING_RETURN_FRESH_REVIEW_SINGLE_2470_BOARD_PARTIAL_OK"
+                                System.out.println(transfer?"HANDOFF_LISTING_TRANSFER_RETURN_FRESH_REVIEW_SINGLE_2480_BOARD_PARTIAL_OK"
+                                        :returned?"HANDOFF_LISTING_RETURN_FRESH_REVIEW_SINGLE_2470_BOARD_PARTIAL_OK"
                                         :"HANDOFF_LISTING_DRAFT_FRESH_REVIEW_SINGLE_2450_BOARD_PARTIAL_OK");
                             }
                             var badType=assertThrows(org.springframework.dao.DataAccessException.class,()->jdbc.update(
