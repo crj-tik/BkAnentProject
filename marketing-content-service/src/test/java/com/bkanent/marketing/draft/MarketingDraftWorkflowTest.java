@@ -213,6 +213,32 @@ class MarketingDraftWorkflowTest {
             var request = awaitBridge(dir.resolve("return-in-" + n));
             var reply = n == 5 ? sendForLineage(request, 8, REVIEW) : sendForLineage(request, 8);
             if (n == 3) saved = reply;
+            if (n == 4) {
+                var live=MarketingPendingReviewReader.read(jdbc,json,41,11,8,clock.instant(),500);
+                assertThat(live.blocked()).isFalse();
+                assertThat(live.items()).containsExactly(new MarketingPendingReviewReader.Item(
+                        saved.at("/payload/ref/contentId").textValue(), saved.at("/payload/ref/revision").longValue(),
+                        saved.at("/payload/ref/contentHash").textValue(),reply.path("messageId").textValue(),
+                        reply.at("/payload/challengeId").textValue()));
+                assertThat(MarketingPendingReviewReader.read(jdbc,json,41,11,9,clock.instant(),500))
+                        .isEqualTo(new MarketingPendingReviewReader.Coverage(false,List.of()));
+                var requestId=request.path("messageId").textValue();
+                var read="SELECT details_json FROM marketing_workflow_draft_audit WHERE task_id=? AND event_kind='AUTHENTICATED_REVIEW_OPENED'";
+                var change="UPDATE marketing_workflow_draft_audit SET details_json=? WHERE task_id=? AND event_kind='AUTHENTICATED_REVIEW_OPENED'";
+                var original=jdbc.queryForObject(read,String.class,requestId);
+                assertThat(jdbc.update(change,"{}",requestId)).isOne();
+                try {
+                    assertThat(sendForLineage(request,8)).isEqualTo(reply);
+                    assertThat(jdbc.queryForObject(read,String.class,requestId)).isEqualTo("{}");
+                    assertThat(MarketingPendingReviewReader.read(jdbc,json,41,11,8,clock.instant(),500))
+                            .isEqualTo(new MarketingPendingReviewReader.Coverage(true,List.of()));
+                } finally {
+                    jdbc.update(change,original,requestId);
+                }
+                assertThat(MarketingPendingReviewReader.read(jdbc,json,41,11,8,
+                        Instant.parse(reply.at("/payload/expiresAt").textValue()),500))
+                        .isEqualTo(new MarketingPendingReviewReader.Coverage(false,List.of()));
+            }
             if (n == 5) {
                 var lineage = MarketingReturnLineage.pending(
                         new MarketingSaveLineage.Origin("41", 11, 8, "handoff-return-bridge", "handoff-return-original",
@@ -225,6 +251,9 @@ class MarketingDraftWorkflowTest {
                 assertThat(MarketingReturnLineageReader.read(jdbc, json, reScoped)).isEmpty();
                 assertThat(countWhere("audit", "event_kind='HUMAN_DECISION'")).isOne();
                 assertThat(count("approval")).isZero();
+                assertThat(MarketingPendingReviewReader.read(jdbc,json,41,11,8,clock.instant(),500))
+                        .isEqualTo(new MarketingPendingReviewReader.Coverage(false,List.of()));
+                System.out.println("HANDOFF_MARKETING_PENDING_REVIEW_LIVE_SCOPE_LEGACY_EXPIRY_AND_RETURN_OK");
             }
             writeBridge(dir.resolve("return-out-" + n), reply);
         }

@@ -143,6 +143,16 @@ public class MarketingDraftWorkflowService {
         contracts.validateResponse(AGENT, action, VERSION, request, result);
         store.checkpoint(task, next.stage(), next.state(), result);
         store.receipt(task, messageId, hash, result);
+        if (initial && MarketingReturnLineage.ACTION.equals(action) && next.stage() == Stage.REVIEW
+                && actor.hasOriginalOrganization() && actor.run().equals(workflowId)) {
+            // 冻结实际进入待审的签入组织与回执；历史同键恢复在此前返回，不能补写来源。
+            var original = mapper.createObjectNode().put("company", actor.company()).put("department", actor.department())
+                    .put("waitMessage", result.path("messageId").textValue())
+                    .put("challenge", result.at("/payload/challengeId").textValue())
+                    .put("expiresAt", result.at("/payload/expiresAt").textValue());
+            original.set("draft", next.state().path("draft"));
+            audit(task, request, "AUTHENTICATED_REVIEW_OPENED", null, null, null, original, now);
+        }
         boolean keptPrice = task.stage() == Stage.PRICE_SOURCE
                 && "KEEP_DRAFT_PRICE".equals(task.state().at("/priceDecision/decision").textValue());
         if ((task.stage() == Stage.REVIEW_SOURCE || keptPrice) && MarketingReturnLineage.ACTION.equals(action)

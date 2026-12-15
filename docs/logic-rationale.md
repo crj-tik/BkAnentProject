@@ -4561,3 +4561,9 @@
 **根因**：从已有受管保存证据反向正筛，只能证明已看见的样本，不能证明没有遗失的旧稿。已在审、已批准与其他领域不是本类别的完成依据。该只读证据不扩展授权、不共享素材，也不让部分清单通过正式办结。
 
 **位置**：`MarketingSaveLineageReader.readReceivableCoverage`、`MarketingHandoffReceiptAudit`。关联 OpenSpec 4.7。
+
+## LR-520 营销文字稿正在待决定的工作依据原签入挑战
+
+**结论**：真实文本稿送审、进入待决定后，Marketing 与原任务回执同事务记录原签入组织、当前确切稿版和原挑战。按原经办有界扫描，先枚举再验组织；旧项没有真实签入证据为未证。退回、已决定和到期均不转成 “仍待决定”。仅以当前同版匿名项入清单，旧可编辑稿签收不得复用；Agent 的决定恢复不是原送审挑战，不折叠成这一项。
+
+**根因及位置**：`MarketingDraftWorkflowService`、`MarketingPendingReviewReader` 和 `MarketingHandoffReceiptAudit`。原保存和原决定不等同送审，不能反推签入部门。无新审批、收讫、权限或正式接任。关联 4.7、LR-519。

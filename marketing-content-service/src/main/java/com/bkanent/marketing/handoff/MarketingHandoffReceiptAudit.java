@@ -160,6 +160,18 @@ final class MarketingHandoffReceiptAudit {
         sources.add(new SourceItems("MARKETING_WORKFLOW_DRAFTS",!complete?SourceCoverage.UNPROVEN
                 :workflowRows.isEmpty()?SourceCoverage.PROVEN_EMPTY:SourceCoverage.EXACT_ITEMS,workflowRows,
                 workflowRows.stream().filter(item->!item.received()).map(SourceItem::opaqueRef).toList()));
+        var pending=com.bkanent.marketing.draft.MarketingPendingReviewReader.read(jdbc,
+                new com.fasterxml.jackson.databind.ObjectMapper(),owner.outgoing(),owner.company(),ref.department(),
+                clock.instant(),500);
+        var pendingRows=pending.items().stream().map(item->{
+            var raw="MARKETING_PENDING_REVIEW:"+item.content()+":"+item.waitMessage();
+            return new SourceItem(hide.opaque("REF",raw),
+                    hide.opaque("VERSION",raw+"\n"+item.revision()+"\n"+item.hash()+"\n"+item.challenge()),false);
+        }).sorted(java.util.Comparator.comparing(SourceItem::opaqueRef)).toList();
+        // 旧可编辑稿签收不适用于在审挑战；没有专用的同版签收时保留缺签。
+        sources.add(new SourceItems("MARKETING_PENDING_REVIEW",pending.blocked()?SourceCoverage.UNPROVEN
+                :pendingRows.isEmpty()?SourceCoverage.PROVEN_EMPTY:SourceCoverage.EXACT_ITEMS,pendingRows,
+                pendingRows.stream().map(SourceItem::opaqueRef).toList()));
         sources.add(siteLossSource(frozen, versions, review, audited.validRefs(), hide));
         var external=externalSources(frozen,scope,versions,review,audited.validRefs(),hide);
         sources.addAll(external.sources());
