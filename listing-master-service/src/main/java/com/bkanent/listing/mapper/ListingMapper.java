@@ -27,7 +27,7 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
                 .notExists(APPROVED_PRIMARY_SIGNING));
     }
 
-    // 成交候选的列表与确切复核都排除原交易的相反决定；不把退回或办结前终止称为办结后作废。
+    // 列表和确切复核同认原经办材料及有效办结时序；矛盾事实不可当新案例，也不是办结后作废。
     @Select("""
             <script>
             SELECT l.id AS listingId, l.version AS listingVersion, l.status AS actualListingStatus, l.district_code AS districtCode,
@@ -48,6 +48,8 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
                     AND s.listing_id=l.id AND s.approval_id=a.approval_id AND s.hold_id=h.hold_id
                     AND s.signing_revision=r.registration_revision AND s.evidence_revision=c.evidence_revision
                     AND s.content_digest=c.content_digest AND s.reported_transfer_ms=c.transferred_ms
+                    AND s.actor_user_id=r.actor_user_id AND s.broker_id=d.broker_id
+                    AND c.confirmed_ms &gt;= s.submitted_ms AND c.confirmed_ms &gt;= c.transferred_ms
             </if>
             WHERE l.deleted=0 AND l.version &gt;= 0 AND r.status='APPROVED'
               AND r.actor_user_id=#{actor} AND d.actor_user_id=#{actor}

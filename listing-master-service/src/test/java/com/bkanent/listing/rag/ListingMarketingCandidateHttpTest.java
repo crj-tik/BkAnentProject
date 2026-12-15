@@ -207,6 +207,49 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
         org.mockito.Mockito.verifyNoInteractions(external);
     }
 
+    @Test void completedCandidatesAndSignedPointCheckRejectWrongSubmitterOrImpossibleCompletionOrder() throws Exception {
+        seedApproved(10, 123);
+        var origin = jdbc.queryForMap("SELECT signing_id,approval_id,hold_id FROM listing_signing_approval WHERE listing_id=10");
+        String material = java.util.UUID.randomUUID().toString(), complete = java.util.UUID.randomUUID().toString();
+        byte[] digest = new byte[32];
+        jdbc.update("""
+                INSERT INTO listing_transfer_submission(submission_id,listing_id,signing_id,approval_id,hold_id,
+                  signing_revision,evidence_revision,actor_user_id,broker_id,request_id,request_hash,content_digest,
+                  reported_transfer_ms,evidence_note,revision_reason,submitted_ms)
+                VALUES (?,10,?,?,?,2,1,123,41,'case-material',?,?,30,'合成材料','首版',40)
+                """, material, origin.get("signing_id"), origin.get("approval_id"), origin.get("hold_id"), digest, digest);
+        jdbc.update("""
+                INSERT INTO listing_transfer_completion(completion_id,listing_id,signing_id,approval_id,hold_id,
+                  signing_revision,submission_id,evidence_revision,content_digest,actor_user_id,request_id,request_hash,
+                  reason,transferred_ms,confirmed_ms)
+                VALUES (?,10,?,?,?,2,?,1,?,776,'case-complete',?,'合成完成',30,50)
+                """, complete, origin.get("signing_id"), origin.get("approval_id"), origin.get("hold_id"), material, digest, digest);
+        String cases = "{\"marketingUse\":\"COMPLETED_CASE\"}";
+        var operations = List.of(READ, "marketing.draft.write.own");
+        var initial = query(cases, "123", List.of(READ)).path("items");
+        assertThat(initial).hasSize(1);
+        var input = checkInput(initial.get(0));
+        assertThat(rpcCheck(input, "123", operations).basisRef()).isEqualTo(input.expectedBasisRef());
+        var signedList = wire(cases, "123", List.of(READ));
+        assertThat(rpc.marketingCandidates(signedList, envelope(signedList, "123")).items()).hasSize(1);
+
+        // 保留原完成号、材料摘要和主位，仅改变本域的单个条件。
+        for (var bad : List.of(
+                List.of("UPDATE listing_transfer_submission SET actor_user_id=? WHERE submission_id=?", 999, 123, material),
+                List.of("UPDATE listing_transfer_submission SET broker_id=? WHERE submission_id=?", 99, 41, material),
+                List.of("UPDATE listing_transfer_completion SET confirmed_ms=? WHERE completion_id=?", 39, 50, complete),
+                List.of("UPDATE listing_transfer_completion SET confirmed_ms=? WHERE completion_id=?", 29, 50, complete))) {
+            String sql = (String) bad.get(0);
+            jdbc.update(sql, bad.get(1), bad.get(3));
+            assertThat(query(cases, "123", List.of(READ)).path("items")).isEmpty();
+            assertPointFailure(input, "123", operations, RagErrorCode.FORBIDDEN);
+            jdbc.update(sql, bad.get(2), bad.get(3));
+            assertThat(rpcCheck(input, "123", operations).basisRef()).isEqualTo(input.expectedBasisRef());
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM listing_transfer_completion WHERE completion_id=?", Integer.class, complete))
+                .isOne();
+    }
+
     @Test void signedPointCheckRejectsChangedPurposeBasisOwnershipAndMissingDraftPermission() throws Exception {
         var picked = query("{}", "123", List.of(READ)).path("items").get(0);
         var input = checkInput(picked);
