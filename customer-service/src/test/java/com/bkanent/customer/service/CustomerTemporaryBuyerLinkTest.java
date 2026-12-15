@@ -95,7 +95,7 @@ class CustomerTemporaryBuyerLinkTest {
         var links = proxy(new CustomerTemporaryBuyerLinkService(jdbc, temp, official), tx, CustomerTemporaryBuyerLinkService.class);
         var timeline = proxy(new CustomerActualViewingTimelineService(jdbc), tx, CustomerActualViewingTimelineService.class);
         // The old history endpoint still uses its existing source and response schema.
-        var ordinary = proxy(new CustomerActualViewingService(jdbc, new ListingActualViewingClient("", ""), tx),
+        var ordinary = proxy(new CustomerActualViewingService(jdbc, new ListingActualViewingClient("", ""), tx, org.mockito.Mockito.mock(ViewingRegistrationMonthPolicy.class)),
                 tx, CustomerActualViewingService.class);
         listingClient = new ListingAppointmentHistoryClient("customer-read-current", APPOINTMENT_SECRET);
         appointmentRpc = org.mockito.Mockito.mock(com.bkanent.common.rpc.ListingAppointmentHistoryRpcService.class);

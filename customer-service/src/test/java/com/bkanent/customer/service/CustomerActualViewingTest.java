@@ -108,7 +108,7 @@ class CustomerActualViewingTest {
                     return listingSource.check(request, envelope, auth);
                 });
         var manager = new JdbcTransactionManager(database);
-        var proxy = new ProxyFactory(new CustomerActualViewingService(jdbc, client, manager));
+        var proxy = new ProxyFactory(new CustomerActualViewingService(jdbc, client, manager, org.mockito.Mockito.mock(ViewingRegistrationMonthPolicy.class)));
         proxy.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
         var feedback = new ProxyFactory(new CustomerActualViewingFeedbackService(jdbc));
         feedback.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));

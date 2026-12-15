@@ -69,6 +69,30 @@ def listing(key):
 
 cache = Path(passfile).parent / "viewing-month.json"
 customer = "/customers/79999/actual-viewings"
+if phase in ("guard", "guard-cold"):
+    fact = json.loads(cache.with_name("viewing-month-guard.json").read_text())
+    actual_path = fact["temporary"]
+    for registered, record_path, old_request in fact["baseline"]:
+        assert post(record_path,old_request,owner) == registered
+        assert get(record_path+"/"+registered["tripId"],owner) == registered
+    expected = {"recorded":"HISTORICAL_VIEWING_REVIEW_REQUIRED"}
+    for root, items, prefix in ((customer,fact["formal"],"formal"),(actual_path,fact["tmp"],"temporary")):
+        past, current = items
+        for key, details in (("past",[past]),("mixed",[current,past])):
+            status, payload = call(gw,root,{"requestId":"month-guard-"+prefix+"-"+key,"items":details},owner)
+            assert status == 409 and payload["code"] == expected["recorded"], (root,key,status,payload.get("code"))
+        if phase == "guard":
+            succeeded = post(root,{"requestId":"month-guard-"+prefix+"-valid","items":[current]},owner)
+            fact.setdefault("current",[]).append([root,succeeded,{"requestId":"month-guard-"+prefix+"-valid","items":[current]}])
+            assert succeeded["items"][0]["businessCountEligible"] is True
+        else:
+            original, command = next((value,command) for path,value,command in fact["current"] if path == root)
+            assert post(root,command,owner) == original
+            assert get(root+"/"+original["tripId"],owner) == original
+    cache.with_name("viewing-month-guard.json").write_text(json.dumps(fact))
+    print("VIEWING_HISTORICAL_MONTH_GUARD_"+phase.upper().replace("-","_")+"_MIXED_ATOMIC_AND_ORIGINAL_REPLAY_OK")
+    sys.exit(0)
+
 if phase == "cold":
     records = json.loads(cache.read_text())
     for original, body, fpath, feedback, fb, history in records:
@@ -152,3 +176,29 @@ for tag, occurred, eligible in (("same",cutoff-1,True),("next",cutoff,False)):
 cache.write_text(json.dumps(records))
 print("VIEWING_BEIJING_MONTH_NATIVE_SIGNED_APPROVAL_DAY_COUNTS_NEXT_DAY_EXCLUDED_FEEDBACK_STAYS_OK")
 
+
+if os.environ.get("BK_VIEWING_MONTH_GUARD_PROBE") == "1":
+    regular = listing("month-guard-current")
+    mysql(f"""USE bk_customer;
+INSERT INTO customer_listing_inquiry(id,customer_id,listing_id,broker_id,owner_user_id,status,validation_state,
+    checked_listing_version,checked_at,deleted) VALUES (90002,79999,{regular},401,103,'FOLLOWING','CONFIRMED','1',NOW(),0);
+""")
+    temp = post("/customers/temporary-buyers",{"requestId":"month-guard-temp-contact","name":"隔离临时买方",
+        "telephone":"13800000168","contactChecked":True},owner)
+    temp_path = "/customers/temporary-buyers/"+temp["buyerRef"]+"/actual-viewings"
+    old_listing = get("/listings/"+one+"/temporary-actual-viewing-source/v1",owner)
+    new_listing = get("/listings/"+regular+"/temporary-actual-viewing-source/v1",owner)
+    assert old_listing["listingId"] == one and new_listing["listingId"] == regular
+    past = when(cutoff-1)
+    earlier = when(min(cutoff+43_200_000,now-1_000))
+    assert datetime.fromisoformat(earlier).astimezone(china).date().day == 1
+    original_temporary = {"requestId":"month-guard-legacy-temporary","items":[{"listingId":one,
+        "expectedListingVersion":int(old_listing["listingVersion"]),"occurredAt":past}]}
+    temporary = post(temp_path,original_temporary,owner)
+    assert temporary["items"][0]["businessCountEligible"] is True
+    cache.with_name("viewing-month-guard.json").write_text(json.dumps({
+        "temporary":temp_path,
+        "baseline":[[records[0][0],customer,records[0][1]],[temporary,temp_path,original_temporary]],
+        "formal":[{"inquiryId":90001,"occurredAt":past},{"inquiryId":90002,"occurredAt":earlier}],
+        "tmp":[original_temporary["items"][0],{"listingId":regular,"expectedListingVersion":int(new_listing["listingVersion"]),"occurredAt":earlier}]
+    }))

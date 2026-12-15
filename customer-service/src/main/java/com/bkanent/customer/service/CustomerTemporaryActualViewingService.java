@@ -25,12 +25,14 @@ public class CustomerTemporaryActualViewingService {
     private final JdbcTemplate jdbc;
     private final ListingDirectActualViewingClient listing;
     private final TransactionTemplate transaction;
+    private final ViewingRegistrationMonthPolicy months;
 
     public CustomerTemporaryActualViewingService(JdbcTemplate jdbc, ListingDirectActualViewingClient listing,
-                                                 PlatformTransactionManager manager) {
+                                                 PlatformTransactionManager manager, ViewingRegistrationMonthPolicy months) {
         this.jdbc = jdbc;
         this.listing = listing;
         this.transaction = new TransactionTemplate(manager);
+        this.months = months;
     }
 
     public Trip record(UUID buyerRef, Command input) {
@@ -46,6 +48,7 @@ public class CustomerTemporaryActualViewingService {
         }
         var evidence = new ArrayList<Disposition>(command.items().size());
         try {
+            months.requireOrdinaryMonth(command.items().stream().map(Entry::occurredAt), Instant.now());
             for (var entry : command.items()) {
                 var timeBasis = listing.requireEligible(entry.listingId(), entry.expectedListingVersion(),
                         entry.occurredAt().toEpochMilli());
@@ -55,7 +58,7 @@ public class CustomerTemporaryActualViewingService {
                 }
                 evidence.add(timeBasis);
             }
-        } catch (AuthzException rejected) {
+        } catch (AuthzException | ViewingRegistrationMonthPolicy.HistoryReviewRequired rejected) {
             // The other copy of a concurrent request may already have committed.
             return recover(buyer, owner, command.requestId(), fingerprint, rejected);
         }
@@ -87,7 +90,7 @@ public class CustomerTemporaryActualViewingService {
         return new CustomerActualViewingService.AnomalyPrecheck(result);
     }
 
-    private Trip recover(String buyer, Owner owner, String requestId, byte[] hash, AuthzException original) {
+    private Trip recover(String buyer, Owner owner, String requestId, byte[] hash, RuntimeException original) {
         return transaction.execute(status -> {
             requireOwned(buyer, owner, true);
             var row = findRequest(owner, requestId, false);
@@ -101,11 +104,14 @@ public class CustomerTemporaryActualViewingService {
         var previous = findRequest(owner, command.requestId(), false);
         if (previous != null) return replay(previous, buyer, owner, hash);
         String trip = UUID.randomUUID().toString();
+        long recorded = System.currentTimeMillis();
+        // 现归属锁内复用同一登记时刻，整笔核验完成才允许创建临客实看。
+        months.requireOrdinaryMonth(command.items().stream().map(Entry::occurredAt), Instant.ofEpochMilli(recorded));
         jdbc.update("""
                 INSERT INTO customer_temporary_actual_viewing_trip(trip_id,temporary_buyer_ref,owner_user_id,broker_id,
                     request_id,request_hash,recorded_ms) VALUES (?,?,?,?,?,?,?)
                 ON DUPLICATE KEY UPDATE trip_id=trip_id
-                """, trip, buyer, owner.actor(), owner.broker(), command.requestId(), hash, System.currentTimeMillis());
+                """, trip, buyer, owner.actor(), owner.broker(), command.requestId(), hash, recorded);
         var accepted = findRequest(owner, command.requestId(), true);
         if (accepted == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         if (!trip.equals(accepted.tripId())) return replay(accepted, buyer, owner, hash);

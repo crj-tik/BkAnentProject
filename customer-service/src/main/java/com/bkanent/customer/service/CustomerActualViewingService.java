@@ -28,12 +28,14 @@ public class CustomerActualViewingService {
     private final JdbcTemplate jdbc;
     private final ListingActualViewingClient listings;
     private final TransactionTemplate transaction;
+    private final ViewingRegistrationMonthPolicy months;
 
     public CustomerActualViewingService(JdbcTemplate jdbc, ListingActualViewingClient listings,
-                                        PlatformTransactionManager manager) {
+                                        PlatformTransactionManager manager, ViewingRegistrationMonthPolicy months) {
         this.jdbc = jdbc;
         this.listings = listings;
         this.transaction = new TransactionTemplate(manager);
+        this.months = months;
     }
 
     public Trip record(long buyerId, Registration request) {
@@ -55,6 +57,7 @@ public class CustomerActualViewingService {
         try {
             requireFormalBuyer(authorizeBuyer(buyerId, actor, broker, false));
             checked = sources(buyerId, actor, broker, command.items(), false);
+            months.requireOrdinaryMonth(command.items().stream().map(Entry::occurredAt), Instant.now());
             // No Customer database transaction/locks across Listing calls.
             for (int i = 0; i < checked.size(); i++) {
                 var item = command.items().get(i);
@@ -65,7 +68,7 @@ public class CustomerActualViewingService {
                 if (anomaly != (item.anomalyReason() != null)) throw invalid();
                 classifications.add(timeBasis);
             }
-        } catch (AuthzException failure) {
+        } catch (AuthzException | ViewingRegistrationMonthPolicy.HistoryReviewRequired failure) {
             return transaction.execute(status -> {
                 authorizeBuyer(buyerId, actor, broker, true);
                 var previous = findRequest(actor, command.requestId(), true);
@@ -112,6 +115,8 @@ public class CustomerActualViewingService {
 
         var tripId = UUID.randomUUID().toString();
         long recorded = System.currentTimeMillis();
+        // 原键先读取；新登记在持锁后以实际写入时刻复验，防止调用房源期间跨北京时间月界。
+        months.requireOrdinaryMonth(request.items().stream().map(Entry::occurredAt), Instant.ofEpochMilli(recorded));
         jdbc.update("""
                 INSERT INTO customer_actual_viewing_trip(trip_id,buyer_id,owner_user_id,broker_id,request_id,request_hash,recorded_ms)
                 VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE trip_id=trip_id
