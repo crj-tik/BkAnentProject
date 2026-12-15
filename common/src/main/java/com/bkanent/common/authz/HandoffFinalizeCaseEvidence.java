@@ -30,6 +30,9 @@ public final class HandoffFinalizeCaseEvidence {
     private static final String CUSTOMER_ITEM_READ="bkanent:marketing:handoff-customer-inquiry-selected-read:v1";
     private static final String CUSTOMER_ITEM_PROOF="bkanent:customer:handoff-customer-inquiry-selected-partial:v1";
     private static final String CUSTOMER_OPAQUE_ITEM="bkanent:customer:handoff-opaque-inquiry-item:v1";
+    private static final String LISTING_PENDING_ITEM_READ="bkanent:marketing:handoff-pending-signing-exact-item-read:v1";
+    private static final String LISTING_PENDING_ITEM_PROOF="bkanent:listing:handoff-pending-signing-exact-item-partial:v1";
+    private static final String LISTING_PENDING_OPAQUE_ITEM="bkanent:listing:handoff-pending-signing-opaque-item:v1";
     private HandoffFinalizeCaseEvidence() { }
 
     public record Case(long company, long department, long outgoing, long receiver, long reviewer, long assigner,
@@ -242,6 +245,77 @@ public final class HandoffFinalizeCaseEvidence {
                 || !permitHash(permit).equals(proof.permitHash())
                 || !verify(LISTING_FIVE_PROOF,proof.body(),proof.signature(),listing)) throw denied();
         AuthzContract.hash(proof.sameSnapshotDigest());
+        return proof;
+    }
+
+    /** 原业务引用只可在签名服务之间流转，接手人只收到匿名引用。 */
+    public record ListingPendingSigningItemSelection(String signingId,long listingId,String holdId,long registrationRevision,
+            long listingVersion,String materialDigest,String businessDate,String fiveCutDigest) {
+        public ListingPendingSigningItemSelection {
+            AuthzContract.require(signingId!=null && signingId.matches("[A-Za-z0-9._:-]{1,96}") && listingId>0
+                    && holdId!=null && holdId.matches("[A-Za-z0-9._:-]{1,96}") && registrationRevision>0 && listingVersion>=0
+                    && businessDate!=null && businessDate.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}"));
+            AuthzContract.hash(materialDigest);
+            AuthzContract.hash(fiveCutDigest);
+        }
+        private String versionBody() {
+            return signingId+"\n"+listingId+"\n"+holdId+"\n"+registrationRevision+"\n"+listingVersion+"\n"
+                    +materialDigest+"\n"+businessDate;
+        }
+        private String body() { return versionBody()+"\n"+fiveCutDigest; }
+        public String versionDigest() {
+            // 版摘要独立于案卷随机数，完整共同截点由受签选择另验。
+            return AuthzCanonicalHash.bodyHash(versionBody().getBytes(StandardCharsets.US_ASCII));
+        }
+    }
+    public record ListingPendingSigningItemRequest(String permitHash,ListingPendingSigningItemSelection selection,UUID requestNonce,
+            String keyId,String signature) {
+        private String body() { return permitHash+"\n"+selection.body()+"\n"+requestNonce+"\n"+keyId; }
+    }
+    public record ListingPendingSigningItemProof(String selectionHash,String opaqueRef,String versionDigest,String keyId,String signature) {
+        private String body() { return selectionHash+"\n"+opaqueRef+"\n"+versionDigest+"\n"+keyId; }
+    }
+
+    /** 稳定匿名引用不随短票变化，不能反查原签约号。 */
+    public static String listingPendingSigningOpaqueRef(DepartmentProof department,String signingId,String keyId,PrivateKey key) {
+        var c=department.scope();
+        var stable=c.company()+":"+c.department()+":"+c.outgoing()+":"+c.receiver()+":"+c.assigner()+":"+c.assignment()
+                +":"+c.assignmentVersion()+":"+c.dutyVersion()+":"+c.archiveVersion()+":"+c.cutDigest()+"\n"+signingId+"\n"+keyId;
+        return AuthzCanonicalHash.bodyHash(sign(LISTING_PENDING_OPAQUE_ITEM,stable,key).getBytes(StandardCharsets.US_ASCII));
+    }
+
+    public static ListingPendingSigningItemRequest issueListingPendingSigningItemRequest(ReadPermit permit,ListingPendingSigningItemSelection selection,
+            String keyId,PrivateKey key) {
+        AuthzContract.require(selection!=null);
+        var item=new ListingPendingSigningItemRequest(permitHash(permit),selection,UUID.randomUUID(),keyId,null);
+        return new ListingPendingSigningItemRequest(item.permitHash(),selection,item.requestNonce(),keyId,sign(LISTING_PENDING_ITEM_READ,item.body(),key));
+    }
+
+    public static void verifyListingPendingSigningItemRequest(ReadPermit permit,ListingPendingSigningItemRequest request,String keyId,PublicKey key) {
+        if (request==null || request.selection()==null || request.requestNonce()==null || keyId==null || !keyId.equals(request.keyId())
+                || !permitHash(permit).equals(request.permitHash()) || !verify(LISTING_PENDING_ITEM_READ,request.body(),request.signature(),key)) throw denied();
+    }
+
+    public static ListingPendingSigningItemProof issueListingPendingSigningItemProof(ListingPendingSigningItemRequest request,
+            String opaqueRef,String versionDigest,String keyId,PrivateKey key) {
+        AuthzContract.hash(opaqueRef);
+        AuthzContract.hash(versionDigest);
+        var hash=AuthzCanonicalHash.bodyHash((request.body()+"\n"+request.signature()).getBytes(StandardCharsets.US_ASCII));
+        var proof=new ListingPendingSigningItemProof(hash,opaqueRef,versionDigest,keyId,null);
+        return new ListingPendingSigningItemProof(hash,opaqueRef,versionDigest,keyId,sign(LISTING_PENDING_ITEM_PROOF,proof.body(),key));
+    }
+
+    public static ListingPendingSigningItemProof verifyListingPendingSigningItemProof(DepartmentProof department,ReadPermit permit,ListingPendingSigningItemRequest request,
+            ListingPendingSigningItemProof proof,String authId,PublicKey auth,String marketingId,PublicKey marketing,
+            String listingId,PublicKey listing,Instant now) {
+        verifyDepartment(department,marketingId,marketing,now);
+        verifyListingFiveReadPermit(department,permit,authId,auth,now);
+        verifyListingPendingSigningItemRequest(permit,request,marketingId,marketing);
+        if (proof==null || listing==null || auth.equals(listing) || marketing.equals(listing) || listingId==null || !listingId.equals(proof.keyId())
+                || !AuthzCanonicalHash.bodyHash((request.body()+"\n"+request.signature()).getBytes(StandardCharsets.US_ASCII)).equals(proof.selectionHash())
+                || !verify(LISTING_PENDING_ITEM_PROOF,proof.body(),proof.signature(),listing)) throw denied();
+        AuthzContract.hash(proof.opaqueRef());
+        if (!request.selection().versionDigest().equals(proof.versionDigest())) throw denied();
         return proof;
     }
 

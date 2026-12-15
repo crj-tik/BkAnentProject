@@ -83,6 +83,16 @@ CREATE TABLE isolated_return_transfer AS SELECT * FROM listing_transfer_first_da
 CREATE TABLE isolated_open_draft AS SELECT * FROM listing_signing_draft_day_store_origin WHERE draft_id='draft-open';
 SQL
         fi
+        if [[ "${BK_HANDOFF_LISTING_PENDING_ITEM:-0}" == 1 ]]; then
+            [[ "${BK_HANDOFF_LISTING_FIVE:-0}" == 1 ]]
+            sale_mysql_root bk_listing -e 'INSERT INTO listing_viewing_appointment_day_store_origin SELECT * FROM isolated_formal_origin'
+            restart_sale_mysql
+            probe BRIDGE
+            [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == 1 ]]
+            [[ "$(sale_mysql_root bk_listing -e "SELECT status FROM listing_signing_registration WHERE signing_id='pending-si'")" == PENDING_REVIEW ]]
+            echo 'HANDOFF_LISTING_NATIVE_PENDING_SIGNING_OPAQUE_SOURCE_NO_ACTION_OK'
+            exit 0
+        fi
         restart_sale_mysql
         probe BRIDGE &
         reader=$!

@@ -3206,8 +3206,9 @@ class MarketingHandoffMaterialCutTest {
                     writeFinalize(bridge.resolve("customer-wrong-request.json"),json.writeValueAsString(wrongRead));
                 }
                 boolean five="1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE"));
+                boolean pendingItem="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_ITEM"));
                 boolean additional="1".equals(System.getenv("BK_HANDOFF_LISTING_ADDITIONAL"));
-                for (int i=1;i<=(five?10:additional?4:selected?3:2);i++) {
+                for (int i=1;i<=(pendingItem?2:five?10:additional?4:selected?3:2);i++) {
                     var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),50));
                     var actual="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_CASE"))
                             ? source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth)
@@ -3216,7 +3217,42 @@ class MarketingHandoffMaterialCutTest {
                                          : source.recheckDepartedListingRead(1,exact,proof,permit,challenge,"scope",auth);
                     writeFinalize(bridge.resolve("read-marketing-"+i+".json"),json.writeValueAsString(actual));
                 }
-                if (five) {
+                if (pendingItem) {
+                    var listing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(readFinalize(bridge.resolve("listing-case-public"),4));
+                    var total=json.readValue(readFinalize(bridge.resolve("listing-case-proof.json"),4),
+                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingFiveProof.class);
+                    String day=permit.store().businessDate();
+                    String cutDigest=total.sameSnapshotDigest();
+                    var choices=List.of(
+                            new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection(
+                                    "pending-si",91104,"hold-si",1,5,"1".repeat(64),day,cutDigest),
+                            new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection(
+                                    "pending-si",91104,"hold-si",2,5,"1".repeat(64),day,cutDigest),
+                            new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection(
+                                    "sign-correct",91102,"hold-sign",2,5,"1".repeat(64),day,cutDigest),
+                            new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection(
+                                    "pending-di",91105,"hold-di",1,5,"1".repeat(64),day,cutDigest));
+                    var file=List.of("request","wrong-revision","returned","other-store");
+                    com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest current=null;
+                    for (int i=0;i<choices.size();i++) {
+                        var item=source.selectPendingSigningEvidence(1,exact,proof,permit,total,choices.get(i),"scope",auth,
+                                "fixture-listing-case",listing);
+                        if (i==0) current=item;
+                        writeFinalize(bridge.resolve("pending-item-"+file.get(i)+".json"),json.writeValueAsString(item));
+                    }
+                    for (int i=3;i<=7;i++) {
+                        var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),4));
+                        var checked=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                        writeFinalize(bridge.resolve("read-marketing-"+i+".json"),json.writeValueAsString(checked));
+                    }
+                    var item=json.readValue(readFinalize(bridge.resolve("pending-item-proof.json"),4),
+                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof.class);
+                    assertThat(com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyListingPendingSigningItemProof(proof,permit,current,item,
+                            "scope",auth,"fixture-marketing-case",authority.getPublic(),"fixture-listing-case",listing,clock.instant())).isEqualTo(item);
+                    assertThat(item.versionDigest()).isNotEqualTo(cutDigest);
+                    assertThat(count("marketing_handoff_work_receipt")).isZero();
+                    System.out.println("HANDOFF_LISTING_PENDING_SIGNING_MARKETING_EXACT_ITEM_NO_RECEIPT_OK");
+                } else if (five) {
                     var listing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
                             readFinalize(bridge.resolve("listing-case-public"),4));
                     var sealed=json.readValue(readFinalize(bridge.resolve("listing-case-proof.json"),4),

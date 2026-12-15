@@ -117,7 +117,10 @@ public final class PackagedOpenMaterialsInventory {
                         "fixture-listing-case",listing.getPrivate(),gate,clock);
                 throw new AssertionError("五类票不能借旧追加两类");
             } catch (AuthzException denied) { require(denied.code()==AuthzErrorCode.PERMISSION_DENIED,"须按票据独立用途拒绝"); }
-            for (var kind:java.util.List.of("formal","pending","returned-signing","returned-transfer","draft","cross-store","drift")) {
+            boolean selected="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_ITEM"));
+            var negative=selected?java.util.List.<String>of()
+                    :java.util.List.of("formal","pending","returned-signing","returned-transfer","draft","cross-store","drift");
+            for (var kind:negative) {
                 try {
                     source.proveDepartedFiveCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
                             "fixture-listing-case",listing.getPrivate(),challenge->{
@@ -138,7 +141,7 @@ public final class PackagedOpenMaterialsInventory {
             }
             var five=source.proveDepartedFiveCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
                     "fixture-listing-case",listing.getPrivate(),gate,clock);
-            require(count.get()==10,"各缺证、双活查到漂移、双活正例");
+            require(count.get()==(selected?2:10),"各缺证、双活查到漂移、双活正例");
             var day=permit.store().businessDate();
             long planned=Long.parseLong(java.nio.file.Files.readString(waitCase(path.resolve("listing-additional-fixture-planned"),4)).strip());
             var expected=java.util.List.of(
@@ -153,6 +156,27 @@ public final class PackagedOpenMaterialsInventory {
             require(five.sameSnapshotDigest().equals(ListingHandoffOpenMaterialsInventory.caseDigest("LISTING_FIVE_ONE_NATIVE_CUT",
                     department.scope().nonce(),expected)),"五类须各含精确事项，不能把过去或取消预约算进来");
             writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(five));
+            if (selected) {
+                for (var suffix:java.util.List.of("wrong-revision","returned","other-store")) {
+                    var wrong=json.readValue(waitCase(path.resolve("pending-item-"+suffix+".json"),4).toFile(),
+                            HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest.class);
+                    try {
+                        source.proveDepartedPendingSigningItem(department,"fixture-marketing-case",authority,permit,wrong,"scope",auth,
+                                "fixture-listing-case",listing.getPrivate(),gate,clock);
+                        throw new AssertionError("错误待审来源误签："+suffix);
+                    } catch (AuthzException denied) { require(denied.code()==AuthzErrorCode.CONTEXT_CONFLICT,"应原生源拒，非过期或断链"); }
+                }
+                var exact=json.readValue(waitCase(path.resolve("pending-item-request.json"),4).toFile(),
+                        HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest.class);
+                var opaque=source.proveDepartedPendingSigningItem(department,"fixture-marketing-case",authority,permit,exact,"scope",auth,
+                        "fixture-listing-case",listing.getPrivate(),gate,clock);
+                require(opaque.versionDigest().equals(exact.selection().versionDigest()) && count.get()==7,
+                        "仅真实当版；三负例和两轮双活");
+                var tree=json.valueToTree(opaque);
+                require(tree.size()==5 && !tree.has("signingId") && !tree.has("holdId") && !tree.has("selection"),"不能输出原材料引用");
+                writeCase(path.resolve("pending-item-proof.json"),json.writeValueAsString(opaque));
+                System.out.println("HANDOFF_LISTING_PENDING_SIGNING_EXACT_ITEM_CURRENT_NATIVE_OK");
+            }
             System.out.println("HANDOFF_REAL_LISTING_DATABASE_CASE_PROOF_NO_MATERIAL_OK");
             return;
         }

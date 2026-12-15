@@ -173,6 +173,18 @@ final class MarketingHandoffRecoveryInventory {
         return HandoffFinalizeCaseEvidence.attestListingFiveMarketingCurrent(permit,challenge,clock.instant(),marketingKeyId,issuer);
     }
 
+    HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest selectPendingSigningEvidence(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection selection,
+            String authId,PublicKey auth,String listingId,PublicKey listing) {
+        if (auth==null || listing==null || auth.equals(listing) || auth.equals(marketingKey) || listing.equals(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var current=HandoffFinalizeCaseEvidence.verifyListingFiveProof(department,permit,five,authId,auth,listingId,listing,clock.instant());
+        // 已受信的五类截点只限定候选范围，不能替代 Listing 域内真实的单项检测。
+        if (selection==null || !current.sameSnapshotDigest().equals(selection.fiveCutDigest())) throw conflict();
+        return HandoffFinalizeCaseEvidence.issueListingPendingSigningItemRequest(permit,selection,marketingKeyId,issuer);
+    }
+
     PartialBusinessEvidence inspectListingFiveEvidence(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
             HandoffFinalizeCaseEvidence.ListingFiveProof proof,String authId,PublicKey auth,

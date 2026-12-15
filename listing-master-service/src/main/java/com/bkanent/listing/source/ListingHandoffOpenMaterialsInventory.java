@@ -132,12 +132,44 @@ final class ListingHandoffOpenMaterialsInventory {
         return HandoffFinalizeCaseEvidence.issueListingFiveProof(permit,sameCut,keyId,signer);
     }
 
+    HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof proveDepartedPendingSigningItem(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,java.security.PublicKey marketing,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest requested,
+            String authId,java.security.PublicKey auth,String keyId,java.security.PrivateKey signer,ReadLiveGate live,java.time.Clock clock) {
+        if (marketing==null || auth==null || marketing.equals(auth) || live==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyListingPendingSigningItemRequest(permit,requested,marketingId,marketing);
+        var exact=requested.selection();
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var latest=observeFive(department,marketingId,marketing,clock,scope,permit,exact);
+        if (latest==null) throw unavailable();
+        if (!latest.equals(exact.fiveCutDigest())) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        // 双活后再取完整截点和确切项，待审、主位或材料漂移不能复用旧证。
+        if (!latest.equals(observeFive(department,marketingId,marketing,clock,scope,permit,exact))) throw unavailable();
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        var opaque=HandoffFinalizeCaseEvidence.listingPendingSigningOpaqueRef(department,exact.signingId(),keyId,signer);
+        return HandoffFinalizeCaseEvidence.issueListingPendingSigningItemProof(requested,opaque,exact.versionDigest(),keyId,signer);
+    }
+
     private String observeFive(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,
             java.security.PublicKey marketing,java.time.Clock clock,HandoffFinalizeCaseEvidence.Case scope,
             HandoffFinalizeCaseEvidence.ReadPermit permit) {
+        return observeFive(department,marketingId,marketing,clock,scope,permit,null);
+    }
+
+    private String observeFive(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,
+            java.security.PublicKey marketing,java.time.Clock clock,HandoffFinalizeCaseEvidence.Case scope,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection selected) {
         return readScoped(()->departedAnchor(scope,permit.store()),(actor,snapshot)->{
             var anchor=frozenStore(department,marketingId,marketing,clock,actor,snapshot);
             if (!permit.store().matches(anchor) || !snapshot.formalAppointmentsChecked()) return null;
+            if (selected!=null && snapshot.pendingSignings().stream().filter(x->x.signingId().equals(selected.signingId())
+                    && x.listingId()==selected.listingId() && x.holdId().equals(selected.holdId())
+                    && x.registrationRevision()==selected.registrationRevision() && x.listingVersion()==selected.listingVersion()
+                    && x.materialDigest().equals(selected.materialDigest()) && x.businessDate().toString().equals(selected.businessDate()))
+                    .count()!=1) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
             // 五类都取自同一个原生事务，绝不拼接既有的三类与两类答证。
             return caseDigest("LISTING_FIVE_ONE_NATIVE_CUT",scope.nonce(),java.util.stream.Stream.of(
                     snapshot.drafts().stream().map(x->frame("DRAFT",x.draftId(),x.listingId(),x.listingVersion(),x.businessDate(),
