@@ -181,6 +181,7 @@ SQL
             [[ "$expected_draft" == draft-open\|5\|* ]]
             approvals="$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')"
             draft_ack="${BK_HANDOFF_LISTING_DRAFT_RECEIPT:-0}"
+            if [[ "${BK_HANDOFF_PENDING_TRANSFER_REAL_ACK:-0}" == 1 ]]; then draft_ack=1; fi
             if [[ "$draft_ack" == 1 ]]; then
                 probe_password="$(openssl rand -hex 32)"
                 probe_marker="$(openssl rand -hex 32)"
@@ -235,6 +236,22 @@ SQL
                     INSERT INTO listing_signing_draft SELECT * FROM isolated_five_open_draft;
                     INSERT INTO listing_signing_draft_day_store_origin SELECT * FROM isolated_open_draft;
                     COMMIT"
+            elif [[ "${BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT:-0}" == 1 ]]; then
+                [[ "${BK_HANDOFF_PENDING_TRANSFER_REAL_ACK:-0}" == 1 ]]
+                probe BRIDGE & reader=$!
+                for _ in $(seq 1 1600); do
+                    [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/pending-transfer-ack-drift-ready" ]] || break
+                    kill -0 "$reader" 2>/dev/null || { wait "$reader"; exit 1; }; sleep .025
+                done
+                [[ -f "$BK_HANDOFF_REAL_CASE_BRIDGE/pending-transfer-ack-drift-ready" ]]
+                sale_mysql_root bk_listing -e "UPDATE listing_transfer_first_day_store_origin
+                     SET material_digest=REPEAT('a',64) WHERE submission_id='material-transfer-review'"
+                printf '%s\n' changed >"$BK_HANDOFF_REAL_CASE_BRIDGE/pending-transfer-ack-drift-mutated"
+                wait "$reader"; reader=
+                sale_mysql_root bk_listing -e "UPDATE listing_transfer_first_day_store_origin
+                     SET material_digest=REPEAT('1',64) WHERE submission_id='material-transfer-review'"
+                [[ "$(cat "$BK_HANDOFF_REAL_CASE_BRIDGE/pending-transfer-ack-drift-denied")" == AUTHORIZATION_UNAVAILABLE ]]
+                echo 'HANDOFF_LISTING_PENDING_TRANSFER_NATIVE_MATERIAL_DRIFT_DENIED'
             else
                 probe BRIDGE
             fi
@@ -243,6 +260,35 @@ SQL
             [[ "$(sale_mysql_root bk_listing -e "$returned_sql")" == "$expected_return" ]]
             [[ "$(sale_mysql_root bk_listing -e "$local_sql")" == "$expected_draft" ]]
             [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == "$approvals" ]]
+            if [[ "${BK_HANDOFF_PENDING_TRANSFER_REAL_ACK:-0}" == 1 ]]; then
+                for _ in $(seq 1 400); do
+                    [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/pending-transfer-native-ack-complete" ]] || break
+                    sleep .05
+                done
+                [[ -f "$BK_HANDOFF_REAL_CASE_BRIDGE/pending-transfer-native-ack-complete" ]]
+                receipt_sql="SELECT CONCAT_WS('|',receipt_ref,receiver_id,item_kind,item_ref,item_version,request_key,received_at)
+                     FROM marketing_handoff_listing_supplement_receipt"
+                stored="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
+                [[ "$stored" =~ ^[a-f0-9-]{36}\|6\|LISTING_PENDING_TRANSFER\|[a-f0-9]{64}\|[a-f0-9]{64}\|real-pending-transfer-receipt\| ]]
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == 1 ]]
+                archive="$(sale_mysql_root bk_marketing -e 'SELECT item_hash FROM marketing_handoff_joint_cut')"
+                original="SELECT LOWER(HEX(s.content_digest)) FROM listing_transfer_submission s
+                    JOIN listing_transfer_first_day_store_origin o ON o.submission_id=s.submission_id
+                    AND o.material_digest=LOWER(HEX(s.content_digest))
+                    WHERE s.submission_id='material-transfer-review'
+                      AND NOT EXISTS (SELECT 1 FROM listing_transfer_return r WHERE r.submission_id=s.submission_id)"
+                digest="$(sale_mysql_root bk_listing -e "$original")"
+                [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+                restart_sale_mysql
+                [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$stored" ]]
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT item_hash FROM marketing_handoff_joint_cut')" == "$archive" ]]
+                [[ "$(sale_mysql_root bk_listing -e "$original")" == "$digest" ]]
+                [[ "$(sale_mysql_root bk_listing -e "$returned_transfer_sql")" == "$expected_transfer" ]]
+                [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')" == 0 ]]
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_work_receipt')" == 0 ]]
+                echo 'HANDOFF_LISTING_PENDING_TRANSFER_TRUE_SOURCE_TO_2560_ACK_COLD_OK'
+                exit 0
+            fi
             if [[ "$draft_ack" == 1 ]]; then
                 for _ in $(seq 1 500); do
                     [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/draft-receipt-complete" ]] || break

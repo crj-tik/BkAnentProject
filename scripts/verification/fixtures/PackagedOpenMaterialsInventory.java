@@ -102,6 +102,10 @@ public final class PackagedOpenMaterialsInventory {
         ListingHandoffOpenMaterialsInventory.ReadLiveGate gate=challenge-> {
             int sequence=count.incrementAndGet();
             try {
+                if (sequence==12 && "1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT"))) {
+                    writeCase(path.resolve("pending-transfer-ack-drift-ready"),"before");
+                    waitCase(path.resolve("pending-transfer-ack-drift-mutated"),4);
+                }
                 writeCase(path.resolve("read-challenge-"+sequence),challenge.toString());
                 var mark=json.readValue(waitCase(path.resolve("read-marketing-"+sequence+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
                 var checked=json.readValue(waitCase(path.resolve("read-auth-"+sequence+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
@@ -174,6 +178,34 @@ public final class PackagedOpenMaterialsInventory {
                 require(!wire.contains("material-transfer-review") && !wire.contains("sign-transfer-review"),"不得泄露新业务原号");
                 writeCase(path.resolve("pending-transfer-board-proof.json"),wire);
                 System.out.println("HANDOFF_LISTING_PENDING_TRANSFER_SIGNED_READ_NATIVE_COLD_OK");
+                if ("1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_REAL_ACK"))) {
+                    for (int i=1;i<=2;i++) {
+                        var ackChallenges=json.readValue(waitCase(path.resolve("pending-transfer-ack-request-"+i+".json"),10).toFile(),
+                                com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferChallenges.class);
+                        var ackPermit=json.readValue(waitCase(path.resolve("pending-transfer-ack-permit-"+i+".json"),4).toFile(),
+                                HandoffFinalizeCaseEvidence.ReadPermit.class);
+                        var paired=source.proveDepartedPendingTransferItems(department,"fixture-marketing-case",authority,ackPermit,
+                                ackChallenges,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                        require(com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_TRANSFER_RECEIPT_SOURCE.equals(paired.pending().kind())
+                                && paired.pending().items().equals(both.pending().items()),"收讫专签只查同一现待审项、原版");
+                        writeCase(path.resolve("pending-transfer-ack-proof-"+i+".json"),json.writeValueAsString(paired));
+                        count.incrementAndGet(); // 独立审核者再把 Auth 当前检查绑定本次接手写挑战。
+                    }
+                    if ("1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT"))) {
+                        var changed=json.readValue(waitCase(path.resolve("pending-transfer-ack-request-3.json"),10).toFile(),
+                                com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferChallenges.class);
+                        var third=json.readValue(waitCase(path.resolve("pending-transfer-ack-permit-3.json"),4).toFile(),
+                                HandoffFinalizeCaseEvidence.ReadPermit.class);
+                        try {
+                            source.proveDepartedPendingTransferItems(department,"fixture-marketing-case",authority,third,changed,
+                                    "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                            throw new AssertionError("实际原材料在两次原生读取之间漂移，不能沿用原收讫");
+                        } catch (AuthzException denied) {
+                            require(denied.code()==AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,"必须按原生漂移拒绝");
+                            writeCase(path.resolve("pending-transfer-ack-drift-denied"),denied.code().name());
+                        }
+                    }
+                }
             } else if ("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))) {
                 for (int run=1;run<=2;run++) {
                     var aggregateSelection=json.readValue(waitCase(path.resolve("all-five-request-"+run+".json"),4).toFile(),

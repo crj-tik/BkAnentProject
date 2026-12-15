@@ -4317,6 +4317,77 @@ class MarketingHandoffMaterialCutTest {
                         trueListingReviewAfterReassign=()->assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->
                                 source.inspectUnifiedEnumeratedCaseSources(1,exact,proof,"scope",auth,core,null,null));
                         System.out.println("HANDOFF_LISTING_PENDING_TRANSFER_CASE_BOARD_PARTIAL_OK");
+                        if ("1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_REAL_ACK"))) {
+                            assertThat(nativeDb).isTrue();
+                            var identified=item.items().get(0);
+                            var typed=new MarketingHandoffRecoveryInventory.SupplementalItem("LISTING_PENDING_TRANSFER",
+                                    identified.opaqueRef(),identified.version());
+                            var command=new MarketingHandoffSupplementalReceipt.Intent(
+                                    MarketingHandoffRecoveryInventory.listingPendingTransferSupplementVersion(proof.scope(),typed),
+                                    identified.opaqueRef(),identified.version(),"real-pending-transfer-receipt");
+                            var service=new MarketingHandoffSupplementalReceipt(jdbc,clock);
+                            var round=new java.util.concurrent.atomic.AtomicInteger();
+                            MarketingHandoffSupplementalReceipt.Reviewer verify=attempt->{
+                                int n=round.incrementAndGet();
+                                try (var reviewer=signed(2,100,List.of(finalize,AUTHORIZE_WORK_RECEIPT),105L,new byte[0],
+                                        "/internal-synthetic/pending-transfer-real-review",ignoredCheck->{})) {
+                                    writeFinalize(bridge.resolve("pending-transfer-ack-renew-"+n),"ready");
+                                    var receiptPermit=json.readValue(readFinalize(bridge.resolve("pending-transfer-ack-permit-"+n+".json"),4),
+                                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
+                                    assertThat(receiptPermit.store()).isEqualTo(renewed.store());
+                                    assertThat(receiptPermit.nonce()).isNotEqualTo(renewed.nonce());
+                                    int first=n==1?5:n==2?8:11;
+                                    return source.authorizeListingPendingTransferSupplement(1,exact,proof,receiptPermit,sealed,
+                                            command.itemRef(),command.itemVersion(),attempt,"scope",auth,"fixture-listing-case",listing,
+                                            selectedReceipt->{
+                                                try {
+                                                    writeFinalize(bridge.resolve("pending-transfer-ack-request-"+n+".json"),json.writeValueAsString(selectedReceipt));
+                                                    for (int j=first;j<=first+1;j++) {
+                                                        var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+j),4));
+                                                        var live=source.recheckDepartedListingFiveRead(1,exact,proof,receiptPermit,challenge,"scope",auth);
+                                                        writeFinalize(bridge.resolve("read-marketing-"+j+".json"),json.writeValueAsString(live));
+                                                    }
+                                                    if (n==3) {
+                                                        var denied=readFinalize(bridge.resolve("pending-transfer-ack-drift-denied"),4);
+                                                        if (!AuthzErrorCode.AUTHORIZATION_UNAVAILABLE.name().equals(denied)) throw new AssertionError(denied);
+                                                        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                                                    }
+                                                    return decodePendingTransferFixture(json,readFinalize(bridge.resolve("pending-transfer-ack-proof-"+n+".json"),4),
+                                                            com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle.class);
+                                                } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                            },(nonce,live)->{
+                                                try {
+                                                    writeFinalize(bridge.resolve("read-challenge-"+(first+2)),nonce.toString());
+                                                    writeFinalize(bridge.resolve("read-marketing-"+(first+2)+".json"),json.writeValueAsString(live));
+                                                    return json.readValue(readFinalize(bridge.resolve("read-auth-"+(first+2)+".json"),4),
+                                                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
+                                                } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                            });
+                                } catch (AuthzException denied) { throw denied; }
+                                catch (InterruptedException failed) { Thread.currentThread().interrupt(); throw new IllegalStateException(failed); }
+                                catch (Exception failed) { throw new IllegalStateException(failed); }
+                            };
+                            var binding=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+                            try (var receiver=signed(6,100,ACCEPT_WORK_RECEIPT,105L,command.listingPendingTransferBody(),
+                                    MarketingHandoffSupplementalReceipt.LISTING_PENDING_TRANSFER_PATH,binding::set)) {
+                                var cred=AuthzCanonicalHash.credentialDigest(TOKEN);
+                                var ack=service.acceptListingPendingTransfer(command,binding.get(),cred,verify);
+                                assertThat(service.acceptListingPendingTransfer(command,binding.get(),cred,verify)).isEqualTo(ack);
+                            }
+                            boolean drift="1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_ACK_DRIFT"));
+                            if (drift) {
+                                try (var receiver=signed(6,100,ACCEPT_WORK_RECEIPT,105L,command.listingPendingTransferBody(),
+                                        MarketingHandoffSupplementalReceipt.LISTING_PENDING_TRANSFER_PATH,binding::set)) {
+                                    assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,()->service.acceptListingPendingTransfer(command,
+                                            binding.get(),AuthzCanonicalHash.credentialDigest(TOKEN),verify));
+                                }
+                            }
+                            assertThat(round).hasValue(drift?3:2);
+                            assertThat(count("marketing_handoff_listing_supplement_receipt")).isEqualTo(1);
+                            assertThat(count("marketing_handoff_work_receipt")).isZero();
+                            assertThat(count("marketing_handoff_customer_supplement_receipt")).isZero();
+                            System.out.println("HANDOFF_LISTING_PENDING_TRANSFER_REAL_RECEIVER_ORIGINAL_ACK_OK");
+                        }
                     } else if ("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))) {
                         var overall=new java.util.concurrent.atomic.AtomicInteger();
                         MarketingHandoffRecoveryInventory.ListingFiveItemsReader read=request->{
@@ -4855,6 +4926,9 @@ class MarketingHandoffMaterialCutTest {
                 writeFinalize(bridge.resolve("customer-supplement-receipt-complete"),"已收讫，未办结");
                 System.out.println("HANDOFF_CUSTOMER_SUPPLEMENT_ACTUAL_REVIEWER_RECEIVER_RECEIPT_OK");
             }
+        }
+        if ("1".equals(System.getenv("BK_HANDOFF_PENDING_TRANSFER_REAL_ACK"))) {
+            writeFinalize(bridge.resolve("pending-transfer-native-ack-complete"),"真实同案收讫原回执已验证");
         }
         System.out.println("HANDOFF_REAL_MARKETING_DEPARTMENT_CUT_NO_FINALIZATION_OK");
     }
@@ -5781,6 +5855,7 @@ class MarketingHandoffMaterialCutTest {
                 || MarketingHandoffSupplementalReceipt.LISTING_DRAFT_PATH.equals(path)
                 || MarketingHandoffSupplementalReceipt.LISTING_RETURNED_PATH.equals(path)
                 || MarketingHandoffSupplementalReceipt.LISTING_RETURNED_TRANSFER_PATH.equals(path)
+                || MarketingHandoffSupplementalReceipt.LISTING_PENDING_TRANSFER_PATH.equals(path)
                 || MarketingHandoffSupplementalReceipt.LISTING_FORMAL_APPOINTMENT_PATH.equals(path))) identities.put("BROKER",406L);
         var digest = AuthzCanonicalHash.bodyHash(body);
         byte[] random = new byte[32];
