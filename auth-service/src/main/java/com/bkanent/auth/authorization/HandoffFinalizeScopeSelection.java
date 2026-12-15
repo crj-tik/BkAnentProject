@@ -1,0 +1,185 @@
+package com.bkanent.auth.authorization;
+
+import com.bkanent.common.authz.AuthzContract;
+import com.bkanent.common.authz.AuthzDeadlines;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.ListingRegistrationDayStoreReceipt;
+import com.bkanent.common.authz.MarketingHandoffOperations;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import java.nio.charset.StandardCharsets;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.LocalDate;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.UUID;
+
+/** 先实现可验正本选择，不注册 RPC、HTTP，未接真实授予命令。此票不是正式办结。 */
+final class HandoffFinalizeScopeSelection {
+    private static final String DOMAIN = "bkanent:auth:handoff-finalize-explicit-scope:v1";
+    private final AuthorizationRepository repository;
+    private final Clock clock;
+
+    HandoffFinalizeScopeSelection(AuthorizationRepository repository, Clock clock) {
+        this.repository = Objects.requireNonNull(repository);
+        this.clock = Objects.requireNonNull(clock);
+    }
+
+    Proof issue(Subject subject, String keyId, PrivateKey signingKey) {
+        AuthzRequestScope.requireOperation(MarketingHandoffOperations.FINALIZE);
+        var ingress = AuthzRequestScope.requireCurrent();
+        if (!"marketing-content-service".equals(ingress.context().audience()) || subject == null
+                || AuthzRequestScope.actorId() != subject.reviewer()
+                || !Long.valueOf(subject.company()).equals(ingress.context().companyId())
+                || !Long.valueOf(subject.department()).equals(AuthzRequestScope.businessIdentity(AuthzContract.DEPARTMENT_IDENTITY))) throw denied();
+        return repository.withWriterLock(() -> {
+            var now = clock.instant();
+            var context = ingress.context();
+            var live = repository.snapshot(subject.reviewer(), now).orElseThrow(HandoffFinalizeScopeSelection::denied);
+            // 只认专项操作及实时版，管理员与指派资格均不能替代。
+            if (!"ACTIVE".equals(live.status()) || !live.permissions().contains(MarketingHandoffOperations.FINALIZE)
+                    || live.permissionRevision() != context.permissionRevision() || live.credentialEpoch() != context.credentialEpoch()
+                    || !Long.valueOf(subject.company()).equals(live.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+                    || !Long.valueOf(subject.department()).equals(live.businessIdentities().get(AuthzContract.DEPARTMENT_IDENTITY))) throw denied();
+            if (!historicalStore(subject, now)) throw denied();
+            var rows = repository.jdbc().query("""
+                    SELECT g.grant_id,g.grant_version,g.valid_until
+                    FROM auth_handoff_finalize_scope_grant g
+                    JOIN auth_handoff_finalize_scope_request req ON req.request_id=g.request_id
+                        AND req.reviewer_user_id=g.reviewer_user_id AND req.company_id=g.company_id
+                        AND req.department_id=g.department_id AND req.store_org_id=g.store_org_id
+                        AND req.store_business_id=g.store_business_id AND req.store_org_revision=g.store_org_revision
+                        AND req.prior_grant_version=g.grant_version-1 AND req.configured_by=g.configured_by
+                        AND req.configure_event_id=g.configure_event_id AND req.reviewed_by=g.reviewed_by
+                        AND req.review_event_id=g.review_event_id AND req.valid_from=g.valid_from AND req.valid_until=g.valid_until
+                        AND req.decided_at IS NOT NULL
+                    JOIN auth_org_unit c ON c.id=g.company_id AND c.org_type='COMPANY' AND c.status='ACTIVE' AND c.parent_id IS NULL
+                    JOIN auth_org_unit d ON d.id=g.department_id AND d.parent_id=c.id AND d.org_type='DEPARTMENT' AND d.status='ACTIVE'
+                    JOIN auth_org_unit s ON s.id=g.store_org_id AND s.parent_id=c.id AND s.org_type='STORE' AND s.status='ACTIVE'
+                        AND s.store_business_id=g.store_business_id AND s.revision=g.store_org_revision
+                    WHERE g.reviewer_user_id=? AND g.company_id=? AND g.department_id=? AND g.store_org_id=?
+                        AND g.store_business_id=? AND g.store_org_revision=? AND g.grant_version=? AND g.operation_code=?
+                        AND g.valid_from<=? AND g.valid_until>? AND g.revoked_at IS NULL
+                        AND EXISTS (SELECT 1 FROM auth_authorization_audit a WHERE a.event_id=g.configure_event_id
+                            AND a.actor_id=g.configured_by AND a.target_type='USER' AND a.target_id=g.reviewer_user_id
+                            AND a.action='HANDOFF_FINALIZE_SCOPE_CONFIGURED' AND a.created_at<=?)
+                        AND EXISTS (SELECT 1 FROM auth_authorization_audit a WHERE a.event_id=g.review_event_id
+                            AND a.actor_id=g.reviewed_by AND a.target_type='USER' AND a.target_id=g.reviewer_user_id
+                            AND a.action='HANDOFF_FINALIZE_SCOPE_REVIEWED' AND a.created_at<=?)
+                    """, (rs, n) -> new Grant(UUID.fromString(rs.getString(1)), rs.getLong(2), rs.getTimestamp(3).toInstant()),
+                    subject.reviewer(), subject.company(), subject.department(), subject.storeOrg(), subject.storeBusiness(),
+                    subject.mappingRevision(), subject.grantVersion(), MarketingHandoffOperations.FINALIZE,
+                    Timestamp.from(now), Timestamp.from(now), Timestamp.from(now), Timestamp.from(now));
+            if (rows.size() != 1) throw denied();
+            var selected = rows.get(0);
+            long issued = now.getEpochSecond();
+            long until = Math.min(Math.min(issued + 5, selected.until().getEpochSecond()), Math.min(subject.caseUntil(),
+                    AuthzDeadlines.effectiveDeadline(context, ingress.snapshot(), ingress.freshness())));
+            if (until <= issued || clock.instant().getEpochSecond() >= until) throw new AuthzException(AuthzErrorCode.EXPIRED);
+            var unsigned = new Proof(subject, selected.id(), selected.version(), context.permissionRevision(), issued, until, keyId, null);
+            var signed = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+                    ServiceIdentityCrypto.sign(DOMAIN, AuthzContract.ALGORITHM, unsigned.payload(), signingKey));
+            return new Proof(subject, selected.id(), selected.version(), context.permissionRevision(), issued, until, keyId, signed);
+        });
+    }
+
+    private boolean historicalStore(Subject s, Instant now) {
+        Instant from = ListingRegistrationDayStoreReceipt.dayStart(s.businessDate());
+        Instant until = ListingRegistrationDayStoreReceipt.dayStart(s.businessDate().plusDays(1));
+        if (from.isAfter(now)) return false;
+        // 引用已有签名门店台账与审计；无原 OPEN、被取消、结束无证或店映射漂移一律不猜。
+        Integer count = repository.jdbc().queryForObject("""
+                SELECT COUNT(*)
+                FROM auth_org_membership m
+                JOIN auth_work_store_membership_event e ON e.membership_id=m.id AND e.event_slot='OPEN'
+                LEFT JOIN auth_work_store_membership_event x ON x.membership_id=m.id AND x.event_slot='CLOSE'
+                WHERE m.id=? AND m.user_id=? AND m.org_id=? AND m.valid_from=e.valid_from
+                    AND e.user_id=m.user_id AND e.store_org_id=m.org_id AND e.company_id=?
+                    AND e.store_business_id=? AND e.store_org_revision=?
+                    AND e.valid_from<? AND e.valid_from<=? AND e.event_at<=?
+                    AND EXISTS (SELECT 1 FROM auth_authorization_audit a WHERE a.event_id=e.auth_event_id
+                        AND a.actor_id=e.operator_user_id AND a.target_type='USER' AND a.target_id=e.user_id
+                        AND ((e.action_code='MOVE_IN' AND a.action='ORG_MEMBER_MOVED')
+                             OR (e.action_code IN ('ADD_EFFECTIVE','ADD_SCHEDULED')
+                                 AND a.action IN ('ORG_MEMBER_ADDED','ORG_SECONDARY_MEMBER_ADDED'))))
+                    AND ((m.status='ACTIVE' AND x.membership_id IS NULL
+                        AND ((m.valid_until IS NULL AND e.planned_until IS NULL) OR m.valid_until=e.planned_until))
+                        OR (m.status='ENDED' AND x.user_id=e.user_id AND x.company_id=e.company_id
+                            AND x.store_org_id=e.store_org_id AND x.store_business_id=e.store_business_id
+                            AND x.store_org_revision=e.store_org_revision AND x.valid_from=e.valid_from
+                            AND m.valid_until=x.event_at AND x.event_at<=?
+                            AND EXISTS (SELECT 1 FROM auth_authorization_audit b WHERE b.event_id=x.auth_event_id
+                                AND b.actor_id=x.operator_user_id AND b.target_type='USER' AND b.target_id=x.user_id
+                                AND ((x.action_code='MOVE_OUT' AND b.action='ORG_MEMBER_MOVED')
+                                    OR (x.action_code='END' AND b.action='ORG_MEMBER_ENDED')))))
+                    AND (m.valid_until IS NULL OR m.valid_until>?)
+                """, Integer.class, s.originMembership(), s.outgoing(), s.storeOrg(), s.company(), s.storeBusiness(),
+                s.mappingRevision(), Timestamp.from(until), Timestamp.from(now), Timestamp.from(now), Timestamp.from(now), Timestamp.from(from));
+        return Integer.valueOf(1).equals(count);
+    }
+
+    void verifyCurrent(Subject expected, Proof proof, String key, PublicKey authority, PrivateKey signer) {
+        verifySignature(expected, proof, key, authority, clock.instant());
+        // 落入撤回、换版或实时资格失效的旧短票也不能继续；这里只核验，不消费或生效。
+        var current = issue(expected, key, signer);
+        if (!current.grantId().equals(proof.grantId()) || current.permissionRevision() != proof.permissionRevision()) throw denied();
+    }
+
+    private static void verifySignature(Subject expected, Proof proof, String key, PublicKey authority, Instant now) {
+        if (expected == null || proof == null || !expected.equals(proof.subject()) || proof.grantId() == null
+                || proof.grantVersion() != expected.grantVersion() || proof.permissionRevision() < 1
+                || !Objects.equals(key, proof.keyId()) || proof.signature() == null
+                || !verifyEncoded(proof, authority)) throw denied();
+        if (proof.issuedAt() > now.getEpochSecond() || proof.expiresAt() <= now.getEpochSecond()
+                || proof.expiresAt() > expected.caseUntil() || proof.expiresAt() - proof.issuedAt() > 5) {
+            throw new AuthzException(AuthzErrorCode.EXPIRED);
+        }
+    }
+
+    private static boolean verifyEncoded(Proof proof, PublicKey authority) {
+        try {
+            return ServiceIdentityCrypto.verify(DOMAIN, AuthzContract.ALGORITHM, proof.payload(),
+                    java.util.Base64.getUrlDecoder().decode(proof.signature()), authority);
+        } catch (IllegalArgumentException malformed) {
+            return false;
+        }
+    }
+
+    record Subject(long company, long department, long storeOrg, long storeBusiness, long mappingRevision,
+                   long originMembership, LocalDate businessDate, long outgoing, long receiver, long reviewer, long assigner,
+                   UUID archive, long archiveVersion, long assignmentVersion, long dutyVersion, String cutDigest,
+                   long caseUntil, long grantVersion, UUID nonce) {
+        Subject {
+            if (company <= 0 || department <= 0 || storeOrg <= 0 || department == storeOrg
+                    || storeBusiness <= 0 || mappingRevision <= 0 || originMembership <= 0 || businessDate == null
+                    || outgoing <= 0 || receiver <= 0 || reviewer <= 0 || assigner <= 0 || outgoing == receiver
+                    || reviewer == outgoing || reviewer == receiver || reviewer == assigner || assigner == outgoing || assigner == receiver
+                    || archive == null || archiveVersion < 1 || assignmentVersion < 1 || dutyVersion < 1
+                    || cutDigest == null || !cutDigest.matches("[a-f0-9]{64}") || caseUntil <= 0 || grantVersion <= 0 || nonce == null) throw denied();
+        }
+
+        String canonical() {
+            // 案卷 nonce 与原各方、域、时间及版本共同签，不是可单独移用的授权。
+            return company + ":" + department + ":" + storeOrg + ":" + storeBusiness + ":" + mappingRevision + ":"
+                    + originMembership + ":" + businessDate + ":" + outgoing + ":" + receiver + ":" + reviewer + ":" + assigner
+                    + ":" + archive + ":" + archiveVersion + ":" + assignmentVersion + ":" + dutyVersion + ":" + cutDigest + ":"
+                    + caseUntil + ":" + grantVersion + ":" + nonce;
+        }
+    }
+
+    record Proof(Subject subject, UUID grantId, long grantVersion, long permissionRevision, long issuedAt,
+                 long expiresAt, String keyId, String signature) {
+        byte[] payload() {
+            return (subject.canonical() + "\n" + grantId + "\n" + grantVersion + "\n" + permissionRevision + "\n"
+                    + issuedAt + "\n" + expiresAt + "\n" + keyId).getBytes(StandardCharsets.US_ASCII);
+        }
+    }
+
+    private record Grant(UUID id, long version, Instant until) { }
+
+    private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
+}

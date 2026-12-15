@@ -745,6 +745,116 @@ class WorkStoreMembershipHistoryTest {
                 nonce(), now, now + 15, AuthzContract.ALGORITHM, "listing", null), listing.getPrivate());
     }
 
+    @Test void finalizeScopeUsesAnExactAuditedGrantAndNeverBorrowsAnOldCase() throws Exception {
+        jdbc.execute(Files.readString(Path.of("../sql/migrations/20261215_auth_handoff_finalize_scope_grant.sql"))
+                .replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+        jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES (105,'D105','合成部门','DEPARTMENT',100)");
+        var actual = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var day = ListingRegistrationDayStoreReceipt.businessDate(actual);
+        var start = ListingRegistrationDayStoreReceipt.dayStart(day);
+        Assumptions.assumeTrue(actual.isAfter(start.plusSeconds(1)));
+        orgClockForSignedFixture(start);
+        clock.set(actual);
+        org.addPrimaryMember(admin, 105, 2);
+        jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,?,?,1,5)",
+                MarketingHandoffOperations.FINALIZE,"marketing","handoff.finalize");
+        jdbc.update("UPDATE user_account SET business_admin=1 WHERE id=2");
+        jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,?,?,1,5)",
+                MarketingHandoffOperations.ASSIGN,"marketing","handoff.assign");
+        jdbc.update("INSERT INTO auth_role_permission VALUES (20,?)", MarketingHandoffOperations.ASSIGN);
+        jdbc.update("INSERT INTO auth_role_permission VALUES (20,?)", MarketingHandoffOperations.FINALIZE);
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(2,20,1)");
+        for (String operation : List.of(HandoffFinalizeScopeMaintenance.CONFIG,HandoffFinalizeScopeMaintenance.REVIEW)) {
+            jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'auth','fixture',1,5)",operation);
+        }
+        if (jdbc.queryForObject("SELECT COUNT(*) FROM user_account WHERE id=4",Integer.class)==0) {
+            jdbc.update("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) VALUES (4,'scope-review-fixture','test-only','test','UNKNOWN','test',0)");
+            jdbc.update("INSERT INTO auth_user_authorization_state(user_id,permission_revision,credential_epoch,status) VALUES (4,1,1,'ACTIVE')");
+        }
+        jdbc.update("INSERT INTO auth_role(id,role_code,role_name,active,assignable,deleted) VALUES (61,'SCOPE_CONFIG','fixture',1,1,0),(62,'SCOPE_REVIEW','fixture',1,1,0)");
+        jdbc.update("INSERT INTO auth_role_permission VALUES (61,?),(61,?),(62,?)",
+                HandoffFinalizeScopeMaintenance.CONFIG,HandoffFinalizeScopeMaintenance.REVIEW,HandoffFinalizeScopeMaintenance.REVIEW);
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(3,61,1),(4,62,1)");
+        org.addPrimaryMember(admin,105,3);
+        org.addPrimaryMember(admin,105,4);
+        long membership = jdbc.queryForObject("SELECT membership_id FROM auth_work_store_membership_event WHERE user_id=1 AND store_org_id=101 AND event_slot='OPEN'",Long.class);
+        var id = java.util.UUID.randomUUID();
+        var nonce = java.util.UUID.randomUUID();
+        var subject = new HandoffFinalizeScopeSelection.Subject(100,105,101,501,1,membership,day,1,6,2,3,
+                id,2,3,4,"1".repeat(64),actual.plusSeconds(30).getEpochSecond(),1,nonce);
+        var authority = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var ticket = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var select = new HandoffFinalizeScopeSelection(repository,clock);
+        try (var ingress = finalizeIngress(authority, actual, 2, "marketing-content-service", List.of(MarketingHandoffOperations.ASSIGN))) {
+            assertThrows(AuthzException.class, () -> select.issue(subject,"scope",ticket.getPrivate()));
+        }
+        var work = new HandoffFinalizeScopeMaintenance(repository,clock);
+        var change = new HandoffFinalizeScopeMaintenance.Range(2,100,105,101,501,1,actual.minusSeconds(10).getEpochSecond(),
+                actual.plusSeconds(30).getEpochSecond(),0);
+        HandoffFinalizeScopeMaintenance.Request pending;
+        var configKey=java.util.UUID.randomUUID();
+        try (var ingress = finalizeIngress(authority,actual,3,"auth-service",List.of(HandoffFinalizeScopeMaintenance.CONFIG))) {
+            assertThrows(AuthzException.class, () -> work.configure(configKey,change));
+        }
+        try (var ingress = finalizeIngress(authority,actual,3,"auth-service",List.of("auth.users.manage",HandoffFinalizeScopeMaintenance.CONFIG,HandoffFinalizeScopeMaintenance.REVIEW))) {
+            pending=work.configure(configKey,change);
+            assertEquals(pending,work.configure(configKey,change));
+            assertThrows(AuthzException.class, () -> work.confirm(pending.id(),1,pending.digest(),java.util.UUID.randomUUID()));
+        }
+        try (var ingress = finalizeIngress(authority, actual, 2, "marketing-content-service", List.of(MarketingHandoffOperations.FINALIZE))) {
+            assertThrows(AuthzException.class, () -> select.issue(subject,"scope",ticket.getPrivate()));
+        }
+        var reviewKey=java.util.UUID.randomUUID();
+        try (var ingress = finalizeIngress(authority,actual,4,"auth-service",List.of(HandoffFinalizeScopeMaintenance.REVIEW))) {
+            assertThrows(AuthzException.class, () -> work.confirm(pending.id(),2,pending.digest(),reviewKey));
+            assertThrows(AuthzException.class, () -> work.confirm(pending.id(),1,"0".repeat(64),reviewKey));
+            var accepted=work.confirm(pending.id(),1,pending.digest(),reviewKey);
+            assertEquals(4L,accepted.reviewedBy());
+            assertEquals(accepted,work.confirm(pending.id(),1,pending.digest(),reviewKey));
+            assertThrows(AuthzException.class, () -> work.confirm(pending.id(),1,pending.digest(),java.util.UUID.randomUUID()));
+        }
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM auth_handoff_finalize_scope_grant",Integer.class));
+        try (var ingress = finalizeIngress(authority, actual, 2, "marketing-content-service", List.of(MarketingHandoffOperations.FINALIZE))) {
+            var proof = select.issue(subject,"scope",ticket.getPrivate());
+            select.verifyCurrent(subject,proof,"scope",ticket.getPublic(),ticket.getPrivate());
+            var other = new HandoffFinalizeScopeSelection.Subject(100,105,101,501,1,membership,day,1,6,2,3,
+                    id,3,3,4,"1".repeat(64),actual.plusSeconds(30).getEpochSecond(),1,java.util.UUID.randomUUID());
+            assertThrows(AuthzException.class, () -> select.verifyCurrent(other,proof,"scope",ticket.getPublic(),ticket.getPrivate()));
+            var wrongStore = new HandoffFinalizeScopeSelection.Subject(100,105,101,502,1,membership,day,1,6,2,3,
+                    id,2,3,4,"1".repeat(64),actual.plusSeconds(30).getEpochSecond(),1,nonce);
+            assertThrows(AuthzException.class, () -> select.issue(wrongStore,"scope",ticket.getPrivate()));
+            var unknown = new HandoffFinalizeScopeSelection.Subject(100,105,101,501,1,membership+100,day,1,6,2,3,
+                    id,2,3,4,"1".repeat(64),actual.plusSeconds(30).getEpochSecond(),1,nonce);
+            assertThrows(AuthzException.class, () -> select.issue(unknown,"scope",ticket.getPrivate()));
+            assertThrows(AuthzException.class, () -> new HandoffFinalizeScopeSelection.Subject(100,105,101,501,1,membership,day,1,2,2,3,
+                    id,2,3,4,"1".repeat(64),actual.plusSeconds(30).getEpochSecond(),1,nonce));
+            jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET grant_version=2");
+            assertThrows(AuthzException.class, () -> select.verifyCurrent(subject,proof,"scope",ticket.getPublic(),ticket.getPrivate()));
+            jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET grant_version=1,revoked_at=?",Timestamp.from(actual));
+            assertThrows(AuthzException.class, () -> select.verifyCurrent(subject,proof,"scope",ticket.getPublic(),ticket.getPrivate()));
+            jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=NULL");
+            jdbc.update("UPDATE auth_org_unit SET revision=2 WHERE id=101");
+            assertThrows(AuthzException.class, () -> select.issue(subject,"scope",ticket.getPrivate()));
+        }
+    }
+
+    private AuthzRequestScope.Scope finalizeIngress(java.security.KeyPair key, Instant at, long actor, String audience, List<String> operations) {
+        var live=repository.snapshot(actor,at).orElseThrow();
+        var claims=live.businessIdentities();
+        var now=at.getEpochSecond();
+        var nonce=nonce();
+        var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(Long.toString(actor),live.permissionRevision(),5,true,
+                live.permissions(),null,claims,AuthzContract.ALGORITHM,"fixture-auth",null),key.getPrivate());
+        var snapshotHash=AuthzCanonicalHash.snapshotHash(snapshot);
+        var context=AuthzSignature.sign(new AuthorizationContext(Long.toString(actor),live.permissionRevision(),live.credentialEpoch(),
+                snapshotHash,operations,audience,"scope-fixture",null,null,"3".repeat(64),"4".repeat(64),
+                nonce,now,now+30,now+30,claims,AuthzContract.ALGORITHM,"fixture-auth",null),key.getPrivate());
+        var freshness=AuthzSignature.sign(new AuthzFreshness(Long.toString(actor),live.permissionRevision(),live.credentialEpoch(),
+                AuthorizationStatus.ACTIVE,snapshotHash,now,now+20,nonce,AuthzContract.ALGORITHM,"fixture-auth",null),key.getPrivate());
+        return AuthzRequestScope.verifyAndOpenForwarded(new AuthzResponse(snapshot,context,freshness),audience,
+                java.util.Map.of("fixture-auth",key.getPublic()),at);
+    }
+
     private void orgClockForSignedFixture(Instant dayStart) {
         clock.set(dayStart.minusSeconds(120));
         org.addPrimaryMember(admin, 101, 1);
