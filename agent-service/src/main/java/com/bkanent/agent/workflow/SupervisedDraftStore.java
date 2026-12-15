@@ -144,6 +144,47 @@ final class SupervisedDraftStore {
 
     record PendingOrigin(String run, String request) { }
 
+    // 必须在同一只读串行快照中先枚举原经办全部现行任务，再核对证据；不能先按签名组织过滤。
+    boolean hasUnverifiedHandoffWorkflow(String actor, long company, long department, long now, int limit) {
+        var candidates = jdbc.query("""
+                SELECT run_id,active_request_id,approval_id,lease_token,lease_until_ms
+                FROM agent_supervised_draft_workflow WHERE actor_id=? AND (
+                    active_request_id IS NOT NULL OR (approval_id IS NOT NULL AND
+                    (approval_expires_ms IS NULL OR approval_expires_ms>?)))
+                ORDER BY run_id LIMIT ?
+                """, (rs, row) -> new HandoffCandidate(rs.getString(1), rs.getString(2),
+                rs.getString(3), rs.getString(4), rs.getLong(5)), actor, now, limit + 1);
+        if (candidates.size() > limit) return true;
+        int remaining = limit;
+        for (var candidate : candidates) {
+            if (candidate.lease() != null && candidate.leaseUntil() > now) return true;
+            if (candidate.request() != null) {
+                var save = readSaveLineage(actor, company, department, candidate.run(), candidate.request())
+                        .filter(command -> command.accepted() == null);
+                if (save.isEmpty() && readPendingReturn(actor, company, department, candidate.run(), candidate.request()).isEmpty()) {
+                    return true;
+                }
+            }
+            if (candidate.approval() != null) {
+                var requests = jdbc.queryForList("""
+                        SELECT c.request_id FROM agent_supervised_draft_command c
+                        JOIN agent_supervised_draft_command_origin o ON o.run_id=c.run_id AND o.request_id=c.request_id
+                        WHERE c.run_id=? AND o.actor_id=? AND o.company_id=? AND o.department_id=?
+                          AND c.required_operation IN ('marketing.draft.submit','marketing.draft.submit-with-images',
+                              'marketing.draft.submit-with-licensed-images')
+                        ORDER BY c.request_id LIMIT ?
+                        """, String.class, candidate.run(), actor, company, department, remaining + 1);
+                if (requests.size() > remaining || requests.stream().filter(request ->
+                        readHandoffApproval(actor, company, department, candidate.run(), request, candidate.approval(), now)
+                                .isPresent()).count() != 1) return true;
+                remaining -= requests.size();
+            }
+        }
+        return false;
+    }
+
+    private record HandoffCandidate(String run, String request, String approval, String lease, long leaseUntil) { }
+
     // 只供上游已验签的交接证据读取。在同一次 SQL 上锁定原准入范围、原待办与实际稿版。
     java.util.Optional<HandoffApproval> readHandoffApproval(String actor, long company, long department,
             String run, String originalRequest, String approval, long now) {

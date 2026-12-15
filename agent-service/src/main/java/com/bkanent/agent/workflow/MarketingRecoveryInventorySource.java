@@ -45,6 +45,20 @@ final class MarketingRecoveryInventorySource {
         reads.setReadOnly(true);
     }
 
+    // 只给阻断位。false 表示这一轮本域在审/恢复范围未见阻断，不是全量交接证书。
+    boolean hasUnverifiedWorkflow(RequestProof proof) {
+        var scope = MarketingRecoveryInventoryProof.verifyRequest(proof, marketingKeyId, marketingKey, clock.instant()).scope();
+        try {
+            boolean blocked = Objects.requireNonNull(reads.execute(tx -> store.hasUnverifiedHandoffWorkflow(
+                    Long.toString(scope.outgoing()), scope.company(), scope.department(), clock.millis(),
+                    MarketingRecoveryInventoryProof.LIMIT)));
+            MarketingRecoveryInventoryProof.verifyRequest(proof, marketingKeyId, marketingKey, clock.instant());
+            return blocked;
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
     ResponseProof observe(RequestProof proof) {
         var scope = MarketingRecoveryInventoryProof.verifyRequest(proof, marketingKeyId, marketingKey, clock.instant()).scope();
         var actor = Long.toString(scope.outgoing());

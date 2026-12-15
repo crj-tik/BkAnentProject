@@ -449,9 +449,29 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
                     state.toString(), approval, now + 10000, run);
             jdbc.update("UPDATE agent_supervised_draft_command SET result_json=? WHERE run_id=?", receipt.toString(), run);
             assertThat(store.readHandoffApproval(OWNER, 11, 8, run, key, approval, now)).isEmpty();
+            assertThat(store.hasUnverifiedHandoffWorkflow(OWNER, 11, 8, now, 10)).isTrue();
             store.insertCommandOrigin(store.find(OWNER, run, false), key, 11, 8, 1, 0, now - 10);
             var approved = store.readHandoffApproval(OWNER, 11, 8, run, key, approval, now).orElseThrow();
             assertThat(approved.revision()).isEqualTo(2);
+            assertThat(store.hasUnverifiedHandoffWorkflow(OWNER, 11, 8, now, 10)).isFalse();
+            assertThat(store.hasUnverifiedHandoffWorkflow(OWNER, 11, 9, now, 10)).isTrue();
+            assertThat(store.hasUnverifiedHandoffWorkflow(OWNER, 11, 8, now, 0)).isTrue();
+            long outgoing = Long.parseLong(OWNER);
+            var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var agent = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var scope = new MarketingRecoveryInventoryProof.Scope(11, 8, outgoing, outgoing + 1, outgoing + 2,
+                    new java.util.UUID(11, outgoing), 1, 1, 2, HASH);
+            var request = new MarketingRecoveryInventoryProof.Request(scope, java.util.UUID.randomUUID(),
+                    CLOCK.instant().getEpochSecond(), CLOCK.instant().getEpochSecond() + 4);
+            var proof = MarketingRecoveryInventoryProof.request(request, "marker", keys.getPrivate());
+            var source = new MarketingRecoveryInventorySource(jdbc, json, CLOCK, "marker", keys.getPublic(),
+                    "agent", agent.getPrivate());
+            assertThat(source.hasUnverifiedWorkflow(proof)).isFalse();
+            var otherVersion = new MarketingRecoveryInventoryProof.Scope(11, 8, outgoing, outgoing + 1, outgoing + 2,
+                    scope.assignment(), 1, 1, 3, HASH);
+            var forged = new MarketingRecoveryInventoryProof.RequestProof(new MarketingRecoveryInventoryProof.Request(
+                    otherVersion, request.nonce(), request.issuedAt(), request.expiresAt()), proof.keyId(), proof.signature());
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> source.hasUnverifiedWorkflow(forged)).isInstanceOf(AuthzException.class);
             assertThat(json.writeValueAsString(approved)).doesNotContain("private-session", "private-draft");
             assertThat(store.readHandoffApproval(OWNER, 11, 9, run, key, approval, now)).isEmpty();
             assertThat(store.readHandoffApproval(OWNER, 11, 8, run, key, "old", now)).isEmpty();
@@ -459,9 +479,11 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
             jdbc.update("UPDATE agent_supervised_draft_workflow SET lease_token=?,lease_until_ms=? WHERE run_id=?",
                     java.util.UUID.randomUUID().toString(), now + 10, run);
             assertThat(store.readHandoffApproval(OWNER, 11, 8, run, key, approval, now)).isEmpty();
+            assertThat(store.hasUnverifiedHandoffWorkflow(OWNER, 11, 8, now, 10)).isTrue();
             ((ObjectNode) receipt.at("/draft/ref")).put("revision", 3);
             jdbc.update("UPDATE agent_supervised_draft_command SET result_json=? WHERE run_id=?", receipt.toString(), run);
             assertThat(store.readHandoffApproval(OWNER, 11, 8, run, key, approval, now + 10)).isEmpty();
+            assertThat(store.hasUnverifiedHandoffWorkflow(OWNER, 11, 8, now + 10, 10)).isTrue();
         } finally { db.shutdown(); }
     }
 
