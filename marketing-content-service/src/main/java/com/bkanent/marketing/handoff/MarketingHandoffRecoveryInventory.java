@@ -539,6 +539,52 @@ final class MarketingHandoffRecoveryInventory {
         ListingReceiptSource(String kind) { this.kind=kind; }
     }
 
+    SupplementalReceiptAuthority authorizeListingPendingTransferSupplement(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof previouslyObserved,String opaqueRef,String itemVersion,UUID attempt,
+            String authId,PublicKey auth,String listingId,PublicKey listing,ListingPendingTransferReader source,
+            SupplementalGrantCheck live) {
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        if (source==null || live==null || previouslyObserved==null || attempt==null || auth==null || listing==null
+                || auth.equals(listing) || auth.equals(marketingKey) || listing.equals(marketingKey)) throw unavailable();
+        if (opaqueRef==null || itemVersion==null || !opaqueRef.matches("[a-f0-9]{64}")
+                || !itemVersion.matches("[a-f0-9]{64}")) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        String cut=previouslyObserved.sameSnapshotDigest();
+        var five=com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsRequest(permit,cut,marketingKeyId,issuer);
+        var selected=com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferReceiptRequest(permit,cut,attempt,
+                marketingKeyId,issuer);
+        final com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle current;
+        final HandoffFinalizeCaseEvidence.LiveCheck check;
+        try {
+            current=source.read(new com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferChallenges(five,selected));
+            var mark=recheckDepartedListingFiveRead(outgoing,ref,department,permit,attempt,authId,auth);
+            check=live.confirm(attempt,mark);
+        } catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        if (current==null || current.cut()==null
+                || Objects.equals(previouslyObserved.permitHash(),current.cut().permitHash())) throw conflict();
+        com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFiveItemsProof(department,permit,current.cut(),five,current.five(),
+                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        var proof=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyPendingTransferReceiptProof(department,permit,current.cut(),
+                selected,current.pending(),authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        // 前端或早前清单只提供待核的匿名引用；必须由绑定本次收讫挑战的 Listing 现版原证重新确认。
+        if (!proof.items().contains(new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(opaqueRef,itemVersion))) throw conflict();
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyListingFiveLiveAuth(permit,attempt,check,clock.instant(),authId,auth);
+        var item=new SupplementalItem(com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_TRANSFER_KIND,opaqueRef,itemVersion);
+        return new SupplementalReceiptAuthority(department.scope(),listingPendingTransferSupplementVersion(department.scope(),item),
+                item,attempt,permit.expiresAt());
+    }
+
+    static String listingPendingTransferSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,SupplementalItem item) {
+        return AuthzCanonicalHash.bodyHash(("HANDOFF_LISTING_PENDING_TRANSFER_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
+                +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()
+                +"\n"+item.opaqueRef()+"\n"+item.versionDigest()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
     static String listingReturnedTransferSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,SupplementalItem item) {
         return AuthzCanonicalHash.bodyHash(("HANDOFF_LISTING_RETURNED_TRANSFER_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
                 +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()

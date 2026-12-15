@@ -362,7 +362,13 @@ final class ListingHandoffOpenMaterialsInventory {
         if (challenges==null) throw unavailable();
         var request=challenges.pending();
         com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFiveItemsRequest(permit,challenges.five(),marketingId,marketing);
-        com.bkanent.common.authz.ListingDraftItemsEvidence.verifyPendingTransferRequest(permit,request,marketingId,marketing);
+        if (request==null) throw unavailable();
+        boolean receiptPurpose=com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_TRANSFER_RECEIPT_SOURCE.equals(request.kind());
+        if (receiptPurpose) {
+            com.bkanent.common.authz.ListingDraftItemsEvidence.verifyPendingTransferReceiptRequest(permit,request,marketingId,marketing);
+        } else {
+            com.bkanent.common.authz.ListingDraftItemsEvidence.verifyPendingTransferRequest(permit,request,marketingId,marketing);
+        }
         if (!challenges.five().cutDigest().equals(request.cutDigest())
                 || challenges.five().nonce().equals(request.nonce())) throw unavailable();
         requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
@@ -383,7 +389,8 @@ final class ListingHandoffOpenMaterialsInventory {
         var signed=new com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle(
                 HandoffFinalizeCaseEvidence.issueListingFiveProof(permit,request.cutDigest(),keyId,signer),
                 encodeFiveProof(department,challenges.five(),request.cutDigest(),latest.five(),keyId,signer),
-                com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferProof(request,items,keyId,signer));
+                receiptPurpose?com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferReceiptProof(request,items,keyId,signer)
+                        :com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferProof(request,items,keyId,signer));
         // 即使两份脱敏账较大，返回前仍不得跨越原短时授权的终点。
         HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
         return signed;

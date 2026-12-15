@@ -29,21 +29,41 @@ GRANT SELECT, INSERT, UPDATE ON bk_marketing.* TO 'bk_handoff_material_probe'@'1
 CREATE TABLE bk_handoff_material_probe_marker(nonce CHAR(64) PRIMARY KEY);
 INSERT INTO bk_handoff_material_probe_marker VALUES ('$probe_marker');
 SQL
+method=listingPendingSigningReceiptIsTypedFreshAndOwnOnly
+ack=HANDOFF_LISTING_PENDING_TYPED_RECEIPT_ONLY_NO_APPROVAL_OK
+kind=LISTING_PENDING_SIGNING
+expected_request=accepted-one
+marker=HANDOFF_LISTING_PENDING_TYPED_NATIVE_2450_COLD_NO_EFFECT_OK
+if [[ "${BK_HANDOFF_PENDING_TRANSFER_RECEIPT:-0}" == 1 ]]; then
+    method=pendingTransferReceiptRequiresOwnCurrentVersionAndFreshReceiptSource
+    ack=HANDOFF_LISTING_PENDING_TRANSFER_RECEIPT_TYPED_FRESH_OWN_ONLY_OK
+    kind=LISTING_PENDING_TRANSFER
+    expected_request=pending-transfer-accepted-one
+    marker=HANDOFF_LISTING_PENDING_TRANSFER_RECEIPT_NATIVE_2560_COLD_NO_APPROVAL_OK
+fi
 BK_HANDOFF_MATERIAL_TEST_PORT="$mysql_port" BK_HANDOFF_MATERIAL_TEST_SECRET="$probe_password" \
     BK_HANDOFF_MATERIAL_TEST_MARKER="$probe_marker" "${MAVEN_BIN:-mvn}" -B -ntp "$@" -pl marketing-content-service -am \
-    -Dsurefire.failIfNoSpecifiedTests=false -Dtest='MarketingHandoffMaterialCutTest#listingPendingSigningReceiptIsTypedFreshAndOwnOnly' \
+    -Dsurefire.failIfNoSpecifiedTests=false -Dtest="MarketingHandoffMaterialCutTest#$method" \
     test >"$logs/probe.log" 2>&1
-grep -Fx HANDOFF_LISTING_PENDING_TYPED_RECEIPT_ONLY_NO_APPROVAL_OK "$logs/probe.log"
+grep -Fx "$ack" "$logs/probe.log"
 receipt="SELECT CONCAT_WS('|',assignment_ref,department_id,archive_version,assignment_version,duty_version,receiver_id,item_ref,item_version,request_key,receipt_ref,received_at)
 FROM marketing_handoff_listing_supplement_receipt"
 before="$(sale_mysql_root bk_marketing -e "$receipt")"
-[[ "$before" =~ accepted-one\| ]]
+[[ "$before" == *"$expected_request|"* ]]
 [[ "$(printf '%s\n' "$before" | wc -l)" == 1 ]]
 [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_customer_supplement_receipt')" == 0 ]]
-[[ "$(sale_mysql_root bk_marketing -e 'SELECT item_kind FROM marketing_handoff_listing_supplement_receipt')" == LISTING_PENDING_SIGNING ]]
+[[ "$(sale_mysql_root bk_marketing -e 'SELECT item_kind FROM marketing_handoff_listing_supplement_receipt')" == "$kind" ]]
+if [[ "$kind" == LISTING_PENDING_TRANSFER ]]; then
+    # 直接验证 MySQL CHECK 拒绝第七种未知类别，不能仅靠调用端枚举。
+    if sale_mysql_root bk_marketing -e "UPDATE marketing_handoff_listing_supplement_receipt SET item_kind='UNRELATED_WORK'" \
+            >"$logs/unknown-kind.log" 2>&1; then
+        echo '独立未知类别不得入账'; exit 1
+    fi
+    grep -F 'chk_listing_supplement_kind' "$logs/unknown-kind.log" >/dev/null
+fi
 archive="$(sale_mysql_root bk_marketing -e 'SELECT item_hash FROM marketing_handoff_joint_cut')"
 restart_sale_mysql
 [[ "$(sale_mysql_root bk_marketing -e "$receipt")" == "$before" ]]
 [[ "$(sale_mysql_root bk_marketing -e 'SELECT item_hash FROM marketing_handoff_joint_cut')" == "$archive" ]]
 [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_work_receipt')" == 0 ]]
-echo 'HANDOFF_LISTING_PENDING_TYPED_NATIVE_2450_COLD_NO_EFFECT_OK'
+echo "$marker"

@@ -4534,3 +4534,11 @@
 **根因**：旧五类截点、退回过户证据或旧回执不证明材料仍待审，不能替第六类放行。该清单不开放业务审核/签收/权限或正式办结，不宣称全 Listing 或跨域证据完整。
 
 **位置**：`ListingDraftItemsEvidence`、`ListingHandoffOpenMaterialsInventory`、`MarketingHandoffRecoveryInventory`；关联 LR-515、OpenSpec 4.7。
+
+## LR-517 待专项审核过户只允许本案指定接手人收讫
+
+**结论**：收讫请求绑定专用来源用途和本次挑战，独立审核人以经核的本案新 Auth 短票复查现材料，客户或早前的清单只提供待核匿名引用和版。冻结本案、原门店、确切材料和实际指派缺一不落账；仍有效时同一接手人同原键只回原回执。
+
+**根因**：现待审、现退回和已办结是不同事实；预览签名与其他类型收讫都不能复用。改派、撤权、材料漂移、一致性失败或授权过期拒绝整笔。收讫不授予任何过户读取、审批或办理权限，也不改变原案或正式办结。
+
+**位置**：`MarketingHandoffSupplementalReceipt` 和 `MarketingHandoffRecoveryInventory.authorizeListingPendingTransferSupplement`，受管 2560。关联 LR-515/516、OpenSpec 4.7。

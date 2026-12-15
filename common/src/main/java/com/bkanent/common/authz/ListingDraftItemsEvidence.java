@@ -31,6 +31,9 @@ public final class ListingDraftItemsEvidence {
     private static final String TRANSFER_PENDING_READ="bkanent:marketing:handoff-listing-pending-transfer-selected:v1";
     private static final String TRANSFER_PENDING_PROOF="bkanent:listing:handoff-listing-pending-transfer-partial:v1";
     private static final String TRANSFER_PENDING_OPAQUE="bkanent:listing:handoff-listing-pending-transfer-opaque:v1";
+    public static final String PENDING_TRANSFER_RECEIPT_SOURCE="LISTING_PENDING_TRANSFER_RECEIPT_SOURCE";
+    private static final String TRANSFER_RECEIPT_READ="bkanent:marketing:handoff-listing-pending-transfer-receipt-selected:v1";
+    private static final String TRANSFER_RECEIPT_PROOF="bkanent:listing:handoff-listing-pending-transfer-receipt-source:v1";
     private static final String FIVE_KIND="LISTING_FIVE_EXACT_WORK_ITEMS";
     private static final String FIVE_READ="bkanent:marketing:handoff-listing-five-exact-items-selected:v1";
     private static final String FIVE_PROOF="bkanent:listing:handoff-listing-five-exact-items-partial:v1";
@@ -149,6 +152,31 @@ public final class ListingDraftItemsEvidence {
 
     public static String pendingTransferOpaque(HandoffFinalizeCaseEvidence.DepartmentProof department,String material,String id,PrivateKey signer) {
         return opaqueFor(department,material,id,signer,TRANSFER_PENDING_OPAQUE);
+    }
+
+    public static Request pendingTransferReceiptRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,String cut,UUID attempt,
+            String id,PrivateKey signer) {
+        AuthzContract.hash(cut);
+        if (attempt==null) throw denied();
+        var body=new Request(permitDigest(permit),cut,attempt,PENDING_TRANSFER_RECEIPT_SOURCE,id,null);
+        return new Request(body.permitDigest(),cut,attempt,body.kind(),id,sign(TRANSFER_RECEIPT_READ,body.body(),signer));
+    }
+
+    public static void verifyPendingTransferReceiptRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,Request request,
+            String id,PublicKey key) {
+        checkRequest(permit,request,id,key,PENDING_TRANSFER_RECEIPT_SOURCE,TRANSFER_RECEIPT_READ);
+    }
+
+    public static Proof pendingTransferReceiptProof(Request request,List<Item> items,String id,PrivateKey signer) {
+        return issueProof(request,items,id,signer,PENDING_TRANSFER_RECEIPT_SOURCE,TRANSFER_RECEIPT_PROOF);
+    }
+
+    public static Proof verifyPendingTransferReceiptProof(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingFiveProof five,
+            Request request,Proof proof,String authId,PublicKey auth,String marketingId,PublicKey marketing,
+            String listingId,PublicKey listing,Instant now) {
+        return checkProof(department,permit,five,request,proof,authId,auth,marketingId,marketing,listingId,listing,now,
+                PENDING_TRANSFER_RECEIPT_SOURCE,TRANSFER_RECEIPT_READ,TRANSFER_RECEIPT_PROOF);
     }
 
     private static Request issueRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,String cutDigest,String keyId,
