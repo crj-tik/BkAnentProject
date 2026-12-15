@@ -93,6 +93,23 @@ SQL
         [[ "$recheck_expected" =~ ^[0-9]+:1:50:103:401:[0-9]+:OPEN:1:2:[0-9a-f]{64}:[0-9a-f]{64}:[0-9a-f]{64}:[0-9a-f]{64}:[0-9]+$ ]]
         [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_verification_origin')" == 1 ]]
     fi
+    owner_verification_snapshot() {
+        sale_mysql_root bk_customer -e "
+SELECT CONCAT_WS(':',r.inquiry_id,r.generation_before,r.generation_after,r.company_id,r.actor_user_id,r.broker_id,
+ r.listing_id,r.previous_version,r.confirmed_version,r.ingress_sha256,r.scope_sha256,r.listing_request_id,r.confirmed_ms)
+FROM customer_inquiry_verification_receipt r
+JOIN customer_listing_inquiry i ON i.id=r.inquiry_id AND i.verification_generation=r.generation_after
+ AND i.validation_state='CONFIRMED' AND i.checked_listing_version=r.confirmed_version
+JOIN customer_inquiry_verification_origin o ON o.inquiry_id=r.inquiry_id AND o.generation=r.generation_before;"
+    }
+    local owner_expected=
+    if [[ "${BK_INQUIRY_OWNER_VERIFICATION_PROBE:-0}" == 1 ]]; then
+        [[ "${BK_INQUIRY_VERIFICATION_ORIGIN_PROBE:-0}" == 1 ]]
+        inquiry_status_stage owner-verify
+        owner_expected="$(owner_verification_snapshot)"
+        [[ "$owner_expected" =~ ^[0-9]+:1:2:50:103:401:[0-9]+:1:2:[0-9a-f]{64}:[0-9a-f]{64}: ]]
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_verification_receipt')" == 1 ]]
+    fi
     stop_packaged_apps
     restart_sale_mysql
     for service in auth customer listing gateway; do
@@ -105,7 +122,14 @@ SQL
     fi
     [[ "$(inquiry_status_snapshot)" == "$expected" ]]
     if [[ "${BK_INQUIRY_VERIFICATION_ORIGIN_PROBE:-0}" == 1 ]]; then
-        [[ "$(inquiry_recheck_snapshot)" == "$recheck_expected" ]]
+        if [[ "${BK_INQUIRY_OWNER_VERIFICATION_PROBE:-0}" == 1 ]]; then
+            inquiry_status_stage owner-verify-cold
+            [[ "$(owner_verification_snapshot)" == "$owner_expected" ]]
+            [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_verification_receipt')" == 1 ]]
+            echo CUSTOMER_INQUIRY_OWNER_VERIFICATION_2650_NATIVE_COLD_OK | tee -a "$logs/result.log"
+        else
+            [[ "$(inquiry_recheck_snapshot)" == "$recheck_expected" ]]
+        fi
         [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_verification_origin')" == 1 ]]
         echo CUSTOMER_INQUIRY_VERIFICATION_ORIGIN_2640_NATIVE_COLD_OK | tee -a "$logs/result.log"
     fi

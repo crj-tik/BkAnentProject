@@ -846,7 +846,12 @@ if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
         unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
     fi
 fi
-boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}"
+inquiry_owner_verification_args=()
+if [[ "${BK_INQUIRY_OWNER_VERIFICATION_PROBE:-0}" == 1 ]]; then
+    [[ "$inquiry_status_origin_probe" == 1 && "${BK_INQUIRY_VERIFICATION_ORIGIN_PROBE:-0}" == 1 ]] || exit 64
+    inquiry_owner_verification_args+=(--customer.inquiry-verification-v1.enabled=true)
+fi
+boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}" "${inquiry_owner_verification_args[@]}"
 beacon_override=()
 beacon_port=1
 if "$live_sale"; then beacon_port="$authrpc"; fi

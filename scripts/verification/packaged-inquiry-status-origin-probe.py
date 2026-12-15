@@ -43,6 +43,32 @@ else:
         assert replay["id"] == first["id"] and replay["validationState"] == "NEEDS_RECHECK"
         assert replay["checkedListingVersion"] == "1"
         call("/customers/70003/inquiries",payload,b,expected=403)
+    elif phase in ("owner-verify","owner-verify-cold"):
+        proof_path=cache.with_name("owner-inquiry-verify.json")
+        if phase == "owner-verify":
+            rows=call("/customers/70003/inquiries",token=a)
+            eligible=[row for row in rows if row["validationState"]=="NEEDS_RECHECK"]
+            target,=eligible
+            path="/customers/inquiries/"+str(target["id"])+"/verification/v1"
+            call(path,token=b,expected=403)
+            offer=call(path,token=a)
+            assert offer["expectedCheckedListingVersion"]=="1" and offer["expectedListingVersion"]=="2"
+            body={k:offer[k] for k in ("expectedGeneration","expectedCheckedListingVersion","expectedListingVersion")}
+            body["requestId"]="owner-inquiry-verification-v1"
+            call(path,body,b,expected=403)
+            call(path,dict(body,expectedListingVersion="9"),a,expected=409)
+            result=call(path,body,a)
+            assert result["checkedListingVersion"]=="2" and int(result["verificationGeneration"])==int(offer["expectedGeneration"])+1
+            call(path,dict(body,expectedCheckedListingVersion="7"),a,expected=409)
+            assert call(path,body,a)==result
+            proof_path.write_text(json.dumps({"path":path,"body":body,"result":result}))
+        else:
+            proof=json.loads(proof_path.read_text())
+            assert call(proof["path"],proof["body"],a)==proof["result"]
+            call(proof["path"],proof["body"],b,expected=403)
+            readback=[row for row in call("/customers/70003/inquiries",token=a) if str(row["id"])==proof["result"]["inquiryId"]]
+            row,=readback
+            assert row["validationState"]=="CONFIRMED" and row["checkedListingVersion"]=="2"
     elif phase == "warm":
         call(positive,{"status":"FOLLOWING"},b,method="PUT",expected=403)
         f = call(positive,{"status":"FOLLOWING"},a,method="PUT")
