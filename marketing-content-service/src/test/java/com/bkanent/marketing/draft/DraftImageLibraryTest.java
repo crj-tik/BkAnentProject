@@ -1232,6 +1232,11 @@ class DraftImageLibraryTest {
         var affected = targets.get(1);
         var initial = site.readCurrent(unaffected.account(), unaffected.target());
         var actualLossAt = revokedAt.plus(Duration.ofDays(1));
+        // 真实失权前，仍然独立有效的展示许可不能触发处置。
+        var beforeLoss = tx.execute(ignored -> losses.trackFromHistory(affected.receipt().attemptId(), imageId,
+                actualLossAt.minusMillis(1)));
+        assertThat(beforeLoss).isEmpty();
+        assertThat(site.readCurrent(affected.account(), affected.target())).isPresent();
         jdbc.update("UPDATE marketing_publication_right SET revoked_at=?,revoked_by=1 WHERE right_id=?",
                 Timestamp.from(actualLossAt), affected.right());
         var loss = tx.execute(ignored -> losses.trackFromHistory(affected.receipt().attemptId(), imageId, pastCreationDeadline))
@@ -1239,10 +1244,9 @@ class DraftImageLibraryTest {
         assertThat(loss.lossInstant()).isEqualTo(actualLossAt);
         assertThat(loss.deadline()).isEqualTo(actualLossAt.plus(Duration.ofDays(3)));
         assertThat(loss.use().accountId()).isEqualTo(affected.account());
-        var notYet = tx.execute(ignored -> losses.disposeDue(loss.lossId(), pastCreationDeadline, site));
-        assertThat(notYet).contains(loss);
-        assertThat(site.readCurrent(affected.account(), affected.target())).isPresent();
-        var hidden = tx.execute(ignored -> losses.disposeDue(loss.lossId(), loss.deadline(), site));
+        // 历史截止仍保留，站内在观察到真实失权后首次扫描即撤下，不等满72小时。
+        assertThat(pastCreationDeadline).isAfter(actualLossAt).isBefore(loss.deadline());
+        var hidden = tx.execute(ignored -> losses.disposeDue(loss.lossId(), pastCreationDeadline, site));
         assertThat(hidden).hasValueSatisfying(disposition ->
                 assertThat(disposition.status()).isEqualTo(PublicationRightsDispositionLedger.Status.VERSION_RETAINED_HIDDEN));
         var replay = tx.execute(ignored -> losses.disposeDue(loss.lossId(), loss.deadline().plusSeconds(1), site));
