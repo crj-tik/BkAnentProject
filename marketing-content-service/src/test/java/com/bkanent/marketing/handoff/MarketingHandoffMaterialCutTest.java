@@ -152,6 +152,7 @@ class MarketingHandoffMaterialCutTest {
                     "20261212_marketing_trade_image_group_confirmation.sql", "20261212_marketing_trade_image_group_decision.sql",
                     "20261204_marketing_publication_workflow.sql", "20261204_marketing_publication_delivery.sql",
                     "20261204_marketing_publication_review.sql", "20261205_marketing_publication_image_update.sql",
+                    "20261205_marketing_publication_verification.sql",
                     "20261209_marketing_publication_resend_origin.sql", "20261211_marketing_publication_mq.sql",
                     "20261204_campaign_department_authority.sql", "20261211_marketing_case_final_approval.sql",
                     "20261212_marketing_trade_image_group_right.sql", "20261212_marketing_trade_image_group_source_proof.sql",
@@ -1846,6 +1847,71 @@ class MarketingHandoffMaterialCutTest {
         }
         assertThat(count("marketing_handoff_material_cut")).isZero();
         if (nativeDb) System.out.println("HANDOFF_MATERIAL_OPEN_WORK_MYSQL_LIMIT_OK");
+    }
+
+    @Test
+    void externalUnresolvedAndVerifiedAbsentNeverReuseAnOldCaseCut() {
+        var clock=Clock.systemUTC();
+        var now=clock.instant();
+        var ledger=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        ledger.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"external-cut-assign",now.minusSeconds(60),now.plusSeconds(300));
+        ledger.recordCanonical(DUTY,0,ON_DUTY,ADMIN,"external-cut-duty",now.minusSeconds(60),now.plusSeconds(300));
+        var archive=new MarketingHandoffJointArchive(jdbc,clock);
+        var attempt=new UUID(0,3901).toString();
+        var positive=new UUID(0,3902).toString();
+        var foreign=new UUID(0,3903).toString();
+        putExternalUnknown(attempt,OWNER,8,now);
+        putExternalUnknown(positive,OWNER,8,now);
+        putExternalUnknown(foreign,OWNER,9,now);
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_verification(verification_id,attempt_id,attempt_version,
+                    previous_status,operator_user_id,task_id,message_id,reason,external_publish_id,recorded_at)
+                VALUES (?, ?,3,'OUTCOME_UNKNOWN',99,'confirmed-outbound','positive','不进归档','PRIVATE-EXTERNAL-REF',?)
+                """,new UUID(0,3910).toString(),positive,java.sql.Timestamp.from(now.minusSeconds(5)));
+        try (var sign=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) {
+            var first=archive.capture(OWNER);
+            assertThat(first.payload().externalResolution()).extracting(MarketingHandoffExternalResolution.Item::attemptId)
+                    .containsExactly(attempt);
+            assertThat(first.payload().externalResolution().get(0).state())
+                    .isEqualTo(MarketingHandoffExternalResolution.State.NEEDS_RESULT_VERIFICATION);
+            String correction=new UUID(0,3911).toString();
+            jdbc.update("""
+                    INSERT INTO marketing_publication_delivery_correction(correction_id,attempt_id,attempt_version,previous_status,decision,
+                        operator_user_id,task_id,message_id,reason,recorded_at)
+                    VALUES (?,?,3,'OUTCOME_UNKNOWN','NOT_PUBLISHED',99,'manual-outbound','negative',
+                        '人工核实细节不进案卷',?)
+                    """,correction,attempt,java.sql.Timestamp.from(now.minusSeconds(5)));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->archive.requireCurrent(OWNER,first.ref()));
+            var second=archive.capture(OWNER);
+            assertThat(second.ref().version()).isGreaterThan(first.ref().version());
+            assertThat(second.payload().externalResolution().get(0).state())
+                    .isEqualTo(MarketingHandoffExternalResolution.State.NEEDS_NEW_RESEND_CONFIRMATION);
+            assertThat(second.payload().externalResolution().get(0).digest())
+                    .isNotEqualTo(first.payload().externalResolution().get(0).digest());
+            assertThat(jdbc.queryForObject("SELECT item_json FROM marketing_handoff_joint_cut WHERE cut_version=?",
+                    String.class,second.ref().version())).doesNotContain("PRIVATE-EXTERNAL-REF","人工核实细节","external-task-");
+            jdbc.update("UPDATE marketing_publication_delivery_correction SET attempt_version=2 WHERE correction_id=?",correction);
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->archive.requireCurrent(OWNER,second.ref()));
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_resend",Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT status FROM marketing_publication_delivery_attempt WHERE attempt_id=?",String.class,attempt))
+                    .isEqualTo("OUTCOME_UNKNOWN");
+        }
+        System.out.println("HANDOFF_HISTORICAL_EXTERNAL_SCOPE_CUT_NO_SEND_OK");
+    }
+
+    private void putExternalUnknown(String id,long actor,long department,Instant now) {
+        var task="external-task-"+id;
+        jdbc.update("""
+                INSERT INTO marketing_publication_workflow(task_id,actor_user_id,department_id,run_id,session_id,stage)
+                VALUES (?,?,?,?,?,'COMPLETED')
+                """,task,actor,department,"run-"+id,"private-session");
+        jdbc.update("""
+                INSERT INTO marketing_publication_delivery_attempt(attempt_id,receipt_id,task_id,message_id,actor_user_id,department_id,
+                    account_id,binding_version,platform,plan_id,plan_version,snapshot_hash,content_id,content_revision,content_hash,status,
+                    attempt_version,lease_expires_at,recorded_at)
+                VALUES (?,?,?,?,?,?,71,1,'XIAOHONGSHU',?,1,?,?,1,?,'OUTCOME_UNKNOWN',3,?,?)
+                """,id,UUID.randomUUID().toString(),task,"attempt-"+id,actor,department,"plan-"+id,"a".repeat(64),"listing-"+id.substring(30),
+                "b".repeat(64),java.sql.Timestamp.from(now.minusSeconds(20)),java.sql.Timestamp.from(now.minusSeconds(15)));
     }
 
     @Test

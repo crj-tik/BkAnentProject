@@ -545,7 +545,7 @@ final class MarketingHandoffJointArchive {
     private static Payload project(MarketingHandoffOpenWorkCut.Rows rows) {
         return new Payload("PARTIAL_V1", rows.materials(), rows.drafts(), rows.listings(), rows.cases(),
                 rows.siteLosses().stream().map(MarketingHandoffJointArchive::site).toList(),
-                rows.groupQueueLosses(), rows.singleQueueLosses(), rows.listingQueueLosses(), rows.workflowSaves());
+                rows.groupQueueLosses(), rows.singleQueueLosses(), rows.listingQueueLosses(), rows.workflowSaves(),rows.externalResolution());
     }
 
     private static SiteTarget site(SiteHandoffTarget target) {
@@ -576,13 +576,14 @@ final class MarketingHandoffJointArchive {
     record ReviewEvidence(EvidencePair pair, MarketingHandoffIntegrity.Inventory frozen,
                           MarketingHandoffIntegrity.Inventory rechecked, Set<String> supportedReceiptRefs) { }
 
-    // 版本内只有已列出的类型。未接的恢复、旧外渠和全域失权账源不是空数组，也不标为完整。
+    // 版本内只有已列出的类型。未接的恢复、其他旧外渠和全域失权账源不是空数组，也不标为完整。
     record Payload(String coverage, List<Entry> materials, List<HandoffDraft> tradeDrafts,
                    List<PublicationHandoffQueueLedger.Item> listingWork, List<PublicationHandoffCaseLedger.Item> caseWork,
                    List<SiteTarget> siteLoss, List<GroupQueueLossView> groupQueueLoss,
                    List<PublicationHandoffSingleQueueLossLedger.Item> singleQueueLoss,
                    List<PublicationHandoffListingQueueLossLedger.Item> listingQueueLoss,
-                   @JsonInclude(JsonInclude.Include.NON_EMPTY) List<MarketingSave> workflowSaves) {
+                   @JsonInclude(JsonInclude.Include.NON_EMPTY) List<MarketingSave> workflowSaves,
+                   @JsonInclude(JsonInclude.Include.NON_EMPTY) List<MarketingHandoffExternalResolution.Item> externalResolution) {
         Payload {
             if (!"PARTIAL_V1".equals(coverage)) throw unavailable();
             materials = List.copyOf(materials);
@@ -595,6 +596,7 @@ final class MarketingHandoffJointArchive {
             listingQueueLoss = List.copyOf(listingQueueLoss);
             // 旧归档缺该字段不改原序列化；新账源出现则同版比对要求重新采集。
             workflowSaves = workflowSaves == null ? List.of() : List.copyOf(workflowSaves);
+            externalResolution = externalResolution == null ? List.of() : List.copyOf(externalResolution);
         }
     }
 

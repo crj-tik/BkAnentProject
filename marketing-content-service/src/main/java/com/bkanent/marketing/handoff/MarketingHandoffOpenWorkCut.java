@@ -123,7 +123,8 @@ final class MarketingHandoffOpenWorkCut {
         assertDistinctQueueLosses(groupQueueLosses, singleQueueLosses, listingQueueLosses);
         return new SourceRead(asOf, new Rows(materials, drafts, listings, cases, siteLosses, groupQueueLosses,
                 singleQueueLosses, listingQueueLosses,
-                MarketingSaveLineageReader.readCurrentArchiveFacts(jdbc, lineageJson, owner, company, department, DRAFT_LIMIT)));
+                MarketingSaveLineageReader.readCurrentArchiveFacts(jdbc, lineageJson, owner, company, department, DRAFT_LIMIT),
+                MarketingHandoffExternalResolution.read(jdbc,owner,department,asOf)));
     }
 
     static void assertDistinctQueueLosses(List<GroupQueueLossView> groups,
@@ -168,7 +169,8 @@ final class MarketingHandoffOpenWorkCut {
                 List<PublicationHandoffQueueLedger.Item> listings, List<PublicationHandoffCaseLedger.Item> cases,
                 List<SiteHandoffTarget> siteLosses, List<GroupQueueLossView> groupQueueLosses,
                 List<PublicationHandoffSingleQueueLossLedger.Item> singleQueueLosses,
-                List<PublicationHandoffListingQueueLossLedger.Item> listingQueueLosses, List<MarketingSave> workflowSaves) {
+                List<PublicationHandoffListingQueueLossLedger.Item> listingQueueLosses, List<MarketingSave> workflowSaves,
+                List<MarketingHandoffExternalResolution.Item> externalResolution) {
         Rows {
             materials = List.copyOf(materials);
             drafts = List.copyOf(drafts);
@@ -179,6 +181,7 @@ final class MarketingHandoffOpenWorkCut {
             singleQueueLosses = List.copyOf(singleQueueLosses);
             listingQueueLosses = List.copyOf(listingQueueLosses);
             workflowSaves = List.copyOf(workflowSaves);
+            externalResolution = List.copyOf(externalResolution);
         }
     }
 }
