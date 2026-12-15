@@ -2015,8 +2015,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
 
     @Test
     void formalReturnedTransferDayStoreProofBindsOriginalReturnMaterialsAndDoesNotAffectOldReplay() throws Exception {
-        String ddl = java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261215_listing_transfer_correction_day_store_origin.sql"));
-        jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+        installTransferOriginTables();
         var registration = submitForCompany("correction-day-store");
         var approval = confirmSigning(registration, "correction-day-store-approve");
         var signId = java.util.UUID.fromString(registration.path("signingId").asText());
@@ -2046,6 +2045,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         transferScope.setGrants(List.of(new ListingTransferReviewScopeProperties.Grant(774, 11, signId, 123L, null)));
         var returned = accepted(signing.perform(returnTransfer(registration, original, "exact-return",
                 "synthetic return", "774", true, TRANSFER_RETURN)).andExpect(status().isOk()).andReturn());
+        com.bkanent.listing.source.ReturnedTransferInventoryAssertions.blocked(jdbc);
         var body = json.createObjectNode().put("requestId", "exact-correction").put("approvalId", approval.path("approvalId").asText())
                 .put("holdId", approval.path("holdId").asText()).put("expectedRegistrationRevision", approval.path("registrationRevision").asLong())
                 .put("expectedEvidenceRevision", 2).put("reportedTransferredAt", "2026-12-02T10:00:00Z")
@@ -2087,12 +2087,24 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, value("SELECT COUNT(*) FROM listing_transfer_correction_day_store_origin"));
         assertEquals(3, value("SELECT COUNT(*) FROM listing_transfer_submission"));
         assertEquals(0, completionCount());
+        com.bkanent.listing.source.ReturnedTransferInventoryAssertions.none(jdbc);
+        var replacement = accepted(signing.perform(currentTransfer(registration, "123", TRANSFER)).andReturn());
+        var secondReturn = accepted(signing.perform(returnTransfer(registration, replacement, "corrected-returned",
+                "synthetic second return", "774", true, TRANSFER_RETURN)).andExpect(status().isOk()).andReturn());
+        var item = corrected.path("submissionId").asText();
+        com.bkanent.listing.source.ReturnedTransferInventoryAssertions.exact(jdbc, secondReturn.path("returnId").asText(), item, 3);
+        jdbc.update("UPDATE listing_transfer_correction_day_store_origin SET returned_material_digest=? WHERE submission_id=?", "0".repeat(64), item);
+        com.bkanent.listing.source.ReturnedTransferInventoryAssertions.blocked(jdbc);
+        jdbc.update("UPDATE listing_transfer_correction_day_store_origin SET returned_material_digest=? WHERE submission_id=?",
+                original.path("contentDigest").asText(), item);
+        jdbc.update("UPDATE listing_signing_registration SET registration_revision=registration_revision+1 WHERE signing_id=?", signId.toString());
+        com.bkanent.listing.source.ReturnedTransferInventoryAssertions.blocked(jdbc);
+        assertEquals(0, completionCount());
     }
 
     @Test
     void firstTransferDayStoreProofAndMaterialCommitTogetherWithoutReissuingOnReplay() throws Exception {
-        String ddl = java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261215_listing_transfer_first_day_store_origin.sql"));
-        jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+        installTransferOriginTables();
         var registration = submitForCompany("day-store-transfer");
         var approval = confirmSigning(registration, "day-store-transfer-approve");
         var listingKeys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
@@ -2143,6 +2155,25 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1881L, stores.get("attributed_store_business_id"));
         assertEquals(1882L, stores.get("current_store_business_id"));
         assertEquals(0, completionCount());
+        var detail = accepted(signing.perform(currentTransfer(registration, "123", TRANSFER)).andReturn());
+        transferScope.setReturnEnabled(true);
+        var signId = java.util.UUID.fromString(registration.path("signingId").asText());
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L));
+        transferScope.setGrants(List.of(new ListingTransferReviewScopeProperties.Grant(774, 11, signId, 123L, null)));
+        var returnReceipt = accepted(signing.perform(returnTransfer(registration, detail, "first-returned",
+                "synthetic first return", "774", true, TRANSFER_RETURN)).andExpect(status().isOk()).andReturn());
+        com.bkanent.listing.source.ReturnedTransferInventoryAssertions.exact(jdbc, returnReceipt.path("returnId").asText(),
+                first.path("submissionId").asText(), 1);
+        jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=11");
+        com.bkanent.listing.source.ReturnedTransferInventoryAssertions.blocked(jdbc);
+    }
+
+    private void installTransferOriginTables() throws Exception {
+        for (String key : List.of("first", "correction")) {
+            var ddl = java.nio.file.Files.readString(java.nio.file.Path.of(
+                    "../sql/migrations/20261215_listing_transfer_" + key + "_day_store_origin.sql"));
+            jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+        }
     }
 
     @Test

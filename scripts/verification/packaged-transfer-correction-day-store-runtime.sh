@@ -49,6 +49,18 @@ SQL
     transfer_stage prepare
     correction_stage setup
     unchanged 4 0
+    if [[ "${BK_TRANSFER_RETURN_HANDOFF_INVENTORY_PROBE:-0}" == 1 ]]; then
+        # 编译只读探针，应用逻辑仍取自本次精确 Listing 制品。
+        mkdir -p "$w/return-inventory-classes"
+        (cd "$w/return-inventory-classes"; "$jar_bin" xf "$root/listing-master-service/target/listing-master-service-1.0.0-SNAPSHOT.jar" BOOT-INF/classes)
+        local inventory_cp="$w/return-inventory-classes:$w/return-inventory-classes/BOOT-INF/classes:$cp"
+        "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$inventory_cp" -d "$w/return-inventory-classes" "$p/fixtures/PackagedReturnedTransferInventory.java"
+        inventory_stage() {
+            "${java_env[@]}" BK_TEST_LISTING_READ_PW="$listing_read_pw" "$java_bin" -cp "$inventory_cp" \
+                com.bkanent.listing.source.PackagedReturnedTransferInventory "$listingdb" "$1" "$day" | tee -a "$logs/result.log"
+        }
+        inventory_stage first-before
+    fi
     correction_stage legacy
     unchanged 5 0
     office_stage move
@@ -101,4 +113,11 @@ PY
     unchanged 7 2
     [[ "$(ledger)" == "$expected" ]]
     echo TRANSFER_CORRECTION_DAY_TRUE_DUBBO_2350_COLD_NO_COMPLETION_OK | tee -a "$logs/result.log"
+    if [[ "${BK_TRANSFER_RETURN_HANDOFF_INVENTORY_PROBE:-0}" == 1 ]]; then
+        correction_stage return-again
+        inventory_stage corrected-cold
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_return')" == 4 ]]
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')" == 0 ]]
+        [[ "$(ledger)" == "$expected" ]]
+    fi
 }

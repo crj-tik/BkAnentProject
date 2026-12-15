@@ -48,6 +48,15 @@ if stage == "setup":
     for key, owner in (("same", a), ("next", b), ("legacy", a)):
         setup(cases[key], owner, key == "legacy")
     save()
+elif stage == "return-again":
+    # 只追加独立的材料退回，不确认过户。
+    item = cases["same"]
+    current = call(item["reg"]+"/transfer-review/current", token=t)
+    assert current["submissionId"] == item["correctionReceipt"]["submissionId"]
+    parts = ("approvalId", "holdId", "registrationRevision", "submissionId", "evidenceRevision", "contentDigest")
+    returned = call(item["reg"]+"/transfer-review/return", {**{key: current[key] for key in parts},
+                    "requestId": "inventory-cold-independent-return", "reason": "仅验补正材料原证据"}, t)
+    assert returned["submissionId"] == current["submissionId"] and returned["returnId"] != item["prior"]["returnId"]
 else:
     key = {"legacy": "legacy", "legacy-replay": "legacy", "next": "next"}.get(stage, "same")
     item = cases[key]
