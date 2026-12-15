@@ -27,6 +27,33 @@ verify_collaboration_resubmission_day_store() {
         JOIN listing_signing_collaboration_correction_confirm sc ON sc.proposal_id=o.proposal_id AND sc.side="SELLER" AND sc.actor_user_id=o.actor_user_id AND sc.snapshot_hash=o.proposal_digest
         LEFT JOIN listing_signing_revision old ON old.signing_id=o.signing_id AND old.revision_after=o.prior_revision AND old.action="RESUBMIT" AND old.actor_user_id=o.actor_user_id WHERE (o.prior_revision=1 AND o.prior_listing_version=d.listing_version AND LOWER(HEX(r.request_hash))=o.prior_digest OR o.prior_revision>1 AND old.listing_version=o.prior_listing_version AND LOWER(HEX(old.request_hash))=o.prior_digest) ORDER BY n.request_id'
     }
+    inventory_setup() {
+        local classdir="$w/returned-signing-inventory"
+        mkdir "$classdir"
+        inventory_pass="$(openssl rand -hex 24)"
+        sale_mysql_root bk_listing <<SQL
+CREATE USER 'signed_inventory_reader'@'127.0.0.1' IDENTIFIED BY '$inventory_pass';
+GRANT SELECT ON bk_listing.* TO 'signed_inventory_reader'@'127.0.0.1';
+SQL
+        inventory_cp="$classdir:$root/listing-master-service/target/classes:$cp"
+        "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$inventory_cp" -d "$classdir" "$p/fixtures/PackagedReturnedSigningInventory.java"
+    }
+    inventory_probe() {
+        local refs
+        refs="$(python3 - "$w/actual-collab-day-fixtures.json" "$2" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as file:
+    cases = json.load(file)
+if sys.argv[2] == "2":
+    print(",".join(cases[key]["cycles"][key]["return"]["eventId"] for key in ("same", "legacy")))
+else:
+    print(cases["same"]["inventoryReturn"])
+PY
+)"
+        BK_SIGNING_INVENTORY_DB_PASSWORD="$inventory_pass" "$java_bin" -cp "$inventory_cp" \
+            com.bkanent.listing.source.PackagedReturnedSigningInventory "$mysql_port" "$1" "$refs" "$2" | tee -a "$logs/result.log"
+    }
     sale_mysql_root bk_auth <<'SQL'
 DELETE FROM auth_org_membership WHERE user_id IN (103,105);
 INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id) VALUES
@@ -67,6 +94,10 @@ SQL
     dual_stage same
     dual_stage next
     resubmit_stage setup
+    if [[ "${BK_RETURNED_SIGNING_INVENTORY_PROBE:-0}" == 1 ]]; then
+        inventory_setup
+        inventory_probe INITIAL 2
+    fi
     unchanged 3 0
     resubmit_stage legacy
     unchanged 4 0
@@ -125,5 +156,12 @@ PY
     resubmit_stage legacy-replay
     unchanged 8 3
     [[ "$(ledger)" == "$expected" ]]
+    if [[ "${BK_RETURNED_SIGNING_INVENTORY_PROBE:-0}" == 1 ]]; then
+        resubmit_stage inventory-return
+        inventory_probe RESUBMITTED 6
+        stop_packaged_apps
+        restart_sale_mysql
+        inventory_probe COLD 6
+    fi
     echo DUAL_SIGNING_RESUBMISSION_DAY_TRUE_DUBBO_2390_COLD_NO_APPROVAL_OK | tee -a "$logs/result.log"
 }

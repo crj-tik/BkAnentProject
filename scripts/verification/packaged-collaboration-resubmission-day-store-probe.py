@@ -75,6 +75,15 @@ if stage == "setup":
 elif stage == "return-again":
     prepare("same", "same-again", 3, a, b)
     save()
+elif stage == "inventory-return":
+    item = cases["same"]
+    receipt = item["cycles"]["same-again"]["receipt"]
+    root = f"/listings/{item['listing']}/signing/registrations/{receipt['signingId']}"
+    returned = call(root+"/return", {"holdId": receipt["holdId"], "expectedRegistrationRevision": 5,
+                    "requestId": "inventory-exact-return", "reason": "隔离只读探针的新材料退回"}, reviewer)
+    assert int(returned["registrationRevision"]) == 6 and returned["holdId"] == receipt["holdId"]
+    item["inventoryReturn"] = returned["eventId"]
+    save()
 else:
     key = {"legacy": "legacy", "legacy-replay": "legacy", "next": "next", "cold-next": "next"}.get(stage, "same")
     item = cases[key]

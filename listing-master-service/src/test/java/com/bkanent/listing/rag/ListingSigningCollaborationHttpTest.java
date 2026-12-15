@@ -925,8 +925,13 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     @Test
     void signedResubmissionRecordsOnlySellerDayAndAtomicallyPreservesOriginalReturn() throws Exception {
         apply("20261215_listing_signing_collab_resubmission_day_store_origin");
+        apply("20261215_listing_signing_single_submission_day_store_origin");
+        apply("20261215_listing_signing_collab_registration_day_store_origin");
+        apply("20261215_listing_signing_single_resubmission_day_store_origin");
+        apply("20261210_listing_transfer_termination");
         var c=registerForCorrection("resubmit-day");
         returnBySpecialist(c);
+        com.bkanent.listing.source.ReturnedSigningInventoryAssertions.blocked(jdbc);
         enableCorrectionProof();
         String path=newCorrection(c,0,"corrected");
         enableResubmitProof();
@@ -976,6 +981,15 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
                 """));
         assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
         assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_approval"));
+        com.bkanent.listing.source.ReturnedSigningInventoryAssertions.none(jdbc);
+        var returned = accepted(http.perform(signedAs(json.writeValueAsBytes(Map.of("requestId", "return-again-day",
+                        "holdId", c.hold(), "expectedRegistrationRevision", 3, "reason", "合成再次退回确切新材料")),
+                List.of(ListingSigningCurrentVersionService.REVIEW_READ, ListingSigningReturnService.OPERATION),
+                ids(82,101), c.registration()+"/return", false, "779", HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        com.bkanent.listing.source.ReturnedSigningInventoryAssertions.exact(jdbc, receipt.path("signingId").asText(),
+                returned.path("eventId").asText(), 4);
+        jdbc.update("UPDATE listing_signing_collab_resubmission_day_store_origin SET revision_digest=?", "a".repeat(64));
+        com.bkanent.listing.source.ReturnedSigningInventoryAssertions.blocked(jdbc);
     }
 
     @Test
