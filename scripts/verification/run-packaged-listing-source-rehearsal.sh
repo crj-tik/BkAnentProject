@@ -6,6 +6,8 @@ cd "$(dirname "$0")/../.."
 umask 077
 registration_day_probe="${BK_LISTING_REGISTRATION_DAY_STORE_PROBE:-0}"
 signing_draft_day_probe="${BK_SIGNING_DRAFT_DAY_STORE_PROBE:-0}"
+transfer_first_day_probe="${BK_TRANSFER_FIRST_DAY_STORE_PROBE:-0}"
+[[ "$transfer_first_day_probe" == 0 || ( "$transfer_first_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 ) ]] || exit 64
 [[ "$signing_draft_day_probe" == 0 || ( "$signing_draft_day_probe" == 1 && "$registration_day_probe" == 1 ) ]] || exit 64
 [[ "$registration_day_probe" == 0 || ( "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 [[ ( "$registration_day_probe" == 1 && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 ) || "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
@@ -227,6 +229,7 @@ openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
 if [[ "$registration_day_probe" == 1 ]]; then key_types+=(listing-day-store); fi
 if [[ "$signing_draft_day_probe" == 1 ]]; then key_types+=(listing-draft-day-store); fi
+if [[ "$transfer_first_day_probe" == 1 ]]; then key_types+=(listing-transfer-first-store); fi
 if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
 for type in "${key_types[@]}"; do
@@ -237,7 +240,7 @@ db="jdbc:h2:file:$w/auth;MODE=MySQL;DATABASE_TO_UPPER=false"
 listingdb="jdbc:h2:file:$w/listing;MODE=MySQL;DATABASE_TO_UPPER=false"
 customerdb="jdbc:h2:file:$w/customer;MODE=MySQL;DATABASE_TO_UPPER=false"
 auth_fixture=listing-source
-[[ "$mode" == --source-only ]] || auth_fixture=listing-source-case
+[[ "$mode" == --source-only && "$transfer_first_day_probe" == 0 ]] || auth_fixture=listing-source-case
 auth_args=()
 if "$native_customer"; then auth_args=(customer-identity-updates); fi
 if "$live_sale"; then prepare_live_sale_schema; fi
@@ -425,6 +428,23 @@ if [[ "$signing_draft_day_probe" == 1 ]]; then
     auth-key-id: listing-draft-day-rehearsal
     auth-private-key-file: $w/listing-draft-day-store.pem"
 fi
+transfer_day_auth_yaml=
+transfer_day_listing_yaml=
+transfer_day_control_yaml=
+if [[ "$transfer_first_day_probe" == 1 ]]; then
+    # 只为合成四服务开启首次材料来源；旧挂牌与草稿日票都不是本用途。
+    daily_listing_yaml=
+    transfer_day_control_yaml="    listing-transfer-first-day-store-enabled: true"
+    transfer_day_auth_yaml="      listing-transfer-first-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-transfer-first-store.pub")
+        operations: [CHECK_LISTING_TRANSFER_FIRST_DAY_STORE]
+        audiences: [listing-master-service]"
+    transfer_day_listing_yaml="  transfer-first-day-store:
+    enabled: false
+    auth-key-id: listing-transfer-first-rehearsal
+    auth-private-key-file: $w/listing-transfer-first-store.pem"
+fi
 cat > "$w/auth.yml" <<YML
 auth:
   authorization:
@@ -432,6 +452,7 @@ auth:
     library-org-identities-enabled: true
 $daily_directory_yaml
 $draft_day_control_yaml
+$transfer_day_control_yaml
     response-key-id: auth-rehearsal
     private-key-file: $w/auth.pem
     response-public-key: $(cat "$w/auth.pub")
@@ -445,6 +466,7 @@ $(cat "$w/auth-agent-trust.yaml")
         audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience$notification_audience]
 $daily_auth_yaml
 $draft_day_auth_yaml
+$transfer_day_auth_yaml
       listing-signing-rehearsal:
         service: listing-master-service
         public-key: $(cat "$w/listing.pub")
@@ -525,6 +547,7 @@ $(cat "$w/listing-a2a.yaml")
 listing:
 $daily_listing_yaml
 $draft_day_listing_yaml
+$transfer_day_listing_yaml
 $inbox_listing_yaml
   signing-review:
     approval-enabled: true
@@ -679,7 +702,10 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
 }
 if [[ "$registration_day_probe" == 1 ]]; then
     boot_packaged_gateway
-    if [[ "$signing_draft_day_probe" == 1 ]]; then
+    if [[ "$transfer_first_day_probe" == 1 ]]; then
+        source "$p/packaged-transfer-first-day-store-runtime.sh"
+        verify_transfer_first_day_store
+    elif [[ "$signing_draft_day_probe" == 1 ]]; then
         source "$p/packaged-signing-draft-day-store-runtime.sh"
         verify_signing_draft_day_store
     else
