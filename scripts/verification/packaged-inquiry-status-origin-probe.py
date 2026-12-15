@@ -1,0 +1,60 @@
+"""真实本人咨询状态变更及冷读；不改任何负责人或对外发通知。"""
+import json
+import pathlib
+import runpy
+import sys
+
+base = runpy.run_path(str(pathlib.Path(__file__).with_name("packaged-signing-draft-day-store-probe.py")))
+call, login, wait_read = (base[k] for k in ("call", "login", "wait_read"))
+phase = sys.argv[2]
+cache = pathlib.Path(sys.argv[3]).parent / "inquiry-status-origin.json"
+wait_read()
+a, b = map(login, ("pilot-agent","pilot-buyer"))
+if phase == "prepare":
+    reviewer = login("pilot-review")
+    house = call("/listings", {"ownerCustomerId":70001,"requestId":"inquiry-status-origin-listing",
+        "title":"隔离咨询状态房源","address":"隔离地址","communityName":"隔离小区","districtCode":"440106",
+        "layout":"3室2厅","area":120,"totalPrice":100}, a)
+    listing = str(house["id"])
+    root = "/listings/" + listing + "/listing-applications"
+    opened = call(root,{"requestId":"inquiry-status-origin-listing-review","expectedVersion":0},a)
+    approved = call(root+"/"+opened["applicationId"]+"/review",
+        {"requestId":"inquiry-status-origin-listing-approve","expectedSubmittedVersion":0,"decision":"APPROVE"},reviewer)
+    assert approved["listingStatus"] == "ON_SALE"
+    creates = []
+    for key in ("positive","rollback","drift"):
+        inquiry = call("/customers/70003/inquiries",{"listingId":int(listing),"requestId":"inquiry-status-origin-"+key,
+            "inquiryChannel":"OTHER","inquiryContent":"隔离合成咨询"},a)
+        assert inquiry["status"] == "OPEN" and inquiry["validationState"] == "CONFIRMED"
+        assert int(inquiry["checkedListingVersion"]) == 1
+        creates.append(inquiry["id"])
+    cache.write_text(json.dumps({"positive":creates[0],"rollback":creates[1],"drift":creates[2],"listing":listing}))
+else:
+    fact = json.loads(cache.read_text())
+    lid = fact["listing"]
+    positive = "/customers/inquiries/"+str(fact["positive"])+"/status"
+    rollback = "/customers/inquiries/"+str(fact["rollback"])+"/status"
+    if phase == "warm":
+        call(positive,{"status":"FOLLOWING"},b,method="PUT",expected=403)
+        f = call(positive,{"status":"FOLLOWING"},a,method="PUT")
+        assert f["status"] == "FOLLOWING" and f["checkedListingVersion"] == "1"
+        done = call(positive,{"status":"CLOSED"},a,method="PUT")
+        assert done["status"] == "CLOSED" and done["checkedListingVersion"] == "1"
+    elif phase == "drift":
+        path = "/customers/inquiries/"+str(fact["drift"])+"/status"
+        updated = call(path,{"status":"FOLLOWING"},a,method="PUT")
+        assert updated["status"] == "FOLLOWING" and updated["checkedListingVersion"] == "2"
+    elif phase == "rollback":
+        call(rollback,{"status":"FOLLOWING"},a,method="PUT",expected=500)
+    else:
+        assert phase == "cold"
+        values = call("/customers/70003/inquiries",token=a)
+        assert isinstance(values,list)
+        states = {str(item["id"]):item for item in values}
+        assert states[str(fact["positive"])]["status"] == "CLOSED"
+        assert states[str(fact["rollback"])]["status"] == "OPEN"
+        assert states[str(fact["drift"])]["status"] == "FOLLOWING"
+        assert states[str(fact["drift"])]["checkedListingVersion"] == "2"
+        assert all(str(item["listingId"]) == lid for item in states.values())
+        call(positive,{"status":"CLOSED"},a,method="PUT",expected=500)
+print("CUSTOMER_INQUIRY_STATUS_ORIGIN_"+phase.upper()+"_SIGNED_GATEWAY_OK")

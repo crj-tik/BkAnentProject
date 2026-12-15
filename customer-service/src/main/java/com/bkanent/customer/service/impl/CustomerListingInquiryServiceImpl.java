@@ -89,6 +89,13 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         this.dayStoreOrigin=source;
     }
 
+    private com.bkanent.customer.service.CustomerInquiryStatusOrigin statusOrigin;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setStatusOrigin(com.bkanent.customer.service.CustomerInquiryStatusOrigin source) {
+        this.statusOrigin = source;
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public CustomerInquiryResponse createInquiry(Long customerId, CustomerInquiryCreateRequest request) {
@@ -186,13 +193,33 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         if (inquiry == null) {
             throw new IllegalArgumentException("咨询不存在: " + inquiryId);
         }
-        requireCustomer(inquiry.getCustomerId(), "customer.inquiry.write.own", "customer.inquiry.write.all");
+        CustomerEntity customer = requireCustomer(inquiry.getCustomerId(), "customer.inquiry.write.own", "customer.inquiry.write.all");
         AuthzRequestScope.requireUserOrLegacyBrokerOwnership(inquiry.getOwnerUserId(), inquiry.getBrokerId(),
                 "customer.inquiry.write.own", "customer.inquiry.write.all");
+        var provenance = statusOrigin;
+        if (provenance != null) {
+            // 与正式实看读取采用同序：先锁客户，再锁咨询，重核持锁的当前责任和准确核验版。
+            long customerId = customer.getId();
+            customer = customerDomainService.getOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<CustomerEntity>()
+                    .eq(CustomerEntity::getId, customerId).last("FOR UPDATE"));
+            inquiry = inquiryDomainService.getOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<CustomerListingInquiryEntity>()
+                    .eq(CustomerListingInquiryEntity::getId, inquiryId).last("FOR UPDATE"));
+            if (customer == null || inquiry == null || !customer.getId().equals(inquiry.getCustomerId())) {
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            }
+            AuthzRequestScope.requireUserOrLegacyBrokerOwnership(customer.getOwnerUserId(), customer.getBrokerId(),
+                    "customer.inquiry.write.own", "customer.inquiry.write.all");
+            AuthzRequestScope.requireUserOrLegacyBrokerOwnership(inquiry.getOwnerUserId(), inquiry.getBrokerId(),
+                    "customer.inquiry.write.own", "customer.inquiry.write.all");
+        }
         String target = status.toUpperCase();
-        requireTransition(inquiry.getStatus(), target);
+        String before = inquiry.getStatus();
+        requireTransition(before, target);
         inquiry.setStatus(target);
-        inquiryDomainService.updateById(inquiry);
+        if (!inquiryDomainService.updateById(inquiry) && provenance != null) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        if (provenance != null) provenance.record(customer, inquiry, before);
         log.info("更新咨询业务状态成功，inquiryId={}，status={}", inquiryId, target);
         return toResponse(inquiry);
     }

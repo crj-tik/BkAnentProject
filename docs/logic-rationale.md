@@ -4625,3 +4625,11 @@
 **根因**：此前原审计目标是编号，现表只有当前映射；两者不能反推某日的合法业务编号。只从 2600 实际记录的动作开始确认映射边界；第一次从旧号换出不证明旧号何时开始。有效期以确切后继变化截止，不能因同号再赋而把已撤销区间续接；不从缺证、时钟逆序、外部旧数据或当前职务签历史授权。该账不证明过去的账号有效/工作资格、当时公司连续归属、原咨询或客户经办权，不能发历史补录票。
 
 **位置**：`RoleAuthorizationManagementService.setBrokerIdentity`、2600 受管迁移。原生复跑 `scripts/verification/run-auth-broker-identity-history-mysql.sh`（仅隔离合成 Auth，使用现权限管理动作和 MySQL 冷读；不接现场账户）。关联 LR-451/527/528、KI-403、OpenSpec 6.8；不授经理或历史写权、不封存、不部署。
+
+## LR-530 本人咨询的状态边界只冻结同次持锁责任及核验版
+
+**结论**：既有本人咨询状态动作，在客户再咨询的原锁序下以目前仍有效的原本人和业务经纪编号核同一资料。对已验 Gateway 同次本人动作保留公司、责任人、`OPEN/FOLLOWING/CLOSED` 合法前后状态、受核房源版和核验时间与签名摘要。此动作只改状态，前后核验版相同；旧代理、缺公司、非本人源或未核实资料不生成证明。同态重复或失败不产生附属事件，具证场景若来源写失败则业务状态同事务回滚。
+
+**根因**：咨询创建和当前页同一个 owner 不证明两个时间点间的经办权连续，状态边界也不能替代真实换人或后台回查。现有客户编辑并不提供正式负责人改派，临客合档仅连引用，复查不在本凭证范围；不从当前库回填或扩大权限。不宣称覆盖所有复查并发，也不锁临时客户、调用外域或补造历史。
+
+**位置**：`CustomerListingInquiryServiceImpl.updateInquiryStatus`、`CustomerInquiryStatusOrigin`、2610 受管迁移。真实角色回环复跑 `BK_LISTING_REGISTRATION_DAY_STORE_PROBE=1 BK_CUSTOMER_INQUIRY_DAY_STORE_PROBE=1 BK_INQUIRY_STATUS_ORIGIN_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --source-only`。关联 LR-451/495/528/529、KI-403、OpenSpec 6.8。本条不实现补录、经理审核、转归、封存或报告。

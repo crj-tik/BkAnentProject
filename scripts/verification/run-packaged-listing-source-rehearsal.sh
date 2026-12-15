@@ -12,6 +12,8 @@ viewing_month_guard_probe="${BK_VIEWING_MONTH_GUARD_PROBE:-0}"
 relist_owner_probe="${BK_RELIST_OWNER_REVISION_PROBE:-0}"
 [[ "$relist_owner_probe" == 0 || ( "$relist_owner_probe" == 1 && "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 inquiry_day_probe="${BK_CUSTOMER_INQUIRY_DAY_STORE_PROBE:-0}"
+inquiry_status_origin_probe="${BK_INQUIRY_STATUS_ORIGIN_PROBE:-0}"
+[[ "$inquiry_status_origin_probe" == 0 || ( "$inquiry_status_origin_probe" == 1 && "$inquiry_day_probe" == 1 && "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 formal_appointment_day_probe="${BK_FORMAL_APPOINTMENT_DAY_STORE_PROBE:-0}"
 [[ "$formal_appointment_day_probe" == 0 || ( "$formal_appointment_day_probe" == 1 && "$registration_day_probe" == 1
      && "$inquiry_day_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
@@ -901,7 +903,10 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
 }
 if [[ "$registration_day_probe" == 1 ]]; then
     boot_packaged_gateway
-    if [[ "$viewing_month_probe" == 1 ]]; then
+    if [[ "$inquiry_status_origin_probe" == 1 ]]; then
+        source "$p/packaged-inquiry-status-origin-runtime.sh"
+        verify_inquiry_status_origin
+    elif [[ "$viewing_month_probe" == 1 ]]; then
         source "$p/packaged-viewing-month-runtime.sh"
         verify_viewing_month
     elif [[ "$relist_owner_probe" == 1 ]]; then
