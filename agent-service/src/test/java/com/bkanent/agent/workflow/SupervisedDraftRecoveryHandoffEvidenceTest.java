@@ -428,6 +428,43 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
     private record Origin(String actor, long company, long department, long permissionRevision, long credentialEpoch,
                           long admittedMs) { }
 
+    @Test
+    void exactApprovalUsesOriginalScopeAndNeverReturnsPrivateWorkflowData() throws Exception {
+        var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        try {
+            var jdbc = new JdbcTemplate(db);
+            var json = new ObjectMapper();
+            var store = new SupervisedDraftStore(jdbc, json, new DataSourceTransactionManager(db));
+            var run = "fixture-original-approval";
+            var key = "fixture-command-" + run;
+            var approval = "approval-original";
+            long now = CLOCK.millis();
+            seed(jdbc, run, OWNER, "marketing.draft.submit-with-images", true, null, 0);
+            var state = json.createObjectNode().put("status", "WAITING_HUMAN").put("approval", approval);
+            state.putObject("draft").put("body", "private-draft")
+                    .putObject("ref").put("contentId", "mwd-original").put("revision", 2).put("contentHash", HASH);
+            var receipt = state.deepCopy().put("approvalId", approval).put("runId", run).put("sessionId", "private-session");
+            jdbc.update("UPDATE agent_supervised_draft_workflow SET active_request_id=NULL,state_json=?,approval_id=?,approval_expires_ms=? WHERE run_id=?",
+                    state.toString(), approval, now + 10000, run);
+            jdbc.update("UPDATE agent_supervised_draft_command SET result_json=? WHERE run_id=?", receipt.toString(), run);
+            assertThat(store.readHandoffApproval(OWNER, 11, 8, run, key, approval, now)).isEmpty();
+            store.insertCommandOrigin(store.find(OWNER, run, false), key, 11, 8, 1, 0, now - 10);
+            var approved = store.readHandoffApproval(OWNER, 11, 8, run, key, approval, now).orElseThrow();
+            assertThat(approved.revision()).isEqualTo(2);
+            assertThat(json.writeValueAsString(approved)).doesNotContain("private-session", "private-draft");
+            assertThat(store.readHandoffApproval(OWNER, 11, 9, run, key, approval, now)).isEmpty();
+            assertThat(store.readHandoffApproval(OWNER, 11, 8, run, key, "old", now)).isEmpty();
+            assertThat(store.readHandoffApproval(OWNER, 11, 8, run, key, approval, now + 10000)).isEmpty();
+            jdbc.update("UPDATE agent_supervised_draft_workflow SET lease_token=?,lease_until_ms=? WHERE run_id=?",
+                    java.util.UUID.randomUUID().toString(), now + 10, run);
+            assertThat(store.readHandoffApproval(OWNER, 11, 8, run, key, approval, now)).isEmpty();
+            ((ObjectNode) receipt.at("/draft/ref")).put("revision", 3);
+            jdbc.update("UPDATE agent_supervised_draft_command SET result_json=? WHERE run_id=?", receipt.toString(), run);
+            assertThat(store.readHandoffApproval(OWNER, 11, 8, run, key, approval, now + 10)).isEmpty();
+        } finally { db.shutdown(); }
+    }
+
     private static void seed(JdbcTemplate jdbc, String run, String owner, String operation, boolean finished,
                              String lease, long until) {
         String request = "fixture-command-" + run;

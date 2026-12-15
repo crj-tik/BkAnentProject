@@ -144,6 +144,44 @@ final class SupervisedDraftStore {
 
     record PendingOrigin(String run, String request) { }
 
+    // 只供上游已验签的交接证据读取。在同一次 SQL 上锁定原准入范围、原待办与实际稿版。
+    java.util.Optional<HandoffApproval> readHandoffApproval(String actor, long company, long department,
+            String run, String originalRequest, String approval, long now) {
+        var rows = jdbc.query("""
+                SELECT w.state_json,c.result_json
+                FROM agent_supervised_draft_workflow w
+                JOIN agent_supervised_draft_command c ON c.run_id=w.run_id
+                JOIN agent_supervised_draft_command_origin o ON o.run_id=c.run_id AND o.request_id=c.request_id
+                    AND o.actor_id=w.actor_id
+                WHERE w.actor_id=? AND o.company_id=? AND o.department_id=? AND w.run_id=?
+                  AND c.request_id=? AND w.approval_id=? AND w.approval_expires_ms>?
+                  AND w.active_request_id IS NULL AND (w.lease_token IS NULL OR w.lease_until_ms<=?)
+                  AND c.result_json IS NOT NULL AND c.required_operation IN
+                    ('marketing.draft.submit','marketing.draft.submit-with-images','marketing.draft.submit-with-licensed-images')
+                """, (rs, row) -> {
+                    var state = decode(rs.getString(1), State.class);
+                    var result = decode(rs.getString(2), JsonNode.class);
+                    if (state == null || state.draft() == null || result == null
+                            || !"WAITING_HUMAN".equals(state.status()) || !approval.equals(state.approval())
+                            || !"WAITING_HUMAN".equals(result.path("status").asText())
+                            || !approval.equals(result.path("approvalId").asText())
+                            || !run.equals(result.path("runId").asText())) return null;
+                    var ref = state.draft().path("ref");
+                    var id = ref.path("contentId").asText();
+                    var revision = ref.path("revision");
+                    var hash = ref.path("contentHash").asText();
+                    if (!ref.equals(result.at("/draft/ref")) || !id.matches("mwd-[A-Za-z0-9_-]{1,36}")
+                            || !revision.isIntegralNumber() || !revision.canConvertToLong() || revision.longValue() < 1
+                            || !hash.matches("[a-f0-9]{64}")) return null;
+                    return new HandoffApproval(run, approval, id, revision.longValue(), hash);
+                }, actor, company, department, run, originalRequest, approval, now, now);
+        return rows.size() == 1 ? java.util.Optional.ofNullable(rows.get(0)) : java.util.Optional.empty();
+    }
+
+    // 无结果表示不能核实单项，不能作为空清单或办结；不返回原会话、正文或授权。
+    record HandoffApproval(String runId, String approvalId, String contentId, long revision, String contentHash) { }
+
+
     // 只供内部精确对账。客户端当前组织不是原归属，也不查询或返回其他命令及私人会话。
     java.util.Optional<MarketingSaveLineage.AgentCommand> readSaveLineage(
             String actor, long originalCompany, long originalDepartment, String run, String request) {
