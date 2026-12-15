@@ -86,8 +86,52 @@ SQL
         if [[ "${BK_HANDOFF_LISTING_PENDING_ITEM:-0}" == 1 ]]; then
             [[ "${BK_HANDOFF_LISTING_FIVE:-0}" == 1 ]]
             sale_mysql_root bk_listing -e 'INSERT INTO listing_viewing_appointment_day_store_origin SELECT * FROM isolated_formal_origin'
+            typed_receipt="${BK_HANDOFF_LISTING_PENDING_RECEIPT:-0}"
+            if [[ "$typed_receipt" == 1 ]]; then
+                # 写账号只存在于同一回环数据库的 Marketing 测试 schema，Listing 仍只有 SELECT。
+                probe_password="$(openssl rand -hex 32)"
+                probe_marker="$(openssl rand -hex 32)"
+                sale_mysql_root bk_marketing <<SQL
+CREATE USER 'bk_handoff_material_probe'@'127.0.0.1' IDENTIFIED BY '$probe_password';
+GRANT SELECT, INSERT, UPDATE ON bk_marketing.* TO 'bk_handoff_material_probe'@'127.0.0.1';
+CREATE TABLE bk_handoff_material_probe_marker(nonce CHAR(64) PRIMARY KEY);
+INSERT INTO bk_handoff_material_probe_marker VALUES ('$probe_marker');
+SQL
+            fi
             restart_sale_mysql
+            if [[ "$typed_receipt" == 1 ]]; then
+                (
+                    umask 077
+                    printf '%s %s %s\n' "$mysql_port" "$probe_password" "$probe_marker" >"$BK_HANDOFF_REAL_CASE_BRIDGE/.marketing-probe-db"
+                    mv "$BK_HANDOFF_REAL_CASE_BRIDGE/.marketing-probe-db" "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-probe-db"
+                )
+                for _ in $(seq 1 1200); do
+                    [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-case-public" ]] || break
+                    sleep .1
+                done
+                [[ -f "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-case-public" ]]
+            fi
             probe BRIDGE
+            if [[ "$typed_receipt" == 1 ]]; then
+                for _ in $(seq 1 500); do
+                    [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/listing-pending-receipt-complete" ]] || break
+                    sleep .1
+                done
+                [[ -f "$BK_HANDOFF_REAL_CASE_BRIDGE/listing-pending-receipt-complete" ]]
+                sql='SELECT CONCAT_WS("|",receipt_ref,received_at,supplement_version,item_ref,item_version,command_digest,item_kind)
+                     FROM marketing_handoff_listing_supplement_receipt'
+                stored="$(sale_mysql_root bk_marketing -e "$sql")"
+                [[ "$stored" =~ ^[a-f0-9-]{36}\| && "$stored" =~ LISTING_PENDING_SIGNING$ ]]
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == 1 ]]
+                cut="$(sale_mysql_root bk_marketing -e 'SELECT item_hash FROM marketing_handoff_joint_cut')"
+                [[ "$cut" =~ ^[a-f0-9]{64}$ ]]
+                restart_sale_mysql
+                [[ "$(sale_mysql_root bk_marketing -e "$sql")" == "$stored" ]]
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT item_hash FROM marketing_handoff_joint_cut')" == "$cut" ]]
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_customer_supplement_receipt')" == 0 ]]
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_work_receipt')" == 0 ]]
+                echo 'HANDOFF_LISTING_PENDING_NATIVE_SOURCE_TO_REAL_RECEIPT_ONE_COLD_OK'
+            fi
             [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == 1 ]]
             [[ "$(sale_mysql_root bk_listing -e "SELECT status FROM listing_signing_registration WHERE signing_id='pending-si'")" == PENDING_REVIEW ]]
             echo 'HANDOFF_LISTING_NATIVE_PENDING_SIGNING_OPAQUE_SOURCE_NO_ACTION_OK'

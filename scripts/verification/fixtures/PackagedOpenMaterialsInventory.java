@@ -157,7 +157,9 @@ public final class PackagedOpenMaterialsInventory {
                     department.scope().nonce(),expected)),"五类须各含精确事项，不能把过去或取消预约算进来");
             writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(five));
             if (selected) {
-                for (var suffix:java.util.List.of("wrong-revision","returned","other-store")) {
+                boolean receipt="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_RECEIPT"));
+                var wrongSelections=receipt?java.util.List.<String>of():java.util.List.of("wrong-revision","returned","other-store");
+                for (var suffix:wrongSelections) {
                     var wrong=json.readValue(waitCase(path.resolve("pending-item-"+suffix+".json"),4).toFile(),
                             HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest.class);
                     try {
@@ -170,12 +172,28 @@ public final class PackagedOpenMaterialsInventory {
                         HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest.class);
                 var opaque=source.proveDepartedPendingSigningItem(department,"fixture-marketing-case",authority,permit,exact,"scope",auth,
                         "fixture-listing-case",listing.getPrivate(),gate,clock);
-                require(opaque.versionDigest().equals(exact.selection().versionDigest()) && count.get()==7,
+                require(opaque.versionDigest().equals(exact.selection().versionDigest()) && count.get()==(receipt?4:7),
                         "仅真实当版；三负例和两轮双活");
                 var tree=json.valueToTree(opaque);
                 require(tree.size()==5 && !tree.has("signingId") && !tree.has("holdId") && !tree.has("selection"),"不能输出原材料引用");
                 writeCase(path.resolve("pending-item-proof.json"),json.writeValueAsString(opaque));
                 System.out.println("HANDOFF_LISTING_PENDING_SIGNING_EXACT_ITEM_CURRENT_NATIVE_OK");
+                if (receipt) {
+                    for (int i=1;i<=2;i++) {
+                        var fresh=json.readValue(waitCase(path.resolve("pending-item-receipt-request-"+i+".json"),4).toFile(),
+                                HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest.class);
+                        require(!fresh.requestNonce().equals(exact.requestNonce()),"每次收讫需要新原生单项证明");
+                        var current=source.proveDepartedPendingSigningItem(department,"fixture-marketing-case",authority,permit,fresh,
+                                "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                        require(current.opaqueRef().equals(opaque.opaqueRef()) && current.versionDigest().equals(opaque.versionDigest()),
+                                "同项同原申报版在新鲜证据下稳定");
+                        writeCase(path.resolve("pending-item-receipt-proof-"+i+".json"),json.writeValueAsString(current));
+                        // 两次域内活性之外的第三个挑战由 Marketing 收讫本身发给 Auth。
+                        count.incrementAndGet();
+                    }
+                    require(count.get()==10,"一次原证明和两次独立的收讫前真实原生重读");
+                    System.out.println("HANDOFF_LISTING_PENDING_SOURCE_RECHECKED_FOR_TWO_SIGNED_ACKS_OK");
+                }
             }
             System.out.println("HANDOFF_REAL_LISTING_DATABASE_CASE_PROOF_NO_MATERIAL_OK");
             return;

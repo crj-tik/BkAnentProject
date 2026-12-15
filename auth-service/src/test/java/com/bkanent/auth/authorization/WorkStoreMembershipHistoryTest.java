@@ -1024,6 +1024,7 @@ class WorkStoreMembershipHistoryTest {
         var locator=new HandoffFinalizeCaseEvidence.FrozenStore(101,501,1,originMembership,businessDate.toString());
         boolean five="1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE"));
         boolean pendingItem="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_ITEM"));
+        boolean pendingReceipt="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_RECEIPT"));
         boolean additional="1".equals(System.getenv("BK_HANDOFF_LISTING_ADDITIONAL"));
         var pre=five ? select.preReadListingFive(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate())
                 : additional ? select.preReadListingAdditional(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate())
@@ -1033,7 +1034,7 @@ class WorkStoreMembershipHistoryTest {
         writeCaseProof(bridge.resolve("case-read-permit.json"),json.writeValueAsString(pre));
         java.util.UUID challenge=null;
         HandoffFinalizeCaseEvidence.LiveCheck mark=null;
-        for (int i=1;i<=(pendingItem?7:five?11:additional?6:2);i++) {
+        for (int i=1;i<=(pendingReceipt?10:pendingItem?7:five?11:additional?6:2);i++) {
             challenge=java.util.UUID.fromString(Files.readString(waitCaseFile(bridge.resolve("read-challenge-"+i),4)));
             mark=json.readValue(waitCaseFile(bridge.resolve("read-marketing-"+i+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
             clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
