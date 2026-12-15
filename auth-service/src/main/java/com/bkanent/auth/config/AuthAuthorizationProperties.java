@@ -14,6 +14,7 @@ public class AuthAuthorizationProperties {
     private boolean enabled;
     private boolean libraryOrgIdentitiesEnabled;
     private boolean listingRegistrationDayStoreEnabled;
+    private boolean listingSigningDraftDayStoreEnabled;
     private String responseKeyId = "auth-service-current";
     private String privateKeyFile = "";
     private String responsePublicKey = "";
@@ -25,6 +26,8 @@ public class AuthAuthorizationProperties {
     public void setLibraryOrgIdentitiesEnabled(boolean enabled) { this.libraryOrgIdentitiesEnabled = enabled; }
     public boolean isListingRegistrationDayStoreEnabled() { return listingRegistrationDayStoreEnabled; }
     public void setListingRegistrationDayStoreEnabled(boolean enabled) { this.listingRegistrationDayStoreEnabled = enabled; }
+    public boolean isListingSigningDraftDayStoreEnabled() { return listingSigningDraftDayStoreEnabled; }
+    public void setListingSigningDraftDayStoreEnabled(boolean enabled) { this.listingSigningDraftDayStoreEnabled = enabled; }
     public String getResponseKeyId() { return responseKeyId; }
     public void setResponseKeyId(String responseKeyId) { this.responseKeyId = responseKeyId; }
     public String getPrivateKeyFile() { return privateKeyFile; }

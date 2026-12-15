@@ -41,4 +41,10 @@ public interface AuthAuthorizationRpcService {
             String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
+
+    /** 未提交的单经纪签约草稿只认独立的来源用途，旧 Auth 不回退挂牌票。 */
+    default ListingSigningDraftDayStoreReceipt checkListingSigningDraftDayStore(ListingSigningDraftDayStoreReceipt.Target target,
+            RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
 }

@@ -4,6 +4,7 @@ import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.authz.ListingSigningDraftDayStoreReceipt;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -29,6 +30,10 @@ public class ListingSigningRegistrationService {
     private final TransactionTemplate transaction;
     private final ListingSigningPrecheckService identities;
     private final ListingSigningRevisionJournal journal;
+    private ListingSigningDraftDayStoreProvenance draftDayStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setSigningDraftDayStore(ListingSigningDraftDayStoreProvenance source) { this.draftDayStore = source; }
 
     public ListingSigningRegistrationService(JdbcTemplate jdbc, PlatformTransactionManager tx, ListingSigningPrecheckService identities) {
         this.jdbc = jdbc;
@@ -45,6 +50,10 @@ public class ListingSigningRegistrationService {
         var previous = draftByRequest(actor.user(), in.requestId());
         if (previous != null) return replayDraft(previous, listing, in);
         var proof = identities.check(listing, in);
+        // 旧经纪号代理仍走原草稿规则，但不能冒充平台本人的可信原门店。
+        var source = draftDayStore;
+        var origin = source != null && trustedDraftOwner(listing, in.expectedVersion(), actor)
+                ? source.prepare(new ListingSigningDraftDayStoreReceipt.Target(listing, in.expectedVersion())) : null;
         return Objects.requireNonNull(transaction.execute(status -> {
             var current = lockListing(listing, actor);
             var repeated = draftByRequest(actor.user(), in.requestId());
@@ -61,8 +70,19 @@ public class ListingSigningRegistrationService {
             } catch (DuplicateKeyException race) {
                 throw conflict();
             }
+            if (origin != null) {
+                if (!trustedDraftOwner(listing, row.version(), actor)) throw denied();
+                source.recordInDraft(origin, row.id(), listing, row.version(), actor.user(), actor.broker(), in.requestId());
+            }
             return draftReceipt(row);
         }));
+    }
+
+    private boolean trustedDraftOwner(long listing, long version, Actor actor) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM listing_info
+                    WHERE id=? AND version=? AND owner_user_id=? AND broker_id=? AND deleted=0 AND status='ON_SALE')
+                """, Boolean.class, listing, version, actor.user(), actor.broker()));
     }
 
     public SigningReceipt submit(long listing, UUID draftId, Submission in) {

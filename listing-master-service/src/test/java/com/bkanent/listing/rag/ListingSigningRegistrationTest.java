@@ -3,6 +3,9 @@ package com.bkanent.listing.rag;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRestExceptionHandler;
+import com.bkanent.common.authz.ListingSigningDraftDayStoreReceipt;
+import com.bkanent.common.authz.ListingRegistrationDayStoreReceipt;
+import com.bkanent.listing.service.ListingSigningDraftDayStoreProvenance;
 import com.bkanent.common.rag.ListingSigningIdentityRequest;
 import com.bkanent.common.rag.ListingViewingAppointmentRequest;
 import com.bkanent.common.rpc.ListingViewingAppointmentSource;
@@ -68,6 +71,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
             ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION);
     private final ListingSigningIdentityClient signingIdentities = mock(ListingSigningIdentityClient.class);
     private MockMvc signing;
+    private ListingSigningRegistrationService registrationForDraftStore;
     private final ListingViewingAppointmentClient viewingSources = mock(ListingViewingAppointmentClient.class);
     private static final List<String> APPOINTMENT = List.of(ListingViewingAppointmentRequest.OPERATION,
             ListingViewingAppointmentRequest.CUSTOMER_OPERATION, "customer.read");
@@ -108,6 +112,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         props.setAuthorityPublicKeys(Map.of(KEY_ID, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
         var precheck = new ListingSigningPrecheckService(domain, signingIdentities);
         var registration = new ListingSigningRegistrationService(jdbc, tx.getTransactionManager(), precheck);
+        registrationForDraftStore = registration;
         var controller = new ListingSigningRegistrationController(registration);
         returnScope.setGrants(List.of(new ListingSigningReturnScopeProperties.ScopeGrant(776, 11, 123L, null)));
         var versions = new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope, returnScope);
@@ -145,6 +150,107 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
             assertEquals(901L, (long) call.getArgument(4));
             return identityReceipt(call.getArgument(3), call.getArgument(4));
         });
+    }
+
+    @Test
+    void newOwnedSigningDraftFreezesItsOwnBusinessDayAndStoresThenOldKeyNeverReattributes() throws Exception {
+        installDraftStoreTable();
+        var clocks = java.time.Clock.systemUTC();
+        var issued = new java.util.concurrent.atomic.AtomicInteger();
+        var stale = new java.util.concurrent.atomic.AtomicReference<ListingSigningDraftDayStoreReceipt>();
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519");
+        var listingKey = keys.generateKeyPair();
+        var receiptKey = keys.generateKeyPair();
+        var provider = signedDraftProvider(issued, stale, receiptKey);
+        attachDraftStore(clocks, provider, listingKey, receiptKey);
+        var first = accepted(signing.perform(storeDraft("draft-store-one", 9L, 5L, "123")).andReturn());
+        String draft = first.path("draftId").asText();
+        var fact = jdbc.queryForMap("""
+                SELECT company_id, actor_user_id, broker_id, listing_version, business_date,
+                       attributed_store_business_id,current_store_business_id,operation_digest
+                FROM listing_signing_draft_day_store_origin WHERE draft_id=?
+                """, draft);
+        assertEquals(100L, fact.get("company_id"));
+        assertEquals(123L, fact.get("actor_user_id"));
+        assertEquals(41L, fact.get("broker_id"));
+        assertEquals(5L, fact.get("listing_version"));
+        assertEquals(1881L, fact.get("attributed_store_business_id"));
+        assertEquals(1882L, fact.get("current_store_business_id"));
+        assertEquals(ListingRegistrationDayStoreReceipt.businessDate(Instant.now()).toString(), fact.get("business_date").toString());
+        assertTrue(((String) fact.get("operation_digest")).matches("[a-f0-9]{64}"));
+
+        attachDraftStore(java.time.Clock.offset(clocks, java.time.Duration.ofDays(1)), provider, listingKey, receiptKey);
+        assertEquals(first, accepted(signing.perform(storeDraft("draft-store-one", 9L, 5L, "123")).andReturn()));
+        assertEquals(1, issued.get(), "旧键不重新查归属");
+        signing.perform(storeDraft("draft-store-one", 8L, 5L, "123")).andExpect(status().isConflict());
+        signing.perform(storeDraft("draft-store-foreign", 9L, 5L, "321")).andExpect(status().isForbidden());
+        assertEquals(1, count("draft"));
+        assertEquals(0, count("registration"));
+        assertEquals(0, count("primary_hold"));
+    }
+
+    @Test
+    void draftStoreProofCannotBeBorrowedAndLedgerFailureDoesNotLeaveAnUntrackedNewDraft() throws Exception {
+        installDraftStoreTable();
+        var issued = new java.util.concurrent.atomic.AtomicInteger();
+        var stale = new java.util.concurrent.atomic.AtomicReference<ListingSigningDraftDayStoreReceipt>();
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519");
+        var listingKey = keys.generateKeyPair();
+        var receiptKey = keys.generateKeyPair();
+        var provider = signedDraftProvider(issued, stale, receiptKey);
+        var clock = java.time.Clock.systemUTC();
+        attachDraftStore(clock, provider, listingKey, receiptKey);
+        signing.perform(storeDraft("draft-trusted", 9L, 5L, "123")).andExpect(status().isOk());
+        attachDraftStore(clock, (target, original, digest, ingress, proof) -> stale.get(), listingKey, receiptKey);
+        signing.perform(storeDraft("draft-other-body", 10L, 5L, "123")).andExpect(status().isForbidden());
+        jdbc.update("UPDATE listing_info SET version=6 WHERE id=11");
+        signing.perform(storeDraft("draft-other-version", 9L, 6L, "123")).andExpect(status().isForbidden());
+        attachDraftStore(clock, provider, listingKey, receiptKey);
+        jdbc.execute("ALTER TABLE listing_signing_draft_day_store_origin ADD CONSTRAINT fixture_deny_draft_store CHECK (listing_version<>6)");
+        assertThrows(Exception.class, () -> signing.perform(storeDraft("draft-evidence-write-error", 9L, 6L, "123")));
+        assertEquals(1, count("draft"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_draft_day_store_origin"));
+        assertEquals(0, count("registration"));
+        assertEquals(0, count("primary_hold"));
+        jdbc.update("UPDATE listing_info SET owner_user_id=NULL WHERE id=11");
+        signing.perform(storeDraft("draft-legacy-broker", 9L, 6L, "123")).andExpect(status().isOk());
+        assertEquals(2, count("draft"));
+        assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_draft_day_store_origin"));
+    }
+
+    private void installDraftStoreTable() throws Exception {
+        jdbc.update("UPDATE listing_info SET owner_user_id=123 WHERE id=11");
+        String ddl = Files.readString(Path.of("../sql/migrations/20261215_listing_signing_draft_day_store_origin.sql"));
+        jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder storeDraft(
+            String key, long buyer, long version, String actor) throws Exception {
+        return signedAs(json.writeValueAsBytes(Map.of("buyerProfileId", buyer, "expectedVersion", version, "requestId", key)),
+                OPS, Map.of("BROKER", 41L, "COMPANY", 100L, "STORE", 1882L), DRAFT, false, actor, HttpMethod.POST);
+    }
+
+    private void attachDraftStore(java.time.Clock clock, ListingSigningDraftDayStoreProvenance.Source provider,
+            java.security.KeyPair listing, java.security.KeyPair receipt) {
+        registrationForDraftStore.setSigningDraftDayStore(new ListingSigningDraftDayStoreProvenance(jdbc, provider,
+                "listing", listing.getPrivate(), Map.of("receipt", receipt.getPublic()), clock));
+    }
+
+    private ListingSigningDraftDayStoreProvenance.Source signedDraftProvider(java.util.concurrent.atomic.AtomicInteger issued,
+            java.util.concurrent.atomic.AtomicReference<ListingSigningDraftDayStoreReceipt> previous, java.security.KeyPair keys) {
+        return (target, original, digest, ingress, proof) -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            var now = Instant.ofEpochSecond(proof.issuedAtEpochSecond());
+            ListingSigningDraftDayStoreReceipt.requireOriginal(target, ingress, original, digest, now);
+            var receipt = ListingSigningDraftDayStoreReceipt.issue(target, ingress, original, proof, 123, 100, 41,
+                    ListingRegistrationDayStoreReceipt.businessDate(Instant.ofEpochSecond(original.issuedAtEpochSecond())),
+                    new ListingRegistrationDayStoreReceipt.Store(71, 881, 1881, 9),
+                    new ListingRegistrationDayStoreReceipt.Store(72, 882, 1882, 4), now, now.plusSeconds(4).getEpochSecond(),
+                    "receipt", keys.getPrivate());
+            issued.incrementAndGet();
+            previous.compareAndSet(null, receipt);
+            return receipt;
+        };
     }
 
     @Test
