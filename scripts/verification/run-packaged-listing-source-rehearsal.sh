@@ -11,6 +11,8 @@ transfer_correction_day_probe="${BK_TRANSFER_CORRECTION_DAY_STORE_PROBE:-0}"
 single_signing_submit_day_probe="${BK_SINGLE_SIGNING_SUBMIT_DAY_STORE_PROBE:-0}"
 dual_registration_day_probe="${BK_DUAL_REGISTRATION_DAY_STORE_PROBE:-0}"
 single_resubmit_day_probe="${BK_SINGLE_RESUBMIT_DAY_STORE_PROBE:-0}"
+dual_resubmit_day_probe="${BK_DUAL_RESUBMIT_DAY_STORE_PROBE:-0}"
+[[ "$dual_resubmit_day_probe" == 0 || ( "$dual_resubmit_day_probe" == 1 && "$dual_registration_day_probe" == 1 ) ]] || exit 64
 [[ "$single_resubmit_day_probe" == 0 || ( "$single_resubmit_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 && "$transfer_first_day_probe" == 0 && "$transfer_correction_day_probe" == 0 && "$single_signing_submit_day_probe" == 0 && "$dual_registration_day_probe" == 0 ) ]] || exit 64
 [[ "$dual_registration_day_probe" == 0 || ( "$dual_registration_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 && "$transfer_first_day_probe" == 0 && "$transfer_correction_day_probe" == 0 && "$single_signing_submit_day_probe" == 0 ) ]] || exit 64
 [[ "$single_signing_submit_day_probe" == 0 || ( "$single_signing_submit_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 && "$transfer_first_day_probe" == 0 && "$transfer_correction_day_probe" == 0 ) ]] || exit 64
@@ -240,6 +242,7 @@ if [[ "$signing_draft_day_probe" == 1 || "$single_signing_submit_day_probe" == 1
 if [[ "$single_signing_submit_day_probe" == 1 || "$dual_registration_day_probe" == 1 || "$single_resubmit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-submit); fi
 if [[ "$single_resubmit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-resubmit); fi
 if [[ "$dual_registration_day_probe" == 1 ]]; then key_types+=(listing-dual-registration); fi
+if [[ "$dual_resubmit_day_probe" == 1 ]]; then key_types+=(listing-dual-resubmit); fi
 if [[ "$transfer_first_day_probe" == 1 || "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-first-store); fi
 if [[ "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-correction-store); fi
 if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice); fi
@@ -531,6 +534,23 @@ if [[ "$single_resubmit_day_probe" == 1 ]]; then
     auth-key-id: listing-single-sign-resubmit-rehearsal
     auth-private-key-file: $w/listing-single-sign-resubmit.pem"
 fi
+dual_resubmit_auth_yaml=
+dual_resubmit_listing_yaml=
+dual_resubmit_control_yaml=
+if [[ "$dual_resubmit_day_probe" == 1 ]]; then
+    dual_resubmit_control_yaml="    listing-collaboration-resubmission-day-store-enabled: true"
+    dual_resubmit_auth_yaml="      listing-dual-resubmit-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-dual-resubmit.pub")
+        operations: [CHECK_LISTING_COLLABORATION_RESUBMISSION_DAY_STORE]
+        audiences: [listing-master-service]"
+    dual_resubmit_listing_yaml="  collaboration-resubmission-day-store:
+    enabled: false
+    auth-key-id: listing-dual-resubmit-rehearsal
+    auth-private-key-file: $w/listing-dual-resubmit.pem"
+fi
+correction_pair_operation=
+if [[ "$dual_resubmit_day_probe" == 1 ]]; then correction_pair_operation=", CHECK_SIGNING_CORRECTION_PAIR"; fi
 cat > "$w/auth.yml" <<YML
 auth:
   authorization:
@@ -543,6 +563,7 @@ $correction_day_control_yaml
 $single_submit_control_yaml
 $dual_day_control_yaml
 $single_resubmit_control_yaml
+$dual_resubmit_control_yaml
     response-key-id: auth-rehearsal
     private-key-file: $w/auth.pem
     response-public-key: $(cat "$w/auth.pub")
@@ -561,10 +582,11 @@ $correction_day_auth_yaml
 $single_submit_auth_yaml
 $dual_day_auth_yaml
 $single_resubmit_auth_yaml
+$dual_resubmit_auth_yaml
       listing-signing-rehearsal:
         service: listing-master-service
         public-key: $(cat "$w/listing.pub")
-        operations: [CHECK_SIGNING_BROKER_PAIR, CHECK_SIGNING_REGISTRATION_PAIR]
+        operations: [CHECK_SIGNING_BROKER_PAIR, CHECK_SIGNING_REGISTRATION_PAIR${correction_pair_operation}]
         audiences: [listing-master-service]
 $(cat "$w/auth-a2a.yaml")
 YML
@@ -646,6 +668,7 @@ $correction_day_listing_yaml
 $single_submit_listing_yaml
 $dual_day_listing_yaml
 $single_resubmit_listing_yaml
+$dual_resubmit_listing_yaml
 $inbox_listing_yaml
   signing-review:
     approval-enabled: true
@@ -803,6 +826,9 @@ if [[ "$registration_day_probe" == 1 ]]; then
     if [[ "$single_resubmit_day_probe" == 1 ]]; then
         source "$p/packaged-single-signing-resubmission-day-store-runtime.sh"
         verify_single_signing_resubmission_day_store
+    elif [[ "$dual_resubmit_day_probe" == 1 ]]; then
+        source "$p/packaged-collaboration-resubmission-day-store-runtime.sh"
+        verify_collaboration_resubmission_day_store
     elif [[ "$dual_registration_day_probe" == 1 ]]; then
         source "$p/packaged-collaboration-registration-day-store-runtime.sh"
         verify_collaboration_registration_day_store
