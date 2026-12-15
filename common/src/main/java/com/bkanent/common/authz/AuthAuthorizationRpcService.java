@@ -58,6 +58,11 @@ public interface AuthAuthorizationRpcService {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
+    default ListingCollaborationResubmissionDayStoreReceipt checkListingCollaborationResubmissionDayStore(ListingCollaborationResubmissionDayStoreReceipt.Target target,
+            RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     default ListingCollaborationRegistrationDayStoreReceipt checkListingCollaborationRegistrationDayStore(ListingCollaborationRegistrationDayStoreReceipt.Target target,
             RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);

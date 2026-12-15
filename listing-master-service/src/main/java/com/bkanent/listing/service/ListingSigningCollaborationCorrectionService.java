@@ -1,5 +1,6 @@
 package com.bkanent.listing.service;
 
+import com.bkanent.common.authz.ListingCollaborationResubmissionDayStoreReceipt;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
@@ -210,6 +211,58 @@ public class ListingSigningCollaborationCorrectionService {
         }));
     }
 
+    private ListingCollaborationResubmissionDayStoreProvenance resubmissionDayStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCollaborationResubmissionDayStore(ListingCollaborationResubmissionDayStoreProvenance source) {
+        this.resubmissionDayStore = source;
+    }
+
+    private ReturnedSigning exactReturnForDayStore(long listing, UUID signing, String hold, long expected, Actor actor) {
+        if (expected <= 1) throw conflict();
+        var rows = jdbc.query("""
+                SELECT link.collaboration_id,b.event_id,b.request_hash,
+                    CASE WHEN b.revision_after=2 THEN d.listing_version ELSE p.listing_version END,
+                    CASE WHEN b.revision_after=2 THEN r.request_hash ELSE p.request_hash END
+                FROM listing_signing_registration r
+                JOIN listing_signing_collaboration_registration link ON link.signing_id=r.signing_id
+                JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=?
+                    AND d.actor_user_id=r.actor_user_id AND d.broker_id=?
+                JOIN listing_signing_primary_hold h ON h.listing_id=d.listing_id AND h.signing_id=r.signing_id
+                    AND h.hold_id=r.initial_hold_id
+                JOIN listing_signing_revision b ON b.signing_id=r.signing_id AND b.listing_id=d.listing_id
+                    AND b.hold_id=h.hold_id AND b.revision_after=r.registration_revision AND b.action='RETURN'
+                    AND b.actor_user_id<>r.actor_user_id
+                LEFT JOIN listing_signing_revision p ON p.signing_id=r.signing_id AND p.listing_id=d.listing_id
+                    AND p.hold_id=h.hold_id AND p.revision_after=b.revision_after-1 AND p.action='RESUBMIT'
+                    AND p.actor_user_id=r.actor_user_id AND p.recorded_ms<=b.recorded_ms
+                WHERE r.signing_id=? AND h.hold_id=? AND r.registration_revision=? AND r.status='CORRECTION_REQUIRED'
+                    AND r.actor_user_id=? AND r.registered_company_id=? AND b.recorded_ms>=r.registered_ms
+                    AND (b.revision_after=2 OR (p.event_id IS NOT NULL AND p.listing_version IS NOT NULL))
+                    AND NOT EXISTS (SELECT 1 FROM listing_signing_approval a WHERE a.signing_id=r.signing_id)
+                    AND NOT EXISTS (SELECT 1 FROM listing_signing_cancellation c WHERE c.signing_id=r.signing_id)
+                """, (rs, index) -> new ReturnedSigning(UUID.fromString(rs.getString(1)), UUID.fromString(rs.getString(2)),
+                HexFormat.of().formatHex(rs.getBytes(3)), rs.getLong(4), HexFormat.of().formatHex(rs.getBytes(5))),
+                listing, actor.broker(), signing.toString(), hold, expected, actor.user(), actor.company());
+        if (rows.size() != 1) throw conflict();
+        return rows.get(0);
+    }
+
+    private record ReturnedSigning(UUID collaboration, UUID returnId, String returnDigest, long priorListingVersion, String priorDigest) {}
+
+    private record DayPreview(ListingSigningRegistrationService.RevisionReceipt replay, ReturnedSigning returned) {}
+
+    private static String confirmationDigest(ResubmitScope scope) {
+        // 同方案的两份确认各自绑定本人、客户核验版本及请求，不把买方门店当卖方事实。
+        return com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(
+                String.join("\n", Long.toString(scope.state().seller()), scope.seller().request(), scope.seller().snapshotHash(),
+                        Long.toString(scope.seller().profile()), scope.seller().attestation(), Long.toString(scope.seller().identityRevision()),
+                        Long.toString(scope.seller().at()), Long.toString(scope.state().buyer()), scope.buyer().request(),
+                        scope.buyer().snapshotHash(), Long.toString(scope.buyer().profile()), scope.buyer().attestation(),
+                        Long.toString(scope.buyer().identityRevision()), Long.toString(scope.buyer().at()))
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     public ListingSigningRegistrationService.RevisionReceipt resubmit(long listing, UUID signing, UUID id, Resubmit in) {
         requireResubmitOperations();
         if (listing <= 0 || signing == null || id == null || in == null || in.expectedRegistrationRevision() == null
@@ -227,6 +280,39 @@ public class ListingSigningCollaborationCorrectionService {
         byte[] hash = ListingSigningRevisionJournal.hash("COLLAB_RESUBMIT", listing, signing, UUID.fromString(state.hold()),
                 in.expectedRegistrationRevision(), HexFormat.of().parseHex(before.digest()), id.toString());
 
+        var source = resubmissionDayStore;
+        var event = UUID.randomUUID();
+        ReturnedSigning returned = null;
+        ListingCollaborationResubmissionDayStoreReceipt.Target target = null;
+        ListingCollaborationResubmissionDayStoreProvenance.Prepared prepared = null;
+        if (source != null) {
+            var preview = Objects.requireNonNull(tx.execute(status -> {
+                versions.lockListing(listing);
+                requireResubmitOperations();
+                var current = resubmitScope(listing, signing, id, actor, in.expectedRegistrationRevision(), in.expectedProposalVersion());
+                if (!sameFacts(before, current)) throw conflict();
+                requireResubmitProof(current.state(), proof.grant().receipt(), proof.expiresAt());
+                var past = journal.replay(actor.user(), ListingSigningRevisionJournal.RESUBMIT, in.requestId(), hash);
+                if (past != null) {
+                    requireReplayCurrent(current, past);
+                    return new DayPreview(past, null);
+                }
+                requireCurrent(current.state(), in.expectedRegistrationRevision());
+                return new DayPreview(null, exactReturnForDayStore(listing, signing, state.hold(), in.expectedRegistrationRevision(), actor));
+            }));
+            if (preview.replay() != null) return preview.replay();
+            returned = preview.returned();
+            if (!returned.returnId().toString().equals(state.returnEvent())) throw conflict();
+            target = new ListingCollaborationResubmissionDayStoreReceipt.Target(listing, state.listingVersion(), signing,
+                    UUID.fromString(state.hold()), event, in.expectedRegistrationRevision() + 1,
+                    returned.collaboration(), id, proposal.version(), before.digest(), returned.returnId(),
+                    in.expectedRegistrationRevision(), returned.returnDigest(), in.expectedRegistrationRevision() - 1,
+                    returned.priorListingVersion(), returned.priorDigest(), HexFormat.of().formatHex(hash), confirmationDigest(before));
+            prepared = source.prepare(target);
+        }
+        var frozenReturn = returned;
+        var frozenTarget = target;
+        var dayProof = prepared;
         return Objects.requireNonNull(tx.execute(status -> {
             // 同一房源锁与专项退回、审核、取消串行；等锁后重读本版和两份确认。
             versions.lockListing(listing);
@@ -237,22 +323,29 @@ public class ListingSigningCollaborationCorrectionService {
             var existing = journal.replay(actor.user(), ListingSigningRevisionJournal.RESUBMIT, in.requestId(), hash);
             if (existing != null) {
                 // 仅当前待审版本可重试读取；旧请求不能恢复已取消、再退回或已获批的登记。
-                if (!ListingSigningRevisionJournal.PENDING.equals(current.state().status())
-                        || existing.registrationRevision() != current.state().revision()) throw conflict();
+                requireReplayCurrent(current, existing);
                 return existing;
             }
             requireCurrent(current.state(), in.expectedRegistrationRevision());
+            if (dayProof != null && !frozenReturn.equals(exactReturnForDayStore(listing, signing, state.hold(),
+                    in.expectedRegistrationRevision(), actor))) throw conflict();
             var facts = new ListingSigningRevisionJournal.Facts(proposal.signedAt(), proposal.price(), proposal.evidence(),
                     state.listingVersion(), buyer.attestation(), buyer.identityRevision(), seller.attestation(), seller.identityRevision());
             // 不重建主位或初次申报；修订和流水任一失败则整笔回滚。
             journal.advance(listing, signing.toString(), state.hold(), in.expectedRegistrationRevision(),
                     ListingSigningRevisionJournal.CORRECTION, ListingSigningRevisionJournal.PENDING);
             var result = journal.append(listing, signing.toString(), state.hold(), actor.user(), ListingSigningRevisionJournal.RESUBMIT,
-                    in.requestId(), hash, proposal.reason(), in.expectedRegistrationRevision(), facts);
+                    in.requestId(), hash, proposal.reason(), in.expectedRegistrationRevision(), facts, event.toString());
+            if (dayProof != null) source.recordInRevision(dayProof, frozenTarget, actor.user(), actor.broker(), actor.company(), in.requestId());
             requireResubmitOperations();
             requireResubmitProof(current.state(), proof.grant().receipt(), proof.expiresAt());
             return result;
         }));
+    }
+
+    private static void requireReplayCurrent(ResubmitScope current, ListingSigningRegistrationService.RevisionReceipt existing) {
+        if (!ListingSigningRevisionJournal.PENDING.equals(current.state().status())
+                || existing.registrationRevision() != current.state().revision()) throw conflict();
     }
 
     public ResubmitQualification resubmitQualification(long listing, UUID signing, UUID id, long base, long version) {

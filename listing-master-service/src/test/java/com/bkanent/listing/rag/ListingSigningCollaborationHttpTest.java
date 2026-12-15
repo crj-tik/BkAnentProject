@@ -79,6 +79,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     private final ListingSigningBrokerPairClient pair = mock(ListingSigningBrokerPairClient.class);
     private MockMvc http;
     private ListingSigningCollaborationService collaborationForDayStore;
+    private ListingSigningCollaborationCorrectionService correctionsForDayStore;
 
     @BeforeEach
     void setupCollaboration() throws Exception {
@@ -922,6 +923,62 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     }
 
     @Test
+    void signedResubmissionRecordsOnlySellerDayAndAtomicallyPreservesOriginalReturn() throws Exception {
+        apply("20261215_listing_signing_collab_resubmission_day_store_origin");
+        var c=registerForCorrection("resubmit-day");
+        returnBySpecialist(c);
+        enableCorrectionProof();
+        String path=newCorrection(c,0,"corrected");
+        enableResubmitProof();
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        var listing=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var issuer=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        correctionsForDayStore.setCollaborationResubmissionDayStore(
+                new com.bkanent.listing.service.ListingCollaborationResubmissionDayStoreProvenance(jdbc,
+                        (target, binding, digest, ingress, proof) -> {
+                            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                            assertEquals(3, target.revision());
+                            assertEquals(2, target.returnRevision());
+                            assertEquals(1, target.priorRevision());
+                            assertEquals(1, target.proposalVersion());
+                            assertTrue(path.contains(target.proposal().toString()));
+                            calls.incrementAndGet();
+                            var now=Instant.now();
+                            return com.bkanent.common.authz.ListingCollaborationResubmissionDayStoreReceipt.issue(target,
+                                    ingress,binding,proof,123,101,41,
+                                    com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.businessDate(now),
+                                    new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(71,881,1881,9),
+                                    new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(72,882,8,4),
+                                    now,now.plusSeconds(5).getEpochSecond(),"receipt",issuer.getPrivate());
+                        },"listing",listing.getPrivate(),Map.of("receipt",issuer.getPublic()),java.time.Clock.systemUTC()));
+        var ops=SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS;
+        accepted(http.perform(reconfirm(path+"/confirmation",456,42,101,2,1,"day-buy",BUYER_RECONFIRM)).andReturn());
+        http.perform(submit(path,123,41,2,1,"need-both",ops)).andExpect(status().isConflict());
+        accepted(http.perform(reconfirm(path+"/confirmation",123,41,101,2,1,"day-sell",SELLER_RECONFIRM)).andReturn());
+        http.perform(submit(path,456,42,2,1,"buyer",ops)).andExpect(status().isForbidden());
+        http.perform(submit(path,123,41,2,2,"wrong-proposal",ops)).andExpect(status().isConflict());
+        assertEquals(0,calls.get());
+        jdbc.execute("ALTER TABLE listing_signing_collab_resubmission_day_store_origin ADD CONSTRAINT fixture_2390_fail CHECK(company_id<>101)");
+        assertThrows(Exception.class,()->http.perform(submit(path,123,41,2,1,"day",ops)));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_revision"));
+        assertEquals(2,value("SELECT registration_revision FROM listing_signing_registration"));
+        jdbc.execute("ALTER TABLE listing_signing_collab_resubmission_day_store_origin DROP CONSTRAINT fixture_2390_fail");
+        var receipt=accepted(http.perform(submit(path,123,41,2,1,"day",ops)).andExpect(status().isOk()).andReturn());
+        assertEquals(receipt,accepted(http.perform(submit(path,123,41,2,1,"day",ops)).andExpect(status().isOk()).andReturn()));
+        assertEquals(2,calls.get());
+        assertEquals(1,value("""
+                SELECT COUNT(*) FROM listing_signing_collab_resubmission_day_store_origin o
+                JOIN listing_signing_collaboration_registration c ON c.signing_id=o.signing_id AND c.collaboration_id=o.collaboration_id
+                JOIN listing_signing_revision r ON r.event_id=o.return_id AND r.action='RETURN'
+                JOIN listing_signing_revision n ON n.event_id=o.event_id AND n.hold_id=o.hold_id AND n.action='RESUBMIT'
+                WHERE o.actor_user_id=123 AND o.broker_id=41 AND o.attributed_store_business_id=1881
+                  AND o.current_store_business_id=8
+                """));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_approval"));
+    }
+
+    @Test
     void resubmitQualificationIsSellerOnlyCurrentAndDoesNotWrite() throws Exception {
         var c=registerForCorrection("resubmit-qualification");
         returnBySpecialist(c);
@@ -1255,6 +1312,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
                 new ListingSigningPrecheckService(domain, identity));
         var corrections = new ListingSigningCollaborationCorrectionService(jdbc, tx.getTransactionManager(),
                 versions, pair, identity, enabled);
+        correctionsForDayStore = corrections;
         collaborationForDayStore = new ListingSigningCollaborationService(jdbc, tx.getTransactionManager(), pair, identity, enabled);
         return MockMvcBuilders.standaloneSetup(new ListingSigningCollaborationController(
                         collaborationForDayStore, corrections),
