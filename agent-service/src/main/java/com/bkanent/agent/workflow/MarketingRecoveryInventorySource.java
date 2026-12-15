@@ -129,6 +129,29 @@ final class MarketingRecoveryInventorySource {
         }
     }
 
+    MarketingRecoveryInventoryProof.PrepareReceiptProof observePrepareReceipt(
+            MarketingRecoveryInventoryProof.PrepareReceiptRequest signed) {
+        var proof=MarketingRecoveryInventoryProof.verifyPrepareReceiptRequest(signed,marketingKeyId,marketingKey,clock.instant());
+        var request=proof.request();
+        var scope=request.scope();
+        try {
+            return Objects.requireNonNull(reads.execute(tx->{
+                var anchors=publications.originalPendingPrepare(Long.toString(scope.outgoing()),scope.company(),scope.department(),
+                        Instant.ofEpochSecond(request.expiresAt()).toEpochMilli(),MarketingRecoveryInventoryProof.LIMIT);
+                if (anchors==null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                var exact=anchors.stream().map(anchor->MarketingRecoveryInventoryProof.prepareItem(request,anchor,sourceKey))
+                        .filter(item->item.opaqueRef().equals(proof.opaqueRef()) && item.versionDigest().equals(proof.versionDigest())).toList();
+                // 原等待、原稿版和零在途都必须仍然存在。旧只读清单或确证空不能签发单项。
+                if (exact.size()!=1) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                var now=clock.instant();
+                MarketingRecoveryInventoryProof.verifyPrepareReceiptRequest(signed,marketingKeyId,marketingKey,now);
+                return MarketingRecoveryInventoryProof.prepareReceiptProof(signed,exact.get(0),now,sourceKeyId,sourceKey);
+            }));
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
     MarketingRecoveryInventoryProof.ClickProof observeOriginalClicks(RequestProof proof) {
         var original=MarketingRecoveryInventoryProof.verifyClickInventoryRequest(proof,marketingKeyId,marketingKey,clock.instant());
         var scope=original.scope();

@@ -354,12 +354,48 @@ class SupervisedPublicationLocalRehearsalTest {
             jdbc.update("UPDATE agent_supervised_publication_workflow SET lease_until_ms=? WHERE actor_id='42'",cutoff);
             assertThat(dao.originalPendingPrepare("42",11,17,cutoff,64)).isNull();
             jdbc.update("UPDATE agent_supervised_publication_workflow SET lease_until_ms=0 WHERE actor_id='42'");
+            // 不拿可读清单冒充写入授权；重新签本次确切收讫挑战，Agent 真读本域原命令。
+            long signedAt=java.time.Instant.now().getEpochSecond();
+            var fresh=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.Request(
+                    scope,java.util.UUID.randomUUID(),signedAt,signedAt+12);
+            var item=result.items().get(0);
+            var selected=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.PrepareReceiptSelection(
+                    fresh,item.opaqueRef(),item.versionDigest(),"b".repeat(64));
+            var selector=com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.prepareReceiptRequest(
+                    selected,"marketing-prepare",marketing.getPrivate());
+            var exact=source.observePrepareReceipt(selector);
+            assertThat(exact.item().opaqueRef()).isEqualTo(item.opaqueRef());
+            var different=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.PrepareReceiptSelection(
+                    fresh,item.opaqueRef(),"c".repeat(64),"b".repeat(64));
+            var wrong=com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.prepareReceiptRequest(
+                    different,"marketing-prepare",marketing.getPrivate());
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->source.observePrepareReceipt(wrong))
+                    .isInstanceOf(com.bkanent.common.authz.AuthzException.class);
+            var otherCommand=new com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.PrepareReceiptSelection(
+                    fresh,item.opaqueRef(),item.versionDigest(),"c".repeat(64));
+            var another=com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.prepareReceiptRequest(
+                    otherCommand,"marketing-prepare",marketing.getPrivate());
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->
+                    com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.verifyPrepareReceiptProof(
+                            another,exact,"agent-prepare",agent.getPublic(),java.time.Instant.now()))
+                    .isInstanceOf(com.bkanent.common.authz.AuthzException.class);
+            jdbc.update("UPDATE agent_supervised_publication_workflow SET lease_until_ms=? WHERE actor_id='42'",cutoff);
+            try {
+                org.assertj.core.api.Assertions.assertThatThrownBy(()->source.observePrepareReceipt(selector))
+                        .isInstanceOf(com.bkanent.common.authz.AuthzException.class);
+            } finally {
+                jdbc.update("UPDATE agent_supervised_publication_workflow SET lease_until_ms=0 WHERE actor_id='42'");
+            }
+            System.out.println("HANDOFF_PREPARE_RECEIPT_CHALLENGE_AGENT_ORIGINAL_LIVE_OK");
             String encoded=mapper.writeValueAsString(result);
             assertThat(encoded).doesNotContain("offline-publication","mwd-publication","native-exact-prepare");
             var target=Path.of(Files.readString(work.resolve("prepare-enum-proof-path")));
             var wire=mapper.createObjectNode().put("key",ServiceIdentityCrypto.encodePublicKey(agent.getPublic()));
             wire.set("request",mapper.valueToTree(signed));
             wire.set("reply",mapper.valueToTree(result));
+            wire.set("receiptRequest",mapper.valueToTree(selector));
+            wire.set("receiptProof",mapper.valueToTree(exact));
+            wire.put("marketingKey",ServiceIdentityCrypto.encodePublicKey(marketing.getPublic()));
             Files.writeString(target,wire.toString());
         }
 

@@ -87,6 +87,31 @@ class MarketingPrepareInventoryNativeTest {
             jdbc.update(changeBinding,-1,binding);
         }
         assertThat((Object)tx.execute(ignored->service.read(scope,cutoff))).isEqualTo(before);
+        var choose=json.treeToValue(payload.path("receiptRequest"),MarketingRecoveryInventoryProof.PrepareReceiptRequest.class);
+        var single=json.treeToValue(payload.path("receiptProof"),MarketingRecoveryInventoryProof.PrepareReceiptProof.class);
+        var marketer=ServiceIdentityCrypto.decodePublicKey(payload.path("marketingKey").textValue());
+        var observed=Instant.ofEpochSecond(single.observedAt());
+        var selected=MarketingRecoveryInventoryProof.verifyPrepareReceiptRequest(choose,"marketing-prepare",marketer,observed);
+        var item=MarketingRecoveryInventoryProof.verifyPrepareReceiptProof(choose,single,"agent-prepare",publicKey,observed);
+        long selectedCutoff=Instant.ofEpochSecond(selected.request().expiresAt()).toEpochMilli();
+        var selectedBefore=tx.execute(ignored->service.read(selected.request().scope(),selectedCutoff));
+        var selectedAfter=tx.execute(ignored->service.read(selected.request().scope(),selectedCutoff));
+        MarketingPrepareInventory.requirePrepareReceiptMatch(selected.request(),selectedBefore,selectedAfter,item);
+        assertThatThrownBy(()->MarketingRecoveryInventoryProof.verifyPrepareReceiptProof(choose,single,"agent-prepare",
+                publicKey,Instant.ofEpochSecond(selected.request().expiresAt()))).isInstanceOf(RuntimeException.class);
+        var reusedRead=new MarketingRecoveryInventoryProof.PrepareReceiptRequest(selected,request.keyId(),request.signature());
+        assertThatThrownBy(()->MarketingRecoveryInventoryProof.verifyPrepareReceiptRequest(reusedRead,"marketing-prepare",
+                marketer,observed)).isInstanceOf(RuntimeException.class);
+        assertThat(jdbc.update(changeGrant,0,binding,scope.outgoing())).isOne();
+        try {
+            var afterRevoke=tx.execute(ignored->service.read(selected.request().scope(),selectedCutoff));
+            assertThatThrownBy(()->MarketingPrepareInventory.requirePrepareReceiptMatch(selected.request(),
+                    selectedBefore,afterRevoke,item)).isInstanceOf(RuntimeException.class);
+        } finally {
+            jdbc.update(changeGrant,1,binding,scope.outgoing());
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_work_receipt",Integer.class)).isZero();
+        System.out.println("HANDOFF_PREPARE_RECEIPT_NEW_DUAL_CHALLENGE_COLD_NO_ACK_OK");
         System.out.println("HANDOFF_PREPARE_CURRENT_ORIGINAL_BINDING_AND_GRANT_COLD_OK");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Integer.class)).isZero();
     }

@@ -1222,6 +1222,87 @@ final class MarketingHandoffRecoveryInventory {
                 request.scope(),java.time.Instant.ofEpochSecond(request.expiresAt()).toEpochMilli()));
     }
 
+    static final String PREPARE_RECEIPT_PATH="/internal/marketing/handoff/prepare-receipt/v1";
+
+    record PrepareReceiptIntent(String itemRef,String version,String requestKey) {
+        PrepareReceiptIntent {
+            if (itemRef==null || !itemRef.matches("[a-f0-9]{64}") || version==null || !version.matches("[a-f0-9]{64}")
+                    || requestKey==null || !requestKey.matches("[A-Za-z0-9._:-]{1,96}")) throw conflict();
+        }
+        byte[] body() {
+            return ("marketing-prepare-receipt:v1\n"+itemRef+"\n"+version+"\n"+requestKey)
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        }
+    }
+
+    static final class VerifiedPrepareReceiver {
+        private final long company,department,actor,broker,expires;
+        private final String command;
+        private final PrepareReceiptIntent intent;
+
+        private VerifiedPrepareReceiver(long company,long department,long actor,long broker,long expires,String command,PrepareReceiptIntent intent) {
+            this.company=company;this.department=department;this.actor=actor;this.broker=broker;this.expires=expires;
+            this.command=command;this.intent=intent;
+        }
+    }
+
+    static VerifiedPrepareReceiver capturePrepareReceiver(PrepareReceiptIntent intent) {
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT);
+        var verified=AuthzRequestScope.requireCurrent();
+        var c=verified.context();
+        var original=AuthzRequestScope.requireOriginalIngress();
+        var binding=original.binding();
+        var company=AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY);
+        if (intent==null || company==null || company<1 || !"gateway".equals(binding.callerService())
+                || !"marketing-content-service".equals(c.audience()) || !c.audience().equals(binding.audience())
+                || !"POST".equals(binding.method()) || !PREPARE_RECEIPT_PATH.equals(binding.originalPath())
+                || !PREPARE_RECEIPT_PATH.equals(binding.targetPath()) || !binding.query().isEmpty()
+                || c.runId()!=null || c.sessionId()!=null || binding.runId()!=null || binding.sessionId()!=null
+                || !binding.bodyHash().equals(AuthzCanonicalHash.bodyHash(intent.body()))) throw conflict();
+        // 摘要包含本次已验证的接手人原请求绑定，旧读板/重放请求不能借签。
+        return new VerifiedPrepareReceiver(company,MarketingHandoffScope.department(),AuthzRequestScope.actorId(),
+                AuthzRequestScope.requireBrokerIdentity(),Math.min(binding.expiresAtEpochSecond(),
+                        AuthzDeadlines.effectiveDeadline(c,verified.snapshot(),verified.freshness())),c.requestHash(),intent);
+    }
+
+    /** 仅核本次已验接手命令的源；不发放许可、不写收讫，不注册外部入口。 */
+    void verifyPrepareReceiptSource(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
+            VerifiedPrepareReceiver receiver,UUID attempt,AgentPrepareReceiptSource source) {
+        if (receiver==null || attempt==null || source==null || sourceKey==null || sourceKey.equals(marketingKey)) throw unavailable();
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var current=finalizeScope(outgoing,ref);
+        var currentScope=current.scope();
+        if (receiver.company!=currentScope.company() || receiver.department!=currentScope.department()
+                || receiver.actor!=currentScope.receiver()
+                || receiver.broker!=gate.authorizeFinalize(outgoing).pair().subject().broker()) throw conflict();
+        long at=clock.instant().getEpochSecond();
+        var ingress=AuthzRequestScope.requireCurrent();
+        long end=Math.min(Math.min(Math.min(at+MarketingRecoveryInventoryProof.MAX_SECONDS,current.until()),receiver.expires),
+                AuthzDeadlines.effectiveDeadline(ingress.context(),ingress.snapshot(),ingress.freshness()));
+        if (end<=at) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var original=new MarketingRecoveryInventoryProof.Request(currentScope,attempt,at,end);
+        var selection=new MarketingRecoveryInventoryProof.PrepareReceiptSelection(original,receiver.intent.itemRef(),
+                receiver.intent.version(),receiver.command);
+        var request=MarketingRecoveryInventoryProof.prepareReceiptRequest(selection,marketingKeyId,issuer);
+        var before=readPrepare(original);
+        final MarketingRecoveryInventoryProof.PrepareReceiptProof response;
+        try { response=source.read(request); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var item=MarketingRecoveryInventoryProof.verifyPrepareReceiptProof(request,response,sourceKeyId,sourceKey,clock.instant());
+        var after=readPrepare(original);
+        MarketingPrepareInventory.requirePrepareReceiptMatch(original,before,after,item);
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        if (!current.equals(finalizeScope(outgoing,ref))) throw conflict();
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        MarketingRecoveryInventoryProof.verifyPrepareReceiptProof(request,response,sourceKeyId,sourceKey,clock.instant());
+    }
+
+    @FunctionalInterface interface AgentPrepareReceiptSource {
+        MarketingRecoveryInventoryProof.PrepareReceiptProof read(MarketingRecoveryInventoryProof.PrepareReceiptRequest request);
+    }
+
     @FunctionalInterface interface AgentPrepareSource {
         MarketingRecoveryInventoryProof.PrepareProof read(RequestProof request);
     }

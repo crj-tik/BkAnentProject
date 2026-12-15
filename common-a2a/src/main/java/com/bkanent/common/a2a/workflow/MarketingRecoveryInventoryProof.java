@@ -260,6 +260,70 @@ public final class MarketingRecoveryInventoryProof {
                 prepareJoin(request,anchor));
     }
 
+    private static final String PREPARE_RECEIPT_REQUEST="bkanent:marketing-to-agent:handoff-prepare-receipt-item:v1";
+    private static final String PREPARE_RECEIPT_RESPONSE="bkanent:agent-to-marketing:handoff-prepare-receipt-item:v1";
+
+    public record PrepareReceiptSelection(Request request,String opaqueRef,String versionDigest,String receiverCommandHash) {
+        public PrepareReceiptSelection {
+            check(request!=null && digestText(opaqueRef) && digestText(versionDigest) && digestText(receiverCommandHash));
+        }
+    }
+    public record PrepareReceiptRequest(PrepareReceiptSelection selection,String keyId,String signature) { }
+    public record PrepareReceiptProof(String challengeHash,long observedAt,PrepareItem item,String keyId,String signature) { }
+
+    public static PrepareReceiptRequest prepareReceiptRequest(PrepareReceiptSelection selection,String keyId,PrivateKey key) {
+        return new PrepareReceiptRequest(selection,keyId,sign(PREPARE_RECEIPT_REQUEST,prepareReceiptBytes(selection,keyId),key));
+    }
+
+    public static PrepareReceiptSelection verifyPrepareReceiptRequest(PrepareReceiptRequest signed,String keyId,PublicKey key,Instant now) {
+        check(signed!=null && signed.selection()!=null && Objects.equals(keyId,signed.keyId()));
+        verify(PREPARE_RECEIPT_REQUEST,prepareReceiptBytes(signed.selection(),keyId),signed.signature(),key);
+        live(signed.selection().request(),now);
+        return signed.selection();
+    }
+
+    public static PrepareReceiptProof prepareReceiptProof(PrepareReceiptRequest signed,PrepareItem item,Instant now,
+            String keyId,PrivateKey key) {
+        var selection=signed.selection();
+        live(selection.request(),now);
+        check(prepareItemMatches(selection,item));
+        String hash=prepareReceiptHash(signed);
+        long observed=now.getEpochSecond();
+        return new PrepareReceiptProof(hash,observed,item,keyId,
+                sign(PREPARE_RECEIPT_RESPONSE,prepareReceiptProofBytes(hash,observed,item,keyId),key));
+    }
+
+    public static PrepareItem verifyPrepareReceiptProof(PrepareReceiptRequest signed,PrepareReceiptProof proof,
+            String keyId,PublicKey key,Instant now) {
+        check(signed!=null && signed.selection()!=null && proof!=null && Objects.equals(keyId,proof.keyId()));
+        var selection=signed.selection();
+        live(selection.request(),now);
+        check(prepareReceiptHash(signed).equals(proof.challengeHash()) && prepareItemMatches(selection,proof.item())
+                && proof.observedAt()>=selection.request().issuedAt() && proof.observedAt()<=now.getEpochSecond()
+                && proof.observedAt()<selection.request().expiresAt());
+        verify(PREPARE_RECEIPT_RESPONSE,prepareReceiptProofBytes(proof.challengeHash(),proof.observedAt(),proof.item(),keyId),
+                proof.signature(),key);
+        return proof.item();
+    }
+
+    private static boolean prepareItemMatches(PrepareReceiptSelection selection,PrepareItem item) {
+        return item!=null && selection.opaqueRef().equals(item.opaqueRef()) && selection.versionDigest().equals(item.versionDigest());
+    }
+
+    private static byte[] prepareReceiptBytes(PrepareReceiptSelection selection,String keyId) {
+        return ascii(frame(new String(requestBytes(selection.request(),keyId),StandardCharsets.US_ASCII),selection.opaqueRef(),
+                selection.versionDigest(),selection.receiverCommandHash()));
+    }
+
+    private static String prepareReceiptHash(PrepareReceiptRequest signed) {
+        return AuthzCanonicalHash.bodyHash(ascii(frame(new String(prepareReceiptBytes(signed.selection(),signed.keyId()),
+                StandardCharsets.US_ASCII),signed.signature())));
+    }
+
+    private static byte[] prepareReceiptProofBytes(String hash,long at,PrepareItem item,String keyId) {
+        return ascii(frame(hash,Long.toString(at),item.opaqueRef(),item.versionDigest(),item.challengeJoin(),keyId));
+    }
+
     public static PrepareProof prepareInventoryResponse(RequestProof request,ReviewCoverage coverage,List<PrepareItem> items,
             Instant observed,String keyId,PrivateKey key) {
         live(request.request(),observed);

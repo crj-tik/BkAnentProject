@@ -94,6 +94,14 @@ final class MarketingPrepareInventory {
         return Integer.valueOf(1).equals(current);
     }
 
+    static void requirePrepareReceiptMatch(MarketingRecoveryInventoryProof.Request request,
+            List<PrepareAnchor> before,List<PrepareAnchor> after,MarketingRecoveryInventoryProof.PrepareItem selected) {
+        if (before==null || !before.equals(after) || before.stream().filter(anchor->
+                MarketingRecoveryInventoryProof.prepareJoin(request,anchor).equals(selected.challengeJoin())).count()!=1) {
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+    }
+
     static MarketingHandoffReceiptAudit.SourceItems reconcile(MarketingRecoveryInventoryProof.Request request,
             List<PrepareAnchor> before,List<PrepareAnchor> after,MarketingRecoveryInventoryProof.PrepareProof agent) {
         final String source="AGENT_PUBLICATION_PREPARE_WAIT";
