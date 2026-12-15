@@ -1093,7 +1093,7 @@ class WorkStoreMembershipHistoryTest {
         boolean selected="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ITEM"));
         java.util.UUID challenge=null;
         HandoffFinalizeCaseEvidence.LiveCheck mark=null;
-        for (int i=1;i<=(selected?3:2);i++) {
+        for (int i=1;i<=(selected?4:2);i++) {
             challenge=java.util.UUID.fromString(Files.readString(waitCaseFile(bridge.resolve("read-challenge-"+i),4)));
             mark=json.readValue(waitCaseFile(bridge.resolve("read-marketing-"+i+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
             clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));

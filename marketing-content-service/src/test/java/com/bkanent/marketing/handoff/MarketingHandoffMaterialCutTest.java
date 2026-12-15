@@ -2923,12 +2923,13 @@ class MarketingHandoffMaterialCutTest {
                 var permit=json.readValue(readFinalize(bridge.resolve("case-read-permit.json"),50),
                         com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
                 boolean selected="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ITEM"));
+                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest exactRead=null;
                 if (selected) {
                     var selection=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemSelection(
                             99101,92001,"5","OPEN",permit.store().businessDate(),"11".repeat(32));
                     var mismatch=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemSelection(
                             99101,92001,"6","OPEN",permit.store().businessDate(),"11".repeat(32));
-                    var exactRead=source.selectCustomerInquiryEvidence(1,exact,proof,permit,selection,"scope",auth);
+                    exactRead=source.selectCustomerInquiryEvidence(1,exact,proof,permit,selection,"scope",auth);
                     var wrongRead=source.selectCustomerInquiryEvidence(1,exact,proof,permit,mismatch,"scope",auth);
                     writeFinalize(bridge.resolve("customer-selected-request.json"),json.writeValueAsString(exactRead));
                     writeFinalize(bridge.resolve("customer-wrong-request.json"),json.writeValueAsString(wrongRead));
@@ -2939,6 +2940,33 @@ class MarketingHandoffMaterialCutTest {
                             ? source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth)
                             : source.recheckDepartedListingRead(1,exact,proof,permit,challenge,"scope",auth);
                     writeFinalize(bridge.resolve("read-marketing-"+i+".json"),json.writeValueAsString(actual));
+                }
+                if (selected) {
+                    var picked=json.readValue(readFinalize(bridge.resolve("customer-case-proof.json"),4),
+                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemProof.class);
+                    var customer=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
+                            readFinalize(bridge.resolve("customer-case-public"),4));
+                    var exactItem=exactRead;
+                    var view=source.previewCustomerSupplement(1,exact,proof,permit,exactItem,picked,"scope",auth,
+                            "fixture-customer-case",customer,(challenge,mark)->{
+                                try {
+                                    writeFinalize(bridge.resolve("read-challenge-4"),challenge.toString());
+                                    writeFinalize(bridge.resolve("read-marketing-4.json"),json.writeValueAsString(mark));
+                                    return json.readValue(readFinalize(bridge.resolve("read-auth-4.json"),4),
+                                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
+                                } catch (Exception failed) { throw new IllegalStateException(failed); }
+                            });
+                    assertThat(view.coverage()).isEqualTo("PARTIAL");
+                    assertThat(view.version()).matches("[a-f0-9]{64}");
+                    assertThat(view.items()).containsExactly(new MarketingHandoffRecoveryInventory.SupplementalItem(
+                            "CUSTOMER_OPEN_INQUIRY",picked.opaqueRef(),picked.versionDigest()));
+                    var payload=json.valueToTree(view);
+                    assertThat(payload.get("items").get(0).properties()).hasSize(3);
+                    assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.previewCustomerSupplement(1,exact,proof,permit,
+                            exactItem,picked,"scope",auth,"fixture-customer-case",isolated.getPublic(),(a,b)->{
+                                throw new AssertionError("伪造来源不能触发实时复核");
+                            }));
+                    System.out.println("HANDOFF_CUSTOMER_SUPPLEMENT_PARTIAL_PREVIEW_LIVE_NO_FINALIZATION_OK");
                 }
 
             }

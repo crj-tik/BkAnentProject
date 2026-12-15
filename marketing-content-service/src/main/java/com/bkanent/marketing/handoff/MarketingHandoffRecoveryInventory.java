@@ -151,6 +151,39 @@ final class MarketingHandoffRecoveryInventory {
         return HandoffFinalizeCaseEvidence.issueCustomerInquiryItemRequest(permit,selected,marketingKeyId,issuer);
     }
 
+    /** 只接受已有正本单项证，不探查咨询号，也不向归档追加签收项。 */
+    SupplementalPreview previewCustomerSupplement(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest selected,HandoffFinalizeCaseEvidence.CustomerInquiryItemProof proof,
+            String authId,PublicKey auth,String customerId,PublicKey customer,SupplementalGrantCheck live) {
+        if (auth==null || customer==null || auth.equals(customer) || auth.equals(marketingKey)
+                || customer.equals(marketingKey) || live==null) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var item=HandoffFinalizeCaseEvidence.verifyCustomerInquiryItemProof(department,permit,selected,proof,
+                authId,auth,marketingKeyId,marketingKey,customerId,customer,clock.instant());
+        var challenge=UUID.randomUUID();
+        var mark=recheckDepartedCustomerRead(outgoing,ref,department,permit,challenge,authId,auth);
+        final HandoffFinalizeCaseEvidence.LiveCheck current;
+        try { current=live.confirm(challenge,mark); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyCustomerLiveAuth(permit,challenge,current,clock.instant(),authId,auth);
+        // 补充清单独立于原版；未证来源不得被单项正本转为已齐。
+        var scope=department.scope();
+        var version=AuthzCanonicalHash.bodyHash(("HANDOFF_CUSTOMER_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
+                +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()
+                +"\n"+item.opaqueRef()+"\n"+item.versionDigest()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        return new SupplementalPreview("PARTIAL",version,List.of(new SupplementalItem("CUSTOMER_OPEN_INQUIRY",
+                item.opaqueRef(),item.versionDigest())));
+    }
+
+    @FunctionalInterface interface SupplementalGrantCheck {
+        HandoffFinalizeCaseEvidence.LiveCheck confirm(UUID challenge,HandoffFinalizeCaseEvidence.LiveCheck marketing);
+    }
+    record SupplementalPreview(String coverage,String version,List<SupplementalItem> items) { }
+    record SupplementalItem(String kind,String opaqueRef,String versionDigest) { }
+
     /** 同案双域只读校验；不写正式办结、不声称四/五项或任何业务全集。 */
     PartialBusinessEvidence inspectBusinessEvidence(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,
