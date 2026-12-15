@@ -170,6 +170,9 @@ class MarketingHandoffMaterialCutTest {
             jdbc.execute("ALTER TABLE marketing_handoff_work_receipt DROP CONSTRAINT ck_mhwr_kind");
             jdbc.execute("ALTER TABLE marketing_handoff_work_receipt ADD CONSTRAINT ck_mhwr_receipt_kind_v6 "
                     + "CHECK (item_kind IN ('TRADE_DRAFT','SITE_LOSS','LISTING_MQ','CASE_MQ','QUEUE_LOSS','LISTING_WAIT','CASE_WAIT'))");
+            jdbc.execute("ALTER TABLE marketing_handoff_listing_supplement_receipt DROP CONSTRAINT chk_listing_supplement_kind");
+            jdbc.execute("ALTER TABLE marketing_handoff_listing_supplement_receipt ADD CONSTRAINT chk_listing_supplement_kind "
+                    + "CHECK (item_kind IN ('LISTING_PENDING_SIGNING','LISTING_UNSUBMITTED_SIGNING_DRAFT'))");
             data = h2;
         }
         jdbc = new JdbcTemplate(data);
@@ -3730,6 +3733,65 @@ class MarketingHandoffMaterialCutTest {
                                 proof,permit,sealed,wrong,rows,"scope",auth,"fixture-marketing-case",authority.getPublic(),
                                 "fixture-listing-case",listing,clock.instant()));
                         System.out.println("HANDOFF_LISTING_UNSUBMITTED_2330_TYPED_PROOF_VERIFIED_OK");
+                        if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
+                            assertThat(nativeDb).isTrue();
+                            var row=rows.items().get(0);
+                            var typed=new MarketingHandoffRecoveryInventory.SupplementalItem(
+                                    com.bkanent.common.authz.ListingDraftItemsEvidence.KIND,row.opaqueRef(),row.versionDigest());
+                            var command=new MarketingHandoffSupplementalReceipt.Intent(
+                                    MarketingHandoffRecoveryInventory.listingDraftSupplementVersion(proof.scope(),typed),
+                                    row.opaqueRef(),row.versionDigest(),"true-listing-unsubmitted-draft-ack");
+                            var ack=new MarketingHandoffSupplementalReceipt(jdbc,clock);
+                            var counter=new java.util.concurrent.atomic.AtomicInteger();
+                            MarketingHandoffSupplementalReceipt.Reviewer readDraft=attempt->{
+                                int n=counter.incrementAndGet();
+                                try (var reviewer=signed(2,100,List.of(finalize,AUTHORIZE_WORK_RECEIPT),105L,new byte[0],
+                                        "/internal-synthetic/listing-unsubmitted-draft-review",b->{})) {
+                                    return source.authorizeListingDraftSupplement(1,exact,proof,permit,sealed,request,rows,row.opaqueRef(),
+                                            "scope",auth,"fixture-listing-case",listing,fresh->{
+                                                try {
+                                                    writeFinalize(bridge.resolve("draft-receipt-request-"+n+".json"),json.writeValueAsString(fresh));
+                                                    for (int seq=3+3*n;seq<=4+3*n;seq++) {
+                                                        var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+seq),4));
+                                                        var mark=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                                                        writeFinalize(bridge.resolve("read-marketing-"+seq+".json"),json.writeValueAsString(mark));
+                                                    }
+                                                    return json.readValue(readFinalize(bridge.resolve("draft-receipt-proof-"+n+".json"),4),
+                                                            com.bkanent.common.authz.ListingDraftItemsEvidence.Proof.class);
+                                                } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                            },(challenge,mark)->{
+                                                try {
+                                                    int seq=5+3*n;
+                                                    writeFinalize(bridge.resolve("read-challenge-"+seq),challenge.toString());
+                                                    writeFinalize(bridge.resolve("read-marketing-"+seq+".json"),json.writeValueAsString(mark));
+                                                    return json.readValue(readFinalize(bridge.resolve("read-auth-"+seq+".json"),4),
+                                                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
+                                                } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                            },attempt);
+                                }
+                            };
+                            var first=acceptTrueDraftSupplement(ack,command,readDraft);
+                            assertThat(acceptTrueDraftSupplement(ack,command,readDraft)).isEqualTo(first);
+                            assertThat(counter).hasValue(2);
+                            var badType=assertThrows(org.springframework.dao.DataAccessException.class,()->jdbc.update(
+                                    "UPDATE marketing_handoff_listing_supplement_receipt SET item_kind='UNKNOWN_LISTING_WORK'"));
+                            assertThat(((java.sql.SQLException)badType.getMostSpecificCause()).getErrorCode()).isEqualTo(3819);
+                            assertThat(jdbc.queryForObject("SELECT item_kind FROM marketing_handoff_listing_supplement_receipt",String.class))
+                                    .isEqualTo(com.bkanent.common.authz.ListingDraftItemsEvidence.KIND);
+                            assertThat(count("marketing_handoff_listing_supplement_receipt")).isEqualTo(1);
+                            assertThat(count("marketing_handoff_customer_supplement_receipt")).isZero();
+                            trueListingReviewAfterReassign=()->{
+                                try (var reviewer=signed(2,100,List.of(finalize,AUTHORIZE_WORK_RECEIPT),105L,new byte[0],
+                                        "/internal-synthetic/listing-unsubmitted-draft-review",b->{})) {
+                                    assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,
+                                            ()->source.authorizeListingDraftSupplement(1,exact,proof,permit,sealed,request,rows,row.opaqueRef(),
+                                                    "scope",auth,"fixture-listing-case",listing,
+                                                    q->{throw new AssertionError("改派不得触达 Listing");},
+                                                    (q,m)->{throw new AssertionError("改派不得触达 Auth");},UUID.randomUUID()));
+                                }
+                            };
+                            System.out.println("HANDOFF_LISTING_UNSUBMITTED_DRAFT_REAL_2450_ACK_REPLAY_OK");
+                        }
                     } else {
                     // 本轮直达诊断消费，独立 proof 消费已另验；不串跑两个消费以延长真实短票。
                     var customerKey=isolated.getPublic();
@@ -3916,6 +3978,12 @@ class MarketingHandoffMaterialCutTest {
                 assertThat(count("marketing_handoff_listing_supplement_receipt")).isEqualTo(1);
                 writeFinalize(bridge.resolve("listing-pending-receipt-complete"),"已收讫，未批准未办结");
             }
+            if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
+                assertThat(trueListingReviewAfterReassign).isNotNull();
+                trueListingReviewAfterReassign.run();
+                assertThat(count("marketing_handoff_listing_supplement_receipt")).isEqualTo(1);
+                writeFinalize(bridge.resolve("draft-receipt-complete"),"已收讫，未批准未办结");
+            }
             if (trueSupplementAfterReassign!=null) {
                 trueSupplementAfterReassign.run();
                 assertThat(count("marketing_handoff_customer_supplement_receipt")).isEqualTo(1);
@@ -3924,6 +3992,15 @@ class MarketingHandoffMaterialCutTest {
             }
         }
         System.out.println("HANDOFF_REAL_MARKETING_DEPARTMENT_CUT_NO_FINALIZATION_OK");
+    }
+
+    private MarketingHandoffSupplementalReceipt.Receipt acceptTrueDraftSupplement(MarketingHandoffSupplementalReceipt service,
+            MarketingHandoffSupplementalReceipt.Intent intent,MarketingHandoffSupplementalReceipt.Reviewer reviewer) {
+        var binding=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var scope=signed(6,100,ACCEPT_WORK_RECEIPT,105L,intent.listingDraftBody(),
+                MarketingHandoffSupplementalReceipt.LISTING_DRAFT_PATH,binding::set)) {
+            return service.acceptListingDraft(intent,binding.get(),AuthzCanonicalHash.credentialDigest(TOKEN),reviewer);
+        }
     }
 
     private MarketingHandoffSupplementalReceipt.Receipt acceptTrueListingCaseSupplement(MarketingHandoffSupplementalReceipt service,
@@ -4829,7 +4906,8 @@ class MarketingHandoffMaterialCutTest {
         if (department != null) identities.put(AuthzContract.DEPARTMENT_IDENTITY, department);
         if (user == RECEIVER) identities.put("BROKER", ASSIGNED.broker());
         if (user==6 && company==100 && (MarketingHandoffSupplementalReceipt.PATH.equals(path)
-                || MarketingHandoffSupplementalReceipt.LISTING_PENDING_PATH.equals(path))) identities.put("BROKER",406L);
+                || MarketingHandoffSupplementalReceipt.LISTING_PENDING_PATH.equals(path)
+                || MarketingHandoffSupplementalReceipt.LISTING_DRAFT_PATH.equals(path))) identities.put("BROKER",406L);
         var digest = AuthzCanonicalHash.bodyHash(body);
         byte[] random = new byte[32];
         new SecureRandom().nextBytes(random);

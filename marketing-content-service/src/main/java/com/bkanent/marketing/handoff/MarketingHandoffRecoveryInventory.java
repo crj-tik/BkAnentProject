@@ -353,6 +353,51 @@ final class MarketingHandoffRecoveryInventory {
                 item,attempt,permit.expiresAt());
     }
 
+    SupplementalReceiptAuthority authorizeListingDraftSupplement(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,com.bkanent.common.authz.ListingDraftItemsEvidence.Request selected,
+            com.bkanent.common.authz.ListingDraftItemsEvidence.Proof original,String opaqueRef,
+            String authId,PublicKey auth,String listingId,PublicKey listing,DraftItemsReader source,SupplementalGrantCheck live,UUID attempt) {
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        if (attempt==null || source==null || live==null || auth==null || listing==null || auth.equals(listing)
+                || auth.equals(marketingKey) || listing.equals(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var prior=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(department,permit,five,selected,original,
+                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        var originalItem=prior.items().stream().filter(item->item.opaqueRef().equals(opaqueRef)).findFirst()
+                .orElseThrow(MarketingHandoffRecoveryInventory::conflict);
+        var fresh=com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
+        final com.bkanent.common.authz.ListingDraftItemsEvidence.Proof signature;
+        final HandoffFinalizeCaseEvidence.LiveCheck check;
+        try {
+            signature=source.read(fresh);
+            var mark=recheckDepartedListingFiveRead(outgoing,ref,department,permit,attempt,authId,auth);
+            check=live.confirm(attempt,mark);
+        } catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var current=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(department,permit,five,fresh,signature,
+                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        // 是否仍未提交和确切 2330 版本由本次 Listing 双活读取核实；不能以旧项或另一个案卷换作收讫。
+        if (!current.items().contains(originalItem)) throw conflict();
+        AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyListingFiveLiveAuth(permit,attempt,check,clock.instant(),authId,auth);
+        var item=new SupplementalItem(com.bkanent.common.authz.ListingDraftItemsEvidence.KIND,
+                originalItem.opaqueRef(),originalItem.versionDigest());
+        return new SupplementalReceiptAuthority(department.scope(),listingDraftSupplementVersion(department.scope(),item),
+                item,attempt,permit.expiresAt());
+    }
+
+    static String listingDraftSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,SupplementalItem item) {
+        return AuthzCanonicalHash.bodyHash(("HANDOFF_LISTING_UNSUBMITTED_DRAFT_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
+                +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()
+                +"\n"+item.opaqueRef()+"\n"+item.versionDigest()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    @FunctionalInterface interface DraftItemsReader {
+        com.bkanent.common.authz.ListingDraftItemsEvidence.Proof read(com.bkanent.common.authz.ListingDraftItemsEvidence.Request request);
+    }
+
     /** 独立终审仅实时核这一个原待审项的 Listing 附属收讫。 */
     SupplementalReceiptReview reviewListingPendingSupplementReceipt(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,

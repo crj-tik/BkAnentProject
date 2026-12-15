@@ -177,6 +177,18 @@ public final class PackagedOpenMaterialsInventory {
                 require(!wire.contains("draft-open") && !wire.contains("listingId") && !wire.contains("profile"),"不可披露原标识与档案");
                 writeCase(path.resolve("draft-items-proof.json"),wire);
                 System.out.println("HANDOFF_LISTING_UNSUBMITTED_2330_EXACT_ITEM_FIVE_CUT_NO_ACTION_OK");
+                if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
+                    for (int i=1;i<=2;i++) {
+                        var fresh=json.readValue(waitCase(path.resolve("draft-receipt-request-"+i+".json"),4).toFile(),
+                                com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
+                        require(!fresh.nonce().equals(drafts.nonce()),"签收必须重拿新的冻结店原生来源");
+                        var during=source.proveDepartedSigningDraftItems(department,"fixture-marketing-case",authority,permit,
+                                fresh,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                        require(during.items().equals(item.items()),"办理状态/草稿精确版本不得漂移");
+                        writeCase(path.resolve("draft-receipt-proof-"+i+".json"),json.writeValueAsString(during));
+                        count.incrementAndGet();  // 第三个挑战由接手收讫与独立审核直接请求。
+                    }
+                }
             }
             if (selected) {
                 boolean receipt="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_RECEIPT"));

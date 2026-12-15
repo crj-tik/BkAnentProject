@@ -42,7 +42,7 @@ export BK_LISTING_HANDOFF_LOGDIR="$log/mysql"
     -Dtest='WorkStoreMembershipHistoryTest#finalizeScopeUsesAnExactAuditedGrantAndNeverBorrowsAnOldCase' test >"$log/auth.log" 2>&1 &
 auth_pid=$!
 (
-    if [[ "${BK_HANDOFF_CUSTOMER_RECEIPT:-0}" == 1 || "${BK_HANDOFF_LISTING_PENDING_RECEIPT:-0}" == 1 ]]; then
+    if [[ "${BK_HANDOFF_CUSTOMER_RECEIPT:-0}" == 1 || "${BK_HANDOFF_LISTING_PENDING_RECEIPT:-0}" == 1 || "${BK_HANDOFF_LISTING_DRAFT_RECEIPT:-0}" == 1 ]]; then
         for _ in $(seq 1 1200); do
             [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-probe-db" ]] || break
             sleep .1

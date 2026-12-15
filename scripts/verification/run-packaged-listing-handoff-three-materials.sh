@@ -146,11 +146,42 @@ SQL
             expected_draft="$(sale_mysql_root bk_listing -e "$local_sql")"
             [[ "$expected_draft" == draft-open\|5\|* ]]
             approvals="$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')"
+            draft_ack="${BK_HANDOFF_LISTING_DRAFT_RECEIPT:-0}"
+            if [[ "$draft_ack" == 1 ]]; then
+                probe_password="$(openssl rand -hex 32)"
+                probe_marker="$(openssl rand -hex 32)"
+                sale_mysql_root bk_marketing <<SQL
+CREATE USER 'bk_handoff_material_probe'@'127.0.0.1' IDENTIFIED BY '$probe_password';
+GRANT SELECT, INSERT, UPDATE ON bk_marketing.* TO 'bk_handoff_material_probe'@'127.0.0.1';
+CREATE TABLE bk_handoff_material_probe_marker(nonce CHAR(64) PRIMARY KEY);
+INSERT INTO bk_handoff_material_probe_marker VALUES ('$probe_marker');
+SQL
+            fi
             restart_sale_mysql
+            if [[ "$draft_ack" == 1 ]]; then
+                printf '%s %s %s\n' "$mysql_port" "$probe_password" "$probe_marker" >"$BK_HANDOFF_REAL_CASE_BRIDGE/.marketing-probe-db"
+                mv "$BK_HANDOFF_REAL_CASE_BRIDGE/.marketing-probe-db" "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-probe-db"
+            fi
             probe BRIDGE
             [[ "$(sale_mysql_root bk_listing -e "$local_sql")" == "$expected_draft" ]]
             [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == "$approvals" ]]
-            [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == 0 ]]
+            if [[ "$draft_ack" == 1 ]]; then
+                for _ in $(seq 1 500); do
+                    [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/draft-receipt-complete" ]] || break
+                    sleep .1
+                done
+                [[ -f "$BK_HANDOFF_REAL_CASE_BRIDGE/draft-receipt-complete" ]]
+                receipt_sql='SELECT CONCAT_WS("|",receipt_ref,receiver_id,item_kind,item_ref,item_version) FROM marketing_handoff_listing_supplement_receipt'
+                receipt="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
+                [[ "$receipt" =~ ^[a-f0-9-]{36}\|6\|LISTING_UNSUBMITTED_SIGNING_DRAFT\|[a-f0-9]{64}\|[a-f0-9]{64}$ ]]
+                restart_sale_mysql
+                [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$receipt" ]]
+                [[ "$(sale_mysql_root bk_listing -e "$local_sql")" == "$expected_draft" ]]
+                [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == "$approvals" ]]
+                echo 'HANDOFF_LISTING_UNSUBMITTED_DRAFT_SINGLE_2450_RECEIPT_COLD_OK'
+            else
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == 0 ]]
+            fi
             echo 'HANDOFF_LISTING_UNSUBMITTED_2330_NATIVE_AFTER_COLD_OK'
             exit 0
         fi
