@@ -39,7 +39,11 @@ final class ListingSigningRevisionJournal {
 
     RevisionReceipt append(long listing, String signing, String hold, long actor, String action, String requestId,
                    byte[] hash, String reason, long expected, Facts facts) {
-        String event = UUID.randomUUID().toString();
+        return append(listing, signing, hold, actor, action, requestId, hash, reason, expected, facts, UUID.randomUUID().toString());
+    }
+
+    RevisionReceipt append(long listing, String signing, String hold, long actor, String action, String requestId,
+                   byte[] hash, String reason, long expected, Facts facts, String event) {
         long now = System.currentTimeMillis();
         try {
             jdbc.update("""

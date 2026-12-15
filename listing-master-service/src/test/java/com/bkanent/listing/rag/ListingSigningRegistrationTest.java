@@ -536,6 +536,83 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     @Test
+    void singleResubmissionFreezesExactIndependentReturnAndLatestPriorMaterialInTheSameTransaction() throws Exception {
+        var ddl = java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261215_listing_signing_single_resubmission_day_store_origin.sql"));
+        jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+        var original = submitForCompany("single-resubmit-day");
+        var path = decisionPath(original, "resubmit");
+        var ids = Map.of("BROKER", 41L, "COMPANY", 101L, "STORE", 1882L);
+        var svc = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var auth = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        registrationForDraftStore.setSingleSigningResubmissionDayStore(
+                new com.bkanent.listing.service.ListingSingleSigningResubmissionDayStoreProvenance(jdbc,
+                        (target, binding, digest, context, proof) -> {
+                            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                            assertEquals(original.path("signingId").asText(), target.signing().toString());
+                            assertEquals(original.path("holdId").asText(), target.hold().toString());
+                            attempts.incrementAndGet();
+                            var now = Instant.now();
+                            return com.bkanent.common.authz.ListingSingleSigningResubmissionDayStoreReceipt.issue(target,
+                                    context, binding, proof, 123, 101, 41, ListingRegistrationDayStoreReceipt.businessDate(now),
+                                    new ListingRegistrationDayStoreReceipt.Store(71, 881, 1881, 9),
+                                    new ListingRegistrationDayStoreReceipt.Store(72, 882, 1882, 4),
+                                    now, now.plusSeconds(5).getEpochSecond(), "receipt", auth.getPrivate());
+                        }, "listing", svc.getPrivate(), Map.of("receipt", auth.getPublic()), java.time.Clock.systemUTC()));
+        var cmd = json.createObjectNode().put("holdId", original.path("holdId").asText())
+                .put("reason", "synthetic formal correction").put("expectedRegistrationRevision", 2);
+        cmd.set("declaration", json.readTree(declaration("first-day-resubmit", "320.50")));
+        byte[] first = json.writeValueAsBytes(cmd);
+        signing.perform(signedAs(first, OPS, ids, path, false, "321", HttpMethod.POST)).andExpect(status().isForbidden());
+        signing.perform(signedAs(first, OPS, ids, path, false, "123", HttpMethod.POST)).andExpect(status().isConflict());
+        assertEquals(0, attempts.get());
+        var returned = accepted(signing.perform(returnRequest(original, "day-review-return-1", 1, "please correct", "776", RETURN))
+                .andExpect(status().isOk()).andReturn());
+        jdbc.execute("ALTER TABLE listing_signing_single_resubmission_day_store_origin ADD CONSTRAINT no_test_origin CHECK(company_id<>101)");
+        assertThrows(Exception.class, () -> signing.perform(signedAs(first, OPS, ids, path, false, "123", HttpMethod.POST)));
+        assertEquals(1, count("revision"));
+        assertEquals(2, value("SELECT registration_revision FROM listing_signing_registration"));
+        jdbc.execute("ALTER TABLE listing_signing_single_resubmission_day_store_origin DROP CONSTRAINT no_test_origin");
+        var corrected = accepted(signing.perform(signedAs(first, OPS, ids, path, false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(corrected, accepted(signing.perform(signedAs(first, OPS, ids, path, false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn()));
+        var changed = json.writeValueAsBytes(cmd.deepCopy().put("reason", "changed"));
+        signing.perform(signedAs(changed, OPS, ids, path, false, "123", HttpMethod.POST)).andExpect(status().isConflict());
+        var initial = jdbc.queryForMap("""
+                SELECT o.attributed_store_business_id,o.current_store_business_id
+                FROM listing_signing_single_resubmission_day_store_origin o
+                JOIN listing_signing_revision r ON r.signing_id=o.signing_id AND r.event_id=o.event_id
+                    AND r.revision_after=o.revision_after AND LOWER(RAWTOHEX(r.request_hash))=o.revision_digest
+                JOIN listing_signing_revision b ON b.signing_id=o.signing_id AND b.event_id=o.return_id
+                    AND b.revision_after=o.return_revision AND LOWER(RAWTOHEX(b.request_hash))=o.return_digest
+                JOIN listing_signing_registration pending ON pending.signing_id=o.signing_id AND pending.initial_hold_id=o.hold_id
+                    AND o.prior_revision=1 AND LOWER(RAWTOHEX(pending.request_hash))=o.prior_digest
+                WHERE o.return_id=? AND o.event_id=?
+                """, returned.path("eventId").asText(), corrected.path("eventId").asText());
+        assertEquals(1881L, initial.get("attributed_store_business_id"));
+        assertEquals(1882L, initial.get("current_store_business_id"));
+        var returnedAgain = accepted(signing.perform(returnRequest(original, "day-review-return-2", 3, "second correction", "776", RETURN))
+                .andExpect(status().isOk()).andReturn());
+        cmd.put("expectedRegistrationRevision", 4);
+        cmd.set("declaration", json.readTree(declaration("second-day-resubmit", "321.00")));
+        var again = accepted(signing.perform(signedAs(json.writeValueAsBytes(cmd), OPS, ids, path, false, "123", HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM listing_signing_single_resubmission_day_store_origin o
+                JOIN listing_signing_revision p ON p.signing_id=o.signing_id AND p.revision_after=o.prior_revision
+                    AND p.event_id=? AND LOWER(RAWTOHEX(p.request_hash))=o.prior_digest
+                WHERE o.event_id=? AND o.return_id=? AND o.return_revision=4 AND o.prior_revision=3
+                """, Integer.class, corrected.path("eventId").asText(), again.path("eventId").asText(), returnedAgain.path("eventId").asText()));
+        assertEquals(3, attempts.get(), "旧重放、改体和无退回均不签发");
+        assertEquals(4, count("revision"));
+        assertEquals(1, count("registration"));
+        assertEquals(1, count("primary_hold"));
+        assertEquals(0, count("approval"));
+        assertEquals(0, completionCount());
+    }
+
+    @Test
     void returnedSigningKeepsSlotThenCorrectedVersionRetainsOriginalAndCanBeReplayed() throws Exception {
         var original = submit("correction", 9);
         var returned = accepted(signing.perform(returnRequest(original, "send-back", 1, "please correct", "776", RETURN))
