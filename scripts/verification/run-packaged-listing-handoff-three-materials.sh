@@ -180,12 +180,19 @@ SQL
                 [[ -f "$BK_HANDOFF_REAL_CASE_BRIDGE/draft-receipt-complete" ]]
                 receipt_sql='SELECT CONCAT_WS("|",receipt_ref,receiver_id,item_kind,item_ref,item_version) FROM marketing_handoff_listing_supplement_receipt'
                 receipt="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
-                [[ "$receipt" =~ ^[a-f0-9-]{36}\|6\|LISTING_UNSUBMITTED_SIGNING_DRAFT\|[a-f0-9]{64}\|[a-f0-9]{64}$ ]]
+                kind=LISTING_UNSUBMITTED_SIGNING_DRAFT
+                if [[ "${BK_HANDOFF_LISTING_RETURNED_SIGN_ITEMS:-0}" == 1 ]]; then kind=LISTING_RETURNED_SIGNING; fi
+                [[ "$receipt" =~ ^[a-f0-9-]{36}\|6\|$kind\|[a-f0-9]{64}\|[a-f0-9]{64}$ ]]
                 restart_sale_mysql
                 [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$receipt" ]]
                 [[ "$(sale_mysql_root bk_listing -e "$local_sql")" == "$expected_draft" ]]
                 [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == "$approvals" ]]
-                echo 'HANDOFF_LISTING_UNSUBMITTED_DRAFT_SINGLE_2450_RECEIPT_COLD_OK'
+                [[ "$(sale_mysql_root bk_listing -e "$returned_sql")" == "$expected_return" ]]
+                if [[ "$kind" == LISTING_RETURNED_SIGNING ]]; then
+                    echo 'HANDOFF_LISTING_RETURNED_SIGNING_SINGLE_TYPED_RECEIPT_COLD_OK'
+                else
+                    echo 'HANDOFF_LISTING_UNSUBMITTED_DRAFT_SINGLE_2450_RECEIPT_COLD_OK'
+                fi
             else
                 [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == 0 ]]
             fi

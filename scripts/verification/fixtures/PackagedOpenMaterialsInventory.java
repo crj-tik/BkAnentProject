@@ -203,7 +203,9 @@ public final class PackagedOpenMaterialsInventory {
                         var fresh=json.readValue(waitCase(path.resolve("draft-receipt-request-"+i+".json"),4).toFile(),
                                 com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
                         require(!fresh.nonce().equals(drafts.nonce()),"签收必须重拿新的冻结店原生来源");
-                        var during=source.proveDepartedSigningDraftItems(department,"fixture-marketing-case",authority,permit,
+                        var during=returned?source.proveDepartedReturnedSigningItems(department,"fixture-marketing-case",authority,permit,
+                                fresh,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)
+                                :source.proveDepartedSigningDraftItems(department,"fixture-marketing-case",authority,permit,
                                 fresh,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
                         require(during.items().equals(item.items()),"办理状态/草稿精确版本不得漂移");
                         writeCase(path.resolve("draft-receipt-proof-"+i+".json"),json.writeValueAsString(during));

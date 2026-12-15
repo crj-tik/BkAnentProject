@@ -28,12 +28,15 @@ final class MarketingHandoffSupplementalReceipt {
     static final String LISTING_PENDING_PATH="/internal/marketing/handoff/listing-pending-signing-supplement-receipt/v1";
     static final String LISTING_PENDING_KIND="LISTING_PENDING_SIGNING";
     static final String LISTING_DRAFT_PATH="/internal/marketing/handoff/listing-unsubmitted-draft-supplement-receipt/v1";
+    static final String LISTING_RETURNED_PATH="/internal/marketing/handoff/listing-returned-signing-supplement-receipt/v1";
     private enum Lane {
         CUSTOMER(PATH,"CUSTOMER_OPEN_INQUIRY","customer-supplement-receipt-v1","marketing_handoff_customer_supplement_receipt"),
         LISTING_PENDING(LISTING_PENDING_PATH,LISTING_PENDING_KIND,"listing-pending-signing-supplement-receipt-v1",
                 "marketing_handoff_listing_supplement_receipt"),
         LISTING_DRAFT(LISTING_DRAFT_PATH,com.bkanent.common.authz.ListingDraftItemsEvidence.KIND,
-                "listing-unsubmitted-draft-supplement-receipt-v1","marketing_handoff_listing_supplement_receipt");
+                "listing-unsubmitted-draft-supplement-receipt-v1","marketing_handoff_listing_supplement_receipt"),
+        LISTING_RETURNED(LISTING_RETURNED_PATH,com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND,
+                "listing-returned-signing-supplement-receipt-v1","marketing_handoff_listing_supplement_receipt");
 
         final String path,kind,domain,table;
         Lane(String path,String kind,String domain,String table) {
@@ -65,6 +68,10 @@ final class MarketingHandoffSupplementalReceipt {
 
     Receipt acceptListingDraft(Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
         return accept(Lane.LISTING_DRAFT,intent,binding,credentialDigest,reviewer);
+    }
+
+    Receipt acceptListingReturned(Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
+        return accept(Lane.LISTING_RETURNED,intent,binding,credentialDigest,reviewer);
     }
 
     private Receipt accept(Lane lane,Intent intent,RequestBinding binding,String credentialDigest,Reviewer reviewer) {
@@ -184,6 +191,7 @@ final class MarketingHandoffSupplementalReceipt {
         byte[] body() { return body(Lane.CUSTOMER); }
         byte[] listingPendingBody() { return body(Lane.LISTING_PENDING); }
         byte[] listingDraftBody() { return body(Lane.LISTING_DRAFT); }
+        byte[] listingReturnedBody() { return body(Lane.LISTING_RETURNED); }
         private byte[] body(Lane lane) {
             return String.join("\n",lane.domain,supplementVersion,itemRef,itemVersion,requestKey)
                     .getBytes(StandardCharsets.US_ASCII);

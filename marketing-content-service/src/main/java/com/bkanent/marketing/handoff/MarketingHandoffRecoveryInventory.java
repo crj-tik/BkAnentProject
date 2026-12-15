@@ -358,15 +358,33 @@ final class MarketingHandoffRecoveryInventory {
             HandoffFinalizeCaseEvidence.ListingFiveProof five,com.bkanent.common.authz.ListingDraftItemsEvidence.Request selected,
             com.bkanent.common.authz.ListingDraftItemsEvidence.Proof original,String opaqueRef,
             String authId,PublicKey auth,String listingId,PublicKey listing,DraftItemsReader source,SupplementalGrantCheck live,UUID attempt) {
+        return authorizeListingCaseSupplement(outgoing,ref,department,permit,five,selected,original,opaqueRef,authId,auth,
+                listingId,listing,source,live,attempt,false);
+    }
+
+    SupplementalReceiptAuthority authorizeListingReturnedSupplement(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,com.bkanent.common.authz.ListingDraftItemsEvidence.Request selected,
+            com.bkanent.common.authz.ListingDraftItemsEvidence.Proof original,String opaqueRef,
+            String authId,PublicKey auth,String listingId,PublicKey listing,DraftItemsReader source,SupplementalGrantCheck live,UUID attempt) {
+        return authorizeListingCaseSupplement(outgoing,ref,department,permit,five,selected,original,opaqueRef,authId,auth,
+                listingId,listing,source,live,attempt,true);
+    }
+
+    private SupplementalReceiptAuthority authorizeListingCaseSupplement(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,com.bkanent.common.authz.ListingDraftItemsEvidence.Request selected,
+            com.bkanent.common.authz.ListingDraftItemsEvidence.Proof original,String opaqueRef,
+            String authId,PublicKey auth,String listingId,PublicKey listing,DraftItemsReader source,SupplementalGrantCheck live,UUID attempt,boolean returned) {
         AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
         if (attempt==null || source==null || live==null || auth==null || listing==null || auth.equals(listing)
                 || auth.equals(marketingKey) || listing.equals(marketingKey)) throw unavailable();
         requireDepartmentCaseCurrent(outgoing,ref,department);
-        var prior=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(department,permit,five,selected,original,
-                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        var prior=verifyListingReceiptItems(department,permit,five,selected,original,authId,auth,listingId,listing,returned);
         var originalItem=prior.items().stream().filter(item->item.opaqueRef().equals(opaqueRef)).findFirst()
                 .orElseThrow(MarketingHandoffRecoveryInventory::conflict);
-        var fresh=com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
+        var fresh=returned ? com.bkanent.common.authz.ListingDraftItemsEvidence.returnedRequest(permit,five.sameSnapshotDigest(),marketingKeyId,issuer)
+                : com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
         final com.bkanent.common.authz.ListingDraftItemsEvidence.Proof signature;
         final HandoffFinalizeCaseEvidence.LiveCheck check;
         try {
@@ -375,17 +393,33 @@ final class MarketingHandoffRecoveryInventory {
             check=live.confirm(attempt,mark);
         } catch (AuthzException denied) { throw denied; }
         catch (RuntimeException failed) { throw unavailable(); }
-        var current=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(department,permit,five,fresh,signature,
-                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
-        // 是否仍未提交和确切 2330 版本由本次 Listing 双活读取核实；不能以旧项或另一个案卷换作收讫。
+        var current=verifyListingReceiptItems(department,permit,five,fresh,signature,authId,auth,listingId,listing,returned);
+        // 本次原生双活结果必须仍含确切原状态与材料版；不能用旧退回/草稿换作收讫。
         if (!current.items().contains(originalItem)) throw conflict();
         AuthzRequestScope.requireOperation(com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
         requireDepartmentCaseCurrent(outgoing,ref,department);
         HandoffFinalizeCaseEvidence.verifyListingFiveLiveAuth(permit,attempt,check,clock.instant(),authId,auth);
-        var item=new SupplementalItem(com.bkanent.common.authz.ListingDraftItemsEvidence.KIND,
-                originalItem.opaqueRef(),originalItem.versionDigest());
-        return new SupplementalReceiptAuthority(department.scope(),listingDraftSupplementVersion(department.scope(),item),
-                item,attempt,permit.expiresAt());
+        var item=new SupplementalItem(returned ? com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND
+                : com.bkanent.common.authz.ListingDraftItemsEvidence.KIND,originalItem.opaqueRef(),originalItem.versionDigest());
+        var version=returned ? listingReturnedSupplementVersion(department.scope(),item) : listingDraftSupplementVersion(department.scope(),item);
+        return new SupplementalReceiptAuthority(department.scope(),version,item,attempt,permit.expiresAt());
+    }
+
+    private com.bkanent.common.authz.ListingDraftItemsEvidence.Proof verifyListingReceiptItems(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,com.bkanent.common.authz.ListingDraftItemsEvidence.Request request,
+            com.bkanent.common.authz.ListingDraftItemsEvidence.Proof proof,String authId,PublicKey auth,String listingId,PublicKey listing,
+            boolean returned) {
+        return returned ? com.bkanent.common.authz.ListingDraftItemsEvidence.verifyReturnedProof(department,permit,five,request,proof,
+                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant())
+                : com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(department,permit,five,request,proof,
+                        authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+    }
+
+    static String listingReturnedSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,SupplementalItem item) {
+        return AuthzCanonicalHash.bodyHash(("HANDOFF_LISTING_RETURNED_SIGNING_SUPPLEMENT_V1\n"+scope.assignment()+"\n"
+                +scope.assignmentVersion()+"\n"+scope.dutyVersion()+"\n"+scope.archiveVersion()+"\n"+scope.cutDigest()
+                +"\n"+item.opaqueRef()+"\n"+item.versionDigest()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
     }
 
     static String listingDraftSupplementVersion(HandoffFinalizeCaseEvidence.Case scope,SupplementalItem item) {
