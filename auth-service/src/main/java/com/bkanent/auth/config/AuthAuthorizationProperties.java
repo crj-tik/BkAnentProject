@@ -14,6 +14,9 @@ public class AuthAuthorizationProperties {
     private boolean enabled;
     private boolean libraryOrgIdentitiesEnabled;
     private boolean listingRegistrationDayStoreEnabled;
+    private boolean customerInquiryDayStoreEnabled;
+    public boolean isCustomerInquiryDayStoreEnabled() { return customerInquiryDayStoreEnabled; }
+    public void setCustomerInquiryDayStoreEnabled(boolean enabled) { this.customerInquiryDayStoreEnabled=enabled; }
     private boolean listingSigningDraftDayStoreEnabled;
     private boolean listingSingleSigningSubmissionDayStoreEnabled;
     private boolean listingSingleSigningResubmissionDayStoreEnabled;

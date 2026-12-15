@@ -288,6 +288,30 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     }
 
     @Override
+    public CustomerInquiryDayStoreReceipt checkCustomerInquiryDayStore(
+            CustomerInquiryDayStoreReceipt.Target target, RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) {
+        try {
+            require(properties.isCustomerInquiryDayStoreEnabled(), AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            require(proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var caller = properties.getTrustedCallers().get(proof.keyId());
+            var operation = AuthzRpcOperation.CHECK_CUSTOMER_INQUIRY_DAY_STORE;
+            // 挂牌、正式签约和网关权限不能借用；只接受独立配置的草稿内部调用。
+            require(caller != null && CustomerInquiryDayStoreReceipt.CALLER.equals(caller.getService())
+                    && caller.getAudiences().contains(CustomerInquiryDayStoreReceipt.CALLER)
+                    && caller.getOperations().contains(operation.name()), AuthzErrorCode.PERMISSION_DENIED);
+            PublicKey callerKey = ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey());
+            require(!authorityKeys.containsValue(callerKey), AuthzErrorCode.PERMISSION_DENIED);
+            return new com.bkanent.auth.authorization.CustomerInquiryStoreAdmission(repository, authorityKeys,
+                    Map.of(proof.keyId(), callerKey), Set.of(operation), clock)
+                    .checkAndIssueInquiry(target, original, credentialDigest, ingress, proof, properties.getResponseKeyId(), signingKey);
+        } catch (AuthzException failure) {
+            throw failure;
+        } catch (RuntimeException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
+    @Override
     public ListingSingleSigningSubmissionDayStoreReceipt checkListingSingleSigningSubmissionDayStore(
             ListingSingleSigningSubmissionDayStoreReceipt.Target target, RequestBinding original, String credentialDigest, AuthzResponse ingress, CallerProof proof) {
         try {

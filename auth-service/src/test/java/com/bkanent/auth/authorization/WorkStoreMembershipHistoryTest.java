@@ -310,6 +310,75 @@ class WorkStoreMembershipHistoryTest {
                 nonce(), now, now + 15, AuthzContract.ALGORITHM, "listing", null), listing.getPrivate());
     }
 
+    @Test void signedCustomerInquiryTicketRejectsListingPurposeAndDriftedVersion() throws Exception {
+        Instant actual = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        // 避开时钟正好在测试转店秒内，确保两段均落在真实请求所属北京时间日。
+        var localStart = ListingRegistrationDayStoreReceipt.dayStart(ListingRegistrationDayStoreReceipt.businessDate(actual));
+        Assumptions.assumeTrue(actual.isAfter(localStart.plusSeconds(1)));
+        orgClockForSignedFixture(localStart);
+        jdbc.update("INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES (1,'BROKER',901)");
+        clock.set(actual);
+        var permissions = List.of(CustomerInquiryDayStoreReceipt.OPERATION);
+        for (String permission : permissions) {
+            jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'fixture','fixture',1,5)", permission);
+            jdbc.update("INSERT INTO auth_role_permission VALUES(20,?)", permission);
+        }
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(1,20,1)");
+        var state = repository.snapshot(1, actual).orElseThrow();
+        var identities = state.businessIdentities();
+        var generator = java.security.KeyPairGenerator.getInstance("Ed25519");
+        var gatewayAuthority = generator.generateKeyPair();
+        var listing = generator.generateKeyPair();
+        var receipts = generator.generateKeyPair();
+        long now = actual.getEpochSecond();
+        var operation = AuthzRpcOperation.CHECK_CUSTOMER_INQUIRY_DAY_STORE;
+        var target = new CustomerInquiryDayStoreReceipt.Target(9,11,"5","1".repeat(64));
+        var audience = CustomerInquiryDayStoreReceipt.CALLER;
+        var digest = AuthzCanonicalHash.credentialDigest("isolated-day-command");
+        var body = AuthzCanonicalHash.bodyHash("fixture-day-body".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        var binding = new RequestBinding("gateway", audience, "POST", "/customers/9/inquiries", "/customers/9/inquiries", List.of(),
+                "fixture-day-command", null, null, body, body, nonce(), now, now + 30);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("1", state.permissionRevision(), 5, true,
+                state.permissions(), null, identities, AuthzContract.ALGORITHM, "auth", null), gatewayAuthority.getPrivate());
+        var hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext("1", state.permissionRevision(), state.credentialEpoch(),
+                hash, permissions, audience, binding.requestId(), null, null, body,
+                AuthzCanonicalHash.resolveRequestHashFromDigest(digest, binding), binding.nonce(), now, now + 30, now + 30,
+                identities, AuthzContract.ALGORITHM, "auth", null), gatewayAuthority.getPrivate());
+        var fresh = AuthzSignature.sign(new AuthzFreshness("1", state.permissionRevision(), state.credentialEpoch(),
+                AuthorizationStatus.ACTIVE, hash, now, now+25, binding.nonce(), AuthzContract.ALGORITHM, "auth", null),
+                gatewayAuthority.getPrivate());
+        var ingress = new AuthzResponse(snapshot, context, fresh);
+        var holder = customerInquiryServiceProof(target, ingress, binding, operation, listing);
+        var source = new CustomerInquiryStoreAdmission(repository, java.util.Map.of("auth", gatewayAuthority.getPublic()),
+                java.util.Map.of("listing", listing.getPublic()), java.util.Set.of(operation), clock);
+        var receipt = source.checkAndIssueInquiry(target, binding, digest, ingress, holder, "receipt", receipts.getPrivate());
+        receipt.verify(target, ingress, binding, digest, holder, java.util.Map.of("receipt", receipts.getPublic()), actual);
+        assertEquals(501L, receipt.attributed().business());
+        assertEquals(502L, receipt.current().business());
+        assertEquals(1L, receipt.attributed().mappingVersion());
+        var drifted = new CustomerInquiryDayStoreReceipt.Target(9,11,"6","1".repeat(64));
+        assertThrows(AuthzException.class, () -> receipt.verify(drifted, ingress, binding, digest, holder,
+                java.util.Map.of("receipt", receipts.getPublic()), actual));
+        var oldPurpose = customerInquiryServiceProof(target, ingress, binding, AuthzRpcOperation.CHECK_LISTING_SIGNING_DRAFT_DAY_STORE, listing);
+        assertThrows(AuthzException.class, () -> source.checkAndIssueInquiry(target, binding, digest, ingress, oldPurpose,
+                "receipt", receipts.getPrivate()));
+        var changed = new RequestBinding("gateway", audience, "POST", "/customers/9/inquiries", "/customers/9/inquiries", List.of(),
+                binding.requestId(), null, null, "0".repeat(64), body, binding.nonce(), now, now+30);
+        assertThrows(AuthzException.class, () -> receipt.verify(target, ingress, changed, digest, holder,
+                java.util.Map.of("receipt", receipts.getPublic()), actual));
+        assertEquals(AuthzErrorCode.REPLAY_DETECTED, assertThrows(AuthzException.class,
+                () -> source.checkAndIssueInquiry(target, binding, digest, ingress, holder, "receipt", receipts.getPrivate())).code());
+    }
+
+    private CallerProof customerInquiryServiceProof(CustomerInquiryDayStoreReceipt.Target target, AuthzResponse ingress,
+            RequestBinding binding, AuthzRpcOperation op, java.security.KeyPair listing) {
+        long now = clock.instant().getEpochSecond();
+        return AuthzSignature.sign(new CallerProof(CustomerInquiryDayStoreReceipt.CALLER, "auth-service", op,
+                java.util.UUID.randomUUID().toString(), CustomerInquiryDayStoreReceipt.callerHash(target, ingress, binding),
+                nonce(), now, now + 15, AuthzContract.ALGORITHM, "listing", null), listing.getPrivate());
+    }
+
     @Test void signedSingleSubmissionTicketRejectsDraftPurposeAndDriftedBinding() throws Exception {
         Instant actual = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
         // 避开时钟正好在测试转店秒内，确保两段均落在真实请求所属北京时间日。

@@ -52,6 +52,16 @@ public class CustomerInquiryCommandReceiptStore {
         return rows.stream().findFirst();
     }
 
+    public Optional<Receipt> findForUpdate(long actorUserId,String operation,String requestId) {
+        // 专用原来源接到客户行锁之后读当前回执，不沿用事务较早的快照。
+        return jdbc.query("""
+                SELECT actor_user_id,operation,request_id,request_hash,inquiry_id,status,created_at
+                FROM customer_inquiry_command_receipt WHERE actor_user_id=? AND operation=? AND request_id=? FOR UPDATE
+                """,(rs,n)->new Receipt(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getBytes(4),
+                        rs.getObject(5,Long.class),rs.getString(6),rs.getTimestamp(7).toLocalDateTime()),
+                actorUserId,operation,requestId).stream().findFirst();
+    }
+
     /**
      * 插入回执；并发重复键抛出异常由事务回滚串行化。
      */

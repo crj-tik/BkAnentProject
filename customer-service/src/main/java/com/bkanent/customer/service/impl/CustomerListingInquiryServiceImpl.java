@@ -82,6 +82,13 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         this.comparisonReportVerifyClient = comparisonReportVerifyClient;
     }
 
+    private com.bkanent.customer.service.CustomerInquiryDayStoreProvenance dayStoreOrigin;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setInquiryDayStoreOrigin(com.bkanent.customer.service.CustomerInquiryDayStoreProvenance source) {
+        this.dayStoreOrigin=source;
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public CustomerInquiryResponse createInquiry(Long customerId, CustomerInquiryCreateRequest request) {
@@ -112,6 +119,26 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         if (verified == null || !ListingInquiryVerifyResponse.ACCESSIBLE.equals(verified.result())) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
+        var dayStore=dayStoreOrigin;
+        com.bkanent.common.authz.CustomerInquiryDayStoreReceipt.Target target=null;
+        com.bkanent.customer.service.CustomerInquiryDayStoreProvenance.Prepared dayProof=null;
+        if (dayStore!=null && Long.valueOf(actorId).equals(customer.getOwnerUserId())
+                && Long.valueOf(brokerId).equals(customer.getBrokerId())
+                && AuthzRequestScope.hasOperation(com.bkanent.common.authz.CustomerInquiryDayStoreReceipt.OPERATION)) {
+            // 不是管理员替别人建立的档案，原记录重放已在上面返回，不补任何历史来源。
+            if (!request.listingId().equals(verified.listingId())) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            target=new com.bkanent.common.authz.CustomerInquiryDayStoreReceipt.Target(customerId,request.listingId(),
+                    verified.listingVersion(),java.util.HexFormat.of().formatHex(requestHash));
+            dayProof=dayStore.prepare(target);
+            dayStore.requireOwnerUnderLock(customerId,actorId,brokerId);
+            var concurrent=receiptStore.findForUpdate(actorId,CustomerInquiryCommandReceiptStore.CREATE_OPERATION,request.requestId());
+            if (concurrent.isPresent()) {
+                if (!MessageDigest.isEqual(concurrent.get().requestHash(),requestHash)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                var persisted=inquiryDomainService.getById(concurrent.get().inquiryId());
+                if (persisted==null) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                return toResponse(persisted);
+            }
+        }
         CustomerListingInquiryEntity entity = new CustomerListingInquiryEntity();
         entity.setCustomerId(customerId);
         entity.setListingId(request.listingId());
@@ -126,6 +153,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         inquiryDomainService.save(entity);
         receiptStore.insert(actorId, CustomerInquiryCommandReceiptStore.CREATE_OPERATION,
                 request.requestId(), requestHash, entity.getId(), "COMPLETED");
+        if (dayProof!=null) dayStore.recordInInquiry(dayProof,target,entity.getId(),actorId,brokerId,request.requestId());
         log.info("登记买方房源咨询成功，customerId={}，inquiryId={}，listingId={}",
                 customerId, entity.getId(), request.listingId());
         CustomerInquiryResponse response = toResponse(entity);

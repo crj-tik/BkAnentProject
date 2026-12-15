@@ -24,6 +24,11 @@ final class CustomerSignedHttpFixture {
 
     static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signed(
             KeyPair keys, String method, String url, String body, long actor, long broker, List<String> grants) {
+        return signed(keys,method,url,body,actor,Map.of("BROKER",broker),grants);
+    }
+
+    static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signed(
+            KeyPair keys,String method,String url,String body,long actor,Map<String,Long> identities,List<String> grants) {
         var uri = java.net.URI.create(url);
         String path = uri.getPath();
         String token = "customer-signed-fixture";
@@ -35,7 +40,6 @@ final class CustomerSignedHttpFixture {
         String bodyHash = AuthzCanonicalHash.bodyHash(bytes);
         var binding = new RequestBinding("gateway", SERVICE, method, path, path, AuthzWireCodec.parseQuery(uri.getRawQuery()), UUID.randomUUID().toString(),
                 null, null, bodyHash, bodyHash, nonce, now, now + 60);
-        Map<String, Long> identities = Map.of("BROKER", broker);
         String u = Long.toString(actor);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(u, 1, 1, false,
                 grants, null, identities, AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
