@@ -176,7 +176,7 @@ public class ListingApplicationService {
         long actor = AuthzRequestScope.actorId();
         var requestIdentity = List.of(id, applicationId, request);
         var approval = "APPROVE".equals(request.decision())
-                ? prepareApproval(id, applicationId, request, actor, requestIdentity) : null;
+                ? prepareApprovalOrReplay(id, applicationId, request, actor, requestIdentity) : null;
         if (approval != null && approval.replay() != null) return approval.replay();
         CustomerProfileVerifyClient.ApprovalOwnerEvidence proof = null;
         if (approval != null) {
@@ -251,6 +251,24 @@ public class ListingApplicationService {
                 var prior = reviews.replay(id, applicationId, actor, request.requestId(), receipts.requestHash(requestIdentity));
                 if (prior != null) return prior;
                 throw conflict;
+            });
+        }
+    }
+
+    private ApprovalPreparation prepareApprovalOrReplay(long id, String applicationId, ListingApplicationReviewRequest request,
+                                                        long actor, List<?> requestIdentity) {
+        try {
+            return prepareApproval(id, applicationId, request, actor, requestIdentity);
+        } catch (ListingApplicationConflict failure) {
+            if (!"HISTORY_INSUFFICIENT".equals(failure.getMessage())) throw failure;
+            // 首审与另一笔同请求并发时，旧申请和刚落库的上架历史可能不一致。
+            // 原读事务已结束：重新鉴权，只查确切原回执，不降低历史校验或再审批。
+            return read.execute(tx -> {
+                authorizeReview(id, applicationId, false);
+                byte[] hash = receipts.requestHash(requestIdentity);
+                var prior = reviews.replay(id, applicationId, actor, request.requestId(), hash);
+                if (prior == null) throw failure;
+                return new ApprovalPreparation(prior, null, null, null, hash);
             });
         }
     }

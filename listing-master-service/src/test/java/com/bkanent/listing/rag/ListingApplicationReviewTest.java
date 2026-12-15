@@ -24,6 +24,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -42,6 +44,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -522,6 +525,76 @@ class ListingApplicationReviewTest extends ListingApplicationH2Fixture {
             assertEquals(1, value("SELECT COUNT(*) FROM listing_status_record"));
             assertEquals(1, value("SELECT COUNT(*) FROM listing_rag_outbox"));
         } finally { start.countDown(); pool.shutdownNow(); }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"IDENTICAL", "OTHER_KEY", "ALTERED", "REVOKED"})
+    void rechecksOnlyTheExactAuthorizedReceiptAfterAConcurrentHistoryPhantom(String kind) throws Exception {
+        firstDraft();
+        String id = application("history-race-" + kind, 5, null).get("applicationId").textValue();
+        reviewScopes.setGrants(List.of(new ScopeGrant(REVIEWER, 11, 123L, null, true)));
+        var readBeforeHistory = new CountDownLatch(1);
+        var committed = new CountDownLatch(1);
+        var loserThread = new AtomicReference<Thread>();
+        var instrumented = spy(jdbc);
+        // 只控制读旧待审后、查询历史前的时间点；SQL 仍由原 H2/同事务执行。
+        doAnswer(call -> {
+            boolean losingRead = Thread.currentThread() == loserThread.get();
+            if (losingRead) {
+                readBeforeHistory.countDown();
+                await(committed);
+            }
+            var result = call.callRealMethod();
+            // 旧查询已完成原权限核验，专门让随后回读原回执的新事务看到撤权。
+            if (losingRead && "REVOKED".equals(kind)) reviewScopes.setGrants(List.of());
+            return result;
+        }).when(instrumented).query(contains("AS last_sale_id"), org.mockito.ArgumentMatchers.<RowMapper<Object>>any(), eq(11L));
+        ReflectionTestUtils.setField(service, "jdbc", instrumented);
+
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var loser = executor.submit(() -> {
+                loserThread.set(Thread.currentThread());
+                return reviewAs(REVIEWER, false, List.of(REVIEW), id, "OTHER_KEY".equals(kind) ? "other" : "winner", 5,
+                        "APPROVE", "ALTERED".equals(kind) ? "不同理由" : null);
+            });
+            await(readBeforeHistory);
+            var winner = reviewAs(REVIEWER, false, List.of(REVIEW), id, "winner", 5, "APPROVE", null).accepted();
+            committed.countDown();
+            var reply = loser.get(8, TimeUnit.SECONDS);
+            switch (kind) {
+                case "IDENTICAL" -> assertEquals(winner, reply.accepted());
+                case "OTHER_KEY" -> reply.rejected(409, "HISTORY_INSUFFICIENT");
+                case "ALTERED" -> reply.rejected(409, "REQUEST_ID_CONFLICT");
+                case "REVOKED" -> reply.rejected(403, "PERMISSION_DENIED");
+                default -> throw new AssertionError(kind);
+            }
+            assertEquals(1, value("SELECT COUNT(*) FROM listing_application_review"));
+            assertEquals(1, value("SELECT COUNT(*) FROM listing_status_record"));
+            assertEquals(1, value("SELECT COUNT(*) FROM listing_rag_outbox"));
+            verify(customer, times(1)).verifyForListingApprovalOwner(anyLong(), anyLong(), anyString(), anyLong(),
+                    anyString(), anyLong(), anyLong());
+        } finally {
+            committed.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test void realMissingHistoryWithoutAnOriginalReceiptKeepsTheConflict() throws Exception {
+        firstDraft();
+        String id = application("history-not-recoverable", 5, null).get("applicationId").textValue();
+        // 真实缺下架档案：有历史上架但没有下架快照和原审批回执。
+        jdbc.update("""
+                INSERT INTO listing_status_record
+                  (listing_id,from_status,to_status,action,operator_user_id,request_id)
+                VALUES (11,'PENDING_REVIEW','ON_SALE','LISTING_APPROVED',456,'historic-listing-without-snapshot')
+                """);
+        review(id, "new-review-with-insufficient-history", 5, "APPROVE", null)
+                .rejected(409, "HISTORY_INSUFFICIENT");
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_application_review"));
+        assertEquals(0, value("SELECT COUNT(*) FROM listing_rag_outbox"));
+        verify(customer, never()).verifyForListingApprovalOwner(anyLong(), anyLong(), anyString(), anyLong(),
+                anyString(), anyLong(), anyLong());
     }
 
     @Test void outboxFailureRollsBackApplicationDecisionListingAndHistoryThenRetrySucceeds() throws Exception {
