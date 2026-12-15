@@ -348,8 +348,14 @@ class DepartmentPublicationWorkflowTest {
         assertThat(waitingLogin.at("/payload/humanAction").asText()).isEqualTo("marketing.restore-channel-login");
         jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=?,image_hash=? WHERE image_uuid=?",
                 2, "b".repeat(64), IMAGE);
-        var result = send(decision("check-1", waitingLogin, "CHECK_LOGIN"));
+        var restore = decision("check-1", waitingLogin, "CHECK_LOGIN");
+        Integer priorReceipts = jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow_receipt", Integer.class);
+        var result = send(restore);
         assertThat(result.at("/payload/code").asText()).isEqualTo("PLAN_VERSION_CONFLICT");
+        // 丢弃首个拒绝响应后，原键仅读拒绝回执，不重新检查登录、不发新的确认。
+        assertThat(send(restore)).isEqualTo(result);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow_receipt", Integer.class))
+                .isEqualTo(priorReceipts + 1);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
         verify(channelPort, times(1)).login(channel);
         verify(channelPort, times(1)).loginReference(eq(channel), eq(42L), anyLong());
