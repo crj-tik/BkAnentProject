@@ -119,6 +119,16 @@ class MarketingDraftJdbcStore {
                 contentId, owner, revision, owner).stream().findFirst().orElse(null);
     }
 
+    boolean isOrdinaryPendingImageReview(Draft draft, long owner, Instant now) {
+        if (draft.activeReviewTask() == null || draft.reviewExpiresAt() == null
+                || !draft.reviewExpiresAt().isAfter(now)) return false;
+        // 调用方已锁稿头；这里只读待审任务，不改原先任务→稿头的决定锁序。
+        return Boolean.TRUE.equals(jdbc.query("""
+                SELECT 1 FROM marketing_workflow_draft_task
+                WHERE task_id=? AND owner_user_id=? AND action_name='marketing.draft.submit-with-images' AND stage='REVIEW'
+                """, rs -> { return rs.next(); }, draft.activeReviewTask(), owner));
+    }
+
     record LicensedReview(String taskId, JsonNode initial, JsonNode state) { }
 
     Long approvedSelectionSource(DraftImageCandidateLedger.DraftRef ref, long owner) {

@@ -260,6 +260,11 @@ public class MarketingDraftWorkflowService {
             result = new SelectionUpdate(SelectionUpdateState.UNAVAILABLE, List.of());
         }
         AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.WRITE);
+        // 只在普通待审且整组候选确切可读时给前端操作提示。已进入决定复查或专项用权稿不推断。
+        if (result.state() == SelectionUpdateState.UPDATE_AVAILABLE
+                && store.isOrdinaryPendingImageReview(draft, owner, clock.instant())) {
+            return new SelectionUpdate(result.state(), result.currentAssets(), true);
+        }
         return result;
     }
 
@@ -893,7 +898,13 @@ public class MarketingDraftWorkflowService {
     private static AuthzException refreshConflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
     public enum SelectionUpdateState { NO_SELECTION, CURRENT, UPDATE_AVAILABLE, UNAVAILABLE }
-    public record SelectionUpdate(SelectionUpdateState state, List<ImageRef> currentAssets) { }
+    public record SelectionUpdate(SelectionUpdateState state, List<ImageRef> currentAssets,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            Boolean canReplacePendingReview) {
+        public SelectionUpdate(SelectionUpdateState state, List<ImageRef> currentAssets) {
+            this(state, currentAssets, null);
+        }
+    }
 
     public record RefreshResult(DraftRef draft, List<ImageRef> selectedAssets) { }
     record Actor(long owner, String run, String session, Long company, Long department) {

@@ -4649,3 +4649,11 @@
 **根因**：正式和临客各有唯一的原事实；临客合档只是引用，不能再聚合一份。正式明确时序枚举和临客持久资格位才可计，旧分类缺证单列，不从登记、确认反馈或旧 KPI 补。查询不返回个人资料或待办，不审核补录、不封存、不提供其他人或旧月的统计。
 
 **位置**：`CustomerOwnViewingMonthController`、`CustomerOwnViewingMonthService`；关联 LR-451、KI-403、OpenSpec 6.8。隔离四服务、MySQL 冷验在月界 runner 加 `BK_OWN_VIEWING_MONTH_PROBE=1`（北京时间月首第二天起运行；旧版迁移模式不叠加）。
+
+## LR-533 普通待审图文升版时只提示本人另存，不复用旧决定
+
+**结论**：原 `selection-update` 确切稿版读取仍无业务写入。只有整组选图现可读且确有新版、同本人普通图文审核正等待人的决定且未过期时，返回 `canReplacePendingReview:true`；旧端缺字段及其他情况均不授权待审页操作。
+
+**根因**：显示候选新版不意味着重开审核、继承旧批准或拥有图片营销用权。专项用权稿、已进入决定后的来源复查、过期或失权均不能用该提示。稿头已锁定，读取任务不反转原任务→稿头的锁序。显式另存仍通过现确切替换接口重查稿版和图片，不改旧历史、不送审、不发布。
+
+**位置**：`MarketingDraftWorkflowService.selectionUpdate`、`MarketingDraftJdbcStore.isOrdinaryPendingImageReview`；关联 OpenSpec 3.9、LR-227/357/454。

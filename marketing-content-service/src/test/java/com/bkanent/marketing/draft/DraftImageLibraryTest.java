@@ -1617,7 +1617,7 @@ class DraftImageLibraryTest {
     void signedReviewStatusDistinguishesAnUpgradeFromRevokedVisibilityWithoutWriting() throws Exception {
         jdbc.execute("""
                 CREATE TABLE marketing_workflow_draft_task (task_id VARCHAR(128) PRIMARY KEY, owner_user_id BIGINT,
-                    action_name VARCHAR(128), initial_request_json CLOB, state_json CLOB)
+                    action_name VARCHAR(128), initial_request_json CLOB, state_json CLOB, stage VARCHAR(24) NOT NULL DEFAULT 'REVIEW')
                 """);
         var draftStore = new MarketingDraftJdbcStore(jdbc, json);
         String id = "mwd-" + UUID.randomUUID();
@@ -1628,7 +1628,7 @@ class DraftImageLibraryTest {
         draftStore.newDraft(id, MEMBER);
         draftStore.revision(id, 1, draftHash, draft, json.createObjectNode(), Instant.now());
         String task = UUID.randomUUID().toString();
-        jdbc.update("INSERT INTO marketing_workflow_draft_task VALUES (?,?,'marketing.draft.submit-with-images','{}','{}')", task, MEMBER);
+        jdbc.update("INSERT INTO marketing_workflow_draft_task(task_id,owner_user_id,action_name,initial_request_json,state_json) VALUES (?,?,'marketing.draft.submit-with-images','{}','{}')", task, MEMBER);
         draftStore.activeReview(id, task, Instant.now().plusSeconds(600));
         when(generatedSource.matchesManifest(id, 1, draft)).thenReturn(true);
         when(generatedSource.read(id, 1, first)).thenReturn(generatedPng);
@@ -1654,12 +1654,28 @@ class DraftImageLibraryTest {
         save(imagePath, first, edited, OWNER).andExpect(status().isOk());
         call("GET", state, MEMBER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
                 .andExpect(jsonPath("$.data").value("CURRENT"));
-        publish(imagePath, second, OWNER).andExpect(status().isOk());
         var pendingRef = new DraftImageCandidateLedger.DraftRef(id, 1, draftHash);
+        selectionUpdate(MEMBER, STORE, pendingRef, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("CURRENT"))
+                .andExpect(jsonPath("$.data.canReplacePendingReview").doesNotExist());
+        publish(imagePath, second, OWNER).andExpect(status().isOk());
         selectionUpdate(MEMBER, STORE, pendingRef, reviewPermission).andExpect(status().isForbidden());
         selectionUpdate(MEMBER, STORE, pendingRef, List.of(WRITE)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.state").value("UPDATE_AVAILABLE"))
-                .andExpect(jsonPath("$.data.currentAssets[0].version").value(2));
+                .andExpect(jsonPath("$.data.currentAssets[0].version").value(2))
+                .andExpect(jsonPath("$.data.canReplacePendingReview").value(true));
+        jdbc.update("UPDATE marketing_workflow_draft_task SET stage='REVIEW_SOURCE' WHERE task_id=?", task);
+        selectionUpdate(MEMBER, STORE, pendingRef, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.canReplacePendingReview").doesNotExist());
+        jdbc.update("UPDATE marketing_workflow_draft_task SET stage='REVIEW',action_name='marketing.draft.submit-with-licensed-images' WHERE task_id=?", task);
+        selectionUpdate(MEMBER, STORE, pendingRef, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.canReplacePendingReview").doesNotExist());
+        jdbc.update("UPDATE marketing_workflow_draft_task SET action_name='marketing.draft.submit-with-images' WHERE task_id=?", task);
+        draftStore.activeReview(id, task, Instant.now().minusSeconds(1));
+        selectionUpdate(MEMBER, STORE, pendingRef, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("UPDATE_AVAILABLE"))
+                .andExpect(jsonPath("$.data.canReplacePendingReview").doesNotExist());
+        draftStore.activeReview(id, task, Instant.now().plusSeconds(600));
         for (int read = 0; read < 2; read++) {
             call("GET", state, MEMBER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("UPDATE_AVAILABLE"));
@@ -1667,6 +1683,9 @@ class DraftImageLibraryTest {
         call("GET", png, MEMBER, STORE, reviewPermission, MediaType.IMAGE_PNG, EMPTY).andExpect(status().isNotFound());
 
         scope(imagePath, "OWNER", OWNER, STORE).andExpect(status().isOk());
+        selectionUpdate(MEMBER, STORE, pendingRef, List.of(WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("UNAVAILABLE"))
+                .andExpect(jsonPath("$.data.canReplacePendingReview").doesNotExist());
         call("GET", state, MEMBER, STORE, reviewPermission, MediaType.APPLICATION_JSON, EMPTY)
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("UNAVAILABLE"));
         assertThat(count("marketing_workflow_draft_revision")).isOne();
@@ -1682,7 +1701,7 @@ class DraftImageLibraryTest {
     void signedRefreshFollowsOnePublicationForOwnerAndSharedDraftWithoutLeakingRevokedSelections() throws Exception {
         jdbc.execute("""
                 CREATE TABLE marketing_workflow_draft_task (task_id VARCHAR(128) PRIMARY KEY, owner_user_id BIGINT,
-                    action_name VARCHAR(128), initial_request_json CLOB, state_json CLOB)
+                    action_name VARCHAR(128), initial_request_json CLOB, state_json CLOB, stage VARCHAR(24) NOT NULL DEFAULT 'REVIEW')
                 """);
         var draftStore = new MarketingDraftJdbcStore(jdbc, json);
         String hash = "a".repeat(64);
@@ -1704,7 +1723,7 @@ class DraftImageLibraryTest {
             String task = "task-" + draft.contentId();
             draftStore.revision(draft.contentId(), 1, hash, frozen, listing, Instant.now());
             select(owner, STORE, draft.contentId(), hash, first).andExpect(status().isOk());
-            jdbc.update("INSERT INTO marketing_workflow_draft_task VALUES (?,?,'marketing.draft.submit-with-images','{}','{}')",
+            jdbc.update("INSERT INTO marketing_workflow_draft_task(task_id,owner_user_id,action_name,initial_request_json,state_json) VALUES (?,?,'marketing.draft.submit-with-images','{}','{}')",
                     task, owner);
             draftStore.activeReview(draft.contentId(), task, Instant.now().plusSeconds(600));
             when(generatedSource.matchesManifest(draft.contentId(), 1, frozen)).thenReturn(true);
