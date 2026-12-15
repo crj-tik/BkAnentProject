@@ -28,6 +28,7 @@ CREATE USER 'bk_publication_marketing_probe'@'127.0.0.1' IDENTIFIED BY '$passwor
 GRANT SELECT,INSERT,UPDATE ON bk_agent.agent_supervised_publication_workflow TO 'bk_publication_agent_probe'@'127.0.0.1';
 GRANT SELECT,INSERT,UPDATE ON bk_agent.agent_supervised_publication_command TO 'bk_publication_agent_probe'@'127.0.0.1';
 GRANT SELECT,INSERT ON bk_agent.agent_supervised_publication_click_origin TO 'bk_publication_agent_probe'@'127.0.0.1';
+GRANT SELECT,INSERT ON bk_agent.agent_supervised_publication_login_origin TO 'bk_publication_agent_probe'@'127.0.0.1';
 GRANT SELECT,INSERT,UPDATE ON bk_marketing.* TO 'bk_publication_marketing_probe'@'127.0.0.1';
 GRANT DELETE ON bk_marketing.a2a_request_nonce TO 'bk_publication_marketing_probe'@'127.0.0.1';
 GRANT DELETE ON bk_marketing.a2a_task_execution_reservation TO 'bk_publication_marketing_probe'@'127.0.0.1';
@@ -42,7 +43,7 @@ mvn="${MAVEN_BIN:-mvn}"
 "$mvn" -B -ntp "$@" -pl marketing-content-service -am -Dsurefire.failIfNoSpecifiedTests=false \
     -Dtest=LocalDraftProviderClasspathTest "-DlocalDraftRehearsalId=$id" test >"$logs/marketing-compile.log" 2>&1
 BK_PREPARE_ORIGIN_MYSQL_PORT="$mysql_port" BK_PREPARE_ORIGIN_MYSQL_SECRET="$password" BK_PREPARE_ORIGIN_FIXTURE="$marker" \
-    BK_TEST_MANUAL_PUBLISH_ORIGIN=1 BK_TEST_MARKETING_PUBLISH_UNKNOWN=1 BK_CLICK_ENUM_PROOF_FILE="$w/click-proof.json" "$mvn" -B -ntp "$@" -pl agent-service -am -Dsurefire.failIfNoSpecifiedTests=false \
+    BK_TEST_MANUAL_PUBLISH_ORIGIN=1 BK_TEST_MARKETING_PUBLISH_UNKNOWN=1 BK_EXTERNAL_LIVE_RECEIPT=1 BK_CLICK_ENUM_PROOF_FILE="$w/click-proof.json" "$mvn" -B -ntp "$@" -pl agent-service -am -Dsurefire.failIfNoSpecifiedTests=false \
     -Dtest=SupervisedPublicationLocalRehearsalTest#signedNativePrepareMatchesAgentAndMarketingReceipts \
     "-DlocalPublicationRehearsalId=$id" -DlocalNativePrepareOrigin=true test >"$logs/dual-test.log" 2>&1
 check_sql="SELECT o.company_id,o.department_id,o.actor_user_id,o.command_hash,o.content_revision,o.content_hash,
@@ -117,5 +118,6 @@ restart_sale_mysql
 BK_PREPARE_ORIGIN_MYSQL_PORT="$mysql_port" BK_PREPARE_ORIGIN_MYSQL_SECRET="$password" BK_PREPARE_ORIGIN_FIXTURE="$marker" \
     BK_CLICK_ENUM_PROOF_FILE="$w/click-proof.json" "$mvn" -B -ntp "$@" -pl marketing-content-service -am \
     -Dsurefire.failIfNoSpecifiedTests=false -Dtest=MarketingClickInventoryNativeTest test >"$logs/cold-click-enum.log" 2>&1
+grep -Fx HANDOFF_EXTERNAL_UNKNOWN_REAL_ONE_ORIGINAL_ACK_COLD_OK "$logs/cold-click-enum.log"
 echo HANDOFF_PUBLISH_CLICK_ANONYMOUS_TWO_CLASSES_COLD_OK
 

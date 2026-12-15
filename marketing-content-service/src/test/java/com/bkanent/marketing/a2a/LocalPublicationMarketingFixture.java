@@ -92,6 +92,7 @@ public class LocalPublicationMarketingFixture {
                         """, "{\"payload\":{\"publicationTarget\":{\"accountId\":\"7\",\"bindingVersion\":2}}}");
             }
             com.bkanent.marketing.handoff.NativePrepareLiveReceiptFixture.start(jdbc,work.getParent());
+            com.bkanent.marketing.handoff.NativePrepareLiveReceiptFixture.startExternal(jdbc,work.getParent());
             return new ControlledChannel(jdbc, approved, work);
         }
         Path migrations = root.resolve("sql/migrations");

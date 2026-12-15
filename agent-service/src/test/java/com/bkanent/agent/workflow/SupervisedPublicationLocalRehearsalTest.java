@@ -119,6 +119,7 @@ class SupervisedPublicationLocalRehearsalTest {
                 if ("1".equals(System.getenv("BK_TEST_MARKETING_PUBLISH_UNKNOWN")))
                     Files.createFile(processes.directory.resolve("native-click-unknown"));
             }
+            if ("1".equals(System.getenv("BK_EXTERNAL_LIVE_RECEIPT"))) Files.createFile(processes.directory.resolve("prepare-external-live-enabled"));
             String clickProofPath=System.getenv("BK_CLICK_ENUM_PROOF_FILE");
             if (clickProofPath!=null) Files.writeString(processes.directory.resolve("native-click-enum-proof-path"),clickProofPath);
             if ("1".equals(System.getenv("BK_PREPARE_LIVE_RECEIPT"))) Files.createFile(processes.directory.resolve("prepare-live-enabled"));
@@ -329,7 +330,9 @@ class SupervisedPublicationLocalRehearsalTest {
             var wire=mapper.createObjectNode().put("key",ServiceIdentityCrypto.encodePublicKey(agent.getPublic()));
             wire.set("request",mapper.valueToTree(signed));
             wire.set("reply",mapper.valueToTree(reply));
-            Files.writeString(Path.of(Files.readString(work.resolve("native-click-enum-proof-path"))),wire.toString());
+            var target=Path.of(Files.readString(work.resolve("native-click-enum-proof-path")));
+            Files.writeString(target,wire.toString());
+            if (Files.isRegularFile(work.resolve("prepare-external-live-enabled"))) exercisePrepareLiveCase(work,jdbc,mapper,agent,target,true);
         }
 
         private static void verifyNativePrepareEnumeration(Path work,JdbcTemplate jdbc,ObjectMapper mapper) throws Exception {
@@ -398,18 +401,18 @@ class SupervisedPublicationLocalRehearsalTest {
             wire.set("receiptProof",mapper.valueToTree(exact));
             wire.put("marketingKey",ServiceIdentityCrypto.encodePublicKey(marketing.getPublic()));
             Files.writeString(target,wire.toString());
-            if (Files.isRegularFile(work.resolve("prepare-live-enabled"))) exercisePrepareLiveCase(work,jdbc,mapper,agent,target);
+            if (Files.isRegularFile(work.resolve("prepare-live-enabled"))) exercisePrepareLiveCase(work,jdbc,mapper,agent,target,false);
         }
 
         private static void exercisePrepareLiveCase(Path work,JdbcTemplate jdbc,ObjectMapper mapper,
-                java.security.KeyPair agent,Path target) throws Exception {
+                java.security.KeyPair agent,Path target,boolean external) throws Exception {
             var key=work.resolve("prepare-live-marketing-key");
             var done=work.resolve("prepare-live-result");
             var failed=work.resolve("prepare-live-failed");
             long until=System.nanoTime()+java.time.Duration.ofSeconds(34).toNanos();
             while (!Files.isRegularFile(key) && System.nanoTime()<until) Thread.sleep(20);
             var source=new MarketingRecoveryInventorySource(jdbc,mapper,Clock.systemUTC(),"marketing-live",
-                    ServiceIdentityCrypto.decodePublicKey(Files.readString(key)),"agent-prepare",agent.getPrivate());
+                    ServiceIdentityCrypto.decodePublicKey(Files.readString(key)),external?"agent-click":"agent-prepare",agent.getPrivate());
             publishLive(work.resolve("prepare-live-agent-key"),ServiceIdentityCrypto.encodePublicKey(agent.getPublic()));
             for (int index=1;System.nanoTime()<until && !Files.isRegularFile(done);) {
                 assertThat(Files.isRegularFile(failed)).as("Marketing native same-case receipt did not complete").isFalse();
@@ -418,7 +421,9 @@ class SupervisedPublicationLocalRehearsalTest {
                 var request=mapper.readTree(input.toFile());
                 Object result;
                 try {
-                    result=request.has("selection")?source.observePrepareReceipt(mapper.treeToValue(request,
+                    result=external?source.observeOriginalClicks(mapper.treeToValue(request,
+                            com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.RequestProof.class)):
+                            request.has("selection")?source.observePrepareReceipt(mapper.treeToValue(request,
                             com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.PrepareReceiptRequest.class)):
                             source.observeOriginalPrepare(mapper.treeToValue(request,
                                     com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.RequestProof.class));
@@ -429,7 +434,7 @@ class SupervisedPublicationLocalRehearsalTest {
                 index++;
             }
             assertThat(Files.isRegularFile(done)).isTrue();
-            Files.writeString(target.resolveSibling("prepare-live-original-receipt"),Files.readString(done));
+            Files.writeString(target.resolveSibling(external?"external-live-original-receipt":"prepare-live-original-receipt"),Files.readString(done));
             System.out.println("HANDOFF_PREPARE_NATIVE_LIVE_CASE_AGENT_CALLBACK_FINISHED_OK");
         }
 

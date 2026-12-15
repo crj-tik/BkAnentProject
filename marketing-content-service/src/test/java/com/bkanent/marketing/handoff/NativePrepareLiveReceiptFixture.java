@@ -55,6 +55,143 @@ public final class NativePrepareLiveReceiptFixture {
         worker.start();
     }
 
+    public static void startExternal(JdbcTemplate jdbc,Path work) {
+        if (!Files.isRegularFile(work.resolve("prepare-external-live-enabled"))) return;
+        var worker=new Thread(()->{
+            try { new NativePrepareLiveReceiptFixture(jdbc,work).exerciseExternal(); }
+            catch (Throwable failure) {
+                failure.printStackTrace(System.err);
+                try { Files.writeString(work.resolve("prepare-live-failed"),failure.getClass().getName()); }
+                catch (Exception ignored) { }
+            }
+        },"external-native-handoff-integration");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void exerciseExternal() throws Exception {
+        publish(work.resolve("prepare-live-marketing-key"),ServiceIdentityCrypto.encodePublicKey(issuer.getPublic()));
+        var agentKey=ServiceIdentityCrypto.decodePublicKey(Files.readString(await(work.resolve("prepare-live-agent-key"))));
+        var now=clock.instant();
+        var station=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        station.recordCanonical(MarketingHandoffEvidenceLedger.Kind.ASSIGNMENT,0,
+                new MarketingHandoffEvidenceLedger.Subject(11,42,43,143),99,"native-external-departure",
+                now.minusSeconds(30),now.plusSeconds(300));
+        station.recordCanonical(MarketingHandoffEvidenceLedger.Kind.DUTY,0,
+                new MarketingHandoffEvidenceLedger.Subject(11,0,43,143),99,"native-external-duty",
+                now.minusSeconds(30),now.plusSeconds(300));
+        String attempt=jdbc.queryForObject("""
+                SELECT attempt_id FROM marketing_publication_delivery_attempt
+                WHERE actor_user_id=42 AND platform='XIAOHONGSHU' AND status='OUTCOME_UNKNOWN'
+                """,String.class);
+        String originalReceipt=jdbc.queryForObject("SELECT receipt_id FROM marketing_publication_delivery_attempt WHERE attempt_id=?",
+                String.class,attempt);
+        // 单独给隔离接手身份造现有 MANAGE 测试范围；不给 PUBLISH，不更改原发布经办。
+        assertThat(jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,assigned_by)
+                SELECT account_id,43,'MANAGE',binding_version,99 FROM marketing_publication_delivery_attempt WHERE attempt_id=?
+                """,attempt)).isOne();
+        var archive=new MarketingHandoffJointArchive(jdbc,clock);
+        MarketingHandoffJointArchive.Ref ref;
+        String digest;
+        var assignerOps=List.of(MarketingHandoffOperations.ASSIGN,MarketingHandoffOperations.READ_RECOVERY_SCOPE,
+                MarketingHandoffOperations.AUTHORIZE_PRIVATE_RECEIPT,MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT);
+        try (var user=scope(99,0,assignerOps,BOARD_PATH,new byte[0],new AtomicReference<>())) {
+            ref=archive.capture(42).ref();
+            digest=archive.reviewEvidenceForReceiptAudit(42,ref).frozen().items().stream()
+                    .filter(i->i.ref().equals("EXTERNAL_RESULT:"+attempt)).findFirst().orElseThrow().version();
+        }
+        var marketing=new MarketingHandoffRecoveryInventory(jdbc,json,clock,"marketing-live",issuer.getPublic(),issuer.getPrivate(),
+                "agent-click",agentKey);
+        var before=externalBoard(marketing,ref);
+        var itemGroup=group(before,"MARKETING_EXTERNAL_NEEDS_RESULT_VERIFICATION");
+        assertThat(itemGroup.items()).hasSize(1);
+        assertThat(itemGroup.missingRefs()).containsExactly(itemGroup.items().get(0).opaqueRef());
+        assertThat(group(before,"AGENT_PUBLICATION_OUTCOME_UNKNOWN").items()).isEmpty();
+        assertThat(group(before,"AGENT_PUBLICATION_WAIT_LOGIN_NO_ATTEMPT").items()).hasSize(1);
+        var pair=station.findCanonicalPair(11,42).orElseThrow();
+        var target=new MarketingHandoffItemReceipt.Target(ref,pair.assignment().version(),pair.duty().version(),
+                43,MarketingHandoffItemReceipt.Kind.EXTERNAL_RESULT,attempt,digest);
+        var permit=UUID.randomUUID();
+        var issue=new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE,permit,target,
+                clock.instant().plusSeconds(100).getEpochSecond(),null);
+        var receipts=new MarketingHandoffItemReceipt(jdbc,clock);
+        var bound=new AtomicReference<RequestBinding>();
+        assertThat(jdbc.update("UPDATE marketing_publication_click_origin SET company_id=12 WHERE attempt_id=?",attempt)).isOne();
+        try (var independent=scope(44,0,REVIEW,MarketingHandoffItemReceipt.WORK_PATH,issue.body(),bound)) {
+            assertThatThrownBy(()->receipts.authorize(issue,bound.get(),DIGEST)).isInstanceOf(AuthzException.class);
+        } finally {
+            jdbc.update("UPDATE marketing_publication_click_origin SET company_id=11 WHERE attempt_id=?",attempt);
+        }
+        try (var assigner=scope(99,0,REVIEW,MarketingHandoffItemReceipt.WORK_PATH,issue.body(),bound)) {
+            assertThatThrownBy(()->receipts.authorize(issue,bound.get(),DIGEST)).isInstanceOf(AuthzException.class);
+        }
+        try (var independent=scope(44,0,REVIEW,MarketingHandoffItemReceipt.WORK_PATH,issue.body(),bound)) {
+            receipts.authorize(issue,bound.get(),DIGEST);
+        }
+        var intent=new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.ACCEPT,permit,target,0,"native-external-outcome-unknown");
+        var manager=List.of(MarketingHandoffOperations.ACCEPT_WORK_RECEIPT,"marketing.campaign.publish.manage");
+        try (var other=scope(49,149,manager,MarketingHandoffItemReceipt.WORK_PATH,intent.body(),bound)) {
+            assertThatThrownBy(()->receipts.accept(intent,bound.get(),DIGEST)).isInstanceOf(AuthzException.class);
+        }
+        MarketingHandoffItemReceipt.Receipt one;
+        try (var recipient=scope(43,143,manager,MarketingHandoffItemReceipt.WORK_PATH,intent.body(),bound)) {
+            one=receipts.accept(intent,bound.get(),DIGEST);
+            assertThat(receipts.accept(intent,bound.get(),DIGEST)).isEqualTo(one);
+        }
+        var after=externalBoard(marketing,ref);
+        assertThat(group(after,"MARKETING_EXTERNAL_NEEDS_RESULT_VERIFICATION").items())
+                .singleElement().satisfies(row->assertThat(row.received()).isTrue());
+        assertThat(group(after,"AGENT_PUBLICATION_OUTCOME_UNKNOWN").items()).isEmpty();
+        assertThat(group(after,"AGENT_PUBLICATION_WAIT_LOGIN_NO_ATTEMPT")).isEqualTo(group(before,"AGENT_PUBLICATION_WAIT_LOGIN_NO_ATTEMPT"));
+        assertThat(after.status()).isEqualTo("INCOMPLETE_INVENTORY");
+        var changeGrant="UPDATE marketing_department_channel_grant SET active=? WHERE actor_user_id=43 AND operation='MANAGE'";
+        assertThat(jdbc.update(changeGrant,0)).isOne();
+        try {
+            assertThat(group(externalBoard(marketing,ref),"MARKETING_EXTERNAL_NEEDS_RESULT_VERIFICATION").missingRefs()).hasSize(1);
+            try (var recipient=scope(43,143,manager,MarketingHandoffItemReceipt.WORK_PATH,intent.body(),bound)) {
+                assertThatThrownBy(()->receipts.accept(intent,bound.get(),DIGEST)).isInstanceOf(AuthzException.class);
+            }
+        } finally {
+            jdbc.update(changeGrant,1);
+        }
+        var rebind="""
+                UPDATE marketing_department_channel SET binding_version=binding_version+?
+                WHERE account_id=(SELECT account_id FROM marketing_publication_delivery_attempt WHERE attempt_id=?)
+                """;
+        assertThat(jdbc.update(rebind,1,attempt)).isOne();
+        try {
+            assertThat(group(externalBoard(marketing,ref),"MARKETING_EXTERNAL_NEEDS_RESULT_VERIFICATION").missingRefs()).hasSize(1);
+            try (var recipient=scope(43,143,manager,MarketingHandoffItemReceipt.WORK_PATH,intent.body(),bound)) {
+                assertThatThrownBy(()->receipts.accept(intent,bound.get(),DIGEST)).isInstanceOf(AuthzException.class);
+            }
+        } finally {
+            jdbc.update(rebind,-1,attempt);
+        }
+        assertThat(jdbc.queryForList("SELECT receipt_ref FROM marketing_handoff_work_receipt WHERE item_kind='EXTERNAL_RESULT'",String.class))
+                .containsExactly(one.ref().toString());
+        assertThat(jdbc.queryForObject("SELECT receipt_id FROM marketing_publication_delivery_attempt WHERE attempt_id=?",
+                String.class,attempt)).isEqualTo(originalReceipt);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt WHERE status='OUTCOME_UNKNOWN'",
+                Integer.class)).isOne();
+        java.util.Map<String,String> evidence=java.util.Map.of("attempt",attempt,"original",originalReceipt,"ack",one.ref().toString());
+        publish(work.resolve("prepare-live-result"),json.writeValueAsString(evidence));
+        System.out.println("HANDOFF_EXTERNAL_UNKNOWN_REAL_SAME_ATTEMPT_ONE_ACK_NO_RETRY_OK");
+    }
+
+    private MarketingHandoffReceiptAudit.SourceBoard externalBoard(MarketingHandoffRecoveryInventory marketing,
+            MarketingHandoffJointArchive.Ref ref) {
+        try (var reviewer=scope(44,0,REVIEW,BOARD_PATH,new byte[0],new AtomicReference<>())) {
+            var proof=marketing.issueDepartmentCase(42,ref);
+            return marketing.inspectUnifiedWithOriginalClicks(42,ref,proof,"not-used",auth.getPublic(),
+                    null,null,null,null,null,null,request->exchange(request,MarketingRecoveryInventoryProof.ClickProof.class));
+        }
+    }
+
+    private static MarketingHandoffReceiptAudit.SourceItems group(MarketingHandoffReceiptAudit.SourceBoard board,String name) {
+        return board.sources().stream().filter(row->name.equals(row.source())).findFirst().orElseThrow();
+    }
+
     private void exercise() throws Exception {
         publish(work.resolve("prepare-live-marketing-key"),ServiceIdentityCrypto.encodePublicKey(issuer.getPublic()));
         var agentKey=ServiceIdentityCrypto.decodePublicKey(Files.readString(await(work.resolve("prepare-live-agent-key"))));

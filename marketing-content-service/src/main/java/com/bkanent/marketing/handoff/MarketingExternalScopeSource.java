@@ -32,7 +32,7 @@ final class MarketingExternalScopeSource {
                            EXISTS(SELECT 1 FROM marketing_department_channel ch JOIN marketing_department_channel_grant g
                                ON g.account_id=ch.account_id AND g.binding_version=ch.binding_version AND g.active=1
                                JOIN marketing_campaign_account ca ON ca.id=ch.account_id AND ca.active=1
-                                 AND ca.platform='XIAOHONGSHU' AND ca.data_mode='REAL'
+                                 AND ca.platform='XIAOHONGSHU' AND ca.data_mode='REAL' AND ca.external_account_ref=ch.external_user_id
                               WHERE ch.account_id=a.account_id AND ch.binding_version=a.binding_version
                                 AND ch.department_id=a.department_id AND ch.active=1 AND g.actor_user_id=? AND g.operation='MANAGE') AS manager
                       FROM marketing_publication_delivery_attempt a

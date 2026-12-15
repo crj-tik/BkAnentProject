@@ -1958,7 +1958,16 @@ class MarketingHandoffMaterialCutTest {
         assertThat(pendingBoard.toString()).doesNotContain(attempt,"private-session","synthetic-receipt-manager");
         var target=new MarketingHandoffItemReceipt.Target(cut,pair.assignment().version(),pair.duty().version(),RECEIVER,
                 MarketingHandoffItemReceipt.Kind.EXTERNAL_RESULT,attempt,digest);
-        var accept=authorizeListingReceipt(service,target,now.plusSeconds(60),"external-result-receive");
+        var permit=UUID.randomUUID();
+        var issue=new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE,permit,target,
+                now.plusSeconds(60).getEpochSecond(),null);
+        var issueBinding=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
+        try (var independent=signed(44,COMPANY,List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,
+                com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT),8L,issue.body(),
+                MarketingHandoffItemReceipt.WORK_PATH,issueBinding::set)) {
+            service.authorize(issue,issueBinding.get(),AuthzCanonicalHash.credentialDigest(TOKEN));
+        }
+        var accept=new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.ACCEPT,permit,target,0,"external-result-receive");
         var acceptOp=com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT;
         var manager="marketing.campaign.publish.manage";
         var binding=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();

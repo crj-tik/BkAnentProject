@@ -477,6 +477,12 @@ final class MarketingHandoffJointArchive {
                 """,String.class,subject,pair.subject().outgoing(),ref.department());
         if (items.size()!=1 || locked.size()!=1 || !MarketingHandoffExternalResolution.read(jdbc,pair.subject().outgoing(),
                 ref.department(),now).contains(items.get(0))) throw conflict();
+        var who=pair.subject();
+        // 受管旧尝试本身不等于原组织和原响应正本。写入与来源板使用同一 ATTEMPT_CLAIM 证明；
+        // 仅阻止新的签发或收讫，不改历史回执，不把队列 UNKNOWN 当站外待核。
+        var authoritative=MarketingExternalScopeSource.read(jdbc,codec,who.company(),ref.department(),
+                who.outgoing(),who.receiver(),now,items).items();
+        if (authoritative.size()!=1 || !items.get(0).equals(authoritative.get(0).item())) throw conflict();
         return items.get(0);
     }
 

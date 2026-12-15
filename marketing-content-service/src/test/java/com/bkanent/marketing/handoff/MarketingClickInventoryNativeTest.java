@@ -28,6 +28,21 @@ class MarketingClickInventoryNativeTest {
         assertThat(jdbc.queryForObject("SELECT nonce FROM bk_publication_prepare_fixture",String.class))
                 .isEqualTo(System.getenv("BK_PREPARE_ORIGIN_FIXTURE"));
         var json=new ObjectMapper();
+        var live=java.nio.file.Path.of(file).resolveSibling("external-live-original-receipt");
+        if (java.nio.file.Files.isRegularFile(live)) {
+            var expected=json.readTree(live.toFile());
+            assertThat(jdbc.queryForList("""
+                    SELECT receipt_ref FROM marketing_handoff_work_receipt WHERE item_kind='EXTERNAL_RESULT'
+                    AND receiver_id=43 AND issued_by=44 AND work_ref=? AND receipt_ref IS NOT NULL
+                    """,String.class,expected.path("attempt").textValue())).containsExactly(expected.path("ack").textValue());
+            assertThat(jdbc.queryForObject("""
+                    SELECT receipt_id FROM marketing_publication_delivery_attempt
+                    WHERE attempt_id=? AND status='OUTCOME_UNKNOWN' AND external_id IS NULL AND attempt_version=3
+                    """,String.class,expected.path("attempt").textValue())).isEqualTo(expected.path("original").textValue());
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_verification",Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_resend",Integer.class)).isZero();
+            System.out.println("HANDOFF_EXTERNAL_UNKNOWN_REAL_ONE_ORIGINAL_ACK_COLD_OK");
+        }
         var payload=json.readTree(Files.readString(Path.of(file)));
         var request=json.treeToValue(payload.path("request"),MarketingRecoveryInventoryProof.RequestProof.class);
         var response=json.treeToValue(payload.path("reply"),MarketingRecoveryInventoryProof.ClickProof.class);

@@ -4595,3 +4595,9 @@
 **结论**：附属账只记录本案现指定人在岗经纪对应精确计划和原版的收讫。审核侧必须用接手人本次原签另发 Agent 专项挑战；营销事务前后重核当前原稿、零尝试、原账户绑版权和案卷。原键原样恢复只返原收讫。已启确认、失权、换版或改派不能以旧签写入。
 
 **根因及位置**：`MarketingHandoffSupplementalReceipt` 的 PREPARE 独立类型、`MarketingHandoffRecoveryInventory` 同案清单差集。跨库短窗证明不是全局事务；未接生产权限时不注册入口、不查询站外、不确认、不入队，不授发布权限或正式接任。
+
+## LR-526 站外结果未知同原尝试只用既有 EXTERNAL_RESULT 收讫
+
+**结论**：仅独立交接审核者签发，仍只允许同案指定且具有原渠道当版管理/核实授权的人收讫。原尝试状态、冻结计划、原组织签入及 2530 原响应回执必须同时成立，使用与统一板一致的正本；旧无证记录及已核/已替换不再签发，已有历史回执不改。Agent 人工原命令与该原尝试／原回执一致时只列一件；队列未知没有这个外站核实入口。
+
+**根因及位置**：`MarketingHandoffJointArchive#verifyExternalResult`、`MarketingExternalScopeSource`、`MarketingHandoffItemReceipt`。收讫不改变未知、不复核外站、不重投或赋予发布/正式接任。关联 4.7，LR-525。

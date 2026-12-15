@@ -174,6 +174,8 @@ final class MarketingHandoffItemReceipt {
                 || pair.subject().company() != company) throw denied();
         if (recipient && AuthzRequestScope.requireBrokerIdentity() != pair.subject().broker()) throw denied();
         Instant itemUntil=null;
+        if (target.kind()==Kind.EXTERNAL_RESULT && !recipient
+                && !new MarketingHandoffScope(evidence).authorizeFinalize(pair.subject().outgoing()).pair().equals(pair)) throw conflict();
         if (target.kind()==Kind.PENDING_REVIEW) {
             if (!recipient) {
                 // 独立审核者才可签发；收讫本人不继承终审权限。
