@@ -326,6 +326,15 @@ final class ListingHandoffOpenMaterialsInventory {
         var latest=observeFiveItems(scope,permit);
         if (!first.equals(latest)) throw unavailable();
         requireAppointmentPermitBeforeOccurrence(permit,latest.formalAppointments());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        var signed=encodeFiveProof(department,request,snapshot,latest,keyId,signer);
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        return signed;
+    }
+
+    private static com.bkanent.common.authz.ListingDraftItemsEvidence.FiveItemsProof encodeFiveProof(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,com.bkanent.common.authz.ListingDraftItemsEvidence.Request request,
+            String snapshot,Snapshot latest,String keyId,java.security.PrivateKey signer) {
         var pending=latest.pendingSignings().stream().map(x->{
             var exact=new HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection(x.signingId(),x.listingId(),x.holdId(),
                     x.registrationRevision(),x.listingVersion(),x.materialDigest(),x.businessDate().toString(),snapshot);
@@ -339,9 +348,57 @@ final class ListingHandoffOpenMaterialsInventory {
                 new com.bkanent.common.authz.ListingDraftItemsEvidence.Group(com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND,encodeReturnedSignings(department,latest.returnedSignings(),keyId,signer)),
                 new com.bkanent.common.authz.ListingDraftItemsEvidence.Group(com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_TRANSFER_KIND,encodeReturnedTransfers(department,latest.returnedTransfers(),keyId,signer)),
                 new com.bkanent.common.authz.ListingDraftItemsEvidence.Group(com.bkanent.common.authz.ListingDraftItemsEvidence.FORMAL_APPOINTMENT_KIND,encodeFormalAppointments(department,latest.formalAppointments(),keyId,signer)));
-        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
         return com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsProof(request,groups,keyId,signer);
     }
+
+    com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle proveDepartedPendingTransferItems(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,java.security.PublicKey marketing,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferChallenges challenges,
+            String authId,java.security.PublicKey auth,String keyId,java.security.PrivateKey signer,ReadLiveGate live,
+            java.time.Clock clock) {
+        if (marketing==null || auth==null || marketing.equals(auth) || live==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        if (challenges==null) throw unavailable();
+        var request=challenges.pending();
+        com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFiveItemsRequest(permit,challenges.five(),marketingId,marketing);
+        com.bkanent.common.authz.ListingDraftItemsEvidence.verifyPendingTransferRequest(permit,request,marketingId,marketing);
+        if (!challenges.five().cutDigest().equals(request.cutDigest())
+                || challenges.five().nonce().equals(request.nonce())) throw unavailable();
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var first=observePendingTransferItems(scope,permit,request.cutDigest());
+        if (first==null) throw unavailable();
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var latest=observePendingTransferItems(scope,permit,request.cutDigest());
+        if (!first.equals(latest)) throw unavailable();
+        requireAppointmentPermitBeforeOccurrence(permit,latest.five().formalAppointments());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        // 只回同案匿名标识与版本；不把现待核材料放入原五类签名或签收协议。
+        var items=latest.pending().stream().map(x->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferOpaque(department,x.submissionId(),keyId,signer),
+                caseDigest("LISTING_CURRENT_PENDING_TRANSFER",new java.util.UUID(0,0),java.util.List.of(frame(
+                        x.submissionId(),x.listingId(),x.signingId(),x.approvalId(),x.holdId(),x.signingRevision(),
+                        x.evidenceRevision(),x.businessDate(),x.attributedMappingVersion(),x.correction(),x.materialDigest())))))
+                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        var signed=new com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle(
+                HandoffFinalizeCaseEvidence.issueListingFiveProof(permit,request.cutDigest(),keyId,signer),
+                encodeFiveProof(department,challenges.five(),request.cutDigest(),latest.five(),keyId,signer),
+                com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferProof(request,items,keyId,signer));
+        // 即使两份脱敏账较大，返回前仍不得跨越原短时授权的终点。
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        return signed;
+    }
+
+    private PendingTransferObservation observePendingTransferItems(HandoffFinalizeCaseEvidence.Case scope,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,String expectedFiveCut) {
+        return readScoped(()->departedEnumerationAnchor(scope,permit.store()),(actor,five)->{
+            if (!five.formalAppointmentsChecked() || !fiveDigest(scope,five).equals(expectedFiveCut)) return null;
+            var pending=transfers.inspectPending(actor,permit.store().mappingRevision());
+            return pending.blocked()?null:new PendingTransferObservation(five,pending.items());
+        },null,true,permit.store().mappingRevision(),true);
+    }
+
+    private record PendingTransferObservation(Snapshot five,List<ListingHandoffReturnedTransferFacts.PendingItem> pending) { }
 
     private Snapshot observeFiveItems(HandoffFinalizeCaseEvidence.Case scope,HandoffFinalizeCaseEvidence.ReadPermit permit) {
         return readScoped(()->departedEnumerationAnchor(scope,permit.store()),(actor,snapshot)->

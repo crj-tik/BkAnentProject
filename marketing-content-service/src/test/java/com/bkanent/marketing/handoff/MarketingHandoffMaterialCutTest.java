@@ -2378,6 +2378,30 @@ class MarketingHandoffMaterialCutTest {
                 assertThat(materialSource(explicit,kind).missingRefs()).isEmpty();
             }
             assertThat(explicit.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            var transferKind=com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_TRANSFER_KIND;
+            assertThat(materialSource(explicit,transferKind).coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+            MarketingHandoffRecoveryInventory.ListingFiveItemsReader guaranteedFive=request->
+                    com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsProof(request,empty,"l",listing.getPrivate());
+            var transferItem=new com.bkanent.common.authz.ListingDraftItemsEvidence.Item("b".repeat(64),"c".repeat(64));
+            var freshPermit=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveReadPermit(domain,store,
+                    permit.grantId(),permit.grantVersion(),permit.permissionRevision(),at,at+5,"a",auth.getPrivate());
+            var freshCut=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveProof(freshPermit,
+                    snapshot.sameSnapshotDigest(),"l",listing.getPrivate());
+            var signedPending=inventory.inspectCaseListingPendingTransfers(OWNER,ref,domain,freshPermit,snapshot,"a",auth.getPublic(),
+                    "l",listing.getPublic(),request->new com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle(
+                            freshCut,guaranteedFive.read(request.five()),com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferProof(
+                                    request.pending(),List.of(transferItem),"l",listing.getPrivate())));
+            assertThat(materialSource(signedPending,transferKind).coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
+            assertThat(materialSource(signedPending,transferKind).missingRefs()).containsExactly(transferItem.opaqueRef());
+            assertThat(materialSource(signedPending,"LISTING_RETURNED_TRANSFER").missingRefs()).isEmpty();
+            assertThat(signedPending.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            var staleRequest=com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferRequest(freshPermit,snapshot.sameSnapshotDigest(),
+                    "m",marketing.getPrivate());
+            var stale=com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferProof(staleRequest,List.of(transferItem),
+                    "l",listing.getPrivate());
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.inspectCaseListingPendingTransfers(OWNER,ref,domain,freshPermit,snapshot,
+                    "a",auth.getPublic(),"l",listing.getPublic(),request->
+                            new com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle(freshCut,guaranteedFive.read(request.five()),stale)));
             assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.inspectCaseListingFiveItems(OWNER,ref,domain,permit,snapshot,
                     "a",auth.getPublic(),"l",listing.getPublic(),request->
                             com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsProof(request,empty.subList(0,4),"l",listing.getPrivate())));
@@ -4159,7 +4183,41 @@ class MarketingHandoffMaterialCutTest {
                             com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingFiveProof.class);
                     assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.recheckDepartedListingAdditionalRead(1,exact,proof,
                             permit,UUID.randomUUID(),"scope",auth));
-                    if ("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))) {
+                    if ("1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_TRANSFER_BOARD"))) {
+                        var overall=new java.util.concurrent.atomic.AtomicInteger();
+                        writeFinalize(bridge.resolve("pending-transfer-refresh"),"ready");
+                        var renewed=json.readValue(readFinalize(bridge.resolve("pending-transfer-fresh-permit.json"),4),
+                                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
+                        assertThat(renewed.nonce()).isNotEqualTo(permit.nonce());
+                        assertThat(renewed.store()).isEqualTo(permit.store());
+                        var core=new MarketingHandoffRecoveryInventory.ListingEnumerationBoardInput(renewed,sealed,"fixture-listing-case",listing,
+                                old->{throw new AssertionError("独立双签不再另走原五类 RPC");},request->{
+                            overall.incrementAndGet();
+                            try {
+                                writeFinalize(bridge.resolve("pending-transfer-board-request.json"),json.writeValueAsString(request));
+                                for (int n=3;n<=4;n++) {
+                                    var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+n),4));
+                                    var current=source.recheckDepartedListingFiveRead(1,exact,proof,renewed,challenge,"scope",auth);
+                                    writeFinalize(bridge.resolve("read-marketing-"+n+".json"),json.writeValueAsString(current));
+                                }
+                                return decodePendingTransferFixture(json,readFinalize(bridge.resolve("pending-transfer-board-proof.json"),4),
+                                        com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle.class);
+                            } catch (Exception failed) { throw new IllegalStateException(failed); }
+                        });
+                        var result=source.inspectUnifiedEnumeratedCaseSources(1,exact,proof,"scope",auth,core,null,null);
+                        var item=materialSource(result,"LISTING_PENDING_TRANSFER");
+                        assertThat(item.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
+                        assertThat(item.items()).hasSize(1);
+                        assertThat(item.missingRefs()).containsExactly(item.items().get(0).opaqueRef());
+                        assertThat(materialSource(result,"LISTING_RETURNED_TRANSFER").items()).hasSize(1);
+                        assertThat(materialSource(result,"AGENT_RECOVERY").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+                        assertThat(result.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                        assertThat(overall).hasValue(1);
+                        assertThat(count("marketing_handoff_listing_supplement_receipt")).isZero();
+                        trueListingReviewAfterReassign=()->assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->
+                                source.inspectUnifiedEnumeratedCaseSources(1,exact,proof,"scope",auth,core,null,null));
+                        System.out.println("HANDOFF_LISTING_PENDING_TRANSFER_CASE_BOARD_PARTIAL_OK");
+                    } else if ("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))) {
                         var overall=new java.util.concurrent.atomic.AtomicInteger();
                         MarketingHandoffRecoveryInventory.ListingFiveItemsReader read=request->{
                             int sample=overall.incrementAndGet();
@@ -5651,4 +5709,9 @@ class MarketingHandoffMaterialCutTest {
     private int count(String table) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class);
     }
+    private static <T> T decodePendingTransferFixture(com.fasterxml.jackson.databind.ObjectMapper json,String wire,Class<T> type) {
+        try { return json.readValue(wire,type); }
+        catch (java.io.IOException malformed) { throw new IllegalStateException(malformed); }
+    }
+
 }

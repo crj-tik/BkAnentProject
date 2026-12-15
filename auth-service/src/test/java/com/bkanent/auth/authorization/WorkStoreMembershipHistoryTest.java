@@ -1035,22 +1035,43 @@ class WorkStoreMembershipHistoryTest {
         writeCaseProof(bridge.resolve("case-read-permit.json"),json.writeValueAsString(pre));
         java.util.UUID challenge=null;
         HandoffFinalizeCaseEvidence.LiveCheck mark=null;
-        for (int i=1;i<=(pendingReview?11:pendingReceipt?10:pendingItem?7:five?("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))?("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_UNIFIED_ONLY"))?6:12):"1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))?("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))?11:5):11):additional?6:2);i++) {
+        var livePermit=pre;
+        for (int i=1;i<=("1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_TRANSFER_BOARD"))?4:pendingReview?11:pendingReceipt?10:pendingItem?7:five?("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))?("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_UNIFIED_ONLY"))?6:12):"1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))?("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))?11:5):11):additional?6:2);i++) {
+            if (i==3 && "1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_TRANSFER_BOARD"))) {
+                waitCaseFile(bridge.resolve("pending-transfer-refresh"),4);
+                clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+                livePermit=select.preReadListingFive(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate());
+                assertNotEquals(pre.nonce(),livePermit.nonce());
+                assertEquals(pre.store(),livePermit.store());
+                assertEquals(pre.grantId(),livePermit.grantId());
+                assertEquals(pre.permissionRevision(),livePermit.permissionRevision());
+                writeCaseProof(bridge.resolve("pending-transfer-fresh-permit.json"),json.writeValueAsString(livePermit));
+            }
             challenge=java.util.UUID.fromString(Files.readString(waitCaseFile(bridge.resolve("read-challenge-"+i),4)));
             mark=json.readValue(waitCaseFile(bridge.resolve("read-marketing-"+i+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
             clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
-            var confirmed=five ? select.recheckListingFiveRead(department,"fixture-marketing-case",marketing,pre,challenge,
+            var confirmed=five ? select.recheckListingFiveRead(department,"fixture-marketing-case",marketing,livePermit,challenge,
                     mark,"scope",ticket.getPublic(),ticket.getPrivate())
-                    : additional ? select.recheckListingAdditionalRead(department,"fixture-marketing-case",marketing,pre,challenge,mark,"scope",
+                    : additional ? select.recheckListingAdditionalRead(department,"fixture-marketing-case",marketing,livePermit,challenge,mark,"scope",
                             ticket.getPublic(),ticket.getPrivate())
-                    : select.recheckRead(department,"fixture-marketing-case",marketing,pre,challenge,mark,"scope",ticket.getPublic(),ticket.getPrivate());
+                    : select.recheckRead(department,"fixture-marketing-case",marketing,livePermit,challenge,mark,"scope",ticket.getPublic(),ticket.getPrivate());
             writeCaseProof(bridge.resolve("read-auth-"+i+".json"),json.writeValueAsString(confirmed));
         }
         if (five) {
             var fiveProof=json.readValue(waitCaseFile(bridge.resolve("listing-case-proof.json"),4).toFile(),
                     HandoffFinalizeCaseEvidence.ListingFiveProof.class);
-            assertNotNull(HandoffFinalizeCaseEvidence.verifyListingFiveProof(department,pre,fiveProof,
-                    "scope",ticket.getPublic(),"fixture-listing-case",listing,clock.instant()));
+            if ("1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_TRANSFER_BOARD"))) {
+                var both=json.readValue(waitCaseFile(bridge.resolve("pending-transfer-board-proof.json"),4).toFile(),
+                        com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle.class);
+                assertNotNull(HandoffFinalizeCaseEvidence.verifyListingFiveProof(department,livePermit,both.cut(),
+                        "scope",ticket.getPublic(),"fixture-listing-case",listing,clock.instant()));
+                var fresh=livePermit;
+                assertThrows(AuthzException.class,()->HandoffFinalizeCaseEvidence.verifyListingFiveProof(department,fresh,fiveProof,
+                        "scope",ticket.getPublic(),"fixture-listing-case",listing,clock.instant()));
+            } else {
+                assertNotNull(HandoffFinalizeCaseEvidence.verifyListingFiveProof(department,pre,fiveProof,
+                        "scope",ticket.getPublic(),"fixture-listing-case",listing,clock.instant()));
+            }
             if (pendingItem) {
                 var request=json.readValue(waitCaseFile(bridge.resolve("pending-item-request.json"),4).toFile(),
                         HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest.class);

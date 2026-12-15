@@ -160,7 +160,21 @@ public final class PackagedOpenMaterialsInventory {
             require(five.sameSnapshotDigest().equals(ListingHandoffOpenMaterialsInventory.caseDigest("LISTING_FIVE_ONE_NATIVE_CUT",
                     department.scope().nonce(),expected)),"五类须各含精确事项，不能把过去或取消预约算进来");
             writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(five));
-            if ("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))) {
+            if ("1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_TRANSFER_BOARD"))) {
+                var challenges=json.readValue(waitCase(path.resolve("pending-transfer-board-request.json"),4).toFile(),
+                        com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferChallenges.class);
+                var fresh=json.readValue(waitCase(path.resolve("pending-transfer-fresh-permit.json"),4).toFile(),
+                        HandoffFinalizeCaseEvidence.ReadPermit.class);
+                require(!permit.nonce().equals(fresh.nonce()) && permit.store().equals(fresh.store()),"不能续认旧短签");
+                var both=source.proveDepartedPendingTransferItems(department,"fixture-marketing-case",authority,fresh,
+                        challenges,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                require(both.pending().items().size()==1 && both.five().groups().size()==5,"待审核和旧退回必须分开");
+                require(count.get()==4,"两类证据共用同一次双活读取");
+                String wire=json.writeValueAsString(both);
+                require(!wire.contains("material-transfer-review") && !wire.contains("sign-transfer-review"),"不得泄露新业务原号");
+                writeCase(path.resolve("pending-transfer-board-proof.json"),wire);
+                System.out.println("HANDOFF_LISTING_PENDING_TRANSFER_SIGNED_READ_NATIVE_COLD_OK");
+            } else if ("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))) {
                 for (int run=1;run<=2;run++) {
                     var aggregateSelection=json.readValue(waitCase(path.resolve("all-five-request-"+run+".json"),4).toFile(),
                             com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);

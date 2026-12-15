@@ -916,17 +916,22 @@ final class MarketingHandoffRecoveryInventory {
         if (customer!=null && Objects.equals(listing.key(),customer.sourceKey())
                 || agent!=null && Objects.equals(listing.key(),sourceKey)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         var baseline=inspectReadableCaseSources(outgoing,ref,department);
-        var listingBoard=inspectCaseListingFiveItems(outgoing,ref,department,listing.permit(),listing.cut(),
-                authId,auth,listing.keyId(),listing.key(),listing.read());
+        var listingBoard=listing.pendingTransfer()==null
+                ?inspectCaseListingFiveItems(outgoing,ref,department,listing.permit(),listing.cut(),
+                    authId,auth,listing.keyId(),listing.key(),listing.read())
+                :inspectCaseListingPendingTransfers(outgoing,ref,department,listing.permit(),listing.cut(),
+                    authId,auth,listing.keyId(),listing.key(),listing.pendingTransfer());
         var composite=inspectUnifiedCaseSourceBoard(outgoing,ref,department,authId,auth,null,customer,agent);
         if (!baseline.equals(inspectReadableCaseSources(outgoing,ref,department))) throw conflict();
         var result=new ArrayList<>(composite.sources());
         for (var row:listingBoard.sources()) {
-            if (!LISTING_ENUMERATED_KINDS.contains(row.source())) continue;
+            if (!LISTING_ENUMERATED_KINDS.contains(row.source())
+                    && !(listing.pendingTransfer()!=null
+                        && com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_TRANSFER_KIND.equals(row.source()))) continue;
             result.removeIf(old->old.source().equals(row.source()));
             result.add(row);
         }
-        // 只替换已经确证的五个同名类型；其它 Listing、Agent、Customer 和外链未知继续保留。
+        // 默认只替换原五类；新待审过户必须有独立签名，其他业务域与未知继续保留。
         HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,listing.permit(),authId,auth,clock.instant());
         requireDepartmentCaseCurrent(outgoing,ref,department);
         return new MarketingHandoffReceiptAudit.SourceBoard(composite.status(),List.copyOf(result));
@@ -1238,7 +1243,12 @@ final class MarketingHandoffRecoveryInventory {
             com.bkanent.common.authz.ListingDraftItemsEvidence.FORMAL_APPOINTMENT_KIND);
 
     record ListingEnumerationBoardInput(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingFiveProof cut,
-            String keyId,PublicKey key,ListingFiveItemsReader read) { }
+            String keyId,PublicKey key,ListingFiveItemsReader read,ListingPendingTransferReader pendingTransfer) {
+        ListingEnumerationBoardInput(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingFiveProof cut,
+                String keyId,PublicKey key,ListingFiveItemsReader read) {
+            this(permit,cut,keyId,key,read,null);
+        }
+    }
 
     MarketingHandoffReceiptAudit.SourceBoard inspectCaseListingFiveItems(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
@@ -1261,6 +1271,13 @@ final class MarketingHandoffRecoveryInventory {
         var certain=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFiveItemsProof(department,permit,five,fresh,result,
                 authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
         requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        return listingProofRows(department,current,second,certain);
+    }
+
+    private MarketingHandoffReceiptAudit.SourceBoard listingProofRows(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            MarketingHandoffReceiptAudit.SourceBoard current,java.util.Map<ListingReceiptKey,UUID> second,
+            com.bkanent.common.authz.ListingDraftItemsEvidence.FiveItemsProof certain) {
         var sources=new ArrayList<>(current.sources());
         for (var group:certain.groups()) {
             var rows=new ArrayList<MarketingHandoffReceiptAudit.SourceItem>();
@@ -1285,9 +1302,56 @@ final class MarketingHandoffRecoveryInventory {
                     ?MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY:MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS,
                     List.copyOf(rows),List.copyOf(missing)));
         }
-        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
         // 只证明 Listing 的五种业务；其它来源、接任和全域办结继续按原阻断。
         return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(sources));
+    }
+
+    MarketingHandoffReceiptAudit.SourceBoard inspectCaseListingPendingTransfers(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,String authId,PublicKey auth,String listingId,PublicKey listing,
+            ListingPendingTransferReader pending) {
+        if (pending==null || auth==null || listing==null || auth.equals(listing) || auth.equals(marketingKey)
+                || listing.equals(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        // 先前截点只提供期望摘要；只用新 Auth 短票下重新签出的截点验权，不续认旧签名。
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        String expectation=five.sameSnapshotDigest();
+        var local=inspectReadableCaseSources(outgoing,ref,department);
+        var receipts=readAllListingReceipts(department.scope());
+        var old=com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsRequest(permit,expectation,marketingKeyId,issuer);
+        var request=com.bkanent.common.authz.ListingDraftItemsEvidence.pendingTransferRequest(permit,expectation,marketingKeyId,issuer);
+        final com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle both;
+        try { both=pending.read(new com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferChallenges(old,request)); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        if (both==null || both.cut()==null || !expectation.equals(both.cut().sameSnapshotDigest())) throw conflict();
+        if (Objects.equals(five.permitHash(),both.cut().permitHash())) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var current=inspectReadableCaseSources(outgoing,ref,department);
+        var liveReceipts=readAllListingReceipts(department.scope());
+        if (!local.equals(current) || !receipts.equals(liveReceipts)) throw conflict();
+        var verifiedFive=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFiveItemsProof(department,permit,both.cut(),old,
+                both.five(),authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        var proof=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyPendingTransferProof(department,permit,both.cut(),request,
+                both.pending(),authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var before=listingProofRows(department,current,liveReceipts,verifiedFive);
+        // 该签名由 Listing 在两次授权和原生快照一致时出具；这里不再重跑整个五类跨域查询。
+        var items=proof.items().stream().map(x->new MarketingHandoffReceiptAudit.SourceItem(
+                x.opaqueRef(),x.versionDigest(),false)).toList();
+        var found=new MarketingHandoffReceiptAudit.SourceItems(proof.kind(),items.isEmpty()
+                ?MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY:MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS,
+                items,items.stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList());
+        var sources=new ArrayList<>(before.sources());
+        sources.removeIf(row->proof.kind().equals(row.source()));
+        sources.add(found);
+        // 本类型未开放收讫，全部列缺签；不能复用退回收讫或据此放行正式交接。
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        return new MarketingHandoffReceiptAudit.SourceBoard(before.status(),List.copyOf(sources));
+    }
+
+    @FunctionalInterface interface ListingPendingTransferReader {
+        com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferBundle read(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.PendingTransferChallenges challenges);
     }
 
     private java.util.Map<ListingReceiptKey,UUID> readAllListingReceipts(HandoffFinalizeCaseEvidence.Case scope) {

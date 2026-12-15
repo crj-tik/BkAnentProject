@@ -83,6 +83,27 @@ CREATE TABLE isolated_return_transfer AS SELECT * FROM listing_transfer_first_da
 CREATE TABLE isolated_open_draft AS SELECT * FROM listing_signing_draft_day_store_origin WHERE draft_id='draft-open';
 SQL
         fi
+        if [[ "${BK_HANDOFF_LISTING_PENDING_TRANSFER_BOARD:-0}" == 1 ]]; then
+            # 受管原生合成库新增同案另一笔现待审材料；既有退回仍原样。
+            sale_mysql_root bk_listing <<SQL
+SET @h=UNHEX(REPEAT('11',32)); SET @d=REPEAT('11',32); SET @r=UNHEX(REPEAT('22',32));
+INSERT INTO listing_info(id,broker_id,title,address,layout,area,total_price,status,owner_user_id,owner_customer_id,version)
+VALUES (91975,41,'fixture','fixture','fixture',90,1000,'ON_SALE',1,12,5);
+INSERT INTO listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,actor_user_id,broker_id,request_id,created_ms)
+VALUES ('draft-transfer-review',91975,5,11,12,1,41,'draft-transfer-review-cmd',1);
+INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,request_hash,signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision,registered_company_id)
+VALUES ('sign-transfer-review','draft-transfer-review','hold-transfer-review',1,'sign-transfer-review-cmd',@h,1,1000,'fixture','buyer',1,'seller',1,2,'APPROVED',2,100);
+INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms)
+VALUES (91975,'hold-transfer-review','sign-transfer-review',2);
+INSERT INTO listing_signing_approval VALUES
+('approval-transfer-review',91975,'sign-transfer-review','hold-transfer-review',124,'sign-approval-review-cmd',@r,1,2,1,5,@h,'fixture',4);
+INSERT INTO listing_transfer_submission VALUES
+('material-transfer-review',91975,'sign-transfer-review','approval-transfer-review','hold-transfer-review',2,1,1,41,'transfer-material-review-cmd',@r,@h,5,'fixture','fixture',6);
+INSERT INTO listing_transfer_first_day_store_origin VALUES
+('material-transfer-review',91975,'sign-transfer-review','approval-transfer-review','hold-transfer-review',
+2,1,@d,'$day',100,1,41,1,101,501,1,72,882,1882,4,'transfer-material-review-cmd',@d,@d,@d,8);
+SQL
+        fi
         if [[ "${BK_HANDOFF_LISTING_PENDING_ITEM:-0}" == 1 ]]; then
             [[ "${BK_HANDOFF_LISTING_FIVE:-0}" == 1 ]]
             sale_mysql_root bk_listing -e 'INSERT INTO listing_viewing_appointment_day_store_origin SELECT * FROM isolated_formal_origin'

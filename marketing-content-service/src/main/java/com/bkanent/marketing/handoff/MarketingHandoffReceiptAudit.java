@@ -157,7 +157,8 @@ final class MarketingHandoffReceiptAudit {
         sources.addAll(external.sources());
         // 尚无同案各源完整可枚举清单的义务，仍明确是未证；摘要或旧版物料签收不能冒充列表。
         for (var unknown:List.of("PUBLISHED_OR_SHARED_MATERIAL","MARKETING_PUBLICATION_AND_RIGHTS",
-                "LISTING_OPEN_WORK","CUSTOMER_OPEN_WORK","AGENT_RECOVERY")) {
+                "LISTING_OPEN_WORK",com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_TRANSFER_KIND,
+                "CUSTOMER_OPEN_WORK","AGENT_RECOVERY")) {
             sources.add(new SourceItems(unknown,SourceCoverage.UNPROVEN,List.of(),List.of()));
         }
         gate.recheck(scope);
