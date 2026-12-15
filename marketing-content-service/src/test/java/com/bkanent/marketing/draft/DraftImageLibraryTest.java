@@ -579,6 +579,41 @@ class DraftImageLibraryTest {
     }
 
     @Test
+    void exactDerivativeRequestRejectsStaleSourceWithoutChangingOriginalReceipt() throws Exception {
+        String base = "/marketing/draft-images/derivative-applications/requests/";
+        String imagePath = BASE + "/" + first.imageUuid();
+        publish(imagePath, first, OWNER).andExpect(status().isOk());
+        scope(imagePath, "STORE", OWNER, STORE).andExpect(status().isOk());
+        var body = json.createObjectNode().put("sourceImageUuid", first.imageUuid().toString())
+                .put("requestedUse", "内部示例").put("expectedSourceVersion", 1)
+                .put("expectedSourceHash", first.contentHash());
+        var half = body.deepCopy();
+        half.remove("expectedSourceHash");
+        derivativePut(base + "half/exact", MEMBER, STORE, half).andExpect(status().isBadRequest());
+        derivativePut(base + "legacy", MEMBER, STORE, body).andExpect(status().isBadRequest());
+        var original = derivativePut(base + "original/exact", MEMBER, STORE, body)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.sourceRevision").value(1))
+                .andReturn().getResponse().getContentAsString();
+        byte[] edited = png(0x1a3232);
+        save(imagePath, first, edited, OWNER).andExpect(status().isOk());
+        publish(imagePath, new ImageRef(first.imageUuid(), 2, hash(edited)), OWNER).andExpect(status().isOk());
+        derivativePut(base + "stale/exact", MEMBER, STORE, body).andExpect(status().isConflict());
+        var current = body.deepCopy().put("expectedSourceVersion", 2).put("expectedSourceHash", hash(edited));
+        derivativePut(base + "wrong-digest/exact", MEMBER, STORE,
+                current.deepCopy().put("expectedSourceHash", first.contentHash())).andExpect(status().isConflict());
+        derivativePut(base + "original/exact", MEMBER, STORE, current).andExpect(status().isConflict());
+        var replay = derivativePut(base + "original/exact", MEMBER, STORE, body)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(replay).path("data")).isEqualTo(json.readTree(original).path("data"));
+        assertThat(count("marketing_derivative_application")).isOne();
+        scope(imagePath, "OWNER", OWNER, STORE).andExpect(status().isOk());
+        derivativePut(base + "revoked/exact", MEMBER, STORE, current).andExpect(status().isForbidden());
+        assertThat(count("marketing_derivative_application")).isOne();
+        assertThat(count("marketing_derivative_decision")).isZero();
+        assertThat(count("marketing_derivative_root_grant")).isZero();
+    }
+
+    @Test
     void derivativeDecisionCannotUseAReplacedSourceOrAChangedManager() throws Exception {
         String base = "/marketing/draft-images/derivative-applications";
         String imagePath = BASE + "/" + first.imageUuid();

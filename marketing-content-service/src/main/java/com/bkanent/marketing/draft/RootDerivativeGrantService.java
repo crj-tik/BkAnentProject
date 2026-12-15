@@ -43,9 +43,26 @@ public class RootDerivativeGrantService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Application request(String requestId, JsonNode input) {
+        return request(requestId, input, false);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Application requestExact(String requestId, JsonNode input) {
+        return request(requestId, input, true);
+    }
+
+    private Application request(String requestId, JsonNode input, boolean exact) {
         long requester = actor();
         if (requestId == null || !requestId.matches("[A-Za-z0-9._:-]{1,80}")) throw invalid();
-        checkFields(input, Set.of("sourceImageUuid", "sourcePublicationRef", "requestedUse", "previousDecisionId"));
+        checkFields(input, exact
+                ? Set.of("sourceImageUuid", "sourcePublicationRef", "requestedUse", "previousDecisionId",
+                        "expectedSourceVersion", "expectedSourceHash")
+                : Set.of("sourceImageUuid", "sourcePublicationRef", "requestedUse", "previousDecisionId"));
+        var expectedVersion = input.path("expectedSourceVersion");
+        var expectedHash = input.path("expectedSourceHash");
+        if (exact && (!expectedVersion.isIntegralNumber() || !expectedVersion.canConvertToLong()
+                || expectedVersion.longValue() < 1 || !expectedHash.isTextual()
+                || !expectedHash.textValue().matches("[a-f0-9]{64}"))) throw invalid();
         UUID source = uuid(input.path("sourceImageUuid").textValue());
         // This HTTP entry has no trusted business record from which to infer a purpose.
         String purpose = nonblank(input.path("requestedUse"), 500);
@@ -58,7 +75,12 @@ public class RootDerivativeGrantService {
                 library.lockReadable(source, requester, auth.companyId(), auth.orgStoreId()) == null)) throw denied();
         if (parent != null) requireParentForNewChild(parent);
         var replay = byRequest(requester, requestId);
-        if (replay != null) return exactReplay(replay, source, purpose, former, publication);
+        if (replay != null) {
+            if (exact) requireExactSource(replay.sourceRevision(), replay.sourceHash(), expectedVersion, expectedHash);
+            return exactReplay(replay, source, purpose, former, publication);
+        }
+        // 新申请在当前源锁内核对所见版；原键只对照持久原申请，不借新图覆盖。
+        if (exact) requireExactSource(root.version(), root.hash(), expectedVersion, expectedHash);
         if (former != null) {
             var formerApplication = jdbc.query("""
                     SELECT a.application_id,a.requester_id,a.source_uuid,a.source_revision,a.source_hash,a.requested_use,
@@ -87,6 +109,7 @@ public class RootDerivativeGrantService {
         } catch (DuplicateKeyException collision) {
             replay = byRequest(requester, requestId);
             if (replay == null) throw conflict();
+            if (exact) requireExactSource(replay.sourceRevision(), replay.sourceHash(), expectedVersion, expectedHash);
             return exactReplay(replay, source, purpose, former, publication);
         }
         if (parent != null) {
@@ -225,6 +248,10 @@ public class RootDerivativeGrantService {
     private Application application(String id) {
         return jdbc.query("SELECT " + COLUMNS + " FROM marketing_derivative_application WHERE application_id=?",
                 APPLICATION, id).stream().findFirst().orElseThrow(RootDerivativeGrantService::denied);
+    }
+
+    private static void requireExactSource(long foundVersion, String foundHash, JsonNode expectedVersion, JsonNode expectedHash) {
+        if (foundVersion != expectedVersion.longValue() || !foundHash.equals(expectedHash.textValue())) throw conflict();
     }
 
     private Application exactReplay(Application existing, UUID source, String use, String former, UUID publication) {

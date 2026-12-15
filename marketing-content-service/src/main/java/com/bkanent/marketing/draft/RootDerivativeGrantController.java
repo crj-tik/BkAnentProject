@@ -22,6 +22,12 @@ class RootDerivativeGrantController {
         return ok(grants.request(requestId, input));
     }
 
+    @PutMapping("/requests/{requestId}/exact")
+    ResponseEntity<ApiResponse<RootDerivativeGrantService.Application>> requestExact(
+            @PathVariable(name = "requestId") String requestId, @RequestBody JsonNode input) {
+        return ok(grants.requestExact(requestId, input));
+    }
+
     @PutMapping("/{id}/decision")
     ResponseEntity<ApiResponse<RootDerivativeGrantService.Outcome>> decide(
             @PathVariable(name = "id") UUID id, @RequestBody JsonNode input) {
