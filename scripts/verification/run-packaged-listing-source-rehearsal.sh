@@ -5,6 +5,8 @@ mode="${1:---source-only}"
 cd "$(dirname "$0")/../.."
 umask 077
 registration_day_probe="${BK_LISTING_REGISTRATION_DAY_STORE_PROBE:-0}"
+signing_draft_day_probe="${BK_SIGNING_DRAFT_DAY_STORE_PROBE:-0}"
+[[ "$signing_draft_day_probe" == 0 || ( "$signing_draft_day_probe" == 1 && "$registration_day_probe" == 1 ) ]] || exit 64
 [[ "$registration_day_probe" == 0 || ( "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 [[ ( "$registration_day_probe" == 1 && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 ) || "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
 root="$PWD"
@@ -224,6 +226,7 @@ openssl rand -hex 32 > "$w/customer-shared"
 openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
 if [[ "$registration_day_probe" == 1 ]]; then key_types+=(listing-day-store); fi
+if [[ "$signing_draft_day_probe" == 1 ]]; then key_types+=(listing-draft-day-store); fi
 if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
 for type in "${key_types[@]}"; do
@@ -405,12 +408,30 @@ if [[ "$registration_day_probe" == 1 ]]; then
     auth-key-id: listing-day-registration-rehearsal
     auth-private-key-file: $w/listing-day-store.pem"
 fi
+draft_day_auth_yaml=
+draft_day_listing_yaml=
+draft_day_control_yaml=
+if [[ "$signing_draft_day_probe" == 1 ]]; then
+    # 先走兼容真草稿并证无来源；随后单独开启草稿新功能，挂牌仍不启来源。
+    daily_listing_yaml=
+    draft_day_control_yaml="    listing-signing-draft-day-store-enabled: true"
+    draft_day_auth_yaml="      listing-draft-day-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-draft-day-store.pub")
+        operations: [CHECK_LISTING_SIGNING_DRAFT_DAY_STORE]
+        audiences: [listing-master-service]"
+    draft_day_listing_yaml="  signing-draft-day-store:
+    enabled: false
+    auth-key-id: listing-draft-day-rehearsal
+    auth-private-key-file: $w/listing-draft-day-store.pem"
+fi
 cat > "$w/auth.yml" <<YML
 auth:
   authorization:
     enabled: true
     library-org-identities-enabled: true
 $daily_directory_yaml
+$draft_day_control_yaml
     response-key-id: auth-rehearsal
     private-key-file: $w/auth.pem
     response-public-key: $(cat "$w/auth.pub")
@@ -423,6 +444,7 @@ $(cat "$w/auth-agent-trust.yaml")
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
         audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience$notification_audience]
 $daily_auth_yaml
+$draft_day_auth_yaml
       listing-signing-rehearsal:
         service: listing-master-service
         public-key: $(cat "$w/listing.pub")
@@ -502,6 +524,7 @@ cat > "$w/listing.yml" <<YML
 $(cat "$w/listing-a2a.yaml")
 listing:
 $daily_listing_yaml
+$draft_day_listing_yaml
 $inbox_listing_yaml
   signing-review:
     approval-enabled: true
@@ -656,8 +679,13 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
 }
 if [[ "$registration_day_probe" == 1 ]]; then
     boot_packaged_gateway
-    source "$p/packaged-registration-day-store-runtime.sh"
-    verify_registration_day_store
+    if [[ "$signing_draft_day_probe" == 1 ]]; then
+        source "$p/packaged-signing-draft-day-store-runtime.sh"
+        verify_signing_draft_day_store
+    else
+        source "$p/packaged-registration-day-store-runtime.sh"
+        verify_registration_day_store
+    fi
     exit 0
 fi
 if [[ "$appointment_inbox" == 1 ]]; then
