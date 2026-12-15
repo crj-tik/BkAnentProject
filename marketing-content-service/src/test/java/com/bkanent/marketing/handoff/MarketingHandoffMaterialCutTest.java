@@ -3169,14 +3169,36 @@ class MarketingHandoffMaterialCutTest {
                     writeFinalize(bridge.resolve("customer-selected-request.json"),json.writeValueAsString(exactRead));
                     writeFinalize(bridge.resolve("customer-wrong-request.json"),json.writeValueAsString(wrongRead));
                 }
+                boolean five="1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE"));
                 boolean additional="1".equals(System.getenv("BK_HANDOFF_LISTING_ADDITIONAL"));
-                for (int i=1;i<=(additional?4:selected?3:2);i++) {
+                for (int i=1;i<=(five?10:additional?4:selected?3:2);i++) {
                     var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),50));
                     var actual="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_CASE"))
                             ? source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth)
+                            : five ? source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth)
                             : additional ? source.recheckDepartedListingAdditionalRead(1,exact,proof,permit,challenge,"scope",auth)
                                          : source.recheckDepartedListingRead(1,exact,proof,permit,challenge,"scope",auth);
                     writeFinalize(bridge.resolve("read-marketing-"+i+".json"),json.writeValueAsString(actual));
+                }
+                if (five) {
+                    var listing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
+                            readFinalize(bridge.resolve("listing-case-public"),4));
+                    var sealed=json.readValue(readFinalize(bridge.resolve("listing-case-proof.json"),4),
+                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingFiveProof.class);
+                    assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.recheckDepartedListingAdditionalRead(1,exact,proof,
+                            permit,UUID.randomUUID(),"scope",auth));
+                    var result=source.inspectListingFiveEvidence(1,exact,proof,permit,sealed,"scope",auth,"fixture-listing-case",listing,
+                            (challenge,mark)->{
+                                try {
+                                    writeFinalize(bridge.resolve("read-challenge-11"),challenge.toString());
+                                    writeFinalize(bridge.resolve("read-marketing-11.json"),json.writeValueAsString(mark));
+                                    return json.readValue(readFinalize(bridge.resolve("read-auth-11.json"),4),
+                                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
+                                } catch (Exception failed) { throw new IllegalStateException(failed); }
+                            });
+                    assertThat(result.coverage()).isEqualTo("PARTIAL_LISTING_FIVE_ONE_NATIVE_SNAPSHOT");
+                    assertThat(result.digest()).matches("[a-f0-9]{64}");
+                    System.out.println("HANDOFF_LISTING_MARKETING_FIVE_SAME_CUT_PARTIAL_ONLY_OK");
                 }
                 if (additional) {
                     var listing=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(

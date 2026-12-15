@@ -16,31 +16,33 @@ final class ListingHandoffReturnedSigningFacts {
         this.jdbc = Objects.requireNonNull(jdbc);
     }
 
-    Snapshot inspect(ListingHandoffSigningDraftFacts.StoreScope scope) {
+    Snapshot inspect(ListingHandoffSigningDraftFacts.StoreScope scope) { return inspect(scope,0); }
+
+    Snapshot inspect(ListingHandoffSigningDraftFacts.StoreScope scope,long mapping) {
         if (scope == null || !scope.valid()) return incomplete();
         // 先枚举本人的现行未结，再按来源归类，不能先把未知候选过滤为零。
         var rows = jdbc.query("""
                 WITH sources AS (
                     SELECT signing_id,1 AS rev,NULL AS event_id,hold_id,listing_id,listing_version,actor_user_id,
-                           broker_id,company_id,business_date,attributed_store_org_id,attributed_store_business_id,
+                           broker_id,company_id,business_date,attributed_store_org_id,attributed_store_business_id,attributed_mapping_version,
                            current_store_org_id,current_store_business_id,command_id,declaration_digest AS digest,
                            NULL AS collaboration_id,NULL AS proposal_id,NULL AS proposal_version,
                            NULL AS proposal_digest,draft_id,1 AS mode
                     FROM listing_signing_single_submission_day_store_origin WHERE actor_user_id=?
                     UNION ALL
                     SELECT signing_id,1,NULL,hold_id,listing_id,listing_version,actor_user_id,broker_id,company_id,
-                           business_date,attributed_store_org_id,attributed_store_business_id,current_store_org_id,
+                           business_date,attributed_store_org_id,attributed_store_business_id,attributed_mapping_version,current_store_org_id,
                            current_store_business_id,command_id,declaration_digest,collaboration_id,NULL,
                            collaboration_version,NULL,draft_id,2
                     FROM listing_signing_collab_registration_day_store_origin WHERE actor_user_id=?
                     UNION ALL
                     SELECT signing_id,revision_after,event_id,hold_id,listing_id,listing_version,actor_user_id,broker_id,
-                           company_id,business_date,attributed_store_org_id,attributed_store_business_id,current_store_org_id,
+                           company_id,business_date,attributed_store_org_id,attributed_store_business_id,attributed_mapping_version,current_store_org_id,
                            current_store_business_id,command_id,revision_digest,NULL,NULL,NULL,NULL,NULL,3
                     FROM listing_signing_single_resubmission_day_store_origin WHERE actor_user_id=?
                     UNION ALL
                     SELECT signing_id,revision_after,event_id,hold_id,listing_id,listing_version,actor_user_id,broker_id,
-                           company_id,business_date,attributed_store_org_id,attributed_store_business_id,current_store_org_id,
+                           company_id,business_date,attributed_store_org_id,attributed_store_business_id,attributed_mapping_version,current_store_org_id,
                            current_store_business_id,command_id,revision_digest,collaboration_id,proposal_id,
                            proposal_version,proposal_digest,NULL,4
                     FROM listing_signing_collab_resubmission_day_store_origin WHERE actor_user_id=?
@@ -48,7 +50,7 @@ final class ListingHandoffReturnedSigningFacts {
                 SELECT r.signing_id,d.listing_id,q.event_id AS return_id,r.registration_revision,
                        r.registration_revision-1 AS material_revision,o.listing_version,o.digest,o.broker_id,o.company_id,
                        o.business_date,o.attributed_store_org_id,o.attributed_store_business_id,
-                       o.current_store_org_id,o.current_store_business_id,
+                       o.current_store_org_id,o.current_store_business_id,o.attributed_mapping_version,q.request_hash AS return_hash,
                        CASE WHEN o.mode IN (1,2) THEN r.request_hash ELSE n.request_hash END AS material_hash,
                        CASE WHEN r.registered_company_id=o.company_id AND o.actor_user_id=r.actor_user_id
                             AND d.actor_user_id=r.actor_user_id AND d.broker_id=o.broker_id AND d.listing_id=o.listing_id
@@ -108,10 +110,10 @@ final class ListingHandoffReturnedSigningFacts {
                 ORDER BY r.signing_id LIMIT 65
                 """, (rs, index) -> new Candidate(rs.getBoolean("proven") && Objects.equals(rs.getString("digest"), hex(rs.getBytes("material_hash"))), rs.getLong("broker_id"), rs.getLong("company_id"),
                 rs.getLong("attributed_store_org_id"), rs.getLong("attributed_store_business_id"),
-                rs.getLong("current_store_org_id"), rs.getLong("current_store_business_id"),
+                rs.getLong("current_store_org_id"), rs.getLong("current_store_business_id"),rs.getLong("attributed_mapping_version"),
                 new Item(rs.getString("signing_id"), rs.getLong("listing_id"), rs.getString("return_id"),
                         rs.getLong("registration_revision"), rs.getLong("material_revision"), rs.getLong("listing_version"),
-                        rs.getString("digest"), rs.getObject("business_date", LocalDate.class))), scope.actorId(), scope.actorId(), scope.actorId(), scope.actorId(), scope.actorId());
+                        rs.getString("digest"), rs.getObject("business_date", LocalDate.class),hex(rs.getBytes("return_hash")))), scope.actorId(), scope.actorId(), scope.actorId(), scope.actorId(), scope.actorId());
         if (rows.size() > LIMIT) return incomplete();
         var items = new ArrayList<Item>();
         var seen = new java.util.HashSet<String>();
@@ -124,7 +126,7 @@ final class ListingHandoffReturnedSigningFacts {
             if (row.company() != scope.companyId()) continue;
             if ((row.storeOrg() == scope.storeOrgId()) != (row.store() == scope.storeBusinessId())) return incomplete();
             if (row.storeOrg() != scope.storeOrgId()) continue;
-            if (row.broker() != scope.brokerId()) return incomplete();
+            if (row.broker() != scope.brokerId() || (mapping>0 && (row.mapping()!=mapping || item.returnDigest()==null))) return incomplete();
             items.add(item);
         }
         return new Snapshot(false, List.copyOf(items));
@@ -136,8 +138,8 @@ final class ListingHandoffReturnedSigningFacts {
 
     record Snapshot(boolean blocked, List<Item> items) { }
     record Item(String signingId, long listingId, String returnId, long returnRevision, long materialRevision,
-                long listingVersion, String digest, LocalDate businessDate) { }
+                long listingVersion, String digest, LocalDate businessDate,String returnDigest) { }
 
     private record Candidate(boolean proven, long broker, long company, long storeOrg, long store,
-                             long currentOrg, long currentStore, Item item) { }
+                             long currentOrg, long currentStore,long mapping, Item item) { }
 }

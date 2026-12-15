@@ -107,14 +107,51 @@ final class ListingHandoffOpenMaterialsInventory {
         if (marketing==null || auth==null || marketing.equals(auth) || live==null) throw unavailable();
         var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
         HandoffFinalizeCaseEvidence.verifyListingAdditionalReadPermit(department,permit,authId,auth,clock.instant());
-        requireLive(permit,marketingId,marketing,authId,auth,live,clock,true);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.ADDITIONAL);
         var observed=observeAdditional(department,marketingId,marketing,clock,scope,permit);
         if (observed==null) throw unavailable();
-        requireLive(permit,marketingId,marketing,authId,auth,live,clock,true);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.ADDITIONAL);
         // 读后再取独立本域快照；临界预约过期、被审核或材料换版都不能继续沿用。
         if (!observed.equals(observeAdditional(department,marketingId,marketing,clock,scope,permit))) throw unavailable();
         HandoffFinalizeCaseEvidence.verifyListingAdditionalReadPermit(department,permit,authId,auth,clock.instant());
         return HandoffFinalizeCaseEvidence.issueListingAdditionalProof(permit,observed.pending(),observed.formal(),keyId,signer);
+    }
+
+    HandoffFinalizeCaseEvidence.ListingFiveProof proveDepartedFiveCase(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingId,java.security.PublicKey marketing,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            String authId,java.security.PublicKey auth,String keyId,java.security.PrivateKey signer,ReadLiveGate live,java.time.Clock clock) {
+        if (marketing==null || auth==null || marketing.equals(auth) || live==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var sameCut=observeFive(department,marketingId,marketing,clock,scope,permit);
+        if (sameCut==null) throw unavailable();
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        if (!sameCut.equals(observeFive(department,marketingId,marketing,clock,scope,permit))) throw unavailable();
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        return HandoffFinalizeCaseEvidence.issueListingFiveProof(permit,sameCut,keyId,signer);
+    }
+
+    private String observeFive(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,
+            java.security.PublicKey marketing,java.time.Clock clock,HandoffFinalizeCaseEvidence.Case scope,
+            HandoffFinalizeCaseEvidence.ReadPermit permit) {
+        return readScoped(()->departedAnchor(scope,permit.store()),(actor,snapshot)->{
+            var anchor=frozenStore(department,marketingId,marketing,clock,actor,snapshot);
+            if (!permit.store().matches(anchor) || !snapshot.formalAppointmentsChecked()) return null;
+            // 五类都取自同一个原生事务，绝不拼接既有的三类与两类答证。
+            return caseDigest("LISTING_FIVE_ONE_NATIVE_CUT",scope.nonce(),java.util.stream.Stream.of(
+                    snapshot.drafts().stream().map(x->frame("DRAFT",x.draftId(),x.listingId(),x.listingVersion(),x.businessDate(),
+                            x.attributedMappingVersion(),x.receiptDigest())),
+                    snapshot.returnedSignings().stream().map(x->frame("RETURNED_SIGNING",x.signingId(),x.listingId(),x.returnId(),
+                            x.returnRevision(),x.materialRevision(),x.listingVersion(),x.digest(),x.returnDigest(),x.businessDate())),
+                    snapshot.returnedTransfers().stream().map(x->frame("RETURNED_TRANSFER",x.returnId(),x.submissionId(),x.listingId(),
+                            x.signingId(),x.signingRevision(),x.evidenceRevision(),x.businessDate(),x.materialDigest(),x.returnDigest())),
+                    snapshot.pendingSignings().stream().map(x->frame("PENDING_SIGNING",x.signingId(),x.listingId(),x.holdId(),
+                            x.registrationRevision(),x.listingVersion(),x.materialDigest(),x.businessDate())),
+                    snapshot.formalAppointments().stream().map(x->frame("FUTURE_FORMAL_APPOINTMENT",x.appointmentId(),x.listingId(),
+                            x.listingVersion(),x.plannedMs(),x.businessDate(),x.commandDigest())))
+                    .flatMap(x->x).sorted().toList());
+        },null,true,permit.store().mappingRevision(),true);
     }
 
     private Additional observeAdditional(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,
@@ -149,11 +186,11 @@ final class ListingHandoffOpenMaterialsInventory {
 
     private static void requireLive(HandoffFinalizeCaseEvidence.ReadPermit permit,String marketingId,java.security.PublicKey marketing,
             String authId,java.security.PublicKey auth,ReadLiveGate gate,java.time.Clock clock) {
-        requireLive(permit,marketingId,marketing,authId,auth,gate,clock,false);
+        requireLive(permit,marketingId,marketing,authId,auth,gate,clock,ReadPurpose.BASE);
     }
 
     private static void requireLive(HandoffFinalizeCaseEvidence.ReadPermit permit,String marketingId,java.security.PublicKey marketing,
-            String authId,java.security.PublicKey auth,ReadLiveGate gate,java.time.Clock clock,boolean additional) {
+            String authId,java.security.PublicKey auth,ReadLiveGate gate,java.time.Clock clock,ReadPurpose purpose) {
         var challenge=java.util.UUID.randomUUID();
         final ReadCurrent confirmation;
         try { confirmation=gate.confirm(challenge); }
@@ -161,7 +198,10 @@ final class ListingHandoffOpenMaterialsInventory {
         catch (RuntimeException failed) { throw unavailable(); }
         if (confirmation==null) throw unavailable();
         var now=clock.instant();
-        if (additional) {
+        if (purpose==ReadPurpose.FIVE) {
+            HandoffFinalizeCaseEvidence.verifyListingFiveLiveMarketing(permit,challenge,confirmation.marketing(),now,marketingId,marketing);
+            HandoffFinalizeCaseEvidence.verifyListingFiveLiveAuth(permit,challenge,confirmation.auth(),now,authId,auth);
+        } else if (purpose==ReadPurpose.ADDITIONAL) {
             HandoffFinalizeCaseEvidence.verifyListingAdditionalLiveMarketing(permit,challenge,confirmation.marketing(),now,marketingId,marketing);
             HandoffFinalizeCaseEvidence.verifyListingAdditionalLiveAuth(permit,challenge,confirmation.auth(),now,authId,auth);
         } else {
@@ -197,6 +237,8 @@ final class ListingHandoffOpenMaterialsInventory {
             return store;
     }
 
+    private enum ReadPurpose { BASE, ADDITIONAL, FIVE }
+
     @FunctionalInterface
     interface ReadLiveGate { ReadCurrent confirm(java.util.UUID challenge); }
 
@@ -227,6 +269,12 @@ final class ListingHandoffOpenMaterialsInventory {
     private <T> T readScoped(java.util.function.Supplier<ListingHandoffSigningDraftFacts.StoreScope> identify,
             java.util.function.BiFunction<ListingHandoffSigningDraftFacts.StoreScope,Snapshot,T> project,T unavailable,boolean includeFormal,
             long requiredAdditionalMapping) {
+        return readScoped(identify,project,unavailable,includeFormal,requiredAdditionalMapping,false);
+    }
+
+    private <T> T readScoped(java.util.function.Supplier<ListingHandoffSigningDraftFacts.StoreScope> identify,
+            java.util.function.BiFunction<ListingHandoffSigningDraftFacts.StoreScope,Snapshot,T> project,T unavailable,boolean includeFormal,
+            long requiredAdditionalMapping,boolean sameCutFive) {
         try {
             var result = read.execute(status -> {
                 // Connector/J 已在建事务时把 JDBC 只读传播到 MySQL；额外的 SET 会被只读连接拒绝。
@@ -234,11 +282,12 @@ final class ListingHandoffOpenMaterialsInventory {
                 var scope=identify.get();
                 if (scope==null || !scope.valid()) return unavailable;
                 // 同一数据库、同一个受限事务快照；任何源不全都不返回部分明细。
-                var draft = drafts.inspect(scope);
+                long baseMapping=sameCutFive?requiredAdditionalMapping:0;
+                var draft = drafts.inspect(scope,baseMapping);
                 if (draft.blocked()) return unavailable;
-                var signing = signings.inspect(scope);
+                var signing = signings.inspect(scope,baseMapping);
                 if (signing.blocked()) return unavailable;
-                var transfer = transfers.inspect(scope);
+                var transfer = transfers.inspect(scope,baseMapping);
                 if (transfer.blocked()) return unavailable;
                 var pending=pendingSignings.inspect(scope,requiredAdditionalMapping);
                 if (pending.blocked()) return unavailable;

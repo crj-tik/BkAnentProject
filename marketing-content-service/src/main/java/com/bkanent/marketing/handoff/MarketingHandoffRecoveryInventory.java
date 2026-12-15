@@ -165,6 +165,37 @@ final class MarketingHandoffRecoveryInventory {
         return new PartialBusinessEvidence("PARTIAL_LISTING_PENDING_SIGNING_AND_FORMAL_APPOINTMENT",digest);
     }
 
+    HandoffFinalizeCaseEvidence.LiveCheck recheckDepartedListingFiveRead(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,UUID challenge,
+            String authId,PublicKey auth) {
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return HandoffFinalizeCaseEvidence.attestListingFiveMarketingCurrent(permit,challenge,clock.instant(),marketingKeyId,issuer);
+    }
+
+    PartialBusinessEvidence inspectListingFiveEvidence(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof proof,String authId,PublicKey auth,
+            String listingId,PublicKey listing,SupplementalGrantCheck live) {
+        if (auth==null || listing==null || live==null || auth.equals(listing) || auth.equals(marketingKey)
+                || listing.equals(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var exact=HandoffFinalizeCaseEvidence.verifyListingFiveProof(department,permit,proof,
+                authId,auth,listingId,listing,clock.instant());
+        var challenge=UUID.randomUUID();
+        var mark=recheckDepartedListingFiveRead(outgoing,ref,department,permit,challenge,authId,auth);
+        final HandoffFinalizeCaseEvidence.LiveCheck checked;
+        try { checked=live.confirm(challenge,mark); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var now=clock.instant();
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,now);
+        HandoffFinalizeCaseEvidence.verifyListingFiveLiveAuth(permit,challenge,checked,now,authId,auth);
+        var digest=AuthzCanonicalHash.bodyHash((department.scope().nonce()+"\n"+exact.sameSnapshotDigest()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        return new PartialBusinessEvidence("PARTIAL_LISTING_FIVE_ONE_NATIVE_SNAPSHOT",digest);
+    }
+
     com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck recheckDepartedCustomerRead(long outgoing, Ref ref,
             com.bkanent.common.authz.HandoffFinalizeCaseEvidence.DepartmentProof department,
             com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit permit,UUID challenge,String authKeyId,PublicKey auth) {

@@ -110,6 +110,52 @@ public final class PackagedOpenMaterialsInventory {
                 throw new IllegalStateException(refused);
             }
         };
+        if ("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE"))) {
+            var clock=java.time.Clock.systemUTC();
+            try {
+                source.proveDepartedAdditionalCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                        "fixture-listing-case",listing.getPrivate(),gate,clock);
+                throw new AssertionError("五类票不能借旧追加两类");
+            } catch (AuthzException denied) { require(denied.code()==AuthzErrorCode.PERMISSION_DENIED,"须按票据独立用途拒绝"); }
+            for (var kind:java.util.List.of("formal","pending","returned-signing","returned-transfer","draft","cross-store","drift")) {
+                try {
+                    source.proveDepartedFiveCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                            "fixture-listing-case",listing.getPrivate(),challenge->{
+                                if ("drift".equals(kind) && count.get()==7) {
+                                    try {
+                                        writeCase(path.resolve("listing-additional-blocked-drift-begin"),"首份真实快照");
+                                        waitCase(path.resolve("listing-additional-restored-drift-begin"),4);
+                                    } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                }
+                                return gate.confirm(challenge);
+                            },clock);
+                    throw new AssertionError("五类同截点误收 "+kind);
+                } catch (AuthzException denied) {
+                    require(denied.code()==AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,"须确切缺源或漂移拒，不能掩饰批准");
+                }
+                writeCase(path.resolve("listing-additional-blocked-"+kind),"已阻断");
+                waitCase(path.resolve("listing-additional-restored-"+kind),4);
+            }
+            var five=source.proveDepartedFiveCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                    "fixture-listing-case",listing.getPrivate(),gate,clock);
+            require(count.get()==10,"各缺证、双活查到漂移、双活正例");
+            var day=permit.store().businessDate();
+            long planned=Long.parseLong(java.nio.file.Files.readString(waitCase(path.resolve("listing-additional-fixture-planned"),4)).strip());
+            var expected=java.util.List.of(
+                    ListingHandoffOpenMaterialsInventory.frame("DRAFT","draft-open",91101,5,day,1,"1".repeat(64)),
+                    ListingHandoffOpenMaterialsInventory.frame("RETURNED_SIGNING","sign-correct",91102,"sign-return",2,1,5,
+                            "1".repeat(64),"2".repeat(64),day),
+                    ListingHandoffOpenMaterialsInventory.frame("RETURNED_TRANSFER","transfer-return","transfer-material",91103,
+                            "sign-approved",2,1,day,"1".repeat(64),"2".repeat(64)),
+                    ListingHandoffOpenMaterialsInventory.frame("PENDING_SIGNING","pending-si",91104,"hold-si",1,5,"1".repeat(64),day),
+                    ListingHandoffOpenMaterialsInventory.frame("FUTURE_FORMAL_APPOINTMENT","handoff-appt-next",91101,5,planned,day,"4".repeat(64))
+                    ).stream().sorted().toList();
+            require(five.sameSnapshotDigest().equals(ListingHandoffOpenMaterialsInventory.caseDigest("LISTING_FIVE_ONE_NATIVE_CUT",
+                    department.scope().nonce(),expected)),"五类须各含精确事项，不能把过去或取消预约算进来");
+            writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(five));
+            System.out.println("HANDOFF_REAL_LISTING_DATABASE_CASE_PROOF_NO_MATERIAL_OK");
+            return;
+        }
         if ("1".equals(System.getenv("BK_HANDOFF_LISTING_ADDITIONAL"))) {
             var clock=java.time.Clock.systemUTC();
             try {

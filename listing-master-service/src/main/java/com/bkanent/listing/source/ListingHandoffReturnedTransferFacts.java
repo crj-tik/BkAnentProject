@@ -18,18 +18,20 @@ final class ListingHandoffReturnedTransferFacts {
         this.jdbc = Objects.requireNonNull(jdbc);
     }
 
-    Snapshot inspect(ListingHandoffSigningDraftFacts.StoreScope scope) {
+    Snapshot inspect(ListingHandoffSigningDraftFacts.StoreScope scope) { return inspect(scope,0); }
+
+    Snapshot inspect(ListingHandoffSigningDraftFacts.StoreScope scope,long mapping) {
         if (scope == null || !scope.valid()) return incomplete();
         // 先按原经办枚举现退回，不按可信来源、店或版本提前过滤未知候选。
         var rows = jdbc.query("""
                 SELECT r.return_id,s.submission_id,s.listing_id,s.signing_id,s.evidence_revision,s.signing_revision,
-                       s.broker_id,s.content_digest,reg.registered_company_id,
+                       s.broker_id,s.content_digest,reg.registered_company_id,r.request_hash AS return_hash,
                        f.submission_id AS first_id,f.company_id AS first_company,f.business_date AS first_date,
                        f.attributed_store_org_id AS first_org,f.attributed_store_business_id AS first_store,
-                       f.material_digest AS first_digest,
+                       f.material_digest AS first_digest,f.attributed_mapping_version AS first_mapping,
                        c.submission_id AS correction_id,c.company_id AS correction_company,c.business_date AS correction_date,
                        c.attributed_store_org_id AS correction_org,c.attributed_store_business_id AS correction_store,
-                       c.material_digest AS correction_digest,c.returned_material_digest,prior.content_digest AS prior_digest,
+                       c.material_digest AS correction_digest,c.attributed_mapping_version AS correction_mapping,c.returned_material_digest,prior.content_digest AS prior_digest,
                        CASE WHEN f.submission_id IS NOT NULL AND f.listing_id=s.listing_id AND f.signing_id=s.signing_id
                           AND f.approval_id=s.approval_id AND f.hold_id=s.hold_id AND f.signing_revision=s.signing_revision
                           AND f.evidence_revision=s.evidence_revision AND s.evidence_revision=1
@@ -95,6 +97,8 @@ final class ListingHandoffReturnedTransferFacts {
             }
             if (origin.organization() != scope.storeOrgId()) continue;
             if (row.broker() != scope.brokerId() || !identified.add(row.item().signingId())) return incomplete();
+            if (mapping>0 && (origin.mapping()!=mapping || row.item().materialDigest()==null
+                    || row.item().returnDigest()==null || row.item().businessDate()==null)) return incomplete();
             matches.add(row.item());
         }
         return new Snapshot(false, List.copyOf(matches));
@@ -106,14 +110,14 @@ final class ListingHandoffReturnedTransferFacts {
         String prefix = first ? "first" : "correction";
         String material = hex(row.getBytes("content_digest"));
         Origin origin = first == correction ? null : new Origin(row.getLong(prefix + "_company"),
-                row.getLong(prefix + "_org"), row.getLong(prefix + "_store"));
+                row.getLong(prefix + "_org"), row.getLong(prefix + "_store"),row.getLong(prefix+"_mapping"));
         boolean exact = origin != null && row.getBoolean("live_exact") && row.getBoolean(prefix + "_exact")
                 && row.getLong("registered_company_id") == origin.company() && origin.company() > 0
                 && row.getString(prefix + "_digest").equals(material)
                 && (!correction || Objects.equals(row.getString("returned_material_digest"), hex(row.getBytes("prior_digest"))));
         return new Candidate(row.getLong("broker_id"), exact, origin, new Item(row.getString("return_id"),
                 row.getString("submission_id"), row.getLong("listing_id"), row.getString("signing_id"),
-                row.getLong("signing_revision"), row.getLong("evidence_revision"), row.getObject(prefix + "_date", LocalDate.class)));
+                row.getLong("signing_revision"), row.getLong("evidence_revision"), row.getObject(prefix + "_date", LocalDate.class),material,hex(row.getBytes("return_hash"))));
     }
 
     private static String hex(byte[] digest) {
@@ -124,8 +128,8 @@ final class ListingHandoffReturnedTransferFacts {
 
     record Snapshot(boolean blocked, List<Item> items) { }
     record Item(String returnId, String submissionId, long listingId, String signingId, long signingRevision,
-                long evidenceRevision, LocalDate businessDate) { }
+                long evidenceRevision, LocalDate businessDate,String materialDigest,String returnDigest) { }
 
-    private record Origin(long company, long organization, long store) { }
+    private record Origin(long company, long organization, long store,long mapping) { }
     private record Candidate(long broker, boolean exact, Origin origin, Item item) { }
 }

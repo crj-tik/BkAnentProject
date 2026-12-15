@@ -1022,23 +1022,46 @@ class WorkStoreMembershipHistoryTest {
         var department=json.readValue(waitCaseFile(bridge.resolve("marketing-case-proof.json"),12).toFile(),HandoffFinalizeCaseEvidence.DepartmentProof.class);
         clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
         var locator=new HandoffFinalizeCaseEvidence.FrozenStore(101,501,1,originMembership,businessDate.toString());
+        boolean five="1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE"));
         boolean additional="1".equals(System.getenv("BK_HANDOFF_LISTING_ADDITIONAL"));
-        var pre=additional ? select.preReadListingAdditional(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate())
+        var pre=five ? select.preReadListingFive(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate())
+                : additional ? select.preReadListingAdditional(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate())
                 : select.preRead(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate());
-        if (additional) assertThrows(AuthzException.class,()->HandoffFinalizeCaseEvidence.verifyReadPermit(
+        if (additional || five) assertThrows(AuthzException.class,()->HandoffFinalizeCaseEvidence.verifyReadPermit(
                 department,pre,"scope",ticket.getPublic(),clock.instant()));
         writeCaseProof(bridge.resolve("case-read-permit.json"),json.writeValueAsString(pre));
         java.util.UUID challenge=null;
         HandoffFinalizeCaseEvidence.LiveCheck mark=null;
-        for (int i=1;i<=(additional?6:2);i++) {
+        for (int i=1;i<=(five?11:additional?6:2);i++) {
             challenge=java.util.UUID.fromString(Files.readString(waitCaseFile(bridge.resolve("read-challenge-"+i),4)));
             mark=json.readValue(waitCaseFile(bridge.resolve("read-marketing-"+i+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
             clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
-            var confirmed=additional
-                    ? select.recheckListingAdditionalRead(department,"fixture-marketing-case",marketing,pre,challenge,mark,"scope",
+            var confirmed=five ? select.recheckListingFiveRead(department,"fixture-marketing-case",marketing,pre,challenge,
+                    mark,"scope",ticket.getPublic(),ticket.getPrivate())
+                    : additional ? select.recheckListingAdditionalRead(department,"fixture-marketing-case",marketing,pre,challenge,mark,"scope",
                             ticket.getPublic(),ticket.getPrivate())
                     : select.recheckRead(department,"fixture-marketing-case",marketing,pre,challenge,mark,"scope",ticket.getPublic(),ticket.getPrivate());
             writeCaseProof(bridge.resolve("read-auth-"+i+".json"),json.writeValueAsString(confirmed));
+        }
+        if (five) {
+            var fiveProof=json.readValue(waitCaseFile(bridge.resolve("listing-case-proof.json"),4).toFile(),
+                    HandoffFinalizeCaseEvidence.ListingFiveProof.class);
+            assertNotNull(HandoffFinalizeCaseEvidence.verifyListingFiveProof(department,pre,fiveProof,
+                    "scope",ticket.getPublic(),"fixture-listing-case",listing,clock.instant()));
+            var latest=challenge;
+            var approval=mark;
+            assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,
+                    ()->select.recheckListingAdditionalRead(department,"fixture-marketing-case",marketing,pre,latest,approval,
+                            "scope",ticket.getPublic(),ticket.getPrivate())).code());
+            jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=?",Timestamp.from(clock.instant()));
+            assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,
+                    ()->select.recheckListingFiveRead(department,"fixture-marketing-case",marketing,pre,latest,approval,
+                            "scope",ticket.getPublic(),ticket.getPrivate())).code());
+            jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=NULL");
+            Files.writeString(bridge.resolve("auth-case-complete"),"范围通过，不办结");
+            System.out.println("HANDOFF_REAL_AUTH_TWO_SIGNERS_EXACT_CASE_SCOPE_OK");
+            System.out.println("HANDOFF_LISTING_FIVE_AUTH_LIVE_REVOKED_OLD_PURPOSE_DENIED_OK");
+            return;
         }
         if (additional) {
             var materials=json.readValue(waitCaseFile(bridge.resolve("listing-case-proof.json"),4).toFile(),

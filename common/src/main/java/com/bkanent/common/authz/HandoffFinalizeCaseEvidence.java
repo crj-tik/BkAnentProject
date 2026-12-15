@@ -19,6 +19,10 @@ public final class HandoffFinalizeCaseEvidence {
     private static final String LISTING_ADDITIONAL_MARKETING_LIVE = "bkanent:marketing:handoff-listing-additional-cut-current:v1";
     private static final String LISTING_ADDITIONAL_AUTH_LIVE = "bkanent:auth:handoff-listing-additional-grant-current:v1";
     private static final String LISTING_ADDITIONAL_PROOF = "bkanent:listing:handoff-pending-signing-and-formal-appointment-partial:v1";
+    private static final String LISTING_FIVE_READ = "bkanent:auth:handoff-listing-five-same-cut-read-only:v1";
+    private static final String LISTING_FIVE_MARKETING_LIVE = "bkanent:marketing:handoff-listing-five-same-cut-current:v1";
+    private static final String LISTING_FIVE_AUTH_LIVE = "bkanent:auth:handoff-listing-five-same-cut-grant-current:v1";
+    private static final String LISTING_FIVE_PROOF = "bkanent:listing:handoff-five-kinds-one-native-cut-partial:v1";
     private static final String CUSTOMER_READ = "bkanent:auth:handoff-customer-inquiry-read-only:v1";
     private static final String CUSTOMER_MARKETING_LIVE = "bkanent:marketing:handoff-customer-inquiry-cut-current:v1";
     private static final String CUSTOMER_AUTH_LIVE = "bkanent:auth:handoff-customer-inquiry-grant-current:v1";
@@ -192,6 +196,52 @@ public final class HandoffFinalizeCaseEvidence {
                 || !verify(LISTING_ADDITIONAL_PROOF,proof.body(),proof.signature(),listing)) throw denied();
         AuthzContract.hash(proof.pendingSigningDigest());
         AuthzContract.hash(proof.formalAppointmentDigest());
+        return proof;
+    }
+
+    /** 五类同一 Listing 原生截点的只读票，不能借旧用途或当全域。 */
+    public static ReadPermit issueListingFiveReadPermit(DepartmentProof department,FrozenStore store,UUID grantId,
+            long grantVersion,long permissionRevision,long at,long until,String keyId,PrivateKey key) {
+        return issueReadPermit(department,store,grantId,grantVersion,permissionRevision,at,until,keyId,key,LISTING_FIVE_READ);
+    }
+
+    public static void verifyListingFiveReadPermit(DepartmentProof department,ReadPermit permit,String keyId,PublicKey key,Instant now) {
+        verifyReadPermit(department,permit,keyId,key,now,LISTING_FIVE_READ);
+    }
+
+    public static LiveCheck attestListingFiveMarketingCurrent(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key) {
+        return live(permit,challenge,at,kid,key,LISTING_FIVE_MARKETING_LIVE);
+    }
+
+    public static LiveCheck attestListingFiveAuthCurrent(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key) {
+        return live(permit,challenge,at,kid,key,LISTING_FIVE_AUTH_LIVE);
+    }
+
+    public static void verifyListingFiveLiveMarketing(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key) {
+        verifyLive(permit,challenge,check,now,kid,key,LISTING_FIVE_MARKETING_LIVE);
+    }
+
+    public static void verifyListingFiveLiveAuth(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String kid,PublicKey key) {
+        verifyLive(permit,challenge,check,now,kid,key,LISTING_FIVE_AUTH_LIVE);
+    }
+
+    public record ListingFiveProof(String permitHash,String sameSnapshotDigest,String keyId,String signature) {
+        private String body() { return permitHash+"\n"+sameSnapshotDigest+"\n"+keyId; }
+    }
+
+    public static ListingFiveProof issueListingFiveProof(ReadPermit permit,String snapshot,String kid,PrivateKey key) {
+        AuthzContract.hash(snapshot);
+        var body=new ListingFiveProof(permitHash(permit),snapshot,kid,null);
+        return new ListingFiveProof(body.permitHash(),snapshot,kid,sign(LISTING_FIVE_PROOF,body.body(),key));
+    }
+
+    public static ListingFiveProof verifyListingFiveProof(DepartmentProof department,ReadPermit permit,ListingFiveProof proof,
+            String authId,PublicKey auth,String listingId,PublicKey listing,Instant now) {
+        verifyListingFiveReadPermit(department,permit,authId,auth,now);
+        if (proof==null || listing==null || auth.equals(listing) || listingId==null || !listingId.equals(proof.keyId())
+                || !permitHash(permit).equals(proof.permitHash())
+                || !verify(LISTING_FIVE_PROOF,proof.body(),proof.signature(),listing)) throw denied();
+        AuthzContract.hash(proof.sameSnapshotDigest());
         return proof;
     }
 

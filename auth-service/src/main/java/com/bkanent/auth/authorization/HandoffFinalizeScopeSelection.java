@@ -95,6 +95,29 @@ final class HandoffFinalizeScopeSelection {
         return HandoffFinalizeCaseEvidence.attestListingAdditionalAuthCurrent(pre,challenge,clock.instant(),keyId,key);
     }
 
+    HandoffFinalizeCaseEvidence.ReadPermit preReadListingFive(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingId,PublicKey marketing,HandoffFinalizeCaseEvidence.FrozenStore locator,
+            long grantVersion,String keyId,PrivateKey key) {
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        var bound=eligible(subject(scope,locator,grantVersion),true,true);
+        return HandoffFinalizeCaseEvidence.issueListingFiveReadPermit(department,locator,bound.id(),bound.version(),
+                bound.permissionRevision(),bound.issued(),bound.until(),keyId,key);
+    }
+
+    HandoffFinalizeCaseEvidence.LiveCheck recheckListingFiveRead(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingId,PublicKey marketing,HandoffFinalizeCaseEvidence.ReadPermit pre,UUID challenge,
+            HandoffFinalizeCaseEvidence.LiveCheck marketLive,String keyId,PublicKey auth,PrivateKey key) {
+        if (marketing==null || marketing.equals(auth)) throw denied();
+        var now=clock.instant();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,now);
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,pre,keyId,auth,now);
+        HandoffFinalizeCaseEvidence.verifyListingFiveLiveMarketing(pre,challenge,marketLive,now,marketingId,marketing);
+        var bound=eligible(subject(scope,pre.store(),pre.grantVersion()),true,true);
+        if (!bound.id().equals(pre.grantId()) || bound.permissionRevision()!=pre.permissionRevision()) throw denied();
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,pre,keyId,auth,clock.instant());
+        return HandoffFinalizeCaseEvidence.attestListingFiveAuthCurrent(pre,challenge,clock.instant(),keyId,key);
+    }
+
     HandoffFinalizeCaseEvidence.ReadPermit preReadCustomer(HandoffFinalizeCaseEvidence.DepartmentProof department,
             String marketingId,PublicKey marketing,HandoffFinalizeCaseEvidence.FrozenStore locator,
             long grantVersion,String keyId,PrivateKey key) {

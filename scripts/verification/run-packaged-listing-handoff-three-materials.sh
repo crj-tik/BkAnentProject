@@ -52,7 +52,7 @@ UPDATE listing_transfer_first_day_store_origin
     SET actor_user_id=1,company_id=100,attributed_store_org_id=101,attributed_store_business_id=501,
         attributed_mapping_version=1,attributed_membership_id=1,business_date='$day' WHERE actor_user_id=123;
 SQL
-    if [[ "${BK_HANDOFF_LISTING_ADDITIONAL:-0}" == 1 ]]; then
+    if [[ "${BK_HANDOFF_LISTING_ADDITIONAL:-0}" == 1 || "${BK_HANDOFF_LISTING_FIVE:-0}" == 1 ]]; then
         sale_mysql_root bk_listing < "$p/fixtures/listing-handoff-pending-signing.sql"
         sale_mysql_root bk_listing < "$p/fixtures/listing-handoff-formal-appointment.sql"
         sale_mysql_root bk_listing <<SQL
@@ -76,32 +76,66 @@ SQL
         before="$(sale_mysql_root bk_listing -e "SELECT planned_ms FROM listing_viewing_appointment WHERE appointment_id='handoff-appt-next'")"
         [[ "$before" =~ ^[0-9]+$ ]]
         printf '%s\n' "$before" >"$BK_HANDOFF_REAL_CASE_BRIDGE/listing-additional-fixture-planned"
+        if [[ "${BK_HANDOFF_LISTING_FIVE:-0}" == 1 ]]; then
+            sale_mysql_root bk_listing <<SQL
+CREATE TABLE isolated_return_sign AS SELECT * FROM listing_signing_single_submission_day_store_origin WHERE signing_id='sign-correct';
+CREATE TABLE isolated_return_transfer AS SELECT * FROM listing_transfer_first_day_store_origin WHERE submission_id='transfer-material';
+CREATE TABLE isolated_open_draft AS SELECT * FROM listing_signing_draft_day_store_origin WHERE draft_id='draft-open';
+SQL
+        fi
         restart_sale_mysql
         probe BRIDGE &
         reader=$!
-        for phase in formal pending; do
+        await_phase() {
             for _ in $(seq 1 1600); do
-                [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/listing-additional-blocked-$phase" ]] || break
+                [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/listing-additional-blocked-$1" ]] || return 0
                 kill -0 "$reader" 2>/dev/null || break
-                sleep .1
+                sleep .025
             done
-            if [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/listing-additional-blocked-$phase" ]]; then
-                wait "$reader" || true
-                exit 1
+            return 1
+        }
+        phases=(formal pending)
+        if [[ "${BK_HANDOFF_LISTING_FIVE:-0}" == 1 ]]; then phases+=(returned-signing returned-transfer draft cross-store drift); fi
+        for phase in "${phases[@]}"; do
+            if [[ "$phase" == drift ]]; then
+                # 首份快照后改合成预约；两次各有合法来源但不是同截点。
+                await_phase drift-begin || { wait "$reader" || true; exit 1; }
+                sale_mysql_root bk_listing -e "START TRANSACTION; UPDATE listing_viewing_appointment SET planned_ms=$before+60000
+                    WHERE appointment_id='handoff-appt-next'; UPDATE listing_viewing_appointment_day_store_origin SET planned_ms=$before+60000
+                    WHERE appointment_id='handoff-appt-next'; COMMIT"
+                printf '%s\n' ready >"$BK_HANDOFF_REAL_CASE_BRIDGE/listing-additional-restored-drift-begin"
             fi
-            if [[ "$phase" == formal ]]; then
-                sale_mysql_root bk_listing -e "START TRANSACTION; INSERT INTO listing_viewing_appointment_day_store_origin SELECT * FROM isolated_formal_origin;
-                 DELETE FROM listing_signing_single_submission_day_store_origin WHERE signing_id='pending-si'; COMMIT"
-            else
-                sale_mysql_root bk_listing -e 'INSERT INTO listing_signing_single_submission_day_store_origin SELECT * FROM isolated_pending_origin'
-            fi
+            await_phase "$phase" || { wait "$reader" || true; exit 1; }
+            case "$phase" in
+                formal) sql="INSERT INTO listing_viewing_appointment_day_store_origin SELECT * FROM isolated_formal_origin;
+                        DELETE FROM listing_signing_single_submission_day_store_origin WHERE signing_id='pending-si'" ;;
+                pending) sql="INSERT INTO listing_signing_single_submission_day_store_origin SELECT * FROM isolated_pending_origin"
+                    if [[ "${BK_HANDOFF_LISTING_FIVE:-0}" == 1 ]]; then
+                        sql+="; DELETE FROM listing_signing_single_submission_day_store_origin WHERE signing_id='sign-correct'"
+                    fi ;;
+                returned-signing) sql="INSERT INTO listing_signing_single_submission_day_store_origin SELECT * FROM isolated_return_sign;
+                    DELETE FROM listing_transfer_first_day_store_origin WHERE submission_id='transfer-material'" ;;
+                returned-transfer) sql="INSERT INTO listing_transfer_first_day_store_origin SELECT * FROM isolated_return_transfer;
+                    DELETE FROM listing_signing_draft_day_store_origin WHERE draft_id='draft-open'" ;;
+                draft) sql="INSERT INTO listing_signing_draft_day_store_origin SELECT * FROM isolated_open_draft;
+                    UPDATE listing_viewing_appointment_day_store_origin SET attributed_store_business_id=502 WHERE appointment_id='handoff-appt-next'" ;;
+                cross-store) sql="UPDATE listing_viewing_appointment_day_store_origin SET attributed_store_business_id=501 WHERE appointment_id='handoff-appt-next'" ;;
+                drift) sql="UPDATE listing_viewing_appointment SET planned_ms=$before WHERE appointment_id='handoff-appt-next';
+                    UPDATE listing_viewing_appointment_day_store_origin SET planned_ms=$before WHERE appointment_id='handoff-appt-next'" ;;
+                *) exit 4 ;;
+            esac
+            sale_mysql_root bk_listing -e "START TRANSACTION; $sql; COMMIT"
             printf '%s\n' ready >"$BK_HANDOFF_REAL_CASE_BRIDGE/listing-additional-restored-$phase"
         done
         wait "$reader"
         reader=
         [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == 1 ]]
         [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 3 ]]
-        echo 'HANDOFF_LISTING_NATIVE_ADDITIONAL_LEGACY_BLOCKERS_AND_POSITIVE_COLD_OK'
+        if [[ "${BK_HANDOFF_LISTING_FIVE:-0}" == 1 ]]; then
+            echo 'HANDOFF_LISTING_NATIVE_FIVE_ONE_CUT_CONTRADICTIONS_AND_DRIFT_BLOCKED_OK'
+        else
+            echo 'HANDOFF_LISTING_NATIVE_ADDITIONAL_LEGACY_BLOCKERS_AND_POSITIVE_COLD_OK'
+        fi
     else
         probe BRIDGE
     fi
