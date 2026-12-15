@@ -2261,6 +2261,27 @@ class MarketingHandoffMaterialCutTest {
         }
         original(UNUSED_ORIGINAL,OWNER);
         privateImage(IMPORTED,OWNER,1);
+        assertThat(materialSource(start,"MARKETING_RECORDED_SITE_LOSS").coverage())
+                .isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+        long siteAccount=82L;
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (?,'ON_SITE','board-site','board-site-access','REAL',1)
+                """,siteAccount);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (?,8,'board-site','board-site-endpoint',?)
+                """,siteAccount,ADMIN);
+        var at=clock.instant().truncatedTo(ChronoUnit.MICROS);
+        var published=at.minus(Duration.ofDays(6));
+        var lost=at.minus(Duration.ofDays(4));
+        var attempt=new UUID(0,814).toString();
+        var right=seedSiteRight(siteAccount,ORIGINAL,1,published.minusSeconds(30),lost);
+        seedLossAttempt(attempt,OWNER,siteAccount,"ON_SITE","SUCCEEDED","board-site-content",published);
+        seedLossUse(attempt,ORIGINAL,1,right);
+        var rights=new PublicationRightsDispositionLedger(jdbc);
+        var tx=new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        var loss=tx.execute(run->rights.trackFromHistory(attempt,ORIGINAL.toString(),at).orElseThrow());
         var checked=privateCut(archive);
         var original=privateTarget(checked,"ORIGINAL",UNUSED_ORIGINAL);
         var imported=privateTarget(checked,"EXTERNAL_UPLOAD",IMPORTED);
@@ -2272,6 +2293,42 @@ class MarketingHandoffMaterialCutTest {
         var second=authorizePrivate(receipts,imported,end,"board-second");
         acceptPrivate(receipts,first);
         var incomplete=readPrivateSourceBoard(review,ref);
+        var station=materialSource(incomplete,"MARKETING_RECORDED_SITE_LOSS");
+        assertThat(station.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+        assertThat(station.items()).singleElement().satisfies(item->{
+            assertThat(item.deadlineMs()).isEqualTo(loss.deadline().toEpochMilli());
+            assertThat(item.due()).isTrue();
+            assertThat(item.received()).isFalse();
+        });
+        assertThat(station.missingRefs()).containsExactly(station.items().get(0).opaqueRef());
+        assertThat(json.writeValueAsString(station)).doesNotContain(loss.lossId(),attempt,"board-site-content");
+        var stationItem=checked.frozen().items().stream().filter(item->item.ref().equals("SITE_LOSS:"+loss.lossId()))
+                .findFirst().orElseThrow();
+        var stationTarget=new MarketingHandoffItemReceipt.Target(ref,1,1,RECEIVER,MarketingHandoffItemReceipt.Kind.SITE_LOSS,
+                loss.lossId(),stationItem.version());
+        var issue=new MarketingHandoffItemReceipt.Intent(MarketingHandoffItemReceipt.Action.AUTHORIZE,
+                UUID.randomUUID(),stationTarget,end.minusSeconds(30).getEpochSecond(),null);
+        var credentials=AuthzCanonicalHash.credentialDigest(TOKEN);
+        var issueOp=com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT;
+        var acceptOp=com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT;
+        signedReceipt(ADMIN,issueOp,8,issue,b->{ receipts.authorize(issue,b,credentials); return null; });
+        var receive=receiptIntent(MarketingHandoffItemReceipt.Action.ACCEPT,issue.permit(),stationTarget,"board-site-receipt");
+        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->signedReceipt(RECEIVER+1,acceptOp,8,receive,
+                b->receipts.accept(receive,b,credentials)));
+        var stationReceipt=signedReceipt(RECEIVER,acceptOp,8,receive,b->receipts.accept(receive,b,credentials));
+        var stationReplay=signedReceipt(RECEIVER,acceptOp,8,receive,b->receipts.accept(receive,b,credentials));
+        assertThat(stationReplay).isEqualTo(stationReceipt);
+        var afterStation=readPrivateSourceBoard(review,ref);
+        var receivedLoss=materialSource(afterStation,"MARKETING_RECORDED_SITE_LOSS");
+        assertThat(receivedLoss.items()).singleElement().satisfies(item->{
+            assertThat(item.deadlineMs()).isEqualTo(loss.deadline().toEpochMilli());
+            assertThat(item.due()).isTrue();
+            assertThat(item.received()).isTrue();
+        });
+        assertThat(receivedLoss.missingRefs()).isEmpty();
+        assertThat(materialSource(afterStation,"PRIVATE_EXTERNAL_UPLOAD").missingRefs()).hasSize(1);
+        assertThat(afterStation.status()).isEqualTo("INCOMPLETE_INVENTORY");
+        assertThat(count("marketing_handoff_work_receipt")).isEqualTo(1);
         var confirmed=materialSource(incomplete,"PRIVATE_ORIGINAL");
         var drafts=materialSource(incomplete,"MARKETING_TRADE_DRAFTS");
         assertThat(drafts.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);

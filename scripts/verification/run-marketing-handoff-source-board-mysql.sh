@@ -51,10 +51,18 @@ draft_origins="SELECT CONCAT_WS('|',d.draft_id,d.current_revision,COALESCE(o.com
 before_drafts="$(sale_mysql_root bk_marketing -e "$draft_origins")"
 [[ "$(printf '%s\n' "$before_drafts" | wc -l)" == 3 ]]
 [[ "$(printf '%s\n' "$before_drafts" | grep -cF '|1|0|0|')" == 1 ]]
+site_loss="SELECT CONCAT_WS('|',l.loss_id,l.attempt_id,l.deadline,l.status,a.receipt_id,w.item_digest,w.receipt_ref)
+           FROM marketing_publication_right_loss l
+           JOIN marketing_publication_delivery_attempt a ON a.attempt_id=l.attempt_id
+           JOIN marketing_handoff_work_receipt w ON w.work_ref=l.loss_id AND w.item_kind='SITE_LOSS'
+           WHERE w.receipt_ref IS NOT NULL"
+before_site="$(sale_mysql_root bk_marketing -e "$site_loss")"
+[[ -n "$before_site" && "$(printf '%s\n' "$before_site" | wc -l)" == 1 && "$before_site" == *"|PENDING|"* ]]
 restart_sale_mysql
+[[ "$(sale_mysql_root bk_marketing -e "$site_loss")" == "$before_site" ]]
 [[ "$(sale_mysql_root bk_marketing -e "$draft_origins")" == "$before_drafts" ]]
 [[ "$(sale_mysql_root bk_marketing -e "$cut")" == "$before_archive" ]]
 [[ "$(sale_mysql_root bk_marketing -e "$receipts")" == "$before_receipts" ]]
-[[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_work_receipt')" == 0 ]]
+[[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_work_receipt')" == 1 ]]
 [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_draft_image_share')" == 0 ]]
 echo 'HANDOFF_SOURCE_BOARD_NATIVE_EXACT_MISSING_COLD_NO_EFFECT_OK'

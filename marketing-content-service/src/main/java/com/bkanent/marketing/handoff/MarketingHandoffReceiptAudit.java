@@ -135,6 +135,7 @@ final class MarketingHandoffReceiptAudit {
                     items,items.stream().filter(x->!x.received()).map(SourceItem::opaqueRef).toList()));
         }
         sources.add(tradeDraftSource(frozen, scope, versions, review, audited.validRefs(), hide));
+        sources.add(siteLossSource(frozen, versions, review, audited.validRefs(), hide));
         // 尚无同案各源完整可枚举清单的义务，仍明确是未证；摘要或旧版物料签收不能冒充列表。
         for (var unknown:List.of("PUBLISHED_OR_SHARED_MATERIAL","MARKETING_PUBLICATION_AND_RIGHTS",
                 "LISTING_OPEN_WORK","CUSTOMER_OPEN_WORK","AGENT_RECOVERY")) {
@@ -178,10 +179,32 @@ final class MarketingHandoffReceiptAudit {
                 List.copyOf(items),items.stream().filter(item->!item.received()).map(SourceItem::opaqueRef).toList());
     }
 
+    private SourceItems siteLossSource(MarketingHandoffJointArchive.Snapshot frozen, Map<String,String> versions,
+            ReviewEvidence review, Set<String> received, MaterialReference hide) {
+        var items=new ArrayList<SourceItem>();
+        for (var target:frozen.payload().siteLoss()) {
+            for (var image:target.affectedImages()) {
+                // 联合快照已经按站内真实投递、经办、原部门及用权历史核对；到期仍保留原事件。
+                var raw="SITE_LOSS:"+image.loss();
+                var version=versions.get(raw);
+                if (version==null || !review.supportedReceiptRefs().contains(raw)) throw conflict();
+                items.add(new SourceItem(hide.opaque("REF",raw),hide.opaque("VERSION",raw+"\n"+version),
+                        received.contains(raw),image.deadline().toEpochMilli(),image.due()));
+            }
+        }
+        items.sort(java.util.Comparator.comparing(SourceItem::opaqueRef));
+        // 原站内账只证同范围的确切条目，不证明遗留历史、未记录原范围或其它渠道全量。
+        return new SourceItems("MARKETING_RECORDED_SITE_LOSS",SourceCoverage.UNPROVEN,List.copyOf(items),
+                items.stream().filter(item->!item.received()).map(SourceItem::opaqueRef).toList());
+    }
+
     private record DraftOrganization(long company,long department) { }
 
     enum SourceCoverage { PROVEN_EMPTY, EXACT_ITEMS, UNPROVEN }
-    record SourceItem(String opaqueRef,String version,boolean received) { }
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    record SourceItem(String opaqueRef,String version,boolean received,Long deadlineMs,Boolean due) {
+        SourceItem(String opaqueRef,String version,boolean received) { this(opaqueRef,version,received,null,null); }
+    }
     record SourceItems(String source,SourceCoverage coverage,List<SourceItem> items,List<String> missingRefs) { }
     record SourceBoard(String status,List<SourceItems> sources) { }
     private record SourceSample(String cutDigest,List<Row> rows,SourceBoard board) { }
