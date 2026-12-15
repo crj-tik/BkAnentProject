@@ -143,6 +143,12 @@ SQL
             local_sql="SELECT CONCAT_WS('|',d.draft_id,d.listing_version,o.receipt_digest,o.operation_digest,o.ingress_body_hash)
                 FROM listing_signing_draft d JOIN listing_signing_draft_day_store_origin o ON o.draft_id=d.draft_id
                 WHERE d.draft_id='draft-open' AND NOT EXISTS(SELECT 1 FROM listing_signing_registration r WHERE r.draft_id=d.draft_id)"
+            returned_sql="SELECT CONCAT_WS('|',r.signing_id,r.initial_hold_id,r.status,r.registration_revision,q.event_id,HEX(q.request_hash))
+                FROM listing_signing_registration r JOIN listing_signing_revision q
+                  ON q.signing_id=r.signing_id AND q.revision_after=r.registration_revision AND q.action='RETURN'
+                WHERE r.signing_id='sign-correct'"
+            expected_return="$(sale_mysql_root bk_listing -e "$returned_sql")"
+            [[ "$expected_return" == sign-correct\|*\|CORRECTION_REQUIRED\|2\|sign-return\|* ]]
             expected_draft="$(sale_mysql_root bk_listing -e "$local_sql")"
             [[ "$expected_draft" == draft-open\|5\|* ]]
             approvals="$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')"
@@ -163,6 +169,7 @@ SQL
                 mv "$BK_HANDOFF_REAL_CASE_BRIDGE/.marketing-probe-db" "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-probe-db"
             fi
             probe BRIDGE
+            [[ "$(sale_mysql_root bk_listing -e "$returned_sql")" == "$expected_return" ]]
             [[ "$(sale_mysql_root bk_listing -e "$local_sql")" == "$expected_draft" ]]
             [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_approval')" == "$approvals" ]]
             if [[ "$draft_ack" == 1 ]]; then

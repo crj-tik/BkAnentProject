@@ -192,6 +192,43 @@ final class ListingHandoffOpenMaterialsInventory {
 
     private record DraftObservation(String cut,java.util.List<ListingHandoffSigningDraftFacts.Item> drafts) { }
 
+    com.bkanent.common.authz.ListingDraftItemsEvidence.Proof proveDepartedReturnedSigningItems(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,java.security.PublicKey marketing,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,com.bkanent.common.authz.ListingDraftItemsEvidence.Request request,
+            String authId,java.security.PublicKey auth,String keyId,java.security.PrivateKey signer,ReadLiveGate live,java.time.Clock clock) {
+        if (marketing==null || auth==null || marketing.equals(auth) || live==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        com.bkanent.common.authz.ListingDraftItemsEvidence.verifyReturnedRequest(permit,request,marketingId,marketing);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var observed=observeFiveReturnedSignings(department,marketingId,marketing,clock,scope,permit);
+        if (observed==null) throw unavailable();
+        if (!request.cutDigest().equals(observed.cut())) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        if (!observed.equals(observeFiveReturnedSignings(department,marketingId,marketing,clock,scope,permit))) throw unavailable();
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        // 只把原主位的独立退回、退回版和被退材料摘要签入匿名版本，不给接手者原业务号或材料。
+        var rows=observed.items().stream().map(x->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.returnedOpaque(department,x.returnId(),keyId,signer),
+                caseDigest("LISTING_CURRENT_RETURNED_SIGNING",new java.util.UUID(0,0),java.util.List.of(
+                        frame(x.signingId(),x.holdId(),x.listingId(),x.returnId(),x.returnRevision(),x.materialRevision(),
+                                x.listingVersion(),x.digest(),x.returnDigest(),x.businessDate())))))
+                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        return com.bkanent.common.authz.ListingDraftItemsEvidence.returnedProof(request,rows,keyId,signer);
+    }
+
+    private ReturnedSigningObservation observeFiveReturnedSignings(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingId,java.security.PublicKey marketing,java.time.Clock clock,HandoffFinalizeCaseEvidence.Case scope,
+            HandoffFinalizeCaseEvidence.ReadPermit permit) {
+        return readScoped(()->departedAnchor(scope,permit.store()),(actor,snapshot)->{
+            var anchor=frozenStore(department,marketingId,marketing,clock,actor,snapshot);
+            if (!permit.store().matches(anchor) || !snapshot.formalAppointmentsChecked()) return null;
+            return new ReturnedSigningObservation(fiveDigest(scope,snapshot),snapshot.returnedSignings());
+        },null,true,permit.store().mappingRevision(),true);
+    }
+
+    private record ReturnedSigningObservation(String cut,java.util.List<ListingHandoffReturnedSigningFacts.Item> items) { }
+
     private String observeFive(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,
             java.security.PublicKey marketing,java.time.Clock clock,HandoffFinalizeCaseEvidence.Case scope,
             HandoffFinalizeCaseEvidence.ReadPermit permit) {

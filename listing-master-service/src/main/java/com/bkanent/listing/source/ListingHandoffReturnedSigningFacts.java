@@ -50,7 +50,7 @@ final class ListingHandoffReturnedSigningFacts {
                 SELECT r.signing_id,d.listing_id,q.event_id AS return_id,r.registration_revision,
                        r.registration_revision-1 AS material_revision,o.listing_version,o.digest,o.broker_id,o.company_id,
                        o.business_date,o.attributed_store_org_id,o.attributed_store_business_id,
-                       o.current_store_org_id,o.current_store_business_id,o.attributed_mapping_version,q.request_hash AS return_hash,
+                       o.current_store_org_id,o.current_store_business_id,o.attributed_mapping_version,q.request_hash AS return_hash,h.hold_id,
                        CASE WHEN o.mode IN (1,2) THEN r.request_hash ELSE n.request_hash END AS material_hash,
                        CASE WHEN r.registered_company_id=o.company_id AND o.actor_user_id=r.actor_user_id
                             AND d.actor_user_id=r.actor_user_id AND d.broker_id=o.broker_id AND d.listing_id=o.listing_id
@@ -113,7 +113,7 @@ final class ListingHandoffReturnedSigningFacts {
                 rs.getLong("current_store_org_id"), rs.getLong("current_store_business_id"),rs.getLong("attributed_mapping_version"),
                 new Item(rs.getString("signing_id"), rs.getLong("listing_id"), rs.getString("return_id"),
                         rs.getLong("registration_revision"), rs.getLong("material_revision"), rs.getLong("listing_version"),
-                        rs.getString("digest"), rs.getObject("business_date", LocalDate.class),hex(rs.getBytes("return_hash")))), scope.actorId(), scope.actorId(), scope.actorId(), scope.actorId(), scope.actorId());
+                        rs.getString("digest"), rs.getObject("business_date", LocalDate.class),hex(rs.getBytes("return_hash")),rs.getString("hold_id"))), scope.actorId(), scope.actorId(), scope.actorId(), scope.actorId(), scope.actorId());
         if (rows.size() > LIMIT) return incomplete();
         var items = new ArrayList<Item>();
         var seen = new java.util.HashSet<String>();
@@ -138,7 +138,7 @@ final class ListingHandoffReturnedSigningFacts {
 
     record Snapshot(boolean blocked, List<Item> items) { }
     record Item(String signingId, long listingId, String returnId, long returnRevision, long materialRevision,
-                long listingVersion, String digest, LocalDate businessDate,String returnDigest) { }
+                long listingVersion, String digest, LocalDate businessDate,String returnDigest,String holdId) { }
 
     private record Candidate(boolean proven, long broker, long company, long storeOrg, long store,
                              long currentOrg, long currentStore,long mapping, Item item) { }

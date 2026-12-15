@@ -3757,9 +3757,14 @@ class MarketingHandoffMaterialCutTest {
                     assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.recheckDepartedListingAdditionalRead(1,exact,proof,
                             permit,UUID.randomUUID(),"scope",auth));
                     if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))) {
-                        var wrong=com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,"9".repeat(64),
+                        boolean returned="1".equals(System.getenv("BK_HANDOFF_LISTING_RETURNED_SIGN_ITEMS"));
+                        var wrong=returned?com.bkanent.common.authz.ListingDraftItemsEvidence.returnedRequest(permit,"9".repeat(64),
+                                "fixture-marketing-case",authority.getPrivate())
+                                :com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,"9".repeat(64),
                                 "fixture-marketing-case",authority.getPrivate());
-                        var request=com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,sealed.sameSnapshotDigest(),
+                        var request=returned?com.bkanent.common.authz.ListingDraftItemsEvidence.returnedRequest(permit,sealed.sameSnapshotDigest(),
+                                "fixture-marketing-case",authority.getPrivate())
+                                :com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,sealed.sameSnapshotDigest(),
                                 "fixture-marketing-case",authority.getPrivate());
                         boolean draftReview="1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_REVIEW"));
                         int readBase=draftReview?4:5;
@@ -3772,12 +3777,21 @@ class MarketingHandoffMaterialCutTest {
                         }
                         var rows=json.readValue(readFinalize(bridge.resolve("draft-items-proof.json"),4),
                                 com.bkanent.common.authz.ListingDraftItemsEvidence.Proof.class);
+                        if (returned) {
+                            assertThat(com.bkanent.common.authz.ListingDraftItemsEvidence.verifyReturnedProof(proof,permit,sealed,request,rows,
+                                    "scope",auth,"fixture-marketing-case",authority.getPublic(),"fixture-listing-case",listing,clock.instant()).items()).hasSize(1);
+                            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(
+                                    proof,permit,sealed,request,rows,"scope",auth,"fixture-marketing-case",authority.getPublic(),
+                                    "fixture-listing-case",listing,clock.instant()));
+                            System.out.println("HANDOFF_LISTING_CURRENT_RETURN_TYPED_PROOF_VERIFIED_OK");
+                        } else {
                         assertThat(com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(proof,permit,sealed,request,rows,
                                 "scope",auth,"fixture-marketing-case",authority.getPublic(),"fixture-listing-case",listing,clock.instant()).items()).hasSize(1);
                         assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(
                                 proof,permit,sealed,wrong,rows,"scope",auth,"fixture-marketing-case",authority.getPublic(),
                                 "fixture-listing-case",listing,clock.instant()));
                         System.out.println("HANDOFF_LISTING_UNSUBMITTED_2330_TYPED_PROOF_VERIFIED_OK");
+                        }
                         if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
                             assertThat(nativeDb).isTrue();
                             var row=rows.items().get(0);

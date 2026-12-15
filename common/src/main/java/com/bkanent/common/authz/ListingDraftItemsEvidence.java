@@ -8,12 +8,16 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
-/** 同案五类共截点中的未提交签约草稿，只能证明脱敏来源，不能授权签收。 */
+/** 同案五类共截点中的明确签约来源，只能证明脱敏来源，不能授权签收。 */
 public final class ListingDraftItemsEvidence {
     private static final String READ="bkanent:marketing:handoff-listing-unsubmitted-drafts-selected:v1";
     private static final String PROOF="bkanent:listing:handoff-listing-unsubmitted-drafts-partial:v1";
     private static final String OPAQUE="bkanent:listing:handoff-listing-unsubmitted-draft-opaque:v1";
     public static final String KIND="LISTING_UNSUBMITTED_SIGNING_DRAFT";
+    public static final String RETURNED_KIND="LISTING_RETURNED_SIGNING";
+    private static final String RETURNED_READ="bkanent:marketing:handoff-listing-returned-signing-selected:v1";
+    private static final String RETURNED_PROOF="bkanent:listing:handoff-listing-returned-signing-partial:v1";
+    private static final String RETURNED_OPAQUE="bkanent:listing:handoff-listing-returned-signing-opaque:v1";
     private ListingDraftItemsEvidence() { }
 
     public record Item(String opaqueRef,String versionDigest) {
@@ -32,41 +36,90 @@ public final class ListingDraftItemsEvidence {
     }
 
     public static Request request(HandoffFinalizeCaseEvidence.ReadPermit permit,String cutDigest,String keyId,PrivateKey signer) {
+        return issueRequest(permit,cutDigest,keyId,signer,KIND,READ);
+    }
+
+    public static Request returnedRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,String cutDigest,String keyId,PrivateKey signer) {
+        return issueRequest(permit,cutDigest,keyId,signer,RETURNED_KIND,RETURNED_READ);
+    }
+
+    private static Request issueRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,String cutDigest,String keyId,
+            PrivateKey signer,String kind,String domain) {
         AuthzContract.hash(cutDigest);
-        var body=new Request(permitDigest(permit),cutDigest,UUID.randomUUID(),KIND,keyId,null);
-        return new Request(body.permitDigest(),cutDigest,body.nonce(),KIND,keyId,sign(READ,body.body(),signer));
+        var body=new Request(permitDigest(permit),cutDigest,UUID.randomUUID(),kind,keyId,null);
+        return new Request(body.permitDigest(),cutDigest,body.nonce(),kind,keyId,sign(domain,body.body(),signer));
     }
 
     public static void verifyRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,Request request,String id,PublicKey key) {
-        if (request==null || request.nonce()==null || !KIND.equals(request.kind()) || id==null || !id.equals(request.keyId())
-                || !permitDigest(permit).equals(request.permitDigest()) || !verify(READ,request.body(),request.signature(),key)) throw denied();
+        checkRequest(permit,request,id,key,KIND,READ);
+    }
+
+    public static void verifyReturnedRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,Request request,String id,PublicKey key) {
+        checkRequest(permit,request,id,key,RETURNED_KIND,RETURNED_READ);
+    }
+
+    private static void checkRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,Request request,String id,PublicKey key,
+            String kind,String domain) {
+        if (request==null || request.nonce()==null || !kind.equals(request.kind()) || id==null || !id.equals(request.keyId())
+                || !permitDigest(permit).equals(request.permitDigest()) || !verify(domain,request.body(),request.signature(),key)) throw denied();
         AuthzContract.hash(request.cutDigest());
     }
 
     public static Proof proof(Request request,List<Item> items,String keyId,PrivateKey signer) {
+        return issueProof(request,items,keyId,signer,KIND,PROOF);
+    }
+
+    public static Proof returnedProof(Request request,List<Item> items,String keyId,PrivateKey signer) {
+        return issueProof(request,items,keyId,signer,RETURNED_KIND,RETURNED_PROOF);
+    }
+
+    private static Proof issueProof(Request request,List<Item> items,String keyId,PrivateKey signer,String kind,String domain) {
+        if (request==null || !kind.equals(request.kind())) throw denied();
         checkItems(items);
-        var body=new Proof(digest(request.body()+"\n"+request.signature()),KIND,items,keyId,null);
-        return new Proof(body.requestDigest(),KIND,items,keyId,sign(PROOF,body.body(),signer));
+        var body=new Proof(digest(request.body()+"\n"+request.signature()),kind,items,keyId,null);
+        return new Proof(body.requestDigest(),kind,items,keyId,sign(domain,body.body(),signer));
     }
 
     public static Proof verifyProof(HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
             HandoffFinalizeCaseEvidence.ListingFiveProof five,Request request,Proof proof,String authId,PublicKey auth,
             String marketingId,PublicKey marketing,String listingId,PublicKey listing,Instant now) {
+        return checkProof(department,permit,five,request,proof,authId,auth,marketingId,marketing,listingId,listing,now,KIND,READ,PROOF);
+    }
+
+    public static Proof verifyReturnedProof(HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,Request request,Proof proof,String authId,PublicKey auth,
+            String marketingId,PublicKey marketing,String listingId,PublicKey listing,Instant now) {
+        return checkProof(department,permit,five,request,proof,authId,auth,marketingId,marketing,listingId,listing,now,
+                RETURNED_KIND,RETURNED_READ,RETURNED_PROOF);
+    }
+
+    private static Proof checkProof(HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,Request request,Proof proof,String authId,PublicKey auth,
+            String marketingId,PublicKey marketing,String listingId,PublicKey listing,Instant now,String kind,String read,String evidence) {
         HandoffFinalizeCaseEvidence.verifyListingFiveProof(department,permit,five,authId,auth,listingId,listing,now);
-        verifyRequest(permit,request,marketingId,marketing);
-        if (proof==null || listing==null || auth.equals(listing) || marketing.equals(listing) || !KIND.equals(proof.kind())
+        checkRequest(permit,request,marketingId,marketing,kind,read);
+        if (proof==null || listing==null || auth.equals(listing) || marketing.equals(listing) || !kind.equals(proof.kind())
                 || !five.sameSnapshotDigest().equals(request.cutDigest()) || !listingId.equals(proof.keyId())
-                || !digest(request.body()+"\n"+request.signature()).equals(proof.requestDigest())
-                || !verify(PROOF,proof.body(),proof.signature(),listing)) throw denied();
+                || !digest(request.body()+"\n"+request.signature()).equals(proof.requestDigest())) throw denied();
         checkItems(proof.items());
+        if (!verify(evidence,proof.body(),proof.signature(),listing)) throw denied();
         return proof;
     }
 
     public static String opaque(HandoffFinalizeCaseEvidence.DepartmentProof department,String draft,String keyId,PrivateKey signer) {
+        return opaqueFor(department,draft,keyId,signer,OPAQUE);
+    }
+
+    public static String returnedOpaque(HandoffFinalizeCaseEvidence.DepartmentProof department,String returnId,String keyId,PrivateKey signer) {
+        return opaqueFor(department,returnId,keyId,signer,RETURNED_OPAQUE);
+    }
+
+    private static String opaqueFor(HandoffFinalizeCaseEvidence.DepartmentProof department,String original,String keyId,
+            PrivateKey signer,String purpose) {
         var c=department.scope();
         var stable=c.company()+":"+c.department()+":"+c.outgoing()+":"+c.receiver()+":"+c.assigner()+":"+c.assignment()
-                +":"+c.assignmentVersion()+":"+c.dutyVersion()+":"+c.archiveVersion()+":"+c.cutDigest()+"\n"+draft+"\n"+keyId;
-        return digest(sign(OPAQUE,stable,signer));
+                +":"+c.assignmentVersion()+":"+c.dutyVersion()+":"+c.archiveVersion()+":"+c.cutDigest()+"\n"+original+"\n"+keyId;
+        return digest(sign(purpose,stable,signer));
     }
 
     private static void checkItems(List<Item> items) {
