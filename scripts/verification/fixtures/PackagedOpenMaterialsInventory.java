@@ -214,7 +214,9 @@ public final class PackagedOpenMaterialsInventory {
                     if (review) {
                         var selectedReview=json.readValue(waitCase(path.resolve("draft-review-request.json"),4).toFile(),
                                 com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
-                        var currentReview=source.proveDepartedSigningDraftItems(department,"fixture-marketing-case",authority,
+                        var currentReview=returned?source.proveDepartedReturnedSigningItems(department,"fixture-marketing-case",authority,
+                                permit,selectedReview,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock)
+                                :source.proveDepartedSigningDraftItems(department,"fixture-marketing-case",authority,
                                 permit,selectedReview,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
                         require(currentReview.items().equals(item.items()) && count.get()==9,"独立复核用新快照和两个真活挑战");
                         writeCase(path.resolve("draft-review-proof.json"),json.writeValueAsString(currentReview));

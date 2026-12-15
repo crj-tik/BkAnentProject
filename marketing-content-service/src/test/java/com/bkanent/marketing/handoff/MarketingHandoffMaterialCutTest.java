@@ -3361,6 +3361,44 @@ class MarketingHandoffMaterialCutTest {
             }
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",
                     Long.class,com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND)).isZero();
+            var returnedKind=com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND;
+            var returnInput=new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,returned,returnedProof,
+                    returnedItem.opaqueRef(),"l",listing.getPublic(),fresh->{
+                        assertThat(fresh.nonce()).isNotEqualTo(returned.nonce());
+                        return com.bkanent.common.authz.ListingDraftItemsEvidence.returnedProof(fresh,List.of(returnedItem),"l",listing.getPrivate());
+                    },live);
+            var beforeReturn=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput);
+            assertThat(materialSource(beforeReturn,returnedKind).missingRefs()).containsExactly(returnedItem.opaqueRef());
+            var scope=dept.scope();
+            var returnVersion=MarketingHandoffRecoveryInventory.listingReturnedSupplementVersion(scope,
+                    new MarketingHandoffRecoveryInventory.SupplementalItem(returnedKind,returnedItem.opaqueRef(),returnedItem.versionDigest()));
+            jdbc.update("""
+                    INSERT INTO marketing_handoff_listing_supplement_receipt
+                        (company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                         duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,request_key,command_digest,
+                         receipt_ref,received_at,item_kind)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,COMPANY,8,OWNER,RECEIVER+1,97,ref.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),
+                    scope.archiveVersion(),scope.cutDigest(),returnVersion,returnedItem.opaqueRef(),returnedItem.versionDigest(),
+                    "read-only-return-fixture","9".repeat(64),UUID.randomUUID().toString(),java.sql.Timestamp.from(now),returnedKind);
+            assertThat(inventory.reviewListingReturnedSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),returnInput).receiptState())
+                    .isEqualTo("NOT_RECEIVED");
+            jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=?,item_version=? WHERE item_kind=?",
+                    RECEIVER,"9".repeat(64),returnedKind);
+            assertThat(inventory.reviewListingReturnedSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),returnInput).receiptState())
+                    .isEqualTo("NOT_RECEIVED");
+            jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET item_version=? WHERE item_kind=?",
+                    returnedItem.versionDigest(),returnedKind);
+            var afterReturn=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput);
+            assertThat(afterReturn.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            assertThat(materialSource(afterReturn,returnedKind).missingRefs()).isEmpty();
+            assertThat(afterReturn.sources().stream().filter(row->!row.source().equals(returnedKind)).toList())
+                    .isEqualTo(beforeReturn.sources().stream().filter(row->!row.source().equals(returnedKind)).toList());
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingReturnedSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
+                    new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,returned,returnedProof,
+                            returnedItem.opaqueRef(),"l",listing.getPublic(),fresh->
+                                    com.bkanent.common.authz.ListingDraftItemsEvidence.returnedProof(fresh,List.of(),"l",listing.getPrivate()),live)));
+            jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",returnedKind);
             jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",kind);
         }
         var otherKey=new MarketingHandoffSupplementalReceipt.Intent(intent.supplementVersion(),intent.itemRef(),intent.itemVersion(),"listing-other-key");
@@ -3865,8 +3903,7 @@ class MarketingHandoffMaterialCutTest {
                                 assertThat(counter).hasValue(2);
                             } else {
                                 var number=new java.util.concurrent.atomic.AtomicInteger(readBase+5);
-                                var reviewed=source.inspectUnifiedCaseSourceBoard(1,exact,proof,"scope",auth,null,null,null,
-                                        new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,sealed,request,rows,row.opaqueRef(),
+                                var input=new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,sealed,request,rows,row.opaqueRef(),
                                                 "fixture-listing-case",listing,fresh->{
                                                     try {
                                                         writeFinalize(bridge.resolve("draft-review-request.json"),json.writeValueAsString(fresh));
@@ -3886,15 +3923,18 @@ class MarketingHandoffMaterialCutTest {
                                                         return json.readValue(readFinalize(bridge.resolve("read-auth-"+seq+".json"),4),
                                                                 com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
                                                     } catch (Exception failed) { throw new IllegalStateException(failed); }
-                                                }));
-                                var draftRow=materialSource(reviewed,com.bkanent.common.authz.ListingDraftItemsEvidence.KIND);
+                                                });
+                                var reviewed=source.inspectUnifiedCaseSourceBoard(1,exact,proof,"scope",auth,null,null,null,
+                                        returned?null:input,returned?input:null);
+                                var draftRow=materialSource(reviewed,typed.kind());
                                 assertThat(draftRow.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(
                                         row.opaqueRef(),row.versionDigest(),true));
                                 assertThat(draftRow.missingRefs()).isEmpty();
                                 assertThat(draftRow.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
                                 assertThat(reviewed.status()).isEqualTo("INCOMPLETE_INVENTORY");
                                 assertThat(counter).hasValue(1);
-                                System.out.println("HANDOFF_LISTING_DRAFT_FRESH_REVIEW_SINGLE_2450_BOARD_PARTIAL_OK");
+                                System.out.println(returned?"HANDOFF_LISTING_RETURN_FRESH_REVIEW_SINGLE_2470_BOARD_PARTIAL_OK"
+                                        :"HANDOFF_LISTING_DRAFT_FRESH_REVIEW_SINGLE_2450_BOARD_PARTIAL_OK");
                             }
                             var badType=assertThrows(org.springframework.dao.DataAccessException.class,()->jdbc.update(
                                     "UPDATE marketing_handoff_listing_supplement_receipt SET item_kind='UNKNOWN_LISTING_WORK'"));
