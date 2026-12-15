@@ -275,6 +275,12 @@ if cold_api:
                    "approvalId": approval["approvalId"], "subject": approval["subject"]}
         assert request("POST", route + "/commands", command, owner)["receipt"] == onsale["receipt"]
         print("PACKAGED_SAME_HOUSE_COLD_ONSALE_ORIGINAL_API_OK", flush=True)
+        approvals = "/agent/studio/v1/marketing-draft-approvals"
+        old_approval = onsale["taskEvidence"]["draft"]["waiting"]["approvalId"]
+        request("GET", approvals + "/" + old_approval, token=owner, expected=404)
+        assert all(row["approvalId"] != old_approval for row in request("GET", approvals, token=owner)["items"])
+        assert read["status"] == "APPROVED" and "approvalId" not in read
+        print("PACKAGED_SAME_HOUSE_COLD_ORIGINAL_DRAFT_TODO_CLOSED_OK", flush=True)
         case_ref = f"/marketing/publication/trade-cases/{publication['draftId']}/revisions/{publication['revision']}/queue-receipt"
         # 真实成交稿的确切历史版能找回原台账；前端不应猜账号、绑定版本或终审号。
         assert request("GET", case_ref, token=owner) == publication["queueReceipt"]

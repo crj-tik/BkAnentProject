@@ -1,3 +1,4 @@
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.nio.file.Path;
@@ -86,6 +87,8 @@ class PackagedSavedSaleLedger {
                         plan.path("planId").asText(), plan.path("snapshotHash").asText(), draft, currentRevision,
                         ref.path("contentHash").asText(), approved.path("approvalId").asText(), listing);
                 System.out.println("PACKAGED_SAME_HOUSE_SALE_AND_CASE_COLD_LEDGER_OK");
+                verifyTasks(agent, run, session, publication);
+                System.out.println("PACKAGED_SAME_HOUSE_ORIGINAL_TASK_HISTORY_COLD_OK");
             }
             expect(agent, 1, """
                     SELECT COUNT(*) FROM agent_supervised_draft_command WHERE run_id=?
@@ -116,6 +119,90 @@ class PackagedSavedSaleLedger {
             expect(memory, 1, "SELECT COUNT(*) FROM session_shared_memory WHERE session_id=? AND user_id='103' AND deleted=0", session);
         }
         System.out.println("PACKAGED_REAL_AGENT_SAVE_LEDGER_OK");
+    }
+
+    private static void verifyTasks(Connection agent, String run, String session, JsonNode verified) throws Exception {
+        var plan = verified.path("plan");
+        var receipt = verified.path("receipt");
+        var proof = verified.path("taskEvidence");
+        var waiting = proof.at("/draft/waiting");
+        var decided = proof.at("/draft/decided");
+        var source = plan.at("/approvedDraft/draft/ref");
+        var oldApproval = waiting.path("approvalId");
+        if (!"WAITING_HUMAN".equals(waiting.path("status").asText()) || !oldApproval.isTextual()
+                || !"APPROVED".equals(decided.path("status").asText()) || decided.hasNonNull("approvalId")
+                || !source.equals(waiting.at("/draft/ref")) || !source.equals(decided.at("/draft/ref"))) {
+            throw new AssertionError("暖态受审事实未绑定同一稿版");
+        }
+        // 冷读取原客户命令和实际域调用，不从新版工作流状态合成旧待办或批准。
+        var submit = loadJson(agent, """
+                SELECT result_json FROM agent_supervised_draft_command
+                WHERE run_id=? AND request_id='onsale-submit-one-image'
+                """, run);
+        var decision = loadJson(agent, """
+                SELECT result_json FROM agent_supervised_draft_command
+                WHERE run_id=? AND request_id='onsale-review-approve'
+                """, run);
+        equal(waiting, submit);
+        equal(decided, decision);
+        expect(agent, 1, """
+                SELECT COUNT(*) FROM agent_supervised_draft_workflow
+                WHERE run_id=? AND actor_id='103' AND session_id=? AND approval_id IS NULL
+                  AND approval_expires_ms IS NULL AND active_request_id IS NULL
+                """, run, session);
+        var signedDecision = loadJson(agent, """
+                SELECT request_json FROM agent_supervised_draft_exchange
+                WHERE run_id=? AND request_id='onsale-review-approve'
+                  AND JSON_UNQUOTE(JSON_EXTRACT(request_json,'$.payload.decision'))='APPROVE'
+                """, run);
+        equal(oldApproval, signedDecision.at("/payload/approvalId"));
+        equal(proof.at("/draft/subject"), signedDecision.at("/payload/subject"));
+
+        String pubRun = "packaged-direct-onsale";
+        var preparation = loadJson(agent, """
+                SELECT response_json FROM agent_supervised_publication_command
+                WHERE run_id=? AND request_id='onsale-prepare-exact'
+                """, pubRun);
+        if (!"WAITING_HUMAN".equals(preparation.path("status").asText())) {
+            throw new AssertionError("原计划准备必须确实等待确认");
+        }
+        equal(plan, preparation.at("/payload/view"));
+        var publication = loadJson(agent, """
+                SELECT response_json FROM agent_supervised_publication_command
+                WHERE run_id=? AND request_id='onsale-explicit-publish'
+                """, pubRun);
+        equal(receipt, publication.path("payload"));
+        var publishClick = loadJson(agent, """
+                SELECT outbound_json FROM agent_supervised_publication_command
+                WHERE run_id=? AND request_id='onsale-explicit-publish'
+                """, pubRun);
+        equal(proof.at("/planApproval/approvalId"), publishClick.at("/payload/approvalId"));
+        equal(preparation.at("/payload/subject"), publishClick.at("/payload/subject"));
+        equal(preparation.at("/payload/challengeId"), publishClick.at("/payload/challengeId"));
+        var state = loadJson(agent, """
+                SELECT state_json FROM agent_supervised_publication_workflow
+                WHERE run_id=? AND actor_id='103' AND session_id=? AND active_request_id IS NULL
+                """, pubRun, session);
+        equal(plan, state.path("plan"));
+        equal(publication, state.path("outcome"));
+    }
+
+    private static JsonNode loadJson(Connection db, String sql, String... keys) throws Exception {
+        try (var query = db.prepareStatement(sql)) {
+            for (int i = 0; i < keys.length; i++) query.setString(i + 1, keys[i]);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw new AssertionError("缺少原任务历史");
+                var json = JSON.readTree(rows.getString(1));
+                if (json == null || rows.next()) throw new AssertionError("原任务历史不唯一");
+                return json;
+            }
+        }
+    }
+
+    private static void equal(JsonNode expected, JsonNode actual) {
+        if (expected.isMissingNode() || expected.isNull() || !expected.equals(actual)) {
+            throw new AssertionError("原任务历史的确切版本、审批或回执不符");
+        }
     }
 
     private static Connection open(String url, String reader, String secretName) throws SQLException {

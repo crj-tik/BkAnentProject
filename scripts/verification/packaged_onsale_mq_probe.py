@@ -18,7 +18,11 @@ def prepare(request, opener, gateway, owner, foreign, rights, sale, files):
     wait = request("POST", draft_run, {"sessionId": session, "requestId": "onsale-submit-one-image",
                    "type": "SUBMIT_WITH_IMAGES", "draft": ref, "selectedAssets": [asset]}, owner)
     assert wait["status"] == "WAITING_HUMAN", (wait["status"], wait.get("failure"))
-    shown = request("GET", "/agent/studio/v1/marketing-draft-approvals/" + wait["approvalId"], token=owner)
+    approvals = "/agent/studio/v1/marketing-draft-approvals"
+    shown = request("GET", approvals + "/" + wait["approvalId"], token=owner)
+    # 列表与详情确指原待办；批准后可读的历史来自决定台账，不应继续显示为待办。
+    assert shown["runId"] == sale["runId"] and shown["sessionId"] == session
+    assert any(item["approvalId"] == wait["approvalId"] for item in request("GET", approvals, token=owner)["items"])
     assert shown["view"]["draft"] == wait["draft"] and wait["draft"]["assetRefs"] == [asset]
     revision = wait["draft"]["ref"]
     assert revision["contentId"] == ref["contentId"] and revision["revision"] == ref["revision"] + 1
@@ -35,6 +39,8 @@ def prepare(request, opener, gateway, owner, foreign, rights, sale, files):
                        "decision": "APPROVE", "answers": {}}, owner)
     assert approved["status"] == "APPROVED", (approved["status"], approved.get("failure"))
     assert approved["draft"] == wait["draft"]
+    request("GET", approvals + "/" + wait["approvalId"], token=owner, expected=404)
+    assert all(item["approvalId"] != wait["approvalId"] for item in request("GET", approvals, token=owner)["items"])
     print("PACKAGED_ONSALE_APPROVED_LABELED_DRAFT_OK", flush=True)
 
     # 由隔离专项审核员登记已审批确切稿和图，不从图发布记录推定营销用权。
@@ -59,7 +65,8 @@ def prepare(request, opener, gateway, owner, foreign, rights, sale, files):
     assert plan["plan"]["approvedDraft"]["draft"]["assetRefs"] == [asset]
     print("PACKAGED_ONSALE_PREPARED_WAITING_CONFIRMATION", flush=True)
     (files / "onsale-prepared.json").write_text(json.dumps({
-        "route": route, "session": session, "plan": plan["plan"], "approval": plan["approval"], "preview": preview, "rightId": right_id
+        "route": route, "session": session, "plan": plan["plan"], "approval": plan["approval"], "preview": preview, "rightId": right_id,
+        "draftTask": {"waiting": wait, "decided": approved, "subject": shown["subject"]}
     }), encoding="utf-8")
 
 
@@ -105,6 +112,7 @@ def confirm(request, owner, foreign, files, revoker=None, gateway=None):
         request("POST", route + "/commands", {**command, "requestId": "onsale-do-not-send-again"}, owner, 409)
     assert request("GET", route, token=owner)["receipt"] == receipt
     (files / "onsale-receipt.json").write_text(json.dumps({
-        "receipt": receipt, "plan": plan, "preview": frozen["preview"]
+        "receipt": receipt, "plan": plan, "preview": frozen["preview"],
+        "taskEvidence": {"draft": frozen["draftTask"], "planApproval": approval}
     }), encoding="utf-8")
     print("FRONTEND_ONSALE_EXPLICIT_QUEUE_CONFIRM_OK" if frontend else "PACKAGED_ONSALE_ACK_AND_REPLAY_OK", flush=True)
