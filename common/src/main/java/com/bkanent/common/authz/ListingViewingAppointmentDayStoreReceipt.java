@@ -1,0 +1,144 @@
+package com.bkanent.common.authz;
+
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.Map;
+
+/** 正式预约登记日归属与请求时实际作业店为独立事实，历史店不是权限凭据。 */
+public record ListingViewingAppointmentDayStoreReceipt(long actor, long company, long broker, String day, Target target,
+        ListingRegistrationDayStoreReceipt.Store attributed, ListingRegistrationDayStoreReceipt.Store current, String requestHash, String proofHash, String keyId, long issuedAt, long expiresAt,
+        String signature) implements Serializable {
+    public static final String OPERATION = com.bkanent.common.rag.ListingViewingAppointmentRequest.OPERATION;
+    public static final String CUSTOMER_OPERATION = com.bkanent.common.rag.ListingViewingAppointmentRequest.CUSTOMER_OPERATION;
+    private static final String DOMAIN = "bkanent:auth:listing-formal-viewing-appointment-day-store:v1";
+    private static final int MAX_SECONDS = 5;
+
+    public ListingViewingAppointmentDayStoreReceipt {
+        AuthzContract.require(actor > 0 && company > 0 && broker > 0 && target != null && attributed != null && current != null
+                && day != null && day.matches("\\d{4}-\\d{2}-\\d{2}"));
+        AuthzContract.hash(requestHash);
+        AuthzContract.hash(proofHash);
+        AuthzContract.signature(AuthzContract.ALGORITHM, keyId, signature);
+        AuthzContract.period(issuedAt, expiresAt, MAX_SECONDS);
+    }
+
+    private static LocalDate businessDate(Instant at) { return ListingRegistrationDayStoreReceipt.businessDate(at); }
+
+    private static Instant dayStart(LocalDate day) { return ListingRegistrationDayStoreReceipt.dayStart(day); }
+
+    public static String callerHash(Target target, AuthzResponse authorization, RequestBinding original) {
+        return hash(DOMAIN + "\n" + AuthzCanonicalHash.signedResponseHash(authorization) + "\n"
+                + businessDate(Instant.ofEpochSecond(original.issuedAtEpochSecond())) + "\n" + target.canonical());
+    }
+
+    public static ListingViewingAppointmentDayStoreReceipt issue(Target target, AuthzResponse authorization, RequestBinding original,
+            CallerProof proof, long actor, long company, long broker, LocalDate day, ListingRegistrationDayStoreReceipt.Store attributed,
+            ListingRegistrationDayStoreReceipt.Store current,
+            Instant now, long storeDeadline, String keyId, PrivateKey key) {
+        long second = now.getEpochSecond();
+        long until = Math.min(storeDeadline, Math.min(second + MAX_SECONDS, deadline(authorization, original, proof, day)));
+        if (until <= second) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        String request = callerHash(target, authorization, original);
+        var unsigned = new ListingViewingAppointmentDayStoreReceipt(actor, company, broker, day.toString(), target, attributed,
+                current, request, hash(proof.signature()), keyId, second, until, null);
+        unsigned.requireBound(authorization, original, proof, day);
+        return new ListingViewingAppointmentDayStoreReceipt(actor, company, broker, day.toString(), target, attributed, current,
+                request, unsigned.proofHash, keyId, second, until, ServiceIdentityCrypto.encodeSignature(
+                ServiceIdentityCrypto.sign(DOMAIN, AuthzContract.ALGORITHM, unsigned.payload(), key)));
+    }
+
+    public void verify(Target expected, AuthzResponse authorization, RequestBinding original, String credentialDigest, CallerProof proof,
+            Map<String, PublicKey> keys, Instant now) {
+        var key = keys.get(keyId);
+        check(signature != null && key != null && ServiceIdentityCrypto.verify(DOMAIN, AuthzContract.ALGORITHM,
+                payload(), ServiceIdentityCrypto.decodeSignature(signature), key));
+        check(target.equals(expected));
+        requireOriginal(expected, authorization, original, credentialDigest, now);
+        requireBound(authorization, original, proof, businessDate(Instant.ofEpochSecond(original.issuedAtEpochSecond())));
+        if (now.getEpochSecond() < issuedAt || now.getEpochSecond() >= expiresAt || !day.equals(businessDate(now).toString())) {
+            throw new AuthzException(AuthzErrorCode.EXPIRED);
+        }
+    }
+
+    private void requireBound(AuthzResponse authorization, RequestBinding original, CallerProof proof, LocalDate expectedDay) {
+        var context = authorization.context();
+        var identities = context.businessIdentities();
+        String service = ListingRegistrationStoreReceipt.CALLER;
+        check(service.equals(context.audience()) && service.equals(proof.callerService())
+                && "auth-service".equals(proof.audience()) && proof.operation() == AuthzRpcOperation.CHECK_LISTING_VIEWING_APPOINTMENT_DAY_STORE
+                && requestHash.equals(callerHash(target, authorization, original)) && requestHash.equals(proof.requestHash())
+                && proofHash.equals(hash(proof.signature())) && issuedAt >= proof.issuedAtEpochSecond()
+                && expiresAt <= deadline(authorization, original, proof, expectedDay)
+                && day.equals(expectedDay.toString())
+                && expectedDay.equals(businessDate(Instant.ofEpochSecond(original.issuedAtEpochSecond())))
+                && expectedDay.equals(businessDate(Instant.ofEpochSecond(issuedAt)))
+                && Long.toString(actor).equals(context.actorId())
+                && Long.valueOf(company).equals(identities.get(AuthzContract.COMPANY_IDENTITY))
+                && Long.valueOf(broker).equals(identities.get("BROKER"))
+                && permits(authorization));
+    }
+
+    private static long deadline(AuthzResponse authorization, RequestBinding original, CallerProof proof, LocalDate day) {
+        return Math.min(dayStart(day.plusDays(1)).getEpochSecond(), Math.min(original.expiresAtEpochSecond(),
+                Math.min(proof.expiresAtEpochSecond(), AuthzDeadlines.effectiveDeadline(
+                authorization.context(), authorization.snapshot(), authorization.freshness()))));
+    }
+
+    private byte[] payload() {
+        return String.join("\n", keyId, requestHash, proofHash, Long.toString(issuedAt), Long.toString(expiresAt),
+                Long.toString(actor), Long.toString(company), Long.toString(broker), day,
+                target.canonical(), store(attributed), store(current)).getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static String hash(String value) { return AuthzCanonicalHash.bodyHash(value.getBytes(StandardCharsets.US_ASCII)); }
+    private static void check(boolean accepted) { AuthzContract.check(accepted, AuthzErrorCode.PERMISSION_DENIED); }
+
+    private static String store(ListingRegistrationDayStoreReceipt.Store value) {
+        return value.membership() + ":" + value.organization() + ":" + value.business() + ":" + value.mappingVersion();
+    }
+
+    public static boolean permits(AuthzResponse authorization) {
+        var operations = authorization.context().allowedOperations();
+        var permissions = authorization.snapshot().permissions();
+        return java.util.List.of(OPERATION,CUSTOMER_OPERATION).stream()
+                .allMatch(operation -> AuthzOperationPolicy.allows(operation, operations, permissions));
+    }
+
+    public static void requireOriginal(Target target, AuthzResponse authorization, RequestBinding original,
+            String credentialDigest, Instant now) {
+        var context = authorization.context();
+        var path = "/listings/" + target.listing() + "/viewing-appointments";
+        // 仅原本人正式预约命令；绑定原 Gateway 摘要和 Customer 已核的摘要，不向 Auth 传买方档案标识或正文。
+        check(original != null && "gateway".equals(original.callerService())
+                && ListingRegistrationStoreReceipt.CALLER.equals(original.audience())
+                && original.audience().equals(context.audience()) && "POST".equals(original.method())
+                && path.equals(original.originalPath()) && path.equals(original.targetPath()) && original.query().isEmpty()
+                && original.runId() == null && original.sessionId() == null
+                && context.runId() == null && context.sessionId() == null
+                && original.requestId().equals(context.requestId()) && original.nonce().equals(context.nonce())
+                && original.policyDigest().equals(context.policyDigest())
+                && context.requestHash().equals(AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest, original))
+                && now.getEpochSecond() < original.expiresAtEpochSecond() && permits(authorization));
+        AuthzContract.check(target.plannedMs()>now.toEpochMilli(),AuthzErrorCode.INVALID_ARGUMENT);
+    }
+
+    public record Target(long listing,long version,long inquiry,long plannedMs,String command,String commandHash,
+                         String customerEvidenceHash) implements Serializable {
+        public Target {
+            AuthzContract.require(listing>0 && version>=0 && inquiry>0 && plannedMs>0
+                    && command!=null && command.matches("[A-Za-z0-9._:-]{1,96}"));
+            AuthzContract.hash(commandHash);
+            AuthzContract.hash(customerEvidenceHash);
+        }
+        private String canonical() {
+            return listing+":"+version+":"+inquiry+":"+plannedMs+":"+command+":"+commandHash+":"+customerEvidenceHash;
+        }
+    }
+
+    @Override public String toString() { return "ListingViewingAppointmentDayStoreReceipt[受限]"; }
+}

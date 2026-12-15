@@ -18,6 +18,7 @@ public class AuthAuthorizationProperties {
     public boolean isCustomerInquiryDayStoreEnabled() { return customerInquiryDayStoreEnabled; }
     public void setCustomerInquiryDayStoreEnabled(boolean enabled) { this.customerInquiryDayStoreEnabled=enabled; }
     private boolean listingSigningDraftDayStoreEnabled;
+    private boolean listingViewingAppointmentDayStoreEnabled;
     private boolean listingSingleSigningSubmissionDayStoreEnabled;
     private boolean listingSingleSigningResubmissionDayStoreEnabled;
 
@@ -55,6 +56,8 @@ public class AuthAuthorizationProperties {
     public void setListingRegistrationDayStoreEnabled(boolean enabled) { this.listingRegistrationDayStoreEnabled = enabled; }
     public boolean isListingSigningDraftDayStoreEnabled() { return listingSigningDraftDayStoreEnabled; }
     public void setListingSigningDraftDayStoreEnabled(boolean enabled) { this.listingSigningDraftDayStoreEnabled = enabled; }
+    public boolean isListingViewingAppointmentDayStoreEnabled() { return listingViewingAppointmentDayStoreEnabled; }
+    public void setListingViewingAppointmentDayStoreEnabled(boolean enabled) { this.listingViewingAppointmentDayStoreEnabled = enabled; }
     public String getResponseKeyId() { return responseKeyId; }
     public void setResponseKeyId(String responseKeyId) { this.responseKeyId = responseKeyId; }
     public String getPrivateKeyFile() { return privateKeyFile; }

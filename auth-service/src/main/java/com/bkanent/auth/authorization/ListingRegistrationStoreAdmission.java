@@ -17,6 +17,7 @@ import com.bkanent.common.authz.CallerProof;
 import com.bkanent.common.authz.ListingRegistrationStoreReceipt;
 import com.bkanent.common.authz.ListingRegistrationDayStoreReceipt;
 import com.bkanent.common.authz.ListingSigningDraftDayStoreReceipt;
+import com.bkanent.common.authz.ListingViewingAppointmentDayStoreReceipt;
 import com.bkanent.common.authz.ListingSingleSigningSubmissionDayStoreReceipt;
 import com.bkanent.common.authz.ListingSingleSigningResubmissionDayStoreReceipt;
 import com.bkanent.common.authz.ListingCollaborationResubmissionDayStoreReceipt;
@@ -197,6 +198,52 @@ public final class ListingRegistrationStoreAdmission {
                 Long activeStore = current.businessIdentities().get("STORE");
                 if (activeStore != null && activeStore != result.current().business()) throw denied();
                 return ListingSigningDraftDayStoreReceipt.issue(target, ingress, original, proof, actor, company, broker,
+                        result.day(), result.attributed(), result.current(), clock.instant(),
+                        Math.min(result.until(), observed.plusSeconds(5).getEpochSecond()), keyId, key);
+            });
+        }
+    }
+
+    public ListingViewingAppointmentDayStoreReceipt checkAndIssueViewingAppointment(ListingViewingAppointmentDayStoreReceipt.Target target,
+            RequestBinding original, String credentialDigest,
+            AuthzResponse ingress, CallerProof proof, String keyId, PrivateKey key) {
+        if (target == null || original == null || credentialDigest == null || ingress == null || proof == null) throw denied();
+        Instant now = clock.instant();
+        AuthzSignature.verifyCallerProof(proof, CALLER, "auth-service", AuthzRpcOperation.CHECK_LISTING_VIEWING_APPOINTMENT_DAY_STORE,
+                proof.requestId(), ListingViewingAppointmentDayStoreReceipt.callerHash(target, ingress, original), proof.nonce(),
+                listingAcl, listingKeys, now);
+        try (var ignored = AuthzRequestScope.verifyAndOpenForwarded(ingress, CALLER, authorizationKeys, now)) {
+            ListingViewingAppointmentDayStoreReceipt.requireOriginal(target, ingress, original, credentialDigest, now);
+            AuthzRequestScope.requireOperation(ListingViewingAppointmentDayStoreReceipt.OPERATION);
+            AuthzRequestScope.requireOperation(ListingViewingAppointmentDayStoreReceipt.CUSTOMER_OPERATION);
+            var context = ingress.context();
+            long actor = AuthzRequestScope.actorId();
+            long broker = AuthzRequestScope.requireBrokerIdentity();
+            Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+            if (company == null || proof.requestId().equals(original.requestId()) || proof.nonce().equals(original.nonce())
+                    || proof.issuedAtEpochSecond() < context.issuedAtEpochSecond()
+                    || proof.expiresAtEpochSecond() > Math.min(original.expiresAtEpochSecond(),
+                    AuthzDeadlines.effectiveDeadline(context, ingress.snapshot(), ingress.freshness()))) throw denied();
+            if (!repository.consumeNonce(CALLER, proof.keyId(), AuthzCanonicalHash.bodyHash(
+                    proof.nonce().getBytes(StandardCharsets.US_ASCII)), now, Instant.ofEpochSecond(proof.expiresAtEpochSecond()))) {
+                throw new AuthzException(AuthzErrorCode.REPLAY_DETECTED);
+            }
+            return repository.withWriterLock(() -> {
+                Instant observed = clock.instant();
+                var current = repository.snapshot(actor, observed).orElseThrow(ListingRegistrationStoreAdmission::denied);
+                if (!"ACTIVE".equals(current.status()) || current.permissionRevision() != context.permissionRevision()
+                        || current.credentialEpoch() != context.credentialEpoch()
+                        || !current.permissions().containsAll(java.util.List.of(ListingViewingAppointmentDayStoreReceipt.OPERATION,
+                        ListingViewingAppointmentDayStoreReceipt.CUSTOMER_OPERATION))
+                        || !company.equals(current.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+                        || !Long.valueOf(broker).equals(current.businessIdentities().get("BROKER"))) throw denied();
+                var result = new WorkStoreDayAttribution(repository).read(actor, company,
+                        Instant.ofEpochSecond(original.issuedAtEpochSecond()), observed);
+                // 不从归属推定授权，也不能借当下 Auth 的不同门店范围为本次操作放行。
+                Long activeStore = current.businessIdentities().get("STORE");
+                if (!Long.valueOf(result.current().business()).equals(activeStore)
+                        || !Long.valueOf(result.current().organization()).equals(current.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY))) throw denied();
+                return ListingViewingAppointmentDayStoreReceipt.issue(target, ingress, original, proof, actor, company, broker,
                         result.day(), result.attributed(), result.current(), clock.instant(),
                         Math.min(result.until(), observed.plusSeconds(5).getEpochSecond()), keyId, key);
             });
