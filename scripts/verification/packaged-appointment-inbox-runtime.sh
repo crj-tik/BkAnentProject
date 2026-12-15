@@ -33,6 +33,13 @@ SELECT 13,permission_code FROM bk_auth.auth_permission WHERE permission_code IN
 INSERT IGNORE INTO bk_auth.auth_role_permission(role_id,permission_code)
 SELECT 14,permission_code FROM bk_auth.auth_permission WHERE permission_code='notification.message.read.own';
 SQL
+    if [[ "${BK_VIEWING_INBOX_CHAIN_PROBE:-0}" == 1 ]]; then
+        sale_mysql_root bk_auth <<'SQL'
+INSERT IGNORE INTO auth_role_permission(role_id,permission_code)
+SELECT 13,permission_code FROM auth_permission WHERE permission_code IN
+ ('customer.viewing.read.own','customer.viewing.write.own','customer.viewing.feedback.confirm.own','customer.temporary-buyer.read.own');
+SQL
+    fi
     printf 'spring:\n  datasource:\n    username: bk_sale_inbox_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' \
         "$inbox_pw" > "$w/notification-db.yaml"
     notificationdb="jdbc:mysql://127.0.0.1:$mysql_port/bk_notification?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=UTF-8"
@@ -81,8 +88,25 @@ JOIN bk_notification.notification_record r ON r.id=n.notice_receipt_id AND r.rec
 WHERE n.notice_status='DELIVERED';"
 }
 
+read_same_viewing_chain() {
+    # 同预约、同咨询、同房、同独立批准，不认早于或等于审批时刻的实看。
+    sale_mysql_root -e "
+SELECT CONCAT_WS(':',a.approval_id,k.appointment_id,c.appointment_id,t.trip_id,f.revision_id)
+FROM bk_listing.listing_signing_appointment_cancellation h
+JOIN bk_listing.listing_signing_approval a ON a.approval_id=h.approval_id
+JOIN bk_listing.listing_viewing_appointment c ON c.appointment_id=h.appointment_id AND c.listing_id=h.listing_id
+JOIN bk_listing.listing_viewing_appointment k ON k.listing_id=c.listing_id AND k.inquiry_id=c.inquiry_id
+   AND k.request_id='same-day-viewing-plan' AND k.actor_user_id=h.appointment_actor_user_id
+JOIN bk_customer.customer_actual_viewing_trip t ON t.request_id='actual-viewing-same-approval-day'
+   AND t.owner_user_id=k.actor_user_id
+JOIN bk_customer.customer_actual_viewing_item i ON i.trip_id=t.trip_id AND i.listing_id=k.listing_id
+   AND i.source_inquiry_id=k.inquiry_id AND i.time_basis='SIGNING_APPROVAL_DAY' AND i.occurred_ms>a.approved_ms
+JOIN bk_customer.customer_actual_viewing_feedback f ON f.trip_id=i.trip_id AND f.listing_id=i.listing_id
+   AND f.feedback_version=1 AND f.confirmed_ms>=i.occurred_ms
+WHERE NOT EXISTS (SELECT 1 FROM bk_listing.listing_signing_appointment_cancellation x WHERE x.appointment_id=k.appointment_id);"
+}
 verify_appointment_inbox() {
-    local before after name
+    local before after name chain_before
     python3 "$p/packaged-appointment-inbox-probe.py" "$gwport" "$w/pass" "$w/appointment-inbox.json" create | tee -a "$logs/result.log"
     for _ in $(seq 1 20); do
         before="$(read_appointment_inbox_join)"
@@ -91,6 +115,12 @@ verify_appointment_inbox() {
     done
     [[ "$before" =~ ^FORMAL:[0-9a-f-]+:103:[1-9][0-9]*$ ]]
     [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_notification.notification_record')" == 1 ]]
+    if [[ "${BK_VIEWING_INBOX_CHAIN_PROBE:-0}" == 1 ]]; then
+        chain_before="$(read_same_viewing_chain)"
+        [[ "$chain_before" =~ ^[0-9a-f-]+:[0-9a-f-]+:[0-9a-f-]+:[0-9a-f-]+:[0-9a-f-]+$ ]]
+        [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_customer.customer_actual_viewing_item')" == 1 ]]
+        [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_listing.listing_viewing_appointment')" == 2 ]]
+    fi
     stop_packaged_apps
     # 模拟收件箱已提交但源未收到回执，不伪造新预约或通知。
     sale_mysql_root -e "
@@ -107,6 +137,11 @@ SET notice_status='PENDING',notice_receipt_id=NULL WHERE notice_status='DELIVERE
         sleep 1
     done
     [[ "$after" == "$before" ]]
+    if [[ "${BK_VIEWING_INBOX_CHAIN_PROBE:-0}" == 1 ]]; then
+        [[ "$(read_same_viewing_chain)" == "$chain_before" ]]
+        [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_customer.customer_actual_viewing_item')" == 1 ]]
+        echo 'VIEWING_ONE_APPROVAL_LEDGER_EXACT_COLD_OK' | tee -a "$logs/result.log"
+    fi
     [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_notification.notification_record')" == 1 ]]
     if [[ -n "${BK_APPOINTMENT_INBOX_BROWSER_PROBE:-}" ]]; then
         node "$BK_APPOINTMENT_INBOX_BROWSER_PROBE" "$gwport" "$w/pass" < "$w/appointment-inbox.json"

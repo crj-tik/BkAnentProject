@@ -36,7 +36,6 @@ dual_resubmit_day_probe="${BK_DUAL_RESUBMIT_DAY_STORE_PROBE:-0}"
 [[ "$transfer_first_day_probe" == 0 || ( "$transfer_first_day_probe" == 1 && "$registration_day_probe" == 1 && "$signing_draft_day_probe" == 0 ) ]] || exit 64
 [[ "$signing_draft_day_probe" == 0 || ( "$signing_draft_day_probe" == 1 && "$registration_day_probe" == 1 ) ]] || exit 64
 [[ "$registration_day_probe" == 0 || ( "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
-[[ ( "$registration_day_probe" == 1 && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 ) || "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
 root="$PWD"
 p="$root/scripts/verification"
 native_marketing=false
@@ -55,6 +54,13 @@ if [[ "$case_private_import" == 1 && "$mode" != --actual-sale-mq-mysql-full ]]; 
 case_group_queue_loss="${BK_CASE_GROUP_QUEUE_LOSS_PROBE:-0}"
 appointment_inbox="${BK_LISTING_APPOINTMENT_INBOX_PROBE:-0}"
 [[ "$appointment_inbox" == 0 || ( "$appointment_inbox" == 1 && "$mode" == --actual-sale-mq-mysql-auth ) ]] || exit 64
+viewing_inbox_chain="${BK_VIEWING_INBOX_CHAIN_PROBE:-0}"
+[[ "$viewing_inbox_chain" == 0 || ( "$viewing_inbox_chain" == 1 && "$mode" == --source-only
+    && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
+[[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
+    || "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
+# 月内联验不启动营销、Broker 或第三方通道；只复用站内通知应用。
+if [[ "$viewing_inbox_chain" == 1 ]]; then appointment_inbox=1; fi
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
 case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
 case_selection="${BK_CASE_SELECTION_PROBE:-0}"
@@ -148,7 +154,7 @@ if [[ "$mode" == --actual-sale-mq-mysql-marketing ]] || "$native_listing"; then
     mode=--actual-sale-mq
     source "$p/packaged-sale-native-mysql.sh"
 fi
-if [[ "$registration_day_probe" == 1 ]]; then
+if [[ "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
     native_auth=true; native_customer=true; native_listing=true; native_marketing=true
     source "$p/packaged-sale-native-mysql.sh"
 fi
@@ -312,7 +318,7 @@ marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
     start_sale_mysql
-    if [[ "$registration_day_probe" == 0 ]]; then
+    if [[ "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 ]]; then
         BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" \
             BK_CASE_GROUP_REPLACEMENT_PROBE="$case_group_replacement" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
     fi
@@ -684,7 +690,7 @@ boot(){
       --server.port="$http" --dubbo.application.name="$mod" --dubbo.protocol.port="$rpc" --spring.datasource.url="$envdb" "$@"
 }
 viewing_month_customer_yaml=
-if [[ "$viewing_month_probe" == 1 ]]; then
+if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
     # 仅在本轮隔离库配置 Customer 既有实看签入；Listing 沿用已有同一查询密钥信任。
     viewing_month_customer_yaml="  listing-read:
     key-id: inquiry-rehearsal
@@ -810,7 +816,7 @@ else
         unused+=("$(names ListingInquiryVerifyRpcService)")
     fi
 fi
-if [[ "$viewing_month_probe" == 1 ]]; then
+if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
     endpoint=com.bkanent.common.rpc.ListingActualViewingRpcService
     unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
     if [[ "$viewing_month_guard_probe" == 1 || "$own_viewing_month_probe" == 1 ]]; then

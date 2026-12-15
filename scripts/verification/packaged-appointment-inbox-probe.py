@@ -1,6 +1,7 @@
 """同一套隔离房的真实签约，收件箱只向原经办人显示一条，重启后原安置不变。"""
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -8,7 +9,8 @@ from urllib import error, request
 from zoneinfo import ZoneInfo
 
 gateway, password_file, basis_file, phase = sys.argv[1:]
-assert [line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"]
+chain = os.environ.get("BK_VIEWING_INBOX_CHAIN_PROBE") == "1"
+assert (chain and os.environ.get("BK_LISTING_ORIGIN_LOCAL_TCP") == "1") or [line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"]
 password = Path(password_file).read_text().strip()
 basis = Path(basis_file)
 opener = request.build_opener(request.ProxyHandler({}))
@@ -57,6 +59,17 @@ S, O = owner["accessToken"], outsider["accessToken"]
 inbox = "/notifications?channel=STATION"
 await_read(inbox, S)
 await_read("/customers/70001", S)
+summary_path = "/customers/actual-viewing-summary/mine/current-month/v1"
+actual_path = "/customers/70003/actual-viewings"
+def own_month():
+    result = call(summary_path, token=S)
+    assert result["businessMonth"] == datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
+    result.pop("calculatedAt")
+    assert result["eligibleTrips"] == result["eligibleListings"] == 1
+    assert result["anomalyListings"] == result["unclassifiedListings"] == 0
+    call(summary_path, token=O, expected=403)
+    return result
+
 if phase == "create":
     assert call(inbox, token=S) == []
     buyer, listing_reviewer, signing_reviewer = map(login, ("pilot-buyer", "pilot-review", "pilot-sign-review"))
@@ -77,6 +90,14 @@ if phase == "create":
     appointment = call(path + "/viewing-appointments", {"inquiryId": inquiry["id"], "expectedListingVersion": version,
                        "plannedAt": planned, "requestId": "inbox-viewing-plan"}, S)
     assert appointment["originalStatus"] == "SCHEDULED" and call(inbox, token=S) == []
+    if chain:
+        # 当天预约只是计划，批准后登记的真实实看不会消费或改写预约。
+        kept_time = today + timedelta(minutes=45)
+        assert kept_time.date() == today.date(), "请在北京时间当日结束前45分钟以前运行"
+        kept = call(path + "/viewing-appointments", {"inquiryId":inquiry["id"],"expectedListingVersion":version,
+                    "plannedAt":kept_time.isoformat(timespec="milliseconds"),"requestId":"same-day-viewing-plan"},S)
+        assert kept["originalStatus"] == "SCHEDULED"
+        assert call(summary_path,token=S)["eligibleTrips"] == 0
     root = path + "/signing/collaborations"
     invitation = call(root, {"buyerUserId": buyer["userId"], "expectedListingVersion": version,
                              "requestId": "inbox-collaboration"}, S)
@@ -101,8 +122,39 @@ if phase == "create":
     assert approval["approvalId"]
     assert call(path + "/viewing-appointments/" + appointment["appointmentId"], token=S)["status"] == "CANCELLED"
     print("PACKAGED_APPROVAL_ACTUAL_APPOINTMENT_CANCELLED_OK", flush=True)
+    if chain:
+        assert call(path+"/viewing-appointments/"+kept["appointmentId"],token=S)["status"] == "SCHEDULED"
+        event = {"inquiryId":inquiry["id"],"occurredAt":datetime.now(timezone.utc).isoformat(timespec="milliseconds")}
+        assert call(actual_path+"/anomaly-precheck",event,S)["reasonStatus"] == "REASON_NOT_REQUIRED"
+        event_cmd = {"requestId":"actual-viewing-same-approval-day","items":[event]}
+        trip = call(actual_path,event_cmd,S)
+        assert call(actual_path,event_cmd,S)==trip
+        item, = trip["items"]
+        assert item["timeBasis"] == "SIGNING_APPROVAL_DAY" and item["businessCountEligible"] is True
+        read_path = f'{actual_path}/{trip["tripId"]}'
+        feedback_path = f'{read_path}/items/{row["id"]}/feedback/v1'
+        before = call(feedback_path,token=S)
+        month_before = own_month()
+        feedback = call(feedback_path,{"requestId":"real-viewing-feedback-confirm","expectedVersion":0,
+                        "confirmed":True,"liked":"隔离确认反馈"},S)
+        assert feedback["version"] == 1 and feedback["viewingContext"] == before["viewingContext"]
+        assert own_month() == month_before
+        case = {"kept":path+"/viewing-appointments/"+kept["appointmentId"],
+                "cancelled":path+"/viewing-appointments/"+appointment["appointmentId"],"trip":trip,
+                "tripRead":read_path,"feedback":feedback,"feedbackRead":feedback_path,
+                "approvalId":approval["approvalId"],"month":month_before}
+        basis.with_name("same-viewing.json").write_text(json.dumps(case))
+        print("VIEWING_ONE_APPROVAL_NATIVE_WARM_STATION_CUSTOMER_MONTH_OK",flush=True)
 else:
     assert phase == "replay"
+    if chain:
+        case = json.loads(basis.with_name("same-viewing.json").read_text())
+        assert call(case["kept"],token=S)["status"] == "SCHEDULED"
+        assert call(case["cancelled"],token=S)["status"] == "CANCELLED"
+        assert call(case["tripRead"],token=S) == case["trip"]
+        assert call(case["feedbackRead"],token=S) == case["feedback"]
+        assert own_month() == case["month"]
+        print("VIEWING_ONE_APPROVAL_NATIVE_COLD_STATION_CUSTOMER_MONTH_OK",flush=True)
 
 receipt, = await_read(inbox, S, lambda rows: len(rows) == 1, seconds=25)
 assert receipt["sceneCode"] == "LISTING_APPOINTMENT_CANCELLED_BY_SIGNING"

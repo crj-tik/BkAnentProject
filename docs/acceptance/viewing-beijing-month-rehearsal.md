@@ -17,3 +17,13 @@
 新版两个普通写入口均对新跨月单项、同月混合旧月整批返回 HTTP 409、`HISTORICAL_VIEWING_REVIEW_REQUIRED`；不存在防写开关或 schema 迁移。新版处理本月较早日期的两类正常事实；两个 MySQL 物理重启前后核同原键重放、既存原历史/反馈不变、新事实恰各一、拒绝不新增事实、预约或反馈。只证普通入口，不增加补录暂存、经理审核、封存、回填或月报刷新。
 
 聚焦套件共发现 33 项，30 项通过、3 项既有独立 opt-in 跳过。原生 MySQL 和实际 Gateway 真验日志见 `VIEWING_HISTORICAL_MONTH_GUARD_GUARD_MIXED_ATOMIC_AND_ORIGINAL_REPLAY_OK` 与 `VIEWING_HISTORICAL_MONTH_GUARD_GUARD_COLD_MIXED_ATOMIC_AND_ORIGINAL_REPLAY_OK`。未部署。
+
+## 同一次正式签约：两个预约、一个站内原收件、一条实看、本人当月数
+
+使用同源码 Gateway、Auth、Customer、Listing 和 Notification 五个可执行包，合成身份及独立受管 MySQL（无 Broker 或站外通道）。在北京时间距当天结束至少 45 分钟时，运行：
+
+```bash
+BK_VIEWING_INBOX_CHAIN_PROBE=1 bash scripts/verification/run-packaged-listing-source-rehearsal.sh --source-only
+```
+
+真实双经纪登记、独立审核通过前，同房同咨询分别建立当天及后续日预约；批准真实时刻不修改。原经办读取当天预约仍有效，后续日预约已取消且只有一条同原取消事实的站内消息。随后实际登记当天实看，逐套标 `SIGNING_APPROVAL_DAY` 且计数；确认反馈前后、本人与冷启的行程/逐套数各为 1，不凭预约或通知计数。数据库按原批准、同房原咨询、两个预约、实看和反馈精确对账，冷启后重取原通知回执且不重投新件。业务链不必经过午夜：本场景不宣称实测“同一批准次日再实际到访”，该分类由前面的专用月界试验分别验证。不涉及历史补录审核、报告封存或现场部署。
