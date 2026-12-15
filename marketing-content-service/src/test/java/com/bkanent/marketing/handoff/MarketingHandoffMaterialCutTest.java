@@ -3530,7 +3530,7 @@ class MarketingHandoffMaterialCutTest {
         MarketingHandoffSupplementalReceipt.Reviewer reviewer=attempt->{
             var roles=List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,AUTHORIZE_WORK_RECEIPT);
             try (var scope=signed(97,COMPANY,roles,8L,new byte[0],"/internal-synthetic/listing-receipt-review",b->{})) {
-                var dept=inventory.issueDepartmentCase(OWNER,ref);
+                var dept=withFreshListingFinalize(() -> inventory.issueDepartmentCase(OWNER,ref));
                 long at=clock.instant().getEpochSecond();
                 var store=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.FrozenStore(101,501,7,14,"2026-12-15");
                 var permit=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveReadPermit(dept,store,UUID.randomUUID(),
@@ -3539,8 +3539,8 @@ class MarketingHandoffMaterialCutTest {
                         "l",listing.getPrivate());
                 var selection=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection(
                         "pending-test",991,"hold-test",1,5,"2".repeat(64),"2026-12-15",five.sameSnapshotDigest());
-                var original=inventory.selectPendingSigningEvidence(OWNER,ref,dept,permit,five,selection,
-                        "a",auth.getPublic(),"l",listing.getPublic());
+                var original=withFreshListingFinalize(() -> inventory.selectPendingSigningEvidence(OWNER,ref,dept,permit,five,selection,
+                        "a",auth.getPublic(),"l",listing.getPublic()));
                 var opaque=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.listingPendingSigningOpaqueRef(
                         dept,selection.signingId(),"l",listing.getPrivate());
                 var proof=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingPendingSigningItemProof(
@@ -3587,17 +3587,17 @@ class MarketingHandoffMaterialCutTest {
         assertThat(acceptListingSupplement(receipts,intent,RECEIVER,ACCEPT_WORK_RECEIPT,reviewer)).isEqualTo(first);
         assertThat(jdbc.queryForObject("SELECT item_kind FROM marketing_handoff_listing_supplement_receipt",String.class))
                 .isEqualTo(MarketingHandoffSupplementalReceipt.LISTING_PENDING_KIND);
-        try (var auditReviewer=signed(97,COMPANY,com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,8L)) {
-            var dept=inventory.issueDepartmentCase(OWNER,ref);
+        {
+            var dept=withFreshListingFinalize(() -> inventory.issueDepartmentCase(OWNER,ref));
             long at=clock.instant().getEpochSecond();
             var store=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.FrozenStore(101,501,7,14,"2026-12-15");
             var permit=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveReadPermit(dept,store,UUID.randomUUID(),
                     1,6,at,at+5,"a",auth.getPrivate());
             var five=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveProof(permit,"1".repeat(64),"l",listing.getPrivate());
-            var selected=inventory.selectPendingSigningEvidence(OWNER,ref,dept,permit,five,
+            var selected=withFreshListingFinalize(() -> inventory.selectPendingSigningEvidence(OWNER,ref,dept,permit,five,
                     new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection(
                             "pending-test",991,"hold-test",1,5,"2".repeat(64),"2026-12-15","1".repeat(64)),
-                    "a",auth.getPublic(),"l",listing.getPublic());
+                    "a",auth.getPublic(),"l",listing.getPublic()));
             var proof=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingPendingSigningItemProof(
                     selected,intent.itemRef(),intent.itemVersion(),"l",listing.getPrivate());
             var count=new java.util.concurrent.atomic.AtomicInteger();
@@ -3612,8 +3612,8 @@ class MarketingHandoffMaterialCutTest {
                 com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyListingFiveLiveMarketing(permit,challenge,mark,tick,"m",market.getPublic());
                 return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestListingFiveAuthCurrent(permit,challenge,tick,"a",auth.getPrivate());
             };
-            var board=inventory.inspectReadableCaseSourcesWithListingPending(OWNER,ref,dept,permit,five,selected,proof,
-                    "a",auth.getPublic(),"l",listing.getPublic(),current,live);
+            var board=withFreshListingFinalize(() -> inventory.inspectReadableCaseSourcesWithListingPending(OWNER,ref,dept,permit,five,selected,proof,
+                    "a",auth.getPublic(),"l",listing.getPublic(),current,live));
             var sign=materialSource(board,"LISTING_PENDING_SIGNING");
             assertThat(sign.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(intent.itemRef(),intent.itemVersion(),true));
             assertThat(sign.missingRefs()).isEmpty();
@@ -3622,25 +3622,25 @@ class MarketingHandoffMaterialCutTest {
             assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
             assertThat(count).hasValue(2);
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=?",RECEIVER+2);
-            var missing=inventory.inspectReadableCaseSourcesWithListingPending(OWNER,ref,dept,permit,five,selected,proof,
-                    "a",auth.getPublic(),"l",listing.getPublic(),current,live);
+            var missing=withFreshListingFinalize(() -> inventory.inspectReadableCaseSourcesWithListingPending(OWNER,ref,dept,permit,five,selected,proof,
+                    "a",auth.getPublic(),"l",listing.getPublic(),current,live));
             assertThat(materialSource(missing,"LISTING_PENDING_SIGNING").missingRefs()).containsExactly(intent.itemRef());
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=?,item_version=?",RECEIVER,"8".repeat(64));
-            assertThat(inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,five,selected,proof,
-                    "a",auth.getPublic(),"l",listing.getPublic(),current,live).receiptState()).isEqualTo("NOT_RECEIVED");
+            assertThat(withFreshListingFinalize(() -> inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,five,selected,proof,
+                    "a",auth.getPublic(),"l",listing.getPublic(),current,live)).receiptState()).isEqualTo("NOT_RECEIVED");
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET item_version=?",intent.itemVersion());
-            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->withFreshListingFinalize(() -> inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,
                     five,selected,proof,"a",auth.getPublic(),"l",listing.getPublic(),request->{
                         throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-                    },live));
-            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,
-                    five,selected,proof,"a",auth.getPublic(),"l",listing.getPublic(),request->proof,live));
+                    },live)));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->withFreshListingFinalize(() -> inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,
+                    five,selected,proof,"a",auth.getPublic(),"l",listing.getPublic(),request->proof,live)));
             int allowed=count.get();
-            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->withFreshListingFinalize(() -> inventory.reviewListingPendingSupplementReceipt(OWNER,ref,dept,permit,
                     five,selected,proof,"a",auth.getPublic(),"l",listing.getPublic(),current,(challenge,mark)->{
                         if (count.get()>allowed) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
                         return live.confirm(challenge,mark);
-                    }));
+                    })));
             var unsubmitted=new com.bkanent.common.authz.ListingDraftItemsEvidence.Item("d".repeat(64),"e".repeat(64));
             var drafts=com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,five.sameSnapshotDigest(),"m",market.getPrivate());
             var summary=com.bkanent.common.authz.ListingDraftItemsEvidence.proof(drafts,List.of(unsubmitted),"l",listing.getPrivate());
@@ -3651,7 +3651,7 @@ class MarketingHandoffMaterialCutTest {
             var draftInput=new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,drafts,summary,
                     unsubmitted.opaqueRef(),"l",listing.getPublic(),draftsCurrent,live);
             var pendingInput=new MarketingHandoffRecoveryInventory.ListingBoardInput(permit,five,selected,proof,"l",listing.getPublic(),current,live);
-            var missingDraft=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput);
+            var missingDraft=withFreshListingFinalize(() -> inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput));
             String kind=com.bkanent.common.authz.ListingDraftItemsEvidence.KIND;
             assertThat(materialSource(missingDraft,kind).missingRefs()).containsExactly(unsubmitted.opaqueRef());
             assertThat(materialSource(missingDraft,"LISTING_PENDING_SIGNING").missingRefs()).isEmpty();
@@ -3666,23 +3666,23 @@ class MarketingHandoffMaterialCutTest {
                            duty_version,archive_version,cut_digest,?,?,?,'read-only-draft-fixture',command_digest,?,received_at,?
                     FROM marketing_handoff_listing_supplement_receipt WHERE item_kind='LISTING_PENDING_SIGNING'
                     """,version,unsubmitted.opaqueRef(),"a".repeat(64),UUID.randomUUID().toString(),kind);
-            assertThat(inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),draftInput).receiptState())
+            assertThat(withFreshListingFinalize(() -> inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),draftInput)).receiptState())
                     .isEqualTo("NOT_RECEIVED");
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET item_version=?,receiver_id=? WHERE item_kind=?",
                     unsubmitted.versionDigest(),RECEIVER+1,kind);
-            assertThat(inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),draftInput).receiptState())
+            assertThat(withFreshListingFinalize(() -> inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),draftInput)).receiptState())
                     .isEqualTo("NOT_RECEIVED");
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=? WHERE item_kind=?",RECEIVER,kind);
-            var reviewedDraft=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput);
+            var reviewedDraft=withFreshListingFinalize(() -> inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput));
             assertThat(materialSource(reviewedDraft,kind).missingRefs()).isEmpty();
             assertThat(materialSource(reviewedDraft,"LISTING_PENDING_SIGNING")).isEqualTo(materialSource(missingDraft,"LISTING_PENDING_SIGNING"));
             assertThat(reviewedDraft.status()).isEqualTo("INCOMPLETE_INVENTORY");
-            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->withFreshListingFinalize(() -> inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
                     new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,drafts,summary,unsubmitted.opaqueRef(),"l",
-                            listing.getPublic(),fresh->com.bkanent.common.authz.ListingDraftItemsEvidence.proof(fresh,List.of(),"l",listing.getPrivate()),live)));
-            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
+                            listing.getPublic(),fresh->com.bkanent.common.authz.ListingDraftItemsEvidence.proof(fresh,List.of(),"l",listing.getPrivate()),live))));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->withFreshListingFinalize(() -> inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
                     new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,drafts,summary,unsubmitted.opaqueRef(),"l",
-                            listing.getPublic(),draftsCurrent,(q,m)->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);})));
+                            listing.getPublic(),draftsCurrent,(q,m)->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}))));
             var returnedItem=new com.bkanent.common.authz.ListingDraftItemsEvidence.Item("6".repeat(64),"7".repeat(64));
             var returned=com.bkanent.common.authz.ListingDraftItemsEvidence.returnedRequest(permit,five.sameSnapshotDigest(),"m",market.getPrivate());
             var returnedProof=com.bkanent.common.authz.ListingDraftItemsEvidence.returnedProof(returned,List.of(returnedItem),"l",listing.getPrivate());
@@ -3713,7 +3713,7 @@ class MarketingHandoffMaterialCutTest {
                         assertThat(fresh.nonce()).isNotEqualTo(returned.nonce());
                         return com.bkanent.common.authz.ListingDraftItemsEvidence.returnedProof(fresh,List.of(returnedItem),"l",listing.getPrivate());
                     },live);
-            var beforeReturn=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput);
+            var beforeReturn=withFreshListingFinalize(() -> inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput));
             assertThat(materialSource(beforeReturn,returnedKind).missingRefs()).containsExactly(returnedItem.opaqueRef());
             var scope=dept.scope();
             var returnVersion=MarketingHandoffRecoveryInventory.listingReturnedSupplementVersion(scope,
@@ -3727,23 +3727,23 @@ class MarketingHandoffMaterialCutTest {
                     """,COMPANY,8,OWNER,RECEIVER+1,97,ref.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),
                     scope.archiveVersion(),scope.cutDigest(),returnVersion,returnedItem.opaqueRef(),returnedItem.versionDigest(),
                     "read-only-return-fixture","9".repeat(64),UUID.randomUUID().toString(),java.sql.Timestamp.from(now),returnedKind);
-            assertThat(inventory.reviewListingReturnedSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),returnInput).receiptState())
+            assertThat(withFreshListingFinalize(() -> inventory.reviewListingReturnedSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),returnInput)).receiptState())
                     .isEqualTo("NOT_RECEIVED");
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=?,item_version=? WHERE item_kind=?",
                     RECEIVER,"9".repeat(64),returnedKind);
-            assertThat(inventory.reviewListingReturnedSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),returnInput).receiptState())
+            assertThat(withFreshListingFinalize(() -> inventory.reviewListingReturnedSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),returnInput)).receiptState())
                     .isEqualTo("NOT_RECEIVED");
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET item_version=? WHERE item_kind=?",
                     returnedItem.versionDigest(),returnedKind);
-            var afterReturn=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput);
+            var afterReturn=withFreshListingFinalize(() -> inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput));
             assertThat(afterReturn.status()).isEqualTo("INCOMPLETE_INVENTORY");
             assertThat(materialSource(afterReturn,returnedKind).missingRefs()).isEmpty();
             assertThat(afterReturn.sources().stream().filter(row->!row.source().equals(returnedKind)).toList())
                     .isEqualTo(beforeReturn.sources().stream().filter(row->!row.source().equals(returnedKind)).toList());
-            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingReturnedSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->withFreshListingFinalize(() -> inventory.reviewListingReturnedSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
                     new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,returned,returnedProof,
                             returnedItem.opaqueRef(),"l",listing.getPublic(),fresh->
-                                    com.bkanent.common.authz.ListingDraftItemsEvidence.returnedProof(fresh,List.of(),"l",listing.getPrivate()),live)));
+                                    com.bkanent.common.authz.ListingDraftItemsEvidence.returnedProof(fresh,List.of(),"l",listing.getPrivate()),live))));
             var transferItem=new com.bkanent.common.authz.ListingDraftItemsEvidence.Item("5".repeat(64),"4".repeat(64));
             var transfer=com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferRequest(permit,five.sameSnapshotDigest(),"m",market.getPrivate());
             var transferProof=com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferProof(transfer,List.of(transferItem),"l",listing.getPrivate());
@@ -3772,7 +3772,7 @@ class MarketingHandoffMaterialCutTest {
             var transferInput=new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,transfer,transferProof,
                     transferItem.opaqueRef(),"l",listing.getPublic(),fresh->
                     com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferProof(fresh,List.of(transferItem),"l",listing.getPrivate()),live);
-            var beforeTransfer=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput);
+            var beforeTransfer=withFreshListingFinalize(() -> inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput));
             assertThat(materialSource(beforeTransfer,transferKind).missingRefs()).containsExactly(transferItem.opaqueRef());
             var transferVersion=MarketingHandoffRecoveryInventory.listingReturnedTransferSupplementVersion(scope,
                     new MarketingHandoffRecoveryInventory.SupplementalItem(transferKind,transferItem.opaqueRef(),transferItem.versionDigest()));
@@ -3785,27 +3785,33 @@ class MarketingHandoffMaterialCutTest {
                     """,COMPANY,8,OWNER,RECEIVER+1,97,ref.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),
                     scope.archiveVersion(),scope.cutDigest(),transferVersion,transferItem.opaqueRef(),transferItem.versionDigest(),
                     "read-only-transfer-fixture","9".repeat(64),UUID.randomUUID().toString(),java.sql.Timestamp.from(now),transferKind);
-            assertThat(inventory.reviewListingReturnedTransferSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),transferInput).receiptState())
+            assertThat(withFreshListingFinalize(() -> inventory.reviewListingReturnedTransferSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),transferInput)).receiptState())
                     .isEqualTo("NOT_RECEIVED");
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=?,item_version=? WHERE item_kind=?",
                     RECEIVER,"9".repeat(64),transferKind);
-            assertThat(inventory.reviewListingReturnedTransferSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),transferInput).receiptState())
+            assertThat(withFreshListingFinalize(() -> inventory.reviewListingReturnedTransferSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),transferInput)).receiptState())
                     .isEqualTo("NOT_RECEIVED");
             jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET item_version=? WHERE item_kind=?",
                     transferItem.versionDigest(),transferKind);
-            var afterTransfer=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput);
+            // 用原签名请求的签发时刻进入 scope；实际查询时其 30 秒新鲜度已过期。
+            try (var expired = signedAt(97, COMPANY, List.of(com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE),
+                    8L, new byte[0], "/internal-synthetic/material-cut", ignored -> {}, Instant.now().minusSeconds(35))) {
+                assertFailure(AuthzErrorCode.EXPIRED, () -> inventory.inspectUnifiedCaseSourceBoard(
+                        OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput));
+            }
+            var afterTransfer=withFreshListingFinalize(() -> inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput));
             assertThat(afterTransfer.status()).isEqualTo("INCOMPLETE_INVENTORY");
             assertThat(materialSource(afterTransfer,transferKind).missingRefs()).isEmpty();
             assertThat(afterTransfer.sources().stream().filter(row->!row.source().equals(transferKind)).toList())
                     .isEqualTo(beforeTransfer.sources().stream().filter(row->!row.source().equals(transferKind)).toList());
-            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingReturnedTransferSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->withFreshListingFinalize(() -> inventory.reviewListingReturnedTransferSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
                     new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,transfer,transferProof,
                             transferItem.opaqueRef(),"l",listing.getPublic(),fresh->
-                                    com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferProof(fresh,List.of(),"l",listing.getPrivate()),live)));
-            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewListingReturnedTransferSupplementReceipt(
+                                    com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferProof(fresh,List.of(),"l",listing.getPrivate()),live))));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->withFreshListingFinalize(() -> inventory.reviewListingReturnedTransferSupplementReceipt(
                     OWNER,ref,dept,"a",auth.getPublic(),new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(
                     permit,five,transfer,transferProof,transferItem.opaqueRef(),"l",listing.getPublic(),transferInput.source(),
-                    (q,m)->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);})));
+                    (q,m)->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}))));
             var appt= new com.bkanent.common.authz.ListingDraftItemsEvidence.Item("a".repeat(64),"b".repeat(64));
             var kindAppt=com.bkanent.common.authz.ListingDraftItemsEvidence.FORMAL_APPOINTMENT_KIND;
             var apptRequest=com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentRequest(permit,five.sameSnapshotDigest(),"m",market.getPrivate());
@@ -3813,9 +3819,8 @@ class MarketingHandoffMaterialCutTest {
             var apptBoardInput=new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,apptRequest,apptProof,
                     appt.opaqueRef(),"l",listing.getPublic(),fresh->
                     com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(fresh,List.of(appt),"l",listing.getPrivate()),live);
-            // 各场景重取真实签名请求，避免整个聚焦测试串跑导致外层请求先过期。
-            try (var apptReviewer=signed(97,COMPANY,com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,8L)) {
-                var beforeAppt=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput,apptBoardInput);
+            {
+                var beforeAppt=withFreshListingFinalize(() -> inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput,apptBoardInput));
                 assertThat(materialSource(beforeAppt,kindAppt).missingRefs()).containsExactly(appt.opaqueRef());
                 var testApptVersion=MarketingHandoffRecoveryInventory.listingFormalAppointmentSupplementVersion(scope,
                         new MarketingHandoffRecoveryInventory.SupplementalItem(kindAppt,appt.opaqueRef(),appt.versionDigest()));
@@ -3828,38 +3833,38 @@ class MarketingHandoffMaterialCutTest {
                         """,COMPANY,8,OWNER,RECEIVER+1,97,ref.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),
                         scope.archiveVersion(),scope.cutDigest(),testApptVersion,appt.opaqueRef(),appt.versionDigest(),
                         "read-only-appt-fixture","9".repeat(64),UUID.randomUUID().toString(),java.sql.Timestamp.from(now),kindAppt);
-                assertThat(inventory.reviewListingFormalAppointmentSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),apptBoardInput).receiptState())
+                assertThat(withFreshListingFinalize(() -> inventory.reviewListingFormalAppointmentSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),apptBoardInput)).receiptState())
                         .isEqualTo("NOT_RECEIVED");
                 jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=?,item_version=? WHERE item_kind=?",
                         RECEIVER,"9".repeat(64),kindAppt);
-                assertThat(inventory.reviewListingFormalAppointmentSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),apptBoardInput).receiptState())
+                assertThat(withFreshListingFinalize(() -> inventory.reviewListingFormalAppointmentSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),apptBoardInput)).receiptState())
                         .isEqualTo("NOT_RECEIVED");
                 jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET item_version=? WHERE item_kind=?",
                         appt.versionDigest(),kindAppt);
-                var afterAppt=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput,apptBoardInput);
+                var afterAppt=withFreshListingFinalize(() -> inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput,returnInput,transferInput,apptBoardInput));
                 assertThat(afterAppt.status()).isEqualTo("INCOMPLETE_INVENTORY");
                 assertThat(materialSource(afterAppt,kindAppt).missingRefs()).isEmpty();
                 assertThat(afterAppt.sources().stream().filter(row->!row.source().equals(kindAppt)).toList())
                         .isEqualTo(beforeAppt.sources().stream().filter(row->!row.source().equals(kindAppt)).toList());
-                assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingFormalAppointmentSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
+                assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->withFreshListingFinalize(() -> inventory.reviewListingFormalAppointmentSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
                         new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,apptRequest,apptProof,
                                 appt.opaqueRef(),"l",listing.getPublic(),fresh->
-                                        com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(fresh,List.of(),"l",listing.getPrivate()),live)));
-                assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewListingFormalAppointmentSupplementReceipt(
+                                        com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(fresh,List.of(),"l",listing.getPrivate()),live))));
+                assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->withFreshListingFinalize(() -> inventory.reviewListingFormalAppointmentSupplementReceipt(
                         OWNER,ref,dept,"a",auth.getPublic(),new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(
                         permit,five,apptRequest,apptProof,appt.opaqueRef(),"l",listing.getPublic(),apptBoardInput.source(),
-                        (q,m)->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);})));
+                        (q,m)->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}))));
 
-                assertFailure(AuthzErrorCode.EXPIRED,()->inventory.reviewListingFormalAppointmentSupplementReceipt(
+                assertFailure(AuthzErrorCode.EXPIRED,()->withFreshListingFinalize(() -> inventory.reviewListingFormalAppointmentSupplementReceipt(
                         OWNER,ref,dept,"a",auth.getPublic(),new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(
                         permit,five,apptRequest,apptProof,appt.opaqueRef(),"l",listing.getPublic(),
-                        fresh->{throw new AuthzException(AuthzErrorCode.EXPIRED);},live)));
-                assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingFormalAppointmentSupplementReceipt(
+                        fresh->{throw new AuthzException(AuthzErrorCode.EXPIRED);},live))));
+                assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->withFreshListingFinalize(() -> inventory.reviewListingFormalAppointmentSupplementReceipt(
                         OWNER,ref,dept,"a",auth.getPublic(),new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(
                         permit,five,apptRequest,apptProof,appt.opaqueRef(),"l",listing.getPublic(),
                         fresh->com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(fresh,List.of(
                                 new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(appt.opaqueRef(),"6".repeat(64))),
-                                "l",listing.getPrivate()),live)));
+                                "l",listing.getPrivate()),live))));
                 // 撤掉仅用于错接手人与错版的原生测试夹具，再让原写入场景自己建账。
                 assertThat(jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",kindAppt)).isOne();
                 var changedSource=new java.util.concurrent.atomic.AtomicInteger();
@@ -5894,6 +5899,13 @@ class MarketingHandoffMaterialCutTest {
                 + "content_hash,png_bytes) VALUES (?,?,?,?,?,?,?)", image.toString(), owner, slot, image.toString(), HASH, HASH, png);
     }
 
+    private <T> T withFreshListingFinalize(java.util.function.Supplier<T> action) {
+        // 每次独立读取模拟同一审核员的新入站请求，不延长任何一条请求的授权。
+        try (var ignored = signed(97, COMPANY, com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE, 8L)) {
+            return action.get();
+        }
+    }
+
     private AuthzRequestScope.Scope signed(long user, long company, String permission) {
         return signed(user, company, permission, null);
     }
@@ -5913,7 +5925,11 @@ class MarketingHandoffMaterialCutTest {
 
     private AuthzRequestScope.Scope signed(long user, long company, List<String> operations, Long department, byte[] body,
             String path, java.util.function.Consumer<RequestBinding> capture) {
-        Instant now = Instant.now();
+        return signedAt(user, company, operations, department, body, path, capture, Instant.now());
+    }
+
+    private AuthzRequestScope.Scope signedAt(long user, long company, List<String> operations, Long department, byte[] body,
+            String path, java.util.function.Consumer<RequestBinding> capture, Instant now) {
         long epoch = now.getEpochSecond();
         var identities = new java.util.HashMap<String, Long>();
         identities.put(AuthzContract.COMPANY_IDENTITY, company);
