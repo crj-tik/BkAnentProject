@@ -366,6 +366,19 @@ class DraftImageLibraryTest {
         derivativePut(base + "/requests/other-retry", MEMBER, STORE, linked).andExpect(status().isConflict());
         var approve = json.createObjectNode().put("decision", "APPROVE");
         derivativePut(base + "/" + id + "/decision", OWNER, STORE, approve).andExpect(status().isConflict());
+        // 原决定在新申请出现后重放，也只能读回原拒绝，不能办理新待办。
+        derivativePut(base + "/" + id + "/decision", OWNER, STORE, reject)
+                .andExpect(status().isOk()).andExpect(content().json(refused));
+        get(base + "/sources/" + first.imageUuid() + "/pending", OWNER, STORE)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].applicationId").value(retryId))
+                .andExpect(jsonPath("$.data[0].previousDecisionId").value(decisionId));
+        get(base + "/" + id, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.outcome.decision.answer.reason").value("需缩小使用范围"));
+        get(base + "/" + retryId, 9L, STORE).andExpect(status().isForbidden());
+        assertThat(count("marketing_derivative_decision")).isOne();
+        assertThat(count("marketing_workflow_draft")).isZero();
         String granted = derivativePut(base + "/" + retryId + "/decision", OWNER, STORE, approve).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.grant.granteeUserId").value(Long.toString(MEMBER)))
                 .andExpect(jsonPath("$.data.grant.approvedScopeRef").value(retryId))
