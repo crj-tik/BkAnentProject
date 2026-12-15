@@ -140,7 +140,10 @@ public final class PackagedOpenMaterialsInventory {
                 writeCase(path.resolve("listing-additional-blocked-"+kind),"已阻断");
                 waitCase(path.resolve("listing-additional-restored-"+kind),4);
             }
-            var five=source.proveDepartedFiveCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
+            var aggregate="1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"));
+            var five=aggregate?source.proveDepartedFiveEnumerationCut(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                    "fixture-listing-case",listing.getPrivate(),gate,clock)
+                    :source.proveDepartedFiveCase(department,"fixture-marketing-case",authority,permit,"scope",auth,
                     "fixture-listing-case",listing.getPrivate(),gate,clock);
             require(count.get()==(selected || draftMode?2:10),"各缺证、双活查到漂移、双活正例");
             var day=permit.store().businessDate();
@@ -157,7 +160,58 @@ public final class PackagedOpenMaterialsInventory {
             require(five.sameSnapshotDigest().equals(ListingHandoffOpenMaterialsInventory.caseDigest("LISTING_FIVE_ONE_NATIVE_CUT",
                     department.scope().nonce(),expected)),"五类须各含精确事项，不能把过去或取消预约算进来");
             writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(five));
-            if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))) {
+            if ("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))) {
+                for (int run=1;run<=2;run++) {
+                    var aggregateSelection=json.readValue(waitCase(path.resolve("all-five-request-"+run+".json"),4).toFile(),
+                            com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
+                    var signedItems=source.proveDepartedFiveItems(department,"fixture-marketing-case",authority,permit,aggregateSelection,
+                            "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                    require(signedItems.groups().size()==5 && signedItems.groups().stream().allMatch(group->group.items().size()==1),
+                            "确切五类各一项，不能混入取消或过期预约");
+                    String wire=json.writeValueAsString(signedItems);
+                    require(!wire.contains("handoff-appt-next") && !wire.contains("transfer-material") && !wire.contains("draft-open")
+                            && !wire.contains("pending-si") && !wire.contains("sign-correct"),"不能披露业务原号");
+                    writeCase(path.resolve("all-five-proof-"+run+".json"),wire);
+                }
+                require(count.get()==6,"两次整组读取均独立两重真签核验");
+                writeCase(path.resolve("five-fixture-drift-ready"),"ready");
+                waitCase(path.resolve("five-fixture-drift-mutated"),4);
+                var drifted=json.readValue(waitCase(path.resolve("all-five-drift-request.json"),4).toFile(),
+                        com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
+                try {
+                    source.proveDepartedFiveItems(department,"fixture-marketing-case",authority,permit,drifted,
+                            "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                    throw new AssertionError("预约真实改期不能复用先前五类截点");
+                } catch (AuthzException denied) {
+                    require(denied.code()==AuthzErrorCode.CONTEXT_CONFLICT,"应按真实共同截点漂移拒绝");
+                    writeCase(path.resolve("all-five-drift-denied"),denied.code().name());
+                }
+                writeCase(path.resolve("five-fixture-zero-ready"),"ready");
+                waitCase(path.resolve("five-fixture-zero-mutated"),4);
+                var emptyCut=source.proveDepartedFiveEnumerationCut(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                        "fixture-listing-case",listing.getPrivate(),gate,clock);
+                writeCase(path.resolve("all-five-empty-cut.json"),json.writeValueAsString(emptyCut));
+                var emptyRequest=json.readValue(waitCase(path.resolve("all-five-empty-request.json"),4).toFile(),
+                        com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
+                var emptyResult=source.proveDepartedFiveItems(department,"fixture-marketing-case",authority,permit,emptyRequest,
+                        "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                require(emptyResult.groups().get(1).items().isEmpty()
+                        && emptyResult.groups().stream().mapToInt(group->group.items().size()).sum()==4,
+                        "旧已提交原件可定位门店，但不能将它当成待提交；其余四组独立保持现状");
+                writeCase(path.resolve("all-five-empty-proof.json"),json.writeValueAsString(emptyResult));
+                writeCase(path.resolve("five-fixture-cross-store-ready"),"ready");
+                waitCase(path.resolve("five-fixture-cross-store-mutated"),4);
+                try {
+                    source.proveDepartedFiveEnumerationCut(department,"fixture-marketing-case",authority,permit,"scope",auth,
+                            "fixture-listing-case",listing.getPrivate(),gate,clock);
+                    throw new AssertionError("原店标识冲突不能借已经通过的原案");
+                } catch (AuthzException denied) {
+                    require(denied.code()==AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,"原店证据冲突必须阻断，不能误报空");
+                    writeCase(path.resolve("all-five-cross-store-denied"),denied.code().name());
+                }
+                System.out.println("HANDOFF_LISTING_ENUMERATES_FIVE_ITEMS_IN_ONE_NATIVE_CUT");
+                System.out.println("HANDOFF_LISTING_EXACT_EMPTY_ANCHORED_AND_CROSS_STORE_BLOCKED");
+            } else if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))) {
                 boolean review="1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_REVIEW"));
                 boolean returned="1".equals(System.getenv("BK_HANDOFF_LISTING_RETURNED_SIGN_ITEMS"));
                 boolean transfer="1".equals(System.getenv("BK_HANDOFF_LISTING_RETURNED_TRANSFER_ITEMS"));

@@ -26,6 +26,66 @@ public final class ListingDraftItemsEvidence {
     private static final String APPOINTMENT_READ="bkanent:marketing:handoff-listing-future-formal-appointment-selected:v1";
     private static final String APPOINTMENT_PROOF="bkanent:listing:handoff-listing-future-formal-appointment-partial:v1";
     private static final String APPOINTMENT_OPAQUE="bkanent:listing:handoff-listing-future-formal-appointment-opaque:v1";
+    public static final String PENDING_KIND="LISTING_PENDING_SIGNING";
+    private static final String FIVE_KIND="LISTING_FIVE_EXACT_WORK_ITEMS";
+    private static final String FIVE_READ="bkanent:marketing:handoff-listing-five-exact-items-selected:v1";
+    private static final String FIVE_PROOF="bkanent:listing:handoff-listing-five-exact-items-partial:v1";
+    private static final List<String> FIVE_TYPES=List.of(PENDING_KIND,KIND,RETURNED_KIND,RETURNED_TRANSFER_KIND,FORMAL_APPOINTMENT_KIND);
+
+    public record Group(String kind,List<Item> items) {
+        public Group { items=List.copyOf(items); }
+    }
+    public record FiveItemsProof(String requestDigest,List<Group> groups,String keyId,String signature) {
+        public FiveItemsProof { groups=List.copyOf(groups); }
+        private String body() {
+            var fields=new StringBuilder(requestDigest+"\n"+keyId+"\n"+groups.size());
+            for (var group:groups) {
+                fields.append('\n').append(group.kind()).append('\n').append(group.items().size());
+                group.items().forEach(item->fields.append('\n').append(item.opaqueRef()).append('\n').append(item.versionDigest()));
+            }
+            return fields.toString();
+        }
+    }
+
+    public static Request fiveItemsRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,String cut,String id,PrivateKey signer) {
+        return issueRequest(permit,cut,id,signer,FIVE_KIND,FIVE_READ);
+    }
+
+    public static void verifyFiveItemsRequest(HandoffFinalizeCaseEvidence.ReadPermit permit,Request request,String id,PublicKey key) {
+        checkRequest(permit,request,id,key,FIVE_KIND,FIVE_READ);
+    }
+
+    public static FiveItemsProof fiveItemsProof(Request request,List<Group> groups,String id,PrivateKey signer) {
+        if (request==null || !FIVE_KIND.equals(request.kind())) throw denied();
+        requireFiveTypes(groups);
+        var body=new FiveItemsProof(digest(request.body()+"\n"+request.signature()),groups,id,null);
+        return new FiveItemsProof(body.requestDigest(),groups,id,sign(FIVE_PROOF,body.body(),signer));
+    }
+
+    public static FiveItemsProof verifyFiveItemsProof(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingFiveProof five,Request request,
+            FiveItemsProof proof,String authId,PublicKey auth,String marketingId,PublicKey marketing,
+            String listingId,PublicKey listing,Instant now) {
+        HandoffFinalizeCaseEvidence.verifyListingFiveProof(department,permit,five,authId,auth,listingId,listing,now);
+        verifyFiveItemsRequest(permit,request,marketingId,marketing);
+        if (proof==null || listing.equals(marketing) || !listingId.equals(proof.keyId())
+                || !request.cutDigest().equals(five.sameSnapshotDigest())
+                || !digest(request.body()+"\n"+request.signature()).equals(proof.requestDigest())) throw denied();
+        requireFiveTypes(proof.groups());
+        if (!verify(FIVE_PROOF,proof.body(),proof.signature(),listing)) throw denied();
+        return proof;
+    }
+
+    private static void requireFiveTypes(List<Group> groups) {
+        // 缺组不是空组；五组顺序和组内匿名引用都必须唯一且有界。
+        if (groups==null || !FIVE_TYPES.equals(groups.stream().map(Group::kind).toList())) throw denied();
+        var refs=new java.util.HashSet<String>();
+        for (var group:groups) {
+            checkItems(group.items());
+            if (!group.items().stream().allMatch(item->refs.add(item.opaqueRef()))) throw denied();
+        }
+    }
+
     private ListingDraftItemsEvidence() { }
 
     public record Item(String opaqueRef,String versionDigest) {

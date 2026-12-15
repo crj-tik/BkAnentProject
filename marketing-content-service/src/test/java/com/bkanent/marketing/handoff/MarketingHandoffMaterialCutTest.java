@@ -2228,6 +2228,71 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    void listingFiveDistinguishesSignedEmptyFromMissingAndRejectsDrift() throws Exception {
+        var captureClock=Clock.systemUTC();
+        var now=captureClock.instant();
+        var ledger=new MarketingHandoffEvidenceLedger(jdbc,captureClock);
+        ledger.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"aggregate-assign",now.minusSeconds(10),now.plusSeconds(180));
+        ledger.recordCanonical(DUTY,0,ON_DUTY,ADMIN,"aggregate-duty",now.minusSeconds(10),now.plusSeconds(180));
+        var archive=new MarketingHandoffJointArchive(jdbc,captureClock);
+        MarketingHandoffJointArchive.Ref ref;
+        try (var scope=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { ref=archive.capture(OWNER).ref(); }
+        var clock=Clock.fixed(java.time.Instant.now(),java.time.ZoneOffset.UTC);
+        var keys=KeyPairGenerator.getInstance("Ed25519");
+        var marketing=keys.generateKeyPair();
+        var auth=keys.generateKeyPair();
+        var listing=keys.generateKeyPair();
+        var inventory=new MarketingHandoffRecoveryInventory(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),clock,
+                "m",marketing.getPublic(),marketing.getPrivate(),"other",keys.generateKeyPair().getPublic());
+        try (var scope=signed(97,COMPANY,com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,8L)) {
+            var domain=inventory.issueDepartmentCase(OWNER,ref);
+            long at=clock.instant().getEpochSecond();
+            var store=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.FrozenStore(101,501,7,14,"2026-12-15");
+            var permit=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveReadPermit(domain,store,UUID.randomUUID(),
+                    1,6,at,at+5,"a",auth.getPrivate());
+            var snapshot=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingFiveProof(permit,"1".repeat(64),"l",listing.getPrivate());
+            var groupNames=List.of("LISTING_PENDING_SIGNING","LISTING_UNSUBMITTED_SIGNING_DRAFT","LISTING_RETURNED_SIGNING",
+                    "LISTING_RETURNED_TRANSFER","LISTING_FUTURE_FORMAL_APPOINTMENT");
+            var empty=groupNames.stream().map(kind->new com.bkanent.common.authz.ListingDraftItemsEvidence.Group(kind,List.of())).toList();
+            var explicit=inventory.inspectCaseListingFiveItems(OWNER,ref,domain,permit,snapshot,"a",auth.getPublic(),"l",listing.getPublic(),
+                    request->com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsProof(request,empty,"l",listing.getPrivate()));
+            for (var kind:groupNames) {
+                assertThat(materialSource(explicit,kind).coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
+                assertThat(materialSource(explicit,kind).missingRefs()).isEmpty();
+            }
+            assertThat(explicit.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.inspectCaseListingFiveItems(OWNER,ref,domain,permit,snapshot,
+                    "a",auth.getPublic(),"l",listing.getPublic(),request->
+                            com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsProof(request,empty.subList(0,4),"l",listing.getPrivate())));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.inspectCaseListingFiveItems(OWNER,ref,domain,permit,snapshot,
+                    "a",auth.getPublic(),"l",listing.getPublic(),request->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}));
+            assertFailure(AuthzErrorCode.EXPIRED,()->inventory.inspectCaseListingFiveItems(OWNER,ref,domain,permit,snapshot,
+                    "a",auth.getPublic(),"l",listing.getPublic(),request->{throw new AuthzException(AuthzErrorCode.EXPIRED);}));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.inspectCaseListingFiveItems(OWNER,ref,domain,permit,snapshot,
+                    "a",auth.getPublic(),"l",listing.getPublic(),request->{
+                        var alien=com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsRequest(permit,"5".repeat(64),"m",marketing.getPrivate());
+                        return com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsProof(alien,empty,"l",listing.getPrivate());
+                    }));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.inspectCaseListingFiveItems(OWNER,ref,domain,permit,snapshot,
+                    "a",auth.getPublic(),"l",listing.getPublic(),request->{
+                        var locked=domain.scope();
+                        jdbc.update("""
+                                INSERT INTO marketing_handoff_listing_supplement_receipt
+                                (company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                                 duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,request_key,command_digest,
+                                 receipt_ref,received_at,item_kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                """,locked.company(),locked.department(),locked.outgoing(),locked.receiver(),locked.reviewer(),locked.assignment().toString(),
+                                locked.assignmentVersion(),locked.dutyVersion(),locked.archiveVersion(),locked.cutDigest(),"6".repeat(64),
+                                "7".repeat(64),"8".repeat(64),"concurrent-before-reconcile","9".repeat(64),UUID.randomUUID().toString(),
+                                java.sql.Timestamp.from(now),groupNames.get(0));
+                        return com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsProof(request,empty,"l",listing.getPrivate());
+                    }));
+            assertThat(count("marketing_handoff_listing_supplement_receipt")).isEqualTo(1);
+            assertThat(count("marketing_handoff_work_receipt")).isZero();
+        }
+    }
+
+    @Test
     void sourceBoardFiltersUnsharedPrivateItemsAndRejectsSplitOrDrift() throws Exception {
         var clock=Clock.systemUTC();
         var end=seedCurrentPrivatePair(clock);
@@ -3976,7 +4041,102 @@ class MarketingHandoffMaterialCutTest {
                             com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingFiveProof.class);
                     assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.recheckDepartedListingAdditionalRead(1,exact,proof,
                             permit,UUID.randomUUID(),"scope",auth));
-                    if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))) {
+                    if ("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))) {
+                        var overall=new java.util.concurrent.atomic.AtomicInteger();
+                        MarketingHandoffRecoveryInventory.ListingFiveItemsReader read=request->{
+                            int sample=overall.incrementAndGet();
+                            try {
+                                writeFinalize(bridge.resolve("all-five-request-"+sample+".json"),json.writeValueAsString(request));
+                                for (int n=1+2*sample;n<=2+2*sample;n++) {
+                                    var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+n),4));
+                                    var current=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                                    writeFinalize(bridge.resolve("read-marketing-"+n+".json"),json.writeValueAsString(current));
+                                }
+                                return json.readValue(readFinalize(bridge.resolve("all-five-proof-"+sample+".json"),4),
+                                        com.bkanent.common.authz.ListingDraftItemsEvidence.FiveItemsProof.class);
+                            } catch (Exception failed) { throw new IllegalStateException(failed); }
+                        };
+                        var before=source.inspectCaseListingFiveItems(1,exact,proof,permit,sealed,"scope",auth,"fixture-listing-case",listing,read);
+                        var kinds=List.of("LISTING_PENDING_SIGNING","LISTING_UNSUBMITTED_SIGNING_DRAFT","LISTING_RETURNED_SIGNING",
+                                "LISTING_RETURNED_TRANSFER","LISTING_FUTURE_FORMAL_APPOINTMENT");
+                        for (var kind:kinds) {
+                            var group=materialSource(before,kind);
+                            assertThat(group.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
+                            assertThat(group.items()).hasSize(1);
+                            assertThat(group.missingRefs()).containsExactly(group.items().get(0).opaqueRef());
+                        }
+                        var domain=proof.scope();
+                        // 合成台账包含一张准确收讫，以及另一人的回执和当前人的错误版本。产品读入口不写。
+                        for (int n=0;n<3;n++) {
+                            String kind=kinds.get(n);
+                            var row=materialSource(before,kind).items().get(0);
+                            var item=new MarketingHandoffRecoveryInventory.SupplementalItem(kind,row.opaqueRef(),row.version());
+                            String bound=switch(n) {
+                                case 0 -> MarketingHandoffRecoveryInventory.listingPendingSupplementVersion(domain,item);
+                                case 1 -> MarketingHandoffRecoveryInventory.listingDraftSupplementVersion(domain,item);
+                                default -> MarketingHandoffRecoveryInventory.listingReturnedSupplementVersion(domain,item);
+                            };
+                            jdbc.update("""
+                                    INSERT INTO marketing_handoff_listing_supplement_receipt
+                                    (company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                                     duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,request_key,command_digest,
+                                     receipt_ref,received_at,item_kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                    """,domain.company(),domain.department(),domain.outgoing(),n==1?domain.receiver()+2:domain.receiver(),
+                                    domain.reviewer(),domain.assignment().toString(),domain.assignmentVersion(),domain.dutyVersion(),
+                                    domain.archiveVersion(),domain.cutDigest(),bound,row.opaqueRef(),n==2?"7".repeat(64):row.version(),
+                                    "five-test-ledger-"+n,"8".repeat(64),UUID.randomUUID().toString(),java.sql.Timestamp.from(clock.instant()),kind);
+                        }
+                        var after=source.inspectCaseListingFiveItems(1,exact,proof,permit,sealed,"scope",auth,"fixture-listing-case",listing,read);
+                        assertThat(materialSource(after,kinds.get(0)).missingRefs()).isEmpty();
+                        assertThat(after.sources().stream().filter(row->!row.source().equals(kinds.get(0))).toList())
+                                .isEqualTo(before.sources().stream().filter(row->!row.source().equals(kinds.get(0))).toList());
+                        assertThat(after.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                        assertThat(overall).hasValue(2);
+                        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->source.inspectCaseListingFiveItems(1,exact,proof,permit,sealed,
+                                "scope",auth,"fixture-listing-case",listing,request->{
+                            try {
+                                writeFinalize(bridge.resolve("all-five-drift-request.json"),json.writeValueAsString(request));
+                                var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-7"),4));
+                                var current=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                                writeFinalize(bridge.resolve("read-marketing-7.json"),json.writeValueAsString(current));
+                                assertThat(readFinalize(bridge.resolve("all-five-drift-denied"),4)).isEqualTo("CONTEXT_CONFLICT");
+                            } catch (Exception failed) { throw new IllegalStateException(failed); }
+                            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                        }));
+                        for (int n=8;n<=9;n++) {
+                            var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+n),4));
+                            var current=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                            writeFinalize(bridge.resolve("read-marketing-"+n+".json"),json.writeValueAsString(current));
+                        }
+                        var emptyCut=json.readValue(readFinalize(bridge.resolve("all-five-empty-cut.json"),4),
+                                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ListingFiveProof.class);
+                        var afterEmpty=source.inspectCaseListingFiveItems(1,exact,proof,permit,emptyCut,"scope",auth,"fixture-listing-case",listing,request->{
+                            try {
+                                writeFinalize(bridge.resolve("all-five-empty-request.json"),json.writeValueAsString(request));
+                                for (int n=10;n<=11;n++) {
+                                    var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+n),4));
+                                    var current=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                                    writeFinalize(bridge.resolve("read-marketing-"+n+".json"),json.writeValueAsString(current));
+                                }
+                                return json.readValue(readFinalize(bridge.resolve("all-five-empty-proof.json"),4),
+                                        com.bkanent.common.authz.ListingDraftItemsEvidence.FiveItemsProof.class);
+                            } catch (Exception failed) { throw new IllegalStateException(failed); }
+                        });
+                        assertThat(materialSource(afterEmpty,kinds.get(1)).coverage())
+                                .isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY);
+                        assertThat(afterEmpty.sources().stream().filter(row->!row.source().equals(kinds.get(1))).toList())
+                                .isEqualTo(after.sources().stream().filter(row->!row.source().equals(kinds.get(1))).toList());
+                        var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-12"),4));
+                        var stillAuthorized=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                        writeFinalize(bridge.resolve("read-marketing-12.json"),json.writeValueAsString(stillAuthorized));
+                        assertThat(readFinalize(bridge.resolve("all-five-cross-store-denied"),4)).isEqualTo("AUTHORIZATION_UNAVAILABLE");
+                        assertThat(count("marketing_handoff_listing_supplement_receipt")).isEqualTo(3);
+                        trueListingReviewAfterReassign=()->{
+                            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->source.inspectCaseListingFiveItems(1,exact,proof,permit,sealed,
+                                    "scope",auth,"fixture-listing-case",listing,q->{throw new AssertionError("案卷改版不得触达 Listing");}));
+                        };
+                        System.out.println("HANDOFF_LISTING_EXACT_DIFF_FROM_ONE_NATIVE_FIVE_SOURCE_OK");
+                    } else if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))) {
                         boolean returned="1".equals(System.getenv("BK_HANDOFF_LISTING_RETURNED_SIGN_ITEMS"));
                         boolean transfer="1".equals(System.getenv("BK_HANDOFF_LISTING_RETURNED_TRANSFER_ITEMS"));
                         boolean appointment="1".equals(System.getenv("BK_HANDOFF_LISTING_FORMAL_APPOINTMENT_ITEMS"));
@@ -4344,7 +4504,8 @@ class MarketingHandoffMaterialCutTest {
             if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
                 assertThat(trueListingReviewAfterReassign).isNotNull();
                 trueListingReviewAfterReassign.run();
-                assertThat(count("marketing_handoff_listing_supplement_receipt")).isEqualTo(1);
+                assertThat(count("marketing_handoff_listing_supplement_receipt"))
+                        .isEqualTo("1".equals(System.getenv("BK_HANDOFF_LISTING_FIVE_ITEMS"))?3:1);
                 writeFinalize(bridge.resolve("draft-receipt-complete"),"已收讫，未批准未办结");
             }
             if (trueSupplementAfterReassign!=null) {

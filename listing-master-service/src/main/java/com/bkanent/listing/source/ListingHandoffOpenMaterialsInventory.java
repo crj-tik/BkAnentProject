@@ -169,12 +169,7 @@ final class ListingHandoffOpenMaterialsInventory {
         if (!observed.equals(observeFiveDraftItems(department,marketingId,marketing,clock,scope,permit))) throw unavailable();
         HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
         // 名称/原编号/客户正文留在 Listing，接手侧只得到同案稳定匿名引用和不可变命令的独立版摘要。
-        var rows=observed.drafts().stream().map(d->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
-                com.bkanent.common.authz.ListingDraftItemsEvidence.opaque(department,d.draftId(),keyId,signer),
-                caseDigest("LISTING_UNSUBMITTED_SIGNING_DRAFT_2330",new java.util.UUID(0,0),java.util.List.of(
-                        frame(d.draftId(),d.listingId(),d.listingVersion(),d.businessDate(),d.attributedMappingVersion(),
-                                d.receiptDigest(),d.operationDigest(),d.requestDigest())))))
-                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        var rows=encodeDrafts(department,observed.drafts(),keyId,signer);
         return com.bkanent.common.authz.ListingDraftItemsEvidence.proof(request,rows,keyId,signer);
     }
 
@@ -208,12 +203,7 @@ final class ListingHandoffOpenMaterialsInventory {
         if (!observed.equals(observeFiveReturnedSignings(department,marketingId,marketing,clock,scope,permit))) throw unavailable();
         HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
         // 只把原主位的独立退回、退回版和被退材料摘要签入匿名版本，不给接手者原业务号或材料。
-        var rows=observed.items().stream().map(x->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
-                com.bkanent.common.authz.ListingDraftItemsEvidence.returnedOpaque(department,x.returnId(),keyId,signer),
-                caseDigest("LISTING_CURRENT_RETURNED_SIGNING",new java.util.UUID(0,0),java.util.List.of(
-                        frame(x.signingId(),x.holdId(),x.listingId(),x.returnId(),x.returnRevision(),x.materialRevision(),
-                                x.listingVersion(),x.digest(),x.returnDigest(),x.businessDate())))))
-                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        var rows=encodeReturnedSignings(department,observed.items(),keyId,signer);
         return com.bkanent.common.authz.ListingDraftItemsEvidence.returnedProof(request,rows,keyId,signer);
     }
 
@@ -245,13 +235,7 @@ final class ListingHandoffOpenMaterialsInventory {
         if (!observed.equals(observeFiveReturnedTransfers(department,marketingId,marketing,clock,scope,permit))) throw unavailable();
         HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
         // 只签同原店当前过户退回材料，不把仍有效的签约批准当作过户批准。
-        var rows=observed.items().stream().map(x->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
-                com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferOpaque(department,x.returnId(),keyId,signer),
-                caseDigest("LISTING_CURRENT_RETURNED_TRANSFER",new java.util.UUID(0,0),java.util.List.of(
-                        frame(x.returnId(),x.submissionId(),x.listingId(),x.signingId(),x.approvalId(),x.holdId(),x.signingRevision(),
-                                x.evidenceRevision(),x.businessDate(),x.attributedMappingVersion(),x.correction(),
-                                x.materialDigest(),x.returnDigest())))))
-                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        var rows=encodeReturnedTransfers(department,observed.items(),keyId,signer);
         return com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferProof(request,rows,keyId,signer);
     }
 
@@ -284,11 +268,7 @@ final class ListingHandoffOpenMaterialsInventory {
         HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
         // 整张短票不得跨越任何入证预约的计划时刻，且不在结果中披露具体时间。
         requireAppointmentPermitBeforeOccurrence(permit,observed.items());
-        var rows=observed.items().stream().map(x->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
-                com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentOpaque(department,x.appointmentId(),keyId,signer),
-                caseDigest("LISTING_FUTURE_FORMAL_APPOINTMENT",new java.util.UUID(0,0),java.util.List.of(
-                        frame(x.appointmentId(),x.listingId(),x.listingVersion(),x.plannedMs(),x.businessDate(),x.commandDigest())))))
-                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        var rows=encodeFormalAppointments(department,observed.items(),keyId,signer);
         return com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentProof(request,rows,keyId,signer);
     }
 
@@ -309,6 +289,135 @@ final class ListingHandoffOpenMaterialsInventory {
         if (appointments.stream().anyMatch(item->item.plannedMs()<Math.multiplyExact(permit.expiresAt(),1000L))) {
             throw unavailable();
         }
+    }
+
+    HandoffFinalizeCaseEvidence.ListingFiveProof proveDepartedFiveEnumerationCut(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,java.security.PublicKey marketing,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,java.security.PublicKey auth,String keyId,
+            java.security.PrivateKey signer,ReadLiveGate live,java.time.Clock clock) {
+        if (marketing==null || auth==null || marketing.equals(auth) || live==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var first=observeFiveItems(scope,permit);
+        if (first==null) throw unavailable();
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var latest=observeFiveItems(scope,permit);
+        if (!first.equals(latest)) throw unavailable();
+        requireAppointmentPermitBeforeOccurrence(permit,latest.formalAppointments());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        return HandoffFinalizeCaseEvidence.issueListingFiveProof(permit,fiveDigest(scope,latest),keyId,signer);
+    }
+
+    com.bkanent.common.authz.ListingDraftItemsEvidence.FiveItemsProof proveDepartedFiveItems(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,java.security.PublicKey marketing,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,com.bkanent.common.authz.ListingDraftItemsEvidence.Request request,
+            String authId,java.security.PublicKey auth,String keyId,java.security.PrivateKey signer,ReadLiveGate live,java.time.Clock clock) {
+        if (marketing==null || auth==null || marketing.equals(auth) || live==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFiveItemsRequest(permit,request,marketingId,marketing);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var first=observeFiveItems(scope,permit);
+        if (first==null) throw unavailable();
+        String snapshot=fiveDigest(scope,first);
+        if (!snapshot.equals(request.cutDigest())) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        requireLive(permit,marketingId,marketing,authId,auth,live,clock,ReadPurpose.FIVE);
+        var latest=observeFiveItems(scope,permit);
+        if (!first.equals(latest)) throw unavailable();
+        requireAppointmentPermitBeforeOccurrence(permit,latest.formalAppointments());
+        var pending=latest.pendingSignings().stream().map(x->{
+            var exact=new HandoffFinalizeCaseEvidence.ListingPendingSigningItemSelection(x.signingId(),x.listingId(),x.holdId(),
+                    x.registrationRevision(),x.listingVersion(),x.materialDigest(),x.businessDate().toString(),snapshot);
+            return new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                    HandoffFinalizeCaseEvidence.listingPendingSigningOpaqueRef(department,x.signingId(),keyId,signer),exact.versionDigest());
+        }).sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        // 五类从同一 SERIALIZABLE 原生截点取项；不存在的类型仍明确签出空组。
+        var groups=java.util.List.of(
+                new com.bkanent.common.authz.ListingDraftItemsEvidence.Group(com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_KIND,pending),
+                new com.bkanent.common.authz.ListingDraftItemsEvidence.Group(com.bkanent.common.authz.ListingDraftItemsEvidence.KIND,encodeDrafts(department,latest.drafts(),keyId,signer)),
+                new com.bkanent.common.authz.ListingDraftItemsEvidence.Group(com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND,encodeReturnedSignings(department,latest.returnedSignings(),keyId,signer)),
+                new com.bkanent.common.authz.ListingDraftItemsEvidence.Group(com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_TRANSFER_KIND,encodeReturnedTransfers(department,latest.returnedTransfers(),keyId,signer)),
+                new com.bkanent.common.authz.ListingDraftItemsEvidence.Group(com.bkanent.common.authz.ListingDraftItemsEvidence.FORMAL_APPOINTMENT_KIND,encodeFormalAppointments(department,latest.formalAppointments(),keyId,signer)));
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        return com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsProof(request,groups,keyId,signer);
+    }
+
+    private Snapshot observeFiveItems(HandoffFinalizeCaseEvidence.Case scope,HandoffFinalizeCaseEvidence.ReadPermit permit) {
+        return readScoped(()->departedEnumerationAnchor(scope,permit.store()),(actor,snapshot)->
+                snapshot.formalAppointmentsChecked()?snapshot:null,null,true,permit.store().mappingRevision(),true);
+    }
+
+    private ListingHandoffSigningDraftFacts.StoreScope departedEnumerationAnchor(HandoffFinalizeCaseEvidence.Case scope,
+            HandoffFinalizeCaseEvidence.FrozenStore locator) {
+        // 已提交草稿也可提供不可变历史业务锚，不能因此被归入当前未提交组。
+        // Auth 双活先校实际原任职；Listing 再用 2330 保存的同人同店同映射、命令和摘要完整性锁定唯一原经纪。
+        var sources=jdbc.query("""
+                SELECT o.broker_id,o.receipt_digest,o.operation_digest,o.ingress_body_hash
+                FROM listing_signing_draft_day_store_origin o
+                JOIN listing_signing_draft d ON d.draft_id=o.draft_id AND d.actor_user_id=o.actor_user_id
+                    AND d.broker_id=o.broker_id AND d.listing_id=o.listing_id AND d.listing_version=o.listing_version
+                    AND d.request_id=o.command_id
+                WHERE o.actor_user_id=? AND o.company_id=? AND o.attributed_store_org_id=?
+                    AND o.attributed_store_business_id=? AND o.attributed_mapping_version=? AND o.attributed_membership_id=?
+                    AND o.business_date=?
+                ORDER BY o.draft_id LIMIT 65
+                """,(r,n)->new EnumerationAnchor(r.getLong(1),r.getString(2),r.getString(3),r.getString(4)),
+                scope.outgoing(),scope.company(),locator.organization(),locator.business(),
+                locator.mappingRevision(),locator.originMembership(),java.sql.Date.valueOf(locator.businessDate()));
+        if (sources.isEmpty() || sources.size()>64 || sources.stream().anyMatch(value->!value.exact())
+                || sources.stream().map(EnumerationAnchor::broker).distinct().count()!=1) return null;
+        return new ListingHandoffSigningDraftFacts.StoreScope(scope.company(),locator.organization(),locator.business(),
+                scope.outgoing(),sources.get(0).broker());
+    }
+
+    private record EnumerationAnchor(long broker,String receipt,String operation,String request) {
+        boolean exact() { return broker>0 && hash(receipt) && hash(operation) && hash(request); }
+        private static boolean hash(String value) { return value!=null && value.matches("[a-f0-9]{64}"); }
+    }
+
+    private static java.util.List<com.bkanent.common.authz.ListingDraftItemsEvidence.Item> encodeDrafts(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,java.util.List<ListingHandoffSigningDraftFacts.Item> items,
+            String keyId,java.security.PrivateKey signer) {
+        return items.stream().map(d->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.opaque(department,d.draftId(),keyId,signer),
+                caseDigest("LISTING_UNSUBMITTED_SIGNING_DRAFT_2330",new java.util.UUID(0,0),java.util.List.of(
+                        frame(d.draftId(),d.listingId(),d.listingVersion(),d.businessDate(),d.attributedMappingVersion(),
+                                d.receiptDigest(),d.operationDigest(),d.requestDigest())))))
+                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+    }
+
+    private static java.util.List<com.bkanent.common.authz.ListingDraftItemsEvidence.Item> encodeReturnedSignings(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,java.util.List<ListingHandoffReturnedSigningFacts.Item> items,
+            String keyId,java.security.PrivateKey signer) {
+        return items.stream().map(x->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.returnedOpaque(department,x.returnId(),keyId,signer),
+                caseDigest("LISTING_CURRENT_RETURNED_SIGNING",new java.util.UUID(0,0),java.util.List.of(
+                        frame(x.signingId(),x.holdId(),x.listingId(),x.returnId(),x.returnRevision(),x.materialRevision(),
+                                x.listingVersion(),x.digest(),x.returnDigest(),x.businessDate())))))
+                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+    }
+
+    private static java.util.List<com.bkanent.common.authz.ListingDraftItemsEvidence.Item> encodeReturnedTransfers(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,java.util.List<ListingHandoffReturnedTransferFacts.Item> items,
+            String keyId,java.security.PrivateKey signer) {
+        return items.stream().map(x->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.returnedTransferOpaque(department,x.returnId(),keyId,signer),
+                caseDigest("LISTING_CURRENT_RETURNED_TRANSFER",new java.util.UUID(0,0),java.util.List.of(
+                        frame(x.returnId(),x.submissionId(),x.listingId(),x.signingId(),x.approvalId(),x.holdId(),x.signingRevision(),
+                                x.evidenceRevision(),x.businessDate(),x.attributedMappingVersion(),x.correction(),
+                                x.materialDigest(),x.returnDigest())))))
+                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+    }
+
+    private static java.util.List<com.bkanent.common.authz.ListingDraftItemsEvidence.Item> encodeFormalAppointments(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,java.util.List<ListingHandoffFormalAppointmentFacts.Item> items,
+            String keyId,java.security.PrivateKey signer) {
+        return items.stream().map(x->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.formalAppointmentOpaque(department,x.appointmentId(),keyId,signer),
+                caseDigest("LISTING_FUTURE_FORMAL_APPOINTMENT",new java.util.UUID(0,0),java.util.List.of(
+                        frame(x.appointmentId(),x.listingId(),x.listingVersion(),x.plannedMs(),x.businessDate(),x.commandDigest())))))
+                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
     }
 
     private String observeFive(HandoffFinalizeCaseEvidence.DepartmentProof department,String marketingId,

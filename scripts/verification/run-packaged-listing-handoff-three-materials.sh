@@ -175,7 +175,48 @@ SQL
                 printf '%s %s %s\n' "$mysql_port" "$probe_password" "$probe_marker" >"$BK_HANDOFF_REAL_CASE_BRIDGE/.marketing-probe-db"
                 mv "$BK_HANDOFF_REAL_CASE_BRIDGE/.marketing-probe-db" "$BK_HANDOFF_REAL_CASE_BRIDGE/marketing-probe-db"
             fi
-            probe BRIDGE
+            if [[ "${BK_HANDOFF_LISTING_FIVE_ITEMS:-0}" == 1 ]]; then
+                probe BRIDGE & reader=$!
+                for _ in $(seq 1 900); do
+                    [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/five-fixture-drift-ready" ]] || break
+                    kill -0 "$reader" 2>/dev/null || { wait "$reader"; exit 1; }; sleep .1
+                done
+                [[ -f "$BK_HANDOFF_REAL_CASE_BRIDGE/five-fixture-drift-ready" ]]
+                sale_mysql_root bk_listing -e "START TRANSACTION;
+                    UPDATE listing_viewing_appointment SET planned_ms=planned_ms+10000 WHERE appointment_id='handoff-appt-next';
+                    UPDATE listing_viewing_appointment_day_store_origin SET planned_ms=planned_ms+10000 WHERE appointment_id='handoff-appt-next';
+                    COMMIT"
+                printf '%s\n' changed >"$BK_HANDOFF_REAL_CASE_BRIDGE/five-fixture-drift-mutated"
+                for _ in $(seq 1 500); do
+                    [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/five-fixture-zero-ready" ]] || break
+                    kill -0 "$reader" 2>/dev/null || { wait "$reader"; exit 1; }; sleep .02
+                done
+                [[ -f "$BK_HANDOFF_REAL_CASE_BRIDGE/five-fixture-zero-ready" ]]
+                sale_mysql_root bk_listing -e "CREATE TABLE isolated_five_open_draft AS SELECT * FROM listing_signing_draft WHERE draft_id='draft-open';
+                    START TRANSACTION;
+                    DELETE FROM listing_signing_draft_day_store_origin WHERE draft_id='draft-open';
+                    DELETE FROM listing_signing_draft WHERE draft_id='draft-open';
+                    UPDATE listing_viewing_appointment SET planned_ms=$before WHERE appointment_id='handoff-appt-next';
+                    UPDATE listing_viewing_appointment_day_store_origin SET planned_ms=$before WHERE appointment_id='handoff-appt-next';
+                    COMMIT"
+                printf '%s\n' changed >"$BK_HANDOFF_REAL_CASE_BRIDGE/five-fixture-zero-mutated"
+                for _ in $(seq 1 500); do
+                    [[ ! -f "$BK_HANDOFF_REAL_CASE_BRIDGE/five-fixture-cross-store-ready" ]] || break
+                    kill -0 "$reader" 2>/dev/null || { wait "$reader"; exit 1; }; sleep .02
+                done
+                [[ -f "$BK_HANDOFF_REAL_CASE_BRIDGE/five-fixture-cross-store-ready" ]]
+                sale_mysql_root bk_listing -e "UPDATE listing_viewing_appointment_day_store_origin SET attributed_store_business_id=502
+                    WHERE appointment_id='handoff-appt-next'"
+                printf '%s\n' changed >"$BK_HANDOFF_REAL_CASE_BRIDGE/five-fixture-cross-store-mutated"
+                wait "$reader"; reader=
+                sale_mysql_root bk_listing -e "START TRANSACTION;
+                    UPDATE listing_viewing_appointment_day_store_origin SET attributed_store_business_id=501 WHERE appointment_id='handoff-appt-next';
+                    INSERT INTO listing_signing_draft SELECT * FROM isolated_five_open_draft;
+                    INSERT INTO listing_signing_draft_day_store_origin SELECT * FROM isolated_open_draft;
+                    COMMIT"
+            else
+                probe BRIDGE
+            fi
             [[ "$(sale_mysql_root bk_listing -e "$returned_transfer_sql")" == "$expected_transfer" ]]
             [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')" == "$transfer_count" ]]
             [[ "$(sale_mysql_root bk_listing -e "$returned_sql")" == "$expected_return" ]]
@@ -189,6 +230,19 @@ SQL
                 [[ -f "$BK_HANDOFF_REAL_CASE_BRIDGE/draft-receipt-complete" ]]
                 receipt_sql='SELECT CONCAT_WS("|",receipt_ref,receiver_id,item_kind,item_ref,item_version) FROM marketing_handoff_listing_supplement_receipt'
                 receipt="$(sale_mysql_root bk_marketing -e "$receipt_sql")"
+                if [[ "${BK_HANDOFF_LISTING_FIVE_ITEMS:-0}" == 1 ]]; then
+                    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_listing_supplement_receipt')" == 3 ]]
+                    restart_sale_mysql
+                    [[ "$(sale_mysql_root bk_marketing -e "$receipt_sql")" == "$receipt" ]]
+                    [[ "$(sale_mysql_root bk_listing -e "$local_sql")" == "$expected_draft" ]]
+                    [[ "$(sale_mysql_root bk_listing -e "$returned_sql")" == "$expected_return" ]]
+                    [[ "$(sale_mysql_root bk_listing -e "$returned_transfer_sql")" == "$expected_transfer" ]]
+                    [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 3 ]]
+                    [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')" == "$transfer_count" ]]
+                    [[ "$(sale_mysql_root bk_listing -e "SELECT planned_ms FROM listing_viewing_appointment WHERE appointment_id='handoff-appt-next'")" == "$before" ]]
+                    echo 'HANDOFF_LISTING_FIVE_EXACT_DIFF_SOURCE_AND_LEDGER_COLD_OK'
+                    exit 0
+                fi
                 kind=LISTING_UNSUBMITTED_SIGNING_DRAFT
                 if [[ "${BK_HANDOFF_LISTING_RETURNED_SIGN_ITEMS:-0}" == 1 ]]; then kind=LISTING_RETURNED_SIGNING; fi
                 if [[ "${BK_HANDOFF_LISTING_RETURNED_TRANSFER_ITEMS:-0}" == 1 ]]; then kind=LISTING_RETURNED_TRANSFER; fi

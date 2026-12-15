@@ -839,6 +839,86 @@ final class MarketingHandoffRecoveryInventory {
         return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(sources));
     }
 
+    MarketingHandoffReceiptAudit.SourceBoard inspectCaseListingFiveItems(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.ListingFiveProof five,String authId,PublicKey auth,String listingId,PublicKey listing,
+            ListingFiveItemsReader source) {
+        if (source==null || auth==null || listing==null || auth.equals(listing) || auth.equals(marketingKey)
+                || listing.equals(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyListingFiveProof(department,permit,five,authId,auth,listingId,listing,clock.instant());
+        var initial=inspectReadableCaseSources(outgoing,ref,department);
+        var first=readAllListingReceipts(department.scope());
+        var fresh=com.bkanent.common.authz.ListingDraftItemsEvidence.fiveItemsRequest(permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
+        final com.bkanent.common.authz.ListingDraftItemsEvidence.FiveItemsProof result;
+        try { result=source.read(fresh); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var current=inspectReadableCaseSources(outgoing,ref,department);
+        var second=readAllListingReceipts(department.scope());
+        if (!first.equals(second) || !initial.equals(current)) throw conflict();
+        var certain=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyFiveItemsProof(department,permit,five,fresh,result,
+                authId,auth,marketingKeyId,marketingKey,listingId,listing,clock.instant());
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var sources=new ArrayList<>(current.sources());
+        for (var group:certain.groups()) {
+            var rows=new ArrayList<MarketingHandoffReceiptAudit.SourceItem>();
+            var missing=new ArrayList<String>();
+            for (var entry:group.items()) {
+                var item=new SupplementalItem(group.kind(),entry.opaqueRef(),entry.versionDigest());
+                var version=switch(group.kind()) {
+                    case com.bkanent.common.authz.ListingDraftItemsEvidence.PENDING_KIND -> listingPendingSupplementVersion(department.scope(),item);
+                    case com.bkanent.common.authz.ListingDraftItemsEvidence.KIND -> listingDraftSupplementVersion(department.scope(),item);
+                    case com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_KIND -> listingReturnedSupplementVersion(department.scope(),item);
+                    case com.bkanent.common.authz.ListingDraftItemsEvidence.RETURNED_TRANSFER_KIND -> listingReturnedTransferSupplementVersion(department.scope(),item);
+                    case com.bkanent.common.authz.ListingDraftItemsEvidence.FORMAL_APPOINTMENT_KIND -> listingFormalAppointmentSupplementVersion(department.scope(),item);
+                    default -> throw conflict();
+                };
+                var key=new ListingReceiptKey(group.kind(),entry.opaqueRef(),entry.versionDigest(),version);
+                boolean alreadyReceived=second.containsKey(key);
+                if (!alreadyReceived) missing.add(entry.opaqueRef());
+                rows.add(new MarketingHandoffReceiptAudit.SourceItem(entry.opaqueRef(),entry.versionDigest(),alreadyReceived));
+            }
+            sources.removeIf(row->group.kind().equals(row.source()));
+            sources.add(new MarketingHandoffReceiptAudit.SourceItems(group.kind(),rows.isEmpty()
+                    ?MarketingHandoffReceiptAudit.SourceCoverage.PROVEN_EMPTY:MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS,
+                    List.copyOf(rows),List.copyOf(missing)));
+        }
+        HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,permit,authId,auth,clock.instant());
+        // 只证明 Listing 的五种业务；其它来源、接任和全域办结继续按原阻断。
+        return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(sources));
+    }
+
+    private java.util.Map<ListingReceiptKey,UUID> readAllListingReceipts(HandoffFinalizeCaseEvidence.Case scope) {
+        try {
+            return Objects.requireNonNull(reads.execute(tx->{
+                var values=jdbc.query("""
+                        SELECT item_kind,item_ref,item_version,supplement_version,receipt_ref
+                        FROM marketing_handoff_listing_supplement_receipt
+                        WHERE company_id=? AND department_id=? AND outgoing_id=? AND receiver_id=?
+                          AND assignment_ref=? AND assignment_version=? AND duty_version=? AND archive_version=? AND cut_digest=?
+                        ORDER BY item_kind,item_ref,item_version,supplement_version LIMIT 321
+                        """,(rs,n)->java.util.Map.entry(new ListingReceiptKey(rs.getString(1),rs.getString(2),
+                        rs.getString(3),rs.getString(4)),UUID.fromString(rs.getString(5))),scope.company(),scope.department(),
+                        scope.outgoing(),scope.receiver(),scope.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),
+                        scope.archiveVersion(),scope.cutDigest());
+                if (values.size()>320) throw unavailable();
+                var result=new java.util.HashMap<ListingReceiptKey,UUID>();
+                for (var row:values) if (result.putIfAbsent(row.getKey(),row.getValue())!=null) throw conflict();
+                return java.util.Map.copyOf(result);
+            }));
+        } catch (org.springframework.dao.DataAccessException | org.springframework.transaction.TransactionException failed) {
+            throw unavailable();
+        }
+    }
+
+    private record ListingReceiptKey(String kind,String ref,String itemVersion,String supplementVersion) { }
+
+    @FunctionalInterface interface ListingFiveItemsReader {
+        com.bkanent.common.authz.ListingDraftItemsEvidence.FiveItemsProof read(
+                com.bkanent.common.authz.ListingDraftItemsEvidence.Request request);
+    }
+
     private static MarketingHandoffReceiptAudit.SourceItems supplementBoardRow(SupplementalReceiptReview verified,String source) {
         var item=new MarketingHandoffReceiptAudit.SourceItem(verified.item().opaqueRef(),verified.item().versionDigest(),
                 "RECEIVED".equals(verified.receiptState()));
