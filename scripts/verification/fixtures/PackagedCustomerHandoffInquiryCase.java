@@ -1,6 +1,7 @@
 package com.bkanent.customer.service;
 
 import com.bkanent.common.authz.HandoffFinalizeCaseEvidence;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.file.Files;
@@ -37,22 +38,47 @@ final class PackagedCustomerHandoffInquiryCase {
         var department=json.readValue(read(bridge.resolve("marketing-case-proof.json"),15),HandoffFinalizeCaseEvidence.DepartmentProof.class);
         var permit=json.readValue(read(bridge.resolve(prefix+"case-read-permit.json"),5),HandoffFinalizeCaseEvidence.ReadPermit.class);
         var count=new AtomicInteger();
-        var proof=source.inspectDeparted(department,permit,"fixture-marketing-case",market,"scope",auth,"fixture-customer-case",
-                keys.getPrivate(),challenge -> {
-                    try {
-                        int n=count.incrementAndGet();
-                        write(bridge.resolve(prefix+"read-challenge-"+n),challenge.toString());
-                        return new CustomerHandoffInquiryCase.Live(
-                                json.readValue(read(bridge.resolve(prefix+"read-marketing-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class),
-                                json.readValue(read(bridge.resolve(prefix+"read-auth-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class));
-                    } catch (Exception e) { throw new IllegalStateException("隔离同案实时签名失败",e); }
-                },Clock.systemUTC());
-        if (count.get()!=2) throw new AssertionError("读前和读后分别要求活票");
-        var wire=json.writeValueAsString(proof);
-        var fields=new HashSet<String>();
-        json.readTree(wire).fieldNames().forEachRemaining(fields::add);
-        if (!fields.equals(Set.of("permitHash","inquiryDigest","keyId","signature"))
-                || !proof.inquiryDigest().matches("[a-f0-9]{64}")) throw new AssertionError("摘要不可携个案明细");
+        CustomerHandoffInquiryCase.Gate gate=challenge -> {
+            try {
+                int n=count.incrementAndGet();
+                write(bridge.resolve(prefix+"read-challenge-"+n),challenge.toString());
+                return new CustomerHandoffInquiryCase.Live(
+                        json.readValue(read(bridge.resolve(prefix+"read-marketing-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class),
+                        json.readValue(read(bridge.resolve(prefix+"read-auth-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class));
+            } catch (Exception e) { throw new IllegalStateException("隔离同案实时签名失败",e); }
+        };
+        String wire;
+        if ("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ITEM"))) {
+            var selected=json.readValue(read(bridge.resolve("customer-selected-request.json"),5),HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest.class);
+            var wrong=json.readValue(read(bridge.resolve("customer-wrong-request.json"),5),HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest.class);
+            var proof=source.inspectSelectedDeparted(department,permit,selected,"fixture-marketing-case",market,"scope",auth,
+                    "fixture-customer-case",keys.getPrivate(),gate,Clock.systemUTC());
+            try {
+                source.inspectSelectedDeparted(department,permit,wrong,"fixture-marketing-case",market,"scope",auth,
+                        "fixture-customer-case",keys.getPrivate(),gate,Clock.systemUTC());
+                throw new AssertionError("不同原房源版不得得到单项证");
+            } catch (AuthzException denied) {
+                if (denied.code()!=com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE)
+                    throw new AssertionError("反例须实际读源拒，不能用中断掩饰",denied);
+            }
+            if (count.get()!=3) throw new AssertionError("单项两次真活、错项一次活但库拒");
+            wire=json.writeValueAsString(proof);
+            var fields=new HashSet<String>();
+            json.readTree(wire).fieldNames().forEachRemaining(fields::add);
+            if (!fields.equals(Set.of("selectionHash","opaqueRef","versionDigest","keyId","signature"))) {
+                throw new AssertionError("接任证明不可包含原咨询号或客户档案");
+            }
+            System.out.println("HANDOFF_CUSTOMER_EXACT_ITEM_COLD_PROOF_WRONG_VERSION_DENIED_OK");
+        } else {
+            var proof=source.inspectDeparted(department,permit,"fixture-marketing-case",market,"scope",auth,"fixture-customer-case",
+                    keys.getPrivate(),gate,Clock.systemUTC());
+            if (count.get()!=2) throw new AssertionError("读前和读后分别要求活票");
+            wire=json.writeValueAsString(proof);
+            var fields=new HashSet<String>();
+            json.readTree(wire).fieldNames().forEachRemaining(fields::add);
+            if (!fields.equals(Set.of("permitHash","inquiryDigest","keyId","signature"))
+                    || !proof.inquiryDigest().matches("[a-f0-9]{64}")) throw new AssertionError("摘要不可携个案明细");
+        }
         write(bridge.resolve("customer-case-proof.json"),wire);
         System.out.println("HANDOFF_CUSTOMER_REAL_COLD_OPEN_INQUIRY_CASE_PROOF_OK");
     }

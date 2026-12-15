@@ -141,6 +141,16 @@ final class MarketingHandoffRecoveryInventory {
         return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestCustomerMarketingCurrent(permit,challenge,clock.instant(),marketingKeyId,issuer);
     }
 
+    HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest selectCustomerInquiryEvidence(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerInquiryItemSelection selected,String authId,PublicKey auth) {
+        if (auth==null || auth.equals(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        // 选择只绑定已知原项，验源和活性仍由 Customer/AUTH 分别执行，不能签收或写案卷。
+        return HandoffFinalizeCaseEvidence.issueCustomerInquiryItemRequest(permit,selected,marketingKeyId,issuer);
+    }
+
     /** 同案双域只读校验；不写正式办结、不声称四/五项或任何业务全集。 */
     PartialBusinessEvidence inspectBusinessEvidence(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,

@@ -1090,9 +1090,10 @@ class WorkStoreMembershipHistoryTest {
         assertThrows(AuthzException.class,()->HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,
                 "scope",ticket.getPublic(),clock.instant()));
         writeCaseProof(bridge.resolve("case-read-permit.json"),json.writeValueAsString(permit));
+        boolean selected="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ITEM"));
         java.util.UUID challenge=null;
         HandoffFinalizeCaseEvidence.LiveCheck mark=null;
-        for (int i=1;i<=2;i++) {
+        for (int i=1;i<=(selected?3:2);i++) {
             challenge=java.util.UUID.fromString(Files.readString(waitCaseFile(bridge.resolve("read-challenge-"+i),4)));
             mark=json.readValue(waitCaseFile(bridge.resolve("read-marketing-"+i+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
             clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
@@ -1100,10 +1101,20 @@ class WorkStoreMembershipHistoryTest {
                     "scope",ticket.getPublic(),ticket.getPrivate());
             writeCaseProof(bridge.resolve("read-auth-"+i+".json"),json.writeValueAsString(actual));
         }
-        var proof=json.readValue(waitCaseFile(bridge.resolve("customer-case-proof.json"),4).toFile(),
-                HandoffFinalizeCaseEvidence.CustomerInquiryProof.class);
-        assertNotNull(HandoffFinalizeCaseEvidence.verifyCustomerInquiryProof(department,permit,proof,
-                "scope",ticket.getPublic(),"fixture-customer-case",customer,clock.instant()));
+        if (selected) {
+            var selection=json.readValue(waitCaseFile(bridge.resolve("customer-selected-request.json"),4).toFile(),
+                    HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest.class);
+            var picked=json.readValue(waitCaseFile(bridge.resolve("customer-case-proof.json"),4).toFile(),
+                    HandoffFinalizeCaseEvidence.CustomerInquiryItemProof.class);
+            var proof=HandoffFinalizeCaseEvidence.verifyCustomerInquiryItemProof(department,permit,selection,picked,
+                    "scope",ticket.getPublic(),"fixture-marketing-case",marketing,"fixture-customer-case",customer,clock.instant());
+            assertTrue(proof.opaqueRef().matches("[a-f0-9]{64}") && proof.versionDigest().matches("[a-f0-9]{64}"));
+        } else {
+            var proof=json.readValue(waitCaseFile(bridge.resolve("customer-case-proof.json"),4).toFile(),
+                    HandoffFinalizeCaseEvidence.CustomerInquiryProof.class);
+            assertNotNull(HandoffFinalizeCaseEvidence.verifyCustomerInquiryProof(department,permit,proof,
+                    "scope",ticket.getPublic(),"fixture-customer-case",customer,clock.instant()));
+        }
         jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=?",Timestamp.from(clock.instant()));
         var latest=challenge;
         var latestMark=mark;

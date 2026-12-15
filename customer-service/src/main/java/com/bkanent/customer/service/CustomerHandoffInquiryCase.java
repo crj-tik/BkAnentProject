@@ -39,13 +39,46 @@ final class CustomerHandoffInquiryCase {
             HandoffFinalizeCaseEvidence.DepartmentProof department, HandoffFinalizeCaseEvidence.ReadPermit permit,
             String marketingId, PublicKey marketing, String authId, PublicKey auth,
             String customerId, PrivateKey customer, Gate gate, Clock clock) {
+        var digest=project(department,permit,marketingId,marketing,authId,auth,gate,clock,null);
+        return HandoffFinalizeCaseEvidence.issueCustomerInquiryProof(permit,digest,customerId,customer);
+    }
+
+    HandoffFinalizeCaseEvidence.CustomerInquiryItemProof inspectSelectedDeparted(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest selection,
+            String marketingId,PublicKey marketing,String authId,PublicKey auth,
+            String customerId,PrivateKey customer,Gate gate,Clock clock) {
+        HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyCustomerInquiryItemRequest(permit,selection,marketingId,marketing);
+        var digest=project(department,permit,marketingId,marketing,authId,auth,gate,clock,selection.selection());
+        HandoffFinalizeCaseEvidence.verifyCustomerInquiryItemRequest(permit,selection,marketingId,marketing);
+        var opaque=HandoffFinalizeCaseEvidence.customerInquiryOpaqueRef(department,selection.selection().inquiry(),customerId,customer);
+        return HandoffFinalizeCaseEvidence.issueCustomerInquiryItemProof(selection,opaque,digest,customerId,customer);
+    }
+
+    private String project(HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            String marketingId,PublicKey marketing,String authId,PublicKey auth,Gate gate,Clock clock,
+            HandoffFinalizeCaseEvidence.CustomerInquiryItemSelection selected) {
         if (marketing==null || auth==null || marketing.equals(auth) || gate==null) throw unavailable();
         var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
         HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
         live(permit,marketingId,marketing,authId,auth,gate,clock);
-        final String digest;
+        var digest=snapshotDigest(scope,permit,selected);
+        if (digest==null) throw unavailable();
+        live(permit,marketingId,marketing,authId,auth,gate,clock);
+        // 单项在域内再读一次当前所有者与确切原版；跨库没有原子锁，变动就拒。
+        if (selected!=null && !digest.equals(snapshotDigest(scope,permit,selected))) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        return digest;
+    }
+
+    private String snapshotDigest(HandoffFinalizeCaseEvidence.Case scope,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerInquiryItemSelection selected) {
         try {
-            digest=transaction.execute(status -> {
+            return transaction.execute(status -> {
                 // 与真实写账分开；即使调用方当前有写会话，仍要求这条连接在数据库侧只读。
                 if (!Boolean.TRUE.equals(jdbc.queryForObject("SELECT @@session.transaction_read_only",Boolean.class))) return null;
                 var store=permit.store();
@@ -67,6 +100,19 @@ final class CustomerHandoffInquiryCase {
                 var snapshot=facts.inspect(new CustomerInquiryHandoffFacts.StoreScope(scope.company(),store.organization(),
                         store.business(),scope.outgoing(),brokers.get(0).broker()));
                 if (snapshot.blocked() || snapshot.items().isEmpty()) return null;
+                if (selected!=null) {
+                    var exact=snapshot.items().stream().filter(item -> item.inquiryId()==selected.inquiry()).toList();
+                    if (exact.size()!=1) return null;
+                    var item=exact.get(0);
+                    if (item.mappingRevision()!=store.mappingRevision() || item.listingId()!=selected.listing()
+                            || !item.lastVerifiedListingVersion().equals(selected.listingVersion())
+                            || !item.phase().equals(selected.phase()) || !item.businessDate().toString().equals(selected.businessDate())
+                            || !item.originDigest().equals(selected.commandDigest())) return null;
+                    // 版本摘要与本次短票无关；任一原项或来源版变动都不能继续被证明。
+                    return AuthzCanonicalHash.bodyHash((scope.cutDigest()+"\n"+store.mappingRevision()+"\n"+item.inquiryId()+"\n"
+                            +item.listingId()+"\n"+item.lastVerifiedListingVersion()+"\n"+item.phase()+"\n"
+                            +item.businessDate()+"\n"+item.originDigest()).getBytes(StandardCharsets.US_ASCII));
+                }
                 var rows=new ArrayList<String>();
                 for (var item:snapshot.items()) {
                     // 同数字被重新绑定时，不能将另一映射版里的工作混入当前案。
@@ -79,10 +125,6 @@ final class CustomerHandoffInquiryCase {
         } catch (DataAccessException | TransactionException e) {
             throw unavailable();
         }
-        if (digest==null) throw unavailable();
-        live(permit,marketingId,marketing,authId,auth,gate,clock);
-        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
-        return HandoffFinalizeCaseEvidence.issueCustomerInquiryProof(permit,digest,customerId,customer);
     }
 
     static String archiveDigest(UUID authorizedReadNonce,List<String> rows) {

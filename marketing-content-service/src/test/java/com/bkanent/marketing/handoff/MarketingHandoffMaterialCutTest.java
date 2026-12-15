@@ -2922,7 +2922,18 @@ class MarketingHandoffMaterialCutTest {
                 var auth=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(readFinalize(bridge.resolve("case-auth-public"),50));
                 var permit=json.readValue(readFinalize(bridge.resolve("case-read-permit.json"),50),
                         com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
-                for (int i=1;i<=2;i++) {
+                boolean selected="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ITEM"));
+                if (selected) {
+                    var selection=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemSelection(
+                            99101,92001,"5","OPEN",permit.store().businessDate(),"11".repeat(32));
+                    var mismatch=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemSelection(
+                            99101,92001,"6","OPEN",permit.store().businessDate(),"11".repeat(32));
+                    var exactRead=source.selectCustomerInquiryEvidence(1,exact,proof,permit,selection,"scope",auth);
+                    var wrongRead=source.selectCustomerInquiryEvidence(1,exact,proof,permit,mismatch,"scope",auth);
+                    writeFinalize(bridge.resolve("customer-selected-request.json"),json.writeValueAsString(exactRead));
+                    writeFinalize(bridge.resolve("customer-wrong-request.json"),json.writeValueAsString(wrongRead));
+                }
+                for (int i=1;i<=(selected?3:2);i++) {
                     var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),50));
                     var actual="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_CASE"))
                             ? source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth)

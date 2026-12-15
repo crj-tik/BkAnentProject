@@ -19,6 +19,9 @@ public final class HandoffFinalizeCaseEvidence {
     private static final String CUSTOMER_MARKETING_LIVE = "bkanent:marketing:handoff-customer-inquiry-cut-current:v1";
     private static final String CUSTOMER_AUTH_LIVE = "bkanent:auth:handoff-customer-inquiry-grant-current:v1";
     private static final String CUSTOMER_INQUIRIES = "bkanent:customer:handoff-open-inquiries-partial:v1";
+    private static final String CUSTOMER_ITEM_READ="bkanent:marketing:handoff-customer-inquiry-selected-read:v1";
+    private static final String CUSTOMER_ITEM_PROOF="bkanent:customer:handoff-customer-inquiry-selected-partial:v1";
+    private static final String CUSTOMER_OPAQUE_ITEM="bkanent:customer:handoff-opaque-inquiry-item:v1";
     private HandoffFinalizeCaseEvidence() { }
 
     public record Case(long company, long department, long outgoing, long receiver, long reviewer, long assigner,
@@ -174,6 +177,66 @@ public final class HandoffFinalizeCaseEvidence {
         AuthzContract.hash(proof.inquiryDigest());
         if (!verify(CUSTOMER_INQUIRIES,proof.permitHash()+"\n"+proof.inquiryDigest()+"\n"+proof.keyId(),proof.signature(),customer)) throw denied();
         return proof.inquiryDigest();
+    }
+
+    /** 窄单项查询，要求 Marketing 以本案客户只读票签入已知的原记录与确切版本。 */
+    public record CustomerInquiryItemSelection(long inquiry,long listing,String listingVersion,String phase,String businessDate,String commandDigest) {
+        public CustomerInquiryItemSelection {
+            AuthzContract.require(inquiry>0 && listing>0 && listingVersion!=null && listingVersion.matches("0|[1-9][0-9]{0,18}")
+                    && ("OPEN".equals(phase) || "FOLLOWING".equals(phase)) && businessDate!=null && businessDate.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}"));
+            AuthzContract.hash(commandDigest);
+        }
+        private String body() { return inquiry+":"+listing+":"+listingVersion+":"+phase+":"+businessDate+":"+commandDigest; }
+    }
+    public record CustomerInquiryItemRequest(String permitHash,CustomerInquiryItemSelection selection,UUID requestNonce,
+            String keyId,String signature) {
+        private String body() { return permitHash+"\n"+selection.body()+"\n"+requestNonce+"\n"+keyId; }
+    }
+    public record CustomerInquiryItemProof(String selectionHash,String opaqueRef,String versionDigest,String keyId,String signature) {
+        private String body() { return selectionHash+"\n"+opaqueRef+"\n"+versionDigest+"\n"+keyId; }
+    }
+
+    /** 同一档版与原项用服务自己的密钥生成稳定引用，不随新挑战变化，也不能离线反查咨询编号。 */
+    public static String customerInquiryOpaqueRef(DepartmentProof department,long inquiry,String keyId,PrivateKey key) {
+        var c=department.scope();
+        var stable=c.company()+":"+c.department()+":"+c.outgoing()+":"+c.receiver()+":"+c.assigner()+":"+c.assignment()
+                +":"+c.assignmentVersion()+":"+c.dutyVersion()+":"+c.archiveVersion()+":"+c.cutDigest()+":"+inquiry+":"+keyId;
+        return AuthzCanonicalHash.bodyHash(sign(CUSTOMER_OPAQUE_ITEM,stable,key).getBytes(StandardCharsets.US_ASCII));
+    }
+
+    public static CustomerInquiryItemRequest issueCustomerInquiryItemRequest(ReadPermit permit,CustomerInquiryItemSelection selection,
+            String keyId,PrivateKey key) {
+        AuthzContract.require(selection!=null);
+        var item=new CustomerInquiryItemRequest(permitHash(permit),selection,UUID.randomUUID(),keyId,null);
+        return new CustomerInquiryItemRequest(item.permitHash(),selection,item.requestNonce(),keyId,sign(CUSTOMER_ITEM_READ,item.body(),key));
+    }
+
+    public static void verifyCustomerInquiryItemRequest(ReadPermit permit,CustomerInquiryItemRequest request,String keyId,PublicKey key) {
+        if (request==null || request.selection()==null || request.requestNonce()==null || keyId==null || !keyId.equals(request.keyId())
+                || !permitHash(permit).equals(request.permitHash()) || !verify(CUSTOMER_ITEM_READ,request.body(),request.signature(),key)) throw denied();
+    }
+
+    public static CustomerInquiryItemProof issueCustomerInquiryItemProof(CustomerInquiryItemRequest request,
+            String opaqueRef,String versionDigest,String keyId,PrivateKey key) {
+        AuthzContract.hash(opaqueRef);
+        AuthzContract.hash(versionDigest);
+        var hash=AuthzCanonicalHash.bodyHash((request.body()+"\n"+request.signature()).getBytes(StandardCharsets.US_ASCII));
+        var proof=new CustomerInquiryItemProof(hash,opaqueRef,versionDigest,keyId,null);
+        return new CustomerInquiryItemProof(hash,opaqueRef,versionDigest,keyId,sign(CUSTOMER_ITEM_PROOF,proof.body(),key));
+    }
+
+    public static CustomerInquiryItemProof verifyCustomerInquiryItemProof(DepartmentProof department,ReadPermit permit,CustomerInquiryItemRequest request,
+            CustomerInquiryItemProof proof,String authId,PublicKey auth,String marketingId,PublicKey marketing,
+            String customerId,PublicKey customer,Instant now) {
+        verifyDepartment(department,marketingId,marketing,now);
+        verifyCustomerReadPermit(department,permit,authId,auth,now);
+        verifyCustomerInquiryItemRequest(permit,request,marketingId,marketing);
+        if (proof==null || auth.equals(customer) || marketing.equals(customer) || customerId==null || !customerId.equals(proof.keyId())
+                || !AuthzCanonicalHash.bodyHash((request.body()+"\n"+request.signature()).getBytes(StandardCharsets.US_ASCII)).equals(proof.selectionHash())
+                || !verify(CUSTOMER_ITEM_PROOF,proof.body(),proof.signature(),customer)) throw denied();
+        AuthzContract.hash(proof.opaqueRef());
+        AuthzContract.hash(proof.versionDigest());
+        return proof;
     }
 
     private static LiveCheck live(ReadPermit permit,UUID challenge,Instant at,String kid,PrivateKey key,String domain) {
