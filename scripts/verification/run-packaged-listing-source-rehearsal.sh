@@ -5,6 +5,8 @@ mode="${1:---source-only}"
 cd "$(dirname "$0")/../.."
 umask 077
 registration_day_probe="${BK_LISTING_REGISTRATION_DAY_STORE_PROBE:-0}"
+relist_owner_probe="${BK_RELIST_OWNER_REVISION_PROBE:-0}"
+[[ "$relist_owner_probe" == 0 || ( "$relist_owner_probe" == 1 && "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 inquiry_day_probe="${BK_CUSTOMER_INQUIRY_DAY_STORE_PROBE:-0}"
 formal_appointment_day_probe="${BK_FORMAL_APPOINTMENT_DAY_STORE_PROBE:-0}"
 [[ "$formal_appointment_day_probe" == 0 || ( "$formal_appointment_day_probe" == 1 && "$registration_day_probe" == 1
@@ -420,7 +422,8 @@ fi
 daily_auth_yaml=
 daily_listing_yaml=
 daily_directory_yaml=
-if [[ "$registration_day_probe" == 1 ]]; then
+# 重新上架复用四服务启动器，不开启无关的登记归属门店试验。
+if [[ "$registration_day_probe" == 1 && "$relist_owner_probe" == 0 ]]; then
     daily_auth_yaml="      listing-day-registration-rehearsal:
         service: listing-master-service
         public-key: $(cat "$w/listing-day-store.pub")
@@ -878,7 +881,10 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
 }
 if [[ "$registration_day_probe" == 1 ]]; then
     boot_packaged_gateway
-    if [[ "$formal_appointment_day_probe" == 1 ]]; then
+    if [[ "$relist_owner_probe" == 1 ]]; then
+        source "$p/packaged-relist-owner-revision-runtime.sh"
+        verify_relist_owner_revision
+    elif [[ "$formal_appointment_day_probe" == 1 ]]; then
         source "$p/packaged-formal-appointment-day-store-runtime.sh"
         verify_formal_appointment_day_store
     elif [[ "$inquiry_day_probe" == 1 ]]; then
