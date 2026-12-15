@@ -13,7 +13,7 @@ import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** 同一真实 MySQL 盘点四类合成原账；只读账号无写权限。 */
+/** 同一真实 MySQL 盘点五类合成原账；只读账号无写权限。 */
 public final class PackagedOpenMaterialsInventory {
     public static void main(String[] args) throws Exception {
         var ds = new DriverManagerDataSource("jdbc:mysql://127.0.0.1:" + args[0]
@@ -39,10 +39,10 @@ public final class PackagedOpenMaterialsInventory {
             return;
         }
         try (var signed = signedScope(123, 881, 1881, true)) {
-            var result = source.inspectCurrentBroker();
+            var result=source.inspectCurrentBrokerWithFormalAppointments();
             if ("BLOCKED".equals(stage)) {
                 require(result.blocked() && result.drafts().isEmpty() && result.returnedSignings().isEmpty()
-                        && result.returnedTransfers().isEmpty() && result.pendingSignings().isEmpty(), "错误盘点泄露部分");
+                        && result.returnedTransfers().isEmpty() && result.pendingSignings().isEmpty() && result.formalAppointments().isEmpty(), "错误盘点泄露部分");
             } else {
                 require(!result.blocked() && result.drafts().size() == 1 && result.returnedSignings().size() == 1
                         && result.returnedTransfers().size() == 1 && result.pendingSignings().size()==4, "四类没有同时命中");
@@ -53,19 +53,23 @@ public final class PackagedOpenMaterialsInventory {
                         .equals(List.of("pending-di","pending-dr","pending-si","pending-sr")), "首次、重提或独立双方待审缺失");
                 require(result.pendingSignings().stream().allMatch(item -> item.registrationRevision()==(item.signingId().endsWith("r")?3:1)),
                         "历史材料参与当前待审");
-                require(observed.size() == 4 && observed.stream().allMatch(c -> c == observed.get(0)), "并非同一数据库截点");
+                require(result.formalAppointmentsChecked() && result.formalAppointments().size()==1
+                        && "handoff-appt-next".equals(result.formalAppointments().get(0).appointmentId()),"未来真实预约不应夹带过去或已取消");
+                require(observed.size() == 5 && observed.stream().allMatch(c -> c == observed.get(0)), "并非同一数据库截点");
             }
         }
         if (!"BLOCKED".equals(stage)) {
             try (var signed = signedScope(123,881,1881,true,102)) {
-                require(source.inspectCurrentBroker().pendingSignings().isEmpty(), "已证别企业个案泄露");
+                var row=source.inspectCurrentBrokerWithFormalAppointments();
+                require(row.pendingSignings().isEmpty() && row.formalAppointments().isEmpty(), "已证别企业个案泄露");
             }
             try (var signed = signedScope(127,881,1881,true)) {
-                require(source.inspectCurrentBroker().pendingSignings().isEmpty(), "已证别经办个案泄露");
+                var row=source.inspectCurrentBrokerWithFormalAppointments();
+                require(row.pendingSignings().isEmpty() && row.formalAppointments().isEmpty(), "已证别经办个案泄露");
             }
         }
         try (var signed = signedScope(123, 881, 1882, true)) {
-            var outside = source.inspectCurrentBroker();
+            var outside = source.inspectCurrentBrokerWithFormalAppointments();
             require(outside.blocked() && outside.drafts().isEmpty() && outside.returnedSignings().isEmpty()
                     && outside.returnedTransfers().isEmpty() && outside.pendingSignings().isEmpty(), "门店错配暴露");
         }
@@ -73,7 +77,12 @@ public final class PackagedOpenMaterialsInventory {
             try { source.inspectCurrentBroker(); throw new AssertionError("无权限读"); }
             catch (AuthzException denied) { require(denied.code() == AuthzErrorCode.PERMISSION_DENIED, "拒绝原因不符"); }
         }
-        System.out.println("HANDOFF_LISTING_FOUR_KINDS_ONE_READONLY_CUT_" + stage + "_OK");
+        try (var signed=signedScope(123,881,1881,true,101,false)) {
+            try { source.inspectCurrentBrokerWithFormalAppointments(); throw new AssertionError("Listing 读权不能借作本人预约读取"); }
+            catch (AuthzException denied) { require(denied.code()==AuthzErrorCode.PERMISSION_DENIED,"预约专门权限拒绝不符"); }
+            require(!source.inspectCurrentBroker().formalAppointmentsChecked(),"不把未请求的预约证据算已查");
+        }
+        System.out.println("HANDOFF_LISTING_FIVE_KINDS_ONE_READONLY_CUT_" + stage + "_OK");
     }
 
     private static void proveCase(ListingHandoffOpenMaterialsInventory source) throws Exception {
@@ -130,7 +139,11 @@ public final class PackagedOpenMaterialsInventory {
     }
 
     private static AuthzRequestScope.Scope signedScope(long actor,long storeOrg,long store,boolean permitted,long company) throws Exception {
-        var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        return signedScope(actor,storeOrg,store,permitted,company,true);
+    }
+
+    private static AuthzRequestScope.Scope signedScope(long actor,long storeOrg,long store,boolean permitted,long company,boolean appointments) throws Exception {
+        var key=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var name = Long.toString(actor);
         var now = Instant.now();
         long sec = now.getEpochSecond();
@@ -138,7 +151,9 @@ public final class PackagedOpenMaterialsInventory {
         String hash = "1".repeat(64);
         String request = java.util.UUID.randomUUID().toString();
         String nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
-        var scopes = List.of(permitted ? "listing.read" : "listing.write");
+        List<String> scopes=permitted
+                ? (appointments?List.of("listing.read","listing.viewing.appointment.read.own"):List.of("listing.read"))
+                : List.of("listing.write");
         var ids = Map.of("COMPANY", company, "BROKER", 41L, "ORG_STORE", storeOrg, "STORE", store);
         var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(name, 1, 1, false, scopes,
                 null, ids, AuthzContract.ALGORITHM, "auth", null), key.getPrivate());

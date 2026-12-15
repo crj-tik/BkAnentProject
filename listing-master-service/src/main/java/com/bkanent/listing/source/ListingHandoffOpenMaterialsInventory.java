@@ -22,6 +22,7 @@ final class ListingHandoffOpenMaterialsInventory {
     private final ListingHandoffReturnedSigningFacts signings;
     private final ListingHandoffReturnedTransferFacts transfers;
     private final ListingHandoffPendingSigningFacts pendingSignings;
+    private final ListingHandoffFormalAppointmentFacts formalAppointments;
     private final TransactionTemplate read;
 
     ListingHandoffOpenMaterialsInventory(JdbcTemplate jdbc) {
@@ -37,10 +38,20 @@ final class ListingHandoffOpenMaterialsInventory {
         this.signings = new ListingHandoffReturnedSigningFacts(jdbc);
         this.transfers = new ListingHandoffReturnedTransferFacts(jdbc);
         this.pendingSignings = new ListingHandoffPendingSigningFacts(jdbc);
+        this.formalAppointments = new ListingHandoffFormalAppointmentFacts(jdbc);
     }
 
     Snapshot inspectCurrentBroker() {
-        return readCurrent((scope,snapshot) -> snapshot, blocked());
+        return readCurrent((scope,snapshot) -> snapshot,blocked(),false);
+    }
+
+    Snapshot inspectCurrentBrokerWithFormalAppointments() {
+        // 现本人正式预约读取和 Listing 盘点权限均须具备；旧案卷读票不能隐式加这个域。
+        AuthzRequestScope.requireOperation(com.bkanent.listing.service.ListingAppointmentLifecycleService.READ);
+        return readCurrent((scope,snapshot) -> {
+            AuthzRequestScope.requireOperation(com.bkanent.listing.service.ListingAppointmentLifecycleService.READ);
+            return snapshot;
+        },blocked(),true);
     }
 
     HandoffFinalizeCaseEvidence.ListingProof proveSourceCase(HandoffFinalizeCaseEvidence.DepartmentProof department,
@@ -49,7 +60,7 @@ final class ListingHandoffOpenMaterialsInventory {
         var caseScope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingKeyId,marketing,clock.instant());
         if (!"listing-master-service".equals(AuthzRequestScope.requireCurrent().context().audience())
                 || caseScope.outgoing()!=AuthzRequestScope.actorId()) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-        var store=readCurrent((scope,snapshot) -> frozenStore(department,marketingKeyId,marketing,clock,scope,snapshot),null);
+        var store=readCurrent((scope,snapshot) -> frozenStore(department,marketingKeyId,marketing,clock,scope,snapshot),null,false);
         if (store==null) throw unavailable();
         return HandoffFinalizeCaseEvidence.issueListing(department,store,keyId,signer);
     }
@@ -79,7 +90,7 @@ final class ListingHandoffOpenMaterialsInventory {
             if (brokers.isEmpty() || brokers.size()>64 || brokers.get(0)<=0 || brokers.stream().distinct().count()!=1) return null;
             return new ListingHandoffSigningDraftFacts.StoreScope(caseScope.company(),locator.organization(),locator.business(),
                     caseScope.outgoing(),brokers.get(0));
-        },(scope,snapshot) -> frozenStore(department,marketingKeyId,marketing,clock,scope,snapshot),null);
+        },(scope,snapshot) -> frozenStore(department,marketingKeyId,marketing,clock,scope,snapshot),null,false);
         if (!permit.store().matches(store)) throw unavailable();
         // 读前、读后分别对原案和授权发不同挑战，上一份活性结论不能替代后来变更。
         requireLive(permit,marketingKeyId,marketing,authKeyId,auth,live,clock);
@@ -134,7 +145,7 @@ final class ListingHandoffOpenMaterialsInventory {
 
     private static AuthzException unavailable() { return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
 
-    private <T> T readCurrent(java.util.function.BiFunction<ListingHandoffSigningDraftFacts.StoreScope,Snapshot,T> project,T unavailable) {
+    private <T> T readCurrent(java.util.function.BiFunction<ListingHandoffSigningDraftFacts.StoreScope,Snapshot,T> project,T unavailable,boolean includeFormal) {
         // 只接收已经验证的认证上下文；部门身份不能代替两个精确门店标识，别的经办也不能传入。
         AuthzRequestScope.requireOperation("listing.read");
         long actor = AuthzRequestScope.actorId();
@@ -144,13 +155,13 @@ final class ListingHandoffOpenMaterialsInventory {
         Long store = AuthzRequestScope.businessIdentity("STORE");
         if (company == null || storeOrg == null || store == null) return unavailable;
         var scope = new ListingHandoffSigningDraftFacts.StoreScope(company, storeOrg, store, actor, broker);
-        var result=readScoped(()->scope,project,unavailable);
+        var result=readScoped(()->scope,project,unavailable,includeFormal);
         AuthzRequestScope.requireCurrent();
         return result;
     }
 
     private <T> T readScoped(java.util.function.Supplier<ListingHandoffSigningDraftFacts.StoreScope> identify,
-            java.util.function.BiFunction<ListingHandoffSigningDraftFacts.StoreScope,Snapshot,T> project,T unavailable) {
+            java.util.function.BiFunction<ListingHandoffSigningDraftFacts.StoreScope,Snapshot,T> project,T unavailable,boolean includeFormal) {
         try {
             var result = read.execute(status -> {
                 // Connector/J 已在建事务时把 JDBC 只读传播到 MySQL；额外的 SET 会被只读连接拒绝。
@@ -166,7 +177,10 @@ final class ListingHandoffOpenMaterialsInventory {
                 if (transfer.blocked()) return unavailable;
                 var pending=pendingSignings.inspect(scope);
                 if (pending.blocked()) return unavailable;
-                return project.apply(scope,new Snapshot(false,draft.items(),signing.items(),transfer.items(),pending.items()));
+                var appointments=includeFormal?formalAppointments.inspect(scope):null;
+                if (appointments!=null && appointments.blocked()) return unavailable;
+                return project.apply(scope,new Snapshot(false,draft.items(),signing.items(),transfer.items(),pending.items(),
+                        appointments!=null,appointments==null?List.of():appointments.items()));
             });
             return result == null ? unavailable : result;
         } catch (DataAccessException | TransactionException failed) {
@@ -175,10 +189,11 @@ final class ListingHandoffOpenMaterialsInventory {
         }
     }
 
-    private static Snapshot blocked() { return new Snapshot(true,List.of(),List.of(),List.of(),List.of()); }
+    private static Snapshot blocked() { return new Snapshot(true,List.of(),List.of(),List.of(),List.of(),false,List.of()); }
 
     record Snapshot(boolean blocked, List<ListingHandoffSigningDraftFacts.Item> drafts,
                     List<ListingHandoffReturnedSigningFacts.Item> returnedSignings,
                     List<ListingHandoffReturnedTransferFacts.Item> returnedTransfers,
-                    List<ListingHandoffPendingSigningFacts.Item> pendingSignings) { }
+                    List<ListingHandoffPendingSigningFacts.Item> pendingSignings,boolean formalAppointmentsChecked,
+                    List<ListingHandoffFormalAppointmentFacts.Item> formalAppointments) { }
 }

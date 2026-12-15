@@ -84,7 +84,17 @@ SQL
     exit 0
 fi
 sale_mysql_root bk_listing < "$p/fixtures/listing-handoff-pending-signing.sql"
+sale_mysql_root bk_listing < "$p/fixtures/listing-handoff-formal-appointment.sql"
 probe WARM
+sale_mysql_root bk_listing -e "UPDATE listing_viewing_appointment SET status='SCHEDULED' WHERE appointment_id='handoff-appt-cancel'"
+probe BLOCKED
+sale_mysql_root bk_listing -e "UPDATE listing_viewing_appointment SET status='CANCELLED' WHERE appointment_id='handoff-appt-cancel'"
+sale_mysql_root bk_listing -e "UPDATE listing_viewing_appointment SET planned_ms=(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))+3600)*1000 WHERE appointment_id='handoff-appt-expired'"
+probe BLOCKED
+sale_mysql_root bk_listing -e "UPDATE listing_viewing_appointment SET planned_ms=109000 WHERE appointment_id='handoff-appt-expired'"
+sale_mysql_root bk_listing -e "UPDATE listing_viewing_appointment_day_store_origin SET command_digest=REPEAT('22',32) WHERE appointment_id='handoff-appt-next'"
+probe BLOCKED
+sale_mysql_root bk_listing -e "UPDATE listing_viewing_appointment_day_store_origin SET command_digest=REPEAT('44',32) WHERE appointment_id='handoff-appt-next'"
 sale_mysql_root bk_listing -e "UPDATE listing_signing_collaboration_correction_confirm SET snapshot_hash=REPEAT('55',32) WHERE proposal_id='proposal-dr' AND side='BUYER'"
 probe BLOCKED
 sale_mysql_root bk_listing -e "UPDATE listing_signing_collaboration_correction_confirm SET snapshot_hash=REPEAT('44',32) WHERE proposal_id='proposal-dr' AND side='BUYER'"
@@ -103,4 +113,4 @@ sale_mysql_root bk_listing -e "INSERT INTO listing_signing_single_submission_day
 restart_sale_mysql
 probe COLD
 [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_completion')" == 0 ]]
-echo 'HANDOFF_LISTING_COMBINED_SIGNED_NATIVE_WITH_FOURTH_KIND_PENDING_REVIEW_ONLY'
+echo 'HANDOFF_LISTING_SIGNED_NATIVE_WITH_FORMAL_APPOINTMENT_PARTIAL_ONLY'
