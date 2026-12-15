@@ -2964,6 +2964,80 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    void supplementalReceiptReadIgnoresWrongItemVersionAndOtherRecipient() throws Exception {
+        var clock=Clock.systemUTC();
+        var now=clock.instant();
+        var evidence=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        evidence.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"supplement-read-assign",now.minusSeconds(4),now.plusSeconds(120));
+        evidence.recordCanonical(DUTY,0,ON_DUTY,ADMIN,"supplement-read-duty",now.minusSeconds(4),now.plusSeconds(120));
+        var journal=new MarketingHandoffJointArchive(jdbc,clock);
+        MarketingHandoffJointArchive.Ref ref;
+        try (var scope=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { ref=journal.capture(OWNER).ref(); }
+        var k=KeyPairGenerator.getInstance("Ed25519");
+        var market=k.generateKeyPair();
+        var auth=k.generateKeyPair();
+        var customer=k.generateKeyPair();
+        var inventory=new MarketingHandoffRecoveryInventory(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),clock,"m",
+                market.getPublic(),market.getPrivate(),"unused",k.generateKeyPair().getPublic());
+        try (var scope=signed(97,COMPANY,com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,8L)) {
+            var dept=inventory.issueDepartmentCase(OWNER,ref);
+            long at=clock.instant().getEpochSecond();
+            var frozen=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.FrozenStore(101,501,7,14,"2026-12-15");
+            var ticket=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerReadPermit(dept,frozen,UUID.randomUUID(),
+                    1,6,at,at+5,"a",auth.getPrivate());
+            var selected=inventory.selectCustomerInquiryEvidence(OWNER,ref,dept,ticket,
+                    new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemSelection(
+                            9901,9101,"5","OPEN","2026-12-15","1".repeat(64)),"a",auth.getPublic());
+            var item=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerInquiryItemProof(selected,
+                    "2".repeat(64),"3".repeat(64),"c",customer.getPrivate());
+            var calls=new java.util.concurrent.atomic.AtomicInteger();
+            MarketingHandoffRecoveryInventory.SupplementalGrantCheck live=(fresh,mark)->{
+                calls.incrementAndGet();
+                var tick=clock.instant();
+                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyCustomerLiveMarketing(ticket,fresh,mark,tick,"m",market.getPublic());
+                return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestCustomerAuthCurrent(ticket,fresh,tick,"a",auth.getPrivate());
+            };
+            var preview=inventory.previewCustomerSupplement(OWNER,ref,dept,ticket,selected,item,"a",auth.getPublic(),"c",customer.getPublic(),live);
+            var a=dept.scope();
+            // 这两条夹具只模拟历史错版和别人收讫，不允许在核验中补成当前项。
+            for (int n=0;n<2;n++) {
+                jdbc.update("""
+                        INSERT INTO marketing_handoff_customer_supplement_receipt(
+                            company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                            duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,request_key,
+                            command_digest,receipt_ref,received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,COMPANY,8,OWNER,n==0?RECEIVER+2:RECEIVER,97,ref.assignment().toString(),a.assignmentVersion(),
+                        a.dutyVersion(),a.archiveVersion(),a.cutDigest(),n==0?preview.version():"4".repeat(64),item.opaqueRef(),
+                        n==0?item.versionDigest():"4".repeat(64),"fixture-"+n,"9".repeat(64),UUID.randomUUID().toString(),java.sql.Timestamp.from(now));
+            }
+            MarketingHandoffRecoveryInventory.SupplementalItemReader freshSource=request->{
+                assertThat(request.requestNonce()).isNotEqualTo(selected.requestNonce());
+                assertThat(request.selection()).isEqualTo(selected.selection());
+                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyCustomerInquiryItemRequest(ticket,request,"m",market.getPublic());
+                return com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerInquiryItemProof(request,
+                        item.opaqueRef(),item.versionDigest(),"c",customer.getPrivate());
+            };
+            int prior=calls.get();
+            var review=inventory.reviewCustomerSupplementReceipt(OWNER,ref,dept,ticket,selected,item,"a",auth.getPublic(),"c",customer.getPublic(),live,freshSource);
+            assertThat(review.coverage()).isEqualTo("PARTIAL");
+            assertThat(review.receiptState()).isEqualTo("NOT_RECEIVED");
+            assertThat(calls).hasValue(prior+2);
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewCustomerSupplementReceipt(
+                    OWNER,ref,dept,ticket,selected,item,"a",auth.getPublic(),"c",customer.getPublic(),(fresh,mark)->{
+                        if (calls.get()==prior+3) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                        return live.confirm(fresh,mark);
+                    },freshSource));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewCustomerSupplementReceipt(
+                    OWNER,ref,dept,ticket,selected,item,"a",auth.getPublic(),"c",customer.getPublic(),live,request->item));
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewCustomerSupplementReceipt(
+                    OWNER,ref,dept,ticket,selected,item,"a",auth.getPublic(),"c",customer.getPublic(),live,request->
+                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerInquiryItemProof(request,
+                                    item.opaqueRef(),"8".repeat(64),"c",customer.getPrivate())));
+            assertThat(count("marketing_handoff_customer_supplement_receipt")).isEqualTo(2);
+        }
+    }
+
+    @Test
     void isolatedMarketingIssuesActualDepartmentCutForFinalizeScope() throws Exception {
         String directory=System.getenv("BK_HANDOFF_REAL_CASE_BRIDGE");
         org.junit.jupiter.api.Assumptions.assumeTrue(directory!=null);
@@ -3055,20 +3129,23 @@ class MarketingHandoffMaterialCutTest {
                                 "3".repeat(64),"real-case-supplement");
                         var next=new java.util.concurrent.atomic.AtomicInteger(4);
                         var approve=new java.util.concurrent.atomic.AtomicBoolean(true);
+                        MarketingHandoffRecoveryInventory.SupplementalGrantCheck actualLive=(challenge,mark)->{
+                            if (!approve.get()) throw new AssertionError("旧案不得打开跨域查询");
+                            int sequence=next.incrementAndGet();
+                            try {
+                                var path=bridge.resolve("read-challenge-"+sequence);
+                                if (!java.nio.file.Files.isRegularFile(path)) writeFinalize(path,challenge.toString());
+                                else assertThat(readFinalize(path,4)).isEqualTo(challenge.toString());
+                                writeFinalize(bridge.resolve("read-marketing-"+sequence+".json"),json.writeValueAsString(mark));
+                                return json.readValue(readFinalize(bridge.resolve("read-auth-"+sequence+".json"),4),
+                                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
+                            } catch (Exception failed) { throw new IllegalStateException(failed); }
+                        };
                         MarketingHandoffSupplementalReceipt.Reviewer sourceNow=attempt->{
                             try (var reviewer=signed(2,100,List.of(finalize,AUTHORIZE_WORK_RECEIPT),105L,new byte[0],
                                     "/internal-synthetic/supplement-review",b->{})) {
                                 return source.authorizeCustomerSupplementReceipt(1,exact,proof,permit,exactItem,picked,"scope",auth,
-                                        "fixture-customer-case",customer,(challenge,mark)->{
-                                            if (!approve.get()) throw new AssertionError("旧案不得打开跨域查询");
-                                            int sequence=next.incrementAndGet();
-                                            try {
-                                                writeFinalize(bridge.resolve("read-challenge-"+sequence),challenge.toString());
-                                                writeFinalize(bridge.resolve("read-marketing-"+sequence+".json"),json.writeValueAsString(mark));
-                                                return json.readValue(readFinalize(bridge.resolve("read-auth-"+sequence+".json"),4),
-                                                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
-                                            } catch (Exception failed) { throw new IllegalStateException(failed); }
-                                        },attempt);
+                                        "fixture-customer-case",customer,actualLive,attempt);
                             }
                         };
                         var unusable=new java.util.concurrent.atomic.AtomicReference<RequestBinding>();
@@ -3083,10 +3160,37 @@ class MarketingHandoffMaterialCutTest {
                         assertThat(acceptTrueCaseSupplement(ack,command,sourceNow)).isEqualTo(receipt);
                         assertThat(count("marketing_handoff_customer_supplement_receipt")).isEqualTo(1);
                         assertThat(count("marketing_handoff_work_receipt")).isZero();
+                        MarketingHandoffRecoveryInventory.SupplementalItemReader refresh=request->{
+                            try {
+                                writeFinalize(bridge.resolve("customer-review-selected.json"),json.writeValueAsString(request));
+                                for (int i=8;i<=9;i++) {
+                                    var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),4));
+                                    var mark=source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth);
+                                    actualLive.confirm(challenge,mark);
+                                }
+                                return json.readValue(readFinalize(bridge.resolve("customer-review-proof.json"),4),
+                                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemProof.class);
+                            } catch (Exception failed) { throw new IllegalStateException(failed); }
+                        };
+                        var review=source.reviewCustomerSupplementReceipt(1,exact,proof,permit,exactItem,picked,"scope",auth,
+                                "fixture-customer-case",customer,actualLive,refresh);
+                        assertThat(review.coverage()).isEqualTo("PARTIAL");
+                        assertThat(review.receiptState()).isEqualTo("RECEIVED");
+                        assertThat(review.version()).isEqualTo(view.version());
+                        assertThat(review.item()).isEqualTo(view.items().get(0));
+                        var bodyFields=new java.util.HashSet<String>();
+                        json.valueToTree(review).fieldNames().forEachRemaining(bodyFields::add);
+                        assertThat(bodyFields).containsExactlyInAnyOrder("coverage","version","item","receiptState");
+                        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.reviewCustomerSupplementReceipt(
+                                1,exact,proof,permit,exactItem,picked,"scope",auth,"fixture-customer-case",isolated.getPublic(),actualLive,refresh));
                         approve.set(false);
                         // 留给尾段真改派复核：旧版必须在任何源调用前拒绝。
-                        trueSupplementAfterReassign=()->assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,
-                                ()->acceptTrueCaseSupplement(ack,command,sourceNow));
+                        trueSupplementAfterReassign=()->{
+                            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->acceptTrueCaseSupplement(ack,command,sourceNow));
+                            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->source.reviewCustomerSupplementReceipt(
+                                    1,exact,proof,permit,exactItem,picked,"scope",auth,"fixture-customer-case",customer,actualLive,refresh));
+                        };
+                        System.out.println("HANDOFF_CUSTOMER_SUPPLEMENT_ACTUAL_PARTIAL_RECEIPT_REVIEW_OK");
                     }
                     System.out.println("HANDOFF_CUSTOMER_SUPPLEMENT_PARTIAL_PREVIEW_LIVE_NO_FINALIZATION_OK");
                 }

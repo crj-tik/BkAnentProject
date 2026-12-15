@@ -81,6 +81,16 @@ final class PackagedCustomerHandoffInquiryCase {
         }
         write(bridge.resolve("customer-case-proof.json"),wire);
         System.out.println("HANDOFF_CUSTOMER_REAL_COLD_OPEN_INQUIRY_CASE_PROOF_OK");
+        if ("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_RECEIPT"))) {
+            var refreshed=json.readValue(read(bridge.resolve("customer-review-selected.json"),5),
+                    HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest.class);
+            count.set(7);
+            var review=source.inspectSelectedDeparted(department,permit,refreshed,"fixture-marketing-case",market,"scope",auth,
+                    "fixture-customer-case",keys.getPrivate(),gate,Clock.systemUTC());
+            if (count.get()!=9) throw new AssertionError("补充复核必须由 Customer 再读两份真实快照");
+            write(bridge.resolve("customer-review-proof.json"),json.writeValueAsString(review));
+            System.out.println("HANDOFF_CUSTOMER_SUPPLEMENT_REVIEW_FRESH_NATIVE_ITEM_OK");
+        }
     }
 
     private static void write(Path file,String value) throws Exception {

@@ -178,6 +178,60 @@ final class MarketingHandoffRecoveryInventory {
                 item.opaqueRef(),item.versionDigest())));
     }
 
+    /** 只核当前源项的独立补充账；不把旧簿或一项收讫算成完整交接。 */
+    SupplementalReceiptReview reviewCustomerSupplementReceipt(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest selected,HandoffFinalizeCaseEvidence.CustomerInquiryItemProof proof,
+            String authId,PublicKey auth,String customerId,PublicKey customer,SupplementalGrantCheck live,
+            SupplementalItemReader customerSource) {
+        if (customerSource==null || auth==null || customer==null || auth.equals(customer)
+                || auth.equals(marketingKey) || customer.equals(marketingKey) || live==null) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var priorItem=HandoffFinalizeCaseEvidence.verifyCustomerInquiryItemProof(department,permit,selected,proof,
+                authId,auth,marketingKeyId,marketingKey,customerId,customer,clock.instant());
+        // 只用原已受签的选择重读，必须由 Customer 回签新的 nonce，不能回放签收时的证。
+        var refreshedSelection=HandoffFinalizeCaseEvidence.issueCustomerInquiryItemRequest(permit,selected.selection(),marketingKeyId,issuer);
+        final HandoffFinalizeCaseEvidence.CustomerInquiryItemProof currentItem;
+        try { currentItem=customerSource.read(refreshedSelection); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var current=previewCustomerSupplement(outgoing,ref,department,permit,refreshedSelection,currentItem,authId,auth,customerId,customer,live);
+        var nowItem=current.items().get(0);
+        if (!priorItem.opaqueRef().equals(nowItem.opaqueRef()) || !priorItem.versionDigest().equals(nowItem.versionDigest())) throw conflict();
+        var prior=readSupplementalReceipt(department.scope(),current);
+        // 第二次活挑战和独立快照同时排除读账期间的改派、撤权、新旧版混用或新增回执。
+        var refreshed=previewCustomerSupplement(outgoing,ref,department,permit,refreshedSelection,currentItem,authId,auth,customerId,customer,live);
+        var observed=readSupplementalReceipt(department.scope(),refreshed);
+        if (!current.equals(refreshed) || !prior.equals(observed)) throw conflict();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return new SupplementalReceiptReview("PARTIAL",current.version(),current.items().get(0),
+                observed.isEmpty() ? "NOT_RECEIVED" : "RECEIVED");
+    }
+
+    private List<UUID> readSupplementalReceipt(HandoffFinalizeCaseEvidence.Case scope,SupplementalPreview current) {
+        var item=current.items().get(0);
+        try {
+            var refs=Objects.requireNonNull(reads.execute(tx->jdbc.query("""
+                    SELECT receipt_ref FROM marketing_handoff_customer_supplement_receipt
+                    WHERE company_id=? AND department_id=? AND outgoing_id=? AND receiver_id=?
+                      AND assignment_ref=? AND assignment_version=? AND duty_version=? AND archive_version=? AND cut_digest=?
+                      AND supplement_version=? AND item_ref=? AND item_version=?
+                    """,(rs,n)->UUID.fromString(rs.getString(1)),scope.company(),scope.department(),scope.outgoing(),scope.receiver(),
+                    scope.assignment().toString(),scope.assignmentVersion(),scope.dutyVersion(),scope.archiveVersion(),scope.cutDigest(),
+                    current.version(),item.opaqueRef(),item.versionDigest())));
+            if (refs.size()>1) throw unavailable();
+            return refs;
+        } catch (DataAccessException | TransactionException | IllegalArgumentException failed) {
+            throw unavailable();
+        }
+    }
+
+    @FunctionalInterface interface SupplementalItemReader {
+        HandoffFinalizeCaseEvidence.CustomerInquiryItemProof read(HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest request);
+    }
+
+    record SupplementalReceiptReview(String coverage,String version,SupplementalItem item,String receiptState) { }
+
     // 以接手命令的一次性挑战绑定审核；只读 FINALIZE 或旧工作许可都不能单独签发。
     SupplementalReceiptAuthority authorizeCustomerSupplementReceipt(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
