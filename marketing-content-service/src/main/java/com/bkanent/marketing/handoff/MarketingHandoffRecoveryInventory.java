@@ -338,6 +338,134 @@ final class MarketingHandoffRecoveryInventory {
         return new PartialBusinessEvidence("PARTIAL_LISTING_THREE_AND_CUSTOMER_INQUIRY",digest);
     }
 
+    /** 仅分列同一案的各域有限证据，不合成共同截点、可签清单或办结。 */
+    CaseDomainDiagnostic diagnoseCaseDomains(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
+            CaseDomainInputs inputs,BusinessTrust trust,DomainGrantCheck live,BlockerSource agent) {
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var original=finalizeScope(outgoing,ref);
+        var rows=new java.util.EnumMap<CaseDomain,DomainState>(CaseDomain.class);
+        for (var domain:CaseDomain.values()) rows.put(domain,DomainState.UNPROVEN);
+        var permits=new java.util.EnumMap<CaseDomain,HandoffFinalizeCaseEvidence.ReadPermit>(CaseDomain.class);
+        if (inputs!=null) {
+            if (inputs.listing()!=null) permits.put(CaseDomain.LISTING_BASE_THREE,inputs.listing().permit());
+            if (inputs.additional()!=null) permits.put(CaseDomain.LISTING_ADDITIONAL_TWO,inputs.additional().permit());
+            if (inputs.customer()!=null) permits.put(CaseDomain.CUSTOMER_OPEN_INQUIRY,inputs.customer().permit());
+        }
+        if (!permits.isEmpty()) {
+            if (trust==null || live==null || !trust.distinctFrom(marketingKey)) throw unavailable();
+            var seen=new java.util.HashSet<UUID>();
+            HandoffFinalizeCaseEvidence.ReadPermit first=null;
+            for (var entry:permits.entrySet()) {
+                var permit=entry.getValue();
+                verifyDomainPermit(department,entry.getKey(),permit,trust);
+                if (!seen.add(permit.nonce())) throw conflict();
+                if (first==null) first=permit;
+                else if (!first.store().equals(permit.store()) || !first.grantId().equals(permit.grantId())
+                        || first.grantVersion()!=permit.grantVersion() || first.permissionRevision()!=permit.permissionRevision()) throw conflict();
+            }
+            // 只接受真实域签名，不接受调用方声明“已证”或拿另一个截点的摘要补齐。
+            if (inputs.listing()!=null) {
+                var store=HandoffFinalizeCaseEvidence.verifyListing(department,inputs.listing().proof(),trust.listingId(),trust.listing());
+                if (!inputs.listing().permit().store().matches(store)) throw conflict();
+            }
+            if (inputs.additional()!=null) HandoffFinalizeCaseEvidence.verifyListingAdditionalProof(
+                    department,inputs.additional().permit(),inputs.additional().proof(),trust.authId(),trust.auth(),
+                    trust.listingId(),trust.listing(),clock.instant());
+            if (inputs.customer()!=null) HandoffFinalizeCaseEvidence.verifyCustomerInquiryProof(
+                    department,inputs.customer().permit(),inputs.customer().proof(),trust.authId(),trust.auth(),
+                    trust.customerId(),trust.customer(),clock.instant());
+            for (var entry:permits.entrySet()) {
+                confirmDiagnosticDomain(outgoing,ref,department,entry.getKey(),entry.getValue(),trust,live);
+                rows.put(entry.getKey(),DomainState.VERIFIED_PARTIAL);
+            }
+        }
+        RequestProof agentRequest=null;
+        MarketingRecoveryInventoryProof.BlockerProof agentReply=null;
+        if (agent!=null) {
+            long now=clock.instant().getEpochSecond();
+            var ingress=AuthzRequestScope.requireCurrent();
+            long until=Math.min(Math.min(now+5,original.until()),AuthzDeadlines.effectiveDeadline(
+                    ingress.context(),ingress.snapshot(),ingress.freshness()));
+            if (until<=now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+            if (sourceKey==null || sourceKey.equals(marketingKey) || (!permits.isEmpty()
+                    && (sourceKey.equals(trust.auth()) || sourceKey.equals(trust.listing()) || sourceKey.equals(trust.customer())))) {
+                throw unavailable();
+            }
+            agentRequest=MarketingRecoveryInventoryProof.blockerRequest(new MarketingRecoveryInventoryProof.Request(
+                    original.scope(),UUID.randomUUID(),now,until),marketingKeyId,issuer);
+            try { agentReply=agent.check(agentRequest); }
+            catch (AuthzException denied) { throw denied; }
+            catch (RuntimeException failed) { throw unavailable(); }
+            if (agentReply==null) throw unavailable();
+            var blocked=MarketingRecoveryInventoryProof.verifyBlockerResponse(agentRequest,agentReply,sourceKeyId,sourceKey,clock.instant());
+            rows.put(CaseDomain.AGENT_BLOCKER_SCAN,blocked?DomainState.BLOCKER_PRESENT:DomainState.NO_BLOCKER_IN_CHECKED_SLICE);
+        }
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        if (!original.equals(finalizeScope(outgoing,ref))) throw conflict();
+        if (agentRequest!=null) MarketingRecoveryInventoryProof.verifyBlockerResponse(
+                agentRequest,agentReply,sourceKeyId,sourceKey,clock.instant());
+        for (var entry:permits.entrySet()) verifyDomainPermit(department,entry.getKey(),entry.getValue(),trust);
+
+        var blockers=new ArrayList<CaseBlocker>();
+        if (rows.get(CaseDomain.LISTING_BASE_THREE)==DomainState.UNPROVEN) blockers.add(CaseBlocker.LISTING_BASE_UNPROVEN);
+        if (rows.get(CaseDomain.LISTING_ADDITIONAL_TWO)==DomainState.UNPROVEN) blockers.add(CaseBlocker.LISTING_ADDITIONAL_UNPROVEN);
+        if (rows.get(CaseDomain.CUSTOMER_OPEN_INQUIRY)==DomainState.UNPROVEN) blockers.add(CaseBlocker.CUSTOMER_INQUIRY_UNPROVEN);
+        var agentState=rows.get(CaseDomain.AGENT_BLOCKER_SCAN);
+        if (agentState==DomainState.UNPROVEN) blockers.add(CaseBlocker.AGENT_SCAN_UNPROVEN);
+        if (agentState==DomainState.BLOCKER_PRESENT) blockers.add(CaseBlocker.AGENT_CURRENT_BLOCKER);
+        blockers.addAll(List.of(CaseBlocker.LISTING_COMMON_SNAPSHOT_UNPROVEN,CaseBlocker.ALL_OPEN_WORK_SOURCES_UNPROVEN,
+                CaseBlocker.COMPLETE_ITEMIZED_RECEIPTS_UNPROVEN,CaseBlocker.FORMAL_SUCCESSION_UNVERIFIED));
+        return new CaseDomainDiagnostic("INCOMPLETE_INVENTORY",Map.copyOf(rows),List.copyOf(blockers));
+    }
+
+    private void verifyDomainPermit(HandoffFinalizeCaseEvidence.DepartmentProof department,CaseDomain domain,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,BusinessTrust trust) {
+        var now=clock.instant();
+        switch (domain) {
+            case LISTING_BASE_THREE -> HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,trust.authId(),trust.auth(),now);
+            case LISTING_ADDITIONAL_TWO -> HandoffFinalizeCaseEvidence.verifyListingAdditionalReadPermit(department,permit,trust.authId(),trust.auth(),now);
+            case CUSTOMER_OPEN_INQUIRY -> HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,trust.authId(),trust.auth(),now);
+            case AGENT_BLOCKER_SCAN -> throw conflict();
+        }
+    }
+
+    private void confirmDiagnosticDomain(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,CaseDomain domain,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,BusinessTrust trust,DomainGrantCheck live) {
+        var challenge=UUID.randomUUID();
+        var mark=switch (domain) {
+            case LISTING_BASE_THREE -> recheckDepartedListingRead(outgoing,ref,department,permit,challenge,trust.authId(),trust.auth());
+            case LISTING_ADDITIONAL_TWO -> recheckDepartedListingAdditionalRead(outgoing,ref,department,permit,challenge,trust.authId(),trust.auth());
+            case CUSTOMER_OPEN_INQUIRY -> recheckDepartedCustomerRead(outgoing,ref,department,permit,challenge,trust.authId(),trust.auth());
+            case AGENT_BLOCKER_SCAN -> throw conflict();
+        };
+        final HandoffFinalizeCaseEvidence.LiveCheck checked;
+        try { checked=live.confirm(domain,challenge,mark); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var now=clock.instant();
+        switch (domain) {
+            case LISTING_BASE_THREE -> HandoffFinalizeCaseEvidence.verifyLiveAuth(permit,challenge,checked,now,trust.authId(),trust.auth());
+            case LISTING_ADDITIONAL_TWO -> HandoffFinalizeCaseEvidence.verifyListingAdditionalLiveAuth(permit,challenge,checked,now,trust.authId(),trust.auth());
+            case CUSTOMER_OPEN_INQUIRY -> HandoffFinalizeCaseEvidence.verifyCustomerLiveAuth(permit,challenge,checked,now,trust.authId(),trust.auth());
+            case AGENT_BLOCKER_SCAN -> throw conflict();
+        }
+    }
+
+    enum CaseDomain { LISTING_BASE_THREE, LISTING_ADDITIONAL_TWO, CUSTOMER_OPEN_INQUIRY, AGENT_BLOCKER_SCAN }
+    enum DomainState { UNPROVEN, VERIFIED_PARTIAL, NO_BLOCKER_IN_CHECKED_SLICE, BLOCKER_PRESENT }
+    enum CaseBlocker {
+        LISTING_BASE_UNPROVEN, LISTING_ADDITIONAL_UNPROVEN, CUSTOMER_INQUIRY_UNPROVEN, AGENT_SCAN_UNPROVEN, AGENT_CURRENT_BLOCKER,
+        LISTING_COMMON_SNAPSHOT_UNPROVEN, ALL_OPEN_WORK_SOURCES_UNPROVEN, COMPLETE_ITEMIZED_RECEIPTS_UNPROVEN, FORMAL_SUCCESSION_UNVERIFIED
+    }
+    record DiagnosticListing(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingProof proof) { }
+    record DiagnosticAdditional(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingAdditionalProof proof) { }
+    record DiagnosticCustomer(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.CustomerInquiryProof proof) { }
+    record CaseDomainInputs(DiagnosticListing listing,DiagnosticAdditional additional,DiagnosticCustomer customer) { }
+    record CaseDomainDiagnostic(String status,Map<CaseDomain,DomainState> domains,List<CaseBlocker> blockers) { }
+    @FunctionalInterface interface DomainGrantCheck {
+        HandoffFinalizeCaseEvidence.LiveCheck confirm(CaseDomain domain,UUID challenge,HandoffFinalizeCaseEvidence.LiveCheck marketing);
+    }
+
     private static AuthzException unavailable() { return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
 
     record BusinessTrust(String authId,PublicKey auth,String listingId,PublicKey listing,String customerId,PublicKey customer) {

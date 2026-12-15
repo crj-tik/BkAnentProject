@@ -2888,6 +2888,87 @@ class MarketingHandoffMaterialCutTest {
     }
 
     @Test
+    void diagnosticNeverMergesIndependentCutsOrClearsAgentAndClosureBlockers() throws Exception {
+        var clock=Clock.systemUTC();
+        var now=clock.instant();
+        var history=new MarketingHandoffEvidenceLedger(jdbc,clock);
+        history.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"diagnostic-assign",now.minusSeconds(4),now.plusSeconds(90));
+        history.recordCanonical(DUTY,0,ON_DUTY,ADMIN,"diagnostic-duty",now.minusSeconds(4),now.plusSeconds(90));
+        var archive=new MarketingHandoffJointArchive(jdbc,clock);
+        MarketingHandoffJointArchive.Ref cut;
+        try (var scope=signed(ADMIN,COMPANY,MarketingHandoffStation.ASSIGN,8L)) { cut=archive.capture(OWNER).ref(); }
+        var fixture=KeyPairGenerator.getInstance("Ed25519");
+        var market=fixture.generateKeyPair();
+        var auth=fixture.generateKeyPair();
+        var listing=fixture.generateKeyPair();
+        var customer=fixture.generateKeyPair();
+        var agent=fixture.generateKeyPair();
+        var source=new MarketingHandoffRecoveryInventory(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),clock,
+                "m",market.getPublic(),market.getPrivate(),"agent",agent.getPublic());
+        var trust=new MarketingHandoffRecoveryInventory.BusinessTrust("a",auth.getPublic(),"l",listing.getPublic(),"c",customer.getPublic());
+        try (var ignored=signed(97,COMPANY,com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,8L)) {
+            var dept=source.issueDepartmentCase(OWNER,cut);
+            var bare=source.diagnoseCaseDomains(OWNER,cut,dept,null,null,null,null);
+            assertThat(bare.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            assertThat(bare.domains().values()).containsOnly(MarketingHandoffRecoveryInventory.DomainState.UNPROVEN);
+            assertThat(bare.blockers()).contains(MarketingHandoffRecoveryInventory.CaseBlocker.LISTING_BASE_UNPROVEN,
+                    MarketingHandoffRecoveryInventory.CaseBlocker.AGENT_SCAN_UNPROVEN);
+            long at=clock.instant().getEpochSecond();
+            UUID grant=UUID.randomUUID();
+            var location=new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.FrozenStore(101,501,7,14,"2026-12-15");
+            var old=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueReadPermit(dept,location,grant,1,6,at,at+5,"a",auth.getPrivate());
+            var extra=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingAdditionalReadPermit(dept,location,grant,1,6,at,at+5,"a",auth.getPrivate());
+            var buyers=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerReadPermit(dept,location,grant,1,6,at,at+5,"a",auth.getPrivate());
+            var proof=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListing(dept,
+                    new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.Store(101,501,7,14,"2026-12-15","1".repeat(64)),"l",listing.getPrivate());
+            var addition=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueListingAdditionalProof(extra,
+                    "2".repeat(64),"3".repeat(64),"l",listing.getPrivate());
+            var inquiry=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueCustomerInquiryProof(buyers,"4".repeat(64),"c",customer.getPrivate());
+            var inputs=new MarketingHandoffRecoveryInventory.CaseDomainInputs(new MarketingHandoffRecoveryInventory.DiagnosticListing(old,proof),
+                    new MarketingHandoffRecoveryInventory.DiagnosticAdditional(extra,addition),new MarketingHandoffRecoveryInventory.DiagnosticCustomer(buyers,inquiry));
+            var nonce=new java.util.HashSet<UUID>();
+            MarketingHandoffRecoveryInventory.DomainGrantCheck live=(domain,challenge,mark)->{
+                assertThat(nonce.add(challenge)).isTrue();
+                var tick=clock.instant();
+                return switch (domain) {
+                    case LISTING_BASE_THREE -> {
+                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyLiveMarketing(old,challenge,mark,tick,"m",market.getPublic());
+                        yield com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestAuthCurrent(old,challenge,tick,"a",auth.getPrivate());
+                    }
+                    case LISTING_ADDITIONAL_TWO -> {
+                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyListingAdditionalLiveMarketing(extra,challenge,mark,tick,"m",market.getPublic());
+                        yield com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestListingAdditionalAuthCurrent(extra,challenge,tick,"a",auth.getPrivate());
+                    }
+                    case CUSTOMER_OPEN_INQUIRY -> {
+                        com.bkanent.common.authz.HandoffFinalizeCaseEvidence.verifyCustomerLiveMarketing(buyers,challenge,mark,tick,"m",market.getPublic());
+                        yield com.bkanent.common.authz.HandoffFinalizeCaseEvidence.attestCustomerAuthCurrent(buyers,challenge,tick,"a",auth.getPrivate());
+                    }
+                    case AGENT_BLOCKER_SCAN -> throw new AssertionError("Agent 不得沿用业务读票");
+                };
+            };
+            var result=source.diagnoseCaseDomains(OWNER,cut,dept,inputs,trust,live,request->
+                    com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.blockerResponse(request,false,clock.instant(),"agent",agent.getPrivate()));
+            assertThat(nonce).hasSize(3);
+            assertThat(result.domains()).containsEntry(MarketingHandoffRecoveryInventory.CaseDomain.LISTING_BASE_THREE,MarketingHandoffRecoveryInventory.DomainState.VERIFIED_PARTIAL)
+                    .containsEntry(MarketingHandoffRecoveryInventory.CaseDomain.LISTING_ADDITIONAL_TWO,MarketingHandoffRecoveryInventory.DomainState.VERIFIED_PARTIAL)
+                    .containsEntry(MarketingHandoffRecoveryInventory.CaseDomain.CUSTOMER_OPEN_INQUIRY,MarketingHandoffRecoveryInventory.DomainState.VERIFIED_PARTIAL)
+                    .containsEntry(MarketingHandoffRecoveryInventory.CaseDomain.AGENT_BLOCKER_SCAN,MarketingHandoffRecoveryInventory.DomainState.NO_BLOCKER_IN_CHECKED_SLICE);
+            assertThat(result.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            assertThat(result.blockers()).containsExactly(MarketingHandoffRecoveryInventory.CaseBlocker.LISTING_COMMON_SNAPSHOT_UNPROVEN,
+                    MarketingHandoffRecoveryInventory.CaseBlocker.ALL_OPEN_WORK_SOURCES_UNPROVEN,
+                    MarketingHandoffRecoveryInventory.CaseBlocker.COMPLETE_ITEMIZED_RECEIPTS_UNPROVEN,
+                    MarketingHandoffRecoveryInventory.CaseBlocker.FORMAL_SUCCESSION_UNVERIFIED);
+            var invalid=new MarketingHandoffRecoveryInventory.CaseDomainInputs(null,
+                    new MarketingHandoffRecoveryInventory.DiagnosticAdditional(old,addition),null);
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.diagnoseCaseDomains(OWNER,cut,dept,invalid,trust,live,null));
+            var blocked=source.diagnoseCaseDomains(OWNER,cut,dept,null,null,null,request->
+                    com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.blockerResponse(request,true,clock.instant(),"agent",agent.getPrivate()));
+            assertThat(blocked.blockers()).contains(MarketingHandoffRecoveryInventory.CaseBlocker.AGENT_CURRENT_BLOCKER);
+            assertThat(count("marketing_handoff_work_receipt")).isZero();
+        }
+    }
+
+    @Test
     void supplementOnlyAcceptsOpaqueItemFromIndependentReviewerAndOriginalReceiver() throws Exception {
         var clock=Clock.systemUTC();
         var now=clock.instant();
@@ -3116,6 +3197,30 @@ class MarketingHandoffMaterialCutTest {
                     assertThat(result.coverage()).isEqualTo("PARTIAL_LISTING_PENDING_SIGNING_AND_FORMAL_APPOINTMENT");
                     assertThat(result.digest()).matches("[a-f0-9]{64}");
                     System.out.println("HANDOFF_LISTING_ADDITIONAL_MARKETING_SAME_CASE_PARTIAL_OK");
+                    var key=KeyPairGenerator.getInstance("Ed25519").generateKeyPair().getPublic();
+                    var domains=source.diagnoseCaseDomains(1,exact,proof,
+                            new MarketingHandoffRecoveryInventory.CaseDomainInputs(null,
+                                    new MarketingHandoffRecoveryInventory.DiagnosticAdditional(permit,additionalProof),null),
+                            new MarketingHandoffRecoveryInventory.BusinessTrust("scope",auth,"fixture-listing-case",listing,"unused-customer",key),
+                            (domain,challenge,mark)->{
+                                assertThat(domain).isEqualTo(MarketingHandoffRecoveryInventory.CaseDomain.LISTING_ADDITIONAL_TWO);
+                                try {
+                                    writeFinalize(bridge.resolve("read-challenge-6"),challenge.toString());
+                                    writeFinalize(bridge.resolve("read-marketing-6.json"),json.writeValueAsString(mark));
+                                    return json.readValue(readFinalize(bridge.resolve("read-auth-6.json"),4),
+                                            com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
+                                } catch (Exception failed) { throw new IllegalStateException(failed); }
+                            },null);
+                    assertThat(domains.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                    assertThat(domains.domains()).containsEntry(MarketingHandoffRecoveryInventory.CaseDomain.LISTING_ADDITIONAL_TWO,
+                            MarketingHandoffRecoveryInventory.DomainState.VERIFIED_PARTIAL);
+                    assertThat(domains.domains().values()).containsExactlyInAnyOrder(
+                            MarketingHandoffRecoveryInventory.DomainState.VERIFIED_PARTIAL,MarketingHandoffRecoveryInventory.DomainState.UNPROVEN,
+                            MarketingHandoffRecoveryInventory.DomainState.UNPROVEN,MarketingHandoffRecoveryInventory.DomainState.UNPROVEN);
+                    assertThat(domains.blockers()).contains(MarketingHandoffRecoveryInventory.CaseBlocker.LISTING_COMMON_SNAPSHOT_UNPROVEN,
+                            MarketingHandoffRecoveryInventory.CaseBlocker.COMPLETE_ITEMIZED_RECEIPTS_UNPROVEN,
+                            MarketingHandoffRecoveryInventory.CaseBlocker.FORMAL_SUCCESSION_UNVERIFIED);
+                    System.out.println("HANDOFF_REAL_PARTIAL_DIAGNOSTIC_DOES_NOT_MERGE_CUTS_OK");
                 }
                 if (selected) {
                     var picked=json.readValue(readFinalize(bridge.resolve("customer-case-proof.json"),4),
