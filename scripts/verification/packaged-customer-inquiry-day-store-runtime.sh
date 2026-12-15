@@ -57,6 +57,8 @@ ORDER BY o.command_id"
     [[ "$expected" =~ inquiry-day-after:[0-9]+:$day:103:401:50:881:1881:882:1882: ]]
     [[ "$expected" =~ inquiry-day-next:[0-9]+:$day:105:403:50:882:1882:882:1882: ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_listing_inquiry')" == 3 ]]
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_day_store_origin')" == 2 ]]
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_command_receipt')" == 3 ]]
     stop_packaged_apps
     restart_sale_mysql
     [[ "$(inquiry_snapshot)" == "$expected" ]]
@@ -67,5 +69,7 @@ ORDER BY o.command_id"
     inquiry_stage cold
     [[ "$(inquiry_snapshot)" == "$expected" ]]
     [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_listing_inquiry')" == 3 ]]
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_day_store_origin')" == 2 ]]
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_command_receipt')" == 3 ]]
     echo CUSTOMER_INQUIRY_DAY_STORE_TRUE_FOUR_SERVICES_2410_COLD_OK | tee -a "$logs/result.log"
 }

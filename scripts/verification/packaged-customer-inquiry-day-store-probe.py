@@ -73,8 +73,9 @@ else:
         elif stage == "mismatch":
             path, body, _ = args("after")
             call(path, {**body, "requestId": "inquiry-denied-other"}, b, expected=403)
-            # 旧兼容接口尚未把不同内容映射成 4xx；本轮只核同键拒绝并且冷账不多写。
-            call(path, {**body, "inquiryContent": "不同正文"}, a, expected=500)
+            call(path, {**body, "inquiryContent": "不同正文"}, a, expected=409, code="CONTEXT_CONFLICT")
+            legacy_path, legacy_body, _ = args("legacy")
+            call(legacy_path, {**legacy_body, "inquiryContent": "不同旧正文"}, a, expected=409, code="CONTEXT_CONFLICT")
         else:
             raise AssertionError(stage)
     cache.write_text(json.dumps(items), encoding="utf-8")

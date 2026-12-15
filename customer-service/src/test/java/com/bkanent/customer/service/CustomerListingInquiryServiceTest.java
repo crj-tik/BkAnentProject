@@ -1,5 +1,6 @@
 package com.bkanent.customer.service;
 
+import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
@@ -195,18 +196,21 @@ class CustomerListingInquiryServiceTest {
     @Test
     void sameRequestIdWithDifferentContentIsRejected() {
         customer();
+        byte[] oldHash=REQUEST_HASH.clone();
+        oldHash[0]=1;
         when(receipts.requestHash(eq(CUSTOMER_ID), any())).thenReturn(REQUEST_HASH);
         when(receipts.find(ACTOR_ID, CustomerInquiryCommandReceiptStore.CREATE_OPERATION, "req-1"))
                 .thenReturn(Optional.of(new CustomerInquiryCommandReceiptStore.Receipt(
                         ACTOR_ID, CustomerInquiryCommandReceiptStore.CREATE_OPERATION, "req-1",
-                        new byte[32], 5L, "COMPLETED", LocalDateTime.now())));
+                        oldHash, 5L, "COMPLETED", LocalDateTime.now())));
 
         try (var ignored = CustomerAuthzScopeFixture.open(false,
                 List.of("customer.inquiry.write.own"), Map.of("BROKER", BROKER_ID))) {
-            assertThrows(IllegalArgumentException.class,
-                    () -> service().createInquiry(CUSTOMER_ID, request()));
+            var error=assertThrows(AuthzException.class, () -> service().createInquiry(CUSTOMER_ID, request()));
+            assertEquals(AuthzErrorCode.CONTEXT_CONFLICT,error.code());
         }
-        verify(inquiries, never()).save(any());
+        verifyNoInteractions(verifyClient,inquiries);
+        verify(receipts,never()).insert(anyLong(),any(),any(),any(),any(),any());
     }
 
     @Test

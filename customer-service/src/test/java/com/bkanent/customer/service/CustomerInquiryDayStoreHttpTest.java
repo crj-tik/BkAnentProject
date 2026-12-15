@@ -109,6 +109,9 @@ class CustomerInquiryDayStoreHttpTest {
             },"customer",signing.getPrivate(),Map.of("auth",auth.getPublic()),Clock.systemUTC(),tx));
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,cmd.formatted("old"),123,claims,List.of(OP)))
                     .andExpect(status().isOk());
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,
+                    cmd.formatted("old").replace("fixture private","different body"),123,claims,List.of(OP)))
+                    .andExpect(status().isConflict());
             assertEquals(0,counter.get());
             jdbc.execute("ALTER TABLE customer_inquiry_day_store_origin ADD CONSTRAINT fixture_deny CHECK (company_id<>50)");
             assertThrows(Exception.class,()->mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,
@@ -121,6 +124,9 @@ class CustomerInquiryDayStoreHttpTest {
             var replay=mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,cmd.formatted("now"),123,claims,List.of(OP)))
                     .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
             assertEquals(json.readTree(first).path("data").path("id"),json.readTree(replay).path("data").path("id"));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,
+                    cmd.formatted("now").replace("fixture private","different new body"),123,claims,List.of(OP)))
+                    .andExpect(status().isConflict());
             assertEquals(2,counter.get());
             assertEquals(1,value(jdbc,"""
                     SELECT COUNT(*) FROM customer_inquiry_day_store_origin o

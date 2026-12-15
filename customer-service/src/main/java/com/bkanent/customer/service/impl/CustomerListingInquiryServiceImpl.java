@@ -102,7 +102,8 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
                     request.requestId());
             if (existing.isPresent()) {
                 if (!MessageDigest.isEqual(existing.get().requestHash(), requestHash)) {
-                    throw new IllegalArgumentException("幂等请求标识已绑定不同内容");
+                    // 与并发锁内同键冲突保持同一业务状态，且不重新验证或写入。
+                    throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
                 }
                 CustomerListingInquiryEntity original = inquiryDomainService.getById(existing.get().inquiryId());
                 if (original == null) {
