@@ -42,19 +42,26 @@ def png(rgb):
     return b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">2I5B",32,32,8,2,0,0,0))+chunk(
         b"IDAT",zlib.compress((b"\0"+bytes(rgb)*32)*32))+chunk(b"IEND",b"")
 
-def derive(manager, creator, source_id, source_rev, source_hash, source_pub, label):
+def create(creator, source_id, source_rev, source_hash, grant, label):
+    from urllib.parse import urlencode
+    query = urlencode({"sourceUuid":source_id,"sourceRevision":source_rev,"sourceHash":source_hash,
+                       "grantId":grant,"requestedUse":"内部教学"})
+    pixels = png((37,len(label),81))
+    image = call("PUT",base+"/derivative-drafts/requests/edition-"+label+"?"+query,creator,pixels)["image"]
+    assert image["contentHash"] == hashlib.sha256(pixels).hexdigest()
+    return image
+
+def derive(manager, creator, source_id, source_rev, source_hash, source_pub, label, upstream=None):
     use = "内部教学"
     req = {"sourceImageUuid":source_id,"requestedUse":use}
     if source_pub:
         req["sourcePublicationRef"] = source_pub
     app = call("PUT",requests+"/requests/app-"+label,creator,req)["applicationId"]
-    grant = call("PUT",requests+"/"+app+"/decision",manager,{"decision":"APPROVE"})["grant"]["grantId"]
-    from urllib.parse import urlencode
-    query = urlencode({"sourceUuid":source_id,"sourceRevision":source_rev,"sourceHash":source_hash,
-                       "grantId":grant,"requestedUse":use})
-    pixels = png((37,len(label),81))
-    image = call("PUT",base+"/derivative-drafts/requests/edition-"+label+"?"+query,creator,pixels)["image"]
-    assert image["contentHash"] == hashlib.sha256(pixels).hexdigest()
+    decision = call("PUT",requests+"/"+app+"/decision",manager,{"decision":"APPROVE"})["grant"]
+    grant = decision["grantId"]
+    if upstream is not None:
+        assert [item["grantId"] for item in decision["upstreamGrants"]] == [upstream]
+    image = create(creator, source_id, source_rev, source_hash, grant, label)
     publication = call("PUT",pubs+"/"+image["imageUuid"],creator,
         {"version":1,"contentHash":image["contentHash"],"title":"内部教学 "+label})["publishedPreviewRef"]
     return grant,image,publication
@@ -66,7 +73,7 @@ if phase == "warm":
     call("PUT",base+"/library/"+root+"/scope",A,{"scope":"COMPANY"})
     g1,b,b_pub = derive(A,B,root,1,root_hash,None,"level-b")
     _,c,c_pub = derive(B,C,b["imageUuid"],1,b["contentHash"],b_pub,"level-cc")
-    _,d,d_pub = derive(A,D,root,1,root_hash,None,"sibling-ddd")
+    g2,d,d_pub = derive(A,D,root,1,root_hash,None,"sibling-ddd")
     assert all(call("GET",inbox,a)==[] for a in (A,B,C,D,outsider))
     path = requests+"/grants/"+g1+"/revocation"
     event = call("PUT",path,A)["revocationRef"]
@@ -91,7 +98,25 @@ b_id,c_id=receive(B,b_pub),receive(C,c_pub)
 assert b_id!=c_id and all(call("GET",inbox,a)==[] for a in (A,D,outsider))
 data={"event":event,"b":b_pub,"c":c_pub,"d":d_pub,"b_id":b_id,"c_id":c_id}
 if phase=="warm":
+    # 旧成品不能成为新申请来源。重新授权必须另起新父版本及精确的两级许可。
+    call("PUT",requests+"/requests/old-parent-after-withdrawal",C,
+         {"sourceImageUuid":b["imageUuid"],"sourcePublicationRef":b_pub,"requestedUse":"内部教学"},expected=403)
+    new_g1,new_b,new_b_pub = derive(A,B,root,1,root_hash,None,"renewed-parent")
+    assert g1 != new_g1 and b["imageUuid"] != new_b["imageUuid"] and b_pub != new_b_pub
+    new_gc,new_c,new_c_pub = derive(B,C,new_b["imageUuid"],1,new_b["contentHash"],new_b_pub,"renewed-child",new_g1)
+    assert c["imageUuid"] != new_c["imageUuid"] and c_pub != new_c_pub
+    data.update({"g1":g1,"g2":g2,"gc":new_gc,"parent":new_b,"new_child":new_c_pub,"root":root,"root_hash":root_hash})
     Path(record_file).write_text(json.dumps(data))
 else:
-    assert data==saved
+    assert all(saved[key]==value for key,value in data.items())
+    data=saved
+
+assert call("PUT",requests+"/grants/"+data["g1"]+"/revocation",A)["revocationRef"] == event
+# 每一阶段以新键申请创作，避免把旧幂等回执误当现行许可。
+parent=data["parent"]
+create(C,parent["imageUuid"],1,parent["contentHash"],data["gc"],"after-replay-c-"+phase)
+create(D,data["root"],1,data["root_hash"],data["g2"],"after-replay-d-"+phase)
+assert [receive(B,b_pub),receive(C,c_pub)] == [b_id,c_id]
+assert all(call("GET",inbox,a)==[] for a in (A,D,outsider))
+print("DERIVATIVE_G1_FRESH_LINEAGE_AND_SIBLING_"+phase.upper()+"_OK",flush=True)
 print("DERIVATIVE_G1_TWO_RECIPIENT_STATION_"+phase.upper()+"_OK",flush=True)
