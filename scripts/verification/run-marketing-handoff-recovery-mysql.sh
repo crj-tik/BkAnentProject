@@ -75,6 +75,7 @@ SQL
         grep -Fx HANDOFF_CLOSURE_DIAGNOSTIC_SEPARATE_SOURCES_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_AGENT_SAVE_LINKED_TO_ONE_ARCHIVED_WORKFLOW_DRAFT_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_WORKFLOW_DRAFT_TWO_REAL_RECEIPTS_AND_REVIEW_OK "$logs/native-marketing-save-lineage.log"
+        grep -Fx HANDOFF_WORKFLOW_DRAFT_AUTHOR_COMPLETE_SCAN_WITH_LEGACY_GAP_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_AGENT_THREE_DECISIONS_LINKED_TO_EXACT_ARCHIVED_DRAFTS_OK "$logs/native-marketing-save-lineage.log"
         grep -Fx HANDOFF_AGENT_ORIGINAL_SCOPE_RECOVERY_INVENTORY_OK "$logs/native-agent-save-lineage.log"
         grep -Fx HANDOFF_AGENT_EXACT_RETURN_UNKNOWN_RESULT_OK "$logs/native-agent-save-lineage.log"

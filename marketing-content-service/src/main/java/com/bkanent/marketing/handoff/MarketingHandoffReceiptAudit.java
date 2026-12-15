@@ -145,12 +145,20 @@ final class MarketingHandoffReceiptAudit {
         sources.add(tradeDraftSource(frozen, scope, versions, review, audited.validRefs(), hide));
         var workflowRows=frozen.payload().workflowSaves().stream()
                 .map(saved->"WORKFLOW_DRAFT:"+saved.outcome().content())
-                // 待审或已办结不能当作可接草稿，仍不证明全部营销稿。
+                // 在审或已批准另属业务；仅列本原案当前可签、同版的草稿。
                 .filter(raw->review.supportedReceiptRefs().contains(raw) && versions.containsKey(raw))
                 .map(raw->new SourceItem(hide.opaque("REF",raw),hide.opaque("VERSION",raw+"\n"+versions.get(raw)),
                         audited.validRefs().contains(raw)))
                 .sorted(java.util.Comparator.comparing(SourceItem::opaqueRef)).toList();
-        sources.add(new SourceItems("MARKETING_WORKFLOW_DRAFTS",SourceCoverage.UNPROVEN,workflowRows,
+        var owner=scope.pair().subject();
+        var covered=com.bkanent.marketing.draft.MarketingSaveLineageReader.readReceivableCoverage(jdbc,
+                new com.fasterxml.jackson.databind.ObjectMapper(),owner.outgoing(),owner.company(),ref.department(),500);
+        var exact=frozen.payload().workflowSaves().stream()
+                .filter(row->review.supportedReceiptRefs().contains("WORKFLOW_DRAFT:"+row.outcome().content())).toList();
+        boolean complete=!covered.blocked() && covered.proven().size()==exact.size()
+                && new java.util.HashSet<>(covered.proven()).equals(new java.util.HashSet<>(exact));
+        sources.add(new SourceItems("MARKETING_WORKFLOW_DRAFTS",!complete?SourceCoverage.UNPROVEN
+                :workflowRows.isEmpty()?SourceCoverage.PROVEN_EMPTY:SourceCoverage.EXACT_ITEMS,workflowRows,
                 workflowRows.stream().filter(item->!item.received()).map(SourceItem::opaqueRef).toList()));
         sources.add(siteLossSource(frozen, versions, review, audited.validRefs(), hide));
         var external=externalSources(frozen,scope,versions,review,audited.validRefs(),hide);

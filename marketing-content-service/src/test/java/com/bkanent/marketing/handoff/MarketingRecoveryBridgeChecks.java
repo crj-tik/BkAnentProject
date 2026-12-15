@@ -157,6 +157,9 @@ public final class MarketingRecoveryBridgeChecks {
             var marketing=board.sources().stream().filter(row->row.source().equals("MARKETING_WORKFLOW_DRAFTS")).findFirst().orElseThrow();
             var agentRows=board.sources().stream().filter(row->row.source().equals("AGENT_RECOVERY")).findFirst().orElseThrow();
             assertThat(marketing.items()).hasSize(2);
+            assertThat(marketing.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
+            assertThat(marketing.items()).noneMatch(MarketingHandoffReceiptAudit.SourceItem::received);
+            assertThat(marketing.missingRefs()).hasSize(2);
             // 同案只有真正同版的 SAVE 并入可接原稿。无营销正本的 SAVE 和三种不同决定仍单列。
             assertThat(agentRows.items()).hasSize(4).noneMatch(MarketingHandoffReceiptAudit.SourceItem::received);
             assertThat(agentRows.missingRefs()).hasSize(4);
@@ -194,6 +197,39 @@ public final class MarketingRecoveryBridgeChecks {
                     .isEqualTo(AuthzErrorCode.PERMISSION_DENIED);
         }
         var last = exerciseSignedWorkflowReceipts(db, clock, auth, ref, closureOps, now.plusSeconds(220));
+        try (var reviewer=signed(auth,8,finalizeOps,98,0,"/internal-synthetic/recovery-board-after-receipts",new byte[0],ignored->{})) {
+            var department=service.issueDepartmentCase(41,ref);
+            var board=service.inspectReadableCaseSources(41,ref,department);
+            var marketing=board.sources().stream().filter(row->row.source().equals("MARKETING_WORKFLOW_DRAFTS")).findFirst().orElseThrow();
+            assertThat(marketing.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.EXACT_ITEMS);
+            assertThat(marketing.items()).hasSize(2);
+            assertThat(marketing.items()).allMatch(MarketingHandoffReceiptAudit.SourceItem::received);
+            assertThat(marketing.missingRefs()).isEmpty();
+            var empty=com.bkanent.marketing.draft.MarketingSaveLineageReader.readReceivableCoverage(db,json,141414,11,8,500);
+            assertThat(empty.blocked()).isFalse();
+            assertThat(empty.proven()).isEmpty();
+            // 未经受管 SAVE 的旧草稿仍属于原人的候选；不能以正向来源查询把它隐藏。
+            db.update("""
+                    INSERT INTO marketing_workflow_draft(content_id,owner_user_id,current_revision)
+                    VALUES ('isolated-legacy-workflow-head',41,1)
+                    """);
+            db.update("""
+                    INSERT INTO marketing_workflow_draft_revision(content_id,revision_no,content_hash,draft_json,listing_snapshot_json,created_at)
+                    VALUES ('isolated-legacy-workflow-head',1,?,'{}','{}',CURRENT_TIMESTAMP(6))
+                    ""","e".repeat(64));
+            try {
+                var partial=service.inspectReadableCaseSources(41,ref,department);
+                var drafts=partial.sources().stream().filter(row->row.source().equals("MARKETING_WORKFLOW_DRAFTS")).findFirst().orElseThrow();
+                assertThat(drafts.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+                assertThat(drafts.items()).isEqualTo(marketing.items());
+                assertThat(drafts.missingRefs()).isEmpty();
+                assertThat(partial.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                assertThat(json.writeValueAsString(partial)).doesNotContain("isolated-legacy-workflow-head");
+            } finally {
+                db.update("UPDATE marketing_workflow_draft SET owner_user_id=? WHERE content_id='isolated-legacy-workflow-head'",141415L);
+            }
+            System.out.println("HANDOFF_WORKFLOW_DRAFT_AUTHOR_COMPLETE_SCAN_WITH_LEGACY_GAP_OK");
+        }
         if ("1".equals(System.getenv("BK_FULL_AGENT_INFLIGHT_ENUM"))) {
             for (var phase:List.of("unknown","no-receipt","exact","receipt-drift","lease","empty")) {
                 try (var reviewer=signed(auth,8,finalizeOps,98,0,"/internal-synthetic/original-inflight-enum",new byte[0],ignored->{})) {

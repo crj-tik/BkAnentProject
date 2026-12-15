@@ -33,18 +33,8 @@ public final class MarketingSaveLineageReader {
     /** 只归档当前稿版与其受管保存回执，不含正文、源房源、账号凭证或旧组织猜补。 */
     public static java.util.List<MarketingSaveLineage.MarketingSave> readCurrentArchiveFacts(JdbcTemplate jdbc,
             ObjectMapper mapper, long owner, long company, long department, int limit) {
-        boolean installed = Boolean.TRUE.equals(jdbc.execute(
-                (org.springframework.jdbc.core.ConnectionCallback<Boolean>) connection -> {
-                    var meta = connection.getMetaData();
-                    String table = "marketing_workflow_draft_save_lineage";
-                    String pattern = meta.storesUpperCaseIdentifiers() ? table.toUpperCase(java.util.Locale.ROOT) : table;
-                    try (var tables = meta.getTables(connection.getCatalog(), connection.getSchema(), pattern, null)) {
-                        while (tables.next()) if (table.equalsIgnoreCase(tables.getString("TABLE_NAME"))) return true;
-                        return false;
-                    }
-                }));
         // 未安装该原始账源时，已归档的其他来源仍可检查，但始终不是完整交接。
-        if (!installed) return java.util.List.of();
+        if (!installed(jdbc)) return java.util.List.of();
         var rows = jdbc.query(EVIDENCE + """
                 WHERE p.owner_user_id=? AND p.company_id=? AND p.department_id=? AND d.current_revision=p.revision_no
                 ORDER BY p.content_id,p.task_id LIMIT ?
@@ -54,6 +44,77 @@ public final class MarketingSaveLineageReader {
         if (rows.size() > limit) throw new org.springframework.dao.DataRetrievalFailureException("原稿版归档超限");
         return java.util.List.copyOf(rows);
     }
+
+    private static boolean installed(JdbcTemplate jdbc) {
+        return Boolean.TRUE.equals(jdbc.execute(
+                (org.springframework.jdbc.core.ConnectionCallback<Boolean>) connection -> {
+                    var meta = connection.getMetaData();
+                    String table = "marketing_workflow_draft_save_lineage";
+                    String pattern = meta.storesUpperCaseIdentifiers() ? table.toUpperCase(java.util.Locale.ROOT) : table;
+                    try (var tables = meta.getTables(connection.getCatalog(), connection.getSchema(), pattern, null)) {
+                        while (tables.next()) if (table.equalsIgnoreCase(tables.getString("TABLE_NAME"))) return true;
+                        return false;
+                    }
+                }));
+    }
+
+    /** 扫原经办的全部稿头后，才按已冻结原组织归类现可签收草稿；未知不会形成空库证明。 */
+    public static ReceivableCoverage readReceivableCoverage(JdbcTemplate jdbc,ObjectMapper mapper,long owner,
+            long company,long department,int limit) {
+        if (limit<1 || limit>500 || !installed(jdbc)) return new ReceivableCoverage(true,java.util.List.of());
+        var rows=jdbc.query("""
+                SELECT d.content_id AS head_id,d.current_revision,d.active_review_task_id,r.content_hash AS stored_hash,
+                       a.owner_user_id AS approved_owner,p.task_id,p.request_id,p.run_id,p.continuation_id,p.result_message_id,
+                       p.content_id,p.revision_no,p.content_hash,p.owner_user_id,p.company_id,p.department_id,
+                       t.task_id AS source_task,x.task_id AS source_receipt,
+                       CASE WHEN p.company_id=? AND p.department_id=? THEN x.result_json ELSE NULL END AS saved_result
+                FROM marketing_workflow_draft d
+                LEFT JOIN marketing_workflow_draft_revision r ON r.content_id=d.content_id AND r.revision_no=d.current_revision
+                LEFT JOIN marketing_workflow_draft_approval a ON a.content_id=d.content_id AND a.revision_no=d.current_revision
+                LEFT JOIN marketing_workflow_draft_save_lineage p ON p.content_id=d.content_id AND p.revision_no=d.current_revision
+                LEFT JOIN marketing_workflow_draft_task t ON t.task_id=p.task_id AND t.owner_user_id=p.owner_user_id
+                      AND t.run_id=p.run_id AND t.action_name='marketing.draft.save'
+                LEFT JOIN marketing_workflow_draft_receipt x ON x.task_id=p.task_id AND x.request_message_id=p.continuation_id
+                WHERE d.owner_user_id=? ORDER BY d.content_id,p.task_id LIMIT ?
+                """,(rs,n)->{
+            var id=rs.getString("head_id");
+            var stored=rs.getString("stored_hash");
+            if (stored==null || !stored.matches("[a-f0-9]{64}") || rs.getLong("current_revision")<1) return new Candidate(id,true,null);
+            var approval=rs.getObject("approved_owner",Long.class);
+            // 真实审核或同人批准属于另一项业务，不能充当当前可签收的未送审稿。
+            if (approval!=null) return new Candidate(id,approval!=owner,null);
+            if (rs.getString("active_review_task_id")!=null) return new Candidate(id,false,null);
+            if (rs.getString("source_task")==null || rs.getString("source_receipt")==null || rs.getLong("owner_user_id")!=owner
+                    || !stored.equals(rs.getString("content_hash")) || rs.getLong("company_id")<1 || rs.getLong("department_id")<1) {
+                return new Candidate(id,true,null);
+            }
+            if (company!=rs.getLong("company_id") || department!=rs.getLong("department_id")) return new Candidate(id,false,null);
+            try {
+                var origin=new MarketingSaveLineage.Origin(Long.toString(owner),company,department,rs.getString("run_id"),
+                        rs.getString("request_id"),rs.getString("task_id"));
+                var saved=evidence(mapper,origin,rs);
+                return new Candidate(id,saved.outcome()==null || !saved.current(),saved);
+            } catch (IllegalArgumentException | org.springframework.dao.DataRetrievalFailureException malformed) {
+                return new Candidate(id,true,null);
+            }
+        },company,department,owner,limit+1);
+        if (rows.size()>limit) return new ReceivableCoverage(true,java.util.List.of());
+        var byHead=new java.util.LinkedHashMap<String,java.util.List<Candidate>>();
+        for (var row:rows) byHead.computeIfAbsent(row.head(),ignored->new java.util.ArrayList<>()).add(row);
+        boolean blocked=false;
+        var proven=new java.util.ArrayList<MarketingSaveLineage.MarketingSave>();
+        for (var matches:byHead.values()) {
+            if (matches.size()!=1 || matches.get(0).blocked()) {
+                blocked=true;
+                continue;
+            }
+            if (matches.get(0).saved()!=null) proven.add(matches.get(0).saved());
+        }
+        return new ReceivableCoverage(blocked,java.util.List.copyOf(proven));
+    }
+
+    public record ReceivableCoverage(boolean blocked,java.util.List<MarketingSaveLineage.MarketingSave> proven) { }
+    private record Candidate(String head,boolean blocked,MarketingSaveLineage.MarketingSave saved) { }
 
     public static boolean stillReceivable(JdbcTemplate jdbc, ObjectMapper mapper, MarketingSaveLineage.MarketingSave frozen,
             long owner, long company, long department, boolean lock) {
