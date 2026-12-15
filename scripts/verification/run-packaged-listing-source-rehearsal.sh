@@ -57,10 +57,13 @@ appointment_inbox="${BK_LISTING_APPOINTMENT_INBOX_PROBE:-0}"
 viewing_inbox_chain="${BK_VIEWING_INBOX_CHAIN_PROBE:-0}"
 [[ "$viewing_inbox_chain" == 0 || ( "$viewing_inbox_chain" == 1 && "$mode" == --source-only
     && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
-[[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
+derivative_inbox="${BK_DERIVATIVE_INBOX_PROBE:-0}"
+[[ "$derivative_inbox" == 0 || ( "$derivative_inbox" == 1 && "$mode" == --source-only
+    && "$viewing_inbox_chain" == 0 && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
+[[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
     || "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
 # 月内联验不启动营销、Broker 或第三方通道；只复用站内通知应用。
-if [[ "$viewing_inbox_chain" == 1 ]]; then appointment_inbox=1; fi
+if [[ "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ]]; then appointment_inbox=1; fi
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
 case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
 case_selection="${BK_CASE_SELECTION_PROBE:-0}"
@@ -154,7 +157,7 @@ if [[ "$mode" == --actual-sale-mq-mysql-marketing ]] || "$native_listing"; then
     mode=--actual-sale-mq
     source "$p/packaged-sale-native-mysql.sh"
 fi
-if [[ "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
+if [[ "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ]]; then
     native_auth=true; native_customer=true; native_listing=true; native_marketing=true
     source "$p/packaged-sale-native-mysql.sh"
 fi
@@ -270,6 +273,7 @@ if [[ "$dual_resubmit_day_probe" == 1 ]]; then key_types+=(listing-dual-resubmit
 if [[ "$transfer_first_day_probe" == 1 || "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-first-store); fi
 if [[ "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-correction-store); fi
 if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice); fi
+if [[ "$derivative_inbox" == 1 ]]; then key_types+=(marketing-derivative); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
 for type in "${key_types[@]}"; do
     openssl genpkey -algorithm ED25519 -out "$w/$type.pem"
@@ -318,7 +322,7 @@ marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
     start_sale_mysql
-    if [[ "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 ]]; then
+    if [[ "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 ]]; then
         BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" \
             BK_CASE_GROUP_REPLACEMENT_PROBE="$case_group_replacement" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
     fi
@@ -433,6 +437,12 @@ notice_rpc_args=()
 if [[ "$appointment_inbox" == 1 ]]; then
     source "$p/packaged-appointment-inbox-runtime.sh"
     prepare_appointment_inbox
+fi
+derivative_marketing_yaml=
+derivative_marketing_rpcs=()
+if [[ "$derivative_inbox" == 1 ]]; then
+    source "$p/packaged-derivative-inbox-runtime.sh"
+    prepare_derivative_inbox
 fi
 daily_auth_yaml=
 daily_listing_yaml=
@@ -954,7 +964,7 @@ if [[ "$registration_day_probe" == 1 ]]; then
     fi
     exit 0
 fi
-if [[ "$appointment_inbox" == 1 ]]; then
+if [[ "$appointment_inbox" == 1 && "$derivative_inbox" == 0 ]]; then
     boot_packaged_gateway
     verify_appointment_inbox
     exit 0
@@ -1002,6 +1012,7 @@ fi
 cat > "$w/marketing.yml" <<YML
 $(cat "$w/marketing-a2a.yaml")
 marketing:
+$derivative_marketing_yaml
   listing-read:
     key-id: marketing-rehearsal
     signing-secret: $(cat "$w/marketing-shared")
@@ -1032,9 +1043,14 @@ a2a:
 YML
 mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
-boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" \
+boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" "${derivative_marketing_rpcs[@]}" \
   "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}"
 if "$live_sale"; then boot_live_sale_agent_and_memory; fi
+if [[ "$derivative_inbox" == 1 ]]; then
+    boot_packaged_gateway
+    verify_derivative_inbox
+    exit 0
+fi
 if [[ -z "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then boot_packaged_gateway; fi
 
 case_args=()
