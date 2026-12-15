@@ -463,15 +463,18 @@ class SupervisedDraftRecoveryHandoffEvidenceTest {
                     new java.util.UUID(11, outgoing), 1, 1, 2, HASH);
             var request = new MarketingRecoveryInventoryProof.Request(scope, java.util.UUID.randomUUID(),
                     CLOCK.instant().getEpochSecond(), CLOCK.instant().getEpochSecond() + 4);
-            var proof = MarketingRecoveryInventoryProof.request(request, "marker", keys.getPrivate());
+            var proof = MarketingRecoveryInventoryProof.blockerRequest(request, "marker", keys.getPrivate());
             var source = new MarketingRecoveryInventorySource(jdbc, json, CLOCK, "marker", keys.getPublic(),
                     "agent", agent.getPrivate());
-            assertThat(source.hasUnverifiedWorkflow(proof)).isFalse();
+            assertThat(MarketingRecoveryInventoryProof.verifyBlockerResponse(proof, source.observeBlocker(proof),
+                    "agent", agent.getPublic(), CLOCK.instant())).isFalse();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> source.observeBlocker(
+                    MarketingRecoveryInventoryProof.request(request, "marker", keys.getPrivate()))).isInstanceOf(AuthzException.class);
             var otherVersion = new MarketingRecoveryInventoryProof.Scope(11, 8, outgoing, outgoing + 1, outgoing + 2,
                     scope.assignment(), 1, 1, 3, HASH);
             var forged = new MarketingRecoveryInventoryProof.RequestProof(new MarketingRecoveryInventoryProof.Request(
                     otherVersion, request.nonce(), request.issuedAt(), request.expiresAt()), proof.keyId(), proof.signature());
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> source.hasUnverifiedWorkflow(forged)).isInstanceOf(AuthzException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> source.observeBlocker(forged)).isInstanceOf(AuthzException.class);
             assertThat(json.writeValueAsString(approved)).doesNotContain("private-session", "private-draft");
             assertThat(store.readHandoffApproval(OWNER, 11, 9, run, key, approval, now)).isEmpty();
             assertThat(store.readHandoffApproval(OWNER, 11, 8, run, key, "old", now)).isEmpty();

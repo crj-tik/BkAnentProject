@@ -2769,6 +2769,27 @@ class MarketingHandoffMaterialCutTest {
         }
         try (var ignored = signed(97, COMPANY, finalize, 8L)) {
             assertThat(closure.inspectBeforeFinalize(OWNER, captured.ref())).isEqualTo(INCOMPLETE_INVENTORY);
+            var sender = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var provider = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var bridge = new MarketingHandoffRecoveryInventory(jdbc, new com.fasterxml.jackson.databind.ObjectMapper(),
+                    actualClock, "marketing-finalize", sender.getPublic(), sender.getPrivate(), "agent-finalize", provider.getPublic());
+            var reply = new java.util.concurrent.atomic.AtomicReference<com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.BlockerProof>();
+            assertThat(bridge.inspectFinalize(OWNER, captured.ref(), request -> {
+                var verified = com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.verifyBlockerRequest(
+                        request, "marketing-finalize", sender.getPublic(), actualClock.instant());
+                assertThat(verified.scope().cutVersion()).isEqualTo(captured.ref().version());
+                assertThat(verified.scope().cutDigest()).isEqualTo(captured.digest());
+                assertThat(verified.scope().receiver()).isEqualTo(RECEIVER);
+                var proof = com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.blockerResponse(
+                        request, false, actualClock.instant(), "agent-finalize", provider.getPrivate());
+                reply.set(proof);
+                return proof;
+            })).isEqualTo(INCOMPLETE_INVENTORY);
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> bridge.inspectFinalize(OWNER, captured.ref(), request -> reply.get()));
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> bridge.inspectFinalize(OWNER, captured.ref(),
+                    request -> com.bkanent.common.a2a.workflow.MarketingRecoveryInventoryProof.blockerResponse(
+                            request, true, actualClock.instant(), "agent-finalize", provider.getPrivate())));
+            assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE, () -> bridge.inspectFinalize(OWNER, captured.ref(), request -> null));
             assertFailure(AuthzErrorCode.PERMISSION_DENIED, () -> archive.reviewEvidence(OWNER, captured.ref()));
         }
 

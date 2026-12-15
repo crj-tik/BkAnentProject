@@ -45,15 +45,17 @@ final class MarketingRecoveryInventorySource {
         reads.setReadOnly(true);
     }
 
-    // 只给阻断位。false 表示这一轮本域在审/恢复范围未见阻断，不是全量交接证书。
-    boolean hasUnverifiedWorkflow(RequestProof proof) {
-        var scope = MarketingRecoveryInventoryProof.verifyRequest(proof, marketingKeyId, marketingKey, clock.instant()).scope();
+    // 独立签名域不接受旧盘点请求；返回的否定仅表示本域窄范围未观察到阻断。
+    MarketingRecoveryInventoryProof.BlockerProof observeBlocker(RequestProof proof) {
+        var scope = MarketingRecoveryInventoryProof.verifyBlockerRequest(proof, marketingKeyId, marketingKey, clock.instant()).scope();
         try {
-            boolean blocked = Objects.requireNonNull(reads.execute(tx -> store.hasUnverifiedHandoffWorkflow(
-                    Long.toString(scope.outgoing()), scope.company(), scope.department(), clock.millis(),
-                    MarketingRecoveryInventoryProof.LIMIT)));
-            MarketingRecoveryInventoryProof.verifyRequest(proof, marketingKeyId, marketingKey, clock.instant());
-            return blocked;
+            return Objects.requireNonNull(reads.execute(tx -> {
+                var at = clock.instant();
+                boolean blocked = store.hasUnverifiedHandoffWorkflow(Long.toString(scope.outgoing()),
+                        scope.company(), scope.department(), at.toEpochMilli(), MarketingRecoveryInventoryProof.LIMIT);
+                MarketingRecoveryInventoryProof.verifyBlockerRequest(proof, marketingKeyId, marketingKey, clock.instant());
+                return MarketingRecoveryInventoryProof.blockerResponse(proof, blocked, at, sourceKeyId, sourceKey);
+            }));
         } catch (DataAccessException | TransactionException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }

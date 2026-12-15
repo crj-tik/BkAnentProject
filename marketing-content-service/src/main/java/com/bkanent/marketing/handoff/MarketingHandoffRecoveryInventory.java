@@ -65,6 +65,55 @@ final class MarketingHandoffRecoveryInventory {
         reads.setReadOnly(true);
     }
 
+    MarketingHandoffIntegrity.Review inspectFinalize(long outgoing, Ref ref, BlockerSource agent) {
+        var prior = finalizeScope(outgoing, ref);
+        var ingress = AuthzRequestScope.requireCurrent();
+        long now = clock.instant().getEpochSecond();
+        long expires = Math.min(Math.min(now + 5, prior.until()),
+                AuthzDeadlines.effectiveDeadline(ingress.context(), ingress.snapshot(), ingress.freshness()));
+        if (expires <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var request = MarketingRecoveryInventoryProof.blockerRequest(new MarketingRecoveryInventoryProof.Request(
+                prior.scope(), UUID.randomUUID(), now, expires), marketingKeyId, issuer);
+        final MarketingRecoveryInventoryProof.BlockerProof reply;
+        try {
+            reply = agent.check(request);
+        } catch (AuthzException denied) {
+            throw denied;
+        } catch (RuntimeException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        if (reply == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        if (!prior.equals(finalizeScope(outgoing, ref))) throw conflict();
+        if (MarketingRecoveryInventoryProof.verifyBlockerResponse(request, reply, sourceKeyId, sourceKey, clock.instant())) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        var result = new MarketingHandoffReceiptAudit(jdbc, clock).inspectBeforeFinalize(outgoing, ref);
+        // Agent 无阻断不能让部分归档变全量；本地核验后再次确认同一案卷和证据未过期。
+        if (!prior.equals(finalizeScope(outgoing, ref))) throw conflict();
+        MarketingRecoveryInventoryProof.verifyBlockerResponse(request, reply, sourceKeyId, sourceKey, clock.instant());
+        return result;
+    }
+
+    private Scoped finalizeScope(long outgoing, Ref ref) {
+        if (!"marketing-content-service".equals(AuthzRequestScope.requireCurrent().context().audience())
+                || ref == null || ref.department() != MarketingHandoffScope.department()) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+        return Objects.requireNonNull(reads.execute(tx -> {
+            var current = gate.authorizeFinalize(outgoing);
+            var cut = archive.currentFinalizeCut(outgoing, ref, current);
+            var pair = current.pair();
+            var who = pair.subject();
+            return new Scoped(new Scope(who.company(), ref.department(), who.outgoing(), who.receiver(),
+                    AuthzRequestScope.actorId(), ref.assignment(), pair.assignment().version(), pair.duty().version(),
+                    ref.version(), cut.digest()), gate.recheck(current).getEpochSecond());
+        }));
+    }
+
+    interface BlockerSource {
+        MarketingRecoveryInventoryProof.BlockerProof check(RequestProof request);
+    }
+
     RequestProof begin(long outgoing, Ref ref) {
         var scoped = currentScope(outgoing, ref);
         var ingress = AuthzRequestScope.requireCurrent();

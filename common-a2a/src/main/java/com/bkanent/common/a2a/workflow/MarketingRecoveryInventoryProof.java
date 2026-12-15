@@ -33,6 +33,47 @@ public final class MarketingRecoveryInventoryProof {
         return proof.request();
     }
 
+    private static final String BLOCK_REQUEST = "bkanent:marketing-to-agent:handoff-review-blocker:v1";
+    private static final String BLOCK_RESPONSE = "bkanent:agent-to-marketing:handoff-review-blocker:v1";
+
+    public static RequestProof blockerRequest(Request request, String keyId, PrivateKey key) {
+        return new RequestProof(request, keyId, sign(BLOCK_REQUEST, requestBytes(request, keyId), key));
+    }
+
+    public static Request verifyBlockerRequest(RequestProof proof, String keyId, PublicKey key, Instant now) {
+        check(proof != null && Objects.equals(keyId, proof.keyId()));
+        verify(BLOCK_REQUEST, requestBytes(proof.request(), proof.keyId()), proof.signature(), key);
+        live(proof.request(), now);
+        return proof.request();
+    }
+
+    public static BlockerProof blockerResponse(RequestProof original, boolean blocked, Instant observed,
+            String keyId, PrivateKey key) {
+        live(original.request(), observed);
+        String digest = requestHash(original);
+        long seen = observed.getEpochSecond();
+        return new BlockerProof(digest, blocked, seen, keyId,
+                sign(BLOCK_RESPONSE, blockerBytes(digest, blocked, seen, keyId), key));
+    }
+
+    public static boolean verifyBlockerResponse(RequestProof original, BlockerProof reply, String keyId,
+            PublicKey key, Instant now) {
+        check(reply != null && Objects.equals(keyId, reply.keyId()));
+        live(original.request(), now);
+        verify(BLOCK_RESPONSE, blockerBytes(reply.requestHash(), reply.blocked(), reply.observedAt(), keyId), reply.signature(), key);
+        check(requestHash(original).equals(reply.requestHash()) && reply.observedAt() >= original.request().issuedAt()
+                && reply.observedAt() <= now.getEpochSecond() && reply.observedAt() < original.request().expiresAt());
+        return reply.blocked();
+    }
+
+    private static byte[] blockerBytes(String hash, boolean blocked, long at, String key) {
+        check(hash != null && hash.matches("[a-f0-9]{64}") && at > 0 && key != null && key.matches("[A-Za-z0-9._:-]{1,96}"));
+        return ascii(String.join("\n", key, hash, Boolean.toString(blocked), Long.toString(at)));
+    }
+
+    // 只签一个阻断位，不回原待办、会话或未知事项的数量。
+    public record BlockerProof(String requestHash, boolean blocked, long observedAt, String keyId, String signature) { }
+
     public static ResponseProof response(RequestProof original, List<MarketingSaveLineage.AgentCommand> candidates,
                                          int notClassifiable, Instant observed, String keyId, PrivateKey key) {
         return response(original, candidates, List.of(), notClassifiable, observed, keyId, key);
