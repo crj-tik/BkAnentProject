@@ -421,10 +421,10 @@ final class MarketingHandoffRecoveryInventory {
                 current.opaqueRef(),current.versionDigest());
         var version=listingPendingSupplementVersion(department.scope(),item);
         // 原生来源重新核证后，两次独立活性与账本快照均须匹配本案同指定人、现值守和确切类型。
-        confirmListingPendingReview(outgoing,ref,department,permit,authId,auth,live);
-        var first=readListingPendingReceipt(department.scope(),version,item);
-        confirmListingPendingReview(outgoing,ref,department,permit,authId,auth,live);
-        var second=readListingPendingReceipt(department.scope(),version,item);
+        confirmListingItemReview(outgoing,ref,department,permit,authId,auth,live);
+        var first=readListingTypedReceipt(department.scope(),version,item);
+        confirmListingItemReview(outgoing,ref,department,permit,authId,auth,live);
+        var second=readListingTypedReceipt(department.scope(),version,item);
         if (!first.equals(second)) throw conflict();
         requireDepartmentCaseCurrent(outgoing,ref,department);
         HandoffFinalizeCaseEvidence.verifyListingPendingSigningItemProof(department,permit,fresh,proof,
@@ -432,7 +432,40 @@ final class MarketingHandoffRecoveryInventory {
         return new SupplementalReceiptReview("PARTIAL",version,item,second.isEmpty()?"NOT_RECEIVED":"RECEIVED");
     }
 
-    private void confirmListingPendingReview(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
+    SupplementalReceiptReview reviewListingDraftSupplementReceipt(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,ListingDraftBoardInput input) {
+        if (input==null || input.source()==null || input.live()==null || auth==null || input.sourceKey()==null
+                || auth.equals(input.sourceKey()) || auth.equals(marketingKey) || marketingKey.equals(input.sourceKey())) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var permit=input.permit();
+        var five=input.five();
+        var prior=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(department,permit,five,input.selected(),input.original(),
+                authId,auth,marketingKeyId,marketingKey,input.sourceKeyId(),input.sourceKey(),clock.instant());
+        var item=prior.items().stream().filter(row->row.opaqueRef().equals(input.opaqueRef())).findFirst()
+                .orElseThrow(MarketingHandoffRecoveryInventory::conflict);
+        var fresh=com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,five.sameSnapshotDigest(),marketingKeyId,issuer);
+        final com.bkanent.common.authz.ListingDraftItemsEvidence.Proof recent;
+        try { recent=input.source().read(fresh); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var current=com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(department,permit,five,fresh,recent,
+                authId,auth,marketingKeyId,marketingKey,input.sourceKeyId(),input.sourceKey(),clock.instant());
+        // 新源若已提交、换版本或无法证明原归属，旧收讫不能让此项冒充仍可接。
+        if (!current.items().contains(item)) throw conflict();
+        var typed=new SupplementalItem(com.bkanent.common.authz.ListingDraftItemsEvidence.KIND,item.opaqueRef(),item.versionDigest());
+        var version=listingDraftSupplementVersion(department.scope(),typed);
+        confirmListingItemReview(outgoing,ref,department,permit,authId,auth,input.live());
+        var first=readListingTypedReceipt(department.scope(),version,typed);
+        confirmListingItemReview(outgoing,ref,department,permit,authId,auth,input.live());
+        var second=readListingTypedReceipt(department.scope(),version,typed);
+        if (!first.equals(second)) throw conflict();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        com.bkanent.common.authz.ListingDraftItemsEvidence.verifyProof(department,permit,five,fresh,recent,
+                authId,auth,marketingKeyId,marketingKey,input.sourceKeyId(),input.sourceKey(),clock.instant());
+        return new SupplementalReceiptReview("PARTIAL",version,typed,second.isEmpty()?"NOT_RECEIVED":"RECEIVED");
+    }
+
+    private void confirmListingItemReview(long outgoing,Ref ref,HandoffFinalizeCaseEvidence.DepartmentProof department,
             HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,PublicKey auth,SupplementalGrantCheck live) {
         var challenge=UUID.randomUUID();
         var mark=recheckDepartedListingFiveRead(outgoing,ref,department,permit,challenge,authId,auth);
@@ -444,7 +477,7 @@ final class MarketingHandoffRecoveryInventory {
         requireDepartmentCaseCurrent(outgoing,ref,department);
     }
 
-    private List<UUID> readListingPendingReceipt(HandoffFinalizeCaseEvidence.Case scope,String version,SupplementalItem item) {
+    private List<UUID> readListingTypedReceipt(HandoffFinalizeCaseEvidence.Case scope,String version,SupplementalItem item) {
         try {
             var refs=Objects.requireNonNull(reads.execute(tx->jdbc.query("""
                     SELECT receipt_ref FROM marketing_handoff_listing_supplement_receipt
@@ -567,6 +600,17 @@ final class MarketingHandoffRecoveryInventory {
     MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedCaseSourceBoard(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
             ListingBoardInput listing,CustomerBoardInput customer,AgentBoardSource agent) {
+        return inspectUnifiedCaseSourceBoard(outgoing,ref,department,authId,auth,listing,customer,agent,null);
+    }
+
+    MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedCaseSourceBoard(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,ListingBoardInput listing,
+            CustomerBoardInput customer,AgentBoardSource agent,ListingDraftBoardInput draft) {
+        if (draft!=null && ((listing!=null && !Objects.equals(draft.sourceKey(),listing.sourceKey()))
+                || (customer!=null && Objects.equals(draft.sourceKey(),customer.sourceKey()))
+                || (agent!=null && Objects.equals(draft.sourceKey(),sourceKey)))) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
         if ((listing!=null && customer!=null && Objects.equals(listing.sourceKey(),customer.sourceKey()))
                 || (agent!=null && (sourceKey.equals(marketingKey) || sourceKey.equals(auth)
                     || listing!=null && sourceKey.equals(listing.sourceKey()) || customer!=null && sourceKey.equals(customer.sourceKey())))) {
@@ -580,6 +624,7 @@ final class MarketingHandoffRecoveryInventory {
         var customerItem=customer==null?null:reviewCustomerSupplementReceipt(outgoing,ref,department,
                 customer.permit(),customer.selected(),customer.original(),authId,auth,customer.sourceKeyId(),
                 customer.sourceKey(),customer.live(),customer.source());
+        var draftItem=draft==null?null:reviewListingDraftSupplementReceipt(outgoing,ref,department,authId,auth,draft);
         var verifiedAgent=agent==null?null:observeAgentCaseSource(outgoing,ref,department,agent,initial);
         var current=inspectReadableCaseSources(outgoing,ref,department);
         if (!initial.equals(current)) throw conflict();
@@ -592,6 +637,10 @@ final class MarketingHandoffRecoveryInventory {
         if (customerItem!=null) {
             HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,customer.permit(),authId,auth,now);
             sources.add(supplementBoardRow(customerItem,"CUSTOMER_OPEN_INQUIRY"));
+        }
+        if (draftItem!=null) {
+            HandoffFinalizeCaseEvidence.verifyListingFiveReadPermit(department,draft.permit(),authId,auth,now);
+            sources.add(supplementBoardRow(draftItem,com.bkanent.common.authz.ListingDraftItemsEvidence.KIND));
         }
         if (verifiedAgent!=null) {
             MarketingRecoveryInventoryProof.verifyResponse(verifiedAgent.request(),verifiedAgent.response(),sourceKeyId,sourceKey,now);
@@ -616,6 +665,10 @@ final class MarketingHandoffRecoveryInventory {
             HandoffFinalizeCaseEvidence.ListingPendingSigningItemRequest selected,
             HandoffFinalizeCaseEvidence.ListingPendingSigningItemProof original,String sourceKeyId,PublicKey sourceKey,
             ListingPendingItemReader source,SupplementalGrantCheck live) { }
+    record ListingDraftBoardInput(HandoffFinalizeCaseEvidence.ReadPermit permit,HandoffFinalizeCaseEvidence.ListingFiveProof five,
+            com.bkanent.common.authz.ListingDraftItemsEvidence.Request selected,
+            com.bkanent.common.authz.ListingDraftItemsEvidence.Proof original,String opaqueRef,String sourceKeyId,PublicKey sourceKey,
+            DraftItemsReader source,SupplementalGrantCheck live) { }
     record CustomerBoardInput(HandoffFinalizeCaseEvidence.ReadPermit permit,
             HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest selected,HandoffFinalizeCaseEvidence.CustomerInquiryItemProof original,
             String sourceKeyId,PublicKey sourceKey,SupplementalItemReader source,SupplementalGrantCheck live) { }

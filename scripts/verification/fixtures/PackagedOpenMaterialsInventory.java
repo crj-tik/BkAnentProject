@@ -158,6 +158,8 @@ public final class PackagedOpenMaterialsInventory {
                     department.scope().nonce(),expected)),"五类须各含精确事项，不能把过去或取消预约算进来");
             writeCase(path.resolve("listing-case-proof.json"),json.writeValueAsString(five));
             if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))) {
+                boolean review="1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_REVIEW"));
+                if (!review) {
                 var wrong=json.readValue(waitCase(path.resolve("draft-items-wrong.json"),4).toFile(),
                         com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
                 try {
@@ -165,11 +167,12 @@ public final class PackagedOpenMaterialsInventory {
                             "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
                     throw new AssertionError("不能凭错五类截点取得未提交草稿");
                 } catch (AuthzException denied) { require(denied.code()==AuthzErrorCode.CONTEXT_CONFLICT,"应按不一致原生截点拒"); }
+                }
                 var drafts=json.readValue(waitCase(path.resolve("draft-items-request.json"),4).toFile(),
                         com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
                 var item=source.proveDepartedSigningDraftItems(department,"fixture-marketing-case",authority,permit,drafts,
                         "scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
-                require(item.items().size()==1 && count.get()==5,
+                require(item.items().size()==1 && count.get()==(review?4:5),
                         "从同截点只导当前未提交，已提交和原退回草稿不能包含");
                 require(item.items().get(0).opaqueRef().equals(com.bkanent.common.authz.ListingDraftItemsEvidence.opaque(
                         department,"draft-open","fixture-listing-case",listing.getPrivate())), "必须是实库存续的那份草稿");
@@ -178,7 +181,7 @@ public final class PackagedOpenMaterialsInventory {
                 writeCase(path.resolve("draft-items-proof.json"),wire);
                 System.out.println("HANDOFF_LISTING_UNSUBMITTED_2330_EXACT_ITEM_FIVE_CUT_NO_ACTION_OK");
                 if ("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_RECEIPT"))) {
-                    for (int i=1;i<=2;i++) {
+                    for (int i=1;i<=(review?1:2);i++) {
                         var fresh=json.readValue(waitCase(path.resolve("draft-receipt-request-"+i+".json"),4).toFile(),
                                 com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
                         require(!fresh.nonce().equals(drafts.nonce()),"签收必须重拿新的冻结店原生来源");
@@ -188,6 +191,15 @@ public final class PackagedOpenMaterialsInventory {
                         writeCase(path.resolve("draft-receipt-proof-"+i+".json"),json.writeValueAsString(during));
                         count.incrementAndGet();  // 第三个挑战由接手收讫与独立审核直接请求。
                     }
+                    if (review) {
+                        var selectedReview=json.readValue(waitCase(path.resolve("draft-review-request.json"),4).toFile(),
+                                com.bkanent.common.authz.ListingDraftItemsEvidence.Request.class);
+                        var currentReview=source.proveDepartedSigningDraftItems(department,"fixture-marketing-case",authority,
+                                permit,selectedReview,"scope",auth,"fixture-listing-case",listing.getPrivate(),gate,clock);
+                        require(currentReview.items().equals(item.items()) && count.get()==9,"独立复核用新快照和两个真活挑战");
+                        writeCase(path.resolve("draft-review-proof.json"),json.writeValueAsString(currentReview));
+                    }
+
                 }
             }
             if (selected) {

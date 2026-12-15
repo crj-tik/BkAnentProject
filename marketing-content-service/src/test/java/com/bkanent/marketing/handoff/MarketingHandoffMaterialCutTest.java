@@ -3295,6 +3295,49 @@ class MarketingHandoffMaterialCutTest {
                         if (count.get()>allowed) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
                         return live.confirm(challenge,mark);
                     }));
+            var unsubmitted=new com.bkanent.common.authz.ListingDraftItemsEvidence.Item("d".repeat(64),"e".repeat(64));
+            var drafts=com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,five.sameSnapshotDigest(),"m",market.getPrivate());
+            var summary=com.bkanent.common.authz.ListingDraftItemsEvidence.proof(drafts,List.of(unsubmitted),"l",listing.getPrivate());
+            MarketingHandoffRecoveryInventory.DraftItemsReader draftsCurrent=fresh->{
+                assertThat(fresh.nonce()).isNotEqualTo(drafts.nonce());
+                return com.bkanent.common.authz.ListingDraftItemsEvidence.proof(fresh,List.of(unsubmitted),"l",listing.getPrivate());
+            };
+            var draftInput=new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,drafts,summary,
+                    unsubmitted.opaqueRef(),"l",listing.getPublic(),draftsCurrent,live);
+            var pendingInput=new MarketingHandoffRecoveryInventory.ListingBoardInput(permit,five,selected,proof,"l",listing.getPublic(),current,live);
+            var missingDraft=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput);
+            String kind=com.bkanent.common.authz.ListingDraftItemsEvidence.KIND;
+            assertThat(materialSource(missingDraft,kind).missingRefs()).containsExactly(unsubmitted.opaqueRef());
+            assertThat(materialSource(missingDraft,"LISTING_PENDING_SIGNING").missingRefs()).isEmpty();
+            var target=new MarketingHandoffRecoveryInventory.SupplementalItem(kind,unsubmitted.opaqueRef(),unsubmitted.versionDigest());
+            var version=MarketingHandoffRecoveryInventory.listingDraftSupplementVersion(dept.scope(),target);
+            jdbc.update("""
+                    INSERT INTO marketing_handoff_listing_supplement_receipt
+                        (company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                         duty_version,archive_version,cut_digest,supplement_version,item_ref,item_version,request_key,command_digest,
+                         receipt_ref,received_at,item_kind)
+                    SELECT company_id,department_id,outgoing_id,receiver_id,reviewer_id,assignment_ref,assignment_version,
+                           duty_version,archive_version,cut_digest,?,?,?,'read-only-draft-fixture',command_digest,?,received_at,?
+                    FROM marketing_handoff_listing_supplement_receipt WHERE item_kind='LISTING_PENDING_SIGNING'
+                    """,version,unsubmitted.opaqueRef(),"a".repeat(64),UUID.randomUUID().toString(),kind);
+            assertThat(inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),draftInput).receiptState())
+                    .isEqualTo("NOT_RECEIVED");
+            jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET item_version=?,receiver_id=? WHERE item_kind=?",
+                    unsubmitted.versionDigest(),RECEIVER+1,kind);
+            assertThat(inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),draftInput).receiptState())
+                    .isEqualTo("NOT_RECEIVED");
+            jdbc.update("UPDATE marketing_handoff_listing_supplement_receipt SET receiver_id=? WHERE item_kind=?",RECEIVER,kind);
+            var reviewedDraft=inventory.inspectUnifiedCaseSourceBoard(OWNER,ref,dept,"a",auth.getPublic(),pendingInput,null,null,draftInput);
+            assertThat(materialSource(reviewedDraft,kind).missingRefs()).isEmpty();
+            assertThat(materialSource(reviewedDraft,"LISTING_PENDING_SIGNING")).isEqualTo(materialSource(missingDraft,"LISTING_PENDING_SIGNING"));
+            assertThat(reviewedDraft.status()).isEqualTo("INCOMPLETE_INVENTORY");
+            assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
+                    new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,drafts,summary,unsubmitted.opaqueRef(),"l",
+                            listing.getPublic(),fresh->com.bkanent.common.authz.ListingDraftItemsEvidence.proof(fresh,List.of(),"l",listing.getPrivate()),live)));
+            assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->inventory.reviewListingDraftSupplementReceipt(OWNER,ref,dept,"a",auth.getPublic(),
+                    new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,five,drafts,summary,unsubmitted.opaqueRef(),"l",
+                            listing.getPublic(),draftsCurrent,(q,m)->{throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);})));
+            jdbc.update("DELETE FROM marketing_handoff_listing_supplement_receipt WHERE item_kind=?",kind);
         }
         var otherKey=new MarketingHandoffSupplementalReceipt.Intent(intent.supplementVersion(),intent.itemRef(),intent.itemVersion(),"listing-other-key");
         assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->acceptListingSupplement(receipts,otherKey,RECEIVER,ACCEPT_WORK_RECEIPT,reviewer));
@@ -3718,9 +3761,11 @@ class MarketingHandoffMaterialCutTest {
                                 "fixture-marketing-case",authority.getPrivate());
                         var request=com.bkanent.common.authz.ListingDraftItemsEvidence.request(permit,sealed.sameSnapshotDigest(),
                                 "fixture-marketing-case",authority.getPrivate());
-                        writeFinalize(bridge.resolve("draft-items-wrong.json"),json.writeValueAsString(wrong));
+                        boolean draftReview="1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_REVIEW"));
+                        int readBase=draftReview?4:5;
+                        if (!draftReview) writeFinalize(bridge.resolve("draft-items-wrong.json"),json.writeValueAsString(wrong));
                         writeFinalize(bridge.resolve("draft-items-request.json"),json.writeValueAsString(request));
-                        for (int sequence=3;sequence<=5;sequence++) {
+                        for (int sequence=3;sequence<=readBase;sequence++) {
                             var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+sequence),4));
                             var live=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
                             writeFinalize(bridge.resolve("read-marketing-"+sequence+".json"),json.writeValueAsString(live));
@@ -3751,7 +3796,7 @@ class MarketingHandoffMaterialCutTest {
                                             "scope",auth,"fixture-listing-case",listing,fresh->{
                                                 try {
                                                     writeFinalize(bridge.resolve("draft-receipt-request-"+n+".json"),json.writeValueAsString(fresh));
-                                                    for (int seq=3+3*n;seq<=4+3*n;seq++) {
+                                                    for (int seq=readBase-2+3*n;seq<=readBase-1+3*n;seq++) {
                                                         var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+seq),4));
                                                         var mark=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
                                                         writeFinalize(bridge.resolve("read-marketing-"+seq+".json"),json.writeValueAsString(mark));
@@ -3761,7 +3806,7 @@ class MarketingHandoffMaterialCutTest {
                                                 } catch (Exception failed) { throw new IllegalStateException(failed); }
                                             },(challenge,mark)->{
                                                 try {
-                                                    int seq=5+3*n;
+                                                    int seq=readBase+3*n;
                                                     writeFinalize(bridge.resolve("read-challenge-"+seq),challenge.toString());
                                                     writeFinalize(bridge.resolve("read-marketing-"+seq+".json"),json.writeValueAsString(mark));
                                                     return json.readValue(readFinalize(bridge.resolve("read-auth-"+seq+".json"),4),
@@ -3771,8 +3816,42 @@ class MarketingHandoffMaterialCutTest {
                                 }
                             };
                             var first=acceptTrueDraftSupplement(ack,command,readDraft);
-                            assertThat(acceptTrueDraftSupplement(ack,command,readDraft)).isEqualTo(first);
-                            assertThat(counter).hasValue(2);
+                            if (!draftReview) {
+                                assertThat(acceptTrueDraftSupplement(ack,command,readDraft)).isEqualTo(first);
+                                assertThat(counter).hasValue(2);
+                            } else {
+                                var number=new java.util.concurrent.atomic.AtomicInteger(readBase+5);
+                                var reviewed=source.inspectUnifiedCaseSourceBoard(1,exact,proof,"scope",auth,null,null,null,
+                                        new MarketingHandoffRecoveryInventory.ListingDraftBoardInput(permit,sealed,request,rows,row.opaqueRef(),
+                                                "fixture-listing-case",listing,fresh->{
+                                                    try {
+                                                        writeFinalize(bridge.resolve("draft-review-request.json"),json.writeValueAsString(fresh));
+                                                        for (int seq=readBase+4;seq<=readBase+5;seq++) {
+                                                            var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+seq),4));
+                                                            var mark=source.recheckDepartedListingFiveRead(1,exact,proof,permit,challenge,"scope",auth);
+                                                            writeFinalize(bridge.resolve("read-marketing-"+seq+".json"),json.writeValueAsString(mark));
+                                                        }
+                                                        return json.readValue(readFinalize(bridge.resolve("draft-review-proof.json"),4),
+                                                                com.bkanent.common.authz.ListingDraftItemsEvidence.Proof.class);
+                                                    } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                                },(challenge,mark)->{
+                                                    try {
+                                                        int seq=number.incrementAndGet();
+                                                        writeFinalize(bridge.resolve("read-challenge-"+seq),challenge.toString());
+                                                        writeFinalize(bridge.resolve("read-marketing-"+seq+".json"),json.writeValueAsString(mark));
+                                                        return json.readValue(readFinalize(bridge.resolve("read-auth-"+seq+".json"),4),
+                                                                com.bkanent.common.authz.HandoffFinalizeCaseEvidence.LiveCheck.class);
+                                                    } catch (Exception failed) { throw new IllegalStateException(failed); }
+                                                }));
+                                var draftRow=materialSource(reviewed,com.bkanent.common.authz.ListingDraftItemsEvidence.KIND);
+                                assertThat(draftRow.items()).containsExactly(new MarketingHandoffReceiptAudit.SourceItem(
+                                        row.opaqueRef(),row.versionDigest(),true));
+                                assertThat(draftRow.missingRefs()).isEmpty();
+                                assertThat(draftRow.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+                                assertThat(reviewed.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                                assertThat(counter).hasValue(1);
+                                System.out.println("HANDOFF_LISTING_DRAFT_FRESH_REVIEW_SINGLE_2450_BOARD_PARTIAL_OK");
+                            }
                             var badType=assertThrows(org.springframework.dao.DataAccessException.class,()->jdbc.update(
                                     "UPDATE marketing_handoff_listing_supplement_receipt SET item_kind='UNKNOWN_LISTING_WORK'"));
                             assertThat(((java.sql.SQLException)badType.getMostSpecificCause()).getErrorCode()).isEqualTo(3819);
