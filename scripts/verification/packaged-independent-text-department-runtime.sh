@@ -19,6 +19,12 @@ verify_independent_text_department() {
     sed -i '/^  independent-text-draft-v1:/,+1 s/enabled: false/enabled: true/;
             /^  independent-text-review-v1:/,+1 s/enabled: false/enabled: true/;
             /^  independent-text-department-application-v1:/,+1 s/enabled: false/enabled: true/' "$w/marketing.yml"
+    if [[ "${BK_INDEPENDENT_TEXT_DEPARTMENT_ENQUEUE_PROBE:-0}" == 1 ]]; then
+        sed -i '/^  independent-text-department-enqueue-v1:/,+1 s/enabled: false/enabled: true/' "$w/marketing.yml"
+        queue_proof() {
+            "${department_mq_java[@]}" "$p/DepartmentTextMqProbe.java" "$department_namesrv" "$department_topic"                 "$w/internal-department-synthetic.json" | tee -a "$logs/result.log"
+        }
+    fi
     launch_packaged_app marketing
     wait_frontend_mq_app_rpc marketing
     department_stage before-grant
@@ -29,6 +35,13 @@ INSERT INTO marketing_independent_text_department_target VALUES ('$target',50,81
 INSERT INTO marketing_independent_text_department_grant VALUES ('$target',103,1,1,$epoch,1);
 SQL
     department_stage authorized
+    if [[ "${BK_INDEPENDENT_TEXT_DEPARTMENT_ENQUEUE_PROBE:-0}" == 1 ]]; then
+        if ! department_stage queue-authorized; then
+            "${department_mq_java[@]}" "$p/DepartmentTextMqProbe.java" "$department_namesrv" "$department_topic"                 --observe-offset | tee -a "$logs/result.log"
+            return 1
+        fi
+        queue_proof
+    fi
     department_snapshot() {
         sale_mysql_root bk_marketing <<'SQL'
 START TRANSACTION READ ONLY;
@@ -53,9 +66,17 @@ SQL
         wait_frontend_mq_app_rpc "$service"
     done
     department_stage cold
+    if [[ "${BK_INDEPENDENT_TEXT_DEPARTMENT_ENQUEUE_PROBE:-0}" == 1 ]]; then
+        department_stage queue-cold
+        queue_proof
+    fi
     [[ "$(department_snapshot)" == "$original" ]]
     sale_mysql_root bk_marketing -e "UPDATE marketing_independent_text_department_grant SET active=0,grant_version=2 WHERE target_id='$target'"
     department_stage revoked
+    if [[ "${BK_INDEPENDENT_TEXT_DEPARTMENT_ENQUEUE_PROBE:-0}" == 1 ]]; then
+        department_stage queue-revoked
+        queue_proof
+    fi
     [[ "$(department_snapshot)" == "$original" ]]
     [[ "$case_mq" == false && -z "$namesrv" && -z "$topic" ]]
     echo MARKETING_INDEPENDENT_TEXT_DEPARTMENT_APPLICATION_COLD_NO_DELIVERY_OK | tee -a "$logs/result.log"

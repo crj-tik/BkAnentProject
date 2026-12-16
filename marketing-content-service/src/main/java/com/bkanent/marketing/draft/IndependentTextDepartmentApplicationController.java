@@ -114,7 +114,7 @@ public class IndependentTextDepartmentApplicationController {
         }
     }
 
-    private static Actor actor(String path, byte[] body) {
+    static Actor actor(String path, byte[] body) {
         AuthzRequestScope.requireOperation(OPERATION);
         var response=AuthzRequestScope.requireCurrent();
         var ctx=response.context();
@@ -136,7 +136,7 @@ public class IndependentTextDepartmentApplicationController {
         return rows.get(0);
     }
 
-    private static String uuid(String raw) {
+    static String uuid(String raw) {
         try { if (UUID.fromString(raw).toString().equals(raw)) return raw; }
         catch (IllegalArgumentException malformed) { /* 不回显用户输入。 */ }
         throw invalid();
@@ -146,7 +146,7 @@ public class IndependentTextDepartmentApplicationController {
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
-    private record Actor(long company,long department,long user,long epoch,String bodyHash,String scopeHash) {}
+    record Actor(long company,long department,long user,long epoch,String bodyHash,String scopeHash) {}
     private record Edition(long revision,String hash,String title,String text) {
         @Override public String toString() { return "Edition[受限]"; }
     }

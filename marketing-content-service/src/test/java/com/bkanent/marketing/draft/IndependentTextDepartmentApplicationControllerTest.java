@@ -19,6 +19,13 @@ import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.time.Instant;
+import java.time.Clock;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -45,6 +52,7 @@ class IndependentTextDepartmentApplicationControllerTest {
     private final String target=UUID.randomUUID().toString();
     private JdbcTemplate jdbc;
     private TransactionTemplate tx;
+    private DataSourceTransactionManager manager;
     private IndependentTextDepartmentApplicationController app;
     private KeyPair key;
 
@@ -53,8 +61,9 @@ class IndependentTextDepartmentApplicationControllerTest {
         key=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var ds=new DriverManagerDataSource("jdbc:h2:mem:"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
         jdbc=new JdbcTemplate(ds);
-        tx=new TransactionTemplate(new DataSourceTransactionManager(ds));
-        for (String ddl:List.of("draft","review","department_application")) {
+        manager=new DataSourceTransactionManager(ds);
+        tx=new TransactionTemplate(manager);
+        for (String ddl:List.of("draft","review","department_application","department_enqueue")) {
             var sql=Files.readString(Path.of("../sql/migrations/20261216_marketing_independent_text_"+ddl+".sql"))
                     .replaceAll("(?m)^--.*$", "").replace(" CHARACTER SET ascii COLLATE ascii_bin","")
                     .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci","");
@@ -113,6 +122,127 @@ class IndependentTextDepartmentApplicationControllerTest {
         jdbc.update("UPDATE marketing_independent_text_draft SET original_text='synthetic-corrupt' WHERE work_id=?",approved.work());
         conflict(()->apply(approved,command,7,OWNER,1,CONFIRM,PUBLISH));
         assertThat(count()).isZero();
+    }
+
+    @Test
+    void explicitQueueConfirmationHasOneCommittedClaimAndExactMinimalAck() throws Exception {
+        insertGrant();
+        var ref=original("APPROVE");
+        var appReceipt=apply(ref,UUID.randomUUID().toString(),7,OWNER,1,CONFIRM,PUBLISH);
+        var id=appReceipt.applicationId().toString();
+        var cmd=UUID.randomUUID().toString();
+        var sends=new AtomicInteger();
+        var enqueue=new IndependentTextDepartmentEnqueueController(jdbc,manager,transport((key,m)->{
+            sends.incrementAndGet();
+            assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            assertThat(m.applicationId()).isEqualTo(id);
+            assertThat(m.workId()).isEqualTo(ref.work());
+            assertThat(m.contentSha256()).isEqualTo(ref.hash());
+            assertThat(m.companyId()).isEqualTo(41L);
+            assertThat(m.departmentId()).isEqualTo(42L);
+            // 从另一个连接看发送前已经提交的唯一认领。
+            try (var c=Objects.requireNonNull(jdbc.getDataSource()).getConnection();
+                    var q=c.prepareStatement("SELECT outcome FROM marketing_independent_text_department_enqueue WHERE attempt_id=?")) {
+                q.setString(1,key);
+                try (var rows=q.executeQuery()) { assertThat(rows.next()).isTrue(); assertThat(rows.getString(1)).isEqualTo("CLAIMED"); }
+            }
+            return new IndependentTextDepartmentEnqueueController.Ack("bk-internal-text-isolated","isolated","msg1",0,3L);
+        }),Clock.systemUTC());
+        denied(()->queue(enqueue,id,cmd,8,CONFIRM));
+        var first=queue(enqueue,id,cmd,7,CONFIRM);
+        assertThat(first.outcome()).isEqualTo("ENQUEUED");
+        assertThat(first.ack().offset()).isEqualTo(3L);
+        assertThat(queue(enqueue,id,cmd,7,CONFIRM)).isEqualTo(first);
+        conflict(()->queue(enqueue,id,UUID.randomUUID().toString(),7,CONFIRM));
+        conflict(()->queue(enqueue,id,cmd,7,bytes("{ \"confirm\":true}")));
+        jdbc.update("UPDATE marketing_independent_text_department_grant SET active=0, grant_version=2");
+        denied(()->queue(enqueue,id,cmd,7,CONFIRM));
+        assertThat(sends.get()).isOne();
+    }
+
+    @Test
+    void acceptReplayCanFinishWhileEnqueueWaitsOnTheSameOriginalDraft() throws Exception {
+        insertGrant();
+        var ref=original("APPROVE");
+        String appCommand=UUID.randomUUID().toString();
+        var accepted=apply(ref,appCommand,7,OWNER,1,CONFIRM,PUBLISH);
+        var enqueue=new IndependentTextDepartmentEnqueueController(jdbc,manager,transport((key,m)->
+                new IndependentTextDepartmentEnqueueController.Ack("bk-internal-text-isolated","isolated","msg-lock",0,0)),
+                Clock.systemUTC());
+        var executor=Executors.newSingleThreadExecutor();
+        try {
+            var concurrent=tx.execute(status->{
+                jdbc.queryForObject("SELECT work_id FROM marketing_independent_text_draft WHERE work_id=? FOR UPDATE",String.class,ref.work());
+                var queued=executor.submit(()->queue(enqueue,accepted.applicationId().toString(),UUID.randomUUID().toString(),7,CONFIRM));
+                long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(4);
+                // 等数据库确认排队事务真的被原稿行锁挡住，不依赖线程时序或猜测。
+                while (jdbc.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS WHERE BLOCKER_ID IS NOT NULL",
+                        Integer.class)==0 && System.nanoTime()<deadline) LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS WHERE BLOCKER_ID IS NOT NULL",
+                        Integer.class)).isPositive();
+                assertThat(apply(ref,appCommand,7,OWNER,1,CONFIRM,PUBLISH)).isEqualTo(accepted);
+                return queued;
+            });
+            assertThat(Objects.requireNonNull(concurrent).get(10,TimeUnit.SECONDS).outcome()).isEqualTo("ENQUEUED");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void wrongAckAndFailedAckWriteNeverGrantAnotherSend() throws Exception {
+        insertGrant();
+        var sends=new AtomicInteger();
+        var enqueue=new IndependentTextDepartmentEnqueueController(jdbc,manager,transport((key,m)->{
+            int n=sends.incrementAndGet();
+            return new IndependentTextDepartmentEnqueueController.Ack(
+                    n==1?"bk-internal-text-other":"bk-internal-text-isolated","isolated","received",0,0);
+        }),Clock.systemUTC());
+        for (int i=0;i<2;i++) {
+            if (i==1) jdbc.execute("CREATE TRIGGER queue_write_back BEFORE UPDATE ON marketing_independent_text_department_enqueue FOR EACH ROW CALL "
+                    +"\"com.bkanent.marketing.draft.IndependentTextDepartmentApplicationControllerTest$AckWriteFailure\"");
+            var accepted=apply(original("APPROVE"),UUID.randomUUID().toString(),7,OWNER,1,CONFIRM,PUBLISH);
+            String id=accepted.applicationId().toString(), command=UUID.randomUUID().toString();
+            var uncertain=queue(enqueue,id,command,7,CONFIRM);
+            assertThat(uncertain.outcome()).isEqualTo("OUTCOME_UNKNOWN");
+            assertThat(uncertain.ack()).isNull();
+            assertThat(queue(enqueue,id,command,7,CONFIRM)).isEqualTo(uncertain);
+            conflict(()->queue(enqueue,id,UUID.randomUUID().toString(),7,CONFIRM));
+            assertThat(sends.get()).isEqualTo(i+1);
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_independent_text_department_enqueue WHERE outcome='ENQUEUED'",
+                Integer.class)).isZero();
+    }
+
+    public static final class AckWriteFailure implements org.h2.api.Trigger {
+        @Override public void fire(Connection connection,Object[] before,Object[] after) throws SQLException {
+            if ("ENQUEUED".equals(after[15])) throw new SQLException("isolated ack-write abort");
+        }
+    }
+
+    private IndependentTextDepartmentEnqueueController.Receipt queue(IndependentTextDepartmentEnqueueController enqueue,
+            String id,String command,long user,byte[] body) {
+        return sign(user,OWNER,1,IndependentTextDepartmentEnqueueController.ROOT+id+"/queue-confirmations/"+command,body,PUBLISH,()->{
+            var response=enqueue.confirm(id,command,body);
+            var wrapper=Objects.requireNonNull(response.getBody());
+            boolean ack="ENQUEUED".equals(wrapper.data().outcome());
+            assertThat(response.getStatusCode().value()).isEqualTo(ack?200:409);
+            assertThat(wrapper.success()).isEqualTo(ack);
+            assertThat(wrapper.code()).isEqualTo(ack?"0":"QUEUE_OUTCOME_UNKNOWN");
+            return wrapper.data();
+        });
+    }
+
+    private static IndependentTextDepartmentEnqueueController.Transport transport(SendProbe sends) {
+        return new IndependentTextDepartmentEnqueueController.Transport() {
+            @Override public String topic() { return "bk-internal-text-isolated"; }
+            @Override public IndependentTextDepartmentEnqueueController.Ack send(String key,
+                    IndependentTextDepartmentEnqueueController.Message msg,long deadline) throws Exception { return sends.send(key,msg); }
+        };
+    }
+
+    interface SendProbe {
+        IndependentTextDepartmentEnqueueController.Ack send(String key,IndependentTextDepartmentEnqueueController.Message msg) throws Exception;
     }
 
     private Ref original(String kind) throws Exception {

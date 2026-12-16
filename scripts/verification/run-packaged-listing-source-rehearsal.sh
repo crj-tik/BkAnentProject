@@ -1032,6 +1032,22 @@ if ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; th
             > "$w/same-house-broker-check"
     fi
 fi
+department_queue_yaml=""
+if [[ "${BK_INDEPENDENT_TEXT_DEPARTMENT_ENQUEUE_PROBE:-0}" == 1 ]]; then
+    [[ "$independent_text_probe" == 1 && "${BK_INDEPENDENT_TEXT_DEPARTMENT_PROBE:-0}" == 1
+        && "$case_mq" == false && -z "$namesrv" && -z "$topic" ]] || exit 64
+    source "$p/independent-text-loopback-broker.sh"
+    start_independent_text_test_broker
+    department_queue_yaml="$(cat <<ENQUEUE
+  independent-text-department-enqueue-v1:
+    enabled: false
+    namesrv: "$department_namesrv"
+    topic: "$department_topic"
+    broker-address: "$department_broker_addr"
+    broker-name: isolated-text
+ENQUEUE
+)"
+fi
 cat > "$w/marketing.yml" <<YML
 $(cat "$w/marketing-a2a.yaml")
 marketing:
@@ -1041,6 +1057,7 @@ marketing:
     enabled: false
   independent-text-department-application-v1:
     enabled: false
+$department_queue_yaml
 $derivative_marketing_yaml
   listing-read:
     key-id: marketing-rehearsal
