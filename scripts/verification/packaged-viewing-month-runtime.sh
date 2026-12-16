@@ -15,6 +15,10 @@ SQL
           FROM customer_actual_viewing_trip t JOIN customer_actual_viewing_item i ON i.trip_id=t.trip_id
           JOIN customer_actual_viewing_feedback f ON f.trip_id=i.trip_id AND f.listing_id=i.listing_id ORDER BY t.request_id"
     }
+    if [[ "${BK_VIEWING_PROFILE_ORIGIN_PROBE:-0}" == 1 ]]; then
+        verify_viewing_profile_origin
+        return
+    fi
     if [[ "$viewing_month_guard_probe" == 1 ]]; then
         verify_viewing_month_guard
         return
@@ -133,4 +137,49 @@ JOIN customer_actual_viewing_item i ON i.trip_id=o.trip_id AND i.listing_id=o.li
 JOIN customer_listing_inquiry q ON q.id=o.inquiry_id AND q.checked_at=o.inquiry_checked_at
   AND q.customer_id=t.buyer_id AND q.owner_user_id=o.actor_user_id AND q.broker_id=o.broker_id
 WHERE t.request_id='month-guard-formal-valid'"
+}
+
+verify_viewing_profile_origin() {
+    sale_mysql_root bk_auth <<'SQL'
+INSERT IGNORE INTO auth_role_permission(role_id,permission_code)
+SELECT 13,permission_code FROM auth_permission
+WHERE permission_code IN ('customer.create','customer.update.own','customer.inquiry.write.own');
+SQL
+    local expected actual
+    viewing_profile_origin_snapshot() {
+        sale_mysql_root bk_customer -e "
+SELECT CONCAT_WS(':',t.request_id,t.buyer_id,o.profile_identity_revision_at_registration,
+ IF(c.profile_id IS NULL,'UNKNOWN','MATCH'),o.signed_scope_sha256)
+FROM customer_formal_viewing_registration_origin o JOIN customer_actual_viewing_trip t ON t.trip_id=o.trip_id
+ AND t.buyer_id=o.profile_id_at_registration AND t.recorded_ms=o.recorded_ms AND t.request_hash=o.request_digest
+LEFT JOIN customer_profile_creation_origin c ON c.profile_id=o.profile_id_at_registration
+ AND c.initial_identity_revision=o.profile_identity_revision_at_registration AND c.company_id=o.company_id
+ AND c.actor_user_id=o.actor_user_id AND c.responsible_broker_id=o.broker_id
+ORDER BY t.request_id"
+    }
+    viewing_stage profile-origin-warm
+    expected="$(viewing_profile_origin_snapshot)"
+    [[ "$(printf '%s\\n' "$expected" | grep -Ec '^profile-origin-(revision-[01]|legacy):')" == 3 ]]
+    [[ "$expected" =~ profile-origin-revision-0:[0-9]+:0:MATCH:[0-9a-f]{64} ]]
+    [[ "$expected" =~ profile-origin-revision-1:[0-9]+:1:UNKNOWN:[0-9a-f]{64} ]]
+    [[ "$expected" =~ profile-origin-legacy:79999:0:UNKNOWN:[0-9a-f]{64} ]]
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_profile_creation_origin')" == 2 ]]
+    # 证明错档相同修订确实存在，但原比对绝不按经纪/修订脱离档案 ID。
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_profile_creation_origin WHERE initial_identity_revision=0 AND actor_user_id=103')" == 2 ]]
+    sale_mysql_root bk_customer -e "CREATE TRIGGER fixture_viewing_profile_origin_fail BEFORE INSERT ON customer_formal_viewing_registration_origin FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='isolated viewing origin rollback'"
+    viewing_stage profile-origin-fail
+    sale_mysql_root bk_customer -e 'DROP TRIGGER fixture_viewing_profile_origin_fail'
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_actual_viewing_trip')" == 3 ]]
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_actual_viewing_item')" == 3 ]]
+    [[ "$(viewing_profile_origin_snapshot)" == "$expected" ]]
+    stop_packaged_apps
+    restart_sale_mysql
+    for service in auth customer listing gateway; do
+        launch_packaged_app "$service"
+        wait_frontend_mq_app_rpc "$service"
+    done
+    viewing_stage profile-origin-cold
+    [[ "$(viewing_profile_origin_snapshot)" == "$expected" ]]
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_formal_viewing_registration_origin')" == 3 ]]
+    echo VIEWING_PROFILE_ORIGIN_2670_TRUE_GATEWAY_COLD_OK | tee -a "$logs/result.log"
 }

@@ -145,10 +145,12 @@ public class CustomerActualViewingService {
                 jdbc.update("""
                         INSERT INTO customer_formal_viewing_registration_origin
                             (trip_id,listing_id,inquiry_id,inquiry_listing_version,inquiry_checked_at,company_id,
-                             actor_user_id,broker_id,recorded_ms,occurred_claim_ms,request_digest,ingress_body_sha256,signed_scope_sha256)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                             actor_user_id,broker_id,recorded_ms,occurred_claim_ms,request_digest,ingress_body_sha256,signed_scope_sha256,
+                             profile_id_at_registration,profile_identity_revision_at_registration)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                         """, tripId, source.listingId(), item.inquiryId(), source.version(), source.checkedAt(), registration.company(),
-                        actor, broker, recorded, item.occurredAt().toEpochMilli(), hash, registration.bodyDigest(), registration.scopeDigest());
+                        actor, broker, recorded, item.occurredAt().toEpochMilli(), hash, registration.bodyDigest(), registration.scopeDigest(),
+                        buyerId, registration.profileIdentityRevision());
             }
         }
         AuthzRequestScope.requireOperation(WRITE);
@@ -160,12 +162,6 @@ public class CustomerActualViewingService {
         Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
         if (company == null || company <= 0 || current.stream().anyMatch(source ->
                 !Long.valueOf(actor).equals(source.owner()) || !Long.valueOf(broker).equals(source.broker()))) return null;
-        // 旧按 broker 兜底仍可按原规则登记，但不能冒充已验的原本人咨询/档案。
-        var owns = jdbc.queryForObject("""
-                SELECT COUNT(*) FROM customer_profile WHERE id=? AND owner_user_id=? AND broker_id=?
-                    AND profile_type='CUSTOMER' AND deleted=0
-                """, Integer.class, buyer, actor, broker);
-        if (owns == null || owns != 1) return null;
         final com.bkanent.common.authz.RequestBinding binding;
         try {
             binding = AuthzRequestScope.requireOriginalIngress().binding();
@@ -177,7 +173,13 @@ public class CustomerActualViewingService {
         if (!"gateway".equals(binding.callerService()) || !"customer-service".equals(binding.audience())
                 || !"POST".equals(binding.method()) || !binding.query().isEmpty()
                 || !("/customers/" + buyer + "/actual-viewings").equals(binding.targetPath())) return null;
-        return new RegistrationOrigin(company, binding.bodyHash(), AuthzCanonicalHash.signedResponseHash(auth));
+        // 仅读同一已加锁档案的身份修订；旧归属兜底不签，也不推断实际发生日的身份。
+        var revisions = jdbc.queryForList("""
+                SELECT identity_revision FROM customer_profile WHERE id=? AND owner_user_id=? AND broker_id=?
+                    AND profile_type='CUSTOMER' AND deleted=0
+                """, Long.class, buyer, actor, broker);
+        if (revisions.size() != 1 || revisions.get(0) == null || revisions.get(0) < 0) return null;
+        return new RegistrationOrigin(company, binding.bodyHash(), AuthzCanonicalHash.signedResponseHash(auth), revisions.get(0));
     }
 
     private List<Source> sources(long buyer, long actor, long broker, List<Entry> entries, boolean lock) {
@@ -386,7 +388,7 @@ public class CustomerActualViewingService {
     public record History(List<Trip> items, String nextAfter) {}
     private record Cursor(long recorded, String id) {}
     private record TripRow(String id, long buyerId, long actor, long recorded, byte[] hash) {}
-    private record RegistrationOrigin(long company, String bodyDigest, String scopeDigest) {}
+    private record RegistrationOrigin(long company, String bodyDigest, String scopeDigest, long profileIdentityRevision) {}
     private record Source(long listingId, String version, Long owner, Long broker, LocalDateTime checkedAt) {
         boolean sameEligibility(Source other) { return listingId == other.listingId && version.equals(other.version); }
     }

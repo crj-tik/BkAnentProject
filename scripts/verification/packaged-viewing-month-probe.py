@@ -9,10 +9,10 @@ assert os.environ.get("BK_LISTING_ORIGIN_LOCAL_TCP") == "1" or [x.split(":")[0].
 pw = Path(passfile).read_text().strip()
 opener = request.build_opener(request.ProxyHandler({}))
 
-def call(port, path, body=None, token=None):
+def call(port, path, body=None, token=None, method=None):
     headers = {"Content-Type": "application/json"}
     if token: headers["Authorization"] = "Bearer " + token
-    req = request.Request(f"http://127.0.0.1:{port}" + path, None if body is None else json.dumps(body).encode(), headers)
+    req = request.Request(f"http://127.0.0.1:{port}" + path, None if body is None else json.dumps(body).encode(), headers, method=method)
     try:
         with opener.open(req, timeout=18) as r: return r.status, json.load(r)
     except error.HTTPError as e: return e.code, json.load(e)
@@ -80,6 +80,40 @@ def own_summary():
     assert call(gw,summary_path,token=reviewer)[0]==403
     assert call(gw,summary_path)[0]==401
     print("OWN_VIEWING_MONTH_NATIVE_" + phase.upper() + "_SIGNATURE_FACTS_NO_CROSS_SCOPE_OK")
+
+profile_cache = cache.with_name("viewing-profile-origin.json")
+if phase == "profile-origin-warm":
+    payload = {"profileType":"CUSTOMER","name":"隔离占位","mobile":str(901).zfill(11)}
+    buyer_id = int(post("/customers",payload,owner)["id"])
+    other_id = int(post("/customers",payload,owner)["id"])
+    ls = listing("viewing-profile-origin")
+    def view(buyer, key):
+        q = post(f"/customers/{buyer}/inquiries",{"listingId":int(ls),"requestId":"inquiry-"+key,"inquiryChannel":"OTHER"},owner)
+        assert q["validationState"] == "CONFIRMED"
+        root = f"/customers/{buyer}/actual-viewings"
+        command = {"requestId":key,"items":[{"inquiryId":q["id"],"occurredAt":datetime.now(timezone.utc).isoformat(timespec="milliseconds")}]}
+        result = post(root,command,owner)
+        return (root,command,result)
+    first = view(buyer_id,"profile-origin-revision-0")
+    assert int(ok(call(gw,f"/customers/{buyer_id}",{**payload,"name":"隔离修订"},owner,"PUT"))["id"]) == buyer_id
+    second = view(buyer_id,"profile-origin-revision-1")
+    # 用旧档的合成占位只检验未留建档正本，正式咨询及实看仍走真实签名。
+    mysql("INSERT INTO bk_customer.customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted) "
+          "VALUES (79999,'CUSTOMER','隔离旧占位','00000000999',401,103,0)")
+    legacy = view(79999,"profile-origin-legacy")
+    profile_cache.write_text(json.dumps({"buyer":buyer_id,"other":other_id,"records":[first,second,legacy]}))
+    sys.exit(0)
+if phase in ("profile-origin-fail","profile-origin-cold"):
+    facts = json.loads(profile_cache.read_text())
+    for root,command,result in facts["records"]:
+        assert post(root,command,owner) == result
+    if phase == "profile-origin-fail":
+        root,command,_ = facts["records"][0]
+        assert call(gw,root,{**command,"requestId":"profile-origin-write-fails"},owner)[0] == 500
+    else:
+        for root,command,result in facts["records"]:
+            assert get(root+"/"+result["tripId"],owner) == result
+    sys.exit(0)
 
 customer = "/customers/79999/actual-viewings"
 if phase == "registration-origin-rollback":
