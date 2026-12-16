@@ -57,6 +57,7 @@ appointment_inbox="${BK_LISTING_APPOINTMENT_INBOX_PROBE:-0}"
 viewing_inbox_chain="${BK_VIEWING_INBOX_CHAIN_PROBE:-0}"
 [[ "$viewing_inbox_chain" == 0 || ( "$viewing_inbox_chain" == 1 && "$mode" == --source-only
     && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
+independent_text_probe="${BK_INDEPENDENT_TEXT_DRAFT_PROBE:-0}"
 derivative_inbox="${BK_DERIVATIVE_INBOX_PROBE:-0}"
 external_loss_inbox="${BK_EXTERNAL_LOSS_INBOX_PROBE:-0}"
 if [[ "$external_loss_inbox" == 1 ]]; then
@@ -67,7 +68,9 @@ else
 fi
 [[ "$derivative_inbox" == 0 || ( "$derivative_inbox" == 1 && "$mode" == --source-only
     && "$viewing_inbox_chain" == 0 && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
-[[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
+[[ "$independent_text_probe" == 0 || ( "$independent_text_probe" == 1 && "$mode" == --source-only
+    && "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 && "$appointment_inbox" == 0 ) ]] || exit 64
+[[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 || "$independent_text_probe" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
     || "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
 # 月内联验不启动营销、Broker 或第三方通道；只复用站内通知应用。
 if [[ "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ]]; then appointment_inbox=1; fi
@@ -164,7 +167,7 @@ if [[ "$mode" == --actual-sale-mq-mysql-marketing ]] || "$native_listing"; then
     mode=--actual-sale-mq
     source "$p/packaged-sale-native-mysql.sh"
 fi
-if [[ "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ]]; then
+if [[ "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 || "$independent_text_probe" == 1 ]]; then
     native_auth=true; native_customer=true; native_listing=true; native_marketing=true
     source "$p/packaged-sale-native-mysql.sh"
 fi
@@ -329,7 +332,7 @@ marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
     start_sale_mysql
-    if [[ "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 ]]; then
+    if [[ "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 && "$independent_text_probe" == 0 ]]; then
         BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" \
             BK_CASE_GROUP_REPLACEMENT_PROBE="$case_group_replacement" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
     fi
@@ -1032,6 +1035,8 @@ fi
 cat > "$w/marketing.yml" <<YML
 $(cat "$w/marketing-a2a.yaml")
 marketing:
+  independent-text-draft-v1:
+    enabled: false
 $derivative_marketing_yaml
   listing-read:
     key-id: marketing-rehearsal
@@ -1069,6 +1074,12 @@ mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService Med
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
 boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" "${derivative_marketing_rpcs[@]}" \
   "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}"
+if [[ "$independent_text_probe" == 1 ]]; then
+    boot_packaged_gateway
+    source "$p/packaged-independent-text-draft-runtime.sh"
+    verify_independent_text_draft
+    exit 0
+fi
 if "$live_sale"; then boot_live_sale_agent_and_memory; fi
 if [[ "$derivative_inbox" == 1 ]]; then
     boot_packaged_gateway
