@@ -141,6 +141,28 @@ final class HandoffFinalizeScopeSelection {
         return HandoffFinalizeCaseEvidence.attestCustomerAuthCurrent(pre,challenge,clock.instant(),keyId,key);
     }
 
+    HandoffFinalizeCaseEvidence.ReadPermit preReadMovedCustomerAsset(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingId,PublicKey marketing,HandoffFinalizeCaseEvidence.FrozenStore locator,long grantVersion,String keyId,PrivateKey key) {
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        var bound=eligible(subject(scope,locator,grantVersion),true,false,true);
+        return HandoffFinalizeCaseEvidence.issueMovedCustomerAssetReadPermit(department,locator,bound.id(),bound.version(),
+                bound.permissionRevision(),bound.issued(),bound.until(),keyId,key);
+    }
+
+    HandoffFinalizeCaseEvidence.LiveCheck recheckMovedCustomerAsset(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            String marketingId,PublicKey marketing,HandoffFinalizeCaseEvidence.ReadPermit pre,UUID challenge,
+            HandoffFinalizeCaseEvidence.LiveCheck marketLive,String keyId,PublicKey auth,PrivateKey key) {
+        if (marketing==null || marketing.equals(auth)) throw denied();
+        var now=clock.instant();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,now);
+        HandoffFinalizeCaseEvidence.verifyMovedCustomerAssetReadPermit(department,pre,keyId,auth,now);
+        HandoffFinalizeCaseEvidence.verifyMovedCustomerAssetLiveMarketing(pre,challenge,marketLive,now,marketingId,marketing);
+        var bound=eligible(subject(scope,pre.store(),pre.grantVersion()),true,false,true);
+        if (!bound.id().equals(pre.grantId()) || bound.permissionRevision()!=pre.permissionRevision()) throw denied();
+        HandoffFinalizeCaseEvidence.verifyMovedCustomerAssetReadPermit(department,pre,keyId,auth,clock.instant());
+        return HandoffFinalizeCaseEvidence.attestMovedCustomerAssetAuthCurrent(pre,challenge,clock.instant(),keyId,key);
+    }
+
     private static Subject subject(HandoffFinalizeCaseEvidence.Case scope,HandoffFinalizeCaseEvidence.FrozenStore store,long version) {
         if (store==null) throw denied();
         return new Subject(scope.company(),scope.department(),store.organization(),store.business(),store.mappingRevision(),
@@ -160,6 +182,10 @@ final class HandoffFinalizeScopeSelection {
     }
 
     private Eligible eligible(Subject subject,boolean requireReceiver,boolean requireDeparted) {
+        return eligible(subject,requireReceiver,requireDeparted,false);
+    }
+
+    private Eligible eligible(Subject subject,boolean requireReceiver,boolean requireDeparted,boolean movedCustomerAsset) {
         AuthzRequestScope.requireOperation(MarketingHandoffOperations.FINALIZE);
         var ingress = AuthzRequestScope.requireCurrent();
         if (!"marketing-content-service".equals(ingress.context().audience()) || subject == null
@@ -180,7 +206,8 @@ final class HandoffFinalizeScopeSelection {
                 if (!"ACTIVE".equals(receiver.status()) || !Long.valueOf(subject.company()).equals(
                         receiver.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))) throw denied();
             }
-            if (!historicalStore(subject, now) || (requireDeparted && hasCurrentWorkStore(subject.outgoing(),now))) throw denied();
+            if (!historicalStore(subject, now) || (requireDeparted && hasCurrentWorkStore(subject.outgoing(),now))
+                    || (movedCustomerAsset && !verifiedCustomerAssetMove(subject,now))) throw denied();
             var rows = repository.jdbc().query("""
                     SELECT g.grant_id,g.grant_version,g.valid_until
                     FROM auth_handoff_finalize_scope_grant g
@@ -217,6 +244,61 @@ final class HandoffFinalizeScopeSelection {
             if (until <= issued || clock.instant().getEpochSecond() >= until) throw new AuthzException(AuthzErrorCode.EXPIRED);
             return new Eligible(selected.id(),selected.version(),context.permissionRevision(),issued,until);
         });
+    }
+
+    private boolean verifiedCustomerAssetMove(Subject s,Instant now) {
+        var from=repository.snapshot(s.outgoing(),now).orElseThrow(HandoffFinalizeScopeSelection::denied);
+        var to=repository.snapshot(s.receiver(),now).orElseThrow(HandoffFinalizeScopeSelection::denied);
+        Long newStore=from.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY);
+        // 原经办须仍在确切的调入店；接手人必须在原店，不能借职能部门身份或旧业务店号。
+        if (!"ACTIVE".equals(from.status()) || !"ACTIVE".equals(to.status())
+                || !Long.valueOf(s.company()).equals(from.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+                || !Long.valueOf(s.company()).equals(to.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+                || newStore==null || newStore==s.storeOrg()
+                || !Long.valueOf(s.storeOrg()).equals(to.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY))
+                || !to.hasPermission("customer.inquiry.read.own",now)) return false;
+        var at=Timestamp.from(now);
+        if (!uniqueCurrentStore(s.outgoing(),newStore,at) || !uniqueCurrentStore(s.receiver(),s.storeOrg(),at)) return false;
+        // 旧成员的 CLOSE 是唯一槽，定位同事件、同操作者、同生效时点的唯一 OPEN；不拿当前成员关系伪造调动。
+        Integer exact=repository.jdbc().queryForObject("""
+                SELECT COUNT(*) FROM auth_work_store_membership_event out_evt
+                JOIN auth_work_store_membership_event in_evt ON in_evt.auth_event_id=out_evt.auth_event_id
+                    AND in_evt.event_slot='OPEN' AND in_evt.action_code='MOVE_IN'
+                    AND in_evt.user_id=out_evt.user_id AND in_evt.company_id=out_evt.company_id
+                    AND in_evt.event_at=out_evt.event_at AND in_evt.valid_from=out_evt.event_at
+                    AND in_evt.operator_user_id=out_evt.operator_user_id
+                JOIN auth_org_membership active_member ON active_member.id=in_evt.membership_id
+                    AND active_member.org_id=in_evt.store_org_id AND active_member.user_id=in_evt.user_id
+                    AND active_member.is_primary=1 AND active_member.status='ACTIVE'
+                    AND active_member.valid_from=in_evt.valid_from
+                JOIN auth_org_unit active_store ON active_store.id=in_evt.store_org_id AND active_store.org_type='STORE'
+                    AND active_store.status='ACTIVE' AND active_store.parent_id=in_evt.company_id
+                    AND active_store.store_business_id=in_evt.store_business_id AND active_store.revision=in_evt.store_org_revision
+                WHERE out_evt.membership_id=? AND out_evt.event_slot='CLOSE' AND out_evt.action_code='MOVE_OUT'
+                    AND out_evt.user_id=? AND out_evt.company_id=? AND out_evt.store_org_id=?
+                    AND out_evt.store_business_id=? AND out_evt.store_org_revision=? AND in_evt.store_org_id=?
+                    AND out_evt.event_at<=? AND active_member.valid_from<=?
+                    AND (active_member.valid_until IS NULL OR active_member.valid_until>?)
+                    AND NOT EXISTS (SELECT 1 FROM auth_work_store_membership_event terminal
+                        WHERE terminal.membership_id=in_evt.membership_id AND terminal.event_slot='CLOSE')
+                    AND (SELECT COUNT(*) FROM auth_work_store_membership_event paired
+                        WHERE paired.auth_event_id=out_evt.auth_event_id)=2
+                    AND EXISTS (SELECT 1 FROM auth_authorization_audit audit
+                        WHERE audit.event_id=out_evt.auth_event_id AND audit.actor_id=out_evt.operator_user_id
+                            AND audit.action='ORG_MEMBER_MOVED' AND audit.target_type='USER'
+                            AND audit.target_id=out_evt.user_id AND audit.created_at<=?)
+                """,Integer.class,s.originMembership(),s.outgoing(),s.company(),s.storeOrg(),s.storeBusiness(),
+                s.mappingRevision(),newStore,at,at,at,at);
+        return Integer.valueOf(1).equals(exact);
+    }
+
+    private boolean uniqueCurrentStore(long actor,long store,Timestamp at) {
+        var stores=repository.jdbc().queryForList("""
+                SELECT m.org_id FROM auth_org_membership m JOIN auth_org_unit o ON o.id=m.org_id AND o.org_type='STORE'
+                WHERE m.user_id=? AND m.status='ACTIVE' AND (m.valid_from IS NULL OR m.valid_from<=?)
+                  AND (m.valid_until IS NULL OR m.valid_until>?) LIMIT 2
+                """,Long.class,actor,at,at);
+        return stores.equals(java.util.List.of(store));
     }
 
     private boolean hasCurrentWorkStore(long actor,Instant now) {

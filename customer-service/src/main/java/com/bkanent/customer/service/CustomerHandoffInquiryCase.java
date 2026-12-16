@@ -84,21 +84,41 @@ final class CustomerHandoffInquiryCase {
             HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
             HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest request,String marketingId,PublicKey marketing,String authId,
             PublicKey auth,String customerId,PrivateKey customer,Gate gate,Clock clock,CustomerInquiryCommandReceiptStore receipts) {
+        return enumerateOpenAssets(department,permit,request,marketingId,marketing,authId,auth,customerId,customer,gate,clock,receipts,false);
+    }
+
+    HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof enumerateMovedOpenAssets(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest request,String marketingId,PublicKey marketing,String authId,
+            PublicKey auth,String customerId,PrivateKey customer,Gate gate,Clock clock,CustomerInquiryCommandReceiptStore receipts) {
+        return enumerateOpenAssets(department,permit,request,marketingId,marketing,authId,auth,customerId,customer,gate,clock,receipts,true);
+    }
+
+    private HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof enumerateOpenAssets(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest request,String marketingId,PublicKey marketing,String authId,
+            PublicKey auth,String customerId,PrivateKey customer,Gate gate,Clock clock,CustomerInquiryCommandReceiptStore receipts,boolean moved) {
         if (marketing==null || auth==null || marketing.equals(auth) || gate==null || receipts==null) throw unavailable();
         var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
-        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        verifyAssetReadPermit(department,permit,authId,auth,clock,moved);
         HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryAssetRequest(permit,request,marketingId,marketing);
-        live(permit,marketingId,marketing,authId,auth,gate,clock);
+        live(permit,marketingId,marketing,authId,auth,gate,clock,moved);
         var first=readOpenAssets(scope,permit,receipts);
         if (first==null || first.isEmpty()) throw unavailable();
-        live(permit,marketingId,marketing,authId,auth,gate,clock);
+        live(permit,marketingId,marketing,authId,auth,gate,clock,moved);
         var latest=readOpenAssets(scope,permit,receipts);
         if (!first.equals(latest)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         var items=first.stream().map(item->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
                 HandoffFinalizeCaseEvidence.customerInquiryOpaqueRef(department,item.id(),customerId,customer),item.version()))
                 .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
-        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        verifyAssetReadPermit(department,permit,authId,auth,clock,moved);
         return HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryAssetProof(request,items,customerId,customer);
+    }
+
+    private static void verifyAssetReadPermit(HandoffFinalizeCaseEvidence.DepartmentProof department,
+            HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,PublicKey auth,Clock clock,boolean moved) {
+        if (moved) HandoffFinalizeCaseEvidence.verifyMovedCustomerAssetReadPermit(department,permit,authId,auth,clock.instant());
+        else HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
     }
 
     private List<AssetItem> readOpenAssets(HandoffFinalizeCaseEvidence.Case scope,HandoffFinalizeCaseEvidence.ReadPermit permit,
@@ -278,6 +298,11 @@ final class CustomerHandoffInquiryCase {
 
     private static void live(HandoffFinalizeCaseEvidence.ReadPermit permit,String marketingId,PublicKey marketing,
             String authId,PublicKey auth,Gate gate,Clock clock) {
+        live(permit,marketingId,marketing,authId,auth,gate,clock,false);
+    }
+
+    private static void live(HandoffFinalizeCaseEvidence.ReadPermit permit,String marketingId,PublicKey marketing,
+            String authId,PublicKey auth,Gate gate,Clock clock,boolean moved) {
         var challenge=UUID.randomUUID();
         final Live proofs;
         try { proofs=gate.confirm(challenge); }
@@ -285,8 +310,14 @@ final class CustomerHandoffInquiryCase {
         catch (RuntimeException invalid) { throw unavailable(); }
         if (proofs==null) throw unavailable();
         var at=clock.instant();
-        HandoffFinalizeCaseEvidence.verifyCustomerLiveMarketing(permit,challenge,proofs.marketing(),at,marketingId,marketing);
-        HandoffFinalizeCaseEvidence.verifyCustomerLiveAuth(permit,challenge,proofs.auth(),at,authId,auth);
+        if (moved) {
+            // 两个活票都须使用调店资产只读签名，不能混用旧离职票。
+            HandoffFinalizeCaseEvidence.verifyMovedCustomerAssetLiveMarketing(permit,challenge,proofs.marketing(),at,marketingId,marketing);
+            HandoffFinalizeCaseEvidence.verifyMovedCustomerAssetLiveAuth(permit,challenge,proofs.auth(),at,authId,auth);
+        } else {
+            HandoffFinalizeCaseEvidence.verifyCustomerLiveMarketing(permit,challenge,proofs.marketing(),at,marketingId,marketing);
+            HandoffFinalizeCaseEvidence.verifyCustomerLiveAuth(permit,challenge,proofs.auth(),at,authId,auth);
+        }
     }
 
     @FunctionalInterface

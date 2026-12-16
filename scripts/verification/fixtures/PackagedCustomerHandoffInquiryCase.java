@@ -51,13 +51,22 @@ final class PackagedCustomerHandoffInquiryCase {
             var receipts=new CustomerInquiryCommandReceiptStore(jdbc,json);
             // 仅合成桥用同一确切签发时钟，随后在实际到期边界专测拒绝。
             var fixtureClock=Clock.fixed(java.time.Instant.ofEpochSecond(permit.issuedAt()),java.time.ZoneOffset.UTC);
+            boolean moved="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ASSET_MOVE"));
             var request=json.readValue(read(bridge.resolve("customer-assets-request.json"),5),
                     HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest.class);
-            var proof=source.enumerateDepartedOpenAssets(department,permit,request,"fixture-marketing-case",market,"scope",auth,
-                    "fixture-customer-case",keys.getPrivate(),gate,fixtureClock,receipts);
+            if (moved) {
+                try {
+                    source.enumerateDepartedOpenAssets(department,permit,request,"fixture-marketing-case",market,"scope",auth,
+                            "fixture-customer-case",keys.getPrivate(),ignored->{throw new AssertionError("旧离职入口不得接触调店票");},fixtureClock,receipts);
+                    throw new AssertionError("调店短票不得借用旧离职入口");
+                } catch (AuthzException rejected) {
+                    if (rejected.code()!=com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED) throw rejected;
+                }
+            }
+            var proof=readAssets(source,moved,department,permit,request,market,auth,keys.getPrivate(),gate,fixtureClock,receipts);
             try {
-                source.enumerateDepartedOpenAssets(department,permit,request,"fixture-marketing-case",market,"scope",auth,
-                        "fixture-customer-case",keys.getPrivate(),ignored->{throw new AssertionError("短票到期不得触及活票或数据库");},
+                readAssets(source,moved,department,permit,request,market,auth,keys.getPrivate(),
+                        ignored->{throw new AssertionError("短票到期不得触及活票或数据库");},
                         Clock.fixed(java.time.Instant.ofEpochSecond(permit.expiresAt()),java.time.ZoneOffset.UTC),receipts);
                 throw new AssertionError("资产读在短票到期边界必须拒绝");
             } catch (AuthzException rejected) {
@@ -71,8 +80,7 @@ final class PackagedCustomerHandoffInquiryCase {
             var missing=json.readValue(read(bridge.resolve("customer-assets-invalid-request.json"),5),
                     HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest.class);
             try {
-                source.enumerateDepartedOpenAssets(department,permit,missing,"fixture-marketing-case",market,"scope",auth,
-                        "fixture-customer-case",keys.getPrivate(),gate,fixtureClock,receipts);
+                readAssets(source,moved,department,permit,missing,market,auth,keys.getPrivate(),gate,fixtureClock,receipts);
                 throw new AssertionError("缺原店证据不得签发或当成空");
             } catch (AuthzException rejected) {
                 if (rejected.code()!=com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE) throw rejected;
@@ -81,6 +89,7 @@ final class PackagedCustomerHandoffInquiryCase {
             if (count.get()!=3) throw new AssertionError("正读两次活票，缺证只在首次真读拒绝");
             System.out.println("HANDOFF_CUSTOMER_REAL_COLD_OPEN_INQUIRY_CASE_PROOF_OK");
             System.out.println("HANDOFF_CUSTOMER_ORIGINAL_ASSET_TWO_STORES_MISSING_BLOCKED_NATIVE_OK");
+            if (moved) System.out.println("HANDOFF_CUSTOMER_ACTIVE_STORE_MOVE_ASSET_OLD_ONLY_COLD_OK");
             return;
         }
         if ("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_OPEN_ENUM"))) {
@@ -159,6 +168,16 @@ final class PackagedCustomerHandoffInquiryCase {
             write(bridge.resolve("customer-review-proof.json"),json.writeValueAsString(review));
             System.out.println("HANDOFF_CUSTOMER_SUPPLEMENT_REVIEW_FRESH_NATIVE_ITEM_OK");
         }
+    }
+
+    private static HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof readAssets(CustomerHandoffInquiryCase source,boolean moved,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest request,java.security.PublicKey marketing,java.security.PublicKey auth,
+            java.security.PrivateKey customer,CustomerHandoffInquiryCase.Gate gate,Clock clock,CustomerInquiryCommandReceiptStore receipts) {
+        return moved?source.enumerateMovedOpenAssets(department,permit,request,"fixture-marketing-case",marketing,"scope",auth,
+                "fixture-customer-case",customer,gate,clock,receipts)
+                :source.enumerateDepartedOpenAssets(department,permit,request,"fixture-marketing-case",marketing,"scope",auth,
+                "fixture-customer-case",customer,gate,clock,receipts);
     }
 
     private static void write(Path file,String value) throws Exception {

@@ -85,6 +85,11 @@ if [[ "${BK_HANDOFF_CASE_PARTICIPANTS_ONLY:-0}" != 1 ]]; then
         grep -Fx HANDOFF_CUSTOMER_ORIGINAL_ASSET_EXISTING_CASE_BOARD_INCOMPLETE_OK "$log/marketing.log"
         grep -Fx HANDOFF_NATIVE_CUSTOMER_ORIGINAL_ASSET_COLD_READ_ONLY_OK "$log/customer.log"
         grep -Fx HANDOFF_CUSTOMER_AUTH_TWO_SIGNERS_REVOKED_READ_SCOPE_OK "$log/auth.log"
+        if [[ "${BK_HANDOFF_CUSTOMER_ASSET_MOVE:-0}" == 1 ]]; then
+            grep -Fx HANDOFF_REAL_AUTH_ACTIVE_STORE_MOVE_PAIRED_OLD_RECEIVER_REVOKED_OK "$log/auth.log"
+            grep -Fx HANDOFF_CUSTOMER_ACTIVE_STORE_MOVE_ASSET_OLD_ONLY_COLD_OK "$log/customer.log"
+            grep -Fx HANDOFF_MARKETING_ACTIVE_STORE_MOVE_ASSET_CASE_STILL_INCOMPLETE_OK "$log/marketing.log"
+        fi
     elif [[ "$selected" == customer-service ]]; then
         grep -Fx HANDOFF_CUSTOMER_REAL_COLD_OPEN_INQUIRY_CASE_PROOF_OK "$log/customer.log"
         grep -Fx HANDOFF_CUSTOMER_UNPROVEN_ORIGIN_FAILS_CLOSED_OK "$log/customer.log"

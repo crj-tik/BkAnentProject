@@ -965,9 +965,19 @@ class WorkStoreMembershipHistoryTest {
         if (bridge!=null) {
             jdbc.update("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) VALUES (6,'scope-receiver-fixture','test-only','test','UNKNOWN','test',0)");
             jdbc.update("INSERT INTO auth_user_authorization_state(user_id,permission_revision,credential_epoch,status) VALUES (6,1,1,'ACTIVE')");
-            org.addPrimaryMember(admin,102,6);
-            org.endPrimaryMember(admin,102,1);
-            assertNull(repository.snapshot(1,actual).orElseThrow().businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY));
+            if ("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ASSET_MOVE"))) {
+                org.addPrimaryMember(admin,101,6);
+                jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES ('customer.inquiry.read.own','customer','fixture',1,5)");
+                jdbc.update("INSERT INTO auth_role(id,role_code,role_name,active,assignable,deleted) VALUES (63,'CUSTOMER_CASE_FIXTURE','fixture',1,1,0)");
+                jdbc.update("INSERT INTO auth_role_permission VALUES (63,'customer.inquiry.read.own')");
+                jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(6,63,1)");
+                assertEquals(102L,repository.snapshot(1,actual).orElseThrow().businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY));
+                assertEquals(101L,repository.snapshot(6,actual).orElseThrow().businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY));
+            } else {
+                org.addPrimaryMember(admin,102,6);
+                org.endPrimaryMember(admin,102,1);
+                assertNull(repository.snapshot(1,actual).orElseThrow().businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY));
+            }
 
         }
         long membership = jdbc.queryForObject("SELECT membership_id FROM auth_work_store_membership_event WHERE user_id=1 AND store_org_id=101 AND event_slot='OPEN'",Long.class);
@@ -1225,7 +1235,14 @@ class WorkStoreMembershipHistoryTest {
         // 合成桥统一按本次签发的逻辑时钟验三进程，线上授权时限不变。
         clock.set(assets?Instant.ofEpochSecond(department.scope().issuedAt()):Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
         var locator=new HandoffFinalizeCaseEvidence.FrozenStore(101,501,1,originMembership,day.toString());
-        var permit=select.preReadCustomer(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate());
+        boolean moved=assets && "1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ASSET_MOVE"));
+        var permit=moved?select.preReadMovedCustomerAsset(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate())
+                :select.preReadCustomer(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate());
+        if (moved) {
+            assertThrows(AuthzException.class,()->select.preReadCustomer(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate()));
+            assertThrows(AuthzException.class,()->select.preReadMovedCustomerAsset(department,"fixture-marketing-case",marketing,locator,2,"scope",ticket.getPrivate()));
+            assertThrows(AuthzException.class,()->HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,"scope",ticket.getPublic(),clock.instant()));
+        }
         assertThrows(AuthzException.class,()->HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,
                 "scope",ticket.getPublic(),clock.instant()));
         writeCaseProof(bridge.resolve("case-read-permit.json"),json.writeValueAsString(permit));
@@ -1238,7 +1255,8 @@ class WorkStoreMembershipHistoryTest {
             challenge=java.util.UUID.fromString(Files.readString(waitCaseFile(bridge.resolve("read-challenge-"+i),4)));
             mark=json.readValue(waitCaseFile(bridge.resolve("read-marketing-"+i+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
             if (!assets) clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
-            var actual=select.recheckCustomerRead(department,"fixture-marketing-case",marketing,permit,challenge,mark,
+            var actual=moved?select.recheckMovedCustomerAsset(department,"fixture-marketing-case",marketing,permit,challenge,mark,
+                    "scope",ticket.getPublic(),ticket.getPrivate()):select.recheckCustomerRead(department,"fixture-marketing-case",marketing,permit,challenge,mark,
                     "scope",ticket.getPublic(),ticket.getPrivate());
             writeCaseProof(bridge.resolve("read-auth-"+i+".json"),json.writeValueAsString(actual));
         }
@@ -1248,7 +1266,7 @@ class WorkStoreMembershipHistoryTest {
             var proof=json.readValue(waitCaseFile(bridge.resolve("customer-assets-proof.json"),4).toFile(),
                     HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof.class);
             assertEquals(1,HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryAssetProof(department,permit,request,proof,
-                    "scope",ticket.getPublic(),"fixture-marketing-case",marketing,"fixture-customer-case",customer,clock.instant()).items().size());
+                    "scope",ticket.getPublic(),"fixture-marketing-case",marketing,"fixture-customer-case",customer,clock.instant(),moved).items().size());
             assertThrows(AuthzException.class,()->HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryProof(department,permit,request,proof,
                     "scope",ticket.getPublic(),"fixture-marketing-case",marketing,"fixture-customer-case",customer,clock.instant()));
         } else if (enumerate) {
@@ -1279,6 +1297,27 @@ class WorkStoreMembershipHistoryTest {
                 latestMark,"scope",ticket.getPublic(),ticket.getPrivate()));
         assertThrows(AuthzException.class,()->select.preReadCustomer(department,"fixture-marketing-case",marketing,locator,1,
                 "scope",ticket.getPrivate()));
+        if (moved) {
+            assertThrows(AuthzException.class,()->select.recheckMovedCustomerAsset(department,"fixture-marketing-case",marketing,permit,latest,
+                    latestMark,"scope",ticket.getPublic(),ticket.getPrivate()));
+            jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=NULL");
+            Long incoming=jdbc.queryForObject("""
+                    SELECT i.membership_id FROM auth_work_store_membership_event o JOIN auth_work_store_membership_event i
+                        ON i.auth_event_id=o.auth_event_id AND i.action_code='MOVE_IN'
+                    WHERE o.membership_id=? AND o.action_code='MOVE_OUT'
+                    """,Long.class,originMembership);
+            long operator=jdbc.queryForObject("SELECT operator_user_id FROM auth_work_store_membership_event WHERE membership_id=? AND event_slot='OPEN'",
+                    Long.class,incoming);
+            jdbc.update("UPDATE auth_work_store_membership_event SET operator_user_id=? WHERE membership_id=? AND event_slot='OPEN'",operator+10,incoming);
+            assertThrows(AuthzException.class,()->select.preReadMovedCustomerAsset(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate()));
+            jdbc.update("UPDATE auth_work_store_membership_event SET operator_user_id=? WHERE membership_id=? AND event_slot='OPEN'",operator,incoming);
+            jdbc.update("DELETE FROM auth_role_permission WHERE role_id=63 AND permission_code='customer.inquiry.read.own'");
+            assertThrows(AuthzException.class,()->select.preReadMovedCustomerAsset(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate()));
+            jdbc.update("INSERT INTO auth_role_permission VALUES (63,'customer.inquiry.read.own')");
+            org.movePrimaryMember(admin,101,6,103);
+            assertThrows(AuthzException.class,()->select.preReadMovedCustomerAsset(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate()));
+            System.out.println("HANDOFF_REAL_AUTH_ACTIVE_STORE_MOVE_PAIRED_OLD_RECEIVER_REVOKED_OK");
+        }
         jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=NULL");
         Files.writeString(bridge.resolve("auth-case-complete"),"范围通过，不办结");
         System.out.println("HANDOFF_REAL_AUTH_TWO_SIGNERS_EXACT_CASE_SCOPE_OK");

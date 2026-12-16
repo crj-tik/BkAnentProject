@@ -295,13 +295,34 @@ final class MarketingHandoffRecoveryInventory {
         return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(result));
     }
 
+    HandoffFinalizeCaseEvidence.LiveCheck recheckMovedCustomerAssetRead(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            UUID challenge,String authId,PublicKey auth) {
+        HandoffFinalizeCaseEvidence.verifyMovedCustomerAssetReadPermit(department,permit,authId,auth,clock.instant());
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        return HandoffFinalizeCaseEvidence.attestMovedCustomerAssetMarketingCurrent(permit,challenge,clock.instant(),marketingKeyId,issuer);
+    }
+
     MarketingHandoffReceiptAudit.SourceBoard inspectCaseCustomerOpenInquiryAssets(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,
             PublicKey auth,String customerId,PublicKey customer,CustomerEnumerationReader reader) {
+        return inspectCaseCustomerOpenInquiryAssets(outgoing,ref,department,permit,authId,auth,customerId,customer,reader,false);
+    }
+
+    MarketingHandoffReceiptAudit.SourceBoard inspectMovedCaseCustomerOpenInquiryAssets(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,
+            PublicKey auth,String customerId,PublicKey customer,CustomerEnumerationReader reader) {
+        return inspectCaseCustomerOpenInquiryAssets(outgoing,ref,department,permit,authId,auth,customerId,customer,reader,true);
+    }
+
+    private MarketingHandoffReceiptAudit.SourceBoard inspectCaseCustomerOpenInquiryAssets(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,
+            PublicKey auth,String customerId,PublicKey customer,CustomerEnumerationReader reader,boolean moved) {
         if (reader==null || auth==null || customer==null || auth.equals(customer) || auth.equals(marketingKey)
                 || customer.equals(marketingKey)) throw unavailable();
         requireDepartmentCaseCurrent(outgoing,ref,department);
-        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        if (moved) HandoffFinalizeCaseEvidence.verifyMovedCustomerAssetReadPermit(department,permit,authId,auth,clock.instant());
+        else HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
         var baseline=inspectReadableCaseSources(outgoing,ref,department);
         var request=HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryAssetRequest(permit,marketingKeyId,issuer);
         final HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof proved;
@@ -311,7 +332,7 @@ final class MarketingHandoffRecoveryInventory {
         var current=inspectReadableCaseSources(outgoing,ref,department);
         if (!baseline.equals(current)) throw conflict();
         var exact=HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryAssetProof(department,permit,request,proved,
-                authId,auth,marketingKeyId,marketingKey,customerId,customer,clock.instant());
+                authId,auth,marketingKeyId,marketingKey,customerId,customer,clock.instant(),moved);
         requireDepartmentCaseCurrent(outgoing,ref,department);
         var items=exact.items().stream().map(i->new MarketingHandoffReceiptAudit.SourceItem(i.opaqueRef(),i.versionDigest(),false)).toList();
         var result=new ArrayList<>(current.sources());

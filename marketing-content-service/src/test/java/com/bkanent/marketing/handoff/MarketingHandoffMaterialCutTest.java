@@ -4825,6 +4825,7 @@ class MarketingHandoffMaterialCutTest {
                     System.out.println("HANDOFF_REAL_PARTIAL_DIAGNOSTIC_DOES_NOT_MERGE_CUTS_OK");
                 }
                 if (customerAssets) {
+                    boolean moved="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ASSET_MOVE"));
                     var customerKey=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
                             readFinalize(bridge.resolve("customer-case-public"),4));
                     var requestNumber=new java.util.concurrent.atomic.AtomicInteger();
@@ -4836,7 +4837,8 @@ class MarketingHandoffMaterialCutTest {
                                     json.writeValueAsString(request));
                             for (int i=missing?3:1;i<=(missing?3:2);i++) {
                                 var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),16));
-                                var checked=source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth);
+                                var checked=moved?source.recheckMovedCustomerAssetRead(1,exact,proof,permit,challenge,"scope",auth)
+                                        :source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth);
                                 writeFinalize(bridge.resolve("read-marketing-"+i+".json"),json.writeValueAsString(checked));
                             }
                             if (missing) {
@@ -4849,18 +4851,33 @@ class MarketingHandoffMaterialCutTest {
                         catch (Exception failed) { throw new IllegalStateException(failed); }
                     };
                     var input=new MarketingHandoffRecoveryInventory.CustomerEnumerationBoardInput(permit,"fixture-customer-case",customerKey,nativeRead);
-                    var board=source.inspectUnifiedEnumeratedBusinessSources(1,exact,proof,"scope",auth,null,input,null,true);
+                    if (moved) {
+                        assertFailure(AuthzErrorCode.PERMISSION_DENIED,()->source.inspectCaseCustomerOpenInquiryAssets(1,exact,proof,
+                                permit,"scope",auth,"fixture-customer-case",customerKey,ignoredRequest->{throw new AssertionError("旧离职读不得触及调店来源");}));
+                        var old=proof.scope();
+                        var other=com.bkanent.common.authz.HandoffFinalizeCaseEvidence.issueDepartment(new com.bkanent.common.authz.HandoffFinalizeCaseEvidence.Case(old.company(),old.department(),
+                                old.outgoing(),old.receiver(),old.reviewer(),old.assigner(),old.assignment(),old.assignmentVersion(),old.dutyVersion(),
+                                old.archiveVersion()+1,old.cutDigest(),old.nonce(),old.issuedAt(),old.expiresAt()),"fixture-marketing-case",authority.getPrivate());
+                        assertFailure(AuthzErrorCode.CONTEXT_CONFLICT,()->source.inspectMovedCaseCustomerOpenInquiryAssets(1,exact,other,permit,
+                                "scope",auth,"fixture-customer-case",customerKey,ignoredRequest->{throw new AssertionError("移用案版不得触及来源");}));
+                    }
+                    var board=moved?source.inspectMovedCaseCustomerOpenInquiryAssets(1,exact,proof,permit,"scope",auth,"fixture-customer-case",customerKey,nativeRead)
+                            :source.inspectUnifiedEnumeratedBusinessSources(1,exact,proof,"scope",auth,null,input,null,true);
                     var asset=materialSource(board,"CUSTOMER_OPEN_INQUIRY_ORIGINAL_ASSET");
                     assertThat(asset.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
                     assertThat(asset.items()).hasSize(1);
                     assertThat(asset.missingRefs()).containsExactly(asset.items().get(0).opaqueRef());
                     assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
                     assertThat(materialSource(board,"CUSTOMER_OPEN_WORK").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
-                    assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,()->source.inspectUnifiedEnumeratedBusinessSources(
+                    if (moved) {
+                        assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,()->source.inspectMovedCaseCustomerOpenInquiryAssets(
+                                1,exact,proof,permit,"scope",auth,"fixture-customer-case",customerKey,nativeRead));
+                    } else assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,()->source.inspectUnifiedEnumeratedBusinessSources(
                             1,exact,proof,"scope",auth,null,input,null,true));
                     assertThat(count("marketing_handoff_customer_supplement_receipt")).isZero();
                     assertThat(count("marketing_handoff_work_receipt")).isZero();
                     System.out.println("HANDOFF_CUSTOMER_ORIGINAL_ASSET_EXISTING_CASE_BOARD_INCOMPLETE_OK");
+                    if (moved) System.out.println("HANDOFF_MARKETING_ACTIVE_STORE_MOVE_ASSET_CASE_STILL_INCOMPLETE_OK");
                 } else if (enumerateCustomer) {
                     assertThat(nativeDb).isTrue();
                     var customerKey=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(

@@ -24,6 +24,9 @@ public final class HandoffFinalizeCaseEvidence {
     private static final String LISTING_FIVE_AUTH_LIVE = "bkanent:auth:handoff-listing-five-same-cut-grant-current:v1";
     private static final String LISTING_FIVE_PROOF = "bkanent:listing:handoff-five-kinds-one-native-cut-partial:v1";
     private static final String CUSTOMER_READ = "bkanent:auth:handoff-customer-inquiry-read-only:v1";
+    private static final String CUSTOMER_MOVED_READ = "bkanent:auth:handoff-moved-customer-asset-read-only:v1";
+    private static final String CUSTOMER_MOVED_MARKETING_LIVE = "bkanent:marketing:handoff-moved-customer-asset-cut-current:v1";
+    private static final String CUSTOMER_MOVED_AUTH_LIVE = "bkanent:auth:handoff-moved-customer-asset-grant-current:v1";
     private static final String CUSTOMER_MARKETING_LIVE = "bkanent:marketing:handoff-customer-inquiry-cut-current:v1";
     private static final String CUSTOMER_AUTH_LIVE = "bkanent:auth:handoff-customer-inquiry-grant-current:v1";
     private static final String CUSTOMER_INQUIRIES = "bkanent:customer:handoff-open-inquiries-partial:v1";
@@ -126,6 +129,32 @@ public final class HandoffFinalizeCaseEvidence {
 
     public static void verifyCustomerReadPermit(DepartmentProof department,ReadPermit permit,String keyId,PublicKey key,Instant clock) {
         verifyReadPermit(department,permit,keyId,key,clock,CUSTOMER_READ);
+    }
+
+    /** 调店在岗的短票只供原资产排查，不能替代离职、签收或办结。 */
+    public static ReadPermit issueMovedCustomerAssetReadPermit(DepartmentProof department,FrozenStore store,UUID grantId,
+            long grantVersion,long permissionRevision,long at,long until,String keyId,PrivateKey key) {
+        return issueReadPermit(department,store,grantId,grantVersion,permissionRevision,at,until,keyId,key,CUSTOMER_MOVED_READ);
+    }
+
+    public static void verifyMovedCustomerAssetReadPermit(DepartmentProof department,ReadPermit permit,String keyId,PublicKey key,Instant clock) {
+        verifyReadPermit(department,permit,keyId,key,clock,CUSTOMER_MOVED_READ);
+    }
+
+    public static LiveCheck attestMovedCustomerAssetMarketingCurrent(ReadPermit permit,UUID challenge,Instant at,String keyId,PrivateKey key) {
+        return live(permit,challenge,at,keyId,key,CUSTOMER_MOVED_MARKETING_LIVE);
+    }
+
+    public static LiveCheck attestMovedCustomerAssetAuthCurrent(ReadPermit permit,UUID challenge,Instant at,String keyId,PrivateKey key) {
+        return live(permit,challenge,at,keyId,key,CUSTOMER_MOVED_AUTH_LIVE);
+    }
+
+    public static void verifyMovedCustomerAssetLiveMarketing(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String keyId,PublicKey key) {
+        verifyLive(permit,challenge,check,now,keyId,key,CUSTOMER_MOVED_MARKETING_LIVE);
+    }
+
+    public static void verifyMovedCustomerAssetLiveAuth(ReadPermit permit,UUID challenge,LiveCheck check,Instant now,String keyId,PublicKey key) {
+        verifyLive(permit,challenge,check,now,keyId,key,CUSTOMER_MOVED_AUTH_LIVE);
     }
 
     private static void verifyReadPermit(DepartmentProof department,ReadPermit permit,String keyId,PublicKey key,Instant clock,String domain) {
@@ -429,7 +458,14 @@ public final class HandoffFinalizeCaseEvidence {
     public static CustomerOpenInquiryProof verifyCustomerOpenInquiryAssetProof(DepartmentProof department,ReadPermit permit,
             CustomerOpenInquiryRequest req,CustomerOpenInquiryProof proof,String authId,PublicKey auth,String marketingId,
             PublicKey marketing,String customerId,PublicKey customer,Instant now) {
-        verifyCustomerReadPermit(department,permit,authId,auth,now);
+        return verifyCustomerOpenInquiryAssetProof(department,permit,req,proof,authId,auth,marketingId,marketing,customerId,customer,now,false);
+    }
+
+    public static CustomerOpenInquiryProof verifyCustomerOpenInquiryAssetProof(DepartmentProof department,ReadPermit permit,
+            CustomerOpenInquiryRequest req,CustomerOpenInquiryProof proof,String authId,PublicKey auth,String marketingId,
+            PublicKey marketing,String customerId,PublicKey customer,Instant now,boolean moved) {
+        if (moved) verifyMovedCustomerAssetReadPermit(department,permit,authId,auth,now);
+        else verifyCustomerReadPermit(department,permit,authId,auth,now);
         verifyCustomerOpenInquiryAssetRequest(permit,req,marketingId,marketing);
         if (proof==null || customer==null || auth.equals(customer) || marketing.equals(customer) || customerId==null
                 || !customerId.equals(proof.keyId()) || !customerOpenRequestHash(req).equals(proof.requestHash())) throw denied();
