@@ -1039,6 +1039,8 @@ marketing:
     enabled: false
   independent-text-review-v1:
     enabled: false
+  independent-text-department-application-v1:
+    enabled: false
 $derivative_marketing_yaml
   listing-read:
     key-id: marketing-rehearsal
@@ -1079,7 +1081,10 @@ boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marke
 if [[ "$independent_text_probe" == 1 ]]; then
     boot_packaged_gateway
     source "$p/packaged-independent-text-draft-runtime.sh"
-    if [[ "${BK_INDEPENDENT_TEXT_REVIEW_PROBE:-0}" == 1 ]]; then
+    if [[ "${BK_INDEPENDENT_TEXT_DEPARTMENT_PROBE:-0}" == 1 ]]; then
+        source "$p/packaged-independent-text-department-runtime.sh"
+        verify_independent_text_department
+    elif [[ "${BK_INDEPENDENT_TEXT_REVIEW_PROBE:-0}" == 1 ]]; then
         source "$p/packaged-independent-text-review-runtime.sh"
         verify_independent_text_review
     else
