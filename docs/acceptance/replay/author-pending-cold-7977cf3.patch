@@ -1,0 +1,486 @@
+diff --git a/scripts/verification/run-packaged-listing-source-rehearsal.sh b/scripts/verification/run-packaged-listing-source-rehearsal.sh
+--- a/scripts/verification/run-packaged-listing-source-rehearsal.sh
++++ b/scripts/verification/run-packaged-listing-source-rehearsal.sh
+@@ -103,7 +103,10 @@
+     source "$p/packaged-sale-readonly-rollback.sh"
+     verify_sale_rollback_artifacts
+ fi
+-if [[ "$mode" == --actual-sale-mq-mysql-cold-api ]]; then cold_api=true; fi
++if [[ "$mode" == --actual-sale-mq-mysql-cold-api || "$same_house_mq_probe" == 1 ]]; then cold_api=true; fi
++if [[ -n "${BK_SAME_HOUSE_BROWSER_PROBE:-}" ]]; then
++    [[ "$same_house_mq_probe" == 1 ]] || exit 64
++fi
+ if [[ "$mode" == --actual-sale-mq-mysql-full ]] || "$cold_api" || "$rollback_api"; then native_internal=true; fi
+ if [[ "$mode" == --actual-sale-mq-mysql-auth ]] || "$native_internal"; then native_auth=true; fi
+ if [[ "$mode" == --actual-sale-mq-mysql-business ]] || "$native_auth"; then native_customer=true; fi
+@@ -201,7 +204,7 @@
+ jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
+ java_env=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1)
+ java_local=("${java_env[@]}" "$java_bin")
+-if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 ]]; then
++if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || -n "${BK_FRONT_AUTHOR_PENDING_BROWSER:-}" || "$appointment_inbox" == 1 ]]; then
+     # 仅限制并行隔离制品的资源占用，保留各层的正式超时与鉴权。
+     java_local+=(-Xmx512m -XX:ActiveProcessorCount=3 -XX:+UseSerialGC)
+ fi
+@@ -317,7 +320,7 @@
+     (13,'marketing.campaign.prepare'),(13,'marketing.campaign.read');
+ SQL
+ fi
+-if [[ "$case_alternatives" == 1 ]]; then
++if [[ "$case_alternatives" == 1 || "${BK_FRONT_SHARED_REAL:-0}" == 1 ]]; then
+     sale_mysql_root bk_customer <<'SQL'
+ INSERT INTO customer_profile(id,profile_type,name,mobile,broker_id,owner_user_id,deleted)
+ VALUES (70004,'OWNER','隔离另一经纪人的合成业主','00000000004',403,105,0);
+@@ -656,7 +659,7 @@
+                   "--marketing.reviewed-images.secret-key=$(openssl rand -hex 32)"
+                   "--marketing.reviewed-images.font-file=$font" )
+ fi
+-if ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
++if [[ -z "${BK_FRONT_AUTHOR_PENDING_BROWSER:-}" ]] && ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
+     # 仅显式模式连接本轮新建的回环 Broker；默认用权模式无队列写入。
+     source "$p/marketing-case-loopback-broker.sh"
+     start_case_loopback_broker
+@@ -705,6 +708,10 @@
+ if "$live_sale"; then boot_live_sale_agent_and_memory; fi
+ if [[ -z "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then boot_packaged_gateway; fi
+ 
++if [[ -n "${BK_FRONT_AUTHOR_PENDING_BROWSER:-}" ]]; then
++    [[ "$native_auth" == true && "$native_customer" == true && "$native_listing" == true && "$native_marketing" == true && "$case_mq" == false && -z "$namesrv" && -z "$topic" ]]
++    python3 "$p/author-pending-listeners.py" "$gwport" "$authport" "$listingport" "$customerport"         "$marketingport" "$agentport" "$memoryport" "$mysql_port" "$redisport" "$image_port"         "$authrpc" "$listingrpc" "$customerrpc" "$marketingrpc" | tee "$logs/author-listeners.log"
++fi
+ case_args=()
+ [[ "$mode" == --source-only ]] || case_args=("$w/image-ref" "$w/case-result.json" "$mode")
+ if "$live_sale"; then case_args+=("$agentport" "$w/save-result.json"); fi
+@@ -735,6 +742,45 @@
+     printf 'PACKAGED_DRAFT_EXACT_EXPIRY_TWO_ORIGINAL_ITEMS_ZERO_DECISIONS_COLD_OK\n' | tee -a "$logs/result.log"
+     exit 0
+ fi
++if [[ -n "${BK_FRONT_AUTHOR_PENDING_BROWSER:-}" ]]; then
++    source "$p/author-pending-cold-proof.sh"
++    exit 0
++fi
++if [[ "${BK_FRONT_SHARED_REAL:-0}" == 1 ]]; then
++    grep -Fx 'REAL_SHARED_CURRENT_PREVIEW_EXPLICIT_SAVE_AND_OLD_APPROVAL_UNCHANGED_OK' "$logs/result.log"
++    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/shared-before-empty.log" 2>&1
++    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/shared-before-empty.log"
++    read -r cid previous next oldsha newsha < <(python3 - "$w/shared-browser-proof.json" <<'PYFACT'
++import json, re, sys
++p=json.load(open(sys.argv[1]))
++before,after=p["oldRef"],p["newRef"]
++assert re.fullmatch(r"mwd-[a-f0-9\-]{36}",before["contentId"])
++assert after["contentId"]==before["contentId"] and after["revision"]==before["revision"]+1
++for image in [p["old"],p["new"]]: assert re.fullmatch(r"[a-f0-9]{64}",image["contentHash"])
++print(before["contentId"],before["revision"],after["revision"],p["old"]["contentHash"],p["new"]["contentHash"])
++PYFACT
++    )
++    shared_proof() {
++        sale_mysql_root <<SQL
++START TRANSACTION READ ONLY;
++SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval WHERE content_id='$cid' AND revision_no=$previous AND owner_user_id=105;
++SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval WHERE content_id='$cid' AND revision_no=$next;
++SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_revision WHERE content_id='$cid' AND revision_no=$previous AND JSON_UNQUOTE(JSON_EXTRACT(draft_json,'$.assetRefs[0].contentHash'))='$oldsha';
++SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_revision WHERE content_id='$cid' AND revision_no=$next AND JSON_UNQUOTE(JSON_EXTRACT(draft_json,'$.assetRefs[0].contentHash'))='$newsha';
++SELECT COUNT(*) FROM bk_marketing.marketing_publication_delivery_attempt;
++COMMIT;
++SQL
++    }
++    old_proof="$(shared_proof)"
++    [[ "$old_proof" == $'1\n0\n1\n1\n0' ]]
++    stop_packaged_apps
++    restart_sale_mysql >> "$logs/result.log"
++    [[ "$(shared_proof)" == "$old_proof" ]]
++    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/shared-after-empty.log" 2>&1
++    grep -Fx 'PACKAGED_CASE_MQ_EMPTY_OK' "$logs/shared-after-empty.log"
++    echo 'REAL_SHARED_COLD_OLD_APPROVAL_V1_NEW_UNAPPROVED_V2_ZERO_MQ_OK' | tee -a "$logs/result.log"
++    exit 0
++fi
+ if [[ "$draft_resubmit_probe" == 1 ]]; then
+     grep -Fx 'PACKAGED_MANUAL_DRAFT_RETURN_RESUBMIT_CURRENT_ONLY_OK' "$logs/result.log"
+     "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty > "$logs/draft-resubmit-empty.log" 2>&1
+@@ -841,6 +887,13 @@
+     run_sale_readonly_rollback > >(tee -a "$logs/result.log")
+ fi
+ 
++if [[ "$same_house_mq_probe" == 1 ]]; then
++    # 冷启前先独立保存两条真实消息，准备复核冷启前后两条完整字节。
++    "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --same-house \
++        "$w/onsale-receipt.json" "$w/case-result.json" > "$logs/mq-before-cold.log" 2>&1
++    grep -Fx 'PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK' "$logs/mq-before-cold.log"
++fi
++
+ # 停止实际应用后独立重开临时库，读取原房源和同一笔签约、过户凭据。
+ stop_packaged_apps
+ ledger_java=("${java_local[@]}")
+@@ -862,7 +915,15 @@
+     for name in "${app_names[@]}"; do launch_packaged_app "$name"; done
+     printf 'PACKAGED_COLD_RESTARTED_APPS %s\n' "${#app_names[@]}" | tee -a "$logs/result.log"
+     python3 "$p/packaged-listing-source-rehearsal.py" "$gwport" "$listingport" "$customerrpc" "$w/pass" "$marketingport" \
+-        "${case_args[@]}" "$memoryport" --replay-cold | tee -a "$logs/result.log"
++        "${case_args[@]}" "$memoryport" "$redisport" --replay-cold | tee -a "$logs/result.log"
++    if [[ "$same_house_mq_probe" == 1 && -n "${BK_SAME_HOUSE_BROWSER_PROBE:-}" ]]; then
++        # 两条真实物理消息先对账，浏览器才只读在售原回执；最终仍独立再读 Broker。
++        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --same-house \
++            "$w/onsale-receipt.json" "$w/case-result.json" > "$logs/mq-before-browser.log" 2>&1
++        grep -Fx 'PACKAGED_SAME_HOUSE_TWO_EXACT_MESSAGES_OK' "$logs/mq-before-browser.log"
++        "${NODE_BIN:-node}" "$BK_SAME_HOUSE_BROWSER_PROBE" "$gwport" "$w/pass" "$w/onsale-receipt.json" \
++            "$logs/mq-before-browser.log" | tee -a "$logs/result.log"
++    fi
+     stop_packaged_apps
+ fi
+ if "$live_sale"; then
+@@ -908,6 +969,8 @@
+         diff -u <(sed -n '/^MQ_COLD_SNAPSHOT /s/ max=1 / max=2 /p' "$w/onsale-before-case.log") \
+             <(grep '^MQ_COLD_SNAPSHOT .* offset=0 ' "$logs/mq-readback.log")
+         printf 'PACKAGED_SAME_HOUSE_ORIGINAL_SALE_BYTES_UNCHANGED_OK\n'
++        diff -u <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-before-cold.log") <(grep '^MQ_COLD_SNAPSHOT ' "$logs/mq-readback.log")
++        printf 'PACKAGED_SAME_HOUSE_BOTH_BROKER_SNAPSHOTS_UNCHANGED_OK\n'
+     fi
+     grep -Fx 'PACKAGED_CASE_MQ_RECEIPT_READBACK_OK' "$logs/mq-readback.log"
+     if [[ "$case_double_image" == 1 ]]; then
+diff --git a/scripts/verification/packaged-listing-source-rehearsal.py b/scripts/verification/packaged-listing-source-rehearsal.py
+--- a/scripts/verification/packaged-listing-source-rehearsal.py
++++ b/scripts/verification/packaged-listing-source-rehearsal.py
+@@ -102,7 +102,7 @@
+ def wait_signed_agent_reads(owner, foreign):
+     # HTTP 健康不代表鉴权 RPC 已就绪。只探不存在的合成运行，不读原稿也不重试业务断言。
+     probe = "/agent/supervisor/marketing-draft-runs/cold-readiness-probe-no-such-run"
+-    until = time.monotonic() + (45 if approval_recovery or approval_expiry or frontend_onsale else 20)
++    until = time.monotonic() + (45 if approval_recovery or approval_expiry or frontend_onsale or same_house_broker.is_file() else 20)
+     unavailable = 0
+     while time.monotonic() < until:
+         for token in (owner, foreign):
+@@ -234,9 +234,18 @@
+     wait_signed_agent_reads(owner, foreign)
+     route = "/agent/supervisor/marketing-draft-runs/" + original["runId"]
+     reference = {field: original[field] for field in ("contentId", "revision", "contentHash")}
+-    # 新进程重登不换业务会话、run 或请求号；先读，再精确重放原命令。
++    files = pathlib.Path(sys.argv[4]).parent
++    onsale = json.loads((files / "onsale-receipt.json").read_text()) if same_house_broker.is_file() else None
++    current_reference = reference
++    if onsale is not None:
++        # 送审后的当前头与最初保存的原回执不是一个版本，冷启两种结果都不能串读。
++        current_reference = onsale["plan"]["approvedDraft"]["draft"]["ref"]
++        assert current_reference["contentId"] == reference["contentId"]
++        assert current_reference["revision"] == reference["revision"] + 1
++        assert current_reference["contentHash"] != reference["contentHash"]
++    # 新进程重登不换业务会话、run 或请求号；先读当前，再精确重放原命令。
+     read = request("GET", route, token=owner)
+-    assert read["draft"]["ref"] == reference
++    assert read["draft"]["ref"] == current_reference
+     request("GET", route, token=foreign, expected=404)
+     original_command = original["operation"]
+     assert original_command["sessionId"] == original["sessionId"]
+@@ -251,11 +260,26 @@
+     assert request("GET", "/auth/me", token=revoked)["permissionRevision"] == saved_auth["permissionRevision"]
+     request("POST", "/marketing/publication/channels/7/rights/trade-case-final", publication["finalCommand"], revoked, 403)
+     print("PACKAGED_COLD_PUBLICATION_ORIGINAL_API_OK", flush=True)
++    if onsale is not None:
++        assert publication["sameHouseOnSale"] is True
++        frozen = json.loads((files / "onsale-prepared.json").read_text())
++        route = frozen["route"]
++        original_queue = request("GET", route, token=owner)
++        assert original_queue["status"] == "ENQUEUED"
++        assert original_queue["plan"] == onsale["plan"] and original_queue["receipt"] == onsale["receipt"]
++        # 本轮外部门身份在发布读取的独立权限边界被拒，不得读取冻结计划。
++        assert request("GET", route, token=foreign, expected=403) == "PERMISSION_DENIED"
++        # 同一个原确认号只能读回原入队凭据，不允许发第二条在售消息。
++        approval = frozen["approval"]
++        command = {"type": "PUBLISH", "sessionId": frozen["session"], "requestId": "onsale-explicit-publish",
++                   "approvalId": approval["approvalId"], "subject": approval["subject"]}
++        assert request("POST", route + "/commands", command, owner)["receipt"] == onsale["receipt"]
++        print("PACKAGED_SAME_HOUSE_COLD_ONSALE_ORIGINAL_API_OK", flush=True)
+     raise SystemExit(0)
+ 
+ owner, reviewer, foreign = map(login, ("pilot-agent", "pilot-review", "pilot-other"))
+ # 授权依赖要先通过真实签名读，不能用写请求试探它是否就绪。
+-if approval_recovery or approval_expiry or frontend_onsale:
++if approval_recovery or approval_expiry or frontend_onsale or same_house_broker.is_file():
+     wait_signed_agent_reads(owner, foreign)
+ base = "/listings/business/v1"
+ candidates = base + "/marketing-candidates"
+@@ -341,12 +365,23 @@
+ print("REAL_LISTING_FOR_SALE_SOURCE_OK", ident, "row_versions=0/1/2", "old=" + old["listingVersion"],
+       "current=" + new["listingVersion"], "price=9600000.01", flush=True)
+ 
++if os.getenv("BK_FRONT_AUTHOR_PENDING_BROWSER"):
++    from packaged_author_pending_browser_probe import verify
++    verify(request, owner, foreign, ident, pathlib.Path(sys.argv[4]).parent, gateway, pathlib.Path(sys.argv[4]))
++    raise SystemExit(0)
+ sale_origin = save(request, owner, foreign, new["listingRef"], sys.argv[10]) if live_sale else None
+ if approval_expiry:
+     from packaged_marketing_approval_expiry import verify
+     assert sale_origin is not None
+     sale_file = pathlib.Path(sys.argv[10])
+     verify(request, owner, foreign, login, json.loads(sale_file.read_text()), sale_file.parent)
++    raise SystemExit(0)
++if os.getenv("BK_FRONT_SHARED_REAL") == "1":
++    from packaged_shared_browser_probe import verify
++    assert sale_origin is not None
++    sale_file = pathlib.Path(sys.argv[10])
++    verify(request, login, owner, foreign, reviewer, json.loads(sale_file.read_text()), sale_file.parent, gateway,
++           pathlib.Path(sys.argv[4]))
+     raise SystemExit(0)
+ if os.getenv("BK_DRAFT_RETURN_RESUBMIT_PROBE") == "1":
+     from packaged_marketing_draft_resubmit import verify
+diff --git a/scripts/verification/packaged_shared_browser_probe.py b/scripts/verification/packaged_shared_browser_probe.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/verification/packaged_shared_browser_probe.py
+@@ -0,0 +1,95 @@
++"""只在完整隔离真实 Agent/Marketing 栈核实共享素材跟版，绝不外发。"""
++import hashlib
++import json
++import os
++from pathlib import Path
++import struct
++import subprocess
++import urllib.request
++import zlib
++
++def generated_png(rgb):
++    def chunk(kind, data):
++        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
++    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", 320, 240, 8, 2, 0, 0, 0))
++            + chunk(b"IDAT", zlib.compress((b"\x00" + bytes(rgb) * 320) * 240)) + chunk(b"IEND", b""))
++
++def verify(request, login, author, foreign, reviewer, original, folder, gateway, password_file):
++    assert [line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"]
++    member = login("pilot-buyer")
++    run_id = "packaged-shared-member-browser"
++    run = "/agent/supervisor/marketing-draft-runs/" + run_id
++    base = "/marketing/draft-images"
++    aid, hash1 = (folder / "image-ref").read_text().split()
++    assert hashlib.sha256((folder / "source.png").read_bytes()).hexdigest() == hash1
++    old = {"imageUuid": aid, "version": 1, "contentHash": hash1}
++    library = base + "/library/" + aid
++    assert request("POST", library + "/publish", old, author) == old
++    assert request("PUT", library + "/scope", {"scope": "COMPANY"}, author) == "COMPANY"
++    assert request("GET", library, token=member) == old
++    request("GET", library, token=foreign, expected=(403, 404))
++
++    # 给共享成员建立自己的在售来源，绝不放宽对另一经纪人房源的读取范围。
++    listing = request("POST", "/listings", {"ownerCustomerId":70004, "requestId":"shared-browser-member-listing",
++        "title":"隔离共享图浏览器专用房源", "address":"隔离合成地址", "communityName":"隔离合成小区",
++        "districtCode":"440106", "layout":"4室2厅", "area":200, "totalPrice":950}, member)
++    listing_id = str(listing["id"])
++    applications = "/listings/" + listing_id + "/listing-applications"
++    application = request("POST", applications, {"requestId":"shared-browser-member-submit", "expectedVersion":0}, member)
++    listing_approved = request("POST", applications + "/" + application["applicationId"] + "/review",
++        {"requestId":"shared-browser-listing-approve", "expectedSubmittedVersion":0, "decision":"APPROVE"}, reviewer)
++    assert listing_approved["listingStatus"] == "ON_SALE"
++    session = "packaged-shared-member-session"
++    def send(payload):
++        return request("POST", run + "/commands", {**payload, "sessionId":session}, member)
++    saved = send({"type":"SAVE","requestId":"shared-browser-member-draft","listingRef":{"sourceSystem":"legacy-local","sourceId":listing_id},
++        "title":"合成共享图文草稿","body":"同公司成员独立经办的在售说明。"})
++    assert saved["status"] == "SAVED" and not saved.get("approvalId")
++    pinned = saved["draft"]["ref"]
++    assert request("POST", base + "/selections", {"draft":pinned,"image":old}, member) == old
++    waiting = send({"type":"SUBMIT_WITH_IMAGES","requestId":"shared-browser-member-review","draft":pinned,
++                    "selectedAssets":[{"assetId":aid,"version":1,"contentHash":hash1}]})
++    assert waiting["status"] == "WAITING_HUMAN"
++    approval_id = waiting["approvalId"]
++    approval_path = "/agent/studio/v1/marketing-draft-approvals/" + approval_id
++    detail = request("GET", approval_path, token=member)
++    ref = detail["view"]["draft"]["ref"]
++    review_image = f"{base}/drafts/{ref['contentId']}/reviews/{ref['revision']}/{ref['contentHash']}/images/{aid}"
++    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
++    with opener.open(urllib.request.Request(f"http://127.0.0.1:{gateway}"+review_image,
++        headers={"Authorization":"Bearer "+member}),timeout=15) as response:
++        assert response.headers.get_content_type() == "image/png"
++        old_preview = hashlib.sha256(response.read()).hexdigest()
++    assert old_preview != hash1
++    approve = {"type":"DECIDE","requestId":"shared-browser-member-original-approval",
++               "approvalId":approval_id,"subject":detail["subject"],"decision":"APPROVE","answers":{}}
++    approved = send(approve)
++    assert approved["status"] == "APPROVED" and approved["draft"]["ref"] == ref
++    assert approved["draft"]["assetRefs"] == [{"assetId":aid,"version":1,"contentHash":hash1}]
++    update = f"{base}/drafts/{ref['contentId']}/selection-update?revision={ref['revision']}&contentHash={ref['contentHash']}"
++    assert request("GET", update, token=member) == {"state":"CURRENT","currentAssets":[]}
++
++    new_png = generated_png((123, 58, 41))
++    hash2 = hashlib.sha256(new_png).hexdigest()
++    assert hash2 != hash1
++    changed = request("PUT", library + f"/draft?expectedVersion=1&expectedHash={hash1}", new_png, author,
++                      extra_headers={"Content-Type":"image/png"})
++    new = {"imageUuid": aid, "version": 2, "contentHash": hash2}
++    assert changed == new
++    assert request("GET", update, token=member) == {"state":"CURRENT","currentAssets":[]}
++    assert request("POST", library + "/publish", new, author) == new
++    assert request("GET", library, token=member) == new
++    assert request("GET", update, token=member) == {"state":"UPDATE_AVAILABLE","currentAssets":[new]}
++    request("GET", update, token=foreign, expected=403)
++    assert request("GET", run, token=member) == approved
++    bag = {"runId":run_id,"oldRef":ref,"old":old,"new":new}
++    subprocess.run(["node",os.environ["BK_FRONT_SHARED_BROWSER"],str(gateway),str(password_file)],
++                   input=json.dumps(bag),text=True,check=True,timeout=120)
++    latest = request("GET", run, token=member)
++    ref2 = latest["draft"]["ref"]
++    assert latest["status"] == "SAVED" and not latest.get("approvalId")
++    assert ref2["contentId"] == ref["contentId"] and ref2["revision"] == ref["revision"]+1 and ref2["contentHash"] != ref["contentHash"]
++    assert latest["draft"]["assetRefs"] == [{"assetId":aid,"version":2,"contentHash":hash2}]
++    assert send(approve) == approved
++    (folder / "shared-browser-proof.json").write_text(json.dumps({**bag,"newRef":ref2,"oldApproval":approval_id}))
++    print("REAL_SHARED_CURRENT_PREVIEW_EXPLICIT_SAVE_AND_OLD_APPROVAL_UNCHANGED_OK",flush=True)
+diff --git a/scripts/verification/author-pending-listeners.py b/scripts/verification/author-pending-listeners.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/verification/author-pending-listeners.py
+@@ -0,0 +1,35 @@
++"""只读内核套接字表：不改网络，不允许预检失败进入业务。"""
++import ipaddress
++import sys
++import time
++from pathlib import Path
++
++v4 = {int(port) for port in sys.argv[1:11]}
++v6 = {int(port) for port in sys.argv[11:]}
++assert len(v4) == 10 and len(v6) == 4 and not v4 & v6
++deadline = time.monotonic() + 135
++while time.monotonic() < deadline:
++    locals_by_port = {}
++    for table, family in [("tcp", 4), ("tcp6", 6)]:
++        for row in Path("/proc/net/" + table).read_text().splitlines()[1:]:
++            fields = row.split()
++            if fields[3] != "0A":
++                continue
++            ip, raw_port = fields[1].split(":")
++            raw = bytes.fromhex(ip)
++            if sys.byteorder == "little":
++                raw = b"".join(raw[start:start + 4][::-1] for start in range(0, len(raw), 4))
++            addr = ipaddress.ip_address(raw)
++            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
++                addr = addr.ipv4_mapped
++            port = int(raw_port, 16)
++            assert ipaddress.ip_address("127.0.0.1") == addr or ipaddress.ip_address("::1") == addr, (
++                "不允许非回环监听", str(addr), port)
++            locals_by_port.setdefault(port, set()).add(str(addr))
++    if all(locals_by_port.get(port) == {"127.0.0.1"} for port in v4) and all(
++            locals_by_port.get(port) == {"::1"} for port in v6):
++        print("REAL_AUTHOR_ISOLATED_EXACT_LOOPBACK_LISTENERS_OK", flush=True)
++        break
++    time.sleep(.5)
++else:
++    raise SystemExit("隔离所需监听未全部就绪或绑定与指定回环地址不符")
+diff --git a/scripts/verification/author-pending-cold-proof.sh b/scripts/verification/author-pending-cold-proof.sh
+new file mode 100644
+--- /dev/null
++++ b/scripts/verification/author-pending-cold-proof.sh
+@@ -0,0 +1,38 @@
++# 测试专用：同一物理库暖冷核对原回执摘要、当前稿和零投递。
++grep -Fx 'REAL_AUTHOR_PENDING_DRAFT_EXPLICIT_SAVE_NO_DECISION_OK' "$logs/result.log"
++read -r cid previous next oldhash newhash oldimage newimage author listing < <(
++    python3 - "$w/author-pending-proof.json" <<'PY'
++import json,re,sys
++d=json.load(open(sys.argv[1])); b,a=d["oldRef"],d["newRef"]
++assert re.fullmatch(r"mwd-[a-f0-9\-]{36}",b["contentId"])
++assert a["contentId"]==b["contentId"] and a["revision"]==b["revision"]+1 and type(b["revision"]) is int and b["revision"]>0
++for digest in (b["contentHash"],a["contentHash"],d["oldImage"],d["newImage"]):
++    assert re.fullmatch(r"[a-f0-9]{64}",digest)
++assert type(d["author"]) is int and d["author"]>0 and re.fullmatch("[0-9]+",d["listing"])
++print(b["contentId"],b["revision"],a["revision"],b["contentHash"],a["contentHash"],d["oldImage"],d["newImage"],d["author"],d["listing"])
++PY
++)
++author_pending_sql() {
++    sale_mysql_root <<SQL
++START TRANSACTION READ ONLY;
++SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft WHERE content_id='$cid' AND owner_user_id=$author AND current_revision=$next AND active_review_task_id IS NULL;
++SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_revision WHERE content_id='$cid' AND revision_no>$previous;
++SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_revision WHERE content_id='$cid' AND revision_no=$previous AND content_hash='$oldhash' AND JSON_UNQUOTE(JSON_EXTRACT(draft_json,'$.assetRefs[0].contentHash'))='$oldimage' AND JSON_UNQUOTE(JSON_EXTRACT(listing_snapshot_json,'$.listingId'))='$listing';
++SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_revision WHERE content_id='$cid' AND revision_no=$next AND content_hash='$newhash' AND JSON_UNQUOTE(JSON_EXTRACT(draft_json,'$.assetRefs[0].contentHash'))='$newimage' AND JSON_UNQUOTE(JSON_EXTRACT(listing_snapshot_json,'$.listingId'))='$listing';
++SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_workflow WHERE run_id='packaged-author-pending-browser' AND actor_id='$author' AND approval_id IS NULL;
++SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command WHERE run_id='packaged-author-pending-browser' AND request_id='author-pending-original-submit' AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.status'))='WAITING_HUMAN' AND JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.draft.ref.contentHash'))='$oldhash';
++SELECT SHA2(result_json,256) FROM bk_agent.agent_supervised_draft_command WHERE run_id='packaged-author-pending-browser' AND request_id='author-pending-original-submit';
++SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_command WHERE run_id='packaged-author-pending-browser' AND request_id='author-pending-stale-decision';
++SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_audit a JOIN bk_marketing.marketing_workflow_draft_task t ON a.task_id=t.task_id WHERE t.run_id='packaged-author-pending-browser' AND a.event_kind='HUMAN_DECISION';
++SELECT COUNT(*) FROM bk_marketing.marketing_workflow_draft_approval WHERE content_id='$cid';
++SELECT COUNT(*) FROM bk_marketing.marketing_publication_workflow;
++SELECT COUNT(*) FROM bk_marketing.marketing_publication_delivery_attempt;
++COMMIT;
++SQL
++}
++warm="$(author_pending_sql)"
++[[ "$warm" =~ ^$'1\n1\n1\n1\n1\n1\n'[a-f0-9]{64}$'\n0\n0\n0\n0\n0'$ ]]
++stop_packaged_apps
++restart_sale_mysql >> "$logs/result.log"
++[[ "$(author_pending_sql)" == "$warm" ]]
++printf 'REAL_AUTHOR_PENDING_COLD_ORIGINAL_RECEIPT_AND_ONE_UNSUBMITTED_REVISION_ZERO_DELIVERY_OK\n' | tee -a "$logs/result.log"
+diff --git a/scripts/verification/packaged_author_pending_browser_probe.py b/scripts/verification/packaged_author_pending_browser_probe.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/verification/packaged_author_pending_browser_probe.py
+@@ -0,0 +1,74 @@
++"""只在真实合成回环环境验证原作者普通待审跟版。"""
++import hashlib
++import json
++import os
++from pathlib import Path
++import subprocess
++from packaged_shared_browser_probe import generated_png
++
++
++def verify(request, author, foreign, listing_id, folder, gateway, password_file):
++    assert [row.split(":")[0].strip() for row in Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"]
++    who = request("GET", "/auth/me", token=author)
++    author_id = int(who.get("userId") or who["id"])
++    run_id = "packaged-author-pending-browser"
++    title, body = "隔离作者原图跟版", "同一经办真实房源，仅供隔离回归。"
++    run = "/agent/supervisor/marketing-draft-runs/" + run_id
++    base = "/marketing/draft-images"
++    aid, hash1 = (folder / "image-ref").read_text().split()
++    assert hashlib.sha256((folder / "source.png").read_bytes()).hexdigest() == hash1
++    old = {"imageUuid": aid, "version": 1, "contentHash": hash1}
++    library = f"{base}/library/{aid}"
++    assert request("POST", library + "/publish", old, author) == old
++
++    def send(payload, expected=200):
++        return request("POST", run + "/commands",
++                       {**payload, "sessionId": "packaged-author-pending-session"}, author, expected)
++
++    saved = send({"type": "SAVE", "requestId": "author-pending-draft",
++                  "listingRef": {"sourceSystem": "legacy-local", "sourceId": listing_id},
++                  "title": title, "body": body})
++    assert saved["status"] == "SAVED" and not saved.get("approvalId")
++    pinned = saved["draft"]["ref"]
++    assert request("POST", base + "/selections", {"draft": pinned, "image": old}, author) == old
++    submit = {"type": "SUBMIT_WITH_IMAGES", "requestId": "author-pending-original-submit", "draft": pinned,
++              "selectedAssets": [{"assetId": aid, "version": 1, "contentHash": hash1}]}
++    waiting = send(submit)
++    assert waiting["status"] == "WAITING_HUMAN"
++    approval = waiting["approvalId"]
++    path = "/agent/studio/v1/marketing-draft-approvals/" + approval
++    detail = request("GET", path, token=author)
++    ref = detail["view"]["draft"]["ref"]
++    request("GET", path, token=foreign, expected=(403, 404))
++    update = f"{base}/drafts/{ref['contentId']}/selection-update?revision={ref['revision']}&contentHash={ref['contentHash']}"
++    assert request("GET", update, token=author) == {"state": "CURRENT", "currentAssets": []}
++    new_png = generated_png((53, 107, 159))
++    hash2 = hashlib.sha256(new_png).hexdigest()
++    new = {"imageUuid": aid, "version": 2, "contentHash": hash2}
++    assert hash2 != hash1
++    assert request("PUT", library + f"/draft?expectedVersion=1&expectedHash={hash1}", new_png, author,
++                   extra_headers={"Content-Type": "image/png"}) == new
++    assert request("GET", update, token=author) == {"state": "CURRENT", "currentAssets": []}
++    assert request("POST", library + "/publish", new, author) == new
++    assert request("GET", update, token=author) == {"state": "UPDATE_AVAILABLE", "currentAssets": [new], "canReplacePendingReview": True}
++    request("GET", update, token=foreign, expected=(403, 404))
++    assert send(submit) == waiting
++    bag = {"runId": run_id, "oldRef": ref, "old": old, "new": new, "approvalId": approval,
++           "authorUsername": "pilot-agent", "otherUsername": "pilot-other", "authorUserId": author_id,
++           "expectedListingId": listing_id, "expectedTitle": title, "expectedBody": body}
++    subprocess.run(["node", os.environ["BK_FRONT_AUTHOR_PENDING_BROWSER"], str(gateway), str(password_file)],
++                   input=json.dumps(bag), text=True, check=True, timeout=120)
++    latest = request("GET", run, token=author)
++    ref2 = latest["draft"]["ref"]
++    assert latest["status"] == "SAVED" and not latest.get("approvalId")
++    assert ref2["contentId"] == ref["contentId"] and ref2["revision"] == ref["revision"] + 1
++    assert latest["draft"]["assetRefs"] == [{"assetId": aid, "version": 2, "contentHash": hash2}]
++    assert send({"type": "DECIDE", "requestId": "author-pending-stale-decision", "approvalId": approval,
++                 "subject": detail["subject"], "decision": "APPROVE", "answers": {}}, 409) == "DRAFT_APPROVAL_NOT_CURRENT"
++    replay = send(submit)
++    assert replay["status"] == "FAILED" and replay["failure"]["code"] == "DRAFT_APPROVAL_NOT_CURRENT"
++    assert replay["draft"]["ref"] == ref and not replay.get("approvalId")
++    proof = {"oldRef": ref, "newRef": ref2, "author": author_id,
++             "listing": str(listing_id), "oldImage": hash1, "newImage": hash2}
++    (folder / "author-pending-proof.json").write_text(json.dumps(proof), encoding="utf-8")
++    print("REAL_AUTHOR_PENDING_DRAFT_EXPLICIT_SAVE_NO_DECISION_OK", flush=True)
