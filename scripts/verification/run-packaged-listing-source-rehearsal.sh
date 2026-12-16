@@ -1037,6 +1037,8 @@ $(cat "$w/marketing-a2a.yaml")
 marketing:
   independent-text-draft-v1:
     enabled: false
+  independent-text-review-v1:
+    enabled: false
 $derivative_marketing_yaml
   listing-read:
     key-id: marketing-rehearsal
@@ -1077,7 +1079,12 @@ boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marke
 if [[ "$independent_text_probe" == 1 ]]; then
     boot_packaged_gateway
     source "$p/packaged-independent-text-draft-runtime.sh"
-    verify_independent_text_draft
+    if [[ "${BK_INDEPENDENT_TEXT_REVIEW_PROBE:-0}" == 1 ]]; then
+        source "$p/packaged-independent-text-review-runtime.sh"
+        verify_independent_text_review
+    else
+        verify_independent_text_draft
+    fi
     exit 0
 fi
 if "$live_sale"; then boot_live_sale_agent_and_memory; fi
