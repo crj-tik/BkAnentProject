@@ -80,6 +80,97 @@ final class CustomerHandoffInquiryCase {
         return HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryProof(request,anonymized,customerId,customer);
     }
 
+    HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof enumerateDepartedOpenAssets(
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest request,String marketingId,PublicKey marketing,String authId,
+            PublicKey auth,String customerId,PrivateKey customer,Gate gate,Clock clock,CustomerInquiryCommandReceiptStore receipts) {
+        if (marketing==null || auth==null || marketing.equals(auth) || gate==null || receipts==null) throw unavailable();
+        var scope=HandoffFinalizeCaseEvidence.verifyDepartment(department,marketingId,marketing,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryAssetRequest(permit,request,marketingId,marketing);
+        live(permit,marketingId,marketing,authId,auth,gate,clock);
+        var first=readOpenAssets(scope,permit,receipts);
+        if (first==null || first.isEmpty()) throw unavailable();
+        live(permit,marketingId,marketing,authId,auth,gate,clock);
+        var latest=readOpenAssets(scope,permit,receipts);
+        if (!first.equals(latest)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var items=first.stream().map(item->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
+                HandoffFinalizeCaseEvidence.customerInquiryOpaqueRef(department,item.id(),customerId,customer),item.version()))
+                .sorted(java.util.Comparator.comparing(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        return HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryAssetProof(request,items,customerId,customer);
+    }
+
+    private List<AssetItem> readOpenAssets(HandoffFinalizeCaseEvidence.Case scope,HandoffFinalizeCaseEvidence.ReadPermit permit,
+            CustomerInquiryCommandReceiptStore receipts) {
+        try {
+            return transaction.execute(tx->{
+                if (!Boolean.TRUE.equals(jdbc.queryForObject("SELECT @@session.transaction_read_only",Boolean.class))) return null;
+                var rows=jdbc.query("""
+                        SELECT i.id,i.customer_id,i.listing_id,i.checked_listing_version,i.status,i.inquiry_channel,i.inquiry_content,
+                            o.company_id AS inquiry_company,o.business_date,o.command_digest,o.command_id,o.verified_at_epoch,
+                            a.company_id AS asset_company,a.store_org_id AS asset_store,a.initial_identity_revision,
+                            a.created_ms,a.ingress_binding_sha256,a.signed_scope_sha256,r.request_id AS receipt_id,r.request_hash,
+                            CASE WHEN i.owner_user_id=o.actor_user_id AND i.broker_id=o.broker_id AND i.broker_id>0
+                                AND i.listing_id=o.listing_id AND i.checked_listing_version=o.listing_version
+                                AND i.validation_state='CONFIRMED' AND c.profile_type='CUSTOMER' AND c.deleted=0
+                                AND c.owner_user_id=i.owner_user_id AND c.broker_id=i.broker_id
+                                AND a.profile_type='CUSTOMER' AND a.initial_owner_user_id=i.owner_user_id
+                                AND a.initial_broker_id=i.broker_id THEN 1 ELSE 0 END AS exact_basis
+                        FROM customer_listing_inquiry i
+                        LEFT JOIN customer_inquiry_day_store_origin o ON o.inquiry_id=i.id
+                        LEFT JOIN customer_profile c ON c.id=i.customer_id
+                        LEFT JOIN customer_profile_original_store a ON a.profile_id=c.id
+                        LEFT JOIN customer_inquiry_command_receipt r ON r.inquiry_id=i.id AND r.actor_user_id=i.owner_user_id
+                            AND r.operation='customer.inquiry.create' AND r.request_id=o.command_id AND r.status='COMPLETED'
+                        WHERE i.deleted=0 AND (i.status IS NULL OR i.status<>'CLOSED')
+                            AND (i.owner_user_id=? OR o.actor_user_id=? OR a.initial_owner_user_id=? OR i.owner_user_id IS NULL)
+                        ORDER BY i.id LIMIT 65
+                        """,(r,n)->{
+                    long inquiry=r.getLong("id"), profile=r.getLong("customer_id"), listing=r.getLong("listing_id");
+                    long company=r.getLong("asset_company"), store=r.getLong("asset_store"), created=r.getLong("created_ms");
+                    long originalRevision=r.getLong("initial_identity_revision");
+                    var phase=r.getString("status"); var businessDate=r.getObject("business_date",java.time.LocalDate.class);
+                    var version=r.getString("checked_listing_version"); var command=r.getString("command_id");
+                    var origin=r.getString("command_digest"); var ingress=r.getString("ingress_binding_sha256");
+                    var signedScope=r.getString("signed_scope_sha256"); var persisted=r.getBytes("request_hash");
+                    // 客户资产店来自真实首接；即使操作店或业绩日门店不同，也不能代替客户原店。
+                    if (!r.getBoolean("exact_basis") || inquiry<=0 || profile<=0 || listing<=0 || company!=scope.company()
+                            || company!=r.getLong("inquiry_company") || store<=0 || created<=0 || originalRevision<0
+                            || created/1000>r.getLong("verified_at_epoch") || businessDate==null
+                            || !("OPEN".equals(phase) || "FOLLOWING".equals(phase))
+                            || version==null || !version.matches("0|[1-9][0-9]{0,18}") || command==null
+                            || !command.equals(r.getString("receipt_id")) || !digest(origin) || !digest(ingress) || !digest(signedScope)
+                            || persisted==null || persisted.length!=32 || !origin.equals(java.util.HexFormat.of().formatHex(persisted))) {
+                        return new AssetCandidate(false,0,null);
+                    }
+                    // 按真实创建命令重算：换客户但沿用旧咨询摘要，不得被归入任何原资产门店。
+                    var commandBody=new com.bkanent.customer.model.CustomerInquiryCreateRequest(listing,
+                            r.getString("inquiry_channel"),r.getString("inquiry_content"),command);
+                    if (!java.security.MessageDigest.isEqual(persisted,receipts.requestHash(profile,commandBody)))
+                        return new AssetCandidate(false,0,null);
+                    String exact=AuthzCanonicalHash.bodyHash(("CUSTOMER_OPEN_INQUIRY_ORIGINAL_ASSET_V1\n"+scope.cutDigest()+"\n"
+                            +scope.assignmentVersion()+"\n"+scope.archiveVersion()+"\n"+permit.store().mappingRevision()+"\n"
+                            +inquiry+"\n"+profile+"\n"+listing+"\n"+version+"\n"+phase+"\n"+businessDate+"\n"+origin+"\n"
+                            +company+"\n"+store+"\n"+originalRevision+"\n"+ingress+"\n"+signedScope).getBytes(StandardCharsets.US_ASCII));
+                    return new AssetCandidate(true,store,new AssetItem(inquiry,exact));
+                },scope.outgoing(),scope.outgoing(),scope.outgoing());
+                if (rows.size()>64) return null;
+                var seen=new java.util.HashSet<Long>(); var exact=new ArrayList<AssetItem>();
+                // 未证旧项先经过完整候选扫描；拒绝而不是把来源缺失或截断说成零项。
+                for (var row:rows) {
+                    if (!row.exact() || !seen.add(row.item().id())) return null;
+                    if (row.store()==permit.store().organization()) exact.add(row.item());
+                }
+                return List.copyOf(exact);
+            });
+        } catch (DataAccessException | TransactionException invalid) { throw unavailable(); }
+    }
+
+    private static boolean digest(String value) { return value!=null && value.matches("[0-9a-f]{64}"); }
+    private record AssetItem(long id,String version) { }
+    private record AssetCandidate(boolean exact,long store,AssetItem item) { }
+
     private java.util.List<CustomerInquiryHandoffFacts.Item> readOpenItems(HandoffFinalizeCaseEvidence.Case scope,
             HandoffFinalizeCaseEvidence.ReadPermit permit) {
         try {

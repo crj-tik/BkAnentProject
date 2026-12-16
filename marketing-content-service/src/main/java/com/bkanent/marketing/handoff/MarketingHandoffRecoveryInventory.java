@@ -295,6 +295,34 @@ final class MarketingHandoffRecoveryInventory {
         return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(result));
     }
 
+    MarketingHandoffReceiptAudit.SourceBoard inspectCaseCustomerOpenInquiryAssets(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,
+            PublicKey auth,String customerId,PublicKey customer,CustomerEnumerationReader reader) {
+        if (reader==null || auth==null || customer==null || auth.equals(customer) || auth.equals(marketingKey)
+                || customer.equals(marketingKey)) throw unavailable();
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
+        var baseline=inspectReadableCaseSources(outgoing,ref,department);
+        var request=HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryAssetRequest(permit,marketingKeyId,issuer);
+        final HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof proved;
+        try { proved=reader.read(request); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        var current=inspectReadableCaseSources(outgoing,ref,department);
+        if (!baseline.equals(current)) throw conflict();
+        var exact=HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryAssetProof(department,permit,request,proved,
+                authId,auth,marketingKeyId,marketingKey,customerId,customer,clock.instant());
+        requireDepartmentCaseCurrent(outgoing,ref,department);
+        var items=exact.items().stream().map(i->new MarketingHandoffReceiptAudit.SourceItem(i.opaqueRef(),i.versionDigest(),false)).toList();
+        var result=new ArrayList<>(current.sources());
+        String source="CUSTOMER_OPEN_INQUIRY_ORIGINAL_ASSET";
+        result.removeIf(row->source.equals(row.source()));
+        // 独立来源行只表明原资产店正项；不消费旧归因的收讫、不证明 Customer 全量或正式生效。
+        result.add(new MarketingHandoffReceiptAudit.SourceItems(source,MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN,
+                items,items.stream().map(MarketingHandoffReceiptAudit.SourceItem::opaqueRef).toList()));
+        return new MarketingHandoffReceiptAudit.SourceBoard(current.status(),List.copyOf(result));
+    }
+
     private java.util.Map<CustomerReceiptKey,UUID> readAllCustomerInquiryReceipts(HandoffFinalizeCaseEvidence.Case scope) {
         try {
             return Objects.requireNonNull(reads.execute(tx->{
@@ -995,15 +1023,24 @@ final class MarketingHandoffRecoveryInventory {
     MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedEnumeratedBusinessSources(long outgoing,Ref ref,
             HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
             ListingEnumerationBoardInput listing,CustomerEnumerationBoardInput customer,AgentBoardSource agent) {
+        return inspectUnifiedEnumeratedBusinessSources(outgoing,ref,department,authId,auth,listing,customer,agent,false);
+    }
+
+    MarketingHandoffReceiptAudit.SourceBoard inspectUnifiedEnumeratedBusinessSources(long outgoing,Ref ref,
+            HandoffFinalizeCaseEvidence.DepartmentProof department,String authId,PublicKey auth,
+            ListingEnumerationBoardInput listing,CustomerEnumerationBoardInput customer,AgentBoardSource agent,boolean originalCustomerAsset) {
+        if (originalCustomerAsset && customer==null) throw unavailable();
         if (customer==null) return inspectUnifiedEnumeratedCaseSources(outgoing,ref,department,authId,auth,listing,null,agent);
         if (listing!=null && Objects.equals(customer.key(),listing.key())
                 || agent!=null && Objects.equals(customer.key(),sourceKey)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         var baseline=inspectReadableCaseSources(outgoing,ref,department);
-        var customerBoard=inspectCaseCustomerOpenInquiries(outgoing,ref,department,customer.permit(),authId,auth,
-                customer.keyId(),customer.key(),customer.read());
+        var customerBoard=originalCustomerAsset
+                ?inspectCaseCustomerOpenInquiryAssets(outgoing,ref,department,customer.permit(),authId,auth,customer.keyId(),customer.key(),customer.read())
+                :inspectCaseCustomerOpenInquiries(outgoing,ref,department,customer.permit(),authId,auth,customer.keyId(),customer.key(),customer.read());
         var composite=inspectUnifiedEnumeratedCaseSources(outgoing,ref,department,authId,auth,listing,null,agent);
         if (!baseline.equals(inspectReadableCaseSources(outgoing,ref,department))) throw conflict();
-        var customerGroup=customerBoard.sources().stream().filter(row->"CUSTOMER_OPEN_INQUIRY".equals(row.source())).findFirst()
+        var customerGroupId=originalCustomerAsset?"CUSTOMER_OPEN_INQUIRY_ORIGINAL_ASSET":"CUSTOMER_OPEN_INQUIRY";
+        var customerGroup=customerBoard.sources().stream().filter(row->customerGroupId.equals(row.source())).findFirst()
                 .orElseThrow(MarketingHandoffRecoveryInventory::conflict);
         var result=new ArrayList<>(composite.sources());
         result.removeIf(row->row.source().equals(customerGroup.source()));

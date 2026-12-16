@@ -37,6 +37,14 @@ class CustomerInquiryDayStoreHttpTest {
     private static final String OP=CustomerInquiryDayStoreReceipt.OPERATION;
 
     @Test void ownInquiryPersistedOnceOldReplayIsNotBackfilledAndOriginFailureRollsBack() throws Exception {
+        runSignedInquiry(false);
+    }
+
+    @Test void sameDayMovesKeepAttributionAndClassifyByProvenClientAssetStore() throws Exception {
+        runSignedInquiry(true);
+    }
+
+    private void runSignedInquiry(boolean assetMode) throws Exception {
         var database=new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
         try {
             var jdbc=new JdbcTemplate(database);
@@ -46,6 +54,7 @@ class CustomerInquiryDayStoreHttpTest {
             jdbc.execute("""
                     CREATE TABLE customer_listing_inquiry(id BIGINT PRIMARY KEY,customer_id BIGINT,listing_id BIGINT,broker_id BIGINT,
                         owner_user_id BIGINT,status VARCHAR(32),validation_state VARCHAR(24),checked_listing_version VARCHAR(255),
+                        inquiry_channel VARCHAR(64),inquiry_content VARCHAR(255),
                         checked_at TIMESTAMP,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,verification_generation BIGINT NOT NULL DEFAULT 0,deleted INT NOT NULL DEFAULT 0)
                     """);
             jdbc.execute("""
@@ -61,6 +70,12 @@ class CustomerInquiryDayStoreHttpTest {
             var original=new CustomerEntity();
             original.setId(9L);original.setOwnerUserId(123L);original.setBrokerId(41L);original.setProfileType("CUSTOMER");
             when(domain.getById(9L)).thenReturn(original);
+            if (assetMode) {
+                jdbc.execute("INSERT INTO customer_profile VALUES (10,123,41,'CUSTOMER',0)");
+                var newClient=new CustomerEntity();
+                newClient.setId(10L); newClient.setOwnerUserId(123L); newClient.setBrokerId(41L); newClient.setProfileType("CUSTOMER");
+                when(domain.getById(10L)).thenReturn(newClient);
+            }
             var inquiries=mock(CustomerListingInquiryDomainService.class);
             var ids=new AtomicInteger(100);
             when(inquiries.save(any())).thenAnswer(call->{
@@ -68,6 +83,8 @@ class CustomerInquiryDayStoreHttpTest {
                 e.setId((long)ids.incrementAndGet());
                 jdbc.update("INSERT INTO customer_listing_inquiry(id,customer_id,listing_id,broker_id,owner_user_id,status,validation_state,checked_listing_version) VALUES (?,?,?,?,?,?,?,?)",e.getId(),e.getCustomerId(),e.getListingId(),
                         e.getBrokerId(),e.getOwnerUserId(),e.getStatus(),e.getValidationState(),e.getCheckedListingVersion());
+                jdbc.update("UPDATE customer_listing_inquiry SET inquiry_channel=?,inquiry_content=? WHERE id=?",
+                        e.getInquiryChannel(),e.getInquiryContent(),e.getId());
                 return true;
             });
             when(inquiries.getById(anyLong())).thenAnswer(call->jdbc.query("""
@@ -82,7 +99,8 @@ class CustomerInquiryDayStoreHttpTest {
             },call.getArgument(0,Long.class)).stream().findFirst().orElse(null));
             var verify=mock(ListingInquiryVerifyClient.class);
             when(verify.verify(77L)).thenReturn(new ListingInquiryVerifyResponse("fixture",ListingInquiryVerifyResponse.ACCESSIBLE,77L,"ON_SALE","5"));
-            var service=new CustomerListingInquiryServiceImpl(domain,inquiries,new CustomerInquiryCommandReceiptStore(jdbc,json),verify,
+            var receipts=new CustomerInquiryCommandReceiptStore(jdbc,json);
+            var service=new CustomerListingInquiryServiceImpl(domain,inquiries,receipts,verify,
                     mock(CustomerInquiryComparisonDomainService.class),mock(ListingComparisonReportVerifyClient.class),
                     new CustomerInquiryVerificationStore(jdbc,tx));
             var proxy=new ProxyFactory(service);
@@ -106,7 +124,9 @@ class CustomerInquiryDayStoreHttpTest {
                 return CustomerInquiryDayStoreReceipt.issue(target,scope,binding,proof,123,50,41,
                         ListingRegistrationDayStoreReceipt.businessDate(at),
                         new ListingRegistrationDayStoreReceipt.Store(71,881,1881,1),
-                        new ListingRegistrationDayStoreReceipt.Store(72,882,1882,1),
+                        AuthzRequestScope.businessIdentity("STORE")==1881L
+                                ?new ListingRegistrationDayStoreReceipt.Store(71,881,1881,1)
+                                :new ListingRegistrationDayStoreReceipt.Store(72,882,1882,1),
                         at,at.plusSeconds(5).getEpochSecond(),"auth",auth.getPrivate());
             },"customer",signing.getPrivate(),Map.of("auth",auth.getPublic()),Clock.systemUTC(),tx));
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,cmd.formatted("old"),123,claims,List.of(OP)))
@@ -150,7 +170,89 @@ class CustomerInquiryDayStoreHttpTest {
             assertTrue(facts.inspect(scope).blocked());
             jdbc.update("UPDATE customer_listing_inquiry SET validation_state='CONFIRMED',status='UNKNOWN' WHERE id<>101");
             assertTrue(facts.inspect(scope).blocked(),"未识别状态不能作为零待办");
+            if (assetMode) {
+                jdbc.update("UPDATE customer_listing_inquiry SET status='CLOSED'");
+                jdbc.execute(Files.readString(Path.of("../sql/migrations/20261216_customer_profile_original_store.sql"))
+                        .replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",""));
+                // 2730 原档案夹具不授外店权限；两条新增问询分别使用当时本店签名。
+                for (long id=9;id<=10;id++) jdbc.update("""
+                        INSERT INTO customer_profile_original_store(profile_id,profile_type,company_id,store_org_id,initial_owner_user_id,
+                            initial_broker_id,initial_identity_revision,created_ms,ingress_binding_sha256,signed_scope_sha256)
+                        VALUES (?,'CUSTOMER',50,?,123,41,0,?,?,?)
+                        """,id,id==9?881L:882L,Instant.now().minusSeconds(60).toEpochMilli(),
+                        (id==9?"a":"c").repeat(64),(id==9?"b":"d").repeat(64));
+                mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,cmd.formatted("asset-old"),123,
+                        Map.of("BROKER",41L,"COMPANY",50L,"STORE",1881L,"ORG_STORE",881L),List.of(OP)))
+                        .andExpect(status().isOk());
+                mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST","/customers/10/inquiries",cmd.formatted("asset-new"),123,claims,List.of(OP)))
+                        .andExpect(status().isOk());
+                assertEquals(List.of("asset-new:881:882","asset-old:881:881"),jdbc.query("""
+                        SELECT command_id,attributed_store_org_id,current_store_org_id FROM customer_inquiry_day_store_origin
+                        WHERE command_id LIKE 'asset-%' ORDER BY command_id
+                        """,(r,n)->r.getString(1)+":"+r.getLong(2)+":"+r.getLong(3)));
+                assertEquals(1,value(jdbc,"SELECT COUNT(DISTINCT business_date) FROM customer_inquiry_day_store_origin WHERE command_id LIKE 'asset-%'"));
+                var readJdbc=new JdbcTemplate(database) {
+                    @Override public <T> T queryForObject(String sql,Class<T> type) {
+                        // H2 不支持 MySQL 会话变量；仍须真实进入只读事务。物理会话另由原生回归覆盖。
+                        if (sql.equals("SELECT @@session.transaction_read_only")) return type.cast(
+                                org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly());
+                        return super.queryForObject(sql,type);
+                    }
+                };
+                var cut=new CustomerHandoffInquiryCase(readJdbc);
+                var mk=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+                var now=Instant.now(); var fixed=Clock.fixed(now,java.time.ZoneOffset.UTC);
+                var day=ListingRegistrationDayStoreReceipt.businessDate(now).toString();
+                var ds=HandoffFinalizeCaseEvidence.issueDepartment(new HandoffFinalizeCaseEvidence.Case(50,70,123,125,126,127,
+                        java.util.UUID.randomUUID(),1,2,3,"e".repeat(64),java.util.UUID.randomUUID(),now.getEpochSecond(),now.plusSeconds(10).getEpochSecond()),
+                        "marketing",mk.getPrivate());
+                var wrongDepartment=HandoffFinalizeCaseEvidence.issueDepartment(new HandoffFinalizeCaseEvidence.Case(50,71,123,125,126,127,
+                        ds.scope().assignment(),1,2,3,"e".repeat(64),ds.scope().nonce(),now.getEpochSecond(),now.plusSeconds(10).getEpochSecond()),
+                        "marketing",mk.getPrivate());
+                var oldPermit=HandoffFinalizeCaseEvidence.issueCustomerReadPermit(ds,new HandoffFinalizeCaseEvidence.FrozenStore(881,1881,1,71,day),
+                        java.util.UUID.randomUUID(),1,1,now.getEpochSecond(),now.plusSeconds(5).getEpochSecond(),"auth",auth.getPrivate());
+                var newPermit=HandoffFinalizeCaseEvidence.issueCustomerReadPermit(ds,new HandoffFinalizeCaseEvidence.FrozenStore(882,1882,1,72,day),
+                        java.util.UUID.randomUUID(),1,1,now.getEpochSecond(),now.plusSeconds(5).getEpochSecond(),"auth",auth.getPrivate());
+                var oldReq=HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryAssetRequest(oldPermit,"marketing",mk.getPrivate());
+                var newReq=HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryAssetRequest(newPermit,"marketing",mk.getPrivate());
+                CustomerHandoffInquiryCase.Gate oldGate=challenge->assetAuthorization(oldPermit,challenge,now,mk,auth);
+                CustomerHandoffInquiryCase.Gate newGate=challenge->assetAuthorization(newPermit,challenge,now,mk,auth);
+                var oldAsset=cut.enumerateDepartedOpenAssets(ds,oldPermit,oldReq,"marketing",mk.getPublic(),"auth",auth.getPublic(),
+                        "customer",signing.getPrivate(),oldGate,fixed,receipts);
+                var newAsset=cut.enumerateDepartedOpenAssets(ds,newPermit,newReq,"marketing",mk.getPublic(),"auth",auth.getPublic(),
+                        "customer",signing.getPrivate(),newGate,fixed,receipts);
+                assertEquals(oldAsset,HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryAssetProof(ds,oldPermit,oldReq,oldAsset,
+                        "auth",auth.getPublic(),"marketing",mk.getPublic(),"customer",signing.getPublic(),now));
+                assertEquals(newAsset,HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryAssetProof(ds,newPermit,newReq,newAsset,
+                        "auth",auth.getPublic(),"marketing",mk.getPublic(),"customer",signing.getPublic(),now));
+                long oldId=value(jdbc,"SELECT inquiry_id FROM customer_inquiry_day_store_origin WHERE command_id='asset-old'");
+                long newId=value(jdbc,"SELECT inquiry_id FROM customer_inquiry_day_store_origin WHERE command_id='asset-new'");
+                assertEquals(List.of(HandoffFinalizeCaseEvidence.customerInquiryOpaqueRef(ds,oldId,"customer",signing.getPrivate())),
+                        oldAsset.items().stream().map(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef).toList());
+                assertEquals(List.of(HandoffFinalizeCaseEvidence.customerInquiryOpaqueRef(ds,newId,"customer",signing.getPrivate())),
+                        newAsset.items().stream().map(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef).toList());
+                assertThrows(AuthzException.class,()->cut.enumerateDepartedOpenAssets(wrongDepartment,oldPermit,oldReq,"marketing",mk.getPublic(),
+                        "auth",auth.getPublic(),"customer",signing.getPrivate(),n->fail("跨部门案不得触及客户数据"),fixed,receipts));
+                var oldEnum=HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryRequest(oldPermit,"marketing",mk.getPrivate());
+                assertThrows(AuthzException.class,()->cut.enumerateDepartedOpenAssets(ds,oldPermit,oldEnum,"marketing",mk.getPublic(),
+                        "auth",auth.getPublic(),"customer",signing.getPrivate(),n->fail("旧归因读取不能改为资产读票"),fixed,receipts));
+                jdbc.update("UPDATE customer_listing_inquiry SET customer_id=10 WHERE id=?",oldId);
+                assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(AuthzException.class,()->cut.enumerateDepartedOpenAssets(ds,
+                        oldPermit,oldReq,"marketing",mk.getPublic(),"auth",auth.getPublic(),"customer",signing.getPrivate(),oldGate,fixed,receipts)).code());
+                jdbc.update("UPDATE customer_listing_inquiry SET customer_id=9 WHERE id=?",oldId);
+                jdbc.update("DELETE FROM customer_profile_original_store WHERE profile_id=10");
+                assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(AuthzException.class,()->cut.enumerateDepartedOpenAssets(ds,
+                        oldPermit,oldReq,"marketing",mk.getPublic(),"auth",auth.getPublic(),"customer",signing.getPrivate(),oldGate,fixed,receipts)).code());
+                assertEquals(2,value(jdbc,"SELECT COUNT(*) FROM customer_inquiry_day_store_origin WHERE command_id LIKE 'asset-%'"));
+            }
         } finally { database.shutdown(); }
+    }
+
+    private static CustomerHandoffInquiryCase.Live assetAuthorization(HandoffFinalizeCaseEvidence.ReadPermit permit,
+            java.util.UUID challenge,Instant now,java.security.KeyPair marketing,java.security.KeyPair auth) {
+        return new CustomerHandoffInquiryCase.Live(HandoffFinalizeCaseEvidence.attestCustomerMarketingCurrent(permit,challenge,now,
+                "marketing",marketing.getPrivate()),HandoffFinalizeCaseEvidence.attestCustomerAuthCurrent(permit,challenge,now,
+                "auth",auth.getPrivate()));
     }
 
     private static int value(JdbcTemplate jdbc,String sql) { return jdbc.queryForObject(sql,Integer.class); }

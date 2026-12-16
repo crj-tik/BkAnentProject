@@ -1221,7 +1221,9 @@ class WorkStoreMembershipHistoryTest {
         Files.writeString(bridge.resolve("auth-case-armed"),"ready");
         var department=json.readValue(waitCaseFile(bridge.resolve("marketing-case-proof.json"),12).toFile(),
                 HandoffFinalizeCaseEvidence.DepartmentProof.class);
-        clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+        boolean assets="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ASSET_ENUM"));
+        // 合成桥统一按本次签发的逻辑时钟验三进程，线上授权时限不变。
+        clock.set(assets?Instant.ofEpochSecond(department.scope().issuedAt()):Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
         var locator=new HandoffFinalizeCaseEvidence.FrozenStore(101,501,1,originMembership,day.toString());
         var permit=select.preReadCustomer(department,"fixture-marketing-case",marketing,locator,1,"scope",ticket.getPrivate());
         assertThrows(AuthzException.class,()->HandoffFinalizeCaseEvidence.verifyReadPermit(department,permit,
@@ -1232,15 +1234,24 @@ class WorkStoreMembershipHistoryTest {
         HandoffFinalizeCaseEvidence.LiveCheck mark=null;
         boolean enumerate="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_OPEN_ENUM"));
         boolean acknowledged="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_RECEIPT"));
-        for (int i=1;i<=(enumerate?7:acknowledged?11:selected?4:2);i++) {
+        for (int i=1;i<=(assets?3:enumerate?7:acknowledged?11:selected?4:2);i++) {
             challenge=java.util.UUID.fromString(Files.readString(waitCaseFile(bridge.resolve("read-challenge-"+i),4)));
             mark=json.readValue(waitCaseFile(bridge.resolve("read-marketing-"+i+".json"),4).toFile(),HandoffFinalizeCaseEvidence.LiveCheck.class);
-            clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+            if (!assets) clock.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
             var actual=select.recheckCustomerRead(department,"fixture-marketing-case",marketing,permit,challenge,mark,
                     "scope",ticket.getPublic(),ticket.getPrivate());
             writeCaseProof(bridge.resolve("read-auth-"+i+".json"),json.writeValueAsString(actual));
         }
-        if (enumerate) {
+        if (assets) {
+            var request=json.readValue(waitCaseFile(bridge.resolve("customer-assets-request.json"),4).toFile(),
+                    HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest.class);
+            var proof=json.readValue(waitCaseFile(bridge.resolve("customer-assets-proof.json"),4).toFile(),
+                    HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof.class);
+            assertEquals(1,HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryAssetProof(department,permit,request,proof,
+                    "scope",ticket.getPublic(),"fixture-marketing-case",marketing,"fixture-customer-case",customer,clock.instant()).items().size());
+            assertThrows(AuthzException.class,()->HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryProof(department,permit,request,proof,
+                    "scope",ticket.getPublic(),"fixture-marketing-case",marketing,"fixture-customer-case",customer,clock.instant()));
+        } else if (enumerate) {
             var request=json.readValue(waitCaseFile(bridge.resolve("customer-open-request-3.json"),4).toFile(),
                     HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest.class);
             var proof=json.readValue(waitCaseFile(bridge.resolve("customer-open-proof-3.json"),4).toFile(),

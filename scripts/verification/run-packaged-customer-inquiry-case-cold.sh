@@ -28,6 +28,8 @@ source "$p/packaged-sale-native-mysql.sh"
 start_sale_mysql
 ack="${BK_HANDOFF_CUSTOMER_RECEIPT:-0}"
 enumerate="${BK_HANDOFF_CUSTOMER_OPEN_ENUM:-0}"
+assets="${BK_HANDOFF_CUSTOMER_ASSET_ENUM:-0}"
+if [[ "$assets" == 1 ]]; then [[ "$ack" == 0 && "$enumerate" == 0 && "$joint" == 0 ]]; fi
 expected_origins=1
 if [[ "$ack" == 1 ]]; then
     [[ ( "${BK_HANDOFF_CUSTOMER_ITEM:-0}" == 1 || "$enumerate" == 1 ) && "$joint" == 0 ]]
@@ -115,6 +117,32 @@ VALUES (99104,92004,'9',REPEAT('22',32),'$day',100,1,41,$membership,101,501,1,72
 COMMIT;
 SQL
 fi
+if [[ "$assets" == 1 ]]; then
+    expected_origins=2
+    sale_mysql_root bk_customer <<SQL
+START TRANSACTION;
+SET @old_hash=SHA2('{"customerId":90001,"inquiryChannel":null,"inquiryContent":null,"listingId":92001}',256);
+SET @new_hash=SHA2('{"customerId":90002,"inquiryChannel":null,"inquiryContent":null,"listingId":92005}',256);
+INSERT INTO customer_profile_original_store(profile_id,profile_type,company_id,store_org_id,initial_owner_user_id,
+    initial_broker_id,initial_identity_revision,created_ms,ingress_binding_sha256,signed_scope_sha256) VALUES
+(90001,'CUSTOMER',100,101,1,41,0,1700000000000,REPEAT('a',64),REPEAT('b',64)),
+(90002,'CUSTOMER',100,102,1,41,0,1700000000000,REPEAT('c',64),REPEAT('d',64));
+UPDATE customer_inquiry_command_receipt SET request_hash=UNHEX(@old_hash) WHERE inquiry_id=99101;
+UPDATE customer_inquiry_day_store_origin SET command_digest=@old_hash,verified_at_epoch=1700000100 WHERE inquiry_id=99101;
+INSERT INTO customer_listing_inquiry(id,customer_id,listing_id,broker_id,owner_user_id,status,validation_state,checked_listing_version,deleted)
+VALUES (99105,90002,92005,41,1,'OPEN','CONFIRMED','3',0);
+INSERT INTO customer_inquiry_command_receipt(actor_user_id,operation,request_id,request_hash,inquiry_id,status)
+VALUES (1,'customer.inquiry.create','asset-other-store',UNHEX(@new_hash),99105,'COMPLETED');
+INSERT INTO customer_inquiry_day_store_origin
+  (inquiry_id,listing_id,listing_version,command_digest,business_date,company_id,actor_user_id,broker_id,
+   attributed_membership_id,attributed_store_org_id,attributed_store_business_id,attributed_mapping_version,
+   current_membership_id,current_store_org_id,current_store_business_id,current_mapping_version,
+   command_id,operation_digest,ingress_body_hash,receipt_digest,verified_at_epoch)
+VALUES (99105,92005,'3',@new_hash,'$day',100,1,41,$membership,101,501,1,72,102,502,1,
+ 'asset-other-store',REPEAT('22',32),REPEAT('33',32),REPEAT('44',32),1700000100);
+COMMIT;
+SQL
+fi
 if [[ "$joint" == 1 ]]; then
     # 同一 MySQL，两个域分别只有自己的 SELECT 账号。
     sale_mysql_root bk_listing < "$p/fixtures/listing-handoff-three-case-basis.sql"
@@ -143,7 +171,22 @@ if [[ "$joint" == 1 ]]; then
         com.bkanent.listing.source.PackagedOpenMaterialsInventory "$mysql_port" BRIDGE &
     listing_reader_pid=$!
 fi
-if [[ "$enumerate" == 1 ]]; then
+if [[ "$assets" == 1 ]]; then
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_inquiry_day_store_origin WHERE attributed_store_org_id=101 AND current_store_org_id=102')" == 2 ]]
+    run_customer prove & listing_reader_pid=$!
+    for _ in $(seq 1 800); do
+        [[ ! -f "$bridge/customer-assets-proof.json" ]] || break
+        kill -0 "$listing_reader_pid" 2>/dev/null || { wait "$listing_reader_pid"; exit 1; }; sleep .05
+    done
+    [[ -f "$bridge/customer-assets-proof.json" ]]
+    # 只破坏合成档案夹具的来源；保持问询、回执及原归因数据不变。
+    sale_mysql_root bk_customer -e 'DELETE FROM customer_profile_original_store WHERE profile_id=90002'
+    printf '%s\n' done >"$bridge/.customer-assets-source-missing"
+    mv "$bridge/.customer-assets-source-missing" "$bridge/customer-assets-source-missing"
+    wait "$listing_reader_pid"; listing_reader_pid=
+    [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_profile_original_store')" == 1 ]]
+    echo HANDOFF_NATIVE_CUSTOMER_ORIGINAL_ASSET_COLD_READ_ONLY_OK
+elif [[ "$enumerate" == 1 ]]; then
     run_customer prove & listing_reader_pid=$!
     for _ in $(seq 1 700); do
         [[ ! -f "$bridge/customer-open-candidate-close" ]] || break

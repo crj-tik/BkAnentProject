@@ -403,6 +403,41 @@ public final class HandoffFinalizeCaseEvidence {
         return proof;
     }
 
+    private static final String CUSTOMER_ASSET_OPEN_READ="bkanent:marketing:handoff-customer-open-inquiry-assets-read:v1";
+    private static final String CUSTOMER_ASSET_OPEN_PROOF="bkanent:customer:handoff-customer-open-inquiry-assets-proof:v1";
+
+    /** 原资产店与旧经营归因是不同来源，两种签名不可互认。 */
+    public static CustomerOpenInquiryRequest issueCustomerOpenInquiryAssetRequest(ReadPermit permit,String keyId,PrivateKey key) {
+        var draft=new CustomerOpenInquiryRequest(permitHash(permit),UUID.randomUUID(),keyId,null);
+        return new CustomerOpenInquiryRequest(draft.permitHash(),draft.nonce(),keyId,
+                sign(CUSTOMER_ASSET_OPEN_READ,draft.body(),key));
+    }
+
+    public static void verifyCustomerOpenInquiryAssetRequest(ReadPermit permit,CustomerOpenInquiryRequest req,String keyId,PublicKey key) {
+        if (req==null || req.nonce()==null || keyId==null || !keyId.equals(req.keyId()) || !permitHash(permit).equals(req.permitHash())
+                || !verify(CUSTOMER_ASSET_OPEN_READ,req.body(),req.signature(),key)) throw denied();
+    }
+
+    public static CustomerOpenInquiryProof issueCustomerOpenInquiryAssetProof(CustomerOpenInquiryRequest req,
+            java.util.List<ListingDraftItemsEvidence.Item> items,String keyId,PrivateKey key) {
+        requireCustomerOpenItems(items);
+        if (items.isEmpty()) throw denied();
+        var draft=new CustomerOpenInquiryProof(customerOpenRequestHash(req),items,keyId,null);
+        return new CustomerOpenInquiryProof(draft.requestHash(),items,keyId,sign(CUSTOMER_ASSET_OPEN_PROOF,draft.body(),key));
+    }
+
+    public static CustomerOpenInquiryProof verifyCustomerOpenInquiryAssetProof(DepartmentProof department,ReadPermit permit,
+            CustomerOpenInquiryRequest req,CustomerOpenInquiryProof proof,String authId,PublicKey auth,String marketingId,
+            PublicKey marketing,String customerId,PublicKey customer,Instant now) {
+        verifyCustomerReadPermit(department,permit,authId,auth,now);
+        verifyCustomerOpenInquiryAssetRequest(permit,req,marketingId,marketing);
+        if (proof==null || customer==null || auth.equals(customer) || marketing.equals(customer) || customerId==null
+                || !customerId.equals(proof.keyId()) || !customerOpenRequestHash(req).equals(proof.requestHash())) throw denied();
+        requireCustomerOpenItems(proof.items());
+        if (proof.items().isEmpty() || !verify(CUSTOMER_ASSET_OPEN_PROOF,proof.body(),proof.signature(),customer)) throw denied();
+        return proof;
+    }
+
     private static String customerOpenRequestHash(CustomerOpenInquiryRequest req) {
         if (req==null || req.signature()==null) throw denied();
         return AuthzCanonicalHash.bodyHash((req.body()+"\n"+req.signature()).getBytes(StandardCharsets.US_ASCII));

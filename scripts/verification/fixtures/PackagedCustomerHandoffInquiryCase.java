@@ -47,6 +47,42 @@ final class PackagedCustomerHandoffInquiryCase {
                         json.readValue(read(bridge.resolve(prefix+"read-auth-"+n+".json"),4),HandoffFinalizeCaseEvidence.LiveCheck.class));
             } catch (Exception e) { throw new IllegalStateException("隔离同案实时签名失败",e); }
         };
+        if ("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ASSET_ENUM"))) {
+            var receipts=new CustomerInquiryCommandReceiptStore(jdbc,json);
+            // 仅合成桥用同一确切签发时钟，随后在实际到期边界专测拒绝。
+            var fixtureClock=Clock.fixed(java.time.Instant.ofEpochSecond(permit.issuedAt()),java.time.ZoneOffset.UTC);
+            var request=json.readValue(read(bridge.resolve("customer-assets-request.json"),5),
+                    HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest.class);
+            var proof=source.enumerateDepartedOpenAssets(department,permit,request,"fixture-marketing-case",market,"scope",auth,
+                    "fixture-customer-case",keys.getPrivate(),gate,fixtureClock,receipts);
+            try {
+                source.enumerateDepartedOpenAssets(department,permit,request,"fixture-marketing-case",market,"scope",auth,
+                        "fixture-customer-case",keys.getPrivate(),ignored->{throw new AssertionError("短票到期不得触及活票或数据库");},
+                        Clock.fixed(java.time.Instant.ofEpochSecond(permit.expiresAt()),java.time.ZoneOffset.UTC),receipts);
+                throw new AssertionError("资产读在短票到期边界必须拒绝");
+            } catch (AuthzException rejected) {
+                if (rejected.code()!=com.bkanent.common.authz.AuthzErrorCode.EXPIRED) throw rejected;
+                System.out.println("HANDOFF_CUSTOMER_ORIGINAL_ASSET_PERMIT_EXPIRED_DENIED_NATIVE_OK");
+            }
+            var old=HandoffFinalizeCaseEvidence.customerInquiryOpaqueRef(department,99101,"fixture-customer-case",keys.getPrivate());
+            if (proof.items().size()!=1 || !old.equals(proof.items().get(0).opaqueRef()))
+                throw new AssertionError("旧店只见确证旧资产；新店首接不能跟随归因日混入");
+            write(bridge.resolve("customer-assets-proof.json"),json.writeValueAsString(proof));
+            var missing=json.readValue(read(bridge.resolve("customer-assets-invalid-request.json"),5),
+                    HandoffFinalizeCaseEvidence.CustomerOpenInquiryRequest.class);
+            try {
+                source.enumerateDepartedOpenAssets(department,permit,missing,"fixture-marketing-case",market,"scope",auth,
+                        "fixture-customer-case",keys.getPrivate(),gate,fixtureClock,receipts);
+                throw new AssertionError("缺原店证据不得签发或当成空");
+            } catch (AuthzException rejected) {
+                if (rejected.code()!=com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE) throw rejected;
+                write(bridge.resolve("customer-assets-invalid-denied"),rejected.code().name());
+            }
+            if (count.get()!=3) throw new AssertionError("正读两次活票，缺证只在首次真读拒绝");
+            System.out.println("HANDOFF_CUSTOMER_REAL_COLD_OPEN_INQUIRY_CASE_PROOF_OK");
+            System.out.println("HANDOFF_CUSTOMER_ORIGINAL_ASSET_TWO_STORES_MISSING_BLOCKED_NATIVE_OK");
+            return;
+        }
         if ("1".equals(System.getenv("BK_HANDOFF_CUSTOMER_OPEN_ENUM"))) {
             for (int round=1;round<=3;round++) {
                 var request=json.readValue(read(bridge.resolve("customer-open-request-"+round+".json"),5),

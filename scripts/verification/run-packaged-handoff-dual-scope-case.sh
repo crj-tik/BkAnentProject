@@ -79,7 +79,13 @@ fi
 grep -F HANDOFF_REAL_MARKETING_DEPARTMENT_CUT_NO_FINALIZATION_OK "$log/marketing.log"
 grep -F HANDOFF_REAL_AUTH_TWO_SIGNERS_EXACT_CASE_SCOPE_OK "$log/auth.log"
 if [[ "${BK_HANDOFF_CASE_PARTICIPANTS_ONLY:-0}" != 1 ]]; then
-    if [[ "$selected" == customer-service ]]; then
+    if [[ "$selected" == customer-service && "${BK_HANDOFF_CUSTOMER_ASSET_ENUM:-0}" == 1 ]]; then
+        grep -Fx HANDOFF_CUSTOMER_ORIGINAL_ASSET_TWO_STORES_MISSING_BLOCKED_NATIVE_OK "$log/customer.log"
+        grep -Fx HANDOFF_CUSTOMER_ORIGINAL_ASSET_PERMIT_EXPIRED_DENIED_NATIVE_OK "$log/customer.log"
+        grep -Fx HANDOFF_CUSTOMER_ORIGINAL_ASSET_EXISTING_CASE_BOARD_INCOMPLETE_OK "$log/marketing.log"
+        grep -Fx HANDOFF_NATIVE_CUSTOMER_ORIGINAL_ASSET_COLD_READ_ONLY_OK "$log/customer.log"
+        grep -Fx HANDOFF_CUSTOMER_AUTH_TWO_SIGNERS_REVOKED_READ_SCOPE_OK "$log/auth.log"
+    elif [[ "$selected" == customer-service ]]; then
         grep -Fx HANDOFF_CUSTOMER_REAL_COLD_OPEN_INQUIRY_CASE_PROOF_OK "$log/customer.log"
         grep -Fx HANDOFF_CUSTOMER_UNPROVEN_ORIGIN_FAILS_CLOSED_OK "$log/customer.log"
     else

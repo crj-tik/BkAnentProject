@@ -4140,7 +4140,16 @@ class MarketingHandoffMaterialCutTest {
         String directory=System.getenv("BK_HANDOFF_REAL_CASE_BRIDGE");
         org.junit.jupiter.api.Assumptions.assumeTrue(directory!=null);
         var bridge=java.nio.file.Path.of(directory);
-        var clock=Clock.systemUTC();
+        boolean assetBridge="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ASSET_ENUM"));
+        var runTime=new java.util.concurrent.atomic.AtomicReference<Instant>();
+        var clock=assetBridge?new Clock() {
+            @Override public Instant instant() {
+                var pinned=runTime.get();
+                return pinned==null?Instant.now():pinned;
+            }
+            @Override public java.time.ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+            @Override public Clock withZone(java.time.ZoneId zone) { return Clock.fixed(instant(),zone); }
+        }:Clock.systemUTC();
         var now=clock.instant();
         var ledger=new MarketingHandoffEvidenceLedger(jdbc,clock);
         ledger.recordCanonical(ASSIGNMENT,0,new MarketingHandoffEvidenceLedger.Subject(100,1,6,406),3,
@@ -4162,6 +4171,8 @@ class MarketingHandoffMaterialCutTest {
         writeFinalize(bridge.resolve("marketing-case-public"),
                 com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(authority.getPublic()));
         readFinalize(bridge.resolve("auth-case-armed"),2400);
+        // 只给合成桥冻结签发时点，让跨进程调度不消耗逻辑短票。
+        if (assetBridge) runTime.set(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
         Runnable trueSupplementAfterReassign=null;
         Runnable trueListingReviewAfterReassign=null;
         try (var ignored=signed(2,100,finalize,105L)) {
@@ -4176,6 +4187,7 @@ class MarketingHandoffMaterialCutTest {
                 var permit=json.readValue(readFinalize(bridge.resolve("case-read-permit.json"),50),
                         com.bkanent.common.authz.HandoffFinalizeCaseEvidence.ReadPermit.class);
                 boolean enumerateCustomer="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_OPEN_ENUM"));
+                boolean customerAssets=assetBridge;
                 boolean selected="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_ITEM"));
                 com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerInquiryItemRequest exactRead=null;
                 if (selected) {
@@ -4192,7 +4204,7 @@ class MarketingHandoffMaterialCutTest {
                 boolean pendingItem="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_ITEM"));
                 boolean pendingReceipt="1".equals(System.getenv("BK_HANDOFF_LISTING_PENDING_RECEIPT"));
                 boolean additional="1".equals(System.getenv("BK_HANDOFF_LISTING_ADDITIONAL"));
-                for (int i=1;i<=(enumerateCustomer?0:pendingItem?2:five?("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))?2:10):additional?4:selected?3:2);i++) {
+                for (int i=1;i<=((enumerateCustomer||customerAssets)?0:pendingItem?2:five?("1".equals(System.getenv("BK_HANDOFF_LISTING_DRAFT_ITEMS"))?2:10):additional?4:selected?3:2);i++) {
                     var challenge=java.util.UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),50));
                     var actual="1".equals(System.getenv("BK_HANDOFF_CUSTOMER_CASE"))
                             ? source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth)
@@ -4812,7 +4824,44 @@ class MarketingHandoffMaterialCutTest {
                             MarketingHandoffRecoveryInventory.CaseBlocker.FORMAL_SUCCESSION_UNVERIFIED);
                     System.out.println("HANDOFF_REAL_PARTIAL_DIAGNOSTIC_DOES_NOT_MERGE_CUTS_OK");
                 }
-                if (enumerateCustomer) {
+                if (customerAssets) {
+                    var customerKey=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
+                            readFinalize(bridge.resolve("customer-case-public"),4));
+                    var requestNumber=new java.util.concurrent.atomic.AtomicInteger();
+                    MarketingHandoffRecoveryInventory.CustomerEnumerationReader nativeRead=request->{
+                        boolean missing=requestNumber.getAndIncrement()>0;
+                        try {
+                            if (missing) readFinalize(bridge.resolve("customer-assets-source-missing"),4);
+                            writeFinalize(bridge.resolve(missing?"customer-assets-invalid-request.json":"customer-assets-request.json"),
+                                    json.writeValueAsString(request));
+                            for (int i=missing?3:1;i<=(missing?3:2);i++) {
+                                var challenge=UUID.fromString(readFinalize(bridge.resolve("read-challenge-"+i),16));
+                                var checked=source.recheckDepartedCustomerRead(1,exact,proof,permit,challenge,"scope",auth);
+                                writeFinalize(bridge.resolve("read-marketing-"+i+".json"),json.writeValueAsString(checked));
+                            }
+                            if (missing) {
+                                assertThat(readFinalize(bridge.resolve("customer-assets-invalid-denied"),16)).isEqualTo("AUTHORIZATION_UNAVAILABLE");
+                                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                            }
+                            return json.readValue(readFinalize(bridge.resolve("customer-assets-proof.json"),16),
+                                    com.bkanent.common.authz.HandoffFinalizeCaseEvidence.CustomerOpenInquiryProof.class);
+                        } catch (AuthzException refused) { throw refused; }
+                        catch (Exception failed) { throw new IllegalStateException(failed); }
+                    };
+                    var input=new MarketingHandoffRecoveryInventory.CustomerEnumerationBoardInput(permit,"fixture-customer-case",customerKey,nativeRead);
+                    var board=source.inspectUnifiedEnumeratedBusinessSources(1,exact,proof,"scope",auth,null,input,null,true);
+                    var asset=materialSource(board,"CUSTOMER_OPEN_INQUIRY_ORIGINAL_ASSET");
+                    assertThat(asset.coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+                    assertThat(asset.items()).hasSize(1);
+                    assertThat(asset.missingRefs()).containsExactly(asset.items().get(0).opaqueRef());
+                    assertThat(board.status()).isEqualTo("INCOMPLETE_INVENTORY");
+                    assertThat(materialSource(board,"CUSTOMER_OPEN_WORK").coverage()).isEqualTo(MarketingHandoffReceiptAudit.SourceCoverage.UNPROVEN);
+                    assertFailure(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,()->source.inspectUnifiedEnumeratedBusinessSources(
+                            1,exact,proof,"scope",auth,null,input,null,true));
+                    assertThat(count("marketing_handoff_customer_supplement_receipt")).isZero();
+                    assertThat(count("marketing_handoff_work_receipt")).isZero();
+                    System.out.println("HANDOFF_CUSTOMER_ORIGINAL_ASSET_EXISTING_CASE_BOARD_INCOMPLETE_OK");
+                } else if (enumerateCustomer) {
                     assertThat(nativeDb).isTrue();
                     var customerKey=com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(
                             readFinalize(bridge.resolve("customer-case-public"),4));
