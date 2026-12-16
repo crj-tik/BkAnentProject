@@ -25,6 +25,10 @@ public final class EffectivePermissionService {
             com.bkanent.common.authz.MarketingHandoffOperations.AUTHORIZE_WORK_RECEIPT,
             com.bkanent.common.authz.MarketingHandoffOperations.ACCEPT_WORK_RECEIPT,
             com.bkanent.common.authz.MarketingHandoffOperations.READ_RECOVERY_SCOPE,
+            // 交接授权配置、独立复核与办结必须明确授予，旧管理员不自动继承。
+            HandoffFinalizeScopeMaintenance.CONFIG,
+            HandoffFinalizeScopeMaintenance.REVIEW,
+            com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE,
             SigningBrokerPair.INVITE, SigningBrokerPair.RECEIVE, ListingSigningBuyerRequest.OPERATION,
             ListingSigningSellerRequest.OPERATION, SigningRegistrationQualification.OPERATION,
             SigningRegistrationQualification.REGISTER, SigningRegistrationQualification.PREPARE_CORRECTION,

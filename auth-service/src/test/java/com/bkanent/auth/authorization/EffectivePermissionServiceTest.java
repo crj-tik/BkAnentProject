@@ -238,6 +238,49 @@ class EffectivePermissionServiceTest {
         assertEquals(4, service.calculate(facts, now).catalogVersion());
     }
 
+    @Test
+    void handoffConfigReviewAndFinalizeRequireSeparateExplicitGrantsInBothAdminModes() {
+        var operations = List.of(HandoffFinalizeScopeMaintenance.CONFIG, HandoffFinalizeScopeMaintenance.REVIEW,
+                com.bkanent.common.authz.MarketingHandoffOperations.FINALIZE);
+        var registered = new java.util.ArrayList<>(catalog);
+        for (String operation : operations) {
+            int split = operation.indexOf('.');
+            registered.add(new AuthorizationFacts.Permission(operation, operation.substring(0, split),
+                    operation.substring(split + 1), true, 9));
+        }
+        var ordinaryAdmin = new AuthorizationFacts.RoleGrant(101, "PLATFORM_ADMIN", true, false, true,
+                null, null, Set.of("auth.users.manage"));
+
+        for (boolean roleOnly : List.of(false, true)) {
+            // 仅登记权限点不能赋权，普通管理员不自动获得交接专项权限。
+            var withoutSpecialGrant = service.calculate(new AuthorizationFacts(user(true), registered,
+                    List.of(ordinaryAdmin), java.util.Map.of(), roleOnly), now);
+            assertTrue(withoutSpecialGrant.businessAdmin());
+            assertTrue(withoutSpecialGrant.hasPermission("auth.users.manage", now));
+            for (String operation : operations) {
+                assertFalse(withoutSpecialGrant.hasPermission(operation, now), operation);
+                assertTrue(EffectivePermissionService.requiresExplicitGrant(operation), operation);
+            }
+
+            // 显式授权只覆盖当前动作；到期或按新权限版本重算后不可沿用。
+            for (String operation : operations) {
+                var explicit = grant(102, true, false, true, null, now.plusSeconds(10), Set.of(operation));
+                var active = service.calculate(new AuthorizationFacts(user(true), registered,
+                        List.of(ordinaryAdmin, explicit), java.util.Map.of(), roleOnly), now);
+                for (String candidate : operations) {
+                    assertEquals(operation.equals(candidate), active.hasPermission(candidate, now), candidate);
+                }
+                assertFalse(active.hasPermission(operation, now.plusSeconds(10)));
+                var revisedUser = new AuthorizationFacts.User(7, true, false, true, 2, 1, "ACTIVE");
+                var revoked = service.calculate(new AuthorizationFacts(revisedUser, registered,
+                        List.of(ordinaryAdmin), java.util.Map.of(), roleOnly), now.plusSeconds(1));
+                assertEquals(2L, revoked.permissionRevision());
+                assertFalse(revoked.hasPermission(operation, now.plusSeconds(1)), operation);
+                assertTrue(revoked.hasPermission("auth.users.manage", now.plusSeconds(1)));
+            }
+        }
+    }
+
     private EffectivePermissionService.Snapshot calculate(AuthorizationFacts.User user,
                                                          List<AuthorizationFacts.RoleGrant> grants) {
         return service.calculate(new AuthorizationFacts(user, catalog, grants), now);
