@@ -11,7 +11,10 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.Objects;
 import java.util.UUID;
 import org.springframework.dao.DataAccessException;
@@ -119,12 +122,11 @@ final class MarketingHandoffParticipantCut {
     }
 
     boolean bindFirstView(MarketingHandoffFirstView.Offer offer,MarketingHandoffFirstView.Permit permit,
-            MarketingHandoffFirstView.Proof proof,MarketingHandoffFirstView.Trust trust) {
+            MarketingHandoffFirstView.Proof proof,MarketingHandoffFirstView.Trust trust,
+            MarketingHandoffJointArchive.Snapshot privateArchive,MarketingHandoffEffectiveMove.Fact move) {
         var scope=MarketingHandoffFirstView.verify(offer,permit,trust,clock.instant());
         MarketingHandoffFirstView.verifyProof(offer,permit,proof,trust,clock.instant());
-        // 已证零只覆盖问询切片，不能把它封成完整空案或打开确认。
-        if (proof.items().isEmpty()) return false;
-        var data=String.join("\n",proof.items().stream().map(i->i.opaqueRef()+":"+i.versionDigest()).toList());
+        if ((privateArchive==null)!=(move==null)) throw conflict();
         try {
             return Boolean.TRUE.equals(tx.execute(status->{
                 var at=clock.instant();
@@ -153,6 +155,26 @@ final class MarketingHandoffParticipantCut {
                         """,(r,n)->new Archive(r.getLong(1),r.getString(2),r.getTimestamp(3).toInstant()),a.ref().toString(),scope.archiveDepartment());
                 if (heads.size()!=1 || heads.get(0).version()!=scope.archiveVersion() || !heads.get(0).digest().equals(scope.archiveHash())
                         || heads.get(0).observed().isBefore(anchor.formedAt()) || heads.get(0).observed().isAfter(at)) throw conflict();
+                var combined=new TreeMap<String,String>();
+                for (var item:proof.items()) addItem(combined,item.opaqueRef(),item.versionDigest());
+                if (privateArchive!=null) {
+                    // 不用当前任职反推素材归属；只看原经办在 Auth 调店生效前的私有导入账。
+                    if (!privateArchive.ref().assignment().equals(a.ref()) || privateArchive.ref().department()!=scope.archiveDepartment()
+                            || privateArchive.ref().version()!=scope.archiveVersion() || !privateArchive.digest().equals(scope.archiveHash())
+                            || !privateArchive.observedAt().equals(heads.get(0).observed()) || !move.event().equals(anchor.event())
+                            || move.company()!=scope.company() || move.outgoing()!=scope.outgoing() || move.originalStore()!=scope.originalStore()
+                            || move.originalMembership()!=scope.originalMembership() || move.effectiveAt().isAfter(anchor.formedAt())) throw conflict();
+                    var source=jdbc.query("""
+                            SELECT image_uuid,content_hash FROM marketing_private_image_import
+                            WHERE owner_user_id=? AND created_at<? ORDER BY image_uuid LIMIT 33
+                            """,(r,n)->Map.entry(UUID.fromString(r.getString(1)),r.getString(2)),scope.outgoing(),Timestamp.from(move.effectiveAt()));
+                    var originals=new HashMap<UUID,String>();
+                    for (var row:source) if (originals.put(row.getKey(),row.getValue())!=null) throw conflict();
+                    for (var item:privateFirstView(scope,privateArchive,originals)) addItem(combined,item.opaqueRef(),item.versionDigest());
+                }
+                // 两个已证切片都无正项才留待核；不能封成完整空案或打开确认。
+                if (combined.isEmpty()) return false;
+                String data=String.join("\n",combined.entrySet().stream().map(i->i.getKey()+":"+i.getValue()).toList());
                 var day=heads.get(0).observed().atZone(java.time.ZoneId.of("Asia/Shanghai")).toLocalDate();
                 String digest=projection(anchor,a.ref(),scope.archiveDepartment(),scope.archiveVersion(),scope.assignmentVersion(),scope.dutyVersion(),
                         scope.company(),scope.outgoing(),scope.receiver(),scope.originalStore(),scope.originalMembership(),scope.storeMapping(),
@@ -177,6 +199,29 @@ final class MarketingHandoffParticipantCut {
                 return true;
             }));
         } catch (DataAccessException | TransactionException invalid) { throw unavailable(); }
+    }
+
+    static List<ListingDraftItemsEvidence.Item> privateFirstView(MarketingHandoffFirstView.Scope scope,
+            MarketingHandoffJointArchive.Snapshot snapshot,Map<UUID,String> originals) {
+        if (originals.size()>32) throw conflict();
+        var rows=new HashMap<UUID,com.bkanent.marketing.draft.MarketingOwnedMaterialInventory.Entry>();
+        for (var asset:snapshot.payload().materials()) {
+            if (!originals.containsKey(asset.id())) continue;
+            // 当前是私有不等于从未使用。只采不可发布的外部私有导入，跨账撞号也不接受。
+            if (!"EXTERNAL_UPLOAD".equals(asset.kind()) || !asset.privateForReceipt() || asset.head().version()!=1
+                    || !asset.head().hash().equals(originals.get(asset.id())) || rows.put(asset.id(),asset)!=null) throw conflict();
+        }
+        if (rows.size()!=originals.size()) throw conflict();
+        return rows.values().stream().map(asset->{
+            // 仅投影本案本版摘要；不返回源 UUID、原图摘要、作者、地址、谱系或图片内容。
+            String opaque=hash("handoff-private-import-ref-v1\n"+scope.digest()+"\n"+asset.id());
+            return new ListingDraftItemsEvidence.Item(opaque,
+                    hash("handoff-private-import-version-v1\n"+opaque+"\n"+asset.head().version()+"\n"+asset.head().hash()));
+        }).toList();
+    }
+
+    private static void addItem(Map<String,String> rows,String opaque,String digest) {
+        if (!sha(opaque) || !sha(digest) || rows.size()>=64 || rows.putIfAbsent(opaque,digest)!=null) throw conflict();
     }
 
     Frozen readForMember(UUID caseRef,long version,long company,long actor) {

@@ -36,7 +36,8 @@ class HandoffIsolatedAdminMarketingConfiguration {
             throw new IllegalStateException("隔离登记须使用确切网关信任根");
         var key=ServiceIdentityCrypto.loadPrivateKey(Path.of(env.getRequiredProperty("handoff.rehearsal.marketing-private-key-file")));
         var start=Instant.parse(env.getRequiredProperty("handoff.rehearsal.activation"));
-        return new HandoffIsolatedAdminWorkflow(jdbc,Clock.systemUTC(),start,trust,key,auth,customer);
+        return new HandoffIsolatedAdminWorkflow(jdbc,Clock.systemUTC(),start,trust,key,auth,customer,
+                env.getProperty("handoff.rehearsal.private-images-enabled",Boolean.class,false));
     }
 
     @Bean

@@ -23,11 +23,13 @@ final class HandoffIsolatedAdminWorkflow {
     private final MarketingHandoffMoveCase cases;
     private final MarketingHandoffJointArchive archives;
     private final MarketingHandoffParticipantCut cuts;
+    private final boolean privateImages;
     private final Semaphore slots=new Semaphore(8);
     private final ConcurrentHashMap<UUID,Pending> pending=new ConcurrentHashMap<>();
 
     HandoffIsolatedAdminWorkflow(JdbcTemplate jdbc,Clock clock,Instant activation,MarketingHandoffFirstView.Trust trust,
-            PrivateKey key,HandoffIsolatedAdminAuthRpc auth,HandoffIsolatedFirstViewCustomerRpc customer) {
+            PrivateKey key,HandoffIsolatedAdminAuthRpc auth,HandoffIsolatedFirstViewCustomerRpc customer,boolean privateImages) {
+        this.privateImages=privateImages;
         this.jdbc=jdbc; this.clock=clock; this.trust=trust; this.key=key; this.auth=auth; this.customer=customer;
         var ledger=new MarketingHandoffEvidenceLedger(jdbc,clock);
         station=new MarketingHandoffStation(ledger,(c,b,d,i,p)->auth.duty(new HandoffIsolatedAdminAuthRpc.Administration(c,b,d,i),p),
@@ -73,7 +75,10 @@ final class HandoffIsolatedAdminWorkflow {
                 var proof=customer.preview(offer,permit);
                 stage="seal";
                 archives.requireCurrent(command.outgoing(),archive.ref());
-                return new Result(caseRef,version,cuts.bindFirstView(offer,permit,proof,trust)?"INCOMPLETE_INVENTORY":"FIRST_VIEW_PENDING",false);
+                // 同案归档与 Auth 核准的调店事实只能用于隔离首看；不接通签收资格。
+                return new Result(caseRef,version,cuts.bindFirstView(offer,permit,proof,trust,
+                        privateImages?archive:null,privateImages?verifiedMove.get():null)
+                        ?"INCOMPLETE_INVENTORY":"FIRST_VIEW_PENDING",false);
             } finally { pending.remove(permit.challenge(),work); }
         } catch (RuntimeException retryableOrInvalid) {
             org.slf4j.LoggerFactory.getLogger(HandoffIsolatedAdminWorkflow.class).warn("隔离首看待核阶段={} 原因={}",stage,

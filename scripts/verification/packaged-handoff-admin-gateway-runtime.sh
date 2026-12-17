@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # 真实单栈合成业务；不预插案、名单、归档或问询，不改既有 QA 或外部环境。
 verify_handoff_admin_gateway() {
-    local before after
+    local before after drift_before
+    local private_probe="${BK_HANDOFF_ADMIN_PRIVATE_IMAGES_PROBE:-0}"
+    [[ "$private_probe" == 0 || "$private_probe" == 1 ]]
     sale_mysql_root bk_auth <<'SQL'
 DELETE FROM auth_org_membership WHERE user_id IN (103,105);
 INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id) VALUES
@@ -32,6 +34,8 @@ SELECT * FROM bk_marketing.marketing_handoff_joint_cut ORDER BY assignment_ref,d
 SELECT * FROM bk_marketing.marketing_handoff_evidence ORDER BY evidence_kind,evidence_ref,evidence_version;
 SELECT id,owner_user_id,broker_id,customer_id,status,checked_listing_version FROM bk_customer.customer_listing_inquiry ORDER BY id;
 SELECT profile_id,company_id,store_org_id,initial_owner_user_id,initial_broker_id FROM bk_customer.customer_profile_original_store ORDER BY profile_id;
+SELECT image_uuid,owner_user_id,content_hash,created_at FROM bk_marketing.marketing_private_image_import ORDER BY image_uuid;
+SELECT COUNT(*) FROM bk_marketing.marketing_handoff_private_receipt;
 SELECT COUNT(*) FROM bk_marketing.marketing_handoff_work_receipt;
 SELECT COUNT(*) FROM bk_marketing.marketing_handoff_customer_supplement_receipt;
 COMMIT;
@@ -42,6 +46,9 @@ SQL
     isolated_handoff_stage prepare
     stop_packaged_apps marketing
     sed -i 's/administrator-enabled: false/administrator-enabled: true/; /^    participants:/,+1 s/enabled: false/enabled: true/' "$w/marketing.yml"
+    if [[ "$private_probe" == 1 ]]; then
+        sed -i 's/private-images-enabled: false/private-images-enabled: true/' "$w/marketing.yml"
+    fi
     launch_packaged_app marketing
     wait_frontend_mq_app_rpc marketing
     isolated_handoff_stage register
@@ -68,5 +75,44 @@ SQL
     isolated_handoff_stage cold
     after="$(isolated_handoff_snapshot)"
     [[ "$after" == "$before" ]]
+    if [[ "$private_probe" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_private_image_import')" == 3 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_private_image_import WHERE owner_user_id=103')" == 2 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_private_image_import WHERE owner_user_id=105')" == 1 ]]
+        isolated_handoff_stage drift
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_move_case')" == 1 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_participant_cut')" == 2 ]]
+        drift_before="$(isolated_handoff_snapshot)"
+        sale_mysql_root bk_marketing -e '
+            SELECT c.case_ref,c.auth_event_id,c.company_id,c.outgoing_user_id,c.receiver_user_id,c.assigner_user_id,
+                   c.duty_verifier_user_id,p.original_store_id,p.original_membership_id,p.original_business_store_id,
+                   p.original_mapping_version,p.department_id,p.assignment_version,p.duty_version,p.archive_version,
+                   c.scope_hash,p.archive_digest,p.opaque_items
+            FROM marketing_handoff_move_case c JOIN marketing_handoff_participant_cut p ON p.assignment_ref=c.assignment_ref
+                 AND p.assignment_version=c.assignment_version AND p.duty_version=c.duty_version
+            ORDER BY p.archive_version' | python3 -c '
+import hashlib,json,pathlib,sys
+facts=json.loads(pathlib.Path(sys.argv[1]).read_text())
+sha=lambda *values: hashlib.sha256("\n".join(map(str,values)).encode("ascii")).hexdigest()
+rows=sys.stdin.read().splitlines()
+assert len(rows)==2
+for row in rows:
+    *scope,escaped=row.split("\t")
+    assert len(scope)==17 and scope[0]==facts["case"]
+    digest=sha("HandoffParticipantFirstViewCustomerInquiry",*scope)
+    items=dict(line.split(":") for line in escaped.replace("\\n","\n").splitlines()); assert len(items)==2
+    for index,image in enumerate(facts["images"]):
+        opaque=sha("handoff-private-import-ref-v1",digest,image["imageUuid"])
+        if index==0: assert items[opaque]==sha("handoff-private-import-version-v1",opaque,1,image["contentHash"])
+        else: assert opaque not in items
+print("HANDOFF_PRIVATE_FIRST_VIEW_EXACT_OWNER_PRE_MOVE_BOTH_VERSIONS_OK")
+' "$w/isolated-handoff-admin-facts.json" | tee -a "$logs/result.log"
+        isolated_handoff_stage revoke
+        [[ "$(isolated_handoff_snapshot)" == "$drift_before" ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_private_receipt')" == 0 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_draft_image_share')" == 0 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_draft_image_publication')" == 0 ]]
+        echo HANDOFF_PRIVATE_FIRST_VIEW_NO_SHARING_NO_RECEIPT_NO_BUSINESS_MUTATION_OK | tee -a "$logs/result.log"
+    fi
     echo HANDOFF_ADMIN_FIRST_VIEW_PHYSICAL_COLD_ONCE_NO_OWNERSHIP_CHANGE_OK | tee -a "$logs/result.log"
 }

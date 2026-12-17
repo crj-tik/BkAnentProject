@@ -1133,6 +1133,7 @@ isolated_marketing_rpcs=()
 isolated_marketing_args=()
 if [[ "$handoff_admin_probe" == 1 ]]; then
     isolated_marketing_yaml="${isolated_admin_yaml/administrator-enabled: true/administrator-enabled: false}
+    private-images-enabled: false
     marketing-private-key-file: $w/handoff-admin.pem"
     for service in HandoffIsolatedAdminAuthRpc HandoffIsolatedFirstViewCustomerRpc; do
         endpoint="com.bkanent.common.authz.$service"
