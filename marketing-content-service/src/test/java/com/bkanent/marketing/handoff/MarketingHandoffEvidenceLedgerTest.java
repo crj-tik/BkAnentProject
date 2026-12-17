@@ -178,6 +178,58 @@ class MarketingHandoffEvidenceLedgerTest {
     }
 
     @Test
+    void effectiveMoveBindsASeparateCaseThroughTheSameSignedStationAndAtomicLedger() throws Exception {
+        String migration=Files.readString(Path.of("../sql/migrations/20261217_marketing_handoff_move_case.sql"));
+        jdbc.execute(migration.replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",""));
+        var now=Instant.now();
+        ledger=ledgerAt(now);
+        var service=station(this::testReceipt,Clock.systemUTC());
+        var cases=new MarketingHandoffMoveCase(ledger,Clock.systemUTC(),now.minusSeconds(100));
+        var first=UUID.randomUUID(); var second=UUID.randomUUID(); var third=UUID.randomUUID();
+        java.util.function.BiFunction<UUID,Long,MarketingHandoffIdentityCommand> duty=(event,previous)->new MarketingHandoffIdentityCommand(
+                MarketingHandoffIdentityCommand.Action.VERIFY_DUTY,0,42,previous,
+                com.bkanent.common.authz.MarketingHandoffEffectiveMove.dutyCode(event),now.minusSeconds(20),now.plusSeconds(100));
+        java.util.function.BiFunction<UUID,Long,MarketingHandoffIdentityCommand> assignment=(event,previous)->new MarketingHandoffIdentityCommand(
+                MarketingHandoffIdentityCommand.Action.ASSIGN,41,42,previous,
+                com.bkanent.common.authz.MarketingHandoffEffectiveMove.assignmentCode(event,previous+1),now.minusSeconds(20),now.plusSeconds(100));
+        MarketingHandoffStation.EffectiveMoveClient authority=(c,b,d,i,p)->{
+            var identity=MarketingHandoffIdentityReceipt.issue(c,i,p,new MarketingHandoffIdentityReceipt.Identity(41,11,141,true),
+                    new MarketingHandoffIdentityReceipt.Identity(42,11,142,true),"receipt",issuer.getPrivate(),Instant.now());
+            var event=com.bkanent.common.authz.MarketingHandoffEffectiveMove.locator(c).event();
+            var fact=new com.bkanent.common.authz.MarketingHandoffEffectiveMove.Fact(event,11,41,501,701,901,1,502,702,now.minusSeconds(4));
+            return new com.bkanent.common.authz.MarketingHandoffEffectiveMove.VerifiedAssignment(identity,
+                    com.bkanent.common.authz.MarketingHandoffEffectiveMove.issue(fact,c,identity,"receipt",issuer.getPrivate()));
+        };
+        java.util.function.Function<MarketingHandoffIdentityCommand,UUID> assign=cmd->{
+            var i=signed(cmd,99,Map.of("COMPANY",11L),List.of(MarketingHandoffStation.ASSIGN));
+            try (var ignored=open(i)) { return service.registerEffectiveMove(cmd,i.binding(),i.digest(),cases,authority); }
+        };
+        var command=assignment.apply(first,0L);
+        assertThrows(AuthzException.class,()->register(service,command));
+        assertThrows(AuthzException.class,()->assign.apply(command));
+        assertEquals(0,count());
+        register(service,duty.apply(first,0L));
+        var ref=assign.apply(command);
+        assertEquals(ref,assign.apply(command));
+        assertEquals(2,count());
+        assertEquals(99L,jdbc.queryForObject("SELECT assigner_user_id FROM marketing_handoff_move_case",Long.class));
+        assertEquals(99L,jdbc.queryForObject("SELECT duty_verifier_user_id FROM marketing_handoff_move_case",Long.class));
+        var earliest=jdbc.queryForList("SELECT * FROM marketing_handoff_move_case WHERE auth_event_id=?",first.toString());
+        register(service,duty.apply(second,1L));
+        assertThrows(AuthzException.class,()->assign.apply(command));
+        assertNotEquals(ref,assign.apply(assignment.apply(second,1L)));
+        assertEquals(earliest,jdbc.queryForList("SELECT * FROM marketing_handoff_move_case WHERE auth_event_id=?",first.toString()));
+        assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_move_case",Integer.class));
+        register(service,duty.apply(third,2L));
+        jdbc.execute("ALTER TABLE marketing_handoff_move_case ADD CONSTRAINT synthetic_reject_next CHECK (assignment_version<3)");
+        int before=count();
+        assertThrows(AuthzException.class,()->assign.apply(assignment.apply(third,2L)));
+        assertEquals(before,count(),"新案号落账失败必须回滚同事务新增的指派");
+        assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_handoff_move_case",Integer.class));
+    }
+
+    @Test
     void canonicalSlotStopsOldAssigneeAndIgnoresNoncanonicalEvidence() {
         var station = station(this::testReceipt, Clock.systemUTC());
         var assign = MarketingHandoffIdentityCommand.Action.ASSIGN;

@@ -99,7 +99,7 @@ public final class ListingDraftItemsEvidence {
 
     private ListingDraftItemsEvidence() { }
 
-    public record Item(String opaqueRef,String versionDigest) {
+    public record Item(String opaqueRef,String versionDigest) implements java.io.Serializable {
         public Item { AuthzContract.hash(opaqueRef); AuthzContract.hash(versionDigest); }
     }
     public record Request(String permitDigest,String cutDigest,UUID nonce,String kind,String keyId,String signature) {

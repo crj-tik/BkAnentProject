@@ -36,6 +36,12 @@ public interface AuthAuthorizationRpcService {
 
     SigningBrokerPair.Receipt checkSigningRegistrationPair(SigningRegistrationQualification.Request request,
                                                           AuthzResponse actor, CallerProof proof) throws AuthzException;
+    /** 校验本案 GET 的原经办或指定接手人，既不枚举目录，也不授业务操作。 */
+    default MarketingHandoffParticipantRead.Receipt checkMarketingHandoffParticipantRead(MarketingHandoffParticipantRead target,
+            RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof) {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     /** 挂牌原命令的北京日归属；旧 Auth 不支持时保持依赖不可用，不回退即时店。 */
     default ListingRegistrationDayStoreReceipt checkListingRegistrationDayStore(RequestBinding original,
             String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {

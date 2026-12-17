@@ -48,9 +48,16 @@ final class MarketingHandoffRecoveryInventory {
     private final MarketingHandoffScope gate;
     private final MarketingHandoffJointArchive archive;
     private final TransactionTemplate reads;
+    private final MarketingHandoffParticipantCut participantCut;
 
     MarketingHandoffRecoveryInventory(JdbcTemplate jdbc, ObjectMapper mapper, Clock clock, String marketingKeyId,
             PublicKey marketingKey, PrivateKey issuer, String sourceKeyId, PublicKey sourceKey) {
+        this(jdbc,mapper,clock,marketingKeyId,marketingKey,issuer,sourceKeyId,sourceKey,null);
+    }
+
+    MarketingHandoffRecoveryInventory(JdbcTemplate jdbc, ObjectMapper mapper, Clock clock, String marketingKeyId,
+            PublicKey marketingKey, PrivateKey issuer, String sourceKeyId, PublicKey sourceKey,MarketingHandoffParticipantCut participantCut) {
+        this.participantCut=participantCut;
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.clock = clock;
@@ -334,6 +341,8 @@ final class MarketingHandoffRecoveryInventory {
         var exact=HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryAssetProof(department,permit,request,proved,
                 authId,auth,marketingKeyId,marketingKey,customerId,customer,clock.instant(),moved);
         requireDepartmentCaseCurrent(outgoing,ref,department);
+        // 只接既有内部调店核验得出的原资产正项；不把离职或其他授权票转换成接手清单。
+        if (moved && participantCut!=null) participantCut.bindVerified(department.scope(),permit,exact.items());
         var items=exact.items().stream().map(i->new MarketingHandoffReceiptAudit.SourceItem(i.opaqueRef(),i.versionDigest(),false)).toList();
         var result=new ArrayList<>(current.sources());
         String source="CUSTOMER_OPEN_INQUIRY_ORIGINAL_ASSET";

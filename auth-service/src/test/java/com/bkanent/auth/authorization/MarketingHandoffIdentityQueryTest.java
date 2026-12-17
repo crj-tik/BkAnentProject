@@ -139,6 +139,67 @@ class MarketingHandoffIdentityQueryTest {
     }
 
     @Test
+    void trueStoreMoveSignsOnlyTheExactNewCaseWithTheOriginalStoreReceiver() throws Exception {
+        var sql=Files.readString(Path.of("../sql/migrations/20261215_auth_work_store_membership_event.sql"));
+        jdbc.execute(sql.replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",""));
+        jdbc.update("UPDATE auth_org_unit SET store_business_id=501 WHERE id=101");
+        jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id) VALUES (103,'NEW','新店','STORE',100,503)");
+        jdbc.update("DELETE FROM auth_org_membership WHERE user_id IN (1,2)");
+        jdbc.update("INSERT INTO auth_role(id,role_code,role_name,active,assignable,deleted) VALUES(61,'CASE_MOVE_RECEIVER','隔离接手',1,1,0)");
+        String inquiry="customer.inquiry.read.own";
+        if (jdbc.queryForObject("SELECT COUNT(*) FROM auth_permission WHERE permission_code=?",Integer.class,inquiry)==0)
+            jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'customer','inquiry.read.own',1,5)",inquiry);
+        jdbc.update("INSERT INTO auth_role_permission VALUES(61,?)",inquiry);
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(2,61,1)");
+        var config=new com.bkanent.auth.config.AuthTokenProperties();
+        config.setSecret("isolated-handoff-effective-move-test-secret");
+        var tokenService=new com.bkanent.auth.service.AuthTokenService(config,new com.bkanent.auth.service.InMemoryTokenRevocationStore());
+        tokenService.initialize();
+        var operator=new com.bkanent.auth.entity.UserAccountEntity(); operator.setId(3L);
+        String token=tokenService.issueAccessToken(operator);
+        var organizations=new OrganizationManagementService(tokenService,repository,Clock.systemUTC(),true);
+        organizations.addPrimaryMember(token,101,1);
+        organizations.addPrimaryMember(token,101,2);
+        var entered=organizations.movePrimaryMember(token,101,1,103);
+        UUID event=UUID.fromString(entered.eventId());
+        var activation=Instant.now().minusSeconds(120);
+        now=Instant.now();
+        var marketplace=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var auth=admission(marketplace,Set.of(AuthzRpcOperation.CHECK_MARKETING_HANDOFF_IDENTITY),now);
+        var command=new MarketingHandoffIdentityCommand(MarketingHandoffIdentityCommand.Action.ASSIGN,1,2,0,
+                MarketingHandoffEffectiveMove.assignmentCode(event,1),now,now.plusSeconds(300));
+        var origin=ingress(command);
+        var proof=service(command,origin,marketplace,"marketing-content-service",10);
+        var verified=auth.checkAndIssueForEffectiveMove(command,origin.binding(),origin.digest(),origin.auth(),proof,"case-receipt",issuer.getPrivate(),activation);
+        assertEquals(event,verified.move().fact().event());
+        assertEquals(101,verified.move().fact().originalStore());
+        assertEquals(501,verified.move().fact().originalBusinessStore());
+        assertEquals(103,verified.move().fact().destinationStore());
+        assertEquals(2,verified.identity().receiver().user());
+        var trust=Map.of("case-receipt",issuer.getPublic());
+        verified.identity().verify(command,origin.auth(),proof,trust,now);
+        verified.move().verify(command,verified.identity(),trust);
+        var fake=new MarketingHandoffIdentityCommand(command.action(),1,2,0,
+                MarketingHandoffEffectiveMove.assignmentCode(UUID.randomUUID(),1),now,now.plusSeconds(300));
+        var fakeOrigin=ingress(fake);
+        var badProof=service(fake,fakeOrigin,marketplace,"marketing-content-service",10);
+        assertThrows(AuthzException.class,()->auth.checkAndIssueForEffectiveMove(fake,fakeOrigin.binding(),fakeOrigin.digest(),
+                fakeOrigin.auth(),badProof,"case-receipt",issuer.getPrivate(),activation));
+        assertEquals(AuthzErrorCode.REPLAY_DETECTED,assertThrows(AuthzException.class,()->auth.checkAndIssueForEffectiveMove(fake,
+                fakeOrigin.binding(),fakeOrigin.digest(),fakeOrigin.auth(),badProof,"case-receipt",issuer.getPrivate(),activation)).code());
+        assertThrows(AuthzException.class,()->verified.move().verify(fake,verified.identity(),trust));
+        var early=ingress(command);
+        assertThrows(AuthzException.class,()->auth.checkAndIssueForEffectiveMove(command,early.binding(),early.digest(),early.auth(),
+                service(command,early,marketplace,"marketing-content-service",10),"case-receipt",issuer.getPrivate(),now.plusSeconds(1)));
+        organizations.movePrimaryMember(token,101,2,103);
+        now=Instant.now();
+        var invalid=ingress(command);
+        var liveAuth=admission(marketplace,Set.of(AuthzRpcOperation.CHECK_MARKETING_HANDOFF_IDENTITY),now);
+        assertThrows(AuthzException.class,()->liveAuth.checkAndIssueForEffectiveMove(command,invalid.binding(),invalid.digest(),invalid.auth(),
+                service(command,invalid,marketplace,"marketing-content-service",10),"case-receipt",issuer.getPrivate(),activation));
+    }
+
+    @Test
     void marketingCallerAndOriginalCommandMustBothMatchAndNonceCannotReplay() throws Exception {
         var marketing = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var other = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();

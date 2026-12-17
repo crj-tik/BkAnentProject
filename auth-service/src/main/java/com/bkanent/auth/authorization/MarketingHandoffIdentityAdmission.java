@@ -49,6 +49,30 @@ final class MarketingHandoffIdentityAdmission {
                 toReceiptIdentity(result.receiver()), receiptKeyId, receiptKey, clock.instant());
     }
 
+    com.bkanent.common.authz.MarketingHandoffEffectiveMove.VerifiedAssignment checkAndIssueForEffectiveMove(
+            MarketingHandoffIdentityCommand command, RequestBinding original, String credentialDigest, AuthzResponse ingress,
+            CallerProof proof, String receiptKeyId, PrivateKey receiptKey, Instant activation) {
+        if (command==null || activation==null) throw denied();
+        var locator=com.bkanent.common.authz.MarketingHandoffEffectiveMove.locator(command);
+        // 复用原权限及签名检查；事实未命中也不能退还服务 nonce。
+        var result=check(command,original,credentialDigest,ingress,proof);
+        return repository.withWriterLock(()->{
+            var now=clock.instant();
+            try (var ignored=AuthzRequestScope.verifyAndOpenForwarded(ingress,CALLER,authorityKeys,now)) {
+                // 在同一目录锁下重新核管理员和相同人员，再取真正生效的移出/移入来源。
+                var live=query.forAssignment(command.outgoing(),command.receiver());
+                if (!live.outgoing().equals(result.outgoing()) || !live.receiver().equals(result.receiver())) throw denied();
+                var move=query.effectiveMove(locator.event(),command.outgoing(),command.receiver(),activation);
+                now=clock.instant();
+                command.requireOriginal(original,credentialDigest,ingress,now);
+                var identity=MarketingHandoffIdentityReceipt.issue(command,ingress,proof,toReceiptIdentity(result.outgoing()),
+                        toReceiptIdentity(result.receiver()),receiptKeyId,receiptKey,now);
+                return new com.bkanent.common.authz.MarketingHandoffEffectiveMove.VerifiedAssignment(identity,
+                        com.bkanent.common.authz.MarketingHandoffEffectiveMove.issue(move,command,identity,receiptKeyId,receiptKey));
+            }
+        });
+    }
+
     private static MarketingHandoffIdentityReceipt.Identity toReceiptIdentity(MarketingHandoffIdentityQuery.Identity value) {
         return value == null ? null : new MarketingHandoffIdentityReceipt.Identity(
                 value.user(), value.company(), value.broker(), value.accountActive());

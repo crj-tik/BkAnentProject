@@ -4,6 +4,8 @@ import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.HandoffFinalizeCaseEvidence;
+import com.bkanent.common.authz.ListingDraftItemsEvidence;
+import com.bkanent.common.authz.MarketingHandoffFirstView;
 import java.nio.charset.StandardCharsets;
 import java.security.PrivateKey;
 import java.security.PublicKey;
@@ -103,10 +105,12 @@ final class CustomerHandoffInquiryCase {
         verifyAssetReadPermit(department,permit,authId,auth,clock,moved);
         HandoffFinalizeCaseEvidence.verifyCustomerOpenInquiryAssetRequest(permit,request,marketingId,marketing);
         live(permit,marketingId,marketing,authId,auth,gate,clock,moved);
-        var first=readOpenAssets(scope,permit,receipts);
+        var assetScope=new AssetReadScope(scope.company(),scope.outgoing(),permit.store().organization(),permit.store().mappingRevision(),
+                scope.assignmentVersion(),scope.archiveVersion(),scope.cutDigest(),"CUSTOMER_OPEN_INQUIRY_ORIGINAL_ASSET_V1");
+        var first=readOpenAssets(assetScope,receipts);
         if (first==null || first.isEmpty()) throw unavailable();
         live(permit,marketingId,marketing,authId,auth,gate,clock,moved);
-        var latest=readOpenAssets(scope,permit,receipts);
+        var latest=readOpenAssets(assetScope,receipts);
         if (!first.equals(latest)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         var items=first.stream().map(item->new com.bkanent.common.authz.ListingDraftItemsEvidence.Item(
                 HandoffFinalizeCaseEvidence.customerInquiryOpaqueRef(department,item.id(),customerId,customer),item.version()))
@@ -115,14 +119,49 @@ final class CustomerHandoffInquiryCase {
         return HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryAssetProof(request,items,customerId,customer);
     }
 
+    /** 分离首看目的：必须是同案管理员登记和 Auth 只读短证，不接受审核票或客户正文。 */
+    MarketingHandoffFirstView.Proof previewParticipantOpenAssets(MarketingHandoffFirstView.Offer offer,
+            MarketingHandoffFirstView.Permit permit,MarketingHandoffFirstView.Trust trust,PrivateKey customer,
+            FirstViewGate gate,Clock clock,CustomerInquiryCommandReceiptStore receipts) {
+        if (trust==null || customer==null || gate==null || clock==null || receipts==null) throw unavailable();
+        var scope=MarketingHandoffFirstView.verify(offer,permit,trust,clock.instant());
+        var source=new AssetReadScope(scope.company(),scope.outgoing(),scope.originalStore(),scope.storeMapping(),
+                scope.assignmentVersion(),scope.archiveVersion(),scope.digest(),"CUSTOMER_HANDOFF_PARTICIPANT_FIRST_VIEW_ASSET_V1");
+        firstViewLive(offer,permit,trust,gate,clock);
+        var first=readOpenAssets(source,receipts);
+        if (first==null) throw unavailable();
+        firstViewLive(offer,permit,trust,gate,clock);
+        var latest=readOpenAssets(source,receipts);
+        if (!first.equals(latest)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var items=latest.stream().map(item->new ListingDraftItemsEvidence.Item(
+                MarketingHandoffFirstView.opaque(scope,item.id(),trust.customer().id(),customer),item.version()))
+                .sorted(java.util.Comparator.comparing(ListingDraftItemsEvidence.Item::opaqueRef)).toList();
+        // 零项只证明这个咨询子切片为空；只返回匿名号和版本，其他来源仍然未知。
+        var now=clock.instant();
+        var proof=MarketingHandoffFirstView.prove(offer,permit,items,trust,now,customer);
+        return MarketingHandoffFirstView.verifyProof(offer,permit,proof,trust,clock.instant());
+    }
+
+    private static void firstViewLive(MarketingHandoffFirstView.Offer offer,MarketingHandoffFirstView.Permit permit,
+            MarketingHandoffFirstView.Trust trust,FirstViewGate gate,Clock clock) {
+        MarketingHandoffFirstView.verify(offer,permit,trust,clock.instant());
+        var challenge=UUID.randomUUID();
+        final MarketingHandoffFirstView.LivePair proofs;
+        try { proofs=gate.confirm(challenge); }
+        catch (AuthzException denied) { throw denied; }
+        catch (RuntimeException failed) { throw unavailable(); }
+        MarketingHandoffFirstView.verifyLive(permit,challenge,proofs,trust,clock.instant());
+    }
+
+    @FunctionalInterface interface FirstViewGate { MarketingHandoffFirstView.LivePair confirm(UUID challenge); }
+
     private static void verifyAssetReadPermit(HandoffFinalizeCaseEvidence.DepartmentProof department,
             HandoffFinalizeCaseEvidence.ReadPermit permit,String authId,PublicKey auth,Clock clock,boolean moved) {
         if (moved) HandoffFinalizeCaseEvidence.verifyMovedCustomerAssetReadPermit(department,permit,authId,auth,clock.instant());
         else HandoffFinalizeCaseEvidence.verifyCustomerReadPermit(department,permit,authId,auth,clock.instant());
     }
 
-    private List<AssetItem> readOpenAssets(HandoffFinalizeCaseEvidence.Case scope,HandoffFinalizeCaseEvidence.ReadPermit permit,
-            CustomerInquiryCommandReceiptStore receipts) {
+    private List<AssetItem> readOpenAssets(AssetReadScope scope,CustomerInquiryCommandReceiptStore receipts) {
         try {
             return transaction.execute(tx->{
                 if (!Boolean.TRUE.equals(jdbc.queryForObject("SELECT @@session.transaction_read_only",Boolean.class))) return null;
@@ -169,8 +208,8 @@ final class CustomerHandoffInquiryCase {
                             r.getString("inquiry_channel"),r.getString("inquiry_content"),command);
                     if (!java.security.MessageDigest.isEqual(persisted,receipts.requestHash(profile,commandBody)))
                         return new AssetCandidate(false,0,null);
-                    String exact=AuthzCanonicalHash.bodyHash(("CUSTOMER_OPEN_INQUIRY_ORIGINAL_ASSET_V1\n"+scope.cutDigest()+"\n"
-                            +scope.assignmentVersion()+"\n"+scope.archiveVersion()+"\n"+permit.store().mappingRevision()+"\n"
+                    String exact=AuthzCanonicalHash.bodyHash((scope.domain()+"\n"+scope.cutDigest()+"\n"
+                            +scope.assignmentVersion()+"\n"+scope.archiveVersion()+"\n"+scope.mappingRevision()+"\n"
                             +inquiry+"\n"+profile+"\n"+listing+"\n"+version+"\n"+phase+"\n"+businessDate+"\n"+origin+"\n"
                             +company+"\n"+store+"\n"+originalRevision+"\n"+ingress+"\n"+signedScope).getBytes(StandardCharsets.US_ASCII));
                     return new AssetCandidate(true,store,new AssetItem(inquiry,exact));
@@ -180,7 +219,7 @@ final class CustomerHandoffInquiryCase {
                 // 未证旧项先经过完整候选扫描；拒绝而不是把来源缺失或截断说成零项。
                 for (var row:rows) {
                     if (!row.exact() || !seen.add(row.item().id())) return null;
-                    if (row.store()==permit.store().organization()) exact.add(row.item());
+                    if (row.store()==scope.store()) exact.add(row.item());
                 }
                 return List.copyOf(exact);
             });
@@ -188,6 +227,8 @@ final class CustomerHandoffInquiryCase {
     }
 
     private static boolean digest(String value) { return value!=null && value.matches("[0-9a-f]{64}"); }
+    private record AssetReadScope(long company,long outgoing,long store,long mappingRevision,long assignmentVersion,long archiveVersion,
+                                  String cutDigest,String domain) { }
     private record AssetItem(long id,String version) { }
     private record AssetCandidate(boolean exact,long store,AssetItem item) { }
 

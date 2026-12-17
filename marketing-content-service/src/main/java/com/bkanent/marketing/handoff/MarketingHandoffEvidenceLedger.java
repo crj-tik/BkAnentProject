@@ -23,6 +23,8 @@ final class MarketingHandoffEvidenceLedger {
         this.clock = Objects.requireNonNull(clock);
     }
 
+    JdbcTemplate jdbc() { return jdbc; }
+
     void record(Key key, long previousVersion, Subject subject, long administrator, String code,
                 Instant validFrom, Instant expiresAt) {
         record(key, previousVersion, subject, administrator, code, validFrom, expiresAt, false);

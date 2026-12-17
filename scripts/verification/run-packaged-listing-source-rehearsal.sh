@@ -58,6 +58,22 @@ viewing_inbox_chain="${BK_VIEWING_INBOX_CHAIN_PROBE:-0}"
 [[ "$viewing_inbox_chain" == 0 || ( "$viewing_inbox_chain" == 1 && "$mode" == --source-only
     && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
 independent_text_probe="${BK_INDEPENDENT_TEXT_DRAFT_PROBE:-0}"
+handoff_participant_probe="${BK_HANDOFF_PARTICIPANT_GATEWAY_PROBE:-0}"
+handoff_admin_probe="${BK_HANDOFF_ADMIN_GATEWAY_PROBE:-0}"
+if [[ "$handoff_admin_probe" == 1 ]]; then
+    [[ "$handoff_participant_probe" == 0 && "$mode" == --source-only && "$registration_day_probe" == 0
+        && "$inquiry_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "${BK_DERIVATIVE_INBOX_PROBE:-0}" == 0 && "${BK_EXTERNAL_LOSS_INBOX_PROBE:-0}" == 0 && "$appointment_inbox" == 0 ]] || exit 64
+    handoff_participant_probe=1
+else
+    [[ "$handoff_admin_probe" == 0 ]] || exit 64
+fi
+if [[ "$handoff_participant_probe" == 1 ]]; then
+    # 复用无 Broker 的原生模式，不运行独立纯文业务。
+    [[ "$mode" == --source-only && "$independent_text_probe" == 0 && -z "${BK_ONSALE_FRONTEND_DIR:-}" ]] || exit 64
+    independent_text_probe=1
+else
+    [[ "$handoff_participant_probe" == 0 ]] || exit 64
+fi
 derivative_inbox="${BK_DERIVATIVE_INBOX_PROBE:-0}"
 external_loss_inbox="${BK_EXTERNAL_LOSS_INBOX_PROBE:-0}"
 if [[ "$external_loss_inbox" == 1 ]]; then
@@ -72,6 +88,8 @@ fi
     && "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 && "$appointment_inbox" == 0 ) ]] || exit 64
 [[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 || "$independent_text_probe" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
     || "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
+# 本单隔离登记复用真实目录、建档及咨询归属；跳过原登记日专项入口。
+if [[ "$handoff_admin_probe" == 1 ]]; then registration_day_probe=1; inquiry_day_probe=1; fi
 # 月内联验不启动营销、Broker 或第三方通道；只复用站内通知应用。
 if [[ "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ]]; then appointment_inbox=1; fi
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
@@ -272,6 +290,8 @@ openssl rand -hex 25 > "$w/pass"
 openssl rand -hex 32 > "$w/customer-shared"
 openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
+if [[ "$handoff_participant_probe" == 1 ]]; then key_types+=(handoff-participant); fi
+if [[ "$handoff_admin_probe" == 1 ]]; then key_types+=(handoff-admin); fi
 if [[ "$registration_day_probe" == 1 ]]; then key_types+=(listing-day-store); fi
 if [[ "$inquiry_day_probe" == 1 ]]; then key_types+=(customer-inquiry-day); fi
 if [[ "$formal_appointment_day_probe" == 1 ]]; then key_types+=(formal-appointment-day); fi
@@ -633,7 +653,38 @@ if [[ "$dual_resubmit_day_probe" == 1 ]]; then
 fi
 correction_pair_operation=
 if [[ "$dual_resubmit_day_probe" == 1 ]]; then correction_pair_operation=", CHECK_SIGNING_CORRECTION_PAIR"; fi
+participant_auth_yaml=
+if [[ "$handoff_participant_probe" == 1 ]]; then
+    participant_auth_yaml="      handoff-participant-rehearsal:
+        service: marketing-content-service
+        public-key: $(cat "$w/handoff-participant.pub")
+        operations: [CHECK_MARKETING_HANDOFF_PARTICIPANT_READ]
+        audiences: [marketing-content-service]"
+fi
+isolated_admin_yaml=
+admin_auth_yaml=
+auth_profiles=local
+if [[ "$handoff_admin_probe" == 1 ]]; then
+    auth_profiles=local,handoff-rehearsal
+    admin_auth_yaml="      handoff-admin-rehearsal:
+        service: marketing-content-service
+        public-key: $(cat "$w/handoff-admin.pub")
+        operations: [CHECK_MARKETING_HANDOFF_IDENTITY]
+        audiences: [marketing-content-service]
+        permission-codes: [marketing.handoff.assignment.record, marketing.handoff.duty.verify]"
+    isolated_admin_yaml="handoff:
+  rehearsal:
+    administrator-enabled: true
+    activation: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+    auth-key-id: auth-rehearsal
+    auth-public-key: $(cat "$w/auth.pub")
+    marketing-key-id: handoff-admin-rehearsal
+    marketing-public-key: $(cat "$w/handoff-admin.pub")
+    customer-key-id: customer-rehearsal
+    customer-public-key: $(cat "$w/customer.pub")"
+fi
 cat > "$w/auth.yml" <<YML
+$isolated_admin_yaml
 auth:
   authorization:
     enabled: true
@@ -657,6 +708,8 @@ $(cat "$w/auth-agent-trust.yaml")
         public-key: $(cat "$w/gateway.pub")
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
         audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience$notification_audience]
+$participant_auth_yaml
+$admin_auth_yaml
 $daily_auth_yaml
 $inquiry_day_auth_yaml
 $formal_appointment_day_auth_yaml
@@ -679,7 +732,7 @@ if "$native_auth"; then auth_configs+=",file:$w/auth-db.yaml"; fi
 case_mq=false
 namesrv=
 topic=
-register_packaged_app auth "${java_local[@]}" -jar "$authjar" --spring.profiles.active=local --server.address=127.0.0.1 --server.port="$authport" \
+register_packaged_app auth "${java_local[@]}" -jar "$authjar" --spring.profiles.active="$auth_profiles" --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
   --spring.config.additional-location="$auth_configs"
 base=(--server.address=127.0.0.1 --spring.sql.init.mode=never
@@ -721,7 +774,14 @@ if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
     key-id: inquiry-rehearsal
     signing-secret: $(cat "$w/inquiry-shared")"
 fi
+isolated_customer_yaml=
+if [[ "$handoff_admin_probe" == 1 ]]; then
+    isolated_customer_yaml="$isolated_admin_yaml
+    customer-private-key-file: $w/customer.pem"
+    inquiry_day_customer_yaml="${inquiry_day_customer_yaml/enabled: false/enabled: true}"
+fi
 cat > "$w/customer.yml" <<YML
+$isolated_customer_yaml
 customer:
 $inquiry_day_customer_yaml
 $viewing_month_customer_yaml
@@ -857,7 +917,15 @@ if [[ "${BK_INQUIRY_OWNER_VERIFICATION_PROBE:-0}" == 1 ]]; then
     [[ "$inquiry_status_origin_probe" == 1 && "${BK_INQUIRY_VERIFICATION_ORIGIN_PROBE:-0}" == 1 ]] || exit 64
     inquiry_owner_verification_args+=(--customer.inquiry-verification-v1.enabled=true)
 fi
-boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}" "${inquiry_owner_verification_args[@]}"
+isolated_customer_rpcs=()
+isolated_customer_args=()
+if [[ "$handoff_admin_probe" == 1 ]]; then
+    endpoint=com.bkanent.common.authz.HandoffIsolatedFirstViewMarketingRpc
+    isolated_customer_rpcs=("-D$endpoint=dubbo://[::1]:$marketingrpc/$endpoint?serialization=fastjson2ctor&group=handoff-isolated-admin-v1&version=1.0")
+    isolated_customer_args=(--spring.profiles.active=handoff-rehearsal)
+fi
+boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}" "${isolated_customer_rpcs[@]}" \
+  "${inquiry_owner_verification_args[@]}" "${isolated_customer_args[@]}"
 beacon_override=()
 beacon_port=1
 if "$live_sale"; then beacon_port="$authrpc"; fi
@@ -943,7 +1011,7 @@ register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.Aut
   --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false --dubbo.application.name=gateway \
   --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwrpc"
 }
-if [[ "$registration_day_probe" == 1 ]]; then
+if [[ "$registration_day_probe" == 1 && "$handoff_admin_probe" == 0 ]]; then
     boot_packaged_gateway
     if [[ "$inquiry_status_origin_probe" == 1 ]]; then
         source "$p/packaged-inquiry-status-origin-runtime.sh"
@@ -1048,9 +1116,36 @@ if [[ "${BK_INDEPENDENT_TEXT_DEPARTMENT_ENQUEUE_PROBE:-0}" == 1 ]]; then
 ENQUEUE
 )"
 fi
+participant_marketing_yaml=
+participant_market_rpcs=()
+if [[ "$handoff_participant_probe" == 1 ]]; then
+    participant_marketing_yaml="  handoff:
+    participants:
+      enabled: false
+      seal-not-before: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+      caller-key-id: handoff-participant-rehearsal
+      caller-private-key-file: $w/handoff-participant.pem
+      auth-key-id: auth-rehearsal"
+    participant_market_rpcs=("-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor")
+fi
+isolated_marketing_yaml=
+isolated_marketing_rpcs=()
+isolated_marketing_args=()
+if [[ "$handoff_admin_probe" == 1 ]]; then
+    isolated_marketing_yaml="${isolated_admin_yaml/administrator-enabled: true/administrator-enabled: false}
+    marketing-private-key-file: $w/handoff-admin.pem"
+    for service in HandoffIsolatedAdminAuthRpc HandoffIsolatedFirstViewCustomerRpc; do
+        endpoint="com.bkanent.common.authz.$service"
+        port="$authrpc"; [[ "$service" != HandoffIsolatedFirstViewCustomerRpc ]] || port="$customerrpc"
+        isolated_marketing_rpcs+=("-D$endpoint=dubbo://[::1]:$port/$endpoint?serialization=fastjson2ctor&group=handoff-isolated-admin-v1&version=1.0")
+    done
+    isolated_marketing_args=(--spring.profiles.active=handoff-rehearsal)
+fi
 cat > "$w/marketing.yml" <<YML
 $(cat "$w/marketing-a2a.yaml")
+$isolated_marketing_yaml
 marketing:
+$participant_marketing_yaml
   independent-text-draft-v1:
     enabled: false
   independent-text-review-v1:
@@ -1093,10 +1188,20 @@ a2a:
 YML
 mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
-boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" "${derivative_marketing_rpcs[@]}" \
-  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}"
+boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" "${derivative_marketing_rpcs[@]}" "${participant_market_rpcs[@]}" "${isolated_marketing_rpcs[@]}" \
+  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}" "${isolated_marketing_args[@]}"
 if [[ "$independent_text_probe" == 1 ]]; then
     boot_packaged_gateway
+    if [[ "$handoff_admin_probe" == 1 ]]; then
+        source "$p/packaged-handoff-admin-gateway-runtime.sh"
+        verify_handoff_admin_gateway
+        exit 0
+    fi
+    if [[ "$handoff_participant_probe" == 1 ]]; then
+        source "$p/packaged-handoff-participant-gateway-runtime.sh"
+        verify_handoff_participant_gateway
+        exit 0
+    fi
     source "$p/packaged-independent-text-draft-runtime.sh"
     if [[ "${BK_INDEPENDENT_TEXT_DEPARTMENT_PROBE:-0}" == 1 ]]; then
         source "$p/packaged-independent-text-department-runtime.sh"

@@ -231,16 +231,55 @@ class CustomerInquiryDayStoreHttpTest {
                         oldAsset.items().stream().map(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef).toList());
                 assertEquals(List.of(HandoffFinalizeCaseEvidence.customerInquiryOpaqueRef(ds,newId,"customer",signing.getPrivate())),
                         newAsset.items().stream().map(com.bkanent.common.authz.ListingDraftItemsEvidence.Item::opaqueRef).toList());
+                // 首看在隔离中独立签发。真实咨询仍由原签名 HTTP 创建，不构造伪 2730 回执冒充生产数据。
+                var trust=new MarketingHandoffFirstView.Trust(new MarketingHandoffFirstView.Key("first-marketing",mk.getPublic()),
+                        new MarketingHandoffFirstView.Key("first-auth",auth.getPublic()),new MarketingHandoffFirstView.Key("first-customer",signing.getPublic()));
+                var caseScope=new MarketingHandoffFirstView.Scope(java.util.UUID.randomUUID(),java.util.UUID.randomUUID(),50,123,125,127,128,
+                        881,71,1881,1,70,1,2,3,"a".repeat(64),"e".repeat(64));
+                var offer=MarketingHandoffFirstView.offer(caseScope,"f".repeat(64),now,now.getEpochSecond()+10,trust.marketing().id(),mk.getPrivate());
+                var permit=MarketingHandoffFirstView.permit(offer,trust.marketing(),now,now.getEpochSecond()+10,trust.auth().id(),auth.getPrivate());
+                var checks=new AtomicInteger();
+                CustomerHandoffInquiryCase.FirstViewGate previewGate=challenge->{
+                    checks.incrementAndGet();
+                    return new MarketingHandoffFirstView.LivePair(MarketingHandoffFirstView.attestMarketing(permit,challenge,now,trust.marketing().id(),mk.getPrivate()),
+                            MarketingHandoffFirstView.attestAuth(permit,challenge,now,trust.auth().id(),auth.getPrivate()));
+                };
+                var preview=cut.previewParticipantOpenAssets(offer,permit,trust,signing.getPrivate(),previewGate,fixed,receipts);
+                assertEquals(preview,MarketingHandoffFirstView.verifyProof(offer,permit,preview,trust,now));
+                assertEquals(2,checks.get());
+                assertEquals(MarketingHandoffFirstView.Coverage.POSITIVE_INQUIRIES_ONLY,preview.coverage());
+                assertEquals(List.of(MarketingHandoffFirstView.opaque(caseScope,oldId,trust.customer().id(),signing.getPrivate())),
+                        preview.items().stream().map(ListingDraftItemsEvidence.Item::opaqueRef).toList());
+                assertNotEquals(oldAsset.items().get(0).opaqueRef(),preview.items().get(0).opaqueRef());
+                var differentCommand=MarketingHandoffFirstView.offer(caseScope,"0".repeat(64),now,now.getEpochSecond()+10,trust.marketing().id(),mk.getPrivate());
+                assertThrows(AuthzException.class,()->cut.previewParticipantOpenAssets(differentCommand,permit,trust,signing.getPrivate(),
+                        ignoredNonce->fail("跨登记短票不得触及首看查询"),fixed,receipts));
+                jdbc.update("UPDATE customer_listing_inquiry SET status='CLOSED' WHERE id=?",oldId);
+                var empty=cut.previewParticipantOpenAssets(offer,permit,trust,signing.getPrivate(),previewGate,fixed,receipts);
+                assertTrue(empty.items().isEmpty());
+                assertEquals(MarketingHandoffFirstView.Coverage.PROVEN_EMPTY_INQUIRIES_ONLY,empty.coverage());
+                jdbc.update("UPDATE customer_listing_inquiry SET status='OPEN' WHERE id=?",oldId);
+                var drift=new AtomicInteger();
+                assertEquals(AuthzErrorCode.CONTEXT_CONFLICT,assertThrows(AuthzException.class,()->cut.previewParticipantOpenAssets(
+                        offer,permit,trust,signing.getPrivate(),n->{
+                            if (drift.incrementAndGet()==2) jdbc.update("UPDATE customer_listing_inquiry SET status='CLOSED' WHERE id=?",oldId);
+                            return previewGate.confirm(n);
+                        },fixed,receipts)).code());
+                jdbc.update("UPDATE customer_listing_inquiry SET status='OPEN' WHERE id=?",oldId);
                 assertThrows(AuthzException.class,()->cut.enumerateDepartedOpenAssets(wrongDepartment,oldPermit,oldReq,"marketing",mk.getPublic(),
                         "auth",auth.getPublic(),"customer",signing.getPrivate(),n->fail("跨部门案不得触及客户数据"),fixed,receipts));
                 var oldEnum=HandoffFinalizeCaseEvidence.issueCustomerOpenInquiryRequest(oldPermit,"marketing",mk.getPrivate());
                 assertThrows(AuthzException.class,()->cut.enumerateDepartedOpenAssets(ds,oldPermit,oldEnum,"marketing",mk.getPublic(),
                         "auth",auth.getPublic(),"customer",signing.getPrivate(),n->fail("旧归因读取不能改为资产读票"),fixed,receipts));
                 jdbc.update("UPDATE customer_listing_inquiry SET customer_id=10 WHERE id=?",oldId);
+                assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(AuthzException.class,
+                        ()->cut.previewParticipantOpenAssets(offer,permit,trust,signing.getPrivate(),previewGate,fixed,receipts)).code());
                 assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(AuthzException.class,()->cut.enumerateDepartedOpenAssets(ds,
                         oldPermit,oldReq,"marketing",mk.getPublic(),"auth",auth.getPublic(),"customer",signing.getPrivate(),oldGate,fixed,receipts)).code());
                 jdbc.update("UPDATE customer_listing_inquiry SET customer_id=9 WHERE id=?",oldId);
                 jdbc.update("DELETE FROM customer_profile_original_store WHERE profile_id=10");
+                assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(AuthzException.class,
+                        ()->cut.previewParticipantOpenAssets(offer,permit,trust,signing.getPrivate(),previewGate,fixed,receipts)).code());
                 assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(AuthzException.class,()->cut.enumerateDepartedOpenAssets(ds,
                         oldPermit,oldReq,"marketing",mk.getPublic(),"auth",auth.getPublic(),"customer",signing.getPrivate(),oldGate,fixed,receipts)).code());
                 assertEquals(2,value(jdbc,"SELECT COUNT(*) FROM customer_inquiry_day_store_origin WHERE command_id LIKE 'asset-%'"));

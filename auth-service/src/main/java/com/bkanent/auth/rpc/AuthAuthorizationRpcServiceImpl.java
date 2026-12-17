@@ -480,6 +480,30 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     }
 
     @Override
+    public MarketingHandoffParticipantRead.Receipt checkMarketingHandoffParticipantRead(MarketingHandoffParticipantRead target,
+            RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof) {
+        try {
+            require(target!=null && original!=null && ingress!=null && proof!=null,AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var at=clock.instant();
+            var caller=verifyProof(proof,MarketingHandoffParticipantRead.CALLER,AUTH_AUDIENCE,
+                    AuthzRpcOperation.CHECK_MARKETING_HANDOFF_PARTICIPANT_READ,proof.requestId(),target.callerHash(original,ingress),proof.nonce(),at);
+            require(caller.getAudiences().contains(MarketingHandoffParticipantRead.CALLER)
+                    && !authorityKeys.containsValue(ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey())),AuthzErrorCode.PERMISSION_DENIED);
+            AuthzSignature.verifyResponse(ingress,MarketingHandoffParticipantRead.CALLER,original.requestId(),
+                    AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest,original),original.nonce(),authorityKeys,at);
+            long actor=target.requireOriginal(original,credentialDigest,ingress,at);
+            return repository.withWriterLock(()->{
+                var now=clock.instant();
+                target.requireOriginal(original,credentialDigest,ingress,now);
+                com.bkanent.auth.authorization.MarketingHandoffParticipantAdmission.requireCurrent(repository,target,ingress,actor,now);
+                // 只签回本轮短挑战且返回同一安全判断；不消费业务回执，不恢复任何停用账号。
+                return target.issue(original,ingress,proof,clock.instant(),properties.getResponseKeyId(),signingKey);
+            });
+        } catch (AuthzException failure) { throw failure; }
+        catch (RuntimeException unavailable) { throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
+    }
+
+    @Override
     public SigningBrokerPair.Receipt checkSigningBrokerPair(SigningBrokerPair.Request request, AuthzResponse actor,
                                                             CallerProof proof) {
         require(request != null && actor != null && proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);

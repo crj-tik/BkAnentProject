@@ -11,6 +11,7 @@ import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzRpcOperation;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.authz.CallerProof;
+import com.bkanent.common.authz.MarketingHandoffEffectiveMove;
 import com.bkanent.common.authz.MarketingHandoffIdentityCommand;
 import com.bkanent.common.authz.MarketingHandoffIdentityReceipt;
 import com.bkanent.common.authz.MarketingHandoffOperations;
@@ -52,6 +53,7 @@ final class MarketingHandoffStation {
     }
 
     void register(MarketingHandoffIdentityCommand command, RequestBinding original, String credentialDigest) {
+        if (MarketingHandoffEffectiveMove.reserved(command)) throw denied();
         Kind kind = command.action() == MarketingHandoffIdentityCommand.Action.ASSIGN ? Kind.ASSIGNMENT : Kind.DUTY;
         var admin = require(kind);
         var ingress = AuthzRequestScope.requireCurrent();
@@ -77,6 +79,37 @@ final class MarketingHandoffStation {
         ledger.recordCanonical(kind, command.expectedVersion(),
                 new Subject(admin.company(), command.outgoing(), command.receiver(), receipt.receiver().broker()),
                 admin.actor(), command.evidenceCode(), command.validFrom(), command.expiresAt());
+    }
+
+    UUID registerEffectiveMove(MarketingHandoffIdentityCommand command, RequestBinding original, String credentialDigest,
+            MarketingHandoffMoveCase cases, EffectiveMoveClient client) {
+        var locator=MarketingHandoffEffectiveMove.locator(command);
+        var admin=require(Kind.ASSIGNMENT);
+        if (cases==null || client==null || !cases.owns(ledger) || admin.actor()==command.receiver()) throw denied();
+        var ingress=AuthzRequestScope.requireCurrent();
+        command.requireOriginal(original,credentialDigest,ingress,clock.instant());
+        var proof=proof(command,original,ingress);
+        final MarketingHandoffEffectiveMove.VerifiedAssignment result;
+        try { result=client.check(command,original,credentialDigest,ingress,proof); }
+        catch (AuthzException rejected) { throw rejected; }
+        catch (RuntimeException unavailable) { throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
+        if (result==null || result.identity()==null || result.move()==null) throw denied();
+        Runnable stillVerified=()->{
+            requireSame(Kind.ASSIGNMENT,admin);
+            if (AuthzRequestScope.requireCurrent()!=ingress) throw denied();
+            var now=clock.instant();
+            command.requireOriginal(original,credentialDigest,ingress,now);
+            result.identity().verify(command,ingress,proof,authReceiptKeys,now);
+            result.move().verify(command,result.identity(),authReceiptKeys);
+        };
+        stillVerified.run();
+        // 原签名、专项人员回执及真实调动同在；不开放入口，也不从现在的经纪人推断旧案。
+        return cases.bind(command,locator,result.move().fact(),admin.actor(),result.identity().receiver().broker(),stillVerified);
+    }
+
+    @FunctionalInterface interface EffectiveMoveClient {
+        MarketingHandoffEffectiveMove.VerifiedAssignment check(MarketingHandoffIdentityCommand command, RequestBinding original,
+                String credentialDigest, AuthzResponse ingress, CallerProof proof);
     }
 
     private CallerProof proof(MarketingHandoffIdentityCommand command, RequestBinding original, AuthzResponse ingress) {
