@@ -60,6 +60,8 @@ mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl agent-service -am test \
 ## Studio 待补验：原目标跟版
 
 - 通过 Gateway 读取 `GET /marketing/publication/image-updates`。这不是自动授权：只展示当前发布人有权且仍可跟版的目标。以返回的 `taskId` 关联原目标，不以房源 ID 或图 UUID 猜账号。
+- 不带参数仍返回原数组；显式请求 `?limit=25`（允许 1–50）才返回 `items` 与 `nextCursor`。原样传 `after` 和相同 `limit` 继续。空页也可能有游标，缺少游标才是本轮末页；权限变更后需从首页重查。分页不改变资格、不写审批、投递或通知。
+- 隔离 MySQL 8.4.11 合成库实测：索引相覆盖范围读 65 个候选键；旧计划相在刷新统计后仍选旧索引读取 161 行，定向范围索引后两种续读条件均只扫描 17 个候选键再核资格。索引迁移可重放，冷启查到同样行数和索引定义。该切片不等于 3.9 完整验收。
 - 作者核对新版工作稿并完成独立审核后，用 `POST /agent/supervisor/marketing-publication-runs/{runId}/commands` 发送新运行的 `PREPARE`，附精确的 `approvedDraft`、`platform: XIAOHONGSHU`、`followUpTaskId`、`sessionId` 和 `requestId`。显示返回的冻结图文和账号。不能沿用旧审批 ID、旧确认主体或旧运行。
 - 由用户点击后才发送 `PUBLISH`；以当前运行的批准 ID 和主体执行。再次查询运行应显示同一计划和回执。若可能已发但未确认，保持待核对，不自动切换到另一计划投递。
 

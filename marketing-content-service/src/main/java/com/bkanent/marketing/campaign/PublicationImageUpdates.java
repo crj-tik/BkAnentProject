@@ -3,6 +3,7 @@ package com.bkanent.marketing.campaign;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -10,6 +11,8 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Collections;
+import java.util.stream.Collectors;
 
 import static com.bkanent.marketing.campaign.CampaignAuthorizationService.PLAN_CONFIRM;
 
@@ -67,6 +70,9 @@ public class PublicationImageUpdates {
     private static final String OPEN = PROJECT + "marketing_publication_plan_image_ref r "
             + ELIGIBLE + LATEST_REVISION + ONE_INDEXED_TASK;
     private static final int LIST_LIMIT = 100;
+    private static final int PAGE_LIMIT = 50;
+    private static final int INDEXED_BUDGET = 64;
+    private static final int LEGACY_BUDGET = 16;
     private final JdbcTemplate jdbc;
     private final PublicationImageUpdateSource legacy;
 
@@ -83,6 +89,97 @@ public class PublicationImageUpdates {
         AuthzRequestScope.requireOperation(PLAN_CONFIRM);
         return result.stream().map(Source::item).toList();
     }
+
+    public Page forCurrentPublisherPage(int limit, String after) {
+        AuthzRequestScope.requireOperation(PLAN_CONFIRM);
+        var context = AuthzRequestScope.requireCurrent().context();
+        if (context.departmentId() == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        if (limit < 1 || limit > PAGE_LIMIT) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        var scope = new PublicationImageUpdateCursor.Scope(AuthzRequestScope.actorId(), context.departmentId(),
+                context.permissionRevision(), context.credentialEpoch(), limit);
+        var start = PublicationImageUpdateCursor.read(after, scope);
+        var page = scanPage(scope, start, System.currentTimeMillis());
+        AuthzRequestScope.requireOperation(PLAN_CONFIRM);
+        return page;
+    }
+
+    private Page scanPage(PublicationImageUpdateCursor.Scope scope, PublicationImageUpdateCursor.Position start, long now) {
+        var items = new ArrayList<Item>(scope.limit());
+        if (start.phase() == PublicationImageUpdateCursor.Phase.INDEXED) {
+            // 索引流水独立于 workflow 保留期；没有 workflow 原行的已索引计划也继续按原条件核验。
+            var keys = jdbc.query("""
+                    SELECT task_id,image_uuid FROM marketing_publication_plan_image_ref
+                    WHERE actor_user_id=? AND department_id=? AND (task_id>? OR (task_id=? AND image_uuid>?))
+                    ORDER BY task_id,image_uuid LIMIT ?
+                    """, (rs, row) -> new IndexedKey(rs.getString(1), rs.getString(2)), scope.actor(), scope.department(),
+                    start.task(), start.task(), start.image(), INDEXED_BUDGET + 1);
+            var batch = keys.subList(0, Math.min(INDEXED_BUDGET, keys.size()));
+            if (!batch.isEmpty()) {
+                var params = new ArrayList<Object>();
+                Collections.addAll(params, scope.actor(), scope.department(), now);
+                for (var key : batch) Collections.addAll(params, key.task(), key.image());
+                var eligible = rows(OPEN + " AND (r.task_id,r.image_uuid) IN ("
+                                + String.join(",", Collections.nCopies(batch.size(), "(?,?)")) + ")", params.toArray())
+                        .stream().map(Source::item).collect(Collectors.toMap(
+                                item -> new IndexedKey(item.taskId(), item.imageUuid()), item -> item));
+                for (int i = 0; i < batch.size(); i++) {
+                    var key = batch.get(i);
+                    var item = eligible.get(key);
+                    if (item != null) items.add(item);
+                    if (items.size() == scope.limit()) {
+                        var next = i + 1 < keys.size() ? key.position() : PublicationImageUpdateCursor.LEGACY_START;
+                        return page(items, scope, next);
+                    }
+                }
+                // 即使这批一个可见项也没有，仍按最后一个已核索引位置继续，不跳过后面的候选。
+                if (keys.size() > INDEXED_BUDGET) return page(items, scope, batch.get(batch.size() - 1).position());
+            }
+            start = PublicationImageUpdateCursor.LEGACY_START;
+        }
+        return scanLegacy(scope, start, now, items);
+    }
+
+    private Page scanLegacy(PublicationImageUpdateCursor.Scope scope, PublicationImageUpdateCursor.Position start,
+                            long now, ArrayList<Item> items) {
+        var plans = legacy.legacyPage(scope.actor(), scope.department(), start.task(), !start.image().isEmpty(), LEGACY_BUDGET + 1);
+        var consumed = start;
+        for (int i = 0; i < Math.min(LEGACY_BUDGET, plans.size()); i++) {
+            var plan = plans.get(i);
+            var sources = (plan.state() == null ? List.<Source>of() : legacyRows(plan, scope.actor(), scope.department(), now))
+                    .stream().map(Source::item)
+                    .filter(item -> !start.task().equals(plan.taskId()) || item.imageUuid().compareTo(start.image()) > 0)
+                    .toList();
+            for (int j = 0; j < sources.size(); j++) {
+                var item = sources.get(j);
+                items.add(item);
+                if (items.size() == scope.limit()) {
+                    // 停在半个任务时只跳过已返回的图片；办完全部图片后再越过整个任务。
+                    var next = j + 1 < sources.size() ? legacyPosition(plan.taskId(), item.imageUuid())
+                            : i + 1 < plans.size() ? legacyPosition(plan.taskId(), "") : null;
+                    return page(items, scope, next);
+                }
+            }
+            consumed = legacyPosition(plan.taskId(), "");
+        }
+        return page(items, scope, plans.size() > LEGACY_BUDGET ? consumed : null);
+    }
+
+    private static PublicationImageUpdateCursor.Position legacyPosition(String task, String image) {
+        return new PublicationImageUpdateCursor.Position(PublicationImageUpdateCursor.Phase.LEGACY, task, image);
+    }
+
+    private static Page page(List<Item> items, PublicationImageUpdateCursor.Scope scope, PublicationImageUpdateCursor.Position next) {
+        return new Page(List.copyOf(items), next == null ? null : PublicationImageUpdateCursor.write(next, scope));
+    }
+
+    private record IndexedKey(String task, String image) {
+        PublicationImageUpdateCursor.Position position() {
+            return new PublicationImageUpdateCursor.Position(PublicationImageUpdateCursor.Phase.INDEXED, task, image);
+        }
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record Page(List<Item> items, String nextCursor) { }
 
     private List<Source> forPublisher(long actor, long department) {
         long now = System.currentTimeMillis();

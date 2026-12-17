@@ -69,6 +69,19 @@ final class PublicationImageUpdateSource {
                 taskId == null ? new Object[]{actor, department} : new Object[]{actor, department, taskId});
     }
 
+    List<LegacyPlan> legacyPage(long actor, long department, String taskId, boolean sameTask, int count) {
+        // 顺序只依赖不变的任务主键，不让时限变更移动游标。任务内续页才包含同一任务。
+        String comparison = sameTask ? ">=" : ">";
+        return jdbc.query("SELECT w.task_id, CASE WHEN " + LEGACY_WORKFLOW + " THEN w.frozen_state_json ELSE NULL END,w.expires_ms " + """
+                FROM (SELECT /*+ INDEX(page_scope idx_marketing_workflow_scope_cursor) */ page_scope.task_id
+                      FROM marketing_publication_workflow page_scope
+                      WHERE page_scope.actor_user_id=? AND page_scope.department_id=? AND page_scope.task_id
+                """ + comparison + """
+                ? ORDER BY page_scope.task_id LIMIT ?) page_keys
+                JOIN marketing_publication_workflow w ON w.task_id=page_keys.task_id ORDER BY page_keys.task_id
+                """, (rs, row) -> new LegacyPlan(rs.getString(1), rs.getString(2), rs.getLong(3)), actor, department, taskId, count);
+    }
+
     /** KI-337: the public wait/receipt cannot establish the original binding. Read only private frozen state. */
     LegacyTarget legacyTarget(LegacyPlan saved, long department) {
         try {

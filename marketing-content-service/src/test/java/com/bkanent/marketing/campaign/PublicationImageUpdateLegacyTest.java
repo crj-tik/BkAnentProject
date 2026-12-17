@@ -1,6 +1,8 @@
 package com.bkanent.marketing.campaign;
 
 import com.bkanent.common.authz.AuthorizationContext;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthorizationSnapshot;
 import com.bkanent.common.authz.AuthorizationStatus;
 import com.bkanent.common.authz.AuthzCanonicalHash;
@@ -37,6 +39,9 @@ import java.util.Map;
 import static com.bkanent.marketing.campaign.CampaignAuthorizationService.PLAN_CONFIRM;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class PublicationImageUpdateLegacyTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -246,6 +251,113 @@ class PublicationImageUpdateLegacyTest {
         assertThat(updates.forPreparation("older", ACTOR, DEPARTMENT, nextDraft())).hasSize(1);
     }
 
+    @Test
+    void pagedDiscoveryWalksBothRawBudgetsWithoutChangingTheLegacyArray() throws Exception {
+        // 旧顺序排前一百条均不合格，新顺序也刻意把唯一有效项放在后面。
+        save("z-older", "WAITING_CONFIRM", freeze("z-older", 1, Long.toString(DEPARTMENT), 1), 1);
+        for (int i = 0; i < 100; i++) {
+            jdbc.update("INSERT INTO marketing_publication_workflow VALUES (?,?,?,?,?,'WAITING_CONFIRM','{}',NULL,?)",
+                    "bad-" + i, ACTOR, DEPARTMENT, "bad-run-" + i, "session", 2);
+        }
+        var index = new PublicationImageUpdateSource(jdbc);
+        for (int i = 0; i < 64; i++) {
+            var ineligible = freeze("ineligible-" + i, 1, Long.toString(DEPARTMENT));
+            ((ObjectNode) ineligible.at("/view/approvedDraft/draft/ref")).put("contentId", "mwd-ineligible-" + i);
+            ((ObjectNode) ineligible.at("/view/approvedDraft/draft/assetRefs/0")).put("assetId", "ffffffff-ffff-ffff-ffff-ffffffffffff");
+            index.recordFrozenPlan("a-index-" + i, ACTOR, ineligible);
+        }
+        var orphan = freeze("z-indexed", 1, Long.toString(DEPARTMENT));
+        ((ObjectNode) orphan.at("/view/approvedDraft/draft/ref")).put("contentId", "mwd-indexed-only");
+        index.recordFrozenPlan("z-indexed", ACTOR, orphan);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow WHERE task_id='z-indexed'", Integer.class)).isZero();
+        assertThat(listedBy(ACTOR, DEPARTMENT)).containsExactly("z-indexed");
+
+        var beginning = pageBy(ACTOR, DEPARTMENT, 2, null);
+        assertThat(beginning.items()).isEmpty();
+        assertThat(beginning.nextCursor()).isNotBlank();
+        var afterFirstScan = pageBy(ACTOR, DEPARTMENT, 2, beginning.nextCursor());
+        assertThat(afterFirstScan.items()).extracting(PublicationImageUpdates.Item::taskId).containsExactly("z-indexed");
+        assertThat(afterFirstScan.nextCursor()).isNotBlank();
+        assertThat(pageBy(ACTOR, DEPARTMENT, 2, beginning.nextCursor())).isEqualTo(afterFirstScan);
+        var seen = new java.util.ArrayList<String>();
+        var next = afterFirstScan.nextCursor();
+        var cursors = new java.util.HashSet<String>();
+        int emptyPages = 0;
+        while (next != null) {
+            assertThat(cursors.add(next)).isTrue();
+            assertThat(cursors.size()).isLessThan(8);
+            var page = pageBy(ACTOR, DEPARTMENT, 2, next);
+            if (page.items().isEmpty()) emptyPages++;
+            page.items().stream().map(PublicationImageUpdates.Item::taskId).forEach(seen::add);
+            next = page.nextCursor();
+        }
+        assertThat(emptyPages).isPositive();
+        assertThat(seen).containsExactly("z-older");
+        assertThat(updates.forPreparation("z-older", ACTOR, DEPARTMENT, nextDraft())).hasSize(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow_receipt", Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_plan_image_ref", Integer.class)).isEqualTo(65);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_image_notice", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+    }
+
+    @Test
+    void oneLegacyTaskCanContinueWithinItsImagesButTheReadIsAlwaysScoped() throws Exception {
+        var other = "3b648e15-ceb1-4d00-a375-14454bcfcc1e";
+        jdbc.update("INSERT INTO marketing_draft_image_publication VALUES (?,2,?)", other, UPDATED);
+        jdbc.update("INSERT INTO marketing_publication_image_upgrade VALUES (?,2,?)", other, UPDATED);
+        var draft = (ObjectNode) approvedDraft.path("draft");
+        ((ArrayNode) draft.path("assetRefs")).addObject().put("assetId", other).put("version", 1).put("contentHash", ORIGINAL);
+        var unsigned = draft.deepCopy();
+        unsigned.remove("ref");
+        ((ObjectNode) draft.path("ref")).put("contentHash", CampaignHash.sha256(CampaignHash.canonicalJson(JSON.convertValue(unsigned, Map.class), JSON)));
+        jdbc.update("UPDATE marketing_workflow_draft_revision SET content_hash=?,draft_json=? WHERE content_id=?", contentHash(), draft.toString(), CONTENT);
+        var multi = freeze("multi", 1, Long.toString(DEPARTMENT));
+        ((ArrayNode) multi.path("rightIds")).add("3b648e15-ceb1-4d00-a375-14454bcfcc1d");
+        seal(multi, APPROVED.toEpochMilli());
+        save("multi", "WAITING_LOGIN", multi);
+        var first = pageBy(ACTOR, DEPARTMENT, 1, null);
+        assertThat(first.items()).extracting(PublicationImageUpdates.Item::imageUuid).containsExactly(IMAGE);
+        assertThat(first.nextCursor()).isNotBlank();
+        var second = pageBy(ACTOR, DEPARTMENT, 1, first.nextCursor());
+        assertThat(second.items()).extracting(PublicationImageUpdates.Item::imageUuid).containsExactly(other);
+        assertThat(second.nextCursor()).isNull();
+        assertThat(pageBy(ACTOR, DEPARTMENT, 1, first.nextCursor())).isEqualTo(second);
+        invalid(() -> pageBy(ACTOR + 1, DEPARTMENT, 1, first.nextCursor()));
+        invalid(() -> pageBy(ACTOR, DEPARTMENT + 1, 1, first.nextCursor()));
+        invalid(() -> pageBy(ACTOR, DEPARTMENT, 2, first.nextCursor()));
+        invalid(() -> pageBy(ACTOR, DEPARTMENT, 1, first.nextCursor() + "="));
+        invalid(() -> inScope(ACTOR, DEPARTMENT, 2, 0, () -> updates.forCurrentPublisherPage(1, first.nextCursor())));
+        invalid(() -> inScope(ACTOR, DEPARTMENT, 1, 1, () -> updates.forCurrentPublisherPage(1, first.nextCursor())));
+        jdbc.update("UPDATE marketing_department_channel_grant SET active=0 WHERE actor_user_id=?", ACTOR);
+        assertThat(pageBy(ACTOR, DEPARTMENT, 1, first.nextCursor()).items()).isEmpty();
+        assertThat(jdbc.queryForList("SELECT frozen_state_json FROM marketing_publication_workflow", String.class)).containsExactly(multi.toString());
+        assertThat(jdbc.queryForList("SELECT result_json FROM marketing_publication_workflow_receipt", String.class)).containsExactly("{}");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Integer.class)).isZero();
+    }
+
+    @Test
+    void actualControllerKeepsTheOldArrayAndOnlyExplicitPaginationReturnsAnObject() throws Exception {
+        save("legacy", "WAITING_CONFIRM", freeze("legacy", 1, Long.toString(DEPARTMENT)));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders
+                .standaloneSetup(new PublicationImageUpdateController(updates)).build();
+        inScope(ACTOR, DEPARTMENT, 1, 0, () -> {
+            mvc.perform(get("/marketing/publication/image-updates"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].taskId").value("legacy"));
+            mvc.perform(get("/marketing/publication/image-updates").param("limit", "1"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].taskId").value("legacy"))
+                    .andExpect(jsonPath("$.data.nextCursor").doesNotExist());
+            return null;
+        });
+    }
+
+    private PublicationImageUpdates.Page pageBy(long actor, long department, int limit, String cursor) throws Exception {
+        return inScope(actor, department, 1, 0, () -> updates.forCurrentPublisherPage(limit, cursor));
+    }
+
+    private static void invalid(org.junit.jupiter.api.function.Executable call) {
+        assertThat(assertThrows(AuthzException.class, call).code()).isEqualTo(AuthzErrorCode.INVALID_ARGUMENT);
+    }
+
     private void denied(String task, long actor, long department, JsonNode ref) {
         assertThat(assertThrows(CampaignDomainException.class, () -> updates.forPreparation(task, actor, department, ref)).code())
                 .isEqualTo(CampaignErrorCode.PERMISSION_DENIED);
@@ -304,6 +416,13 @@ class PublicationImageUpdateLegacyTest {
     }
 
     private List<String> listedBy(long actor, long department) throws Exception {
+        return inScope(actor, department, 1, 0, () -> updates.forCurrentPublisher().stream().map(PublicationImageUpdates.Item::taskId).toList());
+    }
+
+    @FunctionalInterface
+    private interface Checked<T> { T run() throws Exception; }
+
+    private <T> T inScope(long actor, long department, long revision, long epoch, Checked<T> operation) throws Exception {
         var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         long now = Instant.now().getEpochSecond();
         String id = Long.toString(actor);
@@ -312,17 +431,17 @@ class PublicationImageUpdateLegacyTest {
         String nonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         var operations = List.of(PLAN_CONFIRM);
         var identities = Map.of(AuthzContract.DEPARTMENT_IDENTITY, department);
-        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(id, 1, 1, false,
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(id, revision, 1, false,
                 AuthzOperationPolicy.requiredPermissions(operations), null, identities, AuthzContract.ALGORITHM, keyId, null), key.getPrivate());
         var hash = AuthzCanonicalHash.snapshotHash(snapshot);
-        var context = AuthzSignature.sign(new AuthorizationContext(id, 1, 0, hash, AuthzOperationPolicy.contextOperations(operations),
+        var context = AuthzSignature.sign(new AuthorizationContext(id, revision, epoch, hash, AuthzOperationPolicy.contextOperations(operations),
                 service, "request", null, null, ORIGINAL, UPDATED, nonce, now, now + 60, now + 300,
                 identities, AuthzContract.ALGORITHM, keyId, null), key.getPrivate());
-        var freshness = AuthzSignature.sign(new AuthzFreshness(id, 1, 0, AuthorizationStatus.ACTIVE, hash, now, now + 30,
+        var freshness = AuthzSignature.sign(new AuthzFreshness(id, revision, epoch, AuthorizationStatus.ACTIVE, hash, now, now + 30,
                 nonce, AuthzContract.ALGORITHM, keyId, null), key.getPrivate());
         try (var ignored = AuthzRequestScope.verifyAndOpenForwarded(new AuthzResponse(snapshot, context, freshness),
                 service, Map.of(keyId, key.getPublic()), Instant.now())) {
-            return updates.forCurrentPublisher().stream().map(PublicationImageUpdates.Item::taskId).toList();
+            return operation.run();
         }
     }
 }
