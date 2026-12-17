@@ -10,6 +10,7 @@ import com.bkanent.common.agent.SessionStreamEvent;
 import com.bkanent.common.agent.SessionStreamVisibility;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzResponse;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -55,6 +56,10 @@ public final class SupervisedDraftCoordinator {
     private final SupervisedWorkflowTransport transport;
     private final SessionStreamService stream;
     private final Clock clock;
+    private HandoffStoreSaveWitnessWorker storeSaveWorker;
+    @Autowired(required=false)
+    void setStoreSaveWitnessWorker(HandoffStoreSaveWitnessWorker worker) { storeSaveWorker=worker; }
+
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
 
     @Autowired
@@ -94,7 +99,7 @@ public final class SupervisedDraftCoordinator {
             return receiptView(admission.replay(), admission.row().state());
         }
         try {
-            return advance(admission.row(), admission.request(), admission.operation(), admission.token());
+            return advance(admission.row(), admission.request(), admission.operation(), admission.token(), admission.storeSave());
         } finally {
             store.release(runId, admission.token());
         }
@@ -245,7 +250,7 @@ public final class SupervisedDraftCoordinator {
                 require(actor, operation);
                 if (!receipt.hash().equals(hash)) throw conflict("DRAFT_REQUEST_CONFLICT");
             }
-            if (receipt.result() != null) return new Admission(row, request, operation, null, receipt.result());
+            if (receipt.result() != null) return new Admission(row, request, operation, null, receipt.result(), null);
             if (!request.equals(active) || state.call() == null) throw conflict("DRAFT_STATE_INVALID");
         } else {
             if (active != null) throw conflict("DRAFT_COMMAND_BUSY");
@@ -259,7 +264,19 @@ public final class SupervisedDraftCoordinator {
         }
         String token = UUID.randomUUID().toString();
         store.claim(row, request, state, token, now + LEASE_MS, now);
-        return new Admission(new Row(run, actor, session, state, request), request, operation, token, null);
+        // 原请求已存在、恢复或读回绝不从当前组织补造；只捕获陌生命令的已签 STORE 执行上下文。
+        var original=receipt==null && "SAVE".equals(type) && !input.has("generatedDraft") ? captureStoreSave(actor) : null;
+        return new Admission(new Row(run, actor, session, state, request), request, operation, token, null, original);
+    }
+
+    private AuthzResponse captureStoreSave(String actor) {
+        if (storeSaveWorker==null) return null;
+        try {
+            var session=identity(actor).session();
+            var context=session.context();
+            if (context.companyId()==null || context.orgStoreId()==null || context.departmentId()!=null) return null;
+            return new AuthzResponse(session.snapshot(),context,session.freshness());
+        } catch (RuntimeException unavailable) { return null; }
     }
 
     private void recordNewCommandOrigin(Row row, String request, String operation, long now) {
@@ -343,7 +360,7 @@ public final class SupervisedDraftCoordinator {
                 new Call(dispatch, null, null, refresh ? old : null));
     }
 
-    private JsonNode advance(Row row, String request, String operation, String token) {
+    private JsonNode advance(Row row, String request, String operation, String token, AuthzResponse storeSave) {
         State state = row.state();
         for (int exchange = 0; exchange < MAX_EXCHANGES; exchange++) {
             verifyFingerprint(state);
@@ -405,7 +422,10 @@ public final class SupervisedDraftCoordinator {
             State result = outcome(state, response);
             if (result.failure() != null && "DRAFT_RESULT_INVALID".equals(result.failure().path("code").asText())
                     && !"FAILED".equals(status)) return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
-            return finish(row, request, token, result, accepted);
+            var completed=finish(row, request, token, result, accepted);
+            // finish() 已提交真实成功回执；可选核实在正常响应之外，绝不成为业务成功条件。
+            if (storeSave!=null) storeSaveWorker.afterCommit(row.run(),request,state.root(),accepted,completed,storeSave);
+            return completed;
         }
         return uncertain(row, request, token, state, "DRAFT_DEPENDENCY_LIMIT");
     }
@@ -818,5 +838,5 @@ public final class SupervisedDraftCoordinator {
 
     private static IllegalStateException conflict(String code) { return new IllegalStateException(code); }
 
-    private record Admission(Row row, String request, String operation, String token, JsonNode replay) { }
+    private record Admission(Row row, String request, String operation, String token, JsonNode replay, AuthzResponse storeSave) { }
 }

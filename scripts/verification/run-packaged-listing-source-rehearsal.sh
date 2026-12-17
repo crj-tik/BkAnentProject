@@ -4,6 +4,10 @@ mode="${1:---source-only}"
 [[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business || "$mode" == --actual-sale-mq-mysql-auth || "$mode" == --actual-sale-mq-mysql-full || "$mode" == --actual-sale-mq-mysql-cold-api || "$mode" == --actual-sale-mq-mysql-rollback ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
+store_save_probe="${BK_STORE_SAVE_BASELINE_PROBE:-0}"
+store_save_witness_probe="${BK_HANDOFF_STORE_SAVE_WITNESS_PROBE:-0}"
+[[ "$store_save_witness_probe" == 0 || ( "$store_save_witness_probe" == 1 && "$store_save_probe" == 1 ) ]] || exit 64
+[[ "$store_save_probe" == 0 || ( "$store_save_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 registration_day_probe="${BK_LISTING_REGISTRATION_DAY_STORE_PROBE:-0}"
 viewing_month_probe="${BK_VIEWING_MONTH_PROBE:-0}"
 [[ "$viewing_month_probe" == 0 || ( "$viewing_month_probe" == 1 && "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
@@ -86,7 +90,7 @@ fi
     && "$viewing_inbox_chain" == 0 && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
 [[ "$independent_text_probe" == 0 || ( "$independent_text_probe" == 1 && "$mode" == --source-only
     && "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 && "$appointment_inbox" == 0 ) ]] || exit 64
-[[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 || "$independent_text_probe" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
+[[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 || "$independent_text_probe" == 1 || "$store_save_probe" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
     || "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]]
 # 本单隔离登记复用真实目录、建档及咨询归属；跳过原登记日专项入口。
 if [[ "$handoff_admin_probe" == 1 ]]; then registration_day_probe=1; inquiry_day_probe=1; fi
@@ -189,8 +193,12 @@ if [[ "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivat
     native_auth=true; native_customer=true; native_listing=true; native_marketing=true
     source "$p/packaged-sale-native-mysql.sh"
 fi
+if [[ "$store_save_probe" == 1 ]]; then
+    native_auth=true; native_customer=true; native_listing=true; native_marketing=true; native_internal=true
+    source "$p/packaged-sale-native-mysql.sh"
+fi
 live_sale=false
-if [[ "$mode" == --actual-sale-mq ]]; then
+if [[ "$mode" == --actual-sale-mq || "$store_save_probe" == 1 ]]; then
     live_sale=true
     source "$p/packaged-sale-runtime.sh"
 fi
@@ -254,7 +262,7 @@ register_packaged_app() {
     stored=("$@")
     app_names+=("$name")
     launch_packaged_app "$name"
-    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
+    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 || "$store_save_probe" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
 }
 stop_packaged_apps() {
     local name
@@ -277,7 +285,7 @@ java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 java_env=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1)
 java_local=("${java_env[@]}" "$java_bin")
-if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 ]]; then
+if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 || "$store_save_probe" == 1 ]]; then
     # 仅限制并行隔离制品的资源占用，保留各层的正式超时与鉴权。
     java_local+=(-Xmx512m -XX:ActiveProcessorCount=3 -XX:+UseSerialGC)
 fi
@@ -352,7 +360,7 @@ marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
     start_sale_mysql
-    if [[ "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 && "$independent_text_probe" == 0 ]]; then
+    if [[ "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 && "$independent_text_probe" == 0 && "$store_save_probe" == 0 ]]; then
         BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" \
             BK_CASE_GROUP_REPLACEMENT_PROBE="$case_group_replacement" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing
     fi
@@ -682,6 +690,17 @@ if [[ "$handoff_admin_probe" == 1 ]]; then
     marketing-public-key: $(cat "$w/handoff-admin.pub")
     customer-key-id: customer-rehearsal
     customer-public-key: $(cat "$w/customer.pub")"
+fi
+if [[ "$store_save_witness_probe" == 1 ]]; then
+    [[ "$handoff_admin_probe" == 0 ]]
+    [[ -z "$daily_directory_yaml" ]]
+    daily_directory_yaml='    work-store-history-enabled: true'
+    auth_profiles=local,handoff-rehearsal
+    isolated_admin_yaml="handoff:
+  rehearsal:
+    store-save-witness-enabled: true
+    store-save-agent-key-id: agent-rehearsal
+    store-save-agent-public-key: $(cat "$w/agent.pub")"
 fi
 cat > "$w/auth.yml" <<YML
 $isolated_admin_yaml
@@ -1224,6 +1243,96 @@ if [[ "$derivative_inbox" == 1 ]]; then
 fi
 if [[ -z "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then boot_packaged_gateway; fi
 
+if [[ "$store_save_probe" == 1 ]]; then
+    # 只准备合成门店目录；用真实 Gateway 创建在岗成员，不预插稿、回执或原属。
+    sale_mysql_root bk_auth <<'SQL'
+DELETE FROM auth_org_membership WHERE user_id=103;
+INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id)
+VALUES (881,'SAVE_STORE_A','合成旧店','STORE',50,1881),(882,'SAVE_STORE_B','合成新店','STORE',50,1882);
+SQL
+    if [[ "${BK_HANDOFF_STORE_SAVE_WITNESS_PROBE:-0}" == 1 ]]; then
+        sale_mysql_root bk_auth < "$p/fixtures/auth-handoff-store-save-witness.sql"
+        [[ "$(sale_mysql_root bk_auth < "$p/fixtures/auth-handoff-store-save-witness-check.sql")" == 1 ]]
+    fi
+    python3 "$p/packaged-handoff-store-save-base.py" "$gwport" "$w/pass" "$w/save-result.json" "$listingport" "$marketingport" "$agentport" | tee "$logs/result.log"
+    [[ "$(sale_mysql_root <<'SQL'
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_workflow w
+JOIN bk_agent.agent_supervised_draft_command c ON c.run_id=w.run_id AND c.request_id='actual-first-save'
+JOIN bk_agent.agent_supervised_draft_exchange e ON e.run_id=c.run_id AND e.request_id=c.request_id
+JOIN bk_marketing.marketing_workflow_draft_task t ON t.task_id=JSON_UNQUOTE(JSON_EXTRACT(e.request_json,'$.payload.agentTaskId'))
+JOIN bk_marketing.marketing_workflow_draft_receipt m ON m.task_id=t.task_id AND m.request_message_id=e.message_id
+JOIN bk_marketing.marketing_workflow_draft_revision v ON v.content_id=JSON_UNQUOTE(JSON_EXTRACT(e.result_json,'$.payload.ref.contentId'))
+  AND v.revision_no=JSON_EXTRACT(e.result_json,'$.payload.ref.revision')
+JOIN bk_marketing.marketing_workflow_draft d ON d.content_id=v.content_id AND d.current_revision=v.revision_no AND d.owner_user_id=103
+WHERE w.run_id='packaged-original-sale' AND w.actor_id='103' AND t.owner_user_id=103 AND t.run_id=w.run_id
+ AND t.action_name='marketing.draft.save' AND JSON_UNQUOTE(JSON_EXTRACT(c.result_json,'$.status'))='SAVED'
+ AND JSON_UNQUOTE(JSON_EXTRACT(e.result_json,'$.status'))='SUCCEEDED' AND e.observed_ms>0
+ AND JSON_UNQUOTE(JSON_EXTRACT(m.result_json,'$.messageId'))=JSON_UNQUOTE(JSON_EXTRACT(e.result_json,'$.messageId'))
+ AND JSON_EXTRACT(c.result_json,'$.draft.ref')=JSON_EXTRACT(e.result_json,'$.payload.ref')
+ AND JSON_EXTRACT(m.result_json,'$.payload.ref')=JSON_EXTRACT(e.result_json,'$.payload.ref')
+ AND v.content_hash=JSON_UNQUOTE(JSON_EXTRACT(e.result_json,'$.payload.ref.contentHash'))
+ AND NOT EXISTS (SELECT 1 FROM bk_agent.agent_supervised_draft_command_origin o WHERE o.run_id=w.run_id AND o.request_id=c.request_id)
+ AND NOT EXISTS (SELECT 1 FROM bk_marketing.marketing_workflow_draft_save_lineage x WHERE x.task_id=t.task_id);
+SQL
+)" == 1 ]]
+    echo HANDOFF_STORE_ACTOR_REAL_GATEWAY_SAVE_EXACT_DURABLE_EXCHANGE_NO_DEPARTMENT_LINEAGE_OK | tee -a "$logs/result.log"
+    if [[ "$store_save_witness_probe" == 1 ]]; then
+        for i in $(seq 1 20); do
+            [[ "$(sale_mysql_root bk_auth -e 'SELECT COUNT(*) FROM auth_handoff_store_save_witness')" == 1 ]] && break
+            sleep .3
+        done
+        witness_exact_rows() {
+            sale_mysql_root <<'SQL'
+SELECT w.receipt_hash,w.draft_hash,w.actor_user_id,w.company_id,w.store_org_id,w.membership_id,w.store_revision,
+       w.permission_revision,w.credential_epoch,w.authority_key_id,w.proof_signature
+FROM bk_auth.auth_handoff_store_save_witness w ORDER BY w.draft_hash;
+SQL
+        }
+        [[ "$(sale_mysql_root bk_auth -e 'SELECT COUNT(*) FROM auth_handoff_store_save_witness WHERE actor_user_id=103 AND company_id=50 AND store_org_id=881')" == 1 ]]
+        witness_exact_rows > "$w/store-save-witness-v1.tsv"
+        BK_STORE_SAVE_TEST_STAGE=edit python3 "$p/packaged-handoff-store-save-base.py" "$gwport" "$w/pass" "$w/save-result.json" "$listingport" "$marketingport" "$agentport" | tee -a "$logs/result.log"
+        for i in $(seq 1 20); do
+            [[ "$(sale_mysql_root bk_auth -e 'SELECT COUNT(*) FROM auth_handoff_store_save_witness')" == 2 ]] && break
+            sleep .3
+        done
+        [[ "$(sale_mysql_root bk_auth -e 'SELECT COUNT(DISTINCT draft_hash) FROM auth_handoff_store_save_witness WHERE actor_user_id=103 AND store_org_id=881')" == 2 ]]
+        [[ "$(sale_mysql_root <<'SQL'
+SELECT COUNT(*) FROM bk_agent.agent_supervised_draft_exchange e
+JOIN bk_auth.auth_handoff_store_save_witness w
+ ON w.draft_hash=SHA2(CONCAT_WS(X'0A',
+   CAST('store-save-exact-draft-v1' AS BINARY),
+   CAST(JSON_UNQUOTE(JSON_EXTRACT(e.result_json,'$.payload.ref.contentId')) AS BINARY),
+   CAST(JSON_UNQUOTE(JSON_EXTRACT(e.result_json,'$.payload.ref.revision')) AS BINARY),
+   CAST(JSON_UNQUOTE(JSON_EXTRACT(e.result_json,'$.payload.ref.contentHash')) AS BINARY)),256)
+ AND w.receipt_hash=SHA2(CONCAT_WS(X'0A',
+   CAST('store-save-exact-receipt-v1' AS BINARY),CAST('103' AS BINARY),
+   CAST(e.run_id AS BINARY),CAST(e.request_id AS BINARY),
+   CAST(JSON_UNQUOTE(JSON_EXTRACT(e.request_json,'$.payload.agentTaskId')) AS BINARY),
+   CAST(e.message_id AS BINARY),
+   CAST(JSON_UNQUOTE(JSON_EXTRACT(e.result_json,'$.messageId')) AS BINARY),CAST(w.draft_hash AS BINARY)),256)
+WHERE e.run_id='packaged-original-sale' AND e.request_id IN ('actual-first-save','actual-store-edit')
+ AND JSON_UNQUOTE(JSON_EXTRACT(e.request_json,'$.kind'))='RESUME_DOMAIN'
+ AND JSON_UNQUOTE(JSON_EXTRACT(e.result_json,'$.status'))='SUCCEEDED'
+ AND w.actor_user_id=103 AND w.company_id=50 AND w.store_org_id=881;
+SQL
+)" == 2 ]]
+        witness_exact_rows > "$w/store-save-witness-before-move.tsv"
+        grep -Fx -f "$w/store-save-witness-v1.tsv" "$w/store-save-witness-before-move.tsv" >/dev/null
+        BK_STORE_SAVE_TEST_STAGE=move-replay python3 "$p/packaged-handoff-store-save-base.py" "$gwport" "$w/pass" "$w/save-result.json" "$listingport" "$marketingport" "$agentport" | tee -a "$logs/result.log"
+        [[ "$(witness_exact_rows)" == "$(cat "$w/store-save-witness-before-move.tsv")" ]]
+        [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_handoff_store_save_witness w
+            JOIN auth_work_store_membership_event old ON old.membership_id=w.membership_id AND old.event_slot='CLOSE' AND old.action_code='MOVE_OUT'
+            JOIN auth_work_store_membership_event new ON new.auth_event_id=old.auth_event_id AND new.action_code='MOVE_IN'
+            WHERE old.user_id=103 AND old.store_org_id=881 AND new.store_org_id=882 AND new.membership_id<>w.membership_id")" == 2 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_handoff_participant_cut')" == 0 ]]
+        stop_packaged_apps
+        restart_sale_mysql >> "$logs/result.log"
+        [[ "$(witness_exact_rows)" == "$(cat "$w/store-save-witness-before-move.tsv")" ]]
+        echo HANDOFF_STORE_SAVE_WITNESS_MYSQL_8_4_11_COLD_UNCHANGED_OK | tee -a "$logs/result.log"
+        echo HANDOFF_STORE_SAVE_WITNESS_REAL_MOVE_EXACT_MEMBERSHIP_NO_BACKFILL_NO_PARTICIPANT_WRITE_OK | tee -a "$logs/result.log"
+    fi
+    exit 0
+fi
 case_args=()
 [[ "$mode" == --source-only ]] || case_args=("$w/image-ref" "$w/case-result.json" "$mode")
 if "$live_sale"; then case_args+=("$agentport" "$w/save-result.json"); fi

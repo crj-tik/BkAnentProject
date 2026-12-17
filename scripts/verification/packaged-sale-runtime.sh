@@ -86,7 +86,18 @@ YML
     boot memory-service memory "$memorydb" "$memoryport" "$memoryrpc" "${unused[@]}" \
       "-Dcom.bkanent.common.rpc.AuthPermissionRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.AuthPermissionRpcService?serialization=fastjson2ctor" \
       "-Dcom.bkanent.common.rpc.RagPrincipalRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.RagPrincipalRpcService?serialization=fastjson2ctor"
+    local store_witness_yaml=
+    local store_witness_dubbo=() store_witness_profile=()
+    if [[ "${store_save_witness_probe:-0}" == 1 ]]; then
+        store_witness_yaml="    handoff:
+      rehearsal:
+        store-save-witness-enabled: true
+        store-save-agent-private-key-file: $w/agent.pem"
+        store_witness_dubbo=("-Dcom.bkanent.common.authz.HandoffStoreSaveWitnessRpc=dubbo://[::1]:$authrpc/com.bkanent.common.authz.HandoffStoreSaveWitnessRpc?serialization=fastjson2ctor&group=handoff-store-save-witness-v1&version=1.0")
+        store_witness_profile=(--spring.profiles.active=handoff-rehearsal)
+    fi
     cat > "$w/agent.yml" <<YML
+$store_witness_yaml
     service:
       identity:
         key-id: agent-rehearsal
@@ -133,11 +144,11 @@ YML
         private-key-file: $w/agent.pem
 YML
     mapfile -t unused < <(names ListingMasterRpcService ListingBusinessSourceRpcService RagRetrievalRpcService RagSpaceAdminRpcService RagListingDomainRpcService MemoryRagRpcService)
-    boot agent-service agent "$agentdb" "$agentport" "$agentrpc" "${unused[@]}" \
+    boot agent-service agent "$agentdb" "$agentport" "$agentrpc" "${unused[@]}" "${store_witness_dubbo[@]}" \
       "-Dcom.bkanent.common.rpc.AuthPermissionRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.AuthPermissionRpcService?serialization=fastjson2ctor" \
       "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" \
       "-Dcom.bkanent.common.rpc.A2aBeaconRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.A2aBeaconRpcService?serialization=fastjson2ctor" \
-      "-Djavax.net.ssl.trustStore=$w/agent-trust.p12" -Djavax.net.ssl.trustStorePassword=changeit
+      "-Djavax.net.ssl.trustStore=$w/agent-trust.p12" -Djavax.net.ssl.trustStorePassword=changeit "${store_witness_profile[@]}"
 }
 
 prepare_live_sale_yaml() {

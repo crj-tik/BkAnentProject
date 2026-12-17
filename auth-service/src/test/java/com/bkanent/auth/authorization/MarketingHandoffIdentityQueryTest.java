@@ -502,4 +502,81 @@ class MarketingHandoffIdentityQueryTest {
         return AuthzRequestScope.verifyAndOpen(new AuthzResponse(snapshot, context, freshness), binding, token,
                 audience, "POST", path, null, body, Map.of(kid, issuer.getPublic()), signedAt);
     }
+    @Test
+    void exactSavedStoreWitnessDoesNotSurviveAsPermissionAcrossTheActualMove() throws Exception {
+        assertEquals(List.of("record"),java.util.Arrays.stream(HandoffStoreSaveWitnessRpc.class.getDeclaredMethods())
+                .map(java.lang.reflect.Method::getName).sorted().toList());
+        for (var relative : List.of("../sql/migrations/20261215_auth_work_store_membership_event.sql",
+                "../scripts/verification/fixtures/auth-handoff-store-save-witness.sql")) {
+            var ddl=Files.readString(Path.of(relative));
+            jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin","")
+                    .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",""));
+        }
+        jdbc.update("UPDATE auth_org_unit SET store_business_id=501 WHERE id=101");
+        jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id) VALUES (103,'MOVE_TARGET','新店','STORE',100,503)");
+        jdbc.update("DELETE FROM auth_org_membership WHERE user_id=1");
+        for (var permission:List.of(HandoffStoreSaveWitnessRpc.WRITE,HandoffStoreSaveWitnessRpc.READ_LISTING)) {
+            if (jdbc.queryForObject("SELECT COUNT(*) FROM auth_permission WHERE permission_code=?",Integer.class,permission)==0)
+                jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'marketing',?,1,1)",
+                        permission,permission.substring(permission.indexOf('.')+1));
+            if (jdbc.queryForObject("SELECT COUNT(*) FROM auth_role_permission WHERE role_id=20 AND permission_code=?",Integer.class,permission)==0)
+                jdbc.update("INSERT INTO auth_role_permission VALUES(20,?)",permission);
+        }
+        if (jdbc.queryForObject("SELECT COUNT(*) FROM auth_user_role WHERE user_id=1 AND role_id=20",Integer.class)==0)
+            jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(1,20,1)");
+        var config=new com.bkanent.auth.config.AuthTokenProperties();
+        config.setSecret("isolated-auth-store-save-witness-livedb-test");
+        var tokens=new com.bkanent.auth.service.AuthTokenService(config,new com.bkanent.auth.service.InMemoryTokenRevocationStore());
+        tokens.initialize();
+        var operator=new com.bkanent.auth.entity.UserAccountEntity(); operator.setId(3L);
+        var organizations=new OrganizationManagementService(tokens,repository,Clock.systemUTC(),true);
+        var token=tokens.issueAccessToken(operator);
+        organizations.addPrimaryMember(token,101,1);
+        var agent=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var recorder=new HandoffStoreSaveWitnessConfiguration.Recorder(repository,Clock.systemUTC(),agent.getPublic(),
+                "store-witness-test",issuer.getPublic(),issuer.getPrivate());
+        var original=storeSaveContext(1);
+        var a=storeSave("first",1);
+        var proof=HandoffStoreSaveWitnessRpc.Proof.issue(a,original,Instant.now(),agent.getPrivate());
+        assertTrue(recorder.record(proof));
+        assertTrue(recorder.record(proof));
+        assertFalse(recorder.record(new HandoffStoreSaveWitnessRpc.Request(storeSave("changed",2),original,
+                proof.issued(),proof.expires(),proof.signature())));
+        assertFalse(recorder.record(new HandoffStoreSaveWitnessRpc.Request(a,storeSaveContext(2),
+                proof.issued(),proof.expires(),proof.signature())));
+        var previous=jdbc.queryForList("SELECT membership_id FROM auth_handoff_store_save_witness",Long.class);
+        assertEquals(1,previous.size());
+        var late=HandoffStoreSaveWitnessRpc.Proof.issue(storeSave("accepted-before-callback",2),original,Instant.now(),agent.getPrivate());
+        var change=organizations.movePrimaryMember(token,101,1,103);
+        assertTrue(Instant.now().getEpochSecond()<late.expires());
+        assertFalse(recorder.record(late));
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM auth_handoff_store_save_witness",Integer.class));
+        assertEquals(previous,jdbc.queryForList("SELECT membership_id FROM auth_work_store_membership_event WHERE auth_event_id=? AND event_slot='CLOSE'",Long.class,change.eventId()));
+        var v2=storeSave("new-store",2);
+        assertTrue(recorder.record(HandoffStoreSaveWitnessRpc.Proof.issue(v2,storeSaveContext(1),Instant.now(),agent.getPrivate())));
+        assertEquals(2,jdbc.queryForObject("SELECT COUNT(DISTINCT store_org_id) FROM auth_handoff_store_save_witness",Integer.class));
+        assertNotEquals(a.draftHash(),v2.draftHash());
+    }
+
+    private HandoffStoreSaveWitnessRpc.Save storeSave(String request,long rev) {
+        return new HandoffStoreSaveWitnessRpc.Save("save-run",request,"root-"+request,"resume-"+request,"receipt-"+request,
+                "mwd-11a1fb66-0c45-4815-b1d7-5677909dba59",rev,"a".repeat(64));
+    }
+
+    private AuthzResponse storeSaveContext(long actor) {
+        var live=repository.snapshot(actor,Instant.now()).orElseThrow();
+        String user=Long.toString(actor), kid="store-witness-test", empty="1".repeat(64);
+        String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        long instant=Instant.now().getEpochSecond();
+        var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(user,live.permissionRevision(),live.catalogVersion(),
+                live.businessAdmin(),live.permissions(),null,live.businessIdentities(),AuthzContract.ALGORITHM,kid,null),issuer.getPrivate());
+        String hash=AuthzCanonicalHash.snapshotHash(snapshot);
+        var allowed=actor==1?List.of(HandoffStoreSaveWitnessRpc.WRITE,HandoffStoreSaveWitnessRpc.READ_LISTING):List.<String>of();
+        var context=AuthzSignature.sign(new AuthorizationContext(user,live.permissionRevision(),live.credentialEpoch(),hash,allowed,
+                "agent-service","test-store-save","save-run","save-session",empty,empty,nonce,instant,instant+30,instant+60,
+                live.businessIdentities(),AuthzContract.ALGORITHM,kid,null),issuer.getPrivate());
+        var freshness=AuthzSignature.sign(new AuthzFreshness(user,live.permissionRevision(),live.credentialEpoch(),AuthorizationStatus.ACTIVE,
+                hash,instant,instant+25,nonce,AuthzContract.ALGORITHM,kid,null),issuer.getPrivate());
+        return new AuthzResponse(snapshot,context,freshness);
+    }
 }
