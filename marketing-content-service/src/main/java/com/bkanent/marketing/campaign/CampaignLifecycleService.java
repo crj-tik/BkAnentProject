@@ -428,6 +428,14 @@ public class CampaignLifecycleService {
             return;
         }
         VerifiedDomainAuthorization.requirePermission("marketing.content.read.own");
+        // 已有平台负责人时只认验签用户；仅未归档负责人的旧内容兼容经纪人编号。
+        Long ownerUserId = content.getOwnerUserId();
+        if (ownerUserId != null) {
+            if (!ownerUserId.equals(VerifiedDomainAuthorization.requireActorId())) {
+                throw CampaignDomainException.forbidden("marketing content belongs to another user");
+            }
+            return;
+        }
         long brokerId = VerifiedDomainAuthorization.requireBrokerIdentity();
         if (content.getOwnerBrokerId() == null || content.getOwnerBrokerId() != brokerId) {
             throw CampaignDomainException.forbidden("marketing content belongs to another broker");

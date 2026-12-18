@@ -142,11 +142,14 @@ class CampaignLifecycleIntegrationTest {
     }
 
     private McpAuthorizationContract.Verified verifiedMarketingContext(List<String> operations) {
+        return verifiedMarketingContext(operations, operations.contains("marketing.campaign.prepare")
+                ? "marketing.campaign.prepare" : "marketing.campaign.read");
+    }
+
+    private McpAuthorizationContract.Verified verifiedMarketingContext(List<String> operations, String operation) {
         long now = Instant.now().getEpochSecond();
         String hash = "0".repeat(64);
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
-        String operation = operations.contains("marketing.campaign.prepare")
-                ? "marketing.campaign.prepare" : "marketing.campaign.read";
         var context = new AuthorizationContext("42", 1, 1, hash, operations, "agent-service",
                 "req-campaign", "run-campaign", "session-campaign", hash, hash, nonce,
                 now - 1, now + 90, now + 90, Map.of("BROKER", 7L), "Ed25519", "auth-current", null);
@@ -155,7 +158,8 @@ class CampaignLifecycleIntegrationTest {
         var binding = new DelegationBinding("agent-service", "marketing-content-service", "42", List.of(operation),
                 "run-campaign", null, "req-campaign", hash, hash, nonce, now - 1, now + 59);
         return new McpAuthorizationContract.Verified("42", "agent-service", "marketing-content-service", operation,
-                "req-campaign", "prepareMarketingCampaign", context, freshness, binding);
+                "req-campaign", "marketing.campaign.publish".equals(operation)
+                        ? "confirmMarketingCampaign" : "prepareMarketingCampaign", context, freshness, binding);
     }
 
     @Test
@@ -269,6 +273,109 @@ class CampaignLifecycleIntegrationTest {
         String attemptId = receipt.attempts().get(0).attemptId();
         campaigns.readEffect(attemptId, true);
         return attemptId;
+    }
+
+    @Test
+    void mcpCampaignKeepsContentOwnAsASecondaryPermission() throws Exception {
+        var content = marketingAssets.getById(5L);
+        content.setOwnerUserId(42L);
+        content.setOwnerBrokerId(8L);
+        var own = List.of("marketing.campaign.prepare", "marketing.campaign.publish",
+                "marketing.content.read.own", "marketing.channel.douyin.publish");
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        var tools = new com.bkanent.marketing.mcp.MarketingMcpTools(marketingAssets, mediaProvider(), campaigns, mapper);
+        String targets = mapper.writeValueAsString(List.of(new CampaignTargetRequest("DOUYIN", accountId("DOUYIN"), Map.of())));
+        com.bkanent.common.marketing.campaign.CampaignPlanResponse plan;
+        try (var ignored = McpAuthorizationScope.open(verifiedMarketingContext(own, "marketing.campaign.prepare"))) {
+            McpAuthorizationScope.requireOperation("marketing.campaign.prepare");
+            plan = tools.prepareMarketingCampaign(5L, targets, null);
+        }
+        try (var ignored = McpAuthorizationScope.open(verifiedMarketingContext(own, "marketing.campaign.publish"))) {
+            McpAuthorizationScope.requireOperation("marketing.campaign.publish");
+            var receipt = tools.confirmMarketingCampaign(plan.planId(), "mcp-ucid-owner", plan.planVersion(), plan.snapshotHash());
+            assertEquals("ACCEPTED", receipt.status());
+        }
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_outbox", Integer.class));
+    }
+
+    @Test
+    void signedCampaignPrepareAndConfirmPreferUcidAndKeepExactHistoricalReplay() throws Exception {
+        var content = marketingAssets.getById(5L);
+        content.setOwnerUserId(42L);
+        content.setOwnerBrokerId(7L);
+        var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var mvc = listingEffectsMvc(key);
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        byte[] prepare = mapper.writeValueAsBytes(new CampaignPlanPrepareRequest(5L, List.of(),
+                List.of(new CampaignTargetRequest("douyin", 1L, Map.of())), null));
+        String preparePath = "/marketing/campaigns/prepare";
+        var own = List.of("marketing.campaign.prepare", "marketing.campaign.publish",
+                "marketing.content.read.own", "marketing.channel.douyin.publish");
+        var wide = List.of("marketing.campaign.prepare", "marketing.campaign.publish",
+                "marketing.content.read.all", "marketing.channel.douyin.publish");
+        var noContent = List.of("marketing.campaign.prepare", "marketing.campaign.publish",
+                "marketing.channel.douyin.publish");
+        // 历史经纪人编号改绑后不授予已有 UCID 的内容；仅有同一 UCID 也不能代替业务权限。
+        assertEquals(403, mvc.perform(signedCampaignPost(preparePath, "43", 7L, own, prepare, key)).andReturn().getResponse().getStatus());
+        assertEquals(403, mvc.perform(signedCampaignPost(preparePath, "42", 7L, noContent, prepare, key)).andReturn().getResponse().getStatus());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_plan", Integer.class));
+        var prepared = mvc.perform(signedCampaignPost(preparePath, "42", null, own, prepare, key)).andReturn().getResponse();
+        assertEquals(200, prepared.getStatus(), prepared.getContentAsString());
+        var plan = mapper.readTree(prepared.getContentAsByteArray()).path("data");
+        assertEquals("SIMULATED", plan.path("dataMode").asText());
+        String confirmPath = "/marketing/campaigns/plans/" + plan.path("planId").asText() + "/confirm";
+        byte[] confirm = mapper.writeValueAsBytes(new CampaignConfirmRequest("signed-own-confirm",
+                plan.path("planVersion").asInt(), plan.path("snapshotHash").asText()));
+        assertEquals(403, mvc.perform(signedCampaignPost(confirmPath, "43", 7L, own, confirm, key)).andReturn().getResponse().getStatus());
+        content.setOwnerUserId(43L);
+        // 计划仍属于 42，但当前稿件不属于 42；旧经纪人匹配不能让新确认落账。
+        assertEquals(403, mvc.perform(signedCampaignPost(confirmPath, "42", 7L, own, confirm, key)).andReturn().getResponse().getStatus());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_publish_attempt", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_outbox", Integer.class));
+        content.setOwnerUserId(42L);
+        var accepted = mvc.perform(signedCampaignPost(confirmPath, "42", 8L, own, confirm, key)).andReturn().getResponse();
+        assertEquals(200, accepted.getStatus(), accepted.getContentAsString());
+        var original = mapper.readTree(accepted.getContentAsByteArray()).path("data");
+        assertEquals("ACCEPTED", original.path("status").asText());
+        content.setOwnerUserId(43L);
+        var replay = mvc.perform(signedCampaignPost(confirmPath, "42", 8L, own, confirm, key)).andReturn().getResponse();
+        assertEquals(200, replay.getStatus(), replay.getContentAsString());
+        assertEquals(original.path("receiptId"), mapper.readTree(replay.getContentAsByteArray()).path("data").path("receiptId"));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_publish_attempt", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_outbox", Integer.class));
+
+        // 显式全量权限维持原能力，并不需要伪造旧经纪人关系。
+        assertEquals(200, mvc.perform(signedCampaignPost(preparePath, "44", null, wide, prepare, key)).andReturn().getResponse().getStatus());
+        content.setOwnerUserId(null);
+        assertEquals(403, mvc.perform(signedCampaignPost(preparePath, "42", 8L, own, prepare, key)).andReturn().getResponse().getStatus());
+        assertEquals(403, mvc.perform(signedCampaignPost(preparePath, "42", null, own, prepare, key)).andReturn().getResponse().getStatus());
+        assertEquals(200, mvc.perform(signedCampaignPost(preparePath, "42", 7L, own, prepare, key)).andReturn().getResponse().getStatus());
+    }
+
+    private MockHttpServletRequestBuilder signedCampaignPost(String path, String actor, Long broker,
+            List<String> permissions, byte[] body, KeyPair key) {
+        long now = Instant.now().getEpochSecond();
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        String requestId = java.util.UUID.randomUUID().toString();
+        String bodyHash = AuthzCanonicalHash.bodyHash(body);
+        String emptyHash = AuthzCanonicalHash.bodyHash(new byte[0]);
+        String audience = "marketing-content-service";
+        Map<String, Long> identities = broker == null ? Map.of() : Map.of("BROKER", broker);
+        var binding = new RequestBinding("gateway", audience, "POST", path, path, List.of(),
+                requestId, null, null, bodyHash, emptyHash, nonce, now - 1, now + 59);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actor, 1, 1, false, permissions,
+                null, identities, AuthzContract.ALGORITHM, "auth-key", null), key.getPrivate());
+        String hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        var context = AuthzSignature.sign(new AuthorizationContext(actor, 1, 1, hash, permissions, audience,
+                requestId, null, null, emptyHash, AuthzCanonicalHash.resolveRequestHash("fixture-token", binding), nonce,
+                now - 1, now + 60, now + 60, identities, AuthzContract.ALGORITHM, "auth-key", null), key.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 1, 1, AuthorizationStatus.ACTIVE, hash,
+                now - 1, now + 29, nonce, AuthzContract.ALGORITHM, "auth-key", null), key.getPrivate());
+        return org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(body)
+                .header("Authorization", "Bearer fixture-token")
+                .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot, context, freshness)))
+                .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding));
     }
 
     private MockMvc listingEffectsMvc(KeyPair key) {
