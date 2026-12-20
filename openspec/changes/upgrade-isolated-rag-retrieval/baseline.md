@@ -104,3 +104,50 @@ java -cp "$cp_eval" com.bkanent.rag.evaluation.RagDatasetAudit "$root/data"
 ```
 
 仅评测端使用 all。开发端生成时末参用 dev，仅取开发组，不运行三组审计入口。全量复核后仅回传单号、当前 SHA、三组摘要、配额检查及退出码，独立保存两组封存数据，不上传原文件。出现漂移停止执行并返回 T03，不手改摘要。待 RAG-ENV-001 就绪、T06 摘要核对一致及隔离装载水位确认后，另单启动 T05 真实基线。
+
+## T05　离线计分和差异报告（真实基线待执行）
+
+[计分器](../../../rag-service/src/test/java/com/bkanent/rag/evaluation/RagOfflineScore.java)只接受上述固定开发组。先核对文件及合成水位，再依据现存证据打分。计分器不能作为 ES、Milvus、账本或模型的运行证明。下列命令接收受控环境导出的有序候选轨迹，沿用上节类路径，报告文件必须不存在。
+
+```bash
+java -cp "$cp_eval" com.bkanent.rag.evaluation.RagOfflineScore "$root/data" "$root/A.json" "$root/report-A.json"
+java -cp "$cp_eval" com.bkanent.rag.evaluation.RagOfflineScore "$root/data" "$root/A.json" "$root/B.json" "$root/diff-AB.json"
+```
+
+### 输入契约
+
+以下为结构示意，摘要和提交值需替换，实际每个分组文件包含完整 120 条开发题结果，每题恰好一次。每个阶段、授权模式、K 和运行条件各出一份文件。相同条件重复运行应有独立 runId。命令不读取首验和备用目录。
+
+```json
+{
+  "runId": "RAG-T05-001-r01",
+  "sourceSha": "7c59c30e1a69de948261f68eb0af6e5e74b81394",
+  "dataset": "56160bc5ce5edfed6eca5cd975408d8c3288302a089dd03b056287f8dba4d277",
+  "conditions": "替换为环境清单摘要",
+  "strategy": "A",
+  "stage": "RETURN",
+  "k": 5,
+  "outcomes": [
+    {
+      "requestId": "dev-same-11",
+      "error": null,
+      "hits": [
+        {"documentId": "listing:539010110", "revision": 1, "contentHash": "实际命中版本的投影哈希", "retained": ["交通", "学区", "装修"]}
+      ],
+      "claimedComplete": null
+    },
+    {"requestId": "dev-independent-11", "error": "TIMEOUT", "hits": [], "claimedComplete": null}
+  ]
+}
+```
+
+- conditions 覆盖同一组直接可比的配置、词典、模型和评分、固定消费者、授权、资源、请求顺序、索引快照与水位。候选改变的策略另记，非目标因素变化不能沿用旧摘要。分开采集授权后去重的 RECALL、重排后 RERANK、实际返回 RETURN 和领域回查后 DOMAIN，缺少阶段证据时记录未测，不得从其他阶段补造。
+- requestId 为合成题号，运行请求 ID 由受控端独立映射。按排名记录文档，版本与原始投影哈希须在受控端取证。仅有 ID 时不得从预期答案补写哈希。retained 由评测方按实际阶段仍有的事实逐项记录，值为标注中的因素名，不能用模型结论或完整预期替代。无判满信号时 claimedComplete 填 null。失败项显式给 RagErrorCode 和空 hits。
+- 身份、版本、哈希、硬过滤不符及重复命中计违规，不挤掉原排名。先按标注等级计算检索相关性，再按实际留存的证据计算覆盖。单对象取最佳有效版本，独立目标按指定对象并集。完整命中、平均覆盖、Recall、Precision、MRR、NDCG 在可答组上计算，等级 1/2 均计相关，NDCG 用 2 的等级次方减 1，Precision 分母为 K。无判满信号或空分母返回 null，失败不剔除。
+- 报告含逐题结果、分类型/目标组合/全量摘要、成对差值和完整命中得失清单。changes 为候选减 A，比例采用 0～1，0.05 相当于 5 个百分点。出现硬违例须独立处理，禁止由平均指标覆盖。正式置信区间、完整物理成本及兼容验收仍按后续任务执行。
+
+### RAG-T05-001　真实基线提交条件
+
+1. 先回传 RAG-ENV-001 修订 2 的环境回执及 RAG-T06-001 远端复核记录。没有独占窗口时不做压力或故障测试，不借用其他任务容器。此处是准备清单，不自动授权模型调用、装载或开封。
+2. 实际部署 A，保持原五个制品和现有配置。评测工具用独立的专项提交，禁止打进原版服务。核对清单、运行映射及双路隔离水位，记录模型接入状态与实际调用预算。隔离夹具代替的状态另标，不得宣称为真实依赖表现。
+3. 收到授权测试单后，只用开发组与兼容夹具。回传同条件两次回放结果与差异、按路别和授权分组的失败/降级矩阵、排序和原分、SQL、调用次数、重试、阶段耗时与剩余时限。未见完整可复现结果前，T05 保持未勾选，T07～T12 不开工。

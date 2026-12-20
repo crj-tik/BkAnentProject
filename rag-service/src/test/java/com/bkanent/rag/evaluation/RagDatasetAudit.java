@@ -106,7 +106,7 @@ public final class RagDatasetAudit {
         return publicDocs;
     }
 
-    private static boolean matches(RagDocument doc, List<RagFilter> filters) {
+    static boolean matches(RagDocument doc, List<RagFilter> filters) {
         for (RagFilter f : filters) {
             String actual = field(doc, f.field());
             String value = f.value().scalar();
