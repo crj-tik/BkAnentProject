@@ -1122,10 +1122,12 @@ class MarketingDraftWorkflowTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"owner-late-click", "owner-in-flight", "member-in-flight"})
+    @ValueSource(strings = {"owner-late-click", "owner-in-flight", "member-in-flight", "member-late-click"})
     void publishedLibraryUpgradeSeparatesStaleDecisionsAndInFlightCallbacks(String timing) throws Exception {
-        boolean lateClick = "owner-late-click".equals(timing);
-        String staleActor = "member-in-flight".equals(timing) ? "18" : "17";
+        boolean lateClick = timing.endsWith("-late-click");
+        // 共享成员迟点的对照还覆盖双方显式新审；作者原先获准的旧版仍只留历史。
+        boolean reapprove = !lateClick || "member-late-click".equals(timing);
+        String staleActor = timing.startsWith("member-") ? "18" : "17";
         String approvedFirstActor = staleActor.equals("17") ? "18" : "17";
         new ResourceDatabasePopulator(migration("20261204_marketing_draft_image_library.sql"),
                 migration("20261205_marketing_publication_image_update.sql")).execute(jdbc.getDataSource());
@@ -1265,7 +1267,7 @@ class MarketingDraftWorkflowTest {
             assertThat(waiting.at("/payload/view/draft/listingSnapshot")).isEqualTo(accepted.at("/payload/draft/listingSnapshot"));
             assertThat(waiting.at("/payload/challengeId")).isNotEqualTo(
                     (actor.equals("17") ? startA : startB).at("/payload/challengeId"));
-            if (!lateClick) {
+            if (reapprove) {
                 // 升版与跟版均不批准新版；新版只有再次点审并完成同一房源复核才能成为新的审批事实。
                 long before = count("approval");
                 var newDecision = human(fresh, waiting, "APPROVE", json.createObjectNode());
@@ -1281,18 +1283,18 @@ class MarketingDraftWorkflowTest {
             }
         }
         assertThat(count("revision")).isEqualTo(8);
-        assertThat(count("approval")).isEqualTo(lateClick ? 1 : 3);
+        assertThat(count("approval")).isEqualTo(reapprove ? 3 : 1);
         assertThat(jdbc.queryForMap("SELECT * FROM marketing_workflow_draft_approval WHERE approval_id=?",
                 accepted.at("/payload/approvalId").asText())).isEqualTo(oldApproval);
         assertThat(countWhere("approval", "revision_no=2")).isOne();
-        assertThat(countWhere("approval", "revision_no=4")).isEqualTo(lateClick ? 0 : 2);
+        assertThat(countWhere("approval", "revision_no=4")).isEqualTo(reapprove ? 2 : 0);
         for (var oldDraft : List.of(oldDraftA, oldDraftB)) {
             assertThat(jdbc.queryForObject("SELECT draft_json FROM marketing_workflow_draft_revision"
                     + " WHERE content_id=? AND revision_no=2", String.class, oldDraft.at("/ref/contentId").asText()))
                     .isEqualTo(oldDraft.toString());
         }
         assertThat(sendSharedReview(staleCommand, REVIEW, staleActor)).isEqualTo(denied);
-        assertThat(count("approval")).isEqualTo(lateClick ? 1 : 3);
+        assertThat(count("approval")).isEqualTo(reapprove ? 3 : 1);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Long.class)).isZero();
     }
 
