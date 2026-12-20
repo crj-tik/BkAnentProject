@@ -40,6 +40,18 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
         var config = new YamlPropertySourceLoader().load("rag", new FileSystemResource("../nacos/rag-service.yaml"));
         space = Objects.requireNonNull(new Binder(ConfigurationPropertySources.from(config))
                 .bind("rag", RagProperties.class).get().spaces().get(SPACE));
+        var execution = RagDataset.JSON.readTree(root.resolve("execution.json").toFile());
+        var schema = space.vectorSchema();
+        String endpoint = Objects.toString(config.get(0).getProperty("spring.ai.openai.base-url"))
+                + config.get(0).getProperty("spring.ai.openai.embedding.embeddings-path");
+        if (!endpoint.equals(execution.required("endpoint").asText())
+                || !schema.modelVersion().equals(execution.required("embedding").asText())
+                || schema.dimension() != execution.required("dimension").asInt()
+                || !schema.collection().equals(execution.required("collection").asText())
+                || !RagDataset.digest(root.resolve("dev/manifest.json"))
+                        .equals(execution.required("manifests").required("dev").asText())) {
+            throw new IllegalStateException("运行条件与开发组或空间配置不一致");
+        }
         db.setURL("jdbc:h2:mem:replay_" + UUID.randomUUID() + ";MODE=MySQL;QUERY_STATISTICS=TRUE");
         lifetime = db.getConnection();
         jdbc = new JdbcTemplate(db);

@@ -1,6 +1,6 @@
 # 牛逼dot 任务书｜搭建 RAG-TEST 并接收后续提测
 
-**首单 RAG-ENV-001 · 修订 2 · 接单人 牛逼dot · 本轮只搭环境**
+**首单 RAG-ENV-001 · 修订 3 · 接单人 牛逼dot · 本轮只搭环境**
 
 > **牛逼dot，保留你正在开发的其他任务。** 使用独立会话处理 RAG，现有任务优先。本版替代原先“立即执行”的调度要求。已按旧版开工时先清点现状，复用已确认的 RAG 专用资源，禁止为切换版本拆掉原有环境。无法安全并行时先回报排队原因，原任务照常进行。
 
@@ -8,13 +8,15 @@
 
 本轮允许拉取项目、在专用测试区配置依赖、构建原版、启动隔离实例、核查基础健康与注册信息。**止于环境回执**。不执行检索、造流量、灌入专项数据、压测、故障演练或业务试点，不发收费模型推理请求，不改业务源码、公共契约、迁移、部署脚本或已有服务。第 5～7 节用于后续有明确提测单时执行。
 
+**修订 3 变更。** 不部署本地 Embedding 容器，不下载向量模型权重。仅 `rag-service` 经 HTTPS 调用硅基流动 `BAAI/bge-m3`。保留独立 BGE 重排、ES 和 Milvus。R02 中的 Docker、磁盘、构建网络等阻塞需分别复查。本单只确认配置及连通前提，禁止发送推理请求、装载数据或动用其他任务资源。
+
 ## 1. 认准项目和责任
 
 | 项目 | 约定 |
 |---|---|
 | 代码仓库 | [crj-tik/BkAnentProject](https://github.com/crj-tik/BkAnentProject)。本项目集成主线为 `dev-fix`，不使用 `main`。本地目录可能叫 BkAgentProject，以 Git 远端为准 |
 | RAG 方案和开发 | `codex/upgrade-isolated-rag-retrieval`，从 `dev-fix` 的 `c55239ab034819138a5382351f06fee7e7188b64` 建立。后续按提测单锁定候选 SHA，验收后通过 PR 合入 `dev-fix` |
-| 首次原版 A | `7c59c30e1a69de948261f68eb0af6e5e74b81394`。这是本次指定的部署基准。任务书所在文档提交和将来的分支头不替代它 |
+| 原版检索基线 A（硅基流动） | `29b8df9434e6987ffaacde0d2601fa7e5a84a850`。修订 3 的构建、配置、镜像和回退点均固定此提交。旧 `7c59c30e1a69de948261f68eb0af6e5e74b81394` 只用于对照源码，不能加载新模型名。不得以分支头替代 |
 | 本地助手 | 维护方案、源码、可复用测试、造数规则、开发数据与提测单，执行本地检查，分析失败并提交修复，确认是否进入下一阶段，负责最终合并请求 |
 | 牛逼dot | 管理隔离环境、固定原版、独立复核数据、保管封存集、执行指定版本、收集证据、回退与出具回执。发现代码问题交回本地，禁止在测试机临时改源码使结果通过，禁止推送产品分支或执行主线合并 |
 | 用户 | 首次转发本任务。只在涉及外部资源授权、既有环境风险、费用或范围变化时做决策。无需手工准备样本、传递密码或复制整份日志 |
@@ -51,7 +53,7 @@
 
 ### E0　清点硬件、软件与网络
 
-- 记录 OS、架构、CPU 核数、物理及当前可用内存、Docker/WSL 实际资源上限、Docker 数据盘可用量、现有负载。仅计划本地模型推理时核对 GPU 和显存。
+- 记录 OS、架构、CPU 核数、物理及当前可用内存、Docker/WSL 实际资源上限、Docker 数据盘可用量、现有负载。Embedding 无本地显存要求。若另行部署 BGE 重排，单独核算重排资源。
 - 参考项目 full 档建议的 16 GB 内存、30 GB 可用磁盘，另外评估构建峰值与模型占用。以实测余量决定是否分批启动。资源不足先做组件准备，不能将分组结果写成并发全链路实测。
 - Bash 4+、Git、JDK 17、Maven 3.9+、Docker Engine 24+、Compose V2 接口、镜像与 Maven 仓库访问。核对引擎所在 Linux 内核的 `vm.max_map_count`，项目要求至少 262144。未授权不做全局持久化修改。
 - 从实际运行网络确认 DNS、路由、模型服务测试权限和额度来源。先查配置及网络条件，模型输出留给后续专项。记录阻塞点，不要求用户发送任何明文凭据。
@@ -63,12 +65,15 @@
 ```bash
 git fetch origin dev-fix codex/upgrade-isolated-rag-retrieval
 git branch --remotes --list origin/dev-fix origin/codex/upgrade-isolated-rag-retrieval
-BASE_SHA=7c59c30e1a69de948261f68eb0af6e5e74b81394
+HISTORICAL_SHA=7c59c30e1a69de948261f68eb0af6e5e74b81394
+BASE_SHA=29b8df9434e6987ffaacde0d2601fa7e5a84a850
 git rev-parse --verify "${BASE_SHA}^{commit}"
-git merge-base --is-ancestor "$BASE_SHA" origin/dev-fix
+git merge-base --is-ancestor "$HISTORICAL_SHA" origin/dev-fix
+git merge-base --is-ancestor "$HISTORICAL_SHA" "$BASE_SHA"
+git diff --exit-code "$HISTORICAL_SHA" "$BASE_SHA" -- common pom.xml ':(glob)**/pom.xml' auth-service/src/main listing-master-service/src/main memory-service/src/main agent-service/src/main rag-service/src/main/java/com/bkanent/rag/retrieval
 git merge-base --is-ancestor "$BASE_SHA" origin/codex/upgrade-isolated-rag-retrieval
-git worktree add --detach ../bk-rag-test-A "$BASE_SHA"
-cd ../bk-rag-test-A
+git worktree add --detach ../bk-rag-test-A-sf "$BASE_SHA"
+cd ../bk-rag-test-A-sf
 git rev-parse HEAD
 git status --short --branch
 ```
@@ -103,7 +108,8 @@ java scripts/security/ServiceIdentityKeygen.java
 | MySQL | 确认 `MYSQL_DB_RAG` 默认 `bk_rag`、`RAG_MYSQL_USER` 与 `RAG_MYSQL_PASSWORD` 匹配已授权专用账号。生成密码不代表数据库已经创建账户并授予权限。缺账号走批准的测试账号配置流程，不用 root 代替 RAG |
 | Nacos | 使用独立 Nacos 测试实例，确认实际 namespace ID 为 `BK-AGENT`，[A2A 初始化脚本](../scripts/deploy/init-nacos-a2a-auth.py) 对此有固定校验。group 为 `DEFAULT_GROUP`。按各服务实际 import 显式填入空格分隔的 `NACOS_CONFIG_DATA_IDS`，初始核对 `auth-service.yaml rag-service.yaml listing-master-service.yaml memory-service.yaml agent-service.yaml`。只发布本轮所需模板，禁止扫目录、写共享 public 或覆盖其他环境 |
 | RPC 与权限 | 逐对核对 RAG→Auth、Agent/Listing/Memory→RAG 的签名、Auth 响应、Memory 候选许可的密钥与 ID。分别核对服务身份和 RPC 凭据。记录版本化授权开关及各端是否一致，本轮保持原值 |
-| 模型 | 核对 `SYSTEM_EMBEDDING_*`、`SYSTEM_RERANK_*` 和受管出口白名单。原模板向量维度 1024。BGE 使用 governed 协议，核对模型、revision、评分版本及制品摘要。外部重排服务以授权别名接入专用 bk 网络，RAG 保持单网卡。缺权限时标记待接入，不切换替代模型 |
+| 模型 | 仅向 RAG 注入 `SILICONFLOW_API_KEY`，旧 `SYSTEM_EMBEDDING_*` 不再生效。核对 `RAG_HTTP_ALLOWED_HOSTS`、DNS 和公网 TLS 出口 `api.siliconflow.cn:443`，不得给该域名加内网 CIDR。`POST /v1/embeddings` 固定 `BAAI/bge-m3`，省略 dimensions，校验 1024 维。独立 `SYSTEM_RERANK_*` 的 BGE 使用 governed 协议，核对模型、revision、评分版本及制品摘要。外部重排服务以授权别名接入专用 bk 网络，RAG 保持单网卡。缺权限时标记待接入，不切换替代模型 |
+| 向量隔离 | 使用新集合后缀 `_sf_bge_m3_v1`，禁止复用旧向量与已完成的旧账本。按[迁移说明](linux-deployment-init.md#siliconflow-embedding)准备隔离存储，实际建集合与回填等后续授权单。实测时以数据根目录 `execution.json` 为运行条件，原 T06 清单中的模型仅作历史记录 |
 | 运行边界 | 核对 ES、Milvus 容器地址和网络限制、各业务库、后台 worker、消息主题及出站目标。防止消费其他环境的消息或触发真实通知。无关对话模型、训练平台和新中间件均不在首单范围 |
 
 配置完成后只输出校验状态和服务名，禁止将展开后的配置写进报告。
@@ -175,7 +181,7 @@ docker stats --no-stream
 将方括号换为实测内容。若因其他任务暂缓，标记 PARTIAL 或 BLOCKED 并列明排队项。**READY** 表示上述必需组件及原版应用在同一环境就绪、配置身份和模型接入前提已具备、回退点已留存。**PARTIAL** 表示已有可用部分且有缺口。**BLOCKED** 表示隔离、授权或基础条件使目标环境无法安全建立。三种结论都不代表 RAG 质量通过。
 
 ```text
-任务 RAG-ENV-001  /  任务书修订 2  /  回执 [新轮次]  /  时间与时区 [填写]
+任务 RAG-ENV-001  /  任务书修订 3  /  回执 [新轮次]  /  时间与时区 [填写]
 执行端 牛逼dot  /  环境代号 [填写]  /  结论 [READY | PARTIAL | BLOCKED]
 并行保护 [其他任务匿名代号、执行窗口、保留量、资源上限、停止条件]
 影响核对 [前后对比、异常归因、当前运行或暂停、排队原因及恢复条件]
@@ -186,7 +192,7 @@ docker stats --no-stream
 组件逐行填写 [组件名 | 版本 | 运行或退出状态 | 检查方式和结果 | 缺口]
 必填 MySQL、Nacos、config-init、Redis、RocketMQ、ES、etcd、milvus-minio、Milvus
 必填 Auth、Memory、Listing、Agent、RAG、四组 RPC、RAG readiness、重启恢复
-模型逐项 [Embedding、BGE | 配置和网络前提 | 授权状态 | 实际推理未测]
+模型逐项 [硅基流动 BAAI/bge-m3、1024 维、新集合、独立 BGE 重排 | 配置和网络前提 | 授权状态 | 实际推理未测]
 资源 [稳定占用、峰值如有、剩余量、重启或 OOM、能否并行]
 恢复入口 [目录代号、环境引用、启动顺序、恢复方法，禁止填写秘密]
 阻塞清单 [编号 | 证据 | 谁处理 | 所需权限或动作 | 恢复检查 | 可继续部分]

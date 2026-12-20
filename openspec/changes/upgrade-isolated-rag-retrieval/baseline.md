@@ -1,6 +1,14 @@
 # T01　首期冻结记录 v1
 
-## 制品与环境归属
+## 硅基流动切换后的执行版本
+
+按用户指定，全项目 Embedding 使用硅基流动 `BAAI/bge-m3`。从[环境任务书修订 3](../../../docs/rag-test-environment-handoff.md)起，所有实际比较以 `29b8df9434e6987ffaacde0d2601fa7e5a84a850` 构建原版检索基线 A。原始 T01 的 `7c59c30e1a69de948261f68eb0af6e5e74b81394` 及下方旧 JAR 摘要只用于历史追溯。旧注册表拒绝含斜杠的模型名，不可用旧包直连新配置。
+
+- 已比对 common、各模块 POM、四个外部服务生产源码和 rag-service 检索算法，无差异。生产差异仅为 RAG 注册表兼容校验、应用及部署配置。新的五个 JAR 摘要由独立环境登记，后续只替换 RAG。
+- T06 三份封存清单和原始数据不改写。用本修订的评测工具生成开发组，数据根目录额外生成 `execution.json`，绑定原清单摘要、硅基流动地址、模型、1024 维和新集合。旧 manifest 的 embedding 仅为历史字段。运行前核对该文件并将配置摘要和实际索引水位纳入 conditions。不得将旧模型结果和新模型结果计为算法改进。
+- 准备独立账本和 `rag_listing_knowledge_sf_bge_m3_v1`。正式 T05 需另单获准，在相同模型、同一套新配置下重建、验证水位并实测。以下离线验证不证明 API 已就绪。
+
+## 制品与环境归属（历史 T01）
 
 | 项目 | 固定值或准入规则 |
 |---|---|
@@ -148,13 +156,13 @@ java -cp "$cp_eval" com.bkanent.rag.evaluation.RagOfflineScore "$root/data" "$ro
 
 ### RAG-T05-001　真实基线提交条件
 
-1. 先回传 RAG-ENV-001 修订 2 的环境回执及 RAG-T06-001 远端复核记录。没有独占窗口时不做压力或故障测试，不借用其他任务容器。此处是准备清单，不自动授权模型调用、装载或开封。
-2. 实际部署 A，保持原五个制品和现有配置。评测工具用独立的专项提交，禁止打进原版服务。核对清单、运行映射及双路隔离水位，记录模型接入状态与实际调用预算。隔离夹具代替的状态另标，不得宣称为真实依赖表现。
+1. 先回传 RAG-ENV-001 修订 3 的环境回执及 RAG-T06-001 远端复核记录。没有独占窗口时不做压力或故障测试，不借用其他任务容器。此处是准备清单，不自动授权模型调用、装载或开封。
+2. 实际部署修订 3 的 A，锁定本轮五个制品及配置。评测工具用独立的专项提交，禁止打进原版服务。核对清单、运行映射及双路隔离水位，记录模型接入状态与实际调用预算。隔离夹具代替的状态另标，不得宣称为真实依赖表现。
 3. 收到授权测试单后，只用开发组与兼容夹具。回传同条件两次回放结果与差异、按路别和授权分组的失败/降级矩阵、排序和原分、SQL、调用次数、重试、阶段耗时与剩余时限。未见完整可复现结果前，T05 保持未勾选，T07～T12 不开工。
 
 ### T05 本地原版构建与开发组离线回放（OFFLINE_ONLY）
 
-已收到 T06 独立复核通过记录。环境回执修订 2 为 BLOCKED。原版 A 的干净独立工作树已在开发机执行以下构建，五个 Spring Boot 包均通过 ZIP 完整性、启动类和内嵌 common 一致性检查。摘要仅对应这一批本地制品，未传输、未部署，远端重新构建需另记摘要。
+已收到 T06 独立复核通过记录。环境回执修订 2 为 BLOCKED。历史 T01 原版 A 的干净独立工作树已在开发机执行以下构建，五个 Spring Boot 包均通过 ZIP 完整性、启动类和内嵌 common 一致性检查。摘要仅对应这一批本地制品，未传输、未部署，远端重新构建需另记摘要。
 
 ```text
 mvn -gs .mvn-settings.xml -s .mvn-settings.xml -B -ntp -pl rag-service,auth-service,memory-service,agent-service,listing-master-service -am -DskipTests package
@@ -170,7 +178,7 @@ common 8fabf7e6bb7b1dbb5c3b371485253be84be8f3cd2b9df66f764d36b70e9a2fe4
 **复现方法**　在干净的专项工作树根目录执行。使用 Java 17 和已备齐依赖的 Maven 缓存。服务源码、依赖配置或账本定义与 A 不同时停止沿用 A 的提交号。只在显式传入核对后的源码 SHA 时导出文件。
 
 ```powershell
-$source = '7c59c30e1a69de948261f68eb0af6e5e74b81394'
+$source = '29b8df9434e6987ffaacde0d2601fa7e5a84a850'
 git diff --exit-code $source -- common rag-service/src/main rag-service/pom.xml nacos/rag-service.yaml sql/migrations/20261012_rag_control.sql pom.xml
 if ($LASTEXITCODE -ne 0) {throw 'Baseline mismatch'}
 mvn -o -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dtest=RagLocalReplayTest" "-Drag.replay.sourceSha=$source" "-Dsurefire.failIfNoSpecifiedTests=false" test
