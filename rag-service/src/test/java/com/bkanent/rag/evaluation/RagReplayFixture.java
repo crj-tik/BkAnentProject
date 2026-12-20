@@ -45,6 +45,10 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
         String endpoint = Objects.toString(config.get(0).getProperty("spring.ai.openai.base-url"))
                 + config.get(0).getProperty("spring.ai.openai.embedding.embeddings-path");
         if (!endpoint.equals(execution.required("endpoint").asText())
+                || !execution.required("rerankEndpoint").asText().equals(config.get(0).getProperty("rag.rerank.endpoint"))
+                || !space.rerankProfile().modelVersion().equals(execution.required("reranker").asText())
+                || !space.rerankProfile().scale().name().equals(execution.required("scale").asText())
+                || !space.rerankProfile().scoringVersion().equals(execution.required("scoringVersion").asText())
                 || !schema.modelVersion().equals(execution.required("embedding").asText())
                 || schema.dimension() != execution.required("dimension").asInt()
                 || !schema.collection().equals(execution.required("collection").asText())

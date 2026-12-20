@@ -23,6 +23,10 @@ class RagDatasetTest {
         assertEquals("BAAI/bge-m3", execution.required("embedding").asText());
         assertEquals(1024, execution.required("dimension").asInt());
         assertEquals("rag_listing_knowledge_sf_bge_m3_v1", execution.required("collection").asText());
+        assertEquals("https://api.siliconflow.cn/v1/rerank", execution.required("rerankEndpoint").asText());
+        assertEquals("BAAI/bge-reranker-v2-m3", execution.required("reranker").asText());
+        assertEquals("BOUNDED_0_1", execution.required("scale").asText());
+        assertEquals("siliconflow-bge-reranker-v2-m3-relevance-v1", execution.required("scoringVersion").asText());
         assertEquals(1, execution.required("manifests").size());
         assertEquals(RagDataset.digest(target.resolve("dev/manifest.json")),
                 execution.required("manifests").required("dev").asText());

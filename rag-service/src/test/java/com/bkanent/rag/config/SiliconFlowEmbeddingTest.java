@@ -109,6 +109,8 @@ class SiliconFlowEmbeddingTest {
             assertThat(registry.snapshot()).hasSize(33).allSatisfy(space -> {
                 assertThat(space.embeddingModelVersion()).isEqualTo(MODEL);
                 assertThat(space.dimension()).isEqualTo(1024);
+                assertThat(registry.require(space.spaceId()).rerankProfile())
+                        .isEqualTo(com.bkanent.rag.rerank.BgeRerankService.SILICONFLOW_PROFILE);
                 assertThat(registry.require(space.spaceId()).vectorSchema().collection()).endsWith("_sf_bge_m3_v1");
             });
         } finally {

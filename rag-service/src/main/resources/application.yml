@@ -99,13 +99,10 @@ rag:
     connect-timeout-ms: 5000
     rpc-deadline-ms: 5000
   rerank:
-    endpoint: ${SYSTEM_RERANK_ENDPOINT:}
-    api-key: ${SYSTEM_RERANK_API_KEY:}
-    model: ${SYSTEM_RERANK_MODEL:}
-    protocol: ${SYSTEM_RERANK_PROTOCOL:}
-    # Governed provider identity pins; same-alias model drift fails closed, never re-normalizes.
-    expected-revision: ${SYSTEM_RERANK_EXPECTED_REVISION:}
-    expected-artifact-digest: ${SYSTEM_RERANK_EXPECTED_ARTIFACT_DIGEST:}
+    endpoint: https://api.siliconflow.cn/v1/rerank
+    api-key: ${SILICONFLOW_API_KEY:}
+    model: BAAI/bge-reranker-v2-m3
+    protocol: siliconflow
   http:
     mode: ${RAG_HTTP_MODE:PUBLIC_ONLY}
     allowed-hosts: ${RAG_HTTP_ALLOWED_HOSTS:api.siliconflow.cn}

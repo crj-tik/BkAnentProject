@@ -58,13 +58,11 @@ rag:
   # Managed development targets only; every connection still validates all DNS answers.
   http:
     mode: MANAGED_INTERNAL
-    allowed-hosts: [elasticsearch, host.docker.internal, api.siliconflow.cn, bkanent-reranker-dev]
+    allowed-hosts: [elasticsearch, host.docker.internal, api.siliconflow.cn]
     internal-networks:
       '[host.docker.internal]': [192.168.65.254/32]
       # 172.24.0.0/16 covers the Docker Desktop bridge; 172.18.0.0/16 covers the WSL2 bridge.
-      # The reranker joins the bk bridge with alias bkanent-reranker-dev (callee-joins-caller, KI-258).
       elasticsearch: [172.24.0.0/16, 172.18.0.0/16]
-      bkanent-reranker-dev: [172.24.0.0/16, 172.18.0.0/16]
   milvus:
     host: ${RAG_MILVUS_HOST:}
     port: ${RAG_MILVUS_PORT:19530}
@@ -73,13 +71,10 @@ rag:
     connect-timeout-ms: 5000
     rpc-deadline-ms: 5000
   rerank:
-    endpoint: ${SYSTEM_RERANK_ENDPOINT:}
-    api-key: ${SYSTEM_RERANK_API_KEY:}
-    model: ${SYSTEM_RERANK_MODEL:bge-reranker-v2-m3-v1}
-    protocol: ${SYSTEM_RERANK_PROTOCOL:governed}
-    # Identity pins verified against every governed response; drift fails closed (SCORING_PROFILE_MISMATCH).
-    expected-revision: ${SYSTEM_RERANK_EXPECTED_REVISION:324cc40576b08b305b9c65a867c26c173a477ae2}
-    expected-artifact-digest: ${SYSTEM_RERANK_EXPECTED_ARTIFACT_DIGEST:76cd4a977b9001bf8e28e41bac6ce53b2d334d0c567f6928a9b88655bafc833f}
+    endpoint: https://api.siliconflow.cn/v1/rerank
+    api-key: ${SILICONFLOW_API_KEY:}
+    model: BAAI/bge-reranker-v2-m3
+    protocol: siliconflow
   security:
     versioned-authorization-enabled: ${RAG_VERSIONED_AUTHORIZATION_ENABLED:false}
     auth-request-key-id: rag-current
@@ -201,14 +196,12 @@ rag:
         overall-timeout-millis: 20000
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
-      # Measured provider identity (docs/capability-results-dev.json): alias bge-reranker-v2-m3-v1,
-      # revision 324cc40..., scoring_version 12ab257..., artifact_digest 76cd4a9..., LOGIT scale.
-      # Same pin for every space; still requires per-space capability inspection before ready.
-      rerank-profile: &measured-governed-profile
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+      # LR-541 评分版本由本项目维护，硅基流动的相关性分数不再做 sigmoid 转换。
+      rerank-profile: &siliconflow-profile
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
     '[memory.preference]':
       space-id: memory.preference
       owner-domain: memory-service
@@ -248,7 +241,7 @@ rag:
       allowed-clients:
         memory-service: [SEARCH, SUBMIT, GET_STATUS, INSPECT, PROVISION, REPLAY]
       limits: *space-limits
-      rerank-profile: *measured-governed-profile
+      rerank-profile: *siliconflow-profile
     '[memory.v2.session.marketing.marketing-agent]':
       space-id: memory.v2.session.marketing.marketing-agent
       owner-domain: memory-service
@@ -318,10 +311,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: marketing
       memory-agent-id: marketing-agent
@@ -395,10 +388,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: marketing
       memory-agent-id: marketing-agent
@@ -480,10 +473,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: marketing
       memory-agent-id: marketing-agent
@@ -553,10 +546,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: marketing
       memory-agent-id: marketing-agent
@@ -642,10 +635,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: marketing
       memory-agent-id: marketing-agent
@@ -719,10 +712,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: interview
       memory-agent-id: interview-agent
@@ -796,10 +789,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: interview
       memory-agent-id: interview-agent
@@ -881,10 +874,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: interview
       memory-agent-id: interview-agent
@@ -954,10 +947,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: interview
       memory-agent-id: interview-agent
@@ -1043,10 +1036,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: interview
       memory-agent-id: interview-agent
@@ -1120,10 +1113,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: listing
       memory-agent-id: listing-agent
@@ -1197,10 +1190,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: listing
       memory-agent-id: listing-agent
@@ -1282,10 +1275,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: listing
       memory-agent-id: listing-agent
@@ -1355,10 +1348,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: listing
       memory-agent-id: listing-agent
@@ -1444,10 +1437,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: listing
       memory-agent-id: listing-agent
@@ -1521,10 +1514,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: analytics
       memory-agent-id: platform-operations-analytics
@@ -1598,10 +1591,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: analytics
       memory-agent-id: platform-operations-analytics
@@ -1683,10 +1676,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: analytics
       memory-agent-id: platform-operations-analytics
@@ -1756,10 +1749,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: analytics
       memory-agent-id: platform-operations-analytics
@@ -1845,10 +1838,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: analytics
       memory-agent-id: platform-operations-analytics
@@ -1922,10 +1915,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: review
       memory-agent-id: platform-operations-review
@@ -1999,10 +1992,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: review
       memory-agent-id: platform-operations-review
@@ -2084,10 +2077,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: review
       memory-agent-id: platform-operations-review
@@ -2157,10 +2150,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: review
       memory-agent-id: platform-operations-review
@@ -2246,10 +2239,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: review
       memory-agent-id: platform-operations-review
@@ -2323,10 +2316,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: knowledge
       memory-agent-id: platform-operations-knowledge
@@ -2400,10 +2393,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: knowledge
       memory-agent-id: platform-operations-knowledge
@@ -2485,10 +2478,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: knowledge
       memory-agent-id: platform-operations-knowledge
@@ -2558,10 +2551,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: knowledge
       memory-agent-id: platform-operations-knowledge
@@ -2647,10 +2640,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: knowledge
       memory-agent-id: platform-operations-knowledge
@@ -2678,4 +2671,4 @@ rag:
       allowed-clients:
         memory-service: [SEARCH, SUBMIT, GET_STATUS, INSPECT, PROVISION, REPLAY]
       limits: *space-limits
-      rerank-profile: *measured-governed-profile
+      rerank-profile: *siliconflow-profile

@@ -377,7 +377,7 @@ public final class RagDataset {
                 Map.entry("version", VERSION), Map.entry("seed", SEED), Map.entry("clock", CLOCK.toString()),
                 Map.entry("group", group), Map.entry("space", SPACE), Map.entry("schema", "1"),
                 Map.entry("policy", "listing-v2"), Map.entry("dictionary", "A-none"),
-                // 该字段属于 T06 已封存的历史清单，不参与运行配置。现行模型见根目录 execution.json。
+                // 以下模型字段属于 T06 已封存的历史清单，不参与运行配置。现行模型见根目录 execution.json。
                 Map.entry("embedding", "baai-m3-1b-base-v1-embedding-20240619"),
                 Map.entry("reranker", "bge-reranker-v2-m3-v1"), Map.entry("currency", "CNY"), Map.entry("totalPriceUnit", "万元"), Map.entry("areaUnit", "平方米"),
                 Map.entry("listings", dataset.listings.size()), Map.entry("queries", dataset.queries.size()),
@@ -400,6 +400,9 @@ public final class RagDataset {
         write(root.resolve("execution.json"), Map.of(
                 "manifests", manifests, "endpoint", "https://api.siliconflow.cn/v1/embeddings",
                 "embedding", "BAAI/bge-m3", "dimension", 1024,
-                "collection", "rag_listing_knowledge_sf_bge_m3_v1"));
+                "collection", "rag_listing_knowledge_sf_bge_m3_v1",
+                "rerankEndpoint", "https://api.siliconflow.cn/v1/rerank",
+                "reranker", "BAAI/bge-reranker-v2-m3", "scale", "BOUNDED_0_1",
+                "scoringVersion", "siliconflow-bge-reranker-v2-m3-relevance-v1"));
     }
 }
