@@ -151,3 +151,33 @@ java -cp "$cp_eval" com.bkanent.rag.evaluation.RagOfflineScore "$root/data" "$ro
 1. 先回传 RAG-ENV-001 修订 2 的环境回执及 RAG-T06-001 远端复核记录。没有独占窗口时不做压力或故障测试，不借用其他任务容器。此处是准备清单，不自动授权模型调用、装载或开封。
 2. 实际部署 A，保持原五个制品和现有配置。评测工具用独立的专项提交，禁止打进原版服务。核对清单、运行映射及双路隔离水位，记录模型接入状态与实际调用预算。隔离夹具代替的状态另标，不得宣称为真实依赖表现。
 3. 收到授权测试单后，只用开发组与兼容夹具。回传同条件两次回放结果与差异、按路别和授权分组的失败/降级矩阵、排序和原分、SQL、调用次数、重试、阶段耗时与剩余时限。未见完整可复现结果前，T05 保持未勾选，T07～T12 不开工。
+
+### T05 本地原版构建与开发组离线回放（OFFLINE_ONLY）
+
+已收到 T06 独立复核通过记录。环境回执修订 2 为 BLOCKED。原版 A 的干净独立工作树已在开发机执行以下构建，五个 Spring Boot 包均通过 ZIP 完整性、启动类和内嵌 common 一致性检查。摘要仅对应这一批本地制品，未传输、未部署，远端重新构建需另记摘要。
+
+```text
+mvn -gs .mvn-settings.xml -s .mvn-settings.xml -B -ntp -pl rag-service,auth-service,memory-service,agent-service,listing-master-service -am -DskipTests package
+
+5fe9d25d4e9199e2c103fc38e799354f30711c5f52beb78d6d663d98bdac4e25  rag-service-1.0.0-SNAPSHOT.jar
+9ed942ee0590ce7d034bf3b89ac4ec169565667645ad1d76c8375be8961d70d8  auth-service-1.0.0-SNAPSHOT.jar
+67acd734fc927c24a64f260560c185e7adc669ab3c13deafc22740d6406c1c82  agent-service-1.0.0-SNAPSHOT.jar
+b40bcc7d0698f45972f3309898d52bb985b0d36ffaa5935269d4da1d2528b42f  memory-service-1.0.0-SNAPSHOT.jar
+8178b76168c34511a14441c77bb233ed332d5b4f8672a86fdfe8818712757b47  listing-master-service-1.0.0-SNAPSHOT.jar
+common 8fabf7e6bb7b1dbb5c3b371485253be84be8f3cd2b9df66f764d36b70e9a2fe4
+```
+
+**复现方法**　在干净的专项工作树根目录执行。使用 Java 17 和已备齐依赖的 Maven 缓存。服务源码、依赖配置或账本定义与 A 不同时停止沿用 A 的提交号。只在显式传入核对后的源码 SHA 时导出文件。
+
+```powershell
+$source = '7c59c30e1a69de948261f68eb0af6e5e74b81394'
+git diff --exit-code $source -- common rag-service/src/main rag-service/pom.xml nacos/rag-service.yaml sql/migrations/20261012_rag_control.sql pom.xml
+if ($LASTEXITCODE -ne 0) {throw 'Baseline mismatch'}
+mvn -o -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dtest=RagLocalReplayTest" "-Drag.replay.sourceSha=$source" "-Dsurefire.failIfNoSpecifiedTests=false" test
+if ($LASTEXITCODE -ne 0) {throw 'Replay failed'}
+```
+
+- 测试先造 dev 并验证封存摘要，再向独立 H2 内存库装入 120 行账本，每路各 110 条投影，账本校验并过滤后各 80 条可见。查询使用固定 active 过滤和原请求条件。关键词按小区名匹配，向量使用相反次序，重排使用序号生成固定分。检索、重试、融合、单条账本可见性检查、重排校验与归一化均执行原版代码。
+- 两轮各 120 题，顺序、分数、版本、阶段证据、调用次数及账本读数逐题一致。每轮两路各调用 120 次，重排 100 次，H2 统计到 1114 次账本查询。20 道访问限制及异常版本题均为空。两套房合计有三项证据但各自只有两项的反例按 2/3 计。六种检索模式分别覆盖两种失败策略，另测单路瞬断、向量不可用、重排超时和账本不可用。
+- 结果位于 `rag-service/target/rag-replay/offline-*/`。两份 round 文件保留独立耗时与阶段统计，三份 offline 文件可直接交给离线评分器。RECALL 取本组未截断的融合后重排输入，RERANK 取重排结果，RETURN 取实际公开结果。未执行领域回查。summary.json 中的覆盖和排序数值只用于检查计分链路。
+- 以上记录不能用于推断真实召回效果、数据库性能、模型成本或剩余时限。正式 T05 仍需就绪环境、测试授权、真实双路和模型、两套授权及记忆许可等兼容场景、实际物理预算与可复现报告。
