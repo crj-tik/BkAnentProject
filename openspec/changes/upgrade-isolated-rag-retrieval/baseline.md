@@ -1,0 +1,106 @@
+# T01　首期冻结记录 v1
+
+## 制品与环境归属
+
+| 项目 | 固定值或准入规则 |
+|---|---|
+| 原版 A | 7c59c30e1a69de948261f68eb0af6e5e74b81394。common 树 56693507200bef739aa0c8966a9bda56fa91bfae，rag-service 树 c875672a078144f29e11dc66e0fd35e4caeb95d2 |
+| 分支 | codex/upgrade-isolated-rag-retrieval，从 c55239ab034819138a5382351f06fee7e7188b64 分出。T01 记录的 dev-fix 为 362964fde8e96c3d7ca4a37e0e4f0a65adada1a9，仅多 MarketingDraftWorkflowTest。合并前重新比对 |
+| 制品 | 原版以 A 干净构建的 bk-anent-services:A 为准，实际标签用完整 SHA。服务 JAR 为 rag-service、agent-service、listing-master-service、auth-service、memory-service 各自的 -1.0.0-SNAPSHOT.jar。镜像 ID、五个包摘要、配置和运行版本由 [环境回执](../../../docs/rag-test-environment-handoff.md) 登记，未回执不视为已部署 |
+| 资源保护 | 本地 BkAgentProject-rag 专用工作树仅做串行离线准备，未占用远程资源。牛逼dot 的在研任务保留现有全部分配和压测窗口。收到资源余量、上限及隔离回执前，RAG 可占用其共享资源额度为零。负载和故障单均需独占窗口。OOM、其他任务受影响、身份或版本漂移立即停本单 |
+
+## RPC 冻结矩阵
+
+固定 common 的 rpc 与 rag 包，version=1，Dubbo fastjson2ctor 优先，保留 JSONCreator、record 字段、枚举、异常及参数顺序。以下方法均抛 RagException。以原类型的规范编码和原请求签名为准，禁止重签内部子句或将凭据、scope、私有许可放入业务正文。
+
+| 接口 | 输入 → 输出 | 正反例 |
+|---|---|---|
+| RagRetrievalRpcService.search | RagSearchRequest、RagAuthEnvelope、RagCredentialContext、RagAuthorizationScope → RagSearchResponse | 原签名/改正文、有效/过期、空池、满池补取、权限撤回 |
+| MemoryRagRetrievalRpcService.search | RagSearchRequest、RagAuthEnvelope、MemoryRagAuthorizationScope → RagSearchResponse | owner/domain/agent/grant 不得串用，正文重排前先查候选许可 |
+| RagIndexRpcService.submit / getStatus | RagIndexEvent 或 RagStatusRequest、RagAuthEnvelope → RagIndexStatus | SERVICE 写入、同事件幂等、冲突、旧版、删除、部分写、按 eventId 查状态 |
+| RagSpaceAdminRpcService.inspect / provision / replay | 对应 RagInspectRequest、RagProvisionRequest 或 RagReplayRequest，后接 RagAuthEnvelope、RagCredentialContext → 前两项 RagSpaceInspection，重放 RagIndexStatus | USER 管理身份，错误签名和越权拒绝，禁止自动建空间 |
+
+| 模式 | 数量与评分 | 拒绝或降级 |
+|---|---|---|
+| 归一化 | query 非空且长度 ≤8192，filters ≤100，启用路各 1～500 默认 100。双路无 singleRecall，单路另一侧数量为空。RRF k=60、权重各 1，k 范围 1～200、权重 0.1～10 | 空、越界、容量不足、禁用路带数量、错误类型均 INVALID_ARGUMENT |
+| 六种模式 | KEYWORD、VECTOR、HYBRID 各含有无重排两种。输出 1～200 默认 50，不超过启用容量。开重排时池默认 100、至少输出量、至多 min(500, 容量)，关闭时池必须为空 | RANK_SINGLE / RANK_FUSION 保留 rrf-v1，语义分 SEMANTIC_NORMALIZED 保留模型评分版本。核对 requestedMode、effectiveMode、stage、failure 与原分 |
+| STRICT / ALLOW_DEGRADED | 默认 STRICT。仅显式允许时可在召回或重排可降级失败后保留成功路或原融合分。有效路全失效拒绝。零命中与依赖失败分开 | 保留 TIMEOUT、DEPENDENCY_UNAVAILABLE、RERANK_PROTOCOL_ERROR、SCORING_PROFILE_MISMATCH。账本失败、AUTHENTICATION_FAILED/EXPIRED、FORBIDDEN、ENDPOINT_POLICY_DENIED 不得降级 |
+| 兼容性 | 搜索、写入、管理均保留原失败顺序。其余码为 RESOURCE_SCOPE_TOO_LARGE、SPACE_NOT_READY、INDEX_CONFLICT、SOURCE_VERSION_CONFLICT、NOT_FOUND | 单文档上限 32768 字节、召回 1 MiB、重排 512 KiB。模板总计 20s、召回 5s、重排 8s，服从更早的实际截止时间，物理预算由 T05 锁定 |
+
+## 冻结决议
+
+按 [D7](design.md#data-standard) 固定种子 53901、三组独立的 120 题和 120 个逻辑对象、六类细分配额、0/1/2 等级、阶段分母与不可答规则。T06 前禁止执行专项测试，T05 仅用开发组和兼容夹具。数据版本变化重新做可比对照。固定成对问题族 bootstrap 10,000 次、种子 53901、双侧百分位 95% 区间。两类目标合并完整命中@5 至少提升 5 个百分点，各自不降，区间下界 >0。Recall@5、NDCG@5 各下降 ≤0.01。关闭等价 100%，权限、硬过滤、错拼、旧版泄漏和预算违例为零。
+
+三轮各策略 1,000 次同序交替，排除预热。P95/P99 相对 A 试点 ≤1.10，非试点 ≤1.05，错误和超时率不增。5%、25%、100% 每档一个开发工作日且至少 100 个合格请求，样本不足回切。T20 至 T26 共一次范围内修正和一次独立备用复验，未通过保持关闭，不合并、不扩大范围。
+
+## T02　房源字段清单
+
+空间 listing.knowledge，schema 1，policy listing-v2。核对 ListingRagOutbox.document、ListingKnowledgeDocumentAssembler、nacos/rag-service.yaml、ProjectionCodec、ProjectionFilters、ElasticsearchProjectionStore、ListingRagFacade。ES 模板 rag_listing_knowledge_v1 的 content 为 text，metadata 严格映射。Milvus 模板 default 同名集合，doc_id、content、metadata、embedding，1024 维 COSINE。两路统一使用类型化 metadata，数值需能无损往返 double。部署实际字段覆盖率、模型维度和物理水位待环境回执与 T05，以下仅为静态契约。
+
+| 属性与样例 | 来源与缺值 | 注册过滤 | RAG 允许返回 |
+|---|---|---|---|
+| listingId 字符串 1001、active 布尔 true | ID 与 ON_SALE 派生，均必需 | ID EQ/IN、active EQ | 是 |
+| title、address 字符串 | DTO 非空才写 | 无 | 是 |
+| region 字符串 青禾路 | 同 address，不是行政区 | EQ/IN，CONTAINS_CI 在两路受限批次后过滤 | 是 |
+| layout 字符串 两室一厅、status 字符串 ON_SALE | DTO 非空才写 | EQ/IN | 是 |
+| area、totalPrice 数字 | DTO 原值，null 时缺省，不能推断单位或填零 | EQ/GTE/LTE 闭区间 | 是 |
+| verified 布尔 | verificationStatus 为 VERIFIED | EQ | 是 |
+| ownerDomain、policyVersion 字符串 | Outbox 写服务名及策略版本，模板可选 | 无 | 否 |
+| allowedActorIds 字符串列表 | 注册可选，当前投影未写 | 无 | 否 |
+| imageUrls、floorPlanUrls、videoUrls、ocrStatus、verificationStatus 字符串 | 实体非空才写 | 无 | 否 |
+| 楼层、交通、装修、学区 | 组装器正文标签，缺值、null、未知均不支持。组装器自身 metadata 不等于 Outbox attributes | 不新增过滤 | 正文可见 |
+| 房源描述 | Outbox 追加非空描述 | 无 | 仅索引正文，领域重组后消失 |
+
+可见性按文档 ID、修订、哈希、双路当前状态及授权联合判断。领域层还会核对源对象、删除、在售、版本与条件，重新生成正文并清空候选 metadata。覆盖正例、下架/已售、撤回、旧版迟到、单路落后、仅标签、事实冲突、属性缺失和仅描述存在。ADMIN 也不能跳过领域可见性。异常物理状态由隔离夹具模拟，禁止注入共享账本。
+
+## T04　内部接口与夹具模板
+
+| 输入 → 输出 | 最小样例及约束 |
+|---|---|
+| 已鉴权原请求 → Context | requestRef、授权范围引用、强制条件 active=true、原过滤、绝对截止、策略版本。签名原件不可变，向解析器仅给原句与允许字段 |
+| Context → Plan | SAME，因素 f1 交通 [0,2)、f2 学区 [3,5)，均必需，锚点 g1，原句“交通和学区”。每路原句 60、两分支各 20，合计 100，补检只能使用留存配额。冲突、歧义或跨域转原路径 |
+| 分支 → Hit | f1、KEYWORD、名次 2、listing:1001、修订 2、哈希、原分、账本校验结论。校验前禁止按 ID 合并 |
+| Hit → Evidence | g1/f1、同一 ID 和修订、支持/未知/反驳、来源及缺失原因。跨目标独立记账。重排截断后重新计分 |
+| 各阶段 → Stats | stage、各路次数/耗时/字节、SQL、剩余时限、取消与退出分类。无原文、ID、Token。对外仅原 RagCandidate 与既有枚举 |
+
+主体模板为 BROKER 在售可读、ADMIN 管理、无权主体、SERVICE 写入、Memory 同主及跨主。每组使用隔离的虚构身份，运行时按两套授权协议即时签发。兼容矩阵按 T01 六模式 × 两失败策略 × 两授权配置，附记忆许可、身份异常、索引与依赖故障。不对 common、外部消费者和部署接口增加字段。
+
+## T03 与 T06　listing-53901-v1 准入记录
+
+**结论**　通过本地数据准入。依 D7 单人分两遍执行，第一遍从空目录生成，第二遍从成品投影、双路水位和在售状态独立复算，不调用被测系统。两次生成的文件逐字节相同，Java 核查与另一次独立按 JSON 聚合复核一致。正式评测端由牛逼dot 再核摘要并保管首验与备用组。当前没有远端装载、原版检索或真实环境通过的结论。
+
+| 组 | manifest.json SHA-256 |
+|---|---|
+| dev | `56160bc5ce5edfed6eca5cd975408d8c3288302a089dd03b056287f8dba4d277` |
+| first | `2a3786b24ed314fe073ae867e021caa5d5414e7898bce9973091e4aa4aa572f6` |
+| reserve | `761a655667e61d7266df4de566f1196bb2f916a5bdc7ce46c18b0ac10f1c2939` |
+
+每组各 20 个互异的虚构小区、120 个逻辑房源和 120 道题。每组 80 套可见，20 套非在售，另有撤回、删除、旧修订、单路滞后各 5 套。旧修订两路均为 1，单路滞后为 2/1，目标为 2。禁用真实数据、共享账本或真实凭据。每组 80 道可答，含糊及不可答 20 道，权限及版本 20 道。权限组预期为成功排除，拒绝型用例在兼容夹具中单验。开发组另有模式 32、授权 8、索引 6、故障 7 项，以及三份各 1,000 步的回放序列。场景是输入和预期，尚未执行故障和负载。
+
+- 字段按 ListingDTO.totalPrice 与 ListingRagOutbox 原值使用万元。总价差 1 元对应 0.0001 万元，三组各 5 条此类边界反例。面积使用平方米。对照正文、过滤标量及类型，查询金额不可二次换算。
+- 检查分组配额、唯一身份、事件递增、文档哈希、状态、双路版本、主体、可答性、禁止项与标签绑定。移除虚构地名、数值、标点及空白，跨组归一化编辑距离 ≤20% 的问题判为近重复。未发现交叉或凭据字段。未标注的合法候选相关等级为 0。禁止项还应涵盖全局不可见版本及不满足该请求硬过滤的文档。
+- D6 手算对照：同套房 A 支持交通和装修，B 仅支持学区，旧版 C 三项齐全也须排除。最佳为 max(2,1)/3=2/3，完整命中为 0。若合格 D 排第 6，召回池完整命中为 1，返回前五仍为 0。独立三目标有一项只在其他对象出现时同样为 2/3。不可答题不进入可答分母，失败的可答题仍占一题。
+- 目录只在受控机器生成。每组 listings.json 保存事件链及水位，queries.json 保存请求、证据、等级和禁止项。开发目录另含 compatibility.json 及 load-1～3.json。兼容场景以 key 标识，注入在指定序号对应的单请求生效，正常与故障样本分开报告。重复请求的回放 ID 与运行请求 ID 分开，使用测试身份即时签发，不复用凭据。
+
+### RAG-T06-001　牛逼dot 独立复核入口
+
+本单绑定包含本记录的专项提交 SHA。只需专用目录和 JDK 17，不占用共享服务。按部署任务书先保护其他工作。Linux Bash 示例在项目根目录执行。使用专用 Maven 缓存，先准备依赖。仓库 Spring Boot 3.5.0 对应 Jackson 2.19.0，序列化依赖与摘要一并核对。
+
+```bash
+set -euo pipefail
+umask 077
+repo="$HOME/.cache/bk-rag-test/m2"
+mvn -gs .mvn-settings.xml -s .mvn-settings.xml "-Dmaven.repo.local=$repo" -pl rag-service -am -DskipTests test-compile
+cp_eval="rag-service/target/test-classes:common/target/classes"
+for artifact in jackson-annotations jackson-core jackson-databind
+do
+  lib="$repo/com/fasterxml/jackson/core/$artifact/2.19.0/$artifact-2.19.0.jar"
+  test -r "$lib"
+  cp_eval="$cp_eval:$lib"
+done
+root="$(mktemp -d rag-service/target/d7.XXXXXXXX)"
+java -cp "$cp_eval" com.bkanent.rag.evaluation.RagDataset "$root/data" all
+java -cp "$cp_eval" com.bkanent.rag.evaluation.RagDatasetAudit "$root/data"
+```
+
+仅评测端使用 all。开发端生成时末参用 dev，仅取开发组，不运行三组审计入口。全量复核后仅回传单号、当前 SHA、三组摘要、配额检查及退出码，独立保存两组封存数据，不上传原文件。出现漂移停止执行并返回 T03，不手改摘要。待 RAG-ENV-001 就绪、T06 摘要核对一致及隔离装载水位确认后，另单启动 T05 真实基线。
