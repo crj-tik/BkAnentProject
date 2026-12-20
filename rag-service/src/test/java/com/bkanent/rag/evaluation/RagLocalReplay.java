@@ -122,21 +122,26 @@ final class RagLocalReplay {
     }
 
     Sample run(Query query) {
-        return execute(query.request(), query);
+        return execute(query.request(), query, service -> service.search(query.request(), ACTIVE));
     }
 
     Sample mode(RagSearchRequest request) {
-        return execute(request, null);
+        return execute(request, null, service -> service.search(request, ACTIVE));
     }
 
-    private Sample execute(RagSearchRequest request, Query annotated) {
+    Sample authorized(RagSearchRequest request, RagReplayAuthorization auth, RagReplayAuthorization.Scenario scenario) {
+        return execute(request, null, service -> auth.search(fixture, service, request, scenario));
+    }
+
+    private Sample execute(RagSearchRequest request, Query annotated,
+                           Function<RagRetrievalService, RagSearchResponse> search) {
         if (started) throw new IllegalStateException("禁止跨请求复用采集器");
         started = true;
         long before = fixture.ledgerReads();
         RagRetrievalService service = service();
         try {
             long start = System.nanoTime();
-            RagSearchResponse response = service.search(request, ACTIVE);
+            RagSearchResponse response = search.apply(service);
             long elapsed = System.nanoTime() - start;
             for (RagCandidate candidate : response.candidates()) {
                 if (candidate.metadata().containsKey("contentHash")) throw new IllegalStateException("内部哈希外泄");

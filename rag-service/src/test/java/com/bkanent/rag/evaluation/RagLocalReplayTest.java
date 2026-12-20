@@ -21,6 +21,7 @@ class RagLocalReplayTest {
     private RagReplayFixture fixture;
     private List<Query> queries;
     private RagOfflineScore scorer;
+    private Set<String> cases;
     private String manifest;
 
     @BeforeAll
@@ -31,6 +32,11 @@ class RagLocalReplayTest {
         manifest = RagDataset.digest(root.resolve("dev/manifest.json"));
         queries = List.of(RagDataset.JSON.readValue(root.resolve("dev/queries.json").toFile(), Query[].class));
         fixture = new RagReplayFixture(root);
+        cases = new HashSet<>();
+        for (var scenario : RagDataset.JSON.readValue(root.resolve("dev/compatibility.json").toFile(),
+                RagDataset.Scenario[].class)) {
+            assertTrue(cases.add(scenario.category() + "/" + scenario.key()));
+        }
     }
 
     @AfterAll
@@ -143,6 +149,15 @@ class RagLocalReplayTest {
         for (var failure : RagFailurePolicy.values()) {
             var req = request(mode, failure);
             Trace trace = new RagLocalReplay(fixture, Fault.NONE).mode(req).trace();
+            for (boolean versioned : List.of(false, true)) {
+                String key = "mode/" + mode + "-" + failure + "-" + versioned;
+                assertTrue(cases.contains(key), key);
+                var auth = new RagReplayAuthorization(versioned);
+                var rpc = new RagLocalReplay(fixture, Fault.NONE)
+                        .authorized(req, auth, RagReplayAuthorization.Scenario.VALID);
+                assertEquals(trace, rpc.trace(), key);
+                assertEquals(versioned ? 0 : 2, auth.resolutions(), key);
+            }
             assertEquals(mode, trace.requested());
             assertEquals(mode, trace.effective());
             assertEquals(req.recall().keywordCandidates() == null ? 0 : 1, trace.keywordCalls());
@@ -152,6 +167,26 @@ class RagLocalReplayTest {
                     : req.recall().hybrid() ? RagScoreKind.RANK_FUSION : RagScoreKind.RANK_SINGLE;
             assertFalse(trace.ranking().isEmpty());
             assertTrue(trace.ranking().stream().allMatch(rank -> expected == rank.scoreKind()));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RagReplayAuthorization.Scenario.class, names = {"TAMPER", "EXPIRED", "WITHDRAW"})
+    void rejectInvalidAccessEvenWhenDegradationAllowed(RagReplayAuthorization.Scenario scenario) {
+        assertTrue(cases.contains("auth/" + scenario.name().toLowerCase(Locale.ROOT)));
+        var req = request(RagSearchMode.HYBRID_RERANK, RagFailurePolicy.ALLOW_DEGRADED);
+        boolean withdraw = scenario == RagReplayAuthorization.Scenario.WITHDRAW;
+        // 只有旧版需要二次访问身份服务，随请求的版本证明在本地复验。
+        for (boolean versioned : withdraw ? List.of(false) : List.of(false, true)) {
+            long before = fixture.ledgerReads();
+            var auth = new RagReplayAuthorization(versioned);
+            var replay = new RagLocalReplay(fixture, Fault.NONE);
+            RagException failure = assertThrows(RagException.class, () -> replay.authorized(req, auth, scenario));
+            assertEquals(scenario == RagReplayAuthorization.Scenario.EXPIRED
+                    ? RagErrorCode.AUTHENTICATION_EXPIRED : RagErrorCode.AUTHENTICATION_FAILED, failure.code());
+            assertEquals(withdraw ? 2 : 0, auth.resolutions());
+            if (withdraw) assertTrue(fixture.ledgerReads() > before);
+            else assertEquals(before, fixture.ledgerReads());
         }
     }
 
