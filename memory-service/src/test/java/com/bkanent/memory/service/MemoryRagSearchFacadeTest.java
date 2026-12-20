@@ -37,6 +37,7 @@ class MemoryRagSearchFacadeTest {
     private static final Instant AS_OF = Instant.parse("2030-01-31T12:00:00Z");
     private static LocalDateTime observed(Instant instant) { return LocalDateTime.ofInstant(instant, ZoneOffset.UTC); }
     // LR-43 verified identity fixture, not automatic runtime registration or deployment evidence.
+    private static final String SILICONFLOW_SCORING_VERSION = "siliconflow-bge-reranker-v2-m3-relevance-v1";
     private static final String GOVERNED_SCORING_VERSION = "12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b";
     private static final String SCORING_ENV = "MEMORY_RAG_SEMANTIC_SCORING_VERSIONS";
     private static final String SCORING_PROPERTY = "memory.rag.semantic-scoring-versions";
@@ -198,7 +199,7 @@ class MemoryRagSearchFacadeTest {
     }
 
     @Test
-    void composeAndEnvExampleKeepMemoryRegistrationEmptyDespiteGovernedProfiles() throws Exception {
+    void composeAndEnvExampleKeepMemoryRegistrationEmptyForSiliconFlowProfiles() throws Exception {
         Map<?, ?> compose = new Yaml().load(java.nio.file.Files.readString(repositoryFile("docker-compose.yml")));
         var services = (Map<?, ?>) compose.get("services");
         var memory = (Map<?, ?>) services.get("memory-service");
@@ -213,24 +214,27 @@ class MemoryRagSearchFacadeTest {
                 .filter(line -> line.startsWith("MEMORY_RAG_DOMAIN_PROJECTION_ENABLED=")).toList());
         assertEquals(List.of("MEMORY_RAG_DOMAIN_SEARCH_ENABLED=false"), example.lines()
                 .filter(line -> line.startsWith("MEMORY_RAG_DOMAIN_SEARCH_ENABLED=")).toList());
-        assertTrue(example.contains("# " + GOVERNED_SCORING_VERSION));
+        assertTrue(example.lines().anyMatch(line -> line.startsWith("# ") && line.endsWith(SILICONFLOW_SCORING_VERSION)));
+        assertFalse(environment.containsKey("SILICONFLOW_API_KEY"));
         Map<?, ?> rag = new Yaml().load(java.nio.file.Files.readString(repositoryFile("nacos/rag-service.yaml")));
         var spaces = (Map<?, ?>) ((Map<?, ?>) rag.get("rag")).get("spaces");
         for (String space : List.of("[listing.knowledge]", "[memory.preference]", "[memory.constraint]")) {
             var profile = (Map<?, ?>) ((Map<?, ?>) spaces.get(space)).get("rerank-profile");
-            assertEquals("governed", profile.get("provider"));
-            assertEquals("LOGIT", profile.get("scale"));
-            assertEquals(GOVERNED_SCORING_VERSION, profile.get("scoring-version"));
+            assertEquals("siliconflow", profile.get("provider"));
+            assertEquals("BAAI/bge-reranker-v2-m3", profile.get("model-version"));
+            assertEquals("BOUNDED_0_1", profile.get("scale"));
+            assertEquals(SILICONFLOW_SCORING_VERSION, profile.get("scoring-version"));
         }
     }
 
-    @Test
-    void configuredExactGovernedVersionAcceptsNormalizedScoreButEmptyWildcardOrDriftRejects() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {GOVERNED_SCORING_VERSION, SILICONFLOW_SCORING_VERSION})
+    void configuredExactVersionAcceptsNormalizedScoreButEmptyWildcardOrDriftRejects(String version) throws Exception {
         var f = new MemoryRagTestSupport();
         var preference = MemoryRagTestSupport.preference("governed", ".9", observed(AS_OF));
         f.upsert(preference);
         var original = f.candidate(preference, .8, RagScoreKind.SEMANTIC_NORMALIZED);
-        var candidate = scoring(original, RagScoreKind.SEMANTIC_NORMALIZED, GOVERNED_SCORING_VERSION, .8);
+        var candidate = scoring(original, RagScoreKind.SEMANTIC_NORMALIZED, version, .8);
         for (String template : List.of("memory-service/src/main/resources/application.yml", "nacos/memory-service.yaml")) {
             var search = facade(f, (r, a, c, s) -> MemoryRagTestSupport.response(r, List.of(candidate)));
             for (String registration : java.util.Arrays.asList(null, "", "*")) {
@@ -238,12 +242,13 @@ class MemoryRagSearchFacadeTest {
                 assertEquals(RagErrorCode.SCORING_PROFILE_MISMATCH, assertThrows(RagException.class, () ->
                         search.search(request(1, null, null, List.of()), MemoryRagTestSupport.principal("ADMIN"), f.credentials)).code());
             }
-            f.properties.setSemanticScoringVersions(configuredScoring(template, GOVERNED_SCORING_VERSION).getSemanticScoringVersions());
+            f.properties.setSemanticScoringVersions(configuredScoring(template, version).getSemanticScoringVersions());
             var result = search.search(request(1, .8, null, List.of()), MemoryRagTestSupport.principal("ADMIN"), f.credentials);
             assertEquals(1, result.matches().size());
-            assertEquals(GOVERNED_SCORING_VERSION, result.matches().get(0).candidate().scoringVersion());
+            assertEquals(version, result.matches().get(0).candidate().scoringVersion());
             assertEquals(.72, result.matches().get(0).domainScore(), 1e-12); // Uses normalized relevance, not raw LOGIT.
-            for (String drift : java.util.Arrays.asList(null, "semantic-test-v1", GOVERNED_SCORING_VERSION + "-drift")) {
+            String other = version.equals(SILICONFLOW_SCORING_VERSION) ? GOVERNED_SCORING_VERSION : SILICONFLOW_SCORING_VERSION;
+            for (String drift : java.util.Arrays.asList(null, "semantic-test-v1", version + "-drift", other)) {
                 var invalid = scoring(original, RagScoreKind.SEMANTIC_NORMALIZED, drift, .8);
                 assertEquals(RagErrorCode.SCORING_PROFILE_MISMATCH, assertThrows(RagException.class, () ->
                         facade(f, (r, a, c, s) -> MemoryRagTestSupport.response(r, List.of(invalid)))
