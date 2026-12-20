@@ -26,6 +26,12 @@ public class CustomerTemporaryActualViewingService {
     private final ListingDirectActualViewingClient listing;
     private final TransactionTemplate transaction;
     private final ViewingRegistrationMonthPolicy months;
+    private ViewingHistoryReviewService isolatedHistory;
+    private ViewingAnomalyService isolatedAnomalies;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void useIsolatedAnomalies(ViewingAnomalyService enabled){ isolatedAnomalies=enabled; }
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void useIsolatedViewingHistory(ViewingHistoryReviewService enabled){ isolatedHistory=enabled; }
 
     public CustomerTemporaryActualViewingService(JdbcTemplate jdbc, ListingDirectActualViewingClient listing,
                                                  PlatformTransactionManager manager, ViewingRegistrationMonthPolicy months) {
@@ -117,6 +123,8 @@ public class CustomerTemporaryActualViewingService {
         if (!trip.equals(accepted.tripId())) return replay(accepted, buyer, owner, hash);
         for (int i = 0; i < command.items().size(); i++) {
             var item = command.items().get(i);
+            if(isolatedHistory!=null) isolatedHistory.requireNoShiftedOrdinaryRepeat(ViewingHistoryReviewService.BuyerKind.TEMPORARY,
+                    owner.actor(),buyer,item.listingId(),item.occurredAt().toEpochMilli());
             jdbc.update("""
                     INSERT INTO customer_temporary_actual_viewing_item(trip_id,ordinal_no,listing_id,verified_listing_version,
                         occurred_ms,time_basis,intention,liked,concerns,next_step,business_count_eligible,anomaly_reason)
@@ -124,6 +132,9 @@ public class CustomerTemporaryActualViewingService {
                     """, trip, i + 1, item.listingId(), item.expectedListingVersion(), item.occurredAt().toEpochMilli(),
                     evidence.get(i).name(), item.intention(), item.liked(), item.concerns(), item.nextStep(),
                     evidence.get(i) != Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY, item.anomalyReason());
+            if(isolatedAnomalies!=null && evidence.get(i)==Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY)
+                isolatedAnomalies.freezeTemporary(trip,buyer,owner.actor(),owner.broker(),item.listingId(),
+                        item.expectedListingVersion(),item.occurredAt().toEpochMilli(),recorded,hash);
         }
         owner(CustomerActualViewingService.WRITE);
         return load(accepted);

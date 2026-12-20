@@ -23,6 +23,10 @@ public class CustomerActualViewingFeedbackService {
     public static final String CONFIRM_TEMPORARY = "customer.viewing.feedback.confirm.temporary.own";
     private static final ZoneId BUSINESS_ZONE = ZoneId.of("Asia/Shanghai");
     private final JdbcTemplate jdbc;
+    private ViewingHistoryReviewService isolatedHistory;
+
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void useIsolatedHistory(ViewingHistoryReviewService enabled) { isolatedHistory=enabled; }
 
     public CustomerActualViewingFeedbackService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
@@ -132,6 +136,7 @@ public class CustomerActualViewingFeedbackService {
         // Each entry point has already locked its own buyer and original item.
         var previous = byRequest(source, caller.actor(), command.requestId(), false);
         if (previous != null) return receipt(source, original, previous, command, values);
+        if (isolatedHistory!=null) isolatedHistory.requireNewOrdinaryFeedback(source.name(),original.tripId(),original.occurredAt());
 
         var latest = latest(source, original.tripId(), original.listingId());
         long currentVersion = latest == null ? 0 : latest.version();

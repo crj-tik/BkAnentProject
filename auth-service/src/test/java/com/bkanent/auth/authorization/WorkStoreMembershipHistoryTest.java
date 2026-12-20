@@ -176,6 +176,126 @@ class WorkStoreMembershipHistoryTest {
         assertThrows(AuthzException.class, () -> historical(at("2026-12-15T14:00:00+08:00"), 100));
     }
 
+    @Test void viewingHistoryReviewSeparatesCurrentAppointedStoreFromOldNaturalDayAndRejectsMovedOrUnscopedManager() throws Exception {
+        var actual=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var date=java.time.YearMonth.from(actual.atZone(ZoneId.of("Asia/Shanghai"))).minusMonths(1).atDay(13);
+        var day=ListingRegistrationDayStoreReceipt.dayStart(date);
+        clock.set(day.plusSeconds(3600));
+        org.addPrimaryMember(admin,101,1);
+        for(String permission:List.of(ViewingHistoryReviewProof.SUBMIT,ViewingHistoryReviewProof.REVIEW,"auth.business-identity.manage")) {
+            jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'fixture','fixture',1,8)",permission);
+        }
+        jdbc.update("INSERT INTO auth_role_permission VALUES(20,?),(10,?),(20,'auth.business-identity.manage')",ViewingHistoryReviewProof.SUBMIT,ViewingHistoryReviewProof.REVIEW);
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(1,20,1),(2,10,1),(3,20,1)");
+        var props=new AuthTokenProperties();props.setSecret("isolated-organization-provenance-test-secret");
+        var tokens=new AuthTokenService(props,new InMemoryTokenRevocationStore());tokens.initialize();
+        var identities=new RoleAuthorizationManagementService(tokens,repository,clock);
+        identities.setBrokerIdentity(admin,1,901L);
+        clock.set(day.plusSeconds(12*3600));org.movePrimaryMember(admin,101,1,102);
+        clock.set(actual.minusSeconds(7));org.addPrimaryMember(admin,102,2);org.addPrimaryMember(admin,102,3);
+        clock.set(actual);
+        var kpg=java.security.KeyPairGenerator.getInstance("Ed25519");var auth=kpg.generateKeyPair();var customer=kpg.generateKeyPair();
+        var rpc=new ViewingHistoryIsolatedAuthConfiguration.Provider(repository,clock,2,102L,java.util.Map.of("history-customer",customer.getPublic()),
+                "history-authority",auth.getPublic(),auth.getPrivate());
+        var occurred=day.plusSeconds(16*3600).toEpochMilli();
+        var recordId=java.util.UUID.randomUUID();
+        var target=new ViewingHistoryReviewProof.Target(ViewingHistoryReviewProof.Phase.REVIEW,1,901,recordId,2,List.of(occurred),"a".repeat(64));
+        var local=historyRequest(target,2,auth);var proof=historyCaller(local,customer);
+        var signed=rpc.verify(local,proof);
+        signed.require(local,proof,java.util.Map.of("history-authority",auth.getPublic()),actual);
+        assertEquals(102,signed.currentBrokerStoreOrg());
+        assertEquals(101,signed.days().get(0).attributed().organization());
+        assertEquals(102,signed.days().get(0).workingAtEvent().organization());
+        assertEquals(AuthzErrorCode.REPLAY_DETECTED,assertThrows(AuthzException.class,()->rpc.verify(local,proof)).code());
+        var another=new ViewingHistoryReviewProof.Target(ViewingHistoryReviewProof.Phase.REVIEW,1,901,recordId,3,List.of(occurred),"b".repeat(64));
+        var wrong=historyRequest(another,2,auth);
+        assertThrows(AuthzException.class,()->signed.require(wrong,historyCaller(wrong,customer),java.util.Map.of("history-authority",auth.getPublic()),actual));
+        // 同店管理员没有本案独立任命；也不能使用复核职权冒充原经纪。
+        var adminInput=historyRequest(target,3,auth);
+        assertThrows(AuthzException.class,()->rpc.verify(adminInput,historyCaller(adminInput,customer)));
+        var own=new ViewingHistoryReviewProof.Target(ViewingHistoryReviewProof.Phase.SUBMIT,1,901,null,1,List.of(occurred),"d".repeat(64));
+        var byBroker=historyRequest(own,1,auth);
+        assertEquals(101,rpc.verify(byBroker,historyCaller(byBroker,customer)).days().get(0).attributed().organization());
+        jdbc.update("UPDATE auth_user_role SET active=0 WHERE user_id=2 AND role_id=10");
+        var revoked=historyRequest(target,2,auth);
+        assertThrows(AuthzException.class,()->rpc.verify(revoked,historyCaller(revoked,customer)));
+        jdbc.update("UPDATE auth_user_role SET active=1 WHERE user_id=2 AND role_id=10");
+        clock.set(actual.plusSeconds(1));org.movePrimaryMember(admin,102,2,103);
+        var moved=historyRequest(target,2,auth);
+        assertThrows(AuthzException.class,()->rpc.verify(moved,historyCaller(moved,customer)));
+        jdbc.update("DELETE FROM auth_authorization_audit WHERE action='BROKER_IDENTITY_ASSIGNED' AND target_id=901");
+        var unknown=historyRequest(own,1,auth);
+        assertThrows(AuthzException.class,()->rpc.verify(unknown,historyCaller(unknown,customer)));
+    }
+
+    @Test void exactAnomalyReadUsesNamedManagerAndOccurrenceDayNotBrokersCurrentStore() throws Exception {
+        var now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var day=ListingRegistrationDayStoreReceipt.dayStart(now.atZone(java.time.ZoneId.of("Asia/Shanghai")).toLocalDate().minusDays(1));
+        clock.set(day.plusSeconds(3600));
+        org.addPrimaryMember(admin,101,1);
+        for(String permission:List.of(ViewingHistoryReviewProof.ANOMALY_READ,"auth.business-identity.manage"))
+            jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'fixture','fixture',1,8)",permission);
+        jdbc.update("INSERT INTO auth_role_permission VALUES(10,?),(20,'auth.business-identity.manage')",ViewingHistoryReviewProof.ANOMALY_READ);
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(2,10,1),(3,20,1)");
+        var props=new AuthTokenProperties();props.setSecret("isolated-organization-provenance-test-secret");
+        var tokens=new AuthTokenService(props,new InMemoryTokenRevocationStore());tokens.initialize();
+        new RoleAuthorizationManagementService(tokens,repository,clock).setBrokerIdentity(admin,1,901L);
+        clock.set(day.plusSeconds(12*3600));org.movePrimaryMember(admin,101,1,102);
+        clock.set(day.plusSeconds(17*3600));org.addPrimaryMember(admin,101,2);org.addPrimaryMember(admin,102,3);
+        assertEquals(101,repository.withWriterLock(()->new WorkStoreDayAttribution(repository).readRecordedViewing(1,100,day.plusSeconds(16*3600),clock.instant())).attributed().organization());
+        clock.set(now);
+        var gen=java.security.KeyPairGenerator.getInstance("Ed25519");var key=gen.generateKeyPair();var service=gen.generateKeyPair();
+        var callerKeys=java.util.Map.of("history-customer",service.getPublic());
+        var provider=new ViewingHistoryIsolatedAuthConfiguration.Provider(repository,clock,2,102,callerKeys,"history-authority",key.getPublic(),key.getPrivate(),2,101);
+        var disabled=new ViewingHistoryIsolatedAuthConfiguration.Provider(repository,clock,2,102,callerKeys,"history-authority",key.getPublic(),key.getPrivate());
+        long occurrence=day.plusSeconds(16*3600).toEpochMilli();
+        var id=java.util.UUID.randomUUID();
+        var target=new ViewingHistoryReviewProof.Target(ViewingHistoryReviewProof.Phase.READ_ANOMALY,1,901,id,1,List.of(occurrence),"a".repeat(64),"FORMAL",78L);
+        var input=historyRequest(target,2,key);var proof=historyCaller(input,service);
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,()->disabled.verify(input,proof)).code());
+        var receipt=provider.verify(input,proof);
+        receipt.require(input,proof,java.util.Map.of("history-authority",key.getPublic()),clock.instant());
+        assertEquals(101,receipt.days().get(0).attributed().organization());
+        assertEquals(102,receipt.days().get(0).workingAtEvent().organization());
+        assertEquals(AuthzErrorCode.REPLAY_DETECTED,assertThrows(AuthzException.class,()->provider.verify(input,proof)).code());
+        var different=new ViewingHistoryReviewProof.Target(ViewingHistoryReviewProof.Phase.READ_ANOMALY,1,901,id,1,List.of(occurrence),"a".repeat(64),"TEMPORARY",78L);
+        var wrong=historyRequest(different,2,key);
+        assertThrows(AuthzException.class,()->receipt.require(wrong,historyCaller(wrong,service),java.util.Map.of("history-authority",key.getPublic()),clock.instant()));
+        var wrongUser=historyRequest(target,3,key);
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,()->provider.verify(wrongUser,historyCaller(wrongUser,service))).code());
+        jdbc.update("UPDATE auth_user_role SET active=0 WHERE user_id=2 AND role_id=10");
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,()->provider.verify(input,historyCaller(input,service))).code());
+        jdbc.update("UPDATE auth_user_role SET active=1 WHERE user_id=2 AND role_id=10");
+        clock.set(now.plusSeconds(1));org.movePrimaryMember(admin,101,2,102);
+        var moved=historyRequest(target,2,key);
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,()->provider.verify(moved,historyCaller(moved,service))).code());
+        System.out.println("EXACT_VIEWING_ANOMALY_AUTH_SAME_DAY_MOVE_NAMED_MANAGER_REVOKED_OK");
+    }
+
+    private ViewingHistoryReviewProof.Request historyRequest(ViewingHistoryReviewProof.Target t,long actor,java.security.KeyPair key) {
+        var facts=repository.snapshot(actor,clock.instant()).orElseThrow();
+        long now=clock.instant().getEpochSecond();String body="a".repeat(64),id=java.util.UUID.randomUUID().toString(),u=Long.toString(actor);
+        var bind=new RequestBinding("gateway","customer-service",t.anomaly()?"GET":"POST",t.path(),t.path(),List.of(),id,null,null,
+                t.anomaly()?AuthzCanonicalHash.bodyHash(new byte[0]):body,body,nonce(),now,now+30);
+        String credential=AuthzCanonicalHash.credentialDigest("history-isolated-fixture");
+        var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(u,facts.permissionRevision(),facts.catalogVersion(),facts.businessAdmin(),
+                facts.permissions(),null,facts.businessIdentities(),AuthzContract.ALGORITHM,"history-authority",null),key.getPrivate());
+        var digest=AuthzCanonicalHash.snapshotHash(snapshot);
+        var context=AuthzSignature.sign(new AuthorizationContext(u,facts.permissionRevision(),facts.credentialEpoch(),digest,
+                AuthzOperationPolicy.contextOperations(facts.permissions()),"customer-service",bind.requestId(),null,null,body,
+                AuthzCanonicalHash.resolveRequestHashFromDigest(credential,bind),bind.nonce(),now,now+30,now+40,
+                facts.businessIdentities(),AuthzContract.ALGORITHM,"history-authority",null),key.getPrivate());
+        var live=AuthzSignature.sign(new AuthzFreshness(u,facts.permissionRevision(),facts.credentialEpoch(),AuthorizationStatus.ACTIVE,
+                digest,now,now+25,bind.nonce(),AuthzContract.ALGORITHM,"history-authority",null),key.getPrivate());
+        return new ViewingHistoryReviewProof.Request(t,new AuthzResponse(snapshot,context,live),bind,credential);
+    }
+
+    private CallerProof historyCaller(ViewingHistoryReviewProof.Request request,java.security.KeyPair key) {
+        long now=clock.instant().getEpochSecond();return AuthzSignature.sign(new CallerProof("customer-service","auth-service",
+              request.target().rpcOperation(),java.util.UUID.randomUUID().toString(), request.hash(),nonce(),
+              now,now+5,AuthzContract.ALGORITHM,"history-customer",null),key.getPrivate());
+    }
+
     private WorkStoreDayAttribution.HistoricalDay historical(Instant occurred, long company) {
         return repository.withWriterLock(() -> new WorkStoreDayAttribution(repository).readHistorical(1, company, occurred, clock.instant()));
     }

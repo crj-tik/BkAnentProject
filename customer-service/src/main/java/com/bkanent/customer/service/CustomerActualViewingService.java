@@ -32,6 +32,9 @@ public class CustomerActualViewingService {
     private final ListingActualViewingClient listings;
     private final TransactionTemplate transaction;
     private final ViewingRegistrationMonthPolicy months;
+    private ViewingHistoryReviewService isolatedHistory;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void useIsolatedViewingHistory(ViewingHistoryReviewService enabled){ isolatedHistory=enabled; }
 
     public CustomerActualViewingService(JdbcTemplate jdbc, ListingActualViewingClient listings,
                                         PlatformTransactionManager manager, ViewingRegistrationMonthPolicy months) {
@@ -136,6 +139,8 @@ public class CustomerActualViewingService {
         for (int i = 0; i < current.size(); i++) {
             var item = request.items().get(i);
             var source = current.get(i);
+            if(isolatedHistory!=null) isolatedHistory.requireNoShiftedOrdinaryRepeat(ViewingHistoryReviewService.BuyerKind.FORMAL,
+                    actor,buyerId,source.listingId(),item.occurredAt().toEpochMilli());
             jdbc.update("""
                     INSERT INTO customer_actual_viewing_item(trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,
                       occurred_ms,intention,liked,concerns,next_step,time_basis,anomaly_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)

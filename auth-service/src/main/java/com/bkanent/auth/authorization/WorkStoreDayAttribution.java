@@ -57,10 +57,20 @@ final class WorkStoreDayAttribution {
         var day = ListingRegistrationDayStoreReceipt.businessDate(occurred);
         var currentDay = ListingRegistrationDayStoreReceipt.businessDate(observed);
         if (!java.time.YearMonth.from(day).isBefore(java.time.YearMonth.from(currentDay))) throw unavailable();
-        var start = ListingRegistrationDayStoreReceipt.dayStart(day);
-        var end = ListingRegistrationDayStoreReceipt.dayStart(day.plusDays(1));
+        return readRecordedViewing(actor,company,occurred,observed);
+    }
+
+    // 普通异常可在当天读取，只使用 Auth 已观察且可核实的门店事件，不推断未来。
+    HistoricalDay readRecordedViewing(long actor,long company,Instant occurred,Instant observed) {
+        requireDirectoryTransaction();
+        if(occurred.isAfter(observed)) throw unavailable();
+        var day=ListingRegistrationDayStoreReceipt.businessDate(occurred);
+        var start=ListingRegistrationDayStoreReceipt.dayStart(day);
+        var boundary=ListingRegistrationDayStoreReceipt.dayStart(day.plusDays(1));
+        boolean ongoing=observed.isBefore(boundary);
+        var end=ongoing?observed:boundary;
         Interval prior = null, first = null, atOccurrence = null;
-        for (var member : membersBetween(actor, start, end, false)) {
+        for (var member : membersBetween(actor, start, end, ongoing)) {
             var value = classify(member, actor, company, observed);
             if (value == null) continue;
             // 整日有可信重叠或其它未证记录时拒绝，即使该条晚于实际发生时刻。

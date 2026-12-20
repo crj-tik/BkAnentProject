@@ -61,6 +61,9 @@ appointment_inbox="${BK_LISTING_APPOINTMENT_INBOX_PROBE:-0}"
 viewing_inbox_chain="${BK_VIEWING_INBOX_CHAIN_PROBE:-0}"
 [[ "$viewing_inbox_chain" == 0 || ( "$viewing_inbox_chain" == 1 && "$mode" == --source-only
     && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
+exact_viewing_anomaly="${BK_VIEWING_EXACT_ANOMALY_NATIVE:-0}"
+[[ "$exact_viewing_anomaly" == 0 || ( "$exact_viewing_anomaly" == 1 && "$viewing_inbox_chain" == 1 ) ]] || exit 64
+[[ "${BK_VIEWING_MONTH_FULL_CHAIN:-0}" == 0 || ( "${BK_VIEWING_MONTH_FULL_CHAIN:-0}" == 1 && "$exact_viewing_anomaly" == 1 && "${BK_VIEWING_EXACT_ANOMALY_ONLY:-0}" == 1 ) ]] || exit 64
 independent_text_probe="${BK_INDEPENDENT_TEXT_DRAFT_PROBE:-0}"
 handoff_participant_probe="${BK_HANDOFF_PARTICIPANT_GATEWAY_PROBE:-0}"
 handoff_admin_probe="${BK_HANDOFF_ADMIN_GATEWAY_PROBE:-0}"
@@ -298,6 +301,7 @@ openssl rand -hex 25 > "$w/pass"
 openssl rand -hex 32 > "$w/customer-shared"
 openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
+if [[ "$exact_viewing_anomaly" == 1 ]]; then key_types+=(viewing-history-customer); fi
 if [[ "$handoff_participant_probe" == 1 ]]; then key_types+=(handoff-participant); fi
 if [[ "$handoff_admin_probe" == 1 ]]; then key_types+=(handoff-admin); fi
 if [[ "$registration_day_probe" == 1 ]]; then key_types+=(listing-day-store); fi
@@ -702,7 +706,30 @@ if [[ "$store_save_witness_probe" == 1 ]]; then
     store-save-agent-key-id: agent-rehearsal
     store-save-agent-public-key: $(cat "$w/agent.pub")"
 fi
+viewing_history_auth_yaml=
+viewing_history_trust_yaml=
+if [[ "$exact_viewing_anomaly" == 1 ]]; then
+    auth_profiles=local,viewing-history-rehearsal
+    daily_directory_yaml='    work-store-history-enabled: true'
+    viewing_history_auth_yaml="customer:
+  viewing-history:
+    rehearsal:
+      enabled: true
+      anomaly-read-enabled: true
+      reviewer-user-id: 109
+      reviewer-store-org-id: 881
+      anomaly-manager-user-id: 110
+      anomaly-manager-store-org-id: 881
+      caller-key-id: viewing-history-customer"
+    viewing_history_trust_yaml="      viewing-history-customer:
+        service: customer-service
+        public-key: $(cat "$w/viewing-history-customer.pub")
+        operations: [CHECK_CUSTOMER_VIEWING_HISTORY, CHECK_CUSTOMER_VIEWING_ANOMALY]
+        audiences: [customer-service]
+        permission-codes: [customer.viewing.write.own, customer.viewing.history.review, customer.viewing.anomaly.read.exact]"
+fi
 cat > "$w/auth.yml" <<YML
+$viewing_history_auth_yaml
 $isolated_admin_yaml
 auth:
   authorization:
@@ -729,6 +756,7 @@ $(cat "$w/auth-agent-trust.yaml")
         audiences: [listing-master-service, marketing-content-service, customer-service, auth-service$agent_audience$notification_audience]
 $participant_auth_yaml
 $admin_auth_yaml
+$viewing_history_trust_yaml
 $daily_auth_yaml
 $inquiry_day_auth_yaml
 $formal_appointment_day_auth_yaml
@@ -799,11 +827,22 @@ if [[ "$handoff_admin_probe" == 1 ]]; then
     customer-private-key-file: $w/customer.pem"
     inquiry_day_customer_yaml="${inquiry_day_customer_yaml/enabled: false/enabled: true}"
 fi
+viewing_history_customer_yaml=
+if [[ "$exact_viewing_anomaly" == 1 ]]; then
+    viewing_history_customer_yaml="  viewing-history:
+    rehearsal:
+      enabled: true
+      anomaly-read-enabled: true
+      auth-url: dubbo://[::1]:$authrpc
+      caller-key-id: viewing-history-customer
+      caller-private-key-file: $w/viewing-history-customer.pem"
+fi
 cat > "$w/customer.yml" <<YML
 $isolated_customer_yaml
 customer:
 $inquiry_day_customer_yaml
 $viewing_month_customer_yaml
+$viewing_history_customer_yaml
   listing-inquiry-verify:
     key-id: inquiry-rehearsal
     signing-secret: $(cat "$w/inquiry-shared")
@@ -923,7 +962,7 @@ fi
 if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
     endpoint=com.bkanent.common.rpc.ListingActualViewingRpcService
     unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
-    if [[ "$viewing_month_guard_probe" == 1 || "$own_viewing_month_probe" == 1 ]]; then
+    if [[ "$viewing_month_guard_probe" == 1 || "$own_viewing_month_probe" == 1 || "$exact_viewing_anomaly" == 1 ]]; then
         endpoint=com.bkanent.common.rpc.ListingDirectActualViewingRpcService
         unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
     fi
@@ -942,6 +981,10 @@ if [[ "$handoff_admin_probe" == 1 ]]; then
     endpoint=com.bkanent.common.authz.HandoffIsolatedFirstViewMarketingRpc
     isolated_customer_rpcs=("-D$endpoint=dubbo://[::1]:$marketingrpc/$endpoint?serialization=fastjson2ctor&group=handoff-isolated-admin-v1&version=1.0")
     isolated_customer_args=(--spring.profiles.active=handoff-rehearsal)
+fi
+if [[ "$exact_viewing_anomaly" == 1 ]]; then
+    # 合成管理员的完整签名权限快照大于默认传输值，只在本次隔离实例允许读取后按业务权限拒绝。
+    isolated_customer_args+=(--spring.profiles.active=local,viewing-history-rehearsal --server.max-http-request-header-size=32KB)
 fi
 boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}" "${isolated_customer_rpcs[@]}" \
   "${inquiry_owner_verification_args[@]}" "${isolated_customer_args[@]}"
@@ -1076,7 +1119,20 @@ if [[ "$registration_day_probe" == 1 && "$handoff_admin_probe" == 0 ]]; then
 fi
 if [[ "$appointment_inbox" == 1 && "$derivative_inbox" == 0 ]]; then
     boot_packaged_gateway
-    verify_appointment_inbox
+    if [[ "$exact_viewing_anomaly" == 1 ]]; then
+        source "$p/packaged-viewing-anomaly-native.sh"
+        prepare_exact_viewing_anomaly
+    fi
+    if [[ "${BK_VIEWING_EXACT_ANOMALY_ONLY:-0}" == 1 ]]; then
+        [[ "$exact_viewing_anomaly" == 1 ]] || exit 64
+    else
+        verify_appointment_inbox
+    fi
+    if [[ "${BK_VIEWING_MONTH_FULL_CHAIN:-0}" == 1 ]]; then
+        [[ "$exact_viewing_anomaly" == 1 && "${BK_VIEWING_EXACT_ANOMALY_ONLY:-0}" == 1 ]] || exit 64
+        source "$p/packaged-viewing-month-live.sh"
+        verify_month_live
+    elif [[ "$exact_viewing_anomaly" == 1 ]]; then verify_exact_viewing_anomaly; fi
     exit 0
 fi
 if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then

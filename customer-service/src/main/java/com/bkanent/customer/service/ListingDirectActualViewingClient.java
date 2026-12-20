@@ -31,6 +31,11 @@ public class ListingDirectActualViewingClient {
     }
 
     public ListingActualViewingRpcService.Disposition requireEligible(long listingId, long version, long occurredMs) {
+        return evidence(listingId, version, occurredMs).disposition();
+    }
+
+    /** 既有验签和关联检查不变；隔离历史实看使用完整的原始 Listing 回执。 */
+    ListingActualViewingRpcService.Result evidence(long listingId, long version, long occurredMs) {
         AuthzRequestScope.requireOperation(ListingActualViewingCheckRequest.CUSTOMER_OPERATION);
         AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all") ? "listing.read.all" : "listing.read");
         var authorization = AuthzRequestScope.requireCurrent();
@@ -69,7 +74,7 @@ public class ListingDirectActualViewingClient {
                 || !request.requestId().equals(result.requestId()) || result.listingId() != listingId
                 || result.occurredMs() != occurredMs || result.listingVersion() != version || result.disposition() == null
                 || Instant.now().getEpochSecond() >= expires) throw unavailable();
-        return result.disposition();
+        return result;
     }
 
     private static AuthzException unavailable() { return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
