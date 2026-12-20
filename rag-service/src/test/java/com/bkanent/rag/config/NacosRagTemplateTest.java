@@ -15,10 +15,7 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-/**
- * Guards the checked-in Nacos deployment template: the governed rerank profile anchor must stay
- * syntactically valid and reach all three spaces, and the reranker host needs its own CIDR entry.
- */
+/** 核对应用与 Nacos 模板的模型、密钥归属和网络配置。 */
 class NacosRagTemplateTest {
     private static final Path TEMPLATE = Path.of("..", "nacos", "rag-service.yaml");
     private static final Path APPLICATION = Path.of("src", "main", "resources", "application.yml");
@@ -33,15 +30,15 @@ class NacosRagTemplateTest {
         return (Map<String, Object>) root.get(key);
     }
 
-    @Test void governedRerankProfileReachesAllRegisteredSpaces() throws java.io.IOException {
+    @Test void siliconFlowRerankProfileReachesAllRegisteredSpaces() throws java.io.IOException {
         Map<String, Object> spaces = section(section(template(), "rag"), "spaces");
-        for (String spaceId : List.of("[listing.knowledge]", "[memory.preference]", "[memory.constraint]")) {
+        assertThat(spaces).hasSize(33);
+        for (String spaceId : spaces.keySet()) {
             Map<String, Object> profile = section(section(spaces, spaceId), "rerank-profile");
-            assertThat(profile).isNotNull();
-            assertThat(profile.get("provider")).isEqualTo("governed");
-            assertThat(profile.get("model-version")).isEqualTo("bge-reranker-v2-m3-v1");
-            assertThat((String) profile.get("scoring-version")).matches("[0-9a-f]{64}");
-            assertThat(profile.get("scale")).isEqualTo("LOGIT");
+            assertThat(profile).containsEntry("provider", "siliconflow")
+                    .containsEntry("model-version", "BAAI/bge-reranker-v2-m3")
+                    .containsEntry("scoring-version", "siliconflow-bge-reranker-v2-m3-relevance-v1")
+                    .containsEntry("scale", "BOUNDED_0_1");
         }
     }
 
@@ -53,18 +50,17 @@ class NacosRagTemplateTest {
         assertThat(nacos.get("password")).isEqualTo("${NACOS_CLIENT_PASSWORD:}");
     }
 
-    @Test void rerankerHostHasManagedCidrAndIdentityPins() throws java.io.IOException {
+    @Test void bothTemplatesUsePublicSiliconFlowWithTheDedicatedKey() throws java.io.IOException {
         Map<String, Object> rag = section(template(), "rag");
-        Map<String, Object> rerank = section(rag, "rerank");
-        assertThat(rerank.get("protocol")).isEqualTo("${SYSTEM_RERANK_PROTOCOL:governed}");
-        assertThat(((String) rerank.get("expected-revision"))).contains("324cc405");
-        assertThat(((String) rerank.get("expected-artifact-digest"))).contains("76cd4a9");
+        Map<String, Object> expected = Map.of("protocol", "siliconflow", "model", "BAAI/bge-reranker-v2-m3",
+                "endpoint", "https://api.siliconflow.cn/v1/rerank", "api-key", "${SILICONFLOW_API_KEY:}");
+        assertThat(section(rag, "rerank")).isEqualTo(expected);
+        Map<String, Object> local = section(new Yaml().load(Files.readString(APPLICATION)), "rag");
+        assertThat(section(local, "rerank")).isEqualTo(expected);
         Map<String, Object> http = section(rag, "http");
-        assertThat((List<String>) http.get("allowed-hosts")).contains("bkanent-reranker-dev");
-        // The reranker joins the bk bridge with alias bkanent-reranker-dev (callee-joins-caller,
-        // KI-258), so its managed CIDRs are the project bridge subnets.
-        assertThat((List<String>) ((Map<String, Object>) http.get("internal-networks")).get("bkanent-reranker-dev"))
-                .containsExactlyInAnyOrder("172.24.0.0/16", "172.18.0.0/16");
+        assertThat((List<?>) http.get("allowed-hosts")).asList().contains("api.siliconflow.cn")
+                .doesNotContain("bkanent-reranker-dev");
+        assertThat(section(http, "internal-networks")).doesNotContainKeys("bkanent-reranker-dev", "api.siliconflow.cn");
     }
 
     @Test void memoryV2SpacesAreRegisteredWithRequiredScopeAndUniquePhysicalTargets() throws java.io.IOException {

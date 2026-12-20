@@ -60,13 +60,13 @@ class RagManagedEndpointPolicyTest {
 
     @Test
     void publicCompanyHostNeedsNoPrivateCidrAndDefaultPublicBehaviorIsUnchanged() throws Exception {
-        var company = managed(List.of("open-chatgpt.ke.com"), Map.of());
-        company.validateUrl("https://open-chatgpt.ke.com/v1/embeddings");
+        var company = managed(List.of("api.siliconflow.cn"), Map.of());
+        company.validateUrl("https://api.siliconflow.cn/v1/embeddings");
         assertEquals(2, new RagPublicDnsResolver(company, host -> new InetAddress[]{
                 addressUnchecked("43.144.246.193"), addressUnchecked("81.70.125.41")})
-                .resolve("open-chatgpt.ke.com").length);
+                .resolve("api.siliconflow.cn").length);
         denied(() -> new RagPublicDnsResolver(company, host -> new InetAddress[]{addressUnchecked("10.1.1.1")})
-                .resolve("open-chatgpt.ke.com"));
+                .resolve("api.siliconflow.cn"));
         var publicOnly = RagEndpointPolicy.configured(() -> new RagHttpPolicyConfiguration("PUBLIC_ONLY",
                 List.of("public.example"), Map.of("public.example", List.of("10.0.0.0/8"))));
         denied(() -> new RagPublicDnsResolver(publicOnly, host -> new InetAddress[]{addressUnchecked("10.1.1.1")})

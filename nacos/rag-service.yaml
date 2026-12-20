@@ -19,12 +19,15 @@ spring:
     vectorstore:
       type: none
     openai:
-      api-key: ${SYSTEM_EMBEDDING_API_KEY:}
-      base-url: ${SYSTEM_EMBEDDING_BASE_URL:}
+      api-key: ${SILICONFLOW_API_KEY:}
+      base-url: https://api.siliconflow.cn
       embedding:
-        embeddings-path: /embeddings
+        embeddings-path: /v1/embeddings
+        metadata-mode: NONE
         options:
-          model: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+          # BGE-M3 固定返回 1024 维，硅基流动仅对 Qwen3 支持 dimensions 参数。
+          model: BAAI/bge-m3
+          encoding-format: float
 
 management:
   endpoints:
@@ -55,13 +58,11 @@ rag:
   # Managed development targets only; every connection still validates all DNS answers.
   http:
     mode: MANAGED_INTERNAL
-    allowed-hosts: [elasticsearch, host.docker.internal, open-chatgpt.ke.com, bkanent-reranker-dev]
+    allowed-hosts: [elasticsearch, host.docker.internal, api.siliconflow.cn]
     internal-networks:
       '[host.docker.internal]': [192.168.65.254/32]
       # 172.24.0.0/16 covers the Docker Desktop bridge; 172.18.0.0/16 covers the WSL2 bridge.
-      # The reranker joins the bk bridge with alias bkanent-reranker-dev (callee-joins-caller, KI-258).
       elasticsearch: [172.24.0.0/16, 172.18.0.0/16]
-      bkanent-reranker-dev: [172.24.0.0/16, 172.18.0.0/16]
   milvus:
     host: ${RAG_MILVUS_HOST:}
     port: ${RAG_MILVUS_PORT:19530}
@@ -70,13 +71,10 @@ rag:
     connect-timeout-ms: 5000
     rpc-deadline-ms: 5000
   rerank:
-    endpoint: ${SYSTEM_RERANK_ENDPOINT:}
-    api-key: ${SYSTEM_RERANK_API_KEY:}
-    model: ${SYSTEM_RERANK_MODEL:bge-reranker-v2-m3-v1}
-    protocol: ${SYSTEM_RERANK_PROTOCOL:governed}
-    # Identity pins verified against every governed response; drift fails closed (SCORING_PROFILE_MISMATCH).
-    expected-revision: ${SYSTEM_RERANK_EXPECTED_REVISION:324cc40576b08b305b9c65a867c26c173a477ae2}
-    expected-artifact-digest: ${SYSTEM_RERANK_EXPECTED_ARTIFACT_DIGEST:76cd4a977b9001bf8e28e41bac6ce53b2d334d0c567f6928a9b88655bafc833f}
+    endpoint: https://api.siliconflow.cn/v1/rerank
+    api-key: ${SILICONFLOW_API_KEY:}
+    model: BAAI/bge-reranker-v2-m3
+    protocol: siliconflow
   security:
     versioned-authorization-enabled: ${RAG_VERSIONED_AUTHORIZATION_ENABLED:false}
     auth-request-key-id: rag-current
@@ -125,8 +123,8 @@ rag:
       elasticsearch-index: rag_listing_knowledge_v1
       vector-schema: &listing-vector-schema
         database: default
-        collection: rag_listing_knowledge_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_listing_knowledge_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -198,14 +196,12 @@ rag:
         overall-timeout-millis: 20000
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
-      # Measured provider identity (docs/capability-results-dev.json): alias bge-reranker-v2-m3-v1,
-      # revision 324cc40..., scoring_version 12ab257..., artifact_digest 76cd4a9..., LOGIT scale.
-      # Same pin for every space; still requires per-space capability inspection before ready.
-      rerank-profile: &measured-governed-profile
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+      # LR-541 评分版本由本项目维护，硅基流动的相关性分数不再做 sigmoid 转换。
+      rerank-profile: &siliconflow-profile
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
     '[memory.preference]':
       space-id: memory.preference
       owner-domain: memory-service
@@ -214,7 +210,7 @@ rag:
       elasticsearch-index: rag_memory_preference_v1
       vector-schema:
         <<: *listing-vector-schema
-        collection: rag_memory_preference_v1
+        collection: rag_memory_preference_sf_bge_m3_v1
       fields:
         userId:
           type: STRING
@@ -245,7 +241,7 @@ rag:
       allowed-clients:
         memory-service: [SEARCH, SUBMIT, GET_STATUS, INSPECT, PROVISION, REPLAY]
       limits: *space-limits
-      rerank-profile: *measured-governed-profile
+      rerank-profile: *siliconflow-profile
     '[memory.v2.session.marketing.marketing-agent]':
       space-id: memory.v2.session.marketing.marketing-agent
       owner-domain: memory-service
@@ -254,8 +250,8 @@ rag:
       elasticsearch-index: rag_memory_v2_session_marketing_marketing_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_session_marketing_marketing_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_session_marketing_marketing_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -315,10 +311,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: marketing
       memory-agent-id: marketing-agent
@@ -331,8 +327,8 @@ rag:
       elasticsearch-index: rag_memory_v2_summary_marketing_marketing_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_summary_marketing_marketing_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_summary_marketing_marketing_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -392,10 +388,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: marketing
       memory-agent-id: marketing-agent
@@ -408,8 +404,8 @@ rag:
       elasticsearch-index: rag_memory_v2_preference_history_marketing_marketing_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_preference_history_marketing_marketing_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_preference_history_marketing_marketing_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -477,10 +473,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: marketing
       memory-agent-id: marketing-agent
@@ -493,8 +489,8 @@ rag:
       elasticsearch-index: rag_memory_v2_experience_marketing_marketing_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_experience_marketing_marketing_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_experience_marketing_marketing_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -550,10 +546,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: marketing
       memory-agent-id: marketing-agent
@@ -566,8 +562,8 @@ rag:
       elasticsearch-index: rag_memory_v2_collaboration_marketing_marketing_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_collaboration_marketing_marketing_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_collaboration_marketing_marketing_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -639,10 +635,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: marketing
       memory-agent-id: marketing-agent
@@ -655,8 +651,8 @@ rag:
       elasticsearch-index: rag_memory_v2_session_interview_interview_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_session_interview_interview_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_session_interview_interview_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -716,10 +712,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: interview
       memory-agent-id: interview-agent
@@ -732,8 +728,8 @@ rag:
       elasticsearch-index: rag_memory_v2_summary_interview_interview_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_summary_interview_interview_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_summary_interview_interview_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -793,10 +789,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: interview
       memory-agent-id: interview-agent
@@ -809,8 +805,8 @@ rag:
       elasticsearch-index: rag_memory_v2_preference_history_interview_interview_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_preference_history_interview_interview_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_preference_history_interview_interview_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -878,10 +874,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: interview
       memory-agent-id: interview-agent
@@ -894,8 +890,8 @@ rag:
       elasticsearch-index: rag_memory_v2_experience_interview_interview_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_experience_interview_interview_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_experience_interview_interview_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -951,10 +947,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: interview
       memory-agent-id: interview-agent
@@ -967,8 +963,8 @@ rag:
       elasticsearch-index: rag_memory_v2_collaboration_interview_interview_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_collaboration_interview_interview_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_collaboration_interview_interview_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1040,10 +1036,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: interview
       memory-agent-id: interview-agent
@@ -1056,8 +1052,8 @@ rag:
       elasticsearch-index: rag_memory_v2_session_listing_listing_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_session_listing_listing_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_session_listing_listing_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1117,10 +1113,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: listing
       memory-agent-id: listing-agent
@@ -1133,8 +1129,8 @@ rag:
       elasticsearch-index: rag_memory_v2_summary_listing_listing_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_summary_listing_listing_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_summary_listing_listing_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1194,10 +1190,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: listing
       memory-agent-id: listing-agent
@@ -1210,8 +1206,8 @@ rag:
       elasticsearch-index: rag_memory_v2_preference_history_listing_listing_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_preference_history_listing_listing_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_preference_history_listing_listing_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1279,10 +1275,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: listing
       memory-agent-id: listing-agent
@@ -1295,8 +1291,8 @@ rag:
       elasticsearch-index: rag_memory_v2_experience_listing_listing_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_experience_listing_listing_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_experience_listing_listing_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1352,10 +1348,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: listing
       memory-agent-id: listing-agent
@@ -1368,8 +1364,8 @@ rag:
       elasticsearch-index: rag_memory_v2_collaboration_listing_listing_agent_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_collaboration_listing_listing_agent_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_collaboration_listing_listing_agent_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1441,10 +1437,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: listing
       memory-agent-id: listing-agent
@@ -1457,8 +1453,8 @@ rag:
       elasticsearch-index: rag_memory_v2_session_analytics_platform_operations_analytics_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_session_analytics_platform_operations_analytics_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_session_analytics_platform_operations_analytics_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1518,10 +1514,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: analytics
       memory-agent-id: platform-operations-analytics
@@ -1534,8 +1530,8 @@ rag:
       elasticsearch-index: rag_memory_v2_summary_analytics_platform_operations_analytics_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_summary_analytics_platform_operations_analytics_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_summary_analytics_platform_operations_analytics_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1595,10 +1591,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: analytics
       memory-agent-id: platform-operations-analytics
@@ -1611,8 +1607,8 @@ rag:
       elasticsearch-index: rag_memory_v2_preference_history_analytics_platform_operations_analytics_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_preference_history_analytics_platform_operations_analytics_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_preference_history_analytics_platform_operations_analytics_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1680,10 +1676,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: analytics
       memory-agent-id: platform-operations-analytics
@@ -1696,8 +1692,8 @@ rag:
       elasticsearch-index: rag_memory_v2_experience_analytics_platform_operations_analytics_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_experience_analytics_platform_operations_analytics_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_experience_analytics_platform_operations_analytics_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1753,10 +1749,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: analytics
       memory-agent-id: platform-operations-analytics
@@ -1769,8 +1765,8 @@ rag:
       elasticsearch-index: rag_memory_v2_collaboration_analytics_platform_operations_analytics_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_collaboration_analytics_platform_operations_analytics_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_collaboration_analytics_platform_operations_analytics_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1842,10 +1838,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: analytics
       memory-agent-id: platform-operations-analytics
@@ -1858,8 +1854,8 @@ rag:
       elasticsearch-index: rag_memory_v2_session_review_platform_operations_review_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_session_review_platform_operations_review_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_session_review_platform_operations_review_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1919,10 +1915,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: review
       memory-agent-id: platform-operations-review
@@ -1935,8 +1931,8 @@ rag:
       elasticsearch-index: rag_memory_v2_summary_review_platform_operations_review_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_summary_review_platform_operations_review_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_summary_review_platform_operations_review_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -1996,10 +1992,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: review
       memory-agent-id: platform-operations-review
@@ -2012,8 +2008,8 @@ rag:
       elasticsearch-index: rag_memory_v2_preference_history_review_platform_operations_review_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_preference_history_review_platform_operations_review_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_preference_history_review_platform_operations_review_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -2081,10 +2077,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: review
       memory-agent-id: platform-operations-review
@@ -2097,8 +2093,8 @@ rag:
       elasticsearch-index: rag_memory_v2_experience_review_platform_operations_review_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_experience_review_platform_operations_review_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_experience_review_platform_operations_review_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -2154,10 +2150,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: review
       memory-agent-id: platform-operations-review
@@ -2170,8 +2166,8 @@ rag:
       elasticsearch-index: rag_memory_v2_collaboration_review_platform_operations_review_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_collaboration_review_platform_operations_review_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_collaboration_review_platform_operations_review_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -2243,10 +2239,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: review
       memory-agent-id: platform-operations-review
@@ -2259,8 +2255,8 @@ rag:
       elasticsearch-index: rag_memory_v2_session_knowledge_platform_operations_knowledge_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_session_knowledge_platform_operations_knowledge_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_session_knowledge_platform_operations_knowledge_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -2320,10 +2316,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: session
       memory-domain-id: knowledge
       memory-agent-id: platform-operations-knowledge
@@ -2336,8 +2332,8 @@ rag:
       elasticsearch-index: rag_memory_v2_summary_knowledge_platform_operations_knowledge_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_summary_knowledge_platform_operations_knowledge_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_summary_knowledge_platform_operations_knowledge_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -2397,10 +2393,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: summary
       memory-domain-id: knowledge
       memory-agent-id: platform-operations-knowledge
@@ -2413,8 +2409,8 @@ rag:
       elasticsearch-index: rag_memory_v2_preference_history_knowledge_platform_operations_knowledge_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_preference_history_knowledge_platform_operations_knowledge_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_preference_history_knowledge_platform_operations_knowledge_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -2482,10 +2478,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: preference-history
       memory-domain-id: knowledge
       memory-agent-id: platform-operations-knowledge
@@ -2498,8 +2494,8 @@ rag:
       elasticsearch-index: rag_memory_v2_experience_knowledge_platform_operations_knowledge_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_experience_knowledge_platform_operations_knowledge_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_experience_knowledge_platform_operations_knowledge_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -2555,10 +2551,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: experience
       memory-domain-id: knowledge
       memory-agent-id: platform-operations-knowledge
@@ -2571,8 +2567,8 @@ rag:
       elasticsearch-index: rag_memory_v2_collaboration_knowledge_platform_operations_knowledge_v1
       vector-schema:
         database: default
-        collection: rag_memory_v2_collaboration_knowledge_platform_operations_knowledge_v1
-        model-version: ${SYSTEM_EMBEDDING_MODEL:baai-m3-1b-base-v1-embedding-20240619}
+        collection: rag_memory_v2_collaboration_knowledge_platform_operations_knowledge_sf_bge_m3_v1
+        model-version: BAAI/bge-m3
         dimension: 1024
         id-field: doc_id
         content-field: content
@@ -2644,10 +2640,10 @@ rag:
         recall-timeout-millis: 5000
         rerank-timeout-millis: 8000
       rerank-profile:
-        provider: governed
-        model-version: bge-reranker-v2-m3-v1
-        scoring-version: 12ab2575eb91fb134ec2d616b872f37578457fe88258ce2906609bcdc63db88b
-        scale: LOGIT
+        provider: siliconflow
+        model-version: BAAI/bge-reranker-v2-m3
+        scoring-version: siliconflow-bge-reranker-v2-m3-relevance-v1
+        scale: BOUNDED_0_1
       memory-record-type: collaboration
       memory-domain-id: knowledge
       memory-agent-id: platform-operations-knowledge
@@ -2660,7 +2656,7 @@ rag:
       elasticsearch-index: rag_memory_constraint_v1
       vector-schema:
         <<: *listing-vector-schema
-        collection: rag_memory_constraint_v1
+        collection: rag_memory_constraint_sf_bge_m3_v1
       fields:
         constraintKey:
           type: STRING
@@ -2675,4 +2671,4 @@ rag:
       allowed-clients:
         memory-service: [SEARCH, SUBMIT, GET_STATUS, INSPECT, PROVISION, REPLAY]
       limits: *space-limits
-      rerank-profile: *measured-governed-profile
+      rerank-profile: *siliconflow-profile

@@ -36,12 +36,15 @@ spring:
     vectorstore:
       type: none
     openai:
-      base-url: ${SYSTEM_EMBEDDING_BASE_URL:}
-      api-key: ${SYSTEM_EMBEDDING_API_KEY:}
+      api-key: ${SILICONFLOW_API_KEY:}
+      base-url: https://api.siliconflow.cn
       embedding:
+        embeddings-path: /v1/embeddings
+        metadata-mode: NONE
         options:
-          model: ${SYSTEM_EMBEDDING_MODEL:}
-          dimensions: ${SYSTEM_EMBEDDING_DIMENSIONS:1024}
+          # BGE-M3 固定返回 1024 维，硅基流动仅对 Qwen3 支持 dimensions 参数。
+          model: BAAI/bge-m3
+          encoding-format: float
     retry:
       max-attempts: 1
 dubbo:
@@ -96,16 +99,13 @@ rag:
     connect-timeout-ms: 5000
     rpc-deadline-ms: 5000
   rerank:
-    endpoint: ${SYSTEM_RERANK_ENDPOINT:}
-    api-key: ${SYSTEM_RERANK_API_KEY:}
-    model: ${SYSTEM_RERANK_MODEL:}
-    protocol: ${SYSTEM_RERANK_PROTOCOL:}
-    # Governed provider identity pins; same-alias model drift fails closed, never re-normalizes.
-    expected-revision: ${SYSTEM_RERANK_EXPECTED_REVISION:}
-    expected-artifact-digest: ${SYSTEM_RERANK_EXPECTED_ARTIFACT_DIGEST:}
+    endpoint: https://api.siliconflow.cn/v1/rerank
+    api-key: ${SILICONFLOW_API_KEY:}
+    model: BAAI/bge-reranker-v2-m3
+    protocol: siliconflow
   http:
     mode: ${RAG_HTTP_MODE:PUBLIC_ONLY}
-    allowed-hosts: ${RAG_HTTP_ALLOWED_HOSTS:}
+    allowed-hosts: ${RAG_HTTP_ALLOWED_HOSTS:api.siliconflow.cn}
     # Deployment-owned host -> CIDR lists; no assumed Docker/Windows runtime network.
     # Dotted YAML map keys must be quoted and bracketed, e.g. '[host.docker.internal]'.
     internal-networks: {}

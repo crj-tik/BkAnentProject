@@ -46,7 +46,7 @@
 - `auth-service.yaml`：访问令牌 TTL 和版本化授权目录。
 - `agent-service.yaml`：Supervisor 并发、流式 provider、Agent caller 和 RAG 消费配置。
 - `platform-operations-service.yaml`：`platform-operations.analytics.*`、`platform-operations.review.*`、知识来源、数据库账号、Auth 验签与 readiness。
-- `rag-service.yaml`：独立 RAG 库、索引/集合、embedding 和 rerank 配置；空凭据、空角色或关闭 worker 不视为就绪。
+- `rag-service.yaml`：独立 RAG 库、索引/集合、硅基流动 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3` 配置；空凭据、空角色或关闭 worker 不视为就绪。通过运行环境注入 `SILICONFLOW_API_KEY`，Nacos 保留占位符。发布前按[向量迁移步骤](../docs/linux-deployment-init.md#siliconflow-embedding)准备新集合和账本，检查出口 `api.siliconflow.cn`，按[重排验收](../docs/linux-deployment-init.md#siliconflow-rerank)登记 Memory 评分版本。
 - `listing-master-service.yaml`：Listing 来源、比较报告与授权设置；Listing 比较不依赖独立 Compare 服务。
 - `marketing-content-service.yaml`：营销索引与发布 provider；没有真实 provider 时写操作失败关闭。
 

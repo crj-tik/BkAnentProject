@@ -4686,4 +4686,20 @@
 
 **评测和收尾边界（规划）**　实施方在测试前独立造数并封存开发、首验、备用三组。先按 T06 验收数据，再由 T05 跑旧版基线，最后才开始功能开发。正式验收到试点结束仅共用一次范围内修正和独立复验机会，避免以检索结果反标答案或按失败题反复调参。未达标维持关闭，新增能力另案。详见方案 D7 和实施排程。
 
-**位置与关联**　[独立升级方案](../openspec/changes/upgrade-isolated-rag-retrieval/design.md) D1–D7，拟改 rag-service 的 RagRetrievalService、RagIndexService 与 JdbcRagIndexRepository。现行调用边界见 ListingRagFacade 和 MemoryRagSearchFacade。关联 LR-31、LR-32、LR-38、LR-43、LR-84、LR-144、KI-412。仅规划，尚未实施或切换。
+**位置与关联**　[独立升级方案](../openspec/changes/upgrade-isolated-rag-retrieval/design.md) D1–D7，拟改 rag-service 的 RagRetrievalService、RagIndexService 与 JdbcRagIndexRepository。现行调用边界见 ListingRagFacade 和 MemoryRagSearchFacade。关联 LR-31、LR-32、LR-38、LR-43、LR-84、LR-144、KI-412。[数据准备与准入](../openspec/changes/upgrade-isolated-rag-retrieval/baseline.md)已落地，检索增强尚未实施或切换。
+
+## LR-540 硅基流动 BGE-M3 使用独立的凭据与向量集合
+
+**结论**　全项目的查询、文档写入和能力探测通过 rag-service 的 Spring AI OpenAI 兼容客户端调用硅基流动 `BAAI/bge-m3`。仅向 RAG 注入 `SILICONFLOW_API_KEY`，旧网关和对话模型密钥不作回退。请求省略 dimensions，实际返回仍校验 1024 维。外部 RPC、授权、重排与领域真源不变。
+
+**根因**　模型名称包含斜杠，旧逻辑标识规则无法直接使用。只对向量模型字段接受这个精确名称，并限定 1024 维和新集合后缀 `_sf_bge_m3_v1`。相同维度并不保证两个模型的向量可互相比较。旧账本的已完成记录也无法证明新集合已写入，须独立重建并核对水位。历史 T06 清单保留原始封存信息，实测两方必须使用同一新模型和配置。
+
+**位置与关联**　`ManagedRagSpaceRegistry.validEmbeddingSchema`、`SiliconFlowEmbeddingTest`、`nacos/rag-service.yaml`、`rag-service/src/main/resources/application.yml`、`docker-compose.yml`、[部署与迁移](linux-deployment-init.md#siliconflow-embedding)。关联 LR-31、LR-539。
+
+## LR-541 硅基流动重排按候选序号还原，独立登记评分版本
+
+**结论**　受管空间共用硅基流动 `BAAI/bge-reranker-v2-m3`，仅 RAG 使用与 Embedding 相同的密钥。按全部候选数设置 top_n，不请求正文回显。只按完整、唯一、合法的 index 映射回获准候选。有限且在 0～1 的 relevance_score 原值作为相关性分数，不再做 sigmoid。评分版本 `siliconflow-bge-reranker-v2-m3-relevance-v1` 是本地接口约定，Memory 实测后显式登记。
+
+**根因**　托管 API 没有旧治理协议的 revision、artifact、原始 logit 和截断证明。沿用旧评分标识会让消费者误信此前的阈值验证。发送前核对固定 HTTPS 接口、模型、协议、评分版本与密钥。响应模型若存在必须匹配。保留旧协议适配和校验供独立回退，不自动切换到其他供应商。
+
+**位置与关联**　`BgeRerankService.siliconFlow`、`RerankValidator`、`SiliconFlowRerankTest`、`nacos/rag-service.yaml`、[重排验收](linux-deployment-init.md#siliconflow-rerank)。关联 LR-31、LR-43、LR-84、LR-540。

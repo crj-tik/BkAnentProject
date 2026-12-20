@@ -3,15 +3,20 @@ package com.bkanent.rag.rerank;
 import com.bkanent.common.rag.*;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import java.util.*;
 
-/** Migrated native/DashScope/governed protocols using only the security-owned HTTP builder. */
+/** 所有重排协议共用受管 HTTP 连接、出口策略和请求时限。 */
 @Component
 public class BgeRerankService {
+    public static final java.net.URI SILICONFLOW_URI = java.net.URI.create("https://api.siliconflow.cn/v1/rerank");
+    public static final RerankProfile SILICONFLOW_PROFILE = new RerankProfile("siliconflow",
+            "BAAI/bge-reranker-v2-m3", "siliconflow-bge-reranker-v2-m3-relevance-v1", RerankProfile.Scale.BOUNDED_0_1);
+
     private final RestClient client;
     private final RerankEndpoint endpoint;
     private final RerankValidator validator = new RerankValidator();
@@ -26,7 +31,10 @@ public class BgeRerankService {
         }
         List<String> documents = candidates.stream().map(RagCandidate::content).toList();
         List<RerankValidator.RankedIndex> results;
-        if (endpoint.protocol() == RerankEndpoint.Protocol.NATIVE) {
+        if (endpoint.protocol() == RerankEndpoint.Protocol.SILICONFLOW || SILICONFLOW_PROFILE.provider().equals(profile.provider())
+                || SILICONFLOW_PROFILE.modelVersion().equals(endpoint.model())) {
+            results = siliconFlow(query, documents, profile);
+        } else if (endpoint.protocol() == RerankEndpoint.Protocol.NATIVE) {
             NativeResponse[] response = post(new NativeRequest(query, documents, profile.scale() == RerankProfile.Scale.LOGIT))
                     .body(NativeResponse[].class);
             results = response == null ? null : Arrays.stream(response)
@@ -72,6 +80,47 @@ public class BgeRerankService {
         return response.results().stream().map(r -> r == null ? null
                 : new RerankValidator.RankedIndex(r.index(), r.score())).toList();
     }
+
+    private List<RerankValidator.RankedIndex> siliconFlow(String query, List<String> documents, RerankProfile profile) {
+        // LR-541 云端接口不提供旧治理协议的制品证明。锁定目的地、模型和本地评分版本后才允许发送正文。
+        if (endpoint.protocol() != RerankEndpoint.Protocol.SILICONFLOW || !SILICONFLOW_URI.equals(endpoint.uri())
+                || !SILICONFLOW_PROFILE.equals(profile)) {
+            throw new RagException(RagErrorCode.SCORING_PROFILE_MISMATCH);
+        }
+        if (blank(endpoint.apiKey())) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var request = new SiliconFlowRequest(endpoint.model(), query, documents, documents.size(), false);
+        JsonNode response = post(request)
+                .onStatus(status -> status.isError(), (sent, reply) -> {
+                    // 不透传上游错误正文或密钥，重试与降级统一由检索层决定。
+                    throw new RagException(switch (reply.getStatusCode().value()) {
+                        case 404 -> RagErrorCode.SCORING_PROFILE_MISMATCH;
+                        case 408, 504 -> RagErrorCode.TIMEOUT;
+                        case 429 -> RagErrorCode.DEPENDENCY_UNAVAILABLE;
+                        default -> reply.getStatusCode().is4xxClientError()
+                                ? RagErrorCode.INVALID_ARGUMENT : RagErrorCode.DEPENDENCY_UNAVAILABLE;
+                    });
+                }).body(JsonNode.class);
+        if (response == null || !response.path("results").isArray()) {
+            throw new RagException(RagErrorCode.RERANK_PROTOCOL_ERROR);
+        }
+        if (response.has("model") && !endpoint.model().equals(response.path("model").textValue())) {
+            throw new RagException(RagErrorCode.SCORING_PROFILE_MISMATCH);
+        }
+        var ranked = new ArrayList<RerankValidator.RankedIndex>();
+        for (JsonNode item : response.path("results")) {
+            JsonNode index = item.path("index");
+            JsonNode score = item.path("relevance_score");
+            // 禁止小数下标截断、字符串转数字后绑定到错误候选。完整性和分数范围由公共校验器复核。
+            if (!index.isIntegralNumber() || !index.canConvertToInt() || !score.isNumber()) {
+                throw new RagException(RagErrorCode.RERANK_PROTOCOL_ERROR);
+            }
+            ranked.add(new RerankValidator.RankedIndex(index.intValue(), score.doubleValue()));
+        }
+        return ranked;
+    }
+
+    private record SiliconFlowRequest(String model, String query, List<String> documents,
+                                      int top_n, boolean return_documents) { }
 
     private RestClient.ResponseSpec post(Object request) {
         return client.post().uri(endpoint.uri()).contentType(MediaType.APPLICATION_JSON)
