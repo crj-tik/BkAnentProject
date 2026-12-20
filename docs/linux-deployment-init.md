@@ -32,7 +32,7 @@ Compose 应用镜像统一使用 `.env` 中的 `APP_VERSION`（当前源码提�
 - RAG 是显式 `rag` profile，`start.sh --profile full --with-rag` 才加入；不默认为 full 启动，避免尚未建立的 RAG 控制 DB 阻断结构化业务。RAG 依赖 config-init/MySQL，消费者不依赖 RAG 的 `service_healthy`，agent 不再依赖 Milvus、listing 不再依赖 ES 初始化/readiness；营销保留自身 ES。
 - HTTP 管理端口 9018 仅绑定 loopback，Dubbo 20898 仅容器网络发现，QoS 关闭；实施前未发现仓库旧声明冲突，但仍需部署时核对实际宿主/容器占用。本轮无搜索公网发布。
 - 控制 DB 为 `MYSQL_DB_RAG` 默认 `bk_rag`，使用独立 `RAG_MYSQL_USER`/`RAG_MYSQL_PASSWORD`。`ragBaseReadiness` 检查安全配置、`rag_index_event`/`rag_document_state` 两表查询权限和至少三个已导出 RPC provider，不直接探测 Nacos 或检索后端；通过仍不证明真实注册发现、空间能力或数据水位。先审查并受权应用 RAG 迁移/权限，不能凭数据库 TCP/healthy 或两表查询证明完整表结构和敏感 payload 权限已满足。既有卷的全量迁移入口仍有 KI-37/38，首启全量结构仍有 KI-39；不要为本次部署顺手修全部历史 SQL。
-- 根 `.env` 现有秘密不盲删、不打印，当前实施使用仓库外 ACL 受限 runtime.env；Compose RAG 不继承全量环境锚点。只有 RAG 获得 `RAG_MILVUS_*`、`SYSTEM_EMBEDDING_*`、`SYSTEM_RERANK_*`、`RAG_ELASTICSEARCH_URIS` 及三项 HTTP 策略配置。营销单独使用 `MARKETING_ELASTICSEARCH_URIS`，chat 统一使用 `SYSTEM_MODEL_*`（历史 `DEEPSEEK_*`/`KE_API_KEY` 命名已退役）。旧 `AGENT_RAG_RERANK_*`/`MILVUS_*` 不会自动变成新 RAG 配置。
+- 根 `.env` 现有秘密不盲删、不打印，当前实施使用仓库外 ACL 受限 runtime.env；Compose RAG 不继承全量环境锚点。只有 RAG 获得 `RAG_MILVUS_*`、`SILICONFLOW_API_KEY`、`SYSTEM_RERANK_*`、`RAG_ELASTICSEARCH_URIS` 及三项 HTTP 策略配置。营销单独使用 `MARKETING_ELASTICSEARCH_URIS`，chat 统一使用 `SYSTEM_MODEL_*`（历史 `DEEPSEEK_*`/`KE_API_KEY` 命名已退役）。旧 `AGENT_RAG_RERANK_*`/`MILVUS_*` 不会自动变成新 RAG 配置。
 - 签名配置分协议管理：RAG RPC 继续使用 `RAG_AUTH_RPC_SECRET`、`LISTING_RAG_RPC_SECRET`、`MEMORY_RAG_RPC_SECRET`、`AGENT_RAG_RPC_SECRET` 与 `AUTH_RAG_RPC_RESPONSE_*`；A2A/Auth 与 Memory v2 使用 `.secrets/service-identities/` 下每服务 Ed25519 身份，Auth 响应 key ID 由 `AUTH_SERVICE_IDENTITY_KEY_ID` 指定。Memory v2 proof 只接受 Ed25519，直接复用调用服务的身份私钥，不配置 Memory 请求共享 secret；Auth/A2A 旧调用端迁移独立管理。RAG RPC 凭据继续按其自身协议配置。应用空角色默认拒绝，选定开发 Nacos 模板明确 ADMIN/BROKER（MANAGER不准入）；ADMIN业务全读不扩大个人 owner-only。agent未知通用知识保持关闭，dispatcher/worker在真实门禁通过前关闭。INSPECT/PROVISION/REPLAY 要求 USER 真实凭据、签名与空间 adminRoles，SERVICE writer不能搜索/读取或管理。
 - `nacos/rag-service.yaml` 三个候选空间用 bracket map key 保留点号：`listing.knowledge`、`memory.preference`、`memory.constraint`；物理名字和 1024 维都是待核对模板，无真实 provision、旧身份映射、过滤等价或 ready 证据。未知通用知识空间不注册，重排 scoring profile 缺失时能力关闭。
 
@@ -92,7 +92,7 @@ KI-42 的等待/状态成功误报、KI-48 的 Redis readiness 与真实客户�
 
 - `.env` 含真实密钥：权限 600、已被 `.gitignore` 与 `.dockerignore` 排除，禁止提交或打进镜像。
 - Compose 默认只绑定 `127.0.0.1`；`--bind 0.0.0.0` 对外开放前确认防火墙/安全组，并同步复查 `A2A_PUBLIC_BASE_URL`、`MINIO_PUBLIC_BASE_URL`（不能用对端不可达的 loopback 地址）。
-- 真实模型调用前须核验 `SYSTEM_MODEL_API_KEY`（chat）、`SYSTEM_EMBEDDING_API_KEY`（embedding）和 `SYSTEM_RERANK_API_KEY`（独立 RAG 重排）；占位值不证明模型能力。旧 `AGENT_RAG_RERANK_API_KEY` 不再有应用消费者，已有 `.env` 值无需盲删，也不会自动注入新变量；不得擅用其他 reranker 项目的凭据。
+- 真实模型调用前须核验 `SYSTEM_MODEL_API_KEY`（chat）、`SILICONFLOW_API_KEY`（硅基流动 Embedding）和 `SYSTEM_RERANK_API_KEY`（独立 RAG 重排）；占位值不证明模型能力。旧 `AGENT_RAG_RERANK_API_KEY` 不再有应用消费者，已有 `.env` 值无需盲删，也不会自动注入新变量；不得擅用其他 reranker 项目的凭据。
 - `.env` 只放端口、基础设施连接、密钥及启动引导参数；集成模式、Token TTL、模型参数、Redis 排行榜、流式 provider 和 Milvus/ES 搜索开关均在对应 Nacos data ID 中维护，不再放入 `.env`。
 - 部署时以当前活动 Nacos Data ID 和目标环境的配置清单为准；仓库模板用于 Docker 开发，不应覆盖生产环境配置。`config-init` 只发布显式选择的 Data ID 到指定 namespace，发布前需审核所选模板与回滚快照。
 - Compose 仅向 A2A 提供方与 Agent 注册发现客户端传递 `NACOS_USERNAME`、`NACOS_PASSWORD`；Nacos 配置/普通服务发现使用独立的 `NACOS_CLIENT_USERNAME`、`NACOS_CLIENT_PASSWORD`，配置发布与退役仅由一次性 `config-init` 使用 Admin 凭据。`NACOS_AUTH_ENABLE` 控制客户端鉴权，Admin API 另由 `NACOS_AUTH_ADMIN_ENABLE` 控制；必须通过受管初始化授予 AgentCard 命名空间读写权限（LR-28、LR-171）。
@@ -112,3 +112,12 @@ KI-42 的等待/状态成功误报、KI-48 的 Redis readiness 与真实客户�
 
 - [Supervisor 工具循环部署](supervisor-orchestration-deployment.md)：九服务 + Supervisor 的发布顺序与运行面约束
 - [README「分布式环境启动」](../README.md)：配置约定、集成模式与 `.env` 变量清单
+
+<a id="siliconflow-embedding"></a>
+## 向量服务切换到硅基流动
+
+1. **确认数据范围。** 所有受管空间的查询、建索引正文和能力探测会发往硅基流动。含私有记忆的正文也会离开原运行网络。先确认数据可外发、调用额度及限流。调试使用合成文本，禁止记录令牌、请求正文、向量或完整错误响应。
+2. **更新配置。** 从密钥管理系统向 `rag-service` 注入 `SILICONFLOW_API_KEY`。旧 `SYSTEM_EMBEDDING_*` 已退役，禁止将旧密钥复制给新供应商。更新已有环境的 `RAG_HTTP_ALLOWED_HOSTS`，允许公网 HTTPS 出站到 `api.siliconflow.cn:443`，保留 ES、重排等必需目标。既有环境不会由初始化脚本自动覆盖。核对并移除旧 Spring AI 连接和维度覆盖项，按版本一起发布应用、Compose 与 Nacos 的 `rag-service.yaml`，保持占位符原样。
+3. **核对模型。** [硅基流动接口](https://api-docs.siliconflow.cn/docs/api/embeddings-post)使用 `POST https://api.siliconflow.cn/v1/embeddings`，Bearer 鉴权，模型固定为 [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3)，编码为 float。请求省略 `dimensions`，实际向量必须为 1024 维且全部有限。不安装 Embedding 进程、模型文件或 GPU 运行时。对话模型、BGE 重排、ES 和 Milvus 仍按各自配置运行。
+4. **新建或迁移。** 新环境按授权管理流程逐空间 PROVISION。存量环境先保留旧镜像、配置、账本、索引及集合，另建隔离环境。新 Milvus 集合以 `_sf_bge_m3_v1` 结尾，禁止将新模型指向旧数据。ES 逻辑配置保持原名，影子环境需使用独立 ES 实例或隔离索引。新 RAG 控制库按既有 MySQL 清单初始化。按真源重建当前有效投影和必要的删除水位，补齐增量。原账本已完成的相同修订会幂等跳过，直接改集合名或重发相同事件不能代替重建。
+5. **切换与回退。** 在获准窗口以签名管理请求检查各空间能力，核对模型、维度、ES 和向量水位、授权、删除及查询结果。追平增量后成组切换应用、配置、账本和存储。异常时暂停新写入，核对并补齐旧链路增量再整体切回，保留新旧集合。禁止跨代检索或删除旧数据。

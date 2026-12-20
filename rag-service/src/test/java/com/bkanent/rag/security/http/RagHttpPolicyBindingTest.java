@@ -43,19 +43,19 @@ class RagHttpPolicyBindingTest {
             context.getEnvironment().getPropertySources().addFirst(source);
             context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("fixture-env", Map.of(
                     "RAG_HTTP_MODE", "MANAGED_INTERNAL",
-                    "RAG_HTTP_ALLOWED_HOSTS", "host.docker.internal,elasticsearch,open-chatgpt.ke.com",
+                    "RAG_HTTP_ALLOWED_HOSTS", "host.docker.internal,elasticsearch,api.siliconflow.cn",
                     "RAG_HTTP_HOST_NETWORK", "192.168.65.254/32")));
         }).run(context -> {
             assertNull(context.getStartupFailure());
             var bound = Binder.get(context.getEnvironment()).bind("rag.http", Bindable.of(RagHttpPolicyConfiguration.class)).get();
-            assertEquals(List.of("host.docker.internal", "elasticsearch", "open-chatgpt.ke.com"), bound.allowedHosts());
+            assertEquals(List.of("host.docker.internal", "elasticsearch", "api.siliconflow.cn"), bound.allowedHosts());
             assertEquals(Map.of("host.docker.internal", List.of("192.168.65.254/32"),
                     "elasticsearch", List.of("172.24.0.0/16")), bound.internalNetworks());
             var policy = context.getBean(RagEndpointPolicy.class);
             var dns = new RagPublicDnsResolver(policy, host -> new InetAddress[]{ip(192, 168, 65, 254)});
             assertArrayEquals(new byte[]{(byte) 192, (byte) 168, 65, (byte) 254}, dns.resolve("host.docker.internal")[0].getAddress());
             denied(() -> dns.resolve("elasticsearch"));
-            policy.validateUrl("https://open-chatgpt.ke.com");
+            policy.validateUrl("https://api.siliconflow.cn");
         });
     }
 

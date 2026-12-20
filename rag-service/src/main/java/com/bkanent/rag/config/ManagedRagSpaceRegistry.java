@@ -302,7 +302,7 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
                 || s.elasticsearchIndex() == null || !s.elasticsearchIndex().matches("[a-z0-9][a-z0-9_-]{0,254}")
                 || s.vectorSchema() == null || s.limits() == null) invalid();
         RagSpaceDefinition.VectorSchema v = s.vectorSchema();
-        if (!physical(v.database()) || !physical(v.collection()) || !logical(v.modelVersion())
+        if (!physical(v.database()) || !physical(v.collection()) || !validEmbeddingSchema(v)
                 || v.dimension() <= 0 || v.dimension() > 65536 || !physical(v.idField())
                 || !physical(v.contentField()) || !physical(v.metadataField()) || !physical(v.vectorField())
                 || !physical(v.sourceTypeField()) || !physical(v.sourceIdField())
@@ -324,6 +324,13 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
         if (!s.fields().keySet().containsAll(s.returnFields())) invalid();
         // Missing roles/profile keeps capabilities closed, rather than silently installing ADMIN or public access.
     }
+    private static boolean validEmbeddingSchema(RagSpaceDefinition.VectorSchema schema) {
+        // LR-540 只允许指定模型使用带斜杠的供应商标识。同维度旧向量不可混读或混写。
+        boolean siliconFlow = "BAAI/bge-m3".equals(schema.modelVersion());
+        if (siliconFlow != schema.collection().endsWith("_sf_bge_m3_v1")) return false;
+        return siliconFlow ? schema.dimension() == 1024 : logical(schema.modelVersion());
+    }
+
     private static boolean logical(String value) { return value != null && value.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"); }
     private static boolean physical(String value) { return value != null && value.matches("[A-Za-z_][A-Za-z0-9_]{0,254}"); }
     private static void invalid() { throw new RagException(RagErrorCode.INVALID_ARGUMENT, "spaces"); }

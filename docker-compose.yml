@@ -861,14 +861,12 @@ services:
       RAG_MAX_CONCURRENCY: ${RAG_MAX_CONCURRENCY:-8}
       RAG_ELASTICSEARCH_URIS: ${RAG_ELASTICSEARCH_URIS:-http://elasticsearch:9200}
       RAG_HTTP_MODE: MANAGED_INTERNAL
-      RAG_HTTP_ALLOWED_HOSTS: ${RAG_HTTP_ALLOWED_HOSTS:-elasticsearch,host.docker.internal,open-chatgpt.ke.com,bkanent-reranker-dev}
+      RAG_HTTP_ALLOWED_HOSTS: ${RAG_HTTP_ALLOWED_HOSTS:-elasticsearch,host.docker.internal,api.siliconflow.cn,bkanent-reranker-dev}
       RAG_MILVUS_HOST: ${RAG_MILVUS_HOST:-milvus}
       RAG_MILVUS_PORT: ${RAG_MILVUS_PORT:-19530}
       RAG_MILVUS_TOKEN: ${RAG_MILVUS_TOKEN:-}
       RAG_MILVUS_SECURE: ${RAG_MILVUS_SECURE:-false}
-      SYSTEM_EMBEDDING_API_KEY: ${SYSTEM_EMBEDDING_API_KEY:-}
-      SYSTEM_EMBEDDING_BASE_URL: ${SYSTEM_EMBEDDING_BASE_URL:-https://open-chatgpt.ke.com/v1}
-      SYSTEM_EMBEDDING_MODEL: ${SYSTEM_EMBEDDING_MODEL:-baai-m3-1b-base-v1-embedding-20240619}
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
       # Governed reranker on the dedicated internal network; identity pins fail closed on drift.
       SYSTEM_RERANK_ENDPOINT: ${SYSTEM_RERANK_ENDPOINT:-http://bkanent-reranker-dev:18111/api/v1/rerank}
       SYSTEM_RERANK_API_KEY: ${SYSTEM_RERANK_API_KEY:-}
