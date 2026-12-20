@@ -235,6 +235,13 @@ class MarketingDraftWorkflowTest {
         }
 
         JsonNode send(JsonNode command,boolean wrongBody) throws Exception {
+            return routed(command,wrongBody,"51",WRITE,"fixture-session",
+                    Map.of(AuthzContract.COMPANY_IDENTITY,11L,AuthzContract.DEPARTMENT_IDENTITY,8L),
+                    actual->tx.execute(status->handler.handle(context(actual))));
+        }
+
+        JsonNode routed(JsonNode command,boolean wrongBody,String actor,String operation,String session,Map<String,Long> ids,
+                        java.util.function.Function<JsonNode,JsonNode> execute) throws Exception {
             var now=Instant.now().getEpochSecond();
             var nonce=java.util.Base64.getUrlEncoder().withoutPadding()
                     .encodeToString(new java.security.SecureRandom().generateSeed(32));
@@ -247,17 +254,15 @@ class MarketingDraftWorkflowTest {
                     .put("taskId",taskId).put("contextId","native-img-origin").put("role","user");
             message.putArray("parts").addObject().put("kind","data").set("data",command);
             String bytes=rpc.toString();
-            var ids=Map.of(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY,11L,
-                    com.bkanent.common.authz.AuthzContract.DEPARTMENT_IDENTITY,8L);
-            var c=com.bkanent.common.authz.AuthzSignature.sign(new AuthorizationContext("51",1,0,FACT_HASH,List.of(WRITE),
-                    "agent-service","synthetic-entry",command.path("workflowId").asText(),"fixture-session",
+            var c=com.bkanent.common.authz.AuthzSignature.sign(new AuthorizationContext(actor,1,0,FACT_HASH,List.of(operation),
+                    "agent-service","synthetic-entry",command.path("workflowId").asText(),session,
                     FACT_HASH,FACT_HASH,nonce,now,now+120,now+120,ids,"Ed25519","fixture-authority",null),
                     issuer.getPrivate());
-            var fresh=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthzFreshness("51",1,0,
+            var fresh=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthzFreshness(actor,1,0,
                     com.bkanent.common.authz.AuthorizationStatus.ACTIVE,FACT_HASH,now,now+20,nonce,
                     "Ed25519","fixture-authority",null),issuer.getPrivate());
-            var binding=new com.bkanent.common.authz.DelegationBinding("agent-service","marketing-content-service","51",
-                    List.of(WRITE),c.runId(),taskId,requestId,
+            var binding=new com.bkanent.common.authz.DelegationBinding("agent-service","marketing-content-service",actor,
+                    List.of(operation),c.runId(),taskId,requestId,
                     com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(bytes.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
                     c.policyDigest(),freshNonce,now,now+14);
             var proof=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.CallerProof(
@@ -271,7 +276,7 @@ class MarketingDraftWorkflowTest {
             // 只替身 Servlet 容器；由实际守卫验签、检验请求正文、消费持久 nonce 并锁真实任务所有权。
             String wire=wrongBody?bytes+" ":bytes;
             var actual=json.readTree(wire).at("/params/message/parts/0/data");
-            return (JsonNode)guard.handle(wire,headers,()->tx.execute(status->handler.handle(context(actual))));
+            return (JsonNode)guard.handle(wire,headers,()->execute.apply(actual));
         }
     }
 
@@ -1296,6 +1301,164 @@ class MarketingDraftWorkflowTest {
         assertThat(sendSharedReview(staleCommand, REVIEW, staleActor)).isEqualTo(denied);
         assertThat(count("approval")).isEqualTo(reapprove ? 3 : 1);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt", Long.class)).isZero();
+    }
+
+    @Test
+    void twoAlreadyApprovedDraftsRejectFirstPrepareAfterUpgradeAndOnlySaveWorkingSuccessors() throws Exception {
+        clock.now=Instant.now();
+        new ResourceDatabasePopulator(migration("20261026_a2a_task_authorization.sql"),
+                migration("20261026_marketing_campaign_lifecycle.sql"),migration("20261204_campaign_department_authority.sql"),
+                migration("20261204_marketing_publication_workflow.sql"),
+                migration("20261215_marketing_publication_prepare_origin.sql")).execute(jdbc.getDataSource());
+        new ResourceDatabasePopulator(migration("20261204_marketing_draft_image_library.sql"),
+                migration("20261205_marketing_publication_image_update.sql"),
+                migration("20261207_marketing_publication_library_share_withdrawal.sql")).execute(jdbc.getDataSource());
+        var library = new DraftImageLibraryService(jdbc);
+        var store = new MarketingDraftJdbcStore(jdbc, json);
+        selection = new DraftImageSelectionService(jdbc, store, library);
+        var beans = new StaticListableBeanFactory(Map.of("library", library));
+        var font = Path.of(getClass().getResource("/imagelabel/MarketingLabelFixture.ttf").toURI());
+        artifacts = new ReviewedImageArtifacts(jdbc, key -> SOURCE_PNG.clone(),
+                new com.bkanent.marketing.imagelabel.AiImageLabelService(font), beans.getBeanProvider(DraftImageLibraryService.class));
+        service = new MarketingDraftWorkflowService(store, selection, json, clock, artifacts);
+        handler = new MarketingDraftWorkflowHandler(service, json);
+        var keypair = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var workflowHttp = transactional(service);
+        var ingress = new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                Map.of("fixture-preview", ServiceIdentityCrypto.encodePublicKey(keypair.getPublic())));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                new DraftImageLibraryController(transactional(library)), new DraftReviewImageController(workflowHttp),
+                new DraftImageController(new DraftImageCandidateLedger(jdbc, store, clock), transactional(selection), workflowHttp))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(ingress).build();
+        var scope = Map.of("ORG_STORE", 8L);
+        var image = success(17);
+        String path = "/marketing/draft-images/library/" + image.imageUuid();
+        var jsonType = org.springframework.http.MediaType.APPLICATION_JSON;
+        var head = json.createObjectNode().put("version", 1).put("contentHash", image.contentHash());
+        assertThat(signedDraftCall(mvc, keypair, "POST", path + "/publish", "17", WRITE, scope,
+                jsonType, json.writeValueAsBytes(head)).getStatus()).isEqualTo(200);
+        assertThat(signedDraftCall(mvc, keypair, "PUT", path + "/scope", "17", WRITE, scope,
+                jsonType, json.writeValueAsBytes(json.createObjectNode().put("scope", "STORE"))).getStatus()).isEqualTo(200);
+
+        // 发布账户和分派仅是演习原有权限夹具，审批必须通过真实工作流写入。
+        jdbc.update("""
+                INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active)
+                VALUES (7,'XIAOHONGSHU','approved-fixture','fixture','REAL',1)
+                """);
+        jdbc.update("""
+                INSERT INTO marketing_department_channel(account_id,department_id,external_user_id,endpoint_key,bound_by)
+                VALUES (7,8,'approved-fixture','approved-fixture',17)
+                """);
+        for (long actor : new long[]{17,18}) jdbc.update("""
+                INSERT INTO marketing_department_channel_grant(account_id,actor_user_id,operation,binding_version,active,assigned_by)
+                VALUES (7,?,'PUBLISH',1,1,17)
+                """,actor);
+        var authenticated=new NativeSignedMarketingDispatch();
+        var identities=Map.of(AuthzContract.COMPANY_IDENTITY,11L,AuthzContract.DEPARTMENT_IDENTITY,8L,"ORG_STORE",8L);
+        var oldDrafts=new java.util.LinkedHashMap<String,JsonNode>();
+        var stage=new com.bkanent.marketing.campaign.ApprovedPublicationContent(jdbc,json);
+        var channel=new DepartmentPublicationAuthority.Channel(7,8,"approved-fixture","approved-fixture",1,true);
+        for (String actor : List.of("17","18")) {
+            String run="approved-unsent-draft-"+actor;
+            var save=saveRequest(null).put("workflowId",run);
+            var pendingSave=signedApprovedStep(authenticated,save,actor,WRITE,identities);
+            var saved=signedApprovedStep(authenticated,source(save,pendingSave,available("21","v1","100","2BR")).put("workflowId",run),
+                    actor,WRITE,identities).at("/payload/ref");
+            var selectionRequest=new DraftImageController.Selection(draftRef(saved),image);
+            assertThat(signedDraftCall(mvc,keypair,"POST","/marketing/draft-images/selections",actor,WRITE,scope,jsonType,
+                    json.writeValueAsBytes(selectionRequest)).getStatus()).isEqualTo(200);
+            var submit=imageSubmit(saved,image).put("workflowId",run);
+            var pending=signedApprovedStep(authenticated,submit,actor,WRITE,identities);
+            assertThat(pending.path("status").asText()).isEqualTo("WAITING_HUMAN");
+            var decision=human(submit,pending,"APPROVE",json.createObjectNode()).put("workflowId",run);
+            var recheck=signedApprovedStep(authenticated,decision,actor,REVIEW,identities);
+            assertThat(recheck.path("status").asText()).isEqualTo("WAITING_DOMAIN");
+            var approved=signedApprovedStep(authenticated,source(submit,recheck,available("21","v1","100","2BR")).put("workflowId",run),
+                    actor,REVIEW,identities);
+            assertThat(approved.path("status").asText()).isEqualTo("SUCCEEDED");
+            var old=approved.at("/payload/draft");
+            assertThat(old.at("/assetRefs/0/version").asLong()).isOne();
+            assertThat(stage.find(old.path("ref"),channel)).isNotNull();
+            assertThat(artifacts.matchesManifest(old.at("/ref/contentId").asText(),old.at("/ref/revision").asLong(),old)).isTrue();
+            oldDrafts.put(actor,old);
+        }
+        assertThat(oldDrafts.get("17").at("/ref/contentId")).isNotEqualTo(oldDrafts.get("18").at("/ref/contentId"));
+        assertThat(count("approval")).isEqualTo(2);
+        var originalApprovals=jdbc.queryForList("SELECT * FROM marketing_workflow_draft_approval ORDER BY approval_id");
+        var originalOldRows=jdbc.queryForList("SELECT content_id,revision_no,draft_json FROM marketing_workflow_draft_revision ORDER BY content_id,revision_no");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow",Long.class)).isZero();
+        var edit=signedDraftCall(mvc,keypair,"PUT",path+"/draft?expectedVersion=1&expectedHash="+image.contentHash(),
+                "17",WRITE,scope,org.springframework.http.MediaType.IMAGE_PNG,editedPng());
+        assertThat(edit.getStatus()).isEqualTo(200);
+        var newer=json.treeToValue(json.readTree(edit.getContentAsByteArray()).path("data"),ImageRef.class);
+        assertThat(newer.imageUuid()).isEqualTo(image.imageUuid());
+        assertThat(newer.version()).isEqualTo(2);
+        for (var entry : oldDrafts.entrySet()) assertThat(signedSelectionUpdate(mvc,keypair,entry.getValue().path("ref"),entry.getKey(),scope)
+                .path("state").asText()).isEqualTo("CURRENT");
+        var explicitPublish=json.writeValueAsBytes(new DraftImageLibraryController.Head(newer.version(),newer.contentHash()));
+        assertThat(signedDraftCall(mvc,keypair,"POST",path+"/publish","17",WRITE,scope,jsonType,explicitPublish).getStatus()).isEqualTo(200);
+        var prepare=com.bkanent.marketing.campaign.ApprovedImagePrepareFixture.forReadiness(jdbc,json,artifacts);
+        for (var entry : oldDrafts.entrySet()) {
+            String actor=entry.getKey(); var original=entry.getValue(); var ref=original.path("ref");
+            var update=signedSelectionUpdate(mvc,keypair,ref,actor,scope);
+            assertThat(update.path("state").asText()).isEqualTo("UPDATE_AVAILABLE");
+            assertThat(json.treeToValue(update.at("/currentAssets/0"),ImageRef.class)).isEqualTo(newer);
+            assertThat(signedDraftCall(mvc,keypair,"GET",path+"/versions/2/"+newer.contentHash(),actor,WRITE,scope,jsonType,new byte[0])
+                    .getContentAsByteArray()).isEqualTo(editedPng());
+            var makePlan=request("marketing.publish.prepare").put("workflowId","approved-unsent-prepare-"+actor);
+            makePlan.putObject("payload").put("platform","XIAOHONGSHU").set("approvedDraft",ref);
+            var denied=authenticated.routed(makePlan,false,actor,"marketing.campaign.prepare","approved-3-9-session",identities,
+                    actual->prepare.handle(context(actual)));
+            assertThat(denied.path("status").asText()).isEqualTo("FAILED");
+            assertThat(denied.at("/payload/code").asText()).isEqualTo("CONTENT_NOT_APPROVED");
+            var replacementBody=json.writeValueAsBytes(new DraftImageController.Refresh(draftRef(ref)));
+            var refresh=signedDraftCall(mvc,keypair,"POST","/marketing/draft-images/selections/refresh",actor,WRITE,scope,jsonType,replacementBody);
+            assertThat(refresh.getStatus()).isEqualTo(200);
+            var working=json.readTree(refresh.getContentAsByteArray()).path("data");
+            var next=working.path("draft");
+            assertThat(next.path("contentId")).isEqualTo(ref.path("contentId"));
+            assertThat(next.path("revision").asLong()).isEqualTo(ref.path("revision").asLong()+1);
+            assertThat(json.treeToValue(working.at("/selectedAssets/0"),ImageRef.class)).isEqualTo(newer);
+            assertThat(stage.find(next,channel)).isNull();
+            var oldRev=ref.path("revision").asLong();
+            assertThat(jdbc.queryForObject("SELECT draft_json FROM marketing_workflow_draft_revision WHERE content_id=? AND revision_no=?",
+                    String.class,ref.path("contentId").asText(),oldRev)).isEqualTo(original.toString());
+            var nextJson=json.readTree(jdbc.queryForObject("SELECT draft_json FROM marketing_workflow_draft_revision WHERE content_id=? AND revision_no=?",
+                    String.class,ref.path("contentId").asText(),oldRev+1));
+            assertThat(nextJson.path("listingSnapshot")).isEqualTo(original.path("listingSnapshot"));
+            var replay=signedDraftCall(mvc,keypair,"POST","/marketing/draft-images/selections/refresh",actor,WRITE,scope,jsonType,replacementBody);
+            assertThat(json.readTree(replay.getContentAsByteArray()).path("data")).isEqualTo(working);
+            if (actor.equals("18")) {
+                assertThat(signedDraftCall(mvc,keypair,"POST","/marketing/draft-images/selections/refresh","17",WRITE,scope,jsonType,replacementBody)
+                        .getStatus()).isEqualTo(403);
+                var malformed=new DraftRef(ref.path("contentId").asText(),oldRev,"0".repeat(64));
+                assertThat(signedDraftCall(mvc,keypair,"POST","/marketing/draft-images/selections/refresh",actor,WRITE,scope,jsonType,
+                        json.writeValueAsBytes(new DraftImageController.Refresh(malformed))).getStatus()).isEqualTo(409);
+                assertThat(signedDraftCall(mvc,keypair,"PUT",path+"/scope","17",WRITE,scope,jsonType,
+                        json.writeValueAsBytes(json.createObjectNode().put("scope","OWNER"))).getStatus()).isEqualTo(200);
+                assertThat(signedSelectionUpdate(mvc,keypair,next,actor,scope).path("state").asText()).isEqualTo("UNAVAILABLE");
+                assertThat(signedDraftCall(mvc,keypair,"POST","/marketing/draft-images/selections/refresh",actor,WRITE,scope,jsonType,replacementBody)
+                        .getStatus()).isEqualTo(403);
+            }
+        }
+        assertThat(jdbc.queryForList("SELECT * FROM marketing_workflow_draft_approval ORDER BY approval_id")).isEqualTo(originalApprovals);
+        assertThat(jdbc.queryForList("SELECT content_id,revision_no,draft_json FROM marketing_workflow_draft_revision WHERE revision_no<=2 ORDER BY content_id,revision_no"))
+                .isEqualTo(originalOldRows);
+        assertThat(count("revision")).isEqualTo(6);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_workflow WHERE frozen_state_json IS NOT NULL",Long.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Long.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_prepare_origin WHERE company_id=11 AND plan_id IS NULL",Long.class)).isEqualTo(2);
+        System.out.println("TWO_ALREADY_APPROVED_DRAFTS_DENY_FIRST_PREPARE_AND_APPEND_ONLY_CURRENT_WORKING_REVISIONS_OK");
+    }
+
+    private JsonNode signedApprovedStep(NativeSignedMarketingDispatch auth,JsonNode command,String actor,String operation,
+                                        Map<String,Long> scope) throws Exception {
+        return auth.routed(command,false,actor,operation,"approved-3-9-session",scope,
+                actual->tx.execute(status->handler.handle(context(actual))));
+    }
+
+    private static DraftRef draftRef(JsonNode node) {
+        return new DraftRef(node.path("contentId").asText(),node.path("revision").asLong(),node.path("contentHash").asText());
     }
 
     private JsonNode sendSharedReview(JsonNode request, String operation, String actor) {
