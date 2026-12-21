@@ -38,6 +38,16 @@ r01 扩展环境的业务 MinIO、RocketMQ、只读 MCP、宿主 Redis TLS 及�
 
 **共享引导项不是 RAG 运行凭据。** 引导器还会补齐全栈业务 MinIO 的 `MINIO_ROOT_USER`（默认 `bkagent`）/ `MINIO_ROOT_PASSWORD`、MySQL MCP 账号 `mcp_ro` 对应的 `MYSQL_MCP_PASSWORD` / MCP 客户端令牌 `MYSQL_MCP_TOKEN`，以及 `AUTH_TOKEN_SECRET`、`INTERVIEW_TICKET_SECRET`、`CUSTOMER_LISTING_READ_SECRET`、`MARKETING_LISTING_READ_SECRET`。它们属于主 Compose 展开或其他模块所需的配置；这些服务不在轻量栈内，不另行手填，也不要拿它们代替上表凭据。
 
+### r01 Windows 宿主业务身份
+
+| 用途 | 根 `.env` 中的输入 | 使用范围 |
+|---|---|---|
+| Agent JDBC | `DEV_APP_MYSQL_USER` / `DEV_APP_MYSQL_PASSWORD` | 宿主来源的 `agent_host_jvm`，只获 `bk_agent` 的指定表权限；不是其他通用服务的用户。 |
+| Agent Redis 限流 | `AGENT_REDIS_USERNAME` / `AGENT_REDIS_PASSWORD` | `agent-rate-limit`：四种 Supervisor 入口的计数及过期。 |
+| 平台 Redis 排名 | `PLATFORM_OPERATIONS_REDIS_USERNAME` / `PLATFORM_OPERATIONS_REDIS_PASSWORD` | `platform-ranking`：三种排行榜的 ZSET 读取和重建；不使用 Auth 的撤销账号或宿主 `rag:dev:*` 账号。 |
+
+实际授权验证与宿主 Dubbo/ES 的不同状态见 [Windows 宿主 JVM 联调](r01-dev-infrastructure.md#windows-宿主-jvm-联调)。
+
 ### 业务管理员：房源和 Memory 共用一个用户
 
 建空间时，先用同一隔离环境的真实 Auth 登录，再调用 `/auth/me` 确认用户仍启用且具备当前授权模式所需的管理权限。已有合适的开发管理员就复用；没有才通过已授权的 Auth 用户管理接口创建。不要给每个空间或业务各建一个人类登录账号。在配有本地 Auth 附属栈的环境，`AUTH_ADMIN_USERNAME` / `AUTH_ADMIN_PASSWORD` 是本地运维客户端的登录输入，不是服务端建号开关。短期 token 只放在进程内，不写回 `.env` 或 Nacos。

@@ -152,8 +152,22 @@ class ServiceEnvWiringTest(unittest.TestCase):
             self.assertTrue(mounts[path]["source"].replace("\\", "/").endswith("/.secrets/rag-auth-r01/tls/ca.crt"))
             self.assertTrue(mounts[path]["read_only"])
             self.assertFalse(mounts[path].get("bind", {}).get("create_host_path", False))
-        scoped = apps(render(MAIN, R01, DEV_APP_MYSQL_USER="business", DEV_APP_MYSQL_PASSWORD="fixture-business"))
-        self.assertEqual(GENERIC_DB, {name for name, e in scoped.items() if "fixture-business" in e.values()})
+
+    def test_r01_agent_db_pair_is_not_a_general_business_identity(self):
+        config = render(MAIN, R01, MYSQL_USER="root", MYSQL_PASSWORD="fixture-admin",
+                        DEV_APP_MYSQL_USER="fixture-agent", DEV_APP_MYSQL_PASSWORD="fixture-agent-pw",
+                        RAG_MYSQL_USER="fixture-rag", PLATFORM_OPERATIONS_DB_USER="fixture-platform")
+        svc = apps(config)
+        for value in ("fixture-agent", "fixture-agent-pw"):
+            self.assertEqual({"agent-service"}, {n for n, s in config["services"].items()
+                                                if value in s.get("environment", {}).values()})
+        for name in GENERIC_DB - {"agent-service"}:
+            self.assertEqual(("", ""), (svc[name]["MYSQL_USER"], svc[name]["MYSQL_PASSWORD"]))
+        for name, user, password in (("agent-service", "fixture-agent", "fixture-agent-pw"),
+                                     ("platform-operations-service", "fixture-platform", "fixture-PLATFORM_OPERATIONS_DB_PASSWORD"),
+                                     ("rag-service", "fixture-rag", "fixture-RAG_MYSQL_PASSWORD")):
+            self.assertEqual((user, password), (svc[name]["MYSQL_USER"], svc[name]["MYSQL_PASSWORD"]))
+        self.assertTrue(all("fixture-admin" not in e.values() for e in svc.values()))
 
 
 if __name__ == "__main__":

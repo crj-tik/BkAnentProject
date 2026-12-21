@@ -1,9 +1,10 @@
 # 与主编排合并，仅用于显式指定的业务 JVM；不要用此组合启动基础设施或重复启动附属 Auth。
 # 输入 --env-file .env --env-file .secrets/rag-auth-r01/redis.env，不能把两个文件作为容器 env_file。
 # r01 根文件的通用 MySQL 是宿主管理身份。待部署 JVM 未获业务账号时不回退 root。
+# 显式空值覆盖主编排的管理员；不能把 Agent 身份分发给尚未开户的域。
 x-business-db: &business-db
-  MYSQL_USER: ${DEV_APP_MYSQL_USER:-}
-  MYSQL_PASSWORD: ${DEV_APP_MYSQL_PASSWORD:-}
+  MYSQL_USER: ""
+  MYSQL_PASSWORD: ""
 
 x-redis-tls: &redis-tls
   REDIS_PORT: "6380"
@@ -39,9 +40,11 @@ services:
     volumes: [*ca, *truststore]
 
   agent-service:
-    # 普通业务须另行开通限流等键权限，不能借用 rag:dev:* 或 authz reader。
+    # 变量仅分发给 Agent；r01 已开户身份限制宿主来源，不为容器放宽。
     environment:
-      <<: [*redis-tls, *business-db]
+      <<: *redis-tls
+      MYSQL_USER: ${DEV_APP_MYSQL_USER:-}
+      MYSQL_PASSWORD: ${DEV_APP_MYSQL_PASSWORD:-}
     volumes: [*ca, *truststore]
 
   customer-service:

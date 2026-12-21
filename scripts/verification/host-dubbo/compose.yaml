@@ -1,0 +1,31 @@
+name: bk-host-dubbo-r01
+x-forward: &forward
+  image: busybox@sha256:fd7dc98638c8e305f4dc34e979f1c0fdfdcaeb0fbf8fcff77ae834b6da3d7e6e
+  pull_policy: never
+  user: '65534:65534'
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 64
+  mem_limit: 32m
+  restart: unless-stopped
+  networks: [bk]
+  volumes: ['./forward.sh:/forward.sh:ro']
+  entrypoint: [/bin/sh, /forward.sh, listen]
+services:
+  auth-forward:
+    <<: *forward
+    environment:
+      TARGET_ID: ${AUTH_TARGET_ID:?Run bridge.py up}
+      RPC_PORT: '20881'
+    ports: ['127.0.0.1:21881:20881']
+  rag-forward:
+    <<: *forward
+    environment:
+      TARGET_ID: ${RAG_TARGET_ID:?Run bridge.py up}
+      RPC_PORT: '20898'
+    ports: ['127.0.0.1:21898:20898']
+networks:
+  bk:
+    external: true
+    name: bk-rag-dev-r01_bk

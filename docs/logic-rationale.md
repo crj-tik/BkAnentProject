@@ -4759,3 +4759,19 @@
 **根因**　发布时替换密码会让它们进入 Nacos 的历史版本；根 `.env` 的回环地址、宿主 CA 路径也不能直接给容器。单纯回读成功既无法证明覆盖前没有人工修改，也不能证明尚未启动的服务已经取得正确身份。发布证据与运行态证据必须分别记录。
 
 **位置与关联**　`nacos/README.md`、`scripts/deploy/r01-nacos-sync.py`、`docker-compose.yml`、`docs/r01-dev-infrastructure.md`。关联 LR-545、LR-547、KI-416。
+
+## LR-549 宿主 Dubbo 只转换注册中心已经选中的 r01 提供者
+
+**结论**　Windows 开发消费者仍订阅 Nacos。仅在显式启用的宿主进程中，将通知里协议、应用、接口、端口、容器地址和发布标识均匹配的实例换成该实例的回环映射。没有符合条件的通知就清空目录；提供者重建后重新核实映射。Docker 客户端保留原公告地址。
+
+**根因**　Docker Desktop 的容器 IP 不是 Windows 的开发路由；简单发布端口不会改变 Nacos 通知，改 provider 公告为 localhost 又会破坏容器调用。固定接口直连无法证明发现，并可能在服务下线后继续指向旧服务。宿主适配不授业务权限，也不改变 Elasticsearch 对回环的拒绝。
+
+**位置与关联**　`HostLoopbackAddressListener`、`HostLoopbackTransporter`、`scripts/verification/host-dubbo/`、`application-host-r01.yml`。关联 LR-34、LR-548、KI-100。
+
+## LR-550 开发身份以实际可执行操作分配，不以逻辑库编号或共享变量名授权
+
+**结论**　r01 的 `DEV_APP_MYSQL_*` 仅用于 Agent 的明细表权限及受限宿主来源。限流和排行 Redis 用户各自只持固定命令及键模式；Auth 撤销、授权 reader/writer 和 `rag:dev:*` 保持独立。
+
+**根因**　共享密码一旦交给多个业务进程就无法靠默认数据库限制访问。MySQL 逻辑删除需要 UPDATE 而非物理 DELETE；Redis `SELECT 1` 仅选择逻辑 DB，不构成安全隔离。应按真实客户端正向操作和越域拒绝同时验收。
+
+**位置与关联**　`docker/mysql/init-manifest.tsv` 中的 `r01-host-agent` 步骤、`docker/dev-infra/service-env.r01.yml`、`scripts/verification/host-redis/`。关联 LR-545、LR-547、KI-48。

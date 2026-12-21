@@ -109,7 +109,7 @@ def main() -> None:
     target_case = re.search(r'case "\$phase:\$db" in(.*?)\n  esac', runner, re.S)
     if not target_case:
         fail("deployment runner target allowlist was not found")
-    allowed = set(re.findall(r"(?:fresh|upgrade|rag-dev):bk_[a-z0-9_]+", target_case.group(1)))
+    allowed = set(re.findall(r"(?:fresh|upgrade|rag-dev|r01-host-agent):bk_[a-z0-9_]+", target_case.group(1)))
 
     applied_migration_branch = re.search(
         r'if \[ -n "\$\{previous:-\}" \]; then(.*?)\n  fi', runner, re.S
@@ -151,6 +151,10 @@ def main() -> None:
                   if phase == "rag-dev" or path.endswith("_rag_dev_runtime.sql")]
     if local_only != [("rag-dev", "bk_rag", "sql/migrations/20261221_rag_dev_runtime.sql")]:
         fail("the RAG development account must be isolated from normal initialization and upgrades")
+    agent_only = [(r[1], r[2], r[3], r[4]) for r in rows if r[1] == 'r01-host-agent' or 'r01_host_agent' in r[4]]
+    if agent_only != [('r01-host-agent', 'r01-host-agent-runtime-20261221-v1', 'bk_agent',
+                       'sql/migrations/20261221_r01_host_agent_runtime.sql')]:
+        fail('r01 host Agent account must have a unique opt-in migration')
     missing = EXPECTED_AUTHZ_MIGRATIONS - observed
     if missing:
         fail(f"required auth/A2A migration entries are missing: {sorted(missing)}")

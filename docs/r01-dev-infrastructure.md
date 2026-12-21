@@ -42,7 +42,32 @@ python -I scripts/deploy/r01-nacos-sync.py check
 
 带可信基线的检查返回 2 表示有可应用的差异；返回 1 则按输出审查阻断/错误项。同步按 Data ID 独立写入，不是十二项事务，失败后先回读，不删除配置或强行覆盖新版本。不要填写 `public`，也不要用 `envsubst` 展开凭据。
 
-**尚未启动的 JVM：**另有 [r01 环境覆盖](../docker/dev-infra/service-env.r01.yml)，与主 `docker-compose.yml` 合并可检查指定业务的私网地址、TLS 公证书挂载和按服务注入的变量。一般业务数据库使用 `DEV_APP_MYSQL_USER/PASSWORD`（没有对应授权则留空，不能回退根 `.env` 的宿主管理员）。Agent/平台业务 Redis 也是各取已获授权的身份。不要用这套组合启动整套 `full` 或重复启动 Auth；已有 Auth、RAG 的日常命令如下。
+**尚未启动的 JVM：**另有 [r01 环境覆盖](../docker/dev-infra/service-env.r01.yml)，与主 `docker-compose.yml` 合并可检查指定业务的私网地址、TLS 公证书挂载和按服务注入的变量。当前 `DEV_APP_MYSQL_USER/PASSWORD` 只属于 **Agent 宿主开发**，不能交给其他业务 JVM。其他通用业务域不继承它、不回退宿主 root；RAG、平台经营和运行中的附属 Auth 继续使用各自的接线。Agent、平台的业务 Redis 各用自己的一对凭据。不要用这套组合启动整套 `full` 或重复启动 Auth；已有 Auth、RAG 的日常命令如下。
+
+## Windows 宿主 JVM 联调
+
+| 目标 | 宿主接线 | 已验证的边界 |
+|---|---|---|
+| Auth / RAG Dubbo | `RAG_DUBBO_REGISTRY_ADDRESS="nacos://127.0.0.1:8848?namespace=BK-AGENT&group=DEFAULT_GROUP&register=false"`。Windows 通过 Nacos 订阅，受控消费端适配只转换已识别的 provider 到 `127.0.0.1:21881`、`:21898`；不是 per-interface 直连。 | Windows 用实际 RAG、Agent 制品，Auth 返回并验签 ADMIN DTO。RAG 对无账本记录返回鉴权后的 `NOT_FOUND`；错签被拒，未注册版本返回 `NO_PROVIDER`。容器客户端不启用适配，仍走私网原端口 `20881/20898`。 |
+| 本机 RAG 调试进程 | `host-r01` profile 独立监听 `127.0.0.1:19018`，不抢容器 HTTP `9101/9018`。选择 `FORCE_INTERFACE`、不注册、不导出、不启动 worker；不加载供应商真实密钥。 | `--verify` 启动时检查 liveness，退出后检查端口释放、provider 名单不变。**此模式不是新的 RAG 服务端**：原生 readiness 要求导出 RPC，因此不把 consumer-only 的 readiness 503 改成 UP。 |
+| Agent MySQL | Windows 用 `DEV_APP_MYSQL_USER/PASSWORD`，受管用户 `agent_host_jvm` 限定实测来源。宿主 Java 连接应映射到进程内 `MYSQL_USER/PASSWORD`，只传 Agent，用 `bk_agent`；不能把根 `.env` 的宿主管理账号整体导出给 JVM。 | 本机 Connector/J 经 TLS 成功，26 张表共 68 项表权，合成行插入/更新/读取后回滚。8 个越权反例被拒，包括 `bk_auth`、`bk_rag`、迁移表、DDL、物理 DELETE。该 Host 限制不证明同一账号允许 Docker 容器来源；不把它扩大为 `%`。 |
+| 业务 Redis | Agent 选 `AGENT_REDIS_USERNAME/PASSWORD`；平台选 `PLATFORM_OPERATIONS_REDIS_USERNAME/PASSWORD`。宿主各自映射到 Spring 的 Redis username/password，并保持 TLS 和 CA；**不要仍使用普通宿主 `SPRING_DATA_REDIS_USERNAME/PASSWORD` 或授权 reader/writer**。 | Windows 用实际 Spring Data/Lettuce 跑计数、限流/到期和三类排行读写，8 项真实越权操作 `NOPERM`。真实服务仍保持原有开关。见[精确命令、键范围与验证入口](../scripts/verification/host-redis/README.md)。 |
+| ES / Milvus | Milvus 回环端口可连接；ES 的 `127.0.0.1:9200` 只适合普通客户端，**不适合宿主 RAG 的生产 HC4**。 | Windows `ENDPOINT_POLICY_DENIED`；容器侧 schema 和无命中检索通过。宿主关键词/混合链路仍 **BLOCKED**，见 KI-420。未修改系统 hosts、路由、网卡、防火墙或 Nacos 出站策略。 |
+
+在仓库根目录复验（Java 17；`verify` 不调用模型、不灌数）：
+
+```bash
+mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service,agent-service -am -DskipTests package
+python -I scripts/verification/host-dubbo/bridge.py up
+python -I scripts/verification/host-dubbo/verify.py
+python -I scripts/local/r01-host-rag.py --verify
+python -I -B scripts/verification/host-redis/verify.py
+powershell.exe -NoProfile -File scripts/verification/host-es.ps1 -ContainerControl
+```
+
+`bridge.py up` 创建两个只发布回环端口的转发容器，核对注册实例与当前容器身份，写本机受限映射。它不把提供者注册成静态清单。Auth 或 RAG provider 重建后先重新 `up`，再重启宿主引用。手工启动业务 JVM 时，使用包含最新 `common` 的制品、`BK_HOST_DUBBO_ENABLED=true`、`BK_HOST_DUBBO_MAP=<工作树绝对路径>/.secrets/host-jvm-r01/dubbo-map.properties` 和 JVM 参数 `-Ddubbo.application.migration.step=FORCE_INTERFACE`；不要传接口直连 `url`。`bridge.py down` 只移除转发器，不触碰 Auth/RAG 卷；完整回退或停止核心栈前先停宿主调试 JVM 和转发器。
+
+Agent 数据库只复核本项时，使用 `bash scripts/deploy/run-init-manifest.sh --mode r01-host-agent --container bk-rag-dev-r01-mysql-1`；预览加 `--dry-run`。不要使用全局 `upgrade` 重演历史。凭据来源受限，不提交真实值。
 
 ## 日常启停（仓库根目录，Git Bash）
 

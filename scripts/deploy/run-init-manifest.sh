@@ -9,13 +9,20 @@ CONTAINER=""
 DRY_RUN=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --mode) [ "$#" -ge 2 ] || { printf '%s\n' '--mode requires fresh|upgrade' >&2; exit 64; }; MODE="$2"; shift 2 ;;
+    --mode) [ "$#" -ge 2 ] || { printf '%s\n' '--mode requires fresh|upgrade|r01-host-agent' >&2; exit 64; }; MODE="$2"; shift 2 ;;
     --container) [ "$#" -ge 2 ] || { printf '%s\n' '--container requires a name' >&2; exit 64; }; CONTAINER="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; exit 64 ;;
   esac
 done
-case "$MODE" in fresh|upgrade) ;; *) printf '%s\n' 'Invalid initialization mode' >&2; exit 64 ;; esac
+agent_version=r01-host-agent-runtime-20261221-v1
+case "$MODE" in
+  fresh|upgrade) ;;
+  r01-host-agent) [ "$CONTAINER" = bk-rag-dev-r01-mysql-1 ] || { printf '%s\n' 'Expected existing r01 MySQL container' >&2; exit 64; } ;;
+  *) printf '%s\n' 'Invalid initialization mode' >&2; exit 64 ;;
+esac
+agent_entries=0
+agent_history=()
 [ -f "$MANIFEST" ] || { printf '%s\n' 'Initialization manifest missing' >&2; exit 66; }
 command -v sha256sum >/dev/null || { printf '%s\n' 'sha256sum is required' >&2; exit 69; }
 rag_dev=0
@@ -37,6 +44,9 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   [ "$((10#$order))" -gt "$last" ] || { printf '%s\n' 'Manifest order must be unique and increasing' >&2; exit 65; }
   last="$((10#$order))"
   case "$phase:$db" in
+    r01-host-agent:bk_agent)
+      [ "$version" = "$agent_version" ] || exit 65
+      agent_entries=$((agent_entries + 1)) ;;
     fresh:bk_auth|fresh:bk_interview|rag-dev:bk_rag|\
     upgrade:bk_auth|upgrade:bk_agent|upgrade:bk_rag|upgrade:bk_listing|upgrade:bk_memory|\
     upgrade:bk_interview|upgrade:bk_marketing|upgrade:bk_notification|upgrade:bk_business|\
@@ -50,13 +60,27 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   actual="$(tr -d '\r' < "$ROOT/$file" | sha256sum)"; actual="${actual%% *}"
   check_actual="$(tr -d '\r' < "$ROOT/$check" | sha256sum)"; check_actual="${check_actual%% *}"
   [ "$actual" = "$checksum" ] && [ "$check_actual" = "$check_checksum" ] || { printf 'Checksum mismatch: %s\n' "$version" >&2; exit 65; }
+  if [ "$phase:$db" = upgrade:bk_agent ]; then agent_history+=("$version:$checksum:$check_checksum"); fi
 done < "$MANIFEST"
+if [ "$MODE" = r01-host-agent ]; then
+  [ "$agent_entries" = 1 ] && [ "${#agent_history[@]}" -gt 0 ] || { printf '%s\n' 'Agent migration or history missing' >&2; exit 65; }
+fi
 if [ "$DRY_RUN" -eq 0 ] && [ -n "$CONTAINER" ]; then
   owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$CONTAINER")"
-  [ "$owner" = bk-anent-dev:mysql ] || { printf '%s\n' 'Refusing non-project MySQL container' >&2; exit 64; }
+  if [ "$MODE" = r01-host-agent ]; then
+    # 只有这个模式接受 r01 标签；再核对现有卷、宿主绑定与固定来源，普通升级仍拒绝 r01。
+    [ "$owner" = bk-rag-dev-r01:mysql ] || { printf '%s\n' 'Refusing non-r01 MySQL container' >&2; exit 64; }
+    binding="$(docker inspect --format '{{(index .NetworkSettings.Networks "bk-rag-dev-r01_bk").Gateway}}:{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Name}}{{end}}{{end}}:{{json (index .NetworkSettings.Ports "3306/tcp")}}' "$CONTAINER")"
+    [ "$binding" = '172.24.0.1:bk-rag-dev-r01_mysql-data:[{"HostIp":"127.0.0.1","HostPort":"3306"}]' ] || { printf '%s\n' 'Unexpected r01 MySQL volume or endpoint' >&2; exit 64; }
+  else
+    [ "$owner" = bk-anent-dev:mysql ] || { printf '%s\n' 'Refusing non-project MySQL container' >&2; exit 64; }
+  fi
 fi
 mysql_sql() {
-  if [ -n "$CONTAINER" ]; then
+  if [ "$MODE" = r01-host-agent ]; then
+    # 此单项不用平台凭据；管理员口令只从已核对容器的环境取，不经宿主转发。
+    MSYS_NO_PATHCONV=1 docker exec -i "$CONTAINER" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --no-defaults -uroot --protocol=socket --batch --skip-column-names --default-character-set=utf8mb4'
+  elif [ -n "$CONTAINER" ]; then
     MSYS_NO_PATHCONV=1 docker exec -i "$CONTAINER" sh -c '
       app_hex=""
       source_hex=""
@@ -89,13 +113,23 @@ mysql_sql() {
   fi
 }
 retirement_ledger_exists=0
-if [ "$DRY_RUN" -eq 0 ]; then
+if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != r01-host-agent ]; then
   retirement_ledger_exists="$(printf "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='bk_auth' AND table_name='retired_schema_migration';\n" | mysql_sql)"
 fi
 while IFS=$'\t' read -r order phase version db file checksum check check_checksum extra; do
   check_checksum="${check_checksum%$'\r'}"
   extra="${extra%$'\r'}"
   case "$order" in ''|\#*) continue ;; esac
+  if [ "$MODE" = r01-host-agent ]; then
+    [ "$phase" = r01-host-agent ] || continue
+    printf '%s %s -> %s [%s]\n' "$order" "$version" "$db" "$phase"
+    if [ "$DRY_RUN" = 0 ]; then
+      source "$ROOT/scripts/deploy/r01-host-agent-db.sh"
+      apply_r01_agent
+    fi
+    continue
+  fi
+  [ "$phase" != r01-host-agent ] || continue
   if [ "$MODE" = upgrade ] && [ "$phase" = fresh ]; then continue; fi
   if [ "$phase" = rag-dev ] && [ "$rag_dev" != 1 ]; then continue; fi
   printf '%s %s -> %s [%s]\n' "$order" "$version" "$db" "$phase"

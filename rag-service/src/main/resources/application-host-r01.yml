@@ -1,0 +1,30 @@
+# 只给 Windows 本机的消费端调试进程。保留远端配置读取和 Dubbo 订阅，不对其他服务提供 RPC。
+server:
+  address: 127.0.0.1
+  port: ${RAG_HTTP_PORT:19018}
+spring:
+  cloud:
+    nacos:
+      discovery:
+        enabled: false
+        register-enabled: false
+dubbo:
+  application:
+    name: r01-windows-rag-debug
+    register-consumer: false
+    qos-enable: false
+  registry:
+    register: false
+    subscribe: true
+    enable-empty-protection: false
+  provider:
+    export: false
+    register: false
+  consumer:
+    protocol: dubbo
+    retries: 0
+    cluster: failfast
+rag:
+  index:
+    worker:
+      enabled: false

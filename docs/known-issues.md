@@ -514,6 +514,8 @@
 
 **2026-12-21 进展**：服务自己的 Nacos 模板已补普通业务 Redis host、port、username、password 和 TLS，readiness 引用相同 Spring 客户端地址；r01 容器连接单列私网端点和信任材料。没有启用 Redis 限流或修改默认 readiness 决策，不能据此宣称实际限流链已联测，状态仍为 OPEN。关联 LR-548。
 
+**r01 宿主验证**：已用 `agent-rate-limit` 身份与生产限流代码实测首次放行、超限拒绝、窗口到期，越域访问返回 `NOPERM`。未改变运行服务选择的 provider，也未变更默认 `memory` 模式的 readiness 依赖；本条仍不能按整服务验收关闭。关联 LR-550。
+
 **关联**：KI-49（同类 readiness 误配）。
 
 ## KI-49 [FIXED·2026-10-29·P2] compare-engine 无数据库却把 database 列为就绪必需
@@ -3370,3 +3372,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 - **复现**：2026-12-21，Python 3.14 `ssl.create_default_context(cafile=...)` 校验 r01 Redis 环回地址时返回 OpenSSL 错误 92；旧 CA 有 `CA:TRUE`，但没有 `keyUsage`。叶证书的 SAN、服务端 EKU 和 AKI 正确。普通客户端能连接，不能代替严格验链。
 - **修复与验收**：保留 CA 私钥、subject、SKI 和原有效期，仅补发含 critical `keyCertSign,cRLSign` 的 CA 公证书。未改叶证书或原 Java 信任库；新旧公证书可回退。Python 默认严格模式下实际 SET/GET/TTL 通过。Redis 与 Auth 原位重启后，旧 Java 信任仍可用，重启前有效令牌 `/auth/me` 返回 200，已注销令牌仍返回 401。
+
+## KI-420 [OPEN·Windows 原生开发] r01 Elasticsearch 没有经确认隔离的宿主私网入口
+
+- **实测**：2026-12-21，ES 宿主只发布 `127.0.0.1:9200`；Windows 生产 HC4 按策略返回 `ENDPOINT_POLICY_DENIED`。容器 IP 在 Windows 上选中物理 WLAN 默认路由，未向该地址发送请求；WSL 虚拟网并非 r01 独占。`curl` 或普通 ES 客户端访问回环不证明 RAG 关键词/混合检索可用。
+- **对照与恢复条件**：同一 r01 RAG 镜像和网络命名空间中，生产 HC4 对 `listing.knowledge` 的 HEAD/mapping 返回 200；生产 `search` 对随机合成标识返回 0 条，无写入、无模型出站。要关闭此项，需已批准的专用私网入口、精确绑定和 `/32`，并在 Windows 用 `scripts/verification/host-es.ps1 -WindowsLive` 验证；不得改用共享 WSL、物理 LAN 或放宽回环策略。关联 LR-34。
