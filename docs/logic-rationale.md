@@ -4719,3 +4719,11 @@
 **根因**　旧约束没有候选许可回调。只看最终结果为空，无法排除召回本来为空或敏感正文已经传给重排。私有路径先核实许可回调收到原请求及两条去重后的候选引用，再核实获准正文和实际输出。模拟回调仅用于离线兼容检查。
 
 **位置与关联**　`RagMemoryReplayTest`、`RagReplayAuthorization`、`RagReplayFixture`、`RagRetrievalService.authorizeCandidates`。关联 KI-413、LR-539。
+
+## LR-544 同条件回放按完整有序候选核对，质量得分单独比较
+
+**结论**　T05 同版两轮必须逐题比对请求顺序、失败和判满状态、完整候选池顺序、版本、摘要及实际留存证据。重放存在差异或计分违规时留存差异类别并拒绝通过。A/B 实验仍按原质量指标分析增减。
+
+**根因**　同等级候选对调或 K 之外的证据变化都可能不影响汇总得分。两次都产生相同违规也不能当作合格基线。比对报告只列题号与差异类别，不重复写出候选正文或内容摘要。
+
+**位置与关联**　`RagOfflineScore.repeat`、`RagLocalReplayTest`、`RagOfflineScoreTest`、[同条件回放](../openspec/changes/upgrade-isolated-rag-retrieval/baseline.md)。关联 LR-539。

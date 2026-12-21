@@ -121,6 +121,7 @@ java -cp "$cp_eval" com.bkanent.rag.evaluation.RagDatasetAudit "$root/data"
 ```bash
 java -cp "$cp_eval" com.bkanent.rag.evaluation.RagOfflineScore "$root/data" "$root/A.json" "$root/report-A.json"
 java -cp "$cp_eval" com.bkanent.rag.evaluation.RagOfflineScore "$root/data" "$root/A.json" "$root/B.json" "$root/diff-AB.json"
+java -cp "$cp_eval" com.bkanent.rag.evaluation.RagOfflineScore --repeat "$root/data" "$root/A-r01.json" "$root/A-r02.json" "$root/repeat-A.json"
 ```
 
 ### 输入契约
@@ -154,6 +155,14 @@ java -cp "$cp_eval" com.bkanent.rag.evaluation.RagOfflineScore "$root/data" "$ro
 - requestId 为合成题号，运行请求 ID 由受控端独立映射。按排名记录文档，版本与原始投影哈希须在受控端取证。仅有 ID 时不得从预期答案补写哈希。retained 由评测方按实际阶段仍有的事实逐项记录，值为标注中的因素名，不能用模型结论或完整预期替代。无判满信号时 claimedComplete 填 null。失败项显式给 RagErrorCode 和空 hits。
 - 身份、版本、哈希、硬过滤不符及重复命中计违规，不挤掉原排名。先按标注等级计算检索相关性，再按实际留存的证据计算覆盖。单对象取最佳有效版本，独立目标按指定对象并集。完整命中、平均覆盖、Recall、Precision、MRR、NDCG 在可答组上计算，等级 1/2 均计相关，NDCG 用 2 的等级次方减 1，Precision 分母为 K。无判满信号或空分母返回 null，失败不剔除。
 - 报告含逐题结果、分类型/目标组合/全量摘要、成对差值和完整命中得失清单。changes 为候选减 A，比例采用 0～1，0.05 相当于 5 个百分点。出现硬违例须独立处理，禁止由平均指标覆盖。正式置信区间、完整物理成本及兼容验收仍按后续任务执行。
+
+### 同条件两轮回放核对
+
+`--repeat` 按同一阶段分别核对两份实际采集的开发组文件。每轮都必须包含完整 120 题和独立的运行编号。源码、数据清单、运行条件、策略、阶段和 K 必须相同。不得复制首轮文件再改编号。版本、条件或题集不可比时拒绝生成报告。报告路径必须为新文件。
+
+- 报告保留两轮身份、题数、失败与违规计数。按题号列出请求换序、错误码、判满信号、候选增减或替换、候选换序、修订号、内容摘要和留存因素变化。按文档配对核对整个候选池，含 K 之外的位置。
+- 有差异或任一轮出现违规时，先写出诊断报告再以非零状态退出。两轮出现相同的失败仍各自计数。退出码为零只说明此阶段记录一致且无计分器识别的违规，不能替代故障、质量和成本验收。
+- 该输入契约不含路内原分、SQL 或原始耗时，须另交实际阶段日志核对。原有单轮计分和 A/B 差异命令保持不变。离线回放的 `summary.json` 另在 `repeatChecks` 分列 RECALL、RERANK 和 RETURN，RECALL 仍仅指能观察到的重排输入池。
 
 ### RAG-T05-001　真实基线提交条件
 

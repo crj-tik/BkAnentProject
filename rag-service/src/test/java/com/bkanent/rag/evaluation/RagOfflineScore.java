@@ -47,6 +47,11 @@ public final class RagOfflineScore {
     record Difference(Report baseline, Report candidate, Map<String, Delta> changes,
                       List<String> gained, List<String> lost) { }
 
+    enum Drift { REQUEST_ORDER, ERROR, CLAIM, CANDIDATES, RANK_ORDER, REVISION, CONTENT_HASH, EVIDENCE }
+
+    record RepeatCheck(int count, int firstFailures, int secondFailures, int firstViolations, int secondViolations,
+                       Map<String, Set<Drift>> differences) { }
+
     private final Map<String, Query> queries = new TreeMap<>();
     private final Map<String, Revision> active = new HashMap<>();
     private final String manifest;
@@ -203,6 +208,54 @@ public final class RagOfflineScore {
         return new Difference(base, candidate, changes, gained, lost);
     }
 
+    RepeatCheck repeat(Run first, Run second) {
+        require(!Objects.equals(first.runId, second.runId), "重复回放必须使用独立运行编号");
+        require(Objects.equals(first.sourceSha, second.sourceSha) && Objects.equals(first.strategy, second.strategy)
+                && Objects.equals(first.conditions, second.conditions) && first.stage == second.stage
+                && first.k == second.k, "同版回放的源码、策略、环境、阶段或 K 不一致");
+        // 两轮分别核验清单、题号、数量与越权命中，不能只比较共同出现的题目。
+        Summary a = report(first).groups.get("all");
+        Summary b = report(second).groups.get("all");
+        Map<String, Integer> positions = new HashMap<>();
+        for (int i = 0; i < second.outcomes.size(); i++) positions.put(second.outcomes.get(i).requestId, i);
+        Map<String, Set<Drift>> differences = new TreeMap<>();
+        for (int i = 0; i < first.outcomes.size(); i++) {
+            Outcome before = first.outcomes.get(i);
+            int j = positions.get(before.requestId);
+            Outcome after = second.outcomes.get(j);
+            Set<Drift> drift = EnumSet.noneOf(Drift.class);
+            if (i != j) drift.add(Drift.REQUEST_ORDER);
+            if (before.error != after.error) drift.add(Drift.ERROR);
+            if (!Objects.equals(before.claimedComplete, after.claimedComplete)) drift.add(Drift.CLAIM);
+            compareHits(before.hits, after.hits, drift);
+            if (!drift.isEmpty()) differences.put(before.requestId, drift);
+        }
+        return new RepeatCheck(a.count, a.failed, b.failed, a.violations, b.violations, differences);
+    }
+
+    private static void compareHits(List<Hit> first, List<Hit> second, Set<Drift> drift) {
+        if (first.equals(second)) return;
+        // 比较完整池，包括 K 之外的命中。按同一文档的出现顺序配对，不把换位误报为版本漂移。
+        Map<String, Deque<Hit>> remaining = new HashMap<>();
+        for (Hit hit : second) remaining.computeIfAbsent(hit.documentId, ignored -> new ArrayDeque<>()).add(hit);
+        for (Hit a : first) {
+            Deque<Hit> matches = remaining.get(a.documentId);
+            if (matches == null || matches.isEmpty()) {
+                drift.add(Drift.CANDIDATES);
+                continue;
+            }
+            Hit b = matches.removeFirst();
+            if (a.revision != b.revision) drift.add(Drift.REVISION);
+            if (!a.contentHash.equals(b.contentHash)) drift.add(Drift.CONTENT_HASH);
+            if (!a.retained.equals(b.retained)) drift.add(Drift.EVIDENCE);
+        }
+        if (first.size() != second.size()) drift.add(Drift.CANDIDATES);
+        if (!drift.contains(Drift.CANDIDATES)
+                && !first.stream().map(Hit::documentId).toList().equals(second.stream().map(Hit::documentId).toList())) {
+            drift.add(Drift.RANK_ORDER);
+        }
+    }
+
     private static Double delta(Double before, Double after) {
         return before == null || after == null ? null : after - before;
     }
@@ -213,6 +266,18 @@ public final class RagOfflineScore {
     }
 
     public static void main(String[] args) throws IOException {
+        if (args.length > 0 && "--repeat".equals(args[0])) {
+            require(args.length == 5, "用法：RagOfflineScore --repeat <数据根目录> <首轮> <次轮> <新报告>");
+            var scorer = new RagOfflineScore(Path.of(args[1]));
+            Run first = JSON.readValue(Path.of(args[2]).toFile(), Run.class);
+            Run second = JSON.readValue(Path.of(args[3]).toFile(), Run.class);
+            RepeatCheck check = scorer.repeat(first, second);
+            RagDataset.write(Path.of(args[4]), Map.of("first", identity(first), "second", identity(second), "repeat", check));
+            // 保留差异证据，再以非零退出码阻止自动化将漂移或重复出现的违规判为通过。
+            require(check.differences.isEmpty() && check.firstViolations == 0 && check.secondViolations == 0,
+                    "回放存在差异或违规命中，请检查报告");
+            return;
+        }
         if (args.length != 3 && args.length != 4) {
             throw new IllegalArgumentException("用法：RagOfflineScore <数据根目录> <A.json> [候选.json] <新报告.json>");
         }

@@ -136,6 +136,111 @@ class RagOfflineScoreTest {
         assertThrows(IllegalArgumentException.class, () -> scorer.report(run("a", rows)));
     }
 
+    private Run repeatRun(String id, List<Outcome> rows) {
+        return new Run(id, "a".repeat(40), manifest, "same-env", "A", Stage.RETURN, 5, rows);
+    }
+
+    private List<Outcome> replace(List<Outcome> rows, Outcome changed) {
+        return rows.stream().map(row -> row.requestId().equals(changed.requestId()) ? changed : row).toList();
+    }
+
+    @Test
+    void equalMetricsDoNotHideReorderedCandidates() {
+        var rows = samples(false);
+        var reversed = new ArrayList<>(matches(SAME, 1));
+        assertEquals(2, reversed.size());
+        Collections.reverse(reversed);
+        Run a = repeatRun("one", rows);
+        Run b = repeatRun("two", replace(rows, new Outcome(SAME, null, reversed, true)));
+        assertEquals(scorer.report(a), scorer.report(b));
+        assertEquals(Map.of(SAME, Set.of(Drift.RANK_ORDER)), scorer.repeat(a, b).differences());
+    }
+
+    @Test
+    void distinguishesOrderFromErrorAndClaimChanges() {
+        Run a = repeatRun("one", samples(true));
+        var rows = new ArrayList<>(replace(a.outcomes(), new Outcome(INDEPENDENT,
+                RagErrorCode.DEPENDENCY_UNAVAILABLE, List.of(), false)));
+        int i = rows.indexOf(rows.stream().filter(row -> row.requestId().equals(INDEPENDENT)).findFirst().orElseThrow());
+        int j = (i + 1) % rows.size();
+        String other = rows.get(j).requestId();
+        Collections.swap(rows, i, j);
+        var check = scorer.repeat(a, repeatRun("two", rows));
+        assertEquals(Map.of(INDEPENDENT, Set.of(Drift.REQUEST_ORDER, Drift.ERROR, Drift.CLAIM),
+                other, Set.of(Drift.REQUEST_ORDER)), check.differences());
+        assertEquals(1, check.firstFailures());
+        assertEquals(1, check.secondFailures());
+    }
+
+    @Test
+    void checksEvidenceBeyondKAndCandidateLoss() {
+        var hits = matches(SAME, 1);
+        var second = hits.get(1);
+        var changed = new Hit(second.documentId(), second.revision(), second.contentHash(), Set.of());
+        var rows = samples(false);
+        Run a = new Run("one", "a".repeat(40), manifest, "env", "A", Stage.RECALL, 1, rows);
+        Run b = new Run("two", a.sourceSha(), manifest, "env", "A", Stage.RECALL, 1,
+                replace(rows, new Outcome(SAME, null, List.of(hits.get(0), changed), true)));
+        assertEquals(scorer.report(a), scorer.report(b));
+        assertEquals(Map.of(SAME, Set.of(Drift.EVIDENCE)), scorer.repeat(a, b).differences());
+        assertEquals(Set.of(Drift.CANDIDATES), scorer.repeat(repeatRun("one", rows),
+                repeatRun("two", samples(true))).differences().get(SAME));
+    }
+
+    @Test
+    void rejectsReusedIdsChangedConditionsAndMissingRows() {
+        var rows = samples(true);
+        Run a = repeatRun("one", rows);
+        for (Run invalid : List.of(a, repeatRun("two", rows.subList(1, rows.size())),
+                new Run("two", "b".repeat(40), manifest, "same-env", "A", Stage.RETURN, 5, rows),
+                new Run("two", a.sourceSha(), manifest, "other", "A", Stage.RETURN, 5, rows),
+                new Run("two", a.sourceSha(), manifest, "same-env", "B", Stage.RETURN, 5, rows),
+                new Run("two", a.sourceSha(), manifest, "same-env", "A", Stage.RECALL, 5, rows),
+                new Run("two", a.sourceSha(), manifest, "same-env", "A", Stage.RETURN, 1, rows))) {
+            assertThrows(IllegalArgumentException.class, () -> scorer.repeat(a, invalid));
+        }
+    }
+
+    private String[] repeatArgs(Path dir, Run a, Run b) throws IOException {
+        Path first = dir.resolve("first.json"), second = dir.resolve("second.json");
+        RagDataset.write(first, a);
+        RagDataset.write(second, b);
+        return new String[]{"--repeat", root.resolve("data").toString(), first.toString(),
+                second.toString(), dir.resolve("repeat.json").toString()};
+    }
+
+    @Test
+    void repeatCommandKeepsFailureCountsAndDoesNotOverwrite(@TempDir Path dir) throws IOException {
+        var rows = samples(true);
+        String[] args = repeatArgs(dir, repeatRun("one", rows), repeatRun("two", rows));
+        RagOfflineScore.main(args);
+        var result = RagDataset.JSON.readTree(Path.of(args[4]).toFile());
+        assertEquals(120, result.at("/repeat/count").asInt());
+        assertEquals(1, result.at("/repeat/firstFailures").asInt());
+        assertTrue(result.at("/repeat/differences").isObject());
+        assertTrue(result.at("/repeat/differences").isEmpty());
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> RagOfflineScore.main(args));
+    }
+
+    @Test
+    void writesDiagnosticBeforeRejectingDriftOrIdenticalViolations(@TempDir Path dir) throws IOException {
+        var rows = samples(true);
+        var good = matches(SAME, 2).get(0);
+        var bad = new Hit(good.documentId(), 9, "f".repeat(64), Set.of());
+        var invalid = replace(rows, new Outcome(SAME, null, List.of(bad), true));
+        for (boolean both : List.of(false, true)) {
+            Path output = java.nio.file.Files.createDirectory(dir.resolve(both ? "both" : "one"));
+            String[] args = repeatArgs(output, repeatRun("one", both ? invalid : rows), repeatRun("two", invalid));
+            assertThrows(IllegalArgumentException.class, () -> RagOfflineScore.main(args));
+            var result = RagDataset.JSON.readTree(Path.of(args[4]).toFile()).path("repeat");
+            assertEquals(1, result.path("secondViolations").asInt());
+            if (both) assertTrue(result.path("differences").isEmpty());
+            else assertEquals(List.of("REVISION", "CONTENT_HASH", "EVIDENCE"),
+                    RagDataset.JSON.convertValue(result.path("differences").path(SAME), List.class));
+            assertFalse(result.toString().contains(bad.contentHash()));
+        }
+    }
+
     @Test
     void offlineCommandKeepsVersionAndDoesNotOverwriteReports() throws IOException {
         Path input = root.resolve("run.json"), report = root.resolve("report.json");

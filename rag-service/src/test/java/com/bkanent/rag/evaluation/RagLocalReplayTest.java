@@ -78,6 +78,7 @@ class RagLocalReplayTest {
         String source = System.getProperty("rag.replay.sourceSha");
         Map<Stage, Run> runs = new EnumMap<>(Stage.class);
         Map<String, Object> summary = new TreeMap<>();
+        Map<Stage, RepeatCheck> repeatChecks = new EnumMap<>(Stage.class);
         summary.put("evidence", "OFFLINE_ONLY");
         summary.put("manifest", manifest);
         summary.put("sourceSha", source);
@@ -89,12 +90,20 @@ class RagLocalReplayTest {
             var run = new Run("offline-" + stage, source == null ? "0".repeat(40) : source,
                     manifest, "fixed-adapters-h2-v1", "local-offline", stage, 5, outcomes);
             runs.put(stage, run);
+            var repeated = new Run(run.runId() + "-r2", run.sourceSha(), run.dataset(), run.conditions(),
+                    run.strategy(), stage, run.k(), second.stream().map(s -> s.trace().outcomes().get(stage)).toList());
+            var check = scorer.repeat(run, repeated);
+            assertEquals(120, check.count());
+            assertTrue(check.differences().isEmpty());
+            assertEquals(0, check.secondViolations());
+            repeatChecks.put(stage, check);
             var report = scorer.report(run);
             assertEquals(0, report.groups().get("all").violations());
             assertEquals(80, report.groups().get("all").answerable());
             assertEquals(40, report.groups().get("target").answerable());
             summary.put(stage.name(), report.groups());
         }
+        summary.put("repeatChecks", repeatChecks);
         if (source == null) return;
         Path target = Path.of("target", "rag-replay");
         Files.createDirectories(target);
