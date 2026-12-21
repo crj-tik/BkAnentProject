@@ -4703,3 +4703,11 @@
 **根因**　托管 API 没有旧治理协议的 revision、artifact、原始 logit 和截断证明。沿用旧评分标识会让消费者误信此前的阈值验证。发送前核对固定 HTTPS 接口、模型、协议、评分版本与密钥。响应模型若存在必须匹配。保留旧协议适配和校验供独立回退，不自动切换到其他供应商。
 
 **位置与关联**　`BgeRerankService.siliconFlow`、`RerankValidator`、`SiliconFlowRerankTest`、`nacos/rag-service.yaml`、[重排验收](linux-deployment-init.md#siliconflow-rerank)。关联 LR-31、LR-43、LR-84、LR-540。
+
+## LR-542 免费托管检索的协议验证与原版 A 基线独立执行
+
+**结论**　只在测试源集用开发组合成样本验证 Zilliz 和 Aiven。真实访问需单独指定供应商、模式并确认免费条件，临时写入额外授权。只清理本次确认创建的随机资源。
+
+**根因**　单集合、单索引和合成向量无法覆盖现有多空间、评分与检索语义。把协议通过用作 T05 基线会混入后端差异。创建超时或返回冲突也不能证明资源归属，故保留名称供人工复核，不推断删除权。
+
+**位置与关联**　`FreeSearchCloudIT`、`FreeSearchProbe`、`FreeSearchProbeTest`、[独立验证单](rag-free-search-probe.md)。关联 LR-539、LR-540、LR-541。
