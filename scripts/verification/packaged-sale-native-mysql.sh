@@ -38,9 +38,9 @@ SH
         MYSQL_ROOT_PASSWORD="$mysql_root_pw" PLATFORM_OPERATIONS_DB_PASSWORD="$(openssl rand -hex 32)" \
         PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD="$(openssl rand -hex 32)" \
         bash "$root/scripts/deploy/run-init-manifest.sh" --mode fresh > "$logs/mysql-migrations.log" 2>&1
-    diff -u <(awk -F '\t' '$1 ~ /^[0-9]+$/ {print $3}' "$root/docker/mysql/init-manifest.tsv" | LC_ALL=C sort) \
+    diff -u <(awk -F '\t' '$1 ~ /^[0-9]+$/ && $2 != "rag-dev" {print $3}' "$root/docker/mysql/init-manifest.tsv" | LC_ALL=C sort) \
       <(sed -nE 's/^Verified (retired migration |previously applied )?([a-z0-9-]+)$/\2/p' "$logs/mysql-migrations.log" | LC_ALL=C sort)
-    echo "PACKAGED_SALE_MYSQL_MANIFEST_OK $(awk -F '\t' '$1 ~ /^[0-9]+$/ {n++} END{print n}' "$root/docker/mysql/init-manifest.tsv")"
+    echo "PACKAGED_SALE_MYSQL_MANIFEST_OK $(awk -F '\t' '$1 ~ /^[0-9]+$/ && $2 != "rag-dev" {n++} END{print n}' "$root/docker/mysql/init-manifest.tsv")"
     sale_mysql_root <<SQL
 CREATE USER 'bk_sale_app'@'127.0.0.1' IDENTIFIED BY '$marketing_pw';
 CREATE USER 'bk_sale_reader'@'127.0.0.1' IDENTIFIED BY '$marketing_read_pw';

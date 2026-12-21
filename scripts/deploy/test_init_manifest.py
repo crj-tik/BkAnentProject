@@ -109,7 +109,7 @@ def main() -> None:
     target_case = re.search(r'case "\$phase:\$db" in(.*?)\n  esac', runner, re.S)
     if not target_case:
         fail("deployment runner target allowlist was not found")
-    allowed = set(re.findall(r"(?:fresh|upgrade):bk_[a-z0-9_]+", target_case.group(1)))
+    allowed = set(re.findall(r"(?:fresh|upgrade|rag-dev):bk_[a-z0-9_]+", target_case.group(1)))
 
     applied_migration_branch = re.search(
         r'if \[ -n "\$\{previous:-\}" \]; then(.*?)\n  fi', runner, re.S
@@ -147,6 +147,10 @@ def main() -> None:
         fail("migration versions must be unique within each target database")
 
     observed = {(row[2], row[3], row[4]) for row in rows}
+    local_only = [(phase, database, path) for _, phase, _, database, path, *_ in rows
+                  if phase == "rag-dev" or path.endswith("_rag_dev_runtime.sql")]
+    if local_only != [("rag-dev", "bk_rag", "sql/migrations/20261221_rag_dev_runtime.sql")]:
+        fail("the RAG development account must be isolated from normal initialization and upgrades")
     missing = EXPECTED_AUTHZ_MIGRATIONS - observed
     if missing:
         fail(f"required auth/A2A migration entries are missing: {sorted(missing)}")

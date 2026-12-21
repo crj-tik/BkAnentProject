@@ -18,6 +18,15 @@ done
 case "$MODE" in fresh|upgrade) ;; *) printf '%s\n' 'Invalid initialization mode' >&2; exit 64 ;; esac
 [ -f "$MANIFEST" ] || { printf '%s\n' 'Initialization manifest missing' >&2; exit 66; }
 command -v sha256sum >/dev/null || { printf '%s\n' 'sha256sum is required' >&2; exit 69; }
+rag_dev=0
+# 专用开发栈只在新卷首启时建号。密码格式错误必须在执行任何迁移前拒绝。
+if [ "$MODE" = fresh ] && [ -z "$CONTAINER" ] && [ -n "${RAG_DEV_MYSQL_PASSWORD:-}" ]; then
+  [[ "$RAG_DEV_MYSQL_PASSWORD" =~ ^[A-Fa-f0-9]{48,64}$ ]] || {
+    printf '%s\n' 'RAG_DEV_MYSQL_PASSWORD must contain 48 to 64 hex characters' >&2
+    exit 64
+  }
+  rag_dev=1
+fi
 # Validate the entire manifest BEFORE any DDL. Identifiers are a closed reviewed set.
 last=0
 while IFS=$'\t' read -r order phase version db file checksum check check_checksum extra; do
@@ -28,7 +37,7 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   [ "$((10#$order))" -gt "$last" ] || { printf '%s\n' 'Manifest order must be unique and increasing' >&2; exit 65; }
   last="$((10#$order))"
   case "$phase:$db" in
-    fresh:bk_auth|fresh:bk_interview|\
+    fresh:bk_auth|fresh:bk_interview|rag-dev:bk_rag|\
     upgrade:bk_auth|upgrade:bk_agent|upgrade:bk_rag|upgrade:bk_listing|upgrade:bk_memory|\
     upgrade:bk_interview|upgrade:bk_marketing|upgrade:bk_notification|upgrade:bk_business|\
     upgrade:bk_contract|upgrade:bk_settlement|upgrade:bk_business_review|upgrade:bk_knowledge|upgrade:bk_platform_operations|\
@@ -88,6 +97,7 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   extra="${extra%$'\r'}"
   case "$order" in ''|\#*) continue ;; esac
   if [ "$MODE" = upgrade ] && [ "$phase" = fresh ]; then continue; fi
+  if [ "$phase" = rag-dev ] && [ "$rag_dev" != 1 ]; then continue; fi
   printf '%s %s -> %s [%s]\n' "$order" "$version" "$db" "$phase"
   [ "$DRY_RUN" -eq 0 ] || continue
   # A reviewed retirement preserves exact historical per-schema checksums centrally before dropping a schema.
@@ -141,7 +151,10 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
       unset app_password source_password
     fi
     # rag_control creates its own new database; all other targets must already exist.
-    if [ "$db" = bk_rag ] || [ "$phase" = fresh ]; then
+    if [ "$phase" = rag-dev ]; then
+      # 只把专用密码送入本次建号连接，不回显、不写命令行。
+      { printf "SET @rag_dev_password='%s';\n" "$RAG_DEV_MYSQL_PASSWORD"; cat "$ROOT/$file"; } | mysql_sql >/dev/null
+    elif [ "$db" = bk_rag ] || [ "$phase" = fresh ]; then
       mysql_sql < "$ROOT/$file" >/dev/null
     else
       { printf 'USE `%s`;\n' "$db"; while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$ROOT/$file"; } | mysql_sql >/dev/null

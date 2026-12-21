@@ -91,7 +91,7 @@ manifest() {
         MYSQL_ROOT_PASSWORD="$rootpw" PLATFORM_OPERATIONS_DB_PASSWORD="$apppw" PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD="$sourcepw" \
         bash "$1/scripts/deploy/run-init-manifest.sh" --mode "$2"
 }
-manifest_ids() { awk -F '\t' '$1 ~ /^[0-9]+$/ {print $3}' "$1/docker/mysql/init-manifest.tsv" | LC_ALL=C sort; }
+manifest_ids() { awk -F '\t' '$1 ~ /^[0-9]+$/ && $2 != "rag-dev" {print $3}' "$1/docker/mysql/init-manifest.tsv" | LC_ALL=C sort; }
 verified_ids() { sed -nE 's/^Verified (retired migration |previously applied )?([a-z0-9-]+)$/\2/p' "$1" | LC_ALL=C sort; }
 history() {
     mysql <<'SQL'

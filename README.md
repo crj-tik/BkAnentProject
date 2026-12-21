@@ -121,6 +121,33 @@ mvn -pl auth-service "-Dspring-boot.run.profiles=distributed" spring-boot:run
 
 ### Docker 开发部署
 
+#### RAG 轻量开发
+
+在独立工作树中单独使用 [docker-compose.rag-dev.yml](docker-compose.rag-dev.yml)，要求 Compose 支持 `!reset` 和 `!override`。项目名为 `bk-rag-dev`，独立保留数据卷。Docker 网络需空出 `172.24.0.0/24`，该地址段在 RAG 的 Elasticsearch 访问白名单内。所有宿主端口只绑定回环地址，退出 Docker 后不会自动启动。
+
+首次在仓库根目录执行。Windows 使用 Git Bash，Java 17 和 Maven 在宿主机运行。
+
+```bash
+bash scripts/deploy/init-environment.sh --profile rag
+java scripts/security/ServiceIdentityKeygen.java
+mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am -DskipTests package
+docker compose -f docker-compose.rag-dev.yml --profile rag up -d --build --wait --wait-timeout 540
+```
+
+Windows 也可在 PowerShell 执行 `./scripts/security/New-ServiceIdentities.ps1` 生成并限制私钥文件访问。已有工作树更新源码后先用 `./scripts/deploy/sync-compose-version.ps1` 同步 `APP_VERSION`，再打包和构建。仅在这套环境专用的本地 `.env` 写入 `COMPOSE_FILE=docker-compose.rag-dev.yml` 后，下面的命令可省略 `-f docker-compose.rag-dev.yml`。
+
+```bash
+docker compose -f docker-compose.rag-dev.yml --profile rag up -d --wait --wait-timeout 540
+docker compose -f docker-compose.rag-dev.yml --profile rag ps -a
+docker compose -f docker-compose.rag-dev.yml --profile rag stop
+```
+
+- 只需中间件时执行 `docker compose -f docker-compose.rag-dev.yml up -d`。MySQL 3306、Nacos 8848（控制台 18080）、Elasticsearch 9200、Milvus 19530（健康检查 9091）和 Milvus 专用的 etcd、MinIO 共六个常驻容器。`config-init` 只发布并回读 `BK-AGENT / DEFAULT_GROUP / rag-service.yaml`，成功退出码为 0。已运行的 RAG 可单独用 `stop rag-service` 停止。
+- 新卷使用受管清单。仅此编排传入 `RAG_DEV_MYSQL_PASSWORD`，取自 `.env` 自动生成的 `RAG_MYSQL_PASSWORD`（48～64 位十六进制）。`rag_runtime` 仅有两张控制表的查询、插入和更新权限。保留原密码，修改 `.env` 不会轮换已有卷的数据库账号。
+- `--profile rag` 加入 RAG 应用。访问 [就绪检查](http://127.0.0.1:9018/actuator/health/readiness) 核对基础状态。向量化和重排只使用硅基流动。真实调用前在本地 `.env` 配置 `SILICONFLOW_API_KEY` 并重新执行启动命令。此栈不含 Auth、Memory 等业务服务，不自动建索引或执行模型探测，完整联验见 [RAG 部署与迁移](docs/linux-deployment-init.md)。
+
+#### 通用开发环境
+
 仓库提供了 Docker Compose 开发编排。所有 Java 业务服务共用 `bk-anent-services:${APP_VERSION}` 镜像；`APP_VERSION` 使用当前源码提交 SHA，镜像内包含服务 JAR，并通过 `SERVICE_ARTIFACT` 选择运行模块。应用镜像从宿主机 Maven `target/` 构建，先运行一次 `mvn -gs .mvn-settings.xml -s .mvn-settings.xml -DskipTests package`，再执行 Compose 构建。`minimal` profile 只启动 MySQL、Nacos、配置导入、认证服务和网关；`full` profile 会额外启动 Redis、RocketMQ、MinIO、Elasticsearch、Milvus（含 etcd 和内部 MinIO）及全部当前业务服务，包括平台经营服务。MySQL MCP 使用相同源码版本号的独立镜像。第三方运行镜像以及 Python/Java 运行基础镜像以固定标签和摘要统一在 `.env` 与 `.env.example` 中维护；MinIO 目前使用本机已缓存摘要，跨主机拉取仍见 KI-239。配置发布必须显式设置 `NACOS_CONFIG_DATA_IDS` 为此次授权的空格分隔 YAML data ID 列表；默认空列表拒绝发布，不再全目录上传 public。当前活动模板 ID 为 `auth-service.yaml gateway.yaml agent-service.yaml listing-master-service.yaml customer-service.yaml marketing-content-service.yaml media-worker-service.yaml notification-service.yaml interview-service.yaml memory-service.yaml rag-service.yaml platform-operations-service.yaml`；`mysql-common.yaml` 是参考模板，不发布。`NACOS_NAMESPACE` 使用实际 namespace ID（Compose 默认 `BK-AGENT`），group 固定 `DEFAULT_GROUP`。Nacos Derby 使用 `nacos-data` named volume；普通容器重建保留配置与注册状态，`docker compose down -v` 会删除该开发数据。MinIO bucket 与营销 `marketing_content` 索引保留初始化；房源 RAG 索引仅经受权 provision 创建。独立 `rag` profile 不由 full 隐式启动，使用 `--profile rag` 或 `start.sh --with-rag` 显式选择，基础 readiness 不代表默认双路/重排能力或切流水位通过，完整门禁见 [RAG 部署与迁移](docs/linux-deployment-init.md)。
 
 ```powershell

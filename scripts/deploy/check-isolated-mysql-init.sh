@@ -53,7 +53,7 @@ trap cleanup EXIT
 "${compose[@]}" up --wait --wait-timeout 540 >/dev/null
 # The official entrypoint runs the manifest only during first initialization. Clean health must follow
 # that run; compare every expected ledger marker before restarting (not just the health response).
-manifest_ids() { awk -F'\t' '$1 ~ /^[0-9]+$/ {print $3}' "$1" | LC_ALL=C sort; }
+manifest_ids() { awk -F'\t' '$1 ~ /^[0-9]+$/ && $2 != "rag-dev" {print $3}' "$1" | LC_ALL=C sort; }
 expected="$(manifest_ids "$manifest")"
 actual="$("${compose[@]}" logs --no-color mysql |
     sed -nE 's/^.*[|] Verified (retired migration |previously applied )?([a-z0-9-]+)[[:space:]]*$/\2/p' |

@@ -125,6 +125,8 @@ fill_secret() { # $1=KEY $2=固定值或空；空则生成随机密钥
 }
 fill_secret MYSQL_ROOT_PASSWORD
 fill_secret AUTH_TOKEN_SECRET
+# Compose 展开主文件时会校验所有服务的必填变量，包括未启用的面试服务。
+fill_secret INTERVIEW_TICKET_SECRET
 fill_secret NACOS_PASSWORD
 fill_secret NACOS_ADMIN_PASSWORD
 fill_secret NACOS_AUTH_TOKEN
@@ -138,6 +140,7 @@ fill_secret MYSQL_MCP_PASSWORD
 fill_secret MYSQL_MCP_TOKEN
 if [ "$PROFILE" = rag ] || [ "$PROFILE" = full ]; then
   fill_secret RAG_MYSQL_PASSWORD
+  fill_secret RAG_MEMORY_CANDIDATE_KEY_SECRET
   fill_secret RAG_AUTH_RPC_SECRET
   fill_secret LISTING_RAG_RPC_SECRET
   fill_secret MEMORY_RAG_RPC_SECRET
@@ -146,7 +149,7 @@ if [ "$PROFILE" = rag ] || [ "$PROFILE" = full ]; then
   fill_secret CUSTOMER_LISTING_READ_SECRET
   fill_secret MARKETING_LISTING_READ_SECRET
 fi
-if [ "$PROFILE" = full ] || [ "$PROFILE" = platform-preview ]; then
+if [ "$PROFILE" = full ] || [ "$PROFILE" = platform-preview ] || [ "$PROFILE" = rag ]; then
   fill_secret PLATFORM_OPERATIONS_DB_PASSWORD
   fill_secret PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD
 fi

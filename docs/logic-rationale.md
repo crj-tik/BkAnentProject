@@ -4727,3 +4727,11 @@
 **根因**　同等级候选对调或 K 之外的证据变化都可能不影响汇总得分。两次都产生相同违规也不能当作合格基线。比对报告只列题号与差异类别，不重复写出候选正文或内容摘要。
 
 **位置与关联**　`RagOfflineScore.repeat`、`RagLocalReplayTest`、`RagOfflineScoreTest`、[同条件回放](../openspec/changes/upgrade-isolated-rag-retrieval/baseline.md)。关联 LR-539。
+
+## LR-545 RAG 本机开发复用服务定义，隔离数据卷和建号条件
+
+**结论**　独立编排继承主 Compose 的服务定义，默认只运行检索中间件，按 `rag` 档加入应用。只在专用新卷首启时通过受校验清单创建 `rag_runtime`，权限限于两张控制表的 SELECT、INSERT、UPDATE。配置导入仅选 RAG 模板，模型凭据仅交给 RAG。
+
+**根因**　全量业务 JVM 会挤占开发机内存。更换 Compose 项目名可以隔离旧数据卷，但新桥接网段仍须满足 Elasticsearch 访问策略。自动生成的数据库密码不能证明已有账号归属或授权，普通首启与升级不得改写共享身份。独立栈用实际运行账号查询两表来判定 MySQL 就绪。
+
+**位置与关联**　`docker-compose.rag-dev.yml`、`docker/mysql/init-manifest.tsv`、`scripts/deploy/run-init-manifest.sh`、`scripts/deploy/test_rag_dev_compose.py`。关联 LR-173、LR-540、LR-541、KI-124、KI-415。
