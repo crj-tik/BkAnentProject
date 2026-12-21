@@ -3,6 +3,7 @@ package com.bkanent.rag.security.http;
 import org.apache.hc.client5.http.HttpRoute;
 import org.apache.hc.client5.http.SchemePortResolver;
 import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.impl.ChainElement;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
@@ -35,6 +36,18 @@ import java.util.concurrent.TimeUnit;
 /** Real synchronous HC5 transport; deliberately does not configure WebClient or Milvus gRPC. */
 @Configuration(proxyBeanMethods = false)
 public class RagHttpTransportConfiguration {
+    private final String budgetFile;
+
+    public RagHttpTransportConfiguration() {
+        // 非 Spring 运维客户端也使用同一开关，不能通过直接构造运输配置绕开预算。
+        this(new org.springframework.core.env.StandardEnvironment());
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public RagHttpTransportConfiguration(Environment environment) {
+        this.budgetFile = environment.getProperty(RagModelBudget.CONFIG);
+    }
+
     @Bean
     public RagEndpointPolicy ragEndpointPolicy(Environment environment) {
         // Bind all three settings together on every use, then freeze host/CIDR authorization.
@@ -101,7 +114,7 @@ public class RagHttpTransportConfiguration {
     @Bean(name = "ragProtectedHttpClient", destroyMethod = "close")
     public CloseableHttpClient ragProtectedHttpClient(RagEndpointPolicy policy,
             @Qualifier("ragHttpConnectionManager") PoolingHttpClientConnectionManager manager) {
-        return HttpClients.custom().setConnectionManager(manager).setConnectionManagerShared(true)
+        var builder = HttpClients.custom().setConnectionManager(manager).setConnectionManagerShared(true)
                 .setRoutePlanner((target, context) -> {
                     validateTarget(policy, target);
                     // No SystemDefaultRoutePlanner, ProxySelector or request-config proxy.
@@ -123,8 +136,13 @@ public class RagHttpTransportConfiguration {
                             || !request.getAuthority().getHostName().equalsIgnoreCase(route.getTargetHost().getHostName())) {
                         throw RagEndpointPolicy.denied();
                     }
-                })
-                .build();
+                });
+        if (budgetFile != null) {
+            // 放在协议层以内、获取连接之前；即使认证握手重发，每个实际发送尝试也必须先占位。
+            builder.addExecInterceptorBefore(ChainElement.CONNECT.name(),
+                    "ragModelProbeBudget", new RagModelProbeGate(budgetFile));
+        }
+        return builder.build();
     }
 
     static void validateTarget(RagEndpointPolicy policy, HttpHost target) {

@@ -30,6 +30,12 @@
 - INSPECT/PROVISION `ready=false` 非零退出。GET_STATUS/REPLAY 返回水位状态不是证明双路 APPLIED、回填/切流完成。
 - Memory v2 空间按逐项验收清单显式 INSPECT/PROVISION，不批量启用全部空间。Provision 只创建已注册逻辑空间所绑定的 ES/Milvus schema，不开启 memory ingress、投影或索引 worker。
 
+### 限额的开发建空间窗口
+
+`INSPECT` 也会执行真实向量化与重排。需要 132 次合计硬上限时，只在专用 RAG 服务进程设置 `RAG_MODEL_BUDGET_FILE`，不是设在 DOMAIN 探针客户端。路径须指向本地持久化的**单一普通文件**；由运维在新窗口首次独占创建恰好 132 个 ASCII `0`，无 BOM、换行或其他内容。以可读写单文件挂入 RAG（不让应用替换父目录或自行初始化）。所有可发送进程必须受同一账本限制；禁止同时运行独立的模型验收工具。停机或容器重建也不得重置、复制或恢复账本快照。
+
+受限实例只转发固定诊断请求，不用于普通业务搜索；未设置该变量的普通实例行为不变。按已授权空间逐个 `INSPECT`；只有模型阶段成功、失败项仅为目标 schema 且后端确证目标不存在时，才执行一次 `PROVISION`，使用它内置的复检。已就绪的空间跳过；失败、超时或身份不明确时停，不把只返回 `SPACE_NOT_READY` 等同于物理资源缺失。账本前缀 `1` 的数量是已预扣份数，余下 `0` 的数量是剩余额度；不能用扣额数代替成功请求数、供应商账单或空间数。见 [LR-546](../../docs/logic-rationale.md#lr-546-受限建空间窗口按模型出站尝试预扣不按成功空间计数)。
+
 ## A2A
 
 `RAG_PROBE_MODE=A2A`，`RAG_PROBE_OPERATION=SEND|STREAM|GET|RESUBSCRIBE|CANCEL`。

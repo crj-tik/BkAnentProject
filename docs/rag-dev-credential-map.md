@@ -36,6 +36,12 @@
 
 **共享引导项不是 RAG 运行凭据。** 引导器还会补齐全栈业务 MinIO 的 `MINIO_ROOT_USER`（默认 `bkagent`）/ `MINIO_ROOT_PASSWORD`、MySQL MCP 账号 `mcp_ro` 对应的 `MYSQL_MCP_PASSWORD` / MCP 客户端令牌 `MYSQL_MCP_TOKEN`，以及 `AUTH_TOKEN_SECRET`、`INTERVIEW_TICKET_SECRET`、`CUSTOMER_LISTING_READ_SECRET`、`MARKETING_LISTING_READ_SECRET`。它们属于主 Compose 展开或其他模块所需的配置；这些服务不在轻量栈内，不另行手填，也不要拿它们代替上表凭据。
 
+### 业务管理员：房源和 Memory 共用一个用户
+
+建空间时，先用同一隔离环境的真实 Auth 登录，再调用 `/auth/me` 确认用户仍启用且具备当前授权模式所需的管理权限。已有合适的开发管理员就复用；没有才通过已授权的 Auth 用户管理接口创建。不要给每个空间或业务各建一个人类登录账号。在配有本地 Auth 附属栈的环境，`AUTH_ADMIN_USERNAME` / `AUTH_ADMIN_PASSWORD` 是本地运维客户端的登录输入，不是服务端建号开关。短期 token 只放在进程内，不写回 `.env` 或 Nacos。
+
+同一个用户可以管理多个获准空间，但两个领域仍分别用 `listing-current` 和 `memory-current` 签管理请求；不能把用户密码、服务间 HMAC 和存储管理员密码混用。
+
 ## 六组 RPC HMAC：谁签名，谁验签
 
 各行是独立的 HMAC-SHA256 共享秘密；keyId 是公开的选键标识。箭头表示**签名方 → 验签方**，不是把密钥放入请求。对端名称描述协议，不代表轻量栈包含这些业务服务。

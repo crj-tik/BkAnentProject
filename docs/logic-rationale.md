@@ -4735,3 +4735,11 @@
 **根因**　全量业务 JVM 会挤占开发机内存。更换 Compose 项目名可以隔离旧数据卷，但新桥接网段仍须满足 Elasticsearch 访问策略。自动生成的数据库密码不能证明已有账号归属或授权，普通首启与升级不得改写共享身份。独立栈用实际运行账号查询两表来判定 MySQL 就绪。
 
 **位置与关联**　`docker-compose.rag-dev.yml`、`docker/mysql/init-manifest.tsv`、`scripts/deploy/run-init-manifest.sh`、`scripts/deploy/test_rag_dev_compose.py`。关联 LR-173、LR-540、LR-541、KI-124、KI-415。
+
+## LR-546 受限建空间窗口按模型出站尝试预扣，不按成功空间计数
+
+**结论**　显式限额的开发维护实例只为固定合成诊断样本放行两个指定模型。向量化和重排共用一份持久预算，发送前预扣，失败或超时不退款。账本缺失、损坏、耗尽均不发送；重启不初始化账本。普通实例不启用此模式。
+
+**根因**　`INSPECT` 也会访问模型，`PROVISION` 创建后还会自动复检。远端是否已处理超时请求不可知，按 RPC 成功数、可见空间数或内存计数都不能证明实际请求未超限。已扣份数是出站尝试数的上界，不是供应商成功或计费回执。
+
+**位置与关联**　`RagModelProbeGate`、`RagModelBudget`、`RagHttpTransportConfiguration`、`ManagedRagSpaceRegistry` 和 `scripts/verification/run-rag-runtime-probe.sh`。关联 LR-540、LR-541、LR-545。
