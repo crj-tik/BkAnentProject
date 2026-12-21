@@ -38,7 +38,16 @@ infra=(docker compose --project-directory . --env-file .env -p bk-rag-infra-r01 
 
 **仅在首次开通或核查变更时运行初始化入口：**业务 MinIO 先 `powershell.exe -NoProfile -File scripts/deploy/rag-dev-minio-prepare.ps1`，再在服务健康后 `"${infra[@]}" --profile init run --rm --no-deps minio-init`；不会用随机值接管同名旧身份。`python -I scripts/deploy/rag-dev-minio-verify.py` 可复测应用上传、下载、匿名/越权拒绝，并仅清理本次测试对象。MCP 首次运行 `python -I scripts/deploy/rag-dev-mcp.py`，以后可用 `--verify-only` 复测认证/查询。Redis 使用现有 Auth 附属项目和受限 CA/账户，不用主栈另起一套 `redis` 或对未知服务执行权限重置脚本。
 
-**消息烟测：**先确保开发测试 topic/group 已开通，再运行 `bash docker/dev-infra/rocketmq-smoke.sh container` 或 `bash docker/dev-infra/rocketmq-smoke.sh host`。宿主模式只为测试 JVM 指定 `-Djdk.net.hosts.file=<仓库绝对路径>/docker/dev-infra/rocketmq-hosts`，将 `rocketmq-broker` 解析为回环地址。不支持该解析配置的宿主 SDK 应在开发 Docker 网络运行，不能仅改 NameServer 地址就假定可用。
+**消息烟测：**当前 r01 已建专用 `bk_rag_r01_dev_test`（1 个读队列、1 个写队列）及 `bk_rag_r01_dev_test_cg`。只有重新创建空 Broker 卷时才需补这两项，先用 `mqadmin clusterList` 确认目标为本机 `bk-rag-r01` / `broker-r01`。在仓库根目录、使用上面的 `infra` 命令数组：
+
+```bash
+"${infra[@]}" exec -T rocketmq-broker sh -c 'sh "$ROCKETMQ_HOME/bin/mqadmin" updateTopic -n rocketmq-namesrv:9876 -c bk-rag-r01 -t bk_rag_r01_dev_test -r 1 -w 1'
+"${infra[@]}" exec -T rocketmq-broker sh -c 'sh "$ROCKETMQ_HOME/bin/mqadmin" updateSubGroup -n rocketmq-namesrv:9876 -c bk-rag-r01 -g bk_rag_r01_dev_test_cg'
+```
+
+当前验收未在业务主题生产或消费消息。Broker 不自动建主题/组；以后启动 Agent/Notification 时需先准备 `bk-agent-session-stream`、`agent-service-session-stream` 和 `notification-service-workflow-events`；启动 Media 时需准备 `media_generate_task` 和 `media-worker-consumer-group`。这些不是烟测资源，也未算作本次业务联验。
+
+测试资源就绪后运行 `bash docker/dev-infra/rocketmq-smoke.sh container` 或 `bash docker/dev-infra/rocketmq-smoke.sh host`。宿主模式只为测试 JVM 指定 `-Djdk.net.hosts.file=<仓库绝对路径>/docker/dev-infra/rocketmq-hosts`，将 `rocketmq-broker` 解析为回环地址。不支持该解析配置的宿主 SDK 应在开发 Docker 网络运行，不能仅改 NameServer 地址就假定可用。
 
 **Redis 客户端证书校验：**以 `REDIS_TLS_CA_CERT` 为信任锚，并保持主机名校验。r01 的 CA 公证书已用原密钥补上严格验链所需的 `keyCertSign,cRLSign`，宿主 Python 和 Java 都已验证，不要设置 `verify=false`。缓存了旧 SSLContext 的本地进程需重新读取同一路径。见 KI-419。
 
